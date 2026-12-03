@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from html import unescape
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -1149,3 +1150,742 @@ def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
     for selector, _ in rules:
         for part in selector.split(","):
             assert re.search(r"\.mc-a-|#mc-accounts\b", part), part
+
+
+SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
+
+
+def _routing_harness(session: dict | None = None) -> str:
+    stubs = ""
+    if session is not None:
+        stubs += (
+            "  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
+            f"    Promise.resolve({json.dumps(session)})}});\n"
+        )
+    stubs += (
+        "  if (url === '/api/settings') { steps.push({post: url, method: opts.method, body: JSON.parse(opts.body)});\n"
+        "    return Promise.resolve({ok: true, status: 202, json: () => Promise.resolve({id: 'unexpected'})}); }\n"
+    )
+    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
+    extra_actions = (
+        "    } else if (kind === 'bump') {\n"
+        "      const btn = find(ids.routing, n => n.tagName === 'button' && n.attrs['data-role'] === arg.role &&\n"
+        "        n.attrs['data-harness'] === arg.harness && n.attrs['data-step'] === String(arg.step));\n"
+        "      if (!btn) throw new Error('missing bump button: ' + JSON.stringify(arg));\n"
+        "      steps.push({bump: arg, disabled: !!btn.disabled, disabled_attr: btn.hasAttribute('disabled')});\n"
+        "      fire(btn, 'click');\n"
+        "    } else if (kind === 'lean') {\n"
+        "      const sel = find(ids.routing, n => n.tagName === 'select' && n.attrs['data-field'] === 'lean' &&\n"
+        "        n.attrs['data-harness'] === arg.harness);\n"
+        "      if (!sel) throw new Error('missing lean select: ' + JSON.stringify(arg));\n"
+        "      steps.push({lean: arg, disabled: !!sel.disabled, disabled_attr: sel.hasAttribute('disabled')});\n"
+        "      sel.value = String(arg.value);\n"
+        "      fire(sel, 'change');\n"
+        "    } else if (kind === 'press') {"
+    )
+    harness = (
+        POLL_HARNESS.replace(marker, stubs + marker)
+        .replace("    } else if (kind === 'press') {", extra_actions)
+    )
+    assert marker in harness and "kind === 'bump'" in harness
+    return harness
+
+
+def _run_routing(
+    tmp_path: Path, snapshot: dict, *, session: dict | None = SIGNED_IN, actions: list | None = None,
+) -> dict:
+    return run_harness(
+        tmp_path,
+        _routing_harness(session),
+        render_static_assets(snapshot)["app.js"],
+        snapshot,
+        "accounts",
+        ["routing"],
+        actions or [],
+    )
+
+
+def _parse_segments(bar_html: str) -> list[tuple[str, int, str]]:
+    return [
+        (cls, int(tens) * 10 + int(ones), unescape(label))
+        for cls, tens, ones, label in re.findall(
+            r'class="mc-a-rt-seg ([^"]+)" data-t="(\d+)" data-o="(\d+)">([^<]*)</span>',
+            bar_html,
+        )
+    ]
+
+
+def _parse_role_buttons(html: str) -> dict[str, dict[str, object]]:
+    found = {}
+    pattern = re.compile(
+        r'<button class="mc-a-rt-role([^"]*)" type="button" data-role="([^"]+)" aria-pressed="([^"]+)">'
+        r'(.*?)</button>',
+        flags=re.S,
+    )
+    for extra_cls, role, pressed, body in pattern.findall(html):
+        summary = re.search(r'<span class="mc-a-rt-rs">([^<]*)</span>', body)
+        bar = re.search(r'<span class="mc-a-rt-bar mc-a-rt-bar-sm"[^>]*>(.*)</span>', body, flags=re.S)
+        found[role] = {
+            "selected": "is-selected" in extra_cls.split() and pressed == "true",
+            "summary": unescape(summary.group(1)) if summary else "",
+            "segments": _parse_segments(bar.group(1)) if bar else [],
+        }
+    return found
+
+
+def _parse_routing_detail(html: str) -> dict[str, object]:
+    role_match = re.search(r'<div class="mc-a-rt-detail" data-detail-role="([^"]+)">', html)
+    detail_role = role_match.group(1) if role_match else None
+    bar_match = re.search(r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', html, flags=re.S)
+    rows = []
+    row_pattern = re.compile(
+        r'<div class="mc-a-rt-row [^"]*" data-harness="([^"]+)" data-seat="([^"]+)">(.*?)</div>',
+        flags=re.S,
+    )
+    for harness, seat_kind, body in row_pattern.findall(html):
+        val = re.search(r'<b class="(mc-a-rt-val[^"]*)">([^<]*)</b>', body)
+        note = re.search(r'<span class="mc-a-rt-note">([^<]*)</span>', body)
+        lean_span = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
+        lean_sel = re.search(r'<select([^>]*)>(.*?)</select>', body, flags=re.S)
+        select_info = None
+        if lean_sel:
+            sel_attrs, sel_body = lean_sel.group(1), lean_sel.group(2)
+            options = []
+            for opt_attrs, opt_text in re.findall(r'<option([^>]*)>([^<]*)</option>', sel_body):
+                val_m = re.search(r'value="([^"]*)"', opt_attrs)
+                options.append({
+                    "value": unescape(val_m.group(1)) if val_m else "",
+                    "label": unescape(opt_text),
+                    "selected": 'selected="' in opt_attrs or " selected" in opt_attrs,
+                    "disabled": 'disabled="' in opt_attrs or " disabled" in opt_attrs,
+                })
+            selected_opts = [o["value"] for o in options if o["selected"]]
+            select_info = {
+                "disabled": 'disabled="' in sel_attrs or " disabled" in sel_attrs,
+                "options": options,
+                "value": selected_opts[0] if selected_opts else None,
+            }
+        btns = {}
+        for btn_attrs, btn_text in re.findall(r'<button([^>]*)>([^<]*)</button>', body):
+            step_m = re.search(r'data-step="([^"]+)"', btn_attrs)
+            if step_m:
+                aria_m = re.search(r'aria-label="([^"]+)"', btn_attrs)
+                btns[int(step_m.group(1))] = {
+                    "label": unescape(btn_text),
+                    "disabled": 'disabled="' in btn_attrs or " disabled" in btn_attrs,
+                    "aria": unescape(aria_m.group(1)) if aria_m else "",
+                }
+        rows.append({
+            "harness": unescape(harness),
+            "seat": unescape(seat_kind),
+            "value": unescape(val.group(2)) if val else "",
+            "note": unescape(note.group(1)) if note else "",
+            "live": val is not None and "mc-a-rt-live" in val.group(1).split(),
+            "lean_span": unescape(lean_span.group(1)) if lean_span else None,
+            "lean_select": select_info,
+            "less": btns.get(-5),
+            "more": btns.get(5),
+        })
+    return {
+        "role": detail_role,
+        "buttons": _parse_role_buttons(html),
+        "segments": _parse_segments(bar_match.group(1)) if bar_match else [],
+        "rows": rows,
+    }
+
+
+def _assert_balanced_draft(
+    html: str,
+    role: str,
+    expected_shares: list[tuple[str, int]],
+    *,
+    other_role: str | None = None,
+    other_summary: str | None = None,
+) -> dict[str, object]:
+    detail = _parse_routing_detail(html)
+    assert detail["role"] == role
+    eligible_rows = [r for r in detail["rows"] if r["seat"] in ("share", "fallback")]
+    observed = []
+    for row in eligible_rows:
+        assert row["value"].endswith("%"), row
+        pct = int(row["value"][:-1])
+        assert 0 <= pct <= 100
+        if pct == 0:
+            assert row["seat"] == "fallback" and row["note"] == "fallback only" and row["live"] is False
+        else:
+            assert row["seat"] == "share" and row["note"] == f"{pct} of every 100 jobs" and row["live"] is True
+        observed.append((row["harness"], pct))
+    assert observed == expected_shares
+    assert sum(pct for _, pct in observed) == 100
+
+    nonzero = [(h, pct) for h, pct in expected_shares if pct > 0]
+    assert [(cls, pct) for cls, pct, _ in detail["segments"]] == [(f"mc-a-rt-h-{h}", pct) for h, pct in nonzero]
+    assert sum(pct for _, pct, _ in detail["segments"]) == 100
+    expected_summary = " · ".join(f"{h} {pct}" for h, pct in nonzero)
+    role_btn = detail["buttons"][role]
+    assert role_btn["summary"] == expected_summary
+    assert [(cls, pct) for cls, pct, _ in role_btn["segments"]] == [(f"mc-a-rt-h-{h}", pct) for h, pct in nonzero]
+    if other_role is not None and other_summary is not None:
+        assert detail["buttons"][other_role]["summary"] == other_summary
+    return detail
+
+
+def _three_way_snapshot(
+    base: dict,
+    build_shares: tuple[int | None, int | None, int | None],
+    review_shares: tuple[int | None, int | None, int | None] = (60, 40, 0),
+    *,
+    version: int | None = 7,
+    build_difficulties: tuple[str | None, str | None, str | None] = ("hard", "easy", "any"),
+) -> dict:
+    return _routing_snapshot(
+        base,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-b", "medium", "high", 1),
+                _cand("gemini", "gem-b", "high", "high", 2),
+                _cand("codex", "cdx-b", "low", "medium", 3),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-r", "high", "high", 1),
+                _cand("codex", "cdx-r", "medium", "high", 2),
+                _cand("gemini", "gem-r", "low", "medium", 3),
+            ]},
+            {"role": "plan", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("gemini", "gem-p", "medium", "high", 1),
+                _cand("claude", "cla-p", "low", "high", 2),
+            ]},
+            {"role": "orchestrate", "source": "roles", "launch": "waiter-orchestrator.yml", "candidates": [
+                _cand("codex", "cdx-o", "medium", "high", 1),
+            ]},
+            {"role": "qa", "source": "roles", "launch": "factory.md", "candidates": [
+                _cand("cursor", "cur-q", "low", "high", 1),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "claude", "difficulty": build_difficulties[0],
+             "build": _seat("cla-b", share=build_shares[0]),
+             "review": _seat("cla-r", share=review_shares[0])},
+            {"harness": "gemini", "difficulty": build_difficulties[1],
+             "build": _seat("gem-b", share=build_shares[1]),
+             "review": _seat("gem-r", share=review_shares[2])},
+            {"harness": "codex", "difficulty": build_difficulties[2],
+             "build": _seat("cdx-b", share=build_shares[2]),
+             "review": _seat("cdx-r", share=review_shares[1])},
+        ],
+        mix={"version": version, "saved_at": 1765000200 if version is not None else None},
+    )
+
+
+@needs_node
+def test_signed_in_build_lean_select_edits_only_build_and_stays_read_only_elsewhere(
+    tmp_path: Path, base: dict,
+) -> None:
+    snap = _routing_snapshot(base)
+
+    signed_out = _run_routing(tmp_path / "out", snap, session={"signed_in": False})
+    assert signed_out["html"]["routing"] == _inner(accounts.main(snap), "routing")
+    assert "<select" not in signed_out["html"]["routing"]
+    assert "mc-a-rt-btn" not in signed_out["html"]["routing"]
+
+    out = _run_routing(
+        tmp_path / "in",
+        snap,
+        actions=[
+            ["snap", ["routing"]],
+            ["lean", {"harness": "claude", "value": "easy"}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "plan"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "orchestrate"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "qa"]],
+            ["snap", ["routing"]],
+        ],
+    )
+    assert not [s for s in out["steps"] if "post" in s]
+    snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
+
+    build_before = _parse_routing_detail(snaps[0])
+    assert build_before["role"] == "build"
+    by_h = {r["harness"]: r for r in build_before["rows"]}
+    assert by_h["claude"]["lean_select"]["value"] == "hard"
+    assert by_h["claude"]["less"]["aria"] == "5 fewer in 100 for claude build"
+    assert by_h["claude"]["more"]["aria"] == "5 more in 100 for claude build"
+    assert 'aria-label="claude build lean"' in snaps[0]
+    assert [(o["value"], o["label"]) for o in by_h["claude"]["lean_select"]["options"]] == [
+        ("hard", "hard tickets"),
+        ("any", "any ticket"),
+        ("easy", "easy tickets"),
+    ]
+    assert by_h["gemini"]["lean_select"]["value"] == "easy"
+    assert by_h["codex"]["lean_select"]["value"] == "any"
+    assert by_h["cursor"]["lean_select"]["disabled"] is True
+
+    build_after = _assert_balanced_draft(
+        snaps[1], "build", [("gemini", 40), ("claude", 60), ("codex", 0)],
+        other_role="review", other_summary="claude 70 · codex 30",
+    )
+    assert {r["harness"]: r["lean_select"]["value"] for r in build_after["rows"]}["claude"] == "easy"
+
+    review_detail = _assert_balanced_draft(snaps[2], "review", [("claude", 70), ("codex", 30)])
+    assert "<select" not in snaps[2]
+    assert all(r["lean_span"] is None and r["lean_select"] is None for r in review_detail["rows"])
+    assert all(r["less"] is not None and r["more"] is not None for r in review_detail["rows"])
+
+    for role, html in zip(("plan", "orchestrate", "qa"), snaps[3:]):
+        assert "<select" not in html, role
+        assert "mc-a-rt-btn" not in html, role
+        assert len(re.findall(r"<button\b", html)) == 5, role
+
+    missing_diff = _three_way_snapshot(base, (60, 40, 0), build_difficulties=(None, "easy", "any"))
+    miss_out = _run_routing(
+        tmp_path / "missing-diff",
+        missing_diff,
+        actions=[["snap", ["routing"]], ["lean", {"harness": "claude", "value": "hard"}], ["snap", ["routing"]]],
+    )
+    miss_snaps = [step["snap"]["routing"] for step in miss_out["steps"] if "snap" in step]
+    first_sel = _parse_routing_detail(miss_snaps[0])["rows"][0]["lean_select"]
+    assert first_sel["value"] == ""
+    assert first_sel["options"][0] == {"value": "", "label": "unavailable", "selected": True, "disabled": True}
+    after_sel = _parse_routing_detail(miss_snaps[1])["rows"][0]["lean_select"]
+    assert after_sel["value"] == "hard"
+    assert [o["value"] for o in after_sel["options"]] == ["hard", "any", "easy"]
+
+
+@needs_node
+def test_five_point_transfers_keep_total_100_resolve_ties_and_isolate_other_role(
+    tmp_path: Path, base: dict,
+) -> None:
+    ties_snap = _three_way_snapshot(base, (40, 40, 20), (40, 40, 20))
+    out = _run_routing(
+        tmp_path / "ties-plus",
+        ties_snap,
+        actions=[
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["snap", ["routing"]],
+            ["bump", {"role": "review", "harness": "gemini", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "review", "harness": "gemini", "step": -5}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "build"]],
+            ["snap", ["routing"]],
+        ],
+    )
+    assert not [s for s in out["steps"] if "post" in s]
+    snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
+    _assert_balanced_draft(
+        snaps[0], "build", [("claude", 35), ("gemini", 40), ("codex", 25)],
+        other_role="review", other_summary="claude 40 · codex 40 · gemini 20",
+    )
+    _assert_balanced_draft(
+        snaps[1], "build", [("claude", 35), ("gemini", 35), ("codex", 30)],
+        other_role="review", other_summary="claude 40 · codex 40 · gemini 20",
+    )
+    _assert_balanced_draft(
+        snaps[2], "review", [("claude", 40), ("codex", 40), ("gemini", 20)],
+        other_role="build", other_summary="claude 35 · gemini 35 · codex 30",
+    )
+    _assert_balanced_draft(
+        snaps[3], "review", [("claude", 35), ("codex", 40), ("gemini", 25)],
+        other_role="build", other_summary="claude 35 · gemini 35 · codex 30",
+    )
+    _assert_balanced_draft(
+        snaps[4], "review", [("claude", 35), ("codex", 45), ("gemini", 20)],
+        other_role="build", other_summary="claude 35 · gemini 35 · codex 30",
+    )
+    _assert_balanced_draft(
+        snaps[5], "build", [("claude", 35), ("gemini", 35), ("codex", 30)],
+        other_role="review", other_summary="claude 35 · codex 45 · gemini 20",
+    )
+
+    tie_minus = _run_routing(
+        tmp_path / "ties-minus",
+        ties_snap,
+        actions=[["bump", {"role": "build", "harness": "codex", "step": -5}], ["snap", ["routing"]]],
+    )
+    _assert_balanced_draft(
+        tie_minus["steps"][-1]["snap"]["routing"], "build", [("claude", 45), ("gemini", 40), ("codex", 15)],
+        other_role="review", other_summary="claude 40 · codex 40 · gemini 20",
+    )
+
+    non_mult = _three_way_snapshot(base, (33, 34, 33))
+    nm_plus = _run_routing(
+        tmp_path / "nm-plus",
+        non_mult,
+        actions=[
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": -5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    nm_snaps = [step["snap"]["routing"] for step in nm_plus["steps"] if "snap" in step]
+    _assert_balanced_draft(nm_snaps[0], "build", [("claude", 28), ("gemini", 39), ("codex", 33)])
+    _assert_balanced_draft(nm_snaps[1], "build", [("claude", 28), ("gemini", 34), ("codex", 38)])
+
+    edge_96 = _three_way_snapshot(base, (96, 4, 0))
+    e96_out = _run_routing(
+        tmp_path / "edge-96",
+        edge_96,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": -5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    e96_snaps = [step["snap"]["routing"] for step in e96_out["steps"] if "snap" in step]
+    rows_96 = {r["harness"]: r for r in _parse_routing_detail(e96_snaps[0])["rows"]}
+    assert rows_96["claude"]["more"]["disabled"] is True and rows_96["claude"]["less"]["disabled"] is False
+    assert rows_96["gemini"]["less"]["disabled"] is True and rows_96["gemini"]["more"]["disabled"] is False
+    assert rows_96["codex"]["less"]["disabled"] is True and rows_96["codex"]["more"]["disabled"] is False
+    _assert_balanced_draft(e96_snaps[1], "build", [("claude", 96), ("gemini", 4), ("codex", 0)])
+    _assert_balanced_draft(e96_snaps[2], "build", [("claude", 96), ("gemini", 4), ("codex", 0)])
+    _assert_balanced_draft(e96_snaps[3], "build", [("claude", 91), ("gemini", 9), ("codex", 0)])
+
+    edge_94 = _three_way_snapshot(base, (94, 3, 3))
+    e94_out = _run_routing(
+        tmp_path / "edge-94",
+        edge_94,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": -5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    e94_snaps = [step["snap"]["routing"] for step in e94_out["steps"] if "snap" in step]
+    rows_94 = {r["harness"]: r for r in _parse_routing_detail(e94_snaps[0])["rows"]}
+    assert rows_94["claude"]["more"]["disabled"] is True and rows_94["claude"]["less"]["disabled"] is False
+    _assert_balanced_draft(e94_snaps[1], "build", [("claude", 94), ("gemini", 3), ("codex", 3)])
+    _assert_balanced_draft(e94_snaps[2], "build", [("claude", 89), ("gemini", 8), ("codex", 3)])
+
+
+@needs_node
+def test_zero_100_boundaries_and_immovable_rows(tmp_path: Path, base: dict) -> None:
+    boundary_snap = _three_way_snapshot(base, (95, 5, 0))
+    out = _run_routing(
+        tmp_path / "boundary",
+        boundary_snap,
+        actions=[
+            ["bump", {"role": "build", "harness": "gemini", "step": -5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": -5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
+    at_100 = _assert_balanced_draft(snaps[0], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
+    rows_100 = {r["harness"]: r for r in at_100["rows"]}
+    assert rows_100["claude"]["more"]["disabled"] is True and rows_100["claude"]["less"]["disabled"] is False
+    assert rows_100["gemini"]["less"]["disabled"] is True and rows_100["gemini"]["more"]["disabled"] is False
+    assert rows_100["gemini"]["seat"] == "fallback" and rows_100["gemini"]["note"] == "fallback only"
+    assert rows_100["gemini"]["live"] is False
+    _assert_balanced_draft(snaps[1], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
+    _assert_balanced_draft(snaps[2], "build", [("claude", 95), ("gemini", 5), ("codex", 0)])
+    _assert_balanced_draft(snaps[3], "build", [("claude", 90), ("gemini", 5), ("codex", 5)])
+
+    single_and_immovable = _routing_snapshot(
+        base,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-b", "medium", "high", 1),
+                _cand("cursor", "cur-b", "low", "high", 2),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-r", "high", "high", 1),
+                _cand("codex", "cdx-r", "medium", "high", 2),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "claude", "difficulty": "hard",
+             "build": _seat("cla-b", listed=True, on=True, share=100),
+             "review": _seat("cla-r", listed=True, on=True, share=60)},
+            {"harness": "cursor", "difficulty": "any",
+             "build": _seat("cur-b", listed=True, on=False, share=None),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "grok", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False, share=90, flag="unlisted"),
+             "review": _seat(None, listed=False, on=False, share=90, flag="unlisted")},
+            {"harness": "codex", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False),
+             "review": _seat("cdx-r", listed=True, on=True, share=40)},
+        ],
+        mix={"version": 12, "saved_at": 1765000200},
+    )
+    imm_out = _run_routing(
+        tmp_path / "immovable",
+        single_and_immovable,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": -5}],
+            ["bump", {"role": "build", "harness": "claude", "step": 5}],
+            ["bump", {"role": "build", "harness": "cursor", "step": 5}],
+            ["bump", {"role": "build", "harness": "grok", "step": -5}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["bump", {"role": "review", "harness": "codex", "step": 5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    imm_snaps = [step["snap"]["routing"] for step in imm_out["steps"] if "snap" in step]
+    b_rows = {r["harness"]: r for r in _parse_routing_detail(imm_snaps[0])["rows"]}
+    assert b_rows["claude"]["less"]["disabled"] is True and b_rows["claude"]["more"]["disabled"] is True
+    assert b_rows["claude"]["lean_select"]["disabled"] is False
+    for imm_h in ("cursor", "grok"):
+        assert b_rows[imm_h]["less"]["disabled"] is True
+        assert b_rows[imm_h]["more"]["disabled"] is True
+        assert b_rows[imm_h]["lean_select"]["disabled"] is True
+    _assert_balanced_draft(imm_snaps[1], "build", [("claude", 100)])
+
+    r_detail = _assert_balanced_draft(imm_snaps[2], "review", [("claude", 55), ("codex", 45)])
+    r_rows = {r["harness"]: r for r in r_detail["rows"]}
+    assert r_rows["grok"]["value"] == "90%" and r_rows["grok"]["seat"] == "unlisted"
+    assert r_rows["grok"]["less"]["disabled"] is True and r_rows["grok"]["more"]["disabled"] is True
+
+
+@needs_node
+def test_tracked_defaults_materialize_complete_draft_and_first_edit_after_reset(
+    tmp_path: Path, base: dict,
+) -> None:
+    all_null = _three_way_snapshot(base, (None, None, None), (None, None, None), version=None)
+    poll_same = copy.deepcopy(all_null)
+    poll_same["generated_at_epoch"] += 5
+    null_out = _run_routing(
+        tmp_path / "all-null",
+        all_null,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "build"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": -5}],
+            ["poll", poll_same],
+            ["snap", ["routing"]],
+        ],
+    )
+    assert not [s for s in null_out["steps"] if "post" in s]
+    null_snaps = [step["snap"]["routing"] for step in null_out["steps"] if "snap" in step]
+    assert "by list order" in _text(null_snaps[0])
+    assert _parse_routing_detail(null_snaps[0])["rows"][0]["more"]["disabled"] is True
+    _assert_balanced_draft(null_snaps[1], "build", [("claude", 95), ("gemini", 5), ("codex", 0)])
+    assert "by list order" not in _text(null_snaps[1])
+    _assert_balanced_draft(null_snaps[2], "review", [("claude", 100), ("codex", 0), ("gemini", 0)])
+    _assert_balanced_draft(null_snaps[3], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
+    assert "by list order" not in _text(null_snaps[3])
+
+    partial = _three_way_snapshot(base, (None, 25, None), (None, 30, None), version=None)
+    partial_out = _run_routing(
+        tmp_path / "partial-lean",
+        partial,
+        actions=[
+            ["snap", ["routing"]],
+            ["lean", {"harness": "gemini", "value": "hard"}],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["snap", ["routing"]],
+        ],
+    )
+    p_snaps = [step["snap"]["routing"] for step in partial_out["steps"] if "snap" in step]
+    assert "by list order" in _text(p_snaps[0])
+    p_build = _assert_balanced_draft(p_snaps[1], "build", [("claude", 75), ("gemini", 25), ("codex", 0)])
+    assert {r["harness"]: r["lean_select"]["value"] for r in p_build["rows"]}["gemini"] == "hard"
+    assert "by list order" not in _text(p_snaps[1])
+    _assert_balanced_draft(p_snaps[2], "review", [("claude", 70), ("codex", 30), ("gemini", 0)])
+    assert "by list order" not in _text(p_snaps[2])
+
+    first_partial = _three_way_snapshot(base, (25, None, None), (100, 0, 0), version=None)
+    fp_out = _run_routing(
+        tmp_path / "first-partial",
+        first_partial,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "claude", "step": -5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    fp_snaps = [step["snap"]["routing"] for step in fp_out["steps"] if "snap" in step]
+    fp_rows = {r["harness"]: r for r in _parse_routing_detail(fp_snaps[0])["rows"]}
+    assert fp_rows["claude"]["more"]["disabled"] is True and fp_rows["claude"]["less"]["disabled"] is False
+    _assert_balanced_draft(fp_snaps[1], "build", [("claude", 95), ("gemini", 5), ("codex", 0)])
+
+    saved_before_reset = _three_way_snapshot(base, (60, 40, 0), (70, 30, 0), version=7)
+    after_reset = _three_way_snapshot(base, (None, 25, None), (None, None, None), version=None)
+    after_reset["generated_at_epoch"] += 5
+    reset_out = _run_routing(
+        tmp_path / "after-reset",
+        saved_before_reset,
+        actions=[
+            ["poll", after_reset],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "codex", "step": 5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    assert not [s for s in reset_out["steps"] if "post" in s]
+    r_snaps = [step["snap"]["routing"] for step in reset_out["steps"] if "snap" in step]
+    assert "by list order" in _text(r_snaps[0])
+    _assert_balanced_draft(r_snaps[1], "build", [("claude", 70), ("gemini", 25), ("codex", 5)])
+    assert "by list order" not in _text(r_snaps[1])
+
+    sub_percent = _three_way_snapshot(base, (None, 0, None), (100, 0, 0), version=None)
+    sp_out = _run_routing(
+        tmp_path / "sub-percent",
+        sub_percent,
+        actions=[
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["snap", ["routing"]],
+            ["bump", {"role": "build", "harness": "gemini", "step": -5}],
+            ["snap", ["routing"]],
+        ],
+    )
+    sp_snaps = [step["snap"]["routing"] for step in sp_out["steps"] if "snap" in step]
+    sp_clean_rows = {r["harness"]: r for r in _parse_routing_detail(sp_snaps[0])["rows"]}
+    assert sp_clean_rows["gemini"]["value"] == "<1%" and sp_clean_rows["gemini"]["seat"] == "share"
+    _assert_balanced_draft(sp_snaps[1], "build", [("claude", 95), ("gemini", 5), ("codex", 0)])
+    _assert_balanced_draft(sp_snaps[2], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
+    assert "<1%" not in _text(sp_snaps[2])
+
+
+@needs_node
+def test_draft_preserved_across_role_switching_and_polls_and_clean_updates(
+    tmp_path: Path, base: dict,
+) -> None:
+    before = _three_way_snapshot(base, (60, 40, 0), (70, 30, 0), version=7)
+    polled = _three_way_snapshot(base, (20, 80, 0), (50, 50, 0), version=8, build_difficulties=("any", "any", "any"))
+    polled["routing"]["budget"] = "high"
+    polled["routing"]["ceiling"] = "xhigh"
+    next(r for r in polled["routing"]["roles"] if r["role"] == "plan")["candidates"] = [
+        _cand("codex", "cdx-plan-polled", "high", "high", 1),
+    ]
+    polled["generated_at_epoch"] += 10
+
+    dirty_out = _run_routing(
+        tmp_path / "dirty-poll",
+        before,
+        actions=[
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["lean", {"harness": "claude", "value": "easy"}],
+            ["press", ["data-role", "review"]],
+            ["bump", {"role": "review", "harness": "codex", "step": 5}],
+            ["press", ["data-role", "plan"]],
+            ["poll", polled],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "build"]],
+            ["snap", ["routing"]],
+            ["press", ["data-role", "review"]],
+            ["snap", ["routing"]],
+        ],
+    )
+    assert not [s for s in dirty_out["steps"] if "post" in s]
+    d_snaps = [step["snap"]["routing"] for step in dirty_out["steps"] if "snap" in step]
+    assert "high budget · effort up to xhigh" in _text(d_snaps[0])
+    assert "cdx-plan-polled" in d_snaps[0]
+    build_kept = _assert_balanced_draft(
+        d_snaps[1], "build", [("claude", 55), ("gemini", 45), ("codex", 0)],
+        other_role="review", other_summary="claude 65 · codex 35",
+    )
+    assert {r["harness"]: r["lean_select"]["value"] for r in build_kept["rows"]}["claude"] == "easy"
+    _assert_balanced_draft(
+        d_snaps[2], "review", [("claude", 65), ("codex", 35), ("gemini", 0)],
+        other_role="build", other_summary="claude 55 · gemini 45",
+    )
+
+    clean_out = _run_routing(
+        tmp_path / "clean-poll",
+        before,
+        actions=[["poll", polled], ["snap", ["routing"]]],
+    )
+    clean_detail = _assert_balanced_draft(
+        clean_out["steps"][-1]["snap"]["routing"], "build", [("claude", 20), ("gemini", 80), ("codex", 0)],
+        other_role="review", other_summary="claude 50 · codex 50",
+    )
+    assert {r["harness"]: r["lean_select"]["value"] for r in clean_detail["rows"]}["claude"] == "any"
+
+    reverted_out = _run_routing(
+        tmp_path / "reverted-poll",
+        before,
+        actions=[
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["bump", {"role": "build", "harness": "gemini", "step": -5}],
+            ["poll", polled],
+            ["snap", ["routing"]],
+        ],
+    )
+    _assert_balanced_draft(
+        reverted_out["steps"][-1]["snap"]["routing"], "build", [("claude", 20), ("gemini", 80), ("codex", 0)],
+    )
+
+    invalid_poll = _routing_snapshot(base, routing_state="invalid", editor_state="invalid", errors=["bad yml"])
+    invalid_poll["generated_at_epoch"] += 5
+    recovered_poll = copy.deepcopy(polled)
+    recovered_poll["generated_at_epoch"] += 15
+    inv_out = _run_routing(
+        tmp_path / "invalid-poll",
+        before,
+        actions=[
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["poll", invalid_poll],
+            ["snap", ["routing"]],
+            ["poll", recovered_poll],
+            ["snap", ["routing"]],
+        ],
+    )
+    inv_snaps = [step["snap"]["routing"] for step in inv_out["steps"] if "snap" in step]
+    assert "config/routing.yml is invalid" in _text(inv_snaps[0])
+    assert "<select" not in inv_snaps[0] and "mc-a-rt-btn" not in inv_snaps[0]
+    _assert_balanced_draft(inv_snaps[1], "build", [("claude", 55), ("gemini", 45), ("codex", 0)])
+
+    dropped_poll = _routing_snapshot(
+        base,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("gemini", "gem-b", "high", "high", 1),
+                _cand("codex", "cdx-b", "low", "medium", 2),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-r", "high", "high", 1),
+                _cand("codex", "cdx-r", "medium", "high", 2),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "gemini", "difficulty": "easy",
+             "build": _seat("gem-b", share=50), "review": _seat(None, listed=False, on=False)},
+            {"harness": "codex", "difficulty": "any",
+             "build": _seat("cdx-b", share=50), "review": _seat("cdx-r", share=30)},
+            {"harness": "claude", "difficulty": "hard",
+             "build": _seat(None, listed=False, on=False), "review": _seat("cla-r", share=70)},
+        ],
+        mix={"version": 9, "saved_at": 1765000200},
+    )
+    dropped_poll["generated_at_epoch"] += 20
+    drop_out = _run_routing(
+        tmp_path / "dropped-harness-poll",
+        before,
+        actions=[
+            ["bump", {"role": "build", "harness": "gemini", "step": 5}],
+            ["poll", dropped_poll],
+            ["snap", ["routing"]],
+        ],
+    )
+    _assert_balanced_draft(
+        drop_out["steps"][-1]["snap"]["routing"], "build", [("gemini", 100), ("codex", 0)],
+    )

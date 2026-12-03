@@ -34,6 +34,7 @@ ROUTING_CONFIG = {
     "drawnRoles": DRAWN_ROLES,
     "roleSlots": ROLE_SLOTS,
     "harnessClasses": _HARNESS_CLASSES,
+    "leanOrder": ("hard", "any", "easy"),
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
     "rules": {
         "build": (
@@ -100,6 +101,11 @@ ROUTING_CONFIG = {
             " compares these models on build and review: first-review approvals, rounds, "
             "cycle time and cost for each, within each risk band."
         ),
+        "lessLabel": "\u2212",
+        "moreLabel": "+",
+        "lessAria": "5 fewer in 100",
+        "moreAria": "5 more in 100",
+        "leanAria": " build lean",
     },
 }
 
