@@ -61,13 +61,18 @@ A refused request changes nothing. Where it is recorded depends on how far it go
 These come from `lib/routing_settings.py`. Each adds a `routing_audit` entry with the code and never the request's value, and the panel's Recent changes list shows it.
 
 - `bad-shape`: the change was not a set of harness settings.
-- `unknown-role`: a harness setting names something other than build, review or difficulty.
+- `unknown-role`: a share setting or pool names an unsupported role.
 - `unknown-difficulty`: a difficulty is not hard, any or easy.
 - `bad-share`: a share is not a whole number from 0 to 100.
 - `unknown-harness`: a harness is unknown, or has no seat for a role it was given.
 - `empty-pool`: a routing pool would have no harness on.
 - `build-total`: the build shares do not total 100.
 - `review-total`: the review shares do not total 100.
+- `bad-model`: a model name is invalid.
+- `model-family-mismatch`: a model family cannot be resolved for its harness or conflicts with it.
+- `bad-effort`: an effort must be low, medium, high, xhigh or max.
+- `bad-name`: a mix name must be text of at most 120 characters without control characters.
+- `duplicate-harness`: a role pool lists a harness more than once.
 - `no-cross-family-reviewer`: a builder would have no reviewer from another model family.
 - `changed`: another change was saved after the page loaded, so the version it expected no longer holds.
 - `not-approver`: the actor is not `dashboard.settings.approver`.

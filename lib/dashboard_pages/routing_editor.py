@@ -33,7 +33,7 @@ NO_CHANGES = "No change has been saved or refused yet"
 TONES = {"applied": "ok", "refused": "bad"}
 REASONS = {
     "bad-shape": "the change was not a set of harness settings",
-    "unknown-role": "a harness setting names something other than build, review or difficulty",
+    "unknown-role": "a share setting or pool names an unsupported role",
     "unknown-difficulty": "a difficulty is not hard, any or easy",
     "bad-share": "a share is not a whole number from 0 to 100",
     "unknown-harness": "a harness is unknown or has no seat for a role it was given",
@@ -41,6 +41,11 @@ REASONS = {
     "build-total": "the build shares do not total 100",
     "review-total": "the review shares do not total 100",
     "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
+    "bad-model": "a model name is invalid",
+    "model-family-mismatch": "a model family cannot be resolved for its harness or conflicts with it",
+    "bad-effort": "an effort must be low, medium, high, xhigh or max",
+    "bad-name": "a mix name must be text of at most 120 characters without control characters",
+    "duplicate-harness": "a role pool lists a harness more than once",
     "changed": "another change was saved first",
 }
 ERRORS = {
