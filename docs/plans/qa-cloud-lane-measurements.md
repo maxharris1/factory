@@ -522,9 +522,5 @@ The script ramped each runner through 1, 3 and 10 lanes. Each step started every
 
 ### Recommendation
 
-- **`qa.max_cloud_lanes: 5`** (the key is one cap applied to each runner). Both runners took 10 at once without an error, so neither vendor API is the limit. The limits are on our side:
-  - `claude-cloud` launches queue about 8s apart on the PC and each starts a local CLI, so 5 caps a full burst at about 40s and about half the measured memory rise.
-  - Every Claude lane spends the same `claude-max-2` weekly window the builders use, and that window is at 94%.
-  - Every project runs `lanes: 1` per QA run, and the highest real concurrency so far is 2 (`claude-cloud`) and 1 (`cursor-cloud`). A cap of 5 leaves room for bursts of PRs and stops a backlog from starting 10 Claude sessions on a nearly spent account.
-  - Raise it once the PC's load during launch and the per-run usage of a full lane have been measured.
+- **`qa.max_cloud_lanes` left unset (loader default 10).** The measurement recommended 5: both runners took 10 at once without an error, so neither vendor API is the limit, and the limits are on our side (`claude-cloud` launches queue about 8s apart on the PC; every Claude lane spends the same `claude-max-2` weekly window, then at 94%; real concurrency so far peaked at 2 and 1). Max lifted that cap on 2026-12-03 at 12:41 PM ET, in his own words: "actually lift the cap". The loader has no uncapped mode: omitting the key uses the default of 10 open cloud QA lanes per runner, and a set value must be an integer of at least 1. `orch.yml` therefore keeps the `qa:` block and `shares_usage_with`, and does not set `max_cloud_lanes`.
 - **`qa.shares_usage_with: {claude-cloud: claude, cursor-cloud: cursor}`.** Each QA runner bills the same account as that harness's builders (`claude-max-2` and `cursor-ultra`), so QA should wait first: its lanes pause while that harness is usage-limited, and after a usage-limit requeue they yield to that harness's queued jobs (`QaWorker._yields`).
