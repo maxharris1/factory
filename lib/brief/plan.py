@@ -19,16 +19,24 @@ from lib.queue import Job
 PLAN_HANDOFF_LIMIT = 60_000
 
 
-def lead(job: Job, facts: dict) -> Lead:
+def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
+    if mode == "light":
+        mapping = (
+            "2. Write the light plan yourself in one pass. Map each acceptance criterion to the "
+            "affected file, edit and proof. Then check one concrete edge case and say how to verify it."
+        )
+    else:
+        mapping = (
+            "2. Map every acceptance criterion to the work that meets it, and name each criterion's "
+            "proof: the test, command or observation that will show it is met."
+        )
     return Lead(
         f"Plan {ticket_ref(facts)}: map every acceptance criterion to work and a proof.",
         (
             "Follow the router in Skills below.",
             f"1. {read_ticket_line(facts)}",
             *_first_plan_lines(facts),
-            "2. Map every acceptance criterion to the work that meets it, and name each criterion's "
-            "proof: the test, command or observation that will show it is met. The plan lives in the "
-            "plan handoff comment, never in a file in the repo.",
+            f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo.",
             *(journey_lines("plan", facts["qa_plan"]) if facts["qa_plan"] else []),
             "3. Estimate the changed lines the build will add and remove, tests and docs included. "
             "Put the number on its own line in the plan body as `Estimate: <n>`, before any "

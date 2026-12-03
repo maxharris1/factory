@@ -90,6 +90,7 @@ class SkillScope:
     before_playbook: tuple[Pinned, ...]
     with_playbook: bool
     after_playbook: tuple[Pinned, ...]
+    with_helpers: bool = True
 
     def files(self, ticket_type: str | None) -> tuple[Pinned, ...]:
         playbook = (PLAYBOOKS[ticket_type or "feature"],) if self.with_playbook else ()
@@ -98,6 +99,7 @@ class SkillScope:
 
 SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
     ("plan", None): SkillScope(BUILDER_CORE_FILES, with_playbook=True, after_playbook=ACTION_FILES["plan"]),
+    ("plan", "light"): SkillScope((BUILDER_ROUTER,), with_playbook=False, after_playbook=(), with_helpers=False),
     ("build", None): SkillScope(
         BUILDER_CORE_FILES, with_playbook=True, after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES)
     ),
@@ -141,7 +143,7 @@ class Router:
     role: str
     bot: str
     paths: tuple[str, ...]
-    models: str
+    models: str | None
 
 
 def files_for(action: str, mode: str | None = None, ticket_type: str | None = None) -> tuple[Pinned, ...]:
@@ -200,7 +202,7 @@ def resolve(
     if missing:
         return "not in skills/skills.lock: " + ", ".join(f"`{path}`" for path in missing)
     try:
-        models = brief_lines(bot.removesuffix("-bot"), pin_root)
+        models = brief_lines(bot.removesuffix("-bot"), pin_root) if scope.with_helpers else None
     except _UNREADABLE as exc:
         return f"the helper model map cannot be read ({exc})"
     return Router(role, bot, tuple(item.under(factory_root) for item in files), models)
@@ -216,9 +218,14 @@ def _root_problem(factory_root: str) -> str | None:
 
 
 def section(router: Router) -> str:
+    reading = (
+        "Read the builder router and your harness adapter"
+        if router.models is None
+        else "Read the router (the first path) and the pstack files it names"
+    )
     lines = [
         "## Skills",
-        "Read the router (the first path) and the pstack files it names, at these absolute paths "
+        f"{reading}, at these absolute paths "
         "in the deployed factory checkout, never the job's working directory. "
         + _READ_WITH[router.bot].format(adapter=ADAPTERS[router.bot].path),
         "1. Before you read any of them, check that every path below exists (`test -f`). "
@@ -226,15 +233,18 @@ def section(router: Router) -> str:
         "2. Read the router in full, then the rest as it says.",
         "",
         *(f"- `{path}`" for path in router.paths),
-        "",
-        "Helper models, one `<role>: <value>` line per pstack role:",
-        "",
-        "```",
-        router.models.rstrip("\n"),
-        "```",
-        "",
-        "You may start helper agents as pstack recommends.",
     ]
+    if router.models is not None:
+        lines += [
+            "",
+            "Helper models, one `<role>: <value>` line per pstack role:",
+            "",
+            "```",
+            router.models.rstrip("\n"),
+            "```",
+            "",
+            "You may start helper agents as pstack recommends.",
+        ]
     return "\n".join(lines)
 
 
