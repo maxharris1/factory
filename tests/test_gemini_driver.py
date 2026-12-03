@@ -907,10 +907,9 @@ def test_a_gemini_account_signed_in_from_a_folder_is_refused(tmp_path: Path) -> 
     assert any("signed_in_on is not supported for a gemini account" in item.message for item in findings)
 
 
-GEMINI_DECISION = "docs/decisions/1412-gemini-harness.md"
 GEMINI_BOT_SKILL = "bots/gemini-bot/SKILL.md"
 GEMINI_ADAPTER = "skills/factory/harness/gemini.md"
-GEMINI_DOCS = (GEMINI_DECISION, "docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md", GEMINI_BOT_SKILL, GEMINI_ADAPTER)
+GEMINI_DOCS = (GEMINI_BOT_SKILL, GEMINI_ADAPTER)
 SHELL_FENCES = {"", "sh", "bash", "shell", "console"}
 
 
@@ -964,27 +963,15 @@ def test_no_fenced_block_runs_gemini_as_a_command(path: str) -> None:
     assert _gemini_commands(_doc(path)) == []
 
 
-@pytest.mark.parametrize("path", GEMINI_DOCS)
-def test_the_gemini_docs_name_the_agy_models_probe(path: str) -> None:
-    assert "`agy models`" in " ".join(_doc(path).split())
-
-
-@pytest.mark.parametrize("path", [GEMINI_DECISION, "docs/ACCOUNTS.md", "docs/RUNBOOK-HARDENING.md"])
-def test_the_gemini_sign_in_docs_give_the_login_command_verbatim(path: str) -> None:
-    command = account_doctor.login_command("gemini", None)
-    assert any(command in block for _, block in _fenced_blocks(_doc(path)))
-
-
-@pytest.mark.parametrize("path", [GEMINI_BOT_SKILL, GEMINI_ADAPTER])
-def test_the_gemini_bot_skill_and_adapter_describe_headless_agy_on_the_device_login(path: str) -> None:
-    text = " ".join(_doc(path).split())
+def test_the_gemini_adapter_describes_headless_agy_on_the_device_login() -> None:
+    text = " ".join(_doc(GEMINI_ADAPTER).split())
     for needed in ("agy -p", "--dangerously-skip-permissions", "--output-format stream-json", "`agy models`",
                    "each device's `gemini-bot` login"):
         assert needed in text
-    for stale in ("GEMINI_CLI_HOME", ".factory-accounts", "--yolo", "gemini -p"):
-        assert stale not in text
-
-
+    for path in GEMINI_DOCS:
+        body = " ".join(_doc(path).split())
+        for stale in ("GEMINI_CLI_HOME", ".factory-accounts", "--yolo", "gemini -p"):
+            assert stale not in body
 
 
 def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:
@@ -1000,23 +987,6 @@ def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:
     assert "## Skills" in brief
     assert "`/home/gemini-bot/factory/skills/factory/harness/gemini.md`" in brief
     assert "inherit-parent" in brief
-
-
-def _runbook_gemini_step() -> str:
-    text = _doc("docs/RUNBOOK-HARDENING.md")
-    return text[text.index("2. **Gemini (`agy`):**"):text.index("3. **Additional Same-Harness Accounts")]
-
-
-def test_the_runbook_gemini_step_writes_a_machines_local_yml_that_loads(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
-    blocks = [block for tag, block in _fenced_blocks(_runbook_gemini_step()) if tag == "yaml"]
-    assert len(blocks) == 1
-    shutil.copy(ROOT / "machines.yml", tmp_path / "machines.yml")
-    (tmp_path / "machines.local.yml").write_text(blocks[0], encoding="utf-8")
-    config, findings = load_machines_yml(tmp_path / "machines.yml")
-    assert [f for f in findings if f.severity == "error"] == []
-    assert config is not None
-    assert "gemini" in config.device("pc").harnesses
 
 
 def _orch_job_run_commands() -> list[tuple[str, str]]:

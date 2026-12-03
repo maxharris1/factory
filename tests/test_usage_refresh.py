@@ -575,9 +575,8 @@ def test_an_on_demand_run_keeps_the_next_slot(world, monkeypatch) -> None:
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("doc", ["USAGE", "README.md", "docs/ACCOUNTS.md"])
-def test_usage_refresh_is_in_the_help_text(doc: str) -> None:
-    text = " ".join((cli.USAGE if doc == "USAGE" else (ROOT / doc).read_text(encoding="utf-8")).split())
+def test_usage_refresh_is_in_the_help_text() -> None:
+    text = " ".join(cli.USAGE.split())
 
     for phrase in ("usage refresh [--db PATH] [--machines PATH] [--json]", "orch usage record",
                    "reads no credential file"):

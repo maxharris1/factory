@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from lib.update_check import RetargetDelta, retarget_delta
-from tests.test_spec_stack_retarget import LINES, Repo, _edit
+from tests.stack_retarget_support import LINES, Repo, _edit
 
 BASE = "refs/heads/main"
 

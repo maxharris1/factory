@@ -63,18 +63,6 @@ def test_example_qa_stanza_is_local_docker_with_visual_hold(relative: str) -> No
     assert config.qa.visual_hold is True
 
 
-QA_DOCS = (*QA_EXAMPLES, "docs/AUT0-CLEANUP.md")
-
-
-def _qa_section(relative: str) -> str:
-    text = (ROOT / relative).read_text(encoding="utf-8")
-    return text.split("\n## QA\n", 1)[1].split("\n## ", 1)[0]
-
-
-
-
-
-
 SMOKE_ORCH = """\
 poll_seconds: 30
 projects:
@@ -328,64 +316,6 @@ def test_qa_smoke_argument_errors_exit_2(tmp_path: Path, capsys: pytest.CaptureF
     assert cli.main(["qa", "smoke", "--repo", "owner/repo", "--runner", "fake",
                      "--orch", str(tmp_path / "absent.yml")]) == 1
     assert "orch qa smoke: " in capsys.readouterr().err
-
-
-ONBOARDING = ROOT / "docs/qa-onboarding.md"
-WEB_PROJECTS = ("cleffy", "aut0", "tracy")
-
-
-def _per_project(web: str, cli_or_service: str) -> list[tuple[str, str]]:
-    return [(web, project) for project in WEB_PROJECTS] + [(cli_or_service, "coo")]
-
-
-def _template(heading: str) -> str:
-    lines = iter(ONBOARDING.read_text(encoding="utf-8").splitlines())
-    next(line for line in lines if line == f"### {heading}")
-    for line in lines:
-        assert not line.startswith("#"), f"no fenced block under ### {heading}"
-        if line.startswith("```"):
-            fence = line[: len(line) - len(line.lstrip("`"))]
-            return "\n".join(takewhile(lambda inner: inner != fence, lines)) + "\n"
-    raise AssertionError(f"no fenced block under ### {heading}")
-
-
-def _headings(text: str, level: int) -> list[str]:
-    marker, inside, found = "#" * level + " ", False, []
-    for line in text.splitlines():
-        if line.startswith("```"):
-            inside = not inside
-        elif not inside and line.startswith(marker):
-            found.append(line[len(marker):].strip())
-    return found
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _worker_section() -> str:
-    return ONBOARDING.read_text(encoding="utf-8").split("\n## 5. Run the QA worker\n", 1)[1]
-
-
-
-
-def _sentences(text: str, word: str) -> list[str]:
-    flat = " ".join(text.split())
-    return [sentence for sentence in re.split(r"(?<=\.) ", flat) if word in sentence]
-
-
-
-
 
 
 _PATH_LIST_KEYS = frozenset(

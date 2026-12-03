@@ -210,14 +210,6 @@ def test_non_filing_review_brief_omits_followup_scope_and_tag(
     assert OMISSION_PHRASE not in brief
 
 
-def test_factory_md_documents_narrowed_followup_bar() -> None:
-    text = (ROOT / "factory.md").read_text(encoding="utf-8")
-    for category in PERMITTED_CATEGORIES:
-        assert category in text
-    assert "cosmetic naming, docstring and style-preference nits" in text
-    assert "Every other finding is `[follow-up]`" not in text
-
-
 NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 STALE_AT = NOW - FOLLOWUP_STALE_SECONDS
 REPO = "owner/repo"

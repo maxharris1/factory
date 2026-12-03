@@ -12,7 +12,7 @@ import pytest
 from lib.update_check import StackUnbounded, stack_bounds
 from tests.test_rebase_brief import BRANCH, render, section
 from tests.regenerate_brief_snapshots import _job
-from tests.test_spec_stack_retarget import LINES, Repo, _edit
+from tests.stack_retarget_support import LINES, Repo, _edit
 
 
 def _clone(repo: Repo) -> Path:

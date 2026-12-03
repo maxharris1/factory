@@ -20,19 +20,6 @@ DISPATCH_MIXIN_MODULES = frozenset({
     "caps", "comments", "detail", "jobs", "merge_queue", "poll",
     "questions", "ready", "rebase", "tracking", "verdict",
 })
-# Existing pure-helper cross-imports (ratchet: zero *Mixin class imports allowed, no new edges allowed).
-ALLOWED_CROSS_MIXIN_HELPER_IMPORTS: frozenset[tuple[str, str]] = frozenset({
-    ("lib/dispatch/caps/effective.py", "lib.dispatch.rebase"),
-    ("lib/dispatch/caps/resume.py", "lib.dispatch.verdict.repeat"),
-    ("lib/dispatch/caps/resume.py", "lib.dispatch.verdict.shipped"),
-    ("lib/dispatch/jobs.py", "lib.dispatch.verdict.repeat"),
-    ("lib/dispatch/questions.py", "lib.dispatch.rebase"),
-    ("lib/dispatch/ready.py", "lib.dispatch.rebase"),
-    ("lib/dispatch/ready.py", "lib.dispatch.verdict.carry"),
-    ("lib/dispatch/ready.py", "lib.dispatch.verdict.shipped"),
-    ("lib/dispatch/verdict/carry.py", "lib.dispatch.rebase"),
-    ("lib/dispatch/verdict/t3.py", "lib.dispatch.rebase"),
-})
 DISPATCH_FORBIDDEN_IMPORTS = frozenset({
     "subprocess", "lib.waiter", "lib.job_run", "lib.brief", "lib.placed_run",
 })
@@ -65,13 +52,7 @@ MAX_FACTORY_BODY_BYTES = 1000
 MAX_README_BYTES = 2000
 MAX_BOT_SKILL_BYTES = 600
 
-# Ratchet for legacy non-CommonMark fence regexes (`^\s*` / `^[ \t]*` before ``` or ~~~).
-# New code must use `lib/markdown_fences.py::non_fenced_lines` or CommonMark `^ {0,3}`.
-LEGACY_NON_COMMONMARK_FENCE_FILES: frozenset[str] = frozenset({
-    "lib/dispatch/rebase.py",
-    "lib/main_fix.py",
-    "lib/proof.py",
-})
+# All fence regexes in lib/ must follow CommonMark (`^ {0,3}` or `lib/markdown_fences.py::non_fenced_lines`).
 _BAD_FENCE_REGEX = re.compile(r"""['"]\^(?:\\s\*|\(\?:?\\s\*\)|\[ \\t\]\*| \*)\(?[^'"]*(?:`\{3|```|~~~)""")
 
 
@@ -170,14 +151,13 @@ def check_dispatch_isolation(root: Path = ROOT) -> list[str]:
             for mixin_ref in _imported_mixin_names(path):
                 errors.append(f"{rel}: importing sibling mixin class `{mixin_ref}` is forbidden")
 
-        # Mixin modules must not add new imports of sibling mixin modules
+        # Mixin modules must not import sibling mixin modules
         if len(rel_parts) == 1 and path.stem in DISPATCH_MIXIN_MODULES:
             for mod in sorted(imports):
                 if mod.startswith("lib.dispatch."):
                     target = mod.split(".")[2]
                     if target in DISPATCH_MIXIN_MODULES and target != path.stem:
-                        if (rel, mod) not in ALLOWED_CROSS_MIXIN_HELPER_IMPORTS:
-                            errors.append(f"{rel}: mixin imports sibling mixin `{mod}`")
+                        errors.append(f"{rel}: mixin imports sibling mixin `{mod}`")
 
         # Inside caps/ and verdict/, only __init__.py imports rule modules
         if len(rel_parts) == 2 and rel_parts[0] in ("caps", "verdict") and rel_parts[1] != "__init__.py":
@@ -188,8 +168,7 @@ def check_dispatch_isolation(root: Path = ROOT) -> list[str]:
                 if mod.startswith("lib.dispatch."):
                     target = mod.split(".")[2]
                     if target in DISPATCH_MIXIN_MODULES and target != rel_parts[0]:
-                        if (rel, mod) not in ALLOWED_CROSS_MIXIN_HELPER_IMPORTS:
-                            errors.append(f"{rel}: sub-rule module imports dispatcher mixin `{mod}`")
+                        errors.append(f"{rel}: sub-rule module imports dispatcher mixin `{mod}`")
 
     return errors
 
@@ -316,6 +295,7 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
             text = skill.read_text(encoding="utf-8")
             norm = re.sub(r"(?:Claude|Codex|Cursor|Gemini) Bot", "<BOT>", text)
             norm = re.sub(r"(?:claude|codex|cursor|gemini)-bot", "<bot>", norm)
+            norm = re.sub(r"(?:claude -p|codex exec|cursor-agent -p|agy -p)", "<harness>", norm)
             normalized[bot] = norm
         if len(set(normalized.values())) > 1:
             errors.append("bots/*-bot/SKILL.md: bot skill files have drifted apart; keep one shared template")
@@ -331,8 +311,6 @@ def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
         return errors
     for path in sorted(lib_dir.rglob("*.py")):
         rel = path.relative_to(root).as_posix()
-        if rel in LEGACY_NON_COMMONMARK_FENCE_FILES:
-            continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), 1):
             if "FENCE" in line.upper() and _BAD_FENCE_REGEX.search(line):

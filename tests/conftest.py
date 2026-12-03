@@ -44,6 +44,7 @@ FAST_TEST_FILES: frozenset[str] = frozenset({
     "test_brief_wording.py",
     "test_spec_approved_ready.py",
     "test_fast_tests.py",
+    "test_repo_invariants.py",
 })
 
 

@@ -35,7 +35,7 @@ from lib.dispatch.helpers import (
     red_checks,
 )
 from lib.dispatch.plan import gap_of
-from lib.dispatch.rebase import RebaseStep
+from lib.dispatch.shared_rules import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
 from lib.handoff import HandoffError, parse_comment

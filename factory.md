@@ -17,14 +17,14 @@ review:
   stop_on: convergence
   start_before_ci: true
   pre_ready:
-    command: '"$ORCH_PYTHON" bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md --allow-placeholders && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider tests/test_eval_report.py && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider -m fast'
+    command: '"$ORCH_PYTHON" scripts/check_invariants.py --check-prose && "$ORCH_PYTHON" bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md --allow-placeholders && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider tests/test_eval_report.py && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider -m fast'
     timeout_seconds: 300
 ship: handoff
 finish_line: merge
 rule_engine: on
 ci_runner: factory-linux
 skills: []
-shared_paths: [docs/SPEC.md, docs/architecture/, docs/archive/, docs/decisions/, docs/plans/, README.md, lib/dashboard_pages/README.md]
+shared_paths: [README.md]
 feeder:
   max_holders_per_path: 2
   exclusive_paths: [model/, lib/dispatch/qa.py, lib/brief/review.py, lib/dashboard_pages/shell.py, lib/dashboard_page.py]

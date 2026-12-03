@@ -62,7 +62,7 @@ from lib.dispatch.types import (
     TicketRef,
     TrackedTicket,
 )
-from lib.dispatch.verdict.repeat import _held_kind, _held_row
+from lib.dispatch.shared_rules import _held_kind, _held_row
 from lib.handoff import HandoffError, parse_comment
 from lib.job_state import (
     DEAD,

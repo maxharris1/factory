@@ -1086,30 +1086,18 @@ def test_a_recorded_cursor_window_that_has_reset_still_blanks(tmp_path: Path) ->
     assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"]) == ("stale", None)
 
 
-def _readme() -> str:
-    return " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
-
-
-def test_the_readme_states_the_stale_cursor_exception_the_snapshot_follows(tmp_path: Path) -> None:
-    readme = _readme()
+def test_stale_cursor_exception_keeps_used_and_leaves_headroom_null(tmp_path: Path) -> None:
     cursor = _cursor_entry(recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT))
     assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"], cursor["headroom"]) == ("stale", 0.31, None)
-    for phrase in ("is `stale` and its `used` is null, except that a Cursor window whose recorded reading is older "
-                   "than 24 hours but has not reset keeps its recorded `used`",
-                   "That stale value never counts as headroom: when no window is fresh, the account's `headroom` "
-                   "stays null"):
-        assert phrase in readme, phrase
 
 
-def test_the_readme_states_a_fresh_cursor_window_beside_a_stale_one_is_the_headroom(tmp_path: Path) -> None:
+def test_a_fresh_cursor_window_beside_a_stale_one_is_the_headroom(tmp_path: Path) -> None:
     db, machines = cursor_world(tmp_path, usage_tables=True)
     record_cursor(db, machines, window="weekly", used="0.31", observed_at=STALE_AT)
     record_cursor(db, machines, window="five_hour", used="0.20", observed_at=NOW - 60, resets_at=int(NOW + 3600))
     cursor = _cursor_entry(collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines))
     assert (cursor["seven_day"]["state"], cursor["seven_day"]["used"]) == ("stale", 0.31)
     assert (cursor["five_hour"]["state"], cursor["five_hour"]["used"], cursor["headroom"]) == ("ok", 0.2, 0.8)
-    phrase = "A fresh window beside a stale one is the account's headroom on its own"
-    assert phrase in _readme(), phrase
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])

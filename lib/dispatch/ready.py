@@ -47,7 +47,7 @@ from lib.dispatch.helpers import (
     own_close_at_head,
     record_own_close,
 )
-from lib.dispatch.rebase import RebaseStep, newest_rebase, parent_overlap
+from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import (
@@ -62,8 +62,6 @@ from lib.dispatch.types import (
     TrackedTicket,
     stale_units,
 )
-from lib.dispatch.verdict.carry import carries
-from lib.dispatch.verdict.shipped import _approved_round
 from lib.factory_md import padded_estimate
 from lib.handoff import HandoffError, parse_comment
 from lib.pre_ready import planned

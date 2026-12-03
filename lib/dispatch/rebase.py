@@ -28,55 +28,30 @@ from lib.dispatch.types import (
     RetargetProof,
     TrackedTicket,
 )
+from lib.dispatch.shared_rules import (  # noqa: F401
+    APPROVAL,
+    LEAVES_MERGE_QUEUE,
+    RebaseStep,
+    answers_rebase_review,
+    newest_rebase,
+    parent_overlap,
+)
 from lib.feeder_gates import path_matches
 from lib.handoff import parse_comment
 from lib.job_detail import as_object
+from lib.markdown_fences import FENCE_OPEN
 from lib.queue import JobRequest
 from lib.update_check import RetargetDelta, StackUnbounded
 
 STACK_RETARGET_FAILED = "stack-retarget-failed"
-LEAVES_MERGE_QUEUE = frozenset({"merge-queue", "waiting-external"})
 REBASE_FROM = (
     frozenset({"review", "fixing", "awaiting-ok", "capped", "handed-off"}) | LEAVES_MERGE_QUEUE
 )
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
-_FENCE = re.compile(r"^\s*(?:```|~~~)")
 _ALONE = re.compile(r"`?([^`\s]+)`?")
 _BACKTICKED = re.compile(r"`([^`\s]+)`")
 _PATH_LIKE = re.compile(r"/|\w\.\w")
 _NOT_A_FILE = re.compile(r"-.*|[0-9a-f]{7,40}|\w*HEAD[~^\d]*|.*[.,;:!?]")
-
-
-def answers_rebase_review(connection: sqlite3.Connection, ticket: TrackedTicket, round_number: int) -> bool:
-    row = connection.execute(
-        """
-        SELECT head, detail FROM jobs
-        WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
-        ORDER BY rowid DESC LIMIT 1
-        """,
-        (ticket.repo.lower(), ticket.ticket_id),
-    ).fetchone()
-    return (
-        row is not None
-        and _detail_round_number(row["detail"]) == round_number
-        and _detail_field(row["detail"], "source") == "rebase"
-        and _matching_head(str(row["head"] or ""), ticket.current_head) is not None
-    )
-
-
-def parent_overlap(delta: RetargetDelta, shared: tuple[str, ...]) -> tuple[str, ...]:
-    patterns = [
-        pattern
-        for pattern in shared
-        if any(path_matches((pattern,), path) for path in delta.parent_files)
-    ]
-    return tuple(
-        sorted(
-            path
-            for path in delta.child_files
-            if path in delta.parent_files or path_matches(patterns, path)
-        )
-    )
 
 
 def conflict_files(body: str, base: str = "main") -> tuple[str, ...]:
@@ -86,12 +61,26 @@ def conflict_files(body: str, base: str = "main") -> tuple[str, ...]:
         return span not in refs and _NOT_A_FILE.fullmatch(span) is None
 
     files = []
-    fenced = False
+    fence_char: str | None = None
+    fence_len = 0
     in_run = False
     for line in body.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
+        match = FENCE_OPEN.match(line)
+        if fence_char is not None:
+            if (
+                match is not None
+                and match.group(1)[0] == fence_char
+                and len(match.group(1)) >= fence_len
+                and not match.group(2).strip()
+            ):
+                fence_char = None
+                fence_len = 0
+                continue
+        elif match is not None and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+            fence_char = match.group(1)[0]
+            fence_len = len(match.group(1))
             continue
+        fenced = fence_char is not None
         listed = not fenced and _LIST_MARKER.match(line) is not None
         text = line.strip() if fenced else _LIST_MARKER.sub("", line, count=1).strip()
         alone = _ALONE.fullmatch(text)
@@ -105,44 +94,6 @@ def conflict_files(body: str, base: str = "main") -> tuple[str, ...]:
             files.extend(span for span in _BACKTICKED.findall(text) if named(span))
             in_run = text.endswith(":")
     return tuple(dict.fromkeys(files))
-
-
-APPROVAL = ("approved_head", "approved_at", "approve_comment_id")
-
-
-@dataclass(frozen=True)
-class RebaseStep:
-    from_state: str
-    from_head: str
-    round: int
-    approved_head: str | None = None
-    approved_at: float | None = None
-    approve_comment_id: str | None = None
-    onto_from: str | None = None
-    parent_head: str | None = None
-    handoff_approved_head: str | None = None
-    handoff_approve_comment_id: str | None = None
-    handoff_review_round: int | None = None
-
-    @property
-    def review_round(self) -> int:
-        return self.round if self.from_state == "capped" else self.round + 1
-
-    def block(self) -> dict[str, object]:
-        return {name: value for name, value in asdict(self).items() if value is not None}
-
-    def approval(self) -> dict[str, object]:
-        return {name: getattr(self, name) for name in APPROVAL if getattr(self, name) is not None}
-
-
-def newest_rebase(connection: sqlite3.Connection, key: tuple[str, str]) -> RebaseStep | None:
-    job = _newest_harness_job(connection, key)
-    if job is None or job.request.action != "fix":
-        return None
-    detail = as_object(job.request.detail) or {}
-    if detail.get("kind") != "rebase":
-        return None
-    return RebaseStep(**detail["rebase"])
 
 
 def _snapshot_handoff_approval(

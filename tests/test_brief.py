@@ -653,22 +653,8 @@ CONVERGENCE_FLAT_ROUNDS = (
 STOPS_AT_THE_FIRST_FLAT_ROUND = re.compile(r"stops? (?:the review|it) when they do not")
 
 
-def _review_section(factory_md: str) -> str:
-    return factory_md.split("\n## Review\n", 1)[1].split("\n## ", 1)[0]
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param(
-            lambda: _instructions(_variant(REVIEW, factory_md=CONVERGENCE_FACTORY_MD, round="2/3")),
-            id="review brief",
-        ),
-        pytest.param(lambda: _review_section((ROOT / "factory.md").read_text()), id="factory.md"),
-    ],
-)
-def test_convergence_instructions_allow_one_flat_round_before_the_stop(text) -> None:
-    said = text().lower()
+def test_convergence_instructions_allow_one_flat_round_before_the_stop() -> None:
+    said = _instructions(_variant(REVIEW, factory_md=CONVERGENCE_FACTORY_MD, round="2/3")).lower()
     assert [phrase for phrase in CONVERGENCE_FLAT_ROUNDS if phrase not in said] == []
     assert STOPS_AT_THE_FIRST_FLAT_ROUND.findall(said) == []
 
