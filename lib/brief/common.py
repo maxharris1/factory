@@ -504,9 +504,7 @@ def data_section(
         "plan_text": f"(quoted in the {facts['plan_title']} section)" if facts["plan_text"] else None,
         "decisions": "(quoted in the Decided section)" if decided else None,
     }
-    if not decided and (entries := decisions(detail)) and all(
-        not _has_guidance(item["choice"]) for item in entries
-    ):
+    if not decided and (entries := decisions(detail)) and not any(_has_guidance(item) for item in entries):
         quoted["decisions"] = "(no operator guidance)"
     request = asdict(job.request)
     if detail:
@@ -656,16 +654,19 @@ def decisions(detail: dict[str, object]) -> list[dict]:
 _DECISION_CHARS = 600
 _DECIDED_BYTES = 4096
 _DECISION_ID = re.compile(r"\b(?:f|ac|qa)-[0-9]+\b")
-_ROUND_OPTIONS = {"another round", "fix round"}
-_NO_GUIDANCE = _ROUND_OPTIONS | {"", "/go", "go", "another round from mission control"}
+_GO = {"go", "/go"}
+_BARE_ROUND = {"", "another round", "another round from mission control"}
+_ROUND_ECHOES = _BARE_ROUND | _GO | {"fix round"}
 
 
-def _has_guidance(choice: str) -> bool:
-    words = " ".join(choice.lower().split()).rstrip(".")
+def _has_guidance(item: dict) -> bool:
+    words = " ".join(item["choice"].lower().split()).rstrip(".")
     option, colon, guidance = words.partition(":")
-    if colon and option.rstrip() in _ROUND_OPTIONS:
-        words = guidance.strip()
-    return words not in _NO_GUIDANCE
+    if colon and option.rstrip() == "another round":
+        return guidance.strip() not in _ROUND_ECHOES
+    if words in _GO:
+        return bool(item["question"].strip())
+    return words not in _BARE_ROUND
 
 
 def _excerpt(text: str, width: int) -> str:
@@ -674,19 +675,30 @@ def _excerpt(text: str, width: int) -> str:
     return text[:width - 1].rstrip() + "…" if width else ""
 
 
-def _decision_entry(item: dict) -> tuple[str, str]:
-    choice = item["choice"].strip()
+def _decision_context(item: dict, accepts_question: bool) -> str:
     question = item["question"]
-    context = ""
+    if accepts_question:
+        context = (question.partition("\n**Questions**\n")[2] or question).strip()
+        listed = set(re.findall(r"(?m)^[ \t]*(?:Default:|[-*]|\d+[.)])[ \t]+(.+)$", context))
+        options = [option for option in item["options"] if option not in listed]
+        if options:
+            context += "\nOptions: " + ", ".join(options)
+        return context
     for raw in question.splitlines():
         line = raw.strip().strip("#* ").strip()
         label = line.casefold().rstrip(":")
         if label == "options":
             break
         if line and not line.startswith(">") and label not in {"question", "questions"}:
-            context = line
-            break
-    ids = dict.fromkeys(_DECISION_ID.findall(question + "\n" + choice))
+            return line
+    return ""
+
+
+def _decision_entry(item: dict) -> tuple[str, str]:
+    choice = item["choice"].strip()
+    accepts_question = choice.lower().rstrip(".") in _GO
+    context = _decision_context(item, accepts_question)
+    ids = dict.fromkeys(_DECISION_ID.findall("\n".join((item["question"], choice, context))))
     when = datetime.fromtimestamp(item["answered_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     attribution = f"Answered by {code_span(_excerpt(item['answerer'], 80))} at {when}"
     url = _url_or(item.get("url"), "")
@@ -698,7 +710,8 @@ def _decision_entry(item: dict) -> tuple[str, str]:
     available = _DECISION_CHARS - len(attribution) - 1
 
     def summary(width: int) -> str:
-        subject = _excerpt(context, min(120, width // 3))
+        subject_width = max(0, width - len(choice)) if accepts_question else min(120, width // 3)
+        subject = _excerpt(context, subject_width)
         ruling = _excerpt(choice, width - len(subject))
         return f"{subject}\nRuling: {ruling}" if subject else f"Ruling: {ruling}"
 
@@ -744,7 +757,7 @@ def _selected_decisions(entries: list[dict], *, reviewer: bool) -> tuple[str | N
     size = len(header.encode("utf-8"))
     notice = ""
     for item in reversed(entries):
-        if not _has_guidance(item["choice"]):
+        if not _has_guidance(item):
             continue
         entry, url = _decision_entry(item)
         cost = len(entry.encode("utf-8")) + 2

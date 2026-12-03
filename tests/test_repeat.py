@@ -201,6 +201,11 @@ def test_maxs_go_on_a_capped_stop_records_another_round(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("post", "outcome", "choice"),
     [
+        (
+            lambda flow: flow.post("go-max", GO.format(state="building").replace("Go.", "Fix round"), MAX),
+            "queued-fix",
+            "Fix round",
+        ),
         (lambda flow: flow.post("go-max", GO.format(state="building"), MAX), "queued-fix", "Fix round: Go."),
         (
             lambda flow: flow.post("go-max", "/go\nac-1 now reads: the CLI exits 2.", MAX),
@@ -209,7 +214,7 @@ def test_maxs_go_on_a_capped_stop_records_another_round(tmp_path: Path) -> None:
         ),
         (lambda flow: flow.post("go-max", ANSWERS, "grok-login"), "resumed-review", "Change the criterion: Answers."),
     ],
-    ids=["building-go", "slash-go", "answers"],
+    ids=["fix-round", "building-go", "slash-go", "answers"],
 )
 def test_the_release_of_an_unsat_stop_records_its_option(tmp_path: Path, post, outcome: str, choice: str) -> None:
     flow = unsat_stop(tmp_path)
@@ -219,6 +224,8 @@ def test_the_release_of_an_unsat_stop_records_its_option(tmp_path: Path, post, o
 
     [decision] = decisions(flow)
     assert (decision["question"], decision["choice"], decision["question_id"]) == (asked, choice, "revise-1")
+    section = decided_section({"decisions": [decision]}, reviewer=True)
+    assert section and "ac-1 unsatisfiable" in section and f"Ruling: {choice}" in section
 
 
 def fix_detail(flow: AppFlow, source: str) -> dict:

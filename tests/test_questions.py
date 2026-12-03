@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from lib.brief import render_brief
 from lib.brief.common import decided_section
 from lib.dispatch.questions import Decision, decisions_of
@@ -44,7 +46,9 @@ def decision_rows(queue: SQLiteJobQueue) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def answered(tmp_path: Path, answer_body: str, *, answerer: str = "grok-login"):
+def answered(
+    tmp_path: Path, answer_body: str, *, answerer: str = "grok-login", question_body: str = QUESTIONS_BODY
+):
     dispatcher, queue = setup(tmp_path, now=[T + 100])
     base = (
         comment("brief-1", BRIEF, author="grok-login", created_at=T + 1),
@@ -54,7 +58,7 @@ def answered(tmp_path: Path, answer_body: str, *, answerer: str = "grok-login"):
     build = queue.claim("claude")
     assert build is not None and build.request.action == "build"
     queue.finish(build.id, owner="claude", handoff_comment_id="questions-1")
-    question = comment("questions-1", QUESTIONS_BODY, author="claude-login", created_at=T + 3)
+    question = comment("questions-1", question_body, author="claude-login", created_at=T + 3)
     dispatcher.process(replace(ticket(*base, question), pr_number="7"))
     wake = queue.claim("grok")
     assert wake is not None and wake.request.action == "clarify"
@@ -187,8 +191,12 @@ def test_malformed_decisions_are_skipped() -> None:
 
 
 def test_decided_filters_only_unguided_choices() -> None:
-    empty = [" ", " Another round ", "Another round:", "/go", "Go.", "Another round: Go.", "Fix round: Go."]
+    empty = [
+        " ", " Another round ", "Another round:", "Another round: /go",
+        "Another round: Go.", "Another round from Mission Control.",
+    ]
     entries = [dict(DECISION, choice=choice) for choice in empty]
+    entries.extend(dict(DECISION, question="", choice=choice) for choice in ("/go", "Go."))
     assert decided_section({"decisions": entries}, reviewer=False) is None
 
     guided = "Another round: fix f-3"
@@ -197,6 +205,40 @@ def test_decided_filters_only_unguided_choices() -> None:
     assert section.count("Answered by") == 1
     assert guided in section
     assert "omitted" not in section.lower()
+
+
+@pytest.mark.parametrize(
+    ("question", "reply", "expected"),
+    [
+        (
+            "**Question**\nShip now (Go) or hold for #12 (Hold)?",
+            ANSWERS.replace("Answers.", "Go"),
+            ["Ship now (Go) or hold for #12 (Hold)?", "Ruling: Go"],
+        ),
+        (
+            "**Restatement**\nExport orders.\n\n**Questions**\n"
+            "- [default-able] Which delimiter?\n  Default: Tab\n"
+            "- [default-able] Which encoding?\n  Default: UTF-8",
+            ANSWERS.replace("Answers.", "Go."),
+            ["Which delimiter?\n  Default: Tab", "Which encoding?\n  Default: UTF-8", "Ruling: Go."],
+        ),
+        (
+            "**Questions**\n- [default-able] Tab or comma?\n  Default: Tab",
+            answers_for([("Tab or comma?", "Go.")]),
+            ["Tab or comma?", "Options: Tab", "Ruling: Go."],
+        ),
+    ],
+    ids=["go-or-hold", "accepted-defaults", "paired-answer-default"],
+)
+def test_resumed_brief_keeps_go_ruling(tmp_path: Path, question: str, reply: str, expected: list[str]) -> None:
+    _, queue, _ = answered(tmp_path, reply, question_body=QUESTIONS.replace("Questions.", question))
+    resumed = queue.claim("claude")
+    assert resumed is not None
+    method, _, section = render(resumed).partition("## Decided\n")
+    assert "It is quoted in the Decided section" in method
+    quoted = section.partition("\n## ")[0]
+    for line in expected:
+        assert line in quoted
 
 
 def test_long_decision_preserves_the_ruling_and_late_citations_inside_the_fence() -> None:
