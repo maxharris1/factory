@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib.brief import KINDS, BriefError, brief_kind, render_brief
+from lib.brief.common import decided_section
 from lib.brief.rules import CONTRADICTIONS
 from lib.brief.skills import pinned_paths
 from lib.factory_md import CONTEXT_LIMIT, FactoryContext, parse_factory_context
@@ -521,6 +522,36 @@ BUILD = ("build", "claude", None, {"gitBranchName": "factory/issue-42"})
 REVIEW_FIX = ("fix", "claude", HEAD, {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7", "round": "2/3"})
 CI_FIX = ("fix", "claude", HEAD, {"instruction": "failed: pytest", "round": "1/3"})
 REVIEW = ("review", "codex", HEAD, {"round": "1/3"})
+
+
+@pytest.mark.parametrize("reviewer", [False, True])
+def test_decided_exact_byte_budget_and_one_byte_over(reviewer: bool) -> None:
+    entries = [dict(DECISION, choice=f"Ruling {i}: " + "é" * 150) for i in range(8)]
+    detail = {"decisions": entries}
+    initial = decided_section(detail, reviewer=reviewer)
+    padding, remainder = divmod(4096 - len(initial.encode("utf-8")), len(entries))
+    assert padding >= 0
+    for i, entry in enumerate(entries):
+        entry["choice"] += "x" * (padding + (i < remainder))
+
+    exact = decided_section(detail, reviewer=reviewer)
+    assert len(exact.encode("utf-8")) == 4096
+    assert "omitted" not in exact.lower()
+    newest_first = [entry["choice"] for entry in reversed(entries)]
+    assert [exact.index(choice) for choice in newest_first] == sorted(exact.index(c) for c in newest_first)
+    assert exact.splitlines().count("````") == 2 * len(entries)
+
+    entries[0]["choice"] += "x"
+    over = decided_section(detail, reviewer=reviewer)
+    assert len(over.encode("utf-8")) <= 4096
+    assert "older decisions omitted" in over.lower()
+    assert "Ruling 0:" not in over
+    assert all(choice in over for choice in newest_first[:-1])
+    assert over.splitlines().count("````") == 2 * (len(entries) - 1)
+
+    entries[0]["choice"] = newest_first[-1]
+    entries.insert(0, dict(DECISION, choice="Still older ruling"))
+    assert decided_section(detail, reviewer=reviewer) == over
 
 
 def _instructions(text: str) -> str:

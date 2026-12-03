@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from lib import job_detail
+from lib.brief import render_brief
 from lib.brief.common import decided_section
 from lib.dispatch.verdict.repeat import STOP_OPTIONS, _quote
 from lib.dispatcher import RetryableStateError
@@ -190,6 +191,12 @@ def test_maxs_go_on_a_capped_stop_records_another_round(tmp_path: Path) -> None:
     assert (decision["question"], decision["choice"], decision["question_id"]) == (asked, "Another round", "revise-3")
     assert decision["options"] == [option.name for option in STOP_OPTIONS["capped"]]
 
+    fix = flow.queue.claim("claude")
+    assert fix is not None and fix.request.action == "fix"
+    brief = render_brief(fix, bot="claude-bot", factory_root="/srv/orch/factory", context=None)
+    assert "## Decided" not in brief
+    assert "Which option settles it?" not in brief
+
 
 @pytest.mark.parametrize(
     ("post", "outcome", "choice"),
@@ -320,6 +327,10 @@ def test_a_go_that_quotes_the_question_records_only_its_answer(tmp_path: Path) -
 
     [decision] = decisions(flow)
     assert decision["choice"] == choice
+    section = decided_section(review_detail(flow, "go-max"), reviewer=True)
+    assert choice in section and "f-1" in section
+    assert "Options:" not in section and "Round 1 verdict" not in section
+    assert "parser accepts prose" not in section
 
 
 def test_answers_that_quote_the_unsat_question_record_only_the_answer(tmp_path: Path) -> None:
