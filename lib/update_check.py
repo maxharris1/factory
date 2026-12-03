@@ -77,6 +77,34 @@ class RebaseScope:
     overlap: tuple[str, ...] | None = None
     retarget: bool = False
 
+    @classmethod
+    def from_detail(
+        cls, detail: dict[str, object], head: str | None
+    ) -> RebaseScope | None:
+        if head is None or detail.get("kind") == "rebase" or detail.get("head") != head:
+            return None
+        rebase = detail.get("rebase")
+        if not isinstance(rebase, dict):
+            return None
+        last = rebase.get("last_reviewed_head")
+        reviewed_base = rebase.get("reviewed_base")
+        base = rebase.get("base")
+        if not (isinstance(last, str) and isinstance(reviewed_base, str) and isinstance(base, str)):
+            return None
+        overlap = rebase.get("overlap")
+        paths = (
+            tuple(overlap)
+            if isinstance(overlap, list) and all(isinstance(path, str) for path in overlap)
+            else None
+        )
+        return cls(
+            last_reviewed_head=last,
+            reviewed_base=reviewed_base,
+            base=base,
+            overlap=paths,
+            retarget=rebase.get("retarget") is True,
+        )
+
 
 def rebase_scope(
     clone: Path, last_reviewed_head: str, head: str, base_ref: str

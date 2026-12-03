@@ -41,7 +41,6 @@ from lib.handoff import HandoffError, parse_comment
 from lib.queue import Job, JobRequest, _job
 from lib.queue import plan_round as _plan_round
 from lib.state_backup import RESTORED
-from lib.update_check import UpdateScope
 
 _REFUSED_VERDICT_OUTCOMES = (
     "rejected-",
@@ -458,6 +457,9 @@ class QuestionsMixin:
             f"t5:{_scope(ticket.repo, ticket.ticket_id)}:{step.question_id}:"
             f"{comment.id if grant is None else grant.key}"
         )
+        update, review_rebase, source = (
+            self._review_scope(prior, step.head) if step.action == "review" else (None, None, None)
+        )
         if step.action == "qa":
             self.qa.resume_in_transaction(
                 connection, ticket, comment, step.head, step.generation, dedupe_key
@@ -485,7 +487,9 @@ class QuestionsMixin:
                         plan_text=step.plan_text,
                         resume=True,
                         cap=self._effective_cap(ticket, connection),
-                        update=UpdateScope.from_detail(prior, step.head),
+                        update=update,
+                        rebase=review_rebase,
+                        source=source,
                         plan_round=step.plan_round,
                         ci_failure=(
                             red_checks(ticket, step.head)

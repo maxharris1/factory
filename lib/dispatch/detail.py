@@ -764,6 +764,18 @@ class DetailMixin:
             return None
         return json.loads(job_detail.load_row(connection, row["id"], row["detail"]) or "{}")
 
+    def _review_scope(
+        self,
+        prior: dict[str, object] | None,
+        head: str | None,
+        *,
+        keep_source: bool = True,
+    ) -> tuple[UpdateScope | None, RebaseScope | None, str | None]:
+        if not prior or head is None or prior.get("head") != head:
+            return None, None, None
+        source = "rebase" if keep_source and prior.get("source") == "rebase" else None
+        return UpdateScope.from_detail(prior, head), RebaseScope.from_detail(prior, head), source
+
     def _job_detail(
         self,
         ticket: TrackedTicket,
