@@ -503,7 +503,7 @@ def _router_picks(
     sample: Sample | None = None,
     guards: Callable[[str], GuardFacts] | None = None,
     share_table: Callable[[RoutingConfig], ShareTable] = defaults_table,
-    built_outside: bool = False,
+    built_by: Candidate | None = None,
 ) -> RouterPicks | None:
     base = ticket.factory_md or ticket.factory
     if base.routing is None:
@@ -521,7 +521,7 @@ def _router_picks(
         if sample is not None:
             return getattr(sample, role)
         pool, source = slot_pool(slot, routing=central, factory=base)
-        if looked_up is None or central is None or source != "routing.yml" or (role == "build" and built_outside):
+        if looked_up is None or central is None or source != "routing.yml":
             return None
         return draw(
             role,
@@ -560,8 +560,22 @@ def _router_picks(
             return Candidate(only, base_model if only == base_harness else None), None
         return Candidate(slot.harness, slot.model, slot.effort), slot.draw
 
-    made = drawn("build", build_role, builder_only)
-    builder, build_draw = pick(build_role, builder_only, base.builder_harness, base.builder_model, drawn=made)
+    if built_by is not None:
+        builder_family, builder_hint = family_for(built_by.harness, built_by.model)
+        if builder_family is None or (
+            builder_hint is not None and builder_hint != builder_family
+        ):
+            raise RoutingError(
+                "cannot enforce cross-family review: builder family unresolved for "
+                f"{built_by.harness!r} ({built_by.model!r})"
+            )
+        builder, made, build_draw = built_by, None, None
+    else:
+        made = drawn("build", build_role, builder_only)
+        builder, build_draw = pick(
+            build_role, builder_only, base.builder_harness, base.builder_model, drawn=made
+        )
+        builder_family = family_for(builder.harness, builder.model)[0]
     reviewer, review_draw = pick(
         "review",
         reviewer_only,
@@ -574,7 +588,7 @@ def _router_picks(
             reviewer_only,
             build=made,
             build_pool=slot_pool(build_role, routing=central, factory=base)[0],
-            builder_family=family_for(builder.harness, builder.model)[0],
+            builder_family=builder_family,
         ),
     )
     plan_slot = plan_slot_for(plan_mode_of(None if brief is None else brief.body))

@@ -497,7 +497,16 @@ class DispatcherBase:
         row = self._stored_route(ticket)
         routing = _detail_routing(None if row is None else row["detail"])
         if routing is None:
-            return self._fresh_route(ticket, None if row is None else str(row["recipient"]))
+            if row is None:
+                built_by = None
+            else:
+                base = ticket.factory_md or ticket.factory
+                harness = str(row["recipient"])
+                built_by = Candidate(
+                    harness,
+                    base.builder_model if harness == base.builder_harness else None,
+                )
+            return self._fresh_route(ticket, built_by)
         builder, reviewer, picks = routing
         if (
             (ticket.factory_md or ticket.factory).routing is None
@@ -569,23 +578,25 @@ class DispatcherBase:
         return next((review for review in reviews if _detail_routing(review["detail"]) is not None), None)
 
     def _fresh_route(
-        self, ticket: TrackedTicket, built_by: str | None, *, built_outside: bool = False
+        self, ticket: TrackedTicket, built_by: Candidate | None, *, built_outside: bool = False
     ) -> TrackedTicket:
         if built_by is None and not built_outside:
             named = self._routed_by_first_go(ticket)
             if named is not None:
                 return named
+        if built_by is None and built_outside:
+            base = ticket.factory_md or ticket.factory
+            built_by = Candidate(base.builder_harness, base.builder_model)
         try:
             picks = _router_picks(
                 ticket,
                 self.refused_harnesses,
-                builder_only=built_by,
-                guards=self._guards(ticket) if built_by is None else None,
+                built_by=built_by,
+                guards=self._guards(ticket) if built_by is None or built_outside else None,
                 share_table=self._live_share_table,
-                built_outside=built_outside,
             )
         except RoutingError as error:
-            if not built_outside and self._pending_outside_ready(ticket):
+            if built_by is None and not built_outside and self._pending_outside_ready(ticket):
                 return self._fresh_route(ticket, None, built_outside=True)
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing: {error}",

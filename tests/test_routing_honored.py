@@ -836,6 +836,152 @@ def test_build_queued_before_routing_keeps_its_actual_builder(tmp_path: Path) ->
     assert (restored.builder_harness, restored.reviewer_harness) == ("claude", "codex")
 
 
+def test_legacy_cursor_build_keeps_actual_builder_model_when_routing_turns_on(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import FactoryRouting
+    from lib.role_router import routing_argv_for_detail
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="codex",
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None and "routing" not in json.loads(build.request.detail)
+    argv = routing_argv_for_detail(
+        ["cursor-agent", "-p", "--model", "claude-opus-4-6", "-"],
+        harness="cursor",
+        detail=build.request.detail,
+    )
+    assert argv[3] == old.builder_model
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    routed = replace(old, routing=FactoryRouting(budget="medium"))
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=routed)
+    )
+
+    assert _outcome(queue, "ready-1") == "queued-review"
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT recipient, detail FROM jobs WHERE action = 'review'"
+        ).fetchone()
+    assert row is not None
+    route = json.loads(row["detail"])["routing"]
+    assert row["recipient"] == "gemini"
+    assert (route["builder"], route["builder_model"], route["reviewer"]) == (
+        "cursor",
+        "claude-opus-4-6",
+        "gemini",
+    )
+    restored = dispatcher._routed(ticket(go, factory_config=routed)).factory
+    assert (restored.builder_harness, restored.builder_model, restored.reviewer_harness) == (
+        "cursor",
+        "claude-opus-4-6",
+        "gemini",
+    )
+
+
+def test_legacy_cursor_build_with_unknown_historical_model_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    old = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="codex",
+        reviewer_model=None,
+    )
+    go = comment("go-1", _go(""), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=old))
+    build = queue.claim("cursor")
+    assert build is not None and "routing" not in json.loads(build.request.detail)
+    queue.finish(build.id, owner="cursor", handoff_comment_id="ready-1")
+
+    drifted = replace(
+        factory(),
+        builder_harness="claude",
+        builder_model=None,
+        reviewer_harness="codex",
+        routing=FactoryRouting(budget="medium"),
+    )
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=drifted)
+    )
+
+    assert not [action for action, _ in _queued(queue) if action == "review"]
+    assert _is_stuck(queue)
+
+
+@pytest.mark.parametrize(
+    "slots",
+    [
+        None,
+        {
+            "build": (("cursor", "grok-4.7-xhigh", None),),
+            "review": (
+                ("codex", "gpt-5.4", "high"),
+                ("claude", "claude-opus-5-5", "high"),
+                ("gemini", "gemini-4-neon", "high"),
+            ),
+        },
+    ],
+    ids=["central-default", "cursor-grok-build-slot"],
+)
+def test_outside_ready_keeps_factory_md_cursor_builder_model_for_cross_family_review(
+    tmp_path: Path,
+    slots: dict[str, tuple[tuple[str, str | None, str | None], ...]] | None,
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    dispatcher, queue = setup(tmp_path)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    routing = FactoryRouting(budget="medium", slots=slots or {})
+    config = replace(
+        factory(),
+        builder_harness="cursor",
+        builder_model="claude-opus-4-6",
+        reviewer_harness="codex",
+        reviewer_model=None,
+        routing=routing,
+    )
+    ready = comment("ready-1", _ready("cursor"), author="cursor-login", created_at=2)
+    snapshot = replace(
+        ticket(ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=config),
+        ready_starts_review=True,
+    )
+    dispatcher.process(snapshot)
+
+    assert _outcome(queue, "ready-1") == "queued-review"
+    with queue.connect() as connection:
+        row = connection.execute(
+            "SELECT recipient, detail FROM jobs WHERE action = 'review'"
+        ).fetchone()
+    assert row is not None
+    route = json.loads(row["detail"])["routing"]
+    assert row["recipient"] == "gemini"
+    assert (route["builder"], route["builder_model"], route["reviewer"]) == (
+        "cursor",
+        "claude-opus-4-6",
+        "gemini",
+    )
+
+
 def test_a_dispatched_plan_runs_on_the_plan_slot_and_the_build_keeps_the_build_slot(
     tmp_path: Path,
 ) -> None:
