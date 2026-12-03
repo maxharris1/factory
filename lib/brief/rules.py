@@ -5,7 +5,6 @@ from __future__ import annotations
 from lib.brief.common import GH
 from lib.brief.review import filing_active
 from lib.brief.skills import deployed_path
-from lib.followups import followups_active
 from lib.harness_env import TEST_WORKERS
 from lib.queue import Job
 from lib.suite_slot import HELPER
@@ -42,23 +41,14 @@ def finish_section(
 
 
 def review_rules(facts: dict) -> str:
-    followup_from = facts["followup_from"]
     user_impact = facts["block_on"] == "user-impact"
-    variant = (
-        f"- From round {followup_from} (`review.followup_from_round`), variants of an already-raised "
-        "rule are follow-ups, not blockers. A real new failure still blocks at any round.\n"
-        if followups_active(followup_from, facts["round_number"])
-        else ""
-    )
     if user_impact and filing_active(facts):
         followup = (
-            f"{variant}"
             "- A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`; "
             "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.\n"
         )
     elif filing_active(facts):
         followup = (
-            f"{variant}"
             "- A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`; "
             "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.\n"
         )
@@ -152,7 +142,7 @@ RULE_PHRASES = {
     "review-low-risk-rounds": "Risk low: one review round;",
     "review-high-risk-rounds": "Risk high: up to three rounds;",
     "review-gate-retries": "Gate retries (CI red, then fix) are not review rounds.",
-    "review-follow-ups": "variants of an already-raised rule are follow-ups, not blockers.",
+    "review-follow-ups": "a rule an earlier round already raised",
     "review-follow-ups-approve": "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;",
     "review-user-impact-bar": "Mark every other finding `[follow-up]`, not `[blocking]`.",
     "review-user-impact-approve": "A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`;",
@@ -189,5 +179,5 @@ CONTRADICTIONS = (
     ("decided-builder-vs-reviewer", "build to them and do not ask them again", "is not raised again as a `[blocking]` finding"),
     ("proof-ready-vs-verdict", "The ready names the pushed head", "The verdict names each `ac-<n>`"),
     ("questions-only-vs-ready", "The questions handoff is this job's only output.", "Push, then post the ready handoff below"),
-    ("stop-on-rounds-vs-convergence", "ask Max what to do, and stop.", "Rounds continue while the open blocking findings shrink"),
+    ("stop-on-rounds-vs-convergence", "ask Max what to do, and stop.", "rounds continue while the open blocking findings shrink"),
 )

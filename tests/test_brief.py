@@ -229,16 +229,16 @@ def test_every_header_in_a_brief_parses_once_its_choices_are_filled(
 
 
 def test_factory_md_is_appended_as_an_additional_context_section() -> None:
-    text = render_brief(job(), bot="claude-bot", factory_root=FACTORY_ROOT, context=context(), context_ref="dev")
-    section = text.index("## Additional context from factory.md")
-    assert "owner/repo factory.md at dev" in text[section:]
-    assert "Never apply migrations on a hosted Supabase project" in text[section:]
-    assert "The reviewer runs `verify-cleffy`." not in text[section:]
-    # The standard parts come first; the repo's prose only adds to them.
-    assert text.index("## Rules") < section
-    assert text.index("orch job done") < section
-    # Front matter is policy the dispatcher already applied, not prose.
-    assert "base_branch: dev" not in text[section:]
+    for item, bot in ((job(), "claude-bot"), (job("review", "codex", round="2/3"), "codex-bot")):
+        text = render_brief(item, bot=bot, factory_root=FACTORY_ROOT, context=context(), context_ref="dev")
+        section = text.index("## Additional context from factory.md")
+        assert "owner/repo factory.md at dev" in text[section:]
+        assert "Never apply migrations on a hosted Supabase project" in text[section:]
+        assert "The reviewer runs `verify-cleffy`." not in text[section:]
+        assert "### Review" not in text[section:]
+        assert text.index("## Rules") < section
+        assert text.index("orch job done") < section
+        assert "base_branch: dev" not in text[section:]
 
 
 def test_before_factory_md_the_brief_says_so_and_points_at_the_base_branch() -> None:
@@ -556,7 +556,7 @@ def _corpus() -> dict[str, str]:
 
 
 ROUNDS_STOP = "ask Max what to do, and stop."
-CONVERGENCE_STOP = "Rounds continue while the open blocking findings shrink to a new low"
+CONVERGENCE_STOP = "a `repeat=` that names an older round does not stop the review alone."
 ROUNDS_HIGH_RISK = "Risk high: up to three rounds;"
 CONVERGENCE_HIGH_RISK = (
     "Risk high: three rounds, then rounds continue while the open blocking findings shrink to a new low "
@@ -576,7 +576,7 @@ def test_a_later_review_round_states_the_stop_rule_factory_md_sets(
     factory_md: str, said: tuple[str, ...], unsaid: tuple[str, ...]
 ) -> None:
     text = _instructions(_variant(REVIEW, factory_md=factory_md, round="2/3"))
-    assert [phrase for phrase in said if phrase not in text] == []
+    assert [phrase for phrase in said if text.count(phrase) != 1] == []
     assert [phrase for phrase in unsaid if phrase in text] == []
 
 
@@ -605,6 +605,14 @@ def test_convergence_instructions_allow_one_flat_round_before_the_stop(text) -> 
     said = text().lower()
     assert [phrase for phrase in CONVERGENCE_FLAT_ROUNDS if phrase not in said] == []
     assert STOPS_AT_THE_FIRST_FLAT_ROUND.findall(said) == []
+
+
+def test_convergence_flat_round_rules_appear_once_and_outside_method() -> None:
+    text = _instructions(_variant(REVIEW, factory_md=CONVERGENCE_FACTORY_MD, round="2/3"))
+    method = text.split("\n## Method\n", 1)[1].split("\n## ", 1)[0].lower()
+    lowered = text.lower()
+    assert [(phrase, lowered.count(phrase)) for phrase in CONVERGENCE_FLAT_ROUNDS if lowered.count(phrase) != 1] == []
+    assert [phrase for phrase in CONVERGENCE_FLAT_ROUNDS if phrase in method] == []
 
 
 def contradictions_in(text: str) -> list[str]:

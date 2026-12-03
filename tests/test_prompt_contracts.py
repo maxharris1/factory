@@ -427,6 +427,27 @@ def refused(rule_id: str, check: Callable[[Path], None]) -> Callable[[], None]:
 USER_IMPACT_KINDS = ("review-user-impact", "review-user-impact-round-2")
 ANY_FAILURE_KINDS = ("review-evidence", "review-round-2-evidence")
 USER_IMPACT_MD = FACTORY_MD.replace("review:\n", "review:\n  block_on: user-impact\n")
+ANY_FAILURE_FOLLOWUP_MD = FACTORY_MD.replace("review:\n", "review:\n  followup_from_round: 2\n")
+USER_IMPACT_FOLLOWUP_MD = FACTORY_MD.replace("review:\n", "review:\n  block_on: user-impact\n  followup_from_round: 2\n")
+
+
+def section_text(text: str, heading: str) -> str:
+    return text.split(f"\n{heading}", 1)[1].split("\n## ", 1)[0]
+
+
+def wording_follow_up_variants() -> None:
+    phrase = brief_rules.RULE_PHRASES["review-follow-ups"]
+    for text in (
+        rendered(FOLLOW_UP_KINDS, side="box")[0],
+        brief_under(USER_IMPACT_FOLLOWUP_MD, "review-user-impact-round-2"),
+    ):
+        assert section_text(text, "## Method\n").count(phrase) == 1
+        assert section_text(text, "## Review rules").count(phrase) == 0
+    for text in (
+        brief_under(ANY_FAILURE_FOLLOWUP_MD, "review"),
+        brief_under(USER_IMPACT_FOLLOWUP_MD, "review-user-impact"),
+    ):
+        assert phrase not in text
 
 
 def wording_user_impact(rule_id: str) -> None:
@@ -485,7 +506,7 @@ GUIDANCE: dict[str, Callable[[], None]] = {
     "review-no-judge": wording("review-no-judge"),
     "review-low-risk-rounds": wording("review-low-risk-rounds"),
     "review-gate-retries": wording("review-gate-retries"),
-    "review-follow-ups": lambda: wording_follow_up_rounds("review-follow-ups"),
+    "review-follow-ups": wording_follow_up_variants,
     "review-user-impact-bar": lambda: wording_user_impact("review-user-impact-bar"),
     "review-user-impact-approve": lambda: wording_user_impact("review-user-impact-approve"),
     "review-ship-pinned": wording("review-ship-pinned"),

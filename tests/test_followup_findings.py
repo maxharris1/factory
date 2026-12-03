@@ -215,12 +215,14 @@ def test_follow_up_ticket_body_fits_github_limit() -> None:
     assert body.splitlines()[-1] == "<!-- orch-followup verdict=99 -->"
 
 
-def review_brief(round_text: str, followup: int | None) -> str:
+def review_brief(round_text: str, followup: int | None, *, block_on: str | None = None) -> str:
     action, recipient, attempt, head, extra = snapshots.CASES["review"]
     job = snapshots._job(action, recipient, attempt, head, {**extra, "round": round_text})
     text = snapshots.FACTORY_MD
     if followup is not None:
         text = text.replace("  verify: verify-cleffy\n", f"  verify: verify-cleffy\n  followup_from_round: {followup}\n")
+    if block_on is not None:
+        text = text.replace("review:\n", f"review:\n  block_on: {block_on}\n")
     context, findings = parse_factory_context(text)
     assert context is not None, findings
     assert context.config.followup_from_round == followup
@@ -231,9 +233,8 @@ def review_brief(round_text: str, followup: int | None) -> str:
 
 FOLLOWUP_STEP = "Mark a finding `[follow-up]` instead of `[blocking]`"
 VERDICT_STEP = "Pick `ac` and the verdict"
+VARIANT_PHRASE = "a rule an earlier round already raised"
 FOLLOWUP_RULES = (
-    "- From round 4 (`review.followup_from_round`), variants of an already-raised rule are follow-ups, "
-    "not blockers. A real new failure still blocks at any round.",
     "- A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`; "
     "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.",
 )
@@ -262,8 +263,24 @@ def test_review_brief_from_the_follow_up_round_defines_the_tag(round_text: str) 
     brief = review_brief(round_text, 4)
     assert step_number(brief, VERDICT_STEP) == step_number(brief, FOLLOWUP_STEP) + 1
     assert "`[blocking]`, `[follow-up]` or `[minor]`" in brief
+    method = brief.split("\n## Method\n", 1)[1].split("\n## ", 1)[0]
+    assert method.count(VARIANT_PHRASE) == 1
+    assert "variants of an already-raised rule" not in brief
     for rule in FOLLOWUP_RULES:
         assert rule in brief.splitlines()
+
+
+def test_user_impact_review_brief_states_the_variant_rule_only_from_followup_round() -> None:
+    before = review_brief("3/5", 4, block_on="user-impact")
+    assert VARIANT_PHRASE not in before
+    assert "variants of an already-raised rule" not in before
+
+    at_round = review_brief("4/5", 4, block_on="user-impact")
+    method = at_round.split("\n## Method\n", 1)[1].split("\n## ", 1)[0]
+    rules = at_round.split("\n## Review rules", 1)[1].split("\n## ", 1)[0]
+    assert method.count(VARIANT_PHRASE) == 1
+    assert rules.count(VARIANT_PHRASE) == 0
+    assert "variants of an already-raised rule" not in at_round
 
 
 HEAD = "a" * 40

@@ -6,8 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from lib.brief import render_brief
+from lib.factory_md import parse_factory_context
 from tests.regenerate_brief_snapshots import (
+    BOX_FACTORY_ROOT,
     CASES,
+    FACTORY_MD,
     QA_CASES,
     _job,
     render_devices,
@@ -52,7 +56,7 @@ CEILINGS: dict[str, int] = {
     "review": 16282,
     "review-before-ci": 18174,
     "review-evidence": 16286,
-    "review-followups": 18527,
+    "review-followups": 18369,
     "review-qa-block": 16748,
     "review-qa-report": 16529,
     "review-rebased": 18558,
@@ -386,3 +390,89 @@ def test_a_restored_phrase_fails_the_moved_check(phrase: str) -> None:
     restored = brief.replace("## Review rules", f"{phrase}\n\n## Review rules", 1)
     with pytest.raises(AssertionError):
         check_moved_out(restored)
+
+
+REVIEW_CONTEXT_OMITTED = (
+    "### Review",
+    "The reviewer runs `verify-cleffy`.",
+    "Review and Context sections",
+)
+FOLLOWUP_VARIANT_PHRASE = "a rule an earlier round already raised"
+OLD_FOLLOWUP_VARIANT_PHRASE = "variants of an already-raised rule are follow-ups, not blockers."
+CONVERGENCE_FLAT_ROUND_PHRASES = (
+    "one flat round (no new low) may still continue",
+    "two flat rounds in a row, or a flat round that carries a blocker from the round before, stop the review",
+)
+CONVERGENCE_MD = FACTORY_MD.replace("review:\n", "review:\n  stop_on: convergence\n", 1)
+USER_IMPACT_FOLLOWUP_MD = FACTORY_MD.replace(
+    "review:\n", "review:\n  block_on: user-impact\n  followup_from_round: 2\n", 1
+)
+
+
+def render_review_variant(factory_md: str, round_text: str = "2/3") -> str:
+    context, findings = parse_factory_context(factory_md)
+    assert context is not None, findings
+    action, recipient, attempt, head, extra = CASES["review"]
+    job = _job(action, recipient, attempt, head, {**extra, "round": round_text})
+    return render_brief(job, bot=f"{recipient}-bot", context=context, context_ref="dev", factory_root=BOX_FACTORY_ROOT)
+
+
+def check_review_dedup(
+    brief: str,
+    *,
+    expect_followup: bool = False,
+    expect_convergence: bool = False,
+) -> None:
+    context_part = brief.split("## Additional context from factory.md", 1)[1]
+    for omitted in REVIEW_CONTEXT_OMITTED:
+        assert omitted not in context_part, omitted
+    lowered = brief.lower()
+    assert OLD_FOLLOWUP_VARIANT_PHRASE not in lowered
+    assert lowered.count(FOLLOWUP_VARIANT_PHRASE) == int(expect_followup)
+    for phrase in CONVERGENCE_FLAT_ROUND_PHRASES:
+        assert lowered.count(phrase) == int(expect_convergence), phrase
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", REVIEW_KINDS)
+def test_review_briefs_omit_review_context_and_state_deduped_rules_once(kind: str, device: str) -> None:
+    brief = render_devices(kind)[device]
+    check_review_dedup(brief, expect_followup=(kind == "review-followups" and device == "box"))
+
+
+def test_review_variant_briefs_omit_review_context_and_state_deduped_rules_once() -> None:
+    check_review_dedup(render_review_variant(CONVERGENCE_MD, "2/3"), expect_convergence=True)
+    check_review_dedup(render_review_variant(USER_IMPACT_FOLLOWUP_MD, "2/3"), expect_followup=True)
+
+
+def test_restoring_review_context_or_duplicate_review_rules_fails_dedup_check() -> None:
+    review_box = render_devices("review")["box"]
+    with_review_context = review_box + "\n### Review\nThe reviewer runs `verify-cleffy`.\n"
+    with pytest.raises(AssertionError):
+        check_review_dedup(with_review_context)
+
+    followups_box = render_devices("review-followups")["box"]
+    with_old_followup = followups_box.replace(
+        "## Review rules (docs/SPEC.md section 8)\n",
+        f"## Review rules (docs/SPEC.md section 8)\n- {OLD_FOLLOWUP_VARIANT_PHRASE}\n",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        check_review_dedup(with_old_followup, expect_followup=True)
+
+    with_dup_followup = followups_box.replace(
+        "## Review rules (docs/SPEC.md section 8)\n",
+        f"## Review rules (docs/SPEC.md section 8)\n- {FOLLOWUP_VARIANT_PHRASE}.\n",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        check_review_dedup(with_dup_followup, expect_followup=True)
+
+    convergence = render_review_variant(CONVERGENCE_MD, "2/3")
+    with_dup_convergence = convergence.replace(
+        "## Method\n",
+        f"## Method\n{CONVERGENCE_FLAT_ROUND_PHRASES[0]}.\n",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        check_review_dedup(with_dup_convergence, expect_convergence=True)
