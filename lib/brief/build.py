@@ -107,7 +107,9 @@ def builder_notes(job: Job, facts: dict, *, show_decided: bool = True) -> list[s
             "until it passes at the pushed head. Run it yourself before you post."
         )
     detail = detail_of(job)
-    notes.extend(resume_lines(detail, show_decided=show_decided))
+    notes.extend(
+        resume_lines(detail, show_decided=show_decided, source_comment_id=job.request.source_comment_id)
+    )
     if job.request.attempt > 1:
         notes.append(
             f"This is a retry. {_retry_why(detail, facts)} The working directory, or the branch "

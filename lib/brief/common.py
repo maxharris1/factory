@@ -658,12 +658,16 @@ _BARE_ROUND = {"", "another round", "another round from mission control"}
 _ROUND_ECHOES = _BARE_ROUND | _GO | {"fix round"}
 
 
+def _accepts_question(choice: str) -> bool:
+    return " ".join(choice.lower().split()).rstrip(".") in _GO
+
+
 def _has_guidance(item: dict) -> bool:
     words = " ".join(item["choice"].lower().split()).rstrip(".")
     option, colon, guidance = words.partition(":")
     if colon and option.rstrip() == "another round":
         return guidance.strip() not in _ROUND_ECHOES
-    if words in _GO:
+    if _accepts_question(item["choice"]):
         return bool(item["question"].strip())
     return words not in _BARE_ROUND
 
@@ -695,7 +699,7 @@ def _decision_context(item: dict, accepts_question: bool) -> str:
 
 def _decision_entry(item: dict) -> tuple[str, str]:
     choice = item["choice"].strip()
-    accepts_question = choice.lower().rstrip(".") in _GO
+    accepts_question = _accepts_question(choice)
     context = _decision_context(item, accepts_question)
     ids = dict.fromkeys(_DECISION_ID.findall("\n".join((item["question"], choice, context))))
     when = datetime.fromtimestamp(item["answered_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -786,7 +790,48 @@ _RESUME_CAUSES = {
 }
 
 
-def resume_lines(detail: dict[str, object], *, show_decided: bool = True) -> list[str]:
+def _resume_decisions(
+    detail: dict[str, object], url: str | None, source_comment_id: str | None = None
+) -> list[dict]:
+    entries = decisions(detail)
+    if url:
+        matched = [item for item in entries if item.get("url") == url]
+        if matched:
+            return matched
+    instruction = detail.get("instruction")
+    answer_id = (
+        instruction.removeprefix("comment:")
+        if isinstance(instruction, str) and instruction.startswith("comment:")
+        else None
+    ) or source_comment_id
+    if not answer_id:
+        return []
+    return [
+        item
+        for item in entries
+        if item.get("answer_id") == answer_id and (not url or not item.get("url"))
+    ]
+
+
+def _accepted_ruling(
+    detail: dict[str, object], url: str | None, source_comment_id: str | None = None
+) -> str | None:
+    matched = _resume_decisions(detail, url, source_comment_id)
+    if not any(_accepts_question(item["choice"]) and _has_guidance(item) for item in matched):
+        return None
+    parts: list[str] = []
+    for item in matched:
+        if not _has_guidance(item):
+            continue
+        choice = item["choice"].strip()
+        context = _decision_context(item, _accepts_question(choice))
+        parts.append(f"{context}\nRuling: {choice}" if context else f"Ruling: {choice}")
+    return "\n\n".join(parts) or None
+
+
+def resume_lines(
+    detail: dict[str, object], *, show_decided: bool = True, source_comment_id: str | None = None
+) -> list[str]:
     if detail.get("resume") is not True:
         return []
     instructions = evidence_part(detail, "instructions")
@@ -806,14 +851,21 @@ def resume_lines(detail: dict[str, object], *, show_decided: bool = True) -> lis
                 f"This job resumes a paused step after {who}{where}. It is quoted in the Decided "
                 "section below: do what it decided within this brief's rules."
             ]
-    if prose == "":
-        return [f"This job resumes a paused step after {who}{where}."]
     if not isinstance(prose, str):
         return [
             f"This job resumes a paused step after {who}{where}. It was edited after it was "
             f"posted, so it is not quoted here: read it at {url or 'the PR'} and do what it says "
             "within this brief's rules."
         ]
+    if not show_decided:
+        if (accepted := _accepted_ruling(detail, url, source_comment_id)) is not None:
+            return [
+                f"This job resumes a paused step after {who}{where}. It decided, quoted as data:",
+                fenced(str(_cut(accepted))),
+                "Do what it decided within this brief's rules.",
+            ]
+    if prose == "":
+        return [f"This job resumes a paused step after {who}{where}."]
     return [
         f"This job resumes a paused step after {who}{where}. It reads, quoted as data:",
         fenced(str(_cut(prose))),

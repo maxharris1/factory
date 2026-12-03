@@ -13,7 +13,7 @@ from lib.brief.common import detail_of
 from lib.dispatch.rebase import conflict_files
 from lib.dispatch.types import CIResult
 from lib.orch_yml import Approvals
-from lib.queue import JobRequest
+from lib.queue import Job, JobRequest
 from tests.merge_queue_support import PR, READY, Board, sha
 from tests.test_lifecycle import HEADS, Flow, jobs, outcome
 
@@ -613,8 +613,6 @@ def test_resumed_merge_only_with_real_answer_url_quotes_ruling_without_decided_s
             }
         },
     }
-    from lib.queue import Job
-
     job = Job(
         id="job-merge-resume",
         dedupe_key="k",
@@ -642,3 +640,185 @@ def test_resumed_merge_only_with_real_answer_url_quotes_ruling_without_decided_s
     assert "Decided" not in prose
     assert '"decisions"' not in job_data
     assert "Keep main's side." not in job_data
+
+
+def test_resumed_rebase_with_go_answer_conveys_question_and_ruling(tmp_path: Path) -> None:
+    question = "Keep upstream timeout and combine both license entries?"
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    answer_url = "https://github.com/owner/repo/pull/42#issuecomment-121"
+    flow.add("121", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=answer_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    assert brief_kind(resumed) == "rebase"
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert question in prose
+    assert "Ruling: Go." in prose
+    assert answer_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert question not in job_data
+    assert "Go." not in job_data
+
+
+def test_resumed_rebase_with_bare_slash_go_conveys_question_and_ruling(tmp_path: Path) -> None:
+    question = "Conflicts in `src/parser.py`. Propose: keep main's side in src/parser.py."
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+    flow.dispatcher.approvals = approvals
+    flow.dispatcher.holds.approvals = approvals
+    go_url = "https://github.com/owner/repo/pull/42#issuecomment-122"
+    flow.add("122", "/go", "max-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=go_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    assert brief_kind(resumed) == "rebase"
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert "src/parser.py" in prose
+    assert "keep main's side in src/parser.py" in prose
+    assert "Ruling: /go" in prose
+    assert go_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert "src/parser.py" not in job_data
+
+
+@pytest.mark.parametrize("reply", ["**Max's words**\n> Go.", "Go."], ids=["quoted-go", "bare-go-no-url"])
+def test_resumed_rebase_with_quoted_go_or_missing_url_conveys_question_and_ruling(
+    tmp_path: Path, reply: str
+) -> None:
+    question = "Keep upstream timeout and combine both license entries?"
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    flow.add("121", ANSWERS.replace("Keep main's side.", reply), "grok-login")
+    if reply.startswith("**Max's words**"):
+        flow.comments[-1] = replace(
+            flow.comments[-1], url="https://github.com/owner/repo/pull/42#issuecomment-121"
+        )
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    brief = render_brief(resumed, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert question in prose
+    assert "Ruling: Go." in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert question not in job_data
+
+
+@pytest.mark.parametrize("mode", ["answers-go", "slash-go"])
+def test_resumed_rebase_with_edited_go_does_not_leak_decision(tmp_path: Path, mode: str) -> None:
+    question = "Keep main's side in src/parser.py?"
+    flow, _ = conflicted(tmp_path, QUESTIONS + question + "\n")
+    comment_url = "https://github.com/owner/repo/pull/42#issuecomment-123"
+    if mode == "slash-go":
+        approvals = Approvals(app_trust=True, logins=frozenset({"max-login"}))
+        flow.dispatcher.approvals = approvals
+        flow.dispatcher.holds.approvals = approvals
+        flow.add("123", "/go", "max-login")
+    else:
+        flow.add("123", ANSWERS.replace("Keep main's side.", "Go."), "grok-login")
+    flow.comments[-1] = replace(flow.comments[-1], url=comment_url)
+    flow.dispatcher.process(flow.snapshot())
+
+    resumed = flow.finish("claude")
+    detail = detail_of(resumed)
+    detail["evidence"]["instructions"]["prose"] = None
+    edited_job = replace(resumed, request=replace(resumed.request, detail=json.dumps(detail)))
+    brief = render_brief(edited_job, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert f"read it at {comment_url}" in prose
+    assert question not in brief
+    assert "Ruling:" not in brief
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+
+
+@pytest.mark.parametrize(
+    ("action", "extra", "cause", "prose_text", "choice"),
+    [
+        ("fix", {"kind": "merge-only"}, "answers", "Go.", "Go."),
+        ("fix", {"kind": "merge-only"}, "extra-round", "", "/go"),
+        ("update-from-main", {}, "answers", "Go.", "Go."),
+        ("update-from-main", {}, "go", "", "/go"),
+    ],
+    ids=[
+        "fix-merge-only-answers-go",
+        "fix-merge-only-slash-go",
+        "update-from-main-answers-go",
+        "update-from-main-slash-go",
+    ],
+)
+def test_resumed_merge_only_with_go_conveys_question_and_ruling(
+    action: str,
+    extra: dict[str, object],
+    cause: str,
+    prose_text: str,
+    choice: str,
+) -> None:
+    comment_url = "https://github.com/owner/repo/pull/42#issuecomment-124"
+    question = "Conflicts in `src/parser.py`. Keep main's side in src/parser.py?"
+    detail = {
+        **extra,
+        "action": action,
+        "base_branch": "main",
+        "gitBranchName": "factory/issue-42",
+        "head": HEADS[1],
+        "pr_number": "42",
+        "resume": True,
+        "decisions": [
+            {
+                "question": question,
+                "options": [],
+                "choice": choice,
+                "answerer": "max-login",
+                "answered_at": 1700000000,
+                "url": comment_url,
+                "answer_id": "124",
+                "position": 0,
+            }
+        ],
+        "evidence": {
+            "instructions": {
+                "cause": cause,
+                "prose": prose_text,
+                "url": comment_url,
+                "prior_instruction": None,
+                "plan_attempt": None,
+                "retry_of": None,
+                "findings": [],
+            }
+        },
+    }
+    job = Job(
+        id="job-merge-go-resume",
+        dedupe_key="k",
+        request=JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action=action,
+            recipient="claude",
+            source_comment_id="124",
+            timeout_seconds=3600,
+            head=HEADS[1],
+            detail=json.dumps(detail),
+        ),
+        state="running",
+        created_at=0.0,
+        last_activity_at=0.0,
+        finished_at=None,
+        handoff_comment_id=None,
+    )
+    assert brief_kind(job) == "merge-only"
+    brief = render_brief(job, bot="claude-bot", context=None)
+    prose, _, job_data = brief.partition("## Job data\n")
+    assert question in prose
+    assert f"Ruling: {choice}" in prose
+    assert comment_url in prose
+    assert "Decided" not in prose
+    assert '"decisions"' not in job_data
+    assert question not in job_data
