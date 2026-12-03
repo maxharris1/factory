@@ -2,21 +2,30 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, runtime_checkable
 
-from lib.dispatch.helpers import _comment_link
+from lib.dispatch.helpers import (
+    _comment_link,
+    _comment_order,
+    _is_full_sha,
+    _is_patch_id,
+    _matching_head,
+    _round_number,
+)
 from lib.dispatch.rebase import answers_rebase_review
 from lib.dispatch.types import Comment, ReviewActions, RoundGrant, TrackedTicket
 from lib.dispatch.verdict.convergence import (
     Continue,
+    ConvergencePolicy,
     Stalled,
     cap_grant,
     grant_reason,
     policy_name,
     stop_policy,
 )
-from lib.dispatch.verdict.repeat import Stop, StopRecord
+from lib.dispatch.verdict.repeat import Stop, StopRecord, verdict_blocking
 from lib.handoff import HandoffError, parse_comment
 from lib.queue import SQLiteJobQueue
 from lib.rule_engine import (
@@ -24,17 +33,68 @@ from lib.rule_engine import (
     FindingId,
     Grant,
     Land,
+    PatchState,
     Ruling,
     Site,
     StopFacts,
     Wait,
     comment_id,
+    convergence_cap_ruling,
     decide,
     finding_id,
 )
 
 OUTCOME_COLUMN = {Grant: "granted", Land: "landed", Wait: "waiting", Escalate: "escalated"}
 _CAPPED_DETAIL = {"capped": "review round cap reached", "stalled": "review not converging"}
+_PRIOR_REVISE_OUTCOMES = (
+    "queued-review-fix",
+    "answered-fix",
+    "capped-review",
+    "waiting-max-repeat",
+)
+
+
+@dataclass(frozen=True)
+class DecisionMeta:
+    head: str | None = None
+    prior_blocking_count: int | None = None
+    current_blocking_count: int | None = None
+
+
+@dataclass(frozen=True)
+class VerdictSnapshot:
+    meta: DecisionMeta
+    finding_ids: tuple[FindingId, ...]
+    patch_state: PatchState
+
+
+@dataclass(frozen=True)
+class _EarlierVerdict:
+    round: int
+    order: tuple[float, int, int | str]
+    head: str | None
+    blocking_count: int | None
+
+
+def _verdict_head(fields: Mapping[str, str], fallback: str | None) -> str | None:
+    header_head = fields.get("head")
+    if header_head is not None and _is_full_sha(header_head):
+        return header_head
+    if (
+        header_head is not None
+        and fallback is not None
+        and _is_full_sha(fallback)
+        and _matching_head(header_head, fallback) is not None
+    ):
+        return fallback
+    return header_head or fallback
+
+
+def _synthetic_order(cid: str, posted_at: float | None) -> tuple[float, int, int | str]:
+    at = float(posted_at or 0.0)
+    if cid.isascii() and cid.isdigit():
+        return at, 0, int(cid)
+    return at, 1, cid
 
 
 def engine_marker(site: Site, subject: str) -> str:
@@ -166,8 +226,12 @@ class ReviewCoordinator:
         comment: Comment,
         granted: int,
         convergence: Continue | Stalled,
+        *,
+        round_number: int | None = None,
+        cap: int | None = None,
     ) -> None:
-        reason = grant_reason(stop_policy(ticket.factory), granted, convergence)
+        policy = stop_policy(ticket.factory)
+        reason = grant_reason(policy, granted, convergence)
         body = f"{reason}\n\n{auto_extra_marker(comment.id)}"
         connection.execute(
             """
@@ -177,6 +241,24 @@ class ReviewCoordinator:
             """,
             (ticket.repo.lower(), ticket.ticket_id, comment.id, body, self.queue.now()),
         )
+        if (
+            isinstance(policy, ConvergencePolicy)
+            and isinstance(convergence, Continue)
+            and round_number is not None
+            and cap is not None
+        ):
+            snapshot = self._verdict_snapshot_on(connection, ticket, comment, round_number=round_number)
+            ruling = convergence_cap_ruling(reduced=convergence.reduced, round=round_number, cap=cap)
+            self.log_ruling(
+                connection,
+                ticket,
+                "cap",
+                comment.id,
+                ruling,
+                snapshot.finding_ids,
+                meta=snapshot.meta,
+                post_notice=False,
+            )
 
     def drain_auto_extra(self, ticket: TrackedTicket) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -205,10 +287,196 @@ class ReviewCoordinator:
                 )
                 connection.commit()
 
+    def _verdict_snapshot_with_previous(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        verdict: Comment,
+        *,
+        round_number: int | None = None,
+        current_blocking: Iterable[str] | None = None,
+    ) -> tuple[VerdictSnapshot, str | None]:
+        try:
+            verdict_fields = parse_comment(verdict.body).as_dict()
+        except HandoffError:
+            verdict_fields = {}
+        head = _verdict_head(verdict_fields, ticket.current_head)
+        current_round = round_number if round_number is not None else _round_number(verdict_fields.get("round"))
+        if current_round is None:
+            state_row = connection.execute(
+                "SELECT review_round FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+            current_round = int(state_row["review_round"]) if state_row is not None else 0
+        if current_blocking is None:
+            qa_row = connection.execute(
+                """
+                SELECT qa_failed FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, verdict.id),
+            ).fetchone()
+            current_qa = frozenset(json.loads(qa_row["qa_failed"] or "[]")) if qa_row is not None else frozenset()
+            blocking = verdict_blocking(verdict, current_qa)
+        else:
+            blocking = frozenset(current_blocking)
+        marks = ",".join("?" * len(_PRIOR_REVISE_OUTCOMES))
+        rows = connection.execute(
+            f"""
+            SELECT re.comment_id, re.qa_failed, re.finding_ids,
+                   vh.head AS recorded_head, vh.review_round AS recorded_round,
+                   vh.posted_at AS recorded_posted_at
+            FROM review_events re
+            LEFT JOIN verdict_heads vh
+              ON vh.repo = re.repo
+             AND vh.ticket_id = re.ticket_id
+             AND vh.comment_id = re.comment_id
+            WHERE re.repo = ? AND re.ticket_id = ? AND re.comment_id != ?
+              AND re.outcome IN ({marks})
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, verdict.id, *_PRIOR_REVISE_OUTCOMES),
+        ).fetchall()
+        comments_by_id = {item.id: item for item in ticket.comments}
+        earlier: list[_EarlierVerdict] = []
+        for row in rows:
+            cid = str(row["comment_id"])
+            qa_failed = frozenset(json.loads(row["qa_failed"] or "[]"))
+            recorded_head = str(row["recorded_head"]) if row["recorded_head"] is not None else None
+            recorded_round = int(row["recorded_round"]) if row["recorded_round"] is not None else None
+            item = comments_by_id.get(cid)
+            parsed = None
+            if item is not None:
+                try:
+                    parsed = parse_comment(item.body)
+                except HandoffError:
+                    parsed = None
+            if item is not None and parsed is not None:
+                item_fields = parsed.as_dict()
+                entry_round = _round_number(item_fields.get("round"))
+                if entry_round is None:
+                    entry_round = recorded_round
+                entry_head = _verdict_head(item_fields, recorded_head)
+                blocking_count: int | None = len(verdict_blocking(item, qa_failed))
+                order = _comment_order(item)
+            else:
+                entry_round = recorded_round
+                entry_head = recorded_head
+                if row["finding_ids"] is not None:
+                    blocking_count = len(frozenset(json.loads(row["finding_ids"])) | qa_failed)
+                elif qa_failed:
+                    blocking_count = len(qa_failed)
+                else:
+                    blocking_count = None
+                order = _synthetic_order(cid, row["recorded_posted_at"])
+            if entry_round is not None and entry_round < current_round:
+                earlier.append(_EarlierVerdict(entry_round, order, entry_head, blocking_count))
+        earlier.sort(key=lambda entry: (entry.round, entry.order), reverse=True)
+        if not earlier:
+            prior_blocking_count: int | None = None
+            patch_state: PatchState = "first-round"
+            previous_head: str | None = None
+        else:
+            previous = earlier[0]
+            prior_blocking_count = previous.blocking_count
+            previous_head = previous.head
+            if head is not None and any(
+                entry.head is not None and _matching_head(entry.head, head) is not None for entry in earlier
+            ):
+                patch_state = "same-head"
+            else:
+                patch_state = "changed"
+        snapshot = VerdictSnapshot(
+            meta=DecisionMeta(
+                head=head,
+                prior_blocking_count=prior_blocking_count,
+                current_blocking_count=len(blocking),
+            ),
+            finding_ids=_valid_ids(blocking),
+            patch_state=patch_state,
+        )
+        return snapshot, previous_head
+
+    def _verdict_snapshot_on(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        verdict: Comment,
+        *,
+        round_number: int | None = None,
+        current_blocking: Iterable[str] | None = None,
+    ) -> VerdictSnapshot:
+        return self._verdict_snapshot_with_previous(
+            connection,
+            ticket,
+            verdict,
+            round_number=round_number,
+            current_blocking=current_blocking,
+        )[0]
+
+    def _same_patch(self, ticket: TrackedTicket, head: str | None, previous_head: str | None) -> bool:
+        if head is None or previous_head is None:
+            return False
+        if not (_is_full_sha(head) and _is_full_sha(previous_head)):
+            return False
+        try:
+            actions = self.port._review_actions(ticket)
+            current_patch = actions.stable_patch_id(ticket, head)
+            previous_patch = actions.stable_patch_id(ticket, previous_head)
+        except Exception:
+            return False
+        return (
+            _is_patch_id(current_patch)
+            and _is_patch_id(previous_patch)
+            and current_patch.lower() == previous_patch.lower()
+        )
+
+    def verdict_snapshot(
+        self,
+        ticket: TrackedTicket,
+        verdict: Comment,
+        *,
+        round_number: int | None = None,
+        current_blocking: Iterable[str] | None = None,
+        check_patch: bool = False,
+    ) -> VerdictSnapshot:
+        with self.connect() as connection:
+            snapshot, previous_head = self._verdict_snapshot_with_previous(
+                connection,
+                ticket,
+                verdict,
+                round_number=round_number,
+                current_blocking=current_blocking,
+            )
+        if (
+            check_patch
+            and snapshot.patch_state == "changed"
+            and self._same_patch(ticket, snapshot.meta.head, previous_head)
+        ):
+            return replace(snapshot, patch_state="same-patch")
+        return snapshot
+
+    def _logged_cap(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, subject: str
+    ) -> sqlite3.Row | None:
+        return connection.execute(
+            """
+            SELECT outcome, notice_status FROM engine_decisions
+            WHERE lower(repo) = ? AND ticket_id = ? AND site = 'cap' AND subject = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, subject),
+        ).fetchone()
+
     def on_cap(self, ticket: TrackedTicket, verdict: Comment, stop: Literal["capped", "stalled"]) -> bool:
         try:
             subject = comment_id(verdict.id)
         except ValueError:
+            return False
+        with self.connect() as connection:
+            logged = self._logged_cap(connection, ticket, subject)
+        if logged is not None:
+            if logged["outcome"] == "granted" and logged["notice_status"] != "void":
+                self.apply_engine_grants(ticket)
+                return True
             return False
         history = self.port._stop_history(ticket)
         named = next((record.finding_ids for record in history if record.verdict_id == verdict.id), frozenset())
@@ -216,15 +484,10 @@ class ReviewCoordinator:
         if len(ids) != len(named):
             ids = ()
         prior = prior_grants(history, verdict.id)
+        snapshot = self.verdict_snapshot(ticket, verdict, current_blocking=named, check_patch=True)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            logged = connection.execute(
-                """
-                SELECT outcome, notice_status FROM engine_decisions
-                WHERE lower(repo) = ? AND ticket_id = ? AND site = 'cap' AND subject = ?
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, subject),
-            ).fetchone()
+            logged = self._logged_cap(connection, ticket, subject)
             if logged is None:
                 state = connection.execute(
                     "SELECT review_round, stuck FROM ticket_state WHERE repo = ? AND ticket_id = ?",
@@ -233,7 +496,7 @@ class ReviewCoordinator:
                 round_number = int(state["review_round"])
                 if answers_rebase_review(connection, ticket, round_number):
                     ruling = Ruling("first-cap-grant", Escalate("rebase-review"), ())
-                    self.log_ruling(connection, ticket, "cap", subject, ruling, ids)
+                    self.log_ruling(connection, ticket, "cap", subject, ruling, ids, meta=snapshot.meta)
                     granted = False
                 else:
                     auto_prior = self._auto_extra_finding_ids(connection, ticket, verdict.id)
@@ -250,9 +513,10 @@ class ReviewCoordinator:
                             cap=self.port._effective_cap(ticket, connection),
                             stuck=bool(state["stuck"]),
                             policy=policy_name(stop_policy(ticket.factory)),
+                            patch_state=snapshot.patch_state,
                         )
                     )
-                    self.log_ruling(connection, ticket, "cap", subject, ruling, ids)
+                    self.log_ruling(connection, ticket, "cap", subject, ruling, ids, meta=snapshot.meta)
                     granted = isinstance(ruling.outcome, Grant)
             else:
                 granted = logged["outcome"] == "granted" and logged["notice_status"] != "void"
@@ -298,6 +562,8 @@ class ReviewCoordinator:
         stops: int,
         prior: frozenset[FindingId] | None,
         round_number: int,
+        *,
+        snapshot: VerdictSnapshot | None = None,
     ) -> bool:
         try:
             subject = comment_id(verdict.id)
@@ -306,6 +572,10 @@ class ReviewCoordinator:
         ids = _valid_ids(named)
         if len(ids) != len(named):
             ids = ()
+        if snapshot is None:
+            snapshot = self._verdict_snapshot_on(
+                connection, ticket, verdict, round_number=round_number, current_blocking=named
+            )
         state = connection.execute(
             "SELECT stuck FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             (ticket.repo.lower(), ticket.ticket_id),
@@ -324,9 +594,10 @@ class ReviewCoordinator:
                 cap=self.port._effective_cap(ticket, connection),
                 stuck=bool(state["stuck"]),
                 policy=policy_name(stop_policy(ticket.factory)),
+                patch_state=snapshot.patch_state,
             )
         )
-        self.log_ruling(connection, ticket, "repeat", subject, ruling, ids)
+        self.log_ruling(connection, ticket, "repeat", subject, ruling, ids, meta=snapshot.meta)
         return isinstance(ruling.outcome, Grant)
 
     def apply_engine_grants(self, ticket: TrackedTicket) -> None:
@@ -380,10 +651,14 @@ class ReviewCoordinator:
         subject: str,
         ruling: Ruling,
         finding_ids: tuple[FindingId, ...],
+        *,
+        meta: DecisionMeta = DecisionMeta(),
+        post_notice: bool = True,
     ) -> bool:
         outcome = OUTCOME_COLUMN[type(ruling.outcome)]
         reason = ruling.outcome.reason if isinstance(ruling.outcome, Escalate) else None
         header = ruling.outcome.header if isinstance(ruling.outcome, Grant) else None
+        notice_status = "pending" if post_notice and isinstance(ruling.outcome, Grant) else None
         checks = json.dumps(
             [
                 {"name": check.name, "passed": check.passed, "value": check.value}
@@ -395,8 +670,9 @@ class ReviewCoordinator:
             """
             INSERT INTO engine_decisions (
                 repo, ticket_id, site, subject, rule, outcome, reason, checks,
-                finding_ids, header, decided_at, notice_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                finding_ids, header, decided_at, notice_status, head,
+                prior_blocking_count, current_blocking_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (repo, ticket_id, site, subject) DO UPDATE SET
                 rule = excluded.rule,
                 outcome = excluded.outcome,
@@ -405,7 +681,10 @@ class ReviewCoordinator:
                 finding_ids = excluded.finding_ids,
                 header = excluded.header,
                 decided_at = excluded.decided_at,
-                notice_status = excluded.notice_status
+                notice_status = excluded.notice_status,
+                head = excluded.head,
+                prior_blocking_count = excluded.prior_blocking_count,
+                current_blocking_count = excluded.current_blocking_count
             WHERE engine_decisions.outcome IS NOT excluded.outcome
                 OR engine_decisions.reason IS NOT excluded.reason
                 OR engine_decisions.header IS NOT excluded.header
@@ -422,7 +701,10 @@ class ReviewCoordinator:
                 json.dumps(list(finding_ids)),
                 header,
                 self.queue.now(),
-                "pending" if isinstance(ruling.outcome, Grant) else None,
+                notice_status,
+                meta.head,
+                meta.prior_blocking_count,
+                meta.current_blocking_count,
             ),
         )
         written = connection.total_changes > before

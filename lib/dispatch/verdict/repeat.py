@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
@@ -113,6 +113,17 @@ def _handoff(body: str) -> tuple[dict[str, str], str]:
     except HandoffError:
         return {}, body
     return handoff.as_dict(), handoff.body
+
+
+def verdict_blocking(comment: Comment, qa_failed: Iterable[str] = ()) -> frozenset[str]:
+    from lib.evidence.findings import blocking_ids
+
+    try:
+        handoff = parse_comment(comment.body)
+    except HandoffError:
+        return frozenset(qa_failed)
+    named = repeat_id(handoff)
+    return frozenset(blocking_ids(handoff.body) | frozenset(qa_failed) | ({named} if named else set()))
 
 
 _ACCEPTED_READY = ("queued-review", "answered-review")
@@ -264,8 +275,6 @@ class RepeatBlockMixin:
         reported_round: int | None,
         qa_ids: frozenset[str] = frozenset(),
     ) -> Convergence:
-        from lib.evidence.findings import blocking_ids
-
         handoff = parse_comment(comment.body)
         named = repeat_id(handoff)
         earlier = [
@@ -274,7 +283,7 @@ class RepeatBlockMixin:
         ]
         current = RoundFindings(
             reported_round or 0,
-            frozenset(blocking_ids(handoff.body) | qa_ids | ({named} if named else set())),
+            verdict_blocking(comment, qa_ids),
             named,
         )
         return review_step(
@@ -284,8 +293,6 @@ class RepeatBlockMixin:
     def _accepted_revises(
         self, ticket: TrackedTicket, reported_round: int | None
     ) -> list[_EarlierRevise]:
-        from lib.evidence.findings import blocking_ids
-
         with self._connect() as connection:
             accepted = {
                 str(row["comment_id"]): set(json.loads(row["qa_failed"] or "[]"))
@@ -308,9 +315,7 @@ class RepeatBlockMixin:
                 continue
             number = _round_number(handoff.as_dict().get("round"))
             if number is not None and number < (reported_round or 0):
-                named = repeat_id(handoff)
-                blocking = blocking_ids(handoff.body) | ({named} if named else set()) | accepted[item.id]
-                found.append(_EarlierRevise(number, item, blocking))
+                found.append(_EarlierRevise(number, item, verdict_blocking(item, accepted[item.id])))
         return sorted(found, key=lambda entry: (entry.round, _comment_order(entry.comment)), reverse=True)
 
     def _stop_question(
@@ -504,8 +509,16 @@ class RepeatBlockMixin:
         repeated_ids = frozenset(
             {repeated.rule_id, *blocking_ids(_handoff(comment.body)[1]), *(qa.failed if qa is not None else ())}
         )
+        snapshot = None
         if engine:
             ticket = self._fresh_issue(ticket)
+            snapshot = self.review.verdict_snapshot(
+                ticket,
+                comment,
+                round_number=reported_round,
+                current_blocking=repeated_ids,
+                check_patch=True,
+            )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute(
@@ -563,7 +576,14 @@ class RepeatBlockMixin:
                 (*key, comment.id, failed_column(qa), json.dumps(sorted(repeated_ids))),
             )
             granted = engine and self.review.on_repeat(
-                connection, ticket, comment, repeated_ids, stops, prior_grant, reported_round
+                connection,
+                ticket,
+                comment,
+                repeated_ids,
+                stops,
+                prior_grant,
+                reported_round,
+                snapshot=snapshot,
             )
             if granted:
                 self._resume_step(

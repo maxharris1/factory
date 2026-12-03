@@ -27,7 +27,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.ok_note import HeldStop, LatestVerdict, no_hold_body, ok_marker, other_head_body
 from lib.dispatch.qa import QaCoordinator
-from lib.dispatch.review import ReviewCoordinator
+from lib.dispatch.review import DecisionMeta, ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     Comment,
@@ -549,7 +549,15 @@ class HoldCoordinator:
         ruling = engine_decide(MovedHeadFacts(ok_head, new_head, probe, held, ci))
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self.port.review.log_ruling(connection, ticket, "moved-head", f"{ok}..{head}", ruling, ())
+            self.port.review.log_ruling(
+                connection,
+                ticket,
+                "moved-head",
+                f"{ok}..{head}",
+                ruling,
+                (),
+                meta=DecisionMeta(head=head),
+            )
             connection.commit()
         return ruling.outcome
 
