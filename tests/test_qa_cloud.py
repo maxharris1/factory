@@ -416,7 +416,7 @@ class Lab:
         linear: LinearClient | None = None,
         gate: str = "report",
     ):
-        qa = replace(qa_config(shootout=shootout), lanes=lanes, timeout_minutes=5, gate=gate)
+        qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=5)
         qa = replace(qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name))
         self.run = Harness(tmp_path, qa)
         self.backend = _backend()
@@ -831,13 +831,14 @@ def test_a_new_journey_failing_at_head_and_base_wakes_the_builder(tmp_path: Path
     lab.base_outcome["qa-1"] = "failed"
     lab.run.post("r1", ready(HEAD_A), head=HEAD_A)
     lab.run.poll()
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
     [job] = lab.run.qa_jobs()
     assert (job["regression"], job["new"]) == ([], ["qa-1"])
     lab.tick(12)
     lab.run.post("q1", lab.only_comment())
-    lab.run.finish("codex", "v1")
-    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
-    lab.run.poll(3)
+    lab.run.poll(12)
 
     assert [row[1] for row in lab.lanes()] == ["head"]
     assert lab.run.rows("SELECT COUNT(*) FROM jobs WHERE action = 'qa-failed'") == [(1,)]
@@ -984,7 +985,7 @@ def _ready_thread(lab: Lab) -> str:
 
 
 def test_usage_limit_moves_job_to_second_runner(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
     _ready_thread(lab)
     lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
     lab.tick(3)
@@ -1027,17 +1028,12 @@ def test_shootout_arm_usage_limit_requeues_and_never_moves(tmp_path: Path) -> No
 
 
 def test_cancelled_run_leaves_no_open_lane(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=2)
+    lab = Lab(tmp_path, lanes=2, gate="block")
     _ready_thread(lab)
     lab.silent.update({(0, 1), (1, 1)})
     lab.tick(2)
     assert [row[3] for row in lab.lanes()] == ["running", "running"]
-    lab.run.finish("codex", "v1")
-    lab.run.post("v1", verdict(HEAD_A, "REVISE"))
-    lab.run.poll()
-    lab.run.finish("claude", "r2")
-    lab.run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
-    lab.run.poll()
+    _cancel_by_new_head(lab)
     lab.tick()
 
     assert lab.run.rows("SELECT COUNT(*) FROM qa_lanes WHERE state IN ('launching', 'running')") == [(0,)]
@@ -1169,7 +1165,7 @@ def test_a_run_that_errors_every_tick_stops_its_heartbeat(tmp_path: Path) -> Non
 
 
 def test_a_failed_fallback_requeues_and_restores_the_run_runner(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
     _ready_thread(lab)
     lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
     lab.fakes["cursor-cloud"].launch_errors.append(RunnerOutage("down"))
@@ -1271,16 +1267,12 @@ def test_a_runner_backoff_never_reads_factory_md(tmp_path: Path) -> None:
 
 
 def _cancel_by_new_head(lab: Lab) -> None:
-    lab.run.finish("codex", "v1")
-    lab.run.post("v1", verdict(HEAD_A, "REVISE"))
-    lab.run.poll()
-    lab.run.finish("claude", "r2")
     lab.run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
     lab.run.poll()
 
 
 def test_cancel_keeps_a_lane_open_until_its_stop_succeeds(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, gate="block")
     _ready_thread(lab)
     lab.silent.add((0, 1))
     lab.tick(2)
@@ -1298,7 +1290,7 @@ def test_cancel_keeps_a_lane_open_until_its_stop_succeeds(tmp_path: Path) -> Non
 
 
 def _cursor_lab(tmp_path: Path, api: CursorApiFake) -> Lab:
-    lab = Lab(tmp_path, lanes=2, runners=("cursor-cloud",))
+    lab = Lab(tmp_path, lanes=2, runners=("cursor-cloud",), gate="block")
     lab.fakes["cursor-cloud"] = CursorCloudRunner(
         CursorCloudConfig(api_base=api.base_url, work_root=tmp_path / "cursor-work"),
         environ={DEFAULT_KEY_ENV: "test-cursor-key"},
@@ -1340,7 +1332,7 @@ def test_cancel_closes_a_lane_whose_cursor_agent_is_gone(tmp_path: Path) -> None
 
 
 def test_cancel_stops_an_agent_launched_before_a_crash_saved_its_id(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, gate="block")
     _ready_thread(lab)
     fake = lab.fakes["claude-cloud"]
     launch = fake.launch
@@ -1862,7 +1854,7 @@ def run_objects(lab: Lab, run: str) -> list[str]:
 
 
 def test_ac2_an_abandoned_tickets_finished_run_leaves_the_bucket(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, gate="block")
     run = _ready_thread(lab)
     lab.silent.add((0, 1))
     lab.tick(2)
@@ -1883,7 +1875,7 @@ def test_ac2_an_abandoned_tickets_finished_run_leaves_the_bucket(tmp_path: Path)
 
 
 def test_ac2_a_run_is_swept_only_after_its_lanes_stop(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, gate="block")
     run = _ready_thread(lab)
     lab.silent.add((0, 1))
     lab.tick(2)
@@ -1909,7 +1901,7 @@ def test_ac2_a_run_is_swept_only_after_its_lanes_stop(tmp_path: Path) -> None:
 
 
 def test_ac2_a_slow_bucket_sweep_never_fails_a_new_qa_job(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, gate="block")
     for n in range(20):
         closed_run(lab, run_id=f"run-old-{n}", ticket=f"old-{n}", repo=REPO)
         ticket_state(lab, f"old-{n}", "merged")
@@ -2000,7 +1992,7 @@ def test_a_low_floor_project_on_the_same_root_keeps_the_other_paused(tmp_path: P
 
 
 def test_accepted_result_records_evidence_dir(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=2)
+    lab = Lab(tmp_path, lanes=2, gate="block")
     root = (tmp_path / "evidence").resolve()
     root.mkdir()
     (tmp_path / "linked").symlink_to(root, target_is_directory=True)
@@ -2016,7 +2008,7 @@ def test_accepted_result_records_evidence_dir(tmp_path: Path) -> None:
 
 
 def test_rejected_results_stay_in_reach_of_recycle(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, gate="block")
     run_id = _ready_thread(lab)
     lab.broken[(0, 1)] = lambda result: result.pop("commit")
     lab.broken[(0, 2)] = lambda result: result.update(commit=BASE)
@@ -2278,7 +2270,7 @@ def _wakes(lab: Lab) -> list[tuple]:
 
 
 def test_head_moved_posts_nothing_marks_stale_without_waking_grok(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=2)
+    lab = Lab(tmp_path, lanes=2, gate="block")
     run_id = _stale_run(lab)
 
     assert lab.posted == {}
@@ -2297,7 +2289,7 @@ def test_head_moved_posts_nothing_marks_stale_without_waking_grok(tmp_path: Path
 
 
 def test_head_moved_while_lanes_are_described_posts_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    lab = Lab(tmp_path, lanes=2)
+    lab = Lab(tmp_path, lanes=2, gate="block")
     run_id = _ready_thread(lab)
     runner = lab.fakes["claude-cloud"]
     describe = runner.describe
@@ -2315,7 +2307,7 @@ def test_head_moved_while_lanes_are_described_posts_nothing(tmp_path: Path, monk
 
 
 def test_head_moved_replay_queues_no_wake(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=2)
+    lab = Lab(tmp_path, lanes=2, gate="block")
     _stale_run(lab)
     with lab.run.queue.connect() as connection:
         connection.execute("UPDATE jobs SET state = 'running' WHERE action = 'qa'")

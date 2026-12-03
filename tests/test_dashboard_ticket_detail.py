@@ -3003,7 +3003,7 @@ def _two_qa_rounds(tmp_path: Path) -> tuple[Path, dict[int, str]]:
     from lib import exposure
     from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
 
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.finish("codex", "v1")

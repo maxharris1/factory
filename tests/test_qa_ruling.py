@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from lib.approver_commands import SlashQa, parse_slash_qa
+from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.orch_yml import Approvals
 from lib.queue import SQLiteJobQueue
 from lib.update_check import HeadDiff
@@ -32,7 +33,7 @@ def _reported_fail(run: Harness) -> None:
 
 
 def test_an_approvers_ruling_lands_on_the_reported_run(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     _reported_fail(run)
 
     run.post("m1", f"/qa wrong\n{REASON}")
@@ -44,7 +45,7 @@ def test_an_approvers_ruling_lands_on_the_reported_run(tmp_path: Path) -> None:
 
 
 def test_the_ruling_targets_the_current_heads_run_only(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     _reported_fail(run)
     run.finish("codex", "v1")
     run.post("v1", verdict(HEAD_A, "REVISE"))
@@ -67,7 +68,7 @@ def test_the_ruling_targets_the_current_heads_run_only(tmp_path: Path) -> None:
 
 
 def test_a_later_ruling_replaces_the_earlier_one(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     _reported_fail(run)
     run.post("m1", f"/qa wrong\n{REASON}")
     run.poll()
@@ -85,9 +86,14 @@ def test_a_later_ruling_replaces_the_earlier_one(tmp_path: Path) -> None:
 def _shootout_reported(run: Harness) -> None:
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    run.now[0] += STOPPED_POLL_SECONDS
     run.post("q1", qa_report(HEAD_A, "FAIL", body="[blocking] f-1 the saved draft is gone\n"))
     run.post("q2", qa_report(HEAD_A, "PASS", arm="shootout", runner="cursor-cloud"))
     run.poll()
+    run.now[0] += STOPPED_POLL_SECONDS
 
 
 def test_a_named_runner_rules_its_shootout_run_and_leaves_the_primary(tmp_path: Path) -> None:
@@ -117,7 +123,7 @@ def test_an_unknown_runner_rules_nothing(tmp_path: Path) -> None:
 
 
 def test_a_ruling_with_no_reported_run_rules_nothing(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
 
@@ -130,7 +136,7 @@ def test_a_ruling_with_no_reported_run_rules_nothing(tmp_path: Path) -> None:
 
 def test_a_head_that_needed_no_qa_has_no_run_to_rule(tmp_path: Path) -> None:
     outside = HeadDiff("p1", (("README.md", 3),))
-    run = Harness(tmp_path, qa_config(paths=("src/",)), qa_diff=lambda repo, base, since, head: outside)
+    run = Harness(tmp_path, qa_config(gate="block", paths=("src/",)), qa_diff=lambda repo, base, since, head: outside)
     run.post("r1", ready(HEAD_A), head=HEAD_A)
     run.poll()
     assert run.rows("SELECT state, reason, comment_id FROM qa_runs") == [("reported", "qa-not-required", None)]
@@ -153,7 +159,7 @@ def test_a_head_that_needed_no_qa_has_no_run_to_rule(tmp_path: Path) -> None:
 def test_a_ruling_from_outside_the_approvers_sets_nothing_and_queues_nothing(
     tmp_path: Path, author: str, approvers: frozenset[str]
 ) -> None:
-    run = Harness(tmp_path, qa_config(), approvals=Approvals(logins=approvers))
+    run = Harness(tmp_path, qa_config(gate="block"), approvals=Approvals(logins=approvers))
     _reported_fail(run)
     jobs_before = run.rows("SELECT id FROM jobs ORDER BY rowid")
 
@@ -166,7 +172,7 @@ def test_a_ruling_from_outside_the_approvers_sets_nothing_and_queues_nothing(
 
 
 def test_an_edited_ruling_is_refused_and_queues_nothing(tmp_path: Path) -> None:
-    run = Harness(tmp_path, qa_config())
+    run = Harness(tmp_path, qa_config(gate="block"))
     _reported_fail(run)
     jobs_before = run.rows("SELECT id FROM jobs ORDER BY rowid")
 
