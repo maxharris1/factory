@@ -25,7 +25,11 @@
 .mc-a-dv[data-state=absent] .mc-a-sq{background:transparent;border:1px solid var(--muted)}
 .mc-a-ro{flex:0 1 auto;max-width:100%;min-width:0}
 .mc-a-ro .chip{white-space:normal;overflow-wrap:anywhere}
-.mc-a-rules{margin:0;padding:0;list-style:none}
+.mc-a-alert{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:8px 0;border-top:1px solid var(--line);font:13px/1.5 var(--mono)}
+.mc-a-pair{overflow-wrap:anywhere}
+.mc-a-status{color:var(--warn)}
+.mc-a-alert a{color:var(--accent)}
+.mc-a-alerts,.mc-a-rules{margin:0;padding:0;list-style:none}
 .mc-a-rule{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:8px 0;border-top:1px solid var(--line);font:13px/1.5 var(--sans);color:var(--text-2)}
 .mc-a-rule:first-child{border-top:0}
 .mc-a-k{flex:0 0 118px;font:12px/1.5 var(--mono);color:var(--muted)}

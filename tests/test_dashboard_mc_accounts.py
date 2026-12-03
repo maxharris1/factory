@@ -52,7 +52,7 @@ def _page(snapshot: dict) -> str:
 def test_accounts_frame_has_the_machine_head_with_accounts_current(base: dict) -> None:
     html = _page(base)
     nav = re.search(r'<nav class="mc-m-sub" aria-label="Machine">(.*?)</nav>', html, flags=re.S).group(1)
-    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav) == [
+    assert re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+).*?</a>', nav) == [
         ("machine.html", "", "Health and devices"),
         ("accounts.html", ' aria-current="page"', "Accounts"),
         ("accounts.html#routing", "", "Routing"),
@@ -70,6 +70,69 @@ def test_the_accounts_count_reads_the_snapshot(base: dict) -> None:
     one = _text(_section(accounts.main(_with(base, accounts=[{"name": "a"}])), "mc-accounts"))
     two = _text(_section(accounts.main(_with(base, accounts=[{"name": "a"}, {"name": "b"}])), "mc-accounts"))
     assert one.startswith("Accounts1 account · ") and two.startswith("Accounts2 accounts · ")
+
+
+@pytest.fixture
+def accounts_needing_attention(base: dict) -> dict:
+    return _with(base, accounts=[
+        {"id": "claude-b", "harness": "claude", "signed_in_on": [
+            {"device": "mac", "status": "signed-out", "signin_supported": False,
+             "signin_href": "settings.html#signin=claude-b@mac", "token": "SYNTHETIC_TOKEN"},
+            {"device": "mac", "held": True, "signin_href": "SYNTHETIC_DUPLICATE"},
+            {"device": "pc", "held": True, "status": "ok", "signin_href": "settings.html#signin=claude-b@pc",
+             "hold_reason": "SYNTHETIC_DIAGNOSTIC", "fingerprint": "SYNTHETIC_FINGERPRINT"},
+            {"device": "healthy", "status": "ok"},
+        ]},
+        {"id": "codex-b", "harness": "codex", "signed_in_on": [
+            {"device": "pc", "status": "signed-out", "signin_href": "settings.html#signin=claude-b@pc"},
+            {"device": "<box>", "held": True, "signin_href": "settings.html#signin=codex-b@<box>"},
+            {"device": "runner", "held": True, "signin_href": "SYNTHETIC_ACTION"},
+            {"device": "laptop", "held": True},
+        ]},
+    ])
+
+
+def test_accounts_alert_rows_show_only_the_pair_status_and_valid_action(accounts_needing_attention: dict) -> None:
+    html = _page(accounts_needing_attention)
+    assert "SYNTHETIC_" not in html
+    panel = _section(html, "mc-accounts")
+    rows = re.findall(r"<li\b[^>]*>(.*?)</li>", panel)
+    assert [[unescape(text) for text in re.findall(r">([^<>]+)<", row)] for row in rows] == [
+        ["claude-b@mac", "signed-out", "Sign in"],
+        ["claude-b@pc", "held", "Sign in"],
+        ["codex-b@pc", "signed-out"],
+        ["codex-b@<box>", "held"],
+        ["codex-b@runner", "held"],
+        ["codex-b@laptop", "held"],
+    ]
+    assert re.findall(r'href="([^"]*)"', rows[0]) == ["settings.html#signin=claude-b@mac"]
+    assert re.findall(r'href="([^"]*)"', rows[1]) == ["settings.html#signin=claude-b@pc"]
+    assert all("<a " not in row for row in rows[2:])
+
+
+@needs_node
+def test_accounts_alert_poll_matches_server_through_recovery(tmp_path: Path, accounts_needing_attention: dict) -> None:
+    mixed = accounts_needing_attention
+    partial = _with(mixed, generated_at_epoch=mixed["generated_at_epoch"] + 2)
+    for account in partial["accounts"]:
+        for entry in account["signed_in_on"]:
+            if (account["id"], entry["device"]) != ("claude-b", "pc"):
+                entry.update(status="ok", held=False)
+    healthy = _with(partial, generated_at_epoch=partial["generated_at_epoch"] + 2)
+    for account in healthy["accounts"]:
+        for entry in account["signed_in_on"]:
+            entry.update(status="ok", held=False)
+
+    ids = ["mc-accounts"]
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(mixed)["app.js"], mixed, "accounts", ids,
+                      [["snap", ids], ["poll", partial], ["snap", ids], ["poll", healthy], ["snap", ids]])
+    panels = [step["snap"]["mc-accounts"] for step in out["steps"] if "snap" in step]
+    assert panels == [_inner(_page(snapshot), "mc-accounts") for snapshot in (mixed, partial, healthy)]
+    assert all("SYNTHETIC_" not in panel for panel in panels)
+    assert re.findall(r'<a\b[^>]* href="([^"]+)"', panels[1]) == ["settings.html#signin=claude-b@pc"]
+    assert panels[1].count("<li") == 1
+    assert _text(panels[2]) == "Accounts2 accounts · each one belongs on every device that runs its harness"
+    assert all(tag not in panels[2] for tag in ("<ul", "<li", "<a "))
 
 
 def _cand(harness: str, model: str | None, effort: str | None, configured: str | None = None, rank: int = 1) -> dict:
