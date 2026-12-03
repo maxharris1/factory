@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import functools
+import io
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -11,7 +16,9 @@ from pathlib import Path
 
 import pytest
 
+from lib import cli
 from lib.brief import render_brief
+from lib.commands import job_run as job_run_cmd
 from lib.factory_md import parse_factory_context
 from lib.handoff import format_header
 from lib.handoff_check import (
@@ -1439,3 +1446,607 @@ def test_resolve_expected_precedence_fallback_and_errors(tmp_path: Path) -> None
     with pytest.raises(ExpectedError) as exc_info:
         resolve_expected("missing-id", db=db_path, brief=tmp_path / "absent.md")
     assert "missing-id" in str(exc_info.value) and "absent.md" in str(exc_info.value)
+
+
+def _enqueue_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, action: str = "build",
+    detail: dict[str, object] | None = None,
+) -> tuple[Path, Job]:
+    for var in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF"):
+        monkeypatch.delenv(var, raising=False)
+    db_path = tmp_path / "orch.db"
+    raw = json.dumps(detail) if detail is not None else None
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", action, "claude", "101", 1800, detail=raw), dedupe_key=f"k-{action}"
+    )
+    return db_path, job
+
+
+def _run_check(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    rc = cli.main(["check-handoff", *argv])
+    out, err = capsys.readouterr()
+    return rc, out, err
+
+
+def test_check_handoff_valid_invalid_and_stdin_via_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2])})
+    good, bad = tmp_path / "good.md", tmp_path / "bad.md"
+    good.write_text(_handoff(READY_FIELDS, DIRECT_PROOF), encoding="utf-8")
+    bad_text = _handoff({**READY_FIELDS, "from": "codex-bot"}, DIRECT_PROOF.split("- ac-2")[0])
+    bad.write_text(bad_text, encoding="utf-8")
+
+    assert _run_check(["--job-id", job.id, "--file", str(good), "--db", str(db_path)], capsys) == (0, "ok\n", "")
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(bad), "--db", str(db_path)], capsys)
+    want = ["from=codex-bot is not claude-bot", "ready has no Proof entry for ac-2"]
+    assert rc == 1 and out == "" and err.splitlines() == want
+    assert err.splitlines() == body_problems(expected_for(job, "claude-bot"), bad_text)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_handoff(READY_FIELDS, DIRECT_PROOF)))
+    assert _run_check(["--job-id", job.id, "--file", "-", "--db", str(db_path)], capsys) == (0, "ok\n", "")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(bad_text))
+    rc, out, err = _run_check(["--job-id", job.id, "--file", "-", "--db", str(db_path)], capsys)
+    assert rc == 1 and out == "" and err.splitlines() == want
+
+
+def test_check_handoff_spilled_detail_and_readonly_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(
+        tmp_path, monkeypatch, action="plan", detail={"pr_number": 7, "evidence": {"instructions": {"plan_attempt": 2}}}
+    )
+    assert (tmp_path / "job-detail" / f"{job.id}.json").is_file()
+    r2, r1 = tmp_path / "r2.md", tmp_path / "r1.md"
+    r2.write_text(_handoff({**PLAN_FIELDS, "round": "2/2"}, "Estimate: 10\n"), encoding="utf-8")
+    r1.write_text(_handoff(PLAN_FIELDS, "Estimate: 10\n"), encoding="utf-8")
+    assert _run_check(["--job-id", job.id, "--file", str(r2), "--db", str(db_path)], capsys) == (0, "ok\n", "")
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(r1), "--db", str(db_path)], capsys)
+    assert rc == 1 and out == "" and err.splitlines() == ["round=1/2 is not 2/2"]
+    missing_db = tmp_path / "absent.db"
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(r2), "--db", str(missing_db)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ") and not missing_db.exists()
+
+
+def test_check_handoff_brief_env_defaults_and_source_precedence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, plan_job = _enqueue_job(tmp_path, monkeypatch, action="plan", detail={"pr_number": 7})
+    ready_job = replace(plan_job, request=replace(plan_job.request, action="build"))
+    brief, ready_f, plan_f = tmp_path / "brief.md", tmp_path / "ready.md", tmp_path / "plan.md"
+    brief.write_text(render_brief(ready_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"), encoding="utf-8")
+    ready_f.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    plan_f.write_text(_handoff(PLAN_FIELDS, "Estimate: 20\n"), encoding="utf-8")
+    missing_db = tmp_path / "missing.db"
+
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    assert _run_check(["--job-id", plan_job.id, "--file", str(ready_f), "--brief", str(brief)], capsys) == (0, "ok\n", "")
+
+    monkeypatch.delenv("ORCH_DB")
+    monkeypatch.setenv("ORCH_JOB_ID", plan_job.id)
+    monkeypatch.setenv("ORCH_JOB_BRIEF", str(brief))
+    assert _run_check(["--file", str(ready_f)], capsys) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_DB", str(missing_db))
+    assert _run_check(["--file", str(ready_f)], capsys) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    assert _run_check(["--file", str(plan_f)], capsys) == (0, "ok\n", "")
+
+    rc, out, err = _run_check(["--file", str(ready_f), "--db", str(missing_db)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ")
+
+    assert _run_check(["--file", str(ready_f), "--db", str(missing_db), "--brief", str(brief)], capsys) == (0, "ok\n", "")
+    rc, out, err = _run_check(["--job-id", "", "--file", str(ready_f)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ")
+
+
+def test_check_handoff_enforces_live_section_cutoff_with_injected_clock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:2])})
+    ready_live = tmp_path / "ready-live.md"
+    ready_live.write_text(_handoff(READY_FIELDS, DIRECT_PROOF + LIVE), encoding="utf-8")
+    argv = ["--job-id", job.id, "--file", str(ready_live), "--db", str(db_path)]
+
+    before = datetime.fromisoformat(BEFORE_CUTOFF).timestamp()
+    monkeypatch.setattr(cli, "check_handoff_command", functools.partial(job_run_cmd.check_handoff_command, clock=lambda: before))
+    assert _run_check(argv, capsys) == (0, "ok\n", "")
+
+    after = datetime.fromisoformat(AFTER_CUTOFF).timestamp()
+    monkeypatch.setattr(cli, "check_handoff_command", functools.partial(job_run_cmd.check_handoff_command, clock=lambda: after))
+    rc, out, err = _run_check(argv, capsys)
+    assert rc == 1 and out == "" and err.splitlines() == [f"ready {LIVE_REFUSAL}"]
+
+
+def test_check_handoff_exits_two_on_usage_metadata_and_read_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+    good, bad_utf8 = tmp_path / "good.md", tmp_path / "bad.bin"
+    good.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    bad_utf8.write_bytes(b"\xff\xfe")
+    cases = [
+        ("missing-file-flag", ["--job-id", job.id, "--db", str(db_path)], {}),
+        ("unknown-flag", ["--job-id", job.id, "--file", str(good), "--bogus"], {}),
+        ("missing-job-id", ["--file", str(good), "--db", str(db_path)], {}),
+        ("empty-job-id", ["--job-id", "  ", "--file", str(good), "--db", str(db_path)], {"ORCH_JOB_ID": job.id}),
+        ("empty-file", ["--job-id", job.id, "--file", "", "--db", str(db_path)], {}),
+        ("whitespace-file", ["--job-id", job.id, "--file", "   ", "--db", str(db_path)], {}),
+        ("empty-db", ["--job-id", job.id, "--file", str(good), "--db", ""], {"ORCH_DB": str(db_path)}),
+        ("empty-brief", ["--job-id", job.id, "--file", str(good), "--brief", "  "], {"ORCH_JOB_BRIEF": str(good)}),
+        ("no-source", ["--job-id", job.id, "--file", str(good)], {}),
+        ("unknown-job", ["--job-id", "no-such-job", "--file", str(good), "--db", str(db_path)], {}),
+        ("missing-handoff-file", ["--job-id", job.id, "--file", str(tmp_path / "missing.md"), "--db", str(db_path)], {}),
+        ("dir-as-file", ["--job-id", job.id, "--file", str(tmp_path), "--db", str(db_path)], {}),
+        ("non-utf8-file", ["--job-id", job.id, "--file", str(bad_utf8), "--db", str(db_path)], {}),
+    ]
+    for name, argv, extra_env in cases:
+        for var in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF"):
+            monkeypatch.delenv(var, raising=False)
+        for key, value in extra_env.items():
+            monkeypatch.setenv(key, value)
+        rc, out, err = _run_check(argv, capsys)
+        assert rc == 2 and out == "" and "orch check-handoff:" in err, name
+        if name not in ("missing-file-flag", "unknown-flag"):
+            assert len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
+
+
+def test_check_handoff_stdin_strict_utf8_and_stream_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    file_rc, file_out, file_err = _run_check(
+        ["--job-id", job.id, "--file", str(bad_utf8), "--db", str(db_path)], capsys
+    )
+    assert file_rc == 2 and file_out == "" and len(file_err.splitlines()) == 1
+    assert file_err.startswith("orch check-handoff: ")
+
+    argv = ["--job-id", job.id, "--file", "-", "--db", str(db_path)]
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="utf-8", errors="surrogateescape")
+    )
+    assert _run_check(argv, capsys) == (2, "", file_err)
+
+    valid_utf8 = _handoff(READY_FIELDS, "Done — ok.\n").encode("utf-8")
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(valid_utf8), encoding="ascii", errors="surrogateescape")
+    )
+    assert _run_check(argv, capsys) == (0, "ok\n", "")
+
+    closed = io.StringIO("closed")
+    closed.close()
+    for name, stream in [
+        ("lone-surrogates", io.StringIO("\udcff\udcfe")),
+        ("stdin-none", None),
+        ("closed-stringio", closed),
+    ]:
+        monkeypatch.setattr(sys, "stdin", stream)
+        rc, out, err = _run_check(argv, capsys)
+        assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
+
+
+def test_check_handoff_subprocess_non_utf8_stdin_matches_file(tmp_path: Path) -> None:
+    job = _job("build", detail={"pr_number": 7})
+    brief = tmp_path / "brief.md"
+    brief.write_text(
+        render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_md = tmp_path / "bad.md"
+    bad_md.write_bytes(b"\xff\xfe")
+
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF")}
+    env["PYTHONIOENCODING"] = "utf-8:surrogateescape"
+    orch = Path(__file__).resolve().parent.parent / "bin" / "orch"
+    base = [sys.executable, str(orch), "check-handoff", "--job-id", job.id, "--brief", str(brief)]
+
+    file_proc = subprocess.run([*base, "--file", str(bad_md)], capture_output=True, env=env, check=False)
+    stdin_proc = subprocess.run(
+        [*base, "--file", "-"], input=b"\xff\xfe", capture_output=True, env=env, check=False
+    )
+    for name, proc in [("file", file_proc), ("stdin", stdin_proc)]:
+        err = proc.stderr.decode("utf-8")
+        assert proc.returncode == 2 and proc.stdout == b"", name
+        assert len(err.splitlines()) == 1 and err.startswith("orch check-handoff: "), name
+        assert "utf-8" in err.lower(), name
+    assert stdin_proc.stderr == file_proc.stderr
+
+
+def test_check_handoff_resolves_metadata_before_stdin_and_documents_usage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, _ = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+
+    class _UnreadStdin:
+        @property
+        def buffer(self) -> object:
+            raise AssertionError("stdin must not be read when metadata resolution fails")
+
+        def read(self) -> str:
+            raise AssertionError("stdin must not be read when metadata resolution fails")
+
+    monkeypatch.setattr(sys, "stdin", _UnreadStdin())
+    rc, out, err = _run_check(["--job-id", "missing-job", "--file", "-", "--db", str(db_path)], capsys)
+    assert rc == 2 and out == "" and err.startswith("orch check-handoff: ")
+    assert job_run_cmd.check_handoff_command(["--unknown"]) == 2
+    capsys.readouterr()
+    assert "  check-handoff    validate a local handoff body against a job" in cli.USAGE
+    assert "check-handoff [--job-id ID] --file PATH|- [--db PATH] [--brief PATH]" in cli.USAGE
+    rc, out, err = _run_check(["--help"], capsys)
+    assert rc == 0 and "orch check-handoff" in out and "--file" in out and err == ""
+
+
+@pytest.mark.parametrize(
+    "brief",
+    [
+        _brief_doc(["- job id: job-42"], {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}}),
+        _brief_doc(["- job id: job-42"], {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": '{"risk": ["low"]}'}),
+        _brief_doc(["- job id: job-42"], {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": {"level": "low"}}}),
+        _brief_doc(["- job id: job-42"], '{"a":' * 10_000 + "1" + "}" * 10_000),
+        _brief_doc(
+            ["- job id: job-42"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": '{"a":' * 10_000 + "1" + "}" * 10_000},
+        ),
+    ],
+    ids=["risk-list-dict", "risk-list-json-str", "risk-dict", "deep-job-data-json", "deep-detail-json"],
+)
+def test_expected_from_brief_rejects_invalid_nested_metadata_and_deep_json(brief: str) -> None:
+    with pytest.raises(ExpectedError):
+        expected_from_brief(brief, "job-42")
+
+
+def test_expected_from_db_rejects_invalid_nested_detail_and_nul_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"risk": ["low"]})),
+        dedupe_key="k-bad-risk",
+    )
+    with pytest.raises(ExpectedError):
+        expected_from_db(db_path, job.id)
+    with pytest.raises(ExpectedError):
+        expected_from_db(Path("bad\x00db"), job.id)
+
+
+def test_resolve_expected_falls_back_from_invalid_db_metadata_and_nul_path(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    db_job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"risk": ["low"]})),
+        dedupe_key="k-bad-db-fallback",
+    )
+    clean_job = replace(db_job, request=replace(db_job.request, detail=json.dumps({"pr_number": 77})))
+    clean_brief = tmp_path / "clean.md"
+    clean_brief.write_text(
+        render_brief(clean_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    assert resolve_expected(db_job.id, db=db_path, brief=clean_brief).pr == 77
+    assert resolve_expected(db_job.id, db=Path("bad\x00db"), brief=clean_brief).pr == 77
+
+    bad_brief = tmp_path / "bad.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {db_job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ExpectedError) as exc_info:
+        resolve_expected(db_job.id, db=db_path, brief=bad_brief)
+    assert "db:" in str(exc_info.value) and "brief:" in str(exc_info.value)
+
+
+def test_check_handoff_invalid_nested_metadata_and_db_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"risk": ["low"]})
+    handoff = tmp_path / "ready.md"
+    handoff.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    clean_job = replace(job, request=replace(job.request, detail=json.dumps({"pr_number": 7})))
+    clean_brief = tmp_path / "clean-brief.md"
+    clean_brief.write_text(
+        render_brief(clean_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(handoff), "--brief", str(bad_brief)], capsys)
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: ")
+
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path)], capsys)
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: ")
+
+    assert _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(clean_brief)], capsys
+    ) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_JOB_ID", job.id)
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    monkeypatch.setenv("ORCH_JOB_BRIEF", str(clean_brief))
+    assert _run_check(["--file", str(handoff)], capsys) == (0, "ok\n", "")
+
+    rc, out, err = _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(bad_brief)], capsys
+    )
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1 and err.startswith("orch check-handoff: ")
+    assert "db:" in err and "brief:" in err
+
+
+def test_check_handoff_subprocess_invalid_nested_metadata_and_db_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"risk": ["low"]})),
+        dedupe_key="k-subproc-bad-risk",
+    )
+    handoff = tmp_path / "ready.md"
+    handoff.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    clean_job = replace(job, request=replace(job.request, detail=json.dumps({"pr_number": 7})))
+    clean_brief = tmp_path / "clean-brief.md"
+    clean_brief.write_text(
+        render_brief(clean_job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+
+    base_env = {k: v for k, v in os.environ.items() if k not in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF")}
+    orch = Path(__file__).resolve().parent.parent / "bin" / "orch"
+
+    def run_cli(argv: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**base_env, **(extra_env or {})}
+        return subprocess.run(
+            [sys.executable, str(orch), "check-handoff", *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    for name, argv in [
+        ("brief-only", ["--job-id", job.id, "--file", str(handoff), "--brief", str(bad_brief)]),
+        ("db-only", ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path)]),
+    ]:
+        proc = run_cli(argv)
+        assert proc.returncode == 2 and proc.stdout == "", name
+        assert len(proc.stderr.splitlines()) == 1 and proc.stderr.startswith("orch check-handoff: "), name
+        assert "Traceback" not in proc.stderr, name
+
+    flags_ok = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(clean_brief)])
+    assert flags_ok.returncode == 0 and flags_ok.stdout == "ok\n" and flags_ok.stderr == ""
+
+    env_ok = run_cli(
+        ["--file", str(handoff)],
+        {"ORCH_JOB_ID": job.id, "ORCH_DB": str(db_path), "ORCH_JOB_BRIEF": str(clean_brief)},
+    )
+    assert env_ok.returncode == 0 and env_ok.stdout == "ok\n" and env_ok.stderr == ""
+
+    both_bad = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(bad_brief)])
+    assert both_bad.returncode == 2 and both_bad.stdout == ""
+    assert len(both_bad.stderr.splitlines()) == 1 and both_bad.stderr.startswith("orch check-handoff: ")
+    assert "db:" in both_bad.stderr and "brief:" in both_bad.stderr and "Traceback" not in both_bad.stderr
+
+
+def _set_job_column(db_path: Path, job_id: str, column: str, value: object) -> tuple[str, object]:
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(f"UPDATE jobs SET {column} = ? WHERE id = ?", (value, job_id))
+        row = conn.execute(f"SELECT typeof({column}), {column} FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    return row[0], row[1]
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("timeout_seconds", float("inf")),
+        ("timeout_seconds", float("-inf")),
+        ("generation", float("inf")),
+        ("attempt", float("inf")),
+    ],
+    ids=["timeout-pos-inf", "timeout-neg-inf", "generation-inf", "attempt-inf"],
+)
+def test_expected_from_db_rejects_numeric_overflow_values(
+    tmp_path: Path, column: str, value: float
+) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"pr_number": 7})),
+        dedupe_key=f"k-{column}",
+    )
+    assert _set_job_column(db_path, job.id, column, value) == ("real", value)
+    with pytest.raises(ExpectedError):
+        expected_from_db(db_path, job.id)
+
+
+@pytest.mark.parametrize("value", [float("nan"), None], ids=["timeout-nan", "timeout-none"])
+def test_expected_from_db_rejects_numeric_overflow_nan_and_null(tmp_path: Path, value: object) -> None:
+    db_path = tmp_path / "nullable.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    dedupe_key TEXT,
+                    repo TEXT,
+                    ticket_id TEXT,
+                    action TEXT,
+                    recipient TEXT,
+                    source_comment_id TEXT,
+                    timeout_seconds INTEGER,
+                    generation INTEGER,
+                    attempt INTEGER,
+                    head TEXT,
+                    detail TEXT,
+                    state TEXT,
+                    created_at REAL,
+                    last_activity_at REAL,
+                    finished_at REAL,
+                    handoff_comment_id TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO jobs VALUES (
+                    'job-null', 'k-null', 'owner/repo', '7', 'build', 'claude', '101',
+                    ?, 1, 1, NULL, '{"pr_number": 7}', 'running', 100.0, 100.0, NULL, NULL
+                )
+                """,
+                (value,),
+            )
+    finally:
+        conn.close()
+    with pytest.raises(ExpectedError):
+        expected_from_db(db_path, "job-null")
+
+
+def test_resolve_expected_falls_back_from_db_numeric_overflow(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"pr_number": 7})),
+        dedupe_key="k-inf-fallback",
+    )
+    clean_brief = tmp_path / "brief.md"
+    clean_brief.write_text(
+        render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+    assert _set_job_column(db_path, job.id, "timeout_seconds", float("inf")) == ("real", float("inf"))
+
+    assert resolve_expected(job.id, db=db_path, brief=clean_brief) == expected_for(job, "claude-bot")
+
+    with pytest.raises(ExpectedError) as exc_info:
+        resolve_expected(job.id, db=db_path, brief=bad_brief)
+    assert "db:" in str(exc_info.value) and "brief:" in str(exc_info.value)
+
+
+def test_check_handoff_cli_db_numeric_overflow_and_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, job = _enqueue_job(tmp_path, monkeypatch, detail={"pr_number": 7})
+    handoff = tmp_path / "ready.md"
+    handoff.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    clean_brief = tmp_path / "brief.md"
+    clean_brief.write_text(
+        render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+    assert _set_job_column(db_path, job.id, "timeout_seconds", float("inf")) == ("real", float("inf"))
+
+    rc, out, err = _run_check(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path)], capsys)
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1
+    assert err.startswith("orch check-handoff: ") and "Traceback" not in err
+
+    assert _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(clean_brief)], capsys
+    ) == (0, "ok\n", "")
+
+    assert _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--brief", str(clean_brief)], capsys
+    ) == (0, "ok\n", "")
+
+    monkeypatch.setenv("ORCH_JOB_ID", job.id)
+    monkeypatch.setenv("ORCH_DB", str(db_path))
+    monkeypatch.setenv("ORCH_JOB_BRIEF", str(clean_brief))
+    assert _run_check(["--file", str(handoff)], capsys) == (0, "ok\n", "")
+
+    rc, out, err = _run_check(
+        ["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(bad_brief)], capsys
+    )
+    assert rc == 2 and out == "" and len(err.splitlines()) == 1
+    assert err.startswith("orch check-handoff: ") and "db:" in err and "brief:" in err and "Traceback" not in err
+
+
+def test_check_handoff_subprocess_db_numeric_overflow_and_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    job = SQLiteJobQueue(db_path, clock=lambda: 100.0).enqueue(
+        JobRequest("owner/repo", "7", "build", "claude", "101", 1800, detail=json.dumps({"pr_number": 7})),
+        dedupe_key="k-subproc-inf",
+    )
+    handoff = tmp_path / "ready.md"
+    handoff.write_text(_handoff(READY_FIELDS, "Done.\n"), encoding="utf-8")
+    clean_brief = tmp_path / "brief.md"
+    clean_brief.write_text(
+        render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory"),
+        encoding="utf-8",
+    )
+    bad_brief = tmp_path / "bad-brief.md"
+    bad_brief.write_text(
+        _brief_doc(
+            [f"- job id: {job.id}"],
+            {"repo": "owner/repo", "action": "build", "recipient": "claude", "detail": {"risk": ["low"]}},
+        ),
+        encoding="utf-8",
+    )
+    assert _set_job_column(db_path, job.id, "timeout_seconds", float("inf")) == ("real", float("inf"))
+
+    base_env = {k: v for k, v in os.environ.items() if k not in ("ORCH_JOB_ID", "ORCH_DB", "ORCH_JOB_BRIEF")}
+    orch = Path(__file__).resolve().parent.parent / "bin" / "orch"
+
+    def run_cli(argv: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**base_env, **(extra_env or {})}
+        return subprocess.run(
+            [sys.executable, str(orch), "check-handoff", *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    db_only = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path)])
+    assert db_only.returncode == 2 and db_only.stdout == ""
+    assert len(db_only.stderr.splitlines()) == 1 and db_only.stderr.startswith("orch check-handoff: ")
+    assert "Traceback" not in db_only.stderr
+
+    flags_ok = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(clean_brief)])
+    assert flags_ok.returncode == 0 and flags_ok.stdout == "ok\n" and flags_ok.stderr == ""
+
+    env_ok = run_cli(
+        ["--file", str(handoff)],
+        {"ORCH_JOB_ID": job.id, "ORCH_DB": str(db_path), "ORCH_JOB_BRIEF": str(clean_brief)},
+    )
+    assert env_ok.returncode == 0 and env_ok.stdout == "ok\n" and env_ok.stderr == ""
+
+    brief_control = run_cli(["--job-id", job.id, "--file", str(handoff), "--brief", str(clean_brief)])
+    assert brief_control.returncode == 0 and brief_control.stdout == "ok\n" and brief_control.stderr == ""
+
+    both_bad = run_cli(["--job-id", job.id, "--file", str(handoff), "--db", str(db_path), "--brief", str(bad_brief)])
+    assert both_bad.returncode == 2 and both_bad.stdout == ""
+    assert len(both_bad.stderr.splitlines()) == 1 and both_bad.stderr.startswith("orch check-handoff: ")
+    assert "db:" in both_bad.stderr and "brief:" in both_bad.stderr and "Traceback" not in both_bad.stderr

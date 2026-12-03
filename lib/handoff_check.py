@@ -59,6 +59,7 @@ MAX_BRIEF_BYTES = 1024 * 1024
 _MARKDOWN = MarkdownIt("commonmark")
 _CONTEXT_HEADING = "additional context from factory.md"
 _JOB_META_KEYS = frozenset({"job id", "bot", "action"})
+_METADATA_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, OverflowError)
 
 _COMMENT_ID = re.compile(r"^[1-9][0-9]{0,19}$")
 SERVER_ERROR = re.compile(r"HTTP 5\d\d")
@@ -136,6 +137,15 @@ def bot_for_job(job: Job) -> str:
     raise ExpectedError(f"job {job.id!r} has non-harness recipient {job.request.recipient!r}")
 
 
+def _expected_for_resolved(job: Job, bot: str, source: str) -> Expected:
+    try:
+        return expected_for(job, bot)
+    except ExpectedError:
+        raise
+    except _METADATA_ERRORS as exc:
+        raise ExpectedError(f"invalid metadata for job {job.id!r} in {source}: {exc}") from exc
+
+
 def expected_from_db(db_path: Path, job_id: str) -> Expected:
     """Load expected handoff metadata for job_id from orch.db without writing."""
     _require_job_id(job_id)
@@ -152,9 +162,9 @@ def expected_from_db(db_path: Path, job_id: str) -> Expected:
             job = job_from_row(row, conn)
     except ExpectedError:
         raise
-    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+    except (sqlite3.Error, OSError, *_METADATA_ERRORS) as exc:
         raise ExpectedError(f"cannot load job {job_id!r} from {db_path}: {exc}") from exc
-    return expected_for(job, bot_for_job(job))
+    return _expected_for_resolved(job, bot_for_job(job), str(db_path))
 
 
 def expected_from_brief(brief_text: str, job_id: str) -> Expected:
@@ -175,7 +185,10 @@ def expected_from_brief(brief_text: str, job_id: str) -> Expected:
     if raw_detail is None or isinstance(raw_detail, str):
         detail: str | None = raw_detail
     elif isinstance(raw_detail, dict):
-        detail = json.dumps(raw_detail)
+        try:
+            detail = json.dumps(raw_detail)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ExpectedError(f"brief ## Job data 'detail' cannot be serialized: {exc}") from exc
     else:
         raise ExpectedError("brief ## Job data 'detail' must be an object, string, or null")
     request = JobRequest(
@@ -194,7 +207,7 @@ def expected_from_brief(brief_text: str, job_id: str) -> Expected:
     bot = bot_for_job(job)
     if "bot" in meta and meta["bot"] != bot:
         raise ExpectedError(f"brief ## Job bot {meta['bot']!r} does not match {bot!r}")
-    return expected_for(job, bot)
+    return _expected_for_resolved(job, bot, "brief")
 
 
 def resolve_expected(job_id: str, *, db: Path | None = None, brief: Path | None = None) -> Expected:
@@ -226,9 +239,10 @@ def _require_job_id(job_id: str) -> None:
 def _resolve_file(path: Path, label: str) -> Path:
     try:
         real = path.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
+        is_file = real.is_file()
+    except (OSError, RuntimeError, ValueError) as exc:
         raise ExpectedError(f"{label} {path} is unavailable: {exc}") from exc
-    if not real.is_file():
+    if not is_file:
         raise ExpectedError(f"{label} {path} is not a file")
     return real
 
@@ -249,7 +263,10 @@ def _read_brief(path: Path) -> str:
 
 
 def _brief_sections(brief_text: str) -> tuple[list[Token], list[Token]]:
-    tokens = _MARKDOWN.parse(brief_text)
+    try:
+        tokens = _MARKDOWN.parse(brief_text)
+    except RecursionError as exc:
+        raise ExpectedError(f"brief markdown is too deeply nested: {exc}") from exc
     sections: dict[str, list[Token]] = {}
     active: tuple[str, int] | None = None
     for i, token in enumerate(tokens):
@@ -302,7 +319,7 @@ def _parse_job_data(tokens: list[Token]) -> dict[str, object]:
         raise ExpectedError(f"brief ## Job data must have exactly one fence, found {len(fences)}")
     try:
         payload = json.loads(fences[0].content)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ExpectedError(f"brief ## Job data fence is not valid JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise ExpectedError("brief ## Job data fence must be a JSON object")

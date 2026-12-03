@@ -220,6 +220,7 @@ from lib.commands.job_run import (
     _settle_box,
     _slot_value,
     _stdin_brief,
+    check_handoff_command,
 )
 
 # `orch job run` could not start a remote job (preflight or checkout failed,
@@ -231,6 +232,7 @@ usage: orch <command> [options]
 
 commands:
   check-config     validate orch.yml, machines.yml and factory.md
+  check-handoff    validate a local handoff body against a job
   install-skills   install the pinned pstack and router skills
   doctor           canary the pinned poteto-mode skill
   doctor-runtime   check PyYAML and the shared dispatcher database
@@ -276,6 +278,16 @@ check-config [--orch PATH] [--machines PATH] [--factory [owner/name=]PATH ...]
   qa enabled needs it, and that project needs a qa_storage entry.
   A disabled or placeholder device is named on stderr and never scheduled.
   An unknown model name warns on stderr and still exits 0.
+
+check-handoff [--job-id ID] --file PATH|- [--db PATH] [--brief PATH]
+  Validate a local handoff body (file or stdin with -) against a job before
+  posting to GitHub, running the same header, Estimate, live-section, approval
+  and ## Proof checks as orch job done. --job-id defaults to $ORCH_JOB_ID.
+  With neither --db nor --brief, prefers $ORCH_DB (opened read-only with
+  spilled job-detail/<id>.json support) and falls back to $ORCH_JOB_BRIEF;
+  passing --db or --brief alone uses only that source. Prints ok and exits 0
+  when valid, prints each defect to stderr and exits 1 when invalid, or exits
+  2 on usage, metadata or read errors.
 
 install-skills [--home PATH] [--project PATH] [--cloud] [--allow-unstable-checkout]
                [--remove-claude-extras]
@@ -786,6 +798,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if argv and argv[0] in ("-h", "--help") else 2
     if argv[0] == "check-config":
         return _call(_check_config, argv[1:])
+    if argv[0] == "check-handoff":
+        return _call(check_handoff_command, argv[1:])
     if argv[0] == "install-skills":
         return _call(_install_skills, argv[1:])
     if argv[0] == "doctor":
