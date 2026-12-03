@@ -52,16 +52,16 @@ CEILINGS: dict[str, int] = {
     "review": 16282,
     "review-before-ci": 18174,
     "review-evidence": 16286,
-    "review-followups": 18523,
+    "review-followups": 18527,
     "review-qa-block": 16748,
     "review-qa-report": 16529,
-    "review-rebased": 18570,
-    "review-round-2-evidence": 18232,
+    "review-rebased": 18558,
+    "review-round-2-evidence": 18684,
     "review-round-3": 18032,
-    "review-update": 17220,
-    "review-update-commits": 17744,
+    "review-update": 17446,
+    "review-update-commits": 17970,
     "review-user-impact": 17218,
-    "review-user-impact-round-2": 19623,
+    "review-user-impact-round-2": 19849,
 }
 
 DEVICES = ("box", "remote (mac)")

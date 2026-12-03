@@ -9,7 +9,7 @@ import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
 from lib.brief import render_brief
-from lib.brief.review import lead as review_lead
+from lib.brief.review import lead as review_lead, review_mode
 from lib.dispatcher import Comment
 from lib.evidence.findings import blocking_ids, findings_evidence
 from lib.factory_md import parse_factory_context, parse_factory_md
@@ -392,8 +392,8 @@ MODE_CASES = {
         lambda: task(brief_from(snapshots.FACTORY_MD.replace("review:\n", USER_IMPACT), "1/3")),
     ),
     "user-impact-fix-round": ("fix-check", REVIEW_TASKS["user-impact-fix-round-none"]),
-    "user-impact-merge-update": ("fix-check", REVIEW_TASKS["user-impact-merge-update-none"]),
-    "any-failure-merge-update": ("full", lambda: merge_update_task("none", block_on="any-failure")),
+    "user-impact-merge-update": ("update-check", REVIEW_TASKS["user-impact-merge-update-none"]),
+    "any-failure-merge-update": ("update-check", lambda: merge_update_task("none", block_on="any-failure")),
 }
 FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run."
 
@@ -402,7 +402,7 @@ FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run.
 def test_the_brief_names_one_mode_and_its_reason(case: str) -> None:
     mode, make = MODE_CASES[case]
     text = make()
-    named = re.findall(r"^Mode: `(fix-check|full)`\. (\S.*)$", text, re.MULTILINE)
+    named = re.findall(r"^Mode: `(update-check|fix-check|full)`\. (\S.*)$", text, re.MULTILINE)
     assert [found for found, _ in named] == [mode]
     assert len(named[0][1]) > len("Mode reason.")
     assert "verify-fix" not in text
@@ -415,11 +415,198 @@ def test_no_review_brief_says_verify_fix(round_text: str) -> None:
         assert "verify-fix" not in brief_from(md, round_text)
 
 
-@pytest.mark.parametrize("case", ["user-impact-fix-round", "user-impact-merge-update"])
-def test_a_fix_check_skips_interrogate_and_blast_radius(case: str) -> None:
-    text = MODE_CASES[case][1]()
+def test_a_fix_check_skips_interrogate_and_blast_radius() -> None:
+    text = MODE_CASES["user-impact-fix-round"][1]()
     assert "Do not run interrogate or blast-radius: the dispatcher picked `fix-check`." in text
     assert "blast-radius only when" not in text
+
+
+@pytest.mark.parametrize("case", ["user-impact-merge-update", "any-failure-merge-update"])
+def test_an_update_check_verifies_only_the_merge_and_omits_interrogate_and_blast_radius(case: str) -> None:
+    text = MODE_CASES[case][1]()
+    assert (
+        "Verify only how the merge resolved conflicts and whether previously met `ac-<n>` still hold. "
+        "In the verdict, say which checks did not run."
+    ) in text
+    assert "interrogate" not in text
+    assert "blast-radius" not in text
+    assert "Read the whole diff" not in text
+
+
+_UPDATE_FACT = {"last_reviewed_head": "a" * 40, "merge": "b" * 40, "commits": []}
+_REBASE_FACT = {"last_reviewed_head": "a" * 40, "reviewed_base": "e" * 40, "base": "f" * 40}
+_OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "round": 1},)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_mode"),
+    [
+        ({"round_number": 1, "update": _UPDATE_FACT}, "update-check"),
+        ({"round_number": 2, "update": _UPDATE_FACT, "block_on": "user-impact"}, "update-check"),
+        ({"round_number": 1, "update": _UPDATE_FACT, "rebase": {**_REBASE_FACT, "retarget": True}, "rebased": True}, "update-check"),
+        ({"round_number": 1, "rebased": True, "rebase": {**_REBASE_FACT, "retarget": True}}, "fix-check"),
+        ({"round_number": 2, "rebased": True, "rebase": {**_REBASE_FACT, "retarget": True}}, "fix-check"),
+        (
+            {
+                "round_number": 1,
+                "rebased": False,
+                "rebase": {**_REBASE_FACT, "retarget": True},
+                "block_on": "any-failure",
+                "prior_findings": (),
+            },
+            "fix-check",
+        ),
+        (
+            {
+                "round_number": 2,
+                "rebased": False,
+                "rebase": {**_REBASE_FACT, "retarget": True},
+                "block_on": "any-failure",
+                "prior_findings": (),
+            },
+            "fix-check",
+        ),
+        ({"round_number": 2, "rebase": _REBASE_FACT, "block_on": "user-impact", "prior_findings": _OPEN_FINDINGS}, "full"),
+        ({"round_number": 2, "rebased": True, "block_on": "any-failure", "prior_findings": _OPEN_FINDINGS}, "full"),
+        ({"round_number": 1, "block_on": "user-impact", "prior_findings": _OPEN_FINDINGS}, "full"),
+        ({"round_number": 2, "block_on": "user-impact", "prior_findings": ()}, "fix-check"),
+        ({"round_number": 2, "block_on": "any-failure", "prior_findings": _OPEN_FINDINGS}, "fix-check"),
+        ({"round_number": 2, "block_on": "any-failure", "prior_findings": ()}, "full"),
+    ],
+    ids=[
+        "round-1-update",
+        "round-2-update",
+        "update-beats-retarget",
+        "round-1-stack-retarget",
+        "round-2-stack-retarget",
+        "round-1-stack-retarget-without-rebase-source",
+        "round-2-stack-retarget-without-rebase-source",
+        "round-2-force-pushed-rebase",
+        "round-2-rebased-without-retarget",
+        "round-1-non-update",
+        "round-2-user-impact",
+        "round-2-any-failure-with-prior-findings",
+        "round-2-any-failure-without-prior-findings",
+    ],
+)
+def test_review_mode_precedence(overrides: dict[str, object], expected_mode: str) -> None:
+    facts: dict[str, object] = {
+        "round_number": 1,
+        "block_on": "any-failure",
+        "update": None,
+        "rebase": None,
+        "rebased": False,
+        "prior_findings": (),
+        **overrides,
+    }
+    mode, reason = review_mode(facts)
+    assert mode == expected_mode
+    assert reason
+
+
+@pytest.mark.parametrize(
+    ("block_on", "followup_from", "expected_tag", "absent_tag"),
+    [
+        ("user-impact", None, "`[follow-up]`", "`[minor]`"),
+        ("any-failure", 2, "`[follow-up]`", "`[minor]`"),
+        ("any-failure", None, "`[minor]`", "`[follow-up]`"),
+    ],
+    ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
+)
+def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
+    block_on: str, followup_from: int | None, expected_tag: str, absent_tag: str
+) -> None:
+    facts = {
+        "base": "dev",
+        "head": "d" * 40,
+        "pr": 42,
+        "verify": "none",
+        "verify_unavailable": False,
+        "round_number": 2,
+        "followup_from": followup_from,
+        "block_on": block_on,
+        "stop_on": "rounds",
+        "update": None,
+        "rebase": None,
+        "rebased": False,
+        "prior_findings": _OPEN_FINDINGS,
+        "size_flag": None,
+        "start_before_ci": False,
+        "no_ci_base": None,
+        "local_checks": (),
+        "qa_gate": None,
+        "qa_criteria": None,
+    }
+    lines = review_lead(facts).method
+    method = "\n".join(lines)
+    fix_step = next(line for line in lines if "Fix-check:" in line)
+    assert "Mode: `fix-check`." in method
+    assert f"A new finding in code the delta did not change is {expected_tag} unless it fails a criterion." in fix_step
+    assert absent_tag not in fix_step
+
+
+@pytest.mark.parametrize(
+    ("block_on", "followup_from", "expected_tag", "absent_tag"),
+    [
+        ("user-impact", None, "`[follow-up]`", "`[minor]`"),
+        ("any-failure", 2, "`[follow-up]`", "`[minor]`"),
+        ("any-failure", None, "`[minor]`", "`[follow-up]`"),
+    ],
+    ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
+)
+def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
+    block_on: str, followup_from: int | None, expected_tag: str, absent_tag: str
+) -> None:
+    facts = {
+        "base": "dev",
+        "head": "d" * 40,
+        "pr": 42,
+        "verify": "none",
+        "verify_unavailable": False,
+        "round_number": 2,
+        "followup_from": followup_from,
+        "block_on": block_on,
+        "stop_on": "rounds",
+        "update": None,
+        "rebase": _REBASE_FACT,
+        "rebased": False,
+        "prior_findings": _OPEN_FINDINGS,
+        "size_flag": None,
+        "start_before_ci": False,
+        "no_ci_base": None,
+        "local_checks": (),
+        "qa_gate": None,
+        "qa_criteria": None,
+        "stack": None,
+    }
+    lines = review_lead(facts).method
+    method = "\n".join(lines)
+    close_step = next(line for line in lines if "Close the earlier rounds first:" in line)
+    assert "Mode: `full`." in method
+    assert f"A new finding in code the delta did not change is {expected_tag} unless it fails a criterion." in close_step
+    assert absent_tag not in close_step
+
+
+def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_followup_filer() -> None:
+    action, recipient, attempt, head, extra = snapshots.CASES["review-rebased"]
+    job = snapshots._job(action, recipient, attempt, head, extra)
+    context, findings = parse_factory_context(snapshots.FACTORY_MD.replace("review:\n", USER_IMPACT))
+    assert context is not None, findings
+    rendered = render_brief(
+        job,
+        bot=f"{recipient}-bot",
+        context=context,
+        context_ref="dev",
+        factory_root=snapshots.BOX_FACTORY_ROOT,
+    )
+    assert "Mode: `full`." in rendered
+    assert "A new finding in code the delta did not change is `[follow-up]` unless it fails a criterion." in rendered
+    assert "[minor]" not in rendered
+    tag = re.search(r"A new finding in code the delta did not change is `(\[[^\]]+\])`", rendered)
+    assert tag is not None
+    assert followup_findings(f"1. {tag.group(1)} f-3. Rule: wrong links. See tests.") == (
+        "1. [follow-up] f-3. Rule: wrong links. See tests.",
+    )
 
 
 def test_a_fix_check_round_closes_findings_by_id_and_reruns_the_gates() -> None:
@@ -442,4 +629,14 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     text = " ".join(SKILL.read_text().split())
     assert "on every review" not in text
     assert "verify-fix" not in text
-    assert "`fix-check`" in text and "`full`" in text
+    assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
+
+
+def test_shipped_docs_describe_every_review_mode() -> None:
+    root = Path(__file__).resolve().parents[1]
+    handoff = " ".join((root / "docs/architecture/handoff-format.md").read_text().split())
+    config = " ".join((root / "docs/architecture/config.md").read_text().split())
+    assert "`update-check`" in handoff
+    assert "force-pushed" in handoff
+    assert "With `any-failure` or the key absent, nothing changes." not in handoff
+    assert "`any-failure` keeps today's review briefs and verdict handling byte for byte." not in config

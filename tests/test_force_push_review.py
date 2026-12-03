@@ -10,17 +10,26 @@ from pathlib import Path
 import pytest
 
 from lib.brief import render_brief
+from lib.brief.skills import pinned_paths
 from lib.factory_md import parse_factory_context
 from lib.queue import Job, _job as queue_job
 from lib.update_check import RebaseScope, UpdateClass, rebase_scope
 from tests.merge_queue_support import Board, sha
 from tests.regenerate_brief_snapshots import BOX_FACTORY_ROOT, FACTORY_MD
+from tests.test_dispatcher import ANSWERS, VERDICT
 from tests.test_hold_merge_queue import held_board
 from tests.test_rebase_scope import Repo
 
 OLD_BASE, NEW_BASE = sha(90), sha(91)
 REWRITE = UpdateClass(False, "not a merge of the approved head and base")
 CONTEXT = parse_factory_context(FACTORY_MD)[0]
+USER_IMPACT_CONTEXT = parse_factory_context(
+    FACTORY_MD.replace("review:\n", "review:\n  block_on: user-impact\n")
+)[0]
+REVIEWER_QUESTIONS = (
+    "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+    "Should the rewritten edge case keep returning 400?"
+)
 
 
 def brief(job: Job) -> str:
@@ -279,3 +288,185 @@ def test_ci_is_read_on_the_force_pushed_head_not_the_approved_one(tmp_path: Path
     board.poll()
     board.poll()
     assert board.actions.merges == [(True, sha(3))]
+
+
+def _force_pushed_round_2_board(tmp_path: Path) -> tuple[Board, object, Repo, str, str, Job]:
+    git = Repo(tmp_path / "git")
+    first = git.pr_commit("value = 1\n")
+    rewritten = git.pr_commit("value = 2\n")
+    board, _calls = board_with_rebases(tmp_path)
+    board.dispatcher.rebase_classifier = lambda _repo, _base, last, head: rebase_scope(
+        git.gitdir, last, head, "refs/heads/main"
+    )
+    pr = board.open("42", first)
+    board.go(pr, "go-42")
+    board.poll()
+    build_job = board.claim("claude")
+    ready_1 = board.ready(pr, first)
+    board.queue.finish(build_job.id, owner="claude", handoff_comment_id=ready_1)
+    board.poll()
+    review_1 = board.claim("codex")
+    revise_body = (
+        VERDICT.format(round="1/3", head=first, verdict="REVISE", risk="high")
+        + "1. [blocking] f-1. Rule: value must be 2. feature.py:1. Saw 1.\n"
+    )
+    board.post(pr, "revise-1", revise_body, "codex-login")
+    board.queue.finish(review_1.id, owner="codex", handoff_comment_id="revise-1")
+    board.poll()
+    fix_job = board.claim("claude")
+    pr.push(rewritten)
+    ready_2 = board.ready(pr, rewritten)
+    board.queue.finish(fix_job.id, owner="claude", handoff_comment_id=ready_2)
+    board.poll()
+    review_2 = board.claim("codex")
+    return board, pr, git, first, rewritten, review_2
+
+
+def _assert_full_force_push_brief(job: Job, base: str, first: str, rewritten: str) -> None:
+    for context in (CONTEXT, USER_IMPACT_CONTEXT):
+        text = render_brief(job, bot="codex-bot", context=context, factory_root=BOX_FACTORY_ROOT)
+        assert "Mode: `full`." in text
+        assert f"git range-diff {base}..{first} {base}..{rewritten}" in text
+        named = pinned_paths(text) or ()
+        assert any(path.endswith("/skills/interrogate/SKILL.md") for path in named)
+        assert any(path.endswith("/skills/blast-radius/SKILL.md") for path in named)
+
+
+@pytest.mark.job_bound
+def test_resumed_review_after_questions_retains_full_scope_and_skills(tmp_path: Path) -> None:
+    board, pr, git, first, rewritten, review_2 = _force_pushed_round_2_board(tmp_path)
+    _assert_full_force_push_brief(review_2, git.base, first, rewritten)
+
+    board.post(pr, "q-review-2", REVIEWER_QUESTIONS, "codex-login")
+    board.queue.finish(review_2.id, owner="codex", handoff_comment_id="q-review-2")
+    board.poll()
+    assert board.outcome("q-review-2") == "waiting-max"
+
+    board.post(pr, "a-review-2", ANSWERS, "grok-login")
+    board.poll()
+    assert board.outcome("a-review-2") == "resumed-review"
+
+    resumed = board.claim("codex")
+    detail = json.loads(resumed.request.detail)
+    assert (detail["head"], detail["round"]) == (rewritten, "2/3")
+    assert detail["rebase"] == {
+        "last_reviewed_head": first,
+        "reviewed_base": git.base,
+        "base": git.base,
+    }
+    _assert_full_force_push_brief(resumed, git.base, first, rewritten)
+
+
+@pytest.mark.job_bound
+def test_resumed_review_after_blocked_retains_full_scope_and_skills(tmp_path: Path) -> None:
+    board, pr, git, first, rewritten, review_2 = _force_pushed_round_2_board(tmp_path)
+    board.post(
+        pr,
+        "blocked-2",
+        VERDICT.format(round="2/3", head=rewritten, verdict="BLOCKED", risk="high")
+        + "Cannot reach staging dependency.\n",
+        "codex-login",
+    )
+    board.queue.finish(review_2.id, owner="codex", handoff_comment_id="blocked-2")
+    board.poll()
+    assert board.outcome("blocked-2") == "blocked-review"
+
+    board.go(pr, "go-unblock", author="grok-login")
+    board.dispatcher.process(board.snapshot(pr))
+    assert board.outcome("go-unblock") == "queued-blocked-review"
+
+    resumed = board.claim("codex")
+    detail = json.loads(resumed.request.detail)
+    assert (detail["head"], detail["round"]) == (rewritten, "2/3")
+    assert detail["rebase"] == {
+        "last_reviewed_head": first,
+        "reviewed_base": git.base,
+        "base": git.base,
+    }
+    _assert_full_force_push_brief(resumed, git.base, first, rewritten)
+
+
+@pytest.mark.job_bound
+def test_overruled_review_at_force_pushed_head_retains_full_scope_and_skills(tmp_path: Path) -> None:
+    board, pr, git, first, rewritten, review_2 = _force_pushed_round_2_board(tmp_path)
+    repeat_body = (
+        f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round=2/3 head={rewritten} "
+        "ac=unmet verdict=REVISE risk=high repeat=f-1 -->\n"
+        "1. [blocking] f-1. Rule: value must be 2. feature.py:1. Still 1.\n"
+    )
+    board.post(pr, "repeat-2", repeat_body, "codex-login")
+    board.queue.finish(review_2.id, owner="codex", handoff_comment_id="repeat-2")
+    board.poll()
+    assert board.outcome("repeat-2") == "waiting-max-repeat"
+
+    board.post(
+        pr,
+        "go-overrule",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator state=building -->\n"
+        "Overrule the finding: f-1. Accepted.\n",
+        "grok-login",
+    )
+    board.poll()
+    assert board.outcome("go-overrule") == "overruled-finding"
+
+    resumed = board.claim("codex")
+    detail = json.loads(resumed.request.detail)
+    assert (detail["head"], detail["round"]) == (rewritten, "2/3")
+    assert detail.get("source") is None
+    assert detail["rebase"] == {
+        "last_reviewed_head": first,
+        "reviewed_base": git.base,
+        "base": git.base,
+    }
+    _assert_full_force_push_brief(resumed, git.base, first, rewritten)
+
+
+@pytest.mark.job_bound
+def test_resumed_rebase_only_review_after_questions_retains_source_and_scope(tmp_path: Path) -> None:
+    git = Repo(tmp_path / "git")
+    first = git.pr_commit("value = 1\n")
+    rebased = git.pr_commit("value = 2\n")
+    board, _calls = board_with_rebases(tmp_path)
+    board.dispatcher.rebase_classifier = lambda _repo, _base, last, head: rebase_scope(
+        git.gitdir, last, head, "refs/heads/main"
+    )
+    pr = board.open("42", first)
+    board.go(pr, "go-42")
+    board.poll()
+    build_job = board.claim("claude")
+    ready_1 = board.ready(pr, first)
+    board.queue.finish(build_job.id, owner="claude", handoff_comment_id=ready_1)
+    board.poll()
+    review_1 = board.claim("codex")
+    board.queue.finish(review_1.id, owner="codex", handoff_comment_id=board.revise(pr, "1/3"))
+    board.poll()
+    board.finish("claude")
+
+    board.post(pr, "rebase-42", "<!-- orch:v1 kind=rebase from=grok-bot role=orchestrator -->\nRebase.\n", "grok-login")
+    board.poll()
+    assert board.outcome("rebase-42") == "queued-rebase"
+    rebase_fix = board.claim("claude")
+    pr.push(rebased)
+    ready_2 = board.ready(pr, rebased)
+    board.queue.finish(rebase_fix.id, owner="claude", handoff_comment_id=ready_2)
+    board.poll()
+
+    review_2 = board.claim("codex")
+    assert json.loads(review_2.request.detail)["source"] == "rebase"
+
+    board.post(pr, "q-rebase-review", REVIEWER_QUESTIONS, "codex-login")
+    board.queue.finish(review_2.id, owner="codex", handoff_comment_id="q-rebase-review")
+    board.poll()
+    board.post(pr, "a-rebase-review", ANSWERS, "grok-login")
+    board.poll()
+    assert board.outcome("a-rebase-review") == "resumed-review"
+
+    resumed = board.claim("codex")
+    detail = json.loads(resumed.request.detail)
+    assert detail["source"] == "rebase"
+    assert detail["rebase"] == {
+        "last_reviewed_head": first,
+        "reviewed_base": git.base,
+        "base": git.base,
+    }
+    _assert_full_force_push_brief(resumed, git.base, first, rebased)

@@ -183,5 +183,12 @@ def test_a_later_user_impact_round_never_orders_the_full_pass(update: dict | Non
     assert lead.goal.startswith(f"Review PR #42 at {'d' * 40} ")
     text = "\n".join(lead.method)
     assert not [phrase for phrase in UNCONDITIONAL_PASS if phrase in text]
-    assert "Do not run interrogate or blast-radius: the dispatcher picked `fix-check`." in text
     assert "blast-radius only when" not in text
+    if update is None:
+        assert "Mode: `fix-check`." in text
+        assert "Do not run interrogate or blast-radius: the dispatcher picked `fix-check`." in text
+    else:
+        assert "Mode: `update-check`." in text
+        assert "Verify only how the merge resolved conflicts and whether previously met `ac-<n>` still hold." in text
+        assert "blast-radius" not in text
+        assert "interrogate" not in text

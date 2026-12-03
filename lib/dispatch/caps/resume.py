@@ -64,6 +64,10 @@ class ResumeMixin:
                     """,
                     (*key, comment.id),
                 )
+                prior = self._resumed_step_detail(connection, ticket, comment, "review", verdict.id)
+                update, review_rebase, _ = self._review_scope(
+                    prior, ticket.current_head, keep_source=False
+                )
                 self._enqueue_step(
                     connection,
                     ticket,
@@ -83,6 +87,8 @@ class ResumeMixin:
                             head=ticket.current_head,
                             round_number=round_number,
                             instruction="\n".join([_comment_link(verdict), _comment_link(comment)]),
+                            update=update,
+                            rebase=review_rebase,
                             connection=connection,
                         ),
                     ),
@@ -459,6 +465,14 @@ class ResumeMixin:
                 for item in ticket.comments
                 if blocking is not None and item.id == blocking["comment_id"]
             ]
+            prior_detail = self._resumed_step_detail(
+                connection,
+                ticket,
+                comment,
+                "review",
+                str(blocking["comment_id"]) if blocking is not None else None,
+            )
+            update, review_rebase, source = self._review_scope(prior_detail, ticket.current_head)
             self._enqueue_step(
                 connection,
                 ticket,
@@ -478,6 +492,10 @@ class ResumeMixin:
                         head=ticket.current_head,
                         round_number=int(row["review_round"]) + 1,
                         instruction="\n".join([*links, _comment_link(comment)]),
+                        update=update,
+                        rebase=review_rebase,
+                        source=source,
+                        connection=connection,
                     ),
                 ),
                 dedupe_key=f"t1:{scope}:review:{comment.id}",

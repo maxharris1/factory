@@ -84,3 +84,83 @@ def test_a_commit_the_clone_does_not_hold_raises(repo: Repo):
 
     with pytest.raises(ValueError):
         rebase_scope(repo.gitdir, "f" * 40, head, "refs/heads/main")
+
+
+@pytest.mark.parametrize(
+    ("detail", "head", "expected"),
+    [
+        (
+            {
+                "head": "c" * 40,
+                "rebase": {"last_reviewed_head": "a" * 40, "reviewed_base": "b" * 40, "base": "d" * 40},
+            },
+            "c" * 40,
+            RebaseScope("a" * 40, "b" * 40, "d" * 40),
+        ),
+        (
+            {
+                "head": "c" * 40,
+                "rebase": {
+                    "last_reviewed_head": "a" * 40,
+                    "reviewed_base": "b" * 40,
+                    "base": "d" * 40,
+                    "overlap": [],
+                    "retarget": True,
+                },
+            },
+            "c" * 40,
+            RebaseScope("a" * 40, "b" * 40, "d" * 40, overlap=(), retarget=True),
+        ),
+        (
+            {
+                "head": "c" * 40,
+                "rebase": {
+                    "last_reviewed_head": "a" * 40,
+                    "reviewed_base": "b" * 40,
+                    "base": "d" * 40,
+                    "overlap": ["a.py"],
+                    "retarget": True,
+                },
+            },
+            "c" * 40,
+            RebaseScope("a" * 40, "b" * 40, "d" * 40, overlap=("a.py",), retarget=True),
+        ),
+        (
+            {
+                "head": "c" * 40,
+                "rebase": {"last_reviewed_head": "a" * 40, "reviewed_base": "b" * 40, "base": "d" * 40},
+            },
+            "e" * 40,
+            None,
+        ),
+        (
+            {
+                "head": None,
+                "rebase": {"last_reviewed_head": "a" * 40, "reviewed_base": "b" * 40, "base": "d" * 40},
+            },
+            None,
+            None,
+        ),
+        (
+            {
+                "kind": "rebase",
+                "head": "c" * 40,
+                "rebase": {"last_reviewed_head": "a" * 40, "reviewed_base": "b" * 40, "base": "d" * 40},
+            },
+            "c" * 40,
+            None,
+        ),
+    ],
+    ids=[
+        "plain-force-push",
+        "retarget-empty-overlap",
+        "retarget-with-overlap",
+        "wrong-head",
+        "none-head",
+        "rebase-fix-detail",
+    ],
+)
+def test_rebase_scope_from_detail(
+    detail: dict[str, object], head: str | None, expected: RebaseScope | None
+) -> None:
+    assert RebaseScope.from_detail(detail, head) == expected
