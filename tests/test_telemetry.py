@@ -2012,6 +2012,7 @@ def _succeeded(event: dict) -> dict:
         (_agy_tool_step("view_file_outline", {"AbsolutePath": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), []),
         (_agy_tool_step("write_to_file", {"TargetFile": f"{SKILLS}/pstack/skills/arena/SKILL.md"}), []),
         (_agy_tool_step("run_command", {"CommandLine": f"cat {SKILLS}/pstack/skills/arena/SKILL.md"}), ["pstack/skills/arena/SKILL.md"]),
+        (_agy_tool_step("run_command", {"CommandLine": f"echo '# Arena' && cat {SKILLS}/pstack/skills/arena/SKILL.md"}), ["pstack/skills/arena/SKILL.md"]),
         (_agy_tool_step("run_command", {"CommandLine": f"sed -n 1,9p {SKILLS}/pstack/skills/unslop/SKILL.md"}), ["pstack/skills/unslop/SKILL.md"]),
         (_agy_tool_step("run_command", {"CommandLine": f"grep -n x {SKILLS}/pstack/skills/arena/SKILL.md"}), []),
     ],
@@ -2021,7 +2022,7 @@ def _succeeded(event: dict) -> dict:
         "codex-multi-line", "codex-glob",
         "gemini-read-file-path", "gemini-default-api-read-file", "gemini-view-file-absolute-path", "gemini-view-file-path",
         "gemini-outside-root", "gemini-not-locked", "gemini-view-file-outline", "gemini-write-to-file",
-        "gemini-run-command-cat", "gemini-run-command-sed", "gemini-run-command-grep",
+        "gemini-run-command-cat", "gemini-run-command-quoted-hash-and-cat", "gemini-run-command-sed", "gemini-run-command-grep",
     ],
 )
 def test_only_reads_of_locked_files_under_the_skills_tree_count(event: dict, expected: list[str]) -> None:
@@ -2031,6 +2032,7 @@ def test_only_reads_of_locked_files_under_the_skills_tree_count(event: dict, exp
 
 
 ARENA = f"{SKILLS}/pstack/skills/arena/SKILL.md"
+UNSLOP = f"{SKILLS}/pstack/skills/unslop/SKILL.md"
 
 
 @pytest.mark.parametrize(
@@ -2160,6 +2162,86 @@ ARENA = f"{SKILLS}/pstack/skills/arena/SKILL.md"
             ],
             ["pstack/skills/arena/SKILL.md"],
         ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, state="DENIED", output="User denied execution."),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}; pytest"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}; pytest"}, state="DENIED", output="User denied execution."),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, error={"message": "denied"}, output="User denied execution."),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, is_error=True, output="User denied execution."),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, isError=True, output="User denied execution."),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done("run_command", {"CommandLine": f"cat {ARENA}"}, exit_code=1, output="Permission denied"),
+            ],
+            [],
+        ),
+        (
+            "gemini",
+            [
+                _agy_tool_step("run_command", {"CommandLine": f"cat {ARENA}"}),
+                _agy_tool_done(
+                    "run_command",
+                    {"CommandLine": f"cat {ARENA}"},
+                    output=(
+                        "The tool's output was truncated (12000 chars).\n\n"
+                        "Here is a preview of the first 200 chars:\n"
+                        "Created At: 2026-12-02T00:00:00Z\nCompleted At: 2026-12-02T00:00:01Z\n"
+                        "Command exited with code 1.\n\nNo output from the command.\n"
+                    ),
+                ),
+            ],
+            [],
+        ),
+        (
+            "claude",
+            [_use("t1", "Bash", {"command": f"cat {ARENA}"}), _result("t1", "User rejected tool use.", error=True)],
+            [],
+        ),
+        (
+            "claude",
+            [_use("t1", "Bash", {"command": f"cat {ARENA} && cat {UNSLOP}"}), _result("t1", "User rejected tool use.", error=True)],
+            [],
+        ),
+        (
+            "claude",
+            [_use("t1", "Bash", {"command": f"cat {ARENA}; cat {UNSLOP}"}), _result("t1", "User rejected tool use.", error=True)],
+            [],
+        ),
     ],
     ids=[
         "claude-no-result", "claude-skill-refused", "claude-read-failed", "claude-read-error-unnamed",
@@ -2169,6 +2251,11 @@ ARENA = f"{SKILLS}/pstack/skills/arena/SKILL.md"
         "gemini-denied-command-no-output", "gemini-command-exit-code-1", "gemini-command-camel-exitCode-1",
         "gemini-command-bool-exit-code-ignored", "gemini-wrapper-exit-1-no-output",
         "gemini-wrapper-exit-1-partial-cat", "gemini-wrapper-exit-0-body-contains-exit-1",
+        "gemini-denied-command-with-output", "gemini-denied-multi-step-with-output",
+        "gemini-done-error-with-denial-output", "gemini-done-is-error-with-denial-output",
+        "gemini-done-isError-with-denial-output", "gemini-exit-1-unrelated-output",
+        "gemini-truncated-wrapper-exit-1-no-output",
+        "claude-bash-rejected-single", "claude-bash-rejected-and-chain", "claude-bash-rejected-semicolon-chain",
     ],
 )
 def test_a_skill_file_counts_as_read_unless_its_call_failed_on_it(
@@ -2176,6 +2263,40 @@ def test_a_skill_file_counts_as_read_unless_its_call_failed_on_it(
 ) -> None:
     summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(SKILLS, LOCKED)), *events)
     assert json.loads(summary.row()["skill_reads"]) == expected
+
+
+def test_gemini_denied_run_command_marks_step_error_and_records_no_skill_reads() -> None:
+    for command in (f"cat {ARENA}", f"cat {ARENA}; pytest"):
+        summary = _feed(
+            Summary("gemini", Scrubber({}), skills=SkillReads(SKILLS, LOCKED)),
+            _agy_tool_step("run_command", {"CommandLine": command}),
+            _agy_tool_done("run_command", {"CommandLine": command}, state="DENIED", output="User denied execution."),
+        )
+        assert [step["status"] for step in summary.steps] == ["error"]
+        assert json.loads(summary.row()["skill_reads"]) == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "gemini"])
+def test_relative_partial_read_after_valid_cd_keeps_printed_skill(tmp_path: Path, harness: str) -> None:
+    root = tmp_path / "skills"
+    router = root / "factory" / "factory-builder" / "SKILL.md"
+    router.parent.mkdir(parents=True)
+    router.write_text("# Factory builder\n", encoding="utf-8")
+    command = f"cd {shlex.quote(str(root))} && cat factory/factory-builder/SKILL.md factory/missing.md"
+    run = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert run.returncode == 1 and run.stdout == router.read_text(encoding="utf-8")
+    if harness == "claude":
+        events = [_use("t1", "Bash", {"command": command}), _result("t1", run.stdout + run.stderr, error=True)]
+    elif harness == "gemini":
+        wrapped = f"Command exited with code {run.returncode}.\n\nCommand output:\n{run.stdout}{run.stderr}"
+        events = [
+            _agy_tool_step("run_command", {"CommandLine": command}),
+            _agy_tool_done("run_command", {"CommandLine": command}, output=wrapped),
+        ]
+    else:
+        events = [_exec(command), _exec_done(run.returncode, run.stdout + run.stderr)]
+    summary = _feed(Summary(harness, Scrubber({}), skills=SkillReads(str(root), LOCKED)), *events)
+    assert json.loads(summary.row()["skill_reads"]) == ["factory/factory-builder/SKILL.md"]
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex", "gemini"])
@@ -2205,9 +2326,14 @@ def test_a_shell_read_that_fails_on_a_later_operand_keeps_the_file_it_printed(tm
 
 
 BSD_SED = """sed() {
-    local args=() arg
-    for arg; do
-        case $arg in -l) ;; -nl) args+=(-n) ;; *) args+=("$arg") ;; esac
+    local args=()
+    while (($#)); do
+        case $1 in
+            -l) [[ ${2:-} =~ ^[0-9]+$ ]] && shift ;;
+            -nl) args+=(-n) ;;
+            *) args+=("$1") ;;
+        esac
+        shift
     done
     command sed "${args[@]}"
 }
@@ -2239,6 +2365,25 @@ BSD_SED = """sed() {
         ('bash -c "cat {missing}\n" && cat {skill}; cat {missing}', 1, []),
         ('bash -c "cat {missing}; # note" && cat {skill}; cat {missing}', 1, []),
         ("{{ cat {missing}; }} && cat {skill}; cat {missing}", 1, []),
+        ("cd /nonexistent-directory && cat {skill}", 1, []),
+        ("cd -P /nonexistent-directory && cat {skill}", 1, []),
+        ('bash -c "cd /nonexistent-directory && cat {skill}"', 1, []),
+        ('sh -c "cd /nonexistent-directory && cat {skill}"', 2, []),
+        ("cd /nonexistent-directory && cat {skill}; cat {missing}", 1, []),
+        ("ls /nonexistent-dir && cat {skill}; cat {missing}", 1, []),
+        ("nonexistent_cmd_xyz && cat {skill}", 127, []),
+        ("nonexistent_cmd_xyz && cat {skill}; cat {missing}", 1, []),
+        ("echo hi; test -f {missing} && cat {skill}", 1, []),
+        ("echo hi; test -f {missing} && cat {skill} && cat {other}", 1, []),
+        ("false && cat {skill}; cat {missing}", 1, []),
+        ("true || cat {skill}; cat {missing}", 1, []),
+        ("cat --bogus-flag {skill}", 1, []),
+        ("cat --bogus-flag {skill}; cat {missing}", 1, []),
+        ("cat {skill} < {missing}", 1, []),
+        ("cat {skill} < {missing}; cat {missing}", 1, []),
+        ("cat {skill} && (", 2, []),
+        ("cat {skill}; cat --bogus-flag {missing}", 1, ["factory/factory-builder/SKILL.md"]),
+        ("cat {skill} && cd /nonexistent-directory", 1, ["factory/factory-builder/SKILL.md"]),
     ],
     ids=[
         "and-after-failure", "and-before-failure", "semicolon", "or-after-failure", "option-value-in-output",
@@ -2247,6 +2392,14 @@ BSD_SED = """sed() {
         "and-after-recovered-shell", "and-after-shell-recovered-by-semicolon", "and-after-failed-shell",
         "and-after-failed-shell-ending-in-semicolon", "and-after-failed-shell-ending-in-newline",
         "and-after-failed-shell-ending-in-comment", "and-after-failed-brace-group",
+        "and-after-failed-cd", "and-after-failed-cd-flag", "bash-c-failed-cd", "sh-c-failed-cd",
+        "and-after-failed-cd-then-missing", "and-after-failed-ls-then-missing",
+        "and-after-missing-cmd", "and-after-missing-cmd-then-missing",
+        "echo-then-failed-test-and-cat", "echo-then-failed-test-and-two-cats",
+        "false-and-cat-then-missing", "true-or-cat-then-missing",
+        "cat-bogus-flag", "cat-bogus-flag-then-missing",
+        "cat-failed-stdin-redirect", "cat-failed-stdin-redirect-then-missing",
+        "syntax-error-before-execution", "good-cat-then-bogus-flag-cat", "good-cat-then-failed-cd",
     ],
 )
 def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
@@ -2256,10 +2409,16 @@ def test_a_shell_read_counts_only_if_its_place_in_the_chain_ran(
     router = root / "factory" / "factory-builder" / "SKILL.md"
     router.parent.mkdir(parents=True)
     router.write_text("# Factory builder\n", encoding="utf-8")
+    other = root / "pstack" / "skills" / "arena" / "SKILL.md"
+    other.parent.mkdir(parents=True)
+    other.write_text("# Arena\n", encoding="utf-8")
     guide = tmp_path / "guide.md"
     guide.write_text("# Guide\n1. Read\n3. Run 3p\n", encoding="utf-8")
     command = script.format(
-        skill=shlex.quote(str(router)), missing=shlex.quote(str(tmp_path / "missing.md")), guide=shlex.quote(str(guide))
+        skill=shlex.quote(str(router)),
+        other=shlex.quote(str(other)),
+        missing=shlex.quote(str(tmp_path / "missing.md")),
+        guide=shlex.quote(str(guide)),
     )
     run = subprocess.run(["bash", "-c", BSD_SED + command], capture_output=True, text=True, check=False)
     assert run.returncode == returncode

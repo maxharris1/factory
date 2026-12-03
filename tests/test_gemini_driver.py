@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -441,6 +442,101 @@ def test_an_agy_session_persists_pinned_skill_reads_to_job_telemetry(tmp_path: P
         "pstack/skills/poteto-mode/SKILL.md",
         "pstack/skills/tdd/SKILL.md",
     ]
+
+
+def test_an_agy_session_excludes_unrun_and_denied_shell_reads_while_keeping_partial_reads(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    builder = skills_root / "factory" / "factory-builder" / "SKILL.md"
+    arena = skills_root / "pstack" / "skills" / "arena" / "SKILL.md"
+    unslop = skills_root / "pstack" / "skills" / "unslop" / "SKILL.md"
+    for path, content in ((builder, "# Builder\n"), (arena, "# Arena\n"), (unslop, "# Unslop\n")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    missing = tmp_path / "missing.md"
+    failed_cd_cmd = f"bash -c {shlex.quote(f'cd /nonexistent-directory && cat {shlex.quote(str(builder))}')}"
+    failed_cd_run = subprocess.run(["bash", "-c", failed_cd_cmd], capture_output=True, text=True, check=False)
+    assert failed_cd_run.returncode == 1 and failed_cd_run.stdout == ""
+
+    partial_cmd = f"cat {shlex.quote(str(unslop))} {shlex.quote(str(missing))}"
+    partial_run = subprocess.run(["bash", "-c", partial_cmd], capture_output=True, text=True, check=False)
+    assert partial_run.returncode == 1 and partial_run.stdout == "# Unslop\n"
+
+    skills = telemetry.SkillReads.pinned(str(skills_root), pstack_pin.load_pin(ROOT))
+    session, _ = _gemini_session(tmp_path, skills=skills)
+    events = [
+        {"event": "init", "init": {"model": "gemini-3.1-pro"}},
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": {
+                    "name": "read_file",
+                    "parameters": {"Path": f"{skills_root}/pstack/skills/poteto-mode/SKILL.md"},
+                    "output": "# Poteto mode\n",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": failed_cd_cmd},
+                    "output": f"Command exited with code {failed_cd_run.returncode}.\n\nCommand output:\n{failed_cd_run.stderr}",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "state": "DENIED",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": f"cat {shlex.quote(str(arena))}"},
+                    "output": "User denied execution.",
+                },
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 4,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": partial_cmd},
+                    "output": f"Command exited with code {partial_run.returncode}.\n\nCommand output:\n{partial_run.stdout}{partial_run.stderr}",
+                },
+            },
+        },
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    ]
+    session.consume(_stream(*events))
+    session.finish(0)
+
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        row = connection.execute(
+            f"SELECT skill_reads FROM {telemetry.TABLE} WHERE job_id = ?", ("job-gem",)
+        ).fetchone()
+    assert row is not None
+    assert json.loads(row[0]) == [
+        "pstack/skills/poteto-mode/SKILL.md",
+        "pstack/skills/unslop/SKILL.md",
+    ]
+    assert [step["status"] for step in session.summary.steps] == ["ok", "error", "error", "error"]
 
 
 def test_an_agy_error_result_is_an_error_and_its_quota_message_a_lane_limit() -> None:

@@ -661,7 +661,8 @@ _AGY_ERROR_STATES = frozenset({"ERROR", "FAILED", "CANCELLED", "CANCELED", "DENI
 _AGY_READ_TOOLS = frozenset({"read_file", "view_file"})
 _AGY_READ_PATH_KEYS = ("Path", "AbsolutePath", "file_path", "path")
 _AGY_COMMAND_OUTPUT = re.compile(
-    r"\A(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*"
+    r"\A(?:The tool's output was truncated(?:[^\r\n]*\r?\n){1,4}Here is a preview[^\r\n]*:(?:\r?\n)+)?"
+    r"(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*"
     r"Command exited with code (?P<code>-?\d+)\."
     r"(?:\s*\Z|[ \t]*(?:\r?\n)+(?:No output from the command\.?\s*\Z|Command output:(?:[ \t]*\r?\n(?P<body>.*)|\s*\Z)))",
     re.DOTALL,
@@ -1027,26 +1028,34 @@ _SHELL_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", 
 _OPERATORS = ";&|()<>\n"
 _NOT_A_PATH = re.compile(r"[$*?\[`~]")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+_SYNTAX_ERROR = re.compile(r"(?:^|:)\s*(?:syntax error|parse error)\b", re.IGNORECASE)
+_CD_ERROR = re.compile(r"(?:^|:)\s*cd:")
+_SHELL_EXEC_ERRORS = ("not found", "permission denied", "cannot execute", "no such file", "is a directory")
 
 
-def _simple_commands(script: str) -> list[tuple[str, list[str]]]:
+def _simple_commands(script: str) -> list[tuple[str, list[str], list[str]]]:
     lexer = shlex.shlex(script, posix=True, punctuation_chars=_OPERATORS)
     lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
-    commands: list[tuple[str, list[str]]] = [("always", [])]
-    redirect = False
+    commands: list[tuple[str, list[str], list[str]]] = [("always", [], [])]
+    redirect: str | None = None
     for token in lexer:
-        if redirect:
-            redirect = False
+        if redirect is not None:
+            if "&" not in redirect and "<<" not in redirect and not token.startswith("#") and not any(
+                word.startswith("#") for word in commands[-1][1]
+            ):
+                commands[-1][2].append(token)
+            redirect = None
         elif token and not token.strip(_OPERATORS):
-            redirect = "<" in token or ">" in token
-            if not redirect:
+            if "<" in token or ">" in token:
+                redirect = token
+            else:
                 operator = token.strip("\n")
-                commands.append((operator if operator in ("&&", "||") else "always", []))
+                commands.append((operator if operator in ("&&", "||") else "always", [], []))
         else:
             commands[-1][1].append(token)
     return [
-        (joined, list(itertools.takewhile(lambda word: not word.startswith("#"), words)))
-        for joined, words in commands
+        (joined, list(itertools.takewhile(lambda word: not word.startswith("#"), words)), redirects)
+        for joined, words, redirects in commands
     ]
 
 
@@ -1091,29 +1100,216 @@ def _error_lines(output: str) -> list[tuple[str, str]]:
 
 class _Step(NamedTuple):
     joined: str
-    reads: list[tuple[str, str]]
+    verb: str | None
+    args: tuple[str, ...]
+    redirects: tuple[str, ...]
+    reads: tuple[tuple[str, str], ...]
     found: dict[str, str | None]
-    inner: list[_Step]
+    inner: tuple[_Step, ...]
 
 
-def _found(steps: list[_Step]) -> set[str]:
+class _ChainContext(NamedTuple):
+    errors: tuple[tuple[str, str], ...]
+    output: str
+    all_reads: dict[str, set[str]]
+    verb_counts: Counter[str]
+    cd_targets: frozenset[str]
+
+
+def _found(steps: Sequence[_Step]) -> set[str]:
     return {rel for step in steps for rel in [*step.found, *_found(step.inner)]}
+
+
+def _cd_target(args: Sequence[str]) -> str | None:
+    for index, arg in enumerate(args):
+        if arg == "--":
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg in ("-L", "-P"):
+            continue
+        return None if arg == "-" else arg
+    return None
+
+
+def _has_syntax_error(errors: Sequence[tuple[str, str]]) -> bool:
+    return any(program in _SHELLS and _SYNTAX_ERROR.search(message) for program, message in errors)
+
+
+def _arg_matches_error(arg: str, message: str) -> bool:
+    if arg == "--":
+        return False
+    if arg.startswith("--"):
+        if arg in message:
+            return True
+        name, eq, value = arg.partition("=")
+        return bool(eq and (name in message or (value and value in message)))
+    if arg.startswith("-") and len(arg) > 1:
+        return any(f"'{flag}'" in message or f"`{flag}'" in message for flag in arg[1:]) or bool(
+            re.search(rf"(?:^|\s){re.escape(arg)}(?:$|\s|:)", message)
+        )
+    return arg in message
+
+
+def _non_operand_args(step: _Step) -> tuple[str, ...]:
+    remaining = Counter(operand for _, operand in step.reads)
+    kept: list[str] = []
+    for arg in reversed(step.args):
+        if remaining[arg]:
+            remaining[arg] -= 1
+        else:
+            kept.append(arg)
+    kept.reverse()
+    return tuple(kept)
+
+
+def _chain_context(steps: Sequence[_Step], errors: list[tuple[str, str]], output: str) -> _ChainContext:
+    all_reads: dict[str, set[str]] = {}
+    verb_counts: Counter[str] = Counter()
+    cd_targets: set[str] = set()
+
+    def walk(items: Sequence[_Step]) -> None:
+        for step in items:
+            if step.verb:
+                verb_counts[step.verb] += 1
+                if step.verb == "cd":
+                    target = _cd_target(step.args)
+                    if target is not None:
+                        cd_targets.add(target)
+            for verb, operand in step.reads:
+                all_reads.setdefault(verb, set()).add(operand)
+            if step.inner:
+                walk(step.inner)
+
+    walk(steps)
+    return _ChainContext(tuple(errors), output, all_reads, verb_counts, frozenset(cd_targets))
+
+
+def _failed_operands(step: _Step, ctx: _ChainContext) -> set[str]:
+    return {
+        operand
+        for verb, operand in step.reads
+        for program, message in ctx.errors
+        if program == verb and operand in message
+    }
+
+
+def _step_failed_before_read(step: _Step, ctx: _ChainContext) -> bool:
+    verb_pattern = (
+        re.compile(rf"(?:^|[\s:/]){re.escape(step.verb)}(?:$|[\s:])")
+        if step.verb and step.verb != "cd"
+        else None
+    )
+    for program, message in ctx.errors:
+        if program in _SHELLS:
+            if any(target in message for target in step.redirects):
+                return True
+            if (
+                verb_pattern is not None
+                and not _CD_ERROR.search(message)
+                and verb_pattern.search(message)
+                and any(phrase in message.lower() for phrase in _SHELL_EXEC_ERRORS)
+            ):
+                return True
+    if step.reads and step.verb:
+        known = ctx.all_reads.get(step.verb, frozenset())
+        shared = ctx.verb_counts[step.verb] > 1
+        non_operands = _non_operand_args(step) if shared else ()
+        for program, message in ctx.errors:
+            if program == step.verb and not any(operand in message for operand in known):
+                if not shared or any(_arg_matches_error(arg, message) for arg in non_operands):
+                    return True
+    return False
+
+
+def _non_read_ok(step: _Step, ctx: _ChainContext) -> bool | None:
+    if _step_failed_before_read(step, ctx):
+        return False
+    if step.verb == "false":
+        return False
+    if step.verb == "true":
+        return True
+    if step.verb == "cd":
+        target = _cd_target(step.args)
+        for program, message in ctx.errors:
+            if program in _SHELLS and _CD_ERROR.search(message):
+                if target is not None:
+                    if target in message:
+                        return False
+                elif not any(other in message for other in ctx.cd_targets):
+                    return False
+        return True
+    if step.verb is None:
+        return None
+    shared = ctx.verb_counts[step.verb] > 1
+    for program, message in ctx.errors:
+        if program == step.verb and (not shared or any(_arg_matches_error(arg, message) for arg in step.args)):
+            return False
+    return None
+
+
+def _groups(steps: Sequence[_Step]) -> list[tuple[_Step, ...]]:
+    groups: list[list[_Step]] = []
+    for step in steps:
+        if not groups or step.joined == "always":
+            groups.append([step])
+        else:
+            groups[-1].append(step)
+    return [tuple(group) for group in groups]
+
+
+def _group_dp(
+    group: tuple[_Step, ...], ctx: _ChainContext, *, target_fail: bool
+) -> tuple[bool, list[bool]]:
+    if_true, if_false = (False, True) if target_fail else (True, False)
+    cannot_succeed = [False] * len(group)
+    ran_can = False
+    for index in range(len(group) - 1, -1, -1):
+        step = group[index]
+        if target_fail:
+            cannot_succeed[index] = not if_true
+        can_fail, can_succeed = _step_outcomes(step, ctx)
+        ran_can = (can_succeed and if_true) or (can_fail and if_false)
+        if index > 0:
+            if step.joined == "&&":
+                if_true = ran_can
+            elif step.joined == "||":
+                if_false = ran_can
+    return ran_can, cannot_succeed
+
+
+def _chain_outcomes(steps: Sequence[_Step], ctx: _ChainContext) -> tuple[bool, bool]:
+    if not steps:
+        return False, True
+    if _has_syntax_error(ctx.errors) and not any(step.inner for step in steps):
+        return True, False
+    last_group = _groups(steps)[-1]
+    can_fail, _ = _group_dp(last_group, ctx, target_fail=True)
+    can_succeed, _ = _group_dp(last_group, ctx, target_fail=False)
+    return can_fail, can_succeed
+
+
+def _step_outcomes(step: _Step, ctx: _ChainContext) -> tuple[bool, bool]:
+    failed_before = _step_failed_before_read(step, ctx)
+    if step.inner:
+        return (True, False) if failed_before else _chain_outcomes(step.inner, ctx)
+    if step.reads:
+        has_err = failed_before or bool(_failed_operands(step, ctx))
+        return has_err, not has_err
+    ok = _non_read_ok(step, ctx)
+    return ok is not True, ok is not False
 
 
 class SkillReads:
     """The skills-lock files under one skills tree that a run read, by their path in the tree.
 
-    Fed the harness's own tool calls: Claude's Read and Skill, and the file
-    operands of read commands (cat, sed, head ...) in Claude's Bash and
-    Codex's shell. A `test -f`, `ls` or `grep` is not a read. A call's files
-    count only once its result arrives. A failed Read or refused Skill loaded
-    nothing. A failed shell call loses the operands its output names, as
-    `cat: <path>: No such file` does, and all of them when it printed
-    nothing. In a failed call, a read failed when an output line from its
-    program names one of its file operands and succeeded otherwise, a
-    `bash -c` ends as its own chain ended, and any other command's outcome is
-    unknown. A read behind a failed `&&`, or behind a `||` whose left side
-    succeeded, did not run."""
+    Fed the harness's own tool calls: Claude's Read and Skill, Gemini's
+    read_file and view_file, and the file operands of read commands (cat,
+    sed, head ...) in shell tools. A `test -f`, `ls` or `grep` is not a read.
+    A call's files count only once its result arrives. A rejected tool call,
+    failed file read, refused Skill, syntax-error shell call, or failed shell
+    call with no output or no step that can explain its non-zero exit loads
+    nothing. A failed shell call drops steps that failed before reading
+    (redirects, missing commands, invalid options), operands named in its
+    output, and steps behind a failed `&&` or succeeded `||`."""
 
     def __init__(self, root: str, locked: frozenset[str]):
         self.root = posixpath.normpath(root)
@@ -1124,7 +1320,7 @@ class SkillReads:
             if posixpath.basename(rel) == "SKILL.md"
         }
         self.read: set[str] = set()
-        self.pending: dict[str, list[_Step]] = {}
+        self.pending: dict[str, tuple[_Step, ...]] = {}
 
     @classmethod
     def pinned(cls, root: str, pin: Pin) -> SkillReads:
@@ -1136,7 +1332,7 @@ class SkillReads:
             return
         found: dict[str, str | None] = {}
         self._path(found, path, None)
-        self._started(call_id, [_Step("always", [], dict.fromkeys(found), [])])
+        self._started(call_id, (_Step("always", None, (), (), (), dict.fromkeys(found), ()),))
 
     def claude_tool(self, call_id: str, name: str, data: dict) -> None:
         if name == "Read":
@@ -1150,7 +1346,7 @@ class SkillReads:
             rel = self.skills.get((_str(data.get("skill")) or "").rpartition(":")[2])
             if rel is not None:
                 found[rel] = None
-        self._started(call_id, [_Step("always", [], found, [])])
+        self._started(call_id, (_Step("always", None, (), (), (), found, ()),))
 
     def command(self, call_id: str, text: str) -> None:
         try:
@@ -1160,34 +1356,66 @@ class SkillReads:
         self._started(call_id, steps)
 
     def finished(self, call_id: str, error: bool, output: str) -> None:
-        steps = self.pending.pop(call_id, [])
+        steps = self.pending.pop(call_id, ())
         if not error:
             self.read |= _found(steps)
-        elif output:
-            self._chain(steps, _error_lines(output), output)
+        elif output.strip():
+            self._chain(steps, _chain_context(steps, _error_lines(output), output), must_fail=True)
 
     def row(self) -> str:
         return json.dumps(sorted(self.read))
 
-    def _chain(self, steps: list[_Step], errors: list[tuple[str, str]], output: str) -> bool | None:
+    def _chain(self, steps: Sequence[_Step], ctx: _ChainContext, *, must_fail: bool) -> bool | None:
+        if not steps:
+            return None
+        if _has_syntax_error(ctx.errors) and not any(step.inner for step in steps):
+            return False
+        groups = _groups(steps)
+        last_cannot_succeed: list[bool] | None = None
+        if must_fail:
+            can_end_fail, last_cannot_succeed = _group_dp(groups[-1], ctx, target_fail=True)
+            if not can_end_fail:
+                return False
         ok: bool | None = None
-        for step in steps:
-            if (step.joined == "&&" and ok is False) or (step.joined == "||" and ok is True):
-                continue
-            if step.inner:
-                ok = self._chain(step.inner, errors, output)
-            elif step.reads:
-                ok = not any(
-                    program == verb and operand in message
-                    for verb, operand in step.reads
-                    for program, message in errors
-                )
-            else:
-                ok = None
-            self.read |= {rel for rel, operand in step.found.items() if operand is not None and operand not in output}
+        for group_index, group in enumerate(groups):
+            cannot_succeed = (
+                last_cannot_succeed
+                if last_cannot_succeed is not None and group_index == len(groups) - 1
+                else [False] * len(group)
+            )
+            ok = None
+            for index, step in enumerate(group):
+                if (step.joined == "&&" and ok is False) or (step.joined == "||" and ok is True):
+                    continue
+                failed_before = _step_failed_before_read(step, ctx)
+                if step.inner:
+                    ok = False if failed_before else self._chain(step.inner, ctx, must_fail=cannot_succeed[index])
+                elif step.reads:
+                    if failed_before:
+                        ok = False
+                    elif _failed_operands(step, ctx):
+                        ok = False
+                        self.read |= {
+                            rel
+                            for rel, operand in step.found.items()
+                            if operand is not None and operand not in ctx.output
+                        }
+                    elif cannot_succeed[index]:
+                        ok = False
+                    else:
+                        ok = True
+                        self.read |= {
+                            rel
+                            for rel, operand in step.found.items()
+                            if operand is not None and operand not in ctx.output
+                        }
+                else:
+                    ok = _non_read_ok(step, ctx)
+                    if ok is None and cannot_succeed[index]:
+                        ok = False
         return ok
 
-    def _started(self, call_id: str, steps: list[_Step]) -> None:
+    def _started(self, call_id: str, steps: tuple[_Step, ...]) -> None:
         if _found(steps):
             self.pending[call_id] = steps
 
@@ -1199,32 +1427,40 @@ class SkillReads:
         if path.startswith(self.root + "/") and rel in self.locked:
             found[rel] = operand
 
-    def _script(self, script: str, base: str | None) -> list[_Step]:
-        steps = []
-        for joined, words in _simple_commands(script):
+    def _script(self, script: str, base: str | None) -> tuple[_Step, ...]:
+        steps: list[_Step] = []
+        for joined, words, redirects in _simple_commands(script):
             words = list(itertools.dropwhile(lambda word: word in _SHELL_WORDS, words))
-            if words:
-                steps.append(_Step(joined, [], {}, []))
-                base = self._cwd_after(steps[-1], words, base)
-        return steps
+            if words or redirects:
+                step, base = self._step_from_words(joined, words, redirects, base)
+                steps.append(step)
+        return tuple(steps)
 
-    def _cwd_after(self, step: _Step, words: list[str], base: str | None) -> str | None:
+    def _step_from_words(
+        self, joined: str, words: list[str], redirects: list[str], base: str | None
+    ) -> tuple[_Step, str | None]:
         words = list(itertools.dropwhile(lambda word: word in _SHELL_WORDS or _ASSIGNMENT.match(word), words))
         if not words:
-            return base
+            return _Step(joined, None, (), tuple(redirects), (), {}, ()), base
         verb, args = posixpath.basename(words[0]), words[1:]
         if verb == "cd":
-            target = args[0] if args else "~"
-            if _NOT_A_PATH.search(target) or not (base or posixpath.isabs(target)):
-                return None
-            return posixpath.normpath(posixpath.join(base or "", target))
+            target = _cd_target(args)
+            if target is None or _NOT_A_PATH.search(target) or not (base or posixpath.isabs(target)):
+                next_base = None
+            else:
+                next_base = posixpath.normpath(posixpath.join(base or "", target))
+            return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, ()), next_base
         if verb in _SHELLS and len(args) > 1 and args[0].startswith("-") and "c" in args[0]:
-            step.inner.extend(self._script(args[1], base))
-        elif verb in _VALUED_OPTIONS:
+            inner = self._script(args[1], base)
+            return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, inner), base
+        if verb in _VALUED_OPTIONS:
+            reads: list[tuple[str, str]] = []
+            found: dict[str, str | None] = {}
             for operand in _read_operands(verb, args):
-                step.reads.append((verb, operand))
-                self._path(step.found, operand, base)
-        return base
+                reads.append((verb, operand))
+                self._path(found, operand, base)
+            return _Step(joined, verb, tuple(args), tuple(redirects), tuple(reads), found, ()), base
+        return _Step(joined, verb, tuple(args), tuple(redirects), (), {}, ()), base
 
 
 def skill_reads(root: str | None, log: Log) -> SkillReads | None:
@@ -1312,9 +1548,9 @@ class Summary:
             self.files_touched += 1
         return True
 
-    def _finished(self, call_id: str, error: bool, output: str) -> None:
+    def _finished(self, call_id: str, error: bool, output: str, *, ran: bool = True) -> None:
         if self.skills is not None:
-            self.skills.finished(call_id, error, output)
+            self.skills.finished(call_id, error, output if ran else "")
         entry = self._open.pop(call_id, None)
         if entry is None:
             return
@@ -1587,15 +1823,13 @@ class Summary:
             if exit_code is None:
                 exit_code = info.get("exitCode")
             bad_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
-            error = (
+            tool_rejected = (
                 failed_state
                 or bool(info.get("error"))
-                or bool(info.get("is_error"))
-                or bool(info.get("isError"))
-                or bad_exit
-                or wrapper_error
+                or ((bool(info.get("is_error")) or bool(info.get("isError"))) and not (wrapper_error or bad_exit))
             )
-            self._finished(call_id, error, output)
+            error = tool_rejected or bad_exit or wrapper_error
+            self._finished(call_id, error, output, ran=not tool_rejected)
 
     def _agy_tool(self, call_id: str, name: str, info: dict, now: float) -> None:
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
