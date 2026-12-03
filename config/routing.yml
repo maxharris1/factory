@@ -5,7 +5,7 @@
 #
 # - `budget` selects the active cost/effort tier: unlimited, large, medium, small.
 # - `review` mechanically filters out any candidate sharing the builder's model
-#   family (anthropic / openai / google) and fails closed if none is eligible.
+#   family (anthropic / openai / google / xai) and fails closed if none is eligible.
 # - Harnesses listed in orch.yml `refused_harnesses` (or currently paused /
 #   unavailable) are skipped automatically in preference order.
 # - Individual repositories may override `budget` or specific slots via an
@@ -72,7 +72,7 @@ roles:
       model: gemini-4-neon
       effort: high
     - harness: cursor
-      model: claude-opus-4-6
+      model: grok-4.7-xhigh
       effort: high
 
   build:feature:
@@ -130,7 +130,7 @@ roles:
       model: gemini-4-neon
       effort: high
     - harness: cursor
-      model: gpt-5.4
+      model: grok-4.7-xhigh
       effort: high
 
   qa:

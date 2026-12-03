@@ -34,6 +34,7 @@ from lib.dispatch.types import (
     BaseMismatch,
     Comment,
     RetryableStateError,
+    RouteError,
     ShipError,
     TrackedTicket,
 )
@@ -747,9 +748,13 @@ class MergeQueueMixin:
                     ticket, approved, head, verdict.reason, from_state=str(row["workflow_state"])
                 )
                 return False
-            queued, _answered = self._queue_review(
-                ticket, source, head=head, generation=generation, update=verdict.scope
-            )
+            try:
+                queued, _answered = self._queue_review(
+                    ticket, source, head=head, generation=generation, update=verdict.scope
+                )
+            except RouteError as error:
+                self._reject_route(ticket, error)
+                return True
             if not queued:
                 return False
             self._leave_merge_queue(ticket, "update-rereview")

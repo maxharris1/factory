@@ -15,10 +15,12 @@ from lib.factory_md import (
     QaEvidence,
     QaLane,
     QaRunner,
+    family_findings,
     is_repo_glob,
     load_factory_md,
     parse_factory_context,
     parse_factory_md,
+    resolved_family,
     trust_front_matter_changed,
 )
 from lib.schema import AUT0_REPO, HARNESSES
@@ -199,9 +201,9 @@ def test_same_family_reviewer_is_refused(tmp_path: Path, harness: str) -> None:
     if harness == "cursor":
         assert found == [
             "same-family reviewer: builder family not established: "
-            "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini* model hint",
+            "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini*/grok* model hint",
             "same-family reviewer: reviewer family not established: "
-            "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini* model hint",
+            "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini*/grok* model hint",
         ]
         return
     family = {"claude": "anthropic", "codex": "openai", "gemini": "google"}[harness]
@@ -304,7 +306,7 @@ def test_cursor_reviewer_with_another_family_is_accepted(tmp_path: Path) -> None
         ("cursor", None, "cursor", None),
         ("cursor", None, "claude", None),
         ("claude", None, "cursor", None),
-        ("cursor", "grok-4", "cursor", "composer-2"),
+        ("cursor", "llama-4", "cursor", "composer-2"),
     ],
 )
 def test_unresolved_family_is_refused(
@@ -319,10 +321,83 @@ def test_unresolved_family_is_refused(
     assert config is None
     assert any("family not established" in finding.message for finding in findings)
     assert any(
-        "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini* model hint"
+        "give a claude*/sonnet*/opus*/haiku*/gpt*/codex*/o<n>/gemini*/grok* model hint"
         in finding.message
         for finding in findings
     )
+
+
+@pytest.mark.parametrize(
+    "hint",
+    ["grok", "grok-4", "grok-4.7-xhigh", "grok-4.7-xhigh-fast", "GROK-4", "grok_4", "grok:latest"],
+)
+def test_grok_hint_resolves_to_xai(tmp_path: Path, hint: str) -> None:
+    assert resolved_family("cursor", hint) == ("xai", "xai")
+    data = _actors("cursor", hint, "claude", None)
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is not None
+    assert findings == []
+
+
+@pytest.mark.parametrize("hint", ["groks", "grokking", "my-grok"])
+def test_grok_non_boundary_hint_stays_unresolved(tmp_path: Path, hint: str) -> None:
+    assert resolved_family("cursor", hint) == (None, None)
+    data = _actors("claude", None, "cursor", hint)
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is None
+    assert any("reviewer family not established" in finding.message for finding in findings)
+    assert not any("reviewer family 'xai'" in finding.message for finding in findings)
+
+
+@pytest.mark.parametrize("other", ["claude", "codex", "gemini"])
+@pytest.mark.parametrize("cursor_builds", [True, False])
+def test_cursor_grok_pairs_cross_family_with_other_harnesses(
+    tmp_path: Path, other: str, cursor_builds: bool
+) -> None:
+    if cursor_builds:
+        data = _actors("cursor", "grok-4.7-xhigh", other, None)
+    else:
+        data = _actors(other, None, "cursor", "grok-4.7-xhigh")
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is not None
+    assert findings == []
+
+
+def test_cursor_grok_same_family_is_refused(tmp_path: Path) -> None:
+    data = _actors("cursor", "grok-4.7-xhigh", "cursor", "grok-4")
+    config, findings = load_factory_md(write_factory(tmp_path, data))
+    assert config is None
+    assert [finding.message for finding in findings] == [
+        "same-family reviewer: builder family 'xai' and reviewer family 'xai'"
+    ]
+
+
+def test_readme_model_family_section_lists_every_accepted_family_hint() -> None:
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Model family\n", 1)[1].split("\n## ", 1)[0]
+    for token in (
+        "`claude`",
+        "`codex`",
+        "`gemini`",
+        "`cursor`",
+        "`claude*`",
+        "`sonnet*`",
+        "`opus*`",
+        "`haiku*`",
+        "`fable*`",
+        "`gpt*`",
+        "`codex*`",
+        "`o<digit>`",
+        "`gemini*`",
+        "`grok*`",
+        "Anthropic",
+        "OpenAI",
+        "Google",
+        "xAI",
+    ):
+        assert token in section, f"README.md Model family section missing {token}"
+    assert family_findings("cursor", "grok-4.7-xhigh", "claude", None) == []
+    assert family_findings("cursor", "gemini-4-neon", "claude", None) == []
 
 
 @pytest.mark.parametrize("hint", ["o3", "O3", "o4-mini"])
@@ -396,6 +471,12 @@ def test_cursor_claude_style_hint_is_accepted_against_codex(
         ("codex", "sonnet-4", "claude", None, "builder"),
         ("codex", None, "codex", "claude-opus", "reviewer"),
         ("claude", "gpt-x", "cursor", "gpt-6-astra", "builder"),
+        ("claude", "grok-4.7-xhigh", "codex", None, "builder"),
+        ("codex", "grok-4.7-xhigh", "claude", None, "builder"),
+        ("gemini", "grok-4.7-xhigh", "claude", None, "builder"),
+        ("codex", None, "claude", "grok-4.7-xhigh", "reviewer"),
+        ("claude", None, "codex", "grok-4.7-xhigh", "reviewer"),
+        ("claude", None, "gemini", "grok-4.7-xhigh", "reviewer"),
     ],
 )
 def test_hint_that_contradicts_harness_is_refused(

@@ -18,7 +18,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -74,7 +73,6 @@ _ROLE_SET = frozenset(ROLE_SLOTS)
 _TOP_KEYS = frozenset({"budget", "roles", "budget_overrides", "shares"})
 _CANDIDATE_KEYS = frozenset({"harness", "model", "effort"})
 _MODEL_TOKEN = MODEL_TOKEN
-_GOOGLE_WORD = re.compile(r"^gemini(?=$|[-._:0-9])")
 _SHARE_HARNESSES = frozenset({"gemini"})
 _SHARE_FIELDS: Mapping[str, Literal["fraction", "count"]] = MappingProxyType({
     "build": "fraction",
@@ -136,19 +134,7 @@ class ResolvedSlot:
 
 def family_for(harness: str, model: str | None) -> tuple[str | None, str | None]:
     """Return `(resolved_family, hint_family)` across Claude, Codex, Gemini, and Cursor."""
-    hint_family: str | None = None
-    if model is not None:
-        lowered = model.lower()
-        if _GOOGLE_WORD.match(lowered) is not None:
-            hint_family = "google"
-        else:
-            _, hint_family = resolved_family("cursor", model)
-    if harness == "gemini":
-        return "google", hint_family
-    if harness == "cursor":
-        return hint_family, hint_family
-    base_family, base_hint = resolved_family(harness, model)
-    return base_family, hint_family if hint_family is not None else base_hint
+    return resolved_family(harness, model)
 
 
 def _validate_candidate(
@@ -199,7 +185,7 @@ def _validate_candidate(
         findings.append(
             Finding(
                 "error",
-                f"{where}: cursor candidate requires a model naming a known family (claude*/gpt*/o<n>/gemini*)",
+                f"{where}: cursor candidate requires a model naming a known family (claude*/gpt*/o<n>/gemini*/grok*)",
             )
         )
         return None

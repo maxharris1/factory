@@ -569,6 +569,17 @@ class DetailMixin:
                 connection=connection,
             )
 
+    def _effective_review_request(
+        self, ticket: TrackedTicket, request: JobRequest
+    ) -> JobRequest:
+        if (
+            request.action == "review"
+            and request.recipient in self.refused_harnesses
+            and ticket.factory.reviewer_harness not in self.refused_harnesses
+        ):
+            return _review_for_reviewer_of_record(ticket, request)
+        return request
+
     def _enqueue_step(
         self,
         connection: sqlite3.Connection,
@@ -587,12 +598,7 @@ class DetailMixin:
         """
         if request.recipient == "grok":
             request = self._grok_request(request)
-        if (
-            request.action == "review"
-            and request.recipient in self.refused_harnesses
-            and ticket.factory.reviewer_harness not in self.refused_harnesses
-        ):
-            request = _review_for_reviewer_of_record(ticket, request)
+        request = self._effective_review_request(ticket, request)
         request = self._with_evidence(connection, ticket, comment, request, ci=ci)
         job = self.queue.enqueue_in_transaction(connection, request, dedupe_key=dedupe_key)
         self._record_handled_time(connection, ticket, comment.id, self.queue.now())
