@@ -721,6 +721,172 @@ def test_tracked_defaults_show_unassigned_remainder_by_list_order_without_saved_
     assert "by list order" not in _text(drifted_js["routing"])
 
 
+@needs_node
+def test_tracked_defaults_sub_half_percent_share_shows_by_list_order_not_fallback(
+    tmp_path: Path, base: dict,
+) -> None:
+    def _from_yml(name: str, lines: list[str]) -> dict:
+        yml = tmp_path / name
+        yml.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        conn = sqlite3.connect(":memory:")
+        try:
+            return _with(
+                base,
+                routing=role_router.role_matrix(yml),
+                routing_editor=routing_settings.editor(conn, yml, now=1765000200.0),
+                mix=routing_settings.mix(conn),
+            )
+        finally:
+            conn.close()
+
+    build_snap = _from_yml("build_small.yml", [
+        "budget: medium",
+        "shares:",
+        "  gemini:",
+        "    build: 0.004",
+        "roles:",
+        "  build:",
+        "    - harness: gemini",
+        "      model: gemini-small-share",
+        "  review:",
+        "    - harness: codex",
+        "      model: gpt-6.2-sol",
+    ])
+    build_view = accounts.routing_model(build_snap).roles[0]
+    assert any(s.kind == "rest" and s.pct == 100 for s in build_view.segments)
+    assert [(s.harness, s.pct, s.label, s.kind) for s in build_view.segments] == [
+        ("rest", 100, "by list order", "rest"),
+    ]
+    assert build_view.summary == "by list order"
+    assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in build_view.rows] == [
+        ("gemini", "share", "0%", "0 of every 100 jobs", True),
+    ]
+    assert "fallback only" not in build_view.summary
+    build_ssr = _section(_page(build_snap), "routing")
+    assert "fallback only" not in build_ssr
+
+    build_out = _script(tmp_path, build_snap, "accounts", ["routing"])
+    assert build_out["routing"] == _inner(accounts.main(build_snap), "routing")
+    build_bar = re.search(
+        r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', build_out["routing"], flags=re.S,
+    ).group(1)
+    assert re.findall(r'class="mc-a-rt-seg ([^"]+)" data-t="(\d+)" data-o="(\d+)">([^<]*)</span>', build_bar) == [
+        ("mc-a-rt-seg-rest", "10", "0", "by list order"),
+    ]
+    assert "fallback only" not in _text(build_out["routing"])
+
+    review_snap = _from_yml("review_small.yml", [
+        "budget: medium",
+        "shares:",
+        "  gemini:",
+        "    review: 0.004",
+        "roles:",
+        "  build:",
+        "    - harness: codex",
+        "      model: gpt-6.2-sol",
+        "  review:",
+        "    - harness: gemini",
+        "      model: gemini-small-share",
+    ])
+    review_view = accounts.routing_model(review_snap).roles[1]
+    assert any(s.kind == "rest" and s.pct == 100 for s in review_view.segments)
+    assert [(s.harness, s.pct, s.label, s.kind) for s in review_view.segments] == [
+        ("rest", 100, "by list order", "rest"),
+    ]
+    assert review_view.summary == "by list order"
+    assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in review_view.rows] == [
+        ("gemini", "share", "0%", "0 of every 100 jobs", True),
+    ]
+    assert "fallback only" not in _section(_page(review_snap), "routing")
+    review_out = run_harness(
+        tmp_path, POLL_HARNESS, render_static_assets(review_snap)["app.js"], review_snap, "accounts", ["routing"],
+        [["press", ["data-role", "review"]]],
+    )
+    review_bar = re.search(
+        r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', review_out["html"]["routing"], flags=re.S,
+    ).group(1)
+    assert re.findall(r'class="mc-a-rt-seg ([^"]+)" data-t="(\d+)" data-o="(\d+)">([^<]*)</span>', review_bar) == [
+        ("mc-a-rt-seg-rest", "10", "0", "by list order"),
+    ]
+    assert "fallback only" not in _text(review_out["html"]["routing"])
+    assert [(r["harness"], r["seat"], r["value"], r["note"]) for r in _routing_rows(review_out["html"]["routing"])] == [
+        ("gemini", "share", "0%", "0 of every 100 jobs"),
+    ]
+
+    mixed_snap = _routing_snapshot(
+        base,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "claude-quarter-share", "medium", "high", 1),
+                _cand("gemini", "gemini-small-share", "medium", "high", 2),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("codex", "gpt-6.2-sol", "medium", "high", 1),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "claude", "difficulty": "hard",
+             "build": _seat("claude-quarter-share", listed=True, on=True, share=25),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "gemini", "difficulty": "hard",
+             "build": _seat("gemini-small-share", listed=True, on=True, share=0),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "codex", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False),
+             "review": _seat("gpt-6.2-sol", listed=True, on=True, share=None)},
+        ],
+        mix={"version": None, "saved_at": None},
+    )
+    mixed_build = accounts.routing_model(mixed_snap).roles[0]
+    assert mixed_build.summary == "claude 25 · 75 by list order"
+    assert [(s.harness, s.pct, s.label, s.kind) for s in mixed_build.segments] == [
+        ("claude", 25, "claude-quarter-share · 25", "harness"),
+        ("rest", 75, "by list order · 75", "rest"),
+    ]
+    assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in mixed_build.rows] == [
+        ("claude", "share", "25%", "25 of every 100 jobs", True),
+        ("gemini", "share", "0%", "0 of every 100 jobs", True),
+    ]
+    mixed_out = _script(tmp_path, mixed_snap, "accounts", ["routing"])
+    assert mixed_out["routing"] == _inner(accounts.main(mixed_snap), "routing")
+    assert "fallback only" not in _text(mixed_out["routing"])
+
+    saved_zero = _routing_snapshot(
+        base,
+        roles=[
+            {"role": "build", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("claude", "cla-m", "medium", "high", 1),
+            ]},
+            {"role": "review", "source": "roles", "launch": "dispatcher", "candidates": [
+                _cand("codex", "cdx-r", "medium", "high", 1),
+            ]},
+        ],
+        editor_rows=[
+            {"harness": "claude", "difficulty": "any",
+             "build": _seat("cla-m", listed=True, on=True, share=0),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "grok", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False, share=100, flag="unlisted"),
+             "review": _seat(None, listed=False, on=False)},
+            {"harness": "codex", "difficulty": "any",
+             "build": _seat(None, listed=False, on=False),
+             "review": _seat("cdx-r", listed=True, on=True, share=100)},
+        ],
+        mix={"version": 9, "saved_at": 1765000200},
+    )
+    saved_zero_build = accounts.routing_model(saved_zero).roles[0]
+    assert saved_zero_build.summary == "fallback only"
+    assert saved_zero_build.segments == ()
+    assert [(r.harness, r.seat_kind, r.value, r.note, r.live) for r in saved_zero_build.rows] == [
+        ("claude", "fallback", "0%", "fallback only", False),
+        ("grok", "unlisted", "100%", "no longer in routing.yml", False),
+    ]
+    saved_zero_out = _script(tmp_path, saved_zero, "accounts", ["routing"])
+    assert saved_zero_out["routing"] == _inner(accounts.main(saved_zero), "routing")
+    assert "fallback only" in _text(saved_zero_out["routing"])
+    assert "by list order" not in _text(saved_zero_out["routing"])
+
+
 def test_accounts_page_inventory_matches_shipped_routing_panel() -> None:
     readme = (ROOT / "lib/dashboard_pages/README.md").read_text(encoding="utf-8")
     row = next(line for line in readme.splitlines() if line.startswith("| `accounts.html` "))

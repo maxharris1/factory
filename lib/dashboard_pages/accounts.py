@@ -18,7 +18,6 @@ RULES_COUNT = "read-only · set in code and in each project's factory.md"
 
 ROLES = ("build", "review", "plan", "orchestrate", "qa")
 DRAWN_ROLES = ("build", "review")
-ORDERED_ROLES = ("plan", "orchestrate", "qa")
 ROLE_SLOTS = {
     "build": ("build", "build:feature", "build:bug", "build:refactor", "build:perf"),
     "review": ("review",),
@@ -33,7 +32,6 @@ ROUTING_CONFIG = {
     "title": "Routing: which model does which job",
     "roles": ROLES,
     "drawnRoles": DRAWN_ROLES,
-    "orderedRoles": ORDERED_ROLES,
     "roleSlots": ROLE_SLOTS,
     "harnessClasses": _HARNESS_CLASSES,
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
@@ -334,6 +332,7 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
     staged: list[dict] = []
     segments: list[BarSegment] = []
     remaining = 100
+    tracked_defaults = "version" in editor and editor["version"] is None
     for harness in ordered_harnesses:
         row, seat = by_harness[harness]
         listed = bool(seat.get("listed"))
@@ -354,12 +353,12 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
 
         lean = ROUTING_CONFIG["lean"].get(row.get("difficulty"), t["unavailable"]) if role == "build" else None
 
-        if listed and on and share is not None and share > 0:
+        if listed and on and share is not None and (share > 0 or tracked_defaults):
             seat_kind = "share"
             value = f"{share}%"
             note = f"{share}{t['shareOfPrefix']}"
             live = True
-            if remaining > 0:
+            if share > 0 and remaining > 0:
                 pct = min(share, remaining)
                 remaining -= pct
                 label = f"{model} · {share}" if pct >= 20 else str(share)
@@ -398,7 +397,6 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
         })
 
     assigned = 100 - remaining
-    tracked_defaults = "version" in editor and editor["version"] is None
     has_list_order = any(item["seat_kind"] == "list_order" for item in staged)
     has_share = any(item["seat_kind"] == "share" for item in staged)
     show_rest = remaining > 0 and (has_list_order or (tracked_defaults and has_share))
@@ -426,7 +424,11 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
             seat_kind=item["seat_kind"],
         ))
 
-    summary_parts = [f"{item['harness']} {item['share']}" for item in staged if item["seat_kind"] == "share"]
+    summary_parts = [
+        f"{item['harness']} {item['share']}"
+        for item in staged
+        if item["seat_kind"] == "share" and item["share"] > 0
+    ]
     if show_rest:
         summary_parts.append(f"{remaining} {t['byListOrder']}" if summary_parts else t["byListOrder"])
     if summary_parts:
