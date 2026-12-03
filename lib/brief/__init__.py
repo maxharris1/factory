@@ -20,11 +20,12 @@ brief, and the orch:v1 handoff header the job must end with (section 5). The tar
 additional-context section (lib/factory_md.py parse_factory_context), so
 project-specific behavior stays in each repo's factory.md.
 
-Job text is data. Free text from the row (a CI log, a verdict link)
-appears only inside one fenced "Job data" block, whose fence is longer than
-any backtick run in it. A value shown outside that block (repo, ticket,
-head, round, risk, base branch, PR number) is shown only when it matches its
-strict form; otherwise the brief says it is missing and points at the data.
+Job text is data. Concise job identifiers, operational fields (`gitBranchName`,
+`proof`, `brief_url`), and any non-JSON `raw_detail` appear inside one fenced
+"Job data" block, whose fence is longer than any backtick run in it. A value
+shown outside that block (repo, ticket, head, round, risk, base branch, PR
+number) is shown only when it matches its strict form; otherwise the brief
+says it is missing and points at the data.
 The brief is passed to the harness on stdin and as a file, never in an argv.
 
 A job placed on a remote device (issue #85) gets the same brief with two
@@ -189,13 +190,7 @@ def render_brief(
             follow_ups=kind != "review" and review.filing_active(facts),
             factory_root=factory_root,
         ),
-        data_section(
-            job, detail, facts, findings_quoted=(
-                kind == "fix" and not isinstance(router, str) and bool(fix.quoted_findings(detail, facts))
-            ),
-            decided=decided is not None,
-            ticket_quoted=ticket is not None,
-        ),
+        data_section(job, detail, facts),
         context_section(facts, context, context_ref, context_note),
     ]
     return "\n\n".join(part.rstrip() for part in parts) + "\n"

@@ -1530,9 +1530,11 @@ def test_bot_for_job_and_expected_error_hierarchy() -> None:
         (_job("plan", detail={"pr_number": 7, "evidence": {"instructions": {"plan_attempt": 2}}}), "claude-bot"),
         (_job("review", recipient="codex", head=SHA, detail={"pr_number": 7, "round": "2/3"}), "codex-bot"),
         (_job("fix", detail={"pr_number": 7}), "claude-bot"),
+        (_job("fix", detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:1])}), "claude-bot"),
         (_job("fix", detail={"pr_number": 7, "kind": "rebase"}), "claude-bot"),
+        (_job("update-from-main", detail={"pr_number": 7, "gitBranchName": "factory/issue-7"}), "claude-bot"),
     ],
-    ids=["build-proof", "plan-r1", "plan-r2", "review", "fix", "fix-rebase"],
+    ids=["build-proof", "plan-r1", "plan-r2", "review", "fix", "fix-proof", "fix-rebase", "update-from-main"],
 )
 def test_expected_from_brief_round_trips_render_brief(job: Job, bot: str) -> None:
     rendered = render_brief(job, bot=bot, context=None, factory_root="/srv/orch/factory")

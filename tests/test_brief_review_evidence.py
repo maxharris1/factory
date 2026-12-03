@@ -118,10 +118,20 @@ def test_steps_name_the_sections() -> None:
     assert "**Earlier rounds**" not in task(brief("review-evidence"))
 
 
-def test_job_data_carries_the_bundle_with_the_ticket_text_pointing_at_the_ticket_section() -> None:
-    bundle = json.loads(json.dumps(snapshots.evidence_bundle(2)))
-    bundle["criteria"]["text"] = bundle["criteria"]["criteria"] = "(quoted in the Ticket section)"
-    assert job_data(brief("review-round-2-evidence"))["detail"]["evidence"] == bundle
+def test_job_data_carries_slim_identifiers_without_evidence_bundle() -> None:
+    payload = job_data(brief("review-round-2-evidence"))
+    assert payload == {
+        "action": "review",
+        "base": "dev",
+        "head": snapshots.HEAD,
+        "job_id": "0123456789abcdef0123456789abcdef",
+        "pr": 42,
+        "repo": "owner/repo",
+        "round": "2/3",
+        "ticket_id": "42",
+    }
+    for omitted in ("detail", "evidence", "findings", "criteria"):
+        assert omitted not in payload
 
 
 @pytest.mark.parametrize("kind", sorted(BASELINE_TASK_LENGTH))
