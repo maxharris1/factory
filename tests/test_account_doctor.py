@@ -2548,3 +2548,129 @@ def test_preflight_gh_hold_survives_inconclusive_and_unprobed_passes_and_clears_
     assert holds(connection) == []
     assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == [
         "claude-default", "claude-b"]
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.TimeoutExpired(["claude", "auth", "status"], 1),
+    PermissionError("permission denied"),
+], ids=["timeout", "oserror"])
+def test_probe_local_runs_gh_check_when_harness_status_times_out_or_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    config, bin_dir, tools = _local_probe_setup(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text("#!/bin/sh\nprintf 'none\\n'\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {"HOME": str(tmp_path / "home"), "PATH": f"{bin_dir}:{tools}"}
+    real_run = subprocess.run
+
+    def fail_harness(argv, *args, **kwargs):
+        if argv and argv[0] == "claude":
+            raise error
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(account_doctor.subprocess, "run", fail_harness)
+    reading = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert reading.reached is False
+    assert reading.detail == account_doctor.NO_REPLY
+    assert reading.gh == account_doctor.GH_NOT_LOGGED_IN
+
+    gh.unlink()
+    missing = account_doctor._probe_local(config.device("box"), "claude", "claude-default", None, env, repo="owner/repo")
+    assert missing.reached is False
+    assert missing.detail == account_doctor.NO_REPLY
+    assert missing.gh == account_doctor.GH_CLI_NOT_FOUND
+
+
+def test_owner_scoped_gh_hold_clears_only_on_matching_owner_recovery(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    ok_rows = [
+        sign_in("claude-default", "ok", ""),
+        sign_in("claude-b", "ok", ""),
+        sign_in("codex-default", "ok", ""),
+    ]
+    gh_ok = {(row.account, row.device): account_doctor.GH_OK for row in ok_rows}
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/project"
+    )
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 120, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW + 130, repo="other/app"
+    )
+    account_doctor.write(connection, ok_rows, config, "Client/Another-Repo", NOW + 240, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "other/app", NOW + 125, gh=gh_ok)
+    assert holds(connection) == [("claude-default", "pc", NOW, "preflight", account_doctor.GH_NOT_LOGGED_IN)]
+
+    account_doctor.write(connection, ok_rows, config, "Other/App", NOW + 360, gh=gh_ok)
+    assert holds(connection) == []
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_CLI_NOT_FOUND, NOW + 400, repo="client/project"
+    )
+    account_doctor.write(connection, ok_rows, config, "Owner/Factory", NOW + 520, gh=gh_ok)
+    assert holds(connection) == []
+
+
+def test_doctor_probes_held_cross_owner_repo_and_clears_once_fixed(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / ".bash_profile").write_text(f"export PATH={shlex.quote(str(fake_bin))}:$PATH\n", encoding="utf-8")
+    (fake_bin / "claude").write_text(
+        f"#!/bin/sh\nif [ \"${{CLAUDE_CONFIG_DIR:-}}\" = {shlex.quote(CLAUDE_B_HOME)} ]; then "
+        f"printf '%s\\n' {shlex.quote(claude_reply(org=ORG_B, email=EMAIL_B).decode())}; "
+        f"else printf '%s\\n' {shlex.quote(claude_reply().decode())}; fi\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "claude").chmod(0o755)
+    (fake_bin / "codex").write_text("#!/bin/sh\nprintf 'Logged in using ChatGPT\\n'\n", encoding="utf-8")
+    (fake_bin / "codex").chmod(0o755)
+    client_flag = tmp_path / "client-state"
+    client_flag.write_text("none", encoding="utf-8")
+    (fake_bin / "gh").write_text(
+        "#!/bin/sh\n"
+        'case "${GH_REPO:-}" in\n'
+        f'  client/*) cat {shlex.quote(str(client_flag))}; printf "\\n" ;;\n'
+        '  *) printf "success\\n" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "gh").chmod(0o755)
+
+    class LocalShellTransport:
+        def run(self, argv: Sequence[str], *, timeout: float) -> int:
+            return 0
+
+        def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+            done = subprocess.run(
+                ["/bin/sh", "-c", argv[-1]],
+                env={"HOME": str(fake_home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+                input=input,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            return Exchanged(done.returncode, done.stdout, done.stderr.decode())
+
+    connection = connect(tmp_path / "orch.db")
+    config = poller_config(tmp_path)
+    transport = LocalShellTransport()
+
+    account_doctor.hold(
+        connection, "claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, NOW, repo="client/project"
+    )
+    account_doctor.run(connection, config, transport, NOW + 120, "Owner/Factory")
+    held_pairs = {(account, device, source, reason) for account, device, _, source, reason in holds(connection)}
+    assert ("claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN) in held_pairs
+
+    client_flag.write_text("success", encoding="utf-8")
+    account_doctor.run(connection, config, transport, NOW + 240, "Owner/Factory")
+    assert holds(connection) == []
+    assert attention_rows(connection) == []

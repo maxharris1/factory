@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, github_app_token
+from lib import account_doctor, github_app_token, usage_refresh
 from lib.device_pool import account_loads
 from lib.job_state import MAX_FREE_REQUEUES, free_requeues
 from lib.machines_yml import load_machines_yml
@@ -698,3 +698,164 @@ def test_gh_preflight_holds_on_all_devices_leave_no_signed_in_capacity_for_harne
         loads = account_loads(connection, config, queue.now())
         assert loads.signed_in_on(config, "pc", "claude") == []
         assert loads.signed_in_on(config, "box", "claude") == []
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.TimeoutExpired(["claude", "auth", "status"], 1),
+    PermissionError("cannot execute claude"),
+], ids=["timeout", "oserror"])
+def test_local_preflight_checks_gh_when_harness_status_times_out_or_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    real_run = subprocess.run
+
+    def flaky_harness_run(argv, *args, **kwargs):
+        if argv and argv[0] == "claude":
+            raise error
+        return real_run(argv, *args, **kwargs)
+
+    waiter, queue, db, spawn = box_waiter(tmp_path / "failing", signed_in=None, gh_state="none")
+    job_id = enqueue(queue, "a")
+    before = counters(db, job_id)
+    monkeypatch.setattr(account_doctor.subprocess, "run", flaky_harness_run)
+
+    assert waiter.step() is None
+
+    assert spawn.calls == []
+    assert state(db, job_id) == "queued"
+    assert counters(db, job_id) == before
+    with sqlite3.connect(db) as connection:
+        assert free_requeues(connection, job_id) == 0
+    assert hold_details(db) == [
+        ("claude-default", "box", "preflight", account_doctor.GH_NOT_LOGGED_IN, None, account_doctor.GH_NOT_LOGGED_IN)
+    ]
+
+    ok_waiter, ok_queue, ok_db, ok_spawn = box_waiter(tmp_path / "ok", signed_in=None, gh_state="success")
+    ok_job_id = enqueue(ok_queue, "b")
+    assert ok_waiter.step() == ok_job_id
+    assert len(ok_spawn.calls) == 1
+    assert holds(ok_db) == set()
+
+
+def test_remote_preflight_checks_gh_when_harness_status_times_out(tmp_path: Path) -> None:
+    class HungHarnessTransport:
+        def __init__(self, *, reached_begin: bool) -> None:
+            self.reached_begin = reached_begin
+            self.scripts: list[str] = []
+
+        def run(self, argv: Sequence[str], *, timeout: float) -> int:
+            return 0
+
+        def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+            script = argv[-1]
+            self.scripts.append(script)
+            if "claude auth status" in script:
+                out = b"\nORCH-ACCOUNTS-BEGIN\n" if self.reached_begin else b""
+                return Exchanged(-9, out, "", timed_out=True)
+            return Exchanged(0, b"\nORCH-ACCOUNTS-BEGIN\nORCH-GH 0 none\n", "")
+
+    hung = HungHarnessTransport(reached_begin=True)
+    hung_dir = tmp_path / "hung"
+    hung_dir.mkdir()
+    waiter, queue, db, spawn, _ = pc_waiter(hung_dir, hung)
+    job_id = enqueue(queue, "a")
+    before = counters(db, job_id)
+
+    assert waiter.step() is None
+    assert spawn.calls == []
+    assert state(db, job_id) == "queued"
+    assert counters(db, job_id) == before
+    assert len(hung.scripts) == 2
+    with sqlite3.connect(db) as connection:
+        assert free_requeues(connection, job_id) == 0
+    assert hold_details(db) == [
+        ("claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, None, account_doctor.GH_NOT_LOGGED_IN)
+    ]
+
+    ssh_down = HungHarnessTransport(reached_begin=False)
+    down_dir = tmp_path / "ssh-down"
+    down_dir.mkdir()
+    ok_waiter, ok_queue, ok_db, ok_spawn, _ = pc_waiter(down_dir, ssh_down)
+    ok_job_id = enqueue(ok_queue, "b")
+    assert ok_waiter.step() == ok_job_id
+    assert len(ssh_down.scripts) == 1
+    assert len(ok_spawn.calls) == 1
+    assert holds(ok_db) == set()
+
+
+@pytest.mark.parametrize("doctor_mode", ["repo-aware", "factory-only"])
+def test_cross_owner_gh_preflight_hold_survives_factory_doctor_pass_and_fails_over(
+    tmp_path: Path, doctor_mode: str
+) -> None:
+    factory_repo = "maxharris1/factory"
+    job_repo = "client/project"
+    pc_client_state = ["none"]
+
+    class OwnerAwareTransport:
+        def run(self, argv: Sequence[str], *, timeout: float) -> int:
+            return 0
+
+        def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+            script = argv[-1]
+            alias = argv[-2]
+            if alias == "fakepc-codex-bot":
+                return Exchanged(0, framed((0, 0, b"Logged in using ChatGPT\n"), gh=(0, "success")), "")
+            if alias == "fakepc-cursor-bot":
+                return Exchanged(0, framed((0, 0, CURSOR_SIGNED_IN), gh=(0, "success")), "")
+            if alias == "fakepc-gemini-bot":
+                return Exchanged(0, framed((0, 0, b"gemini-2.5-pro Gemini 2.5 Pro\n"), gh=(0, "success")), "")
+            gh = (0, pc_client_state[0]) if f"GH_REPO={job_repo}" in script and f"GH_REPO={factory_repo}" not in script else (0, "success")
+            payload = framed((0, 0, claude_reply()), gh=gh)
+            if f"GH_REPO={job_repo}" in script and f"GH_REPO={factory_repo}" in script:
+                payload += f"ORCH-GH-OWNER client 0 {pc_client_state[0]}\n".encode("ascii")
+            return Exchanged(0, payload, "")
+
+    spawn = FakeSpawn()
+    bin_dir = fake_harnesses(tmp_path / "bin", signed_in=None, gh_state="success")
+    machines = remote_machines(tmp_path, box_enabled=True, pc=True)
+    waiter_transport = OwnerAwareTransport()
+    doctor_transport = (
+        waiter_transport
+        if doctor_mode == "repo-aware"
+        else LoginTransport(framed((0, 0, claude_reply()), gh=(0, "success")))
+    )
+    waiter, queue, db = make_waiter(
+        tmp_path,
+        machines,
+        spawn,
+        environ={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        transport=waiter_transport,
+    )
+    with_job_events(db)
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    job_id = enqueue(queue, "a", repo=job_repo)
+    before = counters(db, job_id)
+
+    assert waiter.step() is None
+    assert spawn.calls == []
+    assert state(db, job_id) == "queued"
+    assert hold_details(db) == [
+        ("claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, None, account_doctor.GH_NOT_LOGGED_IN)
+    ]
+
+    usage_refresh.poll_pass(queue, doctor_transport, factory_repo, config, queue.now() + 10.0, False)
+    assert hold_details(db) == [
+        ("claude-default", "pc", "preflight", account_doctor.GH_NOT_LOGGED_IN, None, account_doctor.GH_NOT_LOGGED_IN)
+    ]
+
+    assert waiter.step() == job_id
+    assert len(spawn.calls) == 1
+    assert slots(db) == {job_id: "box"}
+    assert counters(db, job_id) == before
+    with sqlite3.connect(db) as connection:
+        assert free_requeues(connection, job_id) == 0
+
+    if doctor_mode == "repo-aware":
+        pc_client_state[0] = "success"
+        usage_refresh.poll_pass(queue, doctor_transport, factory_repo, config, queue.now() + 130.0, False)
+        assert holds(db) == set()
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            assert account_loads(connection, config, queue.now() + 130.0).signed_in_on(config, "pc", "claude") == [
+                "claude-default"
+            ]
