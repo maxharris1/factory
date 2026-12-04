@@ -81,7 +81,7 @@ from typing import IO, BinaryIO
 from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
 from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
-from lib.harness_env import account_tokens
+from lib.harness_env import account_unset
 from lib.job_run import OUTPUT_GRACE_SECONDS, Budget
 from lib.job_state import (
     LINK_DROP,
@@ -259,6 +259,7 @@ class PlacedRun:
         report_env: bool = False,
         output: Callable[[IO[bytes]], None] | None = None,
         budget: Budget | None = None,
+        secret_env: tuple[str, str] | None = None,
     ) -> int:
         """Launch the command detached on the device and follow it (#128).
 
@@ -290,7 +291,8 @@ class PlacedRun:
             cd=device.cd,
             report_env=report_env,
             env_file=run_file(self.target, ENV_FILE) if report_env else None,
-            unset=account_tokens(self.owner, self.account_home),
+            unset=account_unset(self.owner, self.account_home),
+            secret_env=secret_env,
         )
         limits = (
             {"budget": max(1, math.ceil(budget.remaining())), "grace": math.ceil(budget.grace)}

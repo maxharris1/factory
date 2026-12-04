@@ -17,6 +17,7 @@ GitHub App switch is on (#122).
 from __future__ import annotations
 
 import os
+import posixpath
 import shlex
 import stat
 import sys
@@ -161,12 +162,31 @@ def never_index(root: str | os.PathLike[str], platform: str = sys.platform) -> N
         pass
 
 
+def account_home_env(harness: str, home: str | None = None) -> dict[str, str]:
+    """Environment overrides that bind harness to the isolated account at home."""
+    if home is None:
+        return {}
+    isolation = _isolation(harness)
+    if isolation.mode == "isolated_home":
+        env = {
+            "HOME": home,
+            "XDG_CONFIG_HOME": posixpath.join(home, ".config"),
+            "XDG_DATA_HOME": posixpath.join(home, ".local", "share"),
+            "XDG_STATE_HOME": posixpath.join(home, ".local", "state"),
+            "XDG_CACHE_HOME": posixpath.join(home, ".cache"),
+        }
+        if isolation.config_dir_subpath:
+            env[isolation.home] = posixpath.join(home, isolation.config_dir_subpath)
+        return env
+    return {isolation.home: home}
+
+
 def harness_env(harness: str, home: str | None = None) -> dict[str, str]:
     driver = harnesses.find(harness)
     extra = dict(driver.extra_env()) if driver is not None else _BY_HARNESS.get(harness, {})
     env = {**cpu_cap_env(), **extra}
     if home is not None:
-        env[_isolation(harness).home] = home
+        env.update(account_home_env(harness, home))
     return env
 
 
@@ -174,16 +194,26 @@ def account_tokens(harness: str, home: str | None = None) -> tuple[str, ...]:
     return () if home is None else _isolation(harness).tokens
 
 
+def account_unset(harness: str, home: str | None = None) -> tuple[str, ...]:
+    """All env vars to unset on a remote device when running from an isolated account home."""
+    if home is None:
+        return ()
+    tokens = _isolation(harness).tokens
+    driver = harnesses.find(harness)
+    extra = driver.dropped_account_env() if driver is not None else ()
+    seen: list[str] = list(tokens)
+    for name in extra:
+        if name not in seen:
+            seen.append(name)
+    return tuple(seen)
+
+
 def account_environ(base: Mapping[str, str], harness: str, home: str | None) -> dict[str, str]:
     """base as the account at home sees it; None is the device's own login."""
-    dropped = set(account_tokens(harness, home))
-    if home is not None:
-        driver = harnesses.find(harness)
-        if driver is not None:
-            dropped.update(driver.dropped_account_env())
+    dropped = set(account_unset(harness, home))
     env = {name: value for name, value in base.items() if name not in dropped}
     if home is not None:
-        env[_isolation(harness).home] = home
+        env.update(account_home_env(harness, home))
     return env
 
 

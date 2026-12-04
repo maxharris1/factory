@@ -3974,7 +3974,6 @@ SIGNIN_REFUSED = [
                  id="device-of-another-account"),
     pytest.param(None, {}, "claude-default", "box", 403, "read-only", id="default-account"),
     pytest.param(None, {}, "api-key", "box", 403, "read-only", id="external-account"),
-    pytest.param(None, {}, "cursor-1", "box", 403, "no-signin", id="cursor-account"),
     pytest.param(None, {}, "claude-max", "box", 409, "running-job", id="running-job"),
     pytest.param(None, {}, "has space", "box", 400, "bad-value", id="bad-account"),
     pytest.param(None, {}, "claude-max", ["box"], 400, "bad-value", id="bad-device"),
@@ -5373,3 +5372,85 @@ def test_job_stop_requires_approver_session_and_csrf(settings_client, stop_site,
     _forge(settings_client, "someone-else")
     assert settings_client.post("/api/settings", STOP_JOB) == (403, {"error": "not-approver"})
     assert list(spool.iterdir()) == []
+
+
+def test_universal_accounts_callback_secret_zero_ssh_ops_and_bootstrap(
+    signin_client: Client, signin_site: Path, spool: Path, relay: Path,
+) -> None:
+    # Add a gemini account to the snapshot so we exercise both no-callback (claude) and localhost callback (gemini).
+    status_path = signin_site / "status.json"
+    snap = json.loads(status_path.read_text(encoding="utf-8"))
+    snap["accounts"].append({
+        "id": "gemini-1",
+        "harness": "gemini",
+        "max_jobs": 2,
+        "paused": False,
+        "read_only": None,
+        "signed_in_on": [{"device": "pc-wsl-bots", "status": "signed-out"}],
+        "running": [],
+    })
+    status_path.write_text(json.dumps(snap), encoding="utf-8")
+
+    claude_rid = started(signin_client, "claude-max", "pc-wsl-bots")
+    assert signin_client.post(
+        "/api/accounts/signin/callback",
+        {"id": claude_rid, "url": "http://127.0.0.1:43210/cb?code=1"},
+    ) == (409, {"error": "no-callback"})
+
+    gem_rid = started(signin_client, "gemini-1", "pc-wsl-bots")
+    # Reject non-localhost callback URL.
+    assert signin_client.post(
+        "/api/accounts/signin/callback",
+        {"id": gem_rid, "url": "https://evil.example/cb?code=1"},
+    ) == (400, {"error": "bad-callback"})
+
+    # Accept valid localhost callback URL and write .callback relay file.
+    cb_url = "http://127.0.0.1:43210/oauth2callback?code=abc&state=xyz"
+    assert signin_client.post("/api/accounts/signin/callback", {"id": gem_rid, "url": cb_url})[0] == 202
+    assert (relay / f"{gem_rid}.callback").read_text(encoding="utf-8").strip() == cb_url
+
+    # Write-only secret push writes 0600 .secret file and never leaks secret into spool JSON.
+    secret_val = "sk-canary-api-key-987654"
+    st_sec, sec_resp = signin_client.post("/api/accounts/secret", {"account": "claude-max", "secret": secret_val})
+    assert st_sec == 202 and sec_resp["id"]
+    sec_id = sec_resp["id"]
+    sec_file = relay / f"{sec_id}.secret"
+    assert sec_file.read_bytes() == secret_val.encode("utf-8")
+    assert (sec_file.stat().st_mode & 0o007) == 0
+    spool_files = list(spool.glob(f"*{sec_id}*.json"))
+    assert len(spool_files) == 1
+    spool_text = spool_files[0].read_text(encoding="utf-8")
+    assert secret_val not in spool_text
+    assert json.loads(spool_text)["op"] == "push-secret"
+
+    assert signin_client.post("/api/accounts/secret", {"account": "claude-max", "secret": "bad\nkey"})[0] == 400
+
+    # Zero-SSH pair ops and device bootstrap via /api/settings.
+    for op in ("reset-auth", "smoke-probe", "refresh-gh"):
+        st_op, body_op = signin_client.post(
+            "/api/settings",
+            {"target": "account", "op": op, "account": "claude-max", "device": "pc-wsl-bots"},
+        )
+        assert st_op == 202 and body_op["id"], (op, st_op, body_op)
+
+    st_boot, body_boot = signin_client.post("/api/settings", {"target": "bootstrap", "device": "pc-wsl-bots"})
+    assert st_boot == 202 and body_boot["id"]
+
+    # Add account with endpoint + shard placement via /api/settings.
+    st_add, body_add = signin_client.post(
+        "/api/settings",
+        {
+            "target": "account",
+            "op": "add",
+            "account": "local-codex",
+            "harness": "codex",
+            "max_jobs": 2,
+            "signed_in_on": [],
+            "auth_mode": "endpoint",
+            "endpoint": "http://127.0.0.1:11434/v1",
+            "endpoint_scope": "local",
+            "placement": "shard",
+            "shard_count": 2,
+        },
+    )
+    assert st_add == 202 and body_add["id"]

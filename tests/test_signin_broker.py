@@ -1089,7 +1089,7 @@ def test_ssh_relay_poll_raises_spool_error_on_post_open_head_failure_then_recove
 
 
 def test_supported_harnesses_matches_account_signin_allowlist() -> None:
-    assert signin_broker.SUPPORTED_HARNESSES == frozenset({"claude", "codex"})
+    assert signin_broker.SUPPORTED_HARNESSES == frozenset({"claude", "codex", "cursor", "gemini"})
     assert signin_broker.SUPPORTED_HARNESSES == frozenset(account_signin._ALLOW)
 
 
@@ -1099,7 +1099,7 @@ def test_supported_harnesses_matches_account_signin_allowlist() -> None:
     ("a", "0"),
 ])
 def test_action_href_and_parse_pair_id_accept_valid_pairs(account: str, device: str) -> None:
-    assert signin_broker.action_href(account, device) == f"settings.html#signin={account}@{device}"
+    assert signin_broker.action_href(account, device) == f"accounts.html#signin={account}@{device}"
     assert signin_broker.parse_pair_id(f"{account}@{device}") == (account, device)
 
 
@@ -1222,9 +1222,9 @@ def _eligibility_config() -> MachinesConfig:
     ("claude-default", "pc", False, "cli"),
     ("codex-default", "pc", False, "cli"),
     ("cursor-pc", "pc", False, "cli"),
-    ("cursor-extra", "pc", False, "cli"),
+    ("cursor-extra", "pc", True, "broker"),
     ("gemini-pc", "pc", False, "cli"),
-    ("gemini-extra", "pc", False, "cli"),
+    ("gemini-extra", "pc", True, "broker"),
     ("claude-b", "box", False, "cli"),
     ("claude-b", "staging", False, "cli"),
     ("claude-b", "nohome", False, "cli"),
@@ -1235,7 +1235,7 @@ def test_action_for_pair_classifies_harnesses_defaults_and_device_constraints(
 ) -> None:
     action = signin_broker.action_for_pair(_eligibility_config(), account, device)
     assert action == signin_broker.SigninAction(
-        href=f"settings.html#signin={account}@{device}",
+        href=f"accounts.html#signin={account}@{device}",
         broker_eligible=eligible,
         kind=kind,
     )
@@ -1284,7 +1284,7 @@ def test_action_for_pair_routes_gh_only_failures_to_cli_and_combined_failures_to
     )
     action = signin_broker.action_for_pair(_eligibility_config(), "claude-b", "pc", health=pair_health)
     assert action == signin_broker.SigninAction(
-        href="settings.html#signin=claude-b@pc",
+        href="accounts.html#signin=claude-b@pc",
         broker_eligible=eligible,
         kind=kind,
     )
@@ -1295,8 +1295,6 @@ def test_action_for_pair_routes_gh_only_failures_to_cli_and_combined_failures_to
     ("claude-b", "box", "claude", account_doctor.NO_SSH_ALIAS.format("claude", "box")),
     ("claude-b", "staging", "claude", account_doctor.PLACEHOLDER_DEVICE),
     ("claude-b", "nohome", "claude", "no-home"),
-    ("cursor-extra", "pc", "cursor", "no-signin"),
-    ("gemini-extra", "pc", "gemini", "no-signin"),
 ])
 def test_broker_admit_matches_pair_eligibility_refusals(
     intake: Intake,
@@ -1377,17 +1375,17 @@ def test_action_for_pair_and_broker_exclude_declared_reserved_default_ids(
     )
 
     assert signin_broker.action_for_pair(config, "named", "pc") == signin_broker.SigninAction(
-        href="settings.html#signin=named@pc",
+        href="accounts.html#signin=named@pc",
         broker_eligible=False,
         kind="cli",
     )
     assert signin_broker.action_for_pair(config, default_id, "pc") == signin_broker.SigninAction(
-        href=f"settings.html#signin={default_id}@pc",
+        href=f"accounts.html#signin={default_id}@pc",
         broker_eligible=False,
         kind="cli",
     )
     assert signin_broker.action_for_pair(config, "claude-extra", "pc") == signin_broker.SigninAction(
-        href="settings.html#signin=claude-extra@pc",
+        href="accounts.html#signin=claude-extra@pc",
         broker_eligible=True,
         kind="broker",
     )

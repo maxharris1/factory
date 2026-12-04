@@ -24,6 +24,12 @@ ADD_NOTE = ("All devices that run the harness are selected by default. Untick an
 CHECK_NOTE = ("Check sign-in is today's Run doctor: it asks the harness on each declared device whether the account is signed in "
               "and on which plan. It changes nothing.")
 UNAVAILABLE_DEVICES = "Some device names are unavailable here. Add those devices in machines.yml."
+CALLBACK_REMIND = ("After signing in, paste the localhost redirect URL from your browser address bar "
+                   "(never share it with anyone).")
+SECRET_HINT = "Write-only: stored on orch_host (0600) and pushed to devices over SSH stdin."
+AUTH_MODES = (("oauth", "OAuth"), ("api_key", "API key"), ("endpoint", "Local endpoint"))
+ENDPOINT_SCOPES = (("local", "Local"), ("tailnet", "Tailnet"))
+PLACEMENTS = (("explicit", "Choose devices"), ("all", "All devices"), ("shard", "Shard across K"))
 SCORECARD_TITLE = "RSI Outcome Scorecard"
 RULES_COUNT = "read-only · set in code and in each project's factory.md"
 SIGN_STATES: dict[str, tuple[str, str]] = {
@@ -64,6 +70,11 @@ ACCOUNTS_CONFIG = {
     "needsSignIn": NEEDS_SIGN_IN,
     "signinHarnesses": SIGNIN_HARNESSES,
     "signinRemind": SIGNIN_REMIND,
+    "callbackRemind": CALLBACK_REMIND,
+    "secretHint": SECRET_HINT,
+    "authModes": AUTH_MODES,
+    "endpointScopes": ENDPOINT_SCOPES,
+    "placements": PLACEMENTS,
     "readOnly": READ_ONLY_TEXT,
     "accountId": ACCOUNT_ID.pattern,
     "deviceName": DEVICE_NAME.pattern,
@@ -188,6 +199,10 @@ class AccountRow(NamedTuple):
     read_only: str | None
     strip_key: str
     can_check: bool
+    auth_mode: str = "oauth"
+    paused: bool = False
+    placement: str = "explicit"
+    shard_count: int | None = None
 
 
 class Rule(NamedTuple):
@@ -785,8 +800,13 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
         raw_id = account.get("id")
         can_check = (ro is None and harness != EXTERNAL and isinstance(raw_id, str)
                      and ACCOUNT_ID.fullmatch(raw_id) is not None and raw_id not in DEFAULT_ACCOUNT_IDS)
+        auth_mode = _non_empty(account.get("auth_mode")) or "oauth"
+        paused = bool(account.get("paused"))
+        placement = _non_empty(account.get("placement")) or "explicit"
+        raw_shards = account.get("shard_count")
+        shard_count = raw_shards if type(raw_shards) is int else None
         rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only,
-                               strip_key, can_check))
+                               strip_key, can_check, auth_mode, paused, placement, shard_count))
     return tuple(rows)
 
 
@@ -819,10 +839,21 @@ def _account_row_html(row: AccountRow) -> str:
     signin = "".join(
         _span("muted", f"{sq.device}: sign in at the device") for sq in row.squares if sq.state in NEEDS_SIGN_IN
     )
+    badges = ""
+    if row.auth_mode == "api_key":
+        badges += _chip("api key", "muted")
+    elif row.auth_mode == "endpoint":
+        badges += _chip("endpoint", "muted")
+    if row.placement == "shard" and row.shard_count:
+        badges += _chip(f"shard:{row.shard_count}", "muted")
+    elif row.placement == "all":
+        badges += _chip("all devices", "muted")
+    if row.paused:
+        badges += _chip("paused", "warn")
     return (
         f'<div class="mc-a-row" data-account="{_e(row.id)}" data-harness="{_e(row.harness)}">'
         f'<span class="mc-a-who"><span class="mc-a-chip mc-a-rt-h-{_harness_cls(row.harness)}">{_e(row.harness)}</span>'
-        f'<b class="mc-a-id">{_e(row.id)}</b></span>'
+        f'<b class="mc-a-id">{_e(row.id)}</b>{badges}</span>'
         f'<span class="mc-a-room"><span class="mc-a-meter" aria-hidden="true">{meter}</span>'
         f'<b class="mc-a-left {row.room.tone}">{_e(row.room.left)}</b></span>'
         f'<span class="mc-a-win">{_e(row.windows)}</span>'
@@ -844,6 +875,9 @@ def _add_devices(snapshot: dict, harness: str) -> tuple[tuple[str, ...], bool]:
 
 def _add_account_html(devices: tuple[str, ...], unavailable: bool) -> str:
     options = "".join(f'<option value="{h}">{h}</option>' for h in SIGNIN_HARNESSES)
+    auth_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in AUTH_MODES)
+    scope_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in ENDPOINT_SCOPES)
+    place_options = "".join(f'<option value="{k}">{_e(label)}</option>' for k, label in PLACEMENTS)
     boxes = "".join(
         f'<label><input type="checkbox" data-device="{_e(name)}" checked="" disabled="">{_e(name)}</label>'
         for name in devices
@@ -858,7 +892,15 @@ def _add_account_html(devices: tuple[str, ...], unavailable: bool) -> str:
         '<label>harness<select data-field="harness" disabled="">' + options + '</select></label>'
         '<label>max jobs<input type="number" data-field="max_jobs" min="1" max="64" '
         'placeholder="1–64" disabled=""></label>'
+        '<label>auth<select data-field="auth_mode" disabled="">' + auth_options + '</select></label>'
+        '<label>placement<select data-field="placement" disabled="">' + place_options + '</select></label>'
         '<button class="mc-a-rt-btn" type="button" data-op="add" disabled="">Add account</button></div>'
+        '<div class="mc-a-add-extra" hidden>'
+        '<label hidden>endpoint<input type="url" data-field="endpoint" placeholder="local or tailnet URL" disabled=""></label>'
+        '<label hidden>scope<select data-field="endpoint_scope" disabled="">' + scope_options + '</select></label>'
+        '<label hidden>shards<input type="number" data-field="shard_count" min="1" max="64" placeholder="1–64" disabled=""></label>'
+        '<label hidden>api key<input type="password" data-field="api_key" autocomplete="off" placeholder="write-only" disabled=""></label>'
+        '</div>'
         '<div class="mc-a-add-devices" role="group" aria-label="Devices">' + boxes + '</div>'
         '<span class="mc-m-out" role="status"></span>'
         f'<p>{_e(ADD_NOTE)}</p><p class="muted">{_e(CHECK_NOTE)}</p></div>'

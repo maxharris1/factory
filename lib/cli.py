@@ -25,6 +25,7 @@ from pathlib import Path
 from types import FrameType
 
 from lib import (
+    account_vault,
     codex_rollout,
     codex_sandbox,
     containers,
@@ -1606,9 +1607,13 @@ def _job_run_command(argv: list[str]) -> int:
                         readings, placed.account, own_login=placed.account_home is None
                     ),
                     session.clock,
-                    (lambda: usage_probe.gemini_remote(placed.transport, target))
+                    (lambda: usage_probe.gemini_remote(placed.transport, target, home=placed.account_home))
                     if target is not None
-                    else (lambda: usage_probe.gemini_local(agy, account_environ(inherited, session.harness, None))),
+                    else (
+                        lambda: usage_probe.gemini_local(
+                            agy, account_environ(inherited, session.harness, placed.account_home)
+                        )
+                    ),
                     log,
                 )
             ]
@@ -1632,12 +1637,43 @@ def _job_run_command(argv: list[str]) -> int:
     brief: list[bytes] = []
     if args.follow_grace is not None:
         placed.grace = args.follow_grace
+    placed_account_cfg = machines.account(placed.account) if machines is not None else None
+    endpoint_extra = (
+        account_vault.endpoint_env(owner, placed_account_cfg.endpoint)
+        if placed_account_cfg is not None
+        and placed_account_cfg.auth_mode == "endpoint"
+        and placed_account_cfg.endpoint
+        else {}
+    )
+    secret_binding: tuple[str, str] | None = None
+    if (
+        placed_account_cfg is not None
+        and placed_account_cfg.auth_mode in ("api_key", "endpoint")
+        and placed.account_home is not None
+        and owner in account_vault.SECRET_ENV_BY_HARNESS
+    ):
+        secret_binding = (
+            account_vault.SECRET_ENV_BY_HARNESS[owner],
+            account_vault.remote_secret_path(placed.account_home),
+        )
+    if endpoint_extra:
+        environment.update(endpoint_extra)
+    if secret_binding is not None and not placed.remote:
+        local_secret = Path(secret_binding[1])
+        if local_secret.is_file() and not local_secret.is_symlink():
+            try:
+                tok = local_secret.read_text(encoding="utf-8").strip()
+                if tok:
+                    environment[secret_binding[0]] = tok
+            except OSError:
+                pass
     remote_env = {
         **job_env,
         "ORCH_JOB_DEVICE": placed.device.name,
         # #94: with --worktree, the checkout's and the brief's remote paths
         **placed.remote_env(worktree=args.worktree, brief=box_brief is not None),
         **harness_env(owner, placed.account_home),
+        **endpoint_extra,
     }
 
     scratch = telemetry.state_dir(args.job_id, args.bot, database, environment) / "tmp"
@@ -1760,6 +1796,7 @@ def _job_run_command(argv: list[str]) -> int:
                     report_env=session is not None,
                     output=session.consume if session is not None else None,
                     budget=budget,
+                    secret_env=secret_binding,
                 ),
                 beat=beat,
                 interval=interval,

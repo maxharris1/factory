@@ -18,7 +18,7 @@ from lib import (
     usage_readings,
 )
 from lib.brief import render_brief
-from lib.harnesses import HarnessDriver, StreamFlags
+from lib.harnesses import AccountIsolation, HarnessDriver, StreamFlags
 from lib.harnesses.cursor import CursorDriver
 from lib.machines_yml import Account, load_machines_yml
 from lib.orch_yml import load_orch_yml
@@ -37,7 +37,12 @@ def test_cursor_driver_registered_and_satisfies_protocol() -> None:
     assert driver.bot_user == "cursor-bot"
     assert driver.skills_dir == ".cursor/skills"
     assert harnesses.driver_for_bot("cursor-bot") is driver
-    assert driver.account_isolation() is None
+    assert driver.account_isolation() == AccountIsolation(
+        "CURSOR_CONFIG_DIR",
+        ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"),
+        mode="isolated_home",
+        config_dir_subpath=".cursor",
+    )
     assert driver.family_for_model("claude-sonnet-4-5") == "anthropic"
     assert driver.family_for_model("gpt-5.4") == "openai"
     assert driver.family_for_model("gemini-3.1-pro") == "google"
@@ -48,12 +53,27 @@ def test_cursor_driver_registered_and_satisfies_protocol() -> None:
     assert usage_readings.NOT_TRACKED["cursor"]
 
 
-def test_a_cursor_account_cannot_run_from_a_folder_of_its_own() -> None:
-    assert "cursor" not in harness_env.ACCOUNT_ISOLATION
-    with pytest.raises(ValueError):
-        harness_env.harness_env("cursor", "/home/cursor-bot/.factory-accounts/cursor-ultra")
-    with pytest.raises(ValueError):
-        harness_env.account_environ({"PATH": "/usr/bin"}, "cursor", "/home/cursor-bot/.factory-accounts/x")
+def test_a_cursor_account_isolates_home_xdg_and_config_dir_while_dropping_tokens() -> None:
+    acct_home = "/home/cursor-bot/.factory-accounts/cursor-2"
+    assert "cursor" in harness_env.ACCOUNT_ISOLATION
+    env = harness_env.harness_env("cursor", acct_home)
+    assert env["HOME"] == acct_home
+    assert env["XDG_CONFIG_HOME"] == f"{acct_home}/.config"
+    assert env["XDG_DATA_HOME"] == f"{acct_home}/.local/share"
+    assert env["XDG_STATE_HOME"] == f"{acct_home}/.local/state"
+    assert env["XDG_CACHE_HOME"] == f"{acct_home}/.cache"
+    assert env["CURSOR_CONFIG_DIR"] == f"{acct_home}/.cursor"
+
+    scrubbed = harness_env.account_environ(
+        {"PATH": "/usr/bin", "CURSOR_API_KEY": "secret", "CURSOR_AUTH_TOKEN": "tok", "HOME": "/home/cursor-bot"},
+        "cursor",
+        acct_home,
+    )
+    assert "CURSOR_API_KEY" not in scrubbed
+    assert "CURSOR_AUTH_TOKEN" not in scrubbed
+    assert scrubbed["HOME"] == acct_home
+    assert scrubbed["XDG_CONFIG_HOME"] == f"{acct_home}/.config"
+    assert scrubbed["CURSOR_CONFIG_DIR"] == f"{acct_home}/.cursor"
 
 
 @pytest.mark.parametrize(
@@ -294,14 +314,23 @@ def test_one_cursor_account_is_each_devices_cursor_login(tmp_path: Path) -> None
         assert config.account_home(device, "cursor", "cursor-ultra") is None
 
 
-def test_a_cursor_account_signed_in_from_a_folder_is_refused(tmp_path: Path) -> None:
+def test_multiple_cursor_accounts_can_run_from_isolated_folders_on_one_device(tmp_path: Path) -> None:
     text = ULTRA_MACHINES.replace('label: "Cursor Ultra"', 'label: "Cursor Ultra", signed_in_on: [pc]')
     text = text.replace("{bot: cursor-bot, account: cursor-ultra}", "cursor-bot").replace(
         "factory_root: /home/{bot}/factory\n", "factory_root: /home/{bot}/factory\n    home: /home/{bot}\n"
     )
     config, findings = _load(tmp_path, text)
-    assert config is None
-    assert any("signed_in_on is not supported for a cursor account" in item.message for item in findings)
+    assert config is not None and findings == []
+    assert config.accounts_on("pc", "cursor") == ("cursor-default", "cursor-ultra")
+    assert config.account_home("pc", "cursor", "cursor-default") is None
+    assert config.account_home("pc", "cursor", "cursor-ultra") == "/home/cursor-bot/.factory-accounts/cursor-ultra"
+    script = account_doctor.status_script(
+        "cursor",
+        [None, "/home/cursor-bot/.factory-accounts/cursor-ultra"],
+    )
+    assert "HOME=/home/cursor-bot/.factory-accounts/cursor-ultra" in script
+    assert "XDG_CONFIG_HOME=/home/cursor-bot/.factory-accounts/cursor-ultra/.config" in script
+    assert "CURSOR_CONFIG_DIR=/home/cursor-bot/.factory-accounts/cursor-ultra/.cursor" in script
 
 
 class CursorTransport:

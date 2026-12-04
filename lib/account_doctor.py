@@ -13,9 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
-from lib import attention, epoch, lane_limit
+from lib import account_diagnostics, attention, epoch, lane_limit
 from lib.github_app_token import TOKEN_VARIABLES as GH_TOKEN_VARIABLES, _owner_of_target
-from lib.harness_env import account_tokens, harness_env
+from lib.harness_env import account_environ, account_home_env, account_tokens, harness_env
 from lib.harnesses.gemini import AUTH_OVERRIDES as GEMINI_AUTH_OVERRIDES, UNSET as _GEMINI_UNSET
 from lib.machines_yml import Device, MachinesConfig
 from lib.remote import (
@@ -224,6 +224,7 @@ class Probe:
     detail: str
     gh: str = ""
     gh_owners: tuple[tuple[str, str], ...] = ()
+    auth_mode: str = "oauth"
 
 
 @dataclass(frozen=True)
@@ -334,10 +335,10 @@ _RULES: dict[Harness, dict[str | None, _Rule]] = {
 
 _CLAUDE_METHODS = frozenset(_RULES["claude"]) | {"none"}
 AUTH_METHODS: dict[Harness, frozenset[str]] = {
-    "claude": _CLAUDE_METHODS | {"unknown"},
-    "codex": frozenset(method for _, method, _ in _CODEX_LINES if method is not None),
-    "cursor": frozenset(_RULES["cursor"]),
-    "gemini": frozenset(_RULES["gemini"]),
+    "claude": _CLAUDE_METHODS | {"unknown", "endpoint"},
+    "codex": frozenset(method for _, method, _ in _CODEX_LINES if method is not None) | {"endpoint"},
+    "cursor": frozenset(_RULES["cursor"]) | {"api_key", "endpoint"},
+    "gemini": frozenset(_RULES["gemini"]) | {"api_key", "endpoint"},
 }
 
 
@@ -550,6 +551,57 @@ def _requested_gh_owners(repo: str | None, extra_gh_repos: Sequence[str]) -> tup
     return tuple(owners)
 
 
+def _api_key_probe_cmd(home: str | None) -> str:
+    if home is None:
+        return "printf 'ORCH-API-KEY-MISSING\\n'; exit 1"
+    secret = shlex.quote(f"{home}/secret")
+    return f"test -s {secret} && printf 'ORCH-API-KEY-OK\\n' || {{ printf 'ORCH-API-KEY-MISSING\\n'; exit 1; }}"
+
+
+_ENDPOINT_PROBE_PY = (
+    "import json, os, sys, urllib.request, urllib.error\n"
+    "url = sys.argv[1].rstrip('/') + '/models'\n"
+    "secret_path = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+    "headers = {'Accept': 'application/json', 'User-Agent': 'factory-doctor'}\n"
+    "if secret_path and os.path.isfile(secret_path):\n"
+    "    try:\n"
+    "        tok = open(secret_path, 'r', encoding='utf-8').read().strip()\n"
+    "        if tok: headers['Authorization'] = 'Bearer ' + tok\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "req = urllib.request.Request(url, headers=headers)\n"
+    "try:\n"
+    "    with urllib.request.urlopen(req, timeout=10) as resp:\n"
+    "        data = json.loads(resp.read(65536).decode('utf-8', 'replace'))\n"
+    "        items = data.get('data') if isinstance(data, dict) else None\n"
+    "        if items is None and isinstance(data, dict): items = data.get('models')\n"
+    "        count = len(items) if isinstance(items, list) else 0\n"
+    "        print(json.dumps({'status': 'ok', 'models': count}))\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'status': 'error', 'detail': type(exc).__name__}))\n"
+    "    raise SystemExit(1)\n"
+)
+
+
+def _endpoint_probe_cmd(endpoint: str, home: str | None) -> str:
+    secret = "" if home is None else f"{home}/secret"
+    return f"python3 -I -c {shlex.quote(_ENDPOINT_PROBE_PY)} {shlex.quote(endpoint)} {shlex.quote(secret)}"
+
+
+def parse_api_key(account: str, device: str, harness: Harness, code: int, reply: bytes) -> Probe:
+    out = reply.decode("utf-8", errors="replace").strip()
+    if code == 0 and "ORCH-API-KEY-OK" in out:
+        return Probe(account, device, harness, True, True, "api_key", None, None, "", auth_mode="api_key")
+    return Probe(account, device, harness, True, False, None, None, None, NOT_LOGGED_IN, auth_mode="api_key")
+
+
+def parse_endpoint(account: str, device: str, harness: Harness, code: int, reply: bytes) -> Probe:
+    data = _json_object(reply)
+    if code == 0 and data is not None and data.get("status") == "ok":
+        return Probe(account, device, harness, True, True, "endpoint", None, None, "", auth_mode="endpoint")
+    return Probe(account, device, harness, True, False, None, None, None, NOT_LOGGED_IN, auth_mode="endpoint")
+
+
 def status_script(
     harness: Harness,
     homes: Sequence[str | None],
@@ -558,18 +610,47 @@ def status_script(
     bot: str | None = None,
     repo: str | None = None,
     extra_gh_repos: Sequence[str] = (),
+    modes: Sequence[tuple[str, str | None]] | None = None,
 ) -> str:
     status = _STATUS[harness]
     streams = {"drop": "2>/dev/null", "merge": "2>&1", "split": '2>"$err"'}[status.stderr]
     split = status.stderr == "split"
-    calls = [
-        ('err=$(mktemp); ' if split else "")
-        + "code=0; (" + ("" if home is None else f"{status.home_variable}={shlex.quote(home)} ")
-        + f"{status.command} </dev/null {streams}) || code=$?; "
-        + (f"printf '\\n%s\\n' {_STDERR.decode()}; cat \"$err\"; rm -f \"$err\"; " if split else "")
-        + f"printf '\\nORCH-ACCOUNT %d %d\\n' {index} \"$code\";"
-        for index, home in enumerate(homes)
-    ]
+    calls: list[str] = []
+    for index, home in enumerate(homes):
+        auth_mode, endpoint = modes[index] if modes is not None else ("oauth", None)
+        if auth_mode == "api_key":
+            cmd = _api_key_probe_cmd(home)
+            call = (
+                ('err=$(mktemp); ' if split else "")
+                + f"code=0; ({cmd} </dev/null {streams}) || code=$?; "
+                + (f"printf '\\n%s\\n' {_STDERR.decode()}; cat \"$err\"; rm -f \"$err\"; " if split else "")
+                + f"printf '\\nORCH-ACCOUNT %d %d\\n' {index} \"$code\";"
+            )
+        elif auth_mode == "endpoint" and endpoint:
+            cmd = _endpoint_probe_cmd(endpoint, home)
+            call = (
+                ('err=$(mktemp); ' if split else "")
+                + f"code=0; ({cmd} </dev/null {streams}) || code=$?; "
+                + (f"printf '\\n%s\\n' {_STDERR.decode()}; cat \"$err\"; rm -f \"$err\"; " if split else "")
+                + f"printf '\\nORCH-ACCOUNT %d %d\\n' {index} \"$code\";"
+            )
+        else:
+            call = (
+                ('err=$(mktemp); ' if split else "")
+                + "code=0; ("
+                + (
+                    ""
+                    if home is None
+                    else "".join(
+                        f"{name}={shlex.quote(value)} "
+                        for name, value in sorted(account_home_env(harness, home).items())
+                    )
+                )
+                + f"{status.command} </dev/null {streams}) || code=$?; "
+                + (f"printf '\\n%s\\n' {_STDERR.decode()}; cat \"$err\"; rm -f \"$err\"; " if split else "")
+                + f"printf '\\nORCH-ACCOUNT %d %d\\n' {index} \"$code\";"
+            )
+        calls.append(call)
     gh_calls = [_gh_shell_snippet(bot, repo, "ORCH-GH")] if repo else []
     gh_calls.extend(
         _gh_shell_snippet(bot, extra_repo, f"ORCH-GH-OWNER {owner}")
@@ -718,6 +799,13 @@ def _probe_accounts(
             for account in accounts
         ]
     bot = device.harnesses.get(harness)
+    modes = [
+        (
+            "oauth" if (acct := config.account(account)) is None else acct.auth_mode,
+            None if (acct := config.account(account)) is None else acct.endpoint,
+        )
+        for account in accounts
+    ]
     script = status_script(
         harness,
         [config.account_home(device.name, harness, account) for account in accounts],
@@ -725,6 +813,7 @@ def _probe_accounts(
         bot=bot,
         repo=repo,
         extra_gh_repos=extra_gh_repos,
+        modes=modes,
     )
     exchanged = transport.exchange(ssh_argv(device, harness, script), timeout=PROBE_TIMEOUT_SECONDS)
     ssh_failed = exchanged.timed_out or exchanged.code == SSH_UNREACHABLE
@@ -758,7 +847,11 @@ def _probe_accounts(
     gh_owners = _gh_owner_replies(gh_stdout, gh_count, requested_owners) if requested_owners else ()
     missing = SSH_DOWN if ssh_failed else NO_REPLY
     return [
-        replace(_read(harness, account, device.name, *replies[index]), gh=gh, gh_owners=gh_owners)
+        replace(
+            _read(harness, account, device.name, *replies[index], auth_mode=modes[index][0]),
+            gh=gh,
+            gh_owners=gh_owners,
+        )
         if index in replies
         else _unreached(account, device.name, harness, missing, gh=gh, gh_owners=gh_owners)
         for index, account in enumerate(accounts)
@@ -788,7 +881,20 @@ class SignedOut(Exception):
         self.gh_detail = gh_detail
 
 
-def _read(harness: Harness, account: str, device: str, code: int, stdout: bytes, stderr: bytes) -> Probe:
+def _read(
+    harness: Harness,
+    account: str,
+    device: str,
+    code: int,
+    stdout: bytes,
+    stderr: bytes,
+    *,
+    auth_mode: str = "oauth",
+) -> Probe:
+    if auth_mode == "api_key":
+        return parse_api_key(account, device, harness, code, stdout)
+    if auth_mode == "endpoint":
+        return parse_endpoint(account, device, harness, code, stdout)
     if code == COMMAND_NOT_FOUND:
         return Probe(account, device, harness, True, False, None, None, None, CLI_NOT_FOUND)
     return _STATUS[harness].parse(account, device, code, stdout, stderr)
@@ -853,8 +959,7 @@ def _probe_local(
     try:
         done = subprocess.run(
             shlex.split(status.command),
-            env={k: v for k, v in environ.items() if k not in account_tokens(harness, home)}
-            | harness_env(harness, home),
+            env=account_environ(environ, harness, home) | harness_env(harness, home),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr={"drop": subprocess.DEVNULL, "merge": subprocess.STDOUT, "split": subprocess.PIPE}[status.stderr],
@@ -906,6 +1011,10 @@ def check_login(
 def _rule(probe: Probe) -> _Rule:
     if not probe.logged_in:
         return _Rule("signed-out", probe.detail)
+    if probe.auth_mode == "api_key" and probe.auth_method == "api_key":
+        return _Rule("ok")
+    if probe.auth_mode == "endpoint" and probe.auth_method == "endpoint":
+        return _Rule("ok")
     rule = _RULES[probe.harness].get(probe.auth_method, _UNKNOWN_METHOD)
     if rule.needs_fingerprint and probe.fingerprint is None:
         return _Rule("signed-out", NO_IDENTITY)
@@ -1001,7 +1110,10 @@ def login_command(harness: Harness, home: str | None) -> str:
     if home is None:
         unset = (*unset, variable)
     else:
-        assign = f"{variable}={shlex.quote(home)} "
+        home_env = account_home_env(harness, home)
+        assign = "".join(f"{name}={shlex.quote(value)} " for name, value in sorted(home_env.items()))
+        if variable not in home_env and variable not in unset:
+            unset = (*unset, variable)
     env = "".join(f" -u {name}" for name in unset)
     return (f"env{env} " if env else "") + assign + login
 
@@ -1571,6 +1683,18 @@ def write(
         )
         holds = _sync_holds(connection, verdicts, probed_at)
         _record_drops(connection, rows, holds, probed_at, deliberate)
+        account_diagnostics.ensure_table(connection)
+        for row, row_verdicts in verdicts:
+            account_diagnostics.record(
+                connection,
+                account=row.account,
+                device=row.device,
+                now=probed_at,
+                source="doctor",
+                fingerprint=row.fingerprint,
+                gh_status=_effective_gh_verdict(row_verdicts),
+                detail=row.detail,
+            )
         if repo is not None:
             attention.sync(connection, (REASON,), (repo,), flags(rows, holds, config, repo), probed_at)
         connection.execute("COMMIT")

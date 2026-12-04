@@ -1788,6 +1788,10 @@ DEFAULT_ACCOUNT_IDS = frozenset(
     f"{harness}-default" for harness in ACCOUNT_HARNESSES if harness != "external"
 )
 ACCOUNT_REQUEST_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "account"})
+ACCOUNT_ADD_OPTIONAL_KEYS = frozenset({"auth_mode", "endpoint", "endpoint_scope", "placement", "shard_count"})
+ACCOUNT_AUTH_MODES = ("oauth", "api_key", "endpoint")
+ACCOUNT_ENDPOINT_SCOPES = ("local", "tailnet")
+ACCOUNT_PLACEMENT_MODES = ("explicit", "all", "shard")
 ACCOUNT_OPS = {
     "add": frozenset({"harness", "max_jobs", "signed_in_on"}),
     "set": frozenset({"field", "expect", "value"}),
@@ -1795,6 +1799,9 @@ ACCOUNT_OPS = {
     "prepare": frozenset({"device"}),
     "doctor": frozenset({"device"}),
     "signout": frozenset({"device"}),
+    "reset-auth": frozenset({"device"}),
+    "smoke-probe": frozenset({"device"}),
+    "refresh-gh": frozenset({"device"}),
 }
 ACCOUNT_FIELDS = {
     "max_jobs": (_is_slot_max, _is_max_jobs_expect),
@@ -1810,15 +1817,63 @@ def _is_account_view(value: object) -> bool:
             and all(expect_ok(value[key]) for key, (_, expect_ok) in ACCOUNT_FIELDS.items()))
 
 
+def _is_endpoint_url(value: object) -> bool:
+    if not isinstance(value, str) or not (0 < len(value) <= 256):
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and not parts.fragment
+    )
+
+
+def _is_add_shape(p: dict) -> bool:
+    if not (p["harness"] in ACCOUNT_HARNESSES and _is_slot_max(p["max_jobs"]) and _is_devices(p["signed_in_on"])):
+        return False
+    auth_mode = p.get("auth_mode", "oauth")
+    if not isinstance(auth_mode, str) or auth_mode not in ACCOUNT_AUTH_MODES:
+        return False
+    endpoint = p.get("endpoint")
+    if auth_mode == "endpoint":
+        if not _is_endpoint_url(endpoint):
+            return False
+    elif endpoint is not None:
+        return False
+    scope = p.get("endpoint_scope")
+    if scope is not None and (auth_mode != "endpoint" or scope not in ACCOUNT_ENDPOINT_SCOPES):
+        return False
+    placement = p.get("placement", "explicit")
+    if not isinstance(placement, str) or placement not in ACCOUNT_PLACEMENT_MODES:
+        return False
+    shard_count = p.get("shard_count")
+    if placement == "shard":
+        if not _is_slot_max(shard_count):
+            return False
+    elif shard_count is not None:
+        return False
+    return True
+
+
 ACCOUNT_SHAPES: dict[str, Callable[[dict], bool]] = {
-    "add": lambda p: (p["harness"] in ACCOUNT_HARNESSES and _is_slot_max(p["max_jobs"])
-                      and _is_devices(p["signed_in_on"])),
+    "add": _is_add_shape,
     "set": lambda p: (ACCOUNT_FIELDS[p["field"]][0](p["value"])
                       and ACCOUNT_FIELDS[p["field"]][1](p["expect"])),
     "remove": lambda p: _is_account_view(p["expect"]),
     "prepare": lambda p: isinstance(p["device"], str),
     "doctor": lambda p: isinstance(p["device"], str),
     "signout": lambda p: isinstance(p["device"], str),
+    "reset-auth": lambda p: isinstance(p["device"], str),
+    "smoke-probe": lambda p: isinstance(p["device"], str),
+    "refresh-gh": lambda p: isinstance(p["device"], str),
 }
 ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
     "add": lambda p: p["signed_in_on"],
@@ -1827,6 +1882,9 @@ ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
     "prepare": lambda p: [p["device"]],
     "doctor": lambda p: [p["device"]],
     "signout": lambda p: [p["device"]],
+    "reset-auth": lambda p: [p["device"]],
+    "smoke-probe": lambda p: [p["device"]],
+    "refresh-gh": lambda p: [p["device"]],
 }
 
 OWNER_OPS = ("pass", "take", "fault")
@@ -2976,10 +3034,10 @@ class Spool:
             self.fd = -1
 
 
-RELAY_FILE = re.compile(r"[A-Za-z0-9_-]{16,64}\.(code|cancel)")
+RELAY_FILE = re.compile(r"[A-Za-z0-9_-]{16,64}\.(code|callback|secret|cancel)")
 CODE_SECONDS = 120
 CANCEL_SECONDS = 900
-RELAY_AGES = {"code": CODE_SECONDS, "cancel": CANCEL_SECONDS}
+RELAY_AGES = {"code": CODE_SECONDS, "callback": CODE_SECONDS, "secret": CODE_SECONDS, "cancel": CANCEL_SECONDS}
 MAX_VIEW = 4096
 MAX_SIGNINS = 8
 ATTEMPT_SECONDS = 20 * 60
@@ -2987,11 +3045,17 @@ SWEEP_SECONDS = 5
 SIGNIN_URLS = {
     "claude": re.compile(r"https://claude\.com/cai/oauth/authorize(?:\?[A-Za-z0-9._~%&=+-]*)?"),
     "codex": re.compile(r"https://auth\.openai\.com/codex/device"),
+    "cursor": re.compile(
+        r"https://(?:www\.)?(?:cursor\.com|authenticator\.cursor\.sh)"
+        r"/[A-Za-z0-9._~/%+-]+(?:\?[A-Za-z0-9._~%&=+-]*)?"
+    ),
+    "gemini": re.compile(r"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth(?:\?[A-Za-z0-9._~%&=+-]*)?"),
 }
 SIGNIN_CODE = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4,5}")
 PASTE_CODE = re.compile(r"[A-Za-z0-9._~#-]{8,512}")
+CALLBACK_URL = re.compile(r"^http://(?:127\.0\.0\.1|localhost):([0-9]{4,5})/[!-~]{0,2000}$")
 SIGNIN_STATES = ("accepted", "preparing", "launching", "awaiting-url", "awaiting-code",
-                 "awaiting-approval", "verifying")
+                 "awaiting-callback", "awaiting-approval", "verifying")
 SIGNIN_RESULTS = ("ok", "mismatch", "expired", "cancelled", "failed", "refused")
 SIGNIN_ERROR = re.compile(r"[A-Za-z0-9 :._-]{1,80}")
 
@@ -3110,11 +3174,14 @@ def _fullmatch(pattern: re.Pattern[str], value: object) -> bool:
 def sanitized_signin_view(harness: str, view: dict | None) -> dict:
     view = view or {}
     state, expires, result = view.get("state"), view.get("expires_at"), view.get("result")
+    raw_port = view.get("callback_port")
+    cb_port = raw_port if type(raw_port) is int and 1024 <= raw_port <= 65535 else None
     return {
         "state": state if isinstance(state, str) and state in SIGNIN_STATES else "accepted",
         "url": view.get("url") if _fullmatch(SIGNIN_URLS[harness], view.get("url")) else None,
         "code": view.get("code") if harness == "codex" and _fullmatch(SIGNIN_CODE, view.get("code"))
         else None,
+        **({} if cb_port is None else {"callback_port": cb_port}),
         "expires_at": expires if isinstance(expires, (int, float)) and not isinstance(expires, bool)
         and math.isfinite(expires) else None,
         "result": result if isinstance(result, str) and result in SIGNIN_RESULTS else None,
@@ -3493,7 +3560,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return self._routing_settings(session, payload)
         if payload.get("target") == "intake":
             return self._intake_settings(session, payload)
-        if payload.get("target") in ("restart", "update-code"):
+        if payload.get("target") in ("restart", "update-code", "bootstrap"):
             return self._device_request(session, payload)
         field = payload.get("field")
         valid = FIELDS.get(field) if isinstance(field, str) else None
@@ -3522,7 +3589,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         op = payload.get("op")
         if not isinstance(op, str) or op not in ACCOUNT_OPS:
             raise ApiError(400, "bad-op")
-        if set(payload) != {"target", "op", "account"} | ACCOUNT_OPS[op]:
+        required = {"target", "op", "account"} | ACCOUNT_OPS[op]
+        allowed = required | ACCOUNT_ADD_OPTIONAL_KEYS if op == "add" else required
+        if not (required <= set(payload) <= allowed):
             raise ApiError(400, "bad-keys")
         name, field = payload["account"], payload.get("field")
         if not isinstance(name, str) or ACCOUNT_ID.fullmatch(name) is None:
@@ -3768,6 +3837,69 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             attempt, lambda: relay.write(rid, "code", code.encode()))
         return 202, {}, []
 
+    def _signin_callback(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None
+        if set(payload) != {"id", "url"}:
+            raise ApiError(400, "bad-keys")
+        rid, url = payload["id"], payload["url"]
+        attempt = self.server.signins.find(rid, session.session_id)  # type: ignore[attr-defined]
+        if attempt.harness not in ("gemini",):
+            raise ApiError(409, "no-callback")
+        text = url.strip() if isinstance(url, str) else ""
+        matched = CALLBACK_URL.fullmatch(text)
+        if matched is None or "#" in text or not (1024 <= int(matched.group(1)) <= 65535):
+            raise ApiError(400, "bad-callback")
+        relay: RelayDir = self.server.relay  # type: ignore[attr-defined]
+        self.server.signins.use_code(  # type: ignore[attr-defined]
+            attempt, lambda: relay.write(rid, "callback", text.encode("ascii")))
+        return 202, {}, []
+
+    def _account_secret(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None
+        require_approver(actions, session)
+        if not ({"account", "secret"} <= set(payload) <= {"account", "secret", "device"}):
+            raise ApiError(400, "bad-keys")
+        name, secret = payload["account"], payload["secret"]
+        device = payload.get("device", "*")
+        if (
+            not isinstance(name, str)
+            or ACCOUNT_ID.fullmatch(name) is None
+            or not isinstance(secret, str)
+            or not isinstance(device, str)
+            or not device
+        ):
+            raise ApiError(400, "bad-value")
+        cleaned = secret.strip()
+        if not cleaned or len(cleaned.encode("utf-8")) > 4096 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned):
+            raise ApiError(400, "bad-secret")
+        status = read_status(self.server.source)  # type: ignore[attr-defined]
+        row = account_row(status, name)
+        if row is None:
+            raise ApiError(404, "not-in-snapshot")
+        if device != "*" and device not in account_view(row)["signed_in_on"]:
+            raise ApiError(404, "not-in-snapshot")
+        if name in DEFAULT_ACCOUNT_IDS or row.get("read_only") is not None:
+            raise ApiError(403, "read-only")
+        rid = secrets.token_urlsafe(16)
+        relay: RelayDir = self.server.relay  # type: ignore[attr-defined]
+        try:
+            written = relay.write(rid, "secret", cleaned.encode("utf-8"))
+        except OSError:
+            written = False
+        if not written:
+            raise ApiError(500, "relay")
+        request = {
+            "id": rid,
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "target": "account",
+            "op": "push-secret",
+            "account": name,
+            "device": device,
+        }
+        self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
+        return 202, {"id": rid}, []
+
     def _signin_cancel(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
         if set(payload) != {"id"}:
@@ -3883,7 +4015,9 @@ ACT_ROUTES = {
 SIGNIN_ROUTES = {
     "/api/accounts/signin": (SnapshotHandler._account_signin, True),
     "/api/accounts/signin/code": (SnapshotHandler._signin_code, True),
+    "/api/accounts/signin/callback": (SnapshotHandler._signin_callback, True),
     "/api/accounts/signin/cancel": (SnapshotHandler._signin_cancel, True),
+    "/api/accounts/secret": (SnapshotHandler._account_secret, True),
 }
 
 

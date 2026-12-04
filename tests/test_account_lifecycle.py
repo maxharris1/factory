@@ -490,12 +490,22 @@ def test_an_adopted_add_remove_or_signed_in_on_reads_applied(tmp_path: Path, sen
 
 
 @pytest.mark.parametrize("harness", ["cursor", "gemini"])
-def test_add_with_a_device_login_harness_is_refused_with_the_machines_yml_step(tmp_path: Path, harness: str) -> None:
+def test_add_with_cursor_or_gemini_succeeds_when_device_lists_the_harness(tmp_path: Path, harness: str) -> None:
     box = Box(tmp_path)
-    _add(box, account=f"{harness}-ultra", harness=harness, max_jobs=None, signed_in_on=())
+    text = box.machines.read_text(encoding="utf-8").replace(
+        "    harnesses: {claude: claude-bot}\n",
+        f"    harnesses: {{claude: claude-bot, {harness}: {harness}-bot}}\n",
+    )
+    _base(box, text)
+    _add(box, account=f"{harness}-ultra", harness=harness, max_jobs=2, signed_in_on=("pc",))
 
     (entry,) = box.run()
 
-    assert (entry.result, entry.error) == ("refused", ADD_REFUSED[harness]), entry
-    assert f"harnesses.{harness}" in entry.error and "machines.yml" in entry.error
-    box.unchanged()
+    assert entry.result == "pending", entry
+    config, findings = load_machines_yml(box.machines, overlay=False)
+    assert config is not None and findings == []
+    assert config.account(f"{harness}-ultra") is not None
+    assert config.accounts_on("pc", harness) == (f"{harness}-default", f"{harness}-ultra")
+    assert config.account_home("pc", harness, f"{harness}-ultra") == (
+        f"/home/{harness}-bot/.factory-accounts/{harness}-ultra"
+    )
