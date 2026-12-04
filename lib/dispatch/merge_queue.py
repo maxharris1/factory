@@ -1278,7 +1278,9 @@ class MergeQueueMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._enter_merged(
-                connection, ticket.repo, ticket.ticket_id, "merge-queue", merged_head=head
+                connection, ticket.repo, ticket.ticket_id, "merge-queue",
+                merged_head=head,
+                changed_lines=ticket.changed_lines if ticket.current_head == head else None,
             )
             connection.commit()
         self._logged_queue_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
