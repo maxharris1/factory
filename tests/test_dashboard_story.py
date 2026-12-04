@@ -798,6 +798,8 @@ def _with_label_api(harness: str) -> str:
         "        note: note ? note.textContent : null, status: out ? out.textContent : null,\n"
         "        tone: out ? out.className : null, actions: !!actions,\n"
         "        underTiles: !!(tiles && tiles.className.split(' ').includes('jd-tiles'))});\n"
+        "    } else if (kind === 'answer') {\n"
+        "      evalsAnswer[arg.path] = arg.reply;\n"
         "    } else if (kind === 'reply-state' || kind === 'reply-label') {\n"
         "      const reply = kind === 'reply-state' ? stateReply : labelReply;\n"
         "      if (reply) reply(arg);\n"
@@ -931,7 +933,6 @@ def test_pressing_hold_or_release_posts_the_op_and_flips_the_button(
      "Your GitHub account is not the hold approver for this project. Nothing was changed."),
     (False, 409, {"error": "no-such-label"},
      "This hold label does not exist in the GitHub repository. Nothing was changed."),
-    (True, 409, {"error": "closed"}, "This pull request is closed. Nothing was changed."),
     (False, 502, {"error": "github", "github_status": 403, "hint": "OAuth app may need approval for this org / SSO"},
      "GitHub answered 403 (OAuth app may need approval for this org / SSO). Nothing was changed."),
     (False, 500, {"error": "weird"}, "The hold could not be changed. Nothing was changed."),
@@ -1077,3 +1078,108 @@ def test_a_locked_probe_error_shows_the_reason_and_does_not_post_a_label(tmp_pat
     assert HOLD_AT_SHIP in button and 'disabled="disabled"' in button
     assert "Only the factory's approver can hold or release a ship. Nothing was changed." in _text(markup)
     assert [post["path"] for post in out["posts"]] == ["/api/label/state"]
+
+
+def _state_reply(on: bool) -> dict:
+    return {"path": "/api/label/state", "reply": {"status": 200, "body": {"on": on, "label": "factory:hold"}}}
+
+
+def _probes(out: dict) -> list[str]:
+    return [post["path"] for post in out["posts"]]
+
+
+@needs_node
+@pytest.mark.parametrize(("before", "after"), [(False, True), (True, False)])
+def test_hold_rechecks_the_label_on_each_new_snapshot(tmp_path: Path, before: bool, after: bool) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["read-hold", None], ["answer", _state_reply(after)], ["poll", {}], ["read-hold", None],
+        ["poll", {}], ["read-hold", None],
+    ], _state_api(before))
+    first, second, third = out["steps"]
+    label = {False: HOLD_AT_SHIP, True: RELEASE_THE_HOLD}
+    assert first["label"] == label[before] and first["disabled"] is None
+    assert second["label"] == third["label"] == label[after]
+    assert second["disabled"] is None and third["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 3
+
+
+@needs_node
+def test_hold_rechecks_when_the_project_hold_comes_back_changed(tmp_path: Path) -> None:
+    snapshot = _eligible(tmp_path)
+    gone = [{**snapshot["projects"][0], "hold": None}]
+    changed = [{**snapshot["projects"][0], "hold": {**_project_hold(), "label": "factory:wait",
+                                                     "label_hash": "0f1e2d3c4b5a6978"}}]
+    out = _hold_run(tmp_path, snapshot, [
+        ["read-hold", None], ["poll", {"projects": gone}], ["read-hold", None],
+        ["answer", _state_reply(True)], ["poll", {"projects": changed}], ["read-hold", None],
+    ], _state_api(False))
+    held, hidden, back = out["steps"]
+    assert held["label"] == HOLD_AT_SHIP
+    assert hidden["actions"] is False and hidden["label"] is None
+    assert back["label"] == RELEASE_THE_HOLD and back["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 2
+
+
+@needs_node
+def test_a_failed_probe_is_not_read_as_no_hold(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["read-hold", None], ["click", {"cls": "st-hold"}], ["settle", None],
+        ["answer", _state_reply(True)], ["poll", {}], ["read-hold", None],
+    ], {
+        "/api/label/state": {"status": 502, "body": {"error": "github", "github_status": 503}},
+        "/api/label": {"status": 200, "body": {"result": "already", "label": "factory:hold"}},
+    })
+    failed, recovered = [step for step in out["steps"] if "label" in step]
+    assert failed["disabled"] == "disabled"
+    assert failed["status"] == "GitHub answered 503. Nothing was changed."
+    assert recovered["label"] == RELEASE_THE_HOLD and recovered["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 2
+
+
+@needs_node
+def test_a_click_waits_while_a_recheck_is_in_flight(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["defer-state", None], ["reply-state", _state_reply(False)["reply"]], ["read-hold", None],
+        ["poll", {}], ["click", {"cls": "st-hold"}], ["read-hold", None],
+        ["reply-state", _state_reply(True)["reply"]], ["read-hold", None],
+    ], {"/api/label": {"status": 201, "body": {"result": "labelled", "label": "factory:hold"}}})
+    ready, checking, rechecked = [step for step in out["steps"] if "label" in step]
+    assert ready["label"] == HOLD_AT_SHIP and ready["disabled"] is None
+    assert checking["disabled"] == "disabled"
+    assert rechecked["label"] == RELEASE_THE_HOLD and rechecked["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 2
+
+
+@needs_node
+def test_a_flip_is_kept_until_the_settle_window_ends(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["click", {"cls": "st-hold"}], ["settle", None], ["poll", {}], ["read-hold", None],
+        ["advance", 120], ["answer", _state_reply(False)], ["poll", {}], ["read-hold", None],
+    ], {**_state_api(False), "/api/label": {"status": 201, "body": {"result": "labelled", "label": "factory:hold"}}})
+    kept, rechecked = [step for step in out["steps"] if "label" in step]
+    assert kept["label"] == RELEASE_THE_HOLD and kept["status"] == HELD
+    assert rechecked["label"] == HOLD_AT_SHIP
+    assert _probes(out) == ["/api/label/state", "/api/label", "/api/label/state"]
+
+
+@needs_node
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize(("status", "error", "sentence"), [
+    (409, "closed", "This pull request is closed. Nothing was changed."),
+    (409, "not-pull-request", "This is not an open pull request. Nothing was changed."),
+    (409, "no-hold-rule", "This project has no hold at ship. Nothing was changed."),
+    (404, "not-in-snapshot", "This pull request is no longer in the factory snapshot. Nothing was changed."),
+])
+def test_a_closed_refusal_removes_both_actions_and_keeps_the_words(
+    tmp_path: Path, on: bool, status: int, error: str, sentence: str,
+) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["click", {"cls": "st-hold"}], ["settle", None], ["read-hold", None], ["poll", {}], ["read-hold", None],
+    ], {**_state_api(on), "/api/label": {"status": status, "body": {"error": error}}})
+    for step in out["steps"]:
+        if "label" in step:
+            assert step["label"] is None and step["actions"] is False, step
+            assert step["status"] == sentence and "bad" in step["tone"], step
+    markup = out["html"]["storyview"]
+    assert HOLD_AT_SHIP not in _text(markup) and RELEASE_THE_HOLD not in _text(markup)
+    assert _probes(out) == ["/api/label/state", "/api/label"]
