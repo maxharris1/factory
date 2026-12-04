@@ -1665,12 +1665,140 @@ def test_a_newly_finished_item_counts_even_when_its_text_repeats(harness: str) -
     assert _live(_feed(summary, snapshot(True)))["last_finished"] == "repeat"
 
 
-def test_codex_reports_no_subagents() -> None:
-    """Codex's collab_tool_call (spawn_agent) carries only a prompt and agent
-    messages, no description or type: sub-agents are not available for codex."""
-    summary = parse("codex_todo_exec.jsonl", "codex")
-    assert _live(summary)["subagents"] == []
-    assert "PROMPT-SENTINEL" not in json.dumps(summary.row())
+def test_cursor_todo_updates_merge_and_finish() -> None:
+    def update(call_id: str, subtype: str, **body: object) -> dict:
+        return {"type": "tool_call", "subtype": subtype, "call_id": call_id,
+                "tool_call": {"updateTodosToolCall": body}}
+
+    first = {"id": "one", "content": "Read module", "status": "TODO_STATUS_IN_PROGRESS"}
+    second = {"id": "two", "content": "Write tests", "status": "TODO_STATUS_PENDING"}
+    start = update("one", "started", args={"todos": [first, second], "merge": False})
+    summary = _feed(Summary("cursor", Scrubber({})), start, start)
+    assert _live(summary)["plan"] == [
+        {"text": "Read module", "status": "in_progress"}, {"text": "Write tests", "status": "pending"}]
+    assert summary.row()["live_activity"] == "Read module"
+    assert json.loads(summary.row()["tool_calls"]) == {"updateTodos": 1}
+    first_done = dict(first, status="TODO_STATUS_COMPLETED")
+    second_active = dict(second, status="TODO_STATUS_IN_PROGRESS")
+    change = update("two", "started", args={"todos": [
+        {"id": "one", "status": "TODO_STATUS_COMPLETED"},
+        {"id": "two", "status": "TODO_STATUS_IN_PROGRESS"}], "merge": True})
+    _feed(summary, change)
+    assert _live(summary)["last_finished"] == "Read module"
+    assert summary.row()["live_activity"] == "Write tests"
+    _feed(summary, update("two", "completed", result={"success": {"todos": [first_done, second_active]}}))
+    second_done = dict(second, status="TODO_STATUS_COMPLETED")
+    done = update("three", "completed", result={"success": {"todos": [first_done, second_done]}})
+    _feed(summary, done, done, change)
+    assert _live(summary)["plan"] == [
+        {"text": "Read module", "status": "done"}, {"text": "Write tests", "status": "done"}]
+    assert _live(summary)["last_finished"] == "Write tests"
+    assert _live(summary)["current_task"] == ""
+    assert summary.row()["live_activity"] is None
+    _feed(summary, update("one", "completed", result={"success": {"todos": [first, second]}}))
+    assert _live(summary)["last_finished"] == "Write tests"
+    assert summary.row()["live_activity"] is None
+    _feed(summary, update("clear", "completed", result={"success": {"todos": []}}))
+    assert _live(summary)["plan"] == []
+
+
+def test_cursor_structured_plan_omits_prose_and_cancelled_tasks() -> None:
+    summary = Summary("cursor", Scrubber({}))
+    _feed(summary, {"type": "tool_call", "subtype": "completed", "call_id": "plan",
+                    "tool_call": {"createPlanToolCall": {"args": {
+                        "plan": "PROMPT-SENTINEL", "overview": "SUMMARY-SENTINEL",
+                        "todos": [{"id": "one", "content": "Read module"},
+                                  {"id": "two", "content": "Write tests", "status": 2},
+                                  {"id": "bad", "content": "BAD-SENTINEL", "status": []}]}}}})
+    assert _live(summary)["plan"] == [
+        {"text": "Read module", "status": "pending"}, {"text": "Write tests", "status": "in_progress"}]
+    _feed(summary, {"type": "tool_call", "subtype": "completed", "call_id": "cancel",
+                    "tool_call": {"todoToolCall": {"args": {"todos": [
+                        {"id": "one", "status": "TODO_STATUS_UNSPECIFIED"},
+                        {"id": "two", "status": "TODO_STATUS_CANCELLED"}], "merge": True}}}})
+    assert _live(summary)["plan"] == [{"text": "Read module", "status": "pending"}]
+    assert _live(summary)["last_finished"] == ""
+    assert summary.row()["live_activity"] is None
+    assert "SENTINEL" not in json.dumps(summary.row())
+
+
+def test_agy_task_boundaries_track_current_and_finished_tasks() -> None:
+    name = "default_api:task_boundary"
+    first = _agy_tool_step(name, {"TaskName": "Read module", "TaskStatus": "Reading code",
+                                  "TaskSummary": "SUMMARY-SENTINEL", "Mode": "PLANNING"})
+    summary = _feed(Summary("gemini", Scrubber({})), first, first)
+    assert _live(summary)["plan"] == [{"text": "Read module", "status": "in_progress"}]
+    assert summary.row()["live_activity"] == "Reading code"
+    _feed(summary, _agy_tool_done(name, {"TaskName": "Read module", "TaskStatus": "Reading code"}),
+          _agy_tool_step(name, {"TaskName": "%SAME%"}, step_index=2),
+          _agy_tool_done(name, {"TaskName": "%SAME%", "TaskStatus": "Reading tests"}, step_index=2))
+    assert _live(summary)["plan"] == [{"text": "Read module", "status": "in_progress"}]
+    assert summary.row()["live_activity"] == "Reading tests"
+    second = _agy_tool_done(name, {"TaskName": "Write tests", "TaskStatus": "%SAME%"}, step_index=3)
+    _feed(summary, _agy_tool_step(name, {}, step_index=3), second, second)
+    assert _live(summary)["plan"] == [
+        {"text": "Read module", "status": "done"}, {"text": "Write tests", "status": "in_progress"}]
+    assert _live(summary)["last_finished"] == "Read module"
+    assert summary.row()["live_activity"] == "Reading tests"
+    _feed(summary, _agy_tool_done(name, {"TaskName": "%SAME%", "TaskStatus": "Adding tests"}, step_index=4))
+    assert summary.row()["live_activity"] == "Adding tests"
+    reset = _agy_tool_done(name, {}, step_index=5)
+    _feed(summary, reset, reset, first)
+    assert _live(summary)["plan"] == [
+        {"text": "Read module", "status": "done"}, {"text": "Write tests", "status": "done"}]
+    assert _live(summary)["last_finished"] == "Write tests"
+    assert _live(summary)["current_task"] == ""
+    assert summary.row()["live_activity"] is None
+    assert "SENTINEL" not in json.dumps(summary.row())
+
+
+def test_codex_collab_reports_only_subagent_kind_and_status(tmp_path: Path) -> None:
+    events = [json.loads(line) for line in fixture_lines("codex_todo_exec.jsonl")]
+    spawn_at = next(index for index, event in enumerate(events) if event.get("item", {}).get("tool") == "spawn_agent")
+    summary = _feed(Summary("codex", Scrubber({})), *events[:spawn_at + 1])
+    assert _live(summary)["subagents"] == [
+        {"kind": "general-purpose", "description": "", "status": "running",
+         "started_at": 1006.0, "finished_at": None}]
+    summary.feed(events[spawn_at + 1], 1007.0)
+    expected = [{"kind": "general-purpose", "description": "", "status": "finished",
+                 "started_at": 1006.0, "finished_at": 1007.0}]
+    assert _live(summary)["subagents"] == expected
+    summary.feed(events[spawn_at + 1], 1009.0)
+    summary.feed(events[spawn_at], 1010.0)
+    assert _live(summary)["subagents"] == expected
+    session, db, _, _ = _session(tmp_path, harness="codex")
+    session.consume(io.BytesIO("".join(json.dumps(event) + "\n" for event in events).encode()))
+    session.finish(0)
+    row = _row(db)
+    assert json.loads(row["subagents"])[0]["status"] == "finished"
+    for sentinel in ("PROMPT-SENTINEL", "RESULT-SENTINEL", "thread-b"):
+        assert sentinel not in json.dumps(row)
+
+
+def test_codex_collab_correlates_child_state_independently_of_call_completion() -> None:
+    def event(call_id: str, tool: str, status: str, states: dict[str, str]) -> dict:
+        return {"type": "item.completed" if status == "completed" else "item.started",
+                "item": {"id": call_id, "type": "collab_tool_call", "tool": tool, "status": status,
+                         "receiver_thread_ids": list(states), "agents_states": {
+                             child: {"status": state, "message": "RESULT-SENTINEL"} for child, state in states.items()}}}
+
+    summary = _feed(Summary("codex", Scrubber({})),
+                    event("spawn-a", "spawn_agent", "completed", {"child-a": "pending_init"}),
+                    event("spawn-b", "spawn_agent", "completed", {"child-b": "running"}))
+    assert [agent["status"] for agent in _live(summary)["subagents"]] == ["running", "running"]
+    wait = event("wait", "wait", "completed", {"child-a": "completed", "child-b": "running"})
+    summary.feed(wait, 1010.0)
+    summary.feed(wait, 1011.0)
+    summary.feed(event("close-a", "close_agent", "completed", {"child-a": "shutdown"}), 1012.0)
+    assert [(agent["status"], agent["finished_at"]) for agent in _live(summary)["subagents"]] == [
+        ("finished", 1010.0), ("running", None)]
+    summary.feed(event("wait-b", "wait", "completed", {"child-b": "errored"}), 1020.0)
+    assert [agent["status"] for agent in _live(summary)["subagents"]] == ["finished", "failed"]
+    spawn = event("spawn-c", "spawn_agent", "completed", {})
+    spawn["item"]["receiver_thread_ids"] = ["child-c"]
+    summary.feed(spawn, 1021.0)
+    assert [agent["status"] for agent in _live(summary)["subagents"]] == ["finished", "failed", "running"]
+    assert "RESULT-SENTINEL" not in json.dumps(summary.row())
 
 
 def test_codex_first_list_puts_its_first_item_in_progress_and_finishes_nothing() -> None:

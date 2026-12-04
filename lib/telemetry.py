@@ -755,6 +755,13 @@ _TASK_EVENTS = frozenset({"task_started", "task_progress", "task_notification"})
 _TASK_CREATED = re.compile(r"\bTask #([\w-]{1,40}) created successfully")
 _PLAN_STATUS = {"pending": "pending", "in_progress": "in_progress", "completed": "done"}
 _SUBAGENT_END = {"completed": "finished", "failed": "failed", "stopped": "failed"}
+_CURSOR_PLAN_STATUS = {**_PLAN_STATUS, "unspecified": "pending", "cancelled": "cancelled",
+                       0: "pending", 1: "pending", 2: "in_progress", 3: "done", 4: "cancelled"}
+_CURSOR_PLAN_TOOLS = frozenset({"updateTodosToolCall", "todoToolCall", "todoWriteToolCall", "createPlanToolCall"})
+_CODEX_AGENT_STATUS = {
+    "pending_init": "running", "running": "running", "completed": "finished", "shutdown": "finished",
+    "errored": "failed", "interrupted": "failed", "not_found": "failed",
+}
 _RELATIVE_PATH = re.compile(r"""[(\['"`]*(?!-)[\w.-]+(?:[/\\][\w.-]+)*[/\\]?[.,;:!?)\]'"`]*""")
 
 
@@ -816,9 +823,11 @@ class LiveRun:
     def __init__(self) -> None:
         self.plan: list[dict] = []
         self.last_done: str | None = None
-        self.subagents: dict[str, dict] = {}  # by the tool_use id that started each
+        self.subagents: dict[str, dict] = {}
         self._tasks: dict[str, str] = {}  # a stream task id -> the sub-agent's tool_use id
         self._creating: dict[str, dict] = {}  # a TaskCreate call -> its item, until its id comes back
+        self._agy_boundaries: dict[str, tuple[str | None, str | None]] = {}
+        self._collab_states: dict[str, tuple[bool, dict[str, str]]] = {}
 
     # -- Claude Code --
 
@@ -926,14 +935,17 @@ class LiveRun:
         background = data.get("run_in_background")
         if not isinstance(background, bool):
             background = name == "Agent"  # Claude Code 2.1 runs sub-agents in the background by default
-        self.subagents[call_id] = {
+        self._remember_subagent(call_id, {
             "kind": _str(data.get("subagent_type")) or "general-purpose",
             "description": _str(data.get("description")) or "",
             "status": "running",
             "started_at": now,
             "finished_at": None,
             "background": background,
-        }
+        })
+
+    def _remember_subagent(self, ident: str, agent: dict) -> None:
+        self.subagents[ident] = agent
         if len(self.subagents) > MAX_TRACKED:
             done = next((key for key, agent in self.subagents.items() if agent["status"] != "running"), None)
             del self.subagents[done if done is not None else next(iter(self.subagents))]
@@ -947,6 +959,64 @@ class LiveRun:
     def _resume(agent: dict) -> None:
         agent["status"] = "running"
         agent["finished_at"] = None
+
+    def cursor_todos(self, todos: object, *, merge: bool = False) -> None:
+        if not isinstance(todos, list):
+            return
+        items = self.plan.copy() if merge else []
+        for todo in todos[:MAX_TRACKED]:
+            if not isinstance(todo, dict):
+                continue
+            ident = _str(todo.get("id"))
+            index = next((i for i, item in enumerate(items) if ident and item.get("id") == ident), None)
+            prior = items[index] if index is not None else {}
+            text = _str(todo.get("content")) or prior.get("text")
+            raw = todo.get("status")
+            if isinstance(raw, str):
+                raw = raw.lower().removeprefix("todo_status_")
+            status = _CURSOR_PLAN_STATUS.get(raw) if type(raw) in (str, int) else None
+            status = status or prior.get("status") or ("pending" if raw is None else None)
+            if status == "cancelled":
+                if index is not None:
+                    del items[index]
+                continue
+            if text is None or status is None:
+                continue
+            item = {"text": text, "status": status, "id": ident, "active": None}
+            if index is not None:
+                items[index] = item
+            elif len(items) < MAX_TRACKED:
+                items.append(item)
+        self._replace(items)
+
+    def agy_task_boundary(self, call_id: str, params: dict) -> None:
+        name = _str(params.get("TaskName"))
+        active = _str(params.get("TaskStatus"))
+        current = next((item for item in self.plan if item["status"] == "in_progress"), None)
+        if call_id in self._agy_boundaries:
+            previous_name, previous_active = self._agy_boundaries[call_id]
+            if (call_id == next(reversed(self._agy_boundaries)) and previous_name == name
+                    and previous_active is None and active not in (None, "%SAME%") and current is not None):
+                current["active"] = active
+                self._agy_boundaries[call_id] = (name, active)
+            return
+        if name is None and params:
+            return
+        self._agy_boundaries[call_id] = (name, active)
+        _drop_oldest(self._agy_boundaries, MAX_TRACKED)
+        if current is not None and name in (current["text"], "%SAME%"):
+            if active not in (None, "%SAME%"):
+                current["active"] = active
+            return
+        if current is not None:
+            current["status"] = "done"
+            self.last_done = current["text"]
+        if name and name != "%SAME%":
+            if active == "%SAME%":
+                active = current["active"] if current is not None else None
+            self.plan = self.plan[-(MAX_TRACKED - 1):] + [
+                {"text": name, "active": active, "status": "in_progress"}
+            ]
 
     # -- Codex --
 
@@ -965,6 +1035,39 @@ class LiveRun:
             started = started or not done
             items.append({"text": text, "active": None, "status": status})
         self._replace(items)
+
+    def codex_collab(self, ident: str, item: dict, now: float, *, done: bool) -> None:
+        finished, seen = self._collab_states.get(ident, (False, {}))
+        if finished:
+            return
+        self._collab_states[ident] = (done, seen)
+        _drop_oldest(self._collab_states, MAX_TRACKED)
+        raw_states = item.get("agents_states")
+        states = dict(itertools.islice(raw_states.items(), MAX_TRACKED)) if isinstance(raw_states, dict) else {}
+        receivers = item.get("receiver_thread_ids")
+        if item.get("tool") == "spawn_agent" and item.get("status") != "failed" and isinstance(receivers, list):
+            for receiver in receivers[:MAX_TRACKED]:
+                if isinstance(receiver, str):
+                    states.setdefault(receiver, {"status": "running"})
+        for receiver, state in itertools.islice(states.items(), MAX_TRACKED):
+            if not isinstance(receiver, str) or not isinstance(state, dict):
+                continue
+            raw = state.get("status")
+            status = _CODEX_AGENT_STATUS.get(raw) if isinstance(raw, str) else None
+            if status is None or seen.get(receiver) == status:
+                continue
+            seen[receiver] = status
+            _drop_oldest(seen, MAX_TRACKED)
+            agent = self.subagents.get(receiver)
+            if agent is None:
+                agent = {"kind": "general-purpose", "description": "", "status": "running",
+                         "started_at": now, "finished_at": None, "background": True}
+                self._remember_subagent(receiver, agent)
+            if agent["status"] != status:
+                if status == "running":
+                    self._resume(agent)
+                else:
+                    self._end(agent, status, now)
 
     def _replace(self, items: list[dict]) -> None:
         """A new whole list; its last item newly done is the last finished task.
@@ -2199,6 +2302,7 @@ class Summary:
         self.steps: deque[dict] = deque(maxlen=RECENT_STEPS)
         self._open: dict[str, tuple[dict, str | None]] = {}
         self._seen_items: set[str] = set()
+        self._latest_cursor_plan: str | None = None
         self._messages: dict[str, tuple[int, int, int]] = {}
         self._step_usage: dict[str, tuple[int, int, int]] = {}
         self._totals = False
@@ -2431,7 +2535,16 @@ class Summary:
         if not isinstance(body, dict):
             body = {}
         args = body.get("args") if isinstance(body.get("args"), dict) else {}
-        if subtype == "started":
+        plan_call = tool_key in _CURSOR_PLAN_TOOLS
+        first_plan_event = plan_call and call_id not in self._seen_items and subtype in ("started", "completed")
+        if plan_call and not first_plan_event and (subtype == "started" or call_id not in self._open):
+            return
+        if first_plan_event:
+            self._seen_items.add(call_id)
+            self._latest_cursor_plan = call_id
+            if self.live is not None and subtype == "started":
+                self.live.cursor_todos(args.get("todos"), merge=args.get("merge") is True)
+        if subtype == "started" or first_plan_event:
             lower = tool_key.lower()
             if "shell" in lower or "terminal" in lower or "bash" in lower:
                 command = _command_text(args.get("command"))
@@ -2444,18 +2557,18 @@ class Summary:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
                 path = args.get("path") or args.get("file_path") or args.get("filePath")
                 step = self._step(now, "tool", label, "running")
-                if any(word in lower for word in ("write", "edit", "delete", "patch")):
+                if not plan_call and any(word in lower for word in ("write", "edit", "delete", "patch")):
                     self._touch(path)
                     self._record_activity(step, "Editing", path)
                 elif "read" in lower:
                     self._record_activity(step, "Reading", path)
                 self._open[call_id] = (step, None)
-        elif subtype == "completed":
+        if subtype == "completed":
             result = body.get("result")
             error = False
             output = ""
             if isinstance(result, dict):
-                error = "error" in result or bool(result.get("isError"))
+                error = "error" in result or bool(result.get("isError")) or (plan_call and "rejected" in result)
                 success = result.get("success")
                 if isinstance(success, dict):
                     exit_code = success.get("exitCode")
@@ -2464,6 +2577,13 @@ class Summary:
                     output = _text_of(success.get("stdout") or success.get("content") or "")
                 elif isinstance(result.get("error"), dict):
                     output = _text_of(result["error"].get("message") or "")
+            if plan_call and call_id == self._latest_cursor_plan and not error and self.live is not None:
+                success = result.get("success") if isinstance(result, dict) else None
+                todos = success.get("todos") if isinstance(success, dict) else None
+                if isinstance(todos, list) and (todos or not isinstance(args.get("todos"), list)):
+                    self.live.cursor_todos(todos)
+                elif isinstance(args.get("todos"), list):
+                    self.live.cursor_todos(args["todos"], merge=args.get("merge") is True)
             self._finished(call_id, error, output)
 
     @staticmethod
@@ -2528,9 +2648,15 @@ class Summary:
         if step_type != "tool":
             return
         info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        name = str(step.get("tool_name") or info.get("name") or "unknown")
+        params = info.get("parameters")
+        if (self.live is not None and name.removeprefix("default_api:") == "task_boundary"
+                and isinstance(params, dict) and (params or done) and not failed_state
+                and not (info.get("error") or info.get("is_error") or info.get("isError"))):
+            self.live.agy_task_boundary(call_id, params)
         if call_id not in self._seen_items:
             self._seen_items.add(call_id)
-            self._agy_tool(call_id, str(step.get("tool_name") or info.get("name") or "unknown"), info, now)
+            self._agy_tool(call_id, name, info, now)
         if terminal:
             raw_output = _text_of(info.get("output"))
             entry = self._open.get(call_id)
@@ -2618,9 +2744,12 @@ class Summary:
 
     def _codex_item(self, item: dict, now: float, *, done: bool) -> None:
         item_type = item.get("type")
-        if item_type == "todo_list" and self.live is not None:
-            self.live.codex_todo(item.get("items"))
         ident = str(item.get("id") or f"item-{self.events}")
+        if self.live is not None:
+            if item_type == "todo_list":
+                self.live.codex_todo(item.get("items"))
+            elif item_type == "collab_tool_call":
+                self.live.codex_collab(ident, item, now, done=done)
         if ident not in self._seen_items:
             self._seen_items.add(ident)
             self._codex_start(ident, item_type, item, now)
