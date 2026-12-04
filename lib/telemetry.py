@@ -38,19 +38,22 @@ stdout on a pipe and hands the pipe to a `Session` here:
   time, kind, status and a fixed label (`command`, the harness's tool name,
   `edit <n> files`, the error kind) and the exit reason is a fixed label too:
   no command line, tool argument, pattern, path, query or error message is
-  ever stored (#100 r10, Max: "Hide those fields in the job modal instead").
-  File paths are only counted, but for one exception (#505): `skill_reads`,
+  stored in these fields (#100 r10, Max: "Hide those fields in the job modal instead").
+  File paths are counted. `skill_reads` (#505) names
   the pinned skill files the run read (`SkillReads`), each relative to the
   placed device's skills tree and kept only when skills/skills.lock lists
   it, so the column holds names from that closed set alone, in counters
   mode too. NULL when the run has no known skills tree or skills.lock
   cannot be read. `suite_wait_seconds` sums the waits bin/suite-slot
   reported in the run's finished shell calls, NULL when it reported none.
-* The one exception (#147, Max, 2026-11-13): the live run (`LiveRun`), so
-  the agent's task-list text, its current and last finished task, and its
+* The live run (#147, `LiveRun`) records the agent's task-list text,
+  its current and last finished task, and its
   sub-agents' description and type. Never a prompt, a result, a summary or
-  assistant text. `ORCH_TELEMETRY=counters` keeps the r10 behaviour: the
-  live run is never read and its four columns stay NULL.
+  assistant text. `live_activity` prefers the live run's current task,
+  else a fixed activity label with parsed test counts or a scrubbed path
+  verified inside the local job checkout. Unverified paths, including
+  remote paths, are omitted. `ORCH_TELEMETRY=counters` keeps the r10
+  behaviour: the live run is never read and these five columns stay NULL.
 * `Session.flush` writes the summary to the `job_telemetry` table in
   orch.db; `orch job run` calls it right after each job heartbeat (every
   ~15 seconds), and `Session.finish` writes it once more when the harness
@@ -85,8 +88,9 @@ stdout on a pipe and hands the pipe to a `Session` here:
   report leaves the row as it is.
 
 Secrets: the only free text that goes into the table is the harness's tool
-names (as tool call counts and step labels) and the live run's texts (each
-with an absolute path and the rest of the text after it cut to `[path]`, and capped at TASK_TEXT_LIMIT). They are
+names (as tool call counts and step labels), the live run's texts (each
+with an absolute path and the rest of the text after it cut to `[path]`,
+and capped at TASK_TEXT_LIMIT) and verified relative activity paths. They are
 scrubbed first (`Scrubber`): the values of the
 harness's environment variables whose names look secret, and always its
 ORCH_JOB_PROOF and ORCH_WORKER_TAG, are replaced,
@@ -166,6 +170,7 @@ RECENT_STEPS = 20
 MAX_TOOL_TYPES = 40
 LABEL_LIMIT = 40
 TASK_TEXT_LIMIT = 120
+ACTIVITY_LIMIT = 100
 PLAN_ITEMS = 12
 SUBAGENTS = 8
 MAX_TRACKED = 200
@@ -2123,6 +2128,40 @@ def skill_reads(root: str | None, log: Log) -> SkillReads | None:
         return None
 
 
+def _activity_path(root: Path | None, value: object, scrub: Callable[..., str]) -> str | None:
+    if root is None or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", value):
+        return None
+    path = Path(value)
+    if ".." in path.parts or not root.is_absolute():
+        return None
+    try:
+        canonical = root.resolve(strict=True)
+        if not canonical.is_dir():
+            return None
+        if path.is_absolute():
+            if not path.is_relative_to(root) and not path.is_relative_to(canonical):
+                return None
+        else:
+            path = root / path
+        missing: list[str] = []
+        while True:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if path == path.parent:
+                    return None
+                missing.append(path.name)
+                path = path.parent
+            else:
+                break
+        relative = path.resolve(strict=True).joinpath(*reversed(missing)).relative_to(canonical).as_posix()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if relative == "." or not re.fullmatch(r"[A-Za-z0-9_./-]+", relative):
+        return None
+    return relative if scrub(relative, SCRUB_LIMIT) == relative else None
+
+
 class Summary:
     """Everything the dashboard shows of one run, from its events.
 
@@ -2130,11 +2169,14 @@ class Summary:
     run text is read into memory or stored, and its columns stay NULL."""
 
     def __init__(
-        self, harness: str, scrub: Callable[..., str], *, text: bool = True, skills: SkillReads | None = None
+        self, harness: str, scrub: Callable[..., str], *, text: bool = True, skills: SkillReads | None = None,
+        checkout_root: Path | None = None,
     ):
         self.harness = harness
         self.scrub = scrub
         self.live = LiveRun() if text else None
+        self.checkout_root = checkout_root
+        self._activity: tuple[dict, str] | None = None
         self.skills = skills
         self.events = 0
         self.turns = 0
@@ -2190,6 +2232,15 @@ class Summary:
         self.steps.append(step)
         return step
 
+    def _record_activity(self, step: dict, verb: str, path: object = None) -> None:
+        if self.live is None:
+            return
+        relative = _activity_path(self.checkout_root, path, self.scrub)
+        self._activity = (step, f"{verb} {relative}" if relative else verb)
+
+    def _command_activity(self, step: dict, command: str) -> None:
+        self._record_activity(step, "Running tests" if _TEST_COMMAND.search(command) else "Running command")
+
     def _touch(self, path: object) -> bool:
         if not isinstance(path, str) or not path:
             return False
@@ -2207,18 +2258,23 @@ class Summary:
         step, command = entry
         step["status"] = "error" if error else "ok"
         if command is not None:
-            self._tests(command, output)
+            counts = self._tests(command, output)
+            if ran and counts is not None and self._activity is not None and self._activity[0] is step:
+                passed, failed = map(_int, counts)
+                details = f"{passed} passed" + (f", {failed} failed" if failed else "")
+                self._record_activity(step, f"Running tests ({details})")
             waited = suite_slot.waited(command, output)
             if waited is not None:
                 self.suite_wait_seconds = (self.suite_wait_seconds or 0) + waited
 
-    def _tests(self, command: str, output: str) -> None:
+    def _tests(self, command: str, output: str) -> tuple[int, int] | None:
         if not _TEST_COMMAND.search(command):
-            return
+            return None
         self.test_runs += 1
         counts = count_tests(command, output)
         if counts is not None:
             self.tests_passed, self.tests_failed = counts
+        return counts
 
     def _record_usage(
         self, bucket: dict[str, tuple[int, int, int]], key: str, totals: tuple[int, int, int]
@@ -2293,10 +2349,16 @@ class Summary:
             command = _command_text(data.get("command"))
             self.commands += 1
             step = self._step(now, "command", "command", "running")
+            self._command_activity(step, command)
         else:
+            path = data.get("file_path") or data.get("notebook_path")
             if name in _EDIT_TOOLS:
-                self._touch(data.get("file_path") or data.get("notebook_path"))
+                self._touch(path)
             step = self._step(now, "tool", label, "running")
+            if name in _EDIT_TOOLS:
+                self._record_activity(step, "Editing", path)
+            elif name == "Read":
+                self._record_activity(step, "Reading", path)
         self._open[call_id] = (step, command)
         if self.skills is not None:
             self.skills.claude_tool(call_id, name, data)
@@ -2377,11 +2439,16 @@ class Summary:
                 self.commands += 1
                 step = self._step(now, "command", "command", "running")
                 self._open[call_id] = (step, command)
+                self._command_activity(step, command)
             else:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
-                if any(word in lower for word in ("write", "edit", "delete", "patch")):
-                    self._touch(args.get("path") or args.get("file_path") or args.get("filePath"))
+                path = args.get("path") or args.get("file_path") or args.get("filePath")
                 step = self._step(now, "tool", label, "running")
+                if any(word in lower for word in ("write", "edit", "delete", "patch")):
+                    self._touch(path)
+                    self._record_activity(step, "Editing", path)
+                elif "read" in lower:
+                    self._record_activity(step, "Reading", path)
                 self._open[call_id] = (step, None)
         elif subtype == "completed":
             result = body.get("result")
@@ -2492,14 +2559,20 @@ class Summary:
             if self.skills is not None:
                 self.skills.command(call_id, command)
             step = self._step(now, "command", "command", "running")
+            self._command_activity(step, command)
         else:
             label = self._tool(name)
-            if any(word in lower for word in ("write", "edit", "replace", "patch")):
-                self._touch(params.get("TargetFile") or params.get("file_path") or params.get("path"))
-            bare = lower.removeprefix("default_api:")
-            if self.skills is not None and bare in _AGY_READ_TOOLS:
-                self.skills.file_read(call_id, _first_str(params, _AGY_READ_PATH_KEYS))
             step = self._step(now, "tool", label, "running")
+            if any(word in lower for word in ("write", "edit", "replace", "patch")):
+                path = params.get("TargetFile") or params.get("file_path") or params.get("path")
+                self._touch(path)
+                self._record_activity(step, "Editing", path)
+            bare = lower.removeprefix("default_api:")
+            if bare in _AGY_READ_TOOLS:
+                path = _first_str(params, _AGY_READ_PATH_KEYS)
+                self._record_activity(step, "Reading", path)
+                if self.skills is not None:
+                    self.skills.file_read(call_id, path)
         self._open[call_id] = (step, command)
 
     # -- Codex: codex exec --json --
@@ -2570,11 +2643,14 @@ class Summary:
             if self.skills is not None:
                 self.skills.command(ident, command)
             step = self._step(now, "command", "command", "running")
+            self._command_activity(step, command)
         elif item_type == "file_change":
             self._tool("file_change")
             changes = item.get("changes") if isinstance(item.get("changes"), list) else []
             count = sum(self._touch(change.get("path")) for change in changes if isinstance(change, dict))
             step = self._step(now, "tool", f"edit {count} file{'' if count == 1 else 's'}", "running")
+            path = changes[0].get("path") if len(changes) == 1 and isinstance(changes[0], dict) else None
+            self._record_activity(step, "Editing", path)
         elif item_type == "mcp_tool_call":
             label = self._tool(f"mcp:{item.get('server')}.{item.get('tool')}")
             step = self._step(now, "tool", label, "running")
@@ -2602,6 +2678,14 @@ class Summary:
             tokens_out=tokens_out,
             tokens_cache_write=tokens_cache_write,
         )
+        live = dict.fromkeys(LIVE_RUN_COLUMNS) if self.live is None else self.live.row(self.scrub)
+        activity = live["current_task"] or (self._activity[1] if self._activity is not None else None)
+        if activity:
+            traversal = re.search(r"\S*(?<![\w.])\.\.[/\\]\S*", activity)
+            if traversal:
+                activity = activity[:traversal.start()] + "[path]"
+            line = "".join(char if char.isprintable() else " " for char in activity)
+            activity = _clip(" ".join(line.split()), ACTIVITY_LIMIT) or None
         return {
             "events": _int(self.events),
             "turns": _int(self.turns),
@@ -2622,7 +2706,8 @@ class Summary:
             "steps": json.dumps(list(self.steps)),
             "skill_reads": None if self.skills is None else self.skills.row(),
             **dict.fromkeys(STREAM_COLUMNS),
-            **(dict.fromkeys(LIVE_RUN_COLUMNS) if self.live is None else self.live.row(self.scrub)),
+            "live_activity": activity,
+            **live,
         }
 
 
