@@ -12,6 +12,8 @@ import pytest
 
 from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import inbox, mc_shell
+from lib.dashboard_pages.machine import QUEUED
+from lib.item_owner import NOTE_LIMIT
 from lib.dashboard_static import read_asset
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.max_actions import ACTIONS, WHYS, Wait, applicable
@@ -663,6 +665,7 @@ def test_signed_out_draws_the_options_without_buttons(tmp_path: Path, seeded: di
     out = _card(tmp_path, snapshot, SIGNED_OUT)
     assert _acts(out["html"]["in-card"]) == []
     assert [name for name, _ in out["tiles"]] == ["Requeue", "Close"]
+    assert "Let the driver decide" not in out["html"]["in-card"]
 
 
 @needs_node
@@ -998,7 +1001,7 @@ def test_every_kind_of_wait_has_a_chip() -> None:
     assert set(inbox.CHIPS) == {why for kind in inbox.KINDS for why in kind.whys}
 
 
-ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "Let the driver decide", "for all 11",
+ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "for all 11",
                     "Claude is on these", "no CI runner", "Change the criterion", "Take it", "factory#796", "AUT-2288",
                     "were not captured", "Claude, the driver", "yours: answer it", "You can take any of them",
                     "factory#782", "factory#797", "factory#798", "owns these 29", "for this mock-up",
@@ -1591,6 +1594,74 @@ def _pulse_inner(html: str) -> str:
     outer = _section(html, "mc-pulse")
     assert outer.startswith("<nav") and outer.endswith("</nav>")
     return outer[outer.index(">") + 1:-len("</nav>")]
+
+
+PASS_URL = "/api/settings"
+LET_DRIVER = "Let the driver decide"
+
+
+def _with_settings(snapshot: dict, result: dict) -> dict:
+    fresh = _bumped(snapshot)
+    settings = dict(fresh.get("settings") or {})
+    settings["results"] = [*(settings.get("results") or ()), result]
+    fresh["settings"] = settings
+    return fresh
+
+
+def _owner_pass(request_id: str, result: str, error: str | None) -> dict:
+    return {"id": request_id, "target": "owner", "field": "pass", "result": result,
+            "previous": "approver", "new": "driver", "error": error}
+
+
+def _pass_body(why: str, comment_id: str | None, note: str) -> dict:
+    return {"target": "owner", "op": "pass", "repo": "acme/app", "ticket_id": "W-1", "subject": "wait",
+            "expect": {"state": "waiting-max", "why": why, "comment_id": comment_id}, "note": note}
+
+
+@needs_node
+def test_let_the_driver_decide_posts_pass_and_shows_queued_then_applied(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    question = _waiting(template, "question", comment_id="C1", actions=("answer", "close"))
+    snapshot = _with_flags(_with_rows(seeded, [question]), [])
+    request_id = "pass-q"
+    applied = _with_settings(snapshot, _owner_pass(request_id, "applied", None))
+    handed = _bumped(applied)
+    handed["tickets"][0]["owner"] = {"who": "driver", "note": "hold the merge"}
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+        ["in-owners", "in-list", "in-card", "in-driver"],
+        [["settle", None], PICK, ["settle", None], ["focus", ["data-pass", "note"]], ["type", "hold the merge"],
+         ["double", LET_DRIVER], ["settle", None], ["snap", ["in-card"]], ["poll", applied], ["settle", None],
+         ["snap", ["in-list", "in-card"]], ["force", LET_DRIVER], ["poll", handed], ["settle", None], DRIVER_TAB],
+        evals=SESSION | _ask(QUESTION) | {PASS_URL: {"status": 202, "body": {"id": request_id}}})
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [{"url": PASS_URL, "body": _pass_body("question", "C1", "hold the merge")}]
+    queued, shown = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert f'class="in-pass-out ok" role="status">{QUEUED}</p>' in queued["in-card"]
+    assert f'maxlength="{NOTE_LIMIT}"' in queued["in-card"]
+    assert 'class="in-pass-out ok" role="status">applied</p>' in shown["in-card"]
+    assert QUEUED not in shown["in-card"]
+    assert 'data-key="acme/app#W-1"' in shown["in-list"]
+    assert {"force": LET_DRIVER, "disabled": True} in out["steps"]
+    assert out["html"]["in-card"] == EMPTY_CARD
+    assert 'data-key="acme/app#W-1"' not in out["html"]["in-list"]
+    driver = out["html"]["in-driver"]
+    assert 'data-key="acme/app#W-1"' in driver and "hold the merge" in driver
+    stuck = _waiting(template, "stuck", comment_id=None, actions=("retry", "close"))
+    stuck_snapshot = _with_flags(_with_rows(seeded, [stuck]), [])
+    refused_id = "pass-s"
+    refused = _with_settings(stuck_snapshot, _owner_pass(refused_id, "refused", "already-passed"))
+    refused_out = run_harness(
+        tmp_path / "stuck", INBOX_HARNESS, render_static_assets(stuck_snapshot)["app.js"], stuck_snapshot, "inbox",
+        ["in-list", "in-card"],
+        [["settle", None], PICK, ["settle", None], ["double", LET_DRIVER], ["settle", None], ["poll", refused],
+         ["settle", None]],
+        evals=SESSION | {PASS_URL: {"status": 202, "body": {"id": refused_id}}})
+    refused_posts = [post for post in refused_out["posts"] if post["url"] == PASS_URL]
+    assert refused_posts == [{"url": PASS_URL, "body": _pass_body("stuck", None, "")}]
+    assert 'class="in-pass-out bad" role="status">refused: already-passed</p>' in refused_out["html"]["in-card"]
+    assert QUEUED not in refused_out["html"]["in-card"]
+    assert 'data-key="acme/app#W-1"' in refused_out["html"]["in-list"]
 
 
 @needs_node
