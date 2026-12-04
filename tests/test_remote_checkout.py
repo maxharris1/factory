@@ -970,9 +970,17 @@ def _visited_feature_then_mirror_lost_it(m: Mirrored, visit: tuple[str, ...]) ->
     return main, feature
 
 
-def test_a_rerun_refetches_what_its_reflog_still_needs_before_it_stops_borrowing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("eager_maintenance", [False, True])
+def test_a_rerun_refetches_what_its_reflog_still_needs_before_it_stops_borrowing(
+    tmp_path: Path, eager_maintenance: bool,
+) -> None:
     m = Mirrored(tmp_path)
     main, feature = _visited_feature_then_mirror_lost_it(m, ("checkout", "-q", "--detach", "origin/feature"))
+    if eager_maintenance:
+        git("config", "gc.autoPackLimit", "1", cwd=m.job("job1"))
+        git("config", "gc.autoDetach", "false", cwd=m.job("job1"))
+        git("config", "gc.reflogExpire", "all", cwd=m.job("job1"))
+        git("config", "maintenance.strategy", "gc", cwd=m.job("job1"))
 
     assert m.checkout("job1", head=main) == f"orch-checkout: ok {main} reused"
 
