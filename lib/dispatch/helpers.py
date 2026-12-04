@@ -79,6 +79,13 @@ def grant_open(
     )
 
 
+def action_pull_number(ticket: TrackedTicket) -> str | None:
+    number = ticket.pr_number
+    if number is None and ticket.factory.tickets == "github":
+        number = ticket.ticket_id
+    return number
+
+
 def own_close_at_head(
     connection: sqlite3.Connection, ticket: TrackedTicket
 ) -> tuple[str, float | None] | None:
@@ -220,6 +227,45 @@ def record_own_close(
                 """,
                 (step, at, repo, ticket.ticket_id, stored),
             )
+    connection.commit()
+
+
+def retire_unclosed_restart(
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+) -> None:
+    repo = ticket.repo.lower()
+    matched = _ci_restart_matches(connection, repo, ticket.ticket_id, head)
+    if not matched or any(phase != "closing" for _, phase in matched):
+        return
+    for stored, _phase in matched:
+        connection.execute(
+            """
+            DELETE FROM ci_head_restart
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND phase = 'closing'
+            """,
+            (repo, ticket.ticket_id, stored),
+        )
+    row = connection.execute(
+        """
+        SELECT own_close_head, own_close_step FROM ticket_state
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (repo, ticket.ticket_id),
+    ).fetchone()
+    if (
+        row is not None
+        and row[1] == "closing"
+        and row[0] is not None
+        and _matching_head(str(row[0]), head) is not None
+    ):
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET own_close_head = NULL, own_close_step = NULL, own_close_at = NULL
+            WHERE repo = ? AND ticket_id = ?
+            """,
+            (repo, ticket.ticket_id),
+        )
     connection.commit()
 
 

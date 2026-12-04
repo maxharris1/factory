@@ -43,12 +43,14 @@ from lib.dispatch.helpers import (
     _matching_head,
     _round_number,
     _scope,
+    action_pull_number,
     ci_restart_phase,
     failed_checks,
     mark_ci_restart_closed,
     own_close_at_head,
     preserve_finished_own_close,
     record_own_close,
+    retire_unclosed_restart,
 )
 from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
 from lib.dispatch.retry import _harness_job_active
@@ -634,21 +636,37 @@ class ReadyMixin:
             if not written and want_row is not None:
                 self.ci_silence_pending[key] = want_row
 
+        if not written:
+            return
         if (
-            written
-            and want_row is not None
+            want_row is not None
             and now - want_row[1] >= ticket.factory.ci_silence_grace_minutes * 60
         ):
             self._restart_silent_ci(ticket, want_row[0])
+            return
+        self._retire_unfinished_close(ticket)
 
     def _restart_silent_ci(self, ticket: TrackedTicket, head: str) -> None:
         with self._connect() as connection:
             phase = ci_restart_phase(connection, ticket, head)
         if phase == "reopened":
             return
-        if phase not in ("closing", "closed") and not self._silent_ci_confirmed(ticket, head):
+        if phase != "closed" and not self._silent_ci_confirmed(ticket, head):
+            if phase == "closing":
+                self._retire_unfinished_close(ticket, head)
             return
         self._restart_ci(ticket, head)
+
+    def _retire_unfinished_close(self, ticket: TrackedTicket, head: str | None = None) -> None:
+        head = ticket.current_head if head is None else head
+        if head is None or ticket.closed or ticket.merged:
+            return
+        with self._connect() as connection:
+            phase = ci_restart_phase(connection, ticket, head)
+        if phase != "closing" or not self._open_pull_confirmed(ticket, head):
+            return
+        with self._connect() as connection:
+            retire_unclosed_restart(connection, ticket, head)
 
     def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
         reader = self._fresh_reader
@@ -667,6 +685,8 @@ class ReadyMixin:
             or fresh.merged
             or fresh.pr_base is None
             or fresh.no_ci_base is not None
+            or action_pull_number(fresh) is None
+            or action_pull_number(fresh) != action_pull_number(ticket)
             or _matching_head(head, fresh.current_head) is None
         ):
             return False

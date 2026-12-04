@@ -39,6 +39,7 @@ from lib.dispatch.helpers import (
     _router_picks,
     _routing_config,
     _zero_shares,
+    action_pull_number,
     plan_mode_of,
     plan_slot_for,
     trusted_bots,
@@ -442,10 +443,13 @@ class DispatcherBase:
             fresh = reader(TicketRef(ticket.repo, ticket.ticket_id, tracker))
         except Exception:
             return False
+        number = action_pull_number(ticket)
         return (
             fresh is not None
             and not fresh.closed
             and not fresh.merged
+            and number is not None
+            and action_pull_number(fresh) == number
             and _matching_head(head, fresh.current_head) is not None
         )
 
