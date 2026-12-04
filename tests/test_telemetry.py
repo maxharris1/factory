@@ -27,7 +27,7 @@ import pytest
 
 from lib import job_run, pricing, telemetry, waiter
 from lib.pstack_pin import load_pin
-from lib.queue import JobRequest, SQLiteJobQueue
+from lib.queue import BUSY_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue
 from lib.telemetry import (
     EventLog,
     Scrubber,
@@ -4065,6 +4065,136 @@ def test_a_dispatched_timer_does_not_write_again_after_a_heartbeat(tmp_path: Pat
         (0.0, 1000.0, "Reading", 1),
         (2.0, 1002.0, "Running command", 2),
     ]
+    assert messages == []
+    session.finish(0)
+
+
+class _BlockingConnection:
+    def __init__(self, inner: sqlite3.Connection, gate: dict) -> None:
+        self._inner = inner
+        self._gate = gate
+
+    def execute(self, sql, parameters=()):
+        if isinstance(sql, str) and sql.startswith("BEGIN IMMEDIATE"):
+            with self._gate["lock"]:
+                self._gate["begins"].append(time.monotonic())
+                if len(self._gate["begins"]) >= 2:
+                    self._gate["second"].set()
+        return self._inner.execute(sql, parameters)
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._inner.__exit__(exc_type, exc, tb)
+
+    def close(self) -> None:
+        self._inner.close()
+        with self._gate["lock"]:
+            self._gate["closed"] += 1
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_a_timer_blocked_on_sqlite_keeps_event_writes_two_seconds_apart(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    setup = sqlite3.connect(db, timeout=BUSY_TIMEOUT_SECONDS)
+    telemetry.ensure_table(setup)
+    setup.execute(
+        "CREATE TABLE telemetry_write_audit (at REAL NOT NULL, events INTEGER NOT NULL, activity TEXT)"
+    )
+    setup.execute(
+        """
+        CREATE TRIGGER telemetry_write_audit_insert
+        AFTER INSERT ON job_telemetry
+        BEGIN
+            INSERT INTO telemetry_write_audit(at, events, activity)
+            VALUES (audit_mono(), NEW.events, NEW.live_activity);
+        END
+        """
+    )
+    setup.commit()
+    setup.close()
+
+    gate = {"lock": threading.Lock(), "begins": [], "second": threading.Event(), "started": 0, "closed": 0}
+
+    def connect() -> _BlockingConnection:
+        connection = sqlite3.connect(db, timeout=BUSY_TIMEOUT_SECONDS)
+        connection.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
+        connection.create_function("audit_mono", 0, time.monotonic)
+        with gate["lock"]:
+            gate["started"] += 1
+        return _BlockingConnection(connection, gate)
+
+    session, _, _, messages = _session(tmp_path, connect=connect, clock=time.time)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert _stored(db)["events"] == 1
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_write_lock() -> None:
+        holder = sqlite3.connect(db, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+        holder.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
+        holder.execute("BEGIN IMMEDIATE")
+        held.set()
+        assert release.wait(20)
+        holder.execute("ROLLBACK")
+        holder.close()
+
+    locker = threading.Thread(target=hold_write_lock, daemon=True)
+    locker.start()
+    assert held.wait(5)
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert _stored(db)["events"] == 1
+    assert gate["second"].wait(8)
+
+    time.sleep(2.1)
+    todo_done = threading.Event()
+
+    def send_todo() -> None:
+        session.consume(io.BytesIO(_stream(_use("plan", "TodoWrite", _todos(("Publish the row", "in_progress"))))))
+        todo_done.set()
+
+    writer = threading.Thread(target=send_todo, daemon=True)
+    writer.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not todo_done.is_set():
+        with gate["lock"]:
+            if len(gate["begins"]) >= 3:
+                break
+        time.sleep(0.01)
+    release.set()
+    assert todo_done.wait(15)
+    writer.join(5)
+    locker.join(5)
+    settle = time.monotonic() + 10
+    while time.monotonic() < settle:
+        with gate["lock"]:
+            idle = gate["started"] >= 2 and gate["closed"] == gate["started"]
+        if idle:
+            break
+        time.sleep(0.02)
+    time.sleep(0.2)
+    with gate["lock"]:
+        assert gate["closed"] == gate["started"]
+
+    with sqlite3.connect(db, timeout=BUSY_TIMEOUT_SECONDS) as connection:
+        audit = connection.execute(
+            "SELECT at, events, activity FROM telemetry_write_audit ORDER BY rowid"
+        ).fetchall()
+    gaps = [audit[index + 1][0] - audit[index][0] for index in range(len(audit) - 1)]
+    assert audit, "event writes never committed"
+    assert all(gap >= EVENT_GAP for gap in gaps), audit
+    assert audit[-1][1:] == (3, "Doing Publish the row")
+    row = _stored(db)
+    assert row["events"] == 3
+    assert row["live_activity"] == "Doing Publish the row"
+    assert row["finished_at"] is None
     assert messages == []
     session.finish(0)
 
