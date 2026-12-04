@@ -967,6 +967,31 @@ class DirectSource:
         self._snapshot.close()
 
 
+class DirectEvidence:
+    def __init__(self, config: DirectConfig):
+        try:
+            from lib import qa_evidence
+        except Exception as exc:
+            raise ConfigError(
+                f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
+            ) from None
+        self.lib = qa_evidence
+        self.db = config.db
+        self.root = config.qa_evidence
+
+    def check_root(self) -> None:
+        try:
+            os.close(self.lib.open_evidence_root(self.root))
+        except OSError:
+            raise ConfigError(
+                "DASHBOARD_QA_EVIDENCE_DIR is missing, not a directory, or reached through a symlink: "
+                f"{self.root}"
+            ) from None
+
+    def serve(self, route: QaRoute) -> contextlib.AbstractContextManager[object]:
+        return self.lib.serve_qa(self.db, self.root, route.run_id, route.lane)
+
+
 SESSION_SECONDS = 12 * 3600
 DEFAULT_PERSISTENT_SESSION_DAYS = 90
 MIN_SESSION_DAYS = 1
@@ -3980,11 +4005,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def _serve_qa(self, path: str, *, body: bool) -> None:
         route = qa_route(path)
-        direct: DirectConfig | None = self.server.direct  # type: ignore[attr-defined]
-        if route is not None and direct is not None and direct.qa_evidence is not None:
-            from lib import qa_evidence
-
-            with qa_evidence.serve_qa(direct.db, direct.qa_evidence, route.run_id, route.lane) as result:
+        evidence: DirectEvidence | None = self.server.evidence  # type: ignore[attr-defined]
+        if route is not None and evidence is not None:
+            qa_evidence = evidence.lib
+            with evidence.serve(route) as result:
                 match result:
                     case qa_evidence.QaPage(html=html):
                         data = html.encode()
@@ -4066,7 +4090,6 @@ class SnapshotServer(ThreadingHTTPServer):
         self._mutations: set[socket.socket] = set()
         self.draining = threading.Event()
         self.root = root
-        self.direct = direct
         self.session_store: SessionStore | None = None
         self.actions: Actions | None = None
         self.spool: Spool | None = None
@@ -4082,6 +4105,7 @@ class SnapshotServer(ThreadingHTTPServer):
             self.source = DirectSource(direct, checkout=self.checkout) if direct else DirSource(self.root_fd)
             if direct is not None and direct.replay_root is not None:
                 self._replay_source = _ReplaySource(self.source, direct.replay_root)
+            self.evidence = DirectEvidence(direct) if direct and direct.qa_evidence else None
             if actions is not None and actions.session_store is not None:
                 self.session_store = SessionStore(actions.session_store)
             if actions is not None:
@@ -4201,15 +4225,7 @@ def main(argv: list[str]) -> int:
         if argv == ["--check"] and direct:
             DirectSource(direct, report=lambda line: None).read("status.json")
         if argv == ["--check"] and direct and direct.qa_evidence:
-            from lib import qa_evidence
-
-            try:
-                os.close(qa_evidence.open_evidence_root(direct.qa_evidence))
-            except OSError:
-                raise ConfigError(
-                    "DASHBOARD_QA_EVIDENCE_DIR is missing, not a directory, or reached through a symlink: "
-                    f"{direct.qa_evidence}"
-                ) from None
+            DirectEvidence(direct).check_root()
     except (ConfigError, SnapshotUnavailable) as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
