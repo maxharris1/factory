@@ -3476,7 +3476,7 @@ def owner_site(actions_site):
 def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
     status, answer = settings_client.post("/api/settings", payload,
                                           **{"X-Forwarded-For": "203.0.113.77"})
-    assert status == 202 and set(answer) == {"id"}
+    assert status == 202 and set(answer) == {"id", "requested_at"}
     (path,) = spool.iterdir()
     assert path.name == f"{answer['id']}.json"
     assert path.stat().st_mode & 0o777 == 0o640
@@ -3484,6 +3484,7 @@ def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
     request = settings_apply.parse_request(body, path.stem)
     assert request.id == answer["id"] and request.actor == "maxharris1"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
+    assert answer["requested_at"] == request.requested_at
     assert request.note == payload.get("note", "")
     assert set(json.loads(body)) == set(payload) | {"actor", "requested_at", "id"}
     if payload["op"] == "pass":
@@ -3573,7 +3574,7 @@ def test_owner_settings_serialized_size(settings_client, owner_site, spool, monk
     envelope.update(note=payload["note"])
     assert len((json.dumps(envelope, sort_keys=True) + "\n").encode()) == size
     status, answer = settings_client.post("/api/settings", payload)
-    assert (status, answer) == (202, {"id": rid})
+    assert (status, answer) == (202, {"id": rid, "requested_at": "2026-01-15T20:04:00Z"})
     (path,) = spool.iterdir()
     assert path.read_bytes() == (json.dumps(envelope, sort_keys=True) + "\n").encode()
 
@@ -3602,13 +3603,14 @@ def fault_site(actions_site):
 ])
 def test_fault_settings_round_trip(settings_client, fault_site, spool, payload, device, title):
     status, answer = settings_client.post("/api/settings", payload)
-    assert status == 202 and set(answer) == {"id"}
+    assert status == 202 and set(answer) == {"id", "requested_at"}
     (path,) = spool.iterdir()
     assert path.name == f"{answer['id']}.json"
     assert path.stat().st_mode & 0o777 == 0o640
     body = path.read_bytes()
     request = settings_apply.parse_request(body, path.stem)
     assert isinstance(request, item_owner.OwnerFaultRequest)
+    assert answer["requested_at"] == request.requested_at
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
     assert json.loads(body) == {
         "id": answer["id"], "actor": "maxharris1", "requested_at": request.requested_at,
@@ -3663,7 +3665,7 @@ def test_published_fault_settings_round_trip(
             409, {"error": "changed"})
         assert list(spool.iterdir()) == []
     status, answer = settings_client.post("/api/settings", {**OWNER_FAULT, "device": selector})
-    assert status == 202 and set(answer) == {"id"}
+    assert status == 202 and set(answer) == {"id", "requested_at"}
     (path,) = spool.iterdir()
     request = settings_apply.parse_request(path.read_bytes(), path.stem)
     assert (request.fault, request.device, request.text) == ("unreachable", selector, title)
@@ -3737,7 +3739,7 @@ def test_fault_settings_serialized_size(settings_client, fault_site, spool, monk
     (fault_site / "status.json").write_text(json.dumps(snapshot))
     status, answer = settings_client.post("/api/settings", OWNER_FAULT)
     if size == server_module.MAX_REQUEST_BYTES:
-        assert (status, answer) == (202, {"id": rid})
+        assert (status, answer) == (202, {"id": rid, "requested_at": "2026-01-15T20:04:00Z"})
         (path,) = spool.iterdir()
         assert len(path.read_bytes()) == size
         assert settings_apply.parse_request(path.read_bytes(), rid).text == title

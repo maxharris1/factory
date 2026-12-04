@@ -2575,3 +2575,64 @@ def test_a_pass_shows_its_own_refusal_after_another_tab_passed_the_flag(tmp_path
     panes = _panes(out)
     assert 'class="in-pass-out bad" role="status">refused: already-passed</p>' in panes
     assert APPLIED_LINE not in panes
+
+
+ASKED_AT = "2026-12-04T10:00:00Z"
+UNLOGGED_LINE = 'class="in-pass-out muted" role="status">unknown: its result left the settings log</p>'
+
+
+def _queued_at(*ids: str) -> list[dict]:
+    return [{"status": 202, "body": {"id": request_id, "requested_at": ASKED_AT}} for request_id in ids]
+
+
+def _asked(rows: list[dict], at: str) -> list[dict]:
+    return [{**row, "requested_at": at} for row in rows]
+
+
+@needs_node
+def test_a_take_whose_flags_recurred_unlocks_once_a_later_request_is_logged(tmp_path: Path, empty: dict) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "driver"), _gate("302", "driver")])
+    app = render_static_assets(snapshot)["app.js"]
+    other = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS)]
+    recurred = [_gate("301", "driver"), _gate("302", "driver")]
+    items = [_flag_item("301", "critical-path-blocker"), _flag_item("302", "critical-path-blocker")]
+
+    def run(path: Path, at: str) -> dict:
+        tail = _asked(other, at)
+        return run_harness(
+            path, INBOX_HARNESS, app, snapshot, "inbox", INBOX_IDS,
+            [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None],
+             ["poll", _polled(snapshot, 1, recurred, tail)], ["settle", None],
+             ["poll", _polled(snapshot, 2, recurred, tail)], ["settle", None], ["force", "Take it"],
+             ["settle", None]],
+            evals=SESSION | {PASS_URL: _queued_at("take-1", "take-2")})
+
+    later = run(tmp_path / "later", "2026-12-04T10:00:05Z")
+    assert {"force": "Take it", "disabled": False} in later["steps"]
+    assert [post["body"] for post in later["posts"] if post["url"] == PASS_URL] == [
+        {"target": "owner", "op": "take", "items": items}] * 2
+    earlier = run(tmp_path / "earlier", "2026-12-04T09:59:59Z")
+    assert {"force": "Take it", "disabled": True} in earlier["steps"]
+    assert len([post for post in earlier["posts"] if post["url"] == PASS_URL]) == 1
+    assert QUEUED_LINE in _section_of(earlier["html"]["in-driver"], "gate")
+
+
+@needs_node
+def test_a_pass_whose_flag_recurred_unlocks_once_a_later_request_is_logged(tmp_path: Path, empty: dict) -> None:
+    snapshot = _given_flags(empty)
+    later = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS - 2)]
+    tail = [_owner_pass("give-1", "applied", None), *_asked(later, "2026-12-04T10:00:05Z")]
+    flags = [_gate("303", "approver"), _gate("306", "driver"), _gate("399", "approver"),
+             _flag("304", "ci-silent", "no check run")]
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], ["force", LET_DRIVER], ["settle", None],
+         ["poll", _polled(snapshot, 1, flags, tail)], ["settle", None],
+         ["poll", _polled(snapshot, 2, flags, tail)], ["settle", None],
+         ["snap", ["in-yours", "in-driver"]], ["force", LET_DRIVER], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued_at("give-0", "give-1", "give-2", "give-3")})
+    shown = [step["snap"] for step in out["steps"] if "snap" in step][0]
+    assert UNLOGGED_LINE in shown["in-yours"]
+    assert {"force": LET_DRIVER, "disabled": False} in out["steps"]
+    bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
+    assert bodies == [_give_body("303", ""), _give_body("306", ""), _give_body("303", ""), _give_body("399", "")]

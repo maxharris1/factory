@@ -4022,7 +4022,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if len(data) > MAX_REQUEST_BYTES:
             raise ApiError(400, "too-large")
         self.server.spool.submit_bytes(request["id"], data, applied_ids(status))
-        return 202, {"id": request["id"]}, []
+        return 202, {"id": request["id"], "requested_at": request["requested_at"]}, []
 
     def _routing_settings(self, session: Session, payload: dict):
         op = payload.get("op")
