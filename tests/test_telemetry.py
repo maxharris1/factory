@@ -1981,6 +1981,16 @@ def test_counters_only_still_adds_the_stream_flags(tmp_path: Path) -> None:
     assert session.flags.argv == ["claude", "--output-format", "stream-json", "--verbose", "-p"]
 
 
+STREAM_COLUMNS = ("live_activity", "attention", "replay_dir")
+
+
+def test_new_telemetry_table_has_nullable_stream_columns() -> None:
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute(telemetry.DDL)
+        declarations = {row[1]: row[2:5] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+    assert all(declarations[key] == ("TEXT", 0, None) for key in STREAM_COLUMNS)
+
+
 def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     with sqlite3.connect(db) as connection:
@@ -1998,6 +2008,12 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     assert row["current_task"] == "Parsing the stream" and json.loads(row["subagents"]) == []
     old = _row(db, "old")
     assert all(old[name] is None for name in LIVE_RUN)  # NULL: an older runner recorded nothing
+    assert all(old[name] is None for name in STREAM_COLUMNS)
+    assert all(row[name] is None for name in STREAM_COLUMNS)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE job_telemetry SET live_activity = 'Reading' WHERE job_id = 'old'")
+        telemetry.ensure_table(connection)
+    assert _row(db, "old")["live_activity"] == "Reading"
     assert old["suite_wait_seconds"] is None
     assert old["account"] is None
     assert (old["cost_usd"], old["cost_estimated"]) == (1.25, None)
@@ -2037,6 +2053,7 @@ def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
     declarations = {row[1]: row[2:5] for row in columns}
     assert declarations["cost_estimated"] == ("INTEGER", 0, None)
     assert declarations["account"] == ("TEXT", 0, None)
+    assert all(declarations[key] == ("TEXT", 0, None) for key in STREAM_COLUMNS)
 
 
 def test_cli_job_run_writes_the_live_run_and_counters_only_writes_none(tmp_path: Path) -> None:

@@ -333,23 +333,27 @@ AGENTS = [
 def test_an_old_table_without_live_columns_reads_counters_and_no_live_run(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     old = telemetry.DDL
-    for name in LIVE:
+    missing = (*LIVE, "live_activity", "attention", "replay_dir")
+    for name in missing:
         old = re.sub(rf",\s*{name} TEXT", "", old)
-    assert not any(name in old for name in LIVE)
+    assert not any(name in old for name in missing)
     row = {"job_id": "r-codex-review", "bot": "codex-bot", "harness": "codex", "repo": "maxharris1/cleffy",
            "started_at": NOW - 300, "updated_at": NOW - 10, "last_event_at": NOW - 5,
            "elapsed_seconds": 290, "events": 42, "turns": 3, "tool_calls": "{}", "files_touched": 2,
            "commands": 7, "test_runs": 0, "tokens_in": 100, "tokens_cached": 0, "tokens_out": 10,
-           "steps": json.dumps(STEPS)}
+           "steps": json.dumps(STEPS), "finished_at": None}
     with sqlite3.connect(db) as connection:
         connection.execute(old)
-        connection.execute(
-            f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
-            tuple(row.values()),
+        connection.executemany(
+            f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join(':' + key for key in row)})",
+            [row, {**row, "job_id": "finished", "finished_at": NOW - 5}],
         )
-    snapshot = collect_snapshot(db, log, now=NOW)
+    status = write_snapshot_pages(tmp_path / "out", collect_snapshot(db, log, now=NOW))[0]
+    snapshot = json.loads(status.read_text())
     assert snapshot["telemetry"]["state"] == "ok"
     item = _running(snapshot)["13"]["telemetry"]
+    for job in (item, snapshot["telemetry"]["recent"][0]):
+        assert (job["live_activity"], job["attention"], job["has_stream"]) == (None, None, False)
     assert (item["turns"], item["commands"], item["tokens_in"], len(item["steps"])) == (3, 7, 100, 3)
     assert {name: item[name] for name in LIVE} == dict.fromkeys(LIVE)
 
@@ -385,6 +389,49 @@ def test_an_empty_live_run_reads_as_empty_lists_and_no_task(tmp_path: Path) -> N
     add_telemetry(db, "r-codex-review", plan="[]", current_task="", last_finished="", subagents="[]")
     item = _running(collect_snapshot(db, log, now=NOW))["13"]["telemetry"]
     assert (item["plan"], item["current_task"], item["last_finished"], item["subagents"]) == ([], None, None, [])
+
+
+ATTENTION = {"quiet_seconds": 0, "stuck": True, "looping": False, "tests_failing": True}
+
+
+def test_published_stream_summary_hides_replay_paths_and_activity_secrets(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    add_telemetry(
+        db, "r-codex-review", attention=json.dumps({**ATTENTION, "debug": "/private/ATTENTION_SENTINEL"}),
+        live_activity="Read\nlib/reader.py " + "x" * 70 + " " + GH_CLASSIC + " more details" * 4,
+        replay_dir="/private/REPLAY_SENTINEL",
+    )
+    finished_attention = {**ATTENTION, "quiet_seconds": None}
+    add_telemetry(
+        db, "finished", finished_at=NOW - 5, attention=json.dumps(finished_attention),
+        live_activity='Inspect "/srv/ACTIVITY_SENTINEL workspace/log"', replay_dir="",
+    )
+    status = write_snapshot_pages(tmp_path / "out", collect_snapshot(db, log, now=NOW))[0].read_text()
+    for fragment in ("replay_dir", "REPLAY_SENTINEL", "ACTIVITY_SENTINEL", "ATTENTION_SENTINEL", "ghp_A1"):
+        assert fragment not in status
+    snapshot = json.loads(status)
+    active = _running(snapshot)["13"]["telemetry"]
+    finished = snapshot["telemetry"]["recent"][0]
+    assert active["attention"] == ATTENTION and active["has_stream"] is True
+    assert finished["attention"] == finished_attention and finished["has_stream"] is False
+    assert finished["live_activity"] == "Inspect [path]"
+    assert active["live_activity"].startswith("Read lib/reader.py ")
+    assert len(active["live_activity"]) == 100 and active["live_activity"].endswith("…")
+
+
+@pytest.mark.parametrize("attention", [
+    None, "{bad", "[]", "[" * 2000 + "]" * 2000,
+    json.dumps({key: value for key, value in ATTENTION.items() if key != "quiet_seconds"}),
+    *(json.dumps({**ATTENTION, "quiet_seconds": bad}) for bad in (-1, 1.5, True, "1")),
+    *(json.dumps({**ATTENTION, key: bad}) for key, bad in (("stuck", 1), ("looping", "false"), ("tests_failing", None))),
+], ids=["null", "malformed", "array", "nested", "missing", "negative", "float", "bool", "string",
+        "numeric-flag", "string-flag", "null-flag"])
+def test_invalid_stream_fields_leave_the_summary_readable(tmp_path: Path, attention) -> None:
+    db, log = seeded(tmp_path)
+    add_telemetry(db, "r-codex-review", attention=attention, live_activity=b"blob", replay_dir=None)
+    item = _running(collect_snapshot(db, log, now=NOW))["13"]["telemetry"]
+    assert item["turns"] == 3
+    assert item["attention"] is None and item["live_activity"] is None and item["has_stream"] is False
 
 
 def test_a_finished_job_keeps_its_live_run_in_the_rollup(tmp_path: Path) -> None:
