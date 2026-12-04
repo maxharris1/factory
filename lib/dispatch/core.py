@@ -159,7 +159,7 @@ class DispatcherBase:
         self.feeder = feeder
         self.lock_ledger = LockLedger()
         self.ci_silence_pending: dict[tuple[str, str], tuple[str, float]] = {}
-        self._silent_approval_waits: dict[tuple[str, str], tuple[str, Comment]] = {}
+        self._silent_ci_waits: dict[tuple[str, str], tuple[str, Comment]] = {}
         self.attention_outbox: dict[tuple[str, str, str], tuple[str, float] | None] = {}
         self.cycle_alarms = cycle_alarms()
         # #130: decides whether an update-from-main kept the approval. None,

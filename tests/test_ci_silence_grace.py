@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from lib.dispatch.constants import CI_SILENT_SECONDS, STOPPED_POLL_SECONDS
-from lib.dispatch.types import CheckRow, ParentClosed
+from lib.dispatch.types import CheckRow, ParentClosed, RouteError
 from lib.dispatcher import CIResult, Dispatcher
 from lib.github_actions import GhResult
 from lib.grok_delivery import PullDriverDelivery
-from lib.orch_yml import Project
-from lib.orchestrator_pull import claim_next
+from lib.orch_yml import Approvals, DriverInbox, Project
+from lib.orchestrator_pull import ack_wake, claim_next, release_wake
 from lib.poll_source import HTTPResult, LivePollSource
 from lib.queue import STOPPED_BY_APPROVER
 from tests.merge_queue_support import REPO, Board, BoardActions, PR, sha
@@ -1654,3 +1654,303 @@ def test_legacy_reopened_history_needs_a_matching_ongoing_observation(
     assert bool(board.state("42")["stuck"]) is (history == "matching")
     assert len(board.jobs("stuck")) == (1 if history == "matching" else 0)
     assert board.actions.pull_events == ["close", "reopen"]
+
+
+def test_a_handled_ready_does_not_escalate_silence_during_review(tmp_path: Path) -> None:
+    board = board_with(tmp_path, on=True)
+    on_base(board, "dev")
+    board.factory = replace(board.factory, ci_silence_grace_minutes=1)
+    pr = built_with_ci_pending(board, sha(1))
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+    review = board.claim("codex")
+    board.now[0] += 60
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+    board.now[0] += 60
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck") == []
+
+    board.queue.finish(review.id, owner="codex", handoff_comment_id="reviewed")
+    approve = board.approve(pr)
+    board.poll()
+    assert board.outcome(approve) is None
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert len(board.jobs("stuck")) == 1
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+@pytest.mark.parametrize("handoff", ["ready", "approve"])
+def test_silent_ci_retry_does_not_replay_the_poster(tmp_path: Path, handoff: str) -> None:
+    if handoff == "ready":
+        board, pr = ready_on_dev(tmp_path, grace=1)
+        comment = pr.comments[-1].id
+    else:
+        board, pr, comment, _reported = approval_on_silent_dev(tmp_path)
+        board.factory = replace(board.factory, ci_silence_grace_minutes=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    assert board.state("42")["stuck"]
+    before = [job["id"] for job in board.jobs() if job["recipient"] != "grok"]
+    board.post(
+        pr, "retry",
+        "<!-- orch:v1 kind=retry from=grok-bot role=orchestrator -->\nTry again.",
+        "grok-login",
+    )
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert [job["id"] for job in board.jobs() if job["recipient"] != "grok"] == before
+    assert board.outcome(comment) is None
+    assert board.outcome("retry") == "retry-waiting-ci"
+    assert [job["id"] for job in board.jobs("stuck")] == [wake["id"]]
+    assert board.state("42")["stuck"]
+    pr.ci[pr.head] = "success"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome(comment) == ("queued-review" if handoff == "ready" else "merge-queue")
+    assert len(board.jobs("review")) == 1
+    if handoff == "approve":
+        assert board.jobs("review")[0]["state"] == "done"
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT 1 FROM driver_inbox WHERE job_id = ?", (wake["id"],)).fetchone() is None
+
+
+@pytest.mark.parametrize("state", ["abandoned", "handed-off"])
+def test_silent_ci_settlement_retires_the_recovery(tmp_path: Path, state: str) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    board.dispatcher.approvals = Approvals(logins=frozenset({"grok-login"}))
+    board.post(
+        pr, "settle",
+        f"<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state={state} -->\nMax settled it.",
+        "grok-login",
+    )
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome("settle") == state
+    assert board.state("42")["workflow_state"] == state
+    assert not board.state("42")["stuck"]
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT post_reopen_state FROM ci_head_restart").fetchone()[0] == "resolved"
+        assert connection.execute("SELECT 1 FROM driver_inbox WHERE job_id = ?", (wake["id"],)).fetchone() is None
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert len(board.jobs("stuck")) == 1
+
+
+def test_silent_ci_recovery_preserves_a_claimed_pending_wake(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.dispatcher.wake_routes = {REPO.lower(): Project(REPO, driver_inbox=DriverInbox(REPO, 999))}
+    board.dispatcher.inbox.drain = lambda: None
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    with board.queue.connect() as connection:
+        assert connection.execute(
+            "SELECT status, pull_state FROM driver_inbox WHERE job_id = ?", (wake["id"],)
+        ).fetchone()[:] == ("pending", "queued")
+    pulled = claim_next(
+        board.queue.path, claimer="orchestrator", now=lambda: board.now[0], lease_seconds=1000
+    )
+    assert pulled is not None and pulled.job_id == wake["id"]
+    pr.ci[pr.head] = "success"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert ack_wake(board.queue.path, wake["id"], lease_token=pulled.lease_token, now=lambda: board.now[0])
+
+
+def test_a_question_is_not_swallowed_during_ci_silence(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    board.post(
+        pr, "questions",
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\nWhat should CI do?",
+        "claude-login",
+    )
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome("questions") == "waiting-max"
+    assert board.state("42")["workflow_state"] == "waiting-max"
+    assert not board.state("42")["stuck"]
+    assert len(board.jobs("clarify")) == 1
+
+
+@pytest.mark.parametrize("state", ["waiting-max", "blocked", "handed-off"])
+def test_ci_silence_never_escalates_after_work_is_parked(tmp_path: Path, state: str) -> None:
+    board = board_with(tmp_path, on=True)
+    on_base(board, "dev")
+    board.factory = replace(board.factory, ci_silence_grace_minutes=1)
+    pr = built_with_ci_pending(board, sha(1))
+    board.ready(pr, pr.head)
+    board.poll()
+    board.finish("codex")
+    board.now[0] += 60
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+    if state == "handed-off":
+        board.dispatcher.record_terminal(REPO, "42", state)
+    elif state == "waiting-max":
+        board.post(
+            pr, "question",
+            "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\nWhich option?",
+            "codex-login",
+        )
+    elif state == "blocked":
+        board.post(
+            pr, "blocked",
+            f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round=1/3 head={pr.head} "
+            "verdict=BLOCKED risk=high -->\nNeeds Max.",
+            "codex-login",
+        )
+    board.poll()
+    assert board.state("42")["workflow_state"] == state
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck") == []
+    if state == "waiting-max":
+        board.post(
+            pr, "answer",
+            "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nOption A.",
+            "grok-login",
+        )
+        board.poll()
+        assert board.outcome("answer") == "resumed-review"
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT post_reopen_state FROM ci_head_restart").fetchone()[0] == (
+            "resolved" if state == "handed-off" else "waiting"
+        )
+
+
+@pytest.mark.parametrize("settled_by", ["closed-route-error", "linear-done", "linear-handoff"])
+def test_other_settlement_paths_resolve_ci_incident(tmp_path: Path, settled_by: str) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    assert board.state("42")["stuck"]
+    if settled_by == "closed-route-error":
+        def bad_route(_ticket):
+            raise RouteError("cannot route", "go")
+
+        board.dispatcher._routed = bad_route
+        pr.closed = True
+        board.now[0] += STOPPED_POLL_SECONDS
+        board.poll()
+        expected = "abandoned"
+    elif settled_by == "linear-done":
+        assert board.dispatcher.linear_states._linear_done(REPO, "42", "building", True)
+        expected = "done"
+    else:
+        assert board.dispatcher.linear_states._hand_off_externally(REPO, "42", "building", True)
+        expected = "handed-off-externally"
+    assert board.state("42")["workflow_state"] == expected
+    assert not board.state("42")["stuck"]
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT post_reopen_state FROM ci_head_restart").fetchone()[0] == "resolved"
+        assert connection.execute("SELECT 1 FROM driver_inbox WHERE job_id = ?", (wake["id"],)).fetchone() is None
+    if settled_by == "linear-handoff":
+        assert board.dispatcher.linear_states._resume_external(REPO, "42", expected, False)
+        assert not board.state("42")["stuck"]
+
+
+@pytest.mark.parametrize("relinquished", ["expired", "released"])
+def test_resolved_ci_wake_is_not_claimed_again(tmp_path: Path, relinquished: str) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    pulled = claim_next(
+        board.queue.path, claimer="orchestrator", now=lambda: board.now[0], lease_seconds=1000
+    )
+    assert pulled is not None and pulled.job_id == wake["id"]
+    pr.ci[pr.head] = "success"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    if relinquished == "expired":
+        board.now[0] += 1000
+    else:
+        assert release_wake(
+            board.queue.path, wake["id"], lease_token=pulled.lease_token, now=lambda: board.now[0]
+        )
+    assert claim_next(board.queue.path, claimer="another", now=lambda: board.now[0]) is None
+
+
+def test_failed_terminal_transition_keeps_ci_recovery_and_wake(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+
+    with board.queue.connect() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER refuse_abandonment BEFORE UPDATE OF workflow_state ON ticket_state
+            WHEN NEW.workflow_state = 'abandoned'
+            BEGIN
+                SELECT RAISE(ABORT, 'abandonment failed');
+            END
+            """
+        )
+    board.post(
+        pr, "settle",
+        "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state=abandoned -->\nMax dropped it.",
+        "grok-login",
+    )
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome("settle") is None
+    assert board.state("42")["workflow_state"] == "building"
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert board.state("42")["stuck_wake_job_id"] == wake["id"]
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT post_reopen_state FROM ci_head_restart").fetchone()[0] == "escalated"
+        assert connection.execute(
+            "SELECT pull_state FROM driver_inbox WHERE job_id = ?", (wake["id"],)
+        ).fetchone()[0] == "queued"
+        connection.execute("DROP TRIGGER refuse_abandonment")
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome("settle") == "abandoned"
+    assert not board.state("42")["stuck"]
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT post_reopen_state FROM ci_head_restart").fetchone()[0] == "resolved"
+        assert connection.execute(
+            "SELECT 1 FROM driver_inbox WHERE job_id = ?", (wake["id"],)
+        ).fetchone() is None
