@@ -247,6 +247,8 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "  }",
 ).replace(
     "    } else if (kind === 'press') {",
+    "    } else if (kind === 'posted') {\n"
+    "      steps.push({posted: posts.length});\n"
     "    } else if (kind === 'settle') {\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'release') {\n"
@@ -1002,7 +1004,7 @@ def test_every_kind_of_wait_has_a_chip() -> None:
 
 
 ARTBOARD_SAMPLES = ("cleffy", "AUT-", "coo#", "NEW", "for all 11",
-                    "Claude is on these", "no CI runner", "Change the criterion", "Take it", "factory#796", "AUT-2288",
+                    "Claude is on these", "no CI runner", "Change the criterion", "factory#796", "AUT-2288",
                     "were not captured", "Claude, the driver", "yours: answer it", "You can take any of them",
                     "factory#782", "factory#797", "factory#798", "owns these 29", "for this mock-up",
                     "which driver session", "ci.branches", "waited about four days", "product call")
@@ -2242,3 +2244,121 @@ def test_the_owner_cells_nav_and_pulse_follow_the_owner(tmp_path: Path, seeded: 
     assert pane.index('<h2 class="in-pass">Passed to the driver by you</h2>') < pane.index(
         "The snapshot does not publish the driver")
     assert "href=" not in pane.split('<h2 class="in-pass">', 1)[1].split("<p", 1)[0]
+
+
+GIVE_NOTE = "the driver can feed it"
+TAKE_GATE = ["click", {"attr": {"data-take": "cause 0"}}]
+REFUSED_LINE = 'class="in-pass-out bad" role="status">refused: not-driver</p>'
+
+
+def _gate_flags(snapshot: dict, take_owner: dict | None = None) -> dict:
+    return _with_flags(snapshot, [
+        _flag("301", "critical-path-blocker", "gates three", take_owner),
+        _flag("302", "critical-path-blocker", "gates two", take_owner or {"who": "driver"}),
+        _flag("303", "critical-path-blocker", "already yours", {"who": "approver"}),
+        _flag("304", "ci-silent", "no check run"),
+    ])
+
+
+def _flag_item(ticket_id: str, reason: str) -> dict:
+    return {"repo": "acme/app", "ticket_id": ticket_id, "subject": f"flag:{reason}", "expect": None}
+
+
+def _owner_take(request_id: str, result: str, error: str | None) -> dict:
+    return {"id": request_id, "target": "owner", "field": "take", "result": result, "error": error}
+
+
+def _section_of(panel: str, key: str) -> str | None:
+    found = re.search(rf'<section class="in-cause" data-cause="{key}".*?</section>', panel, flags=re.S)
+    return found.group(0) if found else None
+
+
+def _take_button(panel: str) -> str:
+    return re.search(r'<button class="in-act-send" type="button" data-take="cause 0"[^>]*>Take it</button>',
+                     panel).group(0)
+
+
+@needs_node
+def test_take_it_posts_one_take_for_the_driver_flags_in_the_group(tmp_path: Path, empty: dict) -> None:
+    snapshot = _gate_flags(empty)
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                      ["in-owners", "in-list", "in-yours", "in-driver"],
+                      [["settle", None], DRIVER_TAB, TAKE_GATE, TAKE_GATE, ["settle", None]],
+                      evals=SESSION | {PASS_URL: {"status": 202, "body": {"id": "take-1"}}})
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [{"url": PASS_URL, "body": {"target": "owner", "op": "take", "items": [
+        _flag_item("301", "critical-path-blocker"), _flag_item("302", "critical-path-blocker")]}}]
+    assert "data-take" in _section_of(out["html"]["in-driver"], "ci")
+    assert "Take it" not in out["text"]["in-yours"]
+
+
+@needs_node
+def test_take_it_shows_queued_then_applied_and_the_flags_move_to_yours(tmp_path: Path, empty: dict) -> None:
+    snapshot = _gate_flags(empty)
+    applied = _with_settings(_gate_flags(empty, {"who": "approver"}), _owner_take("take-1", "applied", None))
+    applied["generated_at_epoch"] = snapshot["generated_at_epoch"] + 2
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                      ["in-owners", "in-list", "in-yours", "in-driver"],
+                      [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None], ["snap", ["in-driver"]],
+                       ["poll", applied], ["settle", None]],
+                      evals=SESSION | {PASS_URL: {"status": 202, "body": {"id": "take-1"}}})
+    queued = [step["snap"] for step in out["steps"] if "snap" in step][0]
+    assert QUEUED_LINE in _section_of(queued["in-driver"], "gate")
+    assert _section_of(out["html"]["in-driver"], "gate") is None
+    assert "app#301" not in out["text"]["in-driver"] and "app#302" not in out["text"]["in-driver"]
+    yours = _section_of(out["html"]["in-yours"], "gate")
+    assert '<h2 class="in-cause-title">A ticket that others wait on is not in the factory</h2>' in yours
+    assert "app#301" in yours and "app#302" in yours
+    assert APPLIED_LINE in yours and QUEUED not in yours
+    refused = _with_settings(snapshot, _owner_take("take-1", "refused", "not-driver"))
+    refused["generated_at_epoch"] = snapshot["generated_at_epoch"] + 2
+    refused_out = run_harness(
+        tmp_path / "refused", INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+        ["in-owners", "in-list", "in-yours", "in-driver"],
+        [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None], ["poll", refused], ["settle", None]],
+        evals=SESSION | {PASS_URL: {"status": 202, "body": {"id": "take-1"}}})
+    gate = _section_of(refused_out["html"]["in-driver"], "gate")
+    assert REFUSED_LINE in gate and QUEUED not in gate
+    assert "disabled" not in _take_button(gate)
+    assert "app#301" in gate and "app#302" in gate
+
+
+def _given_flags(snapshot: dict) -> dict:
+    return _with_flags(snapshot, [
+        _flag("303", "critical-path-blocker", "first yours", {"who": "approver"}),
+        _flag("306", "critical-path-blocker", "second yours", {"who": "approver"}),
+        _flag("304", "ci-silent", "no check run"),
+    ])
+
+
+def _give_body(ticket_id: str, note: str) -> dict:
+    return {"target": "owner", "op": "pass", **_flag_item(ticket_id, "critical-path-blocker"), "note": note}
+
+
+@needs_node
+def test_let_the_driver_decide_on_a_taken_group_posts_one_pass_per_flag(tmp_path: Path, empty: dict) -> None:
+    snapshot = _given_flags(empty)
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+        ["in-list", "in-yours", "in-driver"],
+        [["settle", None], ["focus", ["data-give", "note"]], ["type", GIVE_NOTE], ["double", LET_DRIVER],
+         ["posted", None], ["release", None], ["settle", None], ["force", LET_DRIVER], ["settle", None]],
+        evals=SESSION | {PASS_URL: [{"hold": True, "status": 202, "body": {"id": "give-1"}},
+                                    {"status": 202, "body": {"id": "give-2"}}]})
+    assert {"posted": 1} in out["steps"]
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [{"url": PASS_URL, "body": _give_body("303", GIVE_NOTE)},
+                     {"url": PASS_URL, "body": _give_body("306", GIVE_NOTE)}]
+    gate = _section_of(out["html"]["in-yours"], "gate")
+    assert QUEUED_LINE in gate and f'maxlength="{NOTE_LIMIT}"' in gate
+    assert {"force": LET_DRIVER, "disabled": True} in out["steps"]
+    assert LET_DRIVER not in out["text"]["in-driver"]
+    changed = run_harness(
+        tmp_path / "changed", INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+        ["in-list", "in-yours", "in-driver"], [["settle", None], ["double", LET_DRIVER], ["settle", None]],
+        evals=SESSION | {PASS_URL: [{"status": 409, "body": {"error": "changed"}},
+                                    {"status": 202, "body": {"id": "give-2"}}]})
+    changed_posts = [post for post in changed["posts"] if post["url"] == PASS_URL]
+    assert changed_posts == [{"url": PASS_URL, "body": _give_body("303", "")}]
+    error_line = 'class="in-pass-out bad" role="status">error: changed</p>'
+    assert error_line in _section_of(changed["html"]["in-yours"], "gate")
