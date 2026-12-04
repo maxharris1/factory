@@ -6,7 +6,7 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +15,8 @@ from urllib.parse import quote
 Kind = Literal["image", "video", "file", "missing"]
 
 MISSING = "evidence recycled or missing"
+NO_EVIDENCE = "No evidence captured for this run."
+PRUNED = "Evidence pruned for this run."
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _LANE = re.compile(r"lane-[1-9][0-9]*")
@@ -54,13 +56,22 @@ class Lane:
     scenarios: tuple[Scenario, ...] | None
 
 
-def run_page(run_folder: Path, run_id: str) -> str:
+def run_page(run_folder: Path | int | None, run_id: str) -> str:
+    """An int is a run-folder fd the caller opened and still owns; None renders no folder."""
     title = html.escape(f"QA run {run_id}")
     lanes = "".join(_lane_html(lane, run_id) for lane in _lanes(run_folder))
     body = lanes or f'<p class="missing">{MISSING}</p>'
+    return _page(title, f"<h1>{title}</h1>{body}")
+
+
+def status_page(run_id: str, message: str) -> str:
+    return _page(html.escape(f"QA run {run_id}"), f"<p>{html.escape(message)}</p>")
+
+
+def _page(title: str, body: str) -> str:
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>'
-        f"<style>{_CSS}</style></head><body><h1>{title}</h1>{body}</body></html>\n"
+        f"<style>{_CSS}</style></head><body>{body}</body></html>\n"
     )
 
 
@@ -124,9 +135,11 @@ def _read_json(lane_fd: int, name: str) -> Any:
         return json.load(stream)
 
 
-def _lanes(run_folder: Path) -> list[Lane]:
+def _lanes(run_folder: Path | int | None) -> list[Lane]:
+    if run_folder is None:
+        return []
     try:
-        with _directory(run_folder) as run_fd:
+        with nullcontext(run_folder) if isinstance(run_folder, int) else _directory(run_folder) as run_fd:
             with os.scandir(run_fd) as entries:
                 numbers = sorted(
                     int(entry.name[len("lane-"):])

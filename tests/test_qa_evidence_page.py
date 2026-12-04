@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
@@ -46,19 +47,31 @@ class Page(HTMLParser):
         self.tags: list[str] = []
         self.links: list[tuple[str, str]] = []
         self.chunks: list[str] = []
+        self.body: list[str] = []
+        self.in_body = False
         self.feed(markup)
         self.close()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.tags.append(tag)
+        self.in_body = self.in_body or tag == "body"
         self.links += [(tag, value or "") for name, value in attrs if name in ("src", "href")]
+
+    def handle_endtag(self, tag: str) -> None:
+        self.in_body = self.in_body and tag != "body"
 
     def handle_data(self, data: str) -> None:
         self.chunks.append(data)
+        if self.in_body:
+            self.body.append(data)
 
     @property
     def text(self) -> str:
         return " ".join(self.chunks)
+
+    @property
+    def body_text(self) -> str:
+        return " ".join(self.body)
 
 
 def linked_files(page: Page, run: Path) -> set[tuple[str, str]]:
@@ -149,6 +162,23 @@ def test_a_run_with_no_lanes_reads_as_recycled_once(tmp_path: Path, exists: bool
     if exists:
         folder.mkdir()
     page = Page(run_page(folder, RUN))
+
+    assert page.text.count(MISSING) == 1
+    assert page.links == []
+
+
+def test_run_page_from_open_folder_matches_path(run: Path) -> None:
+    fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        assert run_page(fd, RUN) == run_page(run, RUN)
+        assert run_page(fd, RUN) == run_page(run, RUN)
+        os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def test_run_page_with_no_folder_reads_as_recycled_once() -> None:
+    page = Page(run_page(None, RUN))
 
     assert page.text.count(MISSING) == 1
     assert page.links == []
