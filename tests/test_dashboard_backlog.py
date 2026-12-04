@@ -563,6 +563,18 @@ global.fetch = (url, opts) => {
       await new Promise(resolve => setImmediate(resolve));
     } else if (kind === 'press') {""",
 ).replace("JSON.stringify({fetches, steps,", "JSON.stringify({sessionReads, posts, fetches, steps,")
+BL_HARNESS = BL_HARNESS.replace(
+    "global.location = {hash, reload: () => { console.log('RELOAD'); }, replace: (url) => { replaced.push(url); }};",
+    "global.location = {hash, reload: () => { console.log('RELOAD'); }, replace: (url) => { replaced.push(url); }};\n"
+    "global.history = {replaceState: (state, title, url) => {\n"
+    "  const text = String(url);\n"
+    "  const mark = text.indexOf('#');\n"
+    "  location.hash = mark < 0 ? '' : text.slice(mark);\n"
+    "}};",
+).replace(
+    "JSON.stringify({sessionReads, posts, fetches, steps,",
+    "JSON.stringify({sessionReads, posts, fetches, steps, hash: location.hash,",
+)
 
 
 def _inner(markup: str, ident: str) -> str:
@@ -1211,6 +1223,47 @@ def test_the_project_filter_narrows_rows_and_counts(pack: dict, tmp_path: Path) 
     assert idle_after == idle_before
 
 
+def _backlog_page(tmp_path: Path, snapshot: dict, actions: list, hash_: str = "") -> dict:
+    return run_harness(
+        tmp_path / "run", BL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "backlog",
+        BL_HARNESS_IDS, actions, hash_,
+    )
+
+
+@needs_node
+def test_a_valid_project_hash_draws_that_project_and_keeps_the_hash(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    hash_ = f"#project={C}"
+    out = _backlog_page(tmp_path, snapshot, [], hash_)
+    assert out["hash"] == hash_
+    assert _drawn_parts(out["html"], out["text"]) == _server_parts(backlog.backlog_main(snapshot, project=C))
+
+
+@needs_node
+def test_an_unknown_project_hash_draws_every_gate_and_keeps_the_hash(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    hash_ = "#project=no/such-repo"
+    out = _backlog_page(tmp_path, snapshot, [], hash_)
+    assert out["hash"] == hash_
+    assert _drawn_parts(out["html"], out["text"]) == _server_parts(backlog.backlog_main(snapshot))
+
+
+@needs_node
+def test_pressing_a_project_pill_writes_the_project_hash(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    out = _backlog_page(tmp_path, snapshot, [["press", ["data-project", C]]])
+    assert out["hash"] == f"#project={C}"
+    assert _drawn_parts(out["html"], out["text"]) == _server_parts(backlog.backlog_main(snapshot, project=C))
+
+
+@needs_node
+def test_pressing_all_clears_the_project_hash(pack: dict, tmp_path: Path) -> None:
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    out = _backlog_page(tmp_path, snapshot, [["press", ["data-project", ""]]], f"#project={C}")
+    assert out["hash"] == ""
+    assert _drawn_parts(out["html"], out["text"]) == _server_parts(backlog.backlog_main(snapshot))
+
+
 @needs_node
 def test_show_all_gates_reveals_hidden_gates_and_survives_poll(pack: dict, tmp_path: Path) -> None:
     first = {**_snapshot(tmp_path / "seed"), **pack}
@@ -1246,23 +1299,53 @@ def test_a_poll_redraws_the_gates_and_keeps_each_strip_key(pack: dict, tmp_path:
     assert "gate-maxharris1/cleffy#52" in _px_keys(out["html"]["bl-gates-body"])
 
 
+def _pressed_projects(markup: str) -> list[str]:
+    return [html.unescape(repo) for repo in re.findall(
+        r'data-project="([^"]*)"[^>]*aria-pressed="true"', markup)]
+
+
+def _without_project(snapshot: dict, repo: str, epoch_offset: int) -> dict:
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + epoch_offset
+    later["feeder"]["items"] = [item for item in later["feeder"]["items"] if item["repo"] != repo]
+    return later
+
+
 @needs_node
 def test_a_vanished_project_filter_resets_to_all_on_poll(pack: dict, tmp_path: Path) -> None:
     first = {**_snapshot(tmp_path / "seed"), **pack}
-    later = copy.deepcopy(first)
-    later["generated_at_epoch"] = first["generated_at_epoch"] + 5
-    later["feeder"]["items"] = [item for item in later["feeder"]["items"] if item["repo"] != "aut0-code/aut0"]
+    gone = _without_project(first, C, 5)
+    back = copy.deepcopy(first)
+    back["generated_at_epoch"] = first["generated_at_epoch"] + 10
     out = run_harness(
         tmp_path / "run", BL_HARNESS, render_static_assets(first)["app.js"], first, "backlog",
         BL_HARNESS_IDS,
         [
-            ["press", ["data-project", "aut0-code/aut0"]],
-            ["poll", later],
+            ["press", ["data-project", C]],
+            ["snap", ["bl-filters"]],
+            ["poll", gone],
             ["snap", list(BL_PARITY_IDS)],
+            ["poll", back],
+            ["snap", ["bl-filters"]],
         ],
     )
-    step = out["steps"][0]
-    assert _drawn_parts(step["snap"], step["text"]) == _server_parts(backlog.backlog_main(later))
+    selected, vanished, returned = out["steps"]
+    assert [_pressed_projects(step["snap"]["bl-filters"]) for step in (selected, vanished, returned)] == [
+        [C], [""], [""]]
+    assert _drawn_parts(vanished["snap"], vanished["text"]) == _server_parts(backlog.backlog_main(gone))
+    assert out["hash"] == ""
+    reloaded = _backlog_page(tmp_path / "reload", back, [["snap", ["bl-filters"]]], out["hash"])
+    assert _pressed_projects(reloaded["steps"][0]["snap"]["bl-filters"]) == [""]
+    assert reloaded["hash"] == ""
+
+
+@needs_node
+def test_a_project_opened_from_the_hash_clears_it_when_that_project_leaves(pack: dict, tmp_path: Path) -> None:
+    first = {**_snapshot(tmp_path / "seed"), **pack}
+    gone = _without_project(first, C, 5)
+    out = _backlog_page(tmp_path, first, [["poll", gone], ["snap", ["bl-filters"]]], f"#project={C}")
+    assert _pressed_projects(out["steps"][0]["snap"]["bl-filters"]) == [""]
+    assert out["hash"] == ""
 
 
 def test_the_backlog_page_is_served_under_the_strict_csp(pack: dict, tmp_path: Path) -> None:
