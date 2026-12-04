@@ -722,6 +722,47 @@ def test_routing_joins_real_role_matrix_and_editor_with_clamped_effort_and_subty
     assert "xhigh" not in _text(routing)
 
 
+def test_saved_ordered_pool_ssr(tmp_path: Path) -> None:
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    pools = {
+        "plan": [
+            {"harness": "codex", "model": "gpt-6.2-sol", "effort": "max"},
+            {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"},
+        ],
+        "orchestrate": [
+            {"harness": "gemini", "model": "gemini-3.8-flash", "effort": "high"},
+            {"harness": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"},
+        ],
+        "qa": [{"harness": "claude", "model": "claude-haiku-5-5", "effort": "medium"}],
+    }
+    baseline = accounts.routing_model(live_editor._snapshot(db, log, yml))
+    saved = live_editor._save(
+        db, yml, "saved-ordered", {"shares": live_editor.OVERRIDE, "pools": pools}, expect=None,
+    )
+    assert saved.result == "applied"
+    view = accounts.routing_model(live_editor._snapshot(db, log, yml))
+    for role, pool in pools.items():
+        panel = accounts.routing_panel(view, selected=role)
+        rows = _routing_rows(panel)
+        assert [{key: row[key] for key in ("harness", "model", "effort")} for row in rows] == pool
+        assert [row["value"] for row in rows] == ["1st", "2nd"][:len(pool)]
+        first = pool[0]
+        assert _parse_routing_detail(panel)["segments"] == [
+            ("mc-a-rt-h-" + first["harness"], 100, first["model"] + " · first"),
+        ]
+        assert _parse_role_buttons(panel)[role]["summary"] == " › ".join(row["harness"] for row in pool)
+        assert "<select" not in panel and "data-op=" not in panel and "data-move=" not in panel
+    assert live_editor._reset(db, yml, "reset-ordered", expect=saved.row).result == "applied"
+    reset = accounts.routing_model(live_editor._snapshot(db, log, yml))
+    for role in pools:
+        panel = accounts.routing_panel(reset, selected=role)
+        default_panel = accounts.routing_panel(baseline, selected=role)
+        assert "tracked defaults" in panel
+        assert _routing_rows(panel) == _routing_rows(default_panel)
+        assert _parse_routing_detail(panel) == _parse_routing_detail(default_panel)
+
+
 @needs_node
 def test_ordered_roles_describe_configured_preference_without_headroom_assignment_promise(
     tmp_path: Path, base: dict,
