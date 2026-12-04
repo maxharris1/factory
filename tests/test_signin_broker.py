@@ -579,6 +579,27 @@ def test_the_applier_leaves_signin_requests_to_the_broker(intake: Intake) -> Non
     assert len(list(box.spool.glob("*.json"))) == 4
 
 
+def test_oversized_signin_request_is_refused_by_applier(intake: Intake) -> None:
+    rid = intake.box.request("signin")
+    path = intake.box.spool / f"{rid}.json"
+    body = path.read_bytes().ljust(16385, b" ")
+    path.write_bytes(body)
+    assert path.stat().st_size == 16385
+
+    assert intake.tick() == []
+    assert intake.launched == []
+    assert intake.lines() == []
+
+    (entry,) = intake.box.run()
+    assert (entry.id, entry.result, entry.error) == (rid, "refused", "too-large")
+    assert intake.box.run() == []
+    assert intake.tick() == []
+    (line,) = intake.lines()
+    assert (line["id"], line["result"], line["error"]) == (rid, "refused", "too-large")
+    assert intake.launched == []
+    assert list(intake.relay.glob("*.relay")) == []
+
+
 def test_append_audit_waits_for_the_other_writer(tmp_path: Path) -> None:
     path = tmp_path / settings_apply.AUDIT_NAME
     path.touch()
