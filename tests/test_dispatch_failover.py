@@ -8,8 +8,17 @@ from lib import account_doctor, lane_limit
 from lib.factory_md import FactoryRouting
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import JobRequest, _job
-from lib.role_router import Candidate, RoutingConfig
-from tests.test_dispatcher import factory, setup, ticket
+from lib.role_router import Candidate, RoutingConfig, family_for
+from tests.test_dispatcher import (
+    CIResult,
+    FakeReviewActions,
+    TRUSTED_LOGINS,
+    comment,
+    factory,
+    handled_outcome,
+    setup,
+    ticket,
+)
 
 
 ROUTED = replace(factory(), routing=FactoryRouting(budget="medium"))
@@ -18,12 +27,30 @@ CANDIDATES = (
     Candidate("gemini", "gemini-pro", "medium"),
     Candidate("cursor", "grok-4", "high"),
 )
+HEAD = "a" * 40
+REVIEW_POOL = (
+    Candidate("codex", "gpt-6.2-sol", "high"),
+    Candidate("claude", "claude-opus-5-5", "medium"),
+    Candidate("gemini", "gemini-4-neon", "high"),
+    Candidate("cursor", "grok-4.7-xhigh", "high"),
+)
+FEATURE_POOL = (
+    Candidate("claude", "claude-opus-5-5", "medium"),
+    Candidate("codex", "gpt-6.2-astra", "high"),
+    Candidate("gemini", "gemini-4-neon", "high"),
+)
 
 
 @pytest.fixture
-def rig(tmp_path, monkeypatch):
+def review_actions(request):
+    make = getattr(request, "param", None)
+    return None if make is None else make()
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch, review_actions):
     now = [100.0]
-    dispatcher, queue = setup(tmp_path, now)
+    dispatcher, queue = setup(tmp_path, now, review_actions=review_actions)
     config = MachinesConfig(
         devices=tuple(
             Device(harness, 1, {harness: f"{harness}-bot"}, local=True)
@@ -70,6 +97,19 @@ def cancellations(queue):
         return [tuple(row) for row in connection.execute(
             "SELECT job_id, detail FROM job_events WHERE event = 'cancelled' ORDER BY id"
         )]
+
+
+def trust(dispatcher, login, bot):
+    github = dict(TRUSTED_LOGINS["github"])
+    github[login] = {bot}
+    dispatcher.trusted_logins = {
+        "github": github,
+        "linear": dict(TRUSTED_LOGINS["linear"]),
+    }
+
+
+def _routing(job):
+    return json.loads(job.request.detail)["routing"]
 
 
 def exhaust(dispatcher, queue, source, reason, now):
@@ -310,3 +350,134 @@ def test_reconcile_uses_live_off_settings(rig):
     exhaust(dispatcher, queue, original, "refusal", now[0])
     dispatcher.reconcile_jobs()
     assert jobs(queue)[1].request.recipient == "cursor"
+
+
+@pytest.mark.parametrize("review_actions", [FakeReviewActions], indirect=True)
+def test_cursor_verdict_accepts_failover_of_claude_review(rig, review_actions):
+    dispatcher, queue, _, roles = rig
+    build = enqueue(
+        queue, "build", recipient="codex", dedupe="built",
+        routing={"builder": "codex", "builder_model": "gpt-5", "reviewer": "claude"},
+    )
+    assert queue.claim("codex").id == build.id
+    queue.finish(build.id, owner="codex", handoff_comment_id="build-ready")
+    review = enqueue(queue, "review", dedupe="review")
+    roles["review"] = REVIEW_POOL
+    dispatcher.refused_harnesses = frozenset({"claude", "gemini"})
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    dispatcher.reconcile_jobs()
+
+    rows = jobs(queue)
+    source = next(row for row in rows if row.id == review.id)
+    successor = next(row for row in rows if row.dedupe_key == f"failover:{review.id}")
+    assert source.state == "cancelled"
+    assert cancellations(queue) == [(review.id, "rerouted-exhausted-harness")]
+    assert successor.state == "queued" and successor.request.recipient == "cursor"
+    route = _routing(successor)
+    assert route["reviewer"] == "cursor"
+    assert route["reviewer_model"] == "grok-4.7-xhigh"
+    assert json.loads(successor.request.detail)["reviewer_harness"] == "cursor"
+    assert (route["builder"], route["builder_model"]) == ("codex", "gpt-5")
+    assert [row.request.recipient for row in rows if row.request.action == "review"] == [
+        "claude", "cursor",
+    ]
+
+    dispatcher.refused_harnesses = frozenset()
+    with queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO ticket_state (
+                repo, ticket_id, gate_count, stuck, workflow_state, review_round
+            ) VALUES ('owner/repo', '42', 0, 0, 'review', 1)
+            """
+        )
+    running = queue.claim("cursor")
+    assert running.id == successor.id
+    queue.finish(running.id, owner="cursor", handoff_comment_id="verdict-1")
+    trust(dispatcher, "cursor-login", "cursor-bot")
+    body = (
+        "<!-- orch:v1 kind=verdict from=cursor-bot role=reviewer "
+        f"round=2/3 head={HEAD} ac=met verdict=APPROVE risk=high -->\n"
+        "Approve.\n"
+    )
+    dispatcher.process(
+        ticket(
+            comment("verdict-1", body, author="cursor-login"),
+            head=HEAD,
+            ci={HEAD: CIResult("success")},
+            factory_config=ROUTED,
+        )
+    )
+
+    assert dispatcher._polled[("owner/repo", "42")].factory.reviewer_harness == "claude"
+    assert handled_outcome(queue, "verdict-1") == "merged"
+    assert review_actions.merges == [(True, HEAD)]
+
+
+def test_gemini_ready_accepts_failover_of_claude_fix(rig):
+    dispatcher, queue, _, roles = rig
+    roles["build:feature"] = FEATURE_POOL
+    fix = enqueue(queue, "fix")
+    dispatcher.refused_harnesses = frozenset({"claude"})
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    dispatcher.reconcile_jobs()
+
+    source, successor = jobs(queue)
+    assert source.id == fix.id and source.state == "cancelled"
+    assert cancellations(queue) == [(fix.id, "rerouted-exhausted-harness")]
+    route = _routing(successor)
+    assert successor.request.recipient == "gemini"
+    assert family_for("gemini", route["builder_model"])[0] != family_for("codex", "gpt-5")[0]
+    assert (route["reviewer"], route["reviewer_model"]) == ("codex", "gpt-5")
+
+    running = queue.claim("gemini")
+    assert running.id == successor.id
+    queue.finish(running.id, owner="gemini", handoff_comment_id="ready-1")
+    trust(dispatcher, "gemini-login", "gemini-bot")
+    dispatcher.refused_harnesses = frozenset()
+    body = (
+        "<!-- orch:v1 kind=ready from=gemini-bot role=builder "
+        f"head={HEAD} -->\n"
+        "Ready.\n"
+    )
+    dispatcher.process(
+        ticket(
+            comment("ready-1", body, author="gemini-login"),
+            head=HEAD,
+            ci={HEAD: CIResult("success")},
+            factory_config=ROUTED,
+        )
+    )
+
+    assert handled_outcome(queue, "ready-1") in ("queued-review", "answered-review")
+    queued = [
+        row for row in jobs(queue)
+        if row.request.action == "review" and row.state == "queued"
+    ]
+    assert [row.request.recipient for row in queued] == ["codex"]
+
+
+def test_codex_review_is_not_placed_on_a_codex_build(rig):
+    dispatcher, queue, _, roles = rig
+    roles["review"] = REVIEW_POOL[:2]
+    original = enqueue(queue, "review")
+    dispatcher.refused_harnesses = frozenset({"claude"})
+    dispatcher.reconcile_jobs()
+
+    rows = jobs(queue)
+    assert [(row.id, row.state, row.request.recipient) for row in rows] == [
+        (original.id, "queued", "claude"),
+    ]
+    assert cancellations(queue) == []
+
+
+def test_no_successor_when_every_fallback_is_unplaceable(rig):
+    dispatcher, queue, _, _ = rig
+    original = enqueue(queue)
+    dispatcher.refused_harnesses = frozenset({"claude", "gemini", "cursor"})
+    dispatcher.reconcile_jobs()
+
+    rows = jobs(queue)
+    assert [(row.id, row.state) for row in rows] == [(original.id, "queued")]
+    assert cancellations(queue) == []
+    assert [row.dedupe_key for row in rows if row.dedupe_key.startswith("failover:")] == []
