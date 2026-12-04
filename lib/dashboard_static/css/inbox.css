@@ -69,7 +69,9 @@ a.in-own:hover{box-shadow:inset 0 0 0 1px #7dcfff}
 .in-q-default,.in-ask-note{margin:8px 0 0;font-size:14px;color:var(--text-2);overflow-wrap:anywhere}
 .in-auth{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;font-size:13px}
 .in-options{display:flex;flex-direction:column;gap:8px}
-.in-options>.in-pass{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.in-options>.in-pass,.in-cause>.in-pass{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.in-cause>.in-pass{margin-top:10px}
+.in-cause>.in-pass-out{margin-top:8px}
 .in-pass-note{flex:1 1 280px;min-width:0;display:flex;align-items:center;gap:8px;font-size:12px;color:#8b93b8}
 .in-pass-note span{white-space:nowrap}
 .in-pass-note input{flex:1 1 auto;min-width:0;padding:6px 10px;border:1px solid #414868;background:#0e0e14;color:#c0caf5;font:12px var(--mono)}
