@@ -90,7 +90,7 @@ def _editor(db, log, yml=None) -> dict:
 
 SHIPPED_DEFAULT_ROWS = [
     _row("claude", "any", _cell("claude-opus-5-5", None), _cell("claude-opus-5-5", None)),
-    _row("codex", "any", _cell("gpt-6.2-astra", None), _cell("gpt-6.2-sol", None)),
+    _row("codex", "any", _cell("gpt-6.2-sol", None), _cell("gpt-6.2-sol", None)),
     _row("cursor", "any", _cell("grok-4.7-xhigh", None), _cell("grok-4.7-xhigh", None)),
     _row("gemini", "hard", _cell("gemini-4-neon", 25), _cell("gemini-4-neon", None)),
 ]
@@ -130,7 +130,7 @@ def test_a_saved_override_reads_back_with_version_saver_and_shares(tmp_path):
     )
     assert editor["rows"] == [
         _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
-        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
+        _row("codex", "any", _cell("gpt-6.2-sol", 25), _cell("gpt-6.2-sol", 50)),
         _row(
             "cursor", "any",
             _cell("grok-4.7-xhigh", None, on=False, flag="unmentioned"),
@@ -183,7 +183,7 @@ def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):
     after = _yml(tmp_path, drop=(("gemini", "build"),), name="after.yml")
     assert _editor(db, log, after)["rows"] == [
         _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
-        _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
+        _row("codex", "any", _cell("gpt-6.2-sol", 25), _cell("gpt-6.2-sol", 50)),
         _row(
             "cursor", "any",
             _cell("grok-4.7-xhigh", None, on=False, flag="unmentioned"),

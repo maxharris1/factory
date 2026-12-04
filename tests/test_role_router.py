@@ -110,14 +110,20 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
         assert family_for(cursor.harness, cursor.model) == ("xai", "xai")
 
 
-@pytest.mark.parametrize(("slot", "effort"), [("plan", "high"), ("plan:light", "medium")])
-def test_shipped_planning_slots_resolve_on_each_harness(slot: str, effort: str) -> None:
+@pytest.mark.parametrize("slot", ["plan", "plan:light"])
+def test_shipped_planning_slots_resolve_on_each_harness(slot: str) -> None:
     routing, findings = load_routing_yml(ROOT / ROUTING_PATH)
     assert routing is not None and not findings
-    candidates = [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("gemini", "gemini-4-neon")]
+    # Codex is gpt-6.2-sol / high on every slot, including plan:light.
+    other_effort = "high" if slot == "plan" else "medium"
+    expected = [
+        ("claude", "claude-opus-5-5", other_effort),
+        ("codex", "gpt-6.2-sol", "high"),
+        ("gemini", "gemini-4-neon", other_effort),
+    ]
     pool, _ = slot_pool(slot, routing=routing)
-    assert [(cand.harness, cand.model) for cand in pool] == candidates
-    for harness, model in candidates:
+    assert [(cand.harness, cand.model, cand.effort) for cand in pool] == expected
+    for harness, model, effort in expected:
         picked = resolve_slot(slot, routing=routing, unavailable_harnesses=set(KNOWN_HARNESSES) - {harness})
         assert (picked.harness, picked.model, picked.effort) == (harness, model, effort)
 
@@ -256,7 +262,7 @@ def test_budget_ladder_overrides_and_effort_clamping() -> None:
     assert cfg is not None
 
     unlim_rev = resolve_slot("review", routing=cfg, budget="unlimited", built_by=("claude", "claude-opus-4-6"))
-    assert (unlim_rev.harness, unlim_rev.model, unlim_rev.effort) == ("codex", "gpt-6.2-sol", "xhigh")
+    assert (unlim_rev.harness, unlim_rev.model, unlim_rev.effort) == ("codex", "gpt-6.2-sol", "high")
 
     small_build = resolve_slot("build", routing=cfg, budget="small")
     assert small_build.model == "claude-sonnet-5-5"

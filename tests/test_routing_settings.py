@@ -61,7 +61,7 @@ def test_shipped_table_lists_every_harness_with_its_models():
     assert SHIPPED is not None and SHIPPED.budget == "medium"
     assert editable_harnesses(SHIPPED) == (
         HarnessRow("claude", Seat("claude-opus-5-5", "anthropic"), Seat("claude-opus-5-5", "anthropic")),
-        HarnessRow("codex", Seat("gpt-6.2-astra", "openai"), Seat("gpt-6.2-sol", "openai")),
+        HarnessRow("codex", Seat("gpt-6.2-sol", "openai"), Seat("gpt-6.2-sol", "openai")),
         HarnessRow("cursor", Seat("grok-4.7-xhigh", "xai"), Seat("grok-4.7-xhigh", "xai")),
         HarnessRow("gemini", Seat("gemini-4-neon", "google"), Seat("gemini-4-neon", "google")),
     )
@@ -70,7 +70,7 @@ def test_shipped_table_lists_every_harness_with_its_models():
 def test_small_tier_drops_cursor_and_uses_the_tier_models():
     assert editable_harnesses(replace(SHIPPED, budget="small")) == (
         HarnessRow("claude", Seat("claude-sonnet-5-5", "anthropic"), Seat("claude-sonnet-5-5", "anthropic")),
-        HarnessRow("codex", Seat("gpt-6-luna", "openai"), Seat("gpt-6-luna", "openai")),
+        HarnessRow("codex", Seat("gpt-6.2-sol", "openai"), Seat("gpt-6.2-sol", "openai")),
         HarnessRow("gemini", Seat("gemini-3.8-flash", "google"), Seat("gemini-3.8-flash", "google")),
     )
 
@@ -1251,7 +1251,7 @@ def test_catalog_persists_custom_choices_independently_of_the_mix(tmp_path):
         choices = routing_settings.catalog(conn, config)
         assert set(choices["cursor"]["gpt-small-only"]) == efforts
         assert set(choices["claude"]["claude-opus-5-5"]) == efforts
-        assert set(choices["codex"]["gpt-6.2-astra"]) == efforts
+        assert set(choices["codex"]["gpt-6.2-sol"]) == efforts
     for _ in range(2):
         routing_settings.add_model(db, "cursor", "gpt-new")
     with closing(sqlite3.connect(db)) as conn:

@@ -29,8 +29,8 @@ harnesses:
     panel: [fable high, opus medium]
   codex:
     budget: medium (high)
-    default: gpt-6.2-astra high
-    panel: [gpt-6.2-astra high, gpt-6.2-astra high]
+    default: gpt-6.2-sol high
+    panel: [gpt-6.2-sol high, gpt-6.2-sol high]
   cursor:
     budget: medium (high)
     default: inherit-parent
