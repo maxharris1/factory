@@ -8,6 +8,7 @@ import re
 import sqlite3
 import zlib
 from collections.abc import Callable, Collection, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import replace
 from typing import Literal
 
@@ -1007,6 +1008,33 @@ def fallback_candidate(
         if placeable(candidate.harness):
             return candidate
     return None
+
+
+def routing_after_failover(
+    detail: Mapping[str, object], action: str, candidate: Candidate, source_id: str
+) -> dict[str, object]:
+    result = deepcopy(dict(detail))
+    result["failover_of"] = source_id
+    slots = {
+        "review": (("reviewer", "reviewer"),),
+        "build": (("builder", "builder"),),
+        "fix": (("builder", "builder"),),
+        "plan": (("builder", "builder"), ("planner", "plan")),
+    }.get(action)
+    if slots is None:
+        return result
+    if action == "review":
+        result["reviewer_harness"] = candidate.harness
+    routing = result.setdefault("routing", {})
+    for harness_key, prefix in slots:
+        routing[harness_key] = candidate.harness
+        for option, value in (("model", candidate.model), ("effort", candidate.effort)):
+            key = f"{prefix}_{option}"
+            if value is None:
+                routing.pop(key, None)
+            else:
+                routing[key] = value
+    return result
 
 
 def _route_go(
