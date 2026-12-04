@@ -1820,7 +1820,10 @@ ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
     "signout": lambda p: [p["device"]],
 }
 
-OWNER_OPS = ("pass", "take")
+OWNER_OPS = ("pass", "take", "fault")
+OWNER_FAULT_KINDS = ("unreachable", "down", "old-code", "ci-pool")
+OWNER_DEVICE_FAULT_KINDS = ("unreachable",)
+OWNER_FAULT_DEVICE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
@@ -2050,6 +2053,21 @@ def _flag_expect_reason(expect: object) -> str | None:
                 and expect["comment_id"] is None and _is_utf8_string(expect["why"])):
             return expect["why"]
     raise ApiError(400, "bad-value")
+
+
+def owner_fault(status: dict, payload: dict) -> dict:
+    fault, device = payload["fault"], payload.get("device")
+    if fault not in OWNER_FAULT_KINDS or not (
+        _fullmatch(OWNER_FAULT_DEVICE, device) if fault in OWNER_DEVICE_FAULT_KINDS else device is None
+    ):
+        raise ApiError(400, "bad-value")
+    rows = status.get("machine_faults")
+    for row in rows if isinstance(rows, list) else []:
+        if (isinstance(row, dict) and row.get("kind") == fault
+                and "device" in row and row["device"] == device
+                and _is_utf8_string(row.get("title")) and row["title"]):
+            return {"fault": fault, "device": device, "text": row["title"]}
+    raise ApiError(409, "changed")
 
 
 def owner_item(status: dict, item: object, required_owner: str) -> dict:
@@ -3470,15 +3488,21 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         op = payload["op"]
         if op not in OWNER_OPS:
             raise ApiError(400, "bad-op")
-        required = {"target", "op"} | (OWNER_ITEM_KEYS if op == "pass" else {"items"})
-        if not required <= payload.keys() <= required | {"note"}:
+        if op == "fault":
+            required, optional = {"target", "op", "fault"}, {"device"}
+        else:
+            required = {"target", "op"} | (OWNER_ITEM_KEYS if op == "pass" else {"items"})
+            optional = {"note"}
+        if not required <= payload.keys() <= required | optional:
             raise ApiError(400, "bad-keys")
         note = payload.get("note", "")
         if not _is_utf8_string(note) or len(note) > OWNER_NOTE_LIMIT:
             raise ApiError(400, "bad-note")
         assert isinstance(self.server, SnapshotServer)
         status = read_status(self.server.source)
-        if op == "pass":
+        if op == "fault":
+            fields = owner_fault(status, payload)
+        elif op == "pass":
             item = {key: payload[key] for key in OWNER_ITEM_KEYS}
             fields = owner_item(status, item, "approver")
         else:

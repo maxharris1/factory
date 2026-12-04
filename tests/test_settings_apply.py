@@ -48,6 +48,8 @@ from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
+from lib.grok_delivery import PullDriverDelivery
+from lib.orchestrator_pull import claim_next
 from lib.machines_yml import load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -228,6 +230,10 @@ class Box:
     def take(self, items: object, **kwargs) -> str:
         return self.owner("take", omit=("repo", "ticket_id", "subject", "expect"),
                           items=items, **kwargs)
+
+    def fault(self, **kwargs) -> str:
+        fields = {"fault": "unreachable", "device": "pc", "text": "pc cannot be reached", **kwargs}
+        return self.owner("fault", omit=("repo", "ticket_id", "subject", "expect"), **fields)
 
     def run(self, owner: str = OWNER):
         return run_pass(self.applier, LocalSpool(self.spool), owner)
@@ -2161,6 +2167,171 @@ def test_owner_take_rolls_back_second_insert_and_can_retry(tmp_path: Path) -> No
         assert connection.execute("SELECT ticket_id, request_id FROM item_owner ORDER BY seq").fetchall() == [
             ("42", rid), ("43", rid)]
         assert connection.execute("SELECT request_id FROM item_owner_take_receipts").fetchall() == [(rid,)]
+
+
+FAULT_REPO = "maxharris1/factory"
+
+
+def _fault_box(tmp_path: Path, db: Path | None, repo: str | None = FAULT_REPO) -> Box:
+    box = Box(tmp_path, db=db)
+
+    def forbidden_claims():
+        raise AssertionError("fault requests must not take the claim lock")
+
+    box.applier = dataclasses.replace(box.applier, repo=repo, claims=forbidden_claims)
+    return box
+
+
+def _deliver_faults(queue: SQLiteJobQueue) -> None:
+    dispatcher = Dispatcher(queue.path, queue, trusted_logins=TRUSTED_LOGINS,
+                            review_actions=FakeReviewActions(), grok_delivery=PullDriverDelivery())
+    dispatcher.reconcile_jobs()
+
+
+def test_fault_queues_one_redacted_driver_wake(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_POLL_LOG", raising=False)
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: NOW)
+    box = _fault_box(tmp_path, db)
+    log = tmp_path / "poller.log"
+    log.write_text(f"health: pc probe timed out\nbox: unrelated failure\npc: retry {TOKEN}\n")
+    rid = box.fault(actor="MAXHARRIS1", text=f"pc cannot be reached {TOKEN}")
+
+    (entry,) = box.run()
+    assert (entry.id, entry.actor, entry.result, entry.error, entry.target, entry.field,
+            entry.previous, entry.new) == (rid, "maxharris1", "applied", None, "owner", "fault", None, None)
+    (audit,) = box.audit()
+    assert audit == dataclasses.asdict(entry) | {"restarted": [], "pending": []}
+    for sentinel in (TOKEN, "pc cannot be reached", "health: pc probe timed out", "unrelated failure"):
+        assert sentinel not in json.dumps(audit) + settings_apply.describe(entry)
+    box.unchanged()
+    [job] = queue.outstanding()
+    assert (job.request.repo, job.request.action, job.request.ticket_id, job.request.recipient) == (
+        FAULT_REPO, "fault-to-driver", "fault@unreachable:pc", "grok")
+    assert job.request.source_comment_id == f"owner-fault:{rid}"
+    detail = json.loads(job.request.detail)
+    assert (detail["fault"], detail["device"], detail["by"]) == ("unreachable", "pc", "maxharris1")
+    assert detail["text"].startswith("pc cannot be reached [redacted")
+    assert detail["detail"].startswith(
+        "maxharris1 handed the unreachable fault on pc to the driver: pc cannot be reached [redacted")
+    first, second = detail["log"]
+    assert first == "health: pc probe timed out" and second.startswith("pc: retry [redacted")
+    assert TOKEN not in job.request.detail and "unrelated failure" not in job.request.detail
+    _deliver_faults(queue)
+    claim = claim_next(db, claimer="driver", now=lambda: NOW)
+    assert claim is not None
+    assert claim.job_id == claim.wake["job_id"] == job.id
+    assert (claim.wake["repo"], claim.wake["action"], claim.wake["ticket_id"], claim.wake["detail"]) == (
+        job.request.repo, job.request.action, job.request.ticket_id, job.request.detail)
+    assert claim_next(db, claimer="driver", now=lambda: NOW) is None
+    assert box.run() == []
+
+
+def _fault_rows(db: Path) -> tuple[list[tuple], list[tuple]]:
+    with closing(sqlite3.connect(db)) as connection:
+        return (connection.execute("SELECT id, state, detail FROM jobs").fetchall(),
+                connection.execute("SELECT job_id, pull_state, payload FROM driver_inbox").fetchall())
+
+
+def test_second_fault_while_open_is_refused(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_POLL_LOG", raising=False)
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: NOW)
+    box = _fault_box(tmp_path, db)
+    rid = box.fault(text="original fault diagnostic")
+    before_replay = []
+
+    def after_commit():
+        before_replay.append(_fault_rows(db))
+        assert len(before_replay[0][0]) == 1
+
+    entry = _crash_then_replay(box, monkeypatch, after_commit)
+    assert (entry.id, entry.result, entry.error) == (rid, "applied", None)
+    assert [(row["id"], row["result"], row["error"]) for row in box.audit()] == [(rid, "applied", None)]
+    assert _fault_rows(db) == before_replay[0]
+    [job] = queue.outstanding()
+    assert json.loads(job.request.detail)["text"] == "original fault diagnostic"
+
+    def refuse_distinct_request(text: str):
+        before = _fault_rows(db)
+        distinct = box.fault(text=text)
+        (refused,) = box.run()
+        assert (refused.id, refused.actor, refused.target, refused.field, refused.result,
+                refused.error, refused.previous, refused.new) == (
+                    distinct, "maxharris1", "owner", "fault", "refused", "already-handed", None, None)
+        assert (box.audit()[-1]["id"], box.audit()[-1]["result"], box.audit()[-1]["error"]) == (
+            distinct, "refused", "already-handed")
+        assert _fault_rows(db) == before
+        assert box.run() == []
+
+    refuse_distinct_request("replacement before delivery")
+    _deliver_faults(queue)
+    assert queue.outstanding() == ()
+    claim = claim_next(db, claimer="driver", now=lambda: NOW)
+    assert claim is not None and claim.job_id == job.id
+    assert claim.wake["detail"] == job.request.detail
+    jobs, inbox = _fault_rows(db)
+    assert len(jobs) == len(inbox) == 1
+    assert jobs[0][0] == inbox[0][0] == claim.job_id
+    assert inbox[0][1] == "claimed" and json.loads(inbox[0][2]) == claim.wake
+    refuse_distinct_request("replacement after claim")
+    assert claim_next(db, claimer="driver", now=lambda: NOW) is None
+    box.unchanged()
+
+
+@pytest.mark.parametrize(("case", "changes", "result", "error"), [
+    ("unauthorized", {"actor": f"outsider-{TOKEN}"}, "refused", "not-approver"),
+    ("bare", {"fault": "unreachable", "device": None}, "refused", "bad-device"),
+    ("scoped-aggregate", {"fault": "down"}, "refused", "bad-device"),
+    ("forged-note", {"note": "forged"}, "refused", "bad-keys"),
+    ("no-repo", {}, "refused", "no-orch-repo"),
+    ("missing-db", {}, "refused", "no-orch-db"),
+    ("unset-db", {}, "refused", "no-orch-db"),
+    ("corrupt-db", {}, "failed", "owner-db"),
+    ("empty-db", {}, "failed", "owner-db"),
+    ("unreadable-log", {}, "failed", "fault-evidence"),
+])
+def test_fault_spool_refusals(tmp_path: Path, monkeypatch, case, changes, result, error) -> None:
+    monkeypatch.delenv("ORCH_POLL_LOG", raising=False)
+    db = tmp_path / "orch.db"
+    queue = None
+    if case == "corrupt-db":
+        db.write_text("not a sqlite database")
+    elif case == "empty-db":
+        db.touch()
+    elif case not in ("missing-db", "unset-db"):
+        queue = SQLiteJobQueue(db, clock=lambda: NOW)
+    box = _fault_box(tmp_path, None if case == "unset-db" else db,
+                     None if case == "no-repo" else FAULT_REPO)
+    log = tmp_path / "poller.log"
+    log.write_text("pc probe failed")
+    open_file = Path.open
+
+    def read_log(path, *args, **kwargs):
+        if path == log:
+            if case != "unreadable-log":
+                raise AssertionError("refused requests must not read fault evidence")
+            raise PermissionError(f"synthetic unreadable log {TOKEN}")
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", read_log)
+    rid = box.fault(text=f"private diagnostic {TOKEN}", **changes)
+    db_before = db.read_bytes() if db.exists() else None
+    (entry,) = box.run()
+    assert (entry.id, entry.result, entry.error) == (rid, result, error)
+    if case == "unauthorized":
+        assert entry.actor == "(other)"
+    audit = json.dumps(box.audit()) + settings_apply.describe(entry)
+    assert TOKEN not in audit and "private diagnostic" not in audit and "outsider-" not in audit
+    box.unchanged()
+    if queue is not None:
+        assert queue.outstanding() == ()
+        if case != "unreadable-log":
+            assert db.read_bytes() == db_before
+    elif db_before is None:
+        assert not db.exists()
+    else:
+        assert db.read_bytes() == db_before
 
 
 def test_owner_pass_applies_without_touching_machines_claims_or_services(tmp_path: Path) -> None:

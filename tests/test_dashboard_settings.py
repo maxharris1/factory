@@ -117,6 +117,46 @@ def test_a_device_the_poller_does_not_probe_carries_no_probe(tmp_path: Path, dev
     assert rows[device]["probe"] is None
 
 
+def test_snapshot_publishes_machine_faults(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(health, "factory_version", lambda: "a123456789ab")
+    _snapshot(tmp_path, machines_yml=TARGET_MACHINES_YML)
+    db = tmp_path / "orch.db"
+    clock = [NOW - 600]
+    store = health.HealthStore(db, devices={"box", "pc", "mac"},
+                               clock=lambda: clock[0], uptime=lambda: None)
+    store.beat(health.WAITER, "pc", bot="claude-bot", pid=1)
+    clock[0] = NOW - 60
+    store.beat(health.DEVICE_PROBE, "box", pid=7, interval=health.PROBE_SECONDS)
+    clock[0] = NOW - 30
+    store.checked(health.DEVICE_PROBE, "box", pid=7, interval=health.PROBE_SECONDS)
+    clock[0] = NOW - 5
+    store.beat(health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
+    store.beat(health.WAITER, "pc", bot="codex-bot", pid=2)
+    store.beat(health.WAITER, "pc", bot="cursor-bot", pid=3)
+    store.beat(health.POLLER, "pc", pid=4, version="b123456789ab")
+    with sqlite3.connect(db) as connection:
+        connection.execute("INSERT INTO ci_pool_reads VALUES (?, ?, ?, ?)",
+                           ("acme/web", NOW - 90, 0, "HTTP 502"))
+    log, machines = tmp_path / "poller.log", tmp_path / "machines.yml"
+    snapshot = collect_snapshot(db, log, now=NOW, machines_path=machines)
+    expected = [
+        {"kind": "unreachable", "device": "box", "title": "box cannot be reached"},
+        {"kind": "down", "device": None, "title": "1 component down"},
+        {"kind": "old-code", "device": None, "title": "1 component on old code"},
+        {"kind": "ci-pool", "device": None, "title": "CI runner pool: 1 read failing"},
+    ]
+    assert snapshot["machine_faults"] == expected
+    status, *_ = write_snapshot_pages(tmp_path / "out", snapshot)
+    assert json.loads(status.read_text())["machine_faults"] == expected
+
+    store.beat(health.DEVICE_PROBE, "box", pid=7, interval=health.PROBE_SECONDS)
+    store.beat(health.WAITER, "pc", bot="claude-bot", pid=1)
+    store.beat(health.POLLER, "pc", pid=4, version="a123456789ab")
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE ci_pool_reads SET ok = 1, error = NULL")
+    assert collect_snapshot(db, log, now=NOW, machines_path=machines)["machine_faults"] == []
+
+
 def test_a_device_with_slot_max_in_machines_local_yml_lists_it(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
     (tmp_path / "machines.local.yml").write_text(

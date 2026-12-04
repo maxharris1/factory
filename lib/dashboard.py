@@ -256,7 +256,7 @@ from lib.dispatch.constants import (
 )
 from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
-from lib.dashboard_page import PAGES, STATIC_ASSETS, qa_evidence, render_page, render_pages, render_static_assets
+from lib.dashboard_page import PAGES, STATIC_ASSETS, machine, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
 from lib.dispatch.questions import extract_open_questions
 from lib.factory_md import QA_RUNNERS
@@ -1169,6 +1169,10 @@ def collect_snapshot(
         RECORDS: records,
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
+    snapshot["machine_faults"] = [
+        {"kind": fault.kind, "device": fault.device, "title": fault.title}
+        for fault in machine.needs_model(snapshot).faults
+    ]
     return _scrub(snapshot)  # type: ignore[return-value]
 
 

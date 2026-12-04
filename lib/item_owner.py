@@ -12,12 +12,15 @@ from typing import ClassVar, Literal
 
 from lib import max_actions
 from lib.dashboard_config import is_approver
+from lib.machines_yml import DEVICE_NAME
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import JobRequest, SQLiteJobQueue
 
 Owner = Literal["approver", "driver"]
 OWNERS: tuple[Owner, ...] = ("approver", "driver")
-OWNER_OPS = ("pass", "take")
+OWNER_OPS = ("pass", "take", "fault")
+FAULT_KINDS = ("unreachable", "down", "old-code", "ci-pool")
+DEVICE_FAULT_KINDS = ("unreachable",)
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 NOTE_LIMIT = 500
@@ -82,7 +85,19 @@ class OwnerTakeRequest:
             raise ValueError("duplicate-item")
 
 
-OwnerRequest = OwnerPassRequest | OwnerTakeRequest
+@dataclass(frozen=True)
+class OwnerFaultRequest:
+    id: str
+    actor: str
+    requested_at: str
+    fault: str
+    device: str | None
+    text: str
+    op: ClassVar[Literal["fault"]] = "fault"
+    target: ClassVar[Literal["owner"]] = "owner"
+
+
+OwnerRequest = OwnerPassRequest | OwnerTakeRequest | OwnerFaultRequest
 
 
 @dataclass(frozen=True)
@@ -412,9 +427,13 @@ def parse_request(
     requested_at_re: re.Pattern[str],
 ) -> OwnerRequest:
     op = data.get("op")
-    required = _REQUEST_KEYS | ({"items"} if op == "take" else _ITEM_KEYS)
-    if not required <= data.keys() <= required | {"note"}:
-        raise ValueError("bad-keys")
+    if op == "fault":
+        if data.keys() != _REQUEST_KEYS | {"fault", "device", "text"}:
+            raise ValueError("bad-keys")
+    else:
+        required = _REQUEST_KEYS | ({"items"} if op == "take" else _ITEM_KEYS)
+        if not required <= data.keys() <= required | {"note"}:
+            raise ValueError("bad-keys")
     if op not in OWNER_OPS:
         raise ValueError("bad-op")
     for key in ("id", "actor", "requested_at"):
@@ -424,6 +443,16 @@ def parse_request(
         raise ValueError("id-not-file-name")
     if requested_at_re.fullmatch(data["requested_at"]) is None:
         raise ValueError("bad-requested_at")
+    if op == "fault":
+        fault, device, text = data["fault"], data["device"], data["text"]
+        if fault not in FAULT_KINDS:
+            raise ValueError("bad-fault")
+        if not (isinstance(device, str) and DEVICE_NAME.fullmatch(device)
+                if fault in DEVICE_FAULT_KINDS else device is None):
+            raise ValueError("bad-device")
+        if not _is_utf8_string(text) or not text:
+            raise ValueError("bad-text")
+        return OwnerFaultRequest(stem, data["actor"], data["requested_at"], fault, device, text)
     note = data.get("note", "")
     if not _is_utf8_string(note):
         raise ValueError("bad-note")

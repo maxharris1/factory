@@ -3146,8 +3146,110 @@ def test_owner_settings_serialized_size(settings_client, owner_site, spool, monk
         assert list(spool.iterdir()) == []
 
 
+MACHINE_FAULTS = [
+    {"kind": "unreachable", "device": "pc", "title": "pc cannot be reached"},
+    {"kind": "down", "device": None, "title": "2 components down"},
+    {"kind": "old-code", "device": None, "title": "1 component on old code"},
+    {"kind": "ci-pool", "device": None, "title": "CI runner pool: 1 read failing"},
+]
+OWNER_FAULT = {"target": "owner", "op": "fault", "fault": "unreachable", "device": "pc"}
+
+
+@pytest.fixture
+def fault_site(actions_site):
+    snapshot = {**SNAPSHOT, "machine_faults": MACHINE_FAULTS}
+    (actions_site / "status.json").write_text(json.dumps(snapshot))
+    return actions_site
+
+
+@pytest.mark.parametrize(("payload", "device", "title"), [
+    (OWNER_FAULT, "pc", "pc cannot be reached"),
+    ({"target": "owner", "op": "fault", "fault": "down"}, None, "2 components down"),
+    ({**OWNER_FAULT, "fault": "old-code", "device": None}, None, "1 component on old code"),
+    ({**OWNER_FAULT, "fault": "ci-pool", "device": None}, None, "CI runner pool: 1 read failing"),
+])
+def test_fault_settings_round_trip(settings_client, fault_site, spool, payload, device, title):
+    status, answer = settings_client.post("/api/settings", payload)
+    assert status == 202 and set(answer) == {"id"}
+    (path,) = spool.iterdir()
+    assert path.name == f"{answer['id']}.json"
+    assert path.stat().st_mode & 0o777 == 0o640
+    body = path.read_bytes()
+    request = settings_apply.parse_request(body, path.stem)
+    assert isinstance(request, item_owner.OwnerFaultRequest)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
+    assert json.loads(body) == {
+        "id": answer["id"], "actor": "maxharris1", "requested_at": request.requested_at,
+        "target": "owner", "op": "fault", "fault": payload["fault"], "device": device, "text": title,
+    }
+    assert (request.fault, request.device, request.text) == (payload["fault"], device, title)
+
+
+def test_fault_settings_refusals(settings_client, fault_site, spool):
+    for fields, status, code in [
+        ({"fault": ...}, 400, "bad-keys"), ({"op": ...}, 400, "bad-keys"),
+        ({"fault": "unknown"}, 400, "bad-value"), ({"fault": []}, 400, "bad-value"),
+        ({"device": ...}, 400, "bad-value"), ({"device": None}, 400, "bad-value"),
+        ({"device": True}, 400, "bad-value"), ({"device": "PC"}, 400, "bad-value"),
+        ({"device": "../pc"}, 400, "bad-value"), ({"device": "x" * 64}, 400, "bad-value"),
+        ({"fault": "down"}, 400, "bad-value"), ({"fault": "ci-pool"}, 400, "bad-value"),
+        ({"text": "client diagnosis"}, 400, "bad-keys"), ({"actor": "other"}, 400, "bad-keys"),
+        ({"id": "client-id"}, 400, "bad-keys"), ({"repo": REPO}, 400, "bad-keys"),
+        ({"note": "forged note"}, 400, "bad-keys"), ({"requested_at": "today"}, 400, "bad-keys"),
+        ({"device": "box"}, 409, "changed"),
+    ]:
+        payload = {key: value for key, value in (OWNER_FAULT | fields).items() if value is not ...}
+        assert settings_client.post("/api/settings", payload) == (status, {"error": code}), fields
+        assert list(spool.iterdir()) == []
+    assert settings_client.post("/api/settings", OWNER_FAULT, **{"X-Factory-CSRF": None}) == (
+        403, {"error": "csrf"})
+    assert list(spool.iterdir()) == []
+    for snapshot in ({**SNAPSHOT, "machine_faults": []}, SNAPSHOT):
+        (fault_site / "status.json").write_text(json.dumps(snapshot))
+        assert settings_client.post("/api/settings", OWNER_FAULT) == (409, {"error": "changed"})
+        assert list(spool.iterdir()) == []
+    settings_client.cookies.clear()
+    assert settings_client.post("/api/settings", OWNER_FAULT) == (401, {"error": "no-session"})
+    assert list(spool.iterdir()) == []
+    _forge(settings_client, "someone-else")
+    assert settings_client.post("/api/settings", OWNER_FAULT) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def test_fault_settings_full_spool(settings_client, fault_site, spool):
+    ids = seed(spool, 20)
+    assert settings_client.post("/api/settings", OWNER_FAULT) == (429, {"error": "busy"})
+    assert {p.name: p.read_bytes() for p in spool.iterdir()} == {f"{i}.json": b"{}" for i in ids}
+
+
+@pytest.mark.parametrize("size", [4096, 4097])
+def test_fault_settings_serialized_size(settings_client, fault_site, spool, monkeypatch, size):
+    rid = "fixedFaultRequest000001"
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: WINTER.utctimetuple())
+    envelope = {**OWNER_FAULT, "actor": "maxharris1", "id": rid,
+                "requested_at": "2026-01-15T20:04:00Z", "text": ""}
+    title = "x" * (size - len(server_module.spool_bytes(envelope)))
+    snapshot = {**SNAPSHOT, "machine_faults": [{**MACHINE_FAULTS[0], "title": title}]}
+    (fault_site / "status.json").write_text(json.dumps(snapshot))
+    status, answer = settings_client.post("/api/settings", OWNER_FAULT)
+    if size == 4096:
+        assert (status, answer) == (202, {"id": rid})
+        (path,) = spool.iterdir()
+        assert len(path.read_bytes()) == size
+        assert settings_apply.parse_request(path.read_bytes(), rid).text == title
+    else:
+        assert (status, answer) == (400, {"error": "too-large"})
+        assert list(spool.iterdir()) == []
+
+
 def test_owner_settings_constants_match_applier():
+    from lib.dashboard_pages import machine
+
     assert server_module.OWNER_OPS == item_owner.OWNER_OPS
+    assert server_module.OWNER_FAULT_KINDS == item_owner.FAULT_KINDS == tuple(machine.FAULTS)
+    assert server_module.OWNER_DEVICE_FAULT_KINDS == item_owner.DEVICE_FAULT_KINDS == ("unreachable",)
+    assert server_module.OWNER_FAULT_DEVICE.pattern == machines_yml.DEVICE_NAME.pattern
     assert server_module.WAIT_SUBJECT == item_owner.WAIT_SUBJECT
     assert server_module.FLAG_PREFIX == item_owner.FLAG_PREFIX
     assert server_module.OWNER_ITEM_KEYS == item_owner._ITEM_KEYS

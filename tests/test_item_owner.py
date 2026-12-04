@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import attention, item_owner
+from lib import attention, item_owner, settings_apply
 from lib.dashboard import collect_snapshot, redact
 from lib.dispatch.schema import StateSchema
 from lib.dispatch.transitions import write_workflow_state
@@ -32,6 +32,39 @@ REPO = "maxharris1/factory"
 MIXED_REPO = "MaxHarris1/Factory"
 NOW = 1_800_000_000.0
 SECRET = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
+
+
+FAULT_REQUEST = {
+    "id": "fault-request-00000001", "actor": "maxharris1", "requested_at": "2026-01-15T20:04:00Z",
+    "target": "owner", "op": "fault", "fault": "unreachable", "device": "pc",
+    "text": "pc cannot be reached",
+}
+
+
+@pytest.mark.parametrize(("fault", "device"), [("unreachable", "pc"), ("down", None),
+                                               ("old-code", None), ("ci-pool", None)])
+def test_parse_fault_request(fault: str, device: str | None) -> None:
+    body = {**FAULT_REQUEST, "fault": fault, "device": device, "text": "故障 🚀"}
+    request = settings_apply.parse_request(json.dumps(body).encode(), body["id"])
+    assert isinstance(request, item_owner.OwnerFaultRequest)
+    assert (request.id, request.actor, request.requested_at, request.target, request.op,
+            request.fault, request.device, request.text) == (
+                body["id"], body["actor"], body["requested_at"], "owner", "fault", fault, device, body["text"])
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": "wrong-id"}, {"requested_at": "yesterday"}, {"actor": "\ud800"},
+    {"fault": ...}, {"fault": "other"}, {"fault": []}, {"device": ...}, {"device": None},
+    {"device": "PC"}, {"device": "../pc"}, {"device": "x" * 64}, {"device": True},
+    {"fault": "down", "device": "pc"}, {"fault": "ci-pool", "device": False},
+    {"text": ...}, {"text": None}, {"text": ""}, {"text": "\udfff"},
+    {"repo": REPO}, {"note": "forged note"},
+])
+def test_parse_fault_request_refuses_invalid_envelope(changes: dict) -> None:
+    body = {key: value for key, value in (FAULT_REQUEST | changes).items() if value is not ...}
+    with pytest.raises(settings_apply.BadRequest):
+        settings_apply.parse_request(json.dumps(body).encode(), FAULT_REQUEST["id"])
+
 
 WAIT_UPDATE_TRIGGER = (
     "CREATE TRIGGER item_owner_clear_wait_update\n"
