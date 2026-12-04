@@ -65,9 +65,13 @@ script. A failed check keeps the listener up and is retried after a minute.
 `--check` also does one build.
 DASHBOARD_REPLAY_ROOT optionally names an absolute, existing replay
 directory with no symlink components, separate from DASHBOARD_DIR and not
-/ or $HOME or an ancestor of $HOME. The server pins it at startup. This
-only enables a private read-only source for the retained normalized stream
-files of exact job IDs in orch.db; it adds no HTTP routes.
+/ or $HOME or an ancestor of $HOME. The server pins it at startup. It reads
+the retained normalized stream files of exact job IDs in orch.db. With
+GitHub actions on, GET /api/jobs/<job_id>/stream replays a finished job's
+stream as server-sent events to the signed-in approver. Last-Event-ID
+resumes after that seq. The raw events.jsonl and host paths are never
+served. No session answers 401. An unlisted client or a non-approver gets
+403. Every other case answers 404, running jobs included.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported.
 
@@ -748,6 +752,35 @@ def open_under(root_fd: int, parts: tuple[str, ...]) -> int | None:
         return leaf
     os.close(leaf)
     return None
+
+
+REPLAY_LINE_LIMIT = 1024 * 1024
+LAST_EVENT_ID = re.compile(r"0|[1-9][0-9]{0,17}")
+JOB_STREAM = re.compile(r"/api/jobs/([^/]+)/stream")
+
+
+def replay_frames(handles: tuple[BinaryIO, ...], after: int) -> Iterator[bytes]:
+    for handle in handles:
+        while line := handle.readline(REPLAY_LINE_LIMIT + 1):
+            if not line.endswith(b"\n"):
+                if len(line) <= REPLAY_LINE_LIMIT:
+                    break
+                while (rest := handle.readline(REPLAY_LINE_LIMIT + 1)) and not rest.endswith(b"\n"):
+                    pass
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            seq = record.get("seq") if isinstance(record, dict) else None
+            if type(seq) is not int or seq <= after:
+                continue
+            try:
+                data = json.dumps(record, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+            except ValueError:
+                continue
+            after = seq
+            yield f"id: {seq}\ndata: {data}\n\n".encode()
 
 
 class _Replay(NamedTuple):
@@ -3333,7 +3366,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return False
         relay: RelayDir | None = self.server.relay  # type: ignore[attr-defined]
         client_ip = self._action_client()
-        if not actions.allows(client_ip):
+        stream = JOB_STREAM.fullmatch(path) if self.server._replay_source else None  # type: ignore[attr-defined]
+        if stream is not None:
+            self._job_stream(actions, client_ip, stream[1])
+        elif not actions.allows(client_ip):
             self._json(404, {"error": "not-found"})
         elif path == "/api/session":
             session = self._current(actions)
@@ -3351,6 +3387,41 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         else:
             self._json(404, {"error": "not-found"})
         return True
+
+    def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
+        if not actions.allows(client_ip):
+            self._json(403, {"error": "forbidden-client"})
+            return
+        session = self._current(actions)
+        if session is None:
+            self._json(401, {"error": "no-session"})
+            return
+        try:
+            require_approver(actions, session)
+        except ApiError as exc:
+            self._json(exc.status, exc.body)
+            return
+        last = self.headers.get("Last-Event-ID", "")
+        after = int(last) if LAST_EVENT_ID.fullmatch(last) else 0
+        with self.server._replay_source.open(job_id) as replay:  # type: ignore[attr-defined]
+            if replay is None or replay.finished_at is None:
+                self._json(404, {"error": "not-found"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            for key, value in {**SECURITY_HEADERS, "X-Accel-Buffering": "no"}.items():
+                self.send_header(key, value)
+            for value in self._renewal_cookies:
+                self.send_header("Set-Cookie", value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for frame in replay_frames(replay.handles, after):
+                    self.wfile.write(frame)
+                self.wfile.write(b"event: end\ndata: {}\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
 
     def _ask(self, actions: Actions) -> None:
         query = urllib.parse.parse_qs(urlsplit(self.path).query)

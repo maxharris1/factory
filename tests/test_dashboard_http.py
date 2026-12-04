@@ -9,6 +9,7 @@ are served, never anything outside the directory, never a listing.
 import contextlib
 import http.client
 import importlib.util
+import io
 import os
 import socket
 import signal
@@ -638,7 +639,8 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
               relay: Path | None = None, own_address: str | None = None,
               session_store: Path | None = None,
               session_seconds: int | None = None,
-              require_auth_reads: bool = False) -> Client:
+              require_auth_reads: bool = False,
+              direct: server_module.DirectConfig | None = None) -> Client:
         seconds = (
             session_seconds
             if session_seconds is not None
@@ -662,7 +664,7 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
             session_store=session_store,
             session_seconds=seconds,
         )
-        server = server_module.make_server("127.0.0.1", 0, actions_site, config)
+        server = server_module.make_server("127.0.0.1", 0, actions_site, config, direct)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         servers.append((server, thread))
@@ -5735,3 +5737,182 @@ def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
         for path in (f"/api/jobs/{job}/stream", "/events.jsonl", "/stream.jsonl", "/stream.jsonl.1"):
             for method in ("GET", "HEAD"):
                 assert _direct_fetch(port, path, method)[0] == 404
+
+
+STREAM_JOB = "job-stream-1"
+STREAM_RECORDS = [{"seq": n, "ts": NOW + n, "kind": "message", "text": f"record {n}"}
+                  for n in range(1, 6)]
+RAW_CANARY = b"raw-events-canary-Qx7"
+NOT_FOUND = b'{"error": "not-found"}'
+
+
+def _jsonl(*records: object) -> bytes:
+    return b"".join(json.dumps(record).encode() + b"\n" for record in records)
+
+
+@pytest.fixture
+def job_stream(tmp_path, monkeypatch, replay_root, actions_site, serve_actions, fake_github):
+    from tests.test_dashboard_direct import state
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    where = state(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))
+    directory = replay_root / STREAM_JOB
+    directory.mkdir()
+    (directory / "stream.jsonl.1").write_bytes(_jsonl(*STREAM_RECORDS[:3]))
+    (directory / "stream.jsonl").write_bytes(_jsonl(*STREAM_RECORDS[3:]))
+    (directory / "events.jsonl").write_bytes(RAW_CANARY + b"\n")
+    add_telemetry(where.db, STREAM_JOB, replay_dir=str(directory), finished_at=NOW)
+
+    def start(replay: bool = True, sign_in: bool = True, **kwargs) -> Client:
+        extra = {"DASHBOARD_REPLAY_ROOT": str(replay_root)} if replay else {}
+        direct = server_module.load_config(
+            _direct_env(actions_site, where.db, **extra), process_user="x")[3]
+        client = serve_actions(direct=direct, **kwargs)
+        if sign_in:
+            assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        return client
+
+    return SimpleNamespace(start=start, db=where.db, dir=directory, root=replay_root,
+                           add=lambda job, **values: add_telemetry(where.db, job, **values))
+
+
+@pytest.fixture
+def replay_reads(monkeypatch) -> list[str]:
+    reads: list[str] = []
+    real_open = server_module._ReplaySource.open
+    real_metadata = server_module.DirectSource.replay_metadata
+
+    def opening(source, job_id):
+        reads.append(f"open {job_id}")
+        return real_open(source, job_id)
+
+    def metadata(source, job_id):
+        reads.append(f"metadata {job_id}")
+        return real_metadata(source, job_id)
+
+    monkeypatch.setattr(server_module._ReplaySource, "open", opening)
+    monkeypatch.setattr(server_module.DirectSource, "replay_metadata", metadata)
+    return reads
+
+
+def _get_stream(client: Client, job: str = STREAM_JOB, method: str = "GET", **headers: str):
+    status, body = client.raw(method, f"/api/jobs/{job}/stream", headers=headers)
+    return status, dict(client.seen[-1][1]), body
+
+
+def _frames(body: bytes) -> list[dict[str, str]]:
+    assert body.endswith(b"\n\n")
+    return [dict(line.split(": ", 1) for line in block.split("\n"))
+            for block in body.decode().split("\n\n")[:-1]]
+
+
+def _ids(body: bytes) -> list[int]:
+    frames = _frames(body)
+    assert frames[-1] == {"event": "end", "data": "{}"}
+    assert all("event" not in frame for frame in frames[:-1])
+    return [int(frame["id"]) for frame in frames[:-1]]
+
+
+def test_job_stream_gates_before_replay_io(job_stream, replay_reads) -> None:
+    anonymous = job_stream.start(sign_in=False)
+    assert _get_stream(anonymous)[::2] == (401, b'{"error": "no-session"}')
+    unlisted = job_stream.start(sign_in=False, clients=("100.64.0.9",))
+    assert _get_stream(unlisted)[::2] == (403, b'{"error": "forbidden-client"}')
+    assert unlisted.raw("GET", "/api/session") == (404, NOT_FOUND)
+    _forge(anonymous, "someone-else")
+    assert _get_stream(anonymous)[::2] == (403, b'{"error": "not-approver"}')
+    assert replay_reads == []
+
+    approver = job_stream.start()
+    assert _get_stream(approver)[0] == 200
+    assert replay_reads == [f"open {STREAM_JOB}", f"metadata {STREAM_JOB}"]
+
+
+def test_job_stream_off_modes_404(job_stream) -> None:
+    client = job_stream.start(replay=False)
+    assert _get_stream(client)[::2] == (404, NOT_FOUND)
+
+
+def test_job_stream_headers(job_stream, session_store: Path, advance_clock) -> None:
+    client = job_stream.start(session_store=session_store)
+    raw_cookie = client.cookies["factory_session"]
+    advance_clock(2 * 86400)
+    seen = len(client.seen)
+    status, headers, _ = _get_stream(client)
+    assert status == 200
+    assert headers["Content-Type"] == "text/event-stream; charset=utf-8"
+    assert headers["X-Accel-Buffering"] == "no"
+    for key, value in server_module.SECURITY_HEADERS.items():
+        assert headers[key] == value
+    assert "Content-Length" not in headers
+    (renewed,) = _session_set_cookies(client, seen)
+    assert renewed.startswith(f"factory_session={raw_cookie};")
+
+
+@pytest.mark.parametrize("case", ["slash", "encoded-slash", "too-long", "encoded-dots", "dots",
+                                  "unknown", "null-dir", "outside", "missing-files", "running"])
+def test_job_stream_generic_404(job_stream, tmp_path: Path, case: str) -> None:
+    job = {"slash": "a/b", "encoded-slash": "a%2Fb", "too-long": "a" * 65,
+           "encoded-dots": "%2e%2e", "dots": "..", "unknown": "never-ran"}.get(case, "job-x")
+    outside = tmp_path / "outside" / "job-x"
+    outside.mkdir(parents=True)
+    (outside / "stream.jsonl").write_bytes(_jsonl(STREAM_RECORDS[0]))
+    inside = job_stream.root / "job-x"
+    inside.mkdir()
+    if case != "missing-files":
+        (inside / "stream.jsonl").write_bytes(_jsonl(STREAM_RECORDS[0]))
+    replay_dir = {"null-dir": None, "outside": str(outside)}.get(case, str(inside))
+    job_stream.add("job-x", replay_dir=replay_dir,
+                   finished_at=None if case == "running" else NOW)
+    client = job_stream.start()
+    status, _, body = _get_stream(client, job)
+    assert (status, body) == (404, NOT_FOUND)
+
+
+def test_job_stream_head_does_not_stream(job_stream, replay_reads) -> None:
+    client = job_stream.start()
+    assert _get_stream(client, method="HEAD")[::2] == (404, b"")
+    assert replay_reads == []
+
+
+def test_job_stream_never_exposes_raw(job_stream) -> None:
+    status, _, body = _get_stream(job_stream.start())
+    assert status == 200 and _ids(body) == [1, 2, 3, 4, 5]
+    assert RAW_CANARY not in body
+    assert str(job_stream.dir).encode() not in body and str(job_stream.root).encode() not in body
+
+
+def test_job_stream_replays_finished_in_order(job_stream) -> None:
+    (job_stream.dir / "stream.jsonl").write_bytes(
+        _jsonl(*STREAM_RECORDS[3:]) + b"not json\n" + _jsonl(STREAM_RECORDS[3], {"seq": True},
+                                                             {"seq": 2, "late": 1})
+        + b'{"seq": 6, "kind": "partial"')
+    status, _, body = _get_stream(job_stream.start())
+    assert status == 200
+    frames = _frames(body)
+    assert _ids(body) == [1, 2, 3, 4, 5]
+    assert [json.loads(frame["data"]) for frame in frames[:-1]] == STREAM_RECORDS
+
+
+@pytest.mark.parametrize("last,expected", [("3", [4, 5]), ("5", []), ("garbage", [1, 2, 3, 4, 5]),
+                                           ("-1", [1, 2, 3, 4, 5]), ("03", [1, 2, 3, 4, 5])])
+def test_job_stream_resumes_from_last_event_id(job_stream, last: str, expected: list[int]) -> None:
+    client = job_stream.start()
+    status, _, body = _get_stream(client, **{"Last-Event-ID": last})
+    assert status == 200 and _ids(body) == expected
+
+
+def test_job_stream_frames_skip_oversize_and_nan(monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "REPLAY_LINE_LIMIT", 32)
+    oversize = b'{"seq": 1, "pad": "' + b"x" * 80 + b'"}\n'
+    exact = b'{"seq": 2, "pad": "' + b"y" * 11 + b'"}\n'
+    assert len(exact) == 33
+    current = io.BytesIO(oversize + exact + b'{"seq": 3, "v": NaN}\n' + b'{"seq": 4}\n'
+                         + b'{"seq": 5}')
+    rotated = io.BytesIO(b"\xff\xfe\n" + b"[1]\n" + b'{"seq": "1"}\n')
+    frames = list(server_module.replay_frames((rotated, current), 1))
+    assert frames == [
+        b'id: 2\ndata: {"seq":2,"pad":"' + b"y" * 11 + b'"}\n\n',
+        b'id: 4\ndata: {"seq":4}\n\n',
+    ]
