@@ -246,8 +246,17 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
     ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, jobs=True)]}, {"weekly_digest": DIGEST}),
     ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, tickets=2**53)]}, {"weekly_digest": DIGEST}),
     ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, fail_pct=10**400)]}, {"weekly_digest": DIGEST}),
+    (
+        {"model_scorecard": [dict(SCORE_ROW, avg_total_tokens=1000.5, exit0_fail_pct=12.5)]},
+        {"model_scorecard": [dict(SCORE_ROW, avg_total_tokens=1000.5, exit0_fail_pct=12.5)]},
+    ),
+    (
+        {"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, exit0_fail_pct=False)]},
+        {"weekly_digest": DIGEST},
+    ),
 ], ids=["legacy", "empty scorecard", "digest alone", "missing counts", "wrong container",
-        "boolean jobs", "unsafe tickets", "unrepresentable measurement"])
+        "boolean jobs", "unsafe tickets", "unrepresentable measurement",
+        "optional scorecard measures", "false exit-0 rate"])
 def test_newest_sections_are_independent(tmp_path: Path, sections: dict, expected: dict) -> None:
     write_week(tmp_path, BAD, dict(report(), weekly_digest=DIGEST, model_scorecard=[SCORE_ROW]))
     write_week(tmp_path, GOOD, dict(report(), **sections))
@@ -955,6 +964,7 @@ MALFORMED = {
     "scorecard unsafe count": {"model_scorecard": [dict(SCORE_ROW, tickets=2**53)]},
     "scorecard wrong label": {"model_scorecard": [dict(SCORE_ROW, model=None)]},
     "scorecard false measurement": {"model_scorecard": [dict(SCORE_ROW, fail_pct=False)]},
+    "scorecard false exit-0 rate": {"model_scorecard": [dict(SCORE_ROW, exit0_fail_pct=False)]},
     "bundle without skipped": {"skipped": DROP},
     "no dir with weeks": {"state": "no dir"},
     "no snapshots with weeks": {"state": "no snapshots"},

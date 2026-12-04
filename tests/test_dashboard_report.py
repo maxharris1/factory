@@ -1386,7 +1386,8 @@ SCORECARD_SAMPLE = [
     {
         "role": "build", "harness": "claude", "model": "claude-sonnet-4-6", "effort": "high",
         "jobs": 24, "tickets": 12, "r1_approve_pct": 62.5, "avg_review_rounds": 1.45,
-        "fail_pct": 12.5, "median_elapsed_seconds": 95.4, "shadow_usd_per_ticket": 0.125,
+        "fail_pct": 12.5, "exit0_fail_pct": 12.5, "avg_total_tokens": 1000.5,
+        "median_elapsed_seconds": 95.4, "shadow_usd_per_ticket": 0.125,
     },
     {
         "role": "review", "harness": "codex", "model": "gpt-5-codex", "effort": "medium",
@@ -1452,14 +1453,14 @@ def test_digest_and_scorecard_populated_render_and_match_script(tmp_path: Path, 
     ]
 
     assert _grid_rows(scorecard_html, "mc-rp-g11") == [
-        ["build", "claude", "claude-sonnet-4-6", "high", "24", "12", "62.5%", "1.5", "12.5%", "1m 35s", "$0.13"],
-        ["review", "codex", "gpt-5-codex", "medium", "10", "5", "0.0%", "0.0", "0.0%", "0s", "$0.00"],
-        ["qa", "gemini", "unknown", "unknown", "3", "2", "unknown", "unknown", "unknown", "unknown", "unknown"],
+        ["build", "claude", "claude-sonnet-4-6", "high", "24", "12", "62.5%", "1.5", "12.5%", "12.5%", "1,001", "1m 35s", "$0.13"],
+        ["review", "codex", "gpt-5-codex", "medium", "10", "5", "0.0%", "0.0", "0.0%", "unknown", "unknown", "0s", "$0.00"],
+        ["qa", "gemini", "unknown", "unknown", "3", "2", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"],
     ]
     assert 'class="mc-rp-v mc-rp-h-claude"' in scorecard_html
     assert 'class="mc-rp-v mc-rp-h-codex"' in scorecard_html
     assert 'class="mc-rp-v mc-rp-h-gemini"' in scorecard_html
-    assert scorecard_html.count('<span class="mc-rp-v mc-rp-muted">unknown</span>') == 7
+    assert scorecard_html.count('<span class="mc-rp-v mc-rp-muted">unknown</span>') == 11
 
     for key in KEYS:
         out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report", IDS,
