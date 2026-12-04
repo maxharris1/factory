@@ -10,8 +10,8 @@ from lib.dispatch.constants import HANDED_OFF_EXTERNALLY
 from lib.dashboard_pages.activity import _VERDICT
 from lib.dashboard_pages.lanes import TILE_STATE
 from lib.dashboard_pages.common import (
-    _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_links, _panel, _short, _span, _td,
-    _ticket, ticket_page_href,
+    _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_comment_href, github_links, _panel, _short,
+    _span, _td, _ticket, ticket_page_href,
 )
 from lib.dashboard_static import read_asset
 
@@ -62,7 +62,7 @@ COLUMNS = (*PIPELINE, "Stop")
 COLUMN_NAMES = {"Stop": "Stopped"}
 _ROUND = re.compile(r"([0-9]+)/([0-9]+)")
 QA_TONES = {"queued": "muted", "running": "accent", "PASS": "ok", "FAIL": "bad", "BLOCKED": "warn"}
-_QA_RUN = re.compile(r"[0-9a-f]{32}")
+_QA_HALF = re.compile(r"[0-9a-f]{16}")
 
 
 def _phase_glyph(phase: str) -> dict:
@@ -232,11 +232,15 @@ def _in_state(ticket: dict) -> str:
 
 
 def _qa_href(halves: object) -> str | None:
-    run = "".join(map(str, halves)) if isinstance(halves, list) and len(halves) == 2 else ""
-    return f"/qa/runs/{run}" if _QA_RUN.fullmatch(run) else None
+    if not (
+        isinstance(halves, list) and len(halves) == 2
+        and all(isinstance(half, str) and _QA_HALF.fullmatch(half) for half in halves)
+    ):
+        return None
+    return f"/qa/runs/{''.join(halves)}"
 
 
-def _qa_line(run: dict) -> str:
+def _qa_line(ticket: dict, run: dict) -> str:
     facts = [run["state"], run["scope"]]
     if run["lanes"]:
         facts.append(f"{run['lanes']} lane" + ("" if run["lanes"] == 1 else "s"))
@@ -245,7 +249,13 @@ def _qa_line(run: dict) -> str:
     label = f"QA {run['result']}" if run["result"] else "QA"
     shootout = _span("tk-tag", "shootout") if run["arm"] == "shootout" else ""
     href = _qa_href(run["run"])
-    evidence = f'<a href="{href}">evidence</a>' if href else ""
+    evidence = (
+        f'<a href="{href}">evidence</a>' if run["evidence"] == "present" and href
+        else _span(None, run["evidence_label"] or "")
+    )
+    comment_href = github_comment_href(ticket, run["comment"])
+    if comment_href:
+        evidence += f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>'
     return (
         f'<div class="tk-run">{_chip(label, QA_TONES.get(run["result"] or run["state"], "muted"))}'
         f'{_span("tk-dev", run["runner"])}{shootout}{_span("tk-out", " · ".join(facts))}{evidence}'
@@ -325,7 +335,7 @@ def _card(card: dict) -> str:
                 )
     if stale:
         lines += _ci_line(ticket, stale)
-    lines += "".join(_qa_line(run) for run in card["qa"])
+    lines += "".join(_qa_line(ticket, run) for run in card["qa"])
     cls = "tk-card tk-stop" if stop else "tk-card tk-stale" if kind == "stale" else "tk-card"
     return (
         f'<div class="{cls}" data-ticket="{_e(_key(ticket))}"'
