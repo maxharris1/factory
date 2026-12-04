@@ -4,6 +4,7 @@ import json
 
 from lib.dashboard_pages.ticket_detail import _no_ticket
 from lib.dashboard_static import read_asset
+from lib.queue import STOPPED_BY_APPROVER
 
 STORY_TILES = {
     "running": ("elapsed", "heartbeat", "round", "hops"),
@@ -28,7 +29,9 @@ STORY_UNREAD = {
 }
 
 CSS = read_asset("css/story.css")
-SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({"tiles": STORY_TILES, "unread": STORY_UNREAD}))
+SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
+    "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
+}))
 
 
 def story_main(snapshot: dict) -> str:
