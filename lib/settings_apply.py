@@ -145,7 +145,7 @@ ORCH_MOVE_DRAIN = "orch-move"
 EXIT_SKIPPED = 75
 EXIT_RETIRED = 79
 SLOT_MAX_LIMIT = 64
-MAX_REQUEST_BYTES = 4096
+MAX_REQUEST_BYTES = 16384
 SSH_TIMEOUT_SECONDS = 20
 CLIP = 80
 LOCAL_WATCH_SECONDS = 3.0
@@ -395,6 +395,8 @@ def append_audit(path: Path, entry: AuditEntry) -> None:
 
 
 def is_broker_request(body: bytes) -> bool:
+    if len(body) > MAX_REQUEST_BYTES:
+        return False
     try:
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):

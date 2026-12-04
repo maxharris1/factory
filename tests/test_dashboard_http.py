@@ -3134,6 +3134,7 @@ def test_owner_settings_serialized_size(settings_client, owner_site, spool, monk
     monkeypatch.setattr(server_module.time, "gmtime", lambda: WINTER.utctimetuple())
     payload = {**take(OWNER_FLAG), "note": ""}
     envelope = {**payload, "actor": "maxharris1", "id": rid, "requested_at": "2026-01-15T20:04:00Z"}
+    envelope["items"] = [{**OWNER_FLAG, "repo": REPO.lower()}]
     padding = size - len((json.dumps(envelope, sort_keys=True) + "\n").encode())
     emojis, remainder = divmod(padding, len(json.dumps("🚀")) - 2)
     payload["note"] = "🚀" * emojis + "x" * remainder
@@ -3141,13 +3142,9 @@ def test_owner_settings_serialized_size(settings_client, owner_site, spool, monk
     envelope.update(note=payload["note"])
     assert len((json.dumps(envelope, sort_keys=True) + "\n").encode()) == size
     status, answer = settings_client.post("/api/settings", payload)
-    if size == 4096:
-        assert (status, answer) == (202, {"id": rid})
-        (path,) = spool.iterdir()
-        assert len(path.read_bytes()) == size
-    else:
-        assert (status, answer) == (400, {"error": "too-large"})
-        assert list(spool.iterdir()) == []
+    assert (status, answer) == (202, {"id": rid})
+    (path,) = spool.iterdir()
+    assert path.read_bytes() == (json.dumps(envelope, sort_keys=True) + "\n").encode()
 
 
 MACHINE_FAULTS = [
@@ -3297,7 +3294,7 @@ def test_fault_settings_full_spool(settings_client, fault_site, spool):
     assert {p.name: p.read_bytes() for p in spool.iterdir()} == {f"{i}.json": b"{}" for i in ids}
 
 
-@pytest.mark.parametrize("size", [4096, 4097])
+@pytest.mark.parametrize("size", [16384, 16385])
 def test_fault_settings_serialized_size(settings_client, fault_site, spool, monkeypatch, size):
     rid = "fixedFaultRequest000001"
     monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
@@ -3308,7 +3305,7 @@ def test_fault_settings_serialized_size(settings_client, fault_site, spool, monk
     snapshot = {**SNAPSHOT, "machine_faults": [{**MACHINE_FAULTS[0], "title": title}]}
     (fault_site / "status.json").write_text(json.dumps(snapshot))
     status, answer = settings_client.post("/api/settings", OWNER_FAULT)
-    if size == 4096:
+    if size == 16384:
         assert (status, answer) == (202, {"id": rid})
         (path,) = spool.iterdir()
         assert len(path.read_bytes()) == size
@@ -3328,7 +3325,7 @@ def test_owner_settings_constants_match_applier():
     assert server_module.OWNER_ITEM_KEYS == item_owner._ITEM_KEYS
     assert server_module.OWNER_WAIT_EXPECT_KEYS == item_owner._WAIT_EXPECT_KEYS
     assert server_module.OWNER_NOTE_LIMIT == item_owner.NOTE_LIMIT
-    assert server_module.MAX_REQUEST_BYTES == settings_apply.MAX_REQUEST_BYTES
+    assert server_module.MAX_REQUEST_BYTES == settings_apply.MAX_REQUEST_BYTES == 16384
 
 
 INTAKE_BYTES = {

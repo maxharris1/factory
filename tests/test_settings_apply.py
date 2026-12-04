@@ -1746,6 +1746,51 @@ def _main_with_routing_request(tmp_path: Path, *, spool: Path | None = None) -> 
     return box, db, code
 
 
+@pytest.mark.parametrize("size", [16384, 16385])
+def test_routing_spool_size_boundary_through_cli(tmp_path: Path, capsys, monkeypatch, size: int) -> None:
+    box = Box(tmp_path)
+    db = Db(box.state / "orch.db").path
+    rid = box.routing("save", expect=None, value=ROUTING_SPLIT)
+    path = box.spool / f"{rid}.json"
+    body = path.read_bytes().ljust(size, b" ")
+    path.write_bytes(body)
+    path.chmod(0o640)
+    assert path.stat().st_size == size
+    assert path.stat().st_mode & 0o777 == 0o640
+
+    loads = settings_apply.json.loads
+    body_text = body.decode("utf-8")
+
+    def reject_oversized_load(data, *args, **kwargs):
+        if size > 16384:
+            assert data not in (body, body_text), "oversized request parsed"
+        return loads(data, *args, **kwargs)
+
+    monkeypatch.setattr(settings_apply.json, "loads", reject_oversized_load)
+    code = settings_apply.main(
+        ["apply", "--state", str(box.state), "--orch", str(_orch_yml(tmp_path, box.spool))],
+        environ={"HOME": str(tmp_path)}, clock=lambda: NOW,
+    )
+
+    assert code == 0, capsys.readouterr().err
+    (line,) = box.audit()
+    assert line["id"] == rid
+    config = role_router.central_routing()
+    assert config is not None
+    if size == 16384:
+        assert (line["result"], line["error"]) == ("applied", None)
+        assert _routing_audit(db) == [
+            (1, NOW, "maxharris1", "save", rid, "applied", None, "defaults", CANONICAL_ROUTING_SPLIT)
+        ]
+        assert _routing_live(db) == routing_settings.parse_override(ROUTING_SPLIT, config).table(version=1)
+    else:
+        assert (line["result"], line["error"]) == ("refused", "too-large")
+        assert _routing_audit(db) == []
+        assert _routing_live(db) == role_router.defaults_table(config)
+        with closing(sqlite3.connect(db)) as connection:
+            assert routing_settings.live_override(connection) is None
+
+
 def _routing_live_row(db: Path) -> tuple | None:
     with closing(sqlite3.connect(db)) as connection:
         return connection.execute("SELECT since, computed_at FROM routing_live").fetchone()
@@ -2973,7 +3018,7 @@ def test_ssh_spool_large_request_completes_without_deadlock_and_is_refused_too_l
 
     listing = SshSpool("pc", str(box.spool), runner=runner).read()
     assert [item.name for item in listing.files] == [f"{rid}.json"]
-    assert len(listing.files[0].body) == settings_apply.MAX_REQUEST_BYTES + 1
+    assert len(listing.files[0].body) == 16385
 
     (entry,) = run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
     assert (entry.id, entry.result, entry.error) == (rid, "refused", "too-large")

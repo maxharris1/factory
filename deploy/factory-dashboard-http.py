@@ -840,7 +840,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 REFUSED_FIRST_LINE = re.compile(r"\s*(?:<!--\s*orch:v1\b|`orch:v1\b|/ok\b)")
 OAUTH_APP_TOKEN = re.compile(r"gho_[A-Za-z0-9]+")
 MAX_PENDING = 20
-MAX_REQUEST_BYTES = 4096
+MAX_REQUEST_BYTES = 16384
 REQUEST_FILE = re.compile(r"([A-Za-z0-9_-]{16,64})\.json")
 DEVICE_ERRORS = {
     "authorization_pending": "pending",
