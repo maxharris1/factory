@@ -1460,8 +1460,6 @@ class ReadyMixin:
         return True, "rebase-noop"
 
     def _restart_ci(self, ticket: TrackedTicket, head: str) -> None:
-        """Close and reopen the PR once for this head so GitHub fires
-        pull_request: reopened (#1496)."""
         with self._connect() as connection:
             phase = ci_restart_phase(connection, ticket, head)
             record = own_close_at_head(connection, ticket)
@@ -1493,7 +1491,6 @@ class ReadyMixin:
         if phase != "closed" and self.log is not None:
             self.log(
                 f"restarted CI: {ticket.repo}#{ticket.ticket_id} closed and reopened at {head[:12]}"
-                " after a retarget rebase pushed no head"
             )
 
     def _verdict_after(
