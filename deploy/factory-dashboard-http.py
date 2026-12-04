@@ -99,10 +99,12 @@ change against the device row in the served status.json and only writes a
 request file <id>.json into that directory. The orch host applies it
 (`orch settings apply`); this server never touches machines.yml or runs
 anything. A body with target "routing" ({target, op: "save" or "reset",
-expect, value for a save}) is checked only for its shape and that expect is
-still routing_editor.version in status.json; the orch host judges the shares
-and audits. A body with target "intake" ({target, expect, value}, both
-booleans) pauses or resumes the feeder's intake when expect is still
+expect, value for a save, plus optional pools and name on save}) keeps a
+bare share map as value. The server checks for body-local faults, verifies
+expect against routing_editor.version in status.json, and limits the
+serialized request to MAX_REQUEST_BYTES. The orch host judges routing
+policy and audits. A body with target "intake" ({target, expect, value},
+both booleans) pauses or resumes the feeder's intake when expect is still
 intake.paused in status.json. A body with target "restart" ({target, device,
 component}) asks the orch host to restart one service on a device shown in
 status.json, and one with target "update-code" ({target, device}) to bring
@@ -219,6 +221,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Literal, NamedTuple
+from unicodedata import category
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -1842,6 +1845,10 @@ ROUTING_OP_KEYS = {
     "save": frozenset({"target", "op", "expect", "value"}),
     "reset": frozenset({"target", "op", "expect"}),
 }
+ROUTING_MIX_KEYS = frozenset({"pools", "name"})
+ROUTING_POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
+ROUTING_EFFORTS = ("max", "xhigh", "high", "medium", "low")
+ROUTING_MODEL_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 ROUTING_HARNESS = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|waiter:[a-z0-9-]{1,39}")
 MAX_ROUTING_HARNESSES = 8
@@ -1867,6 +1874,39 @@ def _is_routing_shape(value: object) -> bool:
     return (isinstance(value, dict) and len(value) <= MAX_ROUTING_HARNESSES
             and all(isinstance(name, str) and ROUTING_HARNESS.fullmatch(name)
                     and _is_routing_block(block) for name, block in value.items()))
+
+
+def _routing_mix_fault(payload: dict) -> str | None:
+    pools = payload.get("pools", {})
+    if not isinstance(pools, dict):
+        return "bad-shape"
+    if any(role not in ROUTING_POOL_ROLES for role in pools):
+        return "unknown-role"
+    name = payload.get("name")
+    if "name" in payload and (
+        not isinstance(name, str) or len(name) > 120 or any(category(c) == "Cc" for c in name)
+    ):
+        return "bad-name"
+    for pool in pools.values():
+        if not isinstance(pool, list):
+            return "bad-shape"
+        if not pool:
+            return "empty-pool"
+        seen = set()
+        for candidate in pool:
+            if not isinstance(candidate, dict) or set(candidate) != {"harness", "model", "effort"}:
+                return "bad-shape"
+            harness, model, effort = candidate["harness"], candidate["model"], candidate["effort"]
+            if not isinstance(harness, str):
+                return "bad-shape"
+            if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
+                return "bad-model"
+            if not isinstance(effort, str) or effort not in ROUTING_EFFORTS:
+                return "bad-effort"
+            if harness in seen:
+                return "duplicate-harness"
+            seen.add(harness)
+    return None
 
 
 def is_bot_login(login: str) -> bool:
@@ -3567,13 +3607,17 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         op = payload.get("op")
         if not isinstance(op, str) or op not in ROUTING_OPS:
             raise ApiError(400, "bad-op")
-        if set(payload) != ROUTING_OP_KEYS[op]:
+        required = ROUTING_OP_KEYS[op]
+        allowed = required | ROUTING_MIX_KEYS if op == "save" else required
+        if not required <= set(payload) <= allowed:
             raise ApiError(400, "bad-keys")
         expect = payload["expect"]
         if not _is_routing_version(expect) or (
             op == "save" and not _is_routing_shape(payload["value"])
         ):
             raise ApiError(400, "bad-value")
+        if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
+            raise ApiError(400, fault)
         status = read_status(self.server.source)  # type: ignore[attr-defined]
         editor = status.get("routing_editor")
         if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
@@ -3588,7 +3632,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             **payload,
         }
-        self.server.spool.submit(request, applied_ids(status))
+        data = spool_bytes(request)
+        if len(data) > MAX_REQUEST_BYTES:
+            raise ApiError(400, "too-large")
+        self.server.spool.submit_bytes(request["id"], data, applied_ids(status))
         return 202, {"id": request["id"]}, []
 
     def _intake_settings(self, session: Session, payload: dict):
