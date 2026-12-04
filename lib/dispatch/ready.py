@@ -244,7 +244,7 @@ class ReadyMixin:
         if state == "awaiting-ok" and ticket.current_head is not None:
             held = self._red_ci_approval_covering(ticket, reported_head)
             if held is not None:
-                handled, shipped = self._ship_covered(ticket, *held, ticket.current_head)
+                handled, shipped = self._ship_covered(ticket, *held, reported_head)
                 return handled, f"approval-covers:{shipped}"
         head = _matching_head(reported_head, ticket.current_head)
         if head is None:
@@ -366,6 +366,7 @@ class ReadyMixin:
                 source=None if rebase is None else "rebase",
                 retarget=retarget,
                 delta=delta,
+                accepted_ready=True,
             )
             if not queued:
                 return True, "capped-ready"
@@ -399,6 +400,7 @@ class ReadyMixin:
             generation,
             dedupe_key=dedupe_key,
             workflow_state=fix_state,
+            accepted_ready=True,
         )
         if rereview:
             self._leave_merge_queue(ticket, "update-ci-red")
@@ -491,6 +493,10 @@ class ReadyMixin:
         ticket = self._polled.get(key, ticket)
         current = _matching_head(reported_head, ticket.current_head)
         with self._connect() as connection:
+            if outcome in ("ci-red-in-flight", "held-ci-fix-ready") or outcome.startswith(
+                "approval-covers:ship-already-completed-"
+            ):
+                self._capture_upkeep(connection, ticket, current, merged=False)
             if outcome not in CI_WAIT_REASONS:
                 connection.execute(
                     "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
@@ -1243,6 +1249,7 @@ class ReadyMixin:
         *,
         dedupe_key: str,
         workflow_state: str = "fixing",
+        accepted_ready: bool = False,
     ) -> None:
         self._enqueue_or_flag(
             ticket,
@@ -1267,6 +1274,7 @@ class ReadyMixin:
             ),
             dedupe_key=dedupe_key,
             ci=self._ci_fix_evidence(ticket.repo, result, dedupe_key),
+            accepted_ready=accepted_ready,
         )
 
     def _ci_fix_evidence(
@@ -1425,6 +1433,7 @@ class ReadyMixin:
                 at=self.queue.now(),
                 also=rebase.approval(),
             )
+            self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
             if (
                 rebase.from_state == "handed-off"
                 and rebase.handoff_approve_comment_id is not None
@@ -1662,6 +1671,7 @@ class ReadyMixin:
         source: str | None = None,
         retarget: RebaseStep | None = None,
         delta: RetargetDelta | None = None,
+        accepted_ready: bool = False,
     ) -> tuple[bool, Comment | None]:
         """Queue the next review round for comment, with the later trusted
         verdict that already answered it (_enqueue_step); (False, None), with
@@ -1707,6 +1717,7 @@ class ReadyMixin:
                 ),
             ),
             dedupe_key=self._review_dedupe_key(ticket, head, review_round),
+            accepted_ready=accepted_ready,
         )
         self.qa.enqueue(ticket, comment, head=head, review_round=review_round)
         return True, answered

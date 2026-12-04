@@ -197,6 +197,8 @@ class T4Mixin:
         approved_head: str,
         current_head: str,
         reported_round: int | None,
+        *,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         ship = ticket.factory.ship
         result = ticket.ci.get(current_head)
@@ -219,6 +221,8 @@ class T4Mixin:
                 return held
         with self._connect() as connection:
             self.followups.record(connection, ticket, comment, reported_round)
+            if accepted_ready:
+                self._capture_upkeep(connection, ticket, current_head, merged=False)
             connection.commit()
         intent_status, replay = self.ship.prepare_intent(
             ticket,
@@ -288,10 +292,12 @@ class T4Mixin:
         approve: Comment,
         approved_head: str,
         approved_round: int,
-        head: str,
+        reported_head: str,
     ) -> tuple[bool, str]:
         """Ship the red-CI APPROVE a ready covers (T2, #493), with T4's
         intent replay and failure handling kept on the APPROVE."""
+        head = ticket.current_head
+        assert head is not None
         intent = self.ship.intent(ticket, approve.id)
         try:
             if intent is not None:
@@ -303,7 +309,8 @@ class T4Mixin:
                 if held is not None:
                     return held
             return self._ship_approval(
-                ticket, approve, approved_head, head, approved_round
+                ticket, approve, approved_head, head, approved_round,
+                accepted_ready=_matching_head(reported_head, head) is not None,
             )
         except RetryableShipError:
             self.ship.discard_pending_intent(ticket, approve.id, "fixing")

@@ -78,6 +78,7 @@ class LinearStatesPort(Protocol):
         reason: str,
         *,
         merged_head: str | None = None,
+        ticket: TrackedTicket | None = None,
     ) -> bool: ...
 
     def _settle(
@@ -332,6 +333,7 @@ class LinearStates:
                     ticket_id,
                     "linear-done",
                     merged_head=ticket.current_head if ticket is not None else None,
+                    ticket=ticket,
                 )
                 connection.commit()
             return entered

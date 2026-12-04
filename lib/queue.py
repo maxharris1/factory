@@ -1036,6 +1036,20 @@ def ensure_verify_upkeep_tables(connection: sqlite3.Connection) -> None:
         )"""
     )
 
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS verify_upkeep_events (
+            repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head TEXT NOT NULL,
+            base_sha TEXT, merged INTEGER NOT NULL, changed_files_count INTEGER,
+            brief_text TEXT, brief_unread INTEGER NOT NULL, timeout_seconds INTEGER NOT NULL,
+            settled INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (repo, pr_number, head, merged)
+        )"""
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verify_upkeep_pending "
+        "ON verify_upkeep_events(settled) WHERE settled = 0"
+    )
+
 
 def ensure_priority_table(connection: sqlite3.Connection) -> None:
     """Create ticket_priority, and add the columns a database from before
