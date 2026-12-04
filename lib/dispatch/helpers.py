@@ -829,6 +829,56 @@ def _plan_pick(
     return Candidate(resolved.harness, resolved.model, resolved.effort)
 
 
+def fallback_candidate(
+    *,
+    action: str,
+    recipient: str,
+    routing_enabled: bool,
+    ticket_type: str | None,
+    plan_mode: str | None,
+    builder: tuple[str, str | None] | None,
+    reviewer: tuple[str, str | None] | None,
+    refused: Collection[str],
+    used: Collection[str],
+    off_build: Collection[str],
+    off_review: Collection[str],
+    placeable: Callable[[str], bool],
+    factory: FactoryConfig | None,
+    central: RoutingConfig | None,
+) -> Candidate | None:
+    """Return the first placeable candidate outside the opposing side's family."""
+    if not routing_enabled or recipient == "grok":
+        return None
+    if action == "review":
+        slot, opposing, off = "review", builder, off_review
+    elif action == "plan":
+        slot, opposing, off = plan_slot_for(plan_mode), reviewer, ()
+    elif action in ("build", "fix"):
+        slot, opposing, off = build_role_for_ticket_type(ticket_type), reviewer, off_build
+    else:
+        return None
+
+    if opposing is None:
+        return None
+    excluded_family, _ = family_for(*opposing)
+    if excluded_family is None:
+        return None
+
+    pool, source = slot_pool(slot, routing=central, factory=factory)
+    blocked = set(refused).union(used)
+    if source == "routing.yml":
+        blocked.update(off)
+    for candidate in pool:
+        if candidate.harness in blocked:
+            continue
+        family, hint = family_for(candidate.harness, candidate.model)
+        if family is None or family == excluded_family or (hint is not None and hint != family):
+            continue
+        if placeable(candidate.harness):
+            return candidate
+    return None
+
+
 def _route_go(
     ticket: TrackedTicket, fields: Mapping[str, str], refused: frozenset[str] = frozenset()
 ) -> TrackedTicket | None:
