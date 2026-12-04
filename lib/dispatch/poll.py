@@ -169,6 +169,8 @@ class PollMixin:
             self._advance_merge_queues()
         with self._phase("verify-handoffs"):
             self._verify_handoffs(source, read_from)
+        with self._phase("verify-upkeep"):
+            self._request_upkeep(source)
         with self._phase("reconcile-jobs"):
             try:
                 self.reconcile_jobs()
@@ -217,6 +219,26 @@ class PollMixin:
             raise
         if self._cycle_failures:
             raise PollCycleFailed(failed)
+
+    def _request_upkeep(self, source: PollSource) -> None:
+        read_surface = getattr(source, "upkeep_surface", None)
+        if read_surface is None:
+            return
+        for event in verify_upkeep.pending_events(self.queue):
+            project = self.wake_routes.get(event.repo)
+            if project is None or not project.factory_ref:
+                continue
+            try:
+                if not verify_upkeep.already_requested(self.queue, event):
+                    scope = read_surface(project, event)
+                    if scope is not None:
+                        verify_upkeep.request_pass(
+                            self.queue, project, event.occurrence, lambda: scope,
+                            timeout_seconds=event.timeout_seconds, pr_number=event.pr_number,
+                        )
+                verify_upkeep.settle_event(self.queue, event)
+            except Exception as exc:
+                self.record_poll_exception(event.repo, str(event.pr_number), exc, prefix="verify-upkeep:")
 
     def _closed_probe(
         self, source: PollSource

@@ -211,8 +211,8 @@ def merge_update(clone: Path, approved_head: str, head: str, base_ref: str) -> M
     return MergeUpdate(
         approved,
         tuple(steps),
-        _own_files(clone, approved, base_ref),
-        _own_files(clone, new, base_ref),
+        own_files(clone, approved, base_ref),
+        own_files(clone, new, base_ref),
     )
 
 
@@ -303,7 +303,7 @@ def _hand_merged_paths(clone: Path, merge: str, first: str, second: str) -> froz
     )
 
 
-def _own_files(clone: Path, head: str, base_ref: str) -> frozenset[str]:
+def own_files(clone: Path, head: str, base_ref: str) -> frozenset[str]:
     fork = _merge_base(clone, head, base_ref)
     listed = _output(clone, "diff-tree", "-r", "--no-renames", "--name-only", "-z", fork, head)
     return frozenset(path.decode("utf-8") for path in listed.split(b"\0") if path)

@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 
+from lib import verify_upkeep
 from lib.dispatch.constants import (
     _NOT_FINISHED,
     HANDED_OFF_EXTERNALLY,
@@ -14,7 +15,7 @@ from lib.dispatch.constants import (
     STOPPED_STATES,
     WATCHED_STATES,
 )
-from lib.dispatch.helpers import _matching_head, _post_to, _spread
+from lib.dispatch.helpers import _is_full_sha, _matching_head, _post_to, _spread
 from lib.dispatch.eval_log import remember_repo
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PollSource, TicketRef, TrackedTicket
@@ -67,6 +68,8 @@ class TrackingMixin:
                         connection, ref.repo, ref.ticket_id,
                         "merged before tracking" if ticket.merged else "closed before tracking",
                     )
+                    if ticket.merged:
+                        self._capture_upkeep(connection, ticket, ticket.current_head, merged=True)
                 continue
             self._discover((ticket,), tracker=ref.tracker)
 
@@ -95,6 +98,7 @@ class TrackingMixin:
                     ticket_id,
                     "observed",
                     merged_head=ticket.current_head if ticket is not None else None,
+                    ticket=ticket,
                 )
             else:
                 entered = False
@@ -140,6 +144,13 @@ class TrackingMixin:
         for row in queued:
             self.queue.cancel(str(row["id"]), f"merged:{reason}", connection=connection)
 
+    def _capture_upkeep(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str | None, *, merged: bool,
+    ) -> None:
+        project = self.wake_routes.get(ticket.repo.lower())
+        if project is not None and project.factory_ref and head is not None and _is_full_sha(head):
+            verify_upkeep.capture_event(connection, ticket, head, merged=merged)
+
     def _enter_merged(
         self,
         connection: sqlite3.Connection,
@@ -148,6 +159,7 @@ class TrackingMixin:
         reason: str,
         *,
         merged_head: str | None = None,
+        ticket: TrackedTicket | None = None,
     ) -> bool:
         key = (repo.lower(), ticket_id)
         prior = connection.execute(
@@ -183,6 +195,8 @@ class TrackingMixin:
         connection.execute(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ?", key
         )
+        if ticket is not None:
+            self._capture_upkeep(connection, ticket, merged_head, merged=True)
         self._cancel_queued_on_merge(connection, key, reason, keep_qa_head)
         newly_merged = prior is None or prior["workflow_state"] != "merged"
         if newly_merged:

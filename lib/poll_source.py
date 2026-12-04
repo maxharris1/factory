@@ -26,6 +26,7 @@ from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import (
     HTTPHandler,
     HTTPRedirectHandler,
@@ -35,6 +36,7 @@ from urllib.request import (
 )
 from zoneinfo import ZoneInfo
 
+from lib import journeys, verify_upkeep, worktrees
 from lib.dispatcher import (
     CIResult,
     Comment,
@@ -62,7 +64,7 @@ from lib.brief_comment import before_factory_md
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.errors_text import kept_name, redacted_fragment
 from lib.dispatch.cycle_clock import CallKind, CycleClock
-from lib.feeder import FEEDER_TABLE
+from lib.feeder import FEEDER_TABLE, resolve_verify_dir
 from lib.feeder_gates import Ref
 from lib.followups import (
     LinearOpenInventoryConflict,
@@ -96,6 +98,7 @@ from lib.github_app_token import BrokerError, owner_from_args, plain_bot, reads_
 from lib.github_http import MAX_READ_WORKERS, GitHubHttp, Tokens
 from lib.handoff import HandoffError, parse_comment
 from lib.hold import FACTORY_MD, glob_matches
+from lib.intake_live import GitHubIntakeClient
 from lib.intake_risk import INTAKE_RISK_SCHEMA, INTAKE_RISK_TABLE, stored_risk
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import (
@@ -108,6 +111,7 @@ from lib.orch_yml import (
 )
 from lib.pr_title import SOURCE, github_source
 from lib.project_rules import FactoryRead
+from lib.update_check import own_files
 
 LINEAR_ENDPOINT = "https://api.linear.app/graphql"
 TIMEOUT_SECONDS = 60.0
@@ -305,6 +309,13 @@ def _in_linear_lane(lane: LinearLane) -> Callable[[_Method], _Method]:
 
 class PollSourceError(RuntimeError):
     pass
+
+
+class UpkeepScope(NamedTuple):
+    revision: str
+    verify: str
+    skill_dir: str
+    qa_paths: tuple[str, ...]
 
 
 class FactoryParseError(PollSourceError):
@@ -1341,7 +1352,7 @@ class LivePollSource:
         cleared = config.secret_env_names
         # list_comments and ci_status are polling reads: they get the same
         # short timeout, retries and backoff as every other gh read here.
-        self.github = GitHubReviewActions(
+        self.github = GitHubIntakeClient(
             runner=self._adapter_runner,
             timeout_seconds=gh_call_timeout_seconds,
             cleared_variables=cleared,
@@ -2888,6 +2899,53 @@ class LivePollSource:
         self._factory_cache[identity] = factory
         return factory
 
+    def upkeep_scope(self, project: Project) -> UpkeepScope | None:
+        base = project.factory_ref
+        if base is None:
+            raise PollSourceError(f"{project.repo} has no projects[].factory_ref in orch.yml")
+        revision = self.github.branch_sha(project.repo, base)
+        if revision is None:
+            raise PollSourceError(f"base branch {base} does not exist on {project.repo}")
+        factory = self._factory_at(project.repo, revision)
+        if factory.base_branch != base:
+            raise PollSourceError(f"{project.repo} factory.md base_branch {factory.base_branch} differs from {base}")
+        if factory.qa is None or factory.qa.verify is None:
+            return None
+        verify = factory.qa.verify
+        folder = resolve_verify_dir(self.github, project.repo, verify, revision)
+        return UpkeepScope(revision, verify, folder, factory.qa.paths)
+
+    @staticmethod
+    def _ready_diff(repo: str, base_sha: str | None, head: str) -> frozenset[str]:
+        if base_sha is None or not BLOB_SHA.fullmatch(base_sha) or not BLOB_SHA.fullmatch(head):
+            raise PollSourceError("ready diff requires a full PR base and head SHA")
+        clone = worktrees.fetched_clone(
+            worktrees.work_root(None), repo, (base_sha, head), worktrees.url_template(None)
+        )
+        return own_files(clone, head, base_sha)
+
+    def upkeep_surface(self, project: Project, event: verify_upkeep.PullEvent) -> tuple[str, str] | None:
+        scope = self.upkeep_scope(project)
+        if scope is None:
+            return None
+        repo, number = project.repo, str(event.pr_number)
+        files = (
+            self.github.merged_pull_files(repo, number, event.head, event.changed_files_count)
+            if event.merged else self._ready_diff(repo, event.base_sha, event.head)
+        )
+        names = self.github.dir_names(repo, f"{scope.skill_dir}/features", scope.revision)
+        feature_map = journeys.read_feature_map(
+            scope.verify, scope.skill_dir, names, lambda path: self._content_text(repo, path, scope.revision),
+        )
+        brief_text = event.brief_text
+        if event.brief_unread:
+            brief = canonical_brief(self.github.list_comments(repo, number), self._trusted)
+            brief_text = _github_brief(brief)["brief_text"]
+        match = journeys.match_pr_surface(
+            files, qa_paths=scope.qa_paths, feature_map=feature_map, qa_plan=journeys.QaPlan.parse(brief_text),
+        )
+        return (scope.revision, scope.skill_dir) if match else None
+
     def factory_reads(self) -> tuple[FactoryRead, ...]:
         """Each orch.yml project's factory.md for this cycle (issue #152).
 
@@ -2952,43 +3010,26 @@ class LivePollSource:
         return last
 
     def _factory_text(self, repo: str, branch: str) -> str:
+        return self._content_text(repo, "factory.md", branch)
+
+    def _content_text(self, repo: str, path: str, revision: str) -> str:
         content = _json_object(
-            self._gh_call(
-                "-X",
-                "GET",
-                f"repos/{repo}/contents/factory.md",
-                "-f",
-                f"ref={branch}",
-            ),
-            "GitHub factory.md",
+            self._gh_call("-X", "GET", f"repos/{repo}/contents/{quote(path)}", "-f", f"ref={revision}"),
+            f"GitHub {path}",
         )
         encoded = content.get("content")
         if content.get("encoding") != "base64" or not isinstance(encoded, str):
-            raise PollSourceError(f"{repo} factory.md is not base64 content")
+            raise PollSourceError(f"{repo} {path} is not base64 content")
         try:
-            return base64.b64decode("".join(encoded.split()), validate=True).decode("utf-8")
+            raw = base64.b64decode("".join(encoded.split()), validate=True)
+            if "size" in content and len(raw) != content["size"]:
+                raise PollSourceError(f"{repo} {path} content is incomplete")
+            return raw.decode("utf-8")
         except (ValueError, UnicodeError) as exc:
-            raise PollSourceError(f"{repo} factory.md content is invalid") from exc
+            raise PollSourceError(f"{repo} {path} content is invalid") from exc
 
     def _factory_at(self, repo: str, branch: str) -> FactoryConfig:
-        content = _json_object(
-            self._gh_call(
-                "-X",
-                "GET",
-                f"repos/{repo}/contents/factory.md",
-                "-f",
-                f"ref={branch}",
-            ),
-            "GitHub factory.md",
-        )
-        encoded = content.get("content")
-        if content.get("encoding") != "base64" or not isinstance(encoded, str):
-            raise PollSourceError(f"{repo} factory.md is not base64 content")
-        try:
-            compact = "".join(encoded.split())
-            text = base64.b64decode(compact, validate=True).decode("utf-8")
-        except (ValueError, UnicodeError) as exc:
-            raise PollSourceError(f"{repo} factory.md content is invalid") from exc
+        text = self._factory_text(repo, branch)
         factory, findings = parse_factory_md(text, strict=False)
         errors = [item.message for item in findings if item.severity == "error"]
         if factory is None:
@@ -3054,7 +3095,9 @@ class LivePollSource:
                     project.repo,
                     number,
                     "merged",
-                    self._merged_ticket(project, factory, number, pull, head),
+                    self._merged_ticket(
+                        project, factory, number, pull, head, comments=comments
+                    ),
                 )
             if not allow_merged:
                 raise _TerminalTicket()
@@ -3153,6 +3196,7 @@ class LivePollSource:
         head: str,
         *,
         ticket_id: str | None = None,
+        comments: tuple[Comment, ...] | None = None,
     ) -> TrackedTicket:
         return TrackedTicket(
             repo=project.repo,
@@ -3165,7 +3209,10 @@ class LivePollSource:
             ticket_url=_optional_string(pull.get("html_url")),
             pr_number=number,
             grok_bot=project.grok_bot,
-            merged=True,
+            job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
+            brief_comment=canonical_brief(comments or (), self._trusted),
+            brief_unread=comments is None,
+            **_pull_facts(pull, fresh=True),
         )
 
     def _with_run_created(self, repo: str, ci: CIResult) -> CIResult:
@@ -3449,7 +3496,10 @@ class LivePollSource:
                     project,
                     identifier,
                     allow_merged,
-                    self._merged_ticket(project, factory, pr_number, pull, head, ticket_id=identifier),
+                    self._merged_ticket(
+                        project, factory, pr_number, pull, head,
+                        ticket_id=identifier, comments=linear_comments,
+                    ),
                 )
             pr_title = _open_title(pull)
             raw = self.github.ci_status(
@@ -4901,6 +4951,7 @@ def _pull_facts(pull: Mapping[str, Any], *, fresh: bool) -> dict[str, Any]:
         "closed_at": _iso_time(pull.get("closed_at")) if closed else None,
         "draft": pull["draft"] if isinstance(pull.get("draft"), bool) else None,
         "changed_lines": sum(sizes) if all(type(size) is int for size in sizes) else None,
+        "changed_files_count": pull["changed_files"] if type(pull.get("changed_files")) is int else None,
         "pr_base": _pr_base(pull),
         "pr_base_sha": _pr_base_sha(pull),
         "pr_commits": pull["commits"] if type(pull.get("commits")) is int else None,

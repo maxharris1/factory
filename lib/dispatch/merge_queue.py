@@ -234,7 +234,9 @@ class MergeQueueMixin:
                     f"{head[:12]}: {verdict.reason}"
                 )
             return verdict.scope
-        self._carry_approval(fresh, str(approved), head, verdict.reason, from_state="updating")
+        self._carry_approval(
+            fresh, str(approved), head, verdict.reason, from_state="updating", accepted_ready=True,
+        )
         return True, f"approval-carried:{str(approved)[:12]}->{head[:12]}"
 
     def _watch_update_ci_wait(self, ticket: TrackedTicket, comment: Comment) -> None:
@@ -292,7 +294,8 @@ class MergeQueueMixin:
         )
 
     def _carry_approval(
-        self, ticket: TrackedTicket, approved: str, head: str, reason: str, *, from_state: str
+        self, ticket: TrackedTicket, approved: str, head: str, reason: str, *,
+        from_state: str, accepted_ready: bool = False,
     ) -> None:
         back_to = _queue_state(ticket.factory.ship)
         self._write_state_label(ticket, back_to)
@@ -313,6 +316,8 @@ class MergeQueueMixin:
                 guard="workflow_state = ?",
                 guard_args=(from_state,),
             )
+            if carried and accepted_ready:
+                self._capture_upkeep(connection, ticket, head, merged=False)
             row = (
                 connection.execute(
                     "SELECT approve_comment_id, review_round FROM ticket_state WHERE repo = ? AND ticket_id = ?",
@@ -1278,7 +1283,8 @@ class MergeQueueMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._enter_merged(
-                connection, ticket.repo, ticket.ticket_id, "merge-queue", merged_head=head
+                connection, ticket.repo, ticket.ticket_id, "merge-queue",
+                merged_head=head, ticket=ticket,
             )
             connection.commit()
         self._logged_queue_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
