@@ -308,16 +308,25 @@ def unsigned_pack(rows: Sequence[LaneRow], detail: Detail) -> str | None:
 def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
     latest = list(newest(rows).values())
     gaps: list[str] = [] if detail.ids else ["no scenarios"]
+    unverified: set[str] = set()
     for row in latest:
         if row.state in GAPS:
-            gaps.append(f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}")
+            gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
+            if row.reason in ("handover-ended", "handover-timeout"):
+                missing = ("result uploaded, evidence bundle missing" if row.result is not None
+                           else "verdict checkpoint uploaded, result missing")
+                gap += f" ({missing})"
+                if row.kind == "head":
+                    unverified.update(row.scenarios)
+            gaps.append(gap)
         elif row.state == "reported" and row.result is not None and row.result["status"] == "BLOCKED":
             gaps.append(f"lane {row.lane_no} ({row.kind}): reported BLOCKED")
     head, base = _results(latest)
     gaps.extend(f"{item}: inconclusive at the head commit" for item in detail.ids if head.get(item) == "inconclusive")
-    gaps.extend(f"{item}: not run at the head commit" for item in detail.ids if item not in head)
+    gaps.extend(f"{item}: not run at the head commit" for item in detail.ids if item not in head and item not in unverified)
     table = tuple(
-        (item, str(detail.live.get(item, {}).get("criterion", "")), _WORDS.get(head.get(item, ""), "Not run"))
+        (item, str(detail.live.get(item, {}).get("criterion", "")),
+         _WORDS.get(head.get(item, ""), "Unverified" if item in unverified else "Not run"))
         for item in detail.ids
     )
     findings = tuple(

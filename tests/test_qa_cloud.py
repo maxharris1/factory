@@ -760,7 +760,8 @@ def test_result_alone_closes_as_incomplete_handover(tmp_path: Path, ended: bool)
     assert result["scenarios"][0]["result"] == "verified"
     assert len(lab.launched()) == 1
     assert lab.header()["result"] == "BLOCKED"
-    assert "| Not run |" in lab.only_comment()
+    assert "| Unverified |" in lab.only_comment()
+    assert "result uploaded, evidence bundle missing" in lab.only_comment()
     assert reason in lab.only_comment()
 
 
@@ -811,6 +812,8 @@ def test_verdict_checkpoint_alone_closes_as_incomplete_handover(tmp_path: Path, 
     assert lab.run.rows("SELECT result FROM qa_lanes") == [(None,)]
     assert len(lab.launched()) == 1
     assert lab.header()["result"] == "BLOCKED"
+    assert "| Unverified |" in lab.only_comment()
+    assert "verdict checkpoint uploaded, result missing" in lab.only_comment()
     assert reason in lab.only_comment()
 
 
