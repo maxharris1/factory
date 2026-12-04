@@ -70,6 +70,16 @@ if [[ "$1 $2" == "passwd factory-dash" && -f "$dir/factory-dash.exists" ]]; then
     echo "factory-dash:x:${uid:-999}:999::/nonexistent:/usr/sbin/nologin"
     exit 0
 fi
+if [[ "$1 $2" == "group cursor-bot" || "$1 $2" == "group factory-dash" ]]; then
+    name="$2"
+    if [[ -f "$dir/${name}.gid" ]]; then
+        gid="$(cat "$dir/${name}.gid")"
+    else
+        gid="$(id -g)"
+    fi
+    echo "${name}:x:${gid}:"
+    exit 0
+fi
 exit 2
 """
 
@@ -750,6 +760,8 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
     sessions.mkdir(mode=0o700)
     sessions.chmod(0o700)
     (node.bin / "factory-dash.exists").write_text(str(os.getuid()), encoding="utf-8")
+    evidence = tmp_path / "qa-evidence"
+    _mkdir(evidence, 0o755)
     keys = {
         "DASHBOARD_SETTINGS_SPOOL": tmp_path / "spool",
         "DASHBOARD_SIGNIN_RELAY": tmp_path / "relay",
@@ -757,6 +769,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         "DASHBOARD_SESSION_STORE": sessions,
         "ORCH_POLL_LOG": direct.logs / "poller.log",
         "ORCH_STATE_DIR": direct.evals,
+        "DASHBOARD_QA_EVIDENCE_DIR": evidence,
     }
     node.write_env(app.server_address[1], **direct.keys(**{k: str(v) for k, v in keys.items()}))
     assert node.install().returncode == 0
@@ -766,6 +779,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         str(direct.checkout): "`DASHBOARD_FACTORY_DIR`",
         str(direct.logs): "`ORCH_POLL_LOG`",
         str(direct.evals): "`ORCH_STATE_DIR`",
+        str(evidence): "`DASHBOARD_QA_EVIDENCE_DIR`",
         str(keys["DASHBOARD_SETTINGS_SPOOL"]): "`DASHBOARD_SETTINGS_SPOOL`",
         str(keys["DASHBOARD_SIGNIN_RELAY"]): "`DASHBOARD_SIGNIN_RELAY`",
         str(keys["DASHBOARD_ACTIONS_AUDIT"].parent): "`DASHBOARD_ACTIONS_AUDIT`",
@@ -775,7 +789,17 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
     for line in _drop_in(node)[1:]:
         kind, path = line.split("=", 1)
         binds[kind].append(source[path])
-    assert len(binds["BindReadOnlyPaths"]) == 5 and len(binds["BindPaths"]) == 4
+    assert len(binds["BindReadOnlyPaths"]) == 6 and len(binds["BindPaths"]) == 4
+
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    start = readme.index("The unit is sandboxed:")
+    sandbox = readme[start:readme.index("`PrivateUsers`", start)]
+    read_only, read_write = sandbox.split("`BindPaths=`", 1)
+    assert "`BindReadOnlyPaths=`" in read_only
+    for name in binds["BindReadOnlyPaths"]:
+        assert name in read_only, name
+    for name in binds["BindPaths"]:
+        assert name in read_write, name
 
 
 @pytest.mark.parametrize("key", ["DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"])
@@ -819,8 +843,11 @@ def test_install_refuses_a_missing_database_checkout_or_dir(
     ("ORCH_POLL_LOG", '"/srv/a b/poller.log"'),
     ("ORCH_STATE_DIR", "/"),
     ("ORCH_STATE_DIR", "/srv/./state"),
+    ("DASHBOARD_QA_EVIDENCE_DIR", "qa-evidence"),
+    ("DASHBOARD_QA_EVIDENCE_DIR", "/srv/a:b/qa-evidence"),
 ], ids=["db-in-root", "db-dotdot", "db-colon", "db-relative", "checkout-root",
-        "checkout-specifier", "log-in-root", "log-space", "state-root", "state-dot"])
+        "checkout-specifier", "log-in-root", "log-space", "state-root", "state-dot",
+        "evidence-relative", "evidence-colon"])
 def test_install_refuses_an_unsafe_direct_mode_path(
         node: Node, app: HTTPServer, direct: Direct, key: str, value: str) -> None:
     node.write_env(app.server_address[1], **direct.keys(**{key: value}))
@@ -829,6 +856,136 @@ def test_install_refuses_an_unsafe_direct_mode_path(
     assert key in result.stderr
     assert "/srv/" not in result.stderr
     node.assert_untouched()
+
+
+def _mkdir(path: Path, mode: int) -> None:
+    previous = os.umask(0)
+    try:
+        path.mkdir(mode=mode)
+    finally:
+        os.umask(previous)
+
+
+def _evidence_modes(*paths: Path) -> dict[Path, int]:
+    return {path: stat.S_IMODE(path.lstat().st_mode) for path in paths}
+
+
+@pytest.mark.parametrize("group", ["cursor-bot", "factory-dash"])
+def test_install_binds_the_qa_evidence_dir_read_only(
+        node: Node, app: HTTPServer, direct: Direct, group: str) -> None:
+    if group == "factory-dash":
+        (node.bin / "cursor-bot.gid").write_text(str(os.getgid() + 1), encoding="utf-8")
+    evidence = direct.checkout.parent / "qa-evidence"
+    _mkdir(evidence, 0o755)
+    lane = evidence / "lane"
+    _mkdir(lane, 0o755)
+    shot = lane / "shot.bin"
+    previous = os.umask(0)
+    try:
+        shot.write_bytes(b"png")
+    finally:
+        os.umask(previous)
+    before = _evidence_modes(evidence, lane, shot)
+    assert before[evidence] == 0o755
+    node.write_env(app.server_address[1], **direct.keys(DASHBOARD_QA_EVIDENCE_DIR=str(evidence)))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}",
+        f"BindReadOnlyPaths={evidence}"]
+    assert _evidence_modes(evidence, lane, shot) == before
+    assert stat.S_IMODE(node.dashboard.stat().st_mode) == 0o750
+
+
+@pytest.mark.parametrize("case", ["neither", "db-only", "factory-only"])
+def test_install_refuses_qa_evidence_dir_without_direct_mode(
+        node: Node, app: HTTPServer, direct: Direct, case: str) -> None:
+    evidence = direct.checkout.parent / "qa-evidence"
+    _mkdir(evidence, 0o755)
+    keys: dict[str, str] = {"DASHBOARD_QA_EVIDENCE_DIR": str(evidence)}
+    if case == "db-only":
+        keys["DASHBOARD_DB_PATH"] = str(direct.db)
+    elif case == "factory-only":
+        keys["DASHBOARD_FACTORY_DIR"] = str(direct.checkout)
+    node.write_env(app.server_address[1], **keys)
+    result = node.install()
+    assert result.returncode == 78, result.stdout + result.stderr
+    node.assert_untouched()
+    if case == "neither":
+        for key in ("DASHBOARD_QA_EVIDENCE_DIR", "DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"):
+            assert key in result.stderr
+    else:
+        assert "go together" in result.stderr
+        assert "DASHBOARD_QA_EVIDENCE_DIR" not in result.stderr
+
+
+@pytest.mark.parametrize("case", [
+    "symlink", "mode-0710", "mode-0740", "mode-0757", "other-group", "file", "missing", "pushed-dir",
+])
+def test_install_refuses_an_unsafe_qa_evidence_dir(
+        node: Node, app: HTTPServer, direct: Direct, case: str) -> None:
+    evidence = direct.checkout.parent / "qa-evidence"
+    if case == "symlink":
+        target = direct.checkout.parent / "qa-real"
+        _mkdir(target, 0o755)
+        evidence.symlink_to(target)
+    elif case == "file":
+        evidence.write_bytes(b"nope")
+    elif case == "missing":
+        pass
+    elif case == "pushed-dir":
+        evidence = node.dashboard
+    elif case == "other-group":
+        _mkdir(evidence, 0o755)
+        (node.bin / "cursor-bot.gid").write_text(str(os.getgid() + 1), encoding="utf-8")
+        (node.bin / "factory-dash.gid").write_text(str(os.getgid() + 2), encoding="utf-8")
+    else:
+        evidence.mkdir()
+        evidence.chmod({"mode-0710": 0o710, "mode-0740": 0o740, "mode-0757": 0o757}[case])
+    node.write_env(app.server_address[1], **direct.keys(DASHBOARD_QA_EVIDENCE_DIR=str(evidence)))
+    result = node.install()
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "DASHBOARD_QA_EVIDENCE_DIR" in result.stderr
+    node.assert_untouched()
+    expected = {
+        "symlink": "is a symlink",
+        "mode-0710": "has mode 0710, which lacks group read or group execute",
+        "mode-0740": "has mode 0740, which lacks group read or group execute",
+        "mode-0757": "has mode 0757, which is world-writable",
+        "other-group": "is not group cursor-bot or factory-dash",
+        "file": "is not a directory",
+        "missing": "does not exist",
+        "pushed-dir": "has mode 0700, which lacks group read or group execute",
+    }[case]
+    assert expected in result.stderr
+
+
+def test_install_binds_qa_evidence_dir_once_when_already_bound(
+        node: Node, app: HTTPServer, direct: Direct) -> None:
+    direct.state.chmod(0o750)
+    node.write_env(app.server_address[1], **direct.keys(DASHBOARD_QA_EVIDENCE_DIR=str(direct.state)))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}"]
+    assert stat.S_IMODE(direct.state.stat().st_mode) == 0o750
+
+
+def test_unit_and_readme_state_the_qa_evidence_dir_rules() -> None:
+    unit = (ROOT / "deploy" / "factory-dashboard-http.service").read_text(encoding="utf-8")
+    comment = unit.split("[Unit]", 1)[0]
+    assert "DASHBOARD_QA_EVIDENCE_DIR=" in comment
+    assert "group-readable" in comment
+    assert "does not grant permission" in comment
+    assert "not run as user factory" in comment
+    assert "not made world-readable" in comment
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    start = readme.index("**`http.env`.**")
+    end = readme.find("\n## ", start + 1)
+    section = readme[start:] if end < 0 else readme[start:end]
+    assert "DASHBOARD_QA_EVIDENCE_DIR" in section
 
 
 def _session_store(tmp_path: Path, node: Node, case: str) -> Path:
