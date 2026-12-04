@@ -510,7 +510,7 @@ class QuestionsMixin:
                 ticket.repo,
                 ticket.ticket_id,
                 state,
-                source="t5-answers",
+                source="t5-ci-handoff-answers",
                 at=self.queue.now(),
                 also=_PAUSE_CLEARS,
                 guard="workflow_state = 'waiting-max' AND paused_question_id = ? AND paused_ci_state = ?",
