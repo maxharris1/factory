@@ -993,6 +993,28 @@ def test_a_lost_label_request_keeps_hold_and_says_the_server_did_not_answer(tmp_
 
 
 @needs_node
+@pytest.mark.parametrize(("on", "reply", "sentence"), [
+    (False, {"status": 409, "body": {"error": "no-such-label"}},
+     "This hold label does not exist in the GitHub repository. Nothing was changed."),
+    (True, {"status": 502, "body": {"error": "github", "github_status": 403}},
+     "GitHub answered 403. Nothing was changed."),
+    (False, None, "The dashboard server did not answer. Nothing was changed."),
+])
+def test_a_refusal_survives_the_recheck_a_snapshot_starts(
+    tmp_path: Path, on: bool, reply: dict | None, sentence: str,
+) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["defer-label", None], ["click", {"cls": "st-hold"}], ["poll", {}], ["read-hold", None],
+        ["reply-label", reply], ["settle", None], ["read-hold", None],
+    ], _state_api(on))
+    saving, refused = _reads(out)
+    assert saving["status"] == SAVING
+    assert refused["label"] == (RELEASE_THE_HOLD if on else HOLD_AT_SHIP) and refused["disabled"] is None
+    assert refused["status"] == sentence and "bad" in refused["tone"]
+    assert _probes(out) == ["/api/label/state", "/api/label", "/api/label/state"]
+
+
+@needs_node
 @pytest.mark.parametrize("session", [None, {"signed_in": False}])
 def test_signed_out_hold_is_disabled_and_posts_nothing(tmp_path: Path, session: dict | None) -> None:
     api = {"/api/session": {"status": 404, "body": {}}} if session is None else {
