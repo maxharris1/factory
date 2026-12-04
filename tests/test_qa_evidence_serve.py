@@ -237,7 +237,17 @@ def test_configured_root_is_opened_without_following_links(
     with opened_paths() as paths, serve_qa(_db_path(db), evidence_root, RUN, parts) as result:
         assert result == QaUnavailable("root")
 
-    assert not [path for path in paths if _touches_evidence(path, root)]
+    walked = [os.fsdecode(path) for path in paths if isinstance(path, (str, bytes)) and not os.path.isabs(path)]
+    assert walked == _up_to_first_link(evidence_root)[: len(walked)]
+    assert not [path for path in paths if path not in walked and _touches_evidence(path, root)]
+
+
+def _up_to_first_link(configured: Path) -> list[str]:
+    parts = list(configured.parts[1:])
+    for depth in range(len(parts)):
+        if Path(configured.anchor, *parts[: depth + 1]).is_symlink():
+            return parts[: depth + 1]
+    return []
 
 
 def test_lookup_is_read_only(db: sqlite3.Connection, root: Path, present: Path) -> None:
