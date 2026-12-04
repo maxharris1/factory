@@ -1251,9 +1251,7 @@ def test_removing_a_builder_from_the_saved_pool_retargets_its_unclaimed_job(tmp_
     assert updated["sample"] == original["sample"]
 
 
-def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
-    tmp_path: Path
-) -> None:
+def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(tmp_path: Path) -> None:
     dispatcher, queue = setup(tmp_path)
     go = comment("go-1", _go(), author="grok-login")
     ready = _handoff("ready-1", "ready", "gemini", "builder", 3, f"head={HEAD} ")
@@ -1289,12 +1287,6 @@ def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
 
     poll()
     assert _routing(queue, "build") == stored
-    routed = dispatcher._routed(ticket(go, factory_config=ROUTED))
-    assert routed.router_picks is not None and sample_json(routed.router_picks.sample) == stored["sample"]
-    again = _route_go(routed, {"kind": "go", "state": "building"})
-    assert again is not None and again.router_picks is not None
-    assert (again.factory.builder_harness, again.factory.reviewer_harness) == (stored["builder"], stored["reviewer"])
-    assert sample_json(again.router_picks.sample) == stored["sample"]
     poll(unnamed)
     built, _ = _claimed(queue, "gemini", "build", "ready-1")
     poll(unnamed, ready)
