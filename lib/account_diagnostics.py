@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+
+from lib import epoch
 from dataclasses import dataclass
 
 from lib.redact_output import redact_output
@@ -165,7 +167,7 @@ def read_all(connection: sqlite3.Connection) -> dict[tuple[str, str], Diagnostic
         (str(r[0]), str(r[1])): Diagnostic(
             account=str(r[0]),
             device=str(r[1]),
-            updated_at=float(r[2]),
+            updated_at=epoch.read(r[2]),
             source=str(r[3]),
             exit_code=r[4] if type(r[4]) is int else None,
             cli_version=str(r[5] or ""),

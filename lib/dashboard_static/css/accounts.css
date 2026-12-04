@@ -145,7 +145,7 @@
 .mc-a-add-extra input[data-field=endpoint]{width:220px}
 .mc-a-add-extra input[data-field=shard_count]{width:74px}
 .mc-a-add-extra input[data-field=api_key]{width:170px}
-.mc-a-dv-btn{cursor:pointer;padding:1px 4px;border-radius:2px}
+.mc-a-dv-btn{cursor:pointer;padding:1px 4px}
 .mc-a-dv-btn:hover{background:var(--panel-hi)}
 .mc-a-dv-btn:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
 .mc-a-drawer,.mc-a-manage{flex:1 1 100%;display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px 14px;border-top:1px solid var(--line);background:var(--bg);box-shadow:var(--elev);overflow-wrap:anywhere}
