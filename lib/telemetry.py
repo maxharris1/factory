@@ -185,6 +185,7 @@ Log = Callable[[str], None]
 Connect = Callable[[], sqlite3.Connection]
 Guard = Callable[[sqlite3.Connection], None]
 
+STREAM_COLUMNS = ("live_activity", "attention", "replay_dir")
 COLUMNS = (
     "job_id",
     "bot",
@@ -220,6 +221,7 @@ COLUMNS = (
     "suite_wait_seconds",
     "cost_estimated",
     "account",
+    *STREAM_COLUMNS,
 )
 LIVE_RUN_COLUMNS = ("plan", "current_task", "last_finished", "subagents")
 ADDED_COLUMNS = {
@@ -230,6 +232,7 @@ ADDED_COLUMNS = {
     "suite_wait_seconds": "INTEGER",
     "cost_estimated": "INTEGER",
     "account": "TEXT",
+    **dict.fromkeys(STREAM_COLUMNS, "TEXT"),
 }
 
 DDL = f"""
@@ -267,7 +270,10 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     skill_reads TEXT,
     suite_wait_seconds INTEGER,
     cost_estimated INTEGER,
-    account TEXT
+    account TEXT,
+    live_activity TEXT,
+    attention TEXT,
+    replay_dir TEXT
 )
 """
 INDEX = f"CREATE INDEX IF NOT EXISTS {TABLE}_updated ON {TABLE} (updated_at)"
@@ -751,7 +757,7 @@ def _is_path(token: str) -> bool:
     return bool(re.search(r"[/\\]", token)) and bool(token.strip("/\\")) and not _RELATIVE_PATH.fullmatch(token)
 
 
-def _cut_paths(text: str) -> str:
+def cut_host_paths(text: str) -> str:
     """Every word with a slash is a path unless it reads as a plain relative one
     (`lib/x.py`, `../y`, `and/or`) or is only slashes (`a / b`). A shell word
     joined by escaped spaces (`/\\ my\\ dir/x`) is judged as it unescapes. Where
@@ -971,7 +977,7 @@ class LiveRun:
 
     def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
         def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-            return _cut_paths(scrub(value, limit)) if value else ""
+            return cut_host_paths(scrub(value, limit)) if value else ""
 
         current = next((item for item in self.plan if item["status"] == "in_progress"), None)
         running = [agent for agent in self.subagents.values() if agent["status"] == "running"]
@@ -2615,6 +2621,7 @@ class Summary:
             "last_event_at": self.last_event_at,
             "steps": json.dumps(list(self.steps)),
             "skill_reads": None if self.skills is None else self.skills.row(),
+            **dict.fromkeys(STREAM_COLUMNS),
             **(dict.fromkeys(LIVE_RUN_COLUMNS) if self.live is None else self.live.row(self.scrub)),
         }
 

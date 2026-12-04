@@ -21,6 +21,10 @@ Snapshot shape:
 * each summary also carries the live run (#147 writes it, #148 reads it).
   null means no source: a table from before #147, ORCH_TELEMETRY=counters,
   or nothing captured yet. An empty list means the source is there and empty.
+    live_activity: null | str<=ACTIVITY_LIMIT (host paths removed)
+    attention:     null | {quiet_seconds: int >= 0 | null,
+                           stuck: bool, looping: bool, tests_failing: bool}
+    has_stream:    bool (the row has a replay directory)
     plan:          null | [{text: str<=TASK_TEXT_LIMIT,
                             status: "pending" | "in_progress" | "done"}]
                    (at most PLAN_ITEMS)
@@ -60,6 +64,7 @@ from lib.telemetry import (
     SUBAGENTS,
     TABLE,
     TASK_TEXT_LIMIT,
+    cut_host_paths,
 )
 from lib import epoch
 from lib.dashboard_static import read_asset
@@ -71,6 +76,7 @@ STEPS_SHOWN = 12
 TOOLS_SHOWN = 8
 ROW_LIMIT = 2000
 TEXT_LIMIT = 160
+ACTIVITY_LIMIT = 100
 NO_DATA = "no data"
 NO_COST = "no cost reported"
 HARNESSES = ("claude", "codex", "cursor", "gemini")
@@ -118,10 +124,12 @@ def _money(amount: float | None) -> float | None:
     return None if amount is None else round(amount, 4)
 
 
-def _text(value: object, limit: int = TEXT_LIMIT) -> str:
+def _text(value: object, limit: int = TEXT_LIMIT, *, hide_paths: bool = False) -> str:
     from lib.dashboard import redact
 
     text = " ".join(_CONTROL.sub(" ", redact(str(value))).split())
+    if hide_paths:
+        text = cut_host_paths(text)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -133,7 +141,7 @@ def _age(now: float, then: object) -> int | None:
 def _json(value: object, kind: type) -> object:
     try:
         data = json.loads(value) if isinstance(value, str) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return kind()
     return data if isinstance(data, kind) else kind()
 
@@ -205,8 +213,26 @@ def _subagents(value: object, now: float) -> list[dict] | None:
     return agents[:SUBAGENTS]
 
 
+def _attention(value: object) -> dict | None:
+    data = _json(value, dict)
+    flags = ("stuck", "looping", "tests_failing")
+    if not isinstance(data, dict) or "quiet_seconds" not in data:
+        return None
+    quiet = data["quiet_seconds"]
+    if quiet is not None and (type(quiet) is not int or quiet < 0):
+        return None
+    if not all(isinstance(data.get(key), bool) for key in flags):
+        return None
+    return {key: data[key] for key in ("quiet_seconds", *flags)}
+
+
 def _live(row: sqlite3.Row | dict, now: float) -> dict:
+    activity = row["live_activity"]
+    activity = _text(activity, ACTIVITY_LIMIT, hide_paths=True) if isinstance(activity, str) else None
     return {
+        "live_activity": activity or None,
+        "attention": _attention(row["attention"]),
+        "has_stream": bool(row["has_stream"]),
         "plan": _plan(row["plan"]),
         "current_task": _line(row["current_task"]),
         "last_finished": _line(row["last_finished"]),
@@ -391,7 +417,9 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
         for h_bucket in harness.values():
             if h_bucket["effective_cost_usd"] is not None:
                 h_bucket["effective_cost_usd"] = round(h_bucket["effective_cost_usd"], 4)
-        col_list = ", ".join([*(f"t.{c}" for c in _COLUMNS), _optional_columns(LIVE_RUN_COLUMNS, cols), flags])
+        live = _optional_columns((*LIVE_RUN_COLUMNS, "live_activity", "attention"), cols)
+        has_stream = "typeof(t.replay_dir) = 'text' AND t.replay_dir <> ''" if "replay_dir" in cols else "0"
+        col_list = ", ".join([*(f"t.{c}" for c in _COLUMNS), live, f"{has_stream} AS has_stream", flags])
         detail_rows = connection.execute(
             f"SELECT {col_list} FROM {TABLE} t WHERE {updated_at} >= ? "
             f"ORDER BY {updated_at} DESC LIMIT ?",
