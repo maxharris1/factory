@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, usage_readings
+from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, settings_apply, usage_readings
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import accounts, system
@@ -1621,10 +1621,10 @@ def _three_way_snapshot(
 
 
 @needs_node
-def test_signed_in_build_lean_select_edits_only_build_and_stays_read_only_elsewhere(
+def test_signed_in_build_lean_select_edits_only_build(
     tmp_path: Path, base: dict,
 ) -> None:
-    snap = _routing_snapshot(base)
+    snap = _ordered_catalog_snapshot(base, version=7)
 
     signed_out = _run_routing(tmp_path / "out", snap, session={"signed_in": False})
     assert signed_out["html"]["routing"] == _inner(accounts.main(snap), "routing")
@@ -1679,9 +1679,9 @@ def test_signed_in_build_lean_select_edits_only_build_and_stays_read_only_elsewh
     assert all(r["less"] is not None and r["more"] is not None for r in review_detail["rows"])
 
     for role, html in zip(("plan", "orchestrate", "qa"), snaps[3:]):
-        assert "<select" not in html, role
-        assert "mc-a-rt-btn" not in html, role
-        assert len(re.findall(r"<button\b", html)) == 5, role
+        assert 'data-field="model"' in html and 'data-field="effort"' in html, role
+        assert 'data-move="up"' in html and 'data-move="down"' in html, role
+        assert 'data-step=' not in html and 'data-field="lean"' not in html, role
 
     missing_diff = _three_way_snapshot(base, (60, 40, 0), build_difficulties=(None, "easy", "any"))
     miss_out = _run_routing(
@@ -2513,19 +2513,38 @@ def test_ordered_roles_save_preserves_real_saved_overlay_name_and_shares(tmp_pat
     live_editor._save(db, yml, "req-1", saved, expect=None)
     snapshot = live_editor._snapshot(db, log, yml)
     assert snapshot["routing_editor"]["pools"] == saved["pools"]
+    model = _ordered_ctl("plan", "claude", **{"data-field": "model"})
+    effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
     out = _drive_mix(tmp_path / "node", snapshot, [
-        _ordered_role("plan"), ["read", _ordered_ctl("plan", "claude", **{"data-field": "effort"})],
+        ["click", MORE_CODEX], _ordered_role("plan"), ["read", effort],
+        live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="max"),
         ["click", _ordered_ctl("plan", "codex", **{"data-move": "up"})],
         SAVE_MIX, SETTLE,
     ])
     assert live_editor._reads(out)[0]["value"] == "xhigh"
-    value = live_editor._posts(out)[0]["body"]
-    assert value == {
-        "target": "routing", "op": "save", "expect": 1,
-        "value": {**live_editor.OVERRIDE, "cursor": {"difficulty": "any"}},
-        "pools": {**saved["pools"], "plan": list(reversed(saved["pools"]["plan"]))},
-        "name": saved["name"],
+    shares = {
+        "claude": {"difficulty": "hard", "build": 45, "review": 50},
+        "codex": {"difficulty": "any", "build": 30, "review": 50},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+        "cursor": {"difficulty": "any"},
     }
+    pools = {**saved["pools"], "plan": [
+        saved["pools"]["plan"][1], {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "max"},
+    ]}
+    expected = {"target": "routing", "op": "save", "expect": 1,
+                "value": shares, "pools": pools, "name": saved["name"]}
+    assert live_editor._posts(out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"], "body": expected,
+    }]
+    request = settings_apply.parse_request(json.dumps({
+        **live_editor._posts(out)[0]["body"], "id": "req-2", "actor": "max",
+        "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), "req-2")
+    assert isinstance(request, settings_apply.RoutingRequest)
+    applied = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+    assert applied.result == "applied"
+    editor = live_editor._snapshot(db, log, yml)["routing_editor"]
+    assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, saved["name"])
 
 
 @needs_node
@@ -2612,15 +2631,22 @@ def test_ordered_roles_keep_current_model_outside_catalog_and_keyboard_focus(tmp
         "efforts": ["max", "xhigh", "high", "medium", "low"]}]
     model = _ordered_ctl("plan", "gemini", **{"data-field": "model"})
     move = _ordered_ctl("plan", "codex", **{"data-move": "up"})
+    effort = _ordered_ctl("plan", "gemini", **{"data-field": "effort"})
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 5
     out = _drive_mix(tmp_path, snapshot, [
         _ordered_role("plan"), ["read", model], ["focus", ["aria-label", "gemini plan model"]],
         live_editor._set(model, value="gem-orch"), ["focused", "aria-label"],
         ["focus", ["aria-label", "Move codex plan up"]], ["click", move], ["focused", "aria-label"],
+        ["focus", ["aria-label", "gemini plan effort"]], live_editor._set(effort, value="max"),
+        ["focused", "aria-label"], ["poll", later], ["focused", "aria-label"], ["read", effort],
     ])
     selected = live_editor._reads(out)[0]
     assert selected["value"] == "gem-plan" and selected["text"] == "gem-plangem-orch"
+    assert live_editor._reads(out)[1]["value"] == "max"
     assert [step["focused"] for step in out["steps"] if "focused" in step] == [
         ["select", "gemini plan model"], ["button", "Move codex plan up"],
+        ["select", "gemini plan effort"], ["select", "gemini plan effort"],
     ]
 
 
@@ -2800,7 +2826,7 @@ def test_mix_untrackable_response_keeps_save_available(tmp_path, base, reply, me
 
 @needs_node
 def test_mix_actions_render_inside_detail_between_apply_and_report(tmp_path, base):
-    snapshot = _three_way_snapshot(base, (60, 40, 0))
+    snapshot = _ordered_catalog_snapshot(base, version=7)
     between = re.compile(
         r'<p class="mc-a-rt-foot">One model for each harness on a role\.[^<]*</p>'
         r'(<div class="re-form mc-a-rt-actions">.*?</div>)'
@@ -2829,7 +2855,7 @@ def test_mix_actions_render_inside_detail_between_apply_and_report(tmp_path, bas
     assert plan_actions is not None, plan_html
     assert plan_html.count("re-form") == 1
     assert "queued (applies within ~2 min)" in _text(plan_actions.group(1))
-    assert "data-op=" not in plan_actions.group(1)
+    assert 'data-op="save" disabled=""' in plan_actions.group(1)
 
     signed_out = _drive_mix(
         tmp_path / "out", snapshot, [["grab", "routing"]], session={"signed_in": False},
