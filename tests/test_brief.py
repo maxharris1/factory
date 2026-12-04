@@ -220,7 +220,8 @@ def test_plan_brief_estimate_counts_all_changed_lines(plan_mode: str) -> None:
     assert "`Estimate: <n>`" in estimate and "own line in the plan body" in estimate
     assert "before any `## Proposed split`" in estimate
     assert "`orch job done`" in estimate
-    assert len(estimate) <= 228  # The pre-clarification step size.
+    estimate_step_ceiling = 228
+    assert len(estimate) <= estimate_step_ceiling
     assert "<!-- orch:v1 kind=plan from=claude-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->" in text
 
 
