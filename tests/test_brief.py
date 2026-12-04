@@ -172,7 +172,10 @@ def test_implement_and_fix_briefs_end_in_a_ready_comment() -> None:
         assert (
             "<!-- orch:v1 kind=ready from=claude-bot role=builder head=<pushed-head-sha> -->"
         ) in text
-        assert "poteto-mode" in text
+        if action == "build":
+            assert "poteto-mode" in text
+        else:
+            assert "poteto-mode" not in text
 
 
 @pytest.mark.parametrize(
@@ -996,7 +999,7 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
     ):
         assert not any(excluded in path for path in plan_paths), (excluded, plan_paths)
 
-    expected_build_fix = (
+    expected_build = (
         f"{factory}/factory-builder/SKILL.md",
         f"{pstack}/skills/poteto-mode/SKILL.md",
         f"{pstack}/skills/figure-it-out/SKILL.md",
@@ -1010,12 +1013,25 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
         f"{pstack}/agents/poteto-agent.md",
         f"{pstack}/docs/harness/claude-code.md",
     )
-    for action, extra in (
-        ("build", {}),
-        ("fix", {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7"}),
-    ):
-        rendered = render_brief(job(action, "claude", **extra), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
-        assert pinned_paths(rendered) == expected_build_fix
+    expected_fix = (
+        f"{factory}/factory-builder/SKILL.md",
+        f"{pstack}/skills/tdd/SKILL.md",
+        f"{kit}/deslop/SKILL.md",
+        f"{pstack}/skills/principle-prove-it-works/SKILL.md",
+        f"{pstack}/skills/no-comments/SKILL.md",
+        f"{pstack}/agents/comment-sicko.md",
+        f"{pstack}/agents/poteto-agent.md",
+        f"{pstack}/docs/harness/claude-code.md",
+    )
+    build_rendered = render_brief(job("build", "claude"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert pinned_paths(build_rendered) == expected_build
+    fix_rendered = render_brief(
+        job("fix", "claude", instruction="https://github.com/owner/repo/pull/42#issuecomment-7"),
+        bot="claude-bot",
+        factory_root=FACTORY_ROOT,
+        context=None,
+    )
+    assert pinned_paths(fix_rendered) == expected_fix
 
     full_review = render_brief(
         job("review", "codex", round="1/3"), bot="codex-bot", factory_root=FACTORY_ROOT, context=None
@@ -1023,12 +1039,12 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
     full_paths = pinned_paths(full_review)
     assert full_paths == (
         f"{factory}/factory-reviewer/SKILL.md",
-        f"{pstack}/skills/poteto-mode/SKILL.md",
+        f"{pstack}/skills/principle-prove-it-works/SKILL.md",
         f"{pstack}/skills/interrogate/SKILL.md",
         f"{pstack}/skills/blast-radius/SKILL.md",
         f"{factory}/harness/codex.md",
     )
-    for excluded in ("arena", "shipping.md", "in-your-own-words"):
+    for excluded in ("poteto-mode", "arena", "shipping.md", "in-your-own-words"):
         assert not any(excluded in path for path in full_paths), (excluded, full_paths)
 
     expected_scoped_review = (
@@ -1053,5 +1069,6 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
         assert scoped_paths == expected_scoped_review
         for excluded in ("poteto-mode", "interrogate", "blast-radius", "arena", "shipping.md", "in-your-own-words"):
             assert not any(excluded in path for path in scoped_paths), (excluded, scoped_paths)
-    assert plan_paths != expected_build_fix
+    assert plan_paths != expected_build
+    assert expected_fix != expected_build
     assert full_paths != expected_scoped_review

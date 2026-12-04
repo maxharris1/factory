@@ -342,6 +342,7 @@ def test_the_brief_accepts_exactly_the_factory_roots_the_machines_schema_accepts
 
 PSTACK = f"{FACTORY_ROOT}/skills/pstack/skills"
 PLAYBOOK_PATH = re.compile(r"/poteto-mode/playbooks/(feature|bug-fix|refactoring|perf-issue)\.md$")
+PLAYBOOK_JOBS = [job_ for job_ in ROUTER_JOBS if job_[0] in ("plan", "build")]
 BUILDER_JOBS = [job_ for job_ in ROUTER_JOBS if job_[0] != "review"]
 HOW = f"{PSTACK}/how/SKILL.md"
 ARCHITECT = f"{PSTACK}/architect/SKILL.md"
@@ -353,7 +354,7 @@ def _playbooks(text: str) -> list[str]:
 
 
 @pytest.mark.parametrize("ticket_type", ["feature", "bug-fix", "refactoring", "perf-issue"])
-@pytest.mark.parametrize(("action", "recipient", "extra"), BUILDER_JOBS)
+@pytest.mark.parametrize(("action", "recipient", "extra"), PLAYBOOK_JOBS)
 def test_the_ticket_type_picks_exactly_one_pinned_playbook(
     ticket_type: str, action: str, recipient: str, extra: dict
 ) -> None:
@@ -362,13 +363,22 @@ def test_the_ticket_type_picks_exactly_one_pinned_playbook(
 
 
 @pytest.mark.parametrize("ticket_type", [None, "bugfix", "../feature", 3])
-@pytest.mark.parametrize(("action", "recipient", "extra"), BUILDER_JOBS)
+@pytest.mark.parametrize(("action", "recipient", "extra"), PLAYBOOK_JOBS)
 def test_no_type_or_an_unknown_one_reads_the_feature_playbook(
     ticket_type: object, action: str, recipient: str, extra: dict
 ) -> None:
     typed = {} if ticket_type is None else {"ticket_type": ticket_type}
     text = _brief(action, recipient, {**extra, **typed})
     assert _playbooks(text) == [f"{PSTACK}/poteto-mode/playbooks/feature.md"]
+
+
+def test_fix_brief_omits_poteto_mode_playbooks_and_opening_a_pr() -> None:
+    text = _brief("fix", "claude", {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7", "ticket_type": "bug-fix"})
+    named = _named(text)
+    assert _playbooks(text) == []
+    assert POTETO_MODE not in named
+    assert f"{PSTACK}/poteto-mode/playbooks/opening-a-pr.md" not in named
+    assert TDD in named and PROVE_IT_WORKS in named
 
 
 def test_a_review_brief_names_no_playbook_whatever_the_type() -> None:
@@ -446,7 +456,8 @@ def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_ful
     full = resolve("reviewer", "codex-bot", FACTORY_ROOT)
     assert not isinstance(full, str)
     assert len(full.paths) == len(REVIEWER_FULL_FILES) + 1
-    assert POTETO_MODE in full.paths and INTERROGATE in full.paths and BLAST_RADIUS in full.paths
+    assert PROVE_IT_WORKS in full.paths and INTERROGATE in full.paths and BLAST_RADIUS in full.paths
+    assert POTETO_MODE not in full.paths
 
     for mode in ("fix-check", "update-check"):
         scoped = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode=mode)
@@ -498,7 +509,8 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
     assert PROVE_IT_WORKS in fix_user_impact_named
 
     full_round_one = _named(_brief("review", "codex", {"round": "1/3"}))
-    assert POTETO_MODE in full_round_one and INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
+    assert POTETO_MODE not in full_round_one
+    assert PROVE_IT_WORKS in full_round_one and INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
 
     full_rebased = _named(
         _brief(
@@ -511,4 +523,5 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
             },
         )
     )
-    assert POTETO_MODE in full_rebased and INTERROGATE in full_rebased and BLAST_RADIUS in full_rebased
+    assert POTETO_MODE not in full_rebased
+    assert PROVE_IT_WORKS in full_rebased and INTERROGATE in full_rebased and BLAST_RADIUS in full_rebased

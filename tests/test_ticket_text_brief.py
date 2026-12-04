@@ -199,7 +199,7 @@ def _typed_feeder_comment(type_line: str) -> str:
                         state="building", visible=False, template=parse_intake(body, ()))
 
 
-@pytest.mark.parametrize("action", ["plan", "build", "fix"])
+@pytest.mark.parametrize("action", ["plan", "build"])
 def test_a_fed_type_reaches_every_builder_jobs_playbook(tmp_path, action: str) -> None:
     polled = _polled(("grok-login", _typed_feeder_comment("Type: bug-fix")))
     dispatcher, _ = setup(tmp_path)
@@ -344,7 +344,7 @@ def _linear_polled(brief: str):
     return polled
 
 
-@pytest.mark.parametrize("action", ["plan", "build", "fix"])
+@pytest.mark.parametrize("action", ["plan", "build"])
 def test_a_linear_tickets_type_reaches_every_builder_jobs_playbook(tmp_path, action: str) -> None:
     polled = _linear_polled(_typed_feeder_comment("Type: bug-fix"))
     dispatcher, _ = setup(tmp_path)
