@@ -58,7 +58,7 @@ built in process from the database opened read-only instead of read from
 DASHBOARD_DIR, which then holds QA evidence only. DASHBOARD_QA_EVIDENCE_DIR,
 an absolute normalized path and only valid in direct mode, makes the server
 read QA runs from orch.db and that evidence root instead of DASHBOARD_DIR/qa;
-`--check` refuses it when it is missing or reached through a symlink. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
+`--check` refuses it when it is missing, not a directory, or reached through a symlink. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
 those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
