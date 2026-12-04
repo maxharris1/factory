@@ -1,5 +1,3 @@
-"""Hand one open machine fault to the factory driver."""
-
 import json
 import re
 from dataclasses import replace
@@ -39,7 +37,7 @@ def hand_fault(
         repo=repo, ticket_id=f"fault@{fault}:{device or 'all'}", action="fault-to-driver", recipient="grok",
         source_comment_id=f"owner-fault:{request_id}", timeout_seconds=24 * 60 * 60,
     )
-    while (outcome := _record_fault(queue, request, device)) is None:
+    while (outcome := _record_fault_if_ready(queue, request, device)) is None:
         by = redact_output(actor)
         safe_text = redact_output(text)
         scope = f" on {device}" if device is not None else ""
@@ -51,8 +49,7 @@ def hand_fault(
     return outcome
 
 
-def _record_fault(queue: SQLiteJobQueue, request: JobRequest, device: str | None) -> FaultOutcome | None:
-    """Return None when a new wake needs evidence before it can be recorded."""
+def _record_fault_if_ready(queue: SQLiteJobQueue, request: JobRequest, device: str | None) -> FaultOutcome | None:
     key = request.source_comment_id
     with queue.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
