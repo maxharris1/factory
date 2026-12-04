@@ -2970,14 +2970,49 @@ def test_the_largest_routing_request_fits_the_applier(
     assert (request.actor, request.expect, request.value) == (login, version, value)
 
 
+ADD_MODEL_BODY = {"target": "routing", "op": "add-model", "harness": "codex", "model": "gpt-custom"}
+
+
+@pytest.mark.parametrize("fields", [
+    {"expect": None}, {"expect": 1}, {"model": ...}, {"harness": ...}, {"extra": True},
+])
+def test_add_model_requires_exact_keys(settings_client: Client, spool: Path, fields: dict) -> None:
+    body = {key: value for key, value in {**ADD_MODEL_BODY, **fields}.items() if value is not ...}
+    assert settings_client.post("/api/settings", body) == (400, {"error": "bad-keys"})
+    assert list(spool.iterdir()) == []
+
+
+def test_add_model_does_not_require_editor_version(
+    settings_client: Client, spool: Path, actions_site: Path,
+) -> None:
+    snapshot = {key: value for key, value in SNAPSHOT.items() if key != "routing_editor"}
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    status, answer = settings_client.post("/api/settings", ADD_MODEL_BODY)
+    assert status == 202
+    queued = json.loads((spool / f"{answer['id']}.json").read_bytes())
+    assert {key: queued[key] for key in ADD_MODEL_BODY} == ADD_MODEL_BODY
+    assert "expect" not in queued
+
+
+@pytest.mark.parametrize("model", ["bad/token", "", "m" * 129, "gpt-custom\n", None, 1, ["gpt-custom"]])
+def test_add_model_bad_token(settings_client: Client, spool: Path, model: object) -> None:
+    assert settings_client.post("/api/settings", {**ADD_MODEL_BODY, "model": model}) == (
+        400, {"error": "bad-model"})
+    assert list(spool.iterdir()) == []
+    status, answer = settings_client.post("/api/settings", ADD_MODEL_BODY)
+    assert status == 202
+    assert (spool / f"{answer['id']}.json").is_file()
+
+
 def test_the_server_routing_rules_match_lib() -> None:
-    assert server_module.ROUTING_OPS == routing_settings.ACTIONS
+    assert server_module.ROUTING_OPS == routing_settings.ACTIONS + ("add-model",)
     assert server_module.ROUTING_ROLES == routing_settings.ROLES
     assert server_module.ROUTING_DIFFICULTIES == routing_settings.DIFFICULTIES
     assert server_module.ROUTING_POOL_ROLES == routing_settings._POOL_ROLES
     assert server_module.ROUTING_EFFORTS == schema.EFFORTS
     assert server_module.ROUTING_MODEL_TOKEN.pattern == schema.MODEL_TOKEN.pattern
     assert server_module.ROUTING_MIX_KEYS == frozenset(settings_apply._ROUTING_MIX_KEYS)
+    assert server_module.ROUTING_OP_KEYS["add-model"] | {"id", "actor", "requested_at"} == settings_apply.ADD_MODEL_KEYS
     assert set(server_module.ROUTING_OP_KEYS) == set(settings_apply.ROUTING_OP_KEYS)
     for op, keys in server_module.ROUTING_OP_KEYS.items():
         assert keys | {"id", "actor", "requested_at"} == settings_apply.ROUTING_OP_KEYS[op]

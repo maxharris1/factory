@@ -58,6 +58,9 @@ from lib.worktrees import pid_alive, process_start
 from tests import test_remote_start as remote
 from tests import test_waiter
 from tests.pool_helpers import poller_adopts
+from tests.test_dashboard_http import (  # noqa: F401
+    Client, SNAPSHOT, actions_site, fake_github, serve_actions, settings_client, site, spool,
+)
 from tests.procs import alive
 from tests.test_dashboard_layout import _no_script, _section
 from tests.test_harness_report import Db
@@ -175,6 +178,9 @@ class Box:
         path.write_text(json.dumps(body), encoding="utf-8")
         path.chmod(0o644)
         return rid
+
+    def add_model(self, harness: object = "codex", model: object = "gpt-custom", **extra) -> str:
+        return self.routing("add-model", omit=("expect",), harness=harness, model=model, **extra)
 
     def intake(self, expect: object, value: object, *, actor: str = "maxharris1",
                **extra) -> str:
@@ -1117,6 +1123,19 @@ def _routing_audit(db: Path) -> list[tuple]:
         return connection.execute("SELECT * FROM routing_audit ORDER BY id").fetchall()
 
 
+def _routing_models(db: Path) -> list[tuple]:
+    with closing(sqlite3.connect(db)) as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routing_models'"
+        ).fetchone()
+        return connection.execute("SELECT harness, model FROM routing_models").fetchall() if exists else []
+
+
+def _mix(db: Path) -> dict:
+    with closing(sqlite3.connect(db)) as connection:
+        return routing_settings.mix(connection)
+
+
 def _routing_live(db: Path) -> role_router.ShareTable:
     config = role_router.central_routing()
     assert config is not None
@@ -1131,6 +1150,187 @@ def _routing_box_v1(tmp_path: Path) -> tuple[Box, Path]:
     (entry,) = box.run()
     assert entry.result == "applied", entry
     return box, db
+
+
+def test_add_model_round_trip_through_cli(
+    tmp_path: Path, settings_client: Client, spool: Path, actions_site: Path, capsys,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    db = Db(state / "orch.db").path
+    orch = _orch_yml(tmp_path, spool)
+    config = role_router.central_routing()
+    assert config is not None
+    routing_settings.change(db, config, request_id="seed", actor="maxharris1",
+                            approver="maxharris1", action="save", expect=None, value=ROUTING_SPLIT, now=NOW)
+    before_mix, before_rows = _mix(db), _routing_audit(db)
+    assert before_mix["version"] == 1
+    snapshot = {**SNAPSHOT, "routing_editor": {"version": 1}}
+    (actions_site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+
+    body = {"target": "routing", "op": "add-model", "harness": "codex", "model": "gpt-custom"}
+    status, answer = settings_client.post("/api/settings", body)
+    assert status == 202 and set(answer) == {"id"}
+    rid = answer["id"]
+    (spooled,) = spool.iterdir()
+    assert spooled.name == f"{rid}.json"
+    assert spooled.stat().st_mode & 0o777 == 0o640
+    queued = json.loads(spooled.read_bytes())
+    assert set(queued) == set(body) | {"id", "actor", "requested_at"}
+    assert queued == {**body, "id": rid, "actor": "maxharris1", "requested_at": queued["requested_at"]}
+    assert settings_apply.REQUESTED_AT.fullmatch(queued["requested_at"])
+
+    code = settings_apply.main(
+        ["apply", "--state", str(state), "--orch", str(orch)],
+        environ={"HOME": str(tmp_path)}, clock=lambda: NOW,
+    )
+    assert code == 0, capsys.readouterr().err
+    assert _routing_models(db) == [("codex", "gpt-custom")]
+    assert _mix(db) == before_mix
+    assert _routing_audit(db) == before_rows
+    (line,) = (state / settings_apply.AUDIT_NAME).read_text().splitlines()
+    audit = json.loads(line)
+    assert tuple(audit[key] for key in ("id", "target", "field", "previous", "new", "result", "error")) == (
+        rid, "routing", "add-model", "v1", "v1", "applied", None)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_add_model_applies(tmp_path: Path, monkeypatch, missing: bool) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db, routing=tmp_path / "config/routing.yml" if missing else None)
+
+    @contextmanager
+    def forbid_claims():
+        raise AssertionError("add-model must not take the claim lock")
+        yield
+
+    calls = []
+    add_model = routing_settings.add_model
+
+    def record(db, harness, model):
+        calls.append((db, harness, model))
+        add_model(db, harness, model)
+
+    box.applier = dataclasses.replace(box.applier, claims=forbid_claims)
+    monkeypatch.setattr(routing_settings, "add_model", record)
+    before = _mix(db)
+    rid = box.add_model()
+    (entry,) = box.run()
+
+    assert calls == [(db, "codex", "gpt-custom")]
+    assert _routing_models(db) == [("codex", "gpt-custom")]
+    assert _routing_audit(db) == []
+    assert _mix(db) == before
+    assert (entry.id, entry.actor, entry.target, entry.field, entry.result, entry.previous, entry.new, entry.error) == (
+        rid, "maxharris1", "routing", "add-model", "applied", "defaults", "defaults", None)
+    assert box.audit() == [json.loads(json.dumps(dataclasses.asdict(entry)))]
+    box.unchanged()
+
+
+@pytest.mark.parametrize("actor", ["someone-else", "claude-bot"])
+def test_add_model_refuses_non_approver(tmp_path: Path, actor: str) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    if actor == "claude-bot":
+        box.applier = dataclasses.replace(box.applier, approver=actor)
+    box.add_model(actor=actor)
+    (entry,) = box.run()
+    assert (entry.result, entry.error, entry.actor) == ("refused", "not-approver", "(other)")
+    assert _routing_models(db) == _routing_audit(db) == []
+    assert box.audit()[0]["actor"] == "(other)"
+
+
+@pytest.mark.parametrize(("harness", "model", "reason"), [
+    ("codex", "bad/MARKER-7f3a", "bad-model"),
+    ("unknown-harness", "gpt-MARKER-7f3a", "unknown-harness"),
+    ("gemini", "gpt-MARKER-7f3a", "model-family-mismatch"),
+    ("codex", ["gpt-MARKER-7f3a"], "bad-model"),
+    (["codex"], "gpt-MARKER-7f3a", "unknown-harness"),
+])
+def test_add_model_refusals(tmp_path: Path, harness: object, model: object, reason: str) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.add_model(harness=harness, model=model)
+    (entry,) = box.run()
+    assert (entry.result, entry.error, entry.actor, entry.field, entry.target) == (
+        "refused", reason, "maxharris1", "add-model", "routing")
+    assert _routing_models(db) == _routing_audit(db) == []
+    assert box.audit()[0]["error"] == reason
+    assert "MARKER-7f3a" not in box.applier.audit_path.read_text()
+
+
+@pytest.mark.parametrize(("broken", "result", "reason"), [
+    (False, "refused", "no-orch-db"), (True, "failed", "routing-db"),
+])
+def test_add_model_db_errors(tmp_path: Path, broken: bool, result: str, reason: str) -> None:
+    db = tmp_path / "orch.db"
+    if broken:
+        db.write_text("not SQLite")
+    box = Box(tmp_path, db=db)
+    box.add_model()
+    (entry,) = box.run()
+    assert (entry.result, entry.error, entry.actor) == (result, reason, "maxharris1")
+    assert db.is_file() == broken
+    assert "gpt-custom" not in box.applier.audit_path.read_text()
+
+
+def test_add_model_second_pass_is_a_no_op(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.add_model()
+    (entry,) = box.run()
+    assert entry.result == "applied"
+    assert _routing_models(db) == [("codex", "gpt-custom")]
+    audit = box.applier.audit_path.read_bytes()
+    assert box.run() == []
+    assert box.applier.audit_path.read_bytes() == audit
+    assert _routing_models(db) == [("codex", "gpt-custom")]
+
+
+def test_add_model_replay_after_crash_writes_one_audit_line(tmp_path: Path, monkeypatch) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    before = _mix(db)
+    rid = box.add_model()
+
+    def fail_once(path, entry):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_apply, "append_audit", fail_once)
+        with pytest.raises(OSError, match="disk full"):
+            box.run()
+
+    assert _routing_models(db) == [("codex", "gpt-custom")]
+    assert not box.applier.audit_path.exists()
+    assert _routing_audit(db) == []
+    assert _mix(db) == before
+    (entry,) = box.run()
+    assert (entry.id, entry.result, entry.previous, entry.new) == (rid, "applied", "defaults", "defaults")
+    assert _routing_models(db) == [("codex", "gpt-custom")]
+    assert _routing_audit(db) == []
+    assert _mix(db) == before
+    assert [line["id"] for line in box.audit()] == [rid]
+    audit = box.applier.audit_path.read_bytes()
+    assert box.run() == []
+    assert box.applier.audit_path.read_bytes() == audit
+
+
+def test_reset_after_add_model_keeps_the_row(tmp_path: Path) -> None:
+    box, db = _routing_box_v1(tmp_path)
+    before = _routing_audit(db)
+    box.add_model()
+    (entry,) = box.run()
+    assert (entry.result, entry.previous, entry.new) == ("applied", "v1", "v1")
+    assert _routing_audit(db) == before
+    assert _mix(db)["version"] == 1
+    box.routing("reset", expect=1)
+    (reset,) = box.run()
+    assert reset.result == "applied"
+    assert _mix(db)["version"] is None
+    assert _routing_audit(db)[:-1] == before
+    assert _routing_audit(db)[-1][3] == "reset"
+    assert _routing_models(db) == [("codex", "gpt-custom")]
 
 
 def test_routing_save_and_reset_apply_without_machines_lock_or_restart(tmp_path: Path) -> None:
@@ -1338,6 +1538,20 @@ def test_routing_refuses_wrong_key_sets_and_unknown_ops(
         }
     ]
     assert _routing_audit(db) == []
+
+
+@pytest.mark.parametrize(("omit", "extra"), [
+    ((), {"expect": None}), ((), {"expect": 1}),
+    (("expect", "model"), {}), (("expect", "harness"), {}),
+    (("expect",), {"extra": True}),
+])
+def test_add_model_refuses_wrong_key_sets(tmp_path: Path, omit: tuple, extra: dict) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("add-model", harness="codex", model="gpt-custom", omit=omit, **extra)
+    (entry,) = box.run()
+    assert (entry.result, entry.error) == ("refused", "bad-keys")
+    assert _routing_models(db) == _routing_audit(db) == []
 
 
 def _pool_candidate(harness: str, model: str, effort: str = "high") -> dict[str, str]:
