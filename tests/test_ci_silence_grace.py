@@ -496,6 +496,41 @@ def test_a_completed_restart_reconciles_when_ci_reports(tmp_path: Path) -> None:
     assert board.actions.pull_events == ["close", "reopen"]
 
 
+def test_a_completed_restart_on_an_older_head_does_not_undo_a_later_human_close(
+    tmp_path: Path,
+) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.reopen
+    head_a = pr.head
+
+    def reopen(ticket) -> None:
+        saved(ticket)
+        raise RuntimeError("lost response after reopen")
+
+    board.actions.reopen = reopen
+    board.now[0] += 60
+    board.poll()
+    assert pr.closed is False
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert restart_claim(board) == ("closed", "closing")
+
+    board.actions.reopen = saved
+    pr.push(sha(2), ci="success")
+    board.ready(pr, sha(2))
+    board.now[0] += 600
+    board.poll()
+
+    assert restart_claim(board) == ("reopened", "reopened")
+    pr.head = head_a
+    pr.closed = True
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is True
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
 def test_a_lost_reopen_still_recovers_while_the_pull_stays_closed(tmp_path: Path) -> None:
     board, pr = ready_on_dev(tmp_path, grace=1)
     board.poll()

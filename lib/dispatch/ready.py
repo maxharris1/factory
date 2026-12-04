@@ -41,6 +41,7 @@ from lib.dispatch.helpers import (
     _detail_round_number,
     _has_questions,
     _matching_head,
+    _pull_matches,
     _round_number,
     _scope,
     action_pull_number,
@@ -655,15 +656,13 @@ class ReadyMixin:
             return
         if phase != "closed" and not self._silent_ci_confirmed(ticket, head):
             if phase == "closing":
-                self._retire_unfinished_close(ticket, head)
+                self._retire_unfinished_close(ticket)
             return
         self._restart_ci(ticket, head)
 
-    def _retire_unfinished_close(self, ticket: TrackedTicket, head: str | None = None) -> None:
-        current = ticket.current_head if head is None else head
-        if current is None or ticket.current_head is None or ticket.closed or ticket.merged:
+    def _retire_unfinished_close(self, ticket: TrackedTicket) -> None:
+        if ticket.current_head is None or ticket.closed or ticket.merged:
             return
-        number = action_pull_number(ticket)
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -673,14 +672,14 @@ class ReadyMixin:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchall()
         closing: list[str] = []
-        finished = False
+        finished: list[str] = []
         for row in rows:
             stored, phase = str(row[0]), str(row[1])
             pull = None if row[2] is None else str(row[2])
-            if pull is not None and number is not None and pull != number:
+            if not _pull_matches(pull, ticket):
                 continue
-            if phase == "closed" and _matching_head(stored, current) is not None:
-                finished = True
+            if phase == "closed":
+                finished.append(stored)
             elif phase == "closing":
                 closing.append(stored)
         if not closing and not finished:
@@ -690,9 +689,9 @@ class ReadyMixin:
         for stored in closing:
             with self._connect() as connection:
                 retire_unclosed_restart(connection, ticket, stored)
-        if finished:
+        for stored in finished:
             with self._connect() as connection:
-                record_own_close(connection, ticket, current, "reopened", self.queue.now())
+                record_own_close(connection, ticket, stored, "reopened", self.queue.now())
 
     def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
         reader = self._fresh_reader
