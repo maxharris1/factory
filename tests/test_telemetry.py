@@ -509,12 +509,19 @@ def _session(
     worker_env=False,
     skills=None,
     clock=None,
+    monotonic=None,
+    schedule=None,
     text=True,
 ):
     db = tmp_path / "orch.db"
     messages: list[str] = []
     out = io.BytesIO()
     ticks = iter(range(2000, 100000))
+    timing = {}
+    if monotonic is not None:
+        timing["monotonic"] = monotonic
+    if schedule is not None:
+        timing["schedule"] = schedule
     session = Session(
         connect=connect or (lambda: sqlite3.connect(db)),
         job_id="job-abc",
@@ -530,6 +537,7 @@ def _session(
         worker_env=worker_env,
         skills=skills,
         text=text,
+        **timing,
     )
     return session, db, out, messages
 
@@ -3763,3 +3771,170 @@ def test_replay_same_job_starts_new_sequence_and_drops_old_backup(tmp_path: Path
     session.finish(0)
     assert not (tmp_path / "state" / "stream.jsonl.1").exists()
     assert [(event["seq"], event["text"]) for event in _replay(tmp_path)] == [(1, "new run")]
+
+
+def _stored(db: Path, job_id: str = "job-abc") -> dict | None:
+    try:
+        return _row(db, job_id)
+    except (sqlite3.OperationalError, TypeError):
+        return None
+
+
+def _driven(tmp_path: Path, *, wall: float = 10_000.0, harness: str = "claude", text: bool = True, connect=None):
+    state = {"wall": wall, "mono": 0.0}
+    armed: list[dict] = []
+
+    def schedule(delay: float, fn):
+        slot = {"delay": delay, "fn": fn, "live": True}
+        armed.append(slot)
+
+        def cancel() -> None:
+            slot["live"] = False
+
+        return cancel
+
+    session, db, out, messages = _session(
+        tmp_path,
+        harness=harness,
+        text=text,
+        connect=connect,
+        clock=lambda: state["wall"],
+        monotonic=lambda: state["mono"],
+        schedule=schedule,
+    )
+    return session, db, out, messages, state, armed
+
+
+EVENT_GAP = 2.0
+
+
+def test_event_flush_publishes_activity_plan_subagents_and_attention(tmp_path: Path) -> None:
+    session, db, _, messages, state, armed = _driven(tmp_path)
+    session.consume(io.BytesIO(_stream(_use("plan", "TodoWrite", _todos(("Parse stream", "in_progress"))))))
+    row = _stored(db)
+    assert row is not None and row["finished_at"] is None
+    assert row["live_activity"] == "Doing Parse stream"
+    assert json.loads(row["plan"]) == [{"text": "Parse stream", "status": "in_progress"}]
+    assert armed == []
+
+    state["mono"] = EVENT_GAP
+    session.consume(io.BytesIO(_stream(_use(
+        "agent", "Agent",
+        {"description": "Find the parser", "subagent_type": "Explore", "prompt": "PROMPT-SENTINEL"},
+    ))))
+    row = _stored(db)
+    assert json.loads(row["subagents"])[0]["kind"] == "Explore"
+    assert json.loads(row["subagents"])[0]["description"] == "Find the parser"
+    assert "PROMPT-SENTINEL" not in json.dumps(row)
+    assert armed == []
+
+    state["mono"] = EVENT_GAP + 0.5
+    failures = []
+    for ident in (1, 2, 3):
+        start, done = _attention_events("claude", ident, "echo same", failed=True, output="nope")
+        failures.extend((start, done))
+    session.consume(io.BytesIO(_stream(*failures)))
+    assert json.loads(_stored(db)["attention"])["looping"] is False
+    assert len(armed) == 1 and armed[0]["live"] is True
+    state["mono"] = EVENT_GAP * 2
+    armed[0]["fn"]()
+    assert json.loads(_stored(db)["attention"])["looping"] is True
+    assert _stored(db)["finished_at"] is None
+    assert messages == []
+    session.finish(0)
+
+
+def test_event_flushes_keep_a_two_second_gap_and_silence_publishes_the_newest(tmp_path: Path) -> None:
+    session, db, _, _, state, armed = _driven(tmp_path)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert _stored(db)["events"] == 1
+    assert armed == []
+
+    state["mono"] = 0.4
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "pytest -q"}))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert _stored(db)["events"] == 1
+    assert len(armed) == 1
+    assert armed[0]["delay"] == pytest.approx(EVENT_GAP - 0.4)
+    assert armed[0]["live"] is True
+
+    state["mono"] = 1.0
+    session.consume(io.BytesIO(_stream(_use("plan", "TodoWrite", _todos(("Parse stream", "in_progress"))))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert _stored(db)["events"] == 1
+    assert len(armed) == 1
+
+    state["mono"] = EVENT_GAP
+    armed[0]["fn"]()
+    published = _stored(db)
+    assert published["live_activity"] == "Doing Parse stream"
+    assert published["events"] == 3
+    assert published["finished_at"] is None
+
+    session.consume(io.BytesIO(_stream(
+        {"type": "assistant", "message": {"id": "m-usage", "usage": {"input_tokens": 10, "output_tokens": 1}}},
+    )))
+    assert _stored(db)["events"] == published["events"]
+    assert _stored(db)["live_activity"] == published["live_activity"]
+    assert _stored(db)["updated_at"] == published["updated_at"]
+    assert len(armed) == 1
+    session.finish(0)
+
+
+def test_heartbeat_publishes_stuck_and_a_change_still_inside_the_window(tmp_path: Path) -> None:
+    session, db, _, _, state, armed = _driven(tmp_path, wall=1_000.0)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    assert json.loads(_stored(db)["attention"])["stuck"] is False
+    state["mono"] = 0.5
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert len(armed) == 1 and armed[0]["live"] is True
+    state["wall"] = 1_090.0
+    session.flush()
+    row = _stored(db)
+    assert row["live_activity"] == "Running command"
+    assert json.loads(row["attention"])["quiet_seconds"] == 90
+    assert json.loads(row["attention"])["stuck"] is True
+    assert armed[0]["live"] is False
+    assert row["finished_at"] is None
+    session.finish(0)
+
+
+def test_a_late_event_flush_cannot_replace_the_final_row(tmp_path: Path) -> None:
+    session, db, _, _, state, armed = _driven(tmp_path)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    state["mono"] = 0.5
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
+    assert _stored(db)["live_activity"] == "Reading"
+    assert _stored(db)["finished_at"] is None
+    late = armed[0]["fn"]
+    session.finish(0)
+    final = _stored(db)
+    assert final["exit_code"] == 0 and final["finished_at"] is not None
+    assert final["live_activity"] == "Running command"
+    late()
+    again = _stored(db)
+    assert again["finished_at"] == final["finished_at"]
+    assert again["exit_code"] == final["exit_code"] == 0
+    assert again["exit_reason"] == final["exit_reason"]
+    assert again["updated_at"] == final["updated_at"]
+
+
+def test_event_flush_errors_leave_the_stream_and_the_handoff_intact(tmp_path: Path) -> None:
+    def broken() -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    session, _, out, messages, _, _ = _driven(tmp_path, connect=broken)
+    stream = _stream(
+        _use("read", "Read", {"file_path": "src/main.py"}),
+        "not json, still drained",
+        {"type": "result", "subtype": "success", "result": "Done.\nORCH-HANDOFF: 99\n"},
+    )
+    session.consume(io.BytesIO(stream))
+    session.finish(0)
+    assert out.getvalue() == b"not json, still drained\nORCH-HANDOFF: 99\n"
+    assert (tmp_path / "state" / "events.jsonl").read_bytes() == stream
+    assert len(messages) == 1
+    assert messages[0].startswith("telemetry: summary not written")
+    assert "database is locked" in messages[0]

@@ -55,12 +55,15 @@ stdout on a pipe and hands the pipe to a `Session` here:
   remote paths, are omitted. `ORCH_TELEMETRY=counters` keeps the r10
   behaviour: the live run is never read and these five columns stay NULL.
 * `Session.flush` writes the summary to the `job_telemetry` table in
-  orch.db; `orch job run` calls it right after each job heartbeat (every
-  ~15 seconds), and `Session.finish` writes it once more when the harness
-  exits, with the exit status and reason. So a job's telemetry row is
-  rewritten with each heartbeat and `job_telemetry.updated_at` moves with
+  orch.db. `orch job run` calls it right after each job heartbeat (every
+  ~15 seconds), so on that path `job_telemetry.updated_at` moves with
   `jobs.last_activity_at` (`last_seen` reads it, for the stale and health
-  checks of #91 and #92).
+  checks of #91 and #92). A change to live activity, the plan, sub-agents
+  or attention also writes, at most once every two seconds, and a change
+  that arrived during that window is written when the window ends even if
+  the stream goes quiet. `Session.finish` writes once more when the harness
+  exits, with the exit status and reason, and a delayed live write cannot
+  replace that final row.
 * Subscription usage readings (lib/usage_readings.py, #151): the 5-hour
   and 7-day used fraction and reset time only. Claude's come from the
   `get_usage` probe at the job's start (lib/usage_probe.py, `add_usage`)
@@ -180,6 +183,7 @@ MAX_TOOL_TYPES = 40
 LABEL_LIMIT = 40
 TASK_TEXT_LIMIT = 120
 ACTIVITY_LIMIT = 100
+EVENT_FLUSH_SECONDS = 2.0
 PLAN_ITEMS = 12
 SUBAGENTS = 8
 MAX_TRACKED = 200
@@ -198,6 +202,8 @@ COUNTERS_ONLY = "counters"
 Log = Callable[[str], None]
 Connect = Callable[[], sqlite3.Connection]
 Guard = Callable[[sqlite3.Connection], None]
+Cancel = Callable[[], None]
+Schedule = Callable[[float, Callable[[], None]], Cancel]
 
 STREAM_COLUMNS = ("live_activity", "attention", "replay_dir")
 COLUMNS = (
@@ -3034,18 +3040,7 @@ class Summary:
             tokens_out=tokens_out,
             tokens_cache_write=tokens_cache_write,
         )
-        live = dict.fromkeys(LIVE_RUN_COLUMNS) if self.live is None else self.live.row(self.scrub)
-        activity = live["current_task"] or (self._activity[1] if self._activity is not None else None)
-        if activity:
-            traversal = re.search(r"\S*(?<![\w.])\.\.[/\\]\S*", activity)
-            if traversal:
-                activity = activity[:traversal.start()] + "[path]"
-            line = "".join(char if char.isprintable() else " " for char in activity)
-            activity = _clip(" ".join(line.split()), ACTIVITY_LIMIT) or None
-        last = self.last_event_at if self.last_event_at is not None else started_at
-        quiet = None
-        if now is not None and last is not None and math.isfinite(now - last):
-            quiet = _int(now - last)
+        live, activity, attention = self._published(now=now, started_at=started_at, finished=finished)
         return {
             "events": _int(self.events),
             "turns": _int(self.turns),
@@ -3067,14 +3062,37 @@ class Summary:
             "skill_reads": None if self.skills is None else self.skills.row(),
             **dict.fromkeys(STREAM_COLUMNS),
             "live_activity": activity,
-            "attention": json.dumps({
-                "quiet_seconds": quiet,
-                "stuck": not finished and quiet is not None and quiet >= 90,
-                "looping": self._failure_streak >= 3,
-                "tests_failing": self._tests_failing,
-            }),
+            "attention": attention,
             **live,
         }
+
+    def published_live(self, *, now: float, started_at: float | None) -> tuple:
+        """The four values an event flush publishes: activity, plan, sub-agents, attention."""
+        live, activity, attention = self._published(now=now, started_at=started_at, finished=False)
+        return (activity, live["plan"], live["subagents"], attention)
+
+    def _published(
+        self, *, now: float | None, started_at: float | None, finished: bool
+    ) -> tuple[dict, str | None, str]:
+        live = dict.fromkeys(LIVE_RUN_COLUMNS) if self.live is None else self.live.row(self.scrub)
+        activity = live["current_task"] or (self._activity[1] if self._activity is not None else None)
+        if activity:
+            traversal = re.search(r"\S*(?<![\w.])\.\.[/\\]\S*", activity)
+            if traversal:
+                activity = activity[:traversal.start()] + "[path]"
+            line = "".join(char if char.isprintable() else " " for char in activity)
+            activity = _clip(" ".join(line.split()), ACTIVITY_LIMIT) or None
+        last = self.last_event_at if self.last_event_at is not None else started_at
+        quiet = None
+        if now is not None and last is not None and math.isfinite(now - last):
+            quiet = _int(now - last)
+        attention = json.dumps({
+            "quiet_seconds": quiet,
+            "stuck": not finished and quiet is not None and quiet >= 90,
+            "looping": self._failure_streak >= 3,
+            "tests_failing": self._tests_failing,
+        })
+        return live, activity, attention
 
 
 def exit_reason(code: int | None, cli_reason: str | None) -> str:
@@ -3116,6 +3134,13 @@ def final_message(event: dict) -> str | None:
 # --- the session: one run's tee, summary and table row ------------------------------
 
 
+def _arm_timer(delay: float, callback: Callable[[], None]) -> Cancel:
+    timer = threading.Timer(delay, callback)
+    timer.daemon = True
+    timer.start()
+    return timer.cancel
+
+
 class Session:
     def __init__(
         self,
@@ -3132,6 +3157,7 @@ class Session:
         stdout: IO[bytes] | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        schedule: Schedule | None = None,
         worker_env: bool = False,
         device: str = DEFAULT_ORCH_HOST,
         account: str | None = None,
@@ -3159,6 +3185,9 @@ class Session:
         self.stdout = stdout
         self.clock = clock
         self.monotonic = monotonic
+        self._schedule = _arm_timer if schedule is None else schedule
+        self._last_event_flush_at: float | None = None
+        self._cancel_event_flush: Cancel | None = None
         self.replay = None
         if text and raw_log is not None:
             replay_log = EventLog(raw_log.path.with_name(REPLAY_LOG_NAME),
@@ -3168,7 +3197,7 @@ class Session:
         self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
         self.started_at = clock()
         self._started = monotonic()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._finished = False
         self._slot_hours_lost: float | None = None
         self._warned: set[str] = set()
@@ -3247,20 +3276,28 @@ class Session:
                         self.replay.invalidate_pending()
                 self._passthrough(chunk)
                 continue
+            now = self.clock()
+            changed = False
             with self._lock:
                 try:
-                    self.summary.feed(event, self.clock())
+                    before = self.summary.published_live(now=now, started_at=self.started_at)
+                    self.summary.feed(event, now)
+                    changed = self.summary.published_live(now=now, started_at=self.started_at) != before
                 except Exception as exc:  # a malformed event never stops the tee
                     if self.replay is not None:
                         self.replay.invalidate_pending()
                     self._warn("parse", f"telemetry: skipped an event ({type(exc).__name__})")
+            immediate = False
             if self._limit is None:
                 self._limit = lane_limit.detect(self.harness, event, self.clock())
-                if self._limit is not None:
-                    self.flush()
+                immediate = self._limit is not None
             if not self._signout and account_doctor.detect_signout(self.harness, event):
                 self._signout = True
+                immediate = True
+            if immediate:
                 self.flush()
+            elif changed:
+                self._coalesce_live_flush(now)
             if self.harness == "claude":
                 self.add_usage(parse_rate_limit_event(event, self.clock()))
             try:
@@ -3286,10 +3323,17 @@ class Session:
             self.scrub.learn(environ)
 
     def flush(self) -> None:
-        """Write the summary so far (orch job run calls this after each heartbeat)."""
-        if self._finished:
-            return
-        self._write(None, finished=False)
+        """Write the summary so far.
+
+        Heartbeats, usage limits and sign-outs call this and publish
+        immediately. A live change still inside the two-second window is
+        published here too. A finished session keeps its final row.
+        """
+        with self._lock:
+            if self._finished:
+                return
+            self._disarm_event_flush()
+            self._write(None, finished=False)
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""
@@ -3297,21 +3341,24 @@ class Session:
 
     def finish(self, code: int | None) -> None:
         """Write the final summary with the exit status. Never raises."""
-        if self._finished:
-            return
-        self._finished = True
-        try:
-            self._flush_replay()
-            self._write(code, finished=True)
-        finally:
-            if self.raw_log is not None:
-                self.raw_log.close()
-            if self.replay is not None:
-                self.replay.log.close()
-
-    def row(self, code: int | None, *, finished: bool) -> dict[str, Any]:
         with self._lock:
-            now = self.clock()
+            if self._finished:
+                return
+            self._finished = True
+            self._disarm_event_flush()
+            try:
+                self._flush_replay()
+                self._write(code, finished=True)
+            finally:
+                if self.raw_log is not None:
+                    self.raw_log.close()
+                if self.replay is not None:
+                    self.replay.log.close()
+
+    def row(self, code: int | None, *, finished: bool, now: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            if now is None:
+                now = self.clock()
             data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
             cli_reason = self.summary.cli_reason
             data["replay_dir"] = (
@@ -3341,10 +3388,10 @@ class Session:
         )
         return data
 
-    def _write(self, code: int | None, *, finished: bool) -> None:
+    def _write(self, code: int | None, *, finished: bool, now: float | None = None) -> None:
         try:
             self._read_rollout()
-            data = self.row(code, finished=finished)
+            data = self.row(code, finished=finished, now=now)
             with self._lock:
                 buckets = [
                     (account, self._own_login[account], list(windows.values()))
@@ -3380,6 +3427,37 @@ class Session:
                 self._warn("model", f"exposure: model {model} from the harness's report (was {was})")
         except Exception as exc:  # telemetry never stops the heartbeat or the job's cleanup
             self._warn("write", f"telemetry: summary not written ({type(exc).__name__}: {exc})")
+
+    def _disarm_event_flush(self) -> None:
+        cancel = self._cancel_event_flush
+        self._cancel_event_flush = None
+        if cancel is not None:
+            cancel()
+
+    def _coalesce_live_flush(self, now: float) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            mono = self.monotonic()
+            last = self._last_event_flush_at
+            if last is None or mono - last >= EVENT_FLUSH_SECONDS:
+                self._last_event_flush_at = mono
+                self._disarm_event_flush()
+                self._write(None, finished=False, now=now)
+                return
+            if self._cancel_event_flush is not None:
+                return
+            delay = EVENT_FLUSH_SECONDS - (mono - last)
+
+            def fire() -> None:
+                with self._lock:
+                    self._cancel_event_flush = None
+                    if self._finished:
+                        return
+                    self._last_event_flush_at = self.monotonic()
+                    self._write(None, finished=False)
+
+            self._cancel_event_flush = self._schedule(delay, fire)
 
     def _record_limit(self, connection: sqlite3.Connection) -> None:
         if self._limit is None or self._limit_recorded:
