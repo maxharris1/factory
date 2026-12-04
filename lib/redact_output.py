@@ -41,8 +41,9 @@ def _scrub_credential_blocks(lines: list[str]) -> list[str]:
         line = lines[at]
         indent = _indent(line)
         end = at + 1
-        while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > indent):
-            end += 1
+        if line.strip():
+            while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > indent):
+                end += 1
         while end > at + 1 and not lines[end - 1].strip():
             end -= 1
         if end > at + 1 and _CREDENTIAL_WORD.search(line):
