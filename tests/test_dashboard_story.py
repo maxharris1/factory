@@ -241,9 +241,9 @@ AUDIT = {"id": "stop-request", "target": "job", "field": "stop", "device": None}
 
 def _stop_fixture(tmp_path: Path, kind: str = "running") -> dict:
     snapshot = _fixture(tmp_path)
-    # The queued fixture also has a scripted job for the same ticket.
-    snapshot["queued"] = [r for r in snapshot["queued"] if r["action"] != "clarify"]
-    row = next(r for r in snapshot[kind] if r.get("record") == TRACKED[kind])
+    action = "build" if kind == "queued" else "review"
+    row = next(r for r in snapshot[kind] if r.get("record") == TRACKED[kind] and r["action"] == action)
+    snapshot[kind] = [row]
     row.update(job=JOB_PARTS[0][:8], job_parts=JOB_PARTS, stoppable=True)
     return snapshot
 
@@ -277,8 +277,7 @@ def test_stop_can_be_cancelled_after_a_poll_without_posting(tmp_path: Path) -> N
 def test_stop_follows_a_parked_ticket_through_slot_release_and_replacement(tmp_path: Path, kind: str) -> None:
     snapshot = _stop_fixture(tmp_path, kind)
     address = TRACKED[kind]
-    other_rows = [row for row in snapshot[kind] if row.get("record") != address]
-    live = next(row for row in snapshot[kind] if row.get("record") == address)
+    live, = snapshot[kind]
     ticket = next(t for t in snapshot["tickets"] if t["record"] == address)
     parked = {**ticket, "wait": {"detail": "stopped-by-approver"}, "job_stopping": kind == "running"}
     applied = {**AUDIT, "result": "applied", "previous": kind, "new": "cancelled", "error": None}
@@ -286,7 +285,7 @@ def test_stop_follows_a_parked_ticket_through_slot_release_and_replacement(tmp_p
     actions = [STOP, CONFIRM, SETTLE, READ, ["poll", {"settings": {"results": [
         {**applied, "id": "other"}, {**applied, "target": "restart"}]}}], READ,
         ["poll", {"settings": {"results": [applied]}}], READ,
-        ["poll", {kind: other_rows, "tickets": [parked]}], READ,
+        ["poll", {kind: [], "tickets": [parked]}], READ,
         ["poll", {"tickets": [{**parked, "job_stopping": False}]}], READ,
         ["poll", {"settings": {"results": []}}], READ, ["poll", {"tickets": [ticket]}], READ,
         ["poll", {kind: [newer]}], READ]

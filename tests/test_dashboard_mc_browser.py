@@ -31,7 +31,7 @@ from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
-from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
+from tests.test_dashboard_story import RUNNING, _fixture, _query, _stop_fixture, _with_ci
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -1002,6 +1002,30 @@ def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
     assert [name for name, _ in seen["panels"]] == ["story", "checks", "next", "liverun", "journey"], seen
     assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
     assert seen["tabs"] is True
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_story_stop_confirmation_fits_viewport(tmp_path: Path, width: int) -> None:
+    snapshot = _stop_fixture(tmp_path)
+    with _chrome(tmp_path, width=width, snapshot=snapshot, handler=_accounts_handler()) as (chrome, site):
+        _open_story(chrome, site)
+        buttons = "[...document.querySelectorAll('#storyview .jd-hero button')]"
+        stop = f"{buttons}.find(b => b.textContent === 'Stop this job')"
+        chrome.wait_for(f"!!{stop}", "the signed-in stop control")
+        chrome.run(f"{stop}.click()")
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+        confirm, cancel = chrome.run(f"""(() => {{
+          const controls = {buttons}.filter(b => /^(Confirm|Cancel)\\b/.test(b.textContent));
+          controls[0].scrollIntoView({{block: 'center'}});
+          return controls.map(b => {{
+            const r = b.getBoundingClientRect();
+            return {{left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                    clickable: b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))}};
+          }});
+        }})()""")
+        assert confirm["clickable"] and cancel["clickable"]
+        assert (min(confirm["right"], cancel["right"]) <= max(confirm["left"], cancel["left"]) or
+                min(confirm["bottom"], cancel["bottom"]) <= max(confirm["top"], cancel["top"]))
 
 
 def _story_frames(chrome: _Chrome) -> dict:
