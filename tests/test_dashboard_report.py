@@ -25,6 +25,44 @@ from tests.test_dashboard_mc_shell import seeded as mc_seeded
 from tests.test_dashboard_static import _serve
 from tests.test_dashboard_tickets2 import _css_selectors
 
+_LOCATION_NEEDLE = "global.location = {hash, reload:"
+
+
+def _with_window_history(harness: str) -> str:
+    assert _LOCATION_NEEDLE in harness
+    replaced = "const replaced = [];\n"
+    assert replaced + _LOCATION_NEEDLE in harness
+    stub = (
+        "global.history = {replaceState: (state, title, url) => {\n"
+        "  replaced.push(String(url));\n"
+        "  const text = String(url);\n"
+        "  const mark = text.indexOf('#');\n"
+        "  location.hash = mark < 0 ? '' : text.slice(mark);\n"
+        "  location.pathname = '/report.html';\n"
+        "  location.search = '';\n"
+        "}};\n"
+    )
+    harness = harness.replace(replaced + _LOCATION_NEEDLE, replaced + stub + _LOCATION_NEEDLE, 1)
+    statement = (
+        "global.location = {hash, reload: () => { console.log('RELOAD'); }, "
+        "replace: (url) => { replaced.push(url); }};\n"
+    )
+    assert statement in harness
+    harness = harness.replace(
+        statement,
+        statement + "location.pathname = '/report.html';\nlocation.search = '';\n",
+        1,
+    )
+    emitted = "evals: evalsFetches, replaced,"
+    assert emitted in harness
+    harness = harness.replace(emitted, "evals: evalsFetches, replaced, hash: location.hash,", 1)
+    assert _LOCATION_NEEDLE in harness
+    return harness
+
+
+POLL_HARNESS = _with_window_history(POLL_HARNESS)
+POLLING = _with_window_history(POLLING)
+
 seeded = mc_seeded
 empty = mc_empty
 
@@ -487,6 +525,53 @@ def test_a_pressed_window_redraws_and_survives_a_poll(tmp_path: Path, five: dict
     assert out["html"]["mc-rp-digest"] == _digest_html(server)
     assert out["html"]["mc-rp-scorecard"] == _scorecard_html(server)
     assert out["html"]["mc-rp-measures"] == _measures_html(server)
+
+
+def _run_report(tmp_path: Path, snapshot: dict, actions: list, fragment: str = "") -> dict:
+    return run_harness(
+        tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "report", IDS, actions,
+        fragment, evals=_served(snapshot[EVALS], snapshot["generated_at_epoch"]),
+    )
+
+
+@needs_node
+@pytest.mark.parametrize("fragment", ["#window=four_weeks", "#window=all", "#window=week"])
+def test_the_window_hash_selects_a_known_window_on_load(tmp_path: Path, full: dict, fragment: str) -> None:
+    key = fragment.removeprefix("#window=")
+    out = _run_report(tmp_path, full, [], fragment)
+    assert f'data-window="{key}" aria-pressed="true"' in out["html"]["mc-rp-windows"]
+    assert out["replaced"] == []
+
+
+@needs_node
+@pytest.mark.parametrize(
+    "fragment",
+    ["", "#window=nope", "#window=", "#window=FOUR_WEEKS", "#window=four_weeks&x=1"],
+)
+def test_an_unknown_window_hash_stays_on_week(tmp_path: Path, full: dict, fragment: str) -> None:
+    out = _run_report(tmp_path, full, [], fragment)
+    assert 'data-window="week" aria-pressed="true"' in out["html"]["mc-rp-windows"]
+    assert out["replaced"] == []
+
+
+@needs_node
+def test_a_window_click_writes_the_hash_and_week_clears_it(tmp_path: Path, full: dict) -> None:
+    out = _run_report(tmp_path, full, [
+        ["press", ["data-window", "four_weeks"]],
+        ["snap", ["mc-rp-windows"]],
+        ["press", ["data-window", "all"]],
+        ["snap", ["mc-rp-windows"]],
+        ["press", ["data-window", "week"]],
+    ])
+    assert out["replaced"] == [
+        "/report.html#window=four_weeks",
+        "/report.html#window=all",
+        "/report.html",
+    ]
+    assert 'data-window="four_weeks" aria-pressed="true"' in out["steps"][0]["snap"]["mc-rp-windows"]
+    assert 'data-window="all" aria-pressed="true"' in out["steps"][1]["snap"]["mc-rp-windows"]
+    assert out["hash"] == ""
+    assert 'data-window="week" aria-pressed="true"' in out["html"]["mc-rp-windows"]
 
 
 WEEKLY = {"cap-rate": 0.2, "failed-jobs": 92, "stuck-jobs": 0, "poll-errors": 714, "wasted-wakes": 14}
