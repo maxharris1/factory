@@ -13,6 +13,7 @@ import pytest
 
 from lib import harness_report, routing_settings
 from lib.role_router import (
+    ROLE_SLOTS,
     BuildShare,
     Candidate,
     ReviewShare,
@@ -21,6 +22,7 @@ from lib.role_router import (
     central_pool,
     central_routing,
     defaults_table,
+    role_matrix,
 )
 from lib.routing_settings import (
     ACTIONS,
@@ -1229,16 +1231,17 @@ def test_extended_refusals_are_fixed_and_leave_the_previous_mix_live(tmp_path, f
     assert MARK not in repr(rows)
 
 
-def test_cross_family_check_includes_typed_file_builds_and_enabled_reviewers():
+def test_cross_family_check_uses_typed_file_builds_until_a_build_pool_is_saved():
     config = replace(SHIPPED, roles={**SHIPPED.roles, "build:bug": (Candidate("cursor", "claude-opus-5-5"),)})
     shares = {"cursor": _block(build=100), "claude": _block(build=0, review=100)}
-    pools = {"build": [_candidate("cursor", "gpt-new")]}
-    parse_override({"shares": shares, "pools": pools}, SHIPPED)
+    parse_override(shares, SHIPPED)
     with pytest.raises(OverrideRefused, match="^no-cross-family-reviewer$"):
-        parse_override({"shares": shares, "pools": pools}, config)
+        parse_override(shares, config)
+    pools = {"build": [_candidate("cursor", "gpt-new"), _candidate("claude", "claude-opus-5-5")]}
+    parse_override({"shares": shares, "pools": pools}, config)
     reviewers = [_candidate("claude", "claude-opus-5-5"), _candidate()]
     shares["codex"] = _block(review=0)
-    parse_override({"shares": shares, "pools": {**pools, "review": reviewers}}, config)
+    parse_override({"shares": shares, "pools": {"review": reviewers}}, config)
 
 
 def test_catalog_persists_custom_choices_independently_of_the_mix(tmp_path):
@@ -1305,3 +1308,34 @@ def test_an_unnamed_pool_round_trips_and_remains_editable(tmp_path):
         assert routing_settings.live_override(conn).pools["orchestrate"] == tuple(Candidate(**c) for c in PLAN)
     assert _save(db, "shares-only", OTHER, expect=1).new == 2
     assert json.loads(_audit(db)[-1][-1]) == {**value, "shares": OTHER}
+
+
+def test_reset_restores_the_file_pools_and_matrix_for_every_role(tmp_path):
+    db = tmp_path / "orch.db"
+    baseline = {role: central_pool(SHIPPED, role) for role in ROLE_SLOTS}
+    baseline_matrix = role_matrix()["roles"]
+
+    def current_matrix(conn):
+        saved = routing_settings.live_override(conn)
+        return role_matrix(apply_pools=saved.apply_pools if saved else None)["roles"]
+
+    pools = {
+        role: [_candidate("codex", f"gpt-{role}", "xhigh")]
+        for role in ("build", "plan", "orchestrate", "qa")
+    }
+    pools["review"] = [_candidate("claude", "claude-review", "max")]
+    shares = {"codex": _block(build=100), "claude": _block(review=100)}
+    assert _save(db, "all-roles", {"shares": shares, "pools": pools}, expect=None).result == "applied"
+    with closing(sqlite3.connect(db)) as conn:
+        active, table = routing_settings.live_routing(conn, SHIPPED)
+        assert table.version == 1
+        for role in ROLE_SLOTS:
+            edited = "build" if role.startswith("build:") else role
+            expected = tuple(Candidate(**c) for c in pools[edited]) if edited in pools else baseline[role]
+            assert central_pool(active, role) == expected
+        assert current_matrix(conn) != baseline_matrix
+        assert _reset(db, "reset", expect=1).result == "applied"
+        reset, table = routing_settings.live_routing(conn, SHIPPED)
+        assert {role: central_pool(reset, role) for role in ROLE_SLOTS} == baseline
+        assert table == defaults_table(SHIPPED)
+        assert current_matrix(conn) == baseline_matrix

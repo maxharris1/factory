@@ -147,15 +147,7 @@ class SavedMix:
     name: str | None
 
     def apply_pools(self, config: RoutingConfig) -> RoutingConfig:
-        if not self.pools:
-            return config
-        active_tier = config.budget_overrides.get(config.budget, {})
-        tier = {role: self.pools.get(role, entry) for role, entry in active_tier.items()}
-        return replace(
-            config,
-            roles={**config.roles, **self.pools},
-            budget_overrides={**config.budget_overrides, config.budget: tier},
-        )
+        return replace(config, saved_pools=self.pools) if self.pools else config
 
     def with_seats(self, seats: Mapping[DrawRole, frozenset[str]]) -> Override:
         on = _on(self.settings)
@@ -362,19 +354,25 @@ def live_override(connection: sqlite3.Connection) -> SavedMix | None:
     return None if live is None else live[1]
 
 
-def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTable:
+def live_routing(connection: sqlite3.Connection, config: RoutingConfig) -> tuple[RoutingConfig, ShareTable]:
+    """Read the candidate pools and share table from one applied audit entry."""
     try:
         live = _live(connection)
     except sqlite3.Error:
-        return defaults_table(config)
-    return _table(live, config)
+        live = None
+    return _effective_routing(live, config)
 
 
-def _table(live: Live, config: RoutingConfig) -> ShareTable:
+def _effective_routing(live: Live, config: RoutingConfig) -> tuple[RoutingConfig, ShareTable]:
     if live is None:
-        return defaults_table(config)
+        return config, defaults_table(config)
     version, saved = live
-    return saved.with_seats(_seats(saved.apply_pools(config))).table(version=version)
+    config = saved.apply_pools(config)
+    return config, saved.with_seats(_seats(config)).table(version=version)
+
+
+def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTable:
+    return live_routing(connection, config)[1]
 
 
 def _omit_if_long(value: object) -> str:
@@ -413,9 +411,7 @@ def _flag(settings: Mapping[str, HarnessSetting] | None, harness: str, seat: Sea
 
 
 def _rows(live: Live, config: RoutingConfig) -> list[dict]:
-    table = _table(live, config)
-    if live is not None:
-        config = live[1].apply_pools(config)
+    config, table = _effective_routing(live, config)
     seats = {row.harness: row for row in editable_harnesses(config)}
     settings = None if live is None else live[1].settings
     entries = {role: {e.harness: e for e in getattr(table, role)} for role in ROLES}

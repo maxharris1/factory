@@ -114,6 +114,7 @@ class RoutingConfig:
     roles: Mapping[str, SlotEntry]
     budget_overrides: Mapping[str, Mapping[str, SlotEntry]] = MappingProxyType({})
     shares: Mapping[str, HarnessShares] = MappingProxyType({})
+    saved_pools: Mapping[str, tuple[Candidate, ...]] = MappingProxyType({})
 
     def share(self, harness: str, role: Literal["build", "review"]) -> float:
         shares = self.shares.get(harness)
@@ -359,7 +360,10 @@ def _central_entry(
     routing: RoutingConfig,
     role: str,
     budget: str,
-) -> tuple[SlotEntry | None, Literal["budget_overrides", "roles"]]:
+) -> tuple[SlotEntry | None, Literal["overlay", "budget_overrides", "roles"]]:
+    saved = _slot_lookup(routing.saved_pools, role)
+    if saved is not None:
+        return saved, "overlay"
     tier_entry = _slot_lookup(routing.budget_overrides.get(budget, {}), role)
     if tier_entry is not None:
         return tier_entry, "budget_overrides"
@@ -750,7 +754,7 @@ def resolve_slot(
 
     Precedence:
     1. Per-repo `factory.md` `routing.slots` override (unless `"inherit"`).
-    2. Central `config/routing.yml` (`budget_overrides[budget]` then `roles`, unless `"inherit"`).
+    2. Saved role pool, then `config/routing.yml` (`budget_overrides[budget]` then `roles`, unless `"inherit"`).
     3. Legacy `factory.md` `builder:` / `reviewer:` fallback.
 
     For `role == "review"` with `built_by` provided, mechanically filters out
