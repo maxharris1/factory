@@ -26,11 +26,11 @@ start_probe() {
 send() { printf '%s\n' "$1" >&3; }
 ```
 
-Watch `$io/out` from a second terminal and use `send '<json>'` at the indicated events. After the terminal result, close stdin with `exec 3>&-` and collect the exit status with `wait "$pid"`. Create fresh session storage once per experiment and keep it through resume.
+Watch `$io/out` from a second terminal and use `send '<json>'` at the indicated events. After the last expected terminal result for that process, close stdin with `exec 3>&-` and collect the exit status with `wait "$pid"`. Create fresh session storage once per experiment and keep it through resume.
 
 ## Claude Code
 
-A second stdin message during generation queued a **new turn**. The interrupt control ended the current turn and kept the process alive for another message.
+A second stdin message during generation queued a **new turn**. Claude kept reading stdin after it acknowledged the interrupt. The driver sent the next message after the receipt and before the aborted turn's terminal result.
 
 The driver kept stdin open, wrote one UTF-8 JSON object and newline per input, and flushed each write. Partial events supplied the trigger for the next write. It closed stdin only after the expected result. These flags disabled tools and exposed user replays and content deltas.
 
@@ -47,7 +47,7 @@ start_probe "${cli[@]}"
 The local service accepts the literal placeholder above. With the hosted default, `claude auth status --json` reported `loggedIn:false`. The print process emitted init, then `assistant.error:"authentication_failed"` and an error result with `subtype:"success"`, `is_error:true` and `terminal_reason:"api_error"`. It exited 1. The queue, interrupt-with-follow-up, and first resume runs each exited 0 after EOF.
 
 1. **Second input, PID 4727.** After the first text delta (`I`), the driver sent `MAPLE-2967`. Result 0 finished the count and ended with `CEDAR-DONE`. A second init reused the session ID. Result 1 contained only `MAPLE-2967`. Both results had `queued_turn_count:0`. Their indices and text establish which turn acted on the instruction.
-2. **Interrupt, PID 8586.** After the first text delta (`1`), the driver sent the interrupt. One more delta (a comma) arrived before the receipt. The driver saw the process alive and sent a follow-up on the same pipe. Result 0 reported `terminal_reason:"aborted_streaming"` after partial text `1,`. Result 1 completed with `FOLLOWUP-2967`. An adapter can wait for that terminal result to distinguish an aborted turn from a receipt or a pause.
+2. **Interrupt, PID 8586.** After the first text delta (`1`), the driver sent the interrupt. One more delta (a comma) arrived before the matching successful `control_response`. With the process still alive, the driver wrote the follow-up on the same pipe before result 0. Result 0 reported `terminal_reason:"aborted_streaming"` after partial text `1,`. Result 1 completed with `FOLLOWUP-2967`. The receipt confirms the interrupt request was accepted. Result 0 confirms the aborted turn ended.
 3. **Fresh process, PID 8798.** After PID 4727 exited, the driver launched `"${cli[@]}" --resume 7dfcccab-9220-4ab6-a002-90b1ade10778` in the same working and config directories. It took the ID from the first `type:"system",subtype:"init"` record. The new init repeated the ID. The fresh process returned `CEDAR-2967` to a question containing neither marker.
 
 **Stop and relaunch during a turn.** In a separate session (`c45678ce-212b-4f85-82cb-f199daf35eb2`), PID 23860 completed the seed turn with `SAVED`. It received a second marker, started counting, acknowledged an interrupt at a text delta, and emitted result 1 with `aborted_streaming`. Closing stdin at that point yielded exit **1**. PID 24732 resumed that ID and returned both codes to a blind prompt (exit **0**). This recovered both user inputs. The blind response was `SEED-cff85e29\nPART-984ca411`, in the order requested. Recall of partial assistant output remains open.
@@ -271,7 +271,7 @@ Record the last event, the exit statuses in `"$out"/*.exit`, and the recall flag
 
 | Harness | Steering path | Evidence and gotchas | Open risk |
 | --- | --- | --- | --- |
-| Claude Code | Interrupt, wait for the terminal result, then send the new user frame on the same stdin. For a process boundary, close stdin and use `--resume SESSION_ID`. | Plain input queued. The interrupt aborted result 0, and result 1 answered the follow-up. A separate stop-and-resume recovered both user markers despite exit 1 after the abort. | Hosted parity and recovery of partial assistant output. |
+| Claude Code | On a text delta, send a `control_request` (`interrupt`). Wait for the matching `control_response` (`success`), then write the new `user` frame to the same stdin. PID 8586 then emitted `result_index:0` (`aborted_streaming`) and `result_index:1` (`completed`). For a fresh process, wait for the aborted result, close stdin, and relaunch with `--resume SESSION_ID`. | Without an interrupt, Claude queued the new input for the next turn. A separate stop-and-resume recovered both user markers despite exit 1 after the abort. | Hosted parity and recovery of partial assistant output. |
 | Codex | Native app-server `turn/steer` with `expectedTurnId`; use `turn/interrupt` to cancel. | One active turn returned the changed marker and completed. A fresh interrupted turn reached `interrupted`. Explicit-ID exec resume recalled the earlier code. An early interrupt raced startup. | Hosted output and recall after authentication. |
 | Cursor Agent | Pending. Test graceful stop and explicit-ID `--resume`. | The installed writer exposes `session_id`; bare `resume` selects the latest chat. | `cursor-bot` needs to observe init, blind recall and what survives Ctrl-C. |
 | agy | Pending. Test concurrent ACP prompts and explicit-ID `--conversation` recovery. | Print advertises a turn per line. ACP advertises resume, and its changelog describes live steering. | `gemini-bot` needs to verify both the active-turn effect and interrupted-session recall. |
