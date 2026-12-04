@@ -685,13 +685,15 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     status = evidence_status(evidence_dir, bucket_deleted_at)
     if status != "present":
         return QaPage(status_page(run_id, PRUNED if status == "pruned" else NO_EVIDENCE))
-    real_root = os.path.realpath(evidence_root)
+    root = os.fspath(evidence_root)
+    if not os.path.isabs(root) or os.path.normpath(root) != root:
+        return QaUnavailable("root")
     try:
-        root_fd = _open_root(real_root)
+        root_fd = _open_root(root)
     except OSError:
         return QaUnavailable("root")
     stack.callback(os.close, root_fd)
-    run_fd = _open_run(root_fd, _resolve(run_id, evidence_dir, real_root))
+    run_fd = _open_run(root_fd, _resolve(run_id, evidence_dir, root))
     if run_fd is not None:
         stack.callback(os.close, run_fd)
     if not lane_parts:

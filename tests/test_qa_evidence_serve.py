@@ -204,6 +204,42 @@ def test_root_unavailable(tmp_path: Path, db: sqlite3.Connection, present: Path)
         assert result == QaUnavailable("root")
 
 
+def _linked_root(tmp_path: Path, root: Path) -> Path:
+    (tmp_path / "root-link").symlink_to(root, target_is_directory=True)
+    return tmp_path / "root-link"
+
+
+def _under_linked_parent(tmp_path: Path, root: Path) -> Path:
+    (tmp_path / "parent-link").symlink_to(root.parent, target_is_directory=True)
+    return tmp_path / "parent-link" / root.name
+
+
+_UNSAFE_ROOTS = {
+    "linked": _linked_root,
+    "under a linked parent": _under_linked_parent,
+    "with dot dot": lambda tmp_path, root: root / ".." / root.name,
+    "relative": lambda tmp_path, root: Path(os.path.relpath(root)),
+}
+
+
+@pytest.mark.parametrize("parts", [(), SHOT])
+@pytest.mark.parametrize("configured", _UNSAFE_ROOTS.values(), ids=_UNSAFE_ROOTS)
+def test_configured_root_is_opened_without_following_links(
+    tmp_path: Path,
+    db: sqlite3.Connection,
+    root: Path,
+    present: Path,
+    configured: Callable[[Path, Path], Path],
+    parts: tuple[str, ...],
+) -> None:
+    evidence_root = configured(tmp_path, root)
+
+    with opened_paths() as paths, serve_qa(_db_path(db), evidence_root, RUN, parts) as result:
+        assert result == QaUnavailable("root")
+
+    assert not [path for path in paths if _touches_evidence(path, root)]
+
+
 def test_lookup_is_read_only(db: sqlite3.Connection, root: Path, present: Path) -> None:
     db_path = _db_path(db)
     before = (db_path.read_bytes(), db_path.stat().st_mtime_ns)
