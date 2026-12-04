@@ -2622,8 +2622,9 @@ class Summary:
             if ident not in self._messages and not self._totals:
                 self.turns += 1
             usage = message.get("usage")
-            if isinstance(usage, dict) and not self._totals:
-                self._record_usage(self._messages, ident, self._claude_usage(usage))
+            parsed = self._usage_with_cache_write(usage) if isinstance(usage, dict) and not self._totals else None
+            if parsed is not None:
+                self._record_usage(self._messages, ident, parsed[0])
             else:
                 self._messages.setdefault(ident, (0, 0, 0))
             if self.replay is not None:
@@ -2645,15 +2646,39 @@ class Summary:
                 if self.live is not None:
                     self.live.tool_result(call_id, error, output, now)
 
-    @staticmethod
-    def _claude_usage(usage: dict) -> tuple[int, int, int]:
-        cached = _int(usage.get("cache_read_input_tokens"))
-        total_in = (
-            _int(usage.get("input_tokens"))
-            + _int(usage.get("cache_creation_input_tokens"))
-            + cached
-        )
-        return total_in, cached, _int(usage.get("output_tokens"))
+    _CLAUDE_USAGE_KEYS = (
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    )
+    _CURSOR_USAGE_KEYS = (
+        "inputTokens",
+        "cacheWriteTokens",
+        "cacheReadTokens",
+        "cacheCreationInputTokens",
+        "cacheReadInputTokens",
+        "outputTokens",
+    )
+
+    @classmethod
+    def _usage_with_cache_write(cls, usage: dict) -> tuple[tuple[int, int, int], int] | None:
+        if any(key in usage for key in cls._CLAUDE_USAGE_KEYS):
+            cached = _int(usage.get("cache_read_input_tokens"))
+            cache_write = _int(usage.get("cache_creation_input_tokens"))
+            total_in = _int(usage.get("input_tokens")) + cache_write + cached
+            return (total_in, cached, _int(usage.get("output_tokens"))), cache_write
+        if any(key in usage for key in cls._CURSOR_USAGE_KEYS):
+            cached = _int(usage.get("cacheReadTokens") or usage.get("cacheReadInputTokens"))
+            cache_write = _int(usage.get("cacheWriteTokens") or usage.get("cacheCreationInputTokens"))
+            total_in = _int(usage.get("inputTokens")) + cache_write + cached
+            return (total_in, cached, _int(usage.get("outputTokens"))), cache_write
+        return None
+
+    @classmethod
+    def _claude_usage(cls, usage: dict) -> tuple[int, int, int]:
+        parsed = cls._usage_with_cache_write(usage)
+        return (0, 0, 0) if parsed is None else parsed[0]
 
     def _claude_tool(self, block: dict, now: float) -> None:
         name = str(block.get("name") or "unknown")
@@ -2712,8 +2737,9 @@ class Summary:
                 if isinstance(item, dict)
             )
         elif isinstance(usage, dict):
-            totals = self._claude_usage(usage)
-            self.tokens_cache_write = _int(usage.get("cache_creation_input_tokens"))
+            parsed = self._usage_with_cache_write(usage)
+            if parsed is not None:
+                totals, self.tokens_cache_write = parsed
         if totals is not None:
             self.usage_seen = True
             self.tokens_in, self.tokens_cached, self.tokens_out = totals
@@ -2772,6 +2798,8 @@ class Summary:
                 step = self._step(now, "command", "command", "running")
                 self._open[call_id] = _OpenCall(step, command, identity)
                 self._command_activity(step, command)
+                if self.skills is not None:
+                    self.skills.command(call_id, command)
             else:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
                 path = args.get("path") or args.get("file_path") or args.get("filePath")
@@ -2781,6 +2809,8 @@ class Summary:
                     self._record_activity(step, "Editing", path)
                 elif "read" in lower:
                     self._record_activity(step, "Reading", path)
+                    if self.skills is not None:
+                        self.skills.file_read(call_id, _str(path))
                 self._open[call_id] = _OpenCall(step, None, identity)
         if subtype == "completed":
             result = body.get("result")
