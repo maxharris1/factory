@@ -2179,6 +2179,90 @@ def test_accounts_rows_have_no_horizontal_scroll_and_distinguish_square_states(t
     assert squares["absent"]["borderStyle"] == "solid" and squares["absent"]["borderWidth"] == "1px"
 
 
+ACCOUNTS_ADD_LAYOUT = r"""
+(() => {
+  const box = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const card = document.querySelector('#mc-accounts .mc-a-add');
+  return {
+    panels: ['.mc-m-head', '#mc-accounts', '#routing', '#rules'].map(s => box(document.querySelector(s))),
+    head: ['.mc-m-title', '.mc-m-sub'].map(s => box(document.querySelector(s))),
+    card: box(card),
+    rows: [...document.querySelectorAll('#mc-accounts .mc-a-row')].map(box),
+    form: [...card.querySelectorAll('[data-field], button[data-op="add"]')].map(box),
+    labels: [...card.querySelectorAll('label')].map(box),
+    deviceNames: [...card.querySelectorAll('input[data-device]')].map(n => n.dataset.device),
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_accounts_add_card_matches_artboard_and_wraps(tmp_path: Path, width: int) -> None:
+    overlay = json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))
+    if width == 390:
+        overlay["accounts"][0]["id"] = "claude-interdepartmentalnotificationdeliveryconfiguration"
+        long_device = "remote-device-name-for-lossless-accounts-identity-check-len-aaa"
+        overlay["slots"]["devices"].append({**overlay["slots"]["devices"][0], "name": long_device})
+    with _chrome(tmp_path, width=width, overlay=overlay, handler=_accounts_handler()) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "accounts.html")
+        chrome.wait_for("document.querySelector('#mc-accounts .mc-a-add [data-field=id]')?.disabled === false",
+                        "signed-in Add an account card")
+        layout = chrome.run(ACCOUNTS_ADD_LAYOUT)
+        scroll = chrome.run(SCROLL)
+
+    panels, card, form = layout["panels"], layout["card"], layout["form"]
+    edge = 24 if width == 1440 else 12
+    assert scroll == {"page": 0, "wider": []}
+    assert all(p[0] == edge and p[2] == width - edge for p in panels), panels
+    assert all(above[3] < below[1] for above, below in zip(panels, panels[1:])), panels
+    assert card[0] == panels[1][0] + 16 and card[2] == panels[1][2] - 16, layout
+    assert layout["rows"][-1][3] < card[1] < card[3] < panels[1][3], layout
+    assert len(form) == 4, layout
+    assert all(card[0] <= b[0] < b[2] <= card[2] and card[1] <= b[1] < b[3] <= card[3]
+               for b in form + layout["labels"]), layout
+    if width == 1440:
+        assert max(b[1] for b in layout["head"]) < min(b[3] for b in layout["head"]), layout
+        assert max(b[1] for b in form) < min(b[3] for b in form), layout
+    else:
+        assert long_device in layout["deviceNames"], layout
+
+
+def test_accounts_add_posts_the_checked_devices_after_poll(tmp_path: Path) -> None:
+    overlay = json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))
+    posted: list[dict] = []
+    with _chrome(tmp_path, width=390, overlay=overlay, handler=_accounts_handler(posted=posted)) as (chrome, site):
+        _open(chrome, site, "accounts.html")
+        chrome.wait_for("document.querySelector('.mc-a-add [data-field=id]')?.disabled === false",
+                        "signed-in Add an account card")
+        selected = chrome.run("""[...document.querySelectorAll('.mc-a-add input[data-device]')]
+            .filter(n => n.checked).map(n => n.dataset.device)""")
+        assert selected == ["pc", "mac", "box", "mini"]
+        chrome.run("""(() => {
+            const c = document.querySelector('.mc-a-add');
+            c.querySelector('[data-field=id]').value = 'claude-team';
+            c.querySelector('[data-field=max_jobs]').value = '3';
+            c.querySelector('[data-device=mac]').click();
+            c.querySelector('[data-field=id]').focus();
+            return true;
+        })()""")
+        _rerendered(chrome, site, "accounts.html")
+        assert chrome.run("document.activeElement === document.querySelector('.mc-a-add [data-field=id]')")
+        chrome.run("document.querySelector('.mc-a-add button[data-op=add]').click(); true")
+        chrome.wait_for("document.querySelector('.mc-a-add [role=status]').textContent.includes('Queued.')",
+                        "account add queued")
+        assert posted == [{"target": "account", "op": "add", "account": "claude-team", "harness": "claude",
+                           "max_jobs": 3, "signed_in_on": ["pc", "box", "mini"]}]
+        site.snapshot["settings"] = {"results": [{"id": "req-1", "target": "account", "field": "add",
+                                                   "account": "claude-team", "result": "applied"}]}
+        _rerendered(chrome, site, "accounts.html")
+        assert chrome.run("document.querySelector('.mc-a-add [role=status]').textContent") == "applied"
+        assert chrome.run(SCROLL) == {"page": 0, "wider": []}
+
+
 ACCOUNTS_ROW_LAYOUT = r"""
 (() => {
   const overlaps = (a, b) =>
