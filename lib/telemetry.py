@@ -3186,7 +3186,9 @@ class Session:
         self.clock = clock
         self.monotonic = monotonic
         self._schedule = _arm_timer if schedule is None else schedule
-        self._last_event_flush_at: float | None = None
+        self._last_event_publish_at: float | None = None
+        self._event_inflight = False
+        self._event_dirty = False
         self._cancel_event_flush: Cancel | None = None
         self._event_flush_token: object | None = None
         self.replay = None
@@ -3392,7 +3394,8 @@ class Session:
         )
         return data
 
-    def _write(self, code: int | None, *, finished: bool) -> None:
+    def _write(self, code: int | None, *, finished: bool, event: bool = False) -> str:
+        cleared = False
         try:
             self._read_rollout()
             marks = ", ".join("?" for _ in COLUMNS)
@@ -3405,7 +3408,9 @@ class Session:
                     published = last_seen(connection, self.job_id)
                     with self._lock:
                         if self._final_row_stands(finished=finished):
-                            return
+                            return "skipped"
+                        if event and self._event_publish_delay() is not None:
+                            return "skipped"
                         at = self.clock()
                         if published is not None and published > at:
                             at = published
@@ -3415,6 +3420,9 @@ class Session:
                             for account, windows in self.usage.items()
                         ]
                         model = self.summary.model
+                        if event:
+                            self._event_dirty = False
+                            cleared = True
                     connection.execute(
                         f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
                         tuple(data[name] for name in COLUMNS),
@@ -3433,10 +3441,27 @@ class Session:
                     self._record_limit(connection)
                     self._record_signout(connection)
                     was = None if model is None else exposure.replace_model(connection, self.job_id, model)
+                    if event:
+                        with self._lock:
+                            self._last_event_publish_at = self.monotonic()
             if was is not None:
                 self._warn("model", f"exposure: model {model} from the harness's report (was {was})")
+            return "published"
         except Exception as exc:  # telemetry never stops the heartbeat or the job's cleanup
+            if cleared:
+                with self._lock:
+                    self._event_dirty = True
             self._warn("write", f"telemetry: summary not written ({type(exc).__name__}: {exc})")
+            return "failed"
+
+    def _event_publish_delay(self) -> float | None:
+        last = self._last_event_publish_at
+        if last is None:
+            return None
+        delay = EVENT_FLUSH_SECONDS - (self.monotonic() - last)
+        if delay <= 0:
+            return None
+        return delay
 
     def _final_row_stands(self, *, finished: bool) -> bool:
         return self._finished and not finished
@@ -3452,50 +3477,74 @@ class Session:
         except Exception as exc:
             self._warn("event-flush-cancel", f"telemetry: event flush cancel failed ({type(exc).__name__}: {exc})")
 
-    def _event_flush_due(self, token: object | None) -> bool:
-        if self._finished:
-            return False
-        if token is not None and self._event_flush_token is not token:
-            return False
-        mono = self.monotonic()
-        last = self._last_event_flush_at
-        if last is not None and mono - last < EVENT_FLUSH_SECONDS:
-            return False
-        self._last_event_flush_at = mono
-        if token is None:
-            self._disarm_event_flush()
-        else:
+    def _arm_event_timer(self, delay: float) -> None:
+        token = object()
+
+        def fire(token: object = token) -> None:
+            try:
+                with self._lock:
+                    if self._finished or self._event_flush_token is not token:
+                        return
+                    if self._event_inflight:
+                        self._disarm_event_flush()
+                        return
+                    remaining = self._event_publish_delay()
+                    if remaining is not None:
+                        self._arm_event_timer(remaining)
+                        return
+                    self._disarm_event_flush()
+                    self._event_inflight = True
+                self._finish_event_write()
+            except Exception as exc:
+                self._warn("event-flush", f"telemetry: event flush skipped ({type(exc).__name__}: {exc})")
+
+        self._disarm_event_flush()
+        self._event_flush_token = token
+        try:
+            self._cancel_event_flush = self._schedule(delay, fire)
+        except Exception:
             self._event_flush_token = None
             self._cancel_event_flush = None
+            raise
+
+    def _dispatch_event_write(self) -> bool:
+        if self._finished or self._event_inflight:
+            return False
+        delay = self._event_publish_delay()
+        if delay is not None:
+            if self._cancel_event_flush is None:
+                self._arm_event_timer(delay)
+            return False
+        self._disarm_event_flush()
+        self._event_inflight = True
         return True
 
+    def _finish_event_write(self) -> None:
+        while True:
+            status = "failed"
+            try:
+                status = self._write(None, finished=False, event=True)
+            finally:
+                with self._lock:
+                    self._event_inflight = False
+                    follow = (
+                        status != "failed"
+                        and not self._finished
+                        and self._event_dirty
+                        and self._dispatch_event_write()
+                    )
+            if not follow:
+                return
+
     def _coalesce_live_flush(self) -> None:
-        write_now = False
         try:
             with self._lock:
                 if self._finished:
                     return
-                if self._event_flush_due(None):
-                    write_now = True
-                elif self._cancel_event_flush is None:
-                    delay = EVENT_FLUSH_SECONDS - (self.monotonic() - self._last_event_flush_at)
-                    token = object()
-
-                    def fire(token: object = token) -> None:
-                        with self._lock:
-                            if not self._event_flush_due(token):
-                                return
-                        self._write(None, finished=False)
-
-                    self._event_flush_token = token
-                    try:
-                        self._cancel_event_flush = self._schedule(delay, fire)
-                    except Exception:
-                        self._event_flush_token = None
-                        self._cancel_event_flush = None
-                        raise
-            if write_now:
-                self._write(None, finished=False)
+                self._event_dirty = True
+                publish = self._dispatch_event_write()
+            if publish:
+                self._finish_event_write()
         except Exception as exc:
             self._warn("event-flush", f"telemetry: event flush skipped ({type(exc).__name__}: {exc})")
 
