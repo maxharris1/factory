@@ -574,7 +574,10 @@ class ReadyMixin:
             and ticket.pr_base is not None
             and ticket.no_ci_base is None
             and self._review_context(ticket)[0] not in TERMINAL_STATES
-            and self._names_head(ticket, head, ("ready",))
+            and (
+                self._names_head(ticket, head, ("ready",))
+                or self._silent_approval_heads.get(key) == head
+            )
         )
         now = self.queue.now()
         with self._connect() as connection:

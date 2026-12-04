@@ -44,6 +44,7 @@ class CommentsMixin:
                 self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
     def _process(self, ticket: TrackedTicket) -> None:
+        self._silent_approval_heads.pop((ticket.repo.lower(), ticket.ticket_id), None)
         self._remember_links(ticket, ticket.comments)
         self._remember_no_ci_base(ticket)
         if self._reopen_emptied_pull(ticket):
