@@ -2463,6 +2463,23 @@ def test_enabled_routing_controls_keep_keyboard_focus_across_seat_kind_redraws(
     gemini_model = next(r for r in _parse_routing_detail(after_model)["rows"] if r["harness"] == "gemini")
     assert (gemini_model["value"], gemini_model["model_select"]["value"]) == ("10%", "gem-x")
 
+    reseated = copy.deepcopy(catalog_snap)
+    reseated["generated_at_epoch"] += 10
+    reseated["routing_editor"]["version"] = 8
+    reseated["mix"]["version"] = 8
+    for row in reseated["routing_editor"]["rows"]:
+        row["review"]["share"] = {"claude": 65, "codex": 30, "gemini": 5}[row["harness"]]
+    for field in ("model", "effort"):
+        aria = f"gemini review {field}"
+        out = _drive_mix(tmp_path / f"focus-reseat-{field}", catalog_snap, [
+            _ordered_role("review"), ["focus", ["aria-label", aria]], ["focused", "aria-label"],
+            ["poll", reseated], ["focused", "aria-label"], ["grab", "routing"],
+        ])
+        assert [step["focused"] for step in out["steps"] if "focused" in step] == [["select", aria]] * 2
+        gemini = next(r for r in _parse_routing_detail(next(s["grab"] for s in out["steps"] if "grab" in s))["rows"]
+                      if r["harness"] == "gemini")
+        assert (gemini["seat"], gemini["value"]) == ("share", "5%")
+
 
 MIX_STATUS = {"attr": {"role": "status"}, "within": {"id": "routing"}}
 MORE_CODEX = {"attr": {"aria-label": "5 more in 100 for codex build"}}
@@ -2745,6 +2762,39 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
     assert applied.result == "applied"
     editor = live_editor._snapshot(db, log, yml)["routing_editor"]
     assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, saved["name"])
+
+
+@needs_node
+@pytest.mark.parametrize(("role", "dropped", "moves"), [("review", "cursor", False), ("plan", "gemini", False),
+                                                       ("plan", "gemini", True)])
+def test_pool_edit_rebases_onto_changed_membership_before_save(tmp_path, role, dropped, moves):
+    db, log = live_editor.seeded(tmp_path / "db")
+    snapshot = live_editor._snapshot(db, log, live_editor._yml(tmp_path))
+    after_yml = live_editor._yml(tmp_path, drop=((dropped, role),), name="after.yml")
+    after = live_editor._snapshot(db, log, after_yml)
+    after["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    assert dropped in [c["harness"] for c in _pool_of(snapshot, role)]
+    assert snapshot["routing_editor"]["version"] is after["routing_editor"]["version"] is None
+    model = _ordered_ctl(role, "claude", **{"data-field": "model"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role(role), live_editor._set(model, value="claude-sonnet-5-5"),
+        *([["click", {"attr": {"data-role": role, "data-harness": "claude", "data-move": "down"}}]] if moves else []),
+        ["poll", after], ["grab", "routing"], SAVE_MIX, SETTLE,
+    ])
+    shown = [r["harness"] for r in _parse_routing_detail(next(s["grab"] for s in out["steps"] if "grab" in s))["rows"]
+             if r["model_select"]]
+    rebased = [{**c, "model": "claude-sonnet-5-5"} if c["harness"] == "claude" else c for c in _pool_of(after, role)]
+    if moves:
+        rebased.reverse()
+    (post,) = live_editor._posts(out)
+    assert post["body"]["pools"] == {role: rebased}
+    assert [c["harness"] for c in rebased] == shown
+    request = settings_apply.parse_request(json.dumps({
+        **post["body"], "id": "req-2", "actor": "max", "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), "req-2")
+    applied = live_editor._save(db, after_yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+    assert applied.result == "applied"
+    assert _pool_of(live_editor._snapshot(db, log, after_yml), role) == rebased
 
 
 @needs_node
