@@ -34,7 +34,14 @@ from lib.dispatch.cycle_clock import (
 )
 from lib.dispatch.errors_text import poll_error_detail, poll_error_text
 from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient
-from lib.dispatch.helpers import _matching_head, own_close_at_head, own_close_holds, record_own_close
+from lib.dispatch.helpers import (
+    _matching_head,
+    own_close_at_head,
+    own_close_holds,
+    record_own_close,
+    retire_unclosed_restart,
+    unlanded_close_heads,
+)
 from lib.dispatch.types import (
     AlreadyDeferred,
     PollCycleFailed,
@@ -738,6 +745,12 @@ class PollMixin:
         now = self.queue.now()
         with self._connect() as connection:
             record = own_close_at_head(connection, ticket)
+            missed = unlanded_close_heads(connection, ticket)
+        if missed:
+            with self._connect() as connection:
+                for head in missed:
+                    retire_unclosed_restart(connection, ticket, head)
+            return False
         if not own_close_holds(record, now):
             return False
         if record is not None and record[0] == "reopened":

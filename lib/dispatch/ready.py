@@ -41,14 +41,21 @@ from lib.dispatch.helpers import (
     _detail_round_number,
     _has_questions,
     _matching_head,
+    _pull_matches,
     _round_number,
     _scope,
+    action_pull_number,
     ci_restart_phase,
+    clear_restart_landed,
     failed_checks,
     mark_ci_restart_closed,
+    note_close_missed,
     own_close_at_head,
     preserve_finished_own_close,
     record_own_close,
+    release_superseded_closing_hold,
+    retire_unclosed_restart,
+    superseded_closing_head,
 )
 from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
 from lib.dispatch.retry import _harness_job_active
@@ -62,6 +69,7 @@ from lib.dispatch.types import (
     FailedCheck,
     Registration,
     RouteError,
+    TicketRef,
     TrackedTicket,
     stale_units,
 )
@@ -599,37 +607,140 @@ class ReadyMixin:
                 f"no check run or status on {head[:12]} after "
                 f"{CI_SILENT_SECONDS / 60:.0f} minutes {where}"
             )[:SHIP_ERROR_LIMIT]
-        if have_row == want_row and have_flag == want_flag:
-            return
+        written = True
+        if have_row != want_row or have_flag != want_flag:
 
-        def work(connection: sqlite3.Connection) -> None:
-            if want_row is None:
-                connection.execute("DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key)
-            else:
+            def work(connection: sqlite3.Connection) -> None:
+                if want_row is None:
+                    connection.execute(
+                        "DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key
+                    )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO ci_silence (repo, ticket_id, head, since) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                            head = excluded.head, since = excluded.since
+                        """,
+                        (*key, *want_row),
+                    )
+                if have_flag == want_flag:
+                    return
                 connection.execute(
-                    """
-                    INSERT INTO ci_silence (repo, ticket_id, head, since) VALUES (?, ?, ?, ?)
-                    ON CONFLICT (repo, ticket_id) DO UPDATE SET
-                        head = excluded.head, since = excluded.since
-                    """,
-                    (*key, *want_row),
+                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (*key, CI_SILENT_REASON),
                 )
-            if have_flag == want_flag:
-                return
-            connection.execute(
-                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                (*key, CI_SILENT_REASON),
-            )
-            if want_flag is not None:
-                self._flag_attention_once(
-                    connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
-                )
+                if want_flag is not None:
+                    self._flag_attention_once(
+                        connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
+                    )
 
-        written = bookkeeping_write(
-            self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger
+            written = bookkeeping_write(
+                self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger
+            )
+            if not written and want_row is not None:
+                self.ci_silence_pending[key] = want_row
+
+        if not written:
+            return
+        if (
+            want_row is not None
+            and now - want_row[1] >= ticket.factory.ci_silence_grace_minutes * 60
+        ):
+            self._restart_silent_ci(ticket, want_row[0])
+            return
+        self._retire_unfinished_close(ticket)
+
+    def _restart_silent_ci(self, ticket: TrackedTicket, head: str) -> None:
+        with self._connect() as connection:
+            phase = ci_restart_phase(connection, ticket, head)
+        if phase == "reopened":
+            return
+        if phase != "closed" and not self._silent_ci_confirmed(ticket, head):
+            if phase == "closing":
+                self._retire_unfinished_close(ticket)
+            return
+        self._restart_ci(ticket, head)
+
+    def _retire_unfinished_close(self, ticket: TrackedTicket) -> None:
+        if ticket.current_head is None or ticket.closed or ticket.merged:
+            return
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT head, phase, pull FROM ci_head_restart
+                WHERE repo = ? AND ticket_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
+        closing: list[str] = []
+        finished: list[str] = []
+        for row in rows:
+            stored, phase = str(row[0]), str(row[1])
+            pull = None if row[2] is None else str(row[2])
+            if not _pull_matches(pull, ticket):
+                continue
+            if phase == "closed":
+                finished.append(stored)
+            elif phase == "closing":
+                closing.append(stored)
+        if not closing and not finished:
+            self._release_superseded_closing(ticket)
+            return
+        if not self._open_pull_confirmed(ticket, ticket.current_head):
+            return
+        for stored in closing:
+            with self._connect() as connection:
+                retire_unclosed_restart(connection, ticket, stored)
+        for stored in finished:
+            with self._connect() as connection:
+                record_own_close(connection, ticket, stored, "reopened", self.queue.now())
+        self._release_superseded_closing(ticket)
+
+    def _release_superseded_closing(self, ticket: TrackedTicket) -> None:
+        if ticket.current_head is None:
+            return
+        with self._connect() as connection:
+            if superseded_closing_head(connection, ticket) is None:
+                return
+        if not self._open_pull_confirmed(ticket, ticket.current_head):
+            return
+        with self._connect() as connection:
+            release_superseded_closing_hold(connection, ticket)
+
+    def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
+        reader = self._fresh_reader
+        if reader is None:
+            return False
+        tracker = self._tracker(ticket.repo, ticket.ticket_id)
+        if tracker is None:
+            return False
+        try:
+            fresh = reader(TicketRef(ticket.repo, ticket.ticket_id, tracker))
+        except Exception:
+            return False
+        if (
+            fresh is None
+            or fresh.closed
+            or fresh.merged
+            or fresh.pr_base is None
+            or fresh.no_ci_base is not None
+            or action_pull_number(fresh) is None
+            or action_pull_number(fresh) != action_pull_number(ticket)
+            or _matching_head(head, fresh.current_head) is None
+        ):
+            return False
+        result = next(
+            (item for key, item in fresh.ci.items() if _matching_head(head, key) is not None),
+            None,
         )
-        if not written and want_row is not None:
-            self.ci_silence_pending[key] = want_row
+        return (
+            result is not None
+            and result.reported is False
+            and result.status == "pending"
+            and not result.checks
+            and not result.statuses
+        )
 
     def _ci_stale_state(self, ticket: TrackedTicket) -> str | None:
         if self._review_context(ticket)[0] in TERMINAL_STATES:
@@ -1479,10 +1590,23 @@ class ReadyMixin:
             return
         if phase != "closed":
             with self._connect() as connection:
-                record_own_close(connection, ticket, head, "closing", self.queue.now())
+                claimed = record_own_close(
+                    connection, ticket, head, "closing", self.queue.now()
+                )
+            if not claimed:
+                self._release_superseded_closing(ticket)
+                return
         actions = self._review_actions(ticket)
         if phase != "closed":
-            actions.close_pull(ticket)
+            with self._connect() as connection:
+                clear_restart_landed(connection, ticket, head)
+            try:
+                actions.close_pull(ticket)
+            except Exception:
+                if self._open_pull_confirmed(ticket, head):
+                    with self._connect() as connection:
+                        note_close_missed(connection, ticket, head)
+                raise
             with self._connect() as connection:
                 mark_ci_restart_closed(connection, ticket, head)
         actions.reopen(ticket)

@@ -79,6 +79,13 @@ def grant_open(
     )
 
 
+def action_pull_number(ticket: TrackedTicket) -> str | None:
+    number = ticket.pr_number
+    if number is None and ticket.factory.tickets == "github":
+        number = ticket.ticket_id
+    return number
+
+
 def own_close_at_head(
     connection: sqlite3.Connection, ticket: TrackedTicket
 ) -> tuple[str, float | None] | None:
@@ -88,6 +95,9 @@ def own_close_at_head(
         (ticket.repo.lower(), ticket.ticket_id),
     ).fetchone()
     if row is None or row[0] is None or _matching_head(row[0], ticket.current_head) is None:
+        return None
+    binding = _ci_restart_matches(connection, ticket.repo, ticket.ticket_id, str(row[0]))
+    if binding and not any(_pull_matches(pull, ticket) for _stored, _phase, pull in binding):
         return None
     return row[1], row[2]
 
@@ -101,30 +111,104 @@ def own_close_holds(record: tuple[str, float | None] | None, now: float) -> bool
 
 def _ci_restart_matches(
     connection: sqlite3.Connection, repo: str, ticket_id: str, head: str
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, str | None]]:
     rows = connection.execute(
-        "SELECT head, phase FROM ci_head_restart WHERE repo = ? AND ticket_id = ?",
+        "SELECT head, phase, pull FROM ci_head_restart WHERE repo = ? AND ticket_id = ?",
         (repo.lower(), ticket_id),
     ).fetchall()
     return [
-        (str(row[0]), str(row[1]))
+        (str(row[0]), str(row[1]), None if row[2] is None else str(row[2]))
         for row in rows
         if _matching_head(str(row[0]), head) is not None
     ]
 
 
+def _pull_matches(pull: str | None, ticket: TrackedTicket) -> bool:
+    number = action_pull_number(ticket)
+    return pull is None or number is None or pull == number
+
+
+def restart_owned_by_other_pull(
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+) -> bool:
+    matches = _ci_restart_matches(connection, ticket.repo, ticket.ticket_id, head)
+    if not matches:
+        return False
+    return not any(_pull_matches(pull, ticket) for _stored, _phase, pull in matches)
+
+
 def ci_restart_phase(
     connection: sqlite3.Connection, ticket: TrackedTicket, head: str
 ) -> str | None:
-    matched = _ci_restart_matches(connection, ticket.repo, ticket.ticket_id, head)
-    if not matched:
+    phases = [
+        phase
+        for _stored, phase, pull in _ci_restart_matches(
+            connection, ticket.repo, ticket.ticket_id, head
+        )
+        if _pull_matches(pull, ticket)
+    ]
+    if not phases:
         return None
-    phases = {phase for _, phase in matched}
     if "reopened" in phases:
         return "reopened"
     if "closed" in phases:
         return "closed"
-    return matched[0][1]
+    return phases[0]
+
+
+def unlanded_close_heads(
+    connection: sqlite3.Connection, ticket: TrackedTicket
+) -> list[str]:
+    rows = connection.execute(
+        """
+        SELECT head, landed, pull FROM ci_head_restart
+        WHERE repo = ? AND ticket_id = ? AND phase = 'closing'
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchall()
+    heads: list[str] = []
+    for row in rows:
+        if row[1] != 0:
+            continue
+        pull = None if row[2] is None else str(row[2])
+        if not _pull_matches(pull, ticket):
+            continue
+        heads.append(str(row[0]))
+    return heads
+
+
+def clear_restart_landed(
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+) -> None:
+    repo = ticket.repo.lower()
+    for stored, phase, _pull in _ci_restart_matches(connection, repo, ticket.ticket_id, head):
+        if phase != "closing":
+            continue
+        connection.execute(
+            """
+            UPDATE ci_head_restart SET landed = NULL
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND phase = 'closing'
+            """,
+            (repo, ticket.ticket_id, stored),
+        )
+    connection.commit()
+
+
+def note_close_missed(
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+) -> None:
+    repo = ticket.repo.lower()
+    for stored, phase, _pull in _ci_restart_matches(connection, repo, ticket.ticket_id, head):
+        if phase != "closing":
+            continue
+        connection.execute(
+            """
+            UPDATE ci_head_restart SET landed = 0
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND phase = 'closing'
+            """,
+            (repo, ticket.ticket_id, stored),
+        )
+    connection.commit()
 
 
 def preserve_finished_own_close(
@@ -142,7 +226,7 @@ def preserve_finished_own_close(
     head = str(row[0])
     when = float(row[2]) if row[2] is not None else at
     matched = _ci_restart_matches(connection, repo, ticket_id, head)
-    if any(phase == "reopened" for _, phase in matched):
+    if any(phase == "reopened" for _stored, phase, _pull in matched):
         return
     if not matched:
         connection.execute(
@@ -153,7 +237,7 @@ def preserve_finished_own_close(
             (repo.lower(), ticket_id, head, when),
         )
         return
-    for stored, _phase in matched:
+    for stored, _phase, _pull in matched:
         connection.execute(
             """
             UPDATE ci_head_restart SET phase = 'reopened', at = ?
@@ -176,13 +260,16 @@ def preserve_finished_own_closes(connection: sqlite3.Connection, at: float) -> N
 
 def record_own_close(
     connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float
-) -> None:
+) -> bool:
     repo = ticket.repo.lower()
+    pull = action_pull_number(ticket)
     preserve_finished_own_close(connection, repo, ticket.ticket_id, at)
     matched = _ci_restart_matches(connection, repo, ticket.ticket_id, head)
-    if any(phase == "reopened" for _, phase in matched):
+    if restart_owned_by_other_pull(connection, ticket, head) or any(
+        phase == "reopened" for _stored, phase, _pull in matched
+    ):
         connection.commit()
-        return
+        return False
     exists = connection.execute(
         "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ?",
         (repo, ticket.ticket_id),
@@ -206,20 +293,104 @@ def record_own_close(
     if not matched:
         connection.execute(
             """
-            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at, pull)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (repo, ticket.ticket_id, head, step, at),
+            (repo, ticket.ticket_id, head, step, at, pull),
         )
     else:
-        for stored, _phase in matched:
+        for stored, _phase, _pull in matched:
             connection.execute(
                 """
-                UPDATE ci_head_restart SET phase = ?, at = ?
+                UPDATE ci_head_restart SET phase = ?, at = ?, pull = COALESCE(?, pull)
                 WHERE repo = ? AND ticket_id = ? AND head = ?
                 """,
-                (step, at, repo, ticket.ticket_id, stored),
+                (step, at, pull, repo, ticket.ticket_id, stored),
             )
+    connection.commit()
+    return True
+
+
+def superseded_closing_head(
+    connection: sqlite3.Connection, ticket: TrackedTicket
+) -> str | None:
+    if action_pull_number(ticket) is None:
+        return None
+    row = connection.execute(
+        """
+        SELECT own_close_head, own_close_step FROM ticket_state
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+    if row is None or row[1] != "closing" or row[0] is None:
+        return None
+    head = str(row[0])
+    if not restart_owned_by_other_pull(connection, ticket, head):
+        return None
+    return head
+
+
+def release_superseded_closing_hold(
+    connection: sqlite3.Connection, ticket: TrackedTicket
+) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    head = superseded_closing_head(connection, ticket)
+    if head is None:
+        connection.rollback()
+        return
+    updated = connection.execute(
+        """
+        UPDATE ticket_state
+        SET own_close_head = NULL, own_close_step = NULL, own_close_at = NULL
+        WHERE repo = ? AND ticket_id = ?
+          AND own_close_step = 'closing'
+          AND own_close_head = ?
+        """,
+        (ticket.repo.lower(), ticket.ticket_id, head),
+    ).rowcount
+    if updated != 1:
+        connection.rollback()
+        return
+    connection.commit()
+
+
+def retire_unclosed_restart(
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+) -> None:
+    repo = ticket.repo.lower()
+    matched = _ci_restart_matches(connection, repo, ticket.ticket_id, head)
+    if not matched or any(phase != "closing" for _stored, phase, _pull in matched):
+        return
+    for stored, _phase, _pull in matched:
+        connection.execute(
+            """
+            DELETE FROM ci_head_restart
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND phase = 'closing'
+            """,
+            (repo, ticket.ticket_id, stored),
+        )
+    row = connection.execute(
+        """
+        SELECT own_close_head, own_close_step FROM ticket_state
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (repo, ticket.ticket_id),
+    ).fetchone()
+    if (
+        row is not None
+        and row[1] == "closing"
+        and row[0] is not None
+        and _matching_head(str(row[0]), head) is not None
+    ):
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET own_close_head = NULL, own_close_step = NULL, own_close_at = NULL
+            WHERE repo = ? AND ticket_id = ?
+            """,
+            (repo, ticket.ticket_id),
+        )
     connection.commit()
 
 
@@ -227,12 +398,12 @@ def mark_ci_restart_closed(
     connection: sqlite3.Connection, ticket: TrackedTicket, head: str
 ) -> None:
     repo = ticket.repo.lower()
-    for stored, phase in _ci_restart_matches(connection, repo, ticket.ticket_id, head):
+    for stored, phase, _pull in _ci_restart_matches(connection, repo, ticket.ticket_id, head):
         if phase != "closing":
             continue
         connection.execute(
             """
-            UPDATE ci_head_restart SET phase = 'closed'
+            UPDATE ci_head_restart SET phase = 'closed', landed = 1
             WHERE repo = ? AND ticket_id = ? AND head = ? AND phase = 'closing'
             """,
             (repo, ticket.ticket_id, stored),

@@ -1557,6 +1557,49 @@ def test_ci_local_gate_parses_to_its_command_and_timeout(tmp_path: Path, timeout
     assert config.ci_local_gate == CheckCommand("make gate", timeout)
 
 
+GRACE_MESSAGE = "ci.silence_grace_minutes must be an integer from 1 to 60"
+
+
+def silence_grace(value: object | None = None, *, present: bool = True) -> dict:
+    data = copy.deepcopy(VALID)
+    ci: dict = {"branches": ["main"]}
+    if present:
+        ci["silence_grace_minutes"] = value
+    data["ci"] = ci
+    return data
+
+
+def test_silence_grace_defaults_to_10_when_the_key_is_absent(tmp_path: Path) -> None:
+    missing, missing_findings = load_factory_md(write_factory(tmp_path, copy.deepcopy(VALID)))
+    absent, absent_findings = load_factory_md(
+        write_factory(tmp_path, silence_grace(present=False))
+    )
+
+    assert missing_findings == [] and absent_findings == []
+    assert missing is not None and missing.ci_silence_grace_minutes == 10
+    assert absent is not None and absent.ci_silence_grace_minutes == 10
+
+
+@pytest.mark.parametrize("minutes", [1, 60])
+def test_silence_grace_accepts_1_and_60(tmp_path: Path, minutes: int) -> None:
+    config, findings = load_factory_md(write_factory(tmp_path, silence_grace(minutes)))
+
+    assert findings == []
+    assert config is not None and config.ci_silence_grace_minutes == minutes
+
+
+@pytest.mark.parametrize("value", [0, 61, True, "10", 10.0, None])
+def test_silence_grace_refuses_bounds_and_types(tmp_path: Path, value: object) -> None:
+    text = write_factory(tmp_path, silence_grace(value)).read_text(encoding="utf-8")
+
+    for strict in (True, False):
+        config, findings = parse_factory_md(text, strict=strict)
+        assert config is None
+        assert [(finding.severity, finding.message) for finding in findings] == [
+            ("error", GRACE_MESSAGE)
+        ]
+
+
 def test_ci_local_gate_is_unset_without_the_key(tmp_path: Path) -> None:
     data = copy.deepcopy(VALID)
     data["ci"] = {"branches": ["main"]}

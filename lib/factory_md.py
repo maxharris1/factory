@@ -101,6 +101,9 @@ commit (issue #1287). The factory asks for one
 fresh run: a full rerun, or for a base change, the merge queue's update
 from base. With force_rerun_paths given,
 branches may be omitted, and every base is a CI base.
+silence_grace_minutes is an integer from 1 to 60, default 10. After that
+many minutes with no check run and no commit status, the poller closes
+and reopens the pull once for that head.
 
 shared_paths is optional (issue #261): a list of repo-relative paths or
 globs, a trailing / naming a directory. A Touches: path that matches never
@@ -220,8 +223,16 @@ _TOP_KEYS = {
     "rule_engine",
     "routing",
 }
-_CI_KEYS = {"branches", "local_checks", "required_checks", "force_rerun_paths", "local_gate"}
+_CI_KEYS = {
+    "branches",
+    "local_checks",
+    "required_checks",
+    "force_rerun_paths",
+    "local_gate",
+    "silence_grace_minutes",
+}
 DEFAULT_CI_FORCE_RERUN_PATHS = (".github/workflows/**",)
+DEFAULT_CI_SILENCE_GRACE_MINUTES = 10
 _PLAN_KEYS = {"max_lines", "max_criteria"}
 DEFAULT_PLAN_MAX_LINES = 400
 PLAN_ESTIMATE_FACTOR = Fraction(27, 20)
@@ -364,6 +375,7 @@ class FactoryConfig:
     ci_required_checks: tuple[str, ...] = ()
     ci_force_rerun_paths: tuple[str, ...] = DEFAULT_CI_FORCE_RERUN_PATHS
     ci_local_gate: CheckCommand | None = None
+    ci_silence_grace_minutes: int = DEFAULT_CI_SILENCE_GRACE_MINUTES
     qa: QaConfig | None = None
     rule_engine: str = "off"
     routing: FactoryRouting | None = None
@@ -512,9 +524,14 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     human_reviewers = _human_reviewers(data.get("human_reviewers"), findings)
     max_holders_per_path, exclusive_paths, required_checks = _feeder(data, findings, unknown)
     plan_max_lines, plan_max_criteria = _plan(data, findings, unknown)
-    ci_branches, ci_local_checks, ci_required_checks, ci_force_rerun_paths, ci_local_gate = _ci(
-        data, findings, unknown
-    )
+    (
+        ci_branches,
+        ci_local_checks,
+        ci_required_checks,
+        ci_force_rerun_paths,
+        ci_local_gate,
+        ci_silence_grace_minutes,
+    ) = _ci(data, findings, unknown)
     qa, qa_findings = _qa(data, strict)
     findings.extend(qa_findings)
     rule_engine = _rule_engine(data, findings, unknown)
@@ -602,6 +619,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         ci_required_checks=ci_required_checks,
         ci_force_rerun_paths=ci_force_rerun_paths,
         ci_local_gate=ci_local_gate,
+        ci_silence_grace_minutes=ci_silence_grace_minutes,
         qa=qa,
         rule_engine=rule_engine,
         routing=routing,
@@ -1116,14 +1134,19 @@ def _plan(data: dict, findings: list[Finding], unknown: str) -> tuple[int, int]:
 def _ci(
     data: dict, findings: list[Finding], unknown: str
 ) -> tuple[
-    tuple[str, ...] | None, tuple[str, ...], tuple[str, ...], tuple[str, ...], CheckCommand | None
+    tuple[str, ...] | None,
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    CheckCommand | None,
+    int,
 ]:
     if "ci" not in data:
-        return None, (), (), DEFAULT_CI_FORCE_RERUN_PATHS, None
+        return None, (), (), DEFAULT_CI_FORCE_RERUN_PATHS, None, DEFAULT_CI_SILENCE_GRACE_MINUTES
     value = data["ci"]
     if not isinstance(value, dict):
         findings.append(Finding("error", "ci must be a mapping"))
-        return None, (), (), DEFAULT_CI_FORCE_RERUN_PATHS, None
+        return None, (), (), DEFAULT_CI_FORCE_RERUN_PATHS, None, DEFAULT_CI_SILENCE_GRACE_MINUTES
     findings.extend(_unknown(value, _CI_KEYS, "ci", unknown))
     branches = _ci_branches(value, findings)
     checks = value.get("local_checks", [])
@@ -1139,7 +1162,26 @@ def _ci(
         findings.append(Finding("error", "ci.force_rerun_paths must be a list"))
     rerun_paths = _path_list(rerun, "ci.force_rerun_paths", findings)
     gate = _command_spec(value, "local_gate", "ci.", LOCAL_GATE_MAX_TIMEOUT, findings, unknown)
-    return branches, tuple(str(item) for item in checks), required, rerun_paths, gate
+    return (
+        branches,
+        tuple(str(item) for item in checks),
+        required,
+        rerun_paths,
+        gate,
+        _silence_grace_minutes(value, findings),
+    )
+
+
+def _silence_grace_minutes(value: dict, findings: list[Finding]) -> int:
+    if "silence_grace_minutes" not in value:
+        return DEFAULT_CI_SILENCE_GRACE_MINUTES
+    grace = value["silence_grace_minutes"]
+    if not is_strict_int(grace) or grace < 1 or grace > 60:
+        findings.append(
+            Finding("error", "ci.silence_grace_minutes must be an integer from 1 to 60")
+        )
+        return DEFAULT_CI_SILENCE_GRACE_MINUTES
+    return int(grace)
 
 
 def _ci_branches(value: dict, findings: list[Finding]) -> tuple[str, ...] | None:
