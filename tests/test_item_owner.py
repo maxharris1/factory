@@ -56,6 +56,8 @@ def test_parse_fault_request(fault: str, device: str | None) -> None:
     {"id": "wrong-id"}, {"requested_at": "yesterday"}, {"actor": "\ud800"},
     {"fault": ...}, {"fault": "other"}, {"fault": []}, {"device": ...}, {"device": None},
     {"device": "PC"}, {"device": "../pc"}, {"device": "x" * 64}, {"device": True},
+    {"device": "[redacted-url]"}, {"device": "a[redacted-token]"},
+    {"device": "a" * 48 + "-[redacted-token]"},
     {"fault": "down", "device": "pc"}, {"fault": "ci-pool", "device": False},
     {"text": ...}, {"text": None}, {"text": ""}, {"text": "\udfff"},
     {"repo": REPO}, {"note": "forged note"},

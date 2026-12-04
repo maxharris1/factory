@@ -1823,7 +1823,10 @@ ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
 OWNER_OPS = ("pass", "take", "fault")
 OWNER_FAULT_KINDS = ("unreachable", "down", "old-code", "ci-pool")
 OWNER_DEVICE_FAULT_KINDS = ("unreachable",)
-OWNER_FAULT_DEVICE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+OWNER_FAULT_DEVICE = re.compile(
+    r"^(?:[a-z0-9][a-z0-9-]{0,62}|\[redacted\]|"
+    r"(?:[a-z0-9][a-z0-9-]{0,46}-|\[redacted\])?\[redacted-token\])$"
+)
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})

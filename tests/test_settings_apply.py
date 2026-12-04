@@ -2227,6 +2227,23 @@ def test_fault_queues_one_redacted_driver_wake(tmp_path: Path, monkeypatch) -> N
     assert box.run() == []
 
 
+def test_fault_handoff_accepts_published_redacted_device(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_POLL_LOG", raising=False)
+    db = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(db, clock=lambda: NOW)
+    box = _fault_box(tmp_path, db)
+    selector = "[redacted]"
+    title = f"{selector} cannot be reached"
+    rid = box.fault(device=selector, text=title)
+
+    (entry,) = box.run()
+    assert (entry.id, entry.result, entry.error) == (rid, "applied", None)
+    [job] = queue.outstanding()
+    assert job.request.ticket_id == f"fault@unreachable:{selector}"
+    detail = json.loads(job.request.detail)
+    assert (detail["device"], detail["text"]) == (selector, title)
+
+
 def _fault_rows(db: Path) -> tuple[list[tuple], list[tuple]]:
     with closing(sqlite3.connect(db)) as connection:
         return (connection.execute("SELECT id, state, detail FROM jobs").fetchall(),

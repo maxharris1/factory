@@ -22,9 +22,13 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import pytest
 
-from lib import item_owner
+from lib import health, item_owner
+from lib.dashboard import collect_snapshot, write_snapshot_pages
+from lib.dashboard_pages import machine
 from lib.dashboard_pages.qa_evidence import run_page
 from lib.qa_storage import check_id
+from tests.pool_helpers import TARGET_MACHINES_YML
+from tests.test_dashboard import NOW, make_db
 from tests.test_qa_evidence import RUN as QA_RUN
 from tests.test_qa_evidence_page import LANES, PNG, WEBM, Page, collect_run
 
@@ -3185,6 +3189,72 @@ def test_fault_settings_round_trip(settings_client, fault_site, spool, payload, 
     assert (request.fault, request.device, request.text) == (payload["fault"], device, title)
 
 
+def _publish_unreachable_fault(tmp_path, actions_site, monkeypatch, name, probe_age=60):
+    monkeypatch.setattr(health, "factory_version", lambda: "a123456789ab")
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(TARGET_MACHINES_YML.replace("name: box\n", f"name: {name}\n"))
+    clock = [NOW - 600]
+    store = health.HealthStore(db, devices={"pc", name, "mac"},
+                               clock=lambda: clock[0], uptime=lambda: None)
+    store.beat(health.WAITER, name, bot="claude-bot", pid=1)
+    clock[0] = NOW - probe_age
+    store.beat(health.DEVICE_PROBE, name, pid=7, interval=health.PROBE_SECONDS)
+    clock[0] = NOW - 30
+    store.checked(health.DEVICE_PROBE, name, pid=7, interval=health.PROBE_SECONDS)
+    clock[0] = NOW - 5
+    store.beat(health.WAITER, name, bot="codex-bot", pid=2, version="b123456789ab")
+    store.beat(health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
+    for bot in ("claude-bot", "codex-bot", "cursor-bot"):
+        store.beat(health.WAITER, "pc", bot=bot, pid=3)
+    store.beat(health.POLLER, "pc", pid=4)
+    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW, machines_path=machines)
+    write_snapshot_pages(actions_site, snapshot)
+
+
+@pytest.mark.parametrize(("name", "selector"), [
+    ("factory-workstation-us-east-2026-01", "[redacted]"),
+    ("xoxb-abcdefghijk", "[redacted-token]"),
+    ("a-xoxb-abcdefghijk", "a-[redacted-token]"),
+    ("factory-workstation-us-east-2026-01-xoxb-abcdefghijk", "[redacted][redacted-token]"),
+    ("a" * 47 + "-xoxb-abcdefghij", "a" * 47 + "-[redacted-token]"),
+    ("bearer", "bearer"),
+])
+def test_published_fault_settings_round_trip(
+    tmp_path, actions_site, settings_client, spool, monkeypatch, name, selector,
+):
+    _publish_unreachable_fault(tmp_path, actions_site, monkeypatch, name)
+    http_status, body = settings_client.raw("GET", "/status.json")
+    assert http_status == 200
+    published = json.loads(body)
+    title = f"{selector} cannot be reached"
+    if name != selector:
+        assert name.encode() not in body
+        assert settings_client.post("/api/settings", {**OWNER_FAULT, "device": name}) == (
+            409, {"error": "changed"})
+        assert list(spool.iterdir()) == []
+    status, answer = settings_client.post("/api/settings", {**OWNER_FAULT, "device": selector})
+    assert status == 202 and set(answer) == {"id"}
+    (path,) = spool.iterdir()
+    request = settings_apply.parse_request(path.read_bytes(), path.stem)
+    assert (request.fault, request.device, request.text) == ("unreachable", selector, title)
+    assert published["machine_faults"] == [
+        {"kind": fault.kind, "device": fault.device, "title": fault.title}
+        for fault in machine.needs_model(published).faults
+    ] == [{"kind": "unreachable", "device": selector, "title": title}]
+
+
+@pytest.mark.parametrize(("probe_age", "kind"), [(60, "old-code"), (3600, "down")])
+def test_published_unreachable_fault_does_not_authorize_hidden_aggregates(
+    tmp_path, actions_site, settings_client, spool, monkeypatch, probe_age, kind,
+):
+    _publish_unreachable_fault(tmp_path, actions_site, monkeypatch, "factory-workstation-us-east-2026-01", probe_age)
+    assert settings_client.post("/api/settings", {"target": "owner", "op": "fault", "fault": kind}) == (
+        409, {"error": "changed"})
+    assert list(spool.iterdir()) == []
+
+
 def test_fault_settings_refusals(settings_client, fault_site, spool):
     for fields, status, code in [
         ({"fault": ...}, 400, "bad-keys"), ({"op": ...}, 400, "bad-keys"),
@@ -3197,6 +3267,11 @@ def test_fault_settings_refusals(settings_client, fault_site, spool):
         ({"id": "client-id"}, 400, "bad-keys"), ({"repo": REPO}, 400, "bad-keys"),
         ({"note": "forged note"}, 400, "bad-keys"), ({"requested_at": "today"}, 400, "bad-keys"),
         ({"device": "box"}, 409, "changed"),
+        ({"device": "[redacted]"}, 409, "changed"),
+        ({"device": "a-[redacted-token]"}, 409, "changed"),
+        ({"device": "[redacted-url]"}, 400, "bad-value"),
+        ({"device": "a[redacted-token]"}, 400, "bad-value"),
+        ({"device": "a" * 48 + "-[redacted-token]"}, 400, "bad-value"),
     ]:
         payload = {key: value for key, value in (OWNER_FAULT | fields).items() if value is not ...}
         assert settings_client.post("/api/settings", payload) == (status, {"error": code}), fields
@@ -3244,12 +3319,10 @@ def test_fault_settings_serialized_size(settings_client, fault_site, spool, monk
 
 
 def test_owner_settings_constants_match_applier():
-    from lib.dashboard_pages import machine
-
     assert server_module.OWNER_OPS == item_owner.OWNER_OPS
     assert server_module.OWNER_FAULT_KINDS == item_owner.FAULT_KINDS == tuple(machine.FAULTS)
     assert server_module.OWNER_DEVICE_FAULT_KINDS == item_owner.DEVICE_FAULT_KINDS == ("unreachable",)
-    assert server_module.OWNER_FAULT_DEVICE.pattern == machines_yml.DEVICE_NAME.pattern
+    assert server_module.OWNER_FAULT_DEVICE.pattern == item_owner.FAULT_DEVICE.pattern
     assert server_module.WAIT_SUBJECT == item_owner.WAIT_SUBJECT
     assert server_module.FLAG_PREFIX == item_owner.FLAG_PREFIX
     assert server_module.OWNER_ITEM_KEYS == item_owner._ITEM_KEYS

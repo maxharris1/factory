@@ -12,7 +12,6 @@ from typing import ClassVar, Literal
 
 from lib import max_actions
 from lib.dashboard_config import is_approver
-from lib.machines_yml import DEVICE_NAME
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import JobRequest, SQLiteJobQueue
 
@@ -21,6 +20,10 @@ OWNERS: tuple[Owner, ...] = ("approver", "driver")
 OWNER_OPS = ("pass", "take", "fault")
 FAULT_KINDS = ("unreachable", "down", "old-code", "ci-pool")
 DEVICE_FAULT_KINDS = ("unreachable",)
+FAULT_DEVICE = re.compile(
+    r"^(?:[a-z0-9][a-z0-9-]{0,62}|\[redacted\]|"
+    r"(?:[a-z0-9][a-z0-9-]{0,46}-|\[redacted\])?\[redacted-token\])$"
+)
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 NOTE_LIMIT = 500
@@ -447,7 +450,7 @@ def parse_request(
         fault, device, text = data["fault"], data["device"], data["text"]
         if fault not in FAULT_KINDS:
             raise ValueError("bad-fault")
-        if not (isinstance(device, str) and DEVICE_NAME.fullmatch(device)
+        if not (isinstance(device, str) and FAULT_DEVICE.fullmatch(device)
                 if fault in DEVICE_FAULT_KINDS else device is None):
             raise ValueError("bad-device")
         if not _is_utf8_string(text) or not text:

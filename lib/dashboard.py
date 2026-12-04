@@ -32,7 +32,8 @@ cut out of the original text with the rest of its token, so decoding only
 ever widens what is hidden. The log tail also goes through
 `redact_key_blocks`, which removes private-key blocks that span lines, with
 markers matched in decoded form. The finished snapshot is walked once more so every
-string in it has been through `redact` before it is written. Enumerated
+source string in it has been through `redact` before it is written. Machine
+fault titles are derived from the scrubbed snapshot. Enumerated
 fields (including ticket workflow states) outside their known values are
 shown as "other".
 
@@ -220,7 +221,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from urllib.parse import unquote
 
 import yaml
@@ -1169,11 +1170,12 @@ def collect_snapshot(
         RECORDS: records,
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
+    snapshot = cast(dict, _scrub(snapshot))
     snapshot["machine_faults"] = [
         {"kind": fault.kind, "device": fault.device, "title": fault.title}
         for fault in machine.needs_model(snapshot).faults
     ]
-    return _scrub(snapshot)  # type: ignore[return-value]
+    return snapshot
 
 
 
