@@ -8,15 +8,15 @@ from tests.golden.pages import page_digests, page_name, record, substitutions
 NAME = page_name(__file__)
 
 GOLDEN = {
-    "lanes.CSS": "84c6d0cbd94d42a64b9756d984837a8fdbaa39f2b90ca253d9e32971aa21d829",
-    "lanes.SCRIPT": "e4529d52a3df74b434132aee0b746eb6cbf175ffe5bcd446e30aca1aa6aeb13c",
+    "lanes.CSS": "74ccdf78b713bfd134ffc67c2db598aa04efa9431d9b85a5e77a855c4c13ba1f",
+    "lanes.SCRIPT": "a94951f227e8a18ee3bd0cf3bea8e0e9b4c000931f3816c109b8afd5df41f556",
     "ci.CSS": "544cfa203943aaabe9f99f5e42e54dfed2fb9d9d4a505db18a8b125e2b12c883",
     "ci.SCRIPT": "b911e0070f5debca7d894695d5484929f5abc168b05e1665bc793351c463bc34",
     "cockpit.CSS": "b4a22253c8f8d79d52557f43efaf97b8d99fe8ec71eb5eb295234e5ee1d84f4c",
     "cockpit.SCRIPT": "1bdbdfc67c97c017710074281203cd90321d4132c7b9204cb62f9fab823cbe50",
     "counts.CSS": "fc5e8cfaa290c726bc5d6a5fb5bff25dd9bbff75864feb867f4419cbabc0ca02",
     "counts.SCRIPT": "c65d30a7f29d994eb2324ccc339defe2ad8edc7da28db9f6d21b854f4af30c0a",
-    "__LANES__": "bc3cee1b106fa22bdd902b9750f3f5e820a22a479e6e624a1fd88e77091b4976",
+    "__LANES__": "48d91d4932970593921a052e0a3e1e28fa3a854af45f4cde89adabeb497e3a95",
     "seeded/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
     "seeded/chrome": "93ad3ca0eb36a1d294ab167bcb6b1242ae900fe0db81c0cefcdd119288ef6308",
     "hostile/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
