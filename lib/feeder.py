@@ -2920,6 +2920,38 @@ class Feeder:
             return False
         return True
 
+    def _queued_reserves_slot(
+        self,
+        connection: sqlite3.Connection,
+        machines: MachinesConfig | None,
+        loads: object | None,
+        harness: str,
+        now: float,
+    ) -> bool:
+        if harness in self.config.refused_harnesses:
+            return False
+        serving = None if machines is None else machines.serving(harness)
+        if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
+            return False
+        if (
+            machines is not None
+            and loads is not None
+            and (loads.held or loads.closed or loads.signed_out)
+        ):
+            configured = [
+                (device.name, account)
+                for device in machines.devices
+                if device.takes_new(harness)
+                for account in machines.accounts_on(device.name, harness)
+            ]
+            if configured and not any(
+                account in loads.taking_work(machines, device_name, harness)
+                and not loads.holds(account, device_name)
+                for device_name, account in configured
+            ):
+                return False
+        return True
+
     def _room_and_sharing(
         self, harnesses: set[str], now: float
     ) -> tuple[dict[str, int], dict[str, set[str]]]:
@@ -2930,6 +2962,7 @@ class Feeder:
             used = slots_in_use(connection, machines)
             loads = account_loads(connection, machines, now) if machines is not None else None
             placeable_cache: dict[str, bool] = {}
+            reserves_cache: dict[str, bool] = {}
 
             def is_placeable(name: str) -> bool:
                 cached = placeable_cache.get(name)
@@ -2938,6 +2971,13 @@ class Feeder:
                         connection, machines, blocked, loads, used, name, now
                     )
                     placeable_cache[name] = cached
+                return cached
+
+            def reserves_slot(name: str) -> bool:
+                cached = reserves_cache.get(name)
+                if cached is None:
+                    cached = self._queued_reserves_slot(connection, machines, loads, name, now)
+                    reserves_cache[name] = cached
                 return cached
 
             for harness in harnesses:
@@ -2953,12 +2993,12 @@ class Feeder:
                     for other in device.harnesses
                 )})
                 shared_devices[harness] = set(sharing)
-                placeable_sharing = [other for other in sharing if is_placeable(other)]
-                if placeable_sharing:
-                    q_marks = ",".join("?" * len(placeable_sharing))
+                reserving_sharing = [other for other in sharing if reserves_slot(other)]
+                if reserving_sharing:
+                    q_marks = ",".join("?" * len(reserving_sharing))
                     queued = connection.execute(
                         f"SELECT COUNT(*) FROM jobs WHERE state = 'queued' AND recipient IN ({q_marks})",
-                        placeable_sharing,
+                        reserving_sharing,
                     ).fetchone()[0]
                 else:
                     queued = 0

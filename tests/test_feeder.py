@@ -2338,3 +2338,47 @@ def test_queued_jobs_on_paused_harness_do_not_starve_healthy_harness_sharing_dev
         "codex": 2,
         "cursor": 2,
     }
+
+
+def test_queued_jobs_on_lagging_harness_still_reserve_shared_slot_when_unrelated_account_paused(
+    tmp_path: Path,
+) -> None:
+    now = [10_000.0]
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=ROUTED_MD, now=now)
+    feeder.machines = _multi_harness_machines(tmp_path, slot_max=2, paused_harnesses=("gemini",))
+    _save_codex_cursor_mix(tmp_path / "orch.db", now=now[0])
+    with queue.connect() as connection:
+        device_sync.upsert(
+            connection,
+            device="box",
+            bot="claude-bot",
+            harness="claude",
+            checkout="/home/claude-bot/factory",
+            target=BASE_SHA,
+            sha="0" * 40,
+            state=device_sync.LAGGING,
+            detail="behind",
+            now=now[0],
+        )
+        connection.commit()
+    for idx in (1, 2):
+        queue.enqueue(
+            JobRequest(
+                repo="owner/app",
+                ticket_id=str(idx),
+                action="review",
+                recipient="claude",
+                source_comment_id=str(idx),
+                timeout_seconds=600,
+            ),
+            dedupe_key=f"lagging-claude-{idx}",
+        )
+
+    assert feeder._room({"codex", "cursor"}, now[0]) == {"codex": 0, "cursor": 0}
+    github.issues["owner/app"] = [issue(10), issue(11)]
+    report = feeder.feed_once()
+    assert report.errors == 0
+    assert report.fed == ()
+    db_rows = rows(tmp_path / "orch.db")
+    assert db_rows["10"]["state"] == "waiting-capacity"
+    assert db_rows["11"]["state"] == "waiting-capacity"
