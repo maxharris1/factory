@@ -44,7 +44,7 @@ class CommentsMixin:
                 self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
     def _process(self, ticket: TrackedTicket) -> None:
-        self._silent_approval_heads.pop((ticket.repo.lower(), ticket.ticket_id), None)
+        self._silent_approval_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
         self._remember_links(ticket, ticket.comments)
         self._remember_no_ci_base(ticket)
         if self._reopen_emptied_pull(ticket):
@@ -63,6 +63,7 @@ class CommentsMixin:
         ticket, held = self._advance_stack(ticket)
         key = (ticket.repo.lower(), ticket.ticket_id)
         self._polled[key] = ticket
+        self._reconcile_ci_silence(ticket)
         if held:
             if self._sync_base_mismatch(ticket) is not None:
                 self._reconcile_mismatched_restart(ticket)
@@ -254,6 +255,8 @@ class CommentsMixin:
                 continue
             if kind != "retry" and self._is_stuck(ticket):
                 self._ensure_stuck_wake(ticket.repo, ticket.ticket_id)
+                if kind in ("ready", "verdict") and self._defer_stuck_handoff(ticket):
+                    continue
                 self._mark_handled(ticket, comment.id, "ticket-stuck")
                 continue
             try:

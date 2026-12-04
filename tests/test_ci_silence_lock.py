@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import lib.queue
 from lib.dispatch import bookkeeping
-from lib.dispatch.constants import CI_SILENT_SECONDS
+from lib.dispatch.constants import CI_SILENT_SECONDS, STOPPED_POLL_SECONDS
 from tests.merge_queue_support import sha
 from tests.test_poll_lock_defer import hold_lock
 from tests.test_ready_ci_gate import ci_silent, on_base
@@ -22,8 +23,8 @@ def slept(monkeypatch) -> list[float]:
     return calls
 
 
-def lock_during_watch(board) -> list[str]:
-    watch = board.dispatcher._watch_ci_silence
+def lock_during_watch(board, method: str = "_watch_ci_silence") -> list[str]:
+    watch = getattr(board.dispatcher, method)
     connect = board.dispatcher._connect
     statements: list[str] = []
 
@@ -42,7 +43,7 @@ def lock_during_watch(board) -> list[str]:
             lock.execute("ROLLBACK")
             lock.close()
 
-    board.dispatcher._watch_ci_silence = locked
+    setattr(board.dispatcher, method, locked)
     return statements
 
 
@@ -95,6 +96,7 @@ def test_a_flagged_ticket_writes_only_when_ci_reports(
 ) -> None:
     board = board_with(tmp_path, on=False)
     reported = on_base(board, "dev")
+    board.factory = replace(board.factory, ci_silence_grace_minutes=60)
     pr = built_with_ci_pending(board, sha(1))
     board.ready(pr, pr.head)
     board.poll()
@@ -201,3 +203,33 @@ def test_a_deferred_new_head_replaces_the_old_heads_flag(
         assert ci_silent(board) == [
             ("42", f"no check run or status on {new[:12]} after 10 minutes {where}")
         ]
+
+
+def test_ci_recovery_defers_under_lock_without_consuming_the_ready(
+    tmp_path: Path, slept: list[float],
+) -> None:
+    from tests.test_ci_silence_grace import ready_on_dev
+
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    ready = pr.comments[-1].id
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+
+    reconcile = board.dispatcher._reconcile_ci_silence
+    lock_during_watch(board, "_reconcile_ci_silence")
+    pr.ci[pr.head] = "success"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert board.outcome(ready) is None
+    assert any("_reconcile_ci_silence" in line for line in board.log if line.startswith("lock misses:"))
+
+    board.dispatcher._reconcile_ci_silence = reconcile
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.outcome(ready) == "queued-review"

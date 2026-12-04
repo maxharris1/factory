@@ -7,14 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
-import pytest
-
-from lib.dispatch.constants import CI_SILENT_SECONDS
-from lib.dispatch.types import ParentClosed
+from lib.dispatch.constants import CI_SILENT_SECONDS, STOPPED_POLL_SECONDS
+from lib.dispatch.types import CheckRow, ParentClosed
 from lib.dispatcher import CIResult, Dispatcher
 from lib.github_actions import GhResult
+from lib.grok_delivery import PullDriverDelivery
 from lib.orch_yml import Project
+from lib.orchestrator_pull import claim_next
 from lib.poll_source import HTTPResult, LivePollSource
+from lib.queue import STOPPED_BY_APPROVER
 from tests.merge_queue_support import REPO, Board, BoardActions, PR, sha
 from tests.test_ci_silence_lock import watch_errors
 from tests.test_live_poll import FACTORY, FakeGh, config, linear_issue, linear_transport_for
@@ -1228,3 +1229,428 @@ def test_an_ordinary_poll_reads_the_provider_only_for_a_superseded_closing_hold(
     board.poll()
     assert board.fresh_reads == ["42"]
     assert feeder_hold(board) == {(REPO, "42")}
+
+
+def restart_dispatcher(board: Board) -> None:
+    board.dispatcher = Dispatcher(
+        board.queue.path,
+        board.queue,
+        trusted_logins=board.dispatcher.trusted_logins,
+        review_actions=board.actions,
+        grok_delivery=board.grok,
+        update_classifier=board.dispatcher.update_classifier,
+    )
+
+
+def approval_on_silent_dev(tmp_path: Path):
+    board, pr, ready, reported = reviewed_on_dev(tmp_path)
+    remove_comment(pr, ready)
+    reported.remove(pr.head)
+    approve = board.approve(pr)
+    return board, pr, approve, reported
+
+
+def completed_reopen_at(board: Board) -> float:
+    with board.queue.connect() as connection:
+        row = connection.execute(
+            "SELECT at FROM ci_head_restart WHERE phase = 'reopened'"
+        ).fetchone()
+    assert row is not None
+    return float(row[0])
+
+
+@pytest.mark.parametrize("handoff", ["ready", "approve"])
+def test_reopened_silent_ci_escalates_at_the_second_deadline(
+    tmp_path: Path, handoff: str
+) -> None:
+    if handoff == "ready":
+        board, pr = ready_on_dev(tmp_path)
+        comment = pr.comments[-1].id
+    else:
+        board, pr, comment, _reported = approval_on_silent_dev(tmp_path)
+    link = f"https://github.com/{REPO}/pull/42#issuecomment-{comment}"
+    pr.comments[-1] = replace(pr.comments[-1], url=link)
+    board.poll()
+    board.now[0] += CI_SILENT_SECONDS * 3
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck") == []
+    reopened = completed_reopen_at(board)
+    observed = silence_rows(board)
+    with board.queue.connect() as connection:
+        waits = [tuple(row) for row in connection.execute("SELECT * FROM ci_waits")]
+    if handoff == "ready":
+        assert len(waits) == 1 and comment in waits[0]
+    restart_dispatcher(board)
+
+    board.now[0] = reopened + CI_SILENT_SECONDS - 2
+    board.poll()
+    assert board.jobs("stuck") == []
+    board.poll()
+
+    state = board.state("42")
+    assert state["stuck"] and state["stuck_reason"] == "ci-never-started"
+    (wake,) = board.jobs("stuck")
+    assert state["stuck_wake_job_id"] == wake["id"]
+    detail = json.loads(wake["detail"])
+    assert f"PR #42 at {pr.head}" in detail["detail"]
+    assert str(reopened) in detail["detail"]
+    assert detail["link"] == link
+    restart_dispatcher(board)
+    for _ in range(3):
+        board.now[0] += STOPPED_POLL_SECONDS
+        board.poll()
+    assert [job["id"] for job in board.jobs("stuck")] == [wake["id"]]
+    assert [job.id for job in board.grok.jobs if job.request.action == "stuck"] == [wake["id"]]
+    assert len([key for key in board.grok.logical_keys if "ci-never-started" in key]) == 1
+    assert board.outcome(comment) is None
+    assert silence_rows(board) == observed
+    with board.queue.connect() as connection:
+        assert [tuple(row) for row in connection.execute("SELECT * FROM ci_waits")] == waits
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert board.actions.merges == []
+
+
+def test_reported_pending_ci_clears_only_the_silent_ci_stop(tmp_path: Path) -> None:
+    board, pr, approve, reported = approval_on_silent_dev(tmp_path)
+    board.poll()
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    reopened = completed_reopen_at(board)
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome(approve) is None
+
+    snapshot = board.snapshot
+    for incomplete in ({}, {pr.head: CIResult("pending", observation_complete=False)}):
+        board.snapshot = lambda pr, *, fresh=False: replace(
+            snapshot(pr, fresh=fresh), ci=incomplete
+        )
+        board.now[0] += STOPPED_POLL_SECONDS
+        board.poll()
+        assert board.state("42")["stuck_reason"] == "ci-never-started"
+        assert board.outcome(approve) is None
+    board.snapshot = snapshot
+    with board.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET paused_action = 'fix'")
+        connection.execute(
+            "INSERT INTO needs_attention VALUES (?, ?, 'unrelated', 'preserve', ?)",
+            (REPO, "42", board.now[0]),
+        )
+    reported.add(pr.head)
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.state("42")["paused_action"] == "fix"
+    assert ("unrelated", "preserve") in needs_attention(board)
+    assert board.outcome(approve) is None
+    assert board.actions.merges == []
+    assert completed_reopen_at(board) == reopened
+
+    reported.remove(pr.head)
+    board.poll()
+    board.now[0] += 2 * CI_SILENT_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.outcome(approve) is None
+    assert len(board.jobs("stuck")) == 1
+
+    pr.ci[pr.head] = "success"
+    board.poll()
+    assert board.outcome(approve) == "merge-queue"
+    assert board.actions.merges == [(True, pr.head)]
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert len(board.jobs("stuck")) == 1
+
+
+@pytest.mark.parametrize(
+    "unconfirmed",
+    ["failed", "missing", "short", "reported", "check", "status", "head", "short-head",
+     "pull", "base", "non-ci"],
+)
+def test_post_reopen_escalation_requires_a_fresh_zero_check_read(
+    tmp_path: Path, unconfirmed: str
+) -> None:
+    board, pr, approve, _reported = approval_on_silent_dev(tmp_path)
+    board.poll()
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    fresh = board.fresh_ticket
+
+    def no_confirmation(ref):
+        if unconfirmed == "failed":
+            raise RuntimeError("fresh read failed")
+        ticket = fresh(ref)
+        if unconfirmed == "missing":
+            return replace(ticket, ci={})
+        if unconfirmed == "head":
+            return replace(ticket, current_head=sha(2))
+        if unconfirmed == "short-head":
+            return replace(ticket, current_head=pr.head[:12])
+        if unconfirmed == "pull":
+            return replace(ticket, pr_number="43")
+        if unconfirmed in ("base", "non-ci"):
+            return replace(ticket, pr_base="main" if unconfirmed == "base" else NO_CI_BASE)
+        result = {
+            "short": CIResult("pending", observation_complete=False),
+            "reported": CIResult("pending"),
+            "check": CIResult("pending", reported=False, checks=(CheckRow("test", "queued"),)),
+            "status": CIResult("pending", reported=False, statuses=(CheckRow("test", "queued"),)),
+        }[unconfirmed]
+        return replace(ticket, ci={pr.head: result})
+
+    board.fresh_ticket = no_confirmation
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck") == []
+    assert board.outcome(approve) is None
+    assert board.actions.pull_events == ["close", "reopen"]
+
+    board.fresh_ticket = fresh
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert len(board.jobs("stuck")) == 1
+
+
+def test_silent_ci_escalation_rolls_back_with_wake_enqueue(tmp_path: Path) -> None:
+    board, _pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    enqueue = board.dispatcher._ensure_stuck_wake_in_transaction
+
+    def interrupted(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise RuntimeError("interrupted after enqueue")
+
+    board.dispatcher._ensure_stuck_wake_in_transaction = interrupted
+    board.now[0] += 60
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck") == []
+    with board.queue.connect() as connection:
+        recovery = connection.execute("SELECT post_reopen_state FROM ci_head_restart").fetchone()
+    assert tuple(recovery) == ("waiting",)
+
+    board.dispatcher._ensure_stuck_wake_in_transaction = enqueue
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert len(board.jobs("stuck")) == 1
+
+
+def test_lost_reopen_acknowledgment_starts_second_grace_at_confirmation(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    reopen = board.actions.reopen
+
+    def lost_ack(ticket):
+        reopen(ticket)
+        raise RuntimeError("lost reopen response")
+
+    board.actions.reopen = lost_ack
+    board.now[0] += 60
+    board.poll()
+    assert not pr.closed
+    assert restart_claim(board) == ("closed", "closing")
+    board.now[0] += 300
+    board.actions.reopen = reopen
+    restart_dispatcher(board)
+    board.poll()
+    assert completed_reopen_at(board) == board.now[0]
+    assert board.jobs("stuck") == []
+
+    board.now[0] += 58
+    board.poll()
+    assert board.jobs("stuck") == []
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+@pytest.mark.parametrize("covered", [True, False])
+def test_new_head_resolves_the_old_silence_without_spending_its_restart_again(
+    tmp_path: Path, covered: bool
+) -> None:
+    board, pr, approve, _reported = approval_on_silent_dev(tmp_path)
+    old = pr.head
+    board.poll()
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    reopened = completed_reopen_at(board)
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+
+    pr.push(sha(2), ci="pending")
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.outcome(approve) is None
+    assert board.actions.merges == []
+
+    pr.push(old, ci="pending")
+    board.poll()
+    board.now[0] += 3 * CI_SILENT_SECONDS
+    board.poll()
+    assert completed_reopen_at(board) == reopened
+    assert len(board.jobs("stuck")) == 1
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert not board.state("42")["stuck"]
+
+    pr.push(sha(2), ci="success")
+    board.actions.patch_ids[old] = sha(10)
+    board.actions.patch_ids[pr.head] = sha(10) if covered else sha(11)
+    board.poll()
+    if covered:
+        assert board.outcome(approve) == "merge-queue"
+        assert board.actions.merges == [(True, sha(2))]
+    else:
+        assert board.outcome(approve) == "queued-patch-review"
+        assert board.actions.merges == []
+        board.finish("codex")
+        covered_approve = board.approve(pr)
+        board.poll()
+        assert board.outcome(covered_approve) == "merge-queue"
+        assert board.actions.merges == [(True, sha(2))]
+    assert len(board.jobs("stuck")) == 1
+
+
+def test_replacement_pull_resolves_without_waking_on_the_old_head(tmp_path: Path) -> None:
+    board, pr, shown = linear_ready(tmp_path)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    assert board.state("AUT-42")["stuck_reason"] == "ci-never-started"
+    (wake,) = board.jobs("stuck")
+    assert f"PR #42 at {pr.head}" in json.loads(wake["detail"])["detail"]
+
+    shown["number"] = "43"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("AUT-42")["stuck"]
+    board.now[0] += 120
+    board.poll()
+    shown["number"] = "42"
+    board.now[0] += 120
+    board.poll()
+    assert len(board.jobs("stuck")) == 1
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+@pytest.mark.parametrize("reason", ["other-stop", STOPPED_BY_APPROVER])
+def test_silent_ci_does_not_replace_or_clear_an_unrelated_stop(tmp_path: Path, reason: str) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    with board.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ticket_state SET stuck=1, stuck_reason=?, stuck_source_comment_id='other'",
+            (reason,),
+        )
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.state("42")["stuck_reason"] == reason
+    assert all(job["source_comment_id"] == "other" for job in board.jobs("stuck"))
+
+    pr.ci[pr.head] = "success"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.state("42")["stuck_reason"] == reason
+    assert board.state("42")["stuck_source_comment_id"] == "other"
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+@pytest.mark.parametrize("resolved_by", ["reported", "merged"])
+def test_ci_recovery_cancels_only_its_undelivered_wake(tmp_path: Path, resolved_by: str) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    deliver = board.dispatcher._deliver_grok_jobs
+    board.dispatcher._deliver_grok_jobs = lambda _deferred: None
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    assert wake["state"] == "queued"
+
+    if resolved_by == "merged":
+        pr.merged = True
+    else:
+        pr.ci[pr.head] = "success"
+    board.dispatcher._deliver_grok_jobs = deliver
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck")[0]["state"] == "cancelled"
+    assert not [job for job in board.grok.jobs if job.request.action == "stuck"]
+    with board.queue.connect() as connection:
+        assert connection.execute(
+            "SELECT post_reopen_state FROM ci_head_restart"
+        ).fetchone()[0] == "resolved"
+    if resolved_by == "merged":
+        assert board.state("42")["workflow_state"] == "merged"
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_ci_recovery_retires_unclaimed_pull_wakes_but_keeps_delivered_history(
+    tmp_path: Path, claimed: bool,
+) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    board.now[0] += 60
+    board.poll()
+    (wake,) = board.jobs("stuck")
+    assert wake["state"] == "done"
+    if claimed:
+        pulled = claim_next(board.queue.path, claimer="orchestrator", now=lambda: board.now[0])
+        assert pulled is not None and pulled.job_id == wake["id"]
+
+    pr.ci[pr.head] = "success"
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert not board.state("42")["stuck"]
+    assert board.jobs("stuck")[0]["state"] == "done"
+    with board.queue.connect() as connection:
+        row = connection.execute(
+            "SELECT pull_state FROM driver_inbox WHERE job_id = ?", (wake["id"],)
+        ).fetchone()
+    if claimed:
+        assert row[0] == "claimed"
+    else:
+        assert row is None
+
+
+@pytest.mark.parametrize("history", ["matching", "unknown-pull", "other-pull", "new-observation"])
+def test_legacy_reopened_history_needs_a_matching_ongoing_observation(
+    tmp_path: Path, history: str
+) -> None:
+    board, _pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    reopened = completed_reopen_at(board)
+    with board.queue.connect() as connection:
+        connection.execute("ALTER TABLE ci_head_restart DROP COLUMN post_reopen_state")
+        if history == "unknown-pull":
+            connection.execute("UPDATE ci_head_restart SET pull = NULL")
+        elif history == "other-pull":
+            connection.execute("UPDATE ci_head_restart SET pull = '43'")
+        elif history == "new-observation":
+            connection.execute("UPDATE ci_silence SET since = ?", (reopened + 1,))
+    restart_dispatcher(board)
+    board.now[0] += 120
+    board.poll()
+    assert bool(board.state("42")["stuck"]) is (history == "matching")
+    assert len(board.jobs("stuck")) == (1 if history == "matching" else 0)
+    assert board.actions.pull_events == ["close", "reopen"]

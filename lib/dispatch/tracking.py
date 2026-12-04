@@ -98,6 +98,8 @@ class TrackingMixin:
                 )
             else:
                 entered = False
+                if state == "done":
+                    self._resolve_terminal_ci_silence(connection, (repo.lower(), ticket_id))
                 write_workflow_state(
                     connection,
                     repo,
@@ -162,6 +164,7 @@ class TrackingMixin:
             keep_qa_head: str | None = str(prior["merged_head"])
         else:
             keep_qa_head = merged_head
+        self._resolve_terminal_ci_silence(connection, key)
         also = (
             {**SETTLE_CLEARS, "merged_head": keep_qa_head}
             if keep_qa_head is not None
