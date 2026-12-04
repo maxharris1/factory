@@ -25,6 +25,7 @@ ship: merge
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
 #   branches: [main]
 #   local_checks: [pytest]
+#   silence_grace_minutes: 10
 #   required_checks: [ci-ok]  # optional; when set, only these checks decide PR CI
 #   force_rerun_paths: [.github/workflows/**]  # optional; the default. A green head touching these waits for runs started after its commit; [] turns it off
 # qa:  # optional; what the QA lane must run. The dispatcher queues qa jobs from it (section 4.2.1)
