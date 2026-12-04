@@ -15,6 +15,7 @@ from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
+from lib.schema import EFFORTS, HARNESSES, MODEL_TOKEN
 
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
@@ -77,6 +78,9 @@ ROUTING_CONFIG = {
     "roles": ROLES,
     "drawnRoles": DRAWN_ROLES,
     "roleSlots": ROLE_SLOTS,
+    "harnesses": HARNESSES,
+    "efforts": EFFORTS,
+    "modelToken": MODEL_TOKEN.pattern,
     "harnessClasses": _HARNESS_CLASSES,
     "leanOrder": ("hard", "any", "easy"),
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
