@@ -2467,42 +2467,53 @@ def _ordered_catalog_snapshot(base, *, version=None):
 
 
 @needs_node
-def test_ordered_roles_edit_models_efforts_and_order_on_the_same_draft(tmp_path, base):
+def test_ordered_pool_controls_and_reorder(tmp_path, base):
     snapshot = _ordered_catalog_snapshot(base)
     gem_model = _ordered_ctl("plan", "gemini", **{"data-field": "model"})
+    cla_model = _ordered_ctl("plan", "claude", **{"data-field": "model"})
     cla_effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
     cla_up = _ordered_ctl("plan", "claude", **{"data-move": "up"})
     gem_up = _ordered_ctl("plan", "gemini", **{"data-move": "up"})
     cod_down = _ordered_ctl("plan", "codex", **{"data-move": "down"})
     out = _drive_mix(tmp_path, snapshot, [
-        _ordered_role("plan"), ["read", gem_up], ["read", cod_down], ["read", cla_effort],
-        live_editor._set(gem_model, value="gem-orch"),
+        _ordered_role("plan"), ["read", gem_up], ["read", cod_down], ["read", gem_model], ["read", cla_effort],
+        ["click", gem_up], ["click", cod_down],
+        live_editor._set(cla_model, value="cla-rev"),
         live_editor._set(cla_effort, value="max"), ["click", cla_up], ["grab", "routing"],
         _ordered_role("orchestrate"), ["read", _ordered_ctl("orchestrate", "gemini", **{"data-field": "effort"})],
+        ["read", _ordered_ctl("orchestrate", "gemini", **{"data-field": "model"})],
         _ordered_role("qa"), ["read", _ordered_ctl("qa", "cursor", **{"data-field": "model"})],
+        ["read", _ordered_ctl("qa", "cursor", **{"data-field": "effort"})],
         SAVE_MIX, SETTLE,
     ])
-    first, last, effort, orchestrate, qa = live_editor._reads(out)
+    first, last, model, effort, orchestrate, orch_model, qa, qa_effort = live_editor._reads(out)
     assert first["disabled"] and last["disabled"]
-    assert effort["value"] == "low" and effort["text"] == "maxxhighhighmediumlow"
-    assert orchestrate["value"] == "low" and qa["value"] == "cur-qa"
+    assert (model["value"], model["text"]) == ("gem-plan", "gem-alphagem-plangem-orch")
+    assert (orch_model["value"], orch_model["text"]) == ("gem-orch", model["text"])
+    assert (qa["value"], qa["text"]) == ("cur-qa", "cur-perfcur-qa")
+    for control, value in ((effort, "low"), (orchestrate, "low"), (qa_effort, "low")):
+        assert (control["value"], control["text"]) == (value, "maxxhighhighmediumlow")
     html = next(step["grab"] for step in out["steps"] if "grab" in step)
     detail = _parse_routing_detail(html)
     assert [r["harness"] for r in detail["rows"]] == ["claude", "gemini", "codex"]
+    assert [r["value"] for r in detail["rows"]] == ["1st", "2nd", "3rd"]
     assert detail["buttons"]["plan"]["summary"] == "claude › gemini › codex"
-    assert detail["segments"] == [("mc-a-rt-h-claude", 100, "cla-plan · first")]
-    body = live_editor._posts(out)[0]["body"]
+    assert detail["buttons"]["orchestrate"]["summary"] == "codex › gemini"
+    assert detail["buttons"]["qa"]["summary"] == "cursor › claude"
+    assert detail["segments"] == [("mc-a-rt-h-claude", 100, "cla-rev · first")]
+    (post,) = live_editor._posts(out)
+    body = post["body"]
     assert body["expect"] is None
     assert body["pools"] == {"plan": [
-        {"harness": "claude", "model": "cla-plan", "effort": "max"},
-        {"harness": "gemini", "model": "gem-orch", "effort": "medium"},
+        {"harness": "claude", "model": "cla-rev", "effort": "max"},
+        {"harness": "gemini", "model": "gem-plan", "effort": "medium"},
         {"harness": "codex", "model": "cdx-plan", "effort": "medium"},
     ]}
     assert "name" not in body
 
 
 @needs_node
-def test_ordered_roles_save_preserves_real_saved_overlay_name_and_shares(tmp_path):
+def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path)
     saved = {"pools": {
@@ -2553,6 +2564,10 @@ def test_ordered_roles_reverted_edit_and_refusal_discard_reset(tmp_path, base):
     effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
     refused = live_editor._with_results(snapshot, live_editor._result_row(
         "mix-request", result="refused", new=None, error="changed"))
+    defaults = _ordered_catalog_snapshot(base)
+    defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
+    defaults = live_editor._with_results(defaults, live_editor._result_row(
+        "reset-request", op="reset", previous="v7", new="defaults"))
     out = _drive_mix(tmp_path, snapshot, [
         _ordered_role("plan"), live_editor._set(effort, value="max"),
         live_editor._set(effort, value="low"), ["read", live_editor.SAVE],
@@ -2560,17 +2575,22 @@ def test_ordered_roles_reverted_edit_and_refusal_discard_reset(tmp_path, base):
         _ordered_role("plan"), ["read", effort], ["poll", refused],
         live_editor._set(effort, value="high"), ["click", live_editor.DISCARD], ["read", effort],
         live_editor._set(effort, value="max"), ["click", live_editor.RESET],
-        ["click", live_editor.CONFIRM_RESET], SETTLE,
-    ], replies=[QUEUED_REPLY, QUEUED_REPLY])
-    clean, pending, restored = live_editor._reads(out)
+        ["read", effort], ["click", live_editor.CONFIRM_RESET], SETTLE, ["read", effort],
+        ["poll", defaults], READ_STATUS, ["read", effort], ["read", live_editor.SAVE],
+    ], replies=[QUEUED_REPLY, {"status": 202, "body": {"id": "reset-request"}}])
+    clean, pending, restored, confirming, resetting, status, reset_effort, reset_save = live_editor._reads(out)
     assert clean["disabled"] and pending["disabled"] and restored["value"] == "low"
+    assert confirming["disabled"] and resetting["disabled"] and resetting["value"] == "max"
+    assert status["text"] == "applied: tracked defaults"
+    assert reset_effort["value"] == "low" and not reset_effort["disabled"] and reset_save["disabled"]
     first, second = [p["body"] for p in live_editor._posts(out)]
     assert first["value"]["codex"]["build"] == 5 and "pools" not in first
     assert second == {"target": "routing", "op": "reset", "expect": 7}
 
 
 @needs_node
-def test_ordered_roles_keep_dirty_pool_and_pinned_overlay_on_poll_and_refusal(tmp_path, base):
+@pytest.mark.parametrize("receipt", [True, False], ids=["receipt", "http-conflict"])
+def test_ordered_roles_keep_dirty_pool_and_pinned_overlay_on_poll_and_refusal(tmp_path, base, receipt):
     snapshot = _ordered_catalog_snapshot(base, version=7)
     pool = [{"harness": "cursor", "model": "cur-qa", "effort": "max"}]
     snapshot["routing_editor"].update(pools={"qa": pool}, name="")
@@ -2584,22 +2604,25 @@ def test_ordered_roles_keep_dirty_pool_and_pinned_overlay_on_poll_and_refusal(tm
     refused = live_editor._with_results(later, live_editor._result_row(
         "mix-request", result="refused", new=None, error="changed"))
     effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
+    result_actions = [["read", effort], ["poll", refused]] if receipt else []
     out = _drive_mix(tmp_path, snapshot, [
         _ordered_role("plan"), live_editor._set(effort, value="high"), ["poll", later],
-        ["read", effort], ["grab", "routing"], SAVE_MIX, SETTLE, ["read", effort],
-        ["poll", refused], READ_STATUS, ["read", effort], ["click", live_editor.DISCARD],
+        ["read", effort], ["grab", "routing"], SAVE_MIX, SETTLE, *result_actions,
+        READ_STATUS, ["read", effort], ["click", live_editor.DISCARD],
         ["read", effort], ["grab", "routing"],
-    ])
+    ], replies=[QUEUED_REPLY if receipt else {"status": 409, "body": {"error": "changed"}}])
     earlier, discarded = [step["grab"] for step in out["steps"] if "grab" in step]
     assert _parse_role_buttons(earlier)["plan"]["summary"] == "gemini › claude › codex"
     assert _parse_role_buttons(earlier)["qa"]["summary"] == "claude"
     assert _parse_role_buttons(discarded)["plan"]["summary"] == "codex › claude › gemini"
     body = live_editor._posts(out)[0]["body"]
     assert (body["expect"], body["name"], body["pools"]["qa"]) == (7, "", pool)
-    before, locked, status, after, restored = live_editor._reads(out)
-    assert before["value"] == locked["value"] == after["value"] == "high"
-    assert locked["disabled"] and not after["disabled"] and restored["value"] == "low"
-    assert status["text"] == "refused: another change was saved first"
+    before, *locked, status, after, restored = live_editor._reads(out)
+    assert before["value"] == after["value"] == "high"
+    assert all(read["value"] == "high" and read["disabled"] for read in locked)
+    assert not after["disabled"] and restored["value"] == "low"
+    prefix = "refused: " if receipt else "error: "
+    assert status["text"] == prefix + "another change was saved first"
 
 
 @needs_node
