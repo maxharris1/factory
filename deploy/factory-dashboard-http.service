@@ -19,8 +19,8 @@
 # Optional direct mode (README "Dashboard"): the server builds the pages from
 # orch.db instead of reading pushed JSON. dashboard-http-service.sh install
 # binds the database's directory, the checkout, any separate poll log or
-# state directory, and, when set, the QA evidence directory read-only. Set both of the
-# first two or neither:
+# state directory, and, when set, the QA evidence directory read-only. Set
+# both of the first two or neither:
 #   DASHBOARD_DB_PATH=<absolute path of orch.db>
 #   DASHBOARD_FACTORY_DIR=<absolute factory checkout with lib/dashboard_direct.py>
 #   DASHBOARD_DB_TTL_SECONDS=<optional 1-60; default 3>

@@ -30,8 +30,7 @@
 # mode file, checkout or directory is missing, or that evidence directory
 # is a symlink, not a directory, missing group read or group execute,
 # world-writable, or a group other than cursor-bot or factory-dash. It adds a
-# missing factory-dash before checking that owner. It does not chmod the
-# evidence directory.
+# missing factory-dash before checking that owner.
 # restart refuses (exit 3) unless the HTTP unit is enabled and
 # factory-dashboard.service is inactive or failed.
 # Overrides: DASHBOARD_SYSTEMCTL, DASHBOARD_ENV_FILE, DASHBOARD_PROBE_ADDR,
