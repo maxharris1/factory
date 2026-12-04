@@ -7,13 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
+import pytest
+
 from lib.dispatch.constants import CI_SILENT_SECONDS
 from lib.dispatch.types import ParentClosed
 from lib.dispatcher import CIResult, Dispatcher
 from lib.github_actions import GhResult
 from lib.orch_yml import Project
 from lib.poll_source import HTTPResult, LivePollSource
-from tests.merge_queue_support import REPO, BoardActions, sha
+from tests.merge_queue_support import REPO, Board, BoardActions, PR, sha
 from tests.test_ci_silence_lock import watch_errors
 from tests.test_live_poll import FACTORY, FakeGh, config, linear_issue, linear_transport_for
 from tests.test_ready_ci_gate import NO_CI_BASE, ci_silent, needs_attention, on_base
@@ -86,6 +88,224 @@ def test_a_new_head_restarts_once_on_its_own_since(tmp_path: Path) -> None:
     board.now[0] += 20
     board.poll()
     assert board.actions.pull_events == ["close", "reopen", "close", "reopen"]
+
+
+def silence_rows(board: Board) -> list[tuple[str, float]]:
+    with board.queue.connect() as connection:
+        rows = connection.execute("SELECT head, since FROM ci_silence").fetchall()
+    return [tuple(row) for row in rows]
+
+
+def reviewed_on_dev(tmp_path: Path) -> tuple[Board, PR, str, set[str]]:
+    board = board_with(tmp_path, on=True)
+    reported = on_base(board, "dev")
+    pr = built_with_ci_pending(board, sha(1))
+    reported.add(pr.head)
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+    assert board.state("42")["workflow_state"] == "review"
+    assert silence_rows(board) == []
+    board.finish("codex")
+    return board, pr, ready, reported
+
+
+def remove_comment(pr: PR, comment_id: str) -> None:
+    pr.comments = [comment for comment in pr.comments if comment.id != comment_id]
+
+
+def test_an_unhandled_approve_arms_the_grace_without_a_ready(tmp_path: Path) -> None:
+    board, pr, ready, reported = reviewed_on_dev(tmp_path)
+    remove_comment(pr, ready)
+    reported.remove(pr.head)
+    approve = board.approve(pr)
+    board.poll()
+
+    assert board.outcome(approve) is None
+    assert board.state("42")["workflow_state"] == "review"
+    assert silence_rows(board) == [(pr.head, board.now[0])]
+    board.now[0] += CI_SILENT_SECONDS - 20
+    board.poll()
+    assert board.actions.pull_events == []
+
+    board.now[0] += 20
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert board.outcome(approve) is None
+
+
+def test_a_held_approve_arms_the_grace_without_a_ready(tmp_path: Path) -> None:
+    board, pr, ready, reported = reviewed_on_dev(tmp_path)
+    with board.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET workflow_state = 'awaiting-ok'")
+    remove_comment(pr, ready)
+    reported.remove(pr.head)
+    approve = board.approve(pr)
+    board.poll()
+
+    assert board.outcome(approve) is None
+    assert board.state("42")["workflow_state"] == "awaiting-ok"
+    assert silence_rows(board) == [(pr.head, board.now[0])]
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+def test_a_later_approve_keeps_the_silence_since(tmp_path: Path) -> None:
+    board = board_with(tmp_path, on=True)
+    on_base(board, "dev")
+    pr = built_with_ci_pending(board, sha(1))
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+    board.finish("codex")
+    since = board.now[0]
+    assert silence_rows(board) == [(pr.head, since)]
+
+    board.now[0] += CI_SILENT_SECONDS - 40
+    remove_comment(pr, ready)
+    approve = board.approve(pr)
+    board.poll()
+    assert board.outcome(approve) is None
+    assert silence_rows(board) == [(pr.head, since)]
+    assert board.actions.pull_events == []
+
+    board.now[0] += 30
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+def test_a_deleted_approval_disarms_the_grace(tmp_path: Path) -> None:
+    board, pr, ready, reported = reviewed_on_dev(tmp_path)
+    remove_comment(pr, ready)
+    reported.remove(pr.head)
+    approve = board.approve(pr)
+    board.poll()
+    assert silence_rows(board) == [(pr.head, board.now[0])]
+
+    remove_comment(pr, approve)
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert silence_rows(board) == []
+    assert board.actions.pull_events == []
+
+
+def test_heads_a_b_and_back_to_a_restart_once_each(tmp_path: Path) -> None:
+    board, pr, ready, reported = reviewed_on_dev(tmp_path)
+    events: list[str] = []
+    for round_number, head, next_head in ((1, sha(1), sha(2)), (2, sha(2), sha(1))):
+        assert pr.head == head
+        remove_comment(pr, ready)
+        reported.remove(head)
+        approve = board.approve(pr, f"{round_number}/3", f"approve-{round_number}")
+        board.poll()
+        assert board.outcome(approve) is None
+        assert silence_rows(board) == [(head, board.now[0])]
+
+        board.now[0] += CI_SILENT_SECONDS
+        board.poll()
+        events += ["close", "reopen"]
+        assert board.actions.pull_events == events
+        with board.queue.connect() as connection:
+            phase = connection.execute(
+                "SELECT phase FROM ci_head_restart WHERE head = ?", (head,)
+            ).fetchone()
+        assert phase is not None and phase[0] == "reopened"
+
+        remove_comment(pr, approve)
+        pr.ci[head] = "success"
+        revise = board.revise(pr, f"{round_number}/3")
+        board.poll()
+        assert board.outcome(revise) == "queued-review-fix"
+        board.finish("claude")
+
+        pr.push(next_head, ci="pending")
+        reported.add(next_head)
+        ready = board.ready(pr, next_head, f"ready-round-{round_number + 1}")
+        board.poll()
+        assert board.outcome(ready) == "queued-review"
+        board.finish("codex")
+        assert board.jobs("review")[-1]["head"] == next_head
+
+    remove_comment(pr, ready)
+    reported.remove(pr.head)
+    approve = board.approve(pr, "3/3", "approve-returned")
+    board.poll()
+    assert board.outcome(approve) is None
+    assert silence_rows(board) == [(sha(1), board.now[0])]
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+
+    assert board.outcome(approve) is None
+    assert board.actions.pull_events == ["close", "reopen", "close", "reopen"]
+
+
+@pytest.mark.parametrize("result", ["reported-pending", "success", "short-read", "non-ci"])
+def test_an_approve_on_reported_pending_success_short_read_or_non_ci_does_not_restart(
+    tmp_path: Path, result: str
+) -> None:
+    board = board_with(tmp_path, on=True)
+    reported = on_base(board, NO_CI_BASE if result == "non-ci" else "dev")
+    pr = built_with_ci_pending(board, sha(1))
+    if result == "reported-pending":
+        reported.add(pr.head)
+    elif result == "success":
+        pr.ci[pr.head] = "success"
+    elif result == "short-read":
+        snapshot = board.snapshot
+
+        def short(pr, *, fresh: bool = False):
+            ticket = snapshot(pr, fresh=fresh)
+            return replace(
+                ticket,
+                ci={head: CIResult("pending", reported=True) for head in ticket.ci},
+            )
+
+        board.snapshot = short
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+    assert silence_rows(board) == []
+    board.finish("codex")
+
+    remove_comment(pr, ready)
+    approve = board.approve(pr)
+    board.poll()
+    assert silence_rows(board) == []
+    board.now[0] += CI_SILENT_SECONDS + 60
+    board.poll()
+
+    assert silence_rows(board) == []
+    assert ci_silent(board) == []
+    assert board.actions.pull_events == []
+    if result in ("reported-pending", "short-read"):
+        assert board.outcome(approve) is None
+    else:
+        assert board.outcome(approve) == "merge-queue"
+        assert board.state("42")["workflow_state"] == "merged"
+        assert board.actions.merges == [(True, pr.head)]
+
+
+def test_a_waiting_approve_merges_on_green_after_one_restart(tmp_path: Path) -> None:
+    board, pr, ready, reported = reviewed_on_dev(tmp_path)
+    remove_comment(pr, ready)
+    reported.remove(pr.head)
+    approve = board.approve(pr)
+    board.poll()
+    assert board.outcome(approve) is None
+
+    board.now[0] += CI_SILENT_SECONDS
+    board.poll()
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert board.outcome(approve) is None
+
+    pr.ci[pr.head] = "success"
+    board.poll()
+    assert board.outcome(approve) == "merge-queue"
+    assert board.state("42")["workflow_state"] == "merged"
+    assert board.actions.merges == [(True, pr.head)]
+    assert silence_rows(board) == []
+    assert board.actions.pull_events == ["close", "reopen"]
 
 
 def test_a_failed_fresh_read_does_not_restart(tmp_path: Path) -> None:

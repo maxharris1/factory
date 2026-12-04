@@ -106,6 +106,7 @@ class T4Mixin:
             return True, "refused-ship-head"
         result = ticket.ci.get(current_head)
         if result is None or result.status == "pending":
+            self._silent_approval_heads[(ticket.repo.lower(), ticket.ticket_id)] = current_head
             return False, "approve-ci-not-green"
         if result.status == "failure":
             if state in ("awaiting-ok", "fixing") or self.holds.in_play(
@@ -149,6 +150,8 @@ class T4Mixin:
             return self.holds.base_update(ticket, comment, head)
         result = ticket.ci.get(head)
         if result is None or result.status == "pending":
+            if head == ticket.current_head:
+                self._silent_approval_heads[(ticket.repo.lower(), ticket.ticket_id)] = head
             return False, "approve-ci-not-green"
         if result.status == "failure":
             state, review_round = self._review_context(ticket)
