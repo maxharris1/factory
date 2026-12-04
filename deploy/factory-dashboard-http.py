@@ -756,8 +756,8 @@ class _Replay(NamedTuple):
 
 
 class _ReplaySource:
-    def __init__(self, db: Path, replay_root: Path):
-        self.db = db
+    def __init__(self, source: DirectSource, replay_root: Path):
+        self.source = source
         self.root = replay_root
         self.root_fd = open_replay_root(replay_root)
 
@@ -767,28 +767,12 @@ class _ReplaySource:
             os.close(fd)
 
     def _lookup(self, job_id: str) -> tuple[tuple[str, ...], int | float | None] | None:
-        import sqlite3
-        from lib.dashboard import DashboardError, open_readonly
-
-        try:
-            with contextlib.closing(open_readonly(self.db)) as conn:
-                rows = conn.execute(
-                    "SELECT replay_dir, finished_at FROM job_telemetry WHERE job_id = ? COLLATE BINARY LIMIT 2",
-                    (job_id,),
-                ).fetchall()
-        except (DashboardError, sqlite3.Error, OSError, ValueError):
+        metadata = self.source.replay_metadata(job_id)
+        if metadata is None:
             return None
-        if len(rows) != 1:
-            return None
-        directory, finished_at = rows[0]
-        if not isinstance(directory, str):
-            return None
+        directory, finished_at = metadata
         path = _absolute_path(directory)
         if path is None or path == self.root or not path.is_relative_to(self.root):
-            return None
-        if finished_at is not None and (
-            not isinstance(finished_at, (int, float)) or not math.isfinite(finished_at)
-        ):
             return None
         return path.relative_to(self.root).parts, finished_at
 
@@ -953,6 +937,9 @@ class DirectSource:
             return self._snapshot.read(name)
         except self._unavailable as exc:
             raise SnapshotUnavailable(str(exc)) from None
+
+    def replay_metadata(self, job_id: str) -> tuple[str, int | float | None] | None:
+        return self._snapshot.replay_metadata(job_id)
 
     def warm(self) -> None:
         self._snapshot.warm()
@@ -4048,7 +4035,7 @@ class SnapshotServer(ThreadingHTTPServer):
             self.checkout = DirectCheckout(direct.factory) if direct else None
             self.source = DirectSource(direct, checkout=self.checkout) if direct else DirSource(self.root_fd)
             if direct is not None and direct.replay_root is not None:
-                self._replay_source = _ReplaySource(direct.db, direct.replay_root)
+                self._replay_source = _ReplaySource(self.source, direct.replay_root)
             if actions is not None and actions.session_store is not None:
                 self.session_store = SessionStore(actions.session_store)
             if actions is not None:

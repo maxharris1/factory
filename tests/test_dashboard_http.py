@@ -5491,6 +5491,25 @@ def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
         os.fstat(failed_fd)
 
 
+def test_replay_open_uses_direct_source(tmp_path, replay_root, monkeypatch):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    directory = replay_root / "job"
+    directory.mkdir()
+    (directory / "stream.jsonl").write_bytes(b"normalized")
+
+    def replay_metadata(source, job_id):
+        return (str(directory), 123.5) if job_id == "job" else None
+
+    monkeypatch.setattr(server_module.DirectSource, "replay_metadata", replay_metadata, raising=False)
+    monkeypatch.setattr(server_module.DirectSource, "warm", lambda source: None)
+    config = _replay_config(site, where.db, replay_root)
+    with server_module.make_server("127.0.0.1", 0, site, direct=config) as server:
+        with server._replay_source.open("job") as replay:
+            assert replay is not None
+            assert replay.finished_at == 123.5
+            assert [handle.read() for handle in replay.handles] == [b"normalized"]
+
+
 def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch):
     from tests.test_dashboard_direct import READ_PRAGMAS, WRITES
 
@@ -5525,7 +5544,8 @@ def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch)
         return connection
 
     monkeypatch.setattr(sqlite3, "connect", watched)
-    source = server_module._ReplaySource(db, replay_root)
+    direct = server_module.DirectSource(server_module.DirectConfig(db, ROOT, 3))
+    source = server_module._ReplaySource(direct, replay_root)
     try:
         for job, _, finished in rows:
             with source.open(job) as replay:
@@ -5545,6 +5565,7 @@ def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch)
         assert all(handle.closed for handle in handles)
     finally:
         source.close()
+        direct.close()
     assert len(connections) == 4
     assert not writes
     for connection in connections:
@@ -5574,12 +5595,14 @@ def test_replay_unavailable_rows(tmp_path, replay_root, capsys, kind):
         stored_dir = {"null-dir": None, "empty-dir": "", "non-text": 1}.get(kind, str(directory))
         terminal = {"bad-time": "invalid", "infinite": float("inf")}.get(kind)
         _replay_db(db, [(stored_id, stored_dir, terminal)])
-    source = server_module._ReplaySource(db, replay_root)
+    direct = server_module.DirectSource(server_module.DirectConfig(db, ROOT, 3))
+    source = server_module._ReplaySource(direct, replay_root)
     try:
         with source.open(job) as replay:
             assert replay is None
     finally:
         source.close()
+        direct.close()
     captured = capsys.readouterr()
     assert captured.out == captured.err == ""
     if kind == "missing-db":
@@ -5630,13 +5653,15 @@ def test_replay_confined_generations(tmp_path, replay_root, kind, expected):
     elif kind == "fifo":
         os.mkfifo(current)
     _replay_db(db, [("job", stored, None)])
-    source = server_module._ReplaySource(db, replay_root)
+    direct = server_module.DirectSource(server_module.DirectConfig(db, ROOT, 3))
+    source = server_module._ReplaySource(direct, replay_root)
     try:
         with source.open("job") as replay:
             assert (None if replay is None else [handle.read() for handle in replay.handles]) == (
                 expected or None)
     finally:
         source.close()
+        direct.close()
 
 
 def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
