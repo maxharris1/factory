@@ -7,6 +7,7 @@ follower's timing (backoff, grace) runs on an injected clock.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import signal
@@ -45,6 +46,11 @@ HARNESS = (
     "with open(count + '.brief', 'wb') as f: f.write(brief)\n"
     "for i in range(lines):\n"
     "    print(f'line {i} ' + 'x' * 40, flush=True)\n"
+    "    if i == 0 and len(sys.argv) == 5:\n"
+    "        deadline = time.monotonic() + 20\n"
+    "        while not os.path.exists(sys.argv[4]) and time.monotonic() < deadline:\n"
+    "            time.sleep(0.01)\n"
+    "        assert os.path.exists(sys.argv[4]), 'timed out waiting for release'\n"
     "    time.sleep(pause)\n"
     "print('ORCH-HANDOFF: 123456', flush=True)\n"
 )
@@ -389,6 +395,17 @@ class Clock:
         self.now += seconds
 
 
+class RecordingSink(io.BytesIO):
+    def __init__(self, clock: Clock) -> None:
+        super().__init__()
+        self.clock = clock
+        self.flushes: list[tuple[float, bytes]] = []
+
+    def flush(self) -> None:
+        super().flush()
+        self.flushes.append((self.clock(), self.getvalue()))
+
+
 class Script:
     """A transport that answers each call from a list (then repeats the last)."""
 
@@ -466,21 +483,85 @@ def test_a_refused_launch_after_an_unanswered_call_may_still_have_one_in_transit
     assert (end.kind, end.code, end.in_transit) == (REFUSED, remote.START_REFUSED, True)
 
 
-def test_a_partial_transfer_is_discarded_and_fetched_again(tmp_path: Path) -> None:
+def test_healthy_polls_cap_at_one_second_and_relay_bytes() -> None:
     clock = Clock()
-    sink_path = tmp_path / "out"
-    sink = sink_path.open("wb")
+    sink = RecordingSink(clock)
     transport = Script([
         launched(),
-        polled(10, "running", b"0123"),          # cut short: 10 bytes promised
-        remote.Exchanged(255, b"0123456789", f"{remote.FOLLOW_MARK} 10 running\n"),
-        polled(10, "running", b"0123456789"),
-        polled(12, "exited 0", b"ab"),
+        polled(4, "running", b"one\n"),
+        polled(4, "running"),
+        polled(4, "running"),
+        polled(4, "running"),
+        polled(4, "running"),
+        polled(8, "running", b"two\n"),
+        polled(8, "running"),
+        polled(13, "exited 9", b"done\n"),
     ])
     end = follower(transport, clock, sink).run("LAUNCH", b"", Stop())
-    sink.close()
-    assert end.kind == EXITED
-    assert sink_path.read_bytes() == b"0123456789ab"
+
+    assert (end.kind, end.code) == (EXITED, 9)
+    assert clock.slept == [0.25, 0.5, 1, 1, 1, 1, 1]
+    assert sink.flushes == [
+        (1000.0, b"one\n"),
+        (1003.75, b"one\ntwo\n"),
+        (1005.75, b"one\ntwo\ndone\n"),
+    ]
+    assert sink.getvalue() == b"one\ntwo\ndone\n"
+
+
+def test_follower_drains_chunks_without_sleeping() -> None:
+    clock = Clock()
+    sink = RecordingSink(clock)
+    running_chunks = [b"a" * CHUNK_BYTES, b"b" * CHUNK_BYTES, b"running\n"]
+    terminal_chunks = [b"c" * CHUNK_BYTES, b"d" * CHUNK_BYTES, b"done\n"]
+    running_size = sum(map(len, running_chunks))
+    exit_size = running_size + sum(map(len, terminal_chunks))
+    transport = Script([
+        launched(),
+        *[polled(running_size, "running", chunk) for chunk in running_chunks],
+        *[polled(exit_size, "exited 7", chunk) for chunk in terminal_chunks],
+    ])
+    run = follower(transport, clock, sink)
+    end = run.run("LAUNCH", b"", Stop())
+
+    assert (end.kind, end.code) == (EXITED, 7)
+    assert clock.slept == [0.25]
+    assert [at for at, _ in sink.flushes] == [1000.0] * 3 + [1000.25] * 3
+    assert transport.calls == ["LAUNCH", *[
+        remote.poll_script(run.target, offset, CHUNK_BYTES) for offset in (
+            0, CHUNK_BYTES, 2 * CHUNK_BYTES,
+            running_size, running_size + CHUNK_BYTES, running_size + 2 * CHUNK_BYTES,
+        )
+    ]]
+    assert sink.getvalue() == b"".join(running_chunks + terminal_chunks)
+
+
+def test_a_partial_transfer_is_discarded_and_fetched_again() -> None:
+    clock = Clock()
+    sink = RecordingSink(clock)
+    transport = Script([
+        launched(),
+        polled(6, "running", b"prefix"),
+        polled(10, "running", b"01"),
+        remote.Exchanged(255, b"0123", f"{remote.FOLLOW_MARK} 10 running\n"),
+        polled(10, "running", b"0123"),
+        DROP,
+        polled(12, "exited 0", b"ab"),
+    ])
+    run = follower(transport, clock, sink)
+    end = run.run("LAUNCH", b"", Stop())
+
+    assert (end.kind, end.code) == (EXITED, 0)
+    assert clock.slept == [0.25, 2, 4, 0.5, 2]
+    assert transport.calls == ["LAUNCH", *[
+        remote.poll_script(run.target, offset, CHUNK_BYTES) for offset in (0, 6, 6, 6, 10, 10)
+    ]]
+    assert sink.flushes == [
+        (1000.0, b"prefix"),
+        (1006.25, b"prefix0123"),
+        (1008.75, b"prefix0123ab"),
+    ]
+    assert sink.getvalue() == b"prefix0123ab"
 
 
 def test_drops_shorter_than_the_grace_window_never_end_the_follow(tmp_path: Path) -> None:
@@ -602,24 +683,38 @@ def test_follow_through_dropped_polls_relays_the_log_byte_for_byte(
     box: Box, tmp_path: Path
 ) -> None:
     sink_path = tmp_path / "relayed"
-    script = box.launch(lines=40, pause=0.05)
-    drop = None
+    release = tmp_path / "release"
+    script = box.launch(command=[
+        sys.executable, "-c", HARNESS, str(box.count), "3", "0", str(release),
+    ])
+    logs: list[str] = []
+    drop: Path | None = None
 
     class DropMidway(Stop):
         def wait(self, seconds: float) -> None:
             nonlocal drop
-            if drop is None and box.count.exists():
+            if drop is None:
+                wait_file(box.count)
+                assert any("launched on" in line for line in logs), logs
+                assert not any("lost the link" in line for line in logs), logs
+                assert not (box.run_dir() / "exit").exists()
                 drop = box.ssh.fault(ALIAS, "drop-after", 0)
-            elif drop is not None and drop.exists() and len(box.ssh.calls()) > 8:
+                assert drop.exists()
+            elif drop.exists():
+                assert any("lost the link" in line for line in logs), logs
                 drop.unlink()
-            time.sleep(min(seconds, 0.2))
+                release.touch()
+            super().wait(seconds)
 
     with sink_path.open("wb") as sink:
-        end = Follower(box.transport, box.target, sink, log=lambda _: None, grace=120,
-                       sleep=lambda s: time.sleep(min(s, 0.2))).run(
+        end = Follower(box.transport, box.target, sink, log=logs.append, grace=120).run(
             script, b"the brief", DropMidway()
         )
     assert (end.kind, end.code) == (EXITED, 0)
+    assert drop is not None and not drop.exists()
+    assert release.exists()
+    assert any("lost the link" in line for line in logs), logs
+    assert any("reattached to" in line for line in logs), logs
     assert len(box.starts()) == 1
     assert sink_path.read_bytes() == (box.run_dir() / "log").read_bytes()
     assert sink_path.read_bytes().endswith(b"ORCH-HANDOFF: 123456\n")
