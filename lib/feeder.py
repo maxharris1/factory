@@ -398,6 +398,7 @@ _SECTIONS = {
         ("criteria", r"acceptance\s+criteria", False),
         ("assumed_environment", r"assumed\s+environment", True),
         ("out_of_scope", r"out\s+of\s+scope", True),
+        ("context_anchors", r"context\s+&\s+anchors", True),
     )
 }
 _UNBOUNDED = re.compile(
@@ -468,6 +469,7 @@ class IntakeTemplate:
     defects: tuple[Defect, ...] = ()
     assumed_environment: tuple[str, ...] = ()
     out_of_scope: tuple[str, ...] = ()
+    context_anchors: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     target_branch: str | None = None
 
@@ -638,6 +640,11 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
         risk, source = "high", "risk:high label"
     if risk_text is None or risk_text.lower() not in ("low", "high"):
         defects.append(Defect("no-risk", "no `Risk: low` or `Risk: high` line"))
+    if risk == "high" and not sections["out_of_scope"]:
+        warnings.append(
+            "Risk: high ticket has no `Out of scope` section: "
+            "add one with the boundaries this work will not cross"
+        )
     plan_text = (_field(lines, _PLAN_LINE) or "").lower()
     plan_first = {"yes": True, "no": False}.get(plan_text)
     if plan_first is None:
@@ -669,6 +676,7 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
         defects=tuple(defects),
         assumed_environment=tuple(sections["assumed_environment"]),
         out_of_scope=tuple(sections["out_of_scope"]),
+        context_anchors=tuple(sections["context_anchors"]),
         warnings=tuple(warnings),
         target_branch=target_branch,
     )
@@ -3880,6 +3888,7 @@ def _brief(
     source = template.risk_source if template.risk == risk else None
     sections: list[str] = []
     for title, items in (
+        ("Context & Anchors", template.context_anchors),
         ("Acceptance criteria", template.criteria),
         ("Assumed environment", template.assumed_environment),
         ("Out of scope", template.out_of_scope),

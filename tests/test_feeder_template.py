@@ -988,6 +988,53 @@ def test_the_sections_are_optional() -> None:
     assert parsed.assumed_environment == () and parsed.out_of_scope == ()
 
 
+@pytest.mark.parametrize("heading", [
+    "## Context & Anchors",
+    "### **Context & Anchors**:",
+    "#### Context & Anchors",
+])
+def test_context_and_anchors_parses_like_out_of_scope(heading: str) -> None:
+    text = bounded(sections=(
+        f"\n{heading}\n\n- `lib/feeder.py:571` parses the section.\n\n"
+        "The paragraph under it is an anchor too.\n"
+    ))
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert parsed.criteria == ("It works.",)
+    assert parsed.context_anchors == (
+        "`lib/feeder.py:571` parses the section.",
+        "The paragraph under it is an anchor too.",
+    )
+
+
+def test_context_and_anchors_is_optional() -> None:
+    parsed = parse_intake(body(), ())
+    assert parsed.defects == ()
+    assert parsed.context_anchors == ()
+
+
+def test_an_empty_context_and_anchors_heading_adds_nothing() -> None:
+    parsed = parse_intake(bounded(sections="\n## Context & Anchors\n"), ())
+    assert parsed.defects == ()
+    assert parsed.context_anchors == ()
+
+
+def test_a_nested_context_and_anchors_section_is_not_a_criterion() -> None:
+    text = body(criteria=("- [ ] Mine.", "", "### Context & Anchors", "", "- Not a criterion."))
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert parsed.criteria == ("Mine.",)
+    assert parsed.context_anchors == ("Not a criterion.",)
+
+
+def test_a_level_five_context_and_anchors_heading_stays_in_criteria() -> None:
+    text = body(criteria=("- [ ] Mine.", "", "##### Context & Anchors", "", "- Still a criterion."))
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert parsed.criteria == ("Mine.", "Still a criterion.")
+    assert parsed.context_anchors == ()
+
+
 def test_a_nested_out_of_scope_section_is_not_a_criterion() -> None:
     text = body(criteria=("- [ ] Mine.", "", "### Out of scope", "", "- Not mine."))
     parsed = parse_intake(text, ())
@@ -1049,6 +1096,75 @@ def test_an_unbounded_criterion_is_fed_with_a_brief_warning(tmp_path: Path) -> N
     warnings = brief.split("### Ticket")[0].split("### Intake warnings")[1]
     assert "Every ticket gets a brief." in warnings
     assert "### Assumed environment" not in brief and "### Out of scope" not in brief
+
+
+HIGH_RISK_SCOPE_WARNING = (
+    "Risk: high ticket has no `Out of scope` section: add one with the boundaries this work will not cross"
+)
+
+
+def test_the_brief_places_context_and_anchors_before_acceptance_criteria(tmp_path: Path) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path)
+    ticket = (
+        "Risk: low\nPlan first: no\nDepends on: none\n\n"
+        "## Context & Anchors\n\n"
+        "- `lib/feeder.py:571` parses the section.\n\n"
+        "## Acceptance criteria\n\n"
+        "- [ ] It works.\n"
+    )
+    github.issues[HOME] = [issue(7, body=ticket, template=False)]
+    assert feeder.feed_once().refused == 0
+    _, brief = go_and_brief(github)
+    head = brief.split("### Ticket")[0]
+    assert head.index("### Context & Anchors") < head.index("### Acceptance criteria")
+    assert "### Context & Anchors\n- `lib/feeder.py:571` parses the section." in head
+
+
+def test_risk_high_without_out_of_scope_warns_and_is_not_refused() -> None:
+    parsed = parse_intake(body(risk="Risk: high"), ())
+    assert parsed.defects == ()
+    assert parsed.warnings == (HIGH_RISK_SCOPE_WARNING,)
+
+
+def test_an_empty_out_of_scope_heading_does_not_silence_the_high_risk_warning() -> None:
+    parsed = parse_intake(body(risk="Risk: high") + "\n## Out of scope\n", ())
+    assert parsed.defects == ()
+    assert parsed.out_of_scope == ()
+    assert parsed.warnings == (HIGH_RISK_SCOPE_WARNING,)
+
+
+def test_risk_high_with_out_of_scope_does_not_add_the_scope_warning() -> None:
+    parsed = parse_intake(body(risk="Risk: high") + "\n## Out of scope\n\n- Linear.\n", ())
+    assert parsed.defects == ()
+    assert parsed.out_of_scope == ("Linear.",)
+    assert parsed.warnings == ()
+
+
+def test_risk_high_keeps_the_unbounded_warning() -> None:
+    parsed = parse_intake(body(risk="Risk: high", criteria=("- [ ] Every ticket gets a brief.",)), ())
+    assert parsed.defects == ()
+    assert parsed.warnings == (
+        "criterion 'Every ticket gets a brief.' says 'Every' with no `Out of scope` section: "
+        "add one to bound it, or narrow the criterion",
+        HIGH_RISK_SCOPE_WARNING,
+    )
+
+
+def test_a_high_risk_scope_warning_is_in_the_brief(tmp_path: Path) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=body(risk="Risk: high"), template=False)]
+    report = feeder.feed_once()
+    assert report.refused == 0
+    _, brief = go_and_brief(github)
+    head = brief.split("### Ticket")[0]
+    assert head.index("### Intake warnings") < head.index(HIGH_RISK_SCOPE_WARNING)
+
+
+def test_a_risk_high_label_warns_when_out_of_scope_is_missing() -> None:
+    parsed = parse_intake(body(risk="Risk: low"), ("risk:high",))
+    assert parsed.defects == ()
+    assert parsed.risk == "high"
+    assert parsed.warnings == (HIGH_RISK_SCOPE_WARNING,)
 
 
 # --- Target branch (#1467) ---------------------------------------------------------
