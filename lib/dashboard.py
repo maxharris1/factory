@@ -141,8 +141,14 @@ out), `total` is the scenarios asked and `passed` those its lane result
 marks verified. `elapsed_seconds` runs from started_at to now, or
 to finished_at once reported. `run` is the run id as two 16-character
 halves (a whole 32-hex id would be redacted), or None when the id is not
-32 hex; the page joins them into the `/qa/runs/<run_id>` evidence link.
-The cloud agents' URLs are not carried. `cap` is orch.yml
+32 hex. `evidence` is lib/qa_evidence.evidence_status of the run row:
+present, none or pruned. `evidence_label` is None for present evidence,
+else "no evidence" or "evidence pruned". The page joins `run` into the
+`/qa/runs/<run_id>` evidence link only when `evidence` is present and
+shows the label as plain text otherwise. `comment` is the run row's QA
+report comment id (max_actions.public_comment_id), which the page links
+on GitHub. The evidence folder, the prune time and the cloud agents' URLs
+are not carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
 its lanes launching or running. `queued` is {repo, count} of queued qa
@@ -305,6 +311,7 @@ from lib.queue import (
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
 from lib import max_actions
+from lib.qa_evidence import evidence_status
 from lib.status import PAUSED_STATES, _hold_approvers
 from lib.wait import OWNING_BOTS
 from lib.waiter import WaiterError, default_harness_config, load_harness_command
@@ -1547,6 +1554,9 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
     return passed, total
 
 
+QA_EVIDENCE_LABELS = {"present": None, "none": "no evidence", "pruned": "evidence pruned"}
+
+
 def _qa(
     connection: sqlite3.Connection, now: float, tables: set[str], tracked: dict[tuple[str, str], TicketInfo]
 ) -> dict:
@@ -1573,6 +1583,11 @@ def _qa(
             )
             run_id = str(row["run_id"])
             reported = state == "reported" and row["finished_at"] is not None
+            columns = row.keys()
+            evidence = evidence_status(
+                row["evidence_dir"] if "evidence_dir" in columns else None,
+                row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
+            )
             runs.append({
                 "repo": _clean(row["repo"], REPO_LIMIT),
                 "ticket_id": _clean(row["ticket_id"], 64),
@@ -1586,6 +1601,9 @@ def _qa(
                 "total": total,
                 "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
                 "run": _id_parts(run_id),
+                "evidence": evidence,
+                "evidence_label": QA_EVIDENCE_LABELS[evidence],
+                "comment": max_actions.public_comment_id(row["comment_id"]),
             })
     open_lanes = dict(connection.execute(
         "SELECT runner, COUNT(*) FROM qa_lanes WHERE state IN ('launching', 'running') GROUP BY runner"
@@ -1626,10 +1644,11 @@ def _chunk_qa_path(encoded_rel: str) -> list[str] | None:
 
 
 def _held_qa_run(
-    connection: sqlite3.Connection, key: tuple[str, str], head: str
+    connection: sqlite3.Connection, key: tuple[str, str], head: str, cols: set[str]
 ) -> sqlite3.Row | None:
-    select = """
-        SELECT run_id, scope, result, reason, evidence_dir FROM qa_runs
+    deleted = "bucket_deleted_at" if "bucket_deleted_at" in cols else "NULL AS bucket_deleted_at"
+    select = f"""
+        SELECT run_id, scope, result, reason, evidence_dir, {deleted} FROM qa_runs
         WHERE (
             state = 'reported'
             OR (state = 'cancelled' AND (reason = 'rerun-qa' OR reason LIKE 'rerun-qa:carried:%'))
@@ -1649,7 +1668,7 @@ def _held_qa_run(
             return None
         seen.add(source)
         row = connection.execute(select + "run_id = ?", (source,)).fetchone()
-    return row if row is not None and row["evidence_dir"] is not None else None
+    return row
 
 
 def _visual_qa_for_holds(
@@ -1681,8 +1700,8 @@ def _visual_qa_for_holds(
         hold_reasons = (wait_facts.get(key) or {}).get("hold_reasons") or ""
         if "visual-qa-review" not in {p.strip() for p in hold_reasons.split(",") if p.strip()}:
             continue
-        row = _held_qa_run(connection, key, holds[key])
-        if row is None:
+        row = _held_qa_run(connection, key, holds[key], cols)
+        if row is None or evidence_status(row["evidence_dir"], row["bucket_deleted_at"]) != "present":
             continue
         run_id = str(row["run_id"])
         run_parts = _qa_run_parts(run_id)
