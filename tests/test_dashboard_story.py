@@ -1183,3 +1183,68 @@ def test_a_closed_refusal_removes_both_actions_and_keeps_the_words(
     markup = out["html"]["storyview"]
     assert HOLD_AT_SHIP not in _text(markup) and RELEASE_THE_HOLD not in _text(markup)
     assert _probes(out) == ["/api/label/state", "/api/label"]
+
+
+def _hidden(step: dict) -> bool:
+    return step["label"] is None and step["actions"] is False
+
+
+def _reads(out: dict) -> list[dict]:
+    return [step for step in out["steps"] if "label" in step]
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "error"), [
+    (409, "closed"), (409, "not-pull-request"), (409, "no-hold-rule"), (404, "not-in-snapshot"),
+])
+def test_a_hidden_hold_rechecks_after_the_settle_window(tmp_path: Path, status: int, error: str) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["read-hold", None], ["answer", _state_reply(True)], ["poll", {}], ["read-hold", None],
+        ["advance", 120], ["poll", {}], ["read-hold", None],
+    ], {"/api/label/state": {"status": status, "body": {"error": error}}})
+    closed, waiting, reopened = _reads(out)
+    assert _hidden(closed) and _hidden(waiting)
+    assert reopened["label"] == RELEASE_THE_HOLD and reopened["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 2
+
+
+@needs_node
+def test_a_closed_refusal_rechecks_after_the_settle_window(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["click", {"cls": "st-hold"}], ["settle", None], ["poll", {}], ["read-hold", None],
+        ["answer", _state_reply(True)], ["advance", 120], ["poll", {}], ["read-hold", None],
+    ], {**_state_api(False), "/api/label": {"status": 409, "body": {"error": "closed"}}})
+    closed, reopened = _reads(out)
+    assert _hidden(closed) and closed["status"] == "This pull request is closed. Nothing was changed."
+    assert reopened["label"] == RELEASE_THE_HOLD and reopened["disabled"] is None
+    assert reopened["status"] is None
+    assert _probes(out) == ["/api/label/state", "/api/label", "/api/label/state"]
+
+
+@needs_node
+def test_a_restored_hold_rule_is_rechecked(tmp_path: Path) -> None:
+    snapshot = _eligible(tmp_path)
+    gone = [{**snapshot["projects"][0], "hold": None}]
+    out = _hold_run(tmp_path, snapshot, [
+        ["poll", {"projects": gone}], ["read-hold", None], ["answer", _state_reply(True)],
+        ["advance", 120], ["poll", {"projects": snapshot["projects"]}], ["read-hold", None],
+    ], {"/api/label/state": {"status": 409, "body": {"error": "no-hold-rule"}}})
+    gone_step, back = _reads(out)
+    assert _hidden(gone_step)
+    assert back["label"] == RELEASE_THE_HOLD and back["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 2
+
+
+@needs_node
+def test_a_hidden_hold_stays_hidden_until_the_recheck_answers_ok(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["defer-state", None], ["reply-state", {"status": 409, "body": {"error": "closed"}}],
+        ["advance", 120], ["poll", {}], ["read-hold", None],
+        ["reply-state", {"status": 502, "body": {"error": "github", "github_status": 503}}], ["read-hold", None],
+        ["advance", 120], ["poll", {}], ["read-hold", None],
+        ["reply-state", _state_reply(False)["reply"]], ["read-hold", None],
+    ], {})
+    checking, failed, again, reopened = _reads(out)
+    assert _hidden(checking) and _hidden(failed) and _hidden(again)
+    assert reopened["label"] == HOLD_AT_SHIP and reopened["disabled"] is None
+    assert _probes(out) == ["/api/label/state"] * 3
