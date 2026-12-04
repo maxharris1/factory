@@ -23,6 +23,7 @@
 .mc-a-dv.warn .mc-a-sq{background:var(--warn)}
 .mc-a-dv.bad .mc-a-sq{background:var(--bad)}
 .mc-a-dv[data-state=absent] .mc-a-sq{background:transparent;border:1px solid var(--muted)}
+.mc-a-row .mc-m-out{max-width:100%;overflow-wrap:anywhere}
 .mc-a-ro{flex:0 1 auto;max-width:100%;min-width:0}
 .mc-a-ro .chip{white-space:normal;overflow-wrap:anywhere}
 .mc-a-alert{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:8px 0;border-top:1px solid var(--line);font:13px/1.5 var(--mono)}

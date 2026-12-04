@@ -13,6 +13,7 @@ from lib.dashboard_pages.machine import _plural, _reach, head
 from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
+from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
 
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
@@ -43,6 +44,20 @@ ROLE_SLOTS = {
 }
 _HARNESS_CLASSES = ("claude", "codex", "cursor", "gemini", "grok")
 _MAX_EPOCH = 253402300799
+
+ACCOUNTS_CONFIG = {
+    "selfHeal": SELF_HEAL,
+    "note": ACCOUNTS_NOTE,
+    "rules": RULES_COUNT,
+    "scorecardTitle": SCORECARD_TITLE,
+    "signStates": SIGN_STATES,
+    "readOnly": READ_ONLY_TEXT,
+    "accountId": ACCOUNT_ID.pattern,
+    "deviceName": DEVICE_NAME.pattern,
+    "defaultIds": sorted(DEFAULT_ACCOUNT_IDS),
+    "external": EXTERNAL,
+    "harnessClasses": _HARNESS_CLASSES,
+}
 
 ROUTING_CONFIG = {
     "title": "Routing: which model does which job",
@@ -127,15 +142,10 @@ ROUTING_CONFIG = {
 
 CSS = read_asset("css/accounts.css")
 SCRIPT = (
-    read_asset("js/accounts.js").replace("__MC_ACCOUNTS__", json.dumps({
-        "selfHeal": SELF_HEAL,
-        "note": ACCOUNTS_NOTE,
-        "rules": RULES_COUNT,
-        "scorecardTitle": SCORECARD_TITLE,
-        "signStates": SIGN_STATES,
-        "readOnly": READ_ONLY_TEXT,
-        "harnessClasses": _HARNESS_CLASSES,
-    }, separators=(",", ":")).replace("<", "\\u003c"))
+    read_asset("js/accounts.js").replace(
+        "__MC_ACCOUNTS__",
+        json.dumps(ACCOUNTS_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
+    )
     + read_asset("js/routing_mix.js").replace(
         "__MC_ROUTING__",
         json.dumps(ROUTING_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
@@ -164,6 +174,7 @@ class AccountRow(NamedTuple):
     squares: tuple[Square, ...]
     read_only: str | None
     strip_key: str
+    can_check: bool
 
 
 class Rule(NamedTuple):
@@ -758,7 +769,11 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
         ro = account.get("read_only")
         read_only = ro if isinstance(ro, str) and ro in READ_ONLY_TEXT else None
         strip_key = f"head-{harness}-{acc_hash or acc_id}"
-        rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only, strip_key))
+        raw_id = account.get("id")
+        can_check = (ro is None and harness != EXTERNAL and isinstance(raw_id, str)
+                     and ACCOUNT_ID.fullmatch(raw_id) is not None and raw_id not in DEFAULT_ACCOUNT_IDS)
+        rows.append(AccountRow(acc_id, harness, plan, room, windows, squares(account, snapshot), read_only,
+                               strip_key, can_check))
     return tuple(rows)
 
 
@@ -784,6 +799,10 @@ def _account_row_html(row: AccountRow) -> str:
         f'<span class="mc-a-ro">{_chip(READ_ONLY_TEXT[row.read_only], "muted")}</span>'
         if row.read_only in READ_ONLY_TEXT else ""
     )
+    check = (
+        '<button class="mc-a-rt-btn" type="button" data-op="doctor" disabled="">Check sign-in</button>'
+        '<span class="mc-m-out" role="status"></span>' if row.can_check else ""
+    )
     return (
         f'<div class="mc-a-row" data-account="{_e(row.id)}" data-harness="{_e(row.harness)}">'
         f'<span class="mc-a-who"><span class="mc-a-chip mc-a-rt-h-{_harness_cls(row.harness)}">{_e(row.harness)}</span>'
@@ -792,7 +811,7 @@ def _account_row_html(row: AccountRow) -> str:
         f'<b class="mc-a-left {row.room.tone}">{_e(row.room.left)}</b></span>'
         f'<span class="mc-a-win">{_e(row.windows)}</span>'
         f'<span class="mc-a-devs">{devs}</span>'
-        f"{ro}"
+        f"{ro}{check}"
         "</div>"
     )
 
