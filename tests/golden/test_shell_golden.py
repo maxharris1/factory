@@ -253,6 +253,15 @@ def test_every_page_links_the_static_css_and_script(site) -> None:
             assert "<script>" not in html and "<style>" not in html, name
 
 
+@pytest.mark.parametrize("module", [machine, story], ids=["machine", "story"])
+@pytest.mark.parametrize(("asset", "attr"), [("app.css", "CSS"), ("app.js", "SCRIPT")])
+def test_served_machine_and_story_assets_match_shell_golden(module: ModuleType, asset: str, attr: str) -> None:
+    fragment = getattr(module, attr)
+    served = page.render_static_assets({})[asset]
+    assert fragment in served
+    assert sha(fragment) == all_shell_golden()[key(module, attr)]
+
+
 def test_every_page_has_one_golden_file() -> None:
     assert set(PAGE_FILES) == set(page.LIVE_PAGES)
     assert len(set(PAGE_FILES.values())) == len(PAGE_FILES)
