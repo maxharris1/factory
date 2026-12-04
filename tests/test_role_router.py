@@ -54,6 +54,7 @@ from lib.role_router import (
     slot_pool,
     slot_source,
 )
+from lib.routing_settings import SavedMix
 from tests.test_brief import FACTORY_ROOT, job
 from tests.test_brief_variants import JOURNEYS_BRIEF
 from tests.test_dispatcher import factory
@@ -292,6 +293,33 @@ def test_refused_and_unavailable_harnesses_skip_in_pool_order() -> None:
     )
     assert builder2.harness == "codex"
     assert reviewer2.harness == "gemini"
+
+
+@pytest.mark.parametrize("role", ["build:feature", "build:bug", "build:refactor", "build:perf"])
+@pytest.mark.parametrize("repo_budget", ["medium", "small"])
+def test_saved_build_includes_a_new_harness_at_its_exact_effort(role, repo_budget):
+    candidate = Candidate("cursor", "gpt-custom", "xhigh")
+    config = SavedMix({}, {"build": (candidate,)}, None).apply_pools(_SHIPPED)
+    repo, findings = parse_factory_md(_factory_md(f"routing:\n  budget: {repo_budget}\n"))
+    assert repo is not None and not findings
+    assert slot_pool(role, routing=config, factory=repo)[0] == (candidate,)
+    assert _route(resolve_slot(role, routing=config, factory=repo)) == ("cursor", "gpt-custom", "xhigh")
+
+
+def test_saved_plan_order_survives_refusals_and_only_saved_effort_bypasses_the_ceiling():
+    candidates = (
+        Candidate("gemini", "gemini-custom", "max"),
+        Candidate("codex", "gpt-custom", "xhigh"),
+        Candidate("claude", "claude-custom", "high"),
+    )
+    config = SavedMix({}, {"plan": candidates}, None).apply_pools(_SHIPPED)
+    assert slot_pool("plan", routing=config, budget="small")[0] == candidates
+    for rank, expected in enumerate(candidates):
+        slot = resolve_slot("plan", routing=config, budget="small",
+                            refused_harnesses=[c.harness for c in candidates[:rank]])
+        assert _route(slot) == (expected.harness, expected.model, expected.effort)
+    file_slot = resolve_slot("helper:deep", routing=config, budget="small", refused_harnesses=["claude"])
+    assert (file_slot.harness, file_slot.effort) == ("codex", "medium")
 
 
 def test_factory_md_override_precedence_and_legacy_fallback() -> None:

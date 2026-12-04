@@ -141,6 +141,18 @@ def test_factory_model_hint_resolves_a_cursor_side(tmp_path: Path) -> None:
     assert json.loads(build.request.detail)["reviewer_harness"] == "cursor"
 
 
+def test_unnamed_go_after_named_go_restores_factory_defaults_without_routing() -> None:
+    from lib.dispatch.helpers import _route_go
+
+    named = _route_go(ticket(), {"builder": "codex", "reviewer": "claude"})
+    assert named is not None
+    assert (named.factory.builder_harness, named.factory.reviewer_harness) == ("codex", "claude")
+
+    unnamed = _route_go(named, {})
+    assert unnamed is not None
+    assert (unnamed.factory.builder_harness, unnamed.factory.reviewer_harness) == ("claude", "codex")
+
+
 def test_go_without_routing_keeps_factory_harnesses(tmp_path: Path) -> None:
     dispatcher, queue = setup(tmp_path)
     dispatcher.process(ticket(comment("go-1", _go(""), author="grok-login")))
@@ -1784,3 +1796,74 @@ def test_new_build_route_survives_poll_with_older_build_exposure(
     dispatcher.process(ticket(go1, go2))
     assert _harness_jobs(queue) == [("build", "codex", "done"), ("build", "claude", "queued")]
     assert _stuck_status(queue) == (0, None)
+
+
+def test_saved_plan_build_and_review_reach_the_worker_and_reset_restores_the_file(tmp_path: Path) -> None:
+    import subprocess
+
+    from lib.role_router import routing_argv_for_detail
+    from tests.pool_helpers import pool_claim
+    from tests.test_job_run import _box_only, _orch
+    from tests.test_routing_sampling import ROUTED, _change, _pair_mix, setup as sampled_setup
+
+    mix = _pair_mix(("codex", "gpt-build-saved", "xhigh"), ("claude", "claude-review-saved", "high"))
+    mix["pools"]["plan"] = [
+        {"harness": "claude", "model": "claude-plan-first", "effort": "high"},
+        {"harness": "codex", "model": "gpt-plan-saved", "effort": "xhigh"},
+    ]
+    dispatcher, queue = sampled_setup(tmp_path)
+    version = _change(tmp_path, "save", None, mix)
+    go = comment("go-1", _go("").replace("state=building", "state=planning"), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+
+    machines = _box_only(tmp_path, tmp_path)
+    plan = pool_claim(queue, "codex", machines)
+    detail = json.loads(plan.request.detail)
+    assert (plan.request.action, detail["plan_mode"]) == ("plan", "full")
+    routing = detail["routing"]
+    assert (routing["planner"], routing["plan_model"], routing["plan_effort"]) == ("codex", "gpt-plan-saved", "xhigh")
+    assert (routing["builder"], routing["builder_model"], routing["builder_effort"]) == ("codex", "gpt-build-saved", "xhigh")
+    assert (routing["reviewer"], routing["reviewer_model"], routing["reviewer_effort"]) == (
+        "claude", "claude-review-saved", "high"
+    )
+    wrapper = tmp_path / "codex-review-harness"
+    wrapper.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\nprintf "%s\\n" "$@" > "$0.args"\n')
+    wrapper.chmod(0o755)
+    proc = _orch(
+        "job", "run", "codex-bot", plan.id, "--machines", str(machines), "--db", str(tmp_path / "d.db"),
+        "--", str(wrapper), "exec", "-",
+        env={"ORCH_JOB_BRIEF": str(tmp_path / "brief.md"), "ORCH_TELEMETRY": "off"},
+        stdin=subprocess.DEVNULL,
+    )
+    _, stderr = proc.communicate(timeout=30)
+    assert proc.returncode == 0, stderr
+    assert (tmp_path / "codex-review-harness.args").read_text().splitlines() == [
+        "exec", "--model", "gpt-plan-saved", "-c", "model_reasoning_effort=xhigh", "-"
+    ]
+    queue.finish(plan.id, owner="codex", handoff_comment_id="plan-1")
+    planned = comment("plan-1", _plan("codex"), author="codex-login", created_at=2)
+    dispatcher.process(ticket(go, planned, factory_config=ROUTED))
+    build = queue.claim("codex")
+    assert build is not None and build.request.action == "build"
+    assert routing_argv_for_detail(["codex", "exec", "-"], harness="codex", detail=build.request.detail) == [
+        "codex", "exec", "--model", "gpt-build-saved", "-c", "model_reasoning_effort=xhigh", "-"
+    ]
+    queue.finish(build.id, owner="codex", handoff_comment_id="ready-1")
+    ready = comment("ready-1", _ready("codex"), author="codex-login", created_at=3)
+    dispatcher.process(ticket(go, planned, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+    review = queue.claim("claude")
+    assert review is not None and review.request.action == "review"
+    assert routing_argv_for_detail(["claude", "-p", "-"], harness="claude", detail=review.request.detail) == [
+        "claude", "-p", "--model", "claude-review-saved", "--effort", "high", "-"
+    ]
+
+    assert _change(tmp_path, "reset", version) is None
+    reset_go = comment("go-2", _go("builder=codex reviewer=claude "), author="grok-login")
+    dispatcher.process(ticket(reset_go, factory_config=ROUTED, ticket_id="43"))
+    reset = queue.claim("codex")
+    assert reset is not None and reset.request.action == "build"
+    reset_route = json.loads(reset.request.detail)["routing"]
+    assert (reset_route["builder_model"], reset_route["builder_effort"]) == ("gpt-6.2-astra", "high")
+    assert routing_argv_for_detail(["codex", "exec", "-"], harness="codex", detail=reset.request.detail) == [
+        "codex", "exec", "--model", "gpt-6.2-astra", "-c", "model_reasoning_effort=high", "-"
+    ]
