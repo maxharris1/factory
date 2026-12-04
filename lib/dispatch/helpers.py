@@ -1005,7 +1005,7 @@ def _route_go(
         ticket = replace(ticket, routing_snapshot=None)
     if not named and ticket.factory_md is not None and (
         base.routing is not None
-        or ticket.router_picks is not None and ticket.router_picks.sample is not None
+        or ticket.router_picks is not None
     ):
         return None if _family_errors(ticket.factory) else ticket
     picks = _router_picks(

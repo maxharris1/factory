@@ -1213,6 +1213,25 @@ def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
     assert "review" not in routing["sample"]
 
 
+def test_an_undrawn_saved_route_without_repo_routing_keeps_the_stored_triples(tmp_path: Path) -> None:
+    dispatcher, queue = unconfigured_setup(tmp_path)
+    first = _pair_mix(("claude", "claude-first", "high"), ("codex", "gpt-first", "high"))
+    version = _change(tmp_path, "save", None, first)
+    go = comment("go-1", _go(), author="grok-login")
+    dispatcher.process(ticket(go))
+    original = _routing(queue, "build")
+    assert "sample" not in original
+
+    second = _pair_mix(("claude", "claude-next", "xhigh"), ("codex", "gpt-next", "medium"))
+    _change(tmp_path, "save", version, second)
+    routed = dispatcher._routed(ticket(go))
+    replay = _route_go(routed, {"kind": "go", "state": "building"})
+    assert replay is not None
+    assert replay.router_picks == routed.router_picks
+    assert replay.factory.builder_model == "claude-first"
+    assert replay.factory.reviewer_model == "gpt-first"
+
+
 def test_removing_a_builder_from_the_saved_pool_retargets_its_unclaimed_job(tmp_path: Path) -> None:
     dispatcher, queue = setup(tmp_path)
     first = _pair_mix(("claude", "claude-first", "high"), ("codex", "gpt-first", "high"))
