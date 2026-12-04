@@ -2423,28 +2423,18 @@ def test_a_take_shows_its_refusal_after_its_cause_is_gone(tmp_path: Path, empty:
 
 
 @needs_node
-def test_take_it_queues_every_flag_of_a_full_group_within_the_settings_byte_cap(
-    tmp_path: Path, empty: dict,
-) -> None:
-    from tests.test_dashboard_http import server_module
-
+def test_take_it_posts_one_take_for_a_full_group(tmp_path: Path, empty: dict) -> None:
     repo = "a" * 39 + "/" + "b" * 100
     flags = [{**_gate(f"{n:064d}", "driver"), "repo": repo} for n in range(dashboard.DRIVER_INBOX_LIMIT)]
     snapshot = _with_flags(empty, flags)
     out = run_harness(
         tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
         [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None]],
-        evals=SESSION | {PASS_URL: _queued(*(f"take-{n}" for n in range(len(flags))))})
+        evals=SESSION | {PASS_URL: _queued("take-1", "take-2")})
     bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
-    taken = [item for body in bodies for item in body["items"]]
-    assert {body["op"] for body in bodies} == {"take"}
-    assert taken == [{"repo": repo, "ticket_id": flag["ticket_id"], "subject": "flag:critical-path-blocker",
-                      "expect": None} for flag in flags]
-    for body in bodies:
-        request = {"target": "owner", "op": "take",
-                   "items": [server_module.owner_item(snapshot, item, "driver") for item in body["items"]],
-                   "id": "i" * 22, "actor": "a" * 39, "requested_at": "2026-12-04T21:00:00Z"}
-        assert len(server_module.spool_bytes(request)) <= server_module.MAX_REQUEST_BYTES
+    assert bodies == [{"target": "owner", "op": "take", "items": [
+        {"repo": repo, "ticket_id": flag["ticket_id"], "subject": "flag:critical-path-blocker", "expect": None}
+        for flag in flags]}]
 
 
 @needs_node
@@ -2509,3 +2499,79 @@ def test_a_pass_finishes_when_its_results_left_the_audit_tail(tmp_path: Path, em
         evals=SESSION | {PASS_URL: _queued("give-0", "give-1")})
     gate = _section_of(unseen["html"]["in-driver"], "gate")
     assert APPLIED_LINE in gate and QUEUED not in gate
+
+
+def _panes(out: dict) -> str:
+    return "".join(out["html"][key] for key in ("in-yours", "in-driver"))
+
+
+@needs_node
+def test_a_take_whose_refusal_left_the_audit_tail_unlocks_its_cause(tmp_path: Path, empty: dict) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "driver"), _gate("302", "driver")])
+    other = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS)]
+    later = [_gate("301", "driver")]
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None],
+         ["poll", _polled(snapshot, 1, later, other)], ["settle", None],
+         ["poll", _polled(snapshot, 2, later, other)], ["settle", None], ["force", "Take it"], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued("take-1", "take-2")})
+    assert {"force": "Take it", "disabled": False} in out["steps"]
+    bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
+    assert bodies[1] == {"target": "owner", "op": "take", "items": [_flag_item("301", "critical-path-blocker")]}
+
+
+@needs_node
+def test_a_pass_whose_refusal_left_the_audit_tail_unlocks_its_cause(tmp_path: Path, empty: dict) -> None:
+    snapshot = _given_flags(empty)
+    other = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS - 1)]
+    tail = [_owner_pass("give-1", "applied", None), *other]
+    later = [_gate("306", "driver"), _gate("399", "approver"), _flag("304", "ci-silent", "no check run")]
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], ["force", LET_DRIVER], ["settle", None],
+         ["poll", _polled(snapshot, 1, later, tail)], ["settle", None],
+         ["poll", _polled(snapshot, 2, later, tail)], ["settle", None],
+         ["snap", ["in-yours", "in-driver"]], ["force", LET_DRIVER], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued("give-0", "give-1", "give-2")})
+    shown = [step["snap"] for step in out["steps"] if "snap" in step][0]
+    assert 'class="in-pass-out bad" role="status">refused: not-waiting</p>' in "".join(shown.values())
+    assert {"force": LET_DRIVER, "disabled": False} in out["steps"]
+    bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
+    assert bodies == [_give_body("303", ""), _give_body("306", ""), _give_body("399", "")]
+
+
+@needs_node
+def test_a_take_shows_its_own_refusal_after_another_tab_moved_the_flags(tmp_path: Path, empty: dict) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "driver"), _gate("302", "driver")])
+    moved = [_gate("301", "approver"), _gate("302", "approver")]
+    theirs = [_owner_take("their-take", "applied", None)]
+    mine = [*theirs, _owner_take("take-1", "refused", "already-taken")]
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None],
+         ["poll", _polled(snapshot, 1, moved, theirs)], ["settle", None],
+         ["poll", _polled(snapshot, 2, moved, mine)], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued("take-1")})
+    panes = _panes(out)
+    assert 'class="in-pass-out bad" role="status">refused: already-taken</p>' in panes
+    assert APPLIED_LINE not in panes
+
+
+@needs_node
+def test_a_pass_shows_its_own_refusal_after_another_tab_passed_the_flag(tmp_path: Path, empty: dict) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "approver")])
+    moved = [_gate("301", "driver")]
+    theirs = [_owner_pass("their-give", "applied", None)]
+    mine = [*theirs, _owner_pass("give-1", "refused", "already-passed")]
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], ["focus", ["data-give", "note"]], ["type", "go ahead"], ["force", LET_DRIVER],
+         ["settle", None], ["poll", _polled(snapshot, 1, moved, theirs)], ["settle", None],
+         ["poll", _polled(snapshot, 2, moved, mine)], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued("give-1")})
+    assert [post["body"] for post in out["posts"] if post["url"] == PASS_URL] == [
+        {"target": "owner", "op": "pass", **_flag_item("301", "critical-path-blocker"), "note": "go ahead"}]
+    panes = _panes(out)
+    assert 'class="in-pass-out bad" role="status">refused: already-passed</p>' in panes
+    assert APPLIED_LINE not in panes

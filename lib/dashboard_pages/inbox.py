@@ -14,7 +14,7 @@ from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_pages.machine import QUEUED
 from lib.dashboard_static import read_asset
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
-from lib.item_owner import NOTE_LIMIT, TAKE_ITEMS
+from lib.item_owner import NOTE_LIMIT
 from lib.max_actions import ACTIONS, ActionName, Why
 
 
@@ -133,8 +133,7 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
         {"key": cause.key, "title": cause.title, "reasons": cause.reasons,
          "link": cause.link and {"href": cause.link[0], "label": cause.link[1]},
          "why": cause.why, "need": cause.need._asdict()} for cause in CAUSES])).replace(
-    "__INBOX_QUEUED__", _script_json(QUEUED)).replace("__INBOX_NOTE_LIMIT__", str(NOTE_LIMIT)).replace(
-    "__INBOX_TAKE_ITEMS__", str(TAKE_ITEMS))
+    "__INBOX_QUEUED__", _script_json(QUEUED)).replace("__INBOX_NOTE_LIMIT__", str(NOTE_LIMIT))
 
 
 def row_key(row: dict) -> str:

@@ -2116,7 +2116,7 @@ def _main_with_routing_request(tmp_path: Path, *, spool: Path | None = None) -> 
     return box, db, code
 
 
-@pytest.mark.parametrize("size", [16384, 16385])
+@pytest.mark.parametrize("size", [settings_apply.MAX_REQUEST_BYTES, settings_apply.MAX_REQUEST_BYTES + 1])
 def test_routing_spool_size_boundary_through_cli(tmp_path: Path, capsys, monkeypatch, size: int) -> None:
     box = Box(tmp_path)
     db = Db(box.state / "orch.db").path
@@ -2132,7 +2132,7 @@ def test_routing_spool_size_boundary_through_cli(tmp_path: Path, capsys, monkeyp
     body_text = body.decode("utf-8")
 
     def reject_oversized_load(data, *args, **kwargs):
-        if size > 16384:
+        if size > settings_apply.MAX_REQUEST_BYTES:
             assert data not in (body, body_text), "oversized request parsed"
         return loads(data, *args, **kwargs)
 
@@ -2147,7 +2147,7 @@ def test_routing_spool_size_boundary_through_cli(tmp_path: Path, capsys, monkeyp
     assert line["id"] == rid
     config = role_router.central_routing()
     assert config is not None
-    if size == 16384:
+    if size == settings_apply.MAX_REQUEST_BYTES:
         assert (line["result"], line["error"]) == ("applied", None)
         assert _routing_audit(db) == [
             (1, NOW, "maxharris1", "save", rid, "applied", None, "defaults", CANONICAL_ROUTING_SPLIT)
@@ -3415,7 +3415,7 @@ def test_ssh_spool_large_request_completes_without_deadlock_and_is_refused_too_l
     box = Box(tmp_path)
     rid = "large-request-000001"
     path = box.spool / f"{rid}.json"
-    path.write_bytes(b'{"id":"' + rid.encode() + b'","pad":"' + b"x" * 81920 + b'"}')
+    path.write_bytes(b'{"id":"' + rid.encode() + b'","pad":"' + b"x" * (5 * settings_apply.MAX_REQUEST_BYTES) + b'"}')
     path.chmod(0o640)
 
     def runner(argv, **kwargs):
@@ -3425,7 +3425,7 @@ def test_ssh_spool_large_request_completes_without_deadlock_and_is_refused_too_l
 
     listing = SshSpool("pc", str(box.spool), runner=runner).read()
     assert [item.name for item in listing.files] == [f"{rid}.json"]
-    assert len(listing.files[0].body) == 16385
+    assert len(listing.files[0].body) == settings_apply.MAX_REQUEST_BYTES + 1
 
     (entry,) = run_pass(box.applier, SshSpool("pc", str(box.spool), runner=runner), OWNER)
     assert (entry.id, entry.result, entry.error) == (rid, "refused", "too-large")
