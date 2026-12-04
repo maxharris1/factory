@@ -3951,6 +3951,50 @@ def test_sign_in_everywhere_cancel_stops_queued_but_keeps_attempt_cancel(tmp_pat
             if method == "POST" and path == "/api/accounts/signin/cancel"] == [{"id": "mac-id"}]
 
 
+@needs_node
+def test_sign_in_everywhere_cancel_keeps_later_device_statuses_live(tmp_path, base):
+    snap = _signin_snapshot(base)
+    snap["accounts"][0]["signed_in_on"].append({"device": "queued", "status": "signed-out", "signin_supported": True})
+    snap["slots"]["devices"].append(_device("queued", ["claude"]))
+    later = copy.deepcopy(snap)
+    entries = later["accounts"][0]["signed_in_on"]
+    entries[2]["status"] = "signed-out"
+    entries[3]["signin_supported"] = True
+    entries.append({"device": "new", "status": "signed-out", "signin_supported": True})
+    later["slots"]["devices"].append(_device("new", ["claude"], probe={"answered": False, "tried_at": 1800000000}))
+    later["generated_at_epoch"] += 1
+    complete = copy.deepcopy(later)
+    complete["slots"]["devices"][2]["probe"] = {"answered": False, "tried_at": 1800000000}
+    complete["generated_at_epoch"] += 1
+    recovered = copy.deepcopy(complete)
+    recovered["slots"]["devices"][2]["probe"]["answered"] = True
+    recovered["slots"]["devices"][-1]["probe"]["answered"] = True
+    recovered["accounts"][0]["signed_in_on"][2]["status"] = "ok"
+    recovered["accounts"][0]["signed_in_on"].append({"device": "post-done", "status": "signed-out", "signin_supported": True})
+    recovered["slots"]["devices"].append(_device("post-done", ["claude"]))
+    recovered["generated_at_epoch"] += 1
+    out = _drive_signin(tmp_path, snap, [
+        ["click", _signin_button()], ["click", {"attr": {"data-op": "signin-walk-cancel"}}],
+        ["snap", "stopped"], ["poll", later], ["snap", "later"],
+        legacy.TICK, ["poll", complete], ["snap", "complete"],
+        ["poll", recovered], legacy.TICK, ["snap", "recovered"],
+    ], [_signin_start("pc-id"), _signin_start("mac-id"),
+        _signin_view("pc-id", result="ok"), _signin_view("mac-id", result="ok")])
+    for stage in ("stopped", "later", "complete", "recovered"):
+        assert "queued: not started" in _signin_row(legacy._snap(out, stage), "queued")
+    for stage, box, new in (("later", "signed out", "out of reach"),
+                            ("complete", "out of reach", "out of reach"),
+                            ("recovered", "signed in", "signed out")):
+        panel = legacy._snap(out, stage)
+        assert f"box: {box}" in _signin_row(panel, "box")
+        assert "runner: signed out" in _signin_row(panel, "runner")
+        assert f"new: {new}" in _signin_row(panel, "new")
+    assert "sign-in ok" in _signin_row(legacy._snap(out, "complete"), "pc")
+    assert "sign-in ok" in _signin_row(legacy._snap(out, "complete"), "mac")
+    assert "post-done: signed out" in _signin_row(legacy._snap(out, "recovered"), "post-done")
+    assert _signin_posts(out) == [{"account": "team", "device": dev} for dev in ("pc", "mac")]
+
+
 def _add_signin_snapshot(base):
     snap = _add_snapshot(base)
     snap["slots"]["devices"].extend(_device(name, ["claude"]) for name in ("ok", "unsupported", "down", "omit"))
@@ -4056,3 +4100,40 @@ def test_add_signin_starts_unchecked_device_without_manual_signin_button(tmp_pat
     assert 'data-op="signin-everywhere"' not in html
     assert "box: accepted" in html and "mac: signed in" in html
     assert _signin_posts(out) == [{"account": "team", "device": "box"}]
+
+
+@needs_node
+@pytest.mark.parametrize("has_devices", [True, False], ids=["all-unchecked", "no-devices"])
+def test_add_signin_without_selected_devices_creates_no_walk(tmp_path, base, has_devices):
+    snap = _add_snapshot(base)
+    if not has_devices:
+        snap["slots"]["devices"] = [dev for dev in snap["slots"]["devices"] if "claude" not in dev["harnesses"]]
+    receipt = {"id": "add-request", "target": "account", "field": "add", "account": "team", "result": "applied"}
+    applied = live_editor._with_results(snap, receipt)
+    added = _with(applied, generated_at_epoch=applied["generated_at_epoch"] + 1, accounts=[
+        {"id": "team", "harness": "claude", "signed_in_on": []},
+    ])
+    followup = _with(added, generated_at_epoch=added["generated_at_epoch"] + 1)
+    button = _add_ctl(**{"data-op": "add"})
+    out = _drive_signin(tmp_path, snap, [
+        live_editor._set(_add_ctl(**{"data-field": "id"}), value="team"),
+        live_editor._set(_add_ctl(**{"data-field": "max_jobs"}), value="3"),
+        *([live_editor._set(_add_ctl(**{"data-device": dev}), checked=False) for dev in ("box", "mac")]
+          if has_devices else []),
+        ["click", button], ["snap", "queued"], ["poll", applied], ["snap", "applied"],
+        ["poll", added], legacy.TICK, ["snap", "added"],
+        ["poll", followup], legacy.TICK, ["snap", "followup"],
+    ], [("POST", "/api/settings", 202, {"id": "add-request"})])
+    assert legacy._requests(out) == [("POST", "/api/settings", {
+        "target": "account", "op": "add", "account": "team", "harness": "claude", "max_jobs": 3,
+        "signed_in_on": [],
+    })]
+    assert 'data-op="add" disabled=""' in legacy._snap(out, "queued")
+    for stage in ("added", "followup"):
+        panel = legacy._snap(out, stage)
+        assert 'data-account="team"' in panel
+        assert "Sign in everywhere: team" not in panel
+    for stage in ("applied", "added", "followup"):
+        panel = legacy._snap(out, stage)
+        assert 'data-op="add" disabled=""' not in panel
+        assert ">applied</" in panel
