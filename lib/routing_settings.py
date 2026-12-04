@@ -513,6 +513,14 @@ def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) ->
     return {
         "state": state,
         "version": _version(live),
+        "name": None if live is None else live[1].name,
+        "pools": {} if live is None else {
+            role: [asdict(candidate) for candidate in pool] for role, pool in live[1].pools.items()
+        },
+        "catalog": {} if config is None else {
+            harness: [{"model": model, "efforts": list(efforts)} for model, efforts in models.items()]
+            for harness, models in catalog(connection, config).items()
+        },
         "saved_by": None if saved is None else _omit_if_long(saved[0]),
         "saved_at": None if saved is None else epoch.cell(saved[1]),
         "rows": [] if config is None else _rows(live, config),

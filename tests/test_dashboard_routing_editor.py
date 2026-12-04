@@ -9,15 +9,18 @@ import pytest
 import yaml
 
 from lib import harness_report
-from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard import collect_snapshot, render_pages, write_snapshot
 from lib.dashboard_page import app_css, page_script
 from lib.dashboard_pages import routing_editor
 from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_static import read_asset
 from lib.pstack_pin import ROOT
-from lib.role_router import load_routing_yml
+from lib.role_router import load_routing_yml, role_matrix
 from lib.routing_settings import REASONS as CODES
-from lib.routing_settings import _observed_roles, change, ensure_table, observed, refresh_observed
+from lib.routing_settings import (
+    _observed_roles, add_model, catalog, change, ensure_table, live_override, observed, refresh_observed,
+)
+from lib.schema import EFFORTS
 from tests.test_dashboard import NOW, seeded
 from tests.test_dashboard_efficiency import _inner
 from tests.test_dashboard_golden import ROUTING_EDITOR
@@ -96,6 +99,18 @@ SHIPPED_DEFAULT_ROWS = [
 ]
 
 
+SHIPPED_MODELS = {
+    "claude": ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"],
+    "codex": ["gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"],
+    "cursor": ["grok-4.7-xhigh"],
+    "gemini": ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon"],
+}
+
+
+def _model_records(models):
+    return [{"model": model, "efforts": list(EFFORTS)} for model in models]
+
+
 WEEK = 7 * 86400
 MISSING_LIVE = {"state": "missing", "since": None, "computed_at": None, "roles": None}
 IDLE = {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []}
@@ -111,6 +126,9 @@ def test_defaults_list_every_editable_harness(tmp_path):
     assert _editor(db, log) == {
         "state": "ok",
         "version": None,
+        "name": None,
+        "pools": {},
+        "catalog": {harness: _model_records(models) for harness, models in SHIPPED_MODELS.items()},
         "saved_by": None,
         "saved_at": None,
         "rows": SHIPPED_DEFAULT_ROWS,
@@ -128,6 +146,7 @@ def test_a_saved_override_reads_back_with_version_saver_and_shares(tmp_path):
     assert (editor["state"], editor["version"], editor["saved_by"], editor["saved_at"]) == (
         "ok", outcome.row, "max", NOW - 300,
     )
+    assert (editor["name"], editor["pools"]) == (None, {})
     assert editor["rows"] == [
         _row("claude", "hard", _cell("claude-opus-5-5", 50), _cell("claude-opus-5-5", 50)),
         _row("codex", "any", _cell("gpt-6.2-astra", 25), _cell("gpt-6.2-sol", 50)),
@@ -165,7 +184,11 @@ def test_a_reset_reads_as_the_defaults_again(tmp_path):
 def test_missing_or_invalid_routing_yml_keeps_the_version_and_drops_the_rows(tmp_path):
     db, log = seeded(tmp_path)
     yml = _yml(tmp_path)
-    saved = _save(db, yml, "req-1", OVERRIDE, expect=None)
+    pools = {"plan": [{"harness": "claude", "model": "claude-test-plan", "effort": "high"}]}
+    name = "Named plan"
+    add_model(db, "claude", "claude-test-plan")
+    saved = _save(db, yml, "req-1", {"shares": OVERRIDE, "name": name, "pools": pools}, expect=None)
+    assert saved.result == "applied"
     broken = tmp_path / "broken.yml"
     broken.write_text("budget: [not, a, budget]\n", encoding="utf-8")
     for path, state in ((tmp_path / "absent.yml", "missing"), (broken, "invalid")):
@@ -173,7 +196,98 @@ def test_missing_or_invalid_routing_yml_keeps_the_version_and_drops_the_rows(tmp
         assert (editor["state"], editor["version"], editor["saved_by"], editor["rows"]) == (
             state, saved.row, "max", [],
         )
+        assert (editor["name"], editor["pools"], editor["saved_at"], editor["catalog"]) == (
+            name, pools, NOW - 300, {},
+        )
         assert [row["id"] for row in editor["audit"]] == [saved.row]
+
+
+def _publish(tmp_path, db, log, yml):
+    status, _ = write_snapshot(tmp_path / "out", collect_snapshot(db, log, now=NOW, routing_path=yml))
+    return status.read_text(encoding="utf-8")
+
+
+def test_published_named_mix_and_editor_reset(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    name = "Alternate mix"
+    custom = "gpt-custom-build"
+    pools = {
+        "build": [
+            {"harness": "codex", "model": custom, "effort": "xhigh"},
+            {"harness": "gemini", "model": "gemini-4-neon", "effort": "low"},
+            {"harness": "claude", "model": "claude-opus-5-5", "effort": "max"},
+        ],
+        "qa": [{"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
+    }
+    add_model(db, "codex", custom)
+    saved = _save(db, yml, "req-1", {"shares": OVERRIDE, "name": name, "pools": pools}, expect=None)
+    assert saved.result == "applied"
+    with sqlite3.connect(db) as connection:
+        active = live_override(connection)
+    assert active is not None
+    published = json.loads(_publish(tmp_path, db, log, yml))
+    editor = published["routing_editor"]
+    assert published["mix"] == {"version": saved.row, "name": name, "saved_at": NOW - 300}
+    assert (editor["version"], editor["name"], editor["saved_at"], editor["saved_by"]) == (
+        saved.row, name, NOW - 300, "max",
+    )
+    assert editor["pools"] == pools
+    assert published["routing"] == role_matrix(yml, apply_pools=active.apply_pools)
+    assert published["routing"] != role_matrix(yml)
+    build = next(row for row in published["routing"]["roles"] if row["role"] == "build")
+    assert [candidate["model"] for candidate in build["candidates"]] == [
+        candidate["model"] for candidate in pools["build"]
+    ]
+    assert {"model": custom, "efforts": list(EFFORTS)} in editor["catalog"]["codex"]
+
+    reset = _reset(db, yml, "req-2", expect=saved.row)
+    assert reset.result == "applied"
+    reset_published = json.loads(_publish(tmp_path, db, log, yml))
+    reset_editor = reset_published["routing_editor"]
+    assert reset_published["mix"] == {"version": None, "name": None, "saved_at": NOW - 100}
+    assert (reset_editor["version"], reset_editor["name"], reset_editor["saved_at"], reset_editor["saved_by"]) == (
+        None, None, None, None,
+    )
+    assert reset_editor["pools"] == {}
+    assert reset_editor["catalog"] == editor["catalog"]
+    assert reset_editor["rows"] == SHIPPED_DEFAULT_ROWS
+    assert reset_published["routing"] == role_matrix(yml)
+
+
+def test_published_editor_catalog_has_ordered_model_records(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    table = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    table["budget_overrides"]["unlimited"]["review"][0]["model"] = "gpt-budget-only"
+    yml.write_text(yaml.safe_dump(table), encoding="utf-8")
+    add_model(db, "codex", "gpt-custom")
+    add_model(db, "codex", "gpt-6.2-sol")
+    published = json.loads(_publish(tmp_path, db, log, yml))
+    assert published["routing_editor"]["catalog"] == {
+        **{harness: _model_records(models) for harness, models in SHIPPED_MODELS.items()},
+        "codex": _model_records(["gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-budget-only", "gpt-custom"]),
+    }
+
+
+def test_published_routing_name_and_catalog_redact_planted_secrets(tmp_path):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    name = f"Test {TOKEN}"
+    opaque = "S9y8N7t6" * 5
+    add_model(db, "codex", opaque)
+    saved = _save(db, yml, "req-1", {"shares": OVERRIDE, "name": name}, expect=None)
+    assert saved.result == "applied"
+    with sqlite3.connect(db) as connection:
+        active = live_override(connection)
+        assert active is not None and active.name == name
+        assert catalog(connection, _config(yml))["codex"][opaque] == EFFORTS
+    raw = _publish(tmp_path, db, log, yml)
+    published = json.loads(raw)
+    assert published["mix"]["name"] == "Test [redacted-token]"
+    assert published["routing_editor"]["name"] == "Test [redacted-token]"
+    assert {"model": "[redacted]", "efforts": list(EFFORTS)} in published["routing_editor"]["catalog"]["codex"]
+    assert TOKEN not in raw and opaque not in raw
 
 
 def test_rows_are_flagged_when_the_table_and_the_override_drift(tmp_path):

@@ -1509,6 +1509,12 @@ def test_redact_keeps_ordinary_text(text: str) -> None:
     assert redact(text) == text
 
 
+def test_scrub_redacts_dictionary_values_but_preserves_keys() -> None:
+    assert dashboard._scrub({GH_CLASSIC: [{"model": GH_CLASSIC}]}) == {
+        GH_CLASSIC: [{"model": "[redacted-token]"}],
+    }
+
+
 def test_redact_names_but_never_values_of_env_style_assignments() -> None:
     assert redact("LINEAR_API_KEY=abc123def456") == "LINEAR_API_KEY=[redacted]"
     assert redact("password: hunter2hunter2") == "password: [redacted]"

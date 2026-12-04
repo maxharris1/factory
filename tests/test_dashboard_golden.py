@@ -18,6 +18,7 @@ from lib.dashboard_pages import (
 from lib.dashboard_pages import ticket_detail as td
 from lib.dashboard_pages.common import ticket_address
 from lib.dashboard_telemetry import rollup_panel
+from lib.schema import EFFORTS
 from tests.golden.pages import pinned_version
 from tests.test_dashboard_layout import _held_more_than_running, _snapshot
 from tests.test_dashboard_ticket_detail import SHIPPED, _with_shipped
@@ -43,6 +44,15 @@ ROUTING_EDITOR = {
     "generated_at_epoch": 1_800_000_000.0,
     "routing_editor": {
         "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0,
+        "name": None, "pools": {},
+        "catalog": {
+            "claude": [{"model": "claude-opus-5-5", "efforts": list(EFFORTS)}],
+            "codex": [{"model": "gpt-6.2-astra", "efforts": list(EFFORTS)},
+                      {"model": "gpt-6.2-sol", "efforts": list(EFFORTS)}],
+            "cursor": [{"model": "claude-opus-4-6", "efforts": list(EFFORTS)},
+                       {"model": "gpt-5.4", "efforts": list(EFFORTS)}],
+            "gemini": [{"model": "gemini-4-neon", "efforts": list(EFFORTS)}],
+        },
         "audit": [
             {"id": 5, "at": 1_799_999_955.0, "actor": "sam", "action": "save", "result": "refused",
              "error": "build-total", "previous": SAVED_LINE, "new": "refused"},
