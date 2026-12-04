@@ -1,11 +1,13 @@
+import json
 from dataclasses import replace
 from functools import partial
 
 import pytest
 
-from lib.dispatch.helpers import fallback_candidate
+from lib.dispatch.helpers import fallback_candidate, routing_after_failover
 from lib.factory_md import FactoryRouting
 from lib.role_router import Candidate, RoutingConfig
+from lib.schema import routed_slot
 from tests.test_dispatcher import factory
 
 
@@ -166,3 +168,144 @@ def test_preserves_list_order_model_and_effort_above_budget():
     preferred = Candidate("claude", "claude-opus", "max")
     for pool in ((preferred, GEMINI), (GEMINI, preferred)):
         assert pick(central=RoutingConfig("small", {"build": pool})) == pool[0]
+
+
+def _stale_routing():
+    return {
+        "builder": "claude", "builder_model": "claude-opus", "builder_effort": "max",
+        "reviewer": "codex", "reviewer_model": "gpt-5", "reviewer_effort": "high",
+        "planner": "gemini", "plan_model": "gemini-pro", "plan_effort": "low",
+    }
+
+
+@pytest.mark.parametrize(
+    ("action", "reviewer_harness", "expected_routing"),
+    [
+        ("review", "cursor", {
+            "builder": "claude", "builder_model": "claude-opus", "builder_effort": "max",
+            "reviewer": "cursor", "reviewer_model": "grok-4", "reviewer_effort": "medium",
+            "planner": "gemini", "plan_model": "gemini-pro", "plan_effort": "low",
+        }),
+        ("plan", "codex", {
+            "builder": "cursor", "builder_model": "grok-4", "builder_effort": "medium",
+            "reviewer": "codex", "reviewer_model": "gpt-5", "reviewer_effort": "high",
+            "planner": "cursor", "plan_model": "grok-4", "plan_effort": "medium",
+        }),
+        ("build", "codex", {
+            "builder": "cursor", "builder_model": "grok-4", "builder_effort": "medium",
+            "reviewer": "codex", "reviewer_model": "gpt-5", "reviewer_effort": "high",
+            "planner": "gemini", "plan_model": "gemini-pro", "plan_effort": "low",
+        }),
+        ("fix", "codex", {
+            "builder": "cursor", "builder_model": "grok-4", "builder_effort": "medium",
+            "reviewer": "codex", "reviewer_model": "gpt-5", "reviewer_effort": "high",
+            "planner": "gemini", "plan_model": "gemini-pro", "plan_effort": "low",
+        }),
+    ],
+)
+def test_routing_after_failover_preserves_detail(action, reviewer_harness, expected_routing):
+    context = {
+        "action": action, "head": "a" * 40, "round": "2/4", "pr_number": "123",
+        "project_bot": "example", "brief": "brief text", "instruction": "fix instruction",
+        "plan_mode": "light", "retry_of": "retry-id", "source": "comment:123",
+        "ticket_type": "feature", "proof": [{"id": "ac-1", "kind": "review", "journeys": []}],
+        "rebase": {"reviewed_base": "b" * 40},
+        "extension": {"tags": ["keep"]},
+    }
+    sample = {"build": {"skipped": ["gemini"]}}
+    routing_extension = {"next": ["keep"]}
+    detail = {
+        **context, "reviewer_harness": "codex", "failover_of": "earlier-id",
+        "routing": {**_stale_routing(), "sample": sample, "extension": routing_extension},
+    }
+    original = json.dumps(detail, separators=(",", ":"), sort_keys=True)
+    result = routing_after_failover(detail, action, CURSOR, "source-id")
+    assert result == {
+        **context, "reviewer_harness": reviewer_harness, "failover_of": "source-id",
+        "routing": {**expected_routing, "sample": sample, "extension": routing_extension},
+    }
+    serialized = json.loads(json.dumps(result, separators=(",", ":"), sort_keys=True))
+    assert serialized == result
+    assert routed_slot(
+        serialized["routing"], action=action, harness=CURSOR.harness, plan_mode="light",
+    ) == ("grok-4", "medium")
+    assert json.dumps(detail, separators=(",", ":"), sort_keys=True) == original
+    result["routing"]["sample"]["build"]["skipped"].append("cursor")
+    result["routing"]["extension"]["next"].append("new")
+    result["extension"]["tags"].append("new")
+    result["proof"][0]["journeys"].append("new")
+    assert json.dumps(detail, separators=(",", ":"), sort_keys=True) == original
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_harnesses", "model_keys", "effort_keys"),
+    [
+        ("review", {"reviewer": "cursor"}, ("reviewer_model",), ("reviewer_effort",)),
+        ("plan", {"builder": "cursor", "planner": "cursor"},
+         ("builder_model", "plan_model"), ("builder_effort", "plan_effort")),
+        ("build", {"builder": "cursor"}, ("builder_model",), ("builder_effort",)),
+        ("fix", {"builder": "cursor"}, ("builder_model",), ("builder_effort",)),
+    ],
+)
+@pytest.mark.parametrize("model", [None, "grok-4"])
+@pytest.mark.parametrize("effort", [None, "medium"])
+def test_routing_after_failover_removes_unset_options(
+    action, expected_harnesses, model_keys, effort_keys, model, effort,
+):
+    detail = {"routing": _stale_routing(), "reviewer_harness": "codex"}
+    result = routing_after_failover(detail, action, Candidate("cursor", model, effort), "id")
+    expected = {
+        key: value for key, value in _stale_routing().items()
+        if key not in model_keys + effort_keys
+    }
+    expected.update(expected_harnesses)
+    if model is not None:
+        expected.update(dict.fromkeys(model_keys, model))
+    if effort is not None:
+        expected.update(dict.fromkeys(effort_keys, effort))
+    assert result == {
+        "routing": expected, "failover_of": "id",
+        "reviewer_harness": "cursor" if action == "review" else "codex",
+    }
+    assert detail == {"routing": _stale_routing(), "reviewer_harness": "codex"}
+    assert routed_slot(result["routing"], action=action, harness="cursor") == (model, effort)
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_minimal", "options"),
+    [
+        ("review", {"reviewer": "cursor"}, {"reviewer_model": "grok-4", "reviewer_effort": "medium"}),
+        ("plan", {"builder": "cursor", "planner": "cursor"}, {
+            "builder_model": "grok-4", "builder_effort": "medium",
+            "plan_model": "grok-4", "plan_effort": "medium",
+        }),
+        ("build", {"builder": "cursor"}, {"builder_model": "grok-4", "builder_effort": "medium"}),
+        ("fix", {"builder": "cursor"}, {"builder_model": "grok-4", "builder_effort": "medium"}),
+    ],
+)
+@pytest.mark.parametrize("candidate", [Candidate("cursor"), CURSOR])
+def test_routing_after_failover_creates_routing(action, expected_minimal, options, candidate):
+    expected = {"failover_of": "id", "routing": {**expected_minimal}}
+    if candidate == CURSOR:
+        expected["routing"].update(options)
+    if action == "review":
+        expected["reviewer_harness"] = "cursor"
+    assert routing_after_failover({}, action, candidate, "id") == expected
+
+
+@pytest.mark.parametrize("has_routing", [False, True])
+def test_routing_after_failover_other_action(has_routing):
+    detail = {
+        "reviewer_harness": "codex",
+        "extension": {"tags": ["keep"]},
+        "failover_of": "previous",
+    }
+    if has_routing:
+        detail["routing"] = {**_stale_routing(), "sample": {"build": {"skipped": ["gemini"]}}}
+    original = json.dumps(detail, separators=(",", ":"), sort_keys=True)
+    result = routing_after_failover(detail, "qa", CURSOR, "id")
+    assert result == {**detail, "failover_of": "id"}
+    if has_routing:
+        result["routing"]["sample"]["build"]["skipped"].append("cursor")
+    result["extension"]["tags"].append("new")
+    assert json.dumps(detail, separators=(",", ":"), sort_keys=True) == original
