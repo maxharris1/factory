@@ -260,7 +260,13 @@ def _owner(owner: Owner) -> str:
 
 def inbox_main(snapshot: dict) -> str:
     found = groups(snapshot)
-    body = "".join(_group(kind, rows) for kind, rows in found) or '<p class="empty">Nothing is waiting on you.</p>'
+    flags = snapshot.get("driver_inbox")
+    empty = (
+        "No decision is waiting on you."
+        if isinstance(flags, list) and any(flag_owner(row) == "approver" for row in flags)
+        else "Nothing is waiting on you."
+    )
+    body = "".join(_group(kind, rows) for kind, rows in found) or f'<p class="empty">{empty}</p>'
     return (
         '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
         'by who has to act. Pick one to see exactly what is asked.</span></div>'

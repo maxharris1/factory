@@ -1130,6 +1130,38 @@ def test_the_bulk_card_lists_the_tickets_and_sends_nothing_until_accepted(tmp_pa
 
 
 @needs_node
+def test_a_repeat_passed_to_the_driver_is_not_sent_from_the_bulk_card(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _with_rows(seeded, _repeats(seeded["tickets"][0], 2))
+    moved = _bumped(snapshot)
+    moved["tickets"][1]["owner"] = {"who": "driver", "note": "driver handles it"}
+    out = _bulk(tmp_path, snapshot, SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}},
+                [OPEN_BULK, ["settle", None], ["poll", moved], ["settle", None], ["snap", ["in-list", "in-card"]],
+                 ["button", "Send to all 1"], ["settle", None]])
+    (shot,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    listed = _list(render_pages(moved)["inbox.html"])
+    assert shot["in-list"] == listed
+    assert _ids(shot["in-list"]) == _ids(shot["in-card"])
+    assert "R-1" in shot["in-list"] and "R-2" not in shot["in-list"] and "R-2" not in shot["in-card"]
+    assert "Another round for 1 tickets" in shot["in-card"]
+    assert "Send to all 1" in shot["in-card"] and "Send to all 2" not in shot["in-card"]
+    assert shot["in-card"] != EMPTY_CARD
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1"]
+
+
+@needs_node
+def test_a_running_bulk_batch_does_not_post_a_repeat_passed_to_the_driver(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _with_rows(seeded, _repeats(seeded["tickets"][0], 3))
+    moved = _bumped(snapshot)
+    moved["tickets"][1]["owner"] = {"who": "driver", "note": "driver handles it"}
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}, "hold": True},
+               {"status": 201, "body": {"url": COMMENT_URL}}]
+    out = _bulk(tmp_path, snapshot, SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["button", "Send to all 3"], ["settle", None], ["poll", moved],
+                 ["release", None], ["settle", None]])
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-3"]
+
+
+@needs_node
 @pytest.mark.parametrize("words", ["", "   ", "\n\t "])
 def test_bulk_send_is_disabled_with_a_blank_note(tmp_path: Path, repeats: dict, words: str) -> None:
     api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
@@ -1396,11 +1428,13 @@ def test_the_pack_says_how_many_flags_are_not_listed(tmp_path: Path, driver: dic
 
 
 @needs_node
-@pytest.mark.parametrize(("flags", "said"), [(None, "The snapshot does not publish the driver&#x27;s flags."),
-                                             ([], "Nothing is flagged for the driver.")])
-def test_an_empty_driver_tab_says_why(tmp_path: Path, driver: dict, flags: list | None, said: str) -> None:
+@pytest.mark.parametrize(("flags", "html"), [
+    (None, '<p class="empty">The snapshot does not publish the driver&#x27;s flags.</p>'),
+    ([], ""),
+])
+def test_an_empty_driver_tab_says_why(tmp_path: Path, driver: dict, flags: list | None, html: str) -> None:
     out = _drawn(tmp_path, _with_flags(driver, flags))
-    assert out["html"]["in-driver"] == f'<p class="empty">{said}</p>'
+    assert out["html"]["in-driver"] == html
     assert out["hidden"]["in-driver"] is False
 
 
@@ -1561,6 +1595,26 @@ def test_an_approver_owned_flag_leaves_the_driver_groups_and_shows_on_yours(tmp_
     assert 'id="in-yours-flags"' not in gone["html"]["in-yours"]
     assert "approver side" not in gone["text"]["in-yours"]
     assert "still with the driver" in gone["text"]["in-driver"]
+
+
+@needs_node
+def test_an_approver_flag_with_no_waits_does_not_say_nothing_is_waiting(tmp_path: Path, empty: dict) -> None:
+    snapshot = _with_flags(empty, [_flag("1", "ci-silent", "approver side", {"who": "approver"})])
+    html = render_pages(snapshot)["inbox.html"]
+    listed = _list(html)
+    assert listed == '<p class="empty">No decision is waiting on you.</p>'
+    assert "Nothing is waiting on you." not in listed
+    cells = {key: count for key, count, _, _ in _cells(_owners(html))}
+    assert (cells["yours"], cells["driver"]) == ("1", "0")
+    out = _script(tmp_path, snapshot, ["in-list", "in-yours", "in-driver"])
+    assert out["html"]["in-list"] == listed
+    yours = out["html"]["in-yours"]
+    assert "CI never started on a pushed head" in yours
+    assert "approver side" in yours and "no call from you" in yours
+    assert out["html"]["in-driver"] == ""
+    assert "The driver owns these" not in out["text"]["in-driver"]
+    assert "grouped by cause" not in out["text"]["in-driver"]
+    assert "Nothing is flagged" not in out["text"]["in-driver"]
 
 
 @needs_node
