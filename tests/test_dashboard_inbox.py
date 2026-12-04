@@ -1500,3 +1500,125 @@ def test_hostile_claimer_result_and_detail_render_as_text(tmp_path: Path, driver
     assert group["what"] == [f"app#304 · {HOSTILE_DETAIL}"]
     assert group["facts"]["who has it"] == [
         f"app#304 · picked up by {HOSTILE_CLAIMER}, Dec 1, 9:05 AM ET · {HOSTILE_RESULT}"]
+
+
+def _flag(ticket_id: str, reason: str, detail: str, owner: dict | None = None) -> dict:
+    flag = {"repo": "acme/app", "ticket_id": ticket_id, "source": f"#{ticket_id}", "pr": ticket_id,
+            "reason": reason, "detail": detail, "wake": None}
+    if owner is not None:
+        flag["owner"] = owner
+    return flag
+
+
+def _pulse_inner(html: str) -> str:
+    outer = _section(html, "mc-pulse")
+    assert outer.startswith("<nav") and outer.endswith("</nav>")
+    return outer[outer.index(">") + 1:-len("</nav>")]
+
+
+@needs_node
+def test_a_driver_owned_wait_leaves_the_list_and_shows_on_the_driver_tab(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    plain = _row(template, "1", "question", age=10, title="stays with you")
+    noted = dict(_row(template, "2", "question", age=500, title="with a note"),
+                 owner={"who": "driver", "note": "hold the merge"})
+    blank = dict(_row(template, "3", "stuck", age=200, title="empty note"), owner={"who": "driver", "note": ""})
+    bare = dict(_row(template, "4", "unsat", age=50, title="missing note"), owner={"who": "driver"})
+    snapshot = _with_flags(_with_rows(seeded, [plain, noted, blank, bare]), [])
+    html = render_pages(snapshot)["inbox.html"]
+    assert _groups(html) == [("A question for you", "1", ["acme/app#1"])]
+    assert "hold the merge" not in _list(html) and "no note" not in _list(html)
+    assert '<section class="in-driver" id="in-driver" aria-label="The driver&#x27;s flags" hidden></section>' in html
+    out = _drawn(tmp_path, snapshot)
+    assert out["html"]["in-list"] == _list(html)
+    panel = out["html"]["in-driver"]
+    assert (out["hidden"]["in-driver"], out["hidden"]["in-yours"]) == (False, True)
+    assert panel.index("The driver owns these 3.") < panel.index('<h2 class="in-pass">Passed to the driver by you</h2>')
+    body = panel.split('<h2 class="in-pass">Passed to the driver by you</h2>', 1)[1]
+    assert re.findall(r'data-key="([^"]*)"', body) == ["acme/app#2", "acme/app#3", "acme/app#4"]
+    assert "hold the merge" in body and body.count("no note") == 2
+    assert "href=" not in body and "<a " not in body
+
+
+@needs_node
+def test_an_approver_owned_flag_leaves_the_driver_groups_and_shows_on_yours(tmp_path: Path, empty: dict) -> None:
+    approver = _flag("1", "ci-silent", "approver side", {"who": "approver"})
+    plain = _flag("2", "ci-silent", "still with the driver")
+    snapshot = _with_flags(empty, [approver, plain])
+    assert "in-yours-flags" not in render_pages(snapshot)["inbox.html"]
+    out = _script(tmp_path, snapshot, ["in-yours", "in-driver", "in-list"])
+    assert "approver side" not in out["text"]["in-driver"] and "approver side" not in out["text"]["in-list"]
+    assert "still with the driver" in out["text"]["in-driver"]
+    assert '<h2 class="in-cause-title">CI never started on a pushed head</h2>' in out["html"]["in-driver"]
+    assert "still with the driver" not in out["text"]["in-yours"]
+    flags = out["html"]["in-yours"]
+    assert 'id="in-yours-flags"' in flags
+    assert '<h2 class="in-cause-title">CI never started on a pushed head</h2>' in flags
+    assert "approver side" in flags
+    later = _with_flags(snapshot, [plain])
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 2
+    gone = _script(tmp_path, snapshot, ["in-yours", "in-driver", "in-list"], [["poll", later]])
+    assert 'id="in-yours-flags"' not in gone["html"]["in-yours"]
+    assert "approver side" not in gone["text"]["in-yours"]
+    assert "still with the driver" in gone["text"]["in-driver"]
+
+
+@needs_node
+def test_the_owner_cells_nav_and_pulse_follow_the_owner(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    missing = _row(template, "10", "question", age=10, title="no owner")
+    approver = dict(_row(template, "11", "unsat", age=20, title="approver wait"), owner={"who": "approver"})
+    driver = dict(_row(template, "12", "stuck", age=30, title="driver wait"), owner={"who": "driver", "note": "passed"})
+    snapshot = _with_rows(seeded, [missing, approver, driver])
+    snapshot["driver_inbox"] = [
+        _flag("21", "ci-silent", "approver flag", {"who": "approver"}),
+        _flag("22", "critical-path-blocker", "driver flag", {"who": "driver"}),
+        _flag("23", "intake-refused", "flag with no owner"),
+    ]
+    snapshot["attention"] = dict(snapshot.get("attention") or {}, driver={"more": 4})
+    snapshot["feeder"] = _feeder([
+        {"repo": "acme/app", "issue": "1", "state": "waiting-blocked", "blocked_by": []},
+        {"repo": "acme/app", "issue": "2", "state": "waiting-blocked", "blocked_by": []},
+        {"repo": "acme/app", "issue": "3", "state": "fed", "blocked_by": []},
+    ])
+    snapshot["health"] = dict(snapshot["health"], known=True, components=[
+        machine_test._row("waiter", "down"), machine_test._row("relay", "down", configured=False),
+        machine_test._row("poller", "up")])
+    html = render_pages(snapshot)["inbox.html"]
+    assert [key for _, _, keys in _groups(html) for key in keys] == ["acme/app#10", "acme/app#11"]
+    assert _cells(_owners(html)) == [
+        ("yours", "3", "Yours", "a call only you can make"),
+        ("driver", "7", "The driver's", "flagged for the driver"),
+        ("another", "2", "On another ticket", "see what each one waits for →"),
+        ("machine", "1", "The machine", "out of reach: fix it there →"),
+    ]
+    pulse = mc_shell.pulse_model(snapshot)
+    assert (pulse.you, pulse.driver, pulse.down) == (3, 7, 1)
+    assert re.search(r'id="mc-inbox-n" aria-hidden="true">3</span>', html)
+    assert re.search(r'id="mc-tab-inbox-n" aria-hidden="true">3</b>', html)
+    assert 'data-metric="you"' in html and ">you <b>3</b>" in html
+    assert 'data-metric="driver">driver <b>7</b>' in html
+    ids = ["in-owners", "in-list", "mc-inbox-n", "mc-inbox-say", "mc-tab-inbox-n", "mc-tab-inbox-say", "mc-pulse"]
+    out = _script(tmp_path, snapshot, ids)
+    assert out["html"]["in-owners"] == _owners(html)
+    assert out["html"]["in-list"] == _list(html)
+    assert out["text"]["mc-inbox-n"] == out["text"]["mc-tab-inbox-n"] == "3"
+    assert out["html"]["mc-pulse"] == _pulse_inner(html)
+    blind = copy.deepcopy(snapshot)
+    blind.pop("driver_inbox")
+    blind_html = render_pages(blind)["inbox.html"]
+    assert [key for _, _, keys in _groups(blind_html) for key in keys] == ["acme/app#10", "acme/app#11"]
+    assert _cells(_owners(blind_html))[0] == ("yours", "2", "Yours", "a call only you can make")
+    assert _cells(_owners(blind_html))[1] == ("driver", "unknown", "The driver's", "flagged for the driver")
+    assert mc_shell.pulse_model(blind).you == 2 and mc_shell.pulse_model(blind).driver is None
+    assert 'data-metric="driver"' not in _pulse_inner(blind_html)
+    assert ">you <b>2</b>" in blind_html
+    blind_out = _script(tmp_path, blind, ids)
+    assert blind_out["html"]["in-owners"] == _owners(blind_html)
+    assert blind_out["text"]["mc-inbox-n"] == blind_out["text"]["mc-tab-inbox-n"] == "2"
+    assert blind_out["html"]["mc-pulse"] == _pulse_inner(blind_html)
+    assert "driver" not in blind_out["text"]["mc-pulse"]
+    pane = _drawn(tmp_path, blind)["html"]["in-driver"]
+    assert pane.index('<h2 class="in-pass">Passed to the driver by you</h2>') < pane.index(
+        "The snapshot does not publish the driver")
+    assert "href=" not in pane.split('<h2 class="in-pass">', 1)[1].split("<p", 1)[0]
