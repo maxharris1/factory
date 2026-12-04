@@ -26,6 +26,9 @@ STORY_HARNESS = _patched(HARNESS, [
      "  get open() { return 'open' in this.attrs; }\n"
      "  set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }\n"
      "  focus() { global.document.activeElement = this; }"),
+    ("const status = JSON.parse(statusText);", "let status = JSON.parse(statusText);"),
+    ("return find(body, n => (spec.href",
+     "return find(body, n => (spec.button === undefined || n.tagName === 'button' && n.textContent === spec.button) && (spec.href"),
     ("function act(actions) {", "async function act(actions) {"),
     ("    } else if (kind === 'record') {",
      "    } else if (kind === 'open') {\n"
@@ -36,16 +39,20 @@ STORY_HARNESS = _patched(HARNESS, [
      "    } else if (kind === 'settle') {\n"
      "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
      "    } else if (kind === 'poll') {\n"
+     "      status = {...status, ...arg, generated_at_epoch: status.generated_at_epoch + 1};\n"
      "      held.splice(0).forEach(t => t.fn());\n"
      "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "    } else if (kind === 'read-stop') {\n"
+     "      const box = pick({cls: 'st-stop'}); steps.push({stop: box ? box.textContent : null});\n"
      "    } else if (kind === 'record') {"),
     ("  fetches += 1;\n",
      "  if (String(url).startsWith('/api/')) {\n"
      "    const path = String(url).split('?')[0];\n"
+     "    if (path === '/api/settings') steps.push({post: JSON.parse(opts.body), method: opts.method, csrf: opts.headers['X-Factory-CSRF']});\n"
      "    if (path !== '/api/session') asks.push(url);\n"
      "    const answer = (evalsAnswer || {})[path] ||\n"
      "      (path === '/api/session' ? {status: 200, body: {signed_in: true, login: 'max', csrf: 'x'}} : {status: 404, body: {error: 'not-found'}});\n"
-     "    return Promise.resolve({ok: answer.status === 200, status: answer.status, json: () => Promise.resolve(answer.body)});\n"
+     "    return Promise.resolve({ok: answer.status >= 200 && answer.status < 300, status: answer.status, json: () => Promise.resolve(answer.body)});\n"
      "  }\n"
      "  fetches += 1;\n"),
     ("const intervals = [];\n",
@@ -220,6 +227,87 @@ def _rows(markup: str) -> list[dict]:
 
 def _running(snapshot: dict) -> dict:
     return next(row for row in snapshot["running"] if row["ticket_id"] == "40")
+
+
+JOB_PARTS = ["0123456789abcdef", "fedcba9876543210"]
+STOP = ["click", {"button": "Stop this job"}]
+CONFIRM = ["click", {"button": "Confirm"}]
+CANCEL = ["click", {"button": "Cancel"}]
+READ = ["read-stop", None]
+SETTLE = ["settle", None]
+ACCEPTED = {"/api/settings": {"status": 202, "body": {"id": "stop-request"}}}
+AUDIT = {"id": "stop-request", "target": "job", "field": "stop", "device": None}
+
+
+def _stop_fixture(tmp_path: Path, kind: str = "running") -> dict:
+    snapshot = _fixture(tmp_path)
+    action = "build" if kind == "queued" else "review"
+    row = next(r for r in snapshot[kind] if r.get("record") == TRACKED[kind] and r["action"] == action)
+    snapshot[kind] = [row]
+    row.update(job=JOB_PARTS[0][:8], job_parts=JOB_PARTS, stoppable=True)
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize(("signed_in", "stoppable", "parts", "visible"), [
+    (True, True, JOB_PARTS, True), (False, True, JOB_PARTS, False), (True, False, JOB_PARTS, False),
+    (True, True, None, False), (True, True, ["".join(JOB_PARTS)], False),
+    (True, True, [JOB_PARTS[0], "bad"], False),
+])
+def test_stop_requires_a_session_and_an_eligible_job_identity(
+    tmp_path: Path, signed_in: bool, stoppable: bool, parts: list | None, visible: bool,
+) -> None:
+    snapshot = _stop_fixture(tmp_path)
+    _running(snapshot).update(stoppable=stoppable, job_parts=parts)
+    api = {"/api/session": {"status": 200, "body": {"signed_in": signed_in, "login": "max", "csrf": "x"}}}
+    out = _run(tmp_path, snapshot, _query(RUNNING), api=api)
+    assert (">Stop this job</button>" in out["html"]["storyview"]) == visible
+
+
+@needs_node
+def test_stop_can_be_cancelled_after_a_poll_without_posting(tmp_path: Path) -> None:
+    out = _run(tmp_path, _stop_fixture(tmp_path), _query(RUNNING), [STOP, ["poll", {}], CANCEL])
+    assert ">Stop this job</button>" in out["html"]["storyview"]
+    assert "Confirm</button>" not in out["html"]["storyview"]
+    assert out["asks"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ["running", "queued"])
+def test_stop_follows_a_parked_ticket_through_slot_release_and_replacement(tmp_path: Path, kind: str) -> None:
+    snapshot = _stop_fixture(tmp_path, kind)
+    address = TRACKED[kind]
+    live, = snapshot[kind]
+    ticket = next(t for t in snapshot["tickets"] if t["record"] == address)
+    parked = {**ticket, "wait": {"detail": "stopped-by-approver"}, "job_stopping": kind == "running"}
+    applied = {**AUDIT, "result": "applied", "previous": kind, "new": "cancelled", "error": None}
+    newer = {**live, "job_parts": [JOB_PARTS[0], "0123456789abcdef"]}
+    actions = [STOP, CONFIRM, SETTLE, READ, ["poll", {"settings": {"results": [
+        {**applied, "id": "other"}, {**applied, "target": "restart"}]}}], READ,
+        ["poll", {"settings": {"results": [applied]}}], READ,
+        ["poll", {kind: [], "tickets": [parked]}], READ,
+        ["poll", {"tickets": [{**parked, "job_stopping": False}]}], READ,
+        ["poll", {"settings": {"results": []}}], READ, ["poll", {"tickets": [ticket]}], READ,
+        ["poll", {kind: [newer]}], READ]
+    out = _run(tmp_path, snapshot, _query(address), actions, ACCEPTED)
+    assert [s for s in out["steps"] if "post" in s] == [{
+        "post": {"target": "job", "op": "stop", "job_id": "".join(JOB_PARTS)}, "method": "POST", "csrf": "x"}]
+    applied_state = "stopping" if kind == "running" else "stopped"
+    assert [s["stop"] for s in out["steps"] if "stop" in s] == [
+        "queued", "queued", applied_state, applied_state, "stopped", "stopped", None, "Stop this job"]
+
+
+@needs_node
+@pytest.mark.parametrize("immediate", [True, False])
+def test_stop_shows_a_too_late_response_or_a_delayed_refusal(tmp_path: Path, immediate: bool) -> None:
+    snapshot = _stop_fixture(tmp_path)
+    api = {"/api/settings": {"status": 409, "body": {"error": "too-late"}}} if immediate else ACCEPTED
+    actions = [STOP, CONFIRM, SETTLE, READ, ["poll", {"running": [], "settings": {"results": [
+        {**AUDIT, "result": "refused", "previous": "done", "new": None, "error": "too-late"}]}}], READ,
+        ["poll", {"settings": {"results": []}}], READ]
+    out = _run(tmp_path, snapshot, _query(RUNNING), actions, api)
+    assert [s["stop"] for s in out["steps"] if "stop" in s] == [
+        "too late" if immediate else "queued", "too late", "too late"]
 
 
 REVISE = {"id": "9002", "author": "codex", "created_at": "2027-01-15T08:00:00Z",
@@ -591,7 +679,7 @@ def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(
 
 
 TICKET_SAMPLES = ("factory#2045", "#2045", "#2129", "3f715b63", "6450e951", "$2.21", "Pool claude-cloud", "14m 59s",
-                  "19s ago", "claude-opus-5-5", "3.8M", "Stop this job", "Hold at ship", "696eb5ac")
+                  "19s ago", "claude-opus-5-5", "3.8M", "Hold at ship", "696eb5ac")
 
 
 @needs_node
@@ -604,3 +692,51 @@ def test_the_story_shows_real_snapshot_data_only(tmp_path: Path, kind: str) -> N
     assert not re.search(r"\[[^\]]*\]", text), re.search(r"\[[^\]]*\]", text)
     assert not re.search(r"\bNEW\b", text)
     assert [sample for sample in TICKET_SAMPLES if sample in text] == []
+
+
+def test_stop_snapshot_identifies_live_jobs_and_publishes_slot_release(tmp_path: Path) -> None:
+    import json
+
+    from lib.dashboard import collect_snapshot, redact, snapshot_text
+    from lib.device_pool import DevicePool
+    from tests.test_dashboard import NOW, add_job, add_ticket, make_db
+    from tests.test_remote_start import config_of, machines_file
+
+    db, log = tmp_path / "orch.db", tmp_path / "poller.log"
+    log.touch()
+    queue = make_db(db)
+    running = "abcd1234ef567890abcd1234ef567891"
+    queued = "abcd1234ef567890abcd1234ef567892"
+    scripted = "abcd1234ef567890abcd1234ef567893"
+    with queue.connect() as connection:
+        add_ticket(connection, "maxharris1/cleffy", "12")
+        add_job(connection, running)
+    pool = DevicePool(queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None and claimed[0].id == running
+    with queue.connect() as connection:
+        add_job(connection, queued, ticket_id="13")
+        add_job(connection, scripted, action="qa", ticket_id="14")
+        add_job(connection, "legacy-job", ticket_id="15")
+
+    def status_text() -> str:
+        return snapshot_text(collect_snapshot(db, log, now=NOW), "status.json")
+
+    serialized = status_text()
+    status = json.loads(serialized)
+    for key, ticket, job_id, stoppable in [
+        ("running", "12", running, True), ("queued", "13", queued, True), ("queued", "14", scripted, False)
+    ]:
+        row = next(item for item in status[key] if item["ticket_id"] == ticket)
+        assert row["job"] == job_id[:8]
+        assert redact(job_id) != job_id and job_id not in serialized
+        assert row["job_parts"] == [job_id[:16], job_id[16:]]
+        assert all(redact(part) == part for part in row["job_parts"])
+        assert row["stoppable"] is stoppable
+    legacy = next(item for item in status["queued"] if item["ticket_id"] == "15")
+    assert legacy["job_parts"] is None and legacy["stoppable"] is False
+    assert status["tickets"][0]["job_stopping"] is False
+    assert queue.stop(running, actor="max").outcome == "stopped"
+    assert json.loads(status_text())["tickets"][0]["job_stopping"] is True
+    assert pool.release(running, owner="claude")
+    assert json.loads(status_text())["tickets"][0]["job_stopping"] is False

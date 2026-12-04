@@ -296,7 +296,7 @@ from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import qa_id
 from lib.queue import (
-    ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
+    ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
@@ -1494,7 +1494,12 @@ QA_RUN_STATES = ("queued", "running", "reported")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
-_QA_RUN_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _id_parts(identifier: str) -> list[str] | None:
+    if re.fullmatch(r"[0-9a-f]{32}", identifier):
+        return [identifier[:16], identifier[16:]]
+    return None
 
 
 def _json(text: object) -> object:
@@ -1563,7 +1568,7 @@ def _qa(
                 "passed": passed,
                 "total": total,
                 "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
-                "run": [run_id[:16], run_id[16:]] if _QA_RUN_ID.fullmatch(run_id) else None,
+                "run": _id_parts(run_id),
             })
     open_lanes = dict(connection.execute(
         "SELECT runner, COUNT(*) FROM qa_lanes WHERE state IN ('launching', 'running') GROUP BY runner"
@@ -1579,11 +1584,9 @@ def _qa(
 
 
 def _qa_run_parts(run_id: str) -> list[str] | None:
-    if _QA_RUN_ID.fullmatch(run_id):
-        return [run_id[:16], run_id[16:]]
     if re.fullmatch(r"[A-Za-z0-9._-]{1,31}", run_id):
         return [run_id]
-    return None
+    return _id_parts(run_id)
 
 
 def _chunk_qa_path(encoded_rel: str) -> list[str] | None:
@@ -2435,6 +2438,9 @@ def _read_db(
                         "tier": mark.tier, "own_tier": mark.own_tier}
                 queued.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
+            parts = _id_parts(str(row["id"]))
+            item["job_parts"] = parts
+            item["stoppable"] = parts is not None and row["action"] in HARNESS_ACTIONS
             # Stuck / overdue: past the timeout, or (#75) a running job whose
             # heartbeat went stale or whose runner is dead.
             if age > timeout or job_state in (STALE, DEAD):
@@ -2531,6 +2537,7 @@ def _read_db(
             job_running = facts.get("running") is not None
             job_stopping = facts.get("stopping") is not None
             acting = {
+                "job_stopping": job_stopping,
                 "wait": wait.as_dict() if wait else None,
                 "actions": max_actions.applicable(
                     wait,

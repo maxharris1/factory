@@ -259,16 +259,13 @@ def test_every_page_links_the_static_css_and_script(site) -> None:
             assert "<script>" not in html and "<style>" not in html, name
 
 
-def test_served_app_contains_pinned_mc_page_scripts() -> None:
-    app_script = page.render_static_assets({})["app.js"]
-    golden = all_shell_golden()
-    for mc_page in mc_shell.MC_PAGES:
-        if not mc_page.script:
-            continue
-        assert app_script.count(mc_page.script) == 1, mc_page.name
-        start = app_script.index(mc_page.script)
-        part_key = mc_page_key(mc_page, "script")
-        assert sha(app_script[start:start + len(mc_page.script)]) == golden[part_key], part_key
+@pytest.mark.parametrize("module", [machine, story], ids=["machine", "story"])
+@pytest.mark.parametrize(("asset", "attr"), [("app.css", "CSS"), ("app.js", "SCRIPT")])
+def test_served_machine_and_story_assets_match_shell_golden(module: ModuleType, asset: str, attr: str) -> None:
+    fragment = getattr(module, attr)
+    served = page.render_static_assets({})[asset]
+    assert fragment in served
+    assert sha(fragment) == all_shell_golden()[key(module, attr)]
 
 
 def test_every_page_has_one_golden_file() -> None:

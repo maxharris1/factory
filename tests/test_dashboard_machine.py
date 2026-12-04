@@ -875,6 +875,10 @@ def test_the_result_replaces_queued_when_its_id_lands(tmp_path: Path, base: dict
         **applied_poll["settings"]["results"][-1], "result": "applied", "waiting": False,
     }
 
+    applied_poll["settings"]["results"].append({
+        "id": req_id, "device": None, "field": "stop", "target": "job",
+        "result": "refused", "error": "too-late", "previous": "done", "new": None,
+    })
     out = _run_machine(
         tmp_path, snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": req_id}},
         actions=[
