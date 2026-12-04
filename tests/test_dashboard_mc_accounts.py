@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 from html import unescape
 import json
 import re
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, usage_readings
-from lib.dashboard import collect_snapshot, render_pages, render_static_assets
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import accounts, system
 from lib.dashboard_pages.shell import LIVE_PAGES
@@ -25,6 +26,7 @@ from tests.test_dashboard_layout import _full_width_selectors, _section, _snapsh
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
 from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_dashboard_report import SCORECARD_SAMPLE, _bundle, _served
+from tests.test_dashboard_static import _serve
 from tests.test_dashboard_tickets2 import _css_selectors
 from tests.test_dashboard_tickets_board import _dom, _inner
 from tests.test_remote_start import config_of
@@ -1319,6 +1321,25 @@ def test_accounts_loads_no_external_asset(base: dict) -> None:
             if name != "accounts.html":
                 outside = re.sub(r'<canvas class="px"[^>]*></canvas>', "", text) if name == "main" else text
                 assert not re.search(r"\sstyle=", outside), (name, "style=")
+
+
+@pytest.mark.parametrize(("asset", "kind"), [("app.css", "css"), ("app.js", "script")])
+def test_served_accounts_assets_match_shell_golden(tmp_path: Path, base: dict, asset: str, kind: str) -> None:
+    golden = json.loads((ROOT / "tests" / "golden" / "shell" / "accounts.json").read_text(encoding="utf-8"))
+    write_snapshot_pages(tmp_path, base)
+    _, server, thread, request = _serve(tmp_path)
+    try:
+        status, _, body = request(f"/{asset}")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert status == 200
+    fragment = getattr(accounts, kind.upper()).encode("utf-8")
+    assert body.count(fragment) == 1
+    start = body.index(fragment)
+    assert hashlib.sha256(body[start:start + len(fragment)]).hexdigest() == golden[f"mc_page:accounts.html:{kind}"]
 
 
 def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
