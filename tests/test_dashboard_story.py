@@ -679,7 +679,7 @@ def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(
 
 
 TICKET_SAMPLES = ("factory#2045", "#2045", "#2129", "3f715b63", "6450e951", "$2.21", "Pool claude-cloud", "14m 59s",
-                  "19s ago", "claude-opus-5-5", "3.8M", "Hold at ship", "696eb5ac")
+                  "19s ago", "claude-opus-5-5", "3.8M", "696eb5ac")
 
 
 @needs_node
@@ -740,3 +740,340 @@ def test_stop_snapshot_identifies_live_jobs_and_publishes_slot_release(tmp_path:
     assert json.loads(status_text())["tickets"][0]["job_stopping"] is True
     assert pool.release(running, owner="claude")
     assert json.loads(status_text())["tickets"][0]["job_stopping"] is False
+
+
+HOLD_REF = "maxharris1/cleffy#601"
+HOLD_AT_SHIP = "Hold at ship"
+RELEASE_THE_HOLD = "Release the hold"
+SIGN_IN_NOTE = "Sign in as the approver to use this."
+HELD = "Held. The factory waits for your OK at ship."
+ALREADY_HELD = "Already held. The factory waits for your OK at ship."
+RELEASED = "Released. The factory acts on its next poll, usually within 4 minutes."
+ALREADY_RELEASED = "Already released."
+CHECKING = "Checking hold state..."
+SAVING = "Saving..."
+
+
+def _with_label_api(harness: str) -> str:
+    fetch = (
+        "    if (path === '/api/settings') steps.push({post: JSON.parse(opts.body), method: opts.method, "
+        "csrf: opts.headers['X-Factory-CSRF']});\n"
+        "    if (path !== '/api/session') asks.push(url);\n"
+    )
+    recorded = (
+        "    if (path === '/api/settings') steps.push({post: JSON.parse(opts.body), method: opts.method, "
+        "csrf: opts.headers['X-Factory-CSRF']});\n"
+        "    if (path === '/api/label' || path === '/api/label/state') {\n"
+        "      posts.push({path: path, method: opts.method, headers: opts.headers, body: JSON.parse(opts.body)});\n"
+        "      if (path === '/api/label/state' && deferState) {\n"
+        "        return new Promise((resolve, reject) => { stateReply = (answer) => answer\n"
+        "          ? resolve(labelResponse(answer)) : reject(new Error('offline')); });\n"
+        "      }\n"
+        "      if (path === '/api/label' && deferLabel) {\n"
+        "        return new Promise((resolve, reject) => { labelReply = (answer) => answer\n"
+        "          ? resolve(labelResponse(answer)) : reject(new Error('offline')); });\n"
+        "      }\n"
+        "    }\n"
+        "    if (path !== '/api/session') asks.push(url);\n"
+    )
+    prelude = (
+        "const asks = [];\n"
+        "const posts = [];\n"
+        "let labelReply = null, stateReply = null;\n"
+        "const deferState = JSON.parse(actionsText).some(([kind]) => kind === 'defer-state');\n"
+        "const deferLabel = JSON.parse(actionsText).some(([kind]) => kind === 'defer-label');\n"
+        "function labelResponse(answer) {\n"
+        "  return {ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
+        "          json: () => Promise.resolve(answer.body || {})};\n"
+        "}\n"
+    )
+    read = (
+        "    } else if (kind === 'read-hold') {\n"
+        "      const btn = pick({cls: 'st-hold'});\n"
+        "      const note = find(body, n => n.className.split(' ').includes('st-hold-note'));\n"
+        "      const out = find(body, n => n.className.split(' ').includes('st-hold-out'));\n"
+        "      const actions = find(body, n => n.className.split(' ').includes('st-actions'));\n"
+        "      const tiles = actions && actions.parentNode && actions.parentNode.children[0];\n"
+        "      steps.push({label: btn ? btn.textContent : null, disabled: btn ? btn.getAttribute('disabled') : null,\n"
+        "        note: note ? note.textContent : null, status: out ? out.textContent : null,\n"
+        "        tone: out ? out.className : null, actions: !!actions,\n"
+        "        underTiles: !!(tiles && tiles.className.split(' ').includes('jd-tiles'))});\n"
+        "    } else if (kind === 'reply-state' || kind === 'reply-label') {\n"
+        "      const reply = kind === 'reply-state' ? stateReply : labelReply;\n"
+        "      if (reply) reply(arg);\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+        "    } else if (kind === 'read-stop') {\n"
+    )
+    text = harness.replace(fetch, recorded, 1).replace("const asks = [];\n", prelude, 1).replace(
+        "    } else if (kind === 'read-stop') {\n", read, 1,
+    ).replace(
+        "process.stdout.write(JSON.stringify({asks, fetches,",
+        "process.stdout.write(JSON.stringify({posts, asks, fetches,",
+        1,
+    )
+    assert text != harness
+    return text
+
+
+LABEL_HARNESS = _with_label_api(STORY_HARNESS)
+
+
+def _project_hold() -> dict:
+    return {
+        "label": "factory:hold",
+        "label_hash": "a1b2c3d4e5f60718",
+        "approver": "maxharris1",
+        "approver_hash": "1234567890abcdef",
+    }
+
+
+def _eligible(tmp_path: Path, **ticket) -> dict:
+    snapshot = _fixture(tmp_path)
+    row = next(item for item in snapshot["tickets"] if item["record"] == RUNNING)
+    row["pr"] = "601"
+    row.update(ticket)
+    snapshot["projects"] = [{
+        "repo": "maxharris1/cleffy", "status": "ok", "tracker": "github", "hold": _project_hold(),
+    }]
+    return snapshot
+
+
+def _state_api(on: bool, **extra: dict) -> dict:
+    return {"/api/label/state": {"status": 200, "body": {"on": on, "label": "factory:hold"}}, **extra}
+
+
+def _hold_run(tmp_path: Path, snapshot: dict, actions: list, api: dict | None = None,
+              address: str = RUNNING) -> dict:
+    script = render_static_assets(snapshot)["app.js"]
+    return run_harness(tmp_path, LABEL_HARNESS, script, snapshot, "story", STORY_IDS, actions,
+                       _query(address), tickets_json(snapshot), api)
+
+
+def _hold_button(markup: str) -> str:
+    match = re.search(r'<button class="st-hold"[^>]*>.*?</button>', markup)
+    assert match, markup
+    return match.group(0)
+
+
+def _aside_order(markup: str) -> None:
+    aside = markup.index('class="st-aside"')
+    tiles = markup.index('class="jd-tiles"')
+    actions = markup.index('class="st-actions"')
+    cols = markup.index('class="st-cols"')
+    assert aside < tiles < actions < cols
+    assert markup.count('class="jd-tiles"') == 1
+    assert markup.count('class="st-actions"') == 1
+
+
+@needs_node
+@pytest.mark.parametrize("on,label", [(False, HOLD_AT_SHIP), (True, RELEASE_THE_HOLD)])
+def test_an_open_github_pr_shows_hold_or_release_under_the_tiles(tmp_path: Path, on: bool, label: str) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [], _state_api(on))
+    markup = out["html"]["storyview"]
+    _aside_order(markup)
+    button = _hold_button(markup)
+    assert label in button and "disabled" not in button
+    other = RELEASE_THE_HOLD if label == HOLD_AT_SHIP else HOLD_AT_SHIP
+    assert other not in button
+    assert len(_tiles(markup)) == 4
+    assert out["posts"] == [{
+        "path": "/api/label/state", "method": "POST",
+        "headers": {"Content-Type": "application/json", "X-Factory-CSRF": "x"},
+        "body": {"ref": HOLD_REF},
+    }]
+
+
+@needs_node
+def test_hold_checks_the_label_before_drawing_an_enabled_button(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["defer-state", None], ["read-hold", None],
+        ["reply-state", {"status": 200, "body": {"on": False, "label": "factory:hold"}}],
+        ["read-hold", None],
+    ], {})
+    loading, ready = out["steps"]
+    assert loading == {"label": HOLD_AT_SHIP, "disabled": "disabled", "note": None, "status": CHECKING,
+                       "tone": "st-hold-out", "actions": True, "underTiles": True}
+    assert ready["label"] == HOLD_AT_SHIP and ready["disabled"] is None and ready["status"] is None
+    assert out["posts"] == [{
+        "path": "/api/label/state", "method": "POST",
+        "headers": {"Content-Type": "application/json", "X-Factory-CSRF": "x"},
+        "body": {"ref": HOLD_REF},
+    }]
+
+
+@needs_node
+@pytest.mark.parametrize(("on", "status", "body", "sentence", "flipped"), [
+    (False, 201, {"result": "labelled", "label": "factory:hold"}, HELD, RELEASE_THE_HOLD),
+    (False, 200, {"result": "already", "label": "factory:hold"}, ALREADY_HELD, RELEASE_THE_HOLD),
+    (True, 200, {"result": "removed", "label": "factory:hold"}, RELEASED, HOLD_AT_SHIP),
+    (True, 200, {"result": "already", "label": "factory:hold"}, ALREADY_RELEASED, HOLD_AT_SHIP),
+])
+def test_pressing_hold_or_release_posts_the_op_and_flips_the_button(
+    tmp_path: Path, on: bool, status: int, body: dict, sentence: str, flipped: str,
+) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["click", {"cls": "st-hold"}], ["settle", None], ["poll", {}],
+    ], {**_state_api(on), "/api/label": {"status": status, "body": body}})
+    markup = out["html"]["storyview"]
+    assert flipped in _hold_button(markup)
+    assert sentence in markup
+    assert 'class="st-hold-out ok"' in markup
+    assert out["posts"][1] == {
+        "path": "/api/label", "method": "POST",
+        "headers": {"Content-Type": "application/json", "X-Factory-CSRF": "x"},
+        "body": {"op": "release" if on else "hold", "ref": HOLD_REF},
+    }
+
+
+@needs_node
+@pytest.mark.parametrize(("on", "status", "body", "sentence"), [
+    (False, 403, {"error": "not-hold-approver"},
+     "Your GitHub account is not the hold approver for this project. Nothing was changed."),
+    (False, 409, {"error": "no-such-label"},
+     "This hold label does not exist in the GitHub repository. Nothing was changed."),
+    (True, 409, {"error": "closed"}, "This pull request is closed. Nothing was changed."),
+    (False, 502, {"error": "github", "github_status": 403, "hint": "OAuth app may need approval for this org / SSO"},
+     "GitHub answered 403 (OAuth app may need approval for this org / SSO). Nothing was changed."),
+    (False, 500, {"error": "weird"}, "The hold could not be changed. Nothing was changed."),
+])
+def test_a_refused_hold_stays_put_and_says_nothing_changed(
+    tmp_path: Path, on: bool, status: int, body: dict, sentence: str,
+) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}], ["settle", None]],
+                    {**_state_api(on), "/api/label": {"status": status, "body": body}})
+    markup = out["html"]["storyview"]
+    assert (RELEASE_THE_HOLD if on else HOLD_AT_SHIP) in _hold_button(markup)
+    assert (HOLD_AT_SHIP if on else RELEASE_THE_HOLD) not in _hold_button(markup)
+    assert sentence in markup and 'class="st-hold-out bad"' in markup
+    assert out["posts"][1]["body"] == {"op": "release" if on else "hold", "ref": HOLD_REF}
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "body", "sentence"), [
+    (401, {"error": "no-session"}, "Your GitHub session has ended. Sign in again. Nothing was changed."),
+    (403, {"error": "csrf"}, "Refresh the page to renew your session before trying again. Nothing was changed."),
+    (502, {"error": "github", "github_status": 401}, "GitHub answered 401. Nothing was changed."),
+])
+def test_a_dead_session_disables_hold_and_asks_for_sign_in(
+    tmp_path: Path, status: int, body: dict, sentence: str,
+) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}], ["settle", None]],
+                    {**_state_api(False), "/api/label": {"status": status, "body": body}})
+    markup = out["html"]["storyview"]
+    button = _hold_button(markup)
+    assert HOLD_AT_SHIP in button and 'disabled="disabled"' in button
+    assert SIGN_IN_NOTE in markup and sentence in markup
+    assert "signed in as" not in markup
+
+
+@needs_node
+def test_a_second_click_while_saving_does_not_post_again(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["defer-label", None], ["click", {"cls": "st-hold"}], ["read-hold", None],
+        ["click", {"cls": "st-hold"}],
+        ["reply-label", {"status": 201, "body": {"result": "labelled", "label": "factory:hold"}}],
+        ["read-hold", None],
+    ], _state_api(False))
+    saving, done = [step for step in out["steps"] if "status" in step]
+    assert saving["label"] == HOLD_AT_SHIP and saving["disabled"] == "disabled" and saving["status"] == SAVING
+    assert done["label"] == RELEASE_THE_HOLD and done["disabled"] is None and done["status"] == HELD
+    assert [post["path"] for post in out["posts"]] == ["/api/label/state", "/api/label"]
+    assert out["posts"][1]["body"] == {"op": "hold", "ref": HOLD_REF}
+
+
+@needs_node
+def test_a_lost_label_request_keeps_hold_and_says_the_server_did_not_answer(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [
+        ["defer-label", None], ["click", {"cls": "st-hold"}], ["reply-label", None],
+    ], _state_api(False))
+    markup = out["html"]["storyview"]
+    assert HOLD_AT_SHIP in _hold_button(markup)
+    assert "The dashboard server did not answer. Nothing was changed." in markup
+
+
+@needs_node
+@pytest.mark.parametrize("session", [None, {"signed_in": False}])
+def test_signed_out_hold_is_disabled_and_posts_nothing(tmp_path: Path, session: dict | None) -> None:
+    api = {"/api/session": {"status": 404, "body": {}}} if session is None else {
+        "/api/session": {"status": 200, "body": session},
+    }
+    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}]], api)
+    markup = out["html"]["storyview"]
+    button = _hold_button(markup)
+    assert HOLD_AT_SHIP in button and 'disabled="disabled"' in button
+    assert SIGN_IN_NOTE in markup
+    assert RELEASE_THE_HOLD not in markup
+    assert out["posts"] == []
+
+
+def _hide(snapshot: dict, case: str) -> dict:
+    ticket = next(item for item in snapshot["tickets"] if item["record"] == RUNNING)
+    project = snapshot["projects"][0]
+    if case == "linear-ticket":
+        ticket["tracker"] = "linear"
+    elif case == "linear-key":
+        ticket["ticket_id"] = "AUT-7"
+    elif case == "no-pr":
+        ticket["pr"] = None
+    elif case == "merged":
+        ticket["state"] = "merged"
+    elif case == "abandoned":
+        ticket["state"] = "abandoned"
+    elif case == "refused":
+        ticket["state"] = "refused"
+    elif case == "done":
+        ticket["state"] = "done"
+    elif case == "shipped":
+        ticket["shipped_how"] = "merged"
+    elif case == "no-hold":
+        project["hold"] = None
+    elif case == "hold-missing":
+        del project["hold"]
+    elif case == "linear-project":
+        project["tracker"] = "linear"
+    else:
+        raise AssertionError(case)
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize("case", [
+    "linear-ticket", "linear-key", "no-pr", "merged", "abandoned", "refused", "done", "shipped",
+    "no-hold", "hold-missing", "linear-project",
+])
+def test_an_ineligible_ticket_shows_neither_hold_button(tmp_path: Path, case: str) -> None:
+    out = _hold_run(tmp_path, _hide(_eligible(tmp_path), case), [], _state_api(False))
+    markup = out["html"]["storyview"]
+    assert "st-actions" not in markup and "st-hold" not in markup
+    assert HOLD_AT_SHIP not in _text(markup) and RELEASE_THE_HOLD not in _text(markup)
+    assert out["posts"] == []
+
+
+@needs_node
+@pytest.mark.parametrize(("status", "error"), [
+    (409, "closed"), (409, "not-pull-request"), (409, "linear-ticket"), (409, "not-github"),
+    (409, "no-hold-rule"), (404, "not-in-snapshot"),
+])
+def test_a_state_probe_that_closes_the_pr_hides_the_hold_button(tmp_path: Path, status: int, error: str) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [],
+                    {"/api/label/state": {"status": status, "body": {"error": error}}})
+    markup = out["html"]["storyview"]
+    assert "st-actions" not in markup and "st-hold" not in markup
+    assert out["posts"] == [{
+        "path": "/api/label/state", "method": "POST",
+        "headers": {"Content-Type": "application/json", "X-Factory-CSRF": "x"},
+        "body": {"ref": HOLD_REF},
+    }]
+
+
+@needs_node
+def test_a_locked_probe_error_shows_the_reason_and_does_not_post_a_label(tmp_path: Path) -> None:
+    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}]], {
+        "/api/label/state": {"status": 403, "body": {"error": "not-approver"}},
+        "/api/label": {"status": 201, "body": {"result": "labelled", "label": "factory:hold"}},
+    })
+    markup = out["html"]["storyview"]
+    button = _hold_button(markup)
+    assert HOLD_AT_SHIP in button and 'disabled="disabled"' in button
+    assert "Only the factory's approver can hold or release a ship. Nothing was changed." in _text(markup)
+    assert [post["path"] for post in out["posts"]] == ["/api/label/state"]
