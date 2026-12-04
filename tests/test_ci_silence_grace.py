@@ -8,7 +8,7 @@ from lib.dispatch.constants import CI_SILENT_SECONDS
 from lib.dispatcher import CIResult, Dispatcher
 from lib.github_actions import GhResult
 from lib.orch_yml import Project
-from lib.poll_source import LivePollSource
+from lib.poll_source import HTTPResult, LivePollSource
 from tests.merge_queue_support import REPO, BoardActions, sha
 from tests.test_ci_silence_lock import watch_errors
 from tests.test_live_poll import FACTORY, FakeGh, config, linear_issue, linear_transport_for
@@ -207,9 +207,12 @@ def miss_close(board) -> None:
     board.actions.close_pull = close_pull
 
 
-def replaced_pull_source(head: str) -> LivePollSource:
+def replaced_pull_source(
+    head: str, *, identifier: str = "42", reported: bool = False
+) -> LivePollSource:
     gh = FakeGh(FACTORY.format(tickets="linear", ship="handoff"))
     gh.head = head
+    branch = f"max/{identifier.lower()}-fixture"
     gh.branch_pulls = [
         {"number": 42, "state": "closed"},
         {"number": 43, "state": "open"},
@@ -222,20 +225,47 @@ def replaced_pull_source(head: str) -> LivePollSource:
         "title": "t",
         "body": "",
         "base": {"ref": "dev", "sha": "b" * 40},
-        "head": {"sha": head, "ref": "max/42-fixture"},
+        "head": {"sha": head, "ref": branch},
     }
 
     def runner(argv, timeout):
         endpoint = next((part for part in argv if part.startswith(("repos/", "search/"))), "")
-        if endpoint.endswith("/check-runs?per_page=100"):
+        if not reported and endpoint.endswith("/check-runs?per_page=100"):
             body = {"total_count": 0, "check_runs": []}
             return GhResult(0, json.dumps(body), "")
-        if endpoint.endswith("/status"):
+        if not reported and endpoint.endswith("/status"):
             body = {"total_count": 0, "statuses": [], "state": "pending"}
             return GhResult(0, json.dumps(body), "")
         return gh(argv, timeout)
 
-    return LivePollSource(
+    issue = linear_issue(identifier=identifier)
+    base_transport = linear_transport_for(issue)
+
+    def transport(url, headers, body, timeout):
+        request = json.loads(body)
+        query = str(request.get("query", ""))
+        if query.startswith(("query FactoryPoll", "query FactoryIssue")):
+            return base_transport(url, headers, body, timeout)
+        return HTTPResult(
+            200,
+            json.dumps(
+                {
+                    "data": {
+                        "issues": {
+                            "nodes": [
+                                {
+                                    "identifier": identifier,
+                                    "branchName": issue["gitBranchName"],
+                                    "state": {"name": "In Progress", "type": "started"},
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+        )
+
+    source = LivePollSource(
         replace(
             config(linear=True),
             projects=(
@@ -244,8 +274,10 @@ def replaced_pull_source(head: str) -> LivePollSource:
         ),
         environ={"LINEAR_KEY": "test-placeholder"},
         gh_runner=runner,
-        linear_transport=linear_transport_for(linear_issue(identifier="42")),
+        linear_transport=transport,
     )
+    source.fake_gh = gh
+    return source
 
 
 def test_a_fresh_open_pull_does_not_authorize_closing_the_cached_one(tmp_path: Path) -> None:
@@ -346,6 +378,207 @@ def test_a_claim_that_never_closed_is_retired_when_ci_reports(tmp_path: Path) ->
     assert restart_claim(board) == (None, None)
     assert board.actions.pull_events == []
     assert pr.closed is False
+
+
+def feeder_hold(board) -> set[tuple[str, str]]:
+    from lib.feeder import Feeder
+
+    feeder = Feeder.__new__(Feeder)
+    feeder.queue = board.queue
+    return feeder._own_closing({(REPO, "42")})
+
+
+def test_a_missed_close_does_not_hold_the_next_head_or_a_later_close_of_the_old_one(
+    tmp_path: Path,
+) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    head_a = pr.head
+    saved = board.actions.close_pull
+    miss_close(board)
+    board.now[0] += 60
+    board.poll()
+    assert restart_claim(board) == ("closing", "closing")
+    assert pr.closed is False
+
+    board.actions.close_pull = saved
+    pr.push(sha(2), ci="success")
+    board.ready(pr, sha(2))
+    for _ in range(3):
+        board.now[0] += 600
+        board.poll()
+
+    assert pr.closed is False
+    assert board.actions.pull_events == []
+    assert feeder_hold(board) == set()
+
+    pr.head = head_a
+    pr.closed = True
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is True
+    assert board.actions.pull_events == []
+
+
+def test_a_missed_close_does_not_reopen_a_human_close_of_the_same_head(
+    tmp_path: Path,
+) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.close_pull
+    miss_close(board)
+    board.now[0] += 60
+    board.poll()
+    assert restart_claim(board) == ("closing", "closing")
+    assert pr.closed is False
+
+    board.actions.close_pull = saved
+    pr.closed = True
+    board.poll()
+
+    assert pr.closed is True
+    assert board.actions.pull_events == []
+
+
+def test_a_landed_close_that_loses_its_ack_still_reopens_once(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.close_pull
+
+    def close_pull(ticket) -> None:
+        saved(ticket)
+        raise RuntimeError("lost response before acknowledgement")
+
+    board.actions.close_pull = close_pull
+    board.now[0] += 60
+    board.poll()
+    assert pr.closed is True
+    assert restart_claim(board)[0] == "closing"
+
+    board.actions.close_pull = saved
+    pr.ci[pr.head] = "success"
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is False
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+def test_a_completed_restart_reconciles_when_ci_reports(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.reopen
+
+    def reopen(ticket) -> None:
+        saved(ticket)
+        raise RuntimeError("lost response after reopen")
+
+    board.actions.reopen = reopen
+    board.now[0] += 60
+    board.poll()
+    assert pr.closed is False
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert restart_claim(board) == ("closed", "closing")
+
+    board.actions.reopen = saved
+    pr.ci[pr.head] = "success"
+    for _ in range(3):
+        board.now[0] += 600
+        board.poll()
+
+    assert restart_claim(board) == ("reopened", "reopened")
+    pr.closed = True
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is True
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+def test_a_lost_reopen_still_recovers_while_the_pull_stays_closed(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.reopen
+
+    def reopen(ticket) -> None:
+        raise RuntimeError("reopen failed before the request")
+
+    board.actions.reopen = reopen
+    board.now[0] += 60
+    board.poll()
+    assert pr.closed is True
+    assert restart_claim(board) == ("closed", "closing")
+    assert board.actions.pull_events == ["close"]
+
+    board.actions.reopen = saved
+    pr.ci[pr.head] = "success"
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is False
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
+def test_recovery_does_not_reopen_a_replacement_pull(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved_reopen = board.actions.reopen
+
+    def reopen(ticket) -> None:
+        raise RuntimeError("reopen failed before the request")
+
+    board.actions.reopen = reopen
+    board.now[0] += 60
+    board.poll()
+    assert pr.closed is True
+    assert restart_claim(board) == ("closed", "closing")
+    board.actions.reopen = saved_reopen
+
+    with board.queue.connect() as connection:
+        names = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        for name in names:
+            columns = [str(row[1]) for row in connection.execute(f"PRAGMA table_info({name})")]
+            if "ticket_id" in columns:
+                connection.execute(
+                    f"UPDATE {name} SET ticket_id = ? WHERE ticket_id = ?",
+                    ("AUT-42", "42"),
+                )
+        connection.execute(
+            "UPDATE tracked_tickets SET tracker = 'linear' WHERE ticket_id = ?",
+            ("AUT-42",),
+        )
+        connection.commit()
+
+    targets: list[str | None] = []
+
+    def record_reopen(ticket) -> None:
+        targets.append(ticket.pr_number)
+
+    board.actions.reopen = record_reopen
+    live = replaced_pull_source(pr.head, identifier="AUT-42", reported=True)
+    board.dispatcher.poll_once(live)
+    live.fake_gh.pull["state"] = "closed"
+    live.fake_gh.branch_pulls = [
+        {"number": 42, "state": "closed"},
+        {"number": 43, "state": "closed"},
+    ]
+    board.now[0] += 600
+    board.dispatcher.poll_once(live)
+
+    assert targets == []
+    assert restart_claim(board)[0] == "closed"
+    with board.queue.connect() as connection:
+        recorded = connection.execute(
+            "SELECT pr_number FROM ticket_sources WHERE ticket_id = ?",
+            ("AUT-42",),
+        ).fetchone()
+    assert recorded is not None and recorded[0] == "43"
 
 
 def test_a_human_close_after_an_unfinished_claim_stays_closed(tmp_path: Path) -> None:

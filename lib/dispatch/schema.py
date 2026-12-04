@@ -654,11 +654,19 @@ class StateSchema:
                     head TEXT NOT NULL,
                     phase TEXT NOT NULL,
                     at REAL NOT NULL,
+                    pull TEXT,
+                    landed INTEGER,
                     PRIMARY KEY (repo, ticket_id, head)
                 )
                 """
             )
             connection.execute("BEGIN IMMEDIATE")
+            present = set(_column_names(connection, "ci_head_restart"))
+            for name, declaration in (("pull", "TEXT"), ("landed", "INTEGER")):
+                if name not in present:
+                    connection.execute(
+                        f"ALTER TABLE ci_head_restart ADD COLUMN {name} {declaration}"
+                    )
             preserve_finished_own_closes(connection, time.time())
             connection.commit()
             connection.execute(
