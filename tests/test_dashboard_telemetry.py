@@ -21,7 +21,7 @@ from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
 from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, needs_node
 from tests.test_dashboard_ticket_detail import TICKET_IDS, _quote, _ticket_server
-from tests.test_telemetry import readable
+from tests.test_telemetry import _todos, _use, readable
 
 CODEX = "maxharris1/cleffy#13"
 
@@ -840,3 +840,67 @@ def test_no_command_or_argument_text_reaches_the_row_status_json_or_the_job_moda
     for text in own + published:
         assert secret not in text and word not in text
         assert not readable(secret, text)
+
+
+def test_a_running_session_publishes_its_update_and_its_final_state(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    state = tmp_path / "state"
+    raw = telemetry.EventLog(state / "events.jsonl", log=lambda _line: None)
+    session = telemetry.Session(
+        connect=lambda: sqlite3.connect(db),
+        job_id="r-codex-review",
+        bot="codex-bot",
+        repo="maxharris1/cleffy",
+        harness="claude",
+        flags=telemetry.stream_flags(["claude"]),
+        raw_log=raw,
+        scrub=telemetry.Scrubber({}),
+        log=lambda _line: None,
+        stdout=io.BytesIO(),
+        clock=lambda: NOW,
+    )
+    session.consume(io.BytesIO((json.dumps(
+        _use("plan", "TodoWrite", _todos(("Parse stream", "in_progress")))
+    ) + "\n").encode()))
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        live = dict(connection.execute(
+            "SELECT * FROM job_telemetry WHERE job_id = ?", ("r-codex-review",)
+        ).fetchone())
+    assert live["finished_at"] is None and live["exit_code"] is None
+    assert live["live_activity"] == "Doing Parse stream"
+    assert live["replay_dir"] == str(state.absolute())
+    replay = [json.loads(line) for line in (state / "stream.jsonl").read_text().splitlines()]
+    assert [record["seq"] for record in replay] == list(range(1, len(replay) + 1))
+    assert any(record["kind"] == "plan" for record in replay)
+    assert any(record["kind"] == "tool_start" for record in replay)
+
+    status_path = write_snapshot_pages(tmp_path / "out", collect_snapshot(db, log, now=NOW))[0]
+    status_text = status_path.read_text()
+    status = _strict(status_text)
+    item = _running(status)["13"]["telemetry"]
+    assert item["live_activity"] == "Doing Parse stream"
+    assert item["has_stream"] is True and item["finished"] is False
+    assert item["plan"] == [{"text": "Parse stream", "status": "in_progress"}]
+    assert str(state) not in status_text and "stream.jsonl" not in status_text and "replay_dir" not in status_text
+
+    session.finish(0)
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        final = dict(connection.execute(
+            "SELECT * FROM job_telemetry WHERE job_id = ?", ("r-codex-review",)
+        ).fetchone())
+    assert final["exit_code"] == 0 and final["finished_at"] == NOW
+    assert final["live_activity"] == live["live_activity"]
+    assert [json.loads(line)["seq"] for line in (state / "stream.jsonl").read_text().splitlines()] == [
+        record["seq"] for record in replay
+    ]
+
+    final_text = write_snapshot_pages(tmp_path / "out-final", collect_snapshot(db, log, now=NOW))[0].read_text()
+    final_status = _strict(final_text)
+    done = _running(final_status)["13"]["telemetry"]
+    assert done["finished"] is True and done["exit_code"] == 0 and done["has_stream"] is True
+    assert done["live_activity"] == "Doing Parse stream"
+    recent = [row for row in final_status["telemetry"]["recent"] if row["job"] == "r-codex-"]
+    assert recent[0]["exit_code"] == 0 and recent[0]["has_stream"] is True
+    assert str(state) not in final_text and "stream.jsonl" not in final_text
