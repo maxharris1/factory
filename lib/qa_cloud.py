@@ -34,7 +34,8 @@ from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
 from lib.qa_evidence import (
-    CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, collect, lane_dir, record_evidence_dir, recycle, run_dir, stored,
+    CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
+    run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_runners import (
     AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pools,
@@ -49,6 +50,7 @@ Cause = Literal["product", "drift"]
 
 OPEN = ("launching", "running")
 GAPS = ("gap", "timed-out")
+FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
@@ -860,35 +862,72 @@ class QaWorker:
 
     def _watch(self, plan: RunPlan, row: LaneRow) -> None:
         runner = self.runners[row.runner]
+        trigger = row.reason
         try:
-            result = self._intake(plan, row)
-            if result is None and runner.status(row.agent_id) == "ended":
-                result = self._intake(plan, row)
-                if result is None:
+            if trigger not in FINAL_INTAKE:
+                if self.queue.now() - row.started_at >= plan.qa.timeout_minutes * 60:
+                    runner.stop(row.agent_id)
+                    trigger = "timeout-final-intake"
+                else:
+                    try:
+                        found = self._intake(plan, row)
+                    except StorageError:
+                        if runner.status(row.agent_id) == "ended":
+                            self._release(row)
+                            self._mark_final_intake(row, "ended-final-intake")
+                        raise
+                    if self._settle_intake(plan, row, found, release=True):
+                        return
+                    if runner.status(row.agent_id) != "ended":
+                        return
                     self._release(row)
-                    self._close(row, "gap", "ended-without-result")
-                    return
+                    trigger = "ended-final-intake"
+                self._mark_final_intake(row, trigger)
+
+            found = self._intake(plan, row)
+            if self._settle_intake(plan, row, found, release=False):
+                return
+            result = found.result if isinstance(found, PendingBundle) else None
+            observed = result is not None or verdict_checkpoint(
+                row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
+            )
+            if trigger == "timeout-final-intake":
+                self._close(row, "timed-out", "handover-timeout" if observed else "no-result-in-time", result=result)
+            else:
+                self._close(row, "gap", "handover-ended" if observed else "ended-without-result", result=result)
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
-            result = None
         except EvidenceRefused as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
-            self._drop(row, "evidence-refused")
-            return
-        if result is None:
-            if self.queue.now() - row.started_at >= plan.qa.timeout_minutes * 60:
-                runner.stop(row.agent_id)
-                self._close(row, "timed-out", "no-result-in-time")
-            return
+            self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
+
+    def _mark_final_intake(self, row: LaneRow, trigger: str) -> None:
         with self.queue.connect() as connection:
-            record_evidence_dir(connection, row.run_id, run_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id))
-        reason = rejection(row, result, plan.qa.verify)
-        if reason is None:
-            self._release(row)
+            connection.execute(
+                "UPDATE qa_lanes SET reason = ? WHERE lane_id = ? AND state = 'running'",
+                (trigger, row.lane_id),
+            )
+
+    def _settle_intake(
+        self, plan: RunPlan, row: LaneRow, found: dict | PendingBundle | None, *, release: bool
+    ) -> bool:
+        if found is None:
+            return False
+        pending = isinstance(found, PendingBundle)
+        result = found.result if pending else found
+        if not pending:
             with self.queue.connect() as connection:
-                _set_state(connection, row.lane_id, "reported", None, self.queue.now(), result=result)
-            return
-        self._drop(row, reason)
+                record_evidence_dir(connection, row.run_id, run_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id))
+        reason = rejection(row, result, plan.qa.verify)
+        if reason is not None:
+            self._drop(row, reason, stop=release)
+            return True
+        if pending:
+            return False
+        if release:
+            self._release(row)
+        self._close(row, "reported", None, result=result)
+        return True
 
     def _release(self, row: LaneRow) -> None:
         try:
@@ -896,7 +935,7 @@ class QaWorker:
         except Exception as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: stop failed: {type(exc).__name__}")
 
-    def _intake(self, plan: RunPlan, row: LaneRow) -> dict | None:
+    def _intake(self, plan: RunPlan, row: LaneRow) -> dict | PendingBundle | None:
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
         if folder.exists():
             return stored(folder)
@@ -905,8 +944,9 @@ class QaWorker:
             root=plan.evidence_root,
         )
 
-    def _drop(self, row: LaneRow, reason: str) -> None:
-        self.runners[row.runner].stop(row.agent_id)
+    def _drop(self, row: LaneRow, reason: str, *, stop: bool = True) -> None:
+        if stop:
+            self.runners[row.runner].stop(row.agent_id)
         if row.attempt == 2:
             self._close(row, "gap", f"dropped-twice:{reason}")
             return
