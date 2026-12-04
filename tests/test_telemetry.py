@@ -1170,6 +1170,7 @@ def test_start_session_is_off_with_orch_telemetry_off(tmp_path: Path) -> None:
         log=lambda line: None,
     )
     assert start_session(environ={"ORCH_TELEMETRY": "off"}, **kwargs) is None
+    assert not list(tmp_path.iterdir())
     session = start_session(environ={}, **kwargs)
     assert session is not None
     assert session.flags.argv == ["codex", "exec", "--json", "-"] and session.harness == "codex"
@@ -2235,9 +2236,13 @@ def test_counters_only_stores_no_live_run_text(tmp_path: Path, name: str, harnes
         session.finish(0)
         rows[mode] = _row(tmp_path / f"{mode}.db")
     full, counters = rows["full"], rows["counters"]
+    assert counters["replay_dir"] is None
+    assert not (tmp_path / "counters" / "stream.jsonl").exists()
+    assert (tmp_path / "counters" / "events.jsonl").read_bytes() == (tmp_path / "full" / "events.jsonl").read_bytes()
+    assert full["replay_dir"] == str(tmp_path / "full")
     assert all(counters[name] is None for name in LIVE_RUN + ("live_activity",))
     assert all(full[name] is not None for name in LIVE_RUN + ("live_activity",))
-    same = [name for name in telemetry.COLUMNS if name not in LIVE_RUN + ("live_activity", "started_at", "updated_at",
+    same = [name for name in telemetry.COLUMNS if name not in LIVE_RUN + ("live_activity", "replay_dir", "started_at", "updated_at",
                                                                           "finished_at", "elapsed_seconds", "last_event_at", "steps")]
     assert {name: counters[name] for name in same} == {name: full[name] for name in same}
     texts = {item["text"] for item in json.loads(full["plan"])}
@@ -2597,7 +2602,7 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
         "quiet_seconds": int(row["updated_at"] - row["last_event_at"]),
         "stuck": False, "looping": False, "tests_failing": False,
     }
-    assert row["replay_dir"] is None
+    assert row["replay_dir"] == str(tmp_path / "state")
     with sqlite3.connect(db) as connection:
         connection.execute("UPDATE job_telemetry SET live_activity = 'Reading' WHERE job_id = 'old'")
         telemetry.ensure_table(connection)
@@ -3574,3 +3579,187 @@ def test_suite_wait_seconds_reaches_the_table_and_stays_null_without_the_helper(
         assert messages == []
     assert _row(db, "waited")["suite_wait_seconds"] == 37
     assert _row(db, "plain")["suite_wait_seconds"] is None
+
+
+def _replay(tmp_path: Path) -> list[dict]:
+    path = tmp_path / "state" / "stream.jsonl"
+    backup = path.with_suffix(".jsonl.1")
+    files = [backup, path] if backup.exists() else [path]
+    return [json.loads(line) for file in files for line in file.read_text().splitlines()]
+
+
+def _assistant(text: str, *, delta: bool = False) -> dict:
+    return {"type": "assistant", "delta": delta, "message": {"content": [{"type": "text", "text": text}]}}
+
+
+@pytest.mark.parametrize(("harness", "fixture"), [
+    ("claude", "claude_stream.jsonl"),
+    ("codex", "codex_exec.jsonl"),
+    ("gemini", "agy_stream.jsonl"),
+])
+def test_replay_normalizes_harness_events(tmp_path: Path, harness: str, fixture: str) -> None:
+    session, db, _, _ = _session(tmp_path, harness=harness)
+    session.consume(io.BytesIO(("\n".join(fixture_lines(fixture)) + "\n").encode()))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert {event["kind"] for event in events} >= {"assistant", "tool_start", "tool_end"}
+    assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
+    assert [event["ts"] for event in events] == sorted(event["ts"] for event in events)
+    assert sum(event["kind"] == "tool_start" for event in events) == sum(event["kind"] == "tool_end" for event in events)
+    assert _row(db)["replay_dir"] == str(tmp_path / "state")
+    assert stat.S_IMODE((tmp_path / "state" / "stream.jsonl").stat().st_mode) == 0o600
+    no_secret(events)
+
+
+def test_replay_scrubs_whole_text_before_clipping_and_never_copies_unlisted_fields(tmp_path: Path) -> None:
+    secret = "hidden-private-credential"
+    session, db, _, _ = _session(tmp_path, harness="cursor", environ={"API_KEY": secret})
+    stream = _stream(
+        _assistant("visible " + secret[:10], delta=True),
+        {"type": "system", "subtype": "unrelated"},
+        _assistant(secret[10:] + " joined", delta=True),
+        {"type": "user", "message": {"content": "USER_PROMPT"}},
+        _assistant("é" * 2050 + secret),
+        _assistant("x" * (telemetry.SCRUB_LIMIT + 1) + secret),
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "RAW_CALL_ID",
+            "name": "Agent", "input": {"description": "agent " + secret, "prompt": "AGENT_PROMPT",
+            "subagent_type": "worker", "run_in_background": False}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "RAW_CALL_ID",
+            "content": "output " + secret + " " + GH_TOKEN}]}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "plan", "name": "TodoWrite",
+            "input": {"todos": [{"content": "task " + secret, "status": "pending"}]}}]}},
+        {"type": "result", "subtype": "error_during_execution", "result": "RAW_ERROR_DETAIL"},
+    )
+    session.consume(io.BytesIO(stream))
+    session.finish(1)
+    events = _replay(tmp_path)
+    assert {event["kind"] for event in events} == {"assistant", "tool_start", "tool_end", "plan", "subagent", "error"}
+    assistant = [event["text"] for event in events if event["kind"] == "assistant"]
+    assert assistant[0] == "visible [redacted-env] joined"
+    assert len(assistant[1].encode("utf-8")) <= 4096
+    assert assistant[2] == telemetry.HIDDEN
+    output = next(event["output_preview"] for event in events if event["kind"] == "tool_end")
+    assert output.startswith("output [redacted-env]")
+    serialized = json.dumps(events)
+    for private in (secret, secret[:10], secret[10:], GH_TOKEN, "USER_PROMPT", "AGENT_PROMPT", "RAW_CALL_ID", "RAW_ERROR_DETAIL"):
+        assert private not in serialized
+    assert "task [redacted-env]" in serialized
+    assert "agent [redacted-env]" in serialized
+    assert secret.encode() in (tmp_path / "state" / "events.jsonl").read_bytes()
+    assert secret not in json.dumps(_row(db))
+
+
+def test_replay_hides_deltas_received_before_remote_environment_is_known(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="cursor", worker_env=True)
+    session.consume(io.BytesIO(
+        _stream(_assistant("blind text ", delta=True))
+        + _report({"DEPLOY_PASSWORD": WORKER_SECRET})
+        + _stream(_assistant("other text", delta=True), {"type": "user"},
+                  _assistant("known " + WORKER_SECRET))
+    ))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [event["text"] for event in events if event["kind"] == "assistant"] == [
+        telemetry.HIDDEN, "known [redacted-env]",
+    ]
+    assert "ORCH-WORKER-ENV" not in json.dumps(events)
+
+
+def test_replay_rotation_caps_each_generation_and_keeps_sequence(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, max_bytes=200)
+    session.consume(io.BytesIO(_stream(*[_assistant("message " + str(n)) for n in range(20)])))
+    session.finish(0)
+    state = tmp_path / "state"
+    assert sorted(path.name for path in state.glob("stream.jsonl*")) == ["stream.jsonl", "stream.jsonl.1"]
+    for path in state.glob("stream.jsonl*"):
+        assert path.stat().st_size <= 200
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    seq = [event["seq"] for event in _replay(tmp_path)]
+    assert seq == list(range(seq[0], 21))
+
+
+def test_replay_failure_does_not_stop_raw_log_or_summary(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "stream.jsonl").mkdir()
+    session, db, _, messages = _session(tmp_path)
+    session.consume(io.BytesIO(_stream(_assistant("still running"))))
+    session.finish(0)
+    assert _row(db)["replay_dir"] is None
+    assert _row(db)["events"] == 1
+    assert "still running" in (state / "events.jsonl").read_text()
+    assert len(messages) == 1
+    assert "replay" in messages[0]
+
+
+def test_replay_cursor_tool_output_is_scrubbed_before_byte_clipping(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="cursor", environ={"API_KEY": ENV_SECRET})
+    prefix = "é" * 2045
+    stream = _stream(
+        {"type": "tool_call", "subtype": "started", "call_id": "shell",
+         "tool_call": {"shellToolCall": {"args": {"command": "RAW_COMMAND"}}}},
+        {"type": "tool_call", "subtype": "completed", "call_id": "shell",
+         "tool_call": {"shellToolCall": {"result": {"success": {"stdout": prefix + ENV_SECRET, "exitCode": 0}}}}},
+    )
+    session.consume(io.BytesIO(stream))
+    session.finish(0)
+    start, end = _replay(tmp_path)
+    assert (start["kind"], end["kind"]) == ("tool_start", "tool_end")
+    assert start["title"] == end["title"] == "command"
+    preview = end["output_preview"]
+    assert preview.startswith(prefix + "[redac")
+    assert len(preview.encode("utf-8")) <= 4096
+    assert ENV_SECRET[:6] not in preview
+    assert "RAW_COMMAND" not in json.dumps([start, end])
+
+
+def test_replay_write_failure_keeps_raw_log_and_handoff(tmp_path: Path, monkeypatch) -> None:
+    session, db, out, messages = _session(tmp_path)
+    original_write = os.write
+    replay_fd = session.replay.log._fd
+    replay_writes = 0
+
+    def failing_write(fd, data):
+        nonlocal replay_writes
+        if fd != replay_fd:
+            return original_write(fd, data)
+        replay_writes += 1
+        if replay_writes == 2:
+            return original_write(fd, data[:5])
+        if replay_writes == 3:
+            raise OSError("injected replay write failure")
+        return original_write(fd, data)
+
+    monkeypatch.setattr(os, "write", failing_write)
+    stream = _stream(_assistant("first"), _assistant("second"),
+                     {"type": "result", "subtype": "success", "result": "ORCH-HANDOFF: 42"})
+    session.consume(io.BytesIO(stream))
+    session.finish(0)
+    assert [event["text"] for event in _replay(tmp_path)] == ["first"]
+    assert _row(db)["replay_dir"] is None
+    assert _row(db)["exit_code"] == 0 and _row(db)["events"] == 3
+    assert (tmp_path / "state" / "events.jsonl").read_bytes() == stream
+    assert out.getvalue() == b"ORCH-HANDOFF: 42\n"
+    assert len(messages) == 1 and "replay log off" in messages[0]
+
+
+def test_replay_assistant_snapshot_never_publishes_unscrubbed_delta_prefix(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="cursor", environ={"API_KEY": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(
+        _assistant("text " + ENV_SECRET[:9], delta=True),
+        _assistant("text " + ENV_SECRET),
+    )))
+    session.finish(0)
+    assert [event["text"] for event in _replay(tmp_path)] == ["text [redacted-env]"]
+
+
+def test_replay_same_job_starts_new_sequence_and_drops_old_backup(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, max_bytes=200)
+    session.consume(io.BytesIO(_stream(*[_assistant("message " + str(n)) for n in range(20)])))
+    session.finish(0)
+    assert (tmp_path / "state" / "stream.jsonl.1").exists()
+    session, _, _, _ = _session(tmp_path)
+    session.consume(io.BytesIO(_stream(_assistant("new run"))))
+    session.finish(0)
+    assert not (tmp_path / "state" / "stream.jsonl.1").exists()
+    assert [(event["seq"], event["text"]) for event in _replay(tmp_path)] == [(1, "new run")]

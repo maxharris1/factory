@@ -113,9 +113,15 @@ WORKER_ENV_MARK), which is never logged or copied. The profile's own stdout
 goes to stderr, so the report starts the stream; text before the mark on
 its line is kept, the report itself never. Until a whole report is read
 the scrubber is blind and every tool name and live run text is stored as
-`[redacted-env]`. Assistant text and tool output are never stored; tool
-output is only read for test counts and a TaskCreate's new task id. The dashboard (lib/dashboard_telemetry.py) shows
-only these summaries and step labels.
+`[redacted-env]`. Assistant text and tool output are never stored in the table. In full
+telemetry mode, a private, normalized stream.jsonl beside events.jsonl
+stores replay events (assistant, tool_start, tool_end, plan, subagent,
+error), with a sequence and timestamp. Text previews are scrubbed before
+being clipped to 4096 UTF-8 bytes. Prompts, raw tool arguments and the
+worker environment report are excluded. Like the raw log it is capped at
+20 MiB per generation with one backup; only its directory is stored in the
+table. The dashboard (lib/dashboard_telemetry.py) shows only summaries
+and step labels.
 
 Counters are clamped to 0..MAX_COUNT and a cost must be finite, so every
 value fits a SQLite INTEGER and standard JSON. A telemetry failure (an
@@ -165,6 +171,8 @@ TABLE = "job_telemetry"
 STATE_DIR_ENV = "ORCH_JOB_STATE_DIR"
 TELEMETRY_ENV = "ORCH_TELEMETRY"
 RAW_LOG_NAME = "events.jsonl"
+REPLAY_LOG_NAME = "stream.jsonl"
+PREVIEW_BYTES = 4096
 MAX_LOG_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
 RECENT_STEPS = 20
@@ -612,10 +620,12 @@ def worker_environ(line: bytes) -> dict[str, str] | None:
 
 
 class EventLog:
-    """Append-only raw event log, rotated at max_bytes (one older file kept)."""
+    """Private event log with one older generation. Records start a fresh run."""
 
-    def __init__(self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log):
+    def __init__(self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False):
         self.path = path
+        self.records = records
+        self.available = False
         self.max_bytes = max_bytes
         self.log = log
         self._fd = -1
@@ -623,8 +633,11 @@ class EventLog:
         try:
             path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.parent.mkdir(mode=0o700, exist_ok=True)
+            if records:
+                self.rotated.unlink(missing_ok=True)
             self._fd = self._open()
             self._size = os.fstat(self._fd).st_size
+            self.available = True
         except OSError as exc:
             self._fail(exc)
 
@@ -635,15 +648,19 @@ class EventLog:
     def _open(self) -> int:
         fd = os.open(
             self.path,
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if self.records else os.O_APPEND) | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
         )
-        os.fchmod(fd, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
         return fd
 
-    def write(self, data: bytes) -> None:
-        if self._fd < 0 or not data:
-            return
+    def write(self, data: bytes) -> bool:
+        if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
+            return False
         try:
             if self._size and self._size + len(data) > self.max_bytes:
                 os.close(self._fd)
@@ -654,10 +671,19 @@ class EventLog:
             view = memoryview(data)
             while view:
                 written = os.write(self._fd, view)
+                if not written:
+                    raise OSError("short event log write")
                 view = view[written:]
             self._size += len(data)
+            return True
         except OSError as exc:
+            if self.records and self._fd >= 0:
+                try:
+                    os.ftruncate(self._fd, self._size)
+                except OSError:
+                    pass
             self._fail(exc)
+            return False
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -668,8 +694,55 @@ class EventLog:
             self._fd = -1
 
     def _fail(self, exc: OSError) -> None:
+        self.available = False
         self.close()
-        self.log(f"telemetry: raw event log off ({type(exc).__name__}: {exc.strerror or exc})")
+        name = "replay" if self.records else "raw event"
+        self.log(f"telemetry: {name} log off ({type(exc).__name__}: {exc.strerror or exc})")
+
+
+class Replay:
+    def __init__(self, log: EventLog, scrub: Scrubber):
+        self.log = log
+        self.scrub = scrub
+        self.seq = 0
+        self.pending: dict[str, str | None] = {}
+        self._overflowed = False
+
+    def preview(self, value: str) -> str:
+        text = self.scrub(value, SCRUB_LIMIT)
+        return text.encode("utf-8", errors="replace")[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
+
+    def emit(self, now: float, kind: str, **fields: Any) -> None:
+        if not self.log.available:
+            return
+        data = {"seq": self.seq + 1, "ts": now, "kind": kind, **fields}
+        if self.log.write((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")):
+            self.seq += 1
+
+    def assistant(self, now: float, key: str, text: str, *, done: bool, snapshot: bool = False) -> None:
+        if key in self.pending or text:
+            before = self.pending.get(key, "")
+            if snapshot and before is not None and text.startswith(before):
+                before = ""
+            if key not in self.pending and len(self.pending) >= MAX_TRACKED:
+                self.pending.clear()
+                self._overflowed = True
+            self.pending[key] = (
+                None if self._overflowed or self.scrub.blind or before is None or len(before) + len(text) > SCRUB_LIMIT
+                else before + text
+            )
+        if done:
+            self.flush(now, key)
+
+    def invalidate_pending(self) -> None:
+        self.pending = dict.fromkeys(self.pending)
+
+    def flush(self, now: float, key: str | None = None) -> None:
+        for ident in tuple(self.pending) if key is None else (key,):
+            if ident not in self.pending:
+                continue
+            text = self.pending.pop(ident)
+            self.emit(now, "assistant", text=HIDDEN if text is None else self.preview(text))
 
 
 # --- parsing: one summary from either CLI's events ------------------------------------
@@ -735,9 +808,9 @@ def _text_of(content: object) -> str:
         return content
     if isinstance(content, list):
         return "\n".join(
-            str(block.get("text", ""))
+            block["text"]
             for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
         )
     return ""
 
@@ -2367,9 +2440,11 @@ class Summary:
 
     def __init__(
         self, harness: str, scrub: Callable[..., str], *, text: bool = True, skills: SkillReads | None = None,
-        checkout_root: Path | None = None,
+        checkout_root: Path | None = None, replay: Replay | None = None,
     ):
         self.harness = harness
+        self.replay = replay
+        self._replay_live = {"plan": "[]", "subagents": "[]"}
         self.scrub = scrub
         self.live = LiveRun() if text else None
         self.checkout_root = checkout_root
@@ -2416,6 +2491,12 @@ class Summary:
             kind = driver.event_kind(event)
             if isinstance(kind, str) and driver.handles_event(kind):
                 driver.parse_event(self, kind, event, now)
+                if self.replay is not None and self.live is not None:
+                    live = self.live.row(self.scrub)
+                    for column, replay_kind in (("plan", "plan"), ("subagents", "subagent")):
+                        if live[column] != self._replay_live[column]:
+                            self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
+                            self._replay_live[column] = live[column]
                 return
 
     def _tool(self, name: str) -> str:
@@ -2430,6 +2511,9 @@ class Summary:
         """A step is its kind, status and a fixed label: never text from its arguments."""
         step = {"at": now, "kind": kind, "status": status, "label": label}
         self.steps.append(step)
+        if self.replay is not None:
+            self.replay.emit(now, "error" if kind == "error" else "tool_start",
+                             title=self.replay.preview(label), status=status)
         return step
 
     def _record_activity(self, step: dict, verb: str, path: object = None) -> None:
@@ -2456,7 +2540,7 @@ class Summary:
         self._seen_items.add(call_id)
         return True
 
-    def _finished(self, call_id: str, error: bool, output: str, *, ran: bool = True) -> None:
+    def _finished(self, call_id: str, error: bool, output: str, now: float, *, ran: bool = True) -> None:
         if self.skills is not None:
             self.skills.finished(call_id, error, output if ran else "")
         entry = self._open.pop(call_id, None)
@@ -2464,6 +2548,9 @@ class Summary:
             return
         step, command, identity = entry
         step["status"] = "error" if error else "ok"
+        if self.replay is not None:
+            self.replay.emit(now, "tool_end", title=self.replay.preview(step["label"]),
+                             status=step["status"], output_preview=self.replay.preview(output))
         if error:
             self._failure_streak = self._failure_streak + 1 if identity == self._last_failure else 1
             self._last_failure = identity
@@ -2508,6 +2595,8 @@ class Summary:
 
     def _claude(self, kind: str, event: dict, now: float) -> None:
         message = event.get("message")
+        if self.replay is not None and kind in ("user", "result"):
+            self.replay.flush(now, "assistant")
         if kind == "result":
             self._claude_result(event, now)
             return
@@ -2531,6 +2620,12 @@ class Summary:
                 self._record_usage(self._messages, ident, self._claude_usage(usage))
             else:
                 self._messages.setdefault(ident, (0, 0, 0))
+            if self.replay is not None:
+                text = "".join(block["text"] for block in blocks
+                               if isinstance(block, dict) and block.get("type") == "text"
+                               and isinstance(block.get("text"), str))
+                delta = event.get("delta") is True
+                self.replay.assistant(now, "assistant", text, done=not delta, snapshot=not delta)
             for block in blocks:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     self._claude_tool(block, now)
@@ -2540,7 +2635,7 @@ class Summary:
                 call_id = str(block.get("tool_use_id"))
                 error = bool(block.get("is_error"))
                 output = _text_of(block.get("content"))
-                self._finished(call_id, error, output)
+                self._finished(call_id, error, output, now)
                 if self.live is not None:
                     self.live.tool_result(call_id, error, output, now)
 
@@ -2635,6 +2730,8 @@ class Summary:
         if kind == "thinking":
             return
         if kind == "tool_call":
+            if self.replay is not None:
+                self.replay.flush(now, "assistant")
             self._cursor_tool_call(event, now)
             return
         self._claude(kind, event, now)
@@ -2697,7 +2794,7 @@ class Summary:
                 success = result.get("success") if isinstance(result, dict) else None
                 todos = success.get("todos") if isinstance(success, dict) else None
                 self.live.cursor_plan_finished(call_id, args, todos, error=error, first_event=first_plan_event)
-            self._finished(call_id, error, output)
+            self._finished(call_id, error, output, now)
 
     @staticmethod
     def _agy_usage(usage: object) -> tuple[int, int, int] | None:
@@ -2725,6 +2822,8 @@ class Summary:
         elif kind == "step_update":
             self._agy_step(payload, now)
         elif kind == "result":
+            if self.replay is not None:
+                self.replay.flush(now)
             self._totals = True
             totals = self._agy_usage(payload.get("usage"))
             if totals is not None and (any(totals) or not self.usage_seen):
@@ -2754,6 +2853,9 @@ class Summary:
                 self._record_usage(self._step_usage, call_id, totals)
         step_type = step.get("step_type")
         if step_type == "agent_response":
+            if self.replay is not None and call_id not in self._seen_items:
+                delta = step.get("text_delta")
+                self.replay.assistant(now, call_id, delta if isinstance(delta, str) else "", done=terminal)
             if done and call_id not in self._seen_items:
                 self._seen_items.add(call_id)
                 self.turns += 1
@@ -2785,7 +2887,7 @@ class Summary:
                 or ((bool(info.get("is_error")) or bool(info.get("isError"))) and not (wrapper_error or bad_exit))
             )
             error = tool_rejected or bad_exit or wrapper_error
-            self._finished(call_id, error, output, ran=not tool_rejected)
+            self._finished(call_id, error, output, now, ran=not tool_rejected)
 
     def _agy_tool(self, call_id: str, name: str, info: dict, now: float) -> None:
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
@@ -2863,6 +2965,12 @@ class Summary:
                 self.live.codex_todo(item.get("items"))
             elif item_type == "collab_tool_call":
                 self.live.codex_collab(ident, item, now, done=done)
+        if item_type == "agent_message":
+            if done and ident not in self._seen_items:
+                self._seen_items.add(ident)
+                if self.replay is not None and isinstance(item.get("text"), str):
+                    self.replay.emit(now, "assistant", text=self.replay.preview(item["text"]))
+            return
         if ident not in self._seen_items:
             self._seen_items.add(ident)
             self._codex_start(ident, item_type, item, now)
@@ -2872,9 +2980,11 @@ class Summary:
         if item_type == "command_execution":
             code = item.get("exit_code")
             error = status == "failed" or (isinstance(code, int) and code != 0)
-            self._finished(ident, error, str(item.get("aggregated_output") or ""))
+            self._finished(ident, error, _text_of(item.get("aggregated_output")), now)
         else:
-            self._finished(ident, status == "failed" or bool(item.get("error")), "")
+            result = item.get("result")
+            output = _text_of(result.get("content")) if item_type == "mcp_tool_call" and isinstance(result, dict) else ""
+            self._finished(ident, status == "failed" or bool(item.get("error")), output, now)
 
     def _codex_start(self, ident: str, item_type: object, item: dict, now: float) -> None:
         command: str | None = None
@@ -3049,7 +3159,13 @@ class Session:
         self.stdout = stdout
         self.clock = clock
         self.monotonic = monotonic
-        self.summary = Summary(harness, scrub, text=text, skills=skills)
+        self.replay = None
+        if text and raw_log is not None:
+            replay_log = EventLog(raw_log.path.with_name(REPLAY_LOG_NAME),
+                                  max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), log=log, records=True)
+            if replay_log.available:
+                self.replay = Replay(replay_log, scrub)
+        self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
         self.started_at = clock()
         self._started = monotonic()
         self._lock = threading.Lock()
@@ -3070,7 +3186,16 @@ class Session:
         try:
             self._consume(stream)
         finally:
+            self._flush_replay()
             self._send_handoff()  # a stream that ended without the CLI's end event
+
+    def _flush_replay(self) -> None:
+        try:
+            with self._lock:
+                if self.replay is not None and self.replay.pending:
+                    self.replay.flush(self.clock())
+        except Exception as exc:
+            self._warn("replay", f"telemetry: replay flush skipped ({type(exc).__name__})")
 
     def _consume(self, stream: IO[bytes]) -> None:
         skipping = False
@@ -3105,6 +3230,9 @@ class Session:
                 continue
             if not complete and len(chunk) >= MAX_LINE_BYTES:
                 event_line = chunk.lstrip().startswith(b"{")
+                if event_line and self.replay is not None:
+                    with self._lock:
+                        self.replay.invalidate_pending()
                 if not event_line:
                     self._passthrough(chunk)
                 skipping = True
@@ -3114,12 +3242,17 @@ class Session:
             except (ValueError, RecursionError):
                 event = None
             if not isinstance(event, dict):
+                if chunk.lstrip().startswith(b"{") and self.replay is not None:
+                    with self._lock:
+                        self.replay.invalidate_pending()
                 self._passthrough(chunk)
                 continue
             with self._lock:
                 try:
                     self.summary.feed(event, self.clock())
                 except Exception as exc:  # a malformed event never stops the tee
+                    if self.replay is not None:
+                        self.replay.invalidate_pending()
                     self._warn("parse", f"telemetry: skipped an event ({type(exc).__name__})")
             if self._limit is None:
                 self._limit = lane_limit.detect(self.harness, event, self.clock())
@@ -3168,16 +3301,23 @@ class Session:
             return
         self._finished = True
         try:
+            self._flush_replay()
             self._write(code, finished=True)
         finally:
             if self.raw_log is not None:
                 self.raw_log.close()
+            if self.replay is not None:
+                self.replay.log.close()
 
     def row(self, code: int | None, *, finished: bool) -> dict[str, Any]:
         with self._lock:
             now = self.clock()
             data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
             cli_reason = self.summary.cli_reason
+            data["replay_dir"] = (
+                str(self.replay.log.path.parent.absolute())
+                if self.replay is not None and self.replay.log.available else None
+            )
         lost = self._slot_hours_lost
         if lost is not None:
             cli_reason = f"wall-clock ({lost:.2f} slot-hours lost)"
