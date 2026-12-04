@@ -658,7 +658,9 @@ class StateSchema:
                 )
                 """
             )
+            connection.execute("BEGIN IMMEDIATE")
             preserve_finished_own_closes(connection, time.time())
+            connection.commit()
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_stale (

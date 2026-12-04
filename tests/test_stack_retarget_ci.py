@@ -611,6 +611,47 @@ def test_overwriting_the_own_close_keeps_a_finished_sha(tmp_path: Path) -> None:
     assert own_close(tmp_path)[0] == sha(8)
 
 
+def test_a_legacy_reopened_marker_initializes_before_an_a_b_a_restart(tmp_path: Path) -> None:
+    from tests.test_feeder import dispatcher_for
+
+    queue, github, _old = noop_rebase(tmp_path)
+    database = tmp_path / "orch.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET own_close_head = ?, own_close_step = 'reopened', own_close_at = 123
+            """,
+            (sha(3),),
+        )
+        connection.execute("DROP TABLE IF EXISTS ci_head_restart")
+        connection.commit()
+
+    dispatcher = dispatcher_for(tmp_path, queue)
+    with sqlite3.connect(database) as connection:
+        migrated = connection.execute(
+            "SELECT phase, at FROM ci_head_restart WHERE head = ?",
+            (sha(3),),
+        ).fetchone()
+    assert migrated is not None
+    assert migrated[0] == "reopened"
+    assert migrated[1] == 123
+
+    dispatcher.review_actions = Restart(github)
+    ticket = polled(tmp_path, github)
+    dispatcher._restart_ci(ticket, sha(3))
+    assert dispatcher.review_actions.pull_events == []
+
+    dispatcher._restart_ci(replace(ticket, current_head=sha(8)), sha(8))
+    assert phase_for(database, sha(3)) == "reopened"
+    assert dispatcher.review_actions.pull_events == ["close", "reopen"]
+
+    dispatcher._restart_ci(replace(ticket, current_head=sha(3)), sha(3))
+    assert dispatcher.review_actions.pull_events == ["close", "reopen"]
+    assert phase_for(database, sha(3)) == "reopened"
+    assert own_close(tmp_path)[0] == sha(8)
+
+
 class CloseMissesGitHub(Restart):
     def close_pull(self, ticket) -> None:
         raise RuntimeError("close failed before GitHub")
