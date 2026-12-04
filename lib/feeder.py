@@ -189,7 +189,7 @@ from markdown_it.token import Token
 from lib import attention, epoch, intake_pause, lane_limit, live_settings
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.brief_comment import FACTORY_MD_HEADING
-from lib.device_pool import account_loads, choose_pair, free_slots, placement_blocked, slots_in_use
+from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS, TERMINAL_STATES
@@ -2901,30 +2901,6 @@ class Feeder:
             machines = live.placement_config(machines)
         return machines, placement_blocked(connection, now, machines, self.head())
 
-    def _harness_placeable(
-        self,
-        connection: sqlite3.Connection,
-        machines: MachinesConfig | None,
-        blocked: Blocked,
-        loads: object | None,
-        used: dict[str, int],
-        harness: str,
-        now: float,
-    ) -> bool:
-        if harness in self.config.refused_harnesses:
-            return False
-        serving = None if machines is None else machines.serving(harness)
-        if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
-            return False
-        if (
-            machines is not None
-            and loads is not None
-            and (loads.held or loads.closed or loads.signed_out)
-            and choose_pair(machines, harness, used, blocked, loads) is None
-        ):
-            return False
-        return True
-
     def _queued_reserves_slot(
         self,
         connection: sqlite3.Connection,
@@ -2972,8 +2948,9 @@ class Feeder:
             def is_placeable(name: str) -> bool:
                 cached = placeable_cache.get(name)
                 if cached is None:
-                    cached = self._harness_placeable(
-                        connection, machines, blocked, loads, used, name, now
+                    cached = harness_placeable(
+                        connection, machines, blocked, loads, used, name, now,
+                        self.config.refused_harnesses,
                     )
                     placeable_cache[name] = cached
                 return cached
