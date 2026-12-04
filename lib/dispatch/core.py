@@ -432,6 +432,24 @@ class DispatcherBase:
             int(row["generation"]),
         )
 
+    def _open_pull_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
+        reader = self._fresh_reader
+        if reader is None:
+            return False
+        tracker = self._tracker(ticket.repo, ticket.ticket_id)
+        if tracker is None:
+            return False
+        try:
+            fresh = reader(TicketRef(ticket.repo, ticket.ticket_id, tracker))
+        except Exception:
+            return False
+        return (
+            fresh is not None
+            and not fresh.closed
+            and not fresh.merged
+            and _matching_head(head, fresh.current_head) is not None
+        )
+
     def _fresh_ticket(self, ticket: TrackedTicket) -> TrackedTicket | None:
         """The ticket read again, uncached, or None when the source cannot."""
         if self._fresh_reader is None:

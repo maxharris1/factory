@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from lib import attention, item_owner, project_rules
-from lib.dispatch.helpers import _matching_head
+from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import ensure_ticket_state_table, ensure_verify_upkeep_tables
@@ -646,6 +646,21 @@ class StateSchema:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ci_head_restart (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    head TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    at REAL NOT NULL,
+                    PRIMARY KEY (repo, ticket_id, head)
+                )
+                """
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            preserve_finished_own_closes(connection, time.time())
+            connection.commit()
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_stale (
