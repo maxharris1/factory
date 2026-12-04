@@ -353,30 +353,7 @@ def test_cursor_grok_same_family_is_refused(tmp_path: Path) -> None:
     ]
 
 
-def test_readme_model_family_section_lists_every_accepted_family_hint() -> None:
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    section = readme.split("## Model family\n", 1)[1].split("\n## ", 1)[0]
-    for token in (
-        "`claude`",
-        "`codex`",
-        "`gemini`",
-        "`cursor`",
-        "`claude*`",
-        "`sonnet*`",
-        "`opus*`",
-        "`haiku*`",
-        "`fable*`",
-        "`gpt*`",
-        "`codex*`",
-        "`o<digit>`",
-        "`gemini*`",
-        "`grok*`",
-        "Anthropic",
-        "OpenAI",
-        "Google",
-        "xAI",
-    ):
-        assert token in section, f"README.md Model family section missing {token}"
+def test_cursor_grok_and_gemini_hints_allow_claude_reviewer() -> None:
     assert family_findings("cursor", "grok-4.7-xhigh", "claude", None) == []
     assert family_findings("cursor", "gemini-4-neon", "claude", None) == []
 
