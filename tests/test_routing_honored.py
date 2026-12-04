@@ -141,6 +141,18 @@ def test_factory_model_hint_resolves_a_cursor_side(tmp_path: Path) -> None:
     assert json.loads(build.request.detail)["reviewer_harness"] == "cursor"
 
 
+def test_unnamed_go_after_named_go_restores_factory_defaults_without_routing() -> None:
+    from lib.dispatch.helpers import _route_go
+
+    named = _route_go(ticket(), {"builder": "codex", "reviewer": "claude"})
+    assert named is not None
+    assert (named.factory.builder_harness, named.factory.reviewer_harness) == ("codex", "claude")
+
+    unnamed = _route_go(named, {})
+    assert unnamed is not None
+    assert (unnamed.factory.builder_harness, unnamed.factory.reviewer_harness) == ("claude", "codex")
+
+
 def test_go_without_routing_keeps_factory_harnesses(tmp_path: Path) -> None:
     dispatcher, queue = setup(tmp_path)
     dispatcher.process(ticket(comment("go-1", _go(""), author="grok-login")))
