@@ -249,7 +249,7 @@ def _routing_snapshot(
 
 SCORECARD = "mc-a-scorecard"
 SCORE_LABELS = ["role", "harness", "model", "effort", "jobs", "tickets", "r1 approve",
-                "avg rounds", "fail rate", "median time", "shadow $/ticket"]
+                "avg rounds", "fail rate", "exit-0 fail", "avg tokens", "median time", "shadow $/ticket"]
 SCORE_ROWS = [
     dict(SCORECARD_SAMPLE[0], model="retired<&>"),
     dict(SCORECARD_SAMPLE[1], role="build", harness="claude", model="retired<&>", fail_pct=None),
@@ -275,8 +275,8 @@ def test_routing_scorecard_renders_weekly_results(base: dict) -> None:
     markup = _scorecard(_with(base, evals=bundle))
     assert "RSI Outcome Scorecard" in markup and "week of 2026-11-23" in markup
     assert _score_values(markup) == [
-        ["build", "claude", "retired<&>", "high", "24", "12", "62.5%", "1.5", "12.5%", "1m 35s", "$0.13"],
-        ["build", "claude", "retired<&>", "medium", "10", "5", "0.0%", "0.0", "unknown", "0s", "$0.00"],
+        ["build", "claude", "retired<&>", "high", "24", "12", "62.5%", "1.5", "12.5%", "12.5%", "1,001", "1m 35s", "$0.13"],
+        ["build", "claude", "retired<&>", "medium", "10", "5", "0.0%", "0.0", "unknown", "unknown", "unknown", "0s", "$0.00"],
     ]
     assert "No model scorecard yet." in _scorecard(_with(base, evals=None))
     empty = _scorecard(_with(base, evals=dict(bundle, model_scorecard=[])))

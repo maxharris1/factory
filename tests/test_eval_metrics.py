@@ -1103,3 +1103,60 @@ def test_first_round_approve_rate_splits_by_plan_mode_in_text_and_json(tmp_path:
         assert empty_values[name] is NO_RATIO
         assert f"{name} -\n" in empty_text
         assert empty_payload["metrics"][name] is None
+
+
+def test_scorecard_averages_known_tokens_and_splits_exit0_failures(tmp_path: Path) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    done_known = _job(queue, "b1", "build", "b1")
+    failed_exit0 = _job(queue, "b2", "build", "b2", state="failed")
+    failed_nonzero = _job(queue, "b3", "build", "b3", state="failed")
+    failed_null_flag = _job(queue, "b4", "build", "b4", state="failed")
+    done_zero = _job(queue, "b5", "build", "b5")
+    merge_only = _job(queue, "f1", "fix", "f1")
+    queued = _job(queue, "b6", "build", "b6", state="queued")
+    review = _job(queue, "r1", "review", "r1", state="failed")
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE id = ?",
+            (json.dumps({"kind": "merge-only"}), merge_only),
+        )
+        telemetry.ensure_table(connection)
+        _telemetry(connection, done_known, {}, tokens=(100, 40, 25), tokens_unknown=0)
+        _telemetry(connection, failed_exit0, {}, tokens=(50, 0, 10), tokens_unknown=0)
+        _telemetry(connection, failed_nonzero, {}, tokens=(9999, 0, 9999), tokens_unknown=1)
+        _telemetry(connection, failed_null_flag, {}, tokens=(80, 0, 20), tokens_unknown=None)
+        _telemetry(connection, done_zero, {}, tokens=(0, 5, 0), tokens_unknown=0)
+        _telemetry(connection, merge_only, {}, tokens=(5_000_000, 0, 5_000_000), tokens_unknown=0)
+        _telemetry(connection, queued, {}, tokens=(5_000_000, 0, 5_000_000), tokens_unknown=0)
+        _telemetry(connection, review, {}, tokens=(5_000_000, 0, 5_000_000), tokens_unknown=1)
+        connection.executemany(
+            f"UPDATE {telemetry.TABLE} SET exit_code = ? WHERE job_id = ?",
+            [
+                (0, done_known),
+                (0, failed_exit0),
+                (1, failed_nonzero),
+                (0, failed_null_flag),
+                (0, merge_only),
+                (0, queued),
+                (2, review),
+            ],
+        )
+
+    metrics = build_metrics(queue.path)
+    rows = {row.role: row for row in metrics.model_scorecard}
+    build = rows["build"]
+    assert build.harness == "claude"
+    assert (build.jobs, build.fail_pct, build.avg_total_tokens, build.exit0_fail_pct) == (
+        5, 60.0, 61.6667, 40.0,
+    )
+    reviewed = rows["review"]
+    assert (reviewed.jobs, reviewed.fail_pct, reviewed.avg_total_tokens, reviewed.exit0_fail_pct) == (
+        1, 100.0, None, 0.0,
+    )
+    assert set(rows) == {"build", "review"}
+
+    payload = {row["role"]: row for row in json.loads(render_metrics_json(metrics))["model_scorecard"]}
+    assert payload["build"]["avg_total_tokens"] == 61.6667
+    assert payload["build"]["exit0_fail_pct"] == 40.0
+    assert payload["review"]["avg_total_tokens"] is None
+    assert payload["review"]["exit0_fail_pct"] == 0.0
