@@ -1036,16 +1036,27 @@ def _override(**blocks: dict) -> dict:
 _CODEX_BUILDS = _override(codex={"build": 100}, claude={"review": 100})
 
 
+def _pair_mix(builder: tuple[str, str, str], reviewer: tuple[str, str, str]) -> dict:
+    picks = {"build": builder, "review": reviewer}
+    return {
+        "shares": _override(**{pick[0]: {role: 100} for role, pick in picks.items()}),
+        "pools": {
+            role: [{"harness": harness, "model": model, "effort": effort}]
+            for role, (harness, model, effort) in picks.items()
+        },
+    }
+
+
 @pytest.fixture
 def live_reads(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     reads: list[object] = []
-    real = routing_settings.live_table
+    real = routing_settings.live_routing
 
     def counted(connection: object, config: object) -> object:
         reads.append(real(connection, config))
         return reads[-1]
 
-    monkeypatch.setattr(routing_settings, "live_table", counted)
+    monkeypatch.setattr(routing_settings, "live_routing", counted)
     return reads
 
 
@@ -1200,6 +1211,69 @@ def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
     drawn = routing["sample"]["build"]
     assert (drawn["shares_version"], drawn["off"], drawn["share"]) == ("defaults", [], 0.25)
     assert "review" not in routing["sample"]
+
+
+def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
+    tmp_path: Path
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    ready = _handoff("ready-1", "ready", "gemini", "builder", 3, f"head={HEAD} ")
+    verdict = _handoff(
+        "verdict-1", "verdict", "codex", "reviewer", 4, f"round=1/3 head={HEAD} verdict=REVISE risk=high "
+    )
+    unnamed = comment("go-2", _go(), author="grok-login", created_at=5)
+
+    def poll(*comments: object) -> None:
+        dispatcher.process(ticket(go, *comments, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+
+    first = _change(tmp_path, "save", None, _pair_mix(
+        ("gemini", "gemini-build-first", "medium"), ("codex", "gpt-review-first", "xhigh")
+    ))
+    poll()
+    stored = _routing(queue, "build")
+    assert (stored["builder"], stored["builder_model"], stored["builder_effort"]) == (
+        "gemini", "gemini-build-first", "medium"
+    )
+    assert (stored["reviewer"], stored["reviewer_model"], stored["reviewer_effort"]) == (
+        "codex", "gpt-review-first", "xhigh"
+    )
+    assert {draw["shares_version"] for draw in stored["sample"].values()} == {first}
+    mix = _pair_mix(
+        ("codex", "gpt-build-second", "xhigh"), ("claude", "claude-review-second", "medium")
+    )
+    mix["shares"]["gemini"] = {"build": 0, "difficulty": "any"}
+    mix["shares"]["codex"]["review"] = 0
+    mix["pools"]["build"].append({"harness": "gemini", "model": "gemini-build-second", "effort": "high"})
+    mix["pools"]["review"].append({"harness": "codex", "model": "gpt-review-second", "effort": "high"})
+    second = _change(tmp_path, "save", first, mix)
+    dispatcher, queue = setup(tmp_path)
+
+    poll()
+    assert _routing(queue, "build") == stored
+    routed = dispatcher._routed(ticket(go, factory_config=ROUTED))
+    assert routed.router_picks is not None and sample_json(routed.router_picks.sample) == stored["sample"]
+    again = _route_go(routed, {"kind": "go", "state": "building"})
+    assert again is not None and again.router_picks is not None
+    assert (again.factory.builder_harness, again.factory.reviewer_harness) == (stored["builder"], stored["reviewer"])
+    assert sample_json(again.router_picks.sample) == stored["sample"]
+    poll(unnamed)
+    built, _ = _claimed(queue, "gemini", "build", "ready-1")
+    poll(unnamed, ready)
+    reviewed, _ = _claimed(queue, stored["reviewer"], "review", "verdict-1")
+    poll(unnamed, ready, verdict)
+    fixed, _ = _claimed(queue, "gemini", "fix", "fix-1")
+
+    assert built == reviewed == fixed == stored
+
+    new = _new_ticket(dispatcher, queue, "43")
+    assert (new["builder"], new["builder_model"], new["builder_effort"]) == (
+        "codex", "gpt-build-second", "xhigh"
+    )
+    assert (new["reviewer"], new["reviewer_model"], new["reviewer_effort"]) == (
+        "claude", "claude-review-second", "medium"
+    )
+    assert {draw["shares_version"] for draw in new["sample"].values()} == {second}
 
 
 def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save_keeping_its_harnesses_on(
@@ -1620,21 +1694,26 @@ def test_an_outside_ready_with_no_cross_family_reviewer_left_on_goes_stuck(tmp_p
 
 
 @pytest.mark.parametrize(("named", "harness"), [("builder", "claude"), ("reviewer", "gemini")])
-def test_a_named_go_reads_no_override_and_takes_no_draw(
+def test_a_named_go_honors_the_pin_and_takes_no_draw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_reads: list[object], named: str, harness: str
 ) -> None:
     draws: list[object] = []
     real = helpers.draw
     monkeypatch.setattr(helpers, "draw", lambda *args, **kwargs: draws.append(args) or real(*args, **kwargs))
     dispatcher, queue = setup(tmp_path)
-    _change(tmp_path, "save", None, _CODEX_BUILDS)
+    mix = _pair_mix(("codex", "gpt-build-sampled", "xhigh"), ("claude", "claude-review-sampled", "high"))
+    role = "build" if named == "builder" else "review"
+    model = f"{harness}-pinned"
+    mix["pools"][role].append({"harness": harness, "model": model, "effort": "high"})
+    _change(tmp_path, "save", None, mix)
 
     dispatcher.process(
         ticket(comment("go-1", _go(f"{named}={harness} "), author="grok-login"), factory_config=ROUTED)
     )
 
-    assert _routing(queue, "build")[named] == harness
-    assert (live_reads, draws) == ([], [])
+    routed = _routing(queue, "build")
+    assert (routed[named], routed[f"{named}_model"], routed[f"{named}_effort"]) == (harness, model, "high")
+    assert len(live_reads) == 1 and draws == []
 
 
 @pytest.mark.parametrize("reset", [False, True])

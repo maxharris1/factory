@@ -41,12 +41,10 @@ from lib.role_router import (
     RoutingConfig,
     RoutingError,
     Sample,
-    ShareTable,
     TicketFacts,
     _skip_reason,
     build_role_for_ticket_type,
     central_routing,
-    defaults_table,
     draw,
     family_for,
     parse_sample,
@@ -595,13 +593,17 @@ def _is_planner_only_picks(picks: RouterPicks) -> bool:
     )
 
 
+def _routing_config(ticket: TrackedTicket) -> RoutingConfig | None:
+    return ticket.routing_snapshot[0] if ticket.routing_snapshot is not None else central_routing()
+
+
 def _resolve_plan_routing(
     ticket: TrackedTicket,
     mode: Literal["light", "full"],
     refused: frozenset[str] = frozenset(),
 ) -> tuple[Literal["light", "full"], TrackedTicket, Candidate | None]:
     base = ticket.factory_md or ticket.factory
-    central = central_routing()
+    central = _routing_config(ticket)
     on = ticket.factory.builder_harness
     if mode == "light":
         planner = _plan_pick(
@@ -657,41 +659,21 @@ def _fallback_deprioritized(
     return frozenset(skipped)
 
 
-def _sample_is_versioned(sample: Sample | None) -> bool:
-    if sample is None:
-        return False
-    return any(
-        d is not None and isinstance(d.shares_version, int)
-        for d in (sample.build, sample.review)
-    )
-
-
 def _router_picks(
     ticket: TrackedTicket,
     refused: frozenset[str],
     builder_only: str | None = None,
     reviewer_only: str | None = None,
     *,
-    sample: Sample | None = None,
     guards: Callable[[str], GuardFacts] | None = None,
-    share_table: Callable[[RoutingConfig], ShareTable] = defaults_table,
-    routing_override: Callable[[RoutingConfig], RoutingConfig] | None = None,
     built_by: Candidate | None = None,
 ) -> RouterPicks | None:
     base = ticket.factory_md or ticket.factory
     named_override = builder_only is not None or reviewer_only is not None
-    central = central_routing()
-    if central is not None and routing_override is not None and not named_override:
-        central = routing_override(central)
-    table = functools.cache(lambda: share_table(central))
-    if base.routing is None:
-        if named_override or central is None:
-            return None
-        if sample is not None:
-            if not _sample_is_versioned(sample):
-                return None
-        elif table().version is None:
-            return None
+    central = _routing_config(ticket)
+    live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
+    if base.routing is None and (named_override or live is None or live.version is None):
+        return None
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
     facts = functools.cache(lambda: _ticket_facts(ticket))
@@ -700,18 +682,16 @@ def _router_picks(
     def drawn(role: DrawRole, slot: str, only: str | None, **builder) -> Draw | None:
         if only is not None:
             return None
-        if sample is not None:
-            return getattr(sample, role)
         pool, source = slot_pool(slot, routing=central, factory=base)
-        if looked_up is None or central is None or source != "routing.yml":
+        if looked_up is None or ticket.routing_snapshot is None or source != "routing.yml":
             return None
         return draw(
             role,
             facts(),
-            table(),
+            ticket.routing_snapshot[1],
             pool,
             looked_up,
-            shares=central.shares,
+            shares=ticket.routing_snapshot[0].shares,
             **builder,
         )
 
@@ -728,12 +708,11 @@ def _router_picks(
             blocked |= set(KNOWN_HARNESSES) - {only}
         zero_share: frozenset[str] = frozenset()
         deprioritized: frozenset[str] = frozenset()
-        if only is None and central is not None and sample is None and looked_up is not None:
+        if only is None and central is not None and looked_up is not None:
             pool, source = slot_pool(role, routing=central, factory=base)
             draw_role: DrawRole = "review" if role == "review" else "build"
             if source == "routing.yml":
-                live = table()
-                if live.version is not None:
+                if live is not None and live.version is not None:
                     zero_share = _zero_shares(live, draw_role)
                     excluded_family = (
                         family_for(built_by[0], built_by[1])[0]
@@ -1012,26 +991,18 @@ def fallback_candidate(
 def _route_go(
     ticket: TrackedTicket, fields: Mapping[str, str], refused: frozenset[str] = frozenset()
 ) -> TrackedTicket | None:
-    """The ticket routed as a go names it (#206), or None when the pair
-    fails factory.md's cross-family rule. A go naming neither harness
-    routes back to factory.md's."""
     base = ticket.factory_md or ticket.factory
     named = "builder" in fields or "reviewer" in fields
-    if (
-        not named
-        and ticket.router_picks is not None
-        and ticket.router_picks.sample is not None
-        and ticket.factory.builder_harness not in refused
-        and ticket.factory.reviewer_harness not in refused
-        and not _family_errors(ticket.factory)
+    if not named and ticket.factory_md is not None and (
+        base.routing is not None
+        or ticket.router_picks is not None and ticket.router_picks.sample is not None
     ):
-        return ticket
+        return None if _family_errors(ticket.factory) else ticket
     picks = _router_picks(
         ticket,
         refused,
         builder_only=fields.get("builder", base.builder_harness) if named else None,
         reviewer_only=fields.get("reviewer", base.reviewer_harness) if named else None,
-        sample=ticket.router_picks.sample if ticket.router_picks is not None else None,
     )
     if picks is not None:
         routed = _route_picks(ticket, picks)
