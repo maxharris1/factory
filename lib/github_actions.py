@@ -908,25 +908,42 @@ class GitHubReviewActions:
         """Every path the PR's diff against base touches, all pages, with a
         rename's old path too (issue #86 hold paths). GitHub lists at most
         3000 files; a PR at that limit is refused rather than read short."""
+        return self._pull_file_paths(repo, number, expected_count=None)
+
+    def merged_pull_files(
+        self, repo: str, number: str, head: str, observed_count: int | None
+    ) -> tuple[str, ...]:
+        pull = _object(self._json(f"{_repo_path(repo)}/pulls/{_number(number)}", use_cache=False))
+        if pull.get("merged") is not True or _object(pull.get("head")).get("sha") != head:
+            raise GitHubAdapterError("merged pull request at the recorded head was not confirmed")
+        count = pull.get("changed_files")
+        if type(count) is not int or count < 0 or (observed_count is not None and count != observed_count):
+            raise GitHubAdapterError("merged pull request file count was not confirmed")
+        return self._pull_file_paths(repo, number, expected_count=count)
+
+    def _pull_file_paths(self, repo: str, number: str, expected_count: int | None) -> tuple[str, ...]:
         endpoint = f"{_repo_path(repo)}/pulls/{_number(number)}/files?per_page=100"
         paths: set[str] = set()
-        count = 0
-        for page in self._pages(endpoint):
+        previous_paths: set[str] = set()
+        for page in self._pages(endpoint, use_cache=expected_count is None):
             if not isinstance(page, list):
                 raise GitHubAdapterError("pull request files page is not a list")
             for item in page:
                 raw = _object(item)
-                count += 1
-                for key in ("filename", "previous_filename"):
-                    value = raw.get(key)
-                    if value is None and key == "previous_filename":
-                        continue
-                    if not isinstance(value, str) or not value:
-                        raise GitHubAdapterError(f"pull request file has no {key}")
-                    paths.add(value)
-        if count >= PULL_FILES_LIMIT:
+                name = raw.get("filename")
+                if not isinstance(name, str) or not name or name in paths:
+                    raise GitHubAdapterError("pull request file has a missing or repeated filename")
+                paths.add(name)
+                previous = raw.get("previous_filename")
+                if previous is not None or raw.get("status") == "renamed":
+                    if not isinstance(previous, str) or not previous:
+                        raise GitHubAdapterError("pull request file has no previous_filename")
+                    previous_paths.add(previous)
+        if expected_count is None and len(paths) >= PULL_FILES_LIMIT:
             raise GitHubAdapterError("pull request lists 3000 or more files")
-        return tuple(sorted(paths))
+        if expected_count is not None and len(paths) != expected_count:
+            raise GitHubAdapterError("merged pull request file list is incomplete")
+        return tuple(sorted(paths | previous_paths))
 
     def label_events(self, repo: str, number: str) -> tuple[LabelEvent, ...]:
         """The PR's labeled and unlabeled events, all pages (issue #86)."""

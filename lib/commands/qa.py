@@ -17,8 +17,6 @@ from pathlib import Path
 from lib import worktrees
 from lib import qa_runners, qa_smoke, verify_upkeep
 from lib.factory_md import QA_RUNNERS, FactoryConfig
-from lib.feeder import resolve_verify_dir
-from lib.intake_live import GitHubIntakeClient
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
@@ -140,20 +138,11 @@ def _qa_upkeep(args: argparse.Namespace) -> int:
 
 
 def _upkeep_scope(config: OrchConfig, project: Project) -> tuple[str, str]:
-    base = project.factory_ref
-    if base is None:
-        raise ValueError(f"{project.repo} has no projects[].factory_ref in orch.yml")
     with LivePollSource(config) as source:
-        github = GitHubIntakeClient(runner=source._adapter_runner, cleared_variables=config.secret_env_names)
-        sha = github.branch_sha(project.repo, base)
-        if sha is None:
-            raise ValueError(f"base branch {base} does not exist on {project.repo}")
-        factory = source._factory_at(project.repo, sha)
-        if factory.base_branch != base:
-            raise ValueError(f"{project.repo} factory.md base_branch {factory.base_branch} differs from {base}")
-        if factory.qa is None or factory.qa.verify is None:
-            raise ValueError(f"{project.repo} factory.md has no qa.verify skill at {sha}")
-        return sha, resolve_verify_dir(github, project.repo, factory.qa.verify, sha)
+        scope = source.upkeep_scope(project)
+        if scope is None:
+            raise ValueError(f"{project.repo} factory.md has no qa.verify skill")
+        return scope.revision, scope.skill_dir
 
 
 def _qa_sweep(args: argparse.Namespace) -> int:
