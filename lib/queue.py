@@ -82,6 +82,7 @@ ACTIONS = (
     "disk-usage-high",
     "maint-weekly-failed",
     "passed-to-driver",
+    "fault-to-driver",
 )
 HARNESS_ACTIONS = ("plan", "build", "review", "fix", "update-from-main")
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")

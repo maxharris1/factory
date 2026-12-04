@@ -866,10 +866,12 @@ def open_readonly(path: Path) -> sqlite3.Connection:
         raise DashboardError(message) from exc
 
 
-def read_log_tail(path: Path, *, lines: int = LOG_TAIL_LINES) -> list[str]:
+def read_log_tail(
+    path: Path, *, lines: int = LOG_TAIL_LINES, line_limit: int = RAW_LINE_LIMIT,
+) -> list[str]:
     """Return the last `lines` lines of a regular file, control characters removed.
 
-    Only the final LOG_TAIL_BYTES are read. A line longer than RAW_LINE_LIMIT
+    Only the final LOG_TAIL_BYTES are read. A line longer than line_limit
     is replaced by a marker rather than cut, so a cut can never leave half a
     secret that the redactor no longer recognizes.
     """
@@ -889,7 +891,7 @@ def read_log_tail(path: Path, *, lines: int = LOG_TAIL_LINES) -> list[str]:
     result: list[str] = []
     for item in raw[-lines:]:
         text = item.decode("utf-8", errors="replace").rstrip("\r")
-        if len(text) > RAW_LINE_LIMIT:
+        if len(text) > line_limit:
             result.append("[long line omitted]")
         else:
             result.append(_strip_control(text))
