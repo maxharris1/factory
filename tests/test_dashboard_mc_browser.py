@@ -20,6 +20,7 @@ from lib import lane_limit
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, mc_shell
+from lib.schema import EFFORTS
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
 from tests import test_dashboard_tickets2 as tickets2_test
@@ -1770,7 +1771,7 @@ ACCOUNTS_LAYOUT = r"""
   const h2Count = h2.querySelector(':scope > .count');
   const saveBtn = routing.querySelector('.mc-a-rt-actions button[data-op="save"]');
   const saveStyle = saveBtn ? getComputedStyle(saveBtn) : null;
-  const leanSelects = [...routing.querySelectorAll('select.mc-a-rt-select')].map(sel => ({
+  const leanSelects = [...routing.querySelectorAll('select[data-field=lean]')].map(sel => ({
     harness: sel.getAttribute('data-harness'),
     text: sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '',
     scrollWidth: sel.scrollWidth,
@@ -1814,6 +1815,17 @@ ACCOUNTS_LAYOUT = r"""
       detail: detail.scrollWidth - detail.clientWidth,
     },
     controls,
+    orderedControls: [...routing.querySelectorAll('select[data-field=model], select[data-field=effort], button[data-move]')]
+      .map(n => ({
+        role: n.dataset.role,
+        harness: n.dataset.harness,
+        field: n.dataset.field || n.dataset.move,
+        label: n.getAttribute('aria-label'),
+        value: n.value,
+        disabled: n.disabled,
+        left: n.getBoundingClientRect().left,
+        right: n.getBoundingClientRect().right,
+      })),
   };
 })()
 """
@@ -1844,7 +1856,28 @@ def _accounts_snapshot(tmp_path: Path, **kwargs) -> dict:
                 "model": first["model"], "model_source": "waiter",
                 "effort": first["effort"], "effort_source": "waiter",
             }
+    editor = snap["routing_editor"]
+    editor.update(pools={}, catalog={}, name=None)
+    for role in snap["routing"]["roles"]:
+        for cand in role["candidates"]:
+            catalog = editor["catalog"].setdefault(cand["harness"], [])
+            if not any(entry["model"] == cand["model"] for entry in catalog):
+                catalog.append({"model": cand["model"], "efforts": list(EFFORTS)})
     return snap
+
+
+def _assert_ordered_controls(state: dict, role: str, harnesses: list[str]) -> None:
+    controls = state["orderedControls"]
+    assert len(controls) == 4 * len(harnesses), controls
+    found = {(ctl["harness"], ctl["field"]): ctl for ctl in controls}
+    for i, harness in enumerate(harnesses):
+        for field in ("model", "effort", "up", "down"):
+            ctl = found[harness, field]
+            assert ctl["role"] == role, ctl
+            assert all(word in ctl["label"].lower() for word in (role, harness, field)), ctl
+            assert ctl["disabled"] == ((field == "up" and i == 0) or
+                                       (field == "down" and i == len(harnesses) - 1)), ctl
+            assert state["detail"]["left"] <= ctl["left"] < ctl["right"] <= state["detail"]["right"], ctl
 
 
 def test_accounts_strips_hold_still_across_role_switches_under_reduced_motion(tmp_path: Path) -> None:
@@ -1878,6 +1911,9 @@ def test_accounts_routing_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> No
         chrome.run("fetch('/api/session').then(() => new Promise(r => setTimeout(r, 50)))")
         out_layout = chrome.run(ACCOUNTS_LAYOUT)
         out_scroll = chrome.run(SCROLL)
+        _select_role(chrome, "plan")
+        out_plan = chrome.run(ACCOUNTS_LAYOUT)
+    assert out_plan["actionsCount"] == 0 and out_plan["orderedControls"] == []
     assert out_scroll == {"page": 0, "wider": []}
     assert out_layout["actionsCount"] == 0 and out_layout["selectCount"] == 0 and out_layout["stepBtnCount"] == 0
     assert out_layout["roles"]["width"] <= 460
@@ -1917,13 +1953,13 @@ def test_accounts_routing_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> No
         assert abs((state["detail"]["left"] - state["roles"]["right"]) - 16) <= 1, (state_name, state)
         assert state["barSmHeight"] == 6 and state["barLgHeight"] == 30, (state_name, state)
 
-    for state in (build, build_dirty, review):
+    for state in (build, build_dirty, review, plan):
         assert state["actionsCount"] == 1
         assert state["applyIdx"] >= 0
         assert state["actionsIdx"] == state["applyIdx"] + 1
         assert state["reportIdx"] == state["actionsIdx"] + 1
 
-    assert plan["actionsCount"] == 0 and plan["actionsIdx"] == -1
+    _assert_ordered_controls(plan, "plan", ["gemini", "claude", "codex"])
     hard_select = next(s for s in build["leanSelects"] if s["text"] == "hard tickets")
     assert hard_select["scrollWidth"] <= hard_select["clientWidth"], hard_select
     assert build_dirty["save"] == {
@@ -2012,6 +2048,10 @@ def test_accounts_routing_stacks_and_wraps_long_rows_at_390(tmp_path: Path) -> N
             assert 0 <= ctl["left"] < ctl["right"] <= 390 + 0.5 and ctl["height"] > 0, (label, ctl)
 
     by_label = {label: state for label, state, _ in checked}
+    for role, harnesses in (("plan", ["gemini", "claude"]), ("orchestrate", ["codex"]), ("qa", ["cursor"])):
+        _assert_ordered_controls(by_label[role], role, harnesses)
+        models = [ctl["value"] for ctl in by_label[role]["orderedControls"] if ctl["field"] == "model"]
+        assert len(models) == len(harnesses) and all(long_model in model for model in models)
     confirm_ops = {ctl["op"] for ctl in by_label["confirm"]["controls"]}
     assert {"save", "discard", "reset", "confirm-reset", "cancel-reset"} <= confirm_ops
     assert long_error in by_label["error"]["outText"]
@@ -2060,6 +2100,20 @@ def test_accounts_scorecard_wraps_before_and_after_refresh_at_390(tmp_path: Path
 def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     policy = _load_server().SECURITY_HEADERS["Content-Security-Policy"]
     snapshot = _accounts_snapshot(tmp_path)
+    editor = snapshot["routing_editor"]
+    editor["name"] = "browser-mix"
+    snapshot["mix"]["name"] = "browser-mix"
+    editor["catalog"]["codex"].append({"model": "cdx-new-plan", "efforts": list(EFFORTS)})
+    qa_pool = [
+        {"harness": "cursor", "model": "cur-qa", "effort": "high"},
+        {"harness": "claude", "model": "cla-qa", "effort": "medium"},
+    ]
+    editor["pools"]["qa"] = qa_pool
+    plan_pool = [
+        {"harness": "codex", "model": "cdx-new-plan", "effort": "max"},
+        {"harness": "gemini", "model": "gem-plan", "effort": "medium"},
+        {"harness": "claude", "model": "cla-plan", "effort": "low"},
+    ]
     posted: list[dict] = []
     handler = _accounts_handler(signed_in=True, policy=policy, posted=posted)
 
@@ -2072,6 +2126,35 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
 
         _select_role(chrome, "review")
         _select_role(chrome, "plan")
+        plan_summary = '#routing button[data-role=plan] .mc-a-rt-rs'
+        model = '#routing select[data-role=plan][data-harness=codex][data-field=model]'
+        effort = '#routing select[data-role=plan][data-harness=codex][data-field=effort]'
+        move = '#routing button[data-role=plan][data-harness=codex][data-move=up]'
+        save = '#routing .mc-a-rt-actions button[data-op=save]'
+
+        def edit_plan() -> None:
+            for selector, value in ((model, "cdx-new-plan"), (effort, "max")):
+                chrome.run(
+                    f"(() => {{ const sel = document.querySelector('{selector}');"
+                    f" sel.value = '{value}'; sel.dispatchEvent(new Event('change', {{bubbles: true}}));"
+                    " return true; })()"
+                )
+            chrome.run(f"document.querySelector('{move}').click(); true")
+            chrome.run(f"document.querySelector('{move}').click(); true")
+            assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex › gemini › claude"
+            assert chrome.run("document.querySelector('#routing .mc-a-rt-bar-lg').textContent") == "cdx-new-plan · first"
+            _assert_ordered_controls(chrome.run(ACCOUNTS_LAYOUT), "plan", ["codex", "gemini", "claude"])
+            assert chrome.run(f"document.querySelector('{model}').value") == "cdx-new-plan"
+            assert chrome.run(f"document.querySelector('{effort}').value") == "max"
+            assert chrome.run(f"!document.querySelector('{save}').disabled")
+
+        _assert_ordered_controls(chrome.run(ACCOUNTS_LAYOUT), "plan", ["gemini", "claude", "codex"])
+        edit_plan()
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=discard]').click(); true")
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex"
+        assert chrome.run(f"document.querySelector('{model}').value") == "cdx-plan"
+        assert chrome.run(f"document.querySelector('{effort}').value") == "medium"
+        assert chrome.run(f"document.querySelector('{save}').disabled")
         _select_role(chrome, "build")
 
         chrome.run(
@@ -2094,14 +2177,23 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         )
 
         chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
-        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').click(); true")
+        _select_role(chrome, "plan")
+        edit_plan()
+        chrome.run(f"document.querySelector('{save}').click(); true")
         chrome.wait_for(
             "(document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent || '').includes('queued')",
             "save queued under CSP",
         )
 
-        site.snapshot["mix"] = {"version": 8, "saved_at": 1765000300}
+        site.snapshot["mix"] = {"version": 8, "name": "browser-mix", "saved_at": 1765000300}
         site.snapshot["routing_editor"]["version"] = 8
+        site.snapshot["routing_editor"]["pools"]["plan"] = plan_pool
+        plan = next(role for role in site.snapshot["routing"]["roles"] if role["role"] == "plan")
+        default_plan = plan["candidates"]
+        plan["candidates"] = [
+            accounts_test._cand(cand["harness"], cand["model"], cand["effort"], rank=i)
+            for i, cand in enumerate(plan_pool, 1)
+        ]
         for row in site.snapshot["routing_editor"]["rows"]:
             if row["harness"] == "claude":
                 row["build"]["share"] = 55
@@ -2121,6 +2213,10 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             "applied snapshot reconciled",
         )
 
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex › gemini › claude"
+        assert chrome.run(f"document.querySelector('{model}').value") == "cdx-new-plan"
+        assert chrome.run(f"document.querySelector('{effort}').value") == "max"
+        assert chrome.run(f"document.querySelector('{save}').disabled")
         chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"reset\"]').click(); true")
         chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"confirm-reset\"]')",
                         "confirm reset shown")
@@ -2129,6 +2225,27 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             "(document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent || '').includes('queued')",
             "reset queued under CSP",
         )
+        site.snapshot["mix"] = {"version": None, "name": None, "saved_at": 1765000400}
+        editor.update(version=None, name=None, pools={})
+        plan["candidates"] = default_plan
+        for row in editor["rows"]:
+            if row["harness"] == "claude":
+                row["build"]["share"] = 60
+            elif row["harness"] == "codex":
+                row["build"]["share"] = 0
+        site.snapshot["settings"]["results"].append({
+            "id": "req-2", "target": "routing", "op": "reset", "result": "applied",
+            "previous": "v8", "new": "defaults", "error": None, "at": 1765000400,
+        })
+        site.next_snapshot()
+        chrome.wait_for(
+            "document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent === 'applied: tracked defaults' && "
+            "document.querySelector('#routing .mc-a-rt-actions button[data-op=reset]').disabled",
+            "reset snapshot reconciled",
+        )
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex"
+        assert chrome.run(f"document.querySelector('{model}').value") == "cdx-plan"
+        assert chrome.run(f"document.querySelector('{effort}').value") == "medium"
 
         _rerendered(chrome, site, "accounts.html")
         seen = chrome.run("fetch(location.href).then(r => ({policy: r.headers.get('content-security-policy'),"
@@ -2137,7 +2254,17 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
 
     assert seen["policy"] == policy and seen["csp"] == [] and seen["errors"] == [], seen
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
-    assert [req["op"] for req in posted] == ["save", "reset"], posted
+    assert posted == [
+        {"target": "routing", "op": "save", "expect": 7, "name": "browser-mix",
+         "pools": {"plan": plan_pool, "qa": qa_pool},
+         "value": {
+             "claude": {"difficulty": "hard", "build": 55, "review": 70},
+             "gemini": {"difficulty": "easy", "build": 40},
+             "codex": {"difficulty": "any", "build": 5, "review": 30},
+             "cursor": {"difficulty": "any"},
+         }},
+        {"target": "routing", "op": "reset", "expect": 8},
+    ], posted
 
 
 ACCOUNTS_SQUARES = r"""
