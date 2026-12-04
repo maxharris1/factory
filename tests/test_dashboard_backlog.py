@@ -476,13 +476,16 @@ def test_the_pack_renders_every_page(pack: dict, tmp_path: Path) -> None:
     assert pages["backlog.html"].count('<li class="gate"') == backlog.GATE_LIMIT == 10
 
 
-def test_the_pack_rows_carry_every_collected_key(pack: dict, tmp_path: Path) -> None:
+@pytest.mark.parametrize("table", ["tickets", "running"])
+def test_the_pack_rows_carry_every_collected_key(pack: dict, tmp_path: Path, table: str) -> None:
     seeded = _snapshot(tmp_path)
-    for table in ("tickets", "running"):
-        always = set.intersection(*(set(row) for row in seeded[table]))
-        sometimes = set.union(*(set(row) for row in seeded[table]))
-        for row in pack[table]:
-            assert always <= set(row) <= sometimes, (table, always - set(row), set(row) - sometimes)
+    always = set.intersection(*(set(row) for row in seeded[table]))
+    sometimes = set.union(*(set(row) for row in seeded[table]))
+    for row in pack[table]:
+        assert always <= set(row) <= sometimes, (table, row["ticket_id"], always - set(row), set(row) - sometimes)
+
+
+def test_the_pack_feeder_carries_every_collected_key(pack: dict) -> None:
     assert set(pack["feeder"]) == {"eligible", "fed", "waiting_capacity", "waiting_blocked", "items"}
 
 
