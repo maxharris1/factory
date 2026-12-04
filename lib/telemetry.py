@@ -812,6 +812,23 @@ def _drop_oldest(mapping: dict, limit: int) -> None:
         del mapping[next(iter(mapping))]
 
 
+class _CursorTodo(NamedTuple):
+    ident: str | None
+    text: str | None
+    status: str | None
+    default_pending: bool
+
+
+class _CursorPlanChange(NamedTuple):
+    todos: list[_CursorTodo] | None
+    merge: bool
+
+
+class _CursorPlanUpdate(NamedTuple):
+    started: _CursorPlanChange
+    completed: _CursorPlanChange | None
+
+
 class LiveRun:
     """The agent's plan, current and last finished task, and sub-agents.
 
@@ -828,6 +845,8 @@ class LiveRun:
         self._creating: dict[str, dict] = {}  # a TaskCreate call -> its item, until its id comes back
         self._agy_boundaries: dict[str, tuple[str | None, str | None]] = {}
         self._collab_states: dict[str, tuple[bool, dict[str, str]]] = {}
+        self._cursor_base: tuple[list[dict], str | None] = ([], None)
+        self._cursor_updates: dict[str, _CursorPlanUpdate] = {}
 
     # -- Claude Code --
 
@@ -960,22 +979,75 @@ class LiveRun:
         agent["status"] = "running"
         agent["finished_at"] = None
 
-    def cursor_todos(self, todos: object, *, merge: bool = False) -> None:
+    @staticmethod
+    def _parse_cursor_todos(todos: object, *, merge: bool) -> _CursorPlanChange:
         if not isinstance(todos, list):
-            return
-        items = self.plan.copy() if merge else []
+            return _CursorPlanChange(None, merge)
+        entries = []
         for todo in todos[:MAX_TRACKED]:
             if not isinstance(todo, dict):
                 continue
-            ident = _str(todo.get("id"))
-            index = next((i for i, item in enumerate(items) if ident and item.get("id") == ident), None)
-            prior = items[index] if index is not None else {}
-            text = _str(todo.get("content")) or prior.get("text")
             raw = todo.get("status")
             if isinstance(raw, str):
                 raw = raw.lower().removeprefix("todo_status_")
             status = _CURSOR_PLAN_STATUS.get(raw) if type(raw) in (str, int) else None
-            status = status or prior.get("status") or ("pending" if raw is None else None)
+            entries.append(_CursorTodo(_str(todo.get("id")), _str(todo.get("content")), status, raw is None))
+        return _CursorPlanChange(entries, merge)
+
+    def cursor_plan_started(self, call_id: str, args: dict) -> None:
+        change = self._parse_cursor_todos(args.get("todos"), merge=args.get("merge") is True)
+        self._cursor_updates[call_id] = _CursorPlanUpdate(change, None)
+        self._cursor_replay()
+
+    def cursor_plan_finished(self, call_id: str, args: dict, todos: object, *, error: bool, first_event: bool) -> None:
+        update = self._cursor_updates.get(call_id)
+        if update is None and not first_event:
+            return
+        if error:
+            self._cursor_updates.pop(call_id, None)
+        else:
+            if isinstance(todos, list) and (todos or not isinstance(args.get("todos"), list)):
+                change = self._parse_cursor_todos(todos, merge=False)
+            elif isinstance(args.get("todos"), list):
+                change = self._parse_cursor_todos(args["todos"], merge=args.get("merge") is True)
+            else:
+                change = update.started if update is not None else _CursorPlanChange(None, False)
+            self._cursor_updates[call_id] = _CursorPlanUpdate(update.started if update is not None else change, change)
+        self._cursor_replay()
+
+    def _cursor_replay(self) -> None:
+        while len(self._cursor_updates) > MAX_TRACKED:
+            oldest_pending = next(key for key, update in self._cursor_updates.items() if update.completed is None)
+            del self._cursor_updates[oldest_pending]
+        if self._cursor_updates:
+            latest = next(reversed(self._cursor_updates))
+            update = self._cursor_updates[latest]
+            if update.completed is not None:
+                self._cursor_updates[latest] = _CursorPlanUpdate(update.completed, update.completed)
+        newest_accepted_call = next((key for key in reversed(self._cursor_updates)
+                                     if self._cursor_updates[key].completed is not None), None)
+        self.plan, self.last_done = self._cursor_base
+        while self._cursor_updates:
+            first = next(iter(self._cursor_updates))
+            update = self._cursor_updates[first]
+            may_become_authoritative = first == newest_accepted_call and update.started != update.completed
+            if update.completed is None or may_become_authoritative:
+                break
+            self._cursor_apply(update.started)
+            del self._cursor_updates[first]
+        self._cursor_base = self.plan, self.last_done
+        for update in self._cursor_updates.values():
+            self._cursor_apply(update.started)
+
+    def _cursor_apply(self, update: _CursorPlanChange) -> None:
+        if update.todos is None:
+            return
+        items = self.plan.copy() if update.merge else []
+        for ident, text, status, default_pending in update.todos:
+            index = next((i for i, item in enumerate(items) if ident and item.get("id") == ident), None)
+            prior = items[index] if index is not None else {}
+            text = text or prior.get("text")
+            status = status or prior.get("status") or ("pending" if default_pending else None)
             if status == "cancelled":
                 if index is not None:
                     del items[index]
@@ -1045,20 +1117,31 @@ class LiveRun:
         raw_states = item.get("agents_states")
         states = dict(itertools.islice(raw_states.items(), MAX_TRACKED)) if isinstance(raw_states, dict) else {}
         receivers = item.get("receiver_thread_ids")
-        if item.get("tool") == "spawn_agent" and item.get("status") != "failed" and isinstance(receivers, list):
+        tool = item.get("tool")
+        closing = tool == "close_agent"
+        closed = closing and done and item.get("status") == "completed" and not item.get("error")
+        spawning = tool == "spawn_agent" and item.get("status") != "failed"
+        if isinstance(receivers, list) and (spawning or closed):
             for receiver in receivers[:MAX_TRACKED]:
                 if isinstance(receiver, str):
-                    states.setdefault(receiver, {"status": "running"})
+                    if closed and not isinstance(states.get(receiver), dict):
+                        states[receiver] = {}
+                    elif spawning:
+                        states.setdefault(receiver, {"status": "running"})
         for receiver, state in itertools.islice(states.items(), MAX_TRACKED):
             if not isinstance(receiver, str) or not isinstance(state, dict):
                 continue
             raw = state.get("status")
             status = _CODEX_AGENT_STATUS.get(raw) if isinstance(raw, str) else None
+            agent = self.subagents.get(receiver)
+            if closed and status in (None, "running"):
+                status = agent["status"] if agent is not None and agent["status"] != "running" else "finished"
+            if closing and status == "running" and agent is not None and agent["status"] != "running":
+                continue
             if status is None or seen.get(receiver) == status:
                 continue
             seen[receiver] = status
             _drop_oldest(seen, MAX_TRACKED)
-            agent = self.subagents.get(receiver)
             if agent is None:
                 agent = {"kind": "general-purpose", "description": "", "status": "running",
                          "started_at": now, "finished_at": None, "background": True}
@@ -2302,7 +2385,6 @@ class Summary:
         self.steps: deque[dict] = deque(maxlen=RECENT_STEPS)
         self._open: dict[str, tuple[dict, str | None]] = {}
         self._seen_items: set[str] = set()
-        self._latest_cursor_plan: str | None = None
         self._messages: dict[str, tuple[int, int, int]] = {}
         self._step_usage: dict[str, tuple[int, int, int]] = {}
         self._totals = False
@@ -2541,9 +2623,8 @@ class Summary:
             return
         if first_plan_event:
             self._seen_items.add(call_id)
-            self._latest_cursor_plan = call_id
             if self.live is not None and subtype == "started":
-                self.live.cursor_todos(args.get("todos"), merge=args.get("merge") is True)
+                self.live.cursor_plan_started(call_id, args)
         if subtype == "started" or first_plan_event:
             lower = tool_key.lower()
             if "shell" in lower or "terminal" in lower or "bash" in lower:
@@ -2577,13 +2658,10 @@ class Summary:
                     output = _text_of(success.get("stdout") or success.get("content") or "")
                 elif isinstance(result.get("error"), dict):
                     output = _text_of(result["error"].get("message") or "")
-            if plan_call and call_id == self._latest_cursor_plan and not error and self.live is not None:
+            if plan_call and self.live is not None:
                 success = result.get("success") if isinstance(result, dict) else None
                 todos = success.get("todos") if isinstance(success, dict) else None
-                if isinstance(todos, list) and (todos or not isinstance(args.get("todos"), list)):
-                    self.live.cursor_todos(todos)
-                elif isinstance(args.get("todos"), list):
-                    self.live.cursor_todos(args["todos"], merge=args.get("merge") is True)
+                self.live.cursor_plan_finished(call_id, args, todos, error=error, first_event=first_plan_event)
             self._finished(call_id, error, output)
 
     @staticmethod
