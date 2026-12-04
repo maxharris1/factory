@@ -1280,6 +1280,7 @@ class LivePollSource:
         self._linear_branches: dict[str, str] = {}
         self._linear_branch_pulls: dict[str, str | None] = {}
         self._closed_reads: set[tuple[str, str]] = set()
+        self._closed_probe_failed: set[str] = set()
         self._backoffs: dict[Account, float] = {}
         self._rate_windows: dict[Account, RateWindow] = {}
         self._gh_cache_lock = threading.Lock()
@@ -1457,6 +1458,7 @@ class LivePollSource:
     def begin_cycle(self) -> None:
         self._factory_cache.clear()
         self._ticket_cache.clear()
+        self._closed_probe_failed.clear()
         self._linear_issue_cache.clear()
         self._linear_branches.clear()
         self._linear_due = self._cycles_until_linear <= 0
@@ -2088,6 +2090,7 @@ class LivePollSource:
         wanted: dict[str, dict[str, list[str]]] = {}
         lookups: dict[str, int] = {}
         closed: set[tuple[str, str]] = set()
+        failed: set[str] = set()
         for ref in refs:
             repo = ref.repo.lower()
             project = projects.get(repo)
@@ -2102,12 +2105,16 @@ class LivePollSource:
                 and lookups.get(repo, 0) < BRANCH_LOOKUPS_PER_REPO
             ):
                 lookups[repo] = lookups.get(repo, 0) + 1
-                if self._branch_pull_closed(project.repo, ref.ticket_id):
+                observed = self._branch_pull_closed(project.repo, ref.ticket_id)
+                if observed is None:
+                    failed.add(repo)
+                elif observed:
                     closed.add((repo, ref.ticket_id))
         for repo, numbers in wanted.items():
             try:
                 states = self.github.pull_states(projects[repo].repo, list(numbers))
             except Exception:
+                failed.add(repo)
                 self._defer(f"GitHub closed probe failed for {projects[repo].repo}")
                 continue
             for number, state in states.items():
@@ -2116,6 +2123,7 @@ class LivePollSource:
                         self._closed_reads.discard((repo, ticket_id))
                     elif state in ("CLOSED", "MERGED"):
                         closed.add((repo, ticket_id))
+        self._closed_probe_failed = failed
         return frozenset(closed)
 
     def _probe_number(self, repo: str, ref: TicketRef) -> str | None:
@@ -2127,12 +2135,12 @@ class LivePollSource:
             or self._linear_branch_pulls.get(ref.ticket_id)
         )
 
-    def _branch_pull_closed(self, repo: str, identifier: str) -> bool:
+    def _branch_pull_closed(self, repo: str, identifier: str) -> bool | None:
         try:
             pull = self._branch_pull(repo, self._linear_branches[identifier], fresh=True)
         except Exception:
             self._defer(f"GitHub branch lookup failed for {repo}")
-            return False
+            return None
         self._linear_branch_pulls[identifier] = None if pull is None else str(pull["number"])
         if pull is not None and pull.get("state") == "open":
             self._closed_reads.discard((repo.lower(), identifier))
@@ -3006,11 +3014,20 @@ class LivePollSource:
         if recorded is not None:
             factory = replace(factory, base_branch=recorded)
         cache_key = ("github", project.repo.lower(), number)
-        cached = None if fresh or uncached else self._ticket_cache.get(cache_key)
+        probe_failed = project.repo.lower() in self._closed_probe_failed
+        cached = (
+            None
+            if fresh or uncached or probe_failed
+            else self._ticket_cache.get(cache_key)
+        )
         if cached is not None:
             return cached
         read_at = self.clock()
-        last = None if fresh or uncached else self._last_reads.get((project.repo.lower(), number))
+        last = (
+            None
+            if fresh or uncached or probe_failed
+            else self._last_reads.get((project.repo.lower(), number))
+        )
         if (
             not reusable(last, probed, read_at)
             or bool(last.hold_inputs) != factory.configured_hold_applies
@@ -3021,7 +3038,9 @@ class LivePollSource:
             # gh's --cache could serve a body older than the probe, which
             # would then be stored under the probe's fingerprint.
             pull = self._github_pull(
-                project.repo, number, fresh=fresh or uncached or probed is not None
+                project.repo,
+                number,
+                fresh=fresh or uncached or probe_failed or probed is not None,
             )
         else:
             pull = last.pull
@@ -3378,7 +3397,12 @@ class LivePollSource:
         if not isinstance(identifier, str) or not identifier:
             raise PollSourceError("Linear issue has no identifier")
         cache_key = ("linear", project.repo.lower(), identifier)
-        cached = None if fresh or uncached else self._ticket_cache.get(cache_key)
+        probe_failed = project.repo.lower() in self._closed_probe_failed
+        cached = (
+            None
+            if fresh or uncached or probe_failed
+            else self._ticket_cache.get(cache_key)
+        )
         if cached is not None:
             if cached.merged and tracked:
                 self._linear_merged(project, identifier, allow_merged, cached)
@@ -3413,7 +3437,9 @@ class LivePollSource:
         reviews: tuple[PullReview, ...] = ()
         stack = None
         if pr_number is not None:
-            pull = self._github_pull(project.repo, pr_number, fresh=fresh or uncached)
+            pull = self._github_pull(
+                project.repo, pr_number, fresh=fresh or uncached or probe_failed
+            )
             if (stack := self._stack(project.repo, identifier, pull)) is not None:
                 factory = replace(factory, base_branch=stack.branch)
             pull_facts = {**_pull_facts(pull, fresh=fresh), "merged": pull.get("merged") is True}

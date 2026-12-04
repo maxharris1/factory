@@ -47,6 +47,7 @@ from lib.dispatch.helpers import (
     failed_checks,
     mark_ci_restart_closed,
     own_close_at_head,
+    preserve_finished_own_close,
     record_own_close,
 )
 from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
@@ -1465,14 +1466,21 @@ class ReadyMixin:
             phase = ci_restart_phase(connection, ticket, head)
             record = own_close_at_head(connection, ticket)
             same_head = _matching_head(head, ticket.current_head) is not None
-            if phase == "reopened" or (
-                same_head and record is not None and record[0] == "reopened"
-            ):
-                return
-            if phase == "closed" and not ticket.closed:
+        if phase == "reopened" or (
+            same_head and record is not None and record[0] == "reopened"
+        ):
+            with self._connect() as connection:
+                preserve_finished_own_close(
+                    connection, ticket.repo, ticket.ticket_id, self.queue.now()
+                )
+                connection.commit()
+            return
+        if phase == "closed" and self._open_pull_confirmed(ticket, head):
+            with self._connect() as connection:
                 record_own_close(connection, ticket, head, "reopened", self.queue.now())
-                return
-            if phase is None:
+            return
+        if phase != "closed":
+            with self._connect() as connection:
                 record_own_close(connection, ticket, head, "closing", self.queue.now())
         actions = self._review_actions(ticket)
         if phase != "closed":

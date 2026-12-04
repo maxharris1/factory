@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from lib import attention, item_owner, project_rules
-from lib.dispatch.helpers import _matching_head
+from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import ensure_ticket_state_table, ensure_verify_upkeep_tables
@@ -658,6 +658,7 @@ class StateSchema:
                 )
                 """
             )
+            preserve_finished_own_closes(connection, time.time())
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_stale (

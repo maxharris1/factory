@@ -127,12 +127,61 @@ def ci_restart_phase(
     return matched[0][1]
 
 
+def preserve_finished_own_close(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, at: float
+) -> None:
+    row = connection.execute(
+        """
+        SELECT own_close_head, own_close_step, own_close_at FROM ticket_state
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (repo.lower(), ticket_id),
+    ).fetchone()
+    if row is None or row[0] is None or row[1] != "reopened":
+        return
+    head = str(row[0])
+    when = float(row[2]) if row[2] is not None else at
+    matched = _ci_restart_matches(connection, repo, ticket_id, head)
+    if any(phase == "reopened" for _, phase in matched):
+        return
+    if not matched:
+        connection.execute(
+            """
+            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at)
+            VALUES (?, ?, ?, 'reopened', ?)
+            """,
+            (repo.lower(), ticket_id, head, when),
+        )
+        return
+    for stored, _phase in matched:
+        connection.execute(
+            """
+            UPDATE ci_head_restart SET phase = 'reopened', at = ?
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND phase != 'reopened'
+            """,
+            (when, repo.lower(), ticket_id, stored),
+        )
+
+
+def preserve_finished_own_closes(connection: sqlite3.Connection, at: float) -> None:
+    rows = connection.execute(
+        """
+        SELECT repo, ticket_id FROM ticket_state
+        WHERE own_close_step = 'reopened' AND own_close_head IS NOT NULL
+        """
+    ).fetchall()
+    for row in rows:
+        preserve_finished_own_close(connection, str(row[0]), str(row[1]), at)
+
+
 def record_own_close(
     connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float
 ) -> None:
     repo = ticket.repo.lower()
+    preserve_finished_own_close(connection, repo, ticket.ticket_id, at)
     matched = _ci_restart_matches(connection, repo, ticket.ticket_id, head)
     if any(phase == "reopened" for _, phase in matched):
+        connection.commit()
         return
     exists = connection.execute(
         "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ?",
