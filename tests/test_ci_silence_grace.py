@@ -695,6 +695,20 @@ def test_a_replacement_pull_restarts_a_head_at_most_once(tmp_path: Path) -> None
     assert [event for event in events if event[1] == "43"] == []
     assert events == [("close", "42"), ("reopen", "42")]
 
+    second = BoardActions(board)
+    board.dispatcher = Dispatcher(
+        board.queue.path,
+        board.queue,
+        trusted_logins=board.dispatcher.trusted_logins,
+        review_actions=second,
+        grok_delivery=board.grok,
+    )
+    board.now[0] += 60
+    board.poll()
+
+    assert second.pull_events == []
+    assert events == [("close", "42"), ("reopen", "42")]
+
 
 def test_a_superseded_closing_claim_releases_the_feeder_hold(tmp_path: Path) -> None:
     board, pr, shown = linear_ready(tmp_path)
