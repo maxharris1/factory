@@ -10,13 +10,14 @@ CSS = read_asset("css/routing.css")
 SCRIPT = read_asset("js/routing.js")
 
 TITLE = "Role routing"
-SOURCE_WORDS = {"roles": "roles", "budget_overrides": "budget override", "inherit": "inherit", "unset": "not set"}
+SOURCE_WORDS = {"roles": "roles", "budget_overrides": "budget override", "overlay": "saved pool",
+                "inherit": "inherit", "unset": "not set"}
 NOTE = ("The first eligible candidate in each list runs. A roles effort above the budget's ceiling is cut to it; "
         "a budget override runs as written. Each runs line is the model and effort a new job gets once the bot's "
         "waiter-<bot>.yml argv is applied; CLI default means the harness picks. A repository line is a project "
         "whose factory.md routing slots, budget or builder change what its job runs, as the poller last read it.")
 REPO_WORDS = {"factory-override": "factory.md routing.slots", "factory-fallback": "factory.md fallback",
-              "routing.yml": "routing.yml"}
+              "routing.yml": "routing.yml", "overlay": "saved pool"}
 UNROUTED = ("A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
             "waiter's own values: ")
 
@@ -99,10 +100,10 @@ def _dispatched(row: dict) -> str:
     return pool + plans + "".join(_repo(entry) for entry in row.get("repos", []))
 
 
-def _qa(row: dict) -> str:
+def _qa(row: dict, unapplied: str) -> str:
     if not row["runners"]:
         return _span("muted", "no repository's factory.md names a qa runner")
-    return "".join(_runs(runner, ["routing.yml not applied"], f"{runner['repo']} · {runner['runner']}: ")
+    return "".join(_runs(runner, [unapplied], f"{runner['repo']} · {runner['runner']}: ")
                    for runner in row["runners"])
 
 
@@ -112,9 +113,10 @@ def _launched(row: dict) -> str:
     pool = _pool([f"<li>{_head(cand)}</li>" for cand in row["candidates"]])
     if row["launch"] is None:
         return pool + _span("muted", "no factory launcher")
+    unapplied = "saved pool not applied" if row["source"] == "overlay" else "routing.yml not applied"
     if "runners" in row:
-        return pool + _qa(row)
-    return pool + _runs(row["runs"], ["routing.yml not applied"])
+        return pool + _qa(row, unapplied)
+    return pool + _runs(row["runs"], [unapplied])
 
 
 def _role_row(row: dict) -> str:

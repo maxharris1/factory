@@ -511,7 +511,7 @@ def _candidate(rank: int, cand: Candidate, effort: str | None) -> dict:
 @dataclass(frozen=True)
 class RoutedPool:
     efforts_run: tuple[tuple[Candidate, str | None], ...]
-    source: SlotSource
+    source: SlotSource | Literal["overlay"]
     budget: str
 
 
@@ -519,12 +519,14 @@ def _routed_pool(config: RoutingConfig, role: str, factory: RepoRouting | None) 
     budget = _effective_budget(config, factory, None)
     pool, source, clamp = _pool(role, config, factory, budget)
     efforts_run = tuple((cand, _clamp_effort(cand.effort, budget) if clamp else cand.effort) for cand in pool)
+    if source == "routing.yml" and _slot_lookup(config.saved_pools, role) is not None:
+        return RoutedPool(efforts_run, "overlay", budget)
     return RoutedPool(efforts_run, source, budget)
 
 
 def _repo_entry(config: RoutingConfig, repo: str, routed: RoutedPool, rank: int, waiters: Waiters) -> dict:
     cand, effort = routed.efforts_run[rank - 1]
-    routed_by = "routing.yml" if routed.source == "routing.yml" else FACTORY_MD
+    routed_by = {"routing.yml": "routing.yml", "overlay": "saved pool"}.get(routed.source, FACTORY_MD)
     waiter = waiters.get(WAITER_BOTS[cand.harness])
     return {"repo": repo, "source": routed.source,
             "budget": routed.budget if routed.source == "routing.yml" and routed.budget != config.budget else None,
@@ -540,7 +542,7 @@ def _repo_lines(config: RoutingConfig, role: str, repos: Repos, waiters: Waiters
             continue
         routed = _routed_pool(config, role, facts)
         rank = _first(routed, _eligible)
-        if rank is None or (routed.source == "routing.yml" and routed.efforts_run == central):
+        if rank is None or (routed.source in ("routing.yml", "overlay") and routed.efforts_run == central):
             continue
         found.append(_repo_entry(config, repo, routed, rank, waiters))
     return found
@@ -564,7 +566,8 @@ def _role_row(config: RoutingConfig, role: str, waiters: Waiters, pinned: Mappin
     if launch == DISPATCHER:
         for cand in candidates:
             waiter = waiters.get(WAITER_BOTS[cand["harness"]])
-            cand["effective"] = _effective(cand["harness"], cand["model"], cand["effort"], waiter)
+            cand["effective"] = _effective(cand["harness"], cand["model"], cand["effort"], waiter,
+                                           "saved pool" if source == "overlay" else "routing.yml")
         if role not in PICKED_FOR:
             row["repos"] = _repo_lines(config, role, repos, waiters)
     elif launch == ORCHESTRATOR_WAITER:
@@ -643,7 +646,10 @@ def _review_outside_builders(config: RoutingConfig, row: dict, repos: Repos, wai
     row["repos"], row["unreviewed"] = _repo_picks(config, "review", repos, waiters, _picked("review", reviews, central))
 
 
-def role_matrix(path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None, repos: Repos | None = None) -> dict:
+def role_matrix(
+    path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None, repos: Repos | None = None,
+    *, apply_pools: Callable[[RoutingConfig], RoutingConfig] | None = None,
+) -> dict:
     """Each role's candidates, and what a new job in it runs given the launcher that starts it (`LAUNCHERS`).
 
     `waiters` maps a bot (`WAITER_ORDER`) to its waiter argv, or None when the waiter config is missing or
@@ -660,6 +666,8 @@ def role_matrix(path: Path = ROOT / ROUTING_PATH, waiters: Waiters | None = None
     if config is None:
         errors = [f.message for f in findings if f.severity == "error"]
         return {"state": "invalid", "errors": errors, "roles": [], "waiters": status}
+    if apply_pools is not None:
+        config = apply_pools(config)
     rows = {role: _role_row(config, role, known, pinned, repos or {}) for role in ROLE_SLOTS}
     for slot in PLAN_ROLES:
         _plan_on_builders(config, rows[slot], repos or {}, known)

@@ -2327,6 +2327,31 @@ def test_routed_project_feeds_on_live_build_pool_when_static_claude_is_paused(
     assert rows(tmp_path / "orch.db")["1"]["state"] == "fed"
 
 
+def test_routed_project_feeds_a_typed_build_on_a_seat_added_by_the_saved_pool(tmp_path: Path) -> None:
+    from lib import routing_settings
+    from lib.role_router import central_routing
+
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=ROUTED_MD)
+    feeder.machines = _multi_harness_machines(tmp_path, paused_harnesses=("codex", "claude", "gemini"))
+    outcome = routing_settings.change(
+        tmp_path / "orch.db", central_routing(), request_id="cursor-build", actor="max", approver="max",
+        action="save", expect=None, now=10_000, value={
+            "shares": {"cursor": {"build": 100, "difficulty": "any"},
+                       "codex": {"build": 0, "review": 100, "difficulty": "any"}},
+            "pools": {"build": [{"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
+                                {"harness": "codex", "model": "gpt-build", "effort": "high"}]},
+        },
+    )
+    assert outcome.result == "applied", outcome
+    github.issues["owner/app"] = [issue(1, body="Type: bug-fix")]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    assert len(report.fed) == 1
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "fed"
+
+
 def test_routed_project_waits_for_capacity_only_when_all_active_build_harnesses_lack_room(
     tmp_path: Path,
 ) -> None:

@@ -1001,6 +1001,7 @@ def collect_snapshot(
         rules = read_project_rules(connection)  # issue #152
         holds = read_project_holds(connection)
         repo_routing = read_project_routing(connection)
+        saved_mix = routing_settings.live_override(connection)
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
@@ -1146,7 +1147,8 @@ def collect_snapshot(
         "rules": rules_and_limits(chart),
         "usage": usage,
         "accounts": accounts,
-        "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing),
+        "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing,
+                               apply_pools=saved_mix.apply_pools if saved_mix is not None else None),
         "routing_editor": routing_editor,
         "intake": {
             "paused": pause is not None,

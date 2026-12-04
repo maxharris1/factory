@@ -2844,8 +2844,7 @@ class Feeder:
         if central is None:
             return None, None
         with self.queue.connect() as connection:
-            table = routing_settings.live_table(connection, central)
-        return central, table
+            return routing_settings.live_routing(connection, central)
 
     def _candidate_build_harnesses(
         self,
