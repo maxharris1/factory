@@ -51,6 +51,10 @@ VIEW_HARNESS = POLL_HARNESS.replace(
     "const stored = {};\n"
     "if (seeded && seeded[1] !== null) stored['mc-tickets-view'] = seeded[1];\n"
     "const saves = [];\n"
+    "Node.prototype.blur = function () { if (document.activeElement === this) document.activeElement = null; };\n"
+    "const search = ids['mc-tk-search'];\n"
+    "if (search) search.value = '';\n"
+    "let previousPanes = [];\n"
     "const broken = !!seeded && seeded[1] === '!throw';\n"
     "global.localStorage = {\n"
     "  getItem: k => { if (broken) throw new Error('denied'); return k in stored ? stored[k] : null; },\n"
@@ -60,8 +64,12 @@ VIEW_HARNESS = POLL_HARNESS.replace(
     "    } else if (kind === 'poll') {",
     "    } else if (kind === 'view') {\n"
     "      const views = ids['mc-tk-views'];\n"
+    "      const panes = ids['mc-tk-body'].children;\n"
     "      steps.push({view: ids['mc-tk-body'].attrs['data-view'], fetches, saves: saves.slice(),\n"
-    "        pressed: views.children.map(b => [b.attrs['data-tk-view'], b.attrs['aria-pressed']])});\n"
+    "        pressed: views.children.map(b => [b.attrs['data-tk-view'], b.attrs['aria-pressed']]),\n"
+    "        searchValue: search && search.value,\n"
+    "        samePanes: panes.length === previousPanes.length && panes.every((p, i) => p === previousPanes[i])});\n"
+    "      previousPanes = panes.slice();\n"
     "    } else if (kind === 'poll') {",
 )
 
@@ -1013,6 +1021,65 @@ def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_p
     )
     assert [step["focused"] for step in out["steps"] if "focused" in step] == [["div", "mc-tk-search"]]
     assert out["html"]["mc-tk-body"] == _panel_body(render_page(counted, "tickets.html"))
+
+
+@needs_node
+@pytest.mark.parametrize("view", ["board", "table"])
+def test_escape_clears_ticket_search_without_changing_view_or_focus(tmp_path: Path, counted: dict, view: str) -> None:
+    everyone = sorted(
+        tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
+    )
+    out = run_harness(
+        tmp_path, VIEW_HARNESS, render_static_assets(counted)["app.js"], counted, "tickets",
+        ["mc-tk-views", "mc-tk-search", "mc-tk-body"],
+        [["store", view], ["view", None], ["snap", ["mc-tk-body"]],
+         ["focus", ["id", "mc-tk-search"]], ["type", "cleffy#12"],
+         ["keyon", "Enter"], ["key", "Escape"], ["view", None], ["snap", ["mc-tk-body"]],
+         ["keyon", "Escape"], ["view", None], ["focused", "id"]],
+    )
+    start, filtered, cleared = _views(out)
+    assert filtered["searchValue"] == "cleffy#12"
+    assert cleared["searchValue"] == ""
+    initial_body, filtered_body = [step["snap"]["mc-tk-body"] for step in out["steps"] if "snap" in step]
+    restored_body = out["html"]["mc-tk-body"]
+    for attr in ("data-card", "data-row"):
+        assert sorted(re.findall(rf'{attr}="([^"]*)"', initial_body)) == everyone
+        assert re.findall(rf'{attr}="([^"]*)"', filtered_body) == [TITLED]
+        assert sorted(re.findall(rf'{attr}="([^"]*)"', restored_body)) == everyone
+    for state in (start, filtered, cleared):
+        assert state["view"] == view
+        assert dict(state["pressed"]) == {"board": str(view == "board").lower(), "table": str(view == "table").lower()}
+        assert state["fetches"] == start["fetches"]
+        assert state["saves"] == []
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [["div", "mc-tk-search"]]
+    assert [step["prevented"] for step in out["steps"] if "keyon" in step or "key" in step] == [False, False, True]
+
+
+@needs_node
+@pytest.mark.parametrize("query", ["", "  "])
+def test_escape_blurs_empty_ticket_search_without_redrawing(tmp_path: Path, counted: dict, query: str) -> None:
+    actions = [["focus", ["id", "mc-tk-search"]], ["snap", ["mc-tk-body"]]]
+    if query:
+        actions += [["type", query], ["view", None], ["snap", ["mc-tk-body"]],
+                    ["keyon", "Escape"], ["focused", "id"], ["snap", ["mc-tk-body"]]]
+    actions += [["view", None], ["keyon", "Escape"], ["view", None], ["focused", "id"]]
+    out = run_harness(
+        tmp_path, VIEW_HARNESS, render_static_assets(counted)["app.js"], counted, "tickets",
+        ["mc-tk-views", "mc-tk-search", "mc-tk-body"], actions,
+    )
+    views = _views(out)
+    assert [state["searchValue"] for state in views] == ([query] if query else []) + ["", ""]
+    assert views[-1]["samePanes"]
+    assert views[-1]["fetches"] == views[0]["fetches"]
+    assert all(state["view"] == "board" and state["pressed"] == [["board", "true"], ["table", "false"]]
+               for state in views)
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == (
+        [["div", "mc-tk-search"]] if query else []
+    ) + ["BODY"]
+    assert all(step["prevented"] for step in out["steps"] if "keyon" in step)
+    expected_body = _panel_body(render_page(counted, "tickets.html"))
+    assert all(step["snap"]["mc-tk-body"] == expected_body for step in out["steps"] if "snap" in step)
+    assert out["html"]["mc-tk-body"] == expected_body
 
 
 HELD_HARNESS = POLL_HARNESS.replace(

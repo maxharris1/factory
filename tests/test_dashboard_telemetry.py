@@ -705,7 +705,7 @@ def test_no_cost_note_counts_per_harness(tmp_path: Path, render: str) -> None:
 # Max, on the round-9 REVISE: "Hide those fields in the job modal instead". A
 # step keeps a fixed label; no command line, argument, pattern, path, query or
 # error message is stored, so no quoting of a secret can be read back from it.
-DIGITLESS_PROOF = "walrusHarborQuietLanternMeadow-Copper_Fjord"  # a valid mint() shape
+DIGITLESS_PROOF = "walrusHarborIvoryLanternMeadow-Copper_Fjord"  # a valid mint() shape
 LONG_SECRET = "walrusharbor" * 200
 ESC_SECRET = "walrus\x1bharbor-pin"
 

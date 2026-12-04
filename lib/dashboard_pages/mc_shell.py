@@ -14,7 +14,7 @@ from typing import NamedTuple
 from lib import dashboard_accounts
 from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
 from lib.dashboard_pages.common import _e, duration
-from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, waiting_rows
+from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, yours_waiting
 from lib.dashboard_pages.shell import _band, document, px_strip
 from lib.dashboard_pages.story import story_main
 from lib.dashboard_pages.tickets import board
@@ -113,7 +113,7 @@ def pulse_model(snapshot: dict) -> Pulse:
         shipped=sum(card["ago"] is not None and 0 <= card["ago"] <= SHIPPED_WINDOW_SECONDS
                     for card in tickets["shelf"]["tiles"]),
         slowest=_slowest(snapshot, columns),
-        you=len(waiting_rows(snapshot)),
+        you=yours_waiting(snapshot),
         driver=driver_waiting(snapshot),
         down=machine_down(snapshot),
     )

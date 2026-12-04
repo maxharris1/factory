@@ -149,8 +149,29 @@ def waiting_rows(snapshot: dict) -> list[dict]:
     return list(seen.values())
 
 
+def _who(row: dict, fallback: str) -> str:
+    owner = row.get("owner")
+    who = owner.get("who") if isinstance(owner, dict) else None
+    return who if who in ("approver", "driver") else fallback
+
+
+def wait_owner(row: dict) -> str:
+    return _who(row, "approver")
+
+
+def flag_owner(row: dict) -> str:
+    return _who(row, "driver")
+
+
+def yours_waiting(snapshot: dict) -> int:
+    rows = snapshot.get("driver_inbox")
+    flags = rows if isinstance(rows, list) else ()
+    return (sum(wait_owner(row) == "approver" for row in waiting_rows(snapshot))
+            + sum(flag_owner(row) == "approver" for row in flags))
+
+
 def groups(snapshot: dict) -> list[tuple[Kind, list[dict]]]:
-    rows = waiting_rows(snapshot)
+    rows = [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
 
     def longest_first(row: dict) -> tuple[bool, float, str]:
         age = row.get("state_age_seconds")
@@ -183,7 +204,9 @@ def driver_waiting(snapshot: dict) -> int | None:
     rows = snapshot.get("driver_inbox")
     if not isinstance(rows, list):
         return None
-    return len(rows) + ((snapshot.get("attention") or {}).get("driver") or {}).get("more", 0)
+    more = ((snapshot.get("attention") or {}).get("driver") or {}).get("more", 0)
+    return (sum(wait_owner(row) == "driver" for row in waiting_rows(snapshot))
+            + sum(flag_owner(row) == "driver" for row in rows) + more)
 
 
 def machine_down(snapshot: dict) -> int | None:
@@ -211,7 +234,7 @@ class Owner(NamedTuple):
 
 
 def owners(snapshot: dict) -> list[Owner]:
-    you = len(waiting_rows(snapshot))
+    you = yours_waiting(snapshot)
     down = machine_down(snapshot)
     machine = {None: "its state is unknown →", 0: "nothing is down →"}.get(down, "out of reach: fix it there →")
     return [
@@ -237,7 +260,13 @@ def _owner(owner: Owner) -> str:
 
 def inbox_main(snapshot: dict) -> str:
     found = groups(snapshot)
-    body = "".join(_group(kind, rows) for kind, rows in found) or '<p class="empty">Nothing is waiting on you.</p>'
+    flags = snapshot.get("driver_inbox")
+    empty = (
+        "No decision is waiting on you."
+        if isinstance(flags, list) and any(flag_owner(row) == "approver" for row in flags)
+        else "Nothing is waiting on you."
+    )
+    body = "".join(_group(kind, rows) for kind, rows in found) or f'<p class="empty">{empty}</p>'
     return (
         '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
         'by who has to act. Pick one to see exactly what is asked.</span></div>'
