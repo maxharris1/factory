@@ -2327,7 +2327,12 @@ def test_routed_project_feeds_on_live_build_pool_when_static_claude_is_paused(
     assert rows(tmp_path / "orch.db")["1"]["state"] == "fed"
 
 
-def test_routed_project_feeds_a_typed_build_on_a_seat_added_by_the_saved_pool(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shares", [
+    None,
+    {"cursor": {"build": 100, "difficulty": "any"},
+     "codex": {"build": 0, "review": 100, "difficulty": "any"}},
+])
+def test_routed_project_feeds_a_typed_build_on_a_seat_added_by_the_saved_pool(tmp_path: Path, shares) -> None:
     from lib import routing_settings
     from lib.role_router import central_routing
 
@@ -2336,8 +2341,7 @@ def test_routed_project_feeds_a_typed_build_on_a_seat_added_by_the_saved_pool(tm
     outcome = routing_settings.change(
         tmp_path / "orch.db", central_routing(), request_id="cursor-build", actor="max", approver="max",
         action="save", expect=None, now=10_000, value={
-            "shares": {"cursor": {"build": 100, "difficulty": "any"},
-                       "codex": {"build": 0, "review": 100, "difficulty": "any"}},
+            "shares": shares,
             "pools": {"build": [{"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
                                 {"harness": "codex", "model": "gpt-build", "effort": "high"}]},
         },

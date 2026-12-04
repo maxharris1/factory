@@ -1970,6 +1970,18 @@ def test_a_sample_survives_serialize_and_parse(roles: tuple[str, ...]) -> None:
     assert parse_sample(json.loads(json.dumps(sample_json(sample)))) == sample
 
 
+def test_a_saved_default_share_draw_replays_default_guard_fallback():
+    sample = _sample("build")
+    inherited = replace(sample.build, harness="claude", picked=False, skipped_reason="low-headroom",
+                        shares_version=3, shares_defaults=True)
+    sample = Sample(build=inherited)
+    stored = sample_json(sample)
+    assert stored["build"]["shares_version"] == 3
+    replay = parse_sample(json.loads(json.dumps(stored)))
+    assert replay == sample
+    assert resolve_slot("build", routing=_DRAW_ROUTING, drawn=replay.build).harness == "claude"
+
+
 def test_a_same_family_review_draw_survives_the_round_trip() -> None:
     sample = _sample("build", "review")
     sample = replace(sample, review=replace(sample.review, picked=False, skipped_reason="same-family"))

@@ -771,7 +771,7 @@ def resolve_slot(
 
     A `drawn` shapes a `routing.yml` pool from its stored fields alone. Its
     `off` harnesses leave the pool. A picked draw moves its harness to the
-    front unless it is currently deprioritized. A draw from a versioned table
+    front unless it is currently deprioritized. A draw from an explicit share table
     skipped by a guard moves its harness to the back, so it stays a last resort.
     A drawn harness skipped as refused, signed out or usage-held moves to the
     back too, versioned or not. `zero_share_harnesses` sit behind healthy
@@ -817,7 +817,9 @@ def resolve_slot(
             if applied.picked and applied.harness not in deprioritized:
                 picked_harness = applied.harness
             elif applied.skipped_reason in _HARD_SKIP_REASONS or (
-                isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS
+                isinstance(applied.shares_version, int)
+                and not applied.shares_defaults
+                and applied.skipped_reason in _GUARD_REASONS
             ):
                 deprioritized = deprioritized | {applied.harness}
         if picked_harness is not None or deprioritized or zero_share:
@@ -948,6 +950,7 @@ class Draw:
     model: str | None = None
     shares_version: Literal["defaults"] | int = "defaults"
     off: frozenset[str] = frozenset()
+    shares_defaults: bool = False
 
 
 def _low_headroom(guards: GuardFacts, shares: HarnessShares) -> bool:
@@ -1030,6 +1033,7 @@ def draw(
         model=next((c.model for c in pool if c.harness == entry.harness), None),
         shares_version="defaults" if table.version is None else table.version,
         off=table.build_off if role == "build" else table.review_off,
+        shares_defaults=table.shares_defaults,
     )
 
 
@@ -1056,6 +1060,11 @@ class ShareTable:
     build_off: frozenset[str] = frozenset()
     review_off: frozenset[str] = frozenset()
     version: int | None = None
+    shares_defaults: bool = False
+
+    @property
+    def has_share_override(self) -> bool:
+        return self.version is not None and not self.shares_defaults
 
 
 def defaults_table(config: RoutingConfig) -> ShareTable:
@@ -1067,7 +1076,7 @@ def defaults_table(config: RoutingConfig) -> ShareTable:
 
 def build_chances(table: ShareTable, ticket: TicketFacts, pool: Collection[str]) -> dict[str, float]:
     entries = table.build
-    if table.version is not None:
+    if table.has_share_override:
         entries = tuple(e for e in entries if e.harness in pool)
         total = sum(e.share for e in entries)
         if total > 0:
@@ -1087,7 +1096,7 @@ def build_chances(table: ShareTable, ticket: TicketFacts, pool: Collection[str])
         leaning = {h: c / leaning_total for h, c in leaning.items()}
         rest = {e.harness: 0.0 for e in spread}
     else:
-        list_order_share = max(0.0, 1 - sum(e.share for e in entries)) if table.version is None else 0.0
+        list_order_share = max(0.0, 1 - sum(e.share for e in entries)) if not table.has_share_override else 0.0
         denominator = sum(e.share for e in spread) + list_order_share
         rest = {e.harness: (1 - leaning_total) * e.share / denominator if denominator > 0 else 0.0 for e in spread}
     return {e.harness: leaning[e.harness] if e.difficulty != "any" else rest[e.harness] for e in entries}
@@ -1144,6 +1153,8 @@ def _draw_json(d: Draw) -> dict:
         "shares_version": d.shares_version,
         "off": sorted(d.off),
     }
+    if d.shares_defaults:
+        entry["shares_defaults"] = True
     if d.hardness is not None:
         h = d.hardness
         entry["hardness"] = {
@@ -1187,6 +1198,7 @@ _DRAW_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
 _ADDED_DRAW_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
     "model": _optional_str,
     "shares_version": lambda v: v == "defaults" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1),
+    "shares_defaults": lambda v: v is True,
     "off": lambda v: isinstance(v, list) and all(isinstance(h, str) and h for h in v),
 })
 _HARDNESS_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
