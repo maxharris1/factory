@@ -680,7 +680,10 @@ def _router_picks(
     named_override = builder_only is not None or reviewer_only is not None
     central = _routing_config(ticket)
     live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
-    if base.routing is None and (named_override or live is None or live.version is None):
+    if base.routing is None and (
+        live is None or live.version is None
+        or (named_override and (central is None or not central.saved_pools))
+    ):
         return None
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
@@ -751,10 +754,15 @@ def _router_picks(
                             skip_already=skip_already,
                             excluded_family=excluded_family,
                         )
+        candidate_config = central
+        if only is not None and central is not None and central.saved_pools:
+            pool, source = slot_pool(role, routing=central, factory=base)
+            if source == "routing.yml" and all(candidate.harness != only for candidate in pool):
+                candidate_config = replace(central, saved_pools={})
         try:
             slot = resolve_slot(
                 role,
-                routing=central,
+                routing=candidate_config,
                 factory=base,
                 built_by=built_by,
                 refused_harnesses=refused,
@@ -1001,8 +1009,6 @@ def _route_go(
 ) -> TrackedTicket | None:
     base = ticket.factory_md or ticket.factory
     named = "builder" in fields or "reviewer" in fields
-    if named:
-        ticket = replace(ticket, routing_snapshot=None)
     if not named and ticket.factory_md is not None and (
         base.routing is not None
         or ticket.router_picks is not None

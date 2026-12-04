@@ -1130,11 +1130,11 @@ class DispatcherBase:
         self, ticket: TrackedTicket, built_by: Candidate | None, *, built_outside: bool = False
     ) -> TrackedTicket:
         try:
+            ticket = self._with_live_routing(ticket)
             if built_by is None and not built_outside:
                 named = self._routed_by_first_go(ticket)
                 if named is not None:
                     return named
-            ticket = self._with_live_routing(ticket)
             if built_by is None and built_outside:
                 base = ticket.factory_md or ticket.factory
                 built_by = Candidate(base.builder_harness, base.builder_model)

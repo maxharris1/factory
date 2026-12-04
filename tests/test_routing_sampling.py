@@ -1731,22 +1731,57 @@ def test_an_outside_ready_with_no_cross_family_reviewer_left_on_goes_stuck(tmp_p
     assert "no eligible candidate for role 'review'" in json.loads(jobs[0]["detail"])["detail"]
 
 
-@pytest.mark.parametrize(("named", "harness"), [("builder", "claude"), ("reviewer", "gemini")])
-def test_a_named_go_reads_no_override_and_takes_no_draw(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_reads: list[object], named: str, harness: str
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize(
+    ("named", "harness", "file_model", "file_effort"),
+    [("builder", "claude", "claude-opus-5-5", "medium"),
+     ("reviewer", "gemini", "gemini-4-neon", "high")],
+)
+def test_a_named_go_honors_the_pin_and_takes_no_draw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_reads: list[object],
+    present: bool, named: str, harness: str, file_model: str, file_effort: str,
 ) -> None:
     draws: list[object] = []
     real = helpers.draw
     monkeypatch.setattr(helpers, "draw", lambda *args, **kwargs: draws.append(args) or real(*args, **kwargs))
     dispatcher, queue = setup(tmp_path)
-    _change(tmp_path, "save", None, _CODEX_BUILDS)
+    mix = _pair_mix(("codex", "gpt-build-sampled", "xhigh"), ("claude", "claude-review-sampled", "high"))
+    role = "build" if named == "builder" else "review"
+    model = f"{harness}-pinned"
+    if present:
+        mix["pools"][role].append({"harness": harness, "model": model, "effort": "xhigh"})
+    _change(tmp_path, "save", None, mix)
 
     dispatcher.process(
         ticket(comment("go-1", _go(f"{named}={harness} "), author="grok-login"), factory_config=ROUTED)
     )
 
-    assert _routing(queue, "build")[named] == harness
-    assert (live_reads, draws) == ([], [])
+    routed = _routing(queue, "build")
+    assert routed[named] == harness
+    assert (routed[f"{named}_model"], routed[f"{named}_effort"]) == (
+        (model, "xhigh") if present else (file_model, file_effort)
+    )
+    assert len(live_reads) == 1 and draws == []
+
+
+def test_a_named_go_uses_the_saved_full_plan_on_the_pinned_builder(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    mix = _pair_mix(("gemini", "gemini-build-sampled", "high"), ("claude", "claude-review-sampled", "high"))
+    mix["pools"]["build"].append({"harness": "codex", "model": "gpt-build-pinned", "effort": "xhigh"})
+    mix["pools"]["plan"] = [{"harness": "codex", "model": "gpt-plan-pinned", "effort": "xhigh"}]
+    _change(tmp_path, "save", None, mix)
+    go = comment("go-1", _go("builder=codex reviewer=claude ", state="planning"), author="grok-login")
+
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+
+    routed = _routing(queue, "plan")
+    assert (routed["builder"], routed["builder_model"], routed["builder_effort"]) == (
+        "codex", "gpt-build-pinned", "xhigh"
+    )
+    assert (routed["planner"], routed["plan_model"], routed["plan_effort"]) == (
+        "codex", "gpt-plan-pinned", "xhigh"
+    )
+    assert "sample" not in routed
 
 
 @pytest.mark.parametrize("reset", [False, True])
