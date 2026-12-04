@@ -268,6 +268,21 @@ def test_served_machine_and_story_assets_match_shell_golden(module: ModuleType, 
     assert sha(fragment) == all_shell_golden()[key(module, attr)]
 
 
+@pytest.mark.parametrize(("asset", "kind"), [("app.css", "css"), ("app.js", "script")])
+def test_served_app_contains_pinned_mc_page_assets(asset: str, kind: str) -> None:
+    served = page.render_static_assets({})[asset]
+    golden = all_shell_golden()
+    for mc_page in mc_shell.MC_PAGES:
+        fragment = getattr(mc_page, kind)
+        if not fragment:
+            continue
+        assert served.count(fragment) == 1, mc_page.name
+        start = served.index(fragment)
+        part_key = mc_page_key(mc_page, kind)
+        assert sha(served[start:start + len(fragment)]) == golden[part_key], part_key
+
+
+
 def test_every_page_has_one_golden_file() -> None:
     assert set(PAGE_FILES) == set(page.LIVE_PAGES)
     assert len(set(PAGE_FILES.values())) == len(PAGE_FILES)

@@ -119,3 +119,17 @@
 .mc-a-score-row>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:12px}
 .mc-a-score-row dd{text-align:right}
 }
+.mc-a-add{display:flex;flex-direction:column;gap:8px;margin-top:4px;padding:12px 14px;border-top:1px solid var(--line);background:var(--bg);box-shadow:var(--elev);min-width:0;overflow-wrap:anywhere}
+.mc-a-add>b{font-size:15px;color:var(--text)}
+.mc-a-add-fields,.mc-a-add-devices{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;min-width:0;font:12px/1.5 var(--mono);color:var(--text-2)}
+.mc-a-add-fields label,.mc-a-add-devices label{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%}
+.mc-a-add-fields input,.mc-a-add-fields select{min-width:0;max-width:100%;padding:5px 8px;border:1px solid var(--line-hi);background:var(--field);font:12px/1.4 var(--mono);color:var(--text)}
+.mc-a-add-fields input[data-field=id]{width:130px}
+.mc-a-add-fields input[data-field=max_jobs]{width:74px}
+.mc-a-add-fields input:disabled,.mc-a-add-fields select:disabled{opacity:.65;cursor:not-allowed}
+.mc-a-add-devices input{flex:none;accent-color:var(--ok)}
+.mc-a-add-fields button:not(:disabled){border-color:var(--ok);color:var(--ok)}
+.mc-a-add .mc-m-out{min-width:0;overflow-wrap:anywhere}
+.mc-a-add .mc-m-out:empty{display:none}
+.mc-a-add p{margin:0;font:13px/1.5 var(--sans);color:var(--text-2)}
+.mc-a-add p.muted{color:var(--muted)}
