@@ -25,6 +25,7 @@ from lib.dispatch.helpers import (
     _comment_order,
     _detail_round,
     _detail_routing,
+    _disabled_harnesses,
     _fallback_deprioritized,
     _family_errors,
     _is_planner_only_picks,
@@ -36,10 +37,10 @@ from lib.dispatch.helpers import (
     _route_picks,
     _review_pick,
     _router_picks,
+    _routing_config,
     _zero_shares,
     plan_mode_of,
     plan_slot_for,
-    _routing_config,
     trusted_bots,
 )
 from lib.dispatch.detail import _routing_payload
@@ -568,7 +569,7 @@ class DispatcherBase:
                 ticket = self._with_live_routing(ticket)
                 live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
                 override_active = live is not None and live.version is not None
-                build_off = live.build_off if override_active else frozenset()
+                build_off = _disabled_harnesses(live, "build")
                 old_builder = actual_built_by.harness
                 unavailable = old_builder in self.refused_harnesses or old_builder in build_off
                 guarded = False
@@ -593,12 +594,13 @@ class DispatcherBase:
             ticket, row, actual_built_by.harness
         )
         built_by = actual_built_by
-        ticket = self._with_live_routing(ticket)
+        if not named_go:
+            ticket = self._with_live_routing(ticket)
         central = _routing_config(ticket)
         live = None if named_go or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
         override_active = live is not None and live.version is not None
-        build_off = live.build_off if override_active else frozenset()
-        review_off = live.review_off if override_active else frozenset()
+        build_off = _disabled_harnesses(live, "build")
+        review_off = _disabled_harnesses(live, "review")
         guards = self._guards(ticket) if override_active else None
 
         builder_unavailable = (
@@ -864,11 +866,12 @@ class DispatcherBase:
         if not mismatched:
             return
         named_go = self._is_named_go_route(ticket)
-        ticket = self._with_live_routing(ticket)
+        if not named_go:
+            ticket = self._with_live_routing(ticket)
         live = None if named_go or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
         override_active = live is not None and live.version is not None
-        build_off = self.refused_harnesses | (live.build_off if override_active else frozenset())
-        review_off = self.refused_harnesses | (live.review_off if override_active else frozenset())
+        build_off = self.refused_harnesses | _disabled_harnesses(live, "build")
+        review_off = self.refused_harnesses | _disabled_harnesses(live, "review")
         if not override_active and not self.refused_harnesses:
             return
         guards = self._guards(ticket) if override_active else None
@@ -1127,11 +1130,11 @@ class DispatcherBase:
         self, ticket: TrackedTicket, built_by: Candidate | None, *, built_outside: bool = False
     ) -> TrackedTicket:
         try:
-            ticket = self._with_live_routing(ticket)
             if built_by is None and not built_outside:
                 named = self._routed_by_first_go(ticket)
                 if named is not None:
                     return named
+            ticket = self._with_live_routing(ticket)
             if built_by is None and built_outside:
                 base = ticket.factory_md or ticket.factory
                 built_by = Candidate(base.builder_harness, base.builder_model)

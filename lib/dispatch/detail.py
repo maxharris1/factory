@@ -870,7 +870,7 @@ class DetailMixin:
                 )
             )
             resolved_mode, ticket, planner_pick = _resolve_plan_routing(
-                self._with_live_routing(ticket), requested_mode, self.refused_harnesses
+                ticket, requested_mode, self.refused_harnesses
             )
             context["plan_mode"] = resolved_mode
         if ticket.factory_md is not None or planner_pick is not None:

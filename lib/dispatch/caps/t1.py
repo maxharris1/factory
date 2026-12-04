@@ -28,8 +28,6 @@ class T1Mixin:
         action = {"planning": "plan", "building": "build"}.get(state)
         if action is not None:
             try:
-                if "builder" in fields or "reviewer" in fields:
-                    ticket = self._with_live_routing(ticket)
                 routed = _route_go(ticket, fields, self.refused_harnesses)
             except RoutingError:
                 return True, "rejected-go-routing"

@@ -1213,6 +1213,25 @@ def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
     assert "review" not in routing["sample"]
 
 
+def test_removing_a_builder_from_the_saved_pool_retargets_its_unclaimed_job(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    first = _pair_mix(("claude", "claude-first", "high"), ("codex", "gpt-first", "high"))
+    version = _change(tmp_path, "save", None, first)
+    go = comment("go-1", _go(), author="grok-login")
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    original = _routing(queue, "build")
+
+    second = _pair_mix(("gemini", "gemini-next", "xhigh"), ("codex", "gpt-next", "medium"))
+    _change(tmp_path, "save", version, second)
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+
+    assert queue.claim("claude") is None
+    updated, _ = _claimed(queue, "gemini", "build", "ready-1")
+    assert (updated["builder_model"], updated["builder_effort"]) == ("gemini-next", "xhigh")
+    assert (updated["reviewer_model"], updated["reviewer_effort"]) == ("gpt-first", "high")
+    assert updated["sample"] == original["sample"]
+
+
 def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(
     tmp_path: Path
 ) -> None:
@@ -1694,26 +1713,21 @@ def test_an_outside_ready_with_no_cross_family_reviewer_left_on_goes_stuck(tmp_p
 
 
 @pytest.mark.parametrize(("named", "harness"), [("builder", "claude"), ("reviewer", "gemini")])
-def test_a_named_go_honors_the_pin_and_takes_no_draw(
+def test_a_named_go_reads_no_override_and_takes_no_draw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_reads: list[object], named: str, harness: str
 ) -> None:
     draws: list[object] = []
     real = helpers.draw
     monkeypatch.setattr(helpers, "draw", lambda *args, **kwargs: draws.append(args) or real(*args, **kwargs))
     dispatcher, queue = setup(tmp_path)
-    mix = _pair_mix(("codex", "gpt-build-sampled", "xhigh"), ("claude", "claude-review-sampled", "high"))
-    role = "build" if named == "builder" else "review"
-    model = f"{harness}-pinned"
-    mix["pools"][role].append({"harness": harness, "model": model, "effort": "high"})
-    _change(tmp_path, "save", None, mix)
+    _change(tmp_path, "save", None, _CODEX_BUILDS)
 
     dispatcher.process(
         ticket(comment("go-1", _go(f"{named}={harness} "), author="grok-login"), factory_config=ROUTED)
     )
 
-    routed = _routing(queue, "build")
-    assert (routed[named], routed[f"{named}_model"], routed[f"{named}_effort"]) == (harness, model, "high")
-    assert len(live_reads) == 1 and draws == []
+    assert _routing(queue, "build")[named] == harness
+    assert (live_reads, draws) == ([], [])
 
 
 @pytest.mark.parametrize("reset", [False, True])

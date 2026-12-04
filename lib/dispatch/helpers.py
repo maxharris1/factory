@@ -41,6 +41,7 @@ from lib.role_router import (
     RoutingConfig,
     RoutingError,
     Sample,
+    ShareTable,
     TicketFacts,
     _skip_reason,
     build_role_for_ticket_type,
@@ -628,6 +629,13 @@ def _resolve_plan_routing(
     return "full", ticket, planner
 
 
+def _disabled_harnesses(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
+    if table is None or table.version is None:
+        return frozenset()
+    entries = table.build if role == "build" else table.review
+    return frozenset(KNOWN_HARNESSES) - {entry.harness for entry in entries}
+
+
 def _zero_shares(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
     if table is None or table.version is None:
         return frozenset()
@@ -683,15 +691,15 @@ def _router_picks(
         if only is not None:
             return None
         pool, source = slot_pool(slot, routing=central, factory=base)
-        if looked_up is None or ticket.routing_snapshot is None or source != "routing.yml":
+        if looked_up is None or live is None or central is None or source != "routing.yml":
             return None
         return draw(
             role,
             facts(),
-            ticket.routing_snapshot[1],
+            live,
             pool,
             looked_up,
-            shares=ticket.routing_snapshot[0].shares,
+            shares=central.shares,
             **builder,
         )
 
@@ -993,6 +1001,8 @@ def _route_go(
 ) -> TrackedTicket | None:
     base = ticket.factory_md or ticket.factory
     named = "builder" in fields or "reviewer" in fields
+    if named:
+        ticket = replace(ticket, routing_snapshot=None)
     if not named and ticket.factory_md is not None and (
         base.routing is not None
         or ticket.router_picks is not None and ticket.router_picks.sample is not None
