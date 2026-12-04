@@ -75,13 +75,21 @@ BUILD_ONLY_FILES = (
 )
 REVIEWER_FULL_FILES = (
     REVIEWER_ROUTER,
-    _pstack("skills/poteto-mode/SKILL.md"),
+    _pstack("skills/principle-prove-it-works/SKILL.md"),
     _pstack("skills/interrogate/SKILL.md"),
     _pstack("skills/blast-radius/SKILL.md"),
 )
 REVIEWER_SCOPED_FILES = (
     REVIEWER_ROUTER,
     _pstack("skills/principle-prove-it-works/SKILL.md"),
+)
+FIX_FILES = (
+    BUILDER_ROUTER,
+    _pstack("skills/tdd/SKILL.md"),
+    _kit("deslop/SKILL.md"),
+    _pstack("skills/principle-prove-it-works/SKILL.md"),
+    _pstack("skills/no-comments/SKILL.md"),
+    *AGENT_FILES,
 )
 
 
@@ -103,9 +111,7 @@ SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
     ("build", None): SkillScope(
         BUILDER_CORE_FILES, with_playbook=True, after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES)
     ),
-    ("fix", None): SkillScope(
-        BUILDER_CORE_FILES, with_playbook=True, after_playbook=(*ACTION_FILES["fix"], *BUILD_ONLY_FILES)
-    ),
+    ("fix", None): SkillScope(FIX_FILES, with_playbook=False, after_playbook=()),
     ("review", "full"): SkillScope(REVIEWER_FULL_FILES, with_playbook=False, after_playbook=()),
     ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
     ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
