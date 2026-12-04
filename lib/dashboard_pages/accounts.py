@@ -45,6 +45,20 @@ ROLE_SLOTS = {
 _HARNESS_CLASSES = ("claude", "codex", "cursor", "gemini", "grok")
 _MAX_EPOCH = 253402300799
 
+ACCOUNTS_CONFIG = {
+    "selfHeal": SELF_HEAL,
+    "note": ACCOUNTS_NOTE,
+    "rules": RULES_COUNT,
+    "scorecardTitle": SCORECARD_TITLE,
+    "signStates": SIGN_STATES,
+    "readOnly": READ_ONLY_TEXT,
+    "accountId": ACCOUNT_ID.pattern,
+    "deviceName": DEVICE_NAME.pattern,
+    "defaultIds": sorted(DEFAULT_ACCOUNT_IDS),
+    "external": EXTERNAL,
+    "harnessClasses": _HARNESS_CLASSES,
+}
+
 ROUTING_CONFIG = {
     "title": "Routing: which model does which job",
     "roles": ROLES,
@@ -128,19 +142,10 @@ ROUTING_CONFIG = {
 
 CSS = read_asset("css/accounts.css")
 SCRIPT = (
-    read_asset("js/accounts.js").replace("__MC_ACCOUNTS__", json.dumps({
-        "selfHeal": SELF_HEAL,
-        "note": ACCOUNTS_NOTE,
-        "rules": RULES_COUNT,
-        "scorecardTitle": SCORECARD_TITLE,
-        "signStates": SIGN_STATES,
-        "readOnly": READ_ONLY_TEXT,
-        "accountId": ACCOUNT_ID.pattern,
-        "deviceName": DEVICE_NAME.pattern,
-        "defaultIds": sorted(DEFAULT_ACCOUNT_IDS),
-        "external": EXTERNAL,
-        "harnessClasses": _HARNESS_CLASSES,
-    }, separators=(",", ":")).replace("<", "\\u003c"))
+    read_asset("js/accounts.js").replace(
+        "__MC_ACCOUNTS__",
+        json.dumps(ACCOUNTS_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
+    )
     + read_asset("js/routing_mix.js").replace(
         "__MC_ROUTING__",
         json.dumps(ROUTING_CONFIG, separators=(",", ":")).replace("<", "\\u003c"),
