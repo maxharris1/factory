@@ -350,7 +350,6 @@ class CommentsMixin:
                     self.clear_attention(ticket.repo, ticket.ticket_id, "edited-comment")
                 self._mark_handled(ticket, comment.id, outcome)
                 if outcome == "resumed-ci-handoff" and deferred:
-                    # Replay the deferred handoff before later comments and unannounced-head work.
                     self._process_comments(ticket, comments, only_ids=deferred)
                     deferred.clear()
 
