@@ -132,6 +132,12 @@ def stored(folder: Path) -> dict[str, Any]:
     return {**result, "mismatches": manifest["mismatches"]}
 
 
+def evidence_status(evidence_dir: str | None, bucket_deleted_at: float | None) -> Literal["pruned", "none", "present"]:
+    if bucket_deleted_at is not None:
+        return "pruned"
+    return "none" if evidence_dir is None else "present"
+
+
 def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Path) -> None:
     connection.execute(
         "UPDATE qa_runs SET evidence_dir = ? WHERE run_id = ? AND evidence_dir IS NULL",

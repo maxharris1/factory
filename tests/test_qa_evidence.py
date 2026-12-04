@@ -78,6 +78,14 @@ def _assert_nothing_stored(root: Path) -> None:
     assert (root / "sentinel.txt").read_text() == "keep me"
 
 
+@pytest.mark.parametrize(
+    ("directory", "deleted_at", "status"),
+    [(None, None, "none"), ("/run", None, "present"), (None, 0, "pruned"), ("/run", 123, "pruned")],
+)
+def test_evidence_status(directory: str | None, deleted_at: float | None, status: str) -> None:
+    assert qa_evidence.evidence_status(directory, deleted_at) == status
+
+
 def test_happy_path_stores_evidence_with_manifest(root: Path) -> None:
     shot = b"\x89PNG fake screenshot"
     raw_log = f"booting\n{SIGNED_LOG_LINE}\n".encode()
