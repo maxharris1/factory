@@ -19,6 +19,11 @@ from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTER
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
 ACCOUNTS_NOTE = "each one belongs on every device that runs its harness"
+ADD_NOTE = ("All devices that run the harness are selected by default. Untick any exceptions. "
+            "Adding an account declares it on these devices; it does not sign in.")
+CHECK_NOTE = ("Check sign-in is today's Run doctor: it asks the harness on each declared device whether the account is signed in "
+              "and on which plan. It changes nothing.")
+UNAVAILABLE_DEVICES = "Some device names are unavailable here. Add those devices in machines.yml."
 SCORECARD_TITLE = "RSI Outcome Scorecard"
 RULES_COUNT = "read-only · set in code and in each project's factory.md"
 SIGN_STATES: dict[str, tuple[str, str]] = {
@@ -50,6 +55,9 @@ _MAX_EPOCH = 253402300799
 ACCOUNTS_CONFIG = {
     "selfHeal": SELF_HEAL,
     "note": ACCOUNTS_NOTE,
+    "addNote": ADD_NOTE,
+    "checkNote": CHECK_NOTE,
+    "unavailableDevices": UNAVAILABLE_DEVICES,
     "rules": RULES_COUNT,
     "scorecardTitle": SCORECARD_TITLE,
     "signStates": SIGN_STATES,
@@ -824,10 +832,43 @@ def _account_row_html(row: AccountRow) -> str:
     )
 
 
-def accounts_panel(rows: tuple[AccountRow, ...], alerts: str = "") -> str:
+def _add_devices(snapshot: dict, harness: str) -> tuple[tuple[str, ...], bool]:
+    names = tuple(
+        device.get("name") for device in (snapshot.get("slots") or {}).get("devices") or ()
+        if isinstance(device, dict) and harness in (device.get("harnesses") or ())
+    )
+    valid = tuple(name for name in names
+                  if isinstance(name, str) and DEVICE_NAME.fullmatch(name) and name != EXTERNAL)
+    return tuple(dict.fromkeys(valid)), len(valid) != len(names)
+
+
+def _add_account_html(devices: tuple[str, ...], unavailable: bool) -> str:
+    options = "".join(f'<option value="{h}">{h}</option>' for h in SIGNIN_HARNESSES)
+    boxes = "".join(
+        f'<label><input type="checkbox" data-device="{_e(name)}" checked="" disabled="">{_e(name)}</label>'
+        for name in devices
+    )
+    if unavailable:
+        boxes += _span("muted", UNAVAILABLE_DEVICES)
+    elif not boxes:
+        boxes = '<span class="muted">No devices run this harness.</span>'
+    return (
+        '<div class="mc-a-add"><b>Add an account</b><div class="mc-a-add-fields">'
+        '<label>id<input type="text" data-field="id" placeholder="account id" disabled=""></label>'
+        '<label>harness<select data-field="harness" disabled="">' + options + '</select></label>'
+        '<label>max jobs<input type="number" data-field="max_jobs" min="1" max="64" '
+        'placeholder="1–64" disabled=""></label>'
+        '<button class="mc-a-rt-btn" type="button" data-op="add" disabled="">Add account</button></div>'
+        '<div class="mc-a-add-devices" role="group" aria-label="Devices">' + boxes + '</div>'
+        '<span class="mc-m-out" role="status"></span>'
+        f'<p>{_e(ADD_NOTE)}</p><p class="muted">{_e(CHECK_NOTE)}</p></div>'
+    )
+
+
+def accounts_panel(rows: tuple[AccountRow, ...], devices: tuple[tuple[str, ...], bool], alerts: str = "") -> str:
     count = f"{_plural(len(rows), 'account')} · {ACCOUNTS_NOTE}"
     inner = '<div class="mc-a-rows">' + "".join(_account_row_html(row) for row in rows) + "</div>" if rows else ""
-    return _panel("mc-accounts", "Accounts", alerts + inner, count=count)
+    return _panel("mc-accounts", "Accounts", alerts + inner + _add_account_html(*devices), count=count)
 
 
 def _attention_list(pairs: list[dict[str, object]]) -> str:
@@ -848,7 +889,7 @@ def main(snapshot: dict) -> str:
     pairs = dashboard_accounts.attention_pairs(snapshot.get("accounts") or [])
     return (
         head("accounts.html", len(pairs))
-        + accounts_panel(accounts_model(snapshot), _attention_list(pairs))
+        + accounts_panel(accounts_model(snapshot), _add_devices(snapshot, SIGNIN_HARNESSES[0]), _attention_list(pairs))
         + routing_panel(routing_model(snapshot))
         + scorecard_panel(report.scorecard_view(snapshot))
         + rules_panel(rules_model(snapshot))

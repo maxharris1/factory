@@ -67,8 +67,8 @@ def test_accounts_frame_has_the_machine_head_with_accounts_current(base: dict) -
     assert "mc-m-tag" not in html and "mc-todo" not in html
     assert re.findall(r'<section class="panel" id="([^"]+)"', html) == [
         "mc-accounts", "routing", "mc-a-scorecard", "rules"]
-    assert _text(_section(html, "mc-accounts")) == (
-        "Accounts0 accounts · each one belongs on every device that runs its harness")
+    assert _text(_section(html, "mc-accounts")).startswith(
+        "Accounts0 accounts · each one belongs on every device that runs its harnessAdd an account")
 
 
 def test_the_accounts_count_reads_the_snapshot(base: dict) -> None:
@@ -132,7 +132,7 @@ def test_accounts_alert_poll_matches_server_through_recovery(tmp_path: Path, acc
     ids = ["mc-accounts", "mc-accounts-n"]
     out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(mixed)["app.js"], mixed, "accounts", ids,
                       [["snap", ids], ["poll", partial], ["snap", ids], ["poll", healthy], ["snap", ids]])
-    panels = [step["snap"]["mc-accounts"] for step in out["steps"] if "snap" in step]
+    panels = [step["snap"]["mc-accounts"].replace("</input>", "") for step in out["steps"] if "snap" in step]
     assert panels == [_inner(_page(snapshot), "mc-accounts") for snapshot in (mixed, partial, healthy)]
     assert all("SYNTHETIC_" not in panel for panel in panels)
     partial_alerts = re.findall(r'<li class="mc-a-alert">(.*?)</li>', panels[1])
@@ -1256,8 +1256,11 @@ def _cases(base: dict) -> dict:
 
 
 def _script(tmp_path: Path, snapshot: dict, page: str, ids: list[str], actions: list | None = None) -> dict:
-    return run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, page, ids,
+    html = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, page, ids,
                        actions or [])["html"]
+    if "mc-accounts" in html:
+        html["mc-accounts"] = html["mc-accounts"].replace("</input>", "")
+    return html
 
 
 @needs_node
@@ -3355,8 +3358,10 @@ def test_check_sign_in_respects_read_only_rows_and_signed_out_server_markup(tmp_
     out = run_harness(tmp_path, live_editor._editor_harness({"signed_in": False}), render_static_assets(snap)["app.js"],
                       snap, "accounts", ["mc-accounts"], [["click", button], SETTLE, ["read", button]])
     html = out["html"]["mc-accounts"]
-    assert html == _inner(accounts.main(snap), "mc-accounts")
-    assert html.count("Check sign-in") == 1
+    assert "Sign in with GitHub" in html
+    without_auth = re.sub(r'<div class="mc-m-auth">.*?</div>', "", html).replace("</input>", "")
+    assert without_auth == _inner(accounts.main(snap), "mc-accounts")
+    assert html.count(">Check sign-in</button>") == 1
     assert live_editor._reads(out)[0]["disabled"] and not live_editor._posts(out)
 
 
@@ -3521,3 +3526,142 @@ def test_one_device_sign_in_requires_github_session(tmp_path, base):
     assert 'data-op="signin" data-pair="pc" disabled=""' in html
     assert "Sign in with GitHub" in html
     assert not legacy._requests(out)
+
+
+def _add_snapshot(base):
+    return _with(base, accounts=[], slots={"devices": [
+        _device("box", ["claude", "codex"]),
+        _device("mac", ["claude"]),
+        _device("pc", ["codex"]),
+        _device("runner", ["grok"]),
+    ]})
+
+
+def _add_ctl(**attrs):
+    return {"attr": attrs, "within": {"cls": "mc-a-add"}}
+
+
+def _drive_add(tmp_path, snapshot, steps, replies=(), *, session=SIGNED_IN):
+    return run_harness(tmp_path, live_editor._editor_harness(session, replies),
+                       render_static_assets(snapshot)["app.js"], snapshot, "accounts",
+                       ["mc-accounts"], steps)
+
+
+@needs_node
+def test_add_account_defaults_to_all_devices_and_tracks_receipt(tmp_path, base):
+    snap = _add_snapshot(base)
+    button = _add_ctl(**{"data-op": "add"})
+    status = _add_ctl(role="status")
+    account_id = _add_ctl(**{"data-field": "id"})
+    max_jobs = _add_ctl(**{"data-field": "max_jobs"})
+    box = _add_ctl(**{"data-device": "box"})
+    mac = _add_ctl(**{"data-device": "mac"})
+    first = live_editor._with_results(snap, {"id": "older", "target": "account", "field": "add",
+                                             "account": "team", "result": "applied"})
+    second = live_editor._with_results(first, {"id": "add-request", "target": "account", "field": "add",
+                                               "account": "team", "result": "applied"})
+    out = _drive_add(tmp_path, snap, [
+        ["read", box], ["read", mac], ["exists", _add_ctl(**{"data-device": "pc"})],
+        live_editor._set(account_id, value="team"), live_editor._set(max_jobs, value="3"),
+        ["click", button], SETTLE, ["read", button], ["read", status],
+        ["click", button], ["poll", first], ["read", status], ["poll", second], ["read", status],
+    ], [{"status": 202, "body": {"id": "add-request"}}])
+    posted = live_editor._posts(out)
+    assert posted == [{"url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+                       "body": {"target": "account", "op": "add", "account": "team",
+                                "harness": "claude", "max_jobs": 3, "signed_in_on": ["box", "mac"]}}]
+    assert live_editor._exists(out) == [False]
+    first_box, first_mac, queued_button, queued, unrelated, done = live_editor._reads(out)
+    assert first_box["checked"] and first_mac["checked"]
+    assert queued_button["disabled"] and "Queued." in queued["text"]
+    assert unrelated["text"] == queued["text"]
+    assert done["text"] == "applied"
+
+
+@needs_node
+def test_add_account_keeps_unchecked_devices_across_poll_and_resets_on_harness_change(tmp_path, base):
+    snap = _add_snapshot(base)
+    later = _with(snap, generated_at_epoch=snap["generated_at_epoch"] + 2, slots={"devices": [
+        *snap["slots"]["devices"], _device("laptop", ["claude"]),
+    ]})
+    harness = _add_ctl(**{"data-field": "harness"})
+    account_id = _add_ctl(**{"data-field": "id"})
+    max_jobs = _add_ctl(**{"data-field": "max_jobs"})
+    box = _add_ctl(**{"data-device": "box"})
+    mac = _add_ctl(**{"data-device": "mac"})
+    pc = _add_ctl(**{"data-device": "pc"})
+    laptop = _add_ctl(**{"data-device": "laptop"})
+    out = _drive_add(tmp_path, snap, [
+        live_editor._set(account_id, value="team"), live_editor._set(max_jobs, value="8"),
+        live_editor._set(mac, checked=False), live_editor._set(box, checked=False),
+        ["poll", later], ["read", account_id], ["read", max_jobs], ["read", box],
+        ["read", mac], ["read", laptop], live_editor._set(harness, value="codex"),
+        ["exists", mac], ["read", box], ["read", pc], live_editor._set(pc, checked=False),
+        ["click", _add_ctl(**{"data-op": "add"})], SETTLE,
+    ], [{"status": 403, "body": {"error": "not-approver"}}])
+    account, jobs, unchecked_box, unchecked_mac, appeared, common, codex = live_editor._reads(out)
+    assert (account["value"], jobs["value"]) == ("team", "8")
+    assert not unchecked_box["checked"] and not unchecked_mac["checked"] and appeared["checked"]
+    assert live_editor._exists(out) == [False] and common["checked"] and codex["checked"]
+    assert live_editor._posts(out)[0]["body"] == {
+        "target": "account", "op": "add", "account": "team",
+        "harness": "codex", "max_jobs": 8, "signed_in_on": ["box"],
+    }
+    assert "error: not-approver" in out["html"]["mc-accounts"]
+
+
+@needs_node
+def test_add_account_requires_sign_in_and_valid_id_and_job_count(tmp_path, base):
+    snap = _add_snapshot(base)
+    button = _add_ctl(**{"data-op": "add"})
+    account_id = _add_ctl(**{"data-field": "id"})
+    max_jobs = _add_ctl(**{"data-field": "max_jobs"})
+    signed_out = _drive_add(tmp_path / "out", snap, [["read", button], ["click", button]],
+                            session={"signed_in": False})
+    assert live_editor._reads(signed_out)[0]["disabled"]
+    assert "Sign in with GitHub" in signed_out["html"]["mc-accounts"]
+    assert not live_editor._posts(signed_out)
+    invalid = _drive_add(tmp_path / "invalid", snap, [
+        live_editor._set(account_id, value="bad id"), live_editor._set(max_jobs, value="1"),
+        ["click", button], live_editor._set(account_id, value="valid"),
+        live_editor._set(max_jobs, value="65"), ["click", button],
+    ])
+    assert not live_editor._posts(invalid)
+
+
+@needs_node
+def test_add_account_reports_the_refusal_of_its_request_and_can_retry(tmp_path, base):
+    snap = _add_snapshot(base)
+    button = _add_ctl(**{"data-op": "add"})
+    account_id = _add_ctl(**{"data-field": "id"})
+    max_jobs = _add_ctl(**{"data-field": "max_jobs"})
+    status = _add_ctl(role="status")
+    refused = live_editor._with_results(snap, {"id": "request-1", "target": "account", "field": "add",
+                                               "account": "team", "result": "refused", "error": "exists"})
+    out = _drive_add(tmp_path, snap, [
+        live_editor._set(account_id, value="team"), live_editor._set(max_jobs, value="1"),
+        ["click", button], SETTLE, ["poll", refused], ["read", status], ["read", button],
+        live_editor._set(account_id, value="another-team"), ["click", button], SETTLE, ["read", status],
+    ], [{"status": 202, "body": {"id": "request-1"}}, {"status": 202, "body": {"id": "request-2"}}])
+    refused_status, retry, queued = live_editor._reads(out)
+    assert refused_status["text"] == "refused: exists"
+    assert not retry["disabled"] and "Queued." in queued["text"]
+    assert [post["body"]["account"] for post in live_editor._posts(out)] == ["team", "another-team"]
+
+
+@needs_node
+def test_add_account_server_and_client_show_only_postable_device_names_with_notice(tmp_path, base):
+    snap = _add_snapshot(base)
+    snap["slots"]["devices"].append(_device("[redacted]", ["claude"]))
+    server = _inner(accounts.main(snap), "mc-accounts")
+    client = _script(tmp_path / "markup", snap, "accounts", ["mc-accounts"])["mc-accounts"]
+    assert client == server
+    for html in (server, client):
+        assert re.findall(r'type="checkbox" data-device="([^"]+)" checked=""', html) == ["box", "mac"]
+        assert "Some device names are unavailable here." in html
+    out = _drive_add(tmp_path / "request", snap, [
+        live_editor._set(_add_ctl(**{"data-field": "id"}), value="team"),
+        live_editor._set(_add_ctl(**{"data-field": "max_jobs"}), value="2"),
+        ["click", _add_ctl(**{"data-op": "add"})], SETTLE,
+    ], [{"status": 202, "body": {"id": "request"}}])
+    assert live_editor._posts(out)[0]["body"]["signed_in_on"] == ["box", "mac"]
