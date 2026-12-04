@@ -5960,7 +5960,6 @@ def test_direct_qa_evidence_unavailable_is_503(direct_qa: SimpleNamespace, tmp_p
     broken = tmp_path / "broken.db"
     broken.write_bytes(b"not a database")
     _qa_row(direct_qa.where.db, str(direct_qa.run))
-    gone = {**direct_qa.env, "DASHBOARD_QA_EVIDENCE_DIR": str(direct_qa.root)}
 
     def assert_unavailable(port: int) -> None:
         for path in (QA_PAGE, QA_SHOT):
@@ -5971,7 +5970,7 @@ def test_direct_qa_evidence_unavailable_is_503(direct_qa: SimpleNamespace, tmp_p
 
     with _serving(direct_qa.site, {**direct_qa.env, "DASHBOARD_DB_PATH": str(broken)}) as port:
         assert_unavailable(port)
-    with _serving(direct_qa.site, gone) as port:
+    with _serving(direct_qa.site, direct_qa.env) as port:
         assert _qa_get(port, QA_PAGE)[0] == 200
         shutil.rmtree(direct_qa.root)
         assert_unavailable(port)
