@@ -58,6 +58,7 @@ class CommentsMixin:
             else:
                 self._reject_route(ticket, error)
             return
+        self._retarget_off_queued_jobs(ticket)
         ticket, held = self._advance_stack(ticket)
         key = (ticket.repo.lower(), ticket.ticket_id)
         self._polled[key] = ticket

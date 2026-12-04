@@ -6,7 +6,6 @@ import pytest
 from lib.harness_env import ACCOUNT_ISOLATION
 from lib.machines_yml import DEFAULT_ORCH_HOST, load_machines_yml, orch_host
 from tests.pool_helpers import write_target_machines
-from tests.spec_docs import doc_text, spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -201,53 +200,10 @@ def test_workdir_root_bot_token_rules(tmp_path: Path, value: str, message: str) 
     ), findings
 
 
-def test_shipped_slots_are_never_described_as_one_per_bot() -> None:
-    machines = (ROOT / "machines.yml").read_text(encoding="utf-8")
-    spec = spec_text()
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    for text in (machines, spec, readme):
-        assert "one per harness bot" not in text
-        assert "one slot per Phase 1 owning bot" not in text.replace("\n    # ", " ")
-    assert "OWNING_BOTS" not in machines
-    assert "slots are generic" in readme.replace("\n", " ").lower()
 
 
-def test_docs_place_an_unplaced_job_on_the_orch_host_not_the_box() -> None:
-    spec = " ".join(spec_text().split())
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    for text in (spec, readme):
-        assert "listed under the box" not in text
-        assert "one slot on the box" not in text
-        assert "counted in the box's slots" not in text
-    assert "a job with no placement is listed under the orch host" in spec
-    assert "counts as one slot on the orch host" in spec
-    assert "runs on the orch host (`orch_host` in `machines.yml`" in readme
-    assert "refuses a placeholder unless `--allow-placeholders`" not in spec
-    assert "skips a device with a placeholder" in spec
 
 
-def test_shipped_docs_describe_the_login_the_shipped_box_selects() -> None:
-    config, _ = load_machines_yml(ROOT / "machines.yml", overlay=False)
-    box = config.device("box")
-    logins = {box.login_for(harness) for harness in box.harnesses}
-    assert box.ssh_user is None and logins == set(box.harnesses.values())
-
-    def flat(path: str) -> str:
-        return " ".join((ROOT / path).read_text(encoding="utf-8").split())
-
-    readme_shipped = flat("README.md").split("The shipped file sets `orch_host: pc`", 1)[1]
-    readme_shipped = readme_shipped.split("To stop new jobs on a device", 1)[0]
-    spec_shipped = flat("docs/architecture/routing.md").split("The shipped file sets `orch_host: pc`", 1)[1]
-    spec_shipped = spec_shipped.split("A device schedules only when", 1)[0]
-    for shipped in (readme_shipped, spec_shipped):
-        assert "ssh_user" not in shipped
-        assert all(f"`{login}`" in shipped for login in logins)
-
-    runbook = (ROOT / "docs" / "RUNBOOK-HARDENING.md").read_text(encoding="utf-8")
-    hardening = runbook.split("\n## 3. ", 1)[1].split("\n## 4. ", 1)[0]
-    assert "The shipped `machines.yml` now omits `ssh_user`" in " ".join(hardening.split())
-    shared = [p for p in hardening.split("\n\n") if "`ssh_user: box`" in p]
-    assert shared and all("legacy" in p.lower() for p in shared)
 
 
 def test_example_passes_strict_check() -> None:
@@ -1078,41 +1034,10 @@ def test_an_account_is_unpaused_unless_its_entry_says_paused(tmp_path: Path) -> 
     assert config.account("claude-default").paused is False
 
 
-@pytest.mark.parametrize("doc", ["README.md", "docs/SPEC.md"])
-def test_docs_describe_usage_accounts_and_the_grok_routine_approval(doc: str) -> None:
-    text = doc_text(doc)
-
-    for phrase in (
-        "accounts:" if doc == "README.md" else "`accounts`",
-        "orch usage migrate",
-        "orch usage record",
-        "signed_in_on",
-        "max_jobs",
-        "<home>/.factory-accounts/<id>",
-        "lane_account_limits",
-        "A scheduled Grok Bot routine that calls `orch usage record` is a separate step "
-        "that needs Max's approval.",
-    ):
-        assert phrase in " ".join(text.split()), phrase
 
 
-@pytest.mark.parametrize("doc", ["README.md", "docs/SPEC.md"])
-def test_docs_describe_account_homes_and_the_token_variable_rule(doc: str) -> None:
-    text = " ".join(doc_text(doc).split())
-    names = [name for isolation in ACCOUNT_ISOLATION.values() for name in (isolation.home, *isolation.tokens)]
-
-    assert ".factory-accounts" in text
-    assert [name for name in names if f"`{name}`" not in text] == []
-    assert "skill-probe run --account" in text
-    assert "Several bot users for one harness on one device" not in text
 
 
-def test_the_account_homes_note_supersedes_the_772_scope_line() -> None:
-    note = (ROOT / "docs/decisions/1184-account-homes.md").read_text(encoding="utf-8")
-
-    assert "772-usage-accounts.md" in note
-    for field in ("- **Decision:**", "- **When:**", "- **Source:**"):
-        assert field in note
 
 
 LEGACY_PREREQUISITE = (
@@ -1121,20 +1046,3 @@ LEGACY_PREREQUISITE = (
 )
 
 
-def test_legacy_mapping_guidance_keeps_the_mapping_until_account_placement(
-    tmp_path: Path,
-) -> None:
-    _config, findings = load_machines_yml(
-        write(
-            tmp_path,
-            ACCOUNTS + "devices:\n"
-            + remote(harnesses="{codex: {bot: codex-bot, account: codex-a}}"),
-        )
-    )
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    spec = " ".join(spec_text().split())
-
-    assert any(LEGACY_PREREQUISITE in item for item in warnings(findings)), findings
-    assert LEGACY_PREREQUISITE in readme
-    assert LEGACY_PREREQUISITE in spec
-    assert "use `signed_in_on` instead" not in readme

@@ -35,6 +35,8 @@ From the repo root, with `sha` set to one of them:
     cp lib/dashboard_static/css/routing_editor.css /tmp/golden-$sha/lib/dashboard_static/css/routing_editor.css
     cp lib/dashboard_static/js/routing_editor.js /tmp/golden-$sha/lib/dashboard_static/js/routing_editor.js
     cp config/routing.yml /tmp/golden-$sha/config/routing.yml
+    cp lib/schema.py /tmp/golden-$sha/lib/schema.py
+    cp lib/factory_md.py /tmp/golden-$sha/lib/factory_md.py
     cp lib/role_router.py /tmp/golden-$sha/lib/role_router.py
     cp lib/dashboard_pages/routing.py /tmp/golden-$sha/lib/dashboard_pages/routing.py
     cp lib/exposure.py /tmp/golden-$sha/lib/exposure.py

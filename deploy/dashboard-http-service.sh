@@ -26,7 +26,10 @@
 # before changing anything if a required key is missing, a path is unsafe,
 # DASHBOARD_SESSION_STORE is not a directory of mode 0700 owned by
 # factory-dash, only one of DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR is
-# set, or a direct mode file, checkout or directory is missing. It adds a
+# set, DASHBOARD_QA_EVIDENCE_DIR is set without both of those, a direct
+# mode file, checkout or directory is missing, or that evidence directory
+# is a symlink, not a directory, missing group read or group execute,
+# world-writable, or a group other than cursor-bot or factory-dash. It adds a
 # missing factory-dash before checking that owner.
 # restart refuses (exit 3) unless the HTTP unit is enabled and
 # factory-dashboard.service is inactive or failed.
@@ -348,6 +351,30 @@ if sys.argv[2] and info.st_uid != int(sys.argv[2]):
 ' "$1" "$2" 2>&1
 }
 
+qa_evidence_dir_problem() {
+    python3 -I -c '
+import os, stat, sys
+try:
+    info = os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit("does not exist")
+except OSError:
+    sys.exit("cannot be checked; run as root")
+if stat.S_ISLNK(info.st_mode):
+    sys.exit("is a symlink")
+if not stat.S_ISDIR(info.st_mode):
+    sys.exit("is not a directory")
+mode = stat.S_IMODE(info.st_mode)
+if not (mode & stat.S_IRGRP) or not (mode & stat.S_IXGRP):
+    sys.exit(f"has mode {mode:04o}, which lacks group read or group execute")
+if mode & stat.S_IWOTH:
+    sys.exit(f"has mode {mode:04o}, which is world-writable")
+gids = [int(text) for text in (sys.argv[3], sys.argv[5]) if text.isdigit()]
+if info.st_gid not in gids:
+    sys.exit(f"is not group {sys.argv[2]} or {sys.argv[4]}")
+' "$1" "$2" "$3" "$4" "$5" 2>&1
+}
+
 paths_conf() {
     local key value bind problem missing=()
     if [[ ! -e "$ENV_FILE" ]]; then
@@ -408,16 +435,23 @@ paths_conf() {
 }
 
 direct_binds() {
-    local db factory key value bind problem
+    local db factory evidence key value bind problem
     local -a bound=("$(env_value DASHBOARD_DIR)")
     db="$(env_value DASHBOARD_DB_PATH)"
     factory="$(env_value DASHBOARD_FACTORY_DIR)"
-    [[ -n "$db" || -n "$factory" ]] || return 0
-    if [[ -z "$db" || -z "$factory" ]]; then
+    evidence="$(env_value DASHBOARD_QA_EVIDENCE_DIR)"
+    if [[ ( -z "$db" || -z "$factory" ) && ( -n "$db" || -n "$factory" ) ]]; then
         refuse "DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR in ${ENV_FILE} go together: set both or neither"
         return 78
     fi
-    for key in DASHBOARD_DB_PATH DASHBOARD_FACTORY_DIR ORCH_POLL_LOG ORCH_STATE_DIR; do
+    if [[ -z "$db" && -z "$factory" ]]; then
+        if [[ -n "$evidence" ]]; then
+            refuse "DASHBOARD_QA_EVIDENCE_DIR in ${ENV_FILE} requires DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR"
+            return 78
+        fi
+        return 0
+    fi
+    for key in DASHBOARD_DB_PATH DASHBOARD_FACTORY_DIR ORCH_POLL_LOG ORCH_STATE_DIR DASHBOARD_QA_EVIDENCE_DIR; do
         value="$(env_value "$key")"
         [[ -n "$value" ]] || continue
         bind="$value"
@@ -432,6 +466,11 @@ direct_binds() {
             DASHBOARD_FACTORY_DIR) [[ -f "${value}/lib/dashboard_direct.py" ]] || problem="is not a factory checkout with lib/dashboard_direct.py" ;;
             ORCH_POLL_LOG) [[ -d "$bind" ]] || problem="is not in an existing directory" ;;
             ORCH_STATE_DIR) [[ -d "$value" ]] || problem="is not a directory" ;;
+            DASHBOARD_QA_EVIDENCE_DIR)
+                problem="$(qa_evidence_dir_problem "$value" \
+                    cursor-bot "$(getent group cursor-bot | cut -d: -f3 || true)" \
+                    factory-dash "$(getent group factory-dash | cut -d: -f3 || true)")"
+                ;;
         esac
         if [[ -n "$problem" ]]; then
             refuse "${key} in ${ENV_FILE} ${problem}"

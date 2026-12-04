@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 from lib.dispatch.helpers import _matching_head
-from lib.dispatch.rebase import LEAVES_MERGE_QUEUE, RebaseStep, newest_rebase, parent_overlap
+from lib.dispatch.shared_rules import (  # noqa: F401
+    LEAVES_MERGE_QUEUE,
+    RebaseStep,
+    carries,
+    newest_rebase,
+    parent_overlap,
+)
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.update_check import RetargetDelta
-
-
-def carries(delta: RetargetDelta | None, shared: tuple[str, ...]) -> bool:
-    return (
-        delta is not None
-        and delta.own_patch_before is not None
-        and delta.own_patch_before == delta.own_patch_after
-        and not parent_overlap(delta, shared)
-    )
 
 
 class ApprovalCarryMixin:

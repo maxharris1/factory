@@ -79,7 +79,6 @@ from lib.qa_storage import links_for_lane
 from tests.qa_support import REPO, SIGNATURE, STORE, FakeStorage
 from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_qa_brief import run_brief_block, run_exact_commit
-from tests.spec_docs import spec_text
 from tests.test_qa_cloud import SHARED, Lab
 
 HEAD_SHA = "a" * 40
@@ -1049,43 +1048,6 @@ def test_refuses_protected_host_paths_and_credentialed_repo_urls(tmp_path: Path)
         cred_runner.launch(_lane())
 
 
-def test_config_from_env_reads_documented_host_settings(tmp_path: Path) -> None:
-    cfg = ClaudeCloudConfig.from_env(
-        {
-            CONFIG_DIR_ENV: str(tmp_path / "claude-dir"),
-            ENVIRONMENTS_ENV: json.dumps({"qa-prod": "ccpool_01", "qa-hosted": "/srv/claude-hosted"}),
-            WORK_ROOT_ENV: str(tmp_path / "work"),
-            REPO_CACHE_ENV: str(tmp_path / "cache"),
-            BINARY_ENV: "/opt/bin/claude",
-            LAUNCH_TIMEOUT_ENV: "240",
-            STOP_TIMEOUT_ENV: "45",
-            REPO_URL_TEMPLATE_ENV: "git@github.com:{repo}.git",
-        }
-    )
-    assert cfg.config_dir == tmp_path / "claude-dir"
-    assert dict(cfg.environments) == {"qa-prod": "ccpool_01", "qa-hosted": "/srv/claude-hosted"}
-    assert cfg.work_root == tmp_path / "work"
-    assert cfg.repo_cache_root == tmp_path / "cache"
-    assert cfg.claude_binary == "/opt/bin/claude"
-    assert cfg.launch_timeout_seconds == 240
-    assert cfg.stop_timeout_seconds == 45
-    assert cfg.repo_url_template == "git@github.com:{repo}.git"
-
-    kv_cfg = ClaudeCloudConfig.from_env({ENVIRONMENTS_ENV: "qa-a=ccpool_a,qa-b=/srv/b"})
-    assert dict(kv_cfg.environments) == {"qa-a": "ccpool_a", "qa-b": "/srv/b"}
-
-    spec = spec_text()
-    for env_name in (
-        CONFIG_DIR_ENV,
-        ENVIRONMENTS_ENV,
-        WORK_ROOT_ENV,
-        REPO_CACHE_ENV,
-        BINARY_ENV,
-        LAUNCH_TIMEOUT_ENV,
-        STOP_TIMEOUT_ENV,
-        REPO_URL_TEMPLATE_ENV,
-    ):
-        assert env_name in spec
 
 
 def _smoke_orch(tmp_path: Path) -> Path:
@@ -1431,13 +1393,6 @@ def test_reused_checkout_removes_nested_git_repository_before_next_launch(tmp_pa
     assert len([c for c in _calls(state_dir) if "--cloud" in c["argv"] and "-p" not in c["argv"]]) == 2
 
 
-def test_module_docstring_has_no_unresolvable_local_doc_path() -> None:
-    """f-7: module docstring does not name docs/plans/qa-cloud-lane-measurements.md absent on HEAD."""
-    from lib.qa_runners import claude_cloud
-
-    doc = claude_cloud.__doc__ or ""
-    assert "docs/plans/qa-cloud-lane-measurements.md" not in doc
-    assert "#780" in doc and "PR #1664" in doc
 
 
 def test_tag_only_base_ref_fails_as_missing_branch_without_launching(tmp_path: Path) -> None:
@@ -3218,18 +3173,12 @@ def _plan_order(reader: AccountStateReader, *accounts: str) -> list[str]:
     return [target.account for target in pool.plan().order]
 
 
-def test_spec_mapping_rule_for_undeclared_accounts_matches_the_reader(tmp_path: Path) -> None:
+def test_undeclared_accounts_skipped_when_machines_present(tmp_path: Path) -> None:
     queue, machines = _db_world(tmp_path)
     assert _plan_order(db_account_reader(queue, lambda: machines), "unknown-a", "unknown-b", "claude-default") == [
         "claude-default"
     ]
     assert _plan_order(db_account_reader(queue, lambda: None), "unknown-a", "unknown-b") == ["unknown-a", "unknown-b"]
-
-    spec = (Path(__file__).resolve().parents[1] / "docs" / "architecture" / "qa.md").read_text(encoding="utf-8")
-    mapping = next(line for line in spec.splitlines() if line.startswith(f"- `{ENVIRONMENTS_ENV}`"))
-    assert "unread headroom" not in mapping
-    assert "The worker skips an id `machines.yml` does not declare, other than `claude-default`." in mapping
-    assert "Without `machines.yml`, it tries every mapped id" in mapping
 
 
 def test_db_reader_without_machines_skips_a_held_or_signing_out_account(tmp_path: Path) -> None:

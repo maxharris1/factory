@@ -14,7 +14,6 @@ from lib.evidence.ci import (
     failing_tests,
     run_logs_by_job,
 )
-from tests.spec_docs import spec_text
 
 RUN_URL = "https://github.com/o/r/actions/runs/42"
 PYTEST = FailedCheck("pytest", run_id="42", job_id="7", run_url=RUN_URL, cause="code")
@@ -351,14 +350,6 @@ def test_classify_logged_leaves_a_green_result_alone():
     assert classify_logged(CIResult("success"), {"7": RUNNER_LOST}) == CIResult("success")
 
 
-def test_the_spec_t2_row_states_the_rerun_and_classification_protocol():
-    spec = spec_text()
-    row = next(line for line in spec.splitlines() if line.startswith("| T2 |"))
-
-    assert "reruns the failed jobs once per head before the gate count moves or a fix is queued" in row
-    assert "classified `infra` or `code`" in row
-    assert "no `ready` or verdict naming that head" in row
-    assert "Red: queue `fix` with the failing log" not in row
 
 
 UNLOGGED = FailedCheck("pytest", run_id="42", job_id="7", run_url=RUN_URL)

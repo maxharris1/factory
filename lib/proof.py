@@ -54,7 +54,6 @@ _UNVERIFIED_CLAUSE = re.compile(
     re.IGNORECASE,
 )
 _CUT = re.compile(r"\n\[cut at \d+ characters\]\Z")
-_FENCE_CLOSE = re.compile(r"^ *(`{3,}|~{3,})\s*$")
 _LEADING_KIND = re.compile(r"^\s*(?:\((?:review|qa)\)|(?:review|qa))\s*:?\s*", re.IGNORECASE)
 _WORD_PART = re.compile(r"[a-z0-9]+")
 _CAMEL_SPLIT = re.compile(r"([a-z0-9])([A-Z])")
@@ -1327,8 +1326,12 @@ def _in_list_item(tokens: list[Token], index: int) -> bool:
 
 
 def _closes(line: str, markup: str) -> bool:
-    closer = _FENCE_CLOSE.match(line)
-    return closer is not None and closer.group(1)[0] == markup[0] and len(closer.group(1)) >= len(markup)
+    token = line.lstrip(" ").rstrip()
+    return (
+        len(token) >= len(markup)
+        and token[0] == markup[0]
+        and all(ch == markup[0] for ch in token)
+    )
 
 
 def _section(tokens: list[Token]) -> range:

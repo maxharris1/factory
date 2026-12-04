@@ -9,7 +9,6 @@ from lib.dispatch import bookkeeping
 from lib.dispatch.bookkeeping import LockLedger
 from lib.feeder import IntakeIssue, IssueRecord, _pull_body
 from lib.intake_live import GitHubIntakeClient
-from tests.spec_docs import spec_text
 from tests.test_feeder import FakeGitHub, issue, make_feeder, rows
 from tests.test_poll_lock_defer import hold_lock
 from tests.test_github_actions import RecordedGh
@@ -495,7 +494,3 @@ def test_a_linear_project_reads_no_closed_issues(tmp_path: Path) -> None:
 
 
 
-def test_the_spec_records_the_rule_with_follow_ups() -> None:
-    spec = spec_text()
-    [row] = [line for line in spec.splitlines() if line.startswith("| Nov 20 | A split parent closes")]
-    assert "follow-up" in row and "`Fixes #<part>`" in row and "idempotent" in row

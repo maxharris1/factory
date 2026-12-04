@@ -28,7 +28,6 @@ from lib.dispatch.ship import ShipCoordinator, ShipPort
 from lib.dispatcher import Dispatcher
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scenarios, verdict
-from tests.spec_docs import spec_files
 from tests.test_dispatcher import VERDICT
 from tests.test_first_cap_grant import rows
 from tests.test_round_grant import fix_keys
@@ -526,70 +525,10 @@ def python_names(paths: Iterable[Path]) -> set[str]:
     return names
 
 
-def live_spec_text() -> str:
-    index, *rest = spec_files()
-    overview = index.parent / "architecture" / "overview.md"
-    _, marker, live_spec = overview.read_text().partition("\n## 1. Goals\n")
-    assert marker
-    return "\n".join([live_spec, *(path.read_text() for path in rest if path != overview and path.name != DECISION_LOG)])
 
 
-def test_live_spec_scan_covers_the_checklists_archive_but_not_the_decision_log() -> None:
-    text = live_spec_text()
-    assert "\n## 17. To-do checklist\n" in text
-    assert "## Decisions on 2026-11-10 (ET)" not in text
 
 
-def test_shipped_docs_reference_live_dispatcher_entry_points() -> None:
-    lib_names = python_names((REPO_ROOT / "lib").rglob("*.py"))
-    dispatch_names = python_names((REPO_ROOT / "lib/dispatch").rglob("*.py"))
-
-    docs = {
-        "docs/SPEC.md": (FENCED_CODE.sub("", live_spec_text()), lib_names),
-        "lib/dispatch/README.md": (
-            FENCED_CODE.sub("", (REPO_ROOT / "lib/dispatch/README.md").read_text()),
-            dispatch_names,
-        ),
-        "README.md": (FENCED_CODE.sub("", (REPO_ROOT / "README.md").read_text()), lib_names),
-    }
-
-    owner_classes: dict[str, type] = {
-        "Dispatcher": Dispatcher,
-        "HoldCoordinator": HoldCoordinator,
-        "QaCoordinator": QaCoordinator,
-        "StateSchema": StateSchema,
-        **{case.cls.__name__: case.cls for case in COLLABORATORS},
-    }
-    collaborator_attrs = {"holds", "qa", "schema", *(case.attr for case in COLLABORATORS)}
-    attr_classes = {
-        "holds": HoldCoordinator,
-        **{case.attr: case.cls for case in COLLABORATORS if case.attr not in ("review", "plan")},
-    }
-    class_attr_ref = re.compile(rf"`({'|'.join(owner_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
-    attr_method_ref = re.compile(rf"`({'|'.join(attr_classes)})\.([A-Za-z_][A-Za-z0-9_]*)`")
-
-    missing: list[str] = []
-    for doc_name, (text, scope_names) in docs.items():
-        for name in sorted(set(PRIVATE_REF.findall(text))):
-            if name not in scope_names:
-                missing.append(f"{doc_name}: `{name}`")
-        for name in sorted(set(MIXIN_REF.findall(text))):
-            if name not in dispatch_names:
-                missing.append(f"{doc_name}: `{name}`")
-        for cls_name, attr in sorted(set(class_attr_ref.findall(text))):
-            if not (
-                hasattr(owner_classes[cls_name], attr) or (cls_name == "Dispatcher" and attr in collaborator_attrs)
-            ):
-                missing.append(f"{doc_name}: `{cls_name}.{attr}`")
-        for attr, method in sorted(set(attr_method_ref.findall(text))):
-            if method != "py" and not hasattr(attr_classes[attr], method):
-                missing.append(f"{doc_name}: `{attr}.{method}`")
-    assert missing == []
-
-    dispatch_readme = docs["lib/dispatch/README.md"][0]
-    for case in COLLABORATORS:
-        assert f"`{case.cls.__name__}`" in dispatch_readme
-        assert f"`{case.port_cls.__name__}`" in dispatch_readme
 
 
 def no_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:

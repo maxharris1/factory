@@ -1153,9 +1153,8 @@ def test_qa_worker_sweeps_the_bucket_while_a_tick_is_still_running(
     assert worker.calls[0] == "sweep"
 
 
-@pytest.mark.parametrize("doc", ["README.md", "USAGE"])
-def test_db_spill_detail_docs_name_the_sequence_and_the_restore(doc: str) -> None:
-    text = " ".join((cli.USAGE if doc == "USAGE" else (ROOT / doc).read_text(encoding="utf-8")).split())
+def test_db_spill_detail_docs_name_the_sequence_and_the_restore() -> None:
+    text = " ".join(cli.USAGE.split())
 
     for phrase in (
         "db-spill-detail",

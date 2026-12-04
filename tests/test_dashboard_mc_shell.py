@@ -412,7 +412,7 @@ def test_the_script_pulse_matches_server_for_settings_only_unknown_health(
     assert out["hidden"]["mc-tab-down-n"] is (not configured)
 
 
-ARTBOARDS = Path(__file__).resolve().parents[1] / "docs/design/mission-control/rethink/reference/artboards"
+ARTBOARDS = Path(__file__).resolve().parents[1] / "tests/fixtures/dashboard/artboards"
 TAB_CURRENT = {
     "floor.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
     "story.html": "Tickets", "report.html": None, "machine.html": "Machine", "accounts.html": "Machine",

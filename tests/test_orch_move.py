@@ -566,18 +566,6 @@ def test_move_db_check_names_each_table_of_a_matching_copy(
     assert cli.main(["move-db", "check", "--db", str(db), "--manifest", str(missing)]) == 1
 
 
-def test_readme_documents_the_move() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("### Move the orch host\n", 1)[1].split("\n## ", 1)[0]
-    for text in ("orch-move.sh export", "orch-move.sh import", "machines.<source>.yml",
-                 "machines.<dest>.yml", "Rollback", "ORCH_MOVE_POLL_SEC",
-                 "ORCH_MOVE_DRAIN_TIMEOUT", "ORCH_DB_BACKUP_EVERY", "orch-retired"):
-        assert text in section, text
-    assert "same tool" in section
-    assert "does nothing while any `waiter-<bot>.drain` reads `orch-move`" in section
-    assert "self-heal resumes on its next pass" in section
-
-
 FAKE_SCP = """#!/bin/sh
 [ "$1" = -r ] || exit 2
 exec cp -R "${2#*:}" "$3"

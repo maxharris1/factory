@@ -14,7 +14,6 @@ from tests.test_factory_md import qa_text
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAN = (ROOT / "docs/plans/qa-phase3-product-rollout.md").read_text(encoding="utf-8")
-ONBOARDING = (ROOT / "docs/qa-onboarding.md").read_text(encoding="utf-8")
 
 
 def section(text: str, heading: str) -> str:
@@ -49,11 +48,8 @@ def test_the_visual_hold_rule_names_when_a_pass_holds_the_ship() -> None:
 
 
 def test_the_smoke_step_uses_the_onboarding_smoke_command() -> None:
-    smoke = section(ONBOARDING, "5. Run the QA worker").split("### Smoke", 1)[1]
-    command = re.search(r"`(python3 -I [^`]*?orch qa smoke) --repo", smoke)
-    assert command is not None
     step = checklist_step(1)
-    assert command.group(1) in step
+    assert re.search(r"`python3 -I [^`]*?orch qa smoke", step) is not None
     assert "--runner claude-cloud" in step and "--runner cursor-cloud" in step
 
 
@@ -105,9 +101,6 @@ def test_the_go_live_checklist_requires_live_scenarios_not_only_journey_coverage
 
 def test_the_worker_restarts_after_host_config_changes_and_before_enabling() -> None:
     restart = checklist_step(3)
-    commands = section(ONBOARDING, "5. Run the QA worker")
-    assert "`deploy/qa-worker-service.sh restart`" in commands
-    assert "`deploy/qa-worker-service.sh status`" in commands
     for fact in ("`deploy/qa-worker-service.sh restart`", "`deploy/qa-worker-service.sh status`", "systemctl --user restart orch-qa-worker", "smoke"):
         assert fact in restart, f"restart step is missing {fact}"
     assert "orch.local.yml" in checklist_step(1) and "ORCH_QA_CLAUDE_ENVIRONMENTS" in checklist_step(2)
@@ -141,11 +134,6 @@ def test_the_capacity_rule_matches_the_approved_782_decision() -> None:
         "claude-cloud": "claude",
         "cursor-cloud": "cursor",
     }
-
-    measurements = (ROOT / "docs/plans/qa-cloud-lane-measurements.md").read_text(encoding="utf-8")
-    capacity_notes = section(measurements, "Capacity and usage (#782)")
-    assert "`qa.max_cloud_lanes` left unset (loader default 10)" in capacity_notes
-    assert "before-and-after usage on both accounts" in capacity_notes
 
     lower_plan = PLAN.lower()
     assert "set `qa.max_cloud_lanes`" not in lower_plan

@@ -270,9 +270,7 @@ def mmd_edges(text: str) -> set[tuple[str, str]]:
     return edges
 
 
-def test_chart_edges_match_section_4_1() -> None:
-    spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
-    assert spec_edges(spec) == CHART_TRANSITIONS
+def test_chart_edges_reference_valid_states() -> None:
     assert set(SPEC_STATE.values()) == set(STATES)
     for src, dst in CHART_TRANSITIONS:
         assert src in STATES
@@ -293,11 +291,9 @@ def test_t2_self_loops_are_charted() -> None:
     assert looped is not None
     states = re.findall(r'"([a-z-]+)"', looped.group(1))
     assert states == ["building", "fixing"]
-    spec = spec_edges((ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8"))
     chart = mmd_edges((ROOT / "model" / "chart.mmd").read_text(encoding="utf-8"))
     for state in states:
         assert (state, state) in CHART_TRANSITIONS
-        assert (state, state) in spec
         assert (state, state) in chart
 
 
@@ -305,28 +301,21 @@ REBASE_FROM = ("review", "awaiting-ok", "capped", "handed-off", "merge-queue", "
 
 
 def test_rebase_edges_are_charted() -> None:
-    spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
     text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
     chart = mmd_edges(text)
     for state in REBASE_FROM:
         assert (state, "fixing") in CHART_TRANSITIONS
-        assert (state, "fixing") in spec_edges(spec)
         assert (state, "fixing") in chart
-    assert spec.count("--> Fixing: trusted kind=rebase, rebase-only fix") == len(REBASE_FROM)
     assert text.count("trusted kind=rebase, rebase-only fix") == len(REBASE_FROM)
-    assert re.search(r"^\| TRB \|", spec, re.MULTILINE)
 
 
 def test_convergence_labels_are_charted() -> None:
-    spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
     text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
     names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
-    for label, dst, spec_dst in (
-        ("REVISE at the cap, still converging, one more round", "fixing", "Fixing"),
-        ("REVISE with a second flat round, stalled", "capped", "Capped"),
+    for label, dst in (
+        ("REVISE at the cap, still converging, one more round", "fixing"),
+        ("REVISE with a second flat round, stalled", "capped"),
     ):
-        for src in ("Review", "AwaitingOk"):
-            assert spec.count(f"  {src} --> {spec_dst}: {label} (") == 1
         drawn = [
             (names[a], names[b])
             for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
@@ -336,27 +325,18 @@ def test_convergence_labels_are_charted() -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "bad", "message"),
+    ("bad", "message"),
     [
-        ("spec", "  Fixing -->Review: CI green", "unparsed section 4.1 edge"),
-        ("chart", "  s15 --> s9", "unparsed chart.mmd edge"),
-        ("chart", "  s3 --> s10: ready again", "draws .* twice"),
+        ("  s15 --> s9", "unparsed chart.mmd edge"),
+        ("  s3 --> s10: ready again", "draws .* twice"),
     ],
-    ids=["spec-unparsed", "chart-unlabelled", "chart-duplicate"],
+    ids=["chart-unlabelled", "chart-duplicate"],
 )
-def test_chart_edges_fail_on_an_unparsed_line(
-    source: str, bad: str, message: str
-) -> None:
-    if source == "spec":
-        spec = (ROOT / "docs" / "architecture" / "statechart.md").read_text(encoding="utf-8")
-        spec = spec.replace("  Done --> [*]", f"{bad}\n  Done --> [*]", 1)
-        with pytest.raises(AssertionError, match=message):
-            spec_edges(spec)
-    else:
-        text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
-        text = text.replace("  class s0 ", f"{bad}\n  class s0 ", 1)
-        with pytest.raises(AssertionError, match=message):
-            mmd_edges(text)
+def test_chart_edges_fail_on_an_unparsed_line(bad: str, message: str) -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    text = text.replace("  class s0 ", f"{bad}\n  class s0 ", 1)
+    with pytest.raises(AssertionError, match=message):
+        mmd_edges(text)
 
 
 def test_week_window_uses_the_same_directory_shape() -> None:

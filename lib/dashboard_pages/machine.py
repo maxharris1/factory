@@ -502,15 +502,21 @@ def _dashboard(snapshot: dict) -> Pipe:
     log = snapshot["poller"]["log"]
     written = (f"the log was written {duration(log['age_seconds'])} before this snapshot" if log["present"]
                else "poller.log is absent")
-    if not health.get("known") or not rows:
-        return Pipe("dashboard", ("unknown", "muted"), ((f"no dashboard component reported · {written}", None),))
-    worst = min((row["state"] for row in rows), key=lambda state: _STATE_RANK.get(state, 2))
-    if all(row["state"] == "up" for row in rows):
-        names = " and ".join(row["component"] for row in rows)
-        status = f"{names} {'is' if len(rows) == 1 else 'are'} up"
+    if health.get("known") and rows:
+        worst = min((row["state"] for row in rows), key=lambda state: _STATE_RANK.get(state, 2))
+        chip = (worst, _COMP_TONE.get(worst, "muted"))
+        if all(row["state"] == "up" for row in rows):
+            names = " and ".join(row["component"] for row in rows)
+            status = f"{names} {'is' if len(rows) == 1 else 'are'} up"
+        else:
+            status = ", ".join(f"{row['component']} {row['state']}" for row in rows)
     else:
-        status = ", ".join(f"{row['component']} {row['state']}" for row in rows)
-    return Pipe("dashboard", (worst, _COMP_TONE.get(worst, "muted")), ((f"{status} · {written}", None),))
+        chip, status = ("unknown", "muted"), "no dashboard component reported"
+    parts = [(f"{status} · {written}", None)]
+    script = health.get("dashboard_http_script") or {}
+    if script.get("status") == "different" and script.get("warning"):
+        parts.append((f" · {script['warning']}", "warn"))
+    return Pipe("dashboard", chip, tuple(parts))
 
 
 PLUMBING = (_poll, _poll_errors, _budget, _webhook, _feeder, _dashboard)

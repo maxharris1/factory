@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Executable architectural, security, contract, and prose-hygiene invariants.
+
+Replaces unstructured prose rules previously scattered across factory.md,
+lib/dispatch/README.md, lib/dashboard_pages/README.md, docs/architecture/security.md,
+bots/*-bot/SKILL.md, and skills/factory/orchestrator/SKILL.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DISPATCH_MIXIN_MODULES = frozenset({
+    "caps", "comments", "detail", "jobs", "merge_queue", "poll",
+    "questions", "ready", "rebase", "tracking", "verdict",
+})
+DISPATCH_FORBIDDEN_IMPORTS = frozenset({
+    "subprocess", "lib.waiter", "lib.job_run", "lib.brief", "lib.placed_run",
+})
+DISPATCH_FORBIDDEN_OS_ATTRS = frozenset({
+    "system", "popen", "execl", "execle", "execlp", "execlpe",
+    "execv", "execve", "execvp", "execvpe", "spawnl", "spawnle",
+    "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+})
+
+SECRET_LITERAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("Linear API key", re.compile(r"\blin_api_[A-Za-z0-9]{20,}\b")),
+    ("Anthropic API key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("OpenAI API key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b")),
+    ("xAI API key", re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b")),
+)
+
+FROZEN_ROUTE_REQUEST_REQUIRED = ("config", "risk", "urgent", "summary", "likely_files")
+FROZEN_HANDOFF_BASE_KEYS = (
+    "kind", "from", "role", "round", "head", "ac", "verdict", "risk",
+    "state", "builder", "reviewer", "repeat", "unsat",
+)
+FROZEN_HANDOFF_QA_KEYS = (
+    "result", "cause", "scope", "lanes", "env", "runner", "arm", "attempt",
+)
+
+OMITTED_FACTORY_SECTIONS = frozenset({"review", "ship"})
+MAX_FACTORY_BODY_BYTES = 1000
+MAX_README_BYTES = 2000
+MAX_BOT_SKILL_BYTES = 600
+
+# All fence regexes in lib/ must follow CommonMark (`^ {0,3}` or `lib/markdown_fences.py::non_fenced_lines`).
+_BAD_FENCE_REGEX = re.compile(r"""['"]\^(?:\\s\*|\(\?:?\\s\*\)|\[ \\t\]\*| \*)\(?[^'"]*(?:`\{3|```|~~~)""")
+
+
+def _runtime_imports(path: Path) -> set[str]:
+    """Return dotted module names imported outside `if TYPE_CHECKING:` blocks."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports: set[str] = set()
+
+    def _is_type_checking(test: ast.expr) -> bool:
+        if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+            return True
+        if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+            return True
+        return False
+
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            for stmt in node.orelse:
+                _walk(stmt)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module)
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
+
+    _walk(tree)
+    return imports
+
+
+def _forbidden_exec_calls(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                if fn.value.id == "os" and fn.attr in DISPATCH_FORBIDDEN_OS_ATTRS:
+                    hits.append(f"os.{fn.attr} (line {node.lineno})")
+                elif fn.value.id == "subprocess":
+                    hits.append(f"subprocess.{fn.attr} (line {node.lineno})")
+            elif isinstance(fn, ast.Name) and fn.id in {"exec", "eval"}:
+                hits.append(f"{fn.id}() (line {node.lineno})")
+    return hits
+
+
+def check_dashboard_facade_boundary(root: Path = ROOT) -> list[str]:
+    """lib/dashboard.py and lib/dashboard_telemetry.py must import pages via lib.dashboard_page."""
+    errors: list[str] = []
+    for rel in ("lib/dashboard.py", "lib/dashboard_telemetry.py"):
+        path = root / rel
+        if not path.is_file():
+            continue
+        for mod in sorted(_runtime_imports(path)):
+            if mod == "lib.dashboard_pages" or mod.startswith("lib.dashboard_pages."):
+                errors.append(f"{rel}: direct import of `{mod}`; import from `lib.dashboard_page` facade instead")
+    return errors
+
+
+def _imported_mixin_names(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("lib.dispatch"):
+            for alias in node.names:
+                if alias.name.endswith("Mixin"):
+                    found.append(f"{node.module}.{alias.name}")
+    return found
+
+
+def check_dispatch_isolation(root: Path = ROOT) -> list[str]:
+    """Enforce import & zero-exec invariants across all lib/dispatch/**/*.py modules."""
+    errors: list[str] = []
+    dispatch_dir = root / "lib" / "dispatch"
+    if not dispatch_dir.is_dir():
+        return errors
+
+    for path in sorted(dispatch_dir.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        imports = _runtime_imports(path)
+
+        if "lib.dispatcher" in imports:
+            errors.append(f"{rel}: runtime import of `lib.dispatcher` is forbidden")
+
+        bad_mods = sorted(m for m in imports if m in DISPATCH_FORBIDDEN_IMPORTS or m.startswith("subprocess."))
+        for mod in bad_mods:
+            errors.append(f"{rel}: forbidden runtime import `{mod}` in dispatcher package")
+
+        for call in _forbidden_exec_calls(path):
+            errors.append(f"{rel}: forbidden exec call `{call}` in dispatcher package")
+
+        rel_parts = path.relative_to(dispatch_dir).parts
+        if path.name != "__init__.py":
+            for mixin_ref in _imported_mixin_names(path):
+                errors.append(f"{rel}: importing sibling mixin class `{mixin_ref}` is forbidden")
+
+        # Mixin modules must not import sibling mixin modules
+        if len(rel_parts) == 1 and path.stem in DISPATCH_MIXIN_MODULES:
+            for mod in sorted(imports):
+                if mod.startswith("lib.dispatch."):
+                    target = mod.split(".")[2]
+                    if target in DISPATCH_MIXIN_MODULES and target != path.stem:
+                        errors.append(f"{rel}: mixin imports sibling mixin `{mod}`")
+
+        # Inside caps/ and verdict/, only __init__.py imports rule modules
+        if len(rel_parts) == 2 and rel_parts[0] in ("caps", "verdict") and rel_parts[1] != "__init__.py":
+            pkg = f"lib.dispatch.{rel_parts[0]}"
+            for mod in sorted(imports):
+                if mod == pkg or (mod.startswith(pkg + ".") and mod != "lib.dispatch.verdict.convergence"):
+                    errors.append(f"{rel}: sub-rule module imports sibling `{mod}` (only `{pkg}/__init__.py` may compose)")
+                if mod.startswith("lib.dispatch."):
+                    target = mod.split(".")[2]
+                    if target in DISPATCH_MIXIN_MODULES and target != rel_parts[0]:
+                        errors.append(f"{rel}: sub-rule module imports dispatcher mixin `{mod}`")
+
+    return errors
+
+
+def check_no_secret_literals(root: Path = ROOT) -> list[str]:
+    """Config, deploy, and workflow files must contain env var names only, never secret literals."""
+    errors: list[str] = []
+    candidates: list[Path] = []
+    for name in ("orch.yml", "machines.yml", "factory.md"):
+        p = root / name
+        if p.is_file():
+            candidates.append(p)
+    for folder in ("config", "deploy", ".github/workflows"):
+        d = root / folder
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_file() and p.suffix in (".yml", ".yaml", ".service", ".sh", ".env", ".json", ".toml", ".md"):
+                    candidates.append(p)
+
+    for path in candidates:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        rel = path.relative_to(root).as_posix()
+        for label, pat in SECRET_LITERAL_PATTERNS:
+            if pat.search(text):
+                errors.append(f"{rel}: possible literal {label} found")
+    return errors
+
+
+def check_test_isolation(root: Path = ROOT) -> list[str]:
+    """Ensure tests/conftest.py isolates ORCH_DB."""
+    conftest = root / "tests" / "conftest.py"
+    if not conftest.is_file():
+        return []
+    text = conftest.read_text(encoding="utf-8")
+    if "ORCH_DB" not in text:
+        return ["tests/conftest.py: missing ORCH_DB isolation guard"]
+    return []
+
+
+def check_handoff_and_route_contract(root: Path = ROOT) -> list[str]:
+    """Freeze RouteRequest required fields and orch:v1 KEYS via AST inspection."""
+    errors: list[str] = []
+
+    orch_path = root / "lib" / "orchestrate.py"
+    if orch_path.is_file():
+        tree = ast.parse(orch_path.read_text(encoding="utf-8"), filename=str(orch_path))
+        cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RouteRequest"), None)
+        if cls is None:
+            errors.append("lib/orchestrate.py: RouteRequest class missing")
+        else:
+            required = tuple(
+                stmt.target.id
+                for stmt in cls.body
+                if isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.value is None
+            )
+            if required != FROZEN_ROUTE_REQUEST_REQUIRED:
+                errors.append(
+                    f"lib/orchestrate.py: RouteRequest required fields changed to {required} "
+                    f"(frozen contract: {FROZEN_ROUTE_REQUEST_REQUIRED})"
+                )
+
+    handoff_path = root / "lib" / "handoff.py"
+    if handoff_path.is_file():
+        tree = ast.parse(handoff_path.read_text(encoding="utf-8"), filename=str(handoff_path))
+        qa_keys: tuple[str, ...] = ()
+        base_keys: tuple[str, ...] = ()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "QA_KEYS" and isinstance(node.value, ast.Dict):
+                        qa_keys = tuple(
+                            k.value for k in node.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                        )
+                    elif isinstance(target, ast.Name) and target.id == "KEYS" and isinstance(node.value, ast.Tuple):
+                        base_keys = tuple(
+                            e.value for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                        )
+        if base_keys != FROZEN_HANDOFF_BASE_KEYS:
+            errors.append(
+                f"lib/handoff.py: KEYS base entries changed to {base_keys} (frozen: {FROZEN_HANDOFF_BASE_KEYS})"
+            )
+        if qa_keys != FROZEN_HANDOFF_QA_KEYS:
+            errors.append(
+                f"lib/handoff.py: QA_KEYS changed to {qa_keys} (frozen: {FROZEN_HANDOFF_QA_KEYS})"
+            )
+    return errors
+
+
+def check_prose_hygiene(root: Path = ROOT) -> list[str]:
+    """Enforce root prose ceilings, ban dead omitted factory.md sections, and prevent bot SKILL drift."""
+    errors: list[str] = []
+
+    fmd = root / "factory.md"
+    if fmd.is_file():
+        raw = fmd.read_text(encoding="utf-8")
+        parts = raw.split("---", 2)
+        body = parts[2].strip() if len(parts) >= 3 else raw
+        body_bytes = len(body.encode("utf-8"))
+        if body_bytes > MAX_FACTORY_BODY_BYTES:
+            errors.append(f"factory.md: prose body is {body_bytes} bytes (max {MAX_FACTORY_BODY_BYTES})")
+        for m in re.finditer(r"^##\s+(.+?)\s*$", body, re.M):
+            heading = m.group(1).strip().lower()
+            if heading in OMITTED_FACTORY_SECTIONS:
+                errors.append(
+                    f"factory.md: dead section `## {m.group(1).strip()}` is stripped at runtime by lib/brief/context.py"
+                )
+
+    readme = root / "README.md"
+    if readme.is_file():
+        sz = readme.stat().st_size
+        if sz > MAX_README_BYTES:
+            errors.append(f"README.md: {sz} bytes exceeds ceiling of {MAX_README_BYTES} bytes")
+
+    bots_dir = root / "bots"
+    if bots_dir.is_dir():
+        normalized: dict[str, str] = {}
+        for skill in sorted(bots_dir.glob("*-bot/SKILL.md")):
+            bot = skill.parent.name
+            sz = skill.stat().st_size
+            if sz > MAX_BOT_SKILL_BYTES:
+                errors.append(f"bots/{bot}/SKILL.md: {sz} bytes exceeds ceiling of {MAX_BOT_SKILL_BYTES} bytes")
+            text = skill.read_text(encoding="utf-8")
+            norm = re.sub(r"(?:Claude|Codex|Cursor|Gemini) Bot", "<BOT>", text)
+            norm = re.sub(r"(?:claude|codex|cursor|gemini)-bot", "<bot>", norm)
+            norm = re.sub(r"(?:claude -p|codex exec|cursor-agent -p|agy -p)", "<harness>", norm)
+            normalized[bot] = norm
+        if len(set(normalized.values())) > 1:
+            errors.append("bots/*-bot/SKILL.md: bot skill files have drifted apart; keep one shared template")
+
+    return errors
+
+
+def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
+    """Prevent recurring non-CommonMark fence regexes (`^\\s*`, `^[ \\t]*`, `^ *`) in lib/."""
+    errors: list[str] = []
+    lib_dir = root / "lib"
+    if not lib_dir.is_dir():
+        return errors
+    for path in sorted(lib_dir.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if "FENCE" in line.upper() and _BAD_FENCE_REGEX.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: non-CommonMark fence regex (use `lib.markdown_fences.non_fenced_lines` or `^ {{0,3}}`)"
+                )
+    return errors
+
+
+def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
+    errors: list[str] = []
+    errors.extend(check_dashboard_facade_boundary(root))
+    errors.extend(check_dispatch_isolation(root))
+    errors.extend(check_no_secret_literals(root))
+    errors.extend(check_test_isolation(root))
+    errors.extend(check_handoff_and_route_contract(root))
+    errors.extend(check_commonmark_fence_regexes(root))
+    if check_prose:
+        errors.extend(check_prose_hygiene(root))
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check executable repo invariants.")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--check-prose", action="store_true", help="Also enforce root prose ceilings and bot parity.")
+    args = parser.parse_args(argv)
+    errors = run_all(args.root, check_prose=args.check_prose)
+    if errors:
+        for err in errors:
+            print(f"FAIL: {err}", file=sys.stderr)
+        return 1
+    print("OK: all repo invariants passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
