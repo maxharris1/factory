@@ -640,8 +640,7 @@ class ShipCoordinator:
         state: str,
         *,
         shipped_head: str | None,
-        source: str = "ship-state",
-        guard: str = _NOT_FINISHED,
+        reconcile: bool = False,
     ) -> bool:
         changed_lines = ticket.changed_lines if ticket.current_head == shipped_head else None
         if state == "merged":
@@ -667,16 +666,28 @@ class ShipCoordinator:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone() is not None
         )
-        written = write_workflow_state(
-            connection,
-            ticket.repo,
-            ticket.ticket_id,
-            state,
-            source=source,
-            at=self.queue.now(),
-            also=SETTLE_CLEARS,
-            guard=guard,
-        )
+        if reconcile:
+            written = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                state,
+                source="handoff-reconcile",
+                at=self.queue.now(),
+                also=SETTLE_CLEARS,
+                guard="workflow_state = 'building'",
+            )
+        else:
+            written = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                state,
+                source="ship-state",
+                at=self.queue.now(),
+                also=SETTLE_CLEARS,
+                guard=_NOT_FINISHED,
+            )
         if written and first_handoff:
             self.port._log_plan_calibration(
                 connection, ticket.repo, ticket.ticket_id, shipped_head, changed_lines, "handed-off"
@@ -728,7 +739,7 @@ class ShipCoordinator:
                 )
             written = self._enter_ship_state(
                 connection, ticket, "handed-off", shipped_head=head,
-                source="handoff-reconcile", guard="workflow_state = 'building'",
+                reconcile=True,
             )
             if written:
                 if covering and standing is not None and head is not None:

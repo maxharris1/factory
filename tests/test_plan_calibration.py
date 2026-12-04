@@ -199,6 +199,17 @@ def test_reconciled_handoff_samples_once(tmp_path: Path) -> None:
     assert flow.workflow_state() == "handed-off"
     assert samples(log) == [sample(flow.head, 150, "handed-off")]
 
+    flow.drift_to_building()
+    flow.dispatcher.process(snapshot)
+    assert flow.workflow_state() == "handed-off"
+    assert samples(log) == [sample(flow.head, 150, "handed-off")]
+    with flow.queue.connect() as connection:
+        sources = connection.execute(
+            "SELECT source FROM ticket_transitions "
+            "WHERE repo = 'owner/repo' AND ticket_id = '42' AND to_state = 'handed-off'"
+        ).fetchall()
+    assert [row["source"] for row in sources] == ["handoff-reconcile", "handoff-reconcile"]
+
 
 @pytest.mark.parametrize("external", [False, True], ids=["intent", "external"])
 @pytest.mark.parametrize("verdict_lines", [None, 150])

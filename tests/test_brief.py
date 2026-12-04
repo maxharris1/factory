@@ -215,8 +215,12 @@ def test_plan_brief_estimate_counts_all_changed_lines(plan_mode: str) -> None:
     assert ("Write the light plan yourself in one pass." in text) == (plan_mode == "light")
     estimate = next(line for line in text.splitlines() if line.startswith("3. Estimate "))
     assert "all added and deleted lines" in estimate
+    assert "all files" in estimate
     assert "production code, tests, test fixtures, snapshots, and docs" in estimate
-    assert "own line in the plan body as `Estimate: <n>`, before any `## Proposed split`" in estimate
+    assert "`Estimate: <n>`" in estimate and "own line in the plan body" in estimate
+    assert "before any `## Proposed split`" in estimate
+    assert "`orch job done`" in estimate
+    assert len(estimate) <= 228  # The pre-clarification step size.
     assert "<!-- orch:v1 kind=plan from=claude-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->" in text
 
 
