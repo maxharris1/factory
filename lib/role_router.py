@@ -703,21 +703,14 @@ SlotSource = Literal["factory-override", "routing.yml", "factory-fallback"]
 
 
 def _pool(
-    role: str,
-    routing: RoutingConfig | None,
-    factory: FactoryConfig | None,
-    budget: str,
-    *,
-    override_factory_slots: bool = False,
+    role: str, routing: RoutingConfig | None, factory: FactoryConfig | None, budget: str
 ) -> tuple[tuple[Candidate, ...], SlotSource, bool]:
     override = _factory_override_entry(factory, role)
-    if not override_factory_slots and override is not None and override != "inherit":
+    if override is not None and override != "inherit":
         return override, "factory-override", False
     central, central_source = _central_entry(routing, role, budget) if routing is not None else (None, "roles")
     if central is not None and central != "inherit":
         return central, "routing.yml", central_source == "roles"
-    if override_factory_slots and override is not None and override != "inherit":
-        return override, "factory-override", False
     return _legacy_fallback(factory, role), "factory-fallback", False
 
 
@@ -727,30 +720,17 @@ def slot_pool(
     routing: RoutingConfig | None = None,
     factory: FactoryConfig | None = None,
     budget: str | None = None,
-    override_factory_slots: bool = False,
 ) -> tuple[tuple[Candidate, ...], SlotSource]:
     """The candidates `resolve_slot` would pick `role` from, in list order, and which pool they are."""
-    pool, source, _ = _pool(
-        role,
-        routing,
-        factory,
-        _effective_budget(routing, factory, budget),
-        override_factory_slots=override_factory_slots,
-    )
+    pool, source, _ = _pool(role, routing, factory, _effective_budget(routing, factory, budget))
     return pool, source
 
 
 def slot_source(
-    role: str,
-    *,
-    routing: RoutingConfig | None = None,
-    factory: FactoryConfig | None = None,
-    override_factory_slots: bool = False,
+    role: str, *, routing: RoutingConfig | None = None, factory: FactoryConfig | None = None
 ) -> SlotSource:
     """Which pool `resolve_slot` would pick `role` from. Only a `routing.yml` pool takes a draw."""
-    return slot_pool(
-        role, routing=routing, factory=factory, override_factory_slots=override_factory_slots
-    )[1]
+    return slot_pool(role, routing=routing, factory=factory)[1]
 
 
 def resolve_slot(
@@ -763,15 +743,13 @@ def resolve_slot(
     refused_harnesses: Collection[str] = (),
     unavailable_harnesses: Collection[str] = (),
     drawn: Draw | None = None,
-    override_factory_slots: bool = False,
     zero_share_harnesses: Collection[str] = (),
     deprioritized_harnesses: Collection[str] = (),
 ) -> ResolvedSlot:
     """Resolve the best eligible `(harness, model, effort)` for `role`.
 
     Precedence:
-    1. Per-repo `factory.md` `routing.slots` override (unless `"inherit"` or
-       `override_factory_slots=True`, when saved factory settings govern).
+    1. Per-repo `factory.md` `routing.slots` override (unless `"inherit"`).
     2. Central `config/routing.yml` (`budget_overrides[budget]` then `roles`, unless `"inherit"`).
     3. Legacy `factory.md` `builder:` / `reviewer:` fallback.
 
@@ -781,14 +759,14 @@ def resolve_slot(
 
     A `drawn` shapes a `routing.yml` pool from its stored fields alone. Its
     `off` harnesses leave the pool. A picked draw moves its harness to the
-    front. A draw from a versioned table skipped by a guard moves its harness
-    to the back, so it stays a last resort. A drawn harness skipped as
-    refused, signed out or usage-held moves to the back too, versioned or not.
-    `zero_share_harnesses` sit behind healthy positive-share candidates and
-    ahead of `deprioritized_harnesses` (guard-skipped fallbacks).
-    A review draw whose harness and model share the builder's family is
-    recorded as lost with reason `same-family`, unless a guard already
-    skipped it.
+    front unless it is currently deprioritized. A draw from a versioned table
+    skipped by a guard moves its harness to the back, so it stays a last resort.
+    A drawn harness skipped as refused, signed out or usage-held moves to the
+    back too, versioned or not. `zero_share_harnesses` sit behind healthy
+    positive-share candidates and ahead of `deprioritized_harnesses`
+    (guard-skipped fallbacks). A review draw whose harness and model share the
+    builder's family is recorded as lost with reason `same-family`, unless a
+    guard already skipped it.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -805,9 +783,7 @@ def resolve_slot(
 
     blocked = frozenset(refused_harnesses) | frozenset(unavailable_harnesses)
 
-    pool, source, clamp_budget = _pool(
-        role, routing, factory, effective_budget, override_factory_slots=override_factory_slots
-    )
+    pool, source, clamp_budget = _pool(role, routing, factory, effective_budget)
 
     toggled: list[str] = []
     if source == "routing.yml" and drawn is not None:
@@ -826,7 +802,7 @@ def resolve_slot(
         deprioritized = frozenset(deprioritized_harnesses)
         zero_share = frozenset(zero_share_harnesses)
         if applied is not None:
-            if applied.picked:
+            if applied.picked and applied.harness not in deprioritized:
                 picked_harness = applied.harness
             elif applied.skipped_reason in _HARD_SKIP_REASONS or (
                 isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS
@@ -834,10 +810,10 @@ def resolve_slot(
                 deprioritized = deprioritized | {applied.harness}
         if picked_harness is not None or deprioritized or zero_share:
             def _tier(candidate: Candidate) -> int:
-                if candidate.harness == picked_harness:
-                    return 0
                 if candidate.harness in deprioritized:
                     return 3
+                if candidate.harness == picked_harness:
+                    return 0
                 if candidate.harness in zero_share:
                     return 2
                 return 1

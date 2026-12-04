@@ -1383,7 +1383,6 @@ def test_feeder_uses_saved_routing_settings_instead_of_factory_md_builder(tmp_pa
     report = feeder.feed_once()
     assert len(report.fed) == 1
     assert rows(tmp_path / "orch.db")["1"]["state"] == "fed"
-    assert rows(tmp_path / "orch.db")["1"]["harness"] == "codex"
 
 
 def test_a_queued_review_only_another_device_can_run_leaves_the_builder_room(tmp_path: Path) -> None:

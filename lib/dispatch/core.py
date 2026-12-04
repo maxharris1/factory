@@ -513,14 +513,59 @@ class DispatcherBase:
                 insert={"gate_count": 0, "stuck": 0},
             )
 
+    def _is_named_go_route(self, ticket: TrackedTicket) -> bool:
+        """True when the latest trusted planning/building `go` comment explicitly
+        pinned `builder=` or `reviewer=` (#1833: named go stays ahead of saved settings)."""
+        for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
+            if comment.edited_at is not None:
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if (
+                fields["kind"] != "go"
+                or fields.get("state") not in ("planning", "building")
+                or not (
+                    self._trusted(ticket, comment, fields, ORCHESTRATOR, role="orchestrator")
+                    or self.holds.approver_go(comment, fields)
+                )
+            ):
+                continue
+            return bool({"builder", "reviewer"} & fields.keys())
+        return False
+
     def _routed(self, ticket: TrackedTicket) -> TrackedTicket:
         if ticket.factory_md is not None:
             return ticket
         row = self._stored_route(ticket)
         routing = _detail_routing(None if row is None else row["detail"])
+        named_go = self._is_named_go_route(ticket)
         if routing is None:
-            built_by = None if row is None else self._stored_builder(ticket, row)
-            return self._fresh_route(ticket, built_by)
+            if row is None:
+                return self._fresh_route(ticket, None)
+            actual_built_by = self._stored_builder(ticket, row)
+            actual_executed, _, _ = self._builder_job_provenance(
+                ticket, row, actual_built_by.harness
+            )
+            if not actual_executed and str(row["state"]) == "queued" and not named_go:
+                central = central_routing()
+                if central is not None:
+                    central = self._apply_live_pools(central)
+                live = self._live_share_table(central) if central is not None else None
+                override_active = live is not None and live.version is not None
+                build_off = live.build_off if override_active else frozenset()
+                old_builder = actual_built_by.harness
+                unavailable = old_builder in self.refused_harnesses or old_builder in build_off
+                guarded = False
+                if not unavailable and override_active:
+                    guards = self._guards(ticket)
+                    if guards is not None:
+                        facts = guards(old_builder)
+                        guarded = facts.refused or facts.signed_out or facts.usage_held
+                if unavailable or guarded:
+                    return self._fresh_route(ticket, None)
+            return self._fresh_route(ticket, actual_built_by)
         builder, reviewer, picks = routing
         if (
             (ticket.factory_md or ticket.factory).routing is None
@@ -529,23 +574,33 @@ class DispatcherBase:
         ):
             picks = None
         base = ticket.factory_md or ticket.factory
-        built_by = self._stored_builder(ticket, row, builder, picks)
+        actual_built_by = self._stored_builder(ticket, row, builder, picks)
+        actual_executed, _, _ = self._builder_job_provenance(
+            ticket, row, actual_built_by.harness
+        )
+        built_by = actual_built_by
         central = central_routing()
-        if central is not None:
+        if central is not None and not named_go:
             central = self._apply_live_pools(central)
-        live = self._live_share_table(central) if central is not None else None
+        live = (
+            self._live_share_table(central)
+            if central is not None and not named_go
+            else None
+        )
         override_active = live is not None and live.version is not None
         build_off = live.build_off if override_active else frozenset()
         review_off = live.review_off if override_active else frozenset()
         guards = self._guards(ticket) if override_active else None
 
-        builder_unavailable = builder in self.refused_harnesses or builder in build_off
+        builder_unavailable = (
+            builder in self.refused_harnesses or (not named_go and builder in build_off)
+        )
         builder_guarded = False
         if not builder_unavailable and override_active and guards is not None:
             facts = guards(builder)
             builder_guarded = facts.refused or facts.signed_out or facts.usage_held
 
-        if (builder_unavailable or builder_guarded) and central is not None:
+        if (builder_unavailable or builder_guarded) and central is not None and not named_go:
             brief = ticket.brief_comment
             build_role = build_role_for_ticket_type(
                 None if brief is None else ticket_type_of(brief.body)
@@ -647,7 +702,21 @@ class DispatcherBase:
             if picks is not None
             else (base.reviewer_model if reviewer == base.reviewer_harness else None)
         )
-        same_family_now = any(
+        actual_family = (
+            family_for(actual_built_by.harness, actual_built_by.model)[0]
+            if actual_executed
+            else None
+        )
+        same_family_with_actual = actual_executed and any(
+            finding.severity == "error"
+            for finding in family_findings(
+                actual_built_by.harness,
+                actual_built_by.model,
+                reviewer_harness=reviewer,
+                reviewer_model=reviewer_model,
+            )
+        )
+        same_family_with_prospective = any(
             finding.severity == "error"
             for finding in family_findings(
                 built_by.harness,
@@ -656,8 +725,10 @@ class DispatcherBase:
                 reviewer_model=reviewer_model,
             )
         )
+        same_family_now = same_family_with_actual or same_family_with_prospective
+        reviewer_off_now = not named_go and reviewer in review_off
         reviewer_unavailable = (
-            reviewer in self.refused_harnesses or reviewer in review_off or same_family_now
+            reviewer in self.refused_harnesses or reviewer_off_now or same_family_now
         )
         reviewer_guarded = False
         if not reviewer_unavailable and override_active and guards is not None:
@@ -667,23 +738,41 @@ class DispatcherBase:
         if reviewer_unavailable or reviewer_guarded:
             zero_review = _zero_shares(live, "review")
             deprioritized_review: frozenset[str] = frozenset()
+            actual_family_reviewers: set[str] = set()
             can_repick = reviewer_unavailable
-            if override_active and central is not None:
+            if central is not None:
                 review_pool, review_source = slot_pool("review", routing=central, factory=base)
-                if review_source == "routing.yml":
+                if actual_family is not None:
+                    actual_family_reviewers = {
+                        c.harness
+                        for c in review_pool
+                        if family_for(c.harness, c.model)[0] == actual_family
+                    }
+                if override_active and review_source == "routing.yml":
                     builder_family = family_for(built_by.harness, built_by.model)[0]
                     deprioritized_review = _fallback_deprioritized(
                         "review",
                         review_pool,
                         guards,
                         central.shares,
-                        skip_already=self.refused_harnesses | review_off | set(_UNQUEUEABLE),
+                        skip_already=(
+                            self.refused_harnesses
+                            | review_off
+                            | set(_UNQUEUEABLE)
+                            | actual_family_reviewers
+                        ),
                         excluded_family=builder_family,
                     )
                     if not can_repick:
                         can_repick = any(
                             c.harness != reviewer
-                            and c.harness not in (self.refused_harnesses | review_off | set(_UNQUEUEABLE) | deprioritized_review)
+                            and c.harness not in (
+                                self.refused_harnesses
+                                | review_off
+                                | set(_UNQUEUEABLE)
+                                | actual_family_reviewers
+                                | deprioritized_review
+                            )
                             and family_for(c.harness, c.model)[0] != builder_family
                             for c in review_pool
                         )
@@ -694,7 +783,8 @@ class DispatcherBase:
                     built_by,
                     drawn=picks.sample.review if picks is not None and picks.sample is not None else None,
                     routing=central,
-                    off=review_off,
+                    off=review_off if not named_go else frozenset(),
+                    unavailable=actual_family_reviewers,
                     zero_share=zero_review,
                     deprioritized=deprioritized_review,
                     override_active=override_active,
@@ -706,6 +796,12 @@ class DispatcherBase:
                         if picks is None
                         else replace(picks, reviewer=fresh)
                     )
+                elif reviewer_off_now and not same_family_with_actual:
+                    raise RouteError(
+                        f"{ticket.repo}#{ticket.ticket_id} routing: no eligible cross-family "
+                        f"reviewer for {actual_built_by.harness}",
+                        str(row["source_comment_id"]),
+                    )
         if picks is None:
             routed = _route(ticket, builder, reviewer)
             routed = replace(
@@ -714,6 +810,17 @@ class DispatcherBase:
         else:
             routed = _route_picks(ticket, replace(picks, builder=built_by))
         errors = _family_errors(routed.factory)
+        if actual_executed:
+            errors.extend(
+                finding.message
+                for finding in family_findings(
+                    actual_built_by.harness,
+                    actual_built_by.model,
+                    reviewer_harness=routed.factory.reviewer_harness,
+                    reviewer_model=routed.factory.reviewer_model,
+                )
+                if finding.severity == "error"
+            )
         if errors:
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing "
@@ -747,8 +854,13 @@ class DispatcherBase:
         ]
         if not mismatched:
             return
+        named_go = self._is_named_go_route(ticket)
         central = central_routing()
-        live = self._live_share_table(central) if central is not None else None
+        live = (
+            self._live_share_table(central)
+            if central is not None and not named_go
+            else None
+        )
         override_active = live is not None and live.version is not None
         build_off = self.refused_harnesses | (live.build_off if override_active else frozenset())
         review_off = self.refused_harnesses | (live.review_off if override_active else frozenset())
@@ -850,7 +962,7 @@ class DispatcherBase:
                 return self._stored_route(ticket, connection=owned)
         row = connection.execute(
             """
-            SELECT id, rowid, action, detail, recipient, source_comment_id, created_at FROM jobs
+            SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('plan', 'build', 'fix') AND attempt = 1
             ORDER BY created_at DESC, rowid DESC
@@ -862,7 +974,7 @@ class DispatcherBase:
             return row
         reviews = connection.execute(
             """
-            SELECT id, rowid, action, detail, recipient, source_comment_id, created_at FROM jobs
+            SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
             ORDER BY created_at DESC, rowid DESC
             """,
@@ -1021,7 +1133,7 @@ class DispatcherBase:
                 ticket,
                 self.refused_harnesses,
                 built_by=built_by,
-                guards=self._guards(ticket) if built_by is None or built_outside else None,
+                guards=self._guards(ticket),
                 share_table=self._live_share_table,
                 routing_override=self._apply_live_pools,
             )

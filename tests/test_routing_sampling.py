@@ -1344,6 +1344,145 @@ def test_missed_review_draw_prefers_positive_share_healthy_reviewer_over_zero_sh
     assert missed_review_count > 0
 
 
+def test_review_never_runs_in_the_actual_builders_family_when_prospective_builder_fails_over(
+    tmp_path: Path,
+) -> None:
+    # f-1: Claude finishes build; settings then switch to codex build 100% / claude review 100%.
+    # Even though prospective fix builder is codex, Claude built HEAD so no self-review may queue.
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    _change(tmp_path, "save", None, _override(claude={"build": 100, "review": 0}, codex={"review": 100}))
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    _claimed(queue, "claude", "build", "ready-1")
+
+    _change(tmp_path, "save", 1, _override(codex={"build": 100}, claude={"review": 100}))
+    ready = _handoff("ready-1", "ready", "claude", "builder", 3, f"head={HEAD} ")
+    dispatcher.process(ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+
+    with queue.connect() as connection:
+        reviews = connection.execute("SELECT recipient, state FROM jobs WHERE action = 'review'").fetchall()
+    assert reviews == []
+
+
+def test_live_review_enablement_replaces_historical_off_set_when_repicking_reviewer(tmp_path: Path) -> None:
+    # f-2: Save 1 enables only codex review (gemini off); Claude finishes build.
+    # Save 2 enables only gemini review (codex off); ready-1 must queue gemini, not codex.
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    _change(tmp_path, "save", None, _override(claude={"build": 100}, codex={"review": 100}))
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    _claimed(queue, "claude", "build", "ready-1")
+
+    _change(tmp_path, "save", 1, _override(claude={"build": 100}, gemini={"review": 100}))
+    ready = _handoff("ready-1", "ready", "claude", "builder", 3, f"head={HEAD} ")
+    dispatcher.process(ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+
+    assert queue.claim("codex") is None
+    review = queue.claim("gemini")
+    assert review is not None and review.request.action == "review"
+
+
+@pytest.mark.parametrize("reason", ["usage-held", "signed-out"])
+def test_held_or_signed_out_stored_reviewer_fails_over_to_healthy_alternate(
+    tmp_path: Path, reason: str
+) -> None:
+    # f-3: Stored review draw picked codex (99%), gemini 1%. Before ready-1, codex becomes
+    # usage-held or signed-out while gemini is healthy; review must queue on gemini.
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    _change(tmp_path, "save", None, _override(claude={"build": 100}, codex={"review": 99}, gemini={"review": 1}))
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    _claimed(queue, "claude", "build", "ready-1")
+
+    _HARD_SKIPS[reason](dispatcher, queue, "codex")
+    ready = _handoff("ready-1", "ready", "claude", "builder", 3, f"head={HEAD} ")
+    dispatcher.process(ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED))
+
+    assert queue.claim("codex") is None
+    review = queue.claim("gemini")
+    assert review is not None and review.request.action == "review"
+
+
+def test_named_go_keeps_its_explicit_pair_across_subsequent_polls_under_saved_settings(
+    tmp_path: Path,
+) -> None:
+    # f-4: Explicit named go (builder=claude reviewer=codex) must stay on claude across polls
+    # even when saved settings have codex build 100% / gemini review 100%.
+    dispatcher, queue = setup(tmp_path)
+    _change(tmp_path, "save", None, _override(codex={"build": 100}, gemini={"review": 100}))
+    go = comment("go-1", _go("builder=claude reviewer=codex "), author="grok-login")
+
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+
+    assert queue.claim("codex") is None
+    build = queue.claim("claude")
+    assert build is not None and build.request.action == "build"
+    assert json.loads(build.request.detail)["routing"]["reviewer"] == "codex"
+
+
+def test_first_save_retargets_unclaimed_legacy_build_and_routes_finished_legacy_review(
+    tmp_path: Path,
+) -> None:
+    # f-5a: Unclaimed legacy build (no routing block, no detail.routing) retargets in place on first save.
+    d1 = tmp_path / "unclaimed"
+    d1.mkdir()
+    dispatcher, queue = setup(d1)
+    go = comment("go-1", _go(), author="grok-login")
+    dispatcher.process(ticket(go))
+    with queue.connect() as connection:
+        original_id = connection.execute("SELECT id FROM jobs WHERE action = 'build'").fetchone()["id"]
+
+    _change(d1, "save", None, _override(gemini={"build": 100}, codex={"review": 100}))
+    dispatcher.process(ticket(go))
+
+    assert queue.claim("claude") is None
+    retargeted = queue.claim("gemini")
+    assert retargeted is not None and retargeted.id == original_id
+    with queue.connect() as connection:
+        events = [
+            row["event"]
+            for row in connection.execute("SELECT event FROM job_events WHERE job_id = ?", (original_id,)).fetchall()
+        ]
+    assert "rerouted" in events
+
+    # f-5b: Finished legacy claude build applies live saved review settings (gemini-only) on ready-1.
+    d2 = tmp_path / "finished"
+    d2.mkdir()
+    dispatcher2, queue2 = setup(d2)
+    dispatcher2.process(ticket(go))
+    built = queue2.claim("claude")
+    assert built is not None and built.request.action == "build"
+    queue2.finish(built.id, owner="claude", handoff_comment_id="ready-1")
+
+    _change(d2, "save", None, _override(claude={"build": 100}, gemini={"review": 100}))
+    ready = _handoff("ready-1", "ready", "claude", "builder", 3, f"head={HEAD} ")
+    dispatcher2.process(ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}))
+
+    assert queue2.claim("codex") is None
+    review = queue2.claim("gemini")
+    assert review is not None and review.request.action == "review"
+
+
+def test_plan_to_build_enqueue_uses_failed_over_builder_recipient(tmp_path: Path) -> None:
+    # f-6: Claude finishes plan-1; settings then switch to gemini build 100% / codex review 100%.
+    # Processing plan-1 must enqueue the new build directly for gemini (not claude).
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(state="planning"), author="grok-login")
+    _change(tmp_path, "save", None, _override(claude={"build": 100}, codex={"review": 100}))
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    _claimed(queue, "claude", "plan", "plan-1")
+
+    _change(tmp_path, "save", 1, _override(gemini={"build": 100}, codex={"review": 100}))
+    plan = _handoff("plan-1", "plan", "claude", "builder", 2, "round=1/2 ac=met ", "Estimate: 40\n")
+    dispatcher.process(ticket(go, plan, factory_config=ROUTED))
+
+    assert queue.claim("claude") is None
+    build = queue.claim("gemini")
+    assert build is not None and build.request.action == "build"
+    assert json.loads(build.request.detail)["routing"]["builder"] == "gemini"
+
+
 @pytest.mark.parametrize("reason", sorted(_HARD_SKIPS))
 @pytest.mark.parametrize(
     ("drawn", "builder", "override"),

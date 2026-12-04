@@ -759,6 +759,7 @@ def _review_pick(
     *,
     routing: RoutingConfig | None = None,
     off: frozenset[str] = frozenset(),
+    unavailable: Collection[str] = (),
     zero_share: Collection[str] = (),
     deprioritized: Collection[str] = (),
     override_active: bool = False,
@@ -766,14 +767,27 @@ def _review_pick(
     base = ticket.factory_md or ticket.factory
     if base.routing is None and not override_active:
         return None
+    deprioritized_set = frozenset(deprioritized)
     effective_drawn = drawn
-    if off:
+    if override_active:
+        if effective_drawn is not None:
+            # Live enablement replaces historical off sets when re-picking (f-2),
+            # and a currently off/deprioritized harness must not keep a stale win (f-3).
+            keep_picked = (
+                effective_drawn.picked
+                and effective_drawn.harness not in off
+                and effective_drawn.harness not in deprioritized_set
+            )
+            effective_drawn = replace(effective_drawn, off=off, picked=keep_picked)
+        elif off:
+            effective_drawn = _neutral_off_draw("review", off, versioned=True)
+    elif off:
         if effective_drawn is not None:
             effective_drawn = replace(effective_drawn, off=effective_drawn.off | off)
             if effective_drawn.harness in effective_drawn.off:
                 effective_drawn = replace(effective_drawn, picked=False)
         else:
-            effective_drawn = _neutral_off_draw("review", off, versioned=override_active)
+            effective_drawn = _neutral_off_draw("review", off, versioned=False)
     try:
         slot = resolve_slot(
             "review",
@@ -781,10 +795,10 @@ def _review_pick(
             factory=base,
             built_by=(built_by.harness, built_by.model),
             refused_harnesses=refused,
-            unavailable_harnesses=_UNQUEUEABLE,
+            unavailable_harnesses=set(_UNQUEUEABLE) | set(unavailable),
             drawn=effective_drawn,
             zero_share_harnesses=zero_share,
-            deprioritized_harnesses=deprioritized,
+            deprioritized_harnesses=deprioritized_set,
         )
     except RoutingError:
         return None
