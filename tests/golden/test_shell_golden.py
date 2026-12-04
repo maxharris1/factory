@@ -253,6 +253,18 @@ def test_every_page_links_the_static_css_and_script(site) -> None:
             assert "<script>" not in html and "<style>" not in html, name
 
 
+def test_served_app_contains_pinned_mc_page_scripts() -> None:
+    app_script = page.render_static_assets({})["app.js"]
+    golden = all_shell_golden()
+    for mc_page in mc_shell.MC_PAGES:
+        if not mc_page.script:
+            continue
+        assert app_script.count(mc_page.script) == 1, mc_page.name
+        start = app_script.index(mc_page.script)
+        part_key = mc_page_key(mc_page, "script")
+        assert sha(app_script[start:start + len(mc_page.script)]) == golden[part_key], part_key
+
+
 def test_every_page_has_one_golden_file() -> None:
     assert set(PAGE_FILES) == set(page.LIVE_PAGES)
     assert len(set(PAGE_FILES.values())) == len(PAGE_FILES)
