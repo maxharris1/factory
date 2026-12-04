@@ -513,6 +513,7 @@ def _session(
     monotonic=None,
     schedule=None,
     text=True,
+    job_id: str = "job-abc",
 ):
     db = tmp_path / "orch.db"
     messages: list[str] = []
@@ -525,7 +526,7 @@ def _session(
         timing["schedule"] = schedule
     session = Session(
         connect=connect or (lambda: sqlite3.connect(db)),
-        job_id="job-abc",
+        job_id=job_id,
         bot=f"{harness}-bot",
         repo="acme/widgets",
         harness=harness,
@@ -3781,7 +3782,15 @@ def _stored(db: Path, job_id: str = "job-abc") -> dict | None:
         return None
 
 
-def _driven(tmp_path: Path, *, wall: float = 10_000.0, harness: str = "claude", text: bool = True, connect=None):
+def _driven(
+    tmp_path: Path,
+    *,
+    wall: float = 10_000.0,
+    harness: str = "claude",
+    text: bool = True,
+    connect=None,
+    job_id: str = "job-abc",
+):
     state = {"wall": wall, "mono": 0.0}
     armed: list[dict] = []
 
@@ -3802,6 +3811,7 @@ def _driven(tmp_path: Path, *, wall: float = 10_000.0, harness: str = "claude", 
         clock=lambda: state["wall"],
         monotonic=lambda: state["mono"],
         schedule=schedule,
+        job_id=job_id,
     )
     return session, db, out, messages, state, armed
 
@@ -3941,6 +3951,252 @@ def test_event_flush_errors_leave_the_stream_and_the_handoff_intact(tmp_path: Pa
     assert "database is locked" in messages[0]
 
 
+class _ForeignGate:
+    def __init__(self) -> None:
+        self._inner = threading.Lock()
+        self._owner = threading.get_ident()
+        self.hold = False
+        self.blocked = threading.Event()
+        self.allow = threading.Event()
+
+    def __enter__(self):
+        if threading.get_ident() != self._owner and self.hold:
+            self.blocked.set()
+            assert self.allow.wait(5)
+            self.hold = False
+        assert self._inner.acquire(timeout=5)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._inner.release()
+
+
+class _AuditConnection:
+    def __init__(self, inner: sqlite3.Connection, audit: list[tuple], state: dict) -> None:
+        self._inner = inner
+        self._audit = audit
+        self._state = state
+
+    def execute(self, sql, parameters=()):
+        if isinstance(sql, str) and sql.startswith("INSERT OR REPLACE INTO job_telemetry"):
+            values = tuple(parameters)
+            columns = telemetry.COLUMNS
+            self._audit.append((
+                self._state["mono"],
+                values[columns.index("updated_at")],
+                values[columns.index("live_activity")],
+                values[columns.index("events")],
+            ))
+        return self._inner.execute(sql, parameters)
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._inner.__exit__(exc_type, exc, tb)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _pause_dispatched_flush(tmp_path: Path):
+    state = {"wall": 1000.0, "mono": 0.0}
+    audit: list[tuple] = []
+    timers: list[threading.Timer] = []
+    gate = _ForeignGate()
+
+    def connect() -> _AuditConnection:
+        return _AuditConnection(sqlite3.connect(tmp_path / "orch.db"), audit, state)
+
+    def schedule(delay: float, fn):
+        timer = threading.Timer(delay, fn)
+        timer.daemon = True
+        timers.append(timer)
+        timer.start()
+        return timer.cancel
+
+    session, _, _, messages = _session(
+        tmp_path,
+        connect=connect,
+        clock=lambda: state["wall"],
+        monotonic=lambda: state["mono"],
+        schedule=schedule,
+    )
+    session._lock = gate
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    gate.hold = True
+    state["mono"] = 1.9
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
+    assert len(timers) == 1
+    assert gate.blocked.wait(5)
+    return session, state, audit, timers[0], gate, messages
+
+
+def test_a_dispatched_timer_does_not_write_again_after_the_reader(tmp_path: Path) -> None:
+    session, state, audit, timer, gate, messages = _pause_dispatched_flush(tmp_path)
+    state["mono"] = 2.0
+    state["wall"] = 1002.0
+    session.consume(io.BytesIO(_stream(_use("plan", "TodoWrite", _todos(("Parse stream", "in_progress"))))))
+    gate.allow.set()
+    timer.join(5)
+    assert not timer.is_alive()
+    assert audit == [
+        (0.0, 1000.0, "Reading", 1),
+        (2.0, 1002.0, "Doing Parse stream", 3),
+    ]
+    assert [audit[index + 1][0] - audit[index][0] for index in range(len(audit) - 1)] == [2.0]
+    assert messages == []
+    session.finish(0)
+
+
+def test_a_dispatched_timer_does_not_write_again_after_a_heartbeat(tmp_path: Path) -> None:
+    session, state, audit, timer, gate, messages = _pause_dispatched_flush(tmp_path)
+    state["mono"] = 2.0
+    state["wall"] = 1002.0
+    session.flush()
+    gate.allow.set()
+    timer.join(5)
+    assert not timer.is_alive()
+    assert audit == [
+        (0.0, 1000.0, "Reading", 1),
+        (2.0, 1002.0, "Running command", 2),
+    ]
+    assert messages == []
+    session.finish(0)
+
+
+def test_a_delayed_event_write_keeps_the_heartbeat_time_and_attention(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot, write_snapshot_pages
+    from tests.test_dashboard import seeded
+    from tests.test_dashboard_telemetry import _running, _strict
+
+    db, log = seeded(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def connect() -> sqlite3.Connection:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            started.set()
+            assert release.wait(5)
+        return sqlite3.connect(db)
+
+    session, _, _, messages, state, _armed = _driven(
+        tmp_path, wall=1000.0, connect=connect, job_id="r-codex-review",
+    )
+    reader = threading.Thread(
+        target=lambda: session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    )
+    reader.start()
+    assert started.wait(5)
+    state["wall"] = 1010.0
+    state["mono"] = 10.0
+    session.flush()
+    heartbeat = _stored(db, "r-codex-review")
+    assert heartbeat["updated_at"] == 1010.0
+    assert json.loads(heartbeat["attention"])["quiet_seconds"] == 10
+    assert heartbeat["elapsed_seconds"] == 10.0
+    state["wall"] = 1000.0
+    release.set()
+    reader.join(5)
+    assert not reader.is_alive()
+    row = _stored(db, "r-codex-review")
+    assert row["updated_at"] == 1010.0
+    assert json.loads(row["attention"])["quiet_seconds"] == 10
+    assert json.loads(row["attention"])["stuck"] is False
+    assert row["elapsed_seconds"] == 10.0
+    assert row["finished_at"] is None
+    assert messages == []
+    status = write_snapshot_pages(tmp_path / "out", collect_snapshot(db, log, now=1010.0))[0]
+    item = _running(_strict(status.read_text()))["13"]["telemetry"]
+    assert item["attention"]["quiet_seconds"] == 10
+    assert item["updated_age_seconds"] == 0
+    session.finish(0)
+
+
+def test_a_delayed_live_writer_keeps_the_heartbeat_time_and_attention(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def connect() -> sqlite3.Connection:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            started.set()
+            assert release.wait(5)
+        return sqlite3.connect(db)
+
+    session, _, _, messages, state, armed = _driven(tmp_path, wall=1000.0, connect=connect)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    state["mono"] = 0.5
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
+    assert len(armed) == 1 and armed[0]["live"] is True
+    state["mono"] = 10.0
+    writer = threading.Thread(target=armed[0]["fn"])
+    writer.start()
+    assert started.wait(5)
+    state["wall"] = 1010.0
+    session.flush()
+    heartbeat = _stored(db)
+    assert heartbeat["updated_at"] == 1010.0
+    assert json.loads(heartbeat["attention"])["quiet_seconds"] == 10
+    state["wall"] = 1000.0
+    release.set()
+    writer.join(5)
+    assert not writer.is_alive()
+    row = _stored(db)
+    assert row["updated_at"] == 1010.0
+    assert json.loads(row["attention"])["quiet_seconds"] == 10
+    assert json.loads(row["attention"])["stuck"] is False
+    assert row["elapsed_seconds"] == 10.0
+    assert row["finished_at"] is None
+    assert messages == []
+    session.finish(0)
+
+
+def test_a_timer_that_cannot_start_keeps_the_stream_and_the_handoff(tmp_path: Path) -> None:
+    state = {"wall": 1000.0, "mono": 0.0}
+    session, db, out, messages = _session(
+        tmp_path,
+        clock=lambda: state["wall"],
+        monotonic=lambda: state["mono"],
+    )
+    stream = _stream(
+        _use("read", "Read", {"file_path": "src/main.py"}),
+        _use("cmd", "Bash", {"command": "echo hi"}),
+        "not json, still drained",
+        {"type": "result", "subtype": "success", "result": "Done.\nORCH-HANDOFF: 99\n"},
+    )
+    original = threading.Thread.start
+
+    def start(self, *args, **kwargs):
+        if type(self) is threading.Timer:
+            raise RuntimeError("can't start new thread")
+        return original(self, *args, **kwargs)
+
+    threading.Thread.start = start
+    try:
+        session.consume(io.BytesIO(stream))
+    finally:
+        threading.Thread.start = original
+    assert out.getvalue() == b"not json, still drained\nORCH-HANDOFF: 99\n"
+    assert (tmp_path / "state" / "events.jsonl").read_bytes() == stream
+    assert len(messages) == 1
+    assert messages[0].startswith("telemetry: event flush skipped")
+    assert "can't start new thread" in messages[0]
+    session.finish(0)
+    row = _stored(db)
+    assert row["live_activity"] == "Running command"
+    assert row["events"] == 3
+    assert row["exit_code"] == 0
+
+
 def test_an_overlapping_live_write_cannot_replace_the_exit_row(tmp_path: Path) -> None:
     db_path = tmp_path / "orch.db"
     gate = {"block": False}
@@ -3960,6 +4216,7 @@ def test_an_overlapping_live_write_cannot_replace_the_exit_row(tmp_path: Path) -
     session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
     assert len(armed) == 1 and armed[0]["live"] is True
     gate["block"] = True
+    state["mono"] = EVENT_GAP
     writer = threading.Thread(target=armed[0]["fn"])
     finisher = threading.Thread(target=session.finish, args=(0,))
     writer.start()
