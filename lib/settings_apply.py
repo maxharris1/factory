@@ -1101,6 +1101,8 @@ class Applier:
 
     def _apply_owner(self, request: item_owner.OwnerRequest) -> AuditEntry:
         now = self.clock()
+        if isinstance(request, item_owner.OwnerFaultRequest):
+            return self._apply_owner_fault(request, now)
         if self.db is None or not _has_file(self.db):
             return self._owner_entry(request, now, actor=None, result=REFUSED, error="no-orch-db")
         try:
@@ -1119,6 +1121,26 @@ class Applier:
             new=outcome.new,
             error=outcome.error,
         )
+
+    def _apply_owner_fault(self, request: item_owner.OwnerFaultRequest, now: float) -> AuditEntry:
+        from lib.fault_wake import hand_fault
+
+        if not is_approver(request.actor, self.approver):
+            return self._owner_entry(request, now, actor="(other)", result=REFUSED, error="not-approver")
+        if self.db is None or not _has_file(self.db):
+            return self._owner_entry(request, now, actor=None, result=REFUSED, error="no-orch-db")
+        if not self.repo:
+            return self._owner_entry(request, now, actor=None, result=REFUSED, error="no-orch-repo")
+        try:
+            queue = SQLiteJobQueue(self.db, clock=self.clock)
+            try:
+                outcome = hand_fault(queue, self.repo, request_id=request.id, fault=request.fault,
+                                     device=request.device, text=request.text, actor=self.approver)
+            except OSError:
+                return self._owner_entry(request, now, actor=None, result=FAILED, error="fault-evidence")
+        except (sqlite3.Error, QueueError, OSError):
+            return self._owner_entry(request, now, actor=None, result=FAILED, error="owner-db")
+        return self._owner_entry(request, now, actor=self.approver, result=outcome.result, error=outcome.error)
 
     def _owner_entry(
         self,
