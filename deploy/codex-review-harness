@@ -1,0 +1,45 @@
+#!/bin/sh
+# codex-review-harness: the factory waiter's codex-bot harness (factory #103).
+# Runs `codex` from the login PATH, so one waiter config works on the box,
+# the PC and the Mac. For `exec`:
+# - adds --add-dir for the factory state dir only where it exists (box:
+#   the sandboxed review runs `orch job done` and must write orch.db);
+# - when run inside a git checkout, names its git dir (and a worktree's
+#   common dir) as explicit sandbox_workspace_write.writable_roots. Codex's
+#   workspace-write sandbox mounts a workspace root's .git read-only unless
+#   an explicit rule names that exact path, which broke fetch, switch,
+#   commit, rebase and push in build/fix jobs (Dec 3, 2026);
+# - saves the final agent message with --output-last-message and prints it
+#   after codex exits, so the run's output ENDS with the review's final
+#   message and its ORCH-HANDOFF line (codex prints a token count after
+#   the final message, which hid the marker from waiter.handoff_marker).
+# The exit code is codex's own.
+if [ "${1-}" != exec ]; then
+    exec codex "$@"
+fi
+shift
+state="$HOME/.local/state/factory"
+last=$(mktemp "${TMPDIR:-/tmp}/codex-last-msg.XXXXXX") || exit 1
+trap 'rm -f "$last"' EXIT
+trap 'rm -f "$last"; exit 143' TERM INT HUP
+roots=""
+if gitdir=$(git rev-parse --absolute-git-dir 2>/dev/null) && [ -d "$gitdir" ]; then
+    roots="\"$gitdir\""
+    common=$(cd "$gitdir" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
+    if [ -n "$common" ] && [ -d "$common" ] && [ "$common" != "$gitdir" ]; then
+        roots="$roots,\"$common\""
+    fi
+fi
+set -- --output-last-message "$last" "$@"
+[ -n "$roots" ] && set -- -c "sandbox_workspace_write.writable_roots=[$roots]" "$@"
+[ -d "$state" ] && set -- --add-dir "$state" "$@"
+codex exec "$@"
+rc=$?
+if [ -s "$last" ]; then
+    printf '\n'
+    cat "$last"
+    printf '\n'
+    marker=$(grep -E '^[[:space:]]*ORCH-HANDOFF:' "$last" | tail -n 1)
+    [ -n "$marker" ] && printf '%s\n' "$marker"
+fi
+exit "$rc"
