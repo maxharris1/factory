@@ -42,6 +42,12 @@ TILE_STATE: dict[str, dict] = {
     "ci-failed": {"text": "CI failed", "tone": "bad", "hb": "none", "bad": True},
 }
 
+ATTENTION_CHIPS = [
+    ("looping", "looping", "warn"),
+    ("tests_failing", "tests failing", "bad"),
+    ("stuck", "quiet", "warn"),
+]
+
 GLYPH_ORDER = [2, 0, 1, 3]
 
 # Queue speed by wait age, through the Bits rail's anchors (0:40 → 1, 6:10 → 2.5, 22:05 → 5).
@@ -85,7 +91,7 @@ FUNNEL = [
 
 
 def lanes_table() -> dict:
-    return {"tiles": TILE_STATE, "glyph": GLYPH_ORDER, "speed": QUEUE_SPEED,
+    return {"tiles": TILE_STATE, "attention": ATTENTION_CHIPS, "glyph": GLYPH_ORDER, "speed": QUEUE_SPEED,
             "queue_tint": QUEUE_TINT, "belt_tint": BELT_TINT,
             "intake_group": INTAKE_GROUP, "fed_today": FED_TODAY_SECONDS, "funnel": FUNNEL,
             "intake": INTAKE}
@@ -216,17 +222,24 @@ def _slot(row: dict, seed: int = 1) -> str:
     badge = _JOB_STATE.get(str(row.get("stale_cause"))) or (
         TILE_STATE.get(str(row.get("job_state")), {}).get("chip") if name == "overdue" else spec.get("chip")
     )
-    line1 = _bot(row["recipient"]) + _span("ticket", _tile_label(row)) + (_chip(badge[0], badge[1]) if badge else "")
+    telemetry = (row.get("telemetry") or {}) if row.get("job_state") == "running" and not badge and spec["hb"] == "live" else {}
+    activity = telemetry.get("live_activity")
+    attention = telemetry.get("attention") or {}
+    chips = [(label, tone) for flag, label, tone in ATTENTION_CHIPS if attention.get(flag) is True]
+    highlight = " attention-bad" if any(tone == "bad" for _, tone in chips) else " attention-warn" if chips else ""
+    line1 = (
+        _bot(row["recipient"]) + _span("ticket", _tile_label(row)) + (_chip(badge[0], badge[1]) if badge else "")
+        + "".join(_chip(label, tone) for label, tone in chips)
+    )
+    line2 = ""
     if spec.get("verbs"):
-        text = verb_at(name, 0, seed)
         cells = "".join(f'<i class="on"></i>' if q == GLYPH_ORDER[0] else "<i></i>" for q in range(4))
-        line2 = (
-            f'<span class="glyph" aria-hidden="true">{cells}</span>'
-            f'<span class="verb{_tone(spec["tone"])}" role="img" aria-label="{_e(text)}">{_letters(text)}</span>'
-        )
+        line2 = f'<span class="glyph" aria-hidden="true">{cells}</span>'
+    if isinstance(activity, str) and activity:
+        line2 += f'<span class="verb live activity" title="{_e(activity)}">{_e(activity)}</span>'
     else:
-        text = row["action"] if spec["text"] is None else spec["text"]
-        line2 = f'<span class="verb{_tone(spec["tone"])}" role="img" aria-label="{_e(text)}">{_letters(str(text))}</span>'
+        text = verb_at(name, 0, seed) if spec.get("verbs") else (row["action"] if spec["text"] is None else spec["text"])
+        line2 += f'<span class="verb{_tone(spec["tone"])}" role="img" aria-label="{_e(text)}">{_letters(str(text))}</span>'
     rnd = str(row.get("round") or "")
     pips = ""
     parts = rnd.split("/")
@@ -260,7 +273,7 @@ def _slot(row: dict, seed: int = 1) -> str:
         f'<span class="hbt{level}">{_e(hb_text)}</span>'
     )
     return (
-        f'<a class="tile {who}{" bad" if spec.get("bad") else ""}" href="{_e(ticket_page_href(row))}" '
+        f'<a class="tile {who}{" bad" if spec.get("bad") else ""}{highlight}" href="{_e(ticket_page_href(row))}" '
         f'title="{_e(title)}">{px_job_strip(row, 16)}<div class="tile-body">'
         f'<div class="tile-l1">{line1}</div><div class="tile-l2">{line2}</div>'
         f'<div class="tile-l3">{line3}</div><div class="tile-l4">{line4}</div></div></a>'

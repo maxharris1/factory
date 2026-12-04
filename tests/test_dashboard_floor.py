@@ -24,7 +24,7 @@ from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_ci import HEAD_A, REPO, add_ci, crowded_snapshot, snapshot_with
 from tests.test_dashboard_counts import feeder
 from tests.test_dashboard_efficiency import _snapshot as _usage_world
-from tests.test_dashboard_lanes import _base, _row, _run_series, _shape, _tiles
+from tests.test_dashboard_lanes import _assert_slot_telemetry, _base, _row, _run_series, _shape, _tiles
 from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_mc_shell import _with
 from tests.test_dashboard_pixelstrip import _node as _pixel_node
@@ -294,6 +294,11 @@ def test_the_script_tile_is_the_lanes_script_tile(tmp_path: Path) -> None:
             if name not in ("queue", "qa", "ci")}
     assert {k: [_shape(t) for t in v] for k, v in _floor_tiles(floor_html).items()} == \
         {k: [_shape(t) for t in v] for k, v in rows.items()}
+
+
+@needs_node
+def test_floor_slot_telemetry_parity(tmp_path: Path) -> None:
+    _assert_slot_telemetry(tmp_path, "floor", "fl-work")
 
 
 def _down(tmp_path: Path) -> dict:

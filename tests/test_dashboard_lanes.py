@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -360,6 +361,110 @@ def test_the_page_script_draws_clarify_and_update_from_main(tmp_path: Path, name
     tile = _tile(lanes, name)
     assert f'data-px="{EFFECT[name]}"' in tile and 'data-tint="claude"' in tile and 'class="glyph"' in tile
     assert any(f'aria-label="{verb}…"' in tile for verb in TILE_STATE[name]["verbs"])
+
+
+ACTIVITY = """Running "pytest" <suite> & checking 'results' """ + "long test name " * 20
+ATTENTION = {"quiet_seconds": 90, "looping": True, "tests_failing": True, "stuck": True}
+CHIPS = [("warn", "looping"), ("bad", "tests failing"), ("warn", "quiet")]
+
+
+def _telemetry_tiles(tmp_path: Path) -> dict:
+    snapshot = _tiles(tmp_path)
+    template = snapshot["running"][0]
+    signal = {"live_activity": ACTIVITY, "attention": ATTENTION}
+    rows = [
+        _row(template, name, telemetry=signal) for name in STATES
+    ]
+    rows.extend([
+        _row(template, "build", job="t-unknown", action="other", telemetry=signal),
+        _row(template, "build", job="t-runner-gone", stale_cause="runner-gone", telemetry=signal),
+        _row(template, "overdue", job="t-overdue-runner-gone", job_state="stale", stale_cause="runner-gone", telemetry=signal),
+        _row(template, "build", job="t-loop", telemetry={"attention": {**ATTENTION, "stuck": False, "tests_failing": False}}),
+        _row(template, "build", job="t-tests", telemetry={"attention": {**ATTENTION, "looping": False, "stuck": False}}),
+        _row(template, "build", job="t-quiet", telemetry={"attention": {**ATTENTION, "looping": False, "tests_failing": False}}),
+        _row(template, "build", job="t-null", telemetry=None),
+        _row(template, "build", job="t-omitted", telemetry={"attention": None}),
+        _row(template, "build", job="t-empty", telemetry={"live_activity": "", "attention": {k: False for k in ATTENTION}}),
+        _row(template, "build", job="t-null-activity", telemetry={"live_activity": None}),
+        _row(template, "build", job="t-non-string", telemetry={"live_activity": 42}),
+        _row(template, "build", job="t-missing"),
+    ])
+    rows[-1].pop("telemetry", None)
+    snapshot["running"] = rows
+    return snapshot
+
+
+def _assert_telemetry_tiles(html: str, snapshot: dict, baseline: str) -> None:
+    live = {"plan", "build", "review", "fix", "clarify", "update-from-main", "unknown"}
+    for row in snapshot["running"]:
+        job = row["job"]
+        name = job[2:]
+        tile = _job_tile(html, job)
+        plain = _job_tile(baseline, job)
+        assert f'href="{ticket_page_href(row)}"' in tile
+        assert re.search(r'^<a .*? title="([^"]*)"', tile).group(1) == re.search(r'^<a .*? title="([^"]*)"', plain).group(1)
+        assert re.search(r'<canvas[^>]+>', tile).group(0) == re.search(r'<canvas[^>]+>', plain).group(0)
+        assert _line(tile, 3) == _line(plain, 3)
+        assert _line(tile, 4) == _line(plain, 4)
+        chips = re.findall(r'<span class="chip (\w+)">([^<]*)</span>', _line(tile, 1))
+        tone = re.findall(r'attention-(bad|warn)', tile.split(">", 1)[0])
+        if name in live:
+            activity = re.search(r'<span class="[^"]*\bactivity\b[^"]*" title="([^"]*)">([^<]*)</span>', _line(tile, 2))
+            assert activity and tuple(map(unescape, activity.groups())) == (ACTIVITY, ACTIVITY)
+            assert ('class="glyph"' in _line(tile, 2)) == (name != "unknown")
+            assert chips == CHIPS and tone == ["bad"]
+        elif name in ("loop", "tests", "quiet"):
+            expected = CHIPS[("loop", "tests", "quiet").index(name)]
+            assert chips == [expected] and tone == [expected[0]]
+            assert _line(tile, 2) == _line(plain, 2)
+        else:
+            assert tile == plain, name
+
+
+def _assert_slot_telemetry(tmp_path: Path, page: str, panel: str) -> None:
+    snapshot = _telemetry_tiles(tmp_path)
+    baseline = copy.deepcopy(snapshot)
+    for row in baseline["running"]:
+        row.pop("telemetry", None)
+    filename = "index.html" if page == "main" else "floor.html"
+    server = _no_script(render_pages(snapshot)[filename])
+    _assert_telemetry_tiles(server, snapshot, _no_script(render_pages(baseline)[filename]))
+    ids = BAR + ["hud", panel]
+    plain = _run_page(tmp_path / "base", baseline, page, ids)["html"][panel]
+    before = _run_page(tmp_path / "before", snapshot, page, ids)["html"][panel]
+    _assert_telemetry_tiles(before, snapshot, plain)
+    for row in snapshot["running"]:
+        server_tile, script_tile = (_job_tile(html, row["job"]) for html in (server, before))
+        assert _shape(server_tile) == _shape(script_tile)
+        assert [_line(server_tile, n) for n in (1, 2)] == [_line(script_tile, n) for n in (1, 2)]
+    after = _run_page(tmp_path / "after", snapshot, page, ids, actions=[["advance", 1]] * 42)["html"][panel]
+    for name in ("plan", "build", "review", "fix", "clarify", "update-from-main"):
+        first, last = (_line(_tile(html, name), 2) for html in (before, after))
+        assert unescape(re.search(r'title="([^"]*)"', last).group(1)) == ACTIVITY
+        assert unescape(re.sub(r"<[^>]+>", "", last)) == ACTIVITY
+        assert first != last, "the glyph should still animate"
+    assert _line(_tile(before, "missing"), 2) != _line(_tile(after, "missing"), 2)
+    assert re.search(r'aria-label="([^"]+)"', _line(_tile(before, "missing"), 2)).group(1) != \
+        re.search(r'aria-label="([^"]+)"', _line(_tile(after, "missing"), 2)).group(1)
+
+
+@needs_node
+def test_slot_telemetry_text_and_attention(tmp_path: Path) -> None:
+    _assert_slot_telemetry(tmp_path, "main", "lanes")
+
+
+def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Path) -> None:
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    db, log = seeded(tmp_path)
+    add_telemetry(db, "r-codex-review", live_activity="Reading test results", attention=json.dumps(ATTENTION))
+    snapshot = collect_snapshot(db, log, now=NOW)
+    row = next(row for row in snapshot["running"] if row["ticket_id"] == "13")
+    assert row["telemetry"]["attention"] == ATTENTION
+    for page in ("index.html", "floor.html"):
+        tile = _job_tile(_no_script(render_pages(snapshot)[page]), row["job"])
+        assert 'title="Reading test results">Reading test results</span>' in _line(tile, 2)
+        assert re.findall(r'<span class="chip (\w+)">([^<]*)</span>', _line(tile, 1)) == CHIPS
 
 
 def _rule(selector: str) -> str:
@@ -712,8 +817,8 @@ def test_server_render_equals_script_render(tmp_path: Path, panel: str, build) -
     assert _shape(out["html"][panel]) == _shape(inner)
 
 
-def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None) -> list[dict]:
-    """The page script fed one snapshot per poll; the strips' state after each."""
+def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None,
+                capture_panel: str | None = None) -> list[dict]:
     from lib.dashboard_page import page_script
     html = render_pages(snapshots[0])["index.html" if page == "main" else f"{page}.html"]
     assert '<script src="/app.js" defer></script>' in html
@@ -737,7 +842,9 @@ def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: 
         " eval(script.replace('return {bind: bind,', 'global.__strips = () => STRIPS; return {bind: bind,'));"
         " const seen = [];"
         " global.__snap = () => { const out = {}; global.__strips().forEach((s, k) => {"
-        " out[k] = {beats: s.beats, burst: s.props.burst}; }); seen.push(out); };",
+        " out[k] = {beats: s.beats, burst: s.props.burst}; });"
+        + (f" out.html = ids[{json.dumps(capture_panel)}].children.map(c => c.html()).join('');" if capture_panel else "")
+        + " seen.push(out); };",
     )
     harness = harness.replace(
         "process.stdout.write(JSON.stringify({fetches, steps,",
@@ -902,6 +1009,56 @@ def browser():
     chrome = Browser()
     yield chrome
     chrome.close()
+
+
+@needs_chrome
+@pytest.mark.parametrize("page", ["index.html", "floor.html"])
+@pytest.mark.parametrize("width", [375, 1440])
+def test_live_activity_ellipsizes_in_both_pages(tmp_path: Path, browser: Browser, page: str, width: int) -> None:
+    snapshot = _telemetry_tiles(tmp_path)
+    snapshot["running"] = [r for r in snapshot["running"] if r["job"] in ("t-build", "t-loop", "t-missing")]
+    snapshot["slots"]["devices"][0]["slot_max"] = 3
+    browser.open(_page_with_status_stub(snapshot, page), width)
+    metrics = browser.eval("""(function () {
+      var tile = document.querySelector('a.tile[title$="(job t-build)"]');
+      var warn = document.querySelector('a.tile[title$="(job t-loop)"]');
+      var plain = document.querySelector('a.tile[title$="(job t-missing)"]');
+      var activity = tile.querySelector('.activity'), line = activity.parentElement;
+      var width = activity.getBoundingClientRect(), bounds = line.getBoundingClientRect();
+      var style = getComputedStyle(activity);
+      tile.focus();
+      var badShadow = getComputedStyle(tile).boxShadow, warnShadow = getComputedStyle(warn).boxShadow;
+      return {text: activity.textContent, title: activity.title, href: tile.getAttribute('href'),
+        oneLine: style.whiteSpace === 'nowrap' && activity.clientHeight <= parseFloat(style.lineHeight) + 1,
+        clipped: activity.scrollWidth > activity.clientWidth && style.textOverflow === 'ellipsis',
+        within: width.left >= bounds.left && width.right <= bounds.right + 1,
+        fits: document.documentElement.scrollWidth <= innerWidth,
+        highlighted: badShadow.includes('inset') && warnShadow.includes('inset') && badShadow !== warnShadow
+          && getComputedStyle(plain).boxShadow === 'none',
+        focused: document.activeElement === tile};
+    })()""")
+    assert metrics == {"text": ACTIVITY, "title": ACTIVITY, "href": ticket_page_href(snapshot["running"][0]),
+                       "oneLine": True, "clipped": True, "within": True, "fits": True, "highlighted": True, "focused": True}
+
+
+@needs_node
+@pytest.mark.parametrize(("page", "panel"), [("main", "lanes"), ("floor", "fl-work")])
+def test_activity_updates_and_clears_on_a_snapshot_poll(tmp_path: Path, page: str, panel: str) -> None:
+    first = _telemetry_tiles(tmp_path)
+    first["running"] = [r for r in first["running"] if r["job"] == "t-build"]
+    second = copy.deepcopy(first)
+    second["running"][0]["telemetry"] = {"live_activity": "Reading changed test output", "attention": None}
+    second["generated_at_epoch"] += 1
+    third = copy.deepcopy(second)
+    third["running"][0]["telemetry"]["live_activity"] = None
+    third["generated_at_epoch"] += 1
+    seen = _run_series(tmp_path, [first, second, third], page, BAR + ["hud", panel], capture_panel=panel)
+    tiles = [_tile(s["html"], "build") for s in seen if "(job t-build)" in s["html"]]
+    assert 'class="verb live activity"' in tiles[0] and 'attention-bad' in tiles[0]
+    assert any('title="Reading changed test output">Reading changed test output</span>' in tile
+               and 'attention-' not in tile for tile in tiles[1:-1])
+    assert 'class="verb live" role="img" aria-label=' in tiles[-1]
+    assert 'activity' not in _line(tiles[-1], 2) and 'attention-' not in tiles[-1]
 
 
 def _one_row(snapshot: dict) -> dict:
