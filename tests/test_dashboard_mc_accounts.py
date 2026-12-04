@@ -1476,6 +1476,28 @@ def _parse_role_buttons(html: str) -> dict[str, dict[str, object]]:
     return found
 
 
+def _parse_select(body: str, field: str) -> dict[str, object] | None:
+    match = re.search(rf'<select([^>]*data-field="{field}"[^>]*)>(.*?)</select>', body, flags=re.S)
+    if not match:
+        return None
+    sel_attrs, sel_body = match.group(1), match.group(2)
+    options = []
+    for opt_attrs, opt_text in re.findall(r'<option([^>]*)>([^<]*)</option>', sel_body):
+        val_m = re.search(r'value="([^"]*)"', opt_attrs)
+        options.append({
+            "value": unescape(val_m.group(1)) if val_m else "",
+            "label": unescape(opt_text),
+            "selected": 'selected="' in opt_attrs or " selected" in opt_attrs,
+            "disabled": 'disabled="' in opt_attrs or " disabled" in opt_attrs,
+        })
+    selected_opts = [o["value"] for o in options if o["selected"]]
+    return {
+        "disabled": 'disabled="' in sel_attrs or " disabled" in sel_attrs,
+        "options": options,
+        "value": selected_opts[0] if selected_opts else None,
+    }
+
+
 def _parse_routing_detail(html: str) -> dict[str, object]:
     role_match = re.search(r'<div class="mc-a-rt-detail" data-detail-role="([^"]+)">', html)
     detail_role = role_match.group(1) if role_match else None
@@ -1489,25 +1511,6 @@ def _parse_routing_detail(html: str) -> dict[str, object]:
         val = re.search(r'<b class="(mc-a-rt-val[^"]*)">([^<]*)</b>', body)
         note = re.search(r'<span class="mc-a-rt-note">([^<]*)</span>', body)
         lean_span = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
-        lean_sel = re.search(r'<select([^>]*)>(.*?)</select>', body, flags=re.S)
-        select_info = None
-        if lean_sel:
-            sel_attrs, sel_body = lean_sel.group(1), lean_sel.group(2)
-            options = []
-            for opt_attrs, opt_text in re.findall(r'<option([^>]*)>([^<]*)</option>', sel_body):
-                val_m = re.search(r'value="([^"]*)"', opt_attrs)
-                options.append({
-                    "value": unescape(val_m.group(1)) if val_m else "",
-                    "label": unescape(opt_text),
-                    "selected": 'selected="' in opt_attrs or " selected" in opt_attrs,
-                    "disabled": 'disabled="' in opt_attrs or " disabled" in opt_attrs,
-                })
-            selected_opts = [o["value"] for o in options if o["selected"]]
-            select_info = {
-                "disabled": 'disabled="' in sel_attrs or " disabled" in sel_attrs,
-                "options": options,
-                "value": selected_opts[0] if selected_opts else None,
-            }
         btns = {}
         for btn_attrs, btn_text in re.findall(r'<button([^>]*)>([^<]*)</button>', body):
             step_m = re.search(r'data-step="([^"]+)"', btn_attrs)
@@ -1525,7 +1528,9 @@ def _parse_routing_detail(html: str) -> dict[str, object]:
             "note": unescape(note.group(1)) if note else "",
             "live": val is not None and "mc-a-rt-live" in val.group(1).split(),
             "lean_span": unescape(lean_span.group(1)) if lean_span else None,
-            "lean_select": select_info,
+            "lean_select": _parse_select(body, "lean"),
+            "model_select": _parse_select(body, "model"),
+            "effort_select": _parse_select(body, "effort"),
             "less": btns.get(-5),
             "more": btns.get(5),
         })
@@ -1674,8 +1679,10 @@ def test_signed_in_build_lean_select_edits_only_build(
     assert {r["harness"]: r["lean_select"]["value"] for r in build_after["rows"]}["claude"] == "easy"
 
     review_detail = _assert_balanced_draft(snaps[2], "review", [("claude", 70), ("codex", 30)])
-    assert "<select" not in snaps[2]
+    assert 'data-move=' not in snaps[2]
     assert all(r["lean_span"] is None and r["lean_select"] is None for r in review_detail["rows"])
+    assert [(r["harness"], r["model_select"]["value"], r["effort_select"]["value"])
+            for r in review_detail["rows"] if r["model_select"]] == [("claude", "cla-rev", "high"), ("codex", "cdx-rev", "medium")]
     assert all(r["less"] is not None and r["more"] is not None for r in review_detail["rows"])
 
     for role, html in zip(("plan", "orchestrate", "qa"), snaps[3:]):
@@ -2431,6 +2438,31 @@ def test_enabled_routing_controls_keep_keyboard_focus_across_seat_kind_redraws(
         ["button", build_aria],
     ]
 
+    catalog_snap = copy.deepcopy(snap)
+    catalog_snap["routing_editor"].update(pools={}, name=None, catalog={
+        h: [{"model": m, "efforts": ["max", "xhigh", "high", "medium", "low"]} for m in (f"{h[:3]}-r", f"{h[:3]}-x")]
+        for h in ("claude", "gemini", "codex", "cursor")
+    })
+    newer = copy.deepcopy(catalog_snap)
+    newer["generated_at_epoch"] += 10
+    bump_gemini = ["click", {"attr": {"aria-label": review_aria}}]
+    select_steps = []
+    for field, value in (("effort", "max"), ("model", "gem-x")):
+        aria = f"gemini review {field}"
+        select_steps += [
+            bump_gemini, ["focus", ["aria-label", aria]], ["focused", "aria-label"],
+            live_editor._set(_ordered_ctl("review", "gemini", **{"data-field": field}), value=value),
+            ["focused", "aria-label"], ["poll", newer], ["focused", "aria-label"], ["grab", "routing"],
+        ]
+    select_out = _drive_mix(tmp_path / "focus-review-selects", catalog_snap, [_ordered_role("review"), *select_steps])
+    assert [step["focused"] for step in select_out["steps"] if "focused" in step] == (
+        [["select", "gemini review effort"]] * 3 + [["select", "gemini review model"]] * 3)
+    after_effort, after_model = [step["grab"] for step in select_out["steps"] if "grab" in step]
+    gemini_effort = next(r for r in _parse_routing_detail(after_effort)["rows"] if r["harness"] == "gemini")
+    assert (gemini_effort["seat"], gemini_effort["value"], gemini_effort["effort_select"]["value"]) == ("share", "5%", "max")
+    gemini_model = next(r for r in _parse_routing_detail(after_model)["rows"] if r["harness"] == "gemini")
+    assert (gemini_model["value"], gemini_model["model_select"]["value"]) == ("10%", "gem-x")
+
 
 MIX_STATUS = {"attr": {"role": "status"}, "within": {"id": "routing"}}
 MORE_CODEX = {"attr": {"aria-label": "5 more in 100 for codex build"}}
@@ -2464,6 +2496,11 @@ def _ordered_catalog_snapshot(base, *, version=None):
         for h in ("claude", "gemini", "codex", "cursor")
     })
     return snapshot
+
+
+def _pool_of(snapshot, role):
+    entry = next(r for r in snapshot["routing"]["roles"] if r["role"] == role)
+    return [{k: c[k] for k in ("harness", "model", "effort")} for c in entry["candidates"]]
 
 
 @needs_node
@@ -2513,25 +2550,24 @@ def test_ordered_pool_controls_and_reorder(tmp_path, base):
 
 
 @needs_node
+@pytest.mark.parametrize("role", ["plan", "review"])
 @pytest.mark.parametrize("version", [None, 7], ids=["tracked-defaults", "saved-defaults"])
-def test_pool_only_edit_keeps_tracked_shares(tmp_path, version):
+def test_pool_only_edit_keeps_tracked_shares(tmp_path, version, role):
     snapshot = live_editor._defaults(tmp_path / "db")
     if version is not None:
         snapshot["routing_editor"].update(version=version, shares_defaults=True)
         snapshot["mix"]["version"] = version
-    model = _ordered_ctl("plan", "gemini", **{"data-field": "model"})
+    model = _ordered_ctl(role, "gemini", **{"data-field": "model"})
     applied = copy.deepcopy(snapshot)
-    applied["routing_editor"].update(version=8, shares_defaults=True, pools={"plan": [
-        {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
-        {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
-        {"harness": "gemini", "model": "gemini-3.8-flash", "effort": "high"},
+    applied["routing_editor"].update(version=8, shares_defaults=True, pools={role: [
+        {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in _pool_of(snapshot, role)
     ]})
     applied["mix"]["version"] = 8
     applied["generated_at_epoch"] += 5
     applied = live_editor._with_results(applied, live_editor._result_row(
         "mix-request", previous="defaults" if version is None else "v7", new="v8"))
     out = _drive_mix(tmp_path / "node", snapshot, [
-        ["grab", "routing"], _ordered_role("plan"), ["read", model],
+        ["grab", "routing"], _ordered_role(role), ["read", model],
         live_editor._set(model, value="gemini-3.8-flash"), ["grab", "routing"],
         _ordered_role("build"), ["grab", "routing"], SAVE_MIX, SETTLE,
         ["poll", applied], READ_STATUS, ["grab", "routing"],
@@ -2556,19 +2592,23 @@ def test_pool_only_edit_keeps_tracked_shares(tmp_path, version):
 
 
 @needs_node
+@pytest.mark.parametrize("role", ["plan", "review"])
 @pytest.mark.parametrize("saved", [False, True], ids=["tracked-shares", "explicit-shares"])
-def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved):
+def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path)
     if saved:
         assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
     snapshot = live_editor._snapshot(db, log, yml)
-    model = _ordered_ctl("plan", "gemini", **{"data-field": "model"})
+    model = _ordered_ctl(role, "gemini", **{"data-field": "model"})
     out = _drive_mix(tmp_path / "edit", snapshot, [
-        _ordered_role("plan"), live_editor._set(model, value="gemini-3.8-flash"), SAVE_MIX, SETTLE,
+        _ordered_role(role), live_editor._set(model, value="gemini-3.8-flash"), SAVE_MIX, SETTLE,
     ])
     (post,) = live_editor._posts(out)
     assert post["body"]["value"] is None
+    assert post["body"]["pools"] == {role: [
+        {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in _pool_of(snapshot, role)
+    ]}
     request = settings_apply.parse_request(json.dumps({
         **post["body"], "id": "req-2", "actor": "max",
         "requested_at": "2027-01-15T08:00:00Z",
@@ -2578,11 +2618,14 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved):
     assert outcome.result == "applied"
     updated = live_editor._snapshot(db, log, yml)
     editor = updated["routing_editor"]
-    assert editor["rows"] == snapshot["routing_editor"]["rows"]
+    rows = copy.deepcopy(snapshot["routing_editor"]["rows"])
+    if role == "review":
+        next(row for row in rows if row["harness"] == "gemini")["review"]["model"] = "gemini-3.8-flash"
+    assert editor["rows"] == rows
     assert editor.get("shares_defaults", False) is (not saved)
     assert editor["version"] == outcome.row
     reloaded = _drive_mix(tmp_path / "reload", updated, [
-        ["grab", "routing"], _ordered_role("plan"), ["read", model], ["read", live_editor.SAVE],
+        ["grab", "routing"], _ordered_role(role), ["read", model], ["read", live_editor.SAVE],
     ])
     html = next(step["grab"] for step in reloaded["steps"] if "grab" in step)
     server = _inner(accounts.main(updated), "routing")
@@ -2705,6 +2748,74 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
 
 
 @needs_node
+def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    saved = {"pools": {
+        "qa": [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}],
+        "plan": [{"harness": "claude", "model": "claude-opus-5-5", "effort": "xhigh"},
+                 {"harness": "codex", "model": "gpt-6.2-astra", "effort": "low"}],
+    }, "name": "Monday mix", "shares": live_editor.OVERRIDE}
+    assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    model = _ordered_ctl("review", "claude", **{"data-field": "model"})
+    effort = _ordered_ctl("review", "claude", **{"data-field": "effort"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["read", model], ["read", effort],
+        live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="low"),
+        ["click", {"attr": {"aria-label": "5 more in 100 for codex review"}}],
+        SAVE_MIX, SETTLE,
+    ])
+    model_read, effort_read = live_editor._reads(out)
+    assert (model_read["value"], model_read["text"]) == (
+        "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
+    assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
+    shares = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 45},
+        "codex": {"difficulty": "any", "build": 25, "review": 55},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+        "cursor": {"difficulty": "any"},
+    }
+    review = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"} if c["harness"] == "claude"
+              else c for c in _pool_of(snapshot, "review")]
+    pools = {**saved["pools"], "review": review}
+    assert live_editor._posts(out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "save", "expect": 1,
+                 "value": shares, "pools": pools, "name": saved["name"]},
+    }]
+    request = settings_apply.parse_request(json.dumps({
+        **live_editor._posts(out)[0]["body"], "id": "req-2", "actor": "max",
+        "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), "req-2")
+    assert isinstance(request, settings_apply.RoutingRequest)
+    applied = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+    assert applied.result == "applied"
+    updated = live_editor._snapshot(db, log, yml)
+    editor = updated["routing_editor"]
+    assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, saved["name"])
+    assert _pool_of(updated, "review") == review
+    seats = {row["harness"]: row["review"] for row in editor["rows"]}
+    assert seats["claude"]["model"] == "claude-sonnet-5-5"
+    assert sum(seat["share"] or 0 for seat in seats.values()) == 100
+    assert {h for h, s in seats.items() if s["listed"] and s["on"]} == {
+        row["harness"] for row in snapshot["routing_editor"]["rows"] if row["review"]["listed"] and row["review"]["on"]}
+    reloaded = _drive_mix(tmp_path / "reload", updated, [
+        _ordered_role("review"), ["read", model], ["read", effort], ["grab", "routing"],
+    ])
+    assert [(r["value"], r["disabled"]) for r in live_editor._reads(reloaded)] == [
+        ("claude-sonnet-5-5", False), ("low", False)]
+    signed_in = _parse_routing_detail(next(step["grab"] for step in reloaded["steps"] if "grab" in step))
+    assert [(r["harness"], r["value"]) for r in signed_in["rows"] if r["seat"] in ("share", "fallback")] == [
+        ("codex", "55%"), ("claude", "45%"), ("gemini", "0%")]
+    ssr = accounts.routing_panel(accounts.routing_model(updated), "review")
+    claude_ssr = re.search(r'data-harness="claude" data-seat="share">(.*?)</div>', ssr, re.S)
+    assert claude_ssr and ">claude-sonnet-5-5<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
+    ssr = _inner(accounts.main(updated), "routing")
+    assert _parse_role_buttons(ssr)["review"]["summary"] == "codex 55 · claude 45"
+
+
+@needs_node
 def test_ordered_roles_reverted_edit_and_refusal_discard_reset(tmp_path, base):
     snapshot = _ordered_catalog_snapshot(base, version=7)
     effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
@@ -2810,6 +2921,37 @@ def test_ordered_roles_incomplete_snapshot_stays_read_only(tmp_path, base, probl
     html = out["html"]["routing"]
     assert 'data-field="model"' not in html and 'data-move=' not in html and 'data-op="save"' not in html
     assert not live_editor._posts(out)
+
+
+@needs_node
+@pytest.mark.parametrize("problem", ["no-catalog", "legacy", "partial", "redacted", "null-effort"])
+def test_review_without_a_complete_catalog_keeps_spans_and_share_only_save(tmp_path, base, problem):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    editor = snapshot["routing_editor"]
+    review = next(r for r in snapshot["routing"]["roles"] if r["role"] == "review")
+    if problem == "no-catalog":
+        del editor["catalog"]
+    elif problem == "legacy":
+        editor["catalog"]["claude"] = [{**item, "efforts": ["xhigh", "high", "medium", "low"]}
+                                       for item in editor["catalog"]["claude"]]
+    elif problem == "partial":
+        del editor["catalog"]["codex"]
+    elif problem == "redacted":
+        review["candidates"][0]["model"] = "[redacted]"
+    else:
+        review["candidates"][1]["effort"] = None
+    out = _drive_mix(tmp_path, snapshot, [
+        _ordered_role("review"), ["grab", "routing"],
+        ["click", {"attr": {"aria-label": "5 more in 100 for codex review"}}], ["grab", "routing"],
+        SAVE_MIX, SETTLE,
+    ])
+    before, after = [step["grab"] for step in out["steps"] if "grab" in step]
+    for html in (before, after):
+        assert 'data-field="model"' not in html and 'data-field="effort"' not in html
+    _assert_balanced_draft(after, "review", [("claude", 65), ("codex", 35)])
+    (post,) = live_editor._posts(out)
+    assert "pools" not in post["body"]
+    assert (post["body"]["expect"], post["body"]["value"]["codex"]["review"]) == (7, 35)
 
 
 @needs_node
