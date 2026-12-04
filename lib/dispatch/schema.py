@@ -656,18 +656,35 @@ class StateSchema:
                     at REAL NOT NULL,
                     pull TEXT,
                     landed INTEGER,
+                    post_reopen_state TEXT,
                     PRIMARY KEY (repo, ticket_id, head)
                 )
                 """
             )
             connection.execute("BEGIN IMMEDIATE")
             present = set(_column_names(connection, "ci_head_restart"))
-            for name, declaration in (("pull", "TEXT"), ("landed", "INTEGER")):
+            for name, declaration in (("pull", "TEXT"), ("landed", "INTEGER"), ("post_reopen_state", "TEXT")):
                 if name not in present:
                     connection.execute(
                         f"ALTER TABLE ci_head_restart ADD COLUMN {name} {declaration}"
                     )
             preserve_finished_own_closes(connection, time.time())
+            connection.execute(
+                """
+                UPDATE ci_head_restart SET post_reopen_state = CASE
+                    WHEN pull IS NOT NULL AND length(head) = 40
+                      AND head NOT GLOB '*[^0-9a-f]*'
+                      AND EXISTS (
+                          SELECT 1 FROM ci_silence
+                          WHERE ci_silence.repo = ci_head_restart.repo
+                            AND ci_silence.ticket_id = ci_head_restart.ticket_id
+                            AND ci_silence.head = ci_head_restart.head
+                            AND ci_silence.since < ci_head_restart.at
+                      )
+                    THEN 'waiting' ELSE 'resolved' END
+                WHERE phase = 'reopened' AND post_reopen_state IS NULL
+                """
+            )
             connection.commit()
             connection.execute(
                 """

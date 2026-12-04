@@ -259,7 +259,9 @@ def preserve_finished_own_closes(connection: sqlite3.Connection, at: float) -> N
 
 
 def record_own_close(
-    connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float,
+    *,
+    silence_restart: bool = False,
 ) -> bool:
     repo = ticket.repo.lower()
     pull = action_pull_number(ticket)
@@ -293,19 +295,42 @@ def record_own_close(
     if not matched:
         connection.execute(
             """
-            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at, pull)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at, pull, post_reopen_state)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (repo, ticket.ticket_id, head, step, at, pull),
+            (
+                repo, ticket.ticket_id, head, step, at, pull,
+                None if silence_restart and step == "closing" else "resolved",
+            ),
         )
     else:
-        for stored, _phase, _pull in matched:
+        for stored, _phase, bound_pull in matched:
+            recovery = None
+            if step == "reopened":
+                eligible = (
+                    pull is not None
+                    and bound_pull == pull
+                    and stored == head == ticket.current_head
+                    and _is_full_sha(head)
+                    and ticket.pr_base is not None
+                    and ticket.no_ci_base is None
+                    and _base_mismatch(ticket) is None
+                )
+                observation = eligible and connection.execute(
+                    """
+                    SELECT 1 FROM ci_silence
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND since < ?
+                    """,
+                    (repo, ticket.ticket_id, head, at),
+                ).fetchone() is not None
+                recovery = "waiting" if observation else "resolved"
             connection.execute(
                 """
-                UPDATE ci_head_restart SET phase = ?, at = ?, pull = COALESCE(?, pull)
+                UPDATE ci_head_restart SET phase = ?, at = ?, pull = COALESCE(?, pull),
+                    post_reopen_state = COALESCE(post_reopen_state, ?)
                 WHERE repo = ? AND ticket_id = ? AND head = ?
                 """,
-                (step, at, pull, repo, ticket.ticket_id, stored),
+                (step, at, pull, recovery, repo, ticket.ticket_id, stored),
             )
     connection.commit()
     return True

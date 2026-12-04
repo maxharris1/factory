@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
 from lib.dispatch.constants import (
+    CI_NEVER_STARTED,
     FIX_REPLAY_STATES,
     HARNESS_WORK,
     SETTLE_CLEARS,
@@ -458,11 +459,15 @@ class RetryCoordinator:
         ).fetchone()
         if prior is not None:
             outcome = str(prior["outcome"])
-            if outcome.startswith("rejected-") or row is None:
+            if outcome.startswith("rejected-") or outcome == "retry-waiting-ci" or row is None:
                 return outcome, None
             return outcome, row["workflow_state"]
         reason = None if row is None else row["stuck_reason"]
         now = self.queue.now()
+        if row is not None and row["stuck"] and reason == CI_NEVER_STARTED:
+            return record_retry(
+                connection, ticket, comment, reason, None, "retry-waiting-ci", at=now
+            ), None
         stopped_by_approver = (
             row is not None and bool(row["stuck"]) and reason == STOPPED_BY_APPROVER
         )

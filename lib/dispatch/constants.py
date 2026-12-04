@@ -38,6 +38,7 @@ CI_INFRA_BLOCKED_REASON = "ci-infra-blocked"
 # status on its head before the ticket needs attention as ci-silent.
 CI_SILENT_SECONDS = 600.0
 CI_SILENT_REASON = "ci-silent"
+CI_NEVER_STARTED = "ci-never-started"
 UNANNOUNCED_AFTER_CAP = "unannounced-head-after-cap"
 CI_RERUN_REFUSED = "ci-rerun-refused"
 ORCHESTRATOR = "grok-bot"

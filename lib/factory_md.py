@@ -103,7 +103,9 @@ from base. With force_rerun_paths given,
 branches may be omitted, and every base is a CI base.
 silence_grace_minutes is an integer from 1 to 60, default 10. After that
 many minutes with no check run and no commit status, the poller closes
-and reopens the pull once for that head.
+and reopens the pull once for that head. If no check run or status reports
+within the same grace period after a confirmed reopen, the poller marks
+the ticket stuck and wakes the orchestrator once for that pull and head.
 
 shared_paths is optional (issue #261): a list of repo-relative paths or
 globs, a trailing / naming a directory. A Touches: path that matches never

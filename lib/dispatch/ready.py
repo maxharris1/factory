@@ -9,11 +9,18 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from lib.dispatch.bookkeeping import bookkeeping_write
+from lib.dispatch.ci_recovery import (
+    INACTIVE_CI_STATES,
+    active_ci_incidents,
+    ci_incident_ends_in_state,
+    resolve_ci_incidents,
+)
 from lib.dispatch.constants import (
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
     CI_INFRA_WAIT,
     CI_INFRA_WAIT_SECONDS,
+    CI_NEVER_STARTED,
     CI_RERUN,
     CI_RERUN_REFUSED,
     CI_RERUN_SETTLE_SECONDS,
@@ -34,12 +41,14 @@ from lib.dispatch.helpers import (
     _HANDOFF_UNREAD,
     _acted_verdict,
     _answering_outcome,
+    _base_mismatch,
     _comment_link,
     _comment_order,
     _detail_field,
     _detail_project_bot,
     _detail_round_number,
     _has_questions,
+    _is_full_sha,
     _matching_head,
     _pull_matches,
     _round_number,
@@ -112,6 +121,10 @@ class ReadyMixin:
             return False, "ready-route-rejected"
         self._record_ci_wait(ticket, comment, fields["head"], outcome)
         key = (ticket.repo.lower(), ticket.ticket_id)
+        if not handled and outcome in ("ci-pending", "approved-ci-pending", "retarget-carry-ci-pending"):
+            current = self._polled.get(key, ticket).current_head
+            if current is not None:
+                self._silent_ci_waits[key] = (current, comment)
         if outcome == "ci-pending":
             self._watch_update_ci_wait(self._polled.get(key, ticket), comment)
         with self._connect() as connection:
@@ -568,19 +581,21 @@ class ReadyMixin:
         ticket = self._polled.get(key, ticket)
         head = ticket.current_head
         result = ticket.ci.get(head) if head is not None else None
-        silent = (
-            head is not None
-            and (result is None or not result.reported)
-            and ticket.pr_base is not None
-            and ticket.no_ci_base is None
-            and self._review_context(ticket)[0] not in TERMINAL_STATES
-            and (
-                self._names_head(ticket, head, ("ready",))
-                or self._silent_approval_heads.get(key) == head
-            )
-        )
+        deferred = self._silent_ci_waits.get(key)
+        handoff = self._named_head_comment(ticket, head, ("ready",)) if head is not None else None
+        gated = deferred[1] if deferred is not None and deferred[0] == head else None
+        if gated is not None:
+            handoff = gated
         now = self.queue.now()
         with self._connect() as connection:
+            recovery = connection.execute(
+                """
+                SELECT post_reopen_state FROM ci_head_restart
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND pull = ?
+                  AND phase = 'reopened'
+                """,
+                (*key, head, action_pull_number(ticket)),
+            ).fetchone()
             row = connection.execute(
                 "SELECT head, since FROM ci_silence WHERE repo = ? AND ticket_id = ?", key
             ).fetchone()
@@ -588,6 +603,20 @@ class ReadyMixin:
                 "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
                 (*key, CI_SILENT_REASON),
             ).fetchone()
+        recovery_state = recovery[0] if recovery is not None else None
+        if recovery_state == "escalated":
+            return
+        silent = (
+            head is not None
+            and (
+                result is None or not result.reported
+                or (recovery_state == "waiting" and not result.observation_complete)
+            )
+            and ticket.pr_base is not None
+            and ticket.no_ci_base is None
+            and self._review_context(ticket)[0] not in INACTIVE_CI_STATES
+            and handoff is not None
+        )
         have_flag = flag["detail"] if flag is not None else None
         have_row = (row["head"], row["since"]) if row is not None else None
         pending = self.ci_silence_pending.pop(key, None)
@@ -646,24 +675,138 @@ class ReadyMixin:
 
         if not written:
             return
-        if (
-            want_row is not None
-            and now - want_row[1] >= ticket.factory.ci_silence_grace_minutes * 60
+        if want_row is not None and handoff is not None and (
+            recovery_state == "waiting"
+            or now - want_row[1] >= ticket.factory.ci_silence_grace_minutes * 60
         ):
-            self._restart_silent_ci(ticket, want_row[0])
+            self._restart_silent_ci(ticket, want_row[0], gated)
             return
         self._retire_unfinished_close(ticket)
 
-    def _restart_silent_ci(self, ticket: TrackedTicket, head: str) -> None:
+    def _restart_silent_ci(self, ticket: TrackedTicket, head: str, handoff: Comment | None) -> None:
         with self._connect() as connection:
             phase = ci_restart_phase(connection, ticket, head)
         if phase == "reopened":
+            if handoff is not None:
+                self._escalate_reopened_ci(ticket, head, handoff)
             return
         if phase != "closed" and not self._silent_ci_confirmed(ticket, head):
             if phase == "closing":
                 self._retire_unfinished_close(ticket)
             return
-        self._restart_ci(ticket, head)
+        self._restart_ci(ticket, head, silence_restart=True)
+
+    def _escalate_reopened_ci(self, ticket: TrackedTicket, head: str, handoff: Comment) -> None:
+        pull = action_pull_number(ticket)
+        if pull is None or not _is_full_sha(head) or _base_mismatch(ticket) is not None:
+            return
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        deadline = self.queue.now() - ticket.factory.ci_silence_grace_minutes * 60
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT at FROM ci_head_restart
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND pull = ?
+                  AND phase = 'reopened' AND post_reopen_state = 'waiting' AND at <= ?
+                """,
+                (*key, head, pull, deadline),
+            ).fetchone()
+        if row is None or not self._silent_ci_confirmed(ticket, head, exact=True):
+            return
+        reopened = row["at"]
+        source = f"{CI_NEVER_STARTED}:{pull}:{head}"
+        detail = json.dumps({
+            "project_bot": ticket.grok_bot,
+            "detail": (
+                f"{CI_NEVER_STARTED}: PR #{pull} at {head} reopened at {reopened}; "
+                f"no check run or status; waiting on {_comment_link(handoff)}"
+            ),
+            "link": handoff.url or ticket.ticket_url or f"https://github.com/{ticket.repo}/pull/{pull}",
+        })
+
+        def work(connection: sqlite3.Connection) -> None:
+            state = connection.execute(
+                "SELECT stuck, workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                key,
+            ).fetchone()
+            if (
+                state is None or state["stuck"]
+                or state["workflow_state"] in INACTIVE_CI_STATES
+                or _harness_job_active(connection, key)
+                or connection.execute(
+                    "SELECT 1 FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                    (*key, handoff.id),
+                ).fetchone() is not None
+            ):
+                return
+            changed = connection.execute(
+                """
+                UPDATE ci_head_restart SET post_reopen_state = 'escalated'
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND pull = ?
+                  AND phase = 'reopened' AND post_reopen_state = 'waiting' AND at = ?
+                """,
+                (*key, head, pull, reopened),
+            ).rowcount
+            if changed != 1:
+                return
+            self._set_stuck_in_transaction(
+                connection,
+                repo=ticket.repo,
+                ticket_id=ticket.ticket_id,
+                source_comment_id=source,
+                timeout_seconds=ticket.job_timeout_minutes * 60,
+                reason=CI_NEVER_STARTED,
+            )
+            self._ensure_stuck_wake_in_transaction(
+                connection, repo=ticket.repo, ticket_id=ticket.ticket_id, detail=detail,
+            )
+
+        bookkeeping_write(self._connect, work, site="_escalate_reopened_ci", ledger=self.lock_ledger)
+
+    def _stuck_on_ci_silence(self, ticket: TrackedTicket) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT stuck_reason FROM ticket_state
+                WHERE repo = ? AND ticket_id = ? AND stuck = 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+            return row is None or row["stuck_reason"] == CI_NEVER_STARTED
+
+    def _reconcile_ci_silence(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        pull = action_pull_number(ticket)
+        head = ticket.current_head
+        result = ticket.ci.get(head) if head is not None else None
+        with self._connect() as connection:
+            rows = active_ci_incidents(connection, key)
+        if not rows:
+            return
+        state = self._review_context(ticket)[0]
+        resolved = [
+            row for row in rows
+            if ci_incident_ends_in_state(row, state)
+            or (pull is not None and pull != row["pull"])
+            or (head is not None and _is_full_sha(head) and head != row["head"])
+            or (
+                pull == row["pull"] and head == row["head"]
+                and (
+                    ticket.no_ci_base is not None
+                    or (
+                        result is not None and result.observation_complete
+                        and (result.reported or result.checks or result.statuses)
+                    )
+                )
+            )
+        ]
+        if not resolved:
+            return
+
+        def work(connection: sqlite3.Connection) -> None:
+            resolve_ci_incidents(connection, key, resolved, self.queue.now())
+
+        bookkeeping_write(self._connect, work, site="_reconcile_ci_silence", ledger=self.lock_ledger)
 
     def _retire_unfinished_close(self, ticket: TrackedTicket) -> None:
         if ticket.current_head is None or ticket.closed or ticket.merged:
@@ -711,7 +854,7 @@ class ReadyMixin:
         with self._connect() as connection:
             release_superseded_closing_hold(connection, ticket)
 
-    def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
+    def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str, *, exact: bool = False) -> bool:
         reader = self._fresh_reader
         if reader is None:
             return False
@@ -733,12 +876,21 @@ class ReadyMixin:
             or _matching_head(head, fresh.current_head) is None
         ):
             return False
-        result = next(
+        if exact and (
+            fresh.current_head != head
+            or fresh.repo.lower() != ticket.repo.lower()
+            or fresh.ticket_id != ticket.ticket_id
+            or fresh.pr_base != ticket.pr_base
+            or _base_mismatch(fresh) is not None
+        ):
+            return False
+        result = fresh.ci.get(head) if exact else next(
             (item for key, item in fresh.ci.items() if _matching_head(head, key) is not None),
             None,
         )
         return (
             result is not None
+            and result.observation_complete
             and result.reported is False
             and result.status == "pending"
             and not result.checks
@@ -848,6 +1000,11 @@ class ReadyMixin:
         )
 
     def _names_head(self, ticket: TrackedTicket, head: str, kinds: tuple[str, ...]) -> bool:
+        return self._named_head_comment(ticket, head, kinds) is not None
+
+    def _named_head_comment(
+        self, ticket: TrackedTicket, head: str, kinds: tuple[str, ...]
+    ) -> Comment | None:
         for comment in ticket.comments:
             if comment.edited_at is not None:
                 continue
@@ -861,8 +1018,8 @@ class ReadyMixin:
                 continue
             outcome = self._handled_outcome(ticket, comment.id)
             if outcome is None or not outcome.startswith("rejected-"):
-                return True
-        return False
+                return comment
+        return None
 
     def _settled_red(
         self, ticket: TrackedTicket, comment: Comment, head: str, result: CIResult
@@ -1573,7 +1730,7 @@ class ReadyMixin:
             connection.commit()
         return True, "rebase-noop"
 
-    def _restart_ci(self, ticket: TrackedTicket, head: str) -> None:
+    def _restart_ci(self, ticket: TrackedTicket, head: str, *, silence_restart: bool = False) -> None:
         with self._connect() as connection:
             phase = ci_restart_phase(connection, ticket, head)
             record = own_close_at_head(connection, ticket)
@@ -1594,7 +1751,7 @@ class ReadyMixin:
         if phase != "closed":
             with self._connect() as connection:
                 claimed = record_own_close(
-                    connection, ticket, head, "closing", self.queue.now()
+                    connection, ticket, head, "closing", self.queue.now(), silence_restart=silence_restart
                 )
             if not claimed:
                 self._release_superseded_closing(ticket)

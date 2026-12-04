@@ -6,6 +6,12 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 
 from lib.attention import DEDUPE_DROPPED
+from lib.dispatch.ci_recovery import (
+    INACTIVE_CI_STATES,
+    active_ci_incidents,
+    ci_incident_ends_in_state,
+    resolve_ci_incidents,
+)
 from lib.dispatch.constants import (
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
@@ -60,9 +66,23 @@ def write_workflow_state(
         "SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
         key,
     ).fetchone()
-    if row is None:
-        if insert is None:
+    if row is None and insert is None:
+        return False
+    cleared_stop = False
+    if state in INACTIVE_CI_STATES:
+        if row is not None and guard is not None and connection.execute(
+            f"SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND ({guard})",
+            (*key, *guard_args),
+        ).fetchone() is None:
             return False
+        incidents = [
+            incident for incident in active_ci_incidents(connection, key)
+            if ci_incident_ends_in_state(incident, state)
+        ]
+        cleared_stop = resolve_ci_incidents(connection, key, incidents, at)
+        guard, guard_args = None, ()
+    if row is None:
+        assert insert is not None
         columns = {**insert, "workflow_state": state}
         connection.execute(
             f"""
@@ -74,6 +94,10 @@ def write_workflow_state(
         prior = None
     else:
         updates = {"workflow_state": state, **(also or {})}
+        if "paused_question_id" in updates:
+            updates.setdefault("paused_ci_state", None)
+        if cleared_stop and "external_from_stuck" in updates:
+            updates["external_from_stuck"] = 0
         written = connection.execute(
             f"""
             UPDATE ticket_state SET {", ".join(f"{name} = ?" for name in updates)}
