@@ -42,6 +42,7 @@ from lib.telemetry import (
     stream_flags,
 )
 from tests.pool_helpers import LOCAL_BOX_MACHINES, pool_claim
+from tests.test_cursor_driver import CURSOR_HANDOFF_CASES
 from tests.test_remote_start import past_uncontained
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1101,6 +1102,43 @@ def test_claude_result_handoff_line_reaches_run_log_as_its_last_line(tmp_path: P
     assert out.getvalue() == b"ORCH-HANDOFF: 4242424242\n"  # nothing else of the message
     assert waiter.handoff_marker(out.getvalue().decode()) == "4242424242"
     assert _row(db)["exit_reason"] == "success; exit 0"
+
+
+@pytest.mark.parametrize(("result", "line", "comment_id"), CURSOR_HANDOFF_CASES)
+def test_cursor_result_handoff_reaches_run_log(
+    tmp_path: Path, result: str, line: str | None, comment_id: str | None,
+) -> None:
+    session, _, out, _ = _session(tmp_path, harness="cursor")
+    session.consume(io.BytesIO(_stream({"type": "result", "subtype": "success", "result": result})))
+    session.finish(0)
+    assert out.getvalue() == (b"" if line is None else (line + "\n").encode())
+    assert waiter.handoff_marker(out.getvalue().decode()) == comment_id
+
+
+def test_cursor_later_malformed_result_overrides_a_recovered_handoff(tmp_path: Path) -> None:
+    session, _, out, _ = _session(tmp_path, harness="cursor")
+    session.consume(io.BytesIO(_stream(
+        {"type": "result", "result": "ORCH-HANDOFF: 42Done."},
+        {"type": "result", "result": "ORCH-HANDOFF: $(id)"},
+    )))
+    session.finish(0)
+    assert out.getvalue() == b"ORCH-HANDOFF: 42\nORCH-HANDOFF: $(id)\n"
+    assert waiter.handoff_marker(out.getvalue().decode()) is None
+
+
+def test_final_message_uses_the_named_harness_before_the_fallback() -> None:
+    event = {"type": "result", "result": "ORCH-HANDOFF: 42Done."}
+    assert telemetry.final_message(event) == "ORCH-HANDOFF: 42Done."
+    assert telemetry.final_message(event, harness="unknown") == "ORCH-HANDOFF: 42Done."
+    assert telemetry.final_message(event, harness="cursor") == "ORCH-HANDOFF: 42"
+
+
+def test_claude_glued_result_is_not_recovered(tmp_path: Path) -> None:
+    session, _, out, _ = _session(tmp_path, harness="claude")
+    session.consume(io.BytesIO(_stream({"type": "result", "result": "ORCH-HANDOFF: 42Done."})))
+    session.finish(0)
+    assert out.getvalue() == b"ORCH-HANDOFF: 42Done.\n"
+    assert waiter.handoff_marker(out.getvalue().decode()) is None
 
 
 def test_codex_handoff_line_comes_from_the_last_agent_message_only(tmp_path: Path) -> None:
