@@ -44,7 +44,7 @@ class CommentsMixin:
                 self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
     def _process(self, ticket: TrackedTicket) -> None:
-        self._silent_approval_heads.pop((ticket.repo.lower(), ticket.ticket_id), None)
+        self._silent_ci_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
         self._remember_links(ticket, ticket.comments)
         self._remember_no_ci_base(ticket)
         if self._reopen_emptied_pull(ticket):
@@ -63,6 +63,7 @@ class CommentsMixin:
         ticket, held = self._advance_stack(ticket)
         key = (ticket.repo.lower(), ticket.ticket_id)
         self._polled[key] = ticket
+        self._reconcile_ci_silence(ticket)
         if held:
             if self._sync_base_mismatch(ticket) is not None:
                 self._reconcile_mismatched_restart(ticket)
@@ -171,11 +172,17 @@ class CommentsMixin:
         self,
         ticket: TrackedTicket,
         comments: list[Comment],
+        *,
+        only_ids: set[str] | None = None,
     ) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        self._remember_verdicts(ticket, comments)
-        self._drop_ci_wait_without_comment(ticket, comments)
+        if only_ids is None:
+            self._remember_verdicts(ticket, comments)
+            self._drop_ci_wait_without_comment(ticket, comments)
+        deferred: set[str] = set()
         for comment in comments:
+            if only_ids is not None and comment.id not in only_ids:
+                continue
             # A ready may re-read the ticket uncached (T2); later comments
             # then see the fresh head.
             ticket = self._polled.get(key, ticket)
@@ -223,7 +230,11 @@ class CommentsMixin:
                 continue
             if fields is None:
                 if parse_slash_go(comment.body) is not None:
-                    self._mark_handled(ticket, comment.id, self._slash_go(ticket, comment))
+                    outcome = self._slash_go(ticket, comment)
+                    self._mark_handled(ticket, comment.id, outcome)
+                    if outcome == "resumed-ci-handoff" and deferred:
+                        self._process_comments(ticket, comments, only_ids=deferred)
+                        deferred.clear()
                 elif (ruling := parse_slash_qa(comment.body)) is not None:
                     self._mark_handled(ticket, comment.id, self._slash_qa(ticket, comment, ruling))
                 continue
@@ -254,7 +265,15 @@ class CommentsMixin:
                 continue
             if kind != "retry" and self._is_stuck(ticket):
                 self._ensure_stuck_wake(ticket.repo, ticket.ticket_id)
-                self._mark_handled(ticket, comment.id, "ticket-stuck")
+                ci_wait = self._stuck_on_ci_silence(ticket)
+                if ci_wait and kind in ("ready", "verdict"):
+                    deferred.add(comment.id)
+                    continue
+                if not (ci_wait and kind in ("questions", "answers")):
+                    self._mark_handled(ticket, comment.id, "ticket-stuck")
+                    continue
+            if kind in ("ready", "verdict") and self._paused_ci_handoff(ticket):
+                deferred.add(comment.id)
                 continue
             try:
                 if kind == "retry":
@@ -330,6 +349,9 @@ class CommentsMixin:
                 ):
                     self.clear_attention(ticket.repo, ticket.ticket_id, "edited-comment")
                 self._mark_handled(ticket, comment.id, outcome)
+                if outcome == "resumed-ci-handoff" and deferred:
+                    self._process_comments(ticket, comments, only_ids=deferred)
+                    deferred.clear()
 
     def _ship_raised(self, ticket: TrackedTicket, comment: Comment, exc: Exception) -> None:
         """comment's pending ship intent failed with exc: mark it failed,

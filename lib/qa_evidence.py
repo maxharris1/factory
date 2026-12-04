@@ -685,15 +685,12 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     status = evidence_status(evidence_dir, bucket_deleted_at)
     if status != "present":
         return QaPage(status_page(run_id, PRUNED if status == "pruned" else NO_EVIDENCE))
-    root = os.fspath(evidence_root)
-    if not os.path.isabs(root) or os.path.normpath(root) != root:
-        return QaUnavailable("root")
     try:
-        root_fd = _open_root(root)
+        root_fd = open_evidence_root(evidence_root)
     except OSError:
         return QaUnavailable("root")
     stack.callback(os.close, root_fd)
-    run_fd = _open_run(root_fd, _resolve(run_id, evidence_dir, root))
+    run_fd = _open_run(root_fd, _resolve(run_id, evidence_dir, os.fspath(evidence_root)))
     if run_fd is not None:
         stack.callback(os.close, run_fd)
     if not lane_parts:
@@ -754,6 +751,15 @@ def _resolve(run_id: str, evidence_dir: object, real_root: str) -> tuple[str, ..
     if parts[-1] != run_id:
         return "evidence folder belongs to another run id"
     return parts
+
+
+def open_evidence_root(root: Path) -> int:
+    """A descriptor for `root`, refused when it is relative, not normalized,
+    or reached through a symlink anywhere along its path."""
+    real_root = os.fspath(root)
+    if not os.path.isabs(real_root) or os.path.normpath(real_root) != real_root:
+        raise OSError(f"evidence root is not an absolute normalized path: {real_root}")
+    return _open_root(real_root)
 
 
 def _open_root(real_root: str) -> int:
