@@ -4373,3 +4373,87 @@ def test_an_overlapping_live_write_cannot_replace_the_exit_row(tmp_path: Path) -
     assert again["updated_at"] == final["updated_at"]
     assert again["exit_reason"] == final["exit_reason"]
     assert messages == []
+
+
+def test_cursor_result_camelcase_usage_populates_tokens_and_estimated_cost() -> None:
+    summary = _feed(
+        Summary("cursor", Scrubber({})),
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "ORCH-HANDOFF: 42",
+            "usage": {
+                "inputTokens": 249_564,
+                "outputTokens": 41_938,
+                "cacheReadTokens": 4_361_856,
+                "cacheWriteTokens": 10_000,
+                "reasoningTokens": 33_601,
+            },
+        },
+    )
+    row = summary.row()
+    assert row["tokens_unknown"] == 0
+    assert row["tokens_in"] == 249_564 + 10_000 + 4_361_856
+    assert row["tokens_cached"] == 4_361_856
+    assert row["tokens_out"] == 41_938
+    assert row["cost_estimated"] == 1
+    assert row["cost_usd"] is not None and row["cost_usd"] > 0
+
+
+def test_cursor_empty_or_unrecognized_usage_keeps_tokens_unknown() -> None:
+    summary = _feed(
+        Summary("cursor", Scrubber({})),
+        {"type": "result", "subtype": "success", "is_error": False, "usage": {}},
+    )
+    row = summary.row()
+    assert row["tokens_unknown"] == 1
+    assert row["tokens_in"] == 0
+    assert row["cost_usd"] is None
+
+
+def test_cursor_tool_calls_record_skill_reads_for_read_and_shell() -> None:
+    events = [
+        {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "c-read-ok",
+            "tool_call": {"readToolCall": {"args": {"path": ARENA}}},
+        },
+        {
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "c-read-ok",
+            "tool_call": {"readToolCall": {"result": {"success": {"content": "# Arena\n"}}}},
+        },
+        {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "c-shell-ok",
+            "tool_call": {"shellToolCall": {"args": {"command": f"cat {UNSLOP}"}}},
+        },
+        {
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "c-shell-ok",
+            "tool_call": {"shellToolCall": {"result": {"success": {"exitCode": 0, "stdout": "# Unslop\n"}}}},
+        },
+        {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "c-read-fail",
+            "tool_call": {"readToolCall": {"args": {"path": f"{SKILLS}/factory/factory-builder/SKILL.md"}}},
+        },
+        {
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "c-read-fail",
+            "tool_call": {"readToolCall": {"result": {"error": {"message": "denied"}}}},
+        },
+    ]
+    summary = _feed(Summary("cursor", Scrubber({}), skills=SkillReads(SKILLS, LOCKED)), *events)
+    assert json.loads(summary.row()["skill_reads"]) == [
+        "pstack/skills/arena/SKILL.md",
+        "pstack/skills/unslop/SKILL.md",
+    ]
+
