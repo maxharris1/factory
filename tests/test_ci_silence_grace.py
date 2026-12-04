@@ -1798,6 +1798,102 @@ def test_a_question_is_not_swallowed_during_ci_silence(tmp_path: Path) -> None:
     assert len(board.jobs("clarify")) == 1
 
 
+@pytest.mark.parametrize("handoff", ["ready", "approve"])
+@pytest.mark.parametrize("answer_timing", ["same-poll", "before-green", "after-green", "after-new-head", "label-retry"])
+def test_question_during_ci_stop_preserves_handoff(
+    tmp_path: Path, handoff: str, answer_timing: str
+) -> None:
+    if handoff == "ready":
+        board, pr = ready_on_dev(tmp_path, grace=1)
+        comment = pr.comments[-1].id
+        sender, role, login = "claude-bot", "builder", "claude-login"
+    else:
+        board, pr, comment, _reported = approval_on_silent_dev(tmp_path)
+        board.factory = replace(board.factory, ci_silence_grace_minutes=1)
+        sender, role, login = "codex-bot", "reviewer", "codex-login"
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+    assert board.outcome(comment) is None
+    before = [job["id"] for job in board.jobs() if job["recipient"] != "grok"]
+    board.post(
+        pr, "questions",
+        f"<!-- orch:v1 kind=questions from={sender} role={role} -->\nWhich option?",
+        login,
+    )
+
+    def answer():
+        board.post(
+            pr, "answer",
+            "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nOption A.",
+            "grok-login",
+        )
+
+    if answer_timing == "same-poll":
+        answer()
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome("questions") == "waiting-max"
+    assert not board.state("42")["stuck"]
+    assert len(board.jobs("clarify")) == 1
+    board.poll()
+    assert board.outcome(comment) is None
+    assert [job["id"] for job in board.jobs() if job["recipient"] != "grok"] == before
+    assert board.actions.merges == []
+    latest = comment
+    if answer_timing == "after-new-head":
+        old = pr.head
+        pr.push(sha(2), ci="success")
+        if handoff == "ready":
+            latest = board.ready(pr, pr.head)
+        else:
+            board.actions.patch_ids[old] = board.actions.patch_ids[pr.head] = sha(10)
+    if answer_timing in ("after-green", "after-new-head"):
+        pr.ci[pr.head] = "success"
+        board.poll()
+        assert board.state("42")["workflow_state"] == "waiting-max"
+        assert board.outcome(comment) is None
+        assert board.outcome(latest) is None
+        assert board.actions.merges == []
+        assert [job["id"] for job in board.jobs() if job["recipient"] != "grok"] == before
+    restart_dispatcher(board)
+    if answer_timing != "same-poll":
+        answer()
+        if answer_timing == "label-retry":
+            set_state = board.actions.set_state
+
+            def fail_label(*args, **kwargs):
+                raise RuntimeError("state label write failed")
+
+            board.actions.set_state = fail_label
+            board.poll()
+            assert board.outcome("answer") is None
+            board.actions.set_state = set_state
+            restart_dispatcher(board)
+        board.poll()
+    assert board.outcome("answer") == "resumed-ci-handoff"
+    with board.queue.connect() as connection:
+        assert [tuple(row) for row in connection.execute(
+            "SELECT question_id, choice FROM decisions WHERE answer_id = 'answer'"
+        )] == [("questions", "Option A.")]
+    pr.ci[pr.head] = "success"
+    board.poll()
+    if handoff == "ready":
+        assert board.outcome(latest) == "queued-review"
+        if latest != comment:
+            assert board.outcome(comment) == "stale-ready-head"
+        assert len(board.jobs("review")) == 1
+        assert len(board.jobs("build")) == 1
+    else:
+        assert board.outcome(comment) == "merge-queue"
+        assert board.actions.merges == [(True, pr.head)]
+        assert pr.merged
+        assert [job["id"] for job in board.jobs() if job["recipient"] != "grok"] == before
+
+
 @pytest.mark.parametrize("state", ["waiting-max", "blocked", "handed-off"])
 def test_ci_silence_never_escalates_after_work_is_parked(tmp_path: Path, state: str) -> None:
     board = board_with(tmp_path, on=True)

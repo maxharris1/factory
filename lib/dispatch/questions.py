@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from lib.dispatch.constants import FINISHED_STATES, HANDED_OFF_EXTERNALLY
+from lib.dispatch.constants import CI_NEVER_STARTED, FINISHED_STATES, HANDED_OFF_EXTERNALLY
 from lib.dispatch.decisions import (
     Decision,
     answer_blocks,
@@ -54,6 +54,16 @@ _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
 _DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
+
+_PAUSE_CLEARS = {
+    "paused_action": None,
+    "paused_recipient": None,
+    "paused_head": None,
+    "paused_generation": None,
+    "paused_question_id": None,
+    "paused_question_text": None,
+    "paused_plan_text": None,
+}
 
 
 @dataclass(frozen=True)
@@ -234,7 +244,7 @@ class QuestionsMixin:
             connection.execute("BEGIN IMMEDIATE")
             waiting = connection.execute(
                 """
-                SELECT workflow_state, paused_question_id FROM ticket_state
+                SELECT workflow_state, paused_question_id, stuck, stuck_reason FROM ticket_state
                 WHERE repo = ? AND ticket_id = ?
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
@@ -247,7 +257,13 @@ class QuestionsMixin:
                 if waiting["paused_question_id"] == comment.id:
                     return "waiting-max"
                 return "already-waiting-max"
+            ci_state = (
+                waiting["workflow_state"] or "building"
+                if waiting is not None and waiting["stuck"] and waiting["stuck_reason"] == CI_NEVER_STARTED
+                else None
+            )
             paused = {
+                "paused_ci_state": ci_state,
                 "paused_action": action,
                 "paused_recipient": recipient,
                 "paused_head": head,
@@ -272,7 +288,8 @@ class QuestionsMixin:
                 },
             )
             self._rebase_conflicted(connection, ticket, comment)
-            self._cancel_paused_step(connection, ticket, comment, action, recipient)
+            if ci_state is None:
+                self._cancel_paused_step(connection, ticket, comment, action, recipient)
             self.queue.enqueue_in_transaction(
                 connection,
                 self._grok_request(
@@ -359,7 +376,7 @@ class QuestionsMixin:
                 """
                 SELECT workflow_state, paused_action, paused_recipient,
                        paused_head, paused_generation, paused_question_id,
-                       paused_plan_text, plan_gap_count
+                       paused_plan_text, plan_gap_count, paused_ci_state
                 FROM ticket_state
                 WHERE repo = ? AND ticket_id = ?
                 """,
@@ -370,13 +387,17 @@ class QuestionsMixin:
                 SELECT action FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ?
                   AND source_comment_id = ? AND dedupe_key LIKE 't5:%'
+                UNION ALL
+                SELECT 'ci-handoff' AS action FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                  AND outcome = 'resumed-ci-handoff'
                 """,
-                (ticket.repo.lower(), ticket.ticket_id, comment.id),
+                (ticket.repo.lower(), ticket.ticket_id, comment.id) * 2,
             ).fetchone()
         if (
             paused is not None
-            and paused["workflow_state"] != "waiting-max"
             and resumed is not None
+            and (paused["workflow_state"] != "waiting-max" or resumed["action"] == "ci-handoff")
         ):
             resumed_state = str(paused["workflow_state"])
             self._write_state_label(ticket, resumed_state)
@@ -392,6 +413,8 @@ class QuestionsMixin:
             return None
         if criterion and chosen_stop(comment.body) != paused["paused_question_id"]:
             return True, "rejected-criterion-stop"
+        if paused["paused_ci_state"] is not None:
+            return self._resume_ci_handoff(ticket, comment, paused)
         action = str(paused["paused_action"])
         with self._connect() as connection:
             prior = self._resumed_step_detail(
@@ -462,6 +485,50 @@ class QuestionsMixin:
             connection.commit()
         self._write_state_label(fresh, resumed_state)
         return True, f"resumed-{action}"
+
+    def _paused_ci_handoff(self, ticket: TrackedTicket) -> bool:
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ?
+                  AND workflow_state = 'waiting-max' AND paused_ci_state IS NOT NULL
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone() is not None
+
+    def _resume_ci_handoff(
+        self, ticket: TrackedTicket, comment: Comment, paused: sqlite3.Row
+    ) -> tuple[bool, str] | None:
+        state = str(paused["paused_ci_state"])
+        question_id = paused["paused_question_id"]
+        question = next((item for item in ticket.comments if item.id == question_id), None)
+        outcome = "resumed-ci-handoff"
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                state,
+                source="t5-answers",
+                at=self.queue.now(),
+                also=_PAUSE_CLEARS,
+                guard="workflow_state = 'waiting-max' AND paused_question_id = ? AND paused_ci_state = ?",
+                guard_args=(question_id, state),
+            ):
+                connection.rollback()
+                return None
+            record_decisions(connection, ticket, question_id, decisions_of(question, comment))
+            connection.execute(
+                """
+                INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, comment.id, outcome),
+            )
+            connection.commit()
+        self._write_state_label(ticket, state)
+        return True, outcome
 
     def _resume_step(
         self,
@@ -562,15 +629,7 @@ class QuestionsMixin:
             resumed_state,
             source="t5-answers",
             at=self.queue.now(),
-            also={
-                "paused_action": None,
-                "paused_recipient": None,
-                "paused_head": None,
-                "paused_generation": None,
-                "paused_question_id": None,
-                "paused_question_text": None,
-                "paused_plan_text": None,
-            },
+            also=_PAUSE_CLEARS,
         )
         return resumed_state
 

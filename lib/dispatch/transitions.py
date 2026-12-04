@@ -94,6 +94,8 @@ def write_workflow_state(
         prior = None
     else:
         updates = {"workflow_state": state, **(also or {})}
+        if "paused_question_id" in updates:
+            updates.setdefault("paused_ci_state", None)
         if cleared_stop and "external_from_stuck" in updates:
             updates["external_from_stuck"] = 0
         written = connection.execute(
