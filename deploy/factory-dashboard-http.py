@@ -63,8 +63,13 @@ Every 10 seconds it checks the checkout HEAD. A new commit that passes
 an isolated `--check` triggers a clean close and re-exec of the installed
 script. A failed check keeps the listener up and is retried after a minute.
 `--check` also does one build.
-Without DASHBOARD_DB_PATH the other two are ignored and nothing outside the
-standard library is imported.
+DASHBOARD_REPLAY_ROOT optionally names an absolute, existing replay
+directory with no symlink components, separate from DASHBOARD_DIR and not
+/ or $HOME or an ancestor of $HOME. The server pins it at startup. This
+only enables a private read-only source for the retained normalized stream
+files of exact job IDs in orch.db; it adds no HTTP routes.
+Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
+outside the standard library is imported.
 
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
@@ -220,11 +225,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import BinaryIO, Literal, NamedTuple
 from unicodedata import category
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -412,9 +417,34 @@ class DirectConfig(NamedTuple):
     db: Path
     factory: Path
     ttl: int
+    replay_root: Path | None = None
 
 
-def check_direct(environ: dict[str, str]) -> DirectConfig | None:
+def _absolute_path(value: str) -> Path | None:
+    if not value.startswith("/") or "\\" in value or "\0" in value:
+        return None
+    if any(part in ("", ".", "..") for part in value[1:].split("/")):
+        return None
+    return Path(value)
+
+
+def check_replay_root(value: str, home: str | None, evidence: Path) -> Path:
+    root = _absolute_path(value)
+    if root is None:
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must be an unambiguous absolute directory path")
+    try:
+        home_path = Path(home or pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+    except (OSError, RuntimeError, ValueError, KeyError):
+        raise ConfigError("Cannot validate DASHBOARD_REPLAY_ROOT against the home directory") from None
+    if root == home_path or root in home_path.parents:
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must not be $HOME or a directory above it")
+    if root.is_relative_to(evidence) or evidence.is_relative_to(root):
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must not overlap DASHBOARD_DIR")
+    os.close(open_replay_root(root))
+    return root
+
+
+def check_direct(environ: dict[str, str], *, evidence: Path | None = None) -> DirectConfig | None:
     db = environ.get("DASHBOARD_DB_PATH", "")
     if not db:
         return None
@@ -432,7 +462,13 @@ def check_direct(environ: dict[str, str]) -> DirectConfig | None:
     ttl = environ.get("DASHBOARD_DB_TTL_SECONDS", "").strip() or str(DEFAULT_DB_TTL)
     if re.fullmatch(r"[0-9]{1,2}", ttl) is None or not 1 <= int(ttl) <= 60:
         raise ConfigError("DASHBOARD_DB_TTL_SECONDS must be an integer from 1 to 60")
-    return DirectConfig(Path(db), Path(factory), int(ttl))
+    replay = environ.get("DASHBOARD_REPLAY_ROOT", "")
+    replay_root = None
+    if replay:
+        if evidence is None:
+            evidence = check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME"))
+        replay_root = check_replay_root(replay, environ.get("HOME"), evidence)
+    return DirectConfig(Path(db), Path(factory), int(ttl), replay_root)
 
 
 class ActionsConfig(NamedTuple):
@@ -618,11 +654,13 @@ def load_config(
     environ: dict[str, str], process_user: str | None = None
 ) -> tuple[str, int, Path, DirectConfig | None, ActionsConfig | None]:
     host = check_address(environ.get("TAILNET_IP"))
+    port = check_port(environ.get("DASHBOARD_PORT"))
+    root = check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME"))
     return (
         host,
-        check_port(environ.get("DASHBOARD_PORT")),
-        check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME")),
-        check_direct(environ),
+        port,
+        root,
+        check_direct(environ, evidence=root),
         check_actions(environ, host, current_user() if process_user is None else process_user),
     )
 
@@ -643,6 +681,25 @@ def open_root(root: Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def open_replay_root(root: Path) -> int:
+    if _absolute_path(str(root)) is None:
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must be an unambiguous absolute directory path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW
+    try:
+        fd = os.open("/", flags)
+        try:
+            for part in root.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    except (OSError, ValueError):
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must be an existing directory without symlink components") from None
 
 
 class QaRoute(NamedTuple):
@@ -682,11 +739,86 @@ def open_under(root_fd: int, parts: tuple[str, ...]) -> int | None:
     finally:
         if fd != root_fd:
             os.close(fd)
-    info = os.fstat(leaf)
+    try:
+        info = os.fstat(leaf)
+    except OSError:
+        os.close(leaf)
+        return None
     if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
         return leaf
     os.close(leaf)
     return None
+
+
+class _Replay(NamedTuple):
+    finished_at: int | float | None
+    handles: tuple[BinaryIO, ...]
+
+
+class _ReplaySource:
+    def __init__(self, db: Path, replay_root: Path):
+        self.db = db
+        self.root = replay_root
+        self.root_fd = open_replay_root(replay_root)
+
+    def close(self) -> None:
+        if self.root_fd >= 0:
+            fd, self.root_fd = self.root_fd, -1
+            os.close(fd)
+
+    def _lookup(self, job_id: str) -> tuple[tuple[str, ...], int | float | None] | None:
+        import sqlite3
+        from lib.dashboard import DashboardError, open_readonly
+
+        try:
+            with contextlib.closing(open_readonly(self.db)) as conn:
+                rows = conn.execute(
+                    "SELECT replay_dir, finished_at FROM job_telemetry WHERE job_id = ? COLLATE BINARY LIMIT 2",
+                    (job_id,),
+                ).fetchall()
+        except (DashboardError, sqlite3.Error, OSError, ValueError):
+            return None
+        if len(rows) != 1:
+            return None
+        directory, finished_at = rows[0]
+        if not isinstance(directory, str):
+            return None
+        path = _absolute_path(directory)
+        if path is None or path == self.root or not path.is_relative_to(self.root):
+            return None
+        if finished_at is not None and (
+            not isinstance(finished_at, (int, float)) or not math.isfinite(finished_at)
+        ):
+            return None
+        return path.relative_to(self.root).parts, finished_at
+
+    @contextlib.contextmanager
+    def open(self, job_id: str) -> Iterator[_Replay | None]:
+        if self.root_fd < 0 or not isinstance(job_id, str) or RUN_ID.fullmatch(job_id) is None:
+            yield None
+            return
+        metadata = self._lookup(job_id)
+        if metadata is None:
+            yield None
+            return
+        parts, finished_at = metadata
+        with contextlib.ExitStack() as stack:
+            handles = []
+            for name in ("stream.jsonl.1", "stream.jsonl"):
+                try:
+                    fd = open_under(self.root_fd, (*parts, name))
+                except (OSError, ValueError):
+                    continue
+                if fd is None:
+                    continue
+                try:
+                    handle = os.fdopen(fd, "rb")
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    continue
+                handles.append(stack.enter_context(handle))
+            yield _Replay(finished_at, tuple(handles)) if handles else None
 
 
 def read_snapshot_file(root_fd: int, name: str) -> bytes | None:
@@ -3907,6 +4039,7 @@ class SnapshotServer(ThreadingHTTPServer):
         self.spool: Spool | None = None
         self.audit: Audit | None = None
         self.relay: RelayDir | None = None
+        self._replay_source: _ReplaySource | None = None
         self.signins = SignIns()
         self.sweep_stop = threading.Event()
         self.sweeper: threading.Thread | None = None
@@ -3914,6 +4047,8 @@ class SnapshotServer(ThreadingHTTPServer):
         try:
             self.checkout = DirectCheckout(direct.factory) if direct else None
             self.source = DirectSource(direct, checkout=self.checkout) if direct else DirSource(self.root_fd)
+            if direct is not None and direct.replay_root is not None:
+                self._replay_source = _ReplaySource(direct.db, direct.replay_root)
             if actions is not None and actions.session_store is not None:
                 self.session_store = SessionStore(actions.session_store)
             if actions is not None:
@@ -4009,7 +4144,7 @@ class SnapshotServer(ThreadingHTTPServer):
         if self.root_fd >= 0:
             os.close(self.root_fd)
             self.root_fd = -1
-        for held in (self.session_store, self.spool, self.audit, self.relay):
+        for held in (self.session_store, self.spool, self.audit, self.relay, self._replay_source):
             if held is not None:
                 held.close()
 

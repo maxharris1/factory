@@ -5373,3 +5373,287 @@ def test_job_stop_requires_approver_session_and_csrf(settings_client, stop_site,
     _forge(settings_client, "someone-else")
     assert settings_client.post("/api/settings", STOP_JOB) == (403, {"error": "not-approver"})
     assert list(spool.iterdir()) == []
+
+
+@pytest.fixture
+def replay_root(tmp_path: Path) -> Path:
+    root = tmp_path / "replays"
+    root.mkdir()
+    return root
+
+
+def _replay_config(site: Path, db: Path, root: Path):
+    return server_module.load_config(
+        _direct_env(site, db, DASHBOARD_REPLAY_ROOT=str(root)), process_user="x"
+    )[3]
+
+
+def _replay_db(db: Path, rows: list[tuple]) -> None:
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, replay_dir, finished_at)")
+        connection.executemany("INSERT INTO job_telemetry VALUES (?, ?, ?)", rows)
+
+
+def test_replay_config_and_startup(tmp_path, monkeypatch, replay_root):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    assert server_module.check_direct(_env(site, DASHBOARD_REPLAY_ROOT="invalid")) is None
+    disabled = server_module.check_direct(_direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=""))
+    assert disabled == server_module.DirectConfig(where.db, ROOT, 3)
+    assert disabled.replay_root is None
+    with server_module.make_server("127.0.0.1", 0, site, direct=disabled) as server:
+        assert server._replay_source is None
+    config = _replay_config(site, where.db, replay_root)
+    assert config.replay_root == replay_root
+    result = _check(_direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=str(replay_root),
+                                ORCH_STATE_DIR=str(where.root)))
+    assert result.returncode == 0, result.stderr
+    assert str(replay_root) not in result.stdout + result.stderr
+    with server_module.make_server("127.0.0.1", 0, site, direct=config) as server:
+        assert server._replay_source is not None
+
+
+@pytest.mark.parametrize("kind", ["relative", "missing", "file", "root", "home", "home-parent",
+                                  "symlink", "symlink-parent", "evidence", "evidence-child",
+                                  "evidence-parent", "dot", "empty-component", "trailing", "denied"])
+def test_replay_config_refuses_unsafe_roots(tmp_path, site, replay_root, monkeypatch, kind):
+    db = tmp_path / "db"
+    db.touch()
+    link = tmp_path / "link"
+    link.symlink_to(replay_root, target_is_directory=True)
+    child = replay_root / "child"
+    child.mkdir()
+    evidence_child = site / "child"
+    evidence_child.mkdir()
+    roots = {
+        "relative": "relative", "missing": tmp_path / "missing", "file": db,
+        "root": "/", "home": child, "home-parent": replay_root, "symlink": link,
+        "symlink-parent": link / "child", "evidence": site, "evidence-child": evidence_child,
+        "evidence-parent": tmp_path, "dot": f"{replay_root}/./child",
+        "empty-component": f"{replay_root}//child", "trailing": f"{replay_root}/",
+        "denied": replay_root,
+    }
+    if kind == "denied":
+        real_open = os.open
+
+        def denied(path, *args, **kwargs):
+            if path == replay_root.name:
+                raise PermissionError("scratch path must not be disclosed")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", denied)
+    env = _direct_env(site, db, DASHBOARD_REPLAY_ROOT=str(roots[kind]), HOME=str(child))
+    if kind not in ("home", "home-parent"):
+        env["HOME"] = "/nonexistent-home"
+    with pytest.raises(server_module.ConfigError, match="DASHBOARD_REPLAY_ROOT") as error:
+        server_module.load_config(env, process_user="x")
+    assert str(tmp_path) not in str(error.value)
+    if kind != "denied":
+        result = _check(env)
+        assert result.returncode == 1
+        assert "DASHBOARD_REPLAY_ROOT" in result.stderr and str(tmp_path) not in result.stderr
+
+
+def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    directory = replay_root / "job"
+    directory.mkdir()
+    (directory / "stream.jsonl").write_bytes(b"original")
+    add_telemetry(where.db, "job", replay_dir=str(directory))
+    config = _replay_config(site, where.db, replay_root)
+    server = server_module.make_server("127.0.0.1", 0, site, direct=config)
+    source = server._replay_source
+    fd = source.root_fd
+    try:
+        replay_root.rename(tmp_path / "old")
+        directory.mkdir(parents=True)
+        (directory / "stream.jsonl").write_bytes(b"replacement")
+        with source.open("job") as replay:
+            assert [handle.read() for handle in replay.handles] == [b"original"]
+    finally:
+        server.server_close()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    server.server_close()
+
+    attempts = []
+
+    def fail_bind(server):
+        attempts.append(server._replay_source.root_fd)
+        raise OSError("bind failed")
+
+    monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
+    with pytest.raises(OSError, match="bind failed"):
+        server_module.make_server("127.0.0.1", 0, site, direct=config)
+    failed_fd, = attempts
+    with pytest.raises(OSError):
+        os.fstat(failed_fd)
+
+
+def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch):
+    from tests.test_dashboard_direct import READ_PRAGMAS, WRITES
+
+    db = tmp_path / "db"
+    rows = []
+    for job, finished in (("job-prefix-a", None), ("job-prefix-b", 123.5)):
+        directory = replay_root / job
+        directory.mkdir()
+        (directory / "stream.jsonl").write_text(job)
+        rows.append((job, str(directory), finished))
+    _replay_db(db, rows)
+    before = db.read_bytes()
+    real_connect = sqlite3.connect
+    connections = []
+    writes = []
+
+    def watched(target, *args, **kwargs):
+        assert "mode=ro" in target and kwargs["uri"]
+        connection = real_connect(target, *args, **kwargs)
+        connections.append(connection)
+
+        def authorizer(action, arg1, arg2, database, trigger):
+            if action in WRITES or (
+                action == sqlite3.SQLITE_PRAGMA and arg2 is not None and arg1 not in READ_PRAGMAS
+            ):
+                writes.append(action)
+            if action == sqlite3.SQLITE_READ and arg1 == "job_telemetry":
+                assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorizer)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", watched)
+    source = server_module._ReplaySource(db, replay_root)
+    try:
+        for job, _, finished in rows:
+            with source.open(job) as replay:
+                assert replay.finished_at == finished
+                assert [handle.read() for handle in replay.handles] == [job.encode()]
+                handles = replay.handles
+                assert all(not handle.writable() for handle in handles)
+            assert all(handle.closed for handle in handles)
+        with source.open("job-prefix") as replay:
+            assert replay is None
+        for invalid in ("", "a" * 65, "with space", "job/child"):
+            with source.open(invalid) as replay:
+                assert replay is None
+        with pytest.raises(RuntimeError), source.open("job-prefix-a") as replay:
+            handles = replay.handles
+            raise RuntimeError("consumer failed")
+        assert all(handle.closed for handle in handles)
+    finally:
+        source.close()
+    assert len(connections) == 4
+    assert not writes
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["missing-db", "bad-db", "missing-table", "legacy", "unknown",
+                                  "bad-id", "null-dir", "empty-dir", "non-text", "bad-time", "infinite"])
+def test_replay_unavailable_rows(tmp_path, replay_root, capsys, kind):
+    db = tmp_path / "db"
+    directory = replay_root / "job"
+    directory.mkdir()
+    (directory / "stream.jsonl").write_bytes(b"normalized")
+    job = "job"
+    if kind == "bad-db":
+        db.write_bytes(b"invalid")
+    elif kind in ("missing-table", "legacy"):
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            if kind == "legacy":
+                connection.execute("CREATE TABLE job_telemetry(job_id TEXT)")
+    elif kind != "missing-db":
+        stored_id = "other" if kind == "unknown" else "invalid id" if kind == "bad-id" else job
+        if kind == "bad-id":
+            job = stored_id
+        stored_dir = {"null-dir": None, "empty-dir": "", "non-text": 1}.get(kind, str(directory))
+        terminal = {"bad-time": "invalid", "infinite": float("inf")}.get(kind)
+        _replay_db(db, [(stored_id, stored_dir, terminal)])
+    source = server_module._ReplaySource(db, replay_root)
+    try:
+        with source.open(job) as replay:
+            assert replay is None
+    finally:
+        source.close()
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    if kind == "missing-db":
+        assert not db.exists()
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("both", [b"old", b"current"]), ("current", [b"current"]), ("rotated", [b"old"]),
+    ("raw-only", []), ("outside", []), ("root", []), ("relative", []),
+    ("dot", []), ("parent", []), ("empty-component", []), ("symlink-dir", []),
+    ("symlink-leaf", []), ("hardlink", []), ("directory", []), ("fifo", []),
+    ("unsafe-current", [b"old"]), ("unsafe-rotated", [b"current"]),
+])
+def test_replay_confined_generations(tmp_path, replay_root, kind, expected):
+    db = tmp_path / "db"
+    directory = replay_root / "job"
+    directory.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "stream.jsonl"
+    target.write_bytes(b"not a replay")
+    for name in ("events.jsonl", "events.jsonl.1"):
+        (directory / name).write_bytes(b"raw")
+    current = directory / "stream.jsonl"
+    stored = str(directory)
+    if kind in ("both", "current", "unsafe-rotated"):
+        current.write_bytes(b"current")
+    if kind in ("both", "rotated", "unsafe-current"):
+        (directory / "stream.jsonl.1").write_bytes(b"old")
+    if kind in ("outside", "root", "relative", "dot", "parent", "empty-component"):
+        current.write_bytes(b"current")
+        (replay_root / "stream.jsonl").write_bytes(b"not a job directory")
+        stored = {"outside": str(outside), "root": str(replay_root), "relative": "job",
+                  "dot": f"{replay_root}/./job", "parent": f"{directory}/../job",
+                  "empty-component": f"{replay_root}//job"}[kind]
+    elif kind == "symlink-dir":
+        link = replay_root / "link"
+        link.symlink_to(outside, target_is_directory=True)
+        stored = str(link)
+    elif kind in ("symlink-leaf", "unsafe-current"):
+        current.symlink_to(target)
+    elif kind == "unsafe-rotated":
+        (directory / "stream.jsonl.1").symlink_to(target)
+    elif kind == "hardlink":
+        current.hardlink_to(target)
+    elif kind == "directory":
+        current.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(current)
+    _replay_db(db, [("job", stored, None)])
+    source = server_module._ReplaySource(db, replay_root)
+    try:
+        with source.open("job") as replay:
+            assert (None if replay is None else [handle.read() for handle in replay.handles]) == (
+                expected or None)
+    finally:
+        source.close()
+
+
+def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    directory = replay_root / "job"
+    directory.mkdir()
+    for name in ("events.jsonl", "stream.jsonl", "stream.jsonl.1"):
+        (directory / name).write_bytes(b"private-replay")
+    job = "r-codex-review"
+    add_telemetry(where.db, job, replay_dir=str(directory))
+    with _serving(site, _direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=str(replay_root))) as port:
+        for path in ("/status.json", "/tickets.json", "/job.html"):
+            status, _, body = _direct_fetch(port, path)
+            assert status == 200
+            assert str(directory).encode() not in body and b"private-replay" not in body
+        for path in (f"/api/jobs/{job}/stream", "/events.jsonl", "/stream.jsonl", "/stream.jsonl.1"):
+            for method in ("GET", "HEAD"):
+                assert _direct_fetch(port, path, method)[0] == 404
