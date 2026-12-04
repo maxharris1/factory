@@ -21,9 +21,10 @@ be fetched) the server-rendered page reloads every refresh_seconds (15 to
 Secrets: only allowlisted columns are selected (never comment bodies or
 environment values, and of a head only the 7-character short sha in `ci_runs`; the environment is not read except for the
 ORCH_* path variables). SQLite takes the `round` field out of jobs.detail
-with json_extract, so no detail value is read into Python; the round is
-kept only when it is digits/digits. The harness report takes only kind,
-risk and routing out of it the same way (lib/harness_report.py).
+with json_extract; the round is kept only when it is digits/digits.
+The harness report takes only kind, risk and routing out of it the same
+way (lib/harness_report.py), and the open fault projection extracts only
+fault and device (lib/fault_wake.py). No full job detail is read.
 Every free-text value (stuck reasons, poll_errors, deferrals, log lines)
 goes through `redact`. It runs its rules
 on the text as written and again on a decoded copy (percent and JSON
@@ -33,9 +34,11 @@ ever widens what is hidden. The log tail also goes through
 `redact_key_blocks`, which removes private-key blocks that span lines, with
 markers matched in decoded form. The finished snapshot is walked once more so every
 source string in it has been through `redact` before it is written. Machine
-fault titles are derived from the scrubbed snapshot. Enumerated
-fields (including ticket workflow states) outside their known values are
-shown as "other".
+fault titles are derived from the scrubbed snapshot. Each machine_faults
+row is {kind, device, title} with handed_at (UTC job creation time) when a
+matching fault-to-driver wake in the local factory repo is still open.
+Enumerated fields (including ticket workflow states) outside their known
+values are shown as "other".
 
 Health (#92): the component heartbeats in orch.health.db beside the
 database (lib/health.py, also opened read-only) become `health`; each
@@ -964,6 +967,8 @@ def collect_snapshot(
     leaves out time the box was suspended (lib/health.py). `waiters` is
     each bot's waiter argv by bot name (`waiter_argv`), from which the Role
     routing panel shows what a new job runs; None looks at no waiter."""
+    from lib import fault_wake, self_deploy
+
     if (
         isinstance(refresh_seconds, bool)
         or not isinstance(refresh_seconds, int)
@@ -1018,6 +1023,7 @@ def collect_snapshot(
             ],
         )
         measures = report_measures.measures(connection, now)
+        open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -1173,10 +1179,13 @@ def collect_snapshot(
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
     snapshot = cast(dict, _scrub(snapshot))
-    snapshot["machine_faults"] = [
-        {"kind": fault.kind, "device": fault.device, "title": fault.title}
-        for fault in machine.needs_model(snapshot).faults
-    ]
+    snapshot["machine_faults"] = []
+    for fault in machine.needs_model(snapshot).faults:
+        row = {"kind": fault.kind, "device": fault.device, "title": fault.title}
+        handed_at = open_faults.get((fault.kind, fault.device))
+        if handed_at is not None:
+            row["handed_at"] = handed_at
+        snapshot["machine_faults"].append(row)
     return snapshot
 
 

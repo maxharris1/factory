@@ -10,14 +10,18 @@ from pathlib import Path
 
 import pytest
 
-from lib import health, live_settings
+from lib import health, live_settings, self_deploy
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
 from lib.dashboard_page import LIVE_PAGES
+from lib.fault_wake import hand_fault
+from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
+from lib.queue import SQLiteJobQueue
 from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, claim_lock
 from tests import test_dashboard_layout as layout
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
 from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _section, _text, needs_node
+from tests.test_fault_wake import deliver
 
 PLANTED = "planted-" + "Kq7Vt2Lm9Wx4" * 2
 MACHINES = (
@@ -149,12 +153,67 @@ def test_snapshot_publishes_machine_faults(tmp_path: Path, monkeypatch) -> None:
     status, *_ = write_snapshot_pages(tmp_path / "out", snapshot)
     assert json.loads(status.read_text())["machine_faults"] == expected
 
+    repo = "maxharris1/factory"
+    monkeypatch.setattr(self_deploy, "own_repo", lambda _root: repo)
+    queue = SQLiteJobQueue(db, clock=lambda: NOW - 15)
+    for wake_repo, fault, device in (
+        (repo.upper(), "unreachable", "box"),
+        (repo, "old-code", None),
+        (repo, "down", "all"),
+        (repo, "unreachable", "pc"),
+        ("another/repo", "ci-pool", None),
+    ):
+        assert hand_fault(queue, wake_repo, request_id=f"{wake_repo}:{fault}:{device}", fault=fault,
+                          device=device, text=PLANTED, actor="operator").result == "applied"
+    expected[0]["handed_at"] = expected[2]["handed_at"] = "2027-01-15T07:59:45Z"
+    snapshot = collect_snapshot(db, log, now=NOW + 5, machines_path=machines)
+    assert snapshot["machine_faults"] == expected
+    status, *_ = write_snapshot_pages(tmp_path / "out", snapshot)
+    assert json.loads(status.read_text())["machine_faults"] == expected
+
     store.beat(health.DEVICE_PROBE, "box", pid=7, interval=health.PROBE_SECONDS)
     store.beat(health.WAITER, "pc", bot="claude-bot", pid=1)
     store.beat(health.POLLER, "pc", pid=4, version="a123456789ab")
     with sqlite3.connect(db) as connection:
         connection.execute("UPDATE ci_pool_reads SET ok = 1, error = NULL")
     assert collect_snapshot(db, log, now=NOW, machines_path=machines)["machine_faults"] == []
+
+
+def test_snapshot_handed_fault_matches_the_published_redacted_device(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(health, "factory_version", lambda: "a123456789ab")
+    monkeypatch.setattr(self_deploy, "own_repo", lambda _root: "maxharris1/factory")
+    machines_yml = TARGET_MACHINES_YML.replace("name: box", f"name: {GH_CLASSIC}")
+    _snapshot(tmp_path, machines_yml=machines_yml)
+    db = tmp_path / "orch.db"
+    store = health.HealthStore(db, devices={GH_CLASSIC, "pc", "mac"},
+                               clock=lambda: NOW - 30, uptime=lambda: None)
+    store.checked(health.DEVICE_PROBE, GH_CLASSIC, pid=7, interval=health.PROBE_SECONDS)
+    log, machines = tmp_path / "poller.log", tmp_path / "machines.yml"
+
+    def faults():
+        snapshot = collect_snapshot(db, log, now=NOW, machines_path=machines)
+        status, *_ = write_snapshot_pages(tmp_path / "out", snapshot)
+        rows = json.loads(status.read_text())["machine_faults"]
+        assert rows == snapshot["machine_faults"]
+        return [row for row in rows if row["kind"] == "unreachable"]
+
+    [fault] = faults()
+    assert fault["device"] != GH_CLASSIC and "[redacted" in fault["device"]
+    queue = SQLiteJobQueue(db, clock=lambda: NOW - 15)
+    opened = hand_fault(queue, "maxharris1/factory", request_id="redacted", fault=fault["kind"],
+                        device=fault["device"], text=PLANTED, actor="operator")
+    assert opened.result == "applied"
+    handed = {**fault, "handed_at": "2027-01-15T07:59:45Z"}
+    assert faults() == [handed]
+    deliver(queue)
+    assert faults() == [handed]
+    claim = claim_next(db, claimer="driver")
+    assert claim.job_id == opened.wake_job_id
+    assert faults() == [handed]
+    assert ack_wake(db, claim.job_id, lease_token=claim.lease_token)
+    assert faults() == [handed]
+    assert finish_wake(db, claim.job_id, lease_token=claim.lease_token)
+    assert faults() == [fault]
 
 
 def test_a_device_with_slot_max_in_machines_local_yml_lists_it(tmp_path: Path, monkeypatch) -> None:
