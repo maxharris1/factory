@@ -755,6 +755,11 @@ def test_orchestrator_skill_pinned_and_matches_full_wake_table() -> None:
     for phrase in ("`subject`", "`state`", "`why`", "`comment_id`", "`note`", "`by`", "`detail.note`", "normal handoffs"):
         assert phrase in passed
 
+    fault = next(line for line in text.splitlines() if line.startswith("| `fault-to-driver` |"))
+    for phrase in ("`fault`", "`device`", "`text`", "`log`", "`by`", "`detail`",
+                   "redacted", "40", "Diagnose the fault"):
+        assert phrase in fault
+
     unit = ROOT / "deploy" / "orch-orchestrator.service"
     assert unit.is_file()
     unit_text = unit.read_text(encoding="utf-8")

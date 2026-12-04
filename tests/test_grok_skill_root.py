@@ -19,8 +19,8 @@ from tests.test_rounds_and_caps import HEADS
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 PLAYBOOK = "skills/poteto-mode/playbooks/orchestrate.md"
-MAX_LINES = 160
-MAX_BYTES = 18500
+MAX_LINES = 161
+MAX_BYTES = 18847
 
 STALE = (
     r"second[^.|]*(unmet|acceptance-criterion)",
