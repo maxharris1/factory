@@ -3188,6 +3188,7 @@ class Session:
         self._schedule = _arm_timer if schedule is None else schedule
         self._last_event_flush_at: float | None = None
         self._cancel_event_flush: Cancel | None = None
+        self._event_flush_token: object | None = None
         self.replay = None
         if text and raw_log is not None:
             replay_log = EventLog(raw_log.path.with_name(REPLAY_LOG_NAME),
@@ -3297,7 +3298,7 @@ class Session:
             if immediate:
                 self.flush()
             elif changed:
-                self._coalesce_live_flush(now)
+                self._coalesce_live_flush()
             if self.harness == "claude":
                 self.add_usage(parse_rate_limit_event(event, self.clock()))
             try:
@@ -3391,7 +3392,7 @@ class Session:
         )
         return data
 
-    def _write(self, code: int | None, *, finished: bool, now: float | None = None) -> None:
+    def _write(self, code: int | None, *, finished: bool) -> None:
         try:
             self._read_rollout()
             marks = ", ".join("?" for _ in COLUMNS)
@@ -3401,10 +3402,14 @@ class Session:
                     if self.guard is not None:
                         self.guard(connection)
                     ensure_table(connection)
+                    published = last_seen(connection, self.job_id)
                     with self._lock:
                         if self._final_row_stands(finished=finished):
                             return
-                        data = self._locked_row(code, finished=finished, now=now)
+                        at = self.clock()
+                        if published is not None and published > at:
+                            at = published
+                        data = self._locked_row(code, finished=finished, now=at)
                         buckets = [
                             (account, self._own_login[account], list(windows.values()))
                             for account, windows in self.usage.items()
@@ -3437,36 +3442,62 @@ class Session:
         return self._finished and not finished
 
     def _disarm_event_flush(self) -> None:
+        self._event_flush_token = None
         cancel = self._cancel_event_flush
         self._cancel_event_flush = None
-        if cancel is not None:
+        if cancel is None:
+            return
+        try:
             cancel()
+        except Exception as exc:
+            self._warn("event-flush-cancel", f"telemetry: event flush cancel failed ({type(exc).__name__}: {exc})")
 
-    def _coalesce_live_flush(self, now: float) -> None:
+    def _event_flush_due(self, token: object | None) -> bool:
+        if self._finished:
+            return False
+        if token is not None and self._event_flush_token is not token:
+            return False
+        mono = self.monotonic()
+        last = self._last_event_flush_at
+        if last is not None and mono - last < EVENT_FLUSH_SECONDS:
+            return False
+        self._last_event_flush_at = mono
+        if token is None:
+            self._disarm_event_flush()
+        else:
+            self._event_flush_token = None
+            self._cancel_event_flush = None
+        return True
+
+    def _coalesce_live_flush(self) -> None:
         write_now = False
-        with self._lock:
-            if self._finished:
-                return
-            mono = self.monotonic()
-            last = self._last_event_flush_at
-            if last is None or mono - last >= EVENT_FLUSH_SECONDS:
-                self._last_event_flush_at = mono
-                self._disarm_event_flush()
-                write_now = True
-            elif self._cancel_event_flush is None:
-                delay = EVENT_FLUSH_SECONDS - (mono - last)
+        try:
+            with self._lock:
+                if self._finished:
+                    return
+                if self._event_flush_due(None):
+                    write_now = True
+                elif self._cancel_event_flush is None:
+                    delay = EVENT_FLUSH_SECONDS - (self.monotonic() - self._last_event_flush_at)
+                    token = object()
 
-                def fire() -> None:
-                    with self._lock:
+                    def fire(token: object = token) -> None:
+                        with self._lock:
+                            if not self._event_flush_due(token):
+                                return
+                        self._write(None, finished=False)
+
+                    self._event_flush_token = token
+                    try:
+                        self._cancel_event_flush = self._schedule(delay, fire)
+                    except Exception:
+                        self._event_flush_token = None
                         self._cancel_event_flush = None
-                        if self._finished:
-                            return
-                        self._last_event_flush_at = self.monotonic()
-                    self._write(None, finished=False)
-
-                self._cancel_event_flush = self._schedule(delay, fire)
-        if write_now:
-            self._write(None, finished=False, now=now)
+                        raise
+            if write_now:
+                self._write(None, finished=False)
+        except Exception as exc:
+            self._warn("event-flush", f"telemetry: event flush skipped ({type(exc).__name__}: {exc})")
 
     def _record_limit(self, connection: sqlite3.Connection) -> None:
         if self._limit is None or self._limit_recorded:
