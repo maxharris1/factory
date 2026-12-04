@@ -3,8 +3,12 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from lib.dispatch.constants import CI_SILENT_SECONDS
+from lib.dispatch.types import ParentClosed
 from lib.dispatcher import CIResult, Dispatcher
 from lib.github_actions import GhResult
 from lib.orch_yml import Project
@@ -12,7 +16,7 @@ from lib.poll_source import HTTPResult, LivePollSource
 from tests.merge_queue_support import REPO, BoardActions, sha
 from tests.test_ci_silence_lock import watch_errors
 from tests.test_live_poll import FACTORY, FakeGh, config, linear_issue, linear_transport_for
-from tests.test_ready_ci_gate import NO_CI_BASE, ci_silent, on_base
+from tests.test_ready_ci_gate import NO_CI_BASE, ci_silent, needs_attention, on_base
 from tests.test_review_before_ci import board_with, built_with_ci_pending
 
 
@@ -205,6 +209,15 @@ def miss_close(board) -> None:
         raise RuntimeError("close failed before the pull changed")
 
     board.actions.close_pull = close_pull
+
+
+def retarget(board, base: str) -> None:
+    snapshot = board.snapshot
+
+    def based(pr, *, fresh: bool = False):
+        return replace(snapshot(pr, fresh=fresh), pr_base=base)
+
+    board.snapshot = based
 
 
 def replaced_pull_source(
@@ -421,6 +434,158 @@ def test_a_missed_close_does_not_hold_the_next_head_or_a_later_close_of_the_old_
     assert board.actions.pull_events == []
 
 
+def test_a_missed_close_is_retired_on_a_base_mismatch(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    head_a = pr.head
+    saved = board.actions.close_pull
+    miss_close(board)
+    board.now[0] += 60
+    board.poll()
+    assert restart_claim(board) == ("closing", "closing")
+    assert pr.closed is False
+
+    board.actions.close_pull = saved
+    pr.push(sha(2), ci="success")
+    ready = board.ready(pr, sha(2))
+    retarget(board, "main")
+    for _ in range(2):
+        board.now[0] += 600
+        board.poll()
+
+    assert restart_claim(board) == (None, None)
+    assert feeder_hold(board) == set()
+    assert board.actions.pull_events == []
+    assert pr.closed is False
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+
+    pr.head = head_a
+    pr.closed = True
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is True
+    assert board.actions.pull_events == []
+
+
+@pytest.mark.parametrize("base", ["dev", "main"])
+def test_a_held_stack_reconciles_an_open_restart_only_on_a_base_mismatch(
+    tmp_path: Path, base: str
+) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.close_pull
+    miss_close(board)
+    board.now[0] += 60
+    board.poll()
+    assert restart_claim(board) == ("closing", "closing")
+
+    board.actions.close_pull = saved
+    pr.ci[pr.head] = "success"
+    retarget(board, base)
+    board.dispatcher.feeder = SimpleNamespace(
+        feed_once=lambda: None,
+        stacked_parent_facts=lambda ticket: ParentClosed(41),
+    )
+    board.now[0] += 600
+    board.poll()
+
+    expected = (None, None) if base == "main" else ("closing", "closing")
+    assert restart_claim(board) == expected
+    assert feeder_hold(board) == (set() if base == "main" else {(REPO, "42")})
+    assert "stack-parent-closed" in dict(needs_attention(board))
+    assert ("base-mismatch" in dict(needs_attention(board))) == (base == "main")
+    assert board.actions.pull_events == []
+    assert board.jobs("review") == []
+
+
+def test_a_fresh_base_mismatch_reconciles_an_open_restart(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    old_head = pr.head
+    saved = board.actions.close_pull
+    miss_close(board)
+    board.now[0] += 60
+    board.poll()
+    assert restart_claim(board) == ("closing", "closing")
+
+    board.actions.close_pull = saved
+    pr.push(sha(2), ci="success")
+    ready = board.ready(pr, pr.head)
+    snapshot = board.snapshot
+
+    def lagging(pr, *, fresh: bool = False):
+        ticket = snapshot(pr, fresh=fresh)
+        if fresh:
+            return replace(ticket, pr_base="main")
+        return replace(ticket, current_head=old_head)
+
+    board.snapshot = lagging
+    board.now[0] += 600
+    board.poll()
+
+    assert restart_claim(board) == (None, None)
+    assert feeder_hold(board) == set()
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.actions.pull_events == []
+    assert "base-mismatch" in dict(needs_attention(board))
+
+
+@pytest.mark.parametrize("unconfirmed", ["failed-read", "other-pull"])
+def test_a_base_mismatch_does_not_retire_an_unconfirmed_open_restart(
+    tmp_path: Path, unconfirmed: str
+) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.close_pull
+    miss_close(board)
+    board.now[0] += 60
+    board.poll()
+    assert restart_claim(board) == ("closing", "closing")
+
+    board.actions.close_pull = saved
+    pr.ci[pr.head] = "success"
+    retarget(board, "main")
+    fresh = board.fresh_ticket
+
+    def unverified(ref):
+        if unconfirmed == "failed-read":
+            raise RuntimeError("fresh read failed")
+        return replace(fresh(ref), pr_number="43")
+
+    board.fresh_ticket = unverified
+    board.now[0] += 600
+    board.poll()
+
+    assert restart_claim(board) == ("closing", "closing")
+    assert feeder_hold(board) == {(REPO, "42")}
+    assert board.actions.pull_events == []
+
+    board.fresh_ticket = fresh
+    board.now[0] += 600
+    board.poll()
+
+    assert restart_claim(board) == (None, None)
+    assert feeder_hold(board) == set()
+    assert board.actions.pull_events == []
+
+
+def test_a_silent_pr_on_a_mismatched_base_does_not_restart(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    retarget(board, "main")
+    for _ in range(2):
+        board.now[0] += 600
+        board.poll()
+
+    assert restart_claim(board) == (None, None)
+    assert board.actions.pull_events == []
+    assert pr.closed is False
+    assert "base-mismatch" in dict(needs_attention(board))
+
+
 def test_a_missed_close_does_not_reopen_a_human_close_of_the_same_head(
     tmp_path: Path,
 ) -> None:
@@ -441,7 +606,10 @@ def test_a_missed_close_does_not_reopen_a_human_close_of_the_same_head(
     assert board.actions.pull_events == []
 
 
-def test_a_landed_close_that_loses_its_ack_still_reopens_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("base", ["dev", "main"])
+def test_a_landed_close_that_loses_its_ack_still_reopens_once(
+    tmp_path: Path, base: str
+) -> None:
     board, pr = ready_on_dev(tmp_path, grace=1)
     board.poll()
     saved = board.actions.close_pull
@@ -458,6 +626,7 @@ def test_a_landed_close_that_loses_its_ack_still_reopens_once(tmp_path: Path) ->
 
     board.actions.close_pull = saved
     pr.ci[pr.head] = "success"
+    retarget(board, base)
     board.now[0] += 600
     board.poll()
 
@@ -496,6 +665,38 @@ def test_a_completed_restart_reconciles_when_ci_reports(tmp_path: Path) -> None:
     assert board.actions.pull_events == ["close", "reopen"]
 
 
+def test_a_completed_restart_is_reconciled_on_a_base_mismatch(tmp_path: Path) -> None:
+    board, pr = ready_on_dev(tmp_path, grace=1)
+    board.poll()
+    saved = board.actions.reopen
+
+    def reopen(ticket) -> None:
+        saved(ticket)
+        raise RuntimeError("lost response after reopen")
+
+    board.actions.reopen = reopen
+    board.now[0] += 60
+    board.poll()
+    assert pr.closed is False
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert restart_claim(board) == ("closed", "closing")
+
+    board.actions.reopen = saved
+    pr.ci[pr.head] = "success"
+    retarget(board, "main")
+    board.now[0] += 600
+    board.poll()
+
+    assert restart_claim(board) == ("reopened", "reopened")
+    pr.closed = True
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is True
+    assert feeder_hold(board) == set()
+    assert board.actions.pull_events == ["close", "reopen"]
+
+
 def test_a_completed_restart_on_an_older_head_does_not_undo_a_later_human_close(
     tmp_path: Path,
 ) -> None:
@@ -531,7 +732,10 @@ def test_a_completed_restart_on_an_older_head_does_not_undo_a_later_human_close(
     assert board.actions.pull_events == ["close", "reopen"]
 
 
-def test_a_lost_reopen_still_recovers_while_the_pull_stays_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("base", ["dev", "main"])
+def test_a_lost_reopen_still_recovers_while_the_pull_stays_closed(
+    tmp_path: Path, base: str
+) -> None:
     board, pr = ready_on_dev(tmp_path, grace=1)
     board.poll()
     saved = board.actions.reopen
@@ -548,6 +752,7 @@ def test_a_lost_reopen_still_recovers_while_the_pull_stays_closed(tmp_path: Path
 
     board.actions.reopen = saved
     pr.ci[pr.head] = "success"
+    retarget(board, base)
     board.now[0] += 600
     board.poll()
 

@@ -63,7 +63,8 @@ class CommentsMixin:
         key = (ticket.repo.lower(), ticket.ticket_id)
         self._polled[key] = ticket
         if held:
-            self._sync_base_mismatch(ticket)
+            if self._sync_base_mismatch(ticket) is not None:
+                self._reconcile_mismatched_restart(ticket)
             return
         try:
             self._title_pull(ticket)
@@ -77,6 +78,7 @@ class CommentsMixin:
             self._abandon_closed(ticket)
             return
         if self._sync_base_mismatch(ticket) is not None:
+            self._reconcile_mismatched_restart(ticket)
             return
         try:
             self.review.apply_engine_grants(ticket)
@@ -89,7 +91,9 @@ class CommentsMixin:
             self._resume_unannounced_review(ticket)
             self._process_comments(ticket, comments)
             self._reopen_on_reviews(self._polled.get(key, ticket))
-            if _base_mismatch(self._polled.get(key, ticket)) is not None:
+            latest = self._polled.get(key, ticket)
+            if _base_mismatch(latest) is not None:
+                self._reconcile_mismatched_restart(latest)
                 return
             self._requeue_unanswered_jobs(ticket)
             self._requeue_refused_reviews(ticket)
@@ -140,6 +144,12 @@ class CommentsMixin:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         try:
             self.qa.follow(self._polled.get(key, ticket))
+        except Exception as exc:
+            self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+
+    def _reconcile_mismatched_restart(self, ticket: TrackedTicket) -> None:
+        try:
+            self._retire_unfinished_close(ticket)
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
 
