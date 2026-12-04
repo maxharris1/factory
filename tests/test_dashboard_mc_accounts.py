@@ -3292,3 +3292,93 @@ def test_redacted_account_names_keep_distinct_headroom_and_pixelstrip_meters(tmp
     assert px_out["reboundSame"] == [True, True, True]
     assert px_out["reboundT0"] == [True, True, True]
     assert px_out["reboundPainted"] == [True, True, True]
+
+
+@needs_node
+def test_check_sign_in_checks_declared_devices_and_tracks_each_receipt(tmp_path, base):
+    snap = _with(base, accounts=[{
+        "id": "team", "harness": "codex", "read_only": None,
+        "signed_in_on": [{"device": name} for name in ("box", "mini", "pc", "mini")],
+    }], slots={"devices": [_device(name, ["codex"]) for name in ("box", "mini", "pc", "undeclared")]})
+    row = {"attr": {"data-account": "team"}}
+    button = {"attr": {"data-op": "doctor"}, "within": row}
+    status = {"attr": {"role": "status"}, "within": row}
+
+    def result(request_id, device, outcome, **fields):
+        return {"id": request_id, "field": "doctor", "account": "team", "device": device,
+                "target": "account", "result": outcome, **fields}
+
+    replies = [{"status": 202, "body": {"id": "request-" + dev}} for dev in ("box", "mini", "pc")]
+    first = live_editor._with_results(
+        snap, result("older", "box", "applied", new="ok"),
+        result("request-mini", "mini", "applied", new="mismatch"),
+    )
+    second = live_editor._with_results(
+        first, result("request-box", "box", "refused", error="not-approver"),
+        result("request-pc", "pc", "failed", error="doctor-db"),
+    )
+    out = run_harness(tmp_path, live_editor._editor_harness(SIGNED_IN, replies), render_static_assets(snap)["app.js"],
+                      snap, "accounts", ["mc-accounts", "routing"], [
+                          ["read", button], ["click", button], ["click", button], SETTLE, ["read", status],
+                          ["poll", first], ["read", status], ["poll", second], ["read", status], ["read", button],
+                      ])
+    posts = live_editor._posts(out)
+    assert [p["body"] for p in posts] == [
+        {"target": "account", "op": "doctor", "account": "team", "device": dev} for dev in ("box", "mini", "pc")
+    ]
+    assert all(p["method"] == "POST" and p["csrf"] == SIGNED_IN["csrf"] for p in posts)
+    before, queued, partial, done, after = live_editor._reads(out)
+    assert before["text"] == "Check sign-in" and not before["disabled"]
+    assert queued["text"].count("Queued. Applies within about 2 minutes.") == 3
+    assert "mini: signed in to another login" in partial["text"]
+    assert partial["text"].count("Queued. Applies within about 2 minutes.") == 2
+    assert "mini: signed in to another login" in done["text"]
+    assert "box: refused: not-approver" in done["text"] and "pc: failed: doctor-db" in done["text"]
+    assert not after["disabled"]
+
+
+@needs_node
+def test_check_sign_in_respects_read_only_rows_and_signed_out_server_markup(tmp_path, base):
+    declarations = [{"device": "box"}]
+    snap = _with(base, accounts=[
+        {"id": "team", "harness": "codex", "signed_in_on": declarations},
+        {"id": "host", "harness": "codex", "read_only": "default", "signed_in_on": declarations},
+        {"id": "partner", "harness": "external", "read_only": "external", "signed_in_on": declarations},
+        {"id": "codex-default", "harness": "codex", "signed_in_on": declarations},
+        {"id": "[redacted]", "harness": "claude", "signed_in_on": declarations},
+        {"name": "display-only", "harness": "codex", "signed_in_on": declarations},
+    ])
+    button = {"attr": {"data-op": "doctor"}, "within": {"attr": {"data-account": "team"}}}
+    out = run_harness(tmp_path, live_editor._editor_harness({"signed_in": False}), render_static_assets(snap)["app.js"],
+                      snap, "accounts", ["mc-accounts"], [["click", button], SETTLE, ["read", button]])
+    html = out["html"]["mc-accounts"]
+    assert html == _inner(accounts.main(snap), "mc-accounts")
+    assert html.count("Check sign-in") == 1
+    assert live_editor._reads(out)[0]["disabled"] and not live_editor._posts(out)
+
+
+@needs_node
+def test_check_sign_in_keeps_successful_receipts_alongside_submission_failures(tmp_path, base):
+    devices = ("box", "[redacted]", "mini", "pc", "mac")
+    snap = _with(base, accounts=[{
+        "id": "team", "harness": "codex", "signed_in_on": [{"device": device} for device in devices],
+    }])
+    button = {"attr": {"data-op": "doctor"}}
+    status = {"attr": {"role": "status"}, "within": {"attr": {"data-account": "team"}}}
+    replies = [
+        {"network": True}, {"status": 202, "body": {}}, {"status": 403, "body": {"error": "not-approver"}},
+        {"status": 202, "body": {"id": "mac-request"}},
+    ]
+    settled = live_editor._with_results(snap, {"id": "mac-request", "target": "account", "field": "doctor",
+                                               "account": "team", "device": "mac", "result": "applied", "new": "ok"})
+    out = run_harness(tmp_path, live_editor._editor_harness(SIGNED_IN, replies), render_static_assets(snap)["app.js"],
+                      snap, "accounts", ["mc-accounts"], [
+                          ["click", button], SETTLE, ["read", button], ["poll", settled],
+                          ["read", status], ["read", button],
+                      ])
+    assert [post["body"]["device"] for post in live_editor._posts(out)] == ["box", "mini", "pc", "mac"]
+    queued, done, after = live_editor._reads(out)
+    assert queued["disabled"] and not after["disabled"]
+    assert "box: error: network" in done["text"] and "mini: error: missing request id" in done["text"]
+    assert "[redacted]: Device name unavailable." in done["text"] and "pc: error: not-approver" in done["text"]
+    assert "mac: signed in" in done["text"]
