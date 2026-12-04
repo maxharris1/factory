@@ -5735,3 +5735,286 @@ def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
         for path in (f"/api/jobs/{job}/stream", "/events.jsonl", "/stream.jsonl", "/stream.jsonl.1"):
             for method in ("GET", "HEAD"):
                 assert _direct_fetch(port, path, method)[0] == 404
+
+
+QA_SHOT = f"{QA_PAGE}/lane-1/login/shot.png"
+QA_LOG = f"{QA_PAGE}/lane-1/app.log"
+QA_STATUS_TEXT = {"null": "No evidence captured for this run.", "pruned": "Evidence pruned for this run."}
+QA_MARK = "outside-marker-3098"
+
+
+def _qa_get(port: int, path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.putrequest(method, path, skip_accept_encoding=True)
+        connection.endheaders()
+        response = connection.getresponse()
+        return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+    finally:
+        connection.close()
+
+
+def _qa_row(db: Path, evidence_dir: str | None, pruned_at: float | None = None) -> None:
+    from tests.test_qa_evidence_recycle import _run
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        _run(connection, QA_RUN, None)
+        connection.execute(
+            "UPDATE qa_runs SET evidence_dir = ?, bucket_deleted_at = ? WHERE run_id = ?",
+            (evidence_dir, pruned_at, QA_RUN),
+        )
+        connection.commit()
+
+
+def _has_qa_headers(headers: dict[str, str]) -> bool:
+    return all(headers.get(key.lower()) == value for key, value in server_module.QA_HEADERS.items())
+
+
+@pytest.fixture
+def qa_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    from lib import qa_evidence
+
+    calls = {"serve_qa": 0, "open_under": 0}
+    real_serve, real_open = qa_evidence.serve_qa, server_module.open_under
+
+    def serve(*args, **kwargs):
+        calls["serve_qa"] += 1
+        return real_serve(*args, **kwargs)
+
+    def open_under(*args, **kwargs):
+        calls["open_under"] += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(qa_evidence, "serve_qa", serve)
+    monkeypatch.setattr(server_module, "open_under", open_under)
+    return calls
+
+
+@pytest.fixture
+def direct_qa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    private = tmp_path / "private.txt"
+    private.write_text(PRIVATE, encoding="utf-8")
+    root = (tmp_path / "evidence").resolve()
+    root.mkdir()
+    run = collect_run(root)
+    env = _direct_env(site, where.db, DASHBOARD_QA_EVIDENCE_DIR=str(root))
+    return SimpleNamespace(where=where, site=site, root=root, run=run, env=env, private=private)
+
+
+def test_direct_qa_evidence_page_and_lane_files(direct_qa: SimpleNamespace, qa_calls: dict[str, int]) -> None:
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        def fetch(path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
+            before = qa_calls["serve_qa"]
+            answer = _qa_get(port, path, method)
+            assert qa_calls["serve_qa"] == before + 1, (method, path)
+            return answer
+
+        status, headers, body = fetch(QA_PAGE)
+        assert (status, headers["content-type"]) == (200, "text/html; charset=utf-8")
+        assert _has_qa_headers(headers) and "content-disposition" not in headers
+        page = Page(body.decode())
+        for scenarios in LANES.values():
+            for scenario, outcome in scenarios.items():
+                assert scenario in page.text and outcome in page.text
+        head = fetch(QA_PAGE, "HEAD")
+        assert (head[0], _without_date(head[1]), head[2]) == (200, _without_date(headers), b"")
+
+        served = {"img": ("image/png", PNG), "video": ("video/webm", WEBM)}
+        assert {tag for tag, _ in page.links} >= set(served)
+        for tag, link in page.links:
+            path = urlsplit(urljoin(QA_PAGE, link)).path
+            status, headers, body = fetch(path)
+            assert status == 200, path
+            if tag in served:
+                assert (headers["content-type"], body) == served[tag], path
+                assert "media-src 'self'" in headers["content-security-policy"]
+            head = fetch(path, "HEAD")
+            assert (head[0], _without_date(head[1]), head[2]) == (200, _without_date(headers), b""), path
+
+        for name in ("app.log", "login/dom.html"):
+            status, headers, _ = fetch(f"{QA_PAGE}/lane-1/{name}")
+            assert (status, headers["content-type"]) == (200, "text/plain; charset=utf-8"), name
+            assert headers["content-disposition"] == "attachment"
+            head = fetch(f"{QA_PAGE}/lane-1/{name}", "HEAD")
+            assert (head[0], _without_date(head[1]), head[2]) == (200, _without_date(headers), b"")
+    assert not list(direct_qa.root.rglob("index.html"))
+    assert list(direct_qa.site.iterdir()) == []
+
+
+def _direct_plant(relative: str, make: Callable[[Path, Path], object]) -> Callable[[Path, Path], None]:
+    def plant(run: Path, private: Path) -> None:
+        target = run / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target.unlink()
+        make(target, private)
+    return plant
+
+
+@pytest.mark.parametrize("path,plant", [
+    pytest.param(f"{QA_PAGE}/lane-1/login/leak.png",
+                 _direct_plant("lane-1/login/leak.png", lambda t, private: t.symlink_to(private)),
+                 id="file-symlink"),
+    pytest.param(f"{QA_PAGE}/lane-1/outside/private.txt",
+                 _direct_plant("lane-1/outside",
+                               lambda t, private: t.symlink_to(private.parent, target_is_directory=True)),
+                 id="directory-symlink"),
+    pytest.param(f"{QA_PAGE}/lane-1/login/hard.png",
+                 _direct_plant("lane-1/login/hard.png", lambda t, private: os.link(private, t)),
+                 id="hard-link"),
+    pytest.param(QA_SHOT, _direct_plant("lane-1/login/shot.png", lambda t, _private: os.mkfifo(t)), id="fifo"),
+    pytest.param(f"{QA_PAGE}/lane-1/../../../../../../private.txt", None, id="dot-dot"),
+    pytest.param(f"{QA_PAGE}/lane-1/%2e%2e/%2e%2e/%2e%2e/%2e%2e/%2e%2e/%2e%2e/private.txt", None,
+                 id="encoded-dot-dot"),
+    pytest.param(f"{QA_PAGE}/lane-1/login%2fshot.png", None, id="encoded-slash"),
+    pytest.param(f"{QA_PAGE}/lane-1/login%5cshot.png", None, id="encoded-backslash"),
+    pytest.param(f"{QA_PAGE}/lane-1/login/shot.png%00", None, id="encoded-nul"),
+])
+def test_direct_qa_evidence_refuses_unsafe_files(
+    direct_qa: SimpleNamespace, qa_calls: dict[str, int], path: str, plant
+) -> None:
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+    if plant is not None:
+        plant(direct_qa.run, direct_qa.private)
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        for method in ("GET", "HEAD"):
+            status, _, body = _qa_get(port, path, method)
+            assert status == 404, (method, path)
+            assert PRIVATE.encode() not in body
+    assert qa_calls["serve_qa"] == (2 if plant is not None else 0)
+
+
+def test_direct_qa_evidence_outside_root_is_missing(
+    direct_qa: SimpleNamespace, tmp_path: Path, qa_calls: dict[str, int]
+) -> None:
+    from tests.test_qa_evidence_page import MISSING
+
+    outside = collect_run((tmp_path / "outside").resolve())
+    (outside / "lane-1" / "marker.txt").write_text(QA_MARK, encoding="utf-8")
+    _qa_row(direct_qa.where.db, str(outside))
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        status, _, body = _qa_get(port, QA_PAGE)
+        assert status == 200
+        assert MISSING in Page(body.decode()).text
+        for leak in (QA_MARK, str(outside), str(tmp_path), str(tmp_path.resolve())):
+            assert leak.encode() not in body, leak
+        status, _, body = _qa_get(port, f"{QA_PAGE}/lane-1/marker.txt")
+        assert status == 404 and QA_MARK.encode() not in body
+
+
+def test_direct_qa_evidence_unset_serves_the_pushed_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qa_calls: dict[str, int]
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    run = site / "qa" / QA_RUN
+    run.parent.mkdir()
+    collect_run(tmp_path / "evidence").rename(run)
+    (run / "index.html").write_text(run_page(run, QA_RUN), encoding="utf-8")
+    with _serving(site, _direct_env(site, where.db)) as port:
+        status, _, body = _qa_get(port, QA_PAGE)
+        assert (status, body) == (200, (run / "index.html").read_bytes())
+        assert _qa_get(port, QA_SHOT)[::2] == (200, PNG)
+    assert qa_calls["serve_qa"] == 0
+
+
+def test_qa_evidence_dir_needs_direct_mode(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    with pytest.raises(server_module.ConfigError, match="needs direct mode"):
+        server_module.load_config(_env(site, DASHBOARD_QA_EVIDENCE_DIR=str(evidence)), process_user="x")
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"")
+    for bad in ("evidence", f"{evidence}/", f"{evidence}/../evidence", f"{tmp_path}//evidence"):
+        with pytest.raises(server_module.ConfigError, match="DASHBOARD_QA_EVIDENCE_DIR"):
+            server_module.load_config(_direct_env(site, db, DASHBOARD_QA_EVIDENCE_DIR=bad), process_user="x")
+    *_, direct, _ = server_module.load_config(
+        _direct_env(site, db, DASHBOARD_QA_EVIDENCE_DIR=str(evidence)), process_user="x")
+    assert direct.qa_evidence == evidence
+
+
+def test_direct_qa_evidence_check_refuses_a_bad_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    base = tmp_path.resolve()
+    real = base / "real"
+    real.mkdir()
+    (base / "linked").symlink_to(real, target_is_directory=True)
+    (real / "inner").mkdir()
+    (base / "file").write_text("x", encoding="utf-8")
+    for bad in (base / "missing", base / "linked", base / "linked" / "inner", base / "file"):
+        failed = _check(_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root),
+                                    DASHBOARD_QA_EVIDENCE_DIR=str(bad)))
+        assert failed.returncode == 1, bad
+        assert failed.stdout == ""
+        assert failed.stderr.count("\n") == 1 and "DASHBOARD_QA_EVIDENCE_DIR" in failed.stderr, failed.stderr
+        assert str(bad) in failed.stderr
+    ok = _check(_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root), DASHBOARD_QA_EVIDENCE_DIR=str(real)))
+    assert ok.returncode == 0, ok.stderr
+    assert f" and QA evidence from {real}" in ok.stdout
+
+
+def test_direct_qa_evidence_unavailable_is_503(direct_qa: SimpleNamespace, tmp_path: Path) -> None:
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database")
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+
+    def assert_unavailable(port: int) -> None:
+        for path in (QA_PAGE, QA_SHOT):
+            status, headers, body = _qa_get(port, path)
+            assert (status, headers["content-type"]) == (503, "application/json"), path
+            assert json.loads(body) == {"error": "snapshot-unavailable"}
+            assert _qa_get(port, path, "HEAD")[::2] == (503, b"")
+
+    with _serving(direct_qa.site, {**direct_qa.env, "DASHBOARD_DB_PATH": str(broken)}) as port:
+        assert_unavailable(port)
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        assert _qa_get(port, QA_PAGE)[0] == 200
+        shutil.rmtree(direct_qa.root)
+        assert_unavailable(port)
+
+
+def test_direct_qa_evidence_needs_a_session_first(direct_qa: SimpleNamespace, qa_calls: dict[str, int]) -> None:
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+    *_, direct, _ = server_module.load_config(direct_qa.env, process_user="factory-dash")
+    actions = server_module.ActionsConfig(
+        client_id="Ov23liTESTCLIENT", approver="maxharris1",
+        clients=frozenset({server_module.ipaddress.IPv4Address("127.0.0.1")}),
+        api_base="http://127.0.0.1:9", web_base="http://127.0.0.1:9", require_auth_reads=True,
+    )
+    server = server_module.make_server("127.0.0.1", 0, direct_qa.site, actions, direct)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path in (QA_PAGE, QA_SHOT, QA_LOG):
+            status, headers, body = _qa_get(server.server_address[1], path)
+            assert (status, headers["content-type"]) == (401, "application/json"), path
+            assert json.loads(body) == {"error": "no-session"}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert qa_calls == {"serve_qa": 0, "open_under": 0}
+
+
+@pytest.mark.parametrize("case", ["null", "pruned", "unknown"])
+def test_direct_qa_evidence_run_status(direct_qa: SimpleNamespace, qa_calls: dict[str, int], case: str) -> None:
+    if case == "null":
+        _qa_row(direct_qa.where.db, None)
+    elif case == "pruned":
+        _qa_row(direct_qa.where.db, str(direct_qa.run), NOW)
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        for path in (QA_PAGE, QA_SHOT, QA_LOG):
+            status, headers, body = _qa_get(port, path)
+            if case == "unknown":
+                assert (status, body) == (404, b"not found\n"), path
+            else:
+                assert (status, headers["content-type"]) == (200, "text/html; charset=utf-8"), path
+                assert _has_qa_headers(headers) and "content-disposition" not in headers, path
+                assert QA_STATUS_TEXT[case] in Page(body.decode()).text, path
+                assert PNG not in body
+            head = _qa_get(port, path, "HEAD")
+            assert (head[0], _without_date(head[1]), head[2]) == (status, _without_date(headers), b""), path
+    assert qa_calls["serve_qa"] == 6
