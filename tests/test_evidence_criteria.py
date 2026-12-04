@@ -640,6 +640,8 @@ SCOPED = "Risk: low\nPlan first: no\nDepends on: none\n\n## Acceptance criteria\
         "#### **Out of scope**:\n- Support GitLab tickets.\n",
         "### Assumed environment\nA Linux runner.\n\n### Out of scope\n- Support GitLab tickets.\n",
         "##### Out of scope\n- Support GitLab tickets.\n",
+        "### Context & Anchors\n- `lib/feeder.py:571` keeps this anchor.\n",
+        "##### Context & Anchors\n- Still a criterion.\n",
         "### Notes\n- Still a criterion.\n",
     ],
 )
