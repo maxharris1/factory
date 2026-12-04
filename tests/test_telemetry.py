@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -3938,3 +3939,50 @@ def test_event_flush_errors_leave_the_stream_and_the_handoff_intact(tmp_path: Pa
     assert len(messages) == 1
     assert messages[0].startswith("telemetry: summary not written")
     assert "database is locked" in messages[0]
+
+
+def test_an_overlapping_live_write_cannot_replace_the_exit_row(tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    gate = {"block": False}
+    started = threading.Event()
+    release = threading.Event()
+
+    def connect() -> sqlite3.Connection:
+        if gate["block"]:
+            gate["block"] = False
+            started.set()
+            release.wait(5)
+        return sqlite3.connect(db_path)
+
+    session, db, _, messages, state, armed = _driven(tmp_path, connect=connect)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    state["mono"] = 0.5
+    session.consume(io.BytesIO(_stream(_use("cmd", "Bash", {"command": "echo hi"}))))
+    assert len(armed) == 1 and armed[0]["live"] is True
+    gate["block"] = True
+    writer = threading.Thread(target=armed[0]["fn"])
+    finisher = threading.Thread(target=session.finish, args=(0,))
+    writer.start()
+    final = None
+    try:
+        assert started.wait(5)
+        finisher.start()
+        finisher.join(2)
+        assert not finisher.is_alive()
+        final = _stored(db)
+        assert final is not None
+        assert final["exit_code"] == 0 and final["finished_at"] is not None
+    finally:
+        release.set()
+        writer.join(5)
+        if finisher.ident is not None:
+            finisher.join(5)
+    assert final is not None
+    assert not writer.is_alive() and not finisher.is_alive()
+    again = _stored(db)
+    assert again is not None
+    assert again["finished_at"] == final["finished_at"]
+    assert again["exit_code"] == 0
+    assert again["updated_at"] == final["updated_at"]
+    assert again["exit_reason"] == final["exit_reason"]
+    assert messages == []

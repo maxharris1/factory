@@ -3197,7 +3197,7 @@ class Session:
         self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
         self.started_at = clock()
         self._started = monotonic()
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._finished = False
         self._slot_hours_lost: float | None = None
         self._warned: set[str] = set()
@@ -3333,7 +3333,7 @@ class Session:
             if self._finished:
                 return
             self._disarm_event_flush()
-            self._write(None, finished=False)
+        self._write(None, finished=False)
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""
@@ -3346,25 +3346,28 @@ class Session:
                 return
             self._finished = True
             self._disarm_event_flush()
-            try:
-                self._flush_replay()
-                self._write(code, finished=True)
-            finally:
-                if self.raw_log is not None:
-                    self.raw_log.close()
-                if self.replay is not None:
-                    self.replay.log.close()
+        try:
+            self._flush_replay()
+            self._write(code, finished=True)
+        finally:
+            if self.raw_log is not None:
+                self.raw_log.close()
+            if self.replay is not None:
+                self.replay.log.close()
 
     def row(self, code: int | None, *, finished: bool, now: float | None = None) -> dict[str, Any]:
         with self._lock:
-            if now is None:
-                now = self.clock()
-            data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
-            cli_reason = self.summary.cli_reason
-            data["replay_dir"] = (
-                str(self.replay.log.path.parent.absolute())
-                if self.replay is not None and self.replay.log.available else None
-            )
+            return self._locked_row(code, finished=finished, now=now)
+
+    def _locked_row(self, code: int | None, *, finished: bool, now: float | None = None) -> dict[str, Any]:
+        if now is None:
+            now = self.clock()
+        data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
+        cli_reason = self.summary.cli_reason
+        data["replay_dir"] = (
+            str(self.replay.log.path.parent.absolute())
+            if self.replay is not None and self.replay.log.available else None
+        )
         lost = self._slot_hours_lost
         if lost is not None:
             cli_reason = f"wall-clock ({lost:.2f} slot-hours lost)"
@@ -3391,20 +3394,22 @@ class Session:
     def _write(self, code: int | None, *, finished: bool, now: float | None = None) -> None:
         try:
             self._read_rollout()
-            data = self.row(code, finished=finished, now=now)
-            with self._lock:
-                buckets = [
-                    (account, self._own_login[account], list(windows.values()))
-                    for account, windows in self.usage.items()
-                ]
-                model = self.summary.model
             marks = ", ".join("?" for _ in COLUMNS)
             with closing(self.connect()) as connection:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
                     if self.guard is not None:
-                        connection.execute("BEGIN IMMEDIATE")
                         self.guard(connection)
                     ensure_table(connection)
+                    with self._lock:
+                        if self._final_row_stands(finished=finished):
+                            return
+                        data = self._locked_row(code, finished=finished, now=now)
+                        buckets = [
+                            (account, self._own_login[account], list(windows.values()))
+                            for account, windows in self.usage.items()
+                        ]
+                        model = self.summary.model
                     connection.execute(
                         f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
                         tuple(data[name] for name in COLUMNS),
@@ -3428,6 +3433,9 @@ class Session:
         except Exception as exc:  # telemetry never stops the heartbeat or the job's cleanup
             self._warn("write", f"telemetry: summary not written ({type(exc).__name__}: {exc})")
 
+    def _final_row_stands(self, *, finished: bool) -> bool:
+        return self._finished and not finished
+
     def _disarm_event_flush(self) -> None:
         cancel = self._cancel_event_flush
         self._cancel_event_flush = None
@@ -3435,6 +3443,7 @@ class Session:
             cancel()
 
     def _coalesce_live_flush(self, now: float) -> None:
+        write_now = False
         with self._lock:
             if self._finished:
                 return
@@ -3443,21 +3452,21 @@ class Session:
             if last is None or mono - last >= EVENT_FLUSH_SECONDS:
                 self._last_event_flush_at = mono
                 self._disarm_event_flush()
-                self._write(None, finished=False, now=now)
-                return
-            if self._cancel_event_flush is not None:
-                return
-            delay = EVENT_FLUSH_SECONDS - (mono - last)
+                write_now = True
+            elif self._cancel_event_flush is None:
+                delay = EVENT_FLUSH_SECONDS - (mono - last)
 
-            def fire() -> None:
-                with self._lock:
-                    self._cancel_event_flush = None
-                    if self._finished:
-                        return
-                    self._last_event_flush_at = self.monotonic()
+                def fire() -> None:
+                    with self._lock:
+                        self._cancel_event_flush = None
+                        if self._finished:
+                            return
+                        self._last_event_flush_at = self.monotonic()
                     self._write(None, finished=False)
 
-            self._cancel_event_flush = self._schedule(delay, fire)
+                self._cancel_event_flush = self._schedule(delay, fire)
+        if write_now:
+            self._write(None, finished=False, now=now)
 
     def _record_limit(self, connection: sqlite3.Connection) -> None:
         if self._limit is None or self._limit_recorded:
