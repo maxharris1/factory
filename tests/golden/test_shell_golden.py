@@ -195,6 +195,12 @@ def test_shell_part_is_byte_identical(owner: str) -> None:
     )
 
 
+@pytest.mark.parametrize("owner", sorted(load_fixtures()))
+def test_shell_fixture_matches_generator_output(owner: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([owner]) == 0
+    assert capsys.readouterr().out == (SHELL_DIR / f"{owner}.json").read_text(encoding="utf-8")
+
+
 def test_css_and_script_join_the_parts_in_served_order() -> None:
     assert tuple(p.name for p in mc_shell.MC_PAGES) == MC_PAGE_ORDER
     assert page.CSS == "".join(getattr(module, attr) for module, attr in CSS_ORDER)

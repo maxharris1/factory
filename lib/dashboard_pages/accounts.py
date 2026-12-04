@@ -10,6 +10,7 @@ from lib.dashboard_pages import report
 from lib.dashboard_pages.common import _chip, _e, _panel, _span
 from lib.dashboard_pages.efficiency import METER_CELLS
 from lib.dashboard_pages.machine import _plural, _reach, head
+from lib.dashboard_pages.settings import SIGNIN_HARNESSES, SIGNIN_REMIND
 from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
@@ -28,6 +29,7 @@ SIGN_STATES: dict[str, tuple[str, str]] = {
     "unchecked": ("muted", "not checked yet"),
     "absent": ("muted", "not on this device"),
 }
+NEEDS_SIGN_IN = ("signed-out", "mismatch")
 READ_ONLY_TEXT: dict[str, str] = {
     "default": "read-only: a device's own login",
     "external": "read-only: external account",
@@ -51,6 +53,9 @@ ACCOUNTS_CONFIG = {
     "rules": RULES_COUNT,
     "scorecardTitle": SCORECARD_TITLE,
     "signStates": SIGN_STATES,
+    "needsSignIn": NEEDS_SIGN_IN,
+    "signinHarnesses": SIGNIN_HARNESSES,
+    "signinRemind": SIGNIN_REMIND,
     "readOnly": READ_ONLY_TEXT,
     "accountId": ACCOUNT_ID.pattern,
     "deviceName": DEVICE_NAME.pattern,
@@ -803,6 +808,9 @@ def _account_row_html(row: AccountRow) -> str:
         '<button class="mc-a-rt-btn" type="button" data-op="doctor" disabled="">Check sign-in</button>'
         '<span class="mc-m-out" role="status"></span>' if row.can_check else ""
     )
+    signin = "".join(
+        _span("muted", f"{sq.device}: sign in at the device") for sq in row.squares if sq.state in NEEDS_SIGN_IN
+    )
     return (
         f'<div class="mc-a-row" data-account="{_e(row.id)}" data-harness="{_e(row.harness)}">'
         f'<span class="mc-a-who"><span class="mc-a-chip mc-a-rt-h-{_harness_cls(row.harness)}">{_e(row.harness)}</span>'
@@ -811,7 +819,7 @@ def _account_row_html(row: AccountRow) -> str:
         f'<b class="mc-a-left {row.room.tone}">{_e(row.room.left)}</b></span>'
         f'<span class="mc-a-win">{_e(row.windows)}</span>'
         f'<span class="mc-a-devs">{devs}</span>'
-        f"{ro}{check}"
+        f"{ro}{check}{signin}"
         "</div>"
     )
 

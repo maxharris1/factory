@@ -17,6 +17,7 @@ from lib.dashboard_pages import accounts, system
 from lib.dashboard_pages.shell import LIVE_PAGES
 from lib.dashboard_static import read_asset
 from tests import test_dashboard_routing_editor as live_editor
+from tests import test_dashboard_settings_accounts as legacy
 from tests.test_dashboard import add_job, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
 from tests.test_dashboard_evals_view import POLLING as EVALS_POLLING
@@ -1308,6 +1309,8 @@ def test_accounts_loads_no_external_asset(base: dict) -> None:
     for snapshot in (_with(base, projects=PROJECTS), _with(base, projects=PROJECTS, **pack)):
         for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
                            ("SCRIPT", accounts.SCRIPT)):
+            if name == "SCRIPT":
+                text = text.replace(r"/^https:\/\/(claude\.com|auth\.openai\.com)\//", "")
             for pattern in EXTERNAL:
                 assert not re.search(pattern, text), (name, pattern)
             if name != "accounts.html":
@@ -3382,3 +3385,139 @@ def test_check_sign_in_keeps_successful_receipts_alongside_submission_failures(t
     assert "box: error: network" in done["text"] and "mini: error: missing request id" in done["text"]
     assert "[redacted]: Device name unavailable." in done["text"] and "pc: error: not-approver" in done["text"]
     assert "mac: signed in" in done["text"]
+
+
+def _signin_snapshot(base, harness="claude"):
+    return _with(base, accounts=[{
+        "id": "team", "harness": harness,
+        "signed_in_on": [
+            {"device": "pc", "status": "signed-out", "signin_supported": True},
+            {"device": "mac", "status": "mismatch", "signin_supported": True},
+            {"device": "box", "status": "ok", "signin_supported": True},
+            {"device": "runner", "status": "signed-out", "signin_supported": False},
+        ],
+    }], slots={"devices": [_device(name, [harness]) for name in ("pc", "mac", "box", "runner", "undeclared")]})
+
+
+def _drive_signin(tmp_path, snapshot, steps=(), replies=(), *, relay=True, signed_in=True):
+    session = dict(SIGNED_IN if signed_in else {"signed_in": False}, account_signin=relay)
+    harness = legacy._relay_harness(session, list(replies)).replace("ids.accounts", "ids['mc-accounts']")
+    return run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"],
+                       snapshot, "accounts", ["mc-accounts"], list(steps))
+
+
+def _signin_button(device):
+    return {"attr": {"data-op": "signin", "data-pair": device}}
+
+
+@needs_node
+@pytest.mark.parametrize("harness,relay", [("cursor", True), ("gemini", True), ("claude", False)])
+def test_one_device_sign_in_without_broker_has_only_at_device_text(tmp_path, base, harness, relay):
+    snap = _signin_snapshot(base, harness)
+    server = _inner(accounts.main(snap), "mc-accounts")
+    out = _drive_signin(tmp_path, snap, relay=relay)
+    client = out["html"]["mc-accounts"]
+    for html in (server, client):
+        assert 'data-op="signin"' not in html
+        assert "pc: sign in at the device" in html
+        assert "mac: sign in at the device" in html
+        assert "runner: sign in at the device" in html
+        assert "box: sign in at the device" not in html
+        assert "undeclared: sign in at the device" not in html
+
+
+@needs_node
+def test_one_device_sign_in_claude_posts_pair_and_keeps_code_across_poll(tmp_path, base):
+    snap = _signin_snapshot(base)
+    later = copy.deepcopy(snap)
+    later["generated_at_epoch"] += 1
+    for entry in later["accounts"][0]["signed_in_on"][:2]:
+        entry["status"] = "ok"
+    input_ = {"attr": {"data-field": "signin-code"}}
+    out = _drive_signin(tmp_path, snap, [
+        ["snap", "buttons"], ["click", _signin_button("pc")], ["snap", "accepted"],
+        ["click", _signin_button("mac")], legacy.TICK, ["snap", "awaiting"],
+        ["focus", {"pick": input_, "props": {"value": " abc#123 ", "selectionStart": 1, "selectionEnd": 4}}],
+        ["poll", later], ["snap", "poll"],
+        ["click", {"attr": {"data-op": "signin-code"}}], ["snap", "sent"],
+        legacy.TICK, ["snap", "done"], legacy.TICK,
+    ], [
+        legacy.START, legacy._view(url=legacy.CLAUDE_URL, expires_at=legacy.LOADED_AT + 601),
+        ("POST", "/api/accounts/signin/code", 202, {}), legacy._view(state="verifying", result="ok"),
+    ])
+    before = legacy._snap(out, "buttons")
+    assert re.findall(r'data-op="signin" data-pair="([^"]+)"', before) == ["pc", "mac"]
+    assert "Sign in on pc" in before and "Sign in on mac" in before
+    assert "runner: sign in at the device" in before
+    assert "accepted" in legacy._snap(out, "accepted")
+    waiting = legacy._snap(out, "awaiting")
+    assert "awaiting-code" in waiting and "10:00 left" in waiting
+    assert f'href="{legacy.CLAUDE_URL}" rel="noopener noreferrer" target="_blank"' in waiting
+    assert 'data-field="signin-code"' in waiting and 'autocomplete="off"' in waiting
+    assert legacy.REMIND in waiting
+    focus = next(step["focus"] for step in out["steps"] if step.get("snap") == "poll")
+    assert (focus["value"], focus["selection"]) == (" abc#123 ", [1, 4])
+    polled = legacy._snap(out, "poll")
+    assert "signed in as " + SIGNED_IN["login"] in polled
+    assert 'data-op="signin"' not in polled and 'data-op="signin-cancel"' in polled
+    assert "code sent" in legacy._snap(out, "sent")
+    done = legacy._snap(out, "done")
+    assert "sign-in ok" in done and 'data-op="signin-cancel"' not in done and 'data-field="signin-code"' not in done
+    assert legacy._requests(out) == [
+        ("POST", "/api/accounts/signin", {"account": "team", "device": "pc"}),
+        ("GET", f"/api/accounts/signin?id={legacy.SIGNIN_ID}", None),
+        ("POST", "/api/accounts/signin/code", {"id": legacy.SIGNIN_ID, "code": "abc#123"}),
+        ("GET", f"/api/accounts/signin?id={legacy.SIGNIN_ID}", None),
+    ]
+    assert all(step["csrf"] == SIGNED_IN["csrf"] for step in out["steps"] if "req" in step)
+
+
+@needs_node
+def test_one_device_sign_in_codex_shows_code_and_can_cancel(tmp_path, base):
+    out = _drive_signin(tmp_path, _signin_snapshot(base, "codex"), [
+        ["click", _signin_button("mac")], legacy.TICK, ["snap", "waiting"],
+        ["click", {"attr": {"data-op": "signin-cancel"}}], legacy.TICK, legacy.TICK,
+    ], [
+        legacy.START, legacy._view(state="awaiting-approval", url=legacy.CODEX_URL, code="ABCD-1234",
+                                  expires_at=legacy.LOADED_AT + 901),
+        ("POST", "/api/accounts/signin/cancel", 202, {}), legacy._view(result="cancelled"),
+    ])
+    waiting = legacy._snap(out, "waiting")
+    assert "awaiting-approval" in waiting and "ABCD-1234" in waiting and "15:00 left" in waiting
+    assert f'href="{legacy.CODEX_URL}"' in waiting
+    assert 'data-field="signin-code"' not in waiting
+    assert ("POST", "/api/accounts/signin/cancel", {"id": legacy.SIGNIN_ID}) in legacy._requests(out)
+    done = out["html"]["mc-accounts"]
+    assert "sign-in cancelled" in done and 'data-op="signin-cancel"' not in done
+    assert len(legacy._gets(out)) == 2
+
+
+@needs_node
+def test_one_device_sign_in_refusal_shows_reason_and_allows_retry(tmp_path, base):
+    out = _drive_signin(tmp_path, _signin_snapshot(base), [
+        ["click", _signin_button("pc")], ["snap", "refused"],
+        ["click", _signin_button("pc")], ["snap", "accepted"],
+    ], [("POST", "/api/accounts/signin", 409, {"error": "running-job"}), legacy.START])
+    assert "running-job" in legacy._snap(out, "refused")
+    assert "accepted" in legacy._snap(out, "accepted")
+    assert len(legacy._requests(out)) == 2
+
+
+@needs_node
+def test_one_device_sign_in_rejects_foreign_provider_links(tmp_path, base):
+    out = _drive_signin(tmp_path, _signin_snapshot(base), [
+        ["click", _signin_button("pc")], legacy.TICK,
+    ], [legacy.START, legacy._view(url="https://claude.com.evil.example/")])
+    html = out["html"]["mc-accounts"]
+    assert "evil.example" not in html and 'data-op="signin-cancel"' in html
+
+
+@needs_node
+def test_one_device_sign_in_requires_github_session(tmp_path, base):
+    out = _drive_signin(tmp_path, _signin_snapshot(base), [
+        ["click", _signin_button("pc")],
+    ], signed_in=False)
+    html = out["html"]["mc-accounts"]
+    assert 'data-op="signin" data-pair="pc" disabled=""' in html
+    assert "Sign in with GitHub" in html
+    assert not legacy._requests(out)
