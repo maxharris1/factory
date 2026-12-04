@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 from lib import dashboard_accounts, heal
+from lib.dashboard_pages import report
 from lib.dashboard_pages.common import _chip, _e, _panel, _span
 from lib.dashboard_pages.efficiency import METER_CELLS
 from lib.dashboard_pages.machine import _plural, _reach, head
@@ -16,6 +17,7 @@ from lib.dashboard_static import read_asset
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
 ACCOUNTS_NOTE = "each one belongs on every device that runs its harness"
+SCORECARD_TITLE = "RSI Outcome Scorecard"
 RULES_COUNT = "read-only · set in code and in each project's factory.md"
 SIGN_STATES: dict[str, tuple[str, str]] = {
     "ok": ("ok", "signed in"),
@@ -129,6 +131,7 @@ SCRIPT = (
         "selfHeal": SELF_HEAL,
         "note": ACCOUNTS_NOTE,
         "rules": RULES_COUNT,
+        "scorecardTitle": SCORECARD_TITLE,
         "signStates": SIGN_STATES,
         "readOnly": READ_ONLY_TEXT,
         "harnessClasses": _HARNESS_CLASSES,
@@ -636,6 +639,22 @@ def routing_panel(view: RoutingView, selected: str = "build") -> str:
     return _panel("routing", ROUTING_CONFIG["title"], inner, count=view.subtitle)
 
 
+def scorecard_panel(view: report.Scorecard) -> str:
+    rows = []
+    for row in view.rows:
+        cells = "".join(
+            f'<div><dt>{_e(label)}</dt><dd>{_e(report.TEXT["unknown"] if value is None else value)}</dd></div>'
+            for label, value in zip(report.SCORECARD_COLS, row, strict=True)
+        )
+        rows.append(f'<dl class="mc-a-score-row">{cells}</dl>')
+    if rows:
+        inner = "".join(rows)
+    else:
+        message = report.TEXT["empty_scorecard" if view.present else "no_scorecard"]
+        inner = f'<p class="empty">{_e(message)}</p>'
+    return _panel("mc-a-scorecard", SCORECARD_TITLE, inner, count=view.sub)
+
+
 def rules_model(snapshot: dict) -> Rules:
     rules = snapshot.get("rules") or []
     return Rules(
@@ -804,5 +823,6 @@ def main(snapshot: dict) -> str:
         head("accounts.html", len(pairs))
         + accounts_panel(accounts_model(snapshot), _attention_list(pairs))
         + routing_panel(routing_model(snapshot))
+        + scorecard_panel(report.scorecard_view(snapshot))
         + rules_panel(rules_model(snapshot))
     )

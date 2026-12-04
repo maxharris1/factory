@@ -1,5 +1,5 @@
-#mc-accounts{grid-column:1/-1}
-#mc-accounts h2,#mc-accounts~#routing h2,#mc-accounts~#rules h2{flex-wrap:wrap;gap:4px 12px}
+#mc-accounts,#mc-accounts ~ #mc-a-scorecard{grid-column:1/-1}
+#mc-accounts h2,#mc-accounts~#routing h2,#mc-accounts~#mc-a-scorecard h2,#mc-accounts~#rules h2{flex-wrap:wrap;gap:4px 12px}
 .mc-a-rows{display:flex;flex-direction:column}
 .mc-a-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:10px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);color:var(--text-2)}
 .mc-a-row:first-child{border-top:0}
@@ -110,3 +110,11 @@
 .mc-a-rt-report a{color:var(--accent);text-decoration:none}
 .mc-a-rt-report a:hover{text-decoration:underline}
 @media (max-width:640px){.mc-a-rt-roles{max-width:none}.mc-a-rt-val{text-align:left}}
+.mc-a-score-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) minmax(0,2fr) repeat(8,minmax(0,1fr));gap:8px;margin:0;padding:10px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.mc-a-score-row dt{color:var(--muted)}
+.mc-a-score-row dd{margin:0;color:var(--text)}
+@media (max-width:800px){
+.mc-a-score-row{grid-template-columns:minmax(0,1fr);gap:4px}
+.mc-a-score-row>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:12px}
+.mc-a-score-row dd{text-align:right}
+}

@@ -19,9 +19,13 @@ from lib.dashboard_static import read_asset
 from tests import test_dashboard_routing_editor as live_editor
 from tests.test_dashboard import add_job, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
+from tests.test_dashboard_evals_view import POLLING as EVALS_POLLING
+from tests.test_dashboard_layout import _full_width_selectors, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
 from tests.test_dashboard_pixelstrip import _node as _px_node
+from tests.test_dashboard_report import SCORECARD_SAMPLE, _bundle, _served
+from tests.test_dashboard_tickets2 import _css_selectors
+from tests.test_dashboard_tickets_board import _dom, _inner
 from tests.test_remote_start import config_of
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,7 +64,8 @@ def test_accounts_frame_has_the_machine_head_with_accounts_current(base: dict) -
     ]
     assert html.count("<h1") == 1 and '<h1 class="mc-m-title">Machine</h1>' in html
     assert "mc-m-tag" not in html and "mc-todo" not in html
-    assert re.findall(r'<section class="panel" id="([^"]+)"', html) == ["mc-accounts", "routing", "rules"]
+    assert re.findall(r'<section class="panel" id="([^"]+)"', html) == [
+        "mc-accounts", "routing", "mc-a-scorecard", "rules"]
     assert _text(_section(html, "mc-accounts")) == (
         "Accounts0 accounts · each one belongs on every device that runs its harness")
 
@@ -237,6 +242,97 @@ def _routing_snapshot(
         routing_editor=editor,
         mix=resolved_mix,
     )
+
+
+SCORECARD = "mc-a-scorecard"
+SCORE_LABELS = ["role", "harness", "model", "effort", "jobs", "tickets", "r1 approve",
+                "avg rounds", "fail rate", "median time", "shadow $/ticket"]
+SCORE_ROWS = [
+    dict(SCORECARD_SAMPLE[0], model="retired<&>"),
+    dict(SCORECARD_SAMPLE[1], role="build", harness="claude", model="retired<&>", fail_pct=None),
+]
+
+
+def _scorecard(snapshot: dict) -> str:
+    return _inner(_page(snapshot), SCORECARD)
+
+
+def _score_values(markup: str) -> list[list[str]]:
+    assert not re.search(r"<(?:input|button|select|form|textarea)\b", markup)
+    rows = []
+    for body in re.findall(r"<dl\b[^>]*>(.*?)</dl>", markup, re.S):
+        cells = re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", body)
+        assert [label for label, _ in cells] == SCORE_LABELS
+        rows.append([unescape(value) for _, value in cells])
+    return rows
+
+
+def test_routing_scorecard_renders_weekly_results(base: dict) -> None:
+    bundle = dict(_bundle({}), model_scorecard=SCORE_ROWS)
+    markup = _scorecard(_with(base, evals=bundle))
+    assert "RSI Outcome Scorecard" in markup and "week of 2026-11-23" in markup
+    assert _score_values(markup) == [
+        ["build", "claude", "retired<&>", "high", "24", "12", "62.5%", "1.5", "12.5%", "1m 35s", "$0.13"],
+        ["build", "claude", "retired<&>", "medium", "10", "5", "0.0%", "0.0", "unknown", "0s", "$0.00"],
+    ]
+    assert "No model scorecard yet." in _scorecard(_with(base, evals=None))
+    empty = _scorecard(_with(base, evals=dict(bundle, model_scorecard=[])))
+    assert "No scored jobs in the latest weekly report." in empty
+
+
+def _scorecard_harness(markup: str) -> str:
+    seed = """
+function seed(child) {
+  if (typeof child === 'string') return new Text(child);
+  const node = new Node(child.tag);
+  Object.entries(child.attrs).forEach(([key, value]) => node.setAttribute(key, value));
+  child.kids.forEach(kid => node.appendChild(seed(kid)));
+  return node;
+}
+const score = ids['mc-a-scorecard'];
+const requests = [];
+const fetchPage = global.fetch;
+global.fetch = (url, opts) => { requests.push(url); return fetchPage(url, opts); };
+"""
+    seed += f"score.replaceChildren(...{json.dumps(_dom(markup)['kids'])}.map(seed));"
+    return (EVALS_POLLING.replace("eval(script);", seed + "\neval(script);")
+            .replace("steps.push({record: arg,", "steps.push({record: arg, routing: ids.routing.textContent,"
+                     "score: score.children.map(c => c.html()).join(''),")
+            .replace("{fetches, steps,", "{fetches, requests, steps,"))
+
+
+@needs_node
+def test_routing_scorecard_preserves_ssr_until_each_accepted_sidecar(tmp_path: Path, base: dict) -> None:
+    status = _routing_snapshot(base)
+    status.pop("evals", None)
+    epoch = status["generated_at_epoch"]
+    first = dict(_bundle({}), model_scorecard=SCORE_ROWS)
+    changed = dict(first, model_scorecard=[dict(row, jobs=1200) for row in reversed(SCORE_ROWS)])
+    old = _scorecard(_with(status, evals=first))
+    new = _scorecard(_with(status, evals=changed))
+    assert [row[3:5] for row in _score_values(new)] == [["medium", "1,200"], ["high", "1,200"]]
+
+    empty = dict(first, model_scorecard=[])
+    actions = [
+        ["poll", {"generated_at_epoch": epoch + 1}], ["click", {"attr": {"data-role": "review"}}], ["record", "held"],
+        ["release", None], ["record", "updated"],
+        ["serve", {"status": 404}], ["poll", {"generated_at_epoch": epoch + 2}], ["record", "missing"],
+        ["serve", _served(first, epoch)], ["poll", {"generated_at_epoch": epoch + 3}], ["record", "stale"],
+        ["serve", _served(empty, epoch + 4)], ["poll", {"generated_at_epoch": epoch + 4}], ["record", "empty"],
+        ["serve", _served(_bundle({}), epoch + 5)], ["poll", {"generated_at_epoch": epoch + 5}], ["record", "absent"],
+    ]
+    result = run_harness(
+        tmp_path, _scorecard_harness(old), render_static_assets(status)["app.js"], status, "accounts",
+        ["routing", SCORECARD], actions, evals=dict(_served(changed, epoch + 1), hold=True),
+    )
+    seen = {step["record"]: step for step in result["steps"] if "record" in step}
+    assert "cla-rev" in seen["held"]["routing"]
+    assert seen["held"]["score"] == old
+    assert seen["updated"]["score"] == seen["missing"]["score"] == seen["stale"]["score"] == new
+    assert seen["empty"]["score"] == _scorecard(_with(status, evals=empty))
+    assert seen["absent"]["score"] == _scorecard(_with(status, evals=_bundle({})))
+    assert "/api/settings" not in result["requests"]
+    assert result["evals"] >= 5
 
 
 def _routing_rows(html: str) -> list[dict[str, object]]:
@@ -1228,11 +1324,15 @@ def test_accounts_loads_no_external_asset(base: dict) -> None:
 
 
 def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
-    rules = _top_level_rules(read_asset("css/accounts.css"))
-    assert rules
-    for selector, _ in rules:
-        for part in selector.split(","):
-            assert re.search(r"\.mc-a-|#mc-accounts\b", part), part
+    selectors = _css_selectors(read_asset("css/accounts.css"))
+    assert selectors
+    for selector in selectors:
+        assert re.match(r"\.mc-a-|#mc-accounts\b", selector), selector
+
+
+def test_accounts_stylesheet_gives_the_accounts_and_scorecard_panels_full_width() -> None:
+    full_width = _full_width_selectors(read_asset("css/accounts.css"))
+    assert {"#mc-accounts", f"#{SCORECARD}"} <= full_width
 
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
