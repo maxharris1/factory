@@ -887,6 +887,7 @@ class DispatcherBase:
             return guard_cache[harness]
 
         now = self.queue.now()
+        placement = self._placement_config()
         updates: list[tuple[str, str, str, str]] = []
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -914,6 +915,10 @@ class DispatcherBase:
                     continue
                 detail = json.loads(row["detail"]) if row["detail"] else {}
                 if isinstance(detail, dict):
+                    if "failover_of" in detail and not self._harness_placeability(
+                        connection, placement, now
+                    )(old):
+                        continue
                     if ticket.factory_md is not None:
                         detail["routing"] = _routing_payload(ticket)
                     if action == "review":

@@ -431,6 +431,31 @@ def choose_pair(
     return account, best[account][1]
 
 
+def harness_placeable(
+    connection: sqlite3.Connection,
+    machines: MachinesConfig | None,
+    blocked: Blocked,
+    loads: AccountLoads | None,
+    used: Mapping[str, int],
+    harness: str,
+    now: float,
+    refused: Collection[str],
+) -> bool:
+    if harness in refused:
+        return False
+    serving = None if machines is None else machines.serving(harness)
+    if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
+        return False
+    if (
+        machines is not None
+        and loads is not None
+        and (loads.held or loads.closed or loads.signed_out)
+        and choose_pair(machines, harness, used, blocked, loads) is None
+    ):
+        return False
+    return True
+
+
 def choose_device(
     config: MachinesConfig,
     harness: str,

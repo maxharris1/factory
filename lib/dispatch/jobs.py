@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lib import device_sync, job_detail, lane_limit, skill_preflight, usage_readings
+from lib import device_sync, job_detail, lane_limit, routing_settings, skill_preflight, usage_readings
 from lib.device_memory import MEMORY_WAIT
 from lib.device_pool import (
     UNREACHABLE_BACKOFF_SECONDS,
@@ -18,10 +18,13 @@ from lib.device_pool import (
     backed_off_through,
     device_lost_detail,
     free_slots,
+    harness_placeable,
     memory_holds,
     orphan_slot,
+    placement_blocked,
     placement_blocks,
     release_unstarted_claim,
+    slots_in_use,
     used_slots,
 )
 from lib.dispatch.constants import (
@@ -32,6 +35,7 @@ from lib.dispatch.constants import (
     _ABANDONED_JOB_DETAIL,
 )
 from lib.dispatch.decisions import explicit_choice, record_decisions
+from lib.dispatch import helpers
 from lib.dispatch.helpers import (
     _HANDOFF_UNREAD,
     _REJECTED_OUTCOMES,
@@ -42,15 +46,20 @@ from lib.dispatch.helpers import (
     _asks_questions,
     _base_mismatch,
     _comment_order,
+    _detail_field,
     _detail_project_bot,
     _detail_round,
     _detail_round_number,
+    _detail_routing,
     _matching_head,
     _merge_only,
     _queue_state,
     _retry_detail,
     _round_number,
     _scope,
+    _stored_plan_mode,
+    fallback_candidate,
+    routing_after_failover,
 )
 from lib.dispatch.retry import _cancelled_slot_held
 from lib.dispatch.transitions import write_workflow_state
@@ -108,6 +117,7 @@ from lib.queue import (
     STOPPED_BY_APPROVER,
     Job,
     JobRequest,
+    QueueError,
     _job,
     plan_round,
     restored_claim,
@@ -148,6 +158,35 @@ def _harnesses_a_lagging_source_checkout_refuses_everywhere(
         and row.state == device_sync.LAGGING
         and Path(row.checkout).resolve() == source
     )
+
+
+def _failover_harnesses(connection: sqlite3.Connection, job: Job) -> set[str] | None:
+    used: set[str] = set()
+    visited: set[str] = set()
+    scope = _scope(job.request.repo, job.request.ticket_id)
+    action = job.request.action
+    while True:
+        if job.id in visited:
+            return None
+        visited.add(job.id)
+        used.add(job.request.recipient)
+        detail = job_detail.as_object(job.request.detail)
+        if detail is None:
+            return None
+        if "failover_of" not in detail:
+            return used
+        previous = detail["failover_of"]
+        if not isinstance(previous, str) or not previous:
+            return None
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (previous,)).fetchone()
+        if row is None or row["state"] != "cancelled":
+            return None
+        try:
+            job = _job(row, connection)
+        except job_detail.JobDetailError:
+            return None
+        if _scope(job.request.repo, job.request.ticket_id) != scope or job.request.action != action:
+            return None
 
 
 class JobsMixin:
@@ -479,6 +518,98 @@ class JobsMixin:
                 (now, job.id),
             )
 
+    def _harness_placeability(
+        self, connection: sqlite3.Connection, placement: MachinesConfig | None, now: float
+    ) -> Callable[[str], bool]:
+        blocked = placement_blocked(connection, now, placement, self._head())
+        used = slots_in_use(connection, placement)
+        loads = account_loads(connection, placement, now) if placement is not None else None
+        return lambda harness: harness_placeable(
+            connection, placement, blocked, loads, used, harness, now, self.refused_harnesses
+        )
+
+    def _failover_exhausted(
+        self, job: Job, placement: MachinesConfig | None, now: float
+    ) -> bool:
+        request = job.request
+        if request.action not in ("plan", "build", "fix", "review") or request.recipient == "grok":
+            return False
+        ticket = self._polled.get((request.repo.lower(), request.ticket_id))
+        factory = None if ticket is None else ticket.factory_md or ticket.factory
+        if factory is not None and factory.routing is None:
+            return False
+        if _detail_routing(request.detail) is None:
+            return False
+        with self._connect() as connection:
+            if self._harness_placeability(connection, placement, now)(request.recipient):
+                return False
+
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
+            if row is None or row["state"] != "queued":
+                return False
+            locked = _job(row, connection)
+            request = locked.request
+            dedupe_key = f"failover:{locked.id}"
+            if connection.execute(
+                "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
+            ).fetchone() is not None:
+                return False
+            placeable = self._harness_placeability(connection, placement, now)
+            if placeable(request.recipient):
+                return False
+
+            detail = job_detail.as_object(request.detail)
+            routing = _detail_routing(request.detail)
+            if detail is None or routing is None:
+                return False
+            used = _failover_harnesses(connection, locked)
+            if used is None:
+                return False
+            builder, reviewer, picks = routing
+            central = helpers.central_routing()
+            off_build = off_review = frozenset()
+            if central is not None:
+                central, table = routing_settings.live_routing(connection, central)
+                off_build, off_review = table.build_off, table.review_off
+            candidate = fallback_candidate(
+                action=request.action,
+                recipient=request.recipient,
+                routing_enabled=True,
+                ticket_type=_detail_field(request.detail, "ticket_type"),
+                plan_mode=_stored_plan_mode(detail),
+                builder=(builder, None if picks is None else picks.builder.model),
+                reviewer=(reviewer, None if picks is None else picks.reviewer.model),
+                refused=self.refused_harnesses,
+                used=used,
+                off_build=off_build,
+                off_review=off_review,
+                placeable=placeable,
+                factory=factory,
+                central=central,
+            )
+            if candidate is None:
+                return False
+            replacement = replace(
+                request,
+                recipient=candidate.harness,
+                detail=json.dumps(
+                    routing_after_failover(detail, request.action, candidate, locked.id),
+                    separators=(",", ":"), sort_keys=True,
+                ),
+            )
+            self.queue.cancel(locked.id, "rerouted-exhausted-harness", connection=connection)
+            successor = self.queue.enqueue_in_transaction(
+                connection, replacement, dedupe_key=dedupe_key
+            )
+            if (
+                successor.id == locked.id or successor.state != "queued"
+                or successor.dedupe_key != dedupe_key or successor.request != replacement
+            ):
+                raise QueueError(f"failover {locked.id}: replacement was not inserted")
+            connection.commit()
+            return True
+
     def reconcile_jobs(self) -> None:
         deferred_grok_jobs: set[str] = set()
         self._close_abandoned_jobs()
@@ -503,6 +634,8 @@ class JobsMixin:
             paused = lane_limit.paused_through(connection, now, serving)
         backed_off = self._backed_off_through()
         for job in self.queue.outstanding():
+            if job.state == "queued" and self._failover_exhausted(job, placement, now):
+                continue
             if job.state == "queued" and (job.request.recipient in limited or account_held(job)):
                 self._restart_queue_wait(job, now)
                 continue

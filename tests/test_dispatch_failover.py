@@ -1,0 +1,312 @@
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from lib import account_doctor, lane_limit
+from lib.factory_md import FactoryRouting
+from lib.machines_yml import Device, MachinesConfig
+from lib.queue import JobRequest, _job
+from lib.role_router import Candidate, RoutingConfig
+from tests.test_dispatcher import factory, setup, ticket
+
+
+ROUTED = replace(factory(), routing=FactoryRouting(budget="medium"))
+CANDIDATES = (
+    Candidate("claude", "claude-opus", "high"),
+    Candidate("gemini", "gemini-pro", "medium"),
+    Candidate("cursor", "grok-4", "high"),
+)
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    config = MachinesConfig(
+        devices=tuple(
+            Device(harness, 1, {harness: f"{harness}-bot"}, local=True)
+            for harness in ("claude", "gemini", "cursor", "codex")
+        ),
+        orch_host="claude",
+    )
+    dispatcher.devices = SimpleNamespace(config=config, reconcile=lambda *_: None)
+    roles = {slot: CANDIDATES for slot in ("build", "build:feature", "review", "plan", "plan:light")}
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: RoutingConfig("medium", roles))
+    return dispatcher, queue, now, roles
+
+
+def enqueue(queue, action="build", *, recipient="claude", dedupe="first", **extra):
+    route = {
+        "builder": "codex" if action == "review" else recipient,
+        "reviewer": recipient if action == "review" else "codex",
+        "builder_model": "gpt-5" if action == "review" else "claude-opus",
+        "reviewer_model": "claude-opus" if action == "review" else "gpt-5",
+        "planner": recipient,
+        "plan_model": "claude-opus",
+    }
+    detail = {
+        "round": "2/3", "brief": "brief-1", "brief_text": "large brief " * 500,
+        "proof": [{"id": "ac-1"}], "rebase": {"retarget": True},
+        "routing": route, "ticket_type": "feature", "plan_mode": "light",
+        **extra,
+    }
+    return queue.enqueue(JobRequest(
+        "owner/repo", "42", action, recipient, "comment-1", 60,
+        generation=7, attempt=1, head="a" * 40, detail=json.dumps(detail),
+    ), dedupe_key=dedupe)
+
+
+def jobs(queue):
+    with queue.connect() as connection:
+        return [_job(row, connection) for row in connection.execute(
+            "SELECT * FROM jobs ORDER BY rowid"
+        )]
+
+
+def cancellations(queue):
+    with queue.connect() as connection:
+        return [tuple(row) for row in connection.execute(
+            "SELECT job_id, detail FROM job_events WHERE event = 'cancelled' ORDER BY id"
+        )]
+
+
+def exhaust(dispatcher, queue, source, reason, now):
+    harness = source.request.recipient
+    if reason == "refusal":
+        dispatcher.refused_harnesses = frozenset({harness})
+        return
+    with queue.connect() as connection:
+        account = f"{harness}-default"
+        if reason == "lane":
+            lane_limit.record(
+                connection, job_id=source.id, harness=harness, bot=f"{harness}-bot",
+                account=account, limit=lane_limit.UsageLimit(int(now + 120)), now=now,
+            )
+        else:
+            account_doctor.hold(
+                connection, account, harness, "runtime", account_doctor.NOT_LOGGED_IN, now,
+            )
+
+
+@pytest.mark.parametrize("action", ["plan", "build", "fix", "review"])
+@pytest.mark.parametrize("reason", ["refusal", "lane", "account"])
+def test_reconcile_swaps_exhausted_and_preserves_request(rig, action, reason):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(queue, action)
+    exhaust(dispatcher, queue, original, reason, now[0])
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    dispatcher.reconcile_jobs()
+
+    cancelled, replacement = jobs(queue)
+    assert cancelled.id == original.id and cancelled.state == "cancelled"
+    assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    assert replacement.state == "queued"
+    assert replacement.dedupe_key == f"failover:{original.id}"
+    assert replacement.request == replace(
+        original.request, recipient="gemini", detail=replacement.request.detail,
+    )
+    before, after = map(json.loads, (original.request.detail, replacement.request.detail))
+    assert after.pop("failover_of") == original.id
+    route = after.pop("routing")
+    previous = before.pop("routing")
+    side = "reviewer" if action == "review" else "builder"
+    assert route[side] == "gemini"
+    assert route[f"{side}_model"] == "gemini-pro"
+    assert route[f"{side}_effort"] == "medium"
+    opposing = "builder" if side == "reviewer" else "reviewer"
+    assert (route[opposing], route[f"{opposing}_model"]) == (
+        previous[opposing], previous[f"{opposing}_model"],
+    )
+    if action == "plan":
+        assert (route["planner"], route["plan_model"], route["plan_effort"]) == (
+            "gemini", "gemini-pro", "medium",
+        )
+    if action == "review":
+        assert after.pop("reviewer_harness") == "gemini"
+    assert before == after
+
+
+@pytest.mark.parametrize("already_running", [True, False])
+def test_reconcile_claim_wins_before_swap(rig, monkeypatch, already_running):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(queue)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    if already_running:
+        assert queue.claim("claude").id == original.id
+    else:
+        outstanding = queue.outstanding
+
+        def claim_during_read():
+            snapshot = outstanding()
+            assert queue.claim("claude").id == original.id
+            return snapshot
+
+        monkeypatch.setattr(queue, "outstanding", claim_during_read)
+    dispatcher.reconcile_jobs()
+    assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "running")]
+    assert cancellations(queue) == []
+
+
+def test_reconcile_swap_rolls_back_on_insert_failure(rig, monkeypatch):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(queue)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("insert failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_in_transaction", fail)
+        with pytest.raises(RuntimeError, match="insert failed"):
+            dispatcher.reconcile_jobs()
+    assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "queued")]
+    assert cancellations(queue) == []
+    dispatcher.reconcile_jobs()
+    assert len(jobs(queue)) == 2
+    assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+
+
+def test_reconcile_second_hop_does_not_revisit_ancestor(rig, monkeypatch):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(queue)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    dispatcher.reconcile_jobs()
+    _, second = jobs(queue)
+    dispatcher.reconcile_jobs()
+    assert len(jobs(queue)) == 2
+
+    exhaust(dispatcher, queue, second, "refusal", now[0])
+    dispatcher.process(ticket(factory_config=ROUTED))
+    assert jobs(queue)[1].request.recipient == "gemini"
+    dispatcher.reconcile_jobs()
+    _, _, third = jobs(queue)
+    assert third.request.recipient == "cursor"
+    assert json.loads(third.request.detail)["failover_of"] == second.id
+
+    exhaust(dispatcher, queue, third, "refusal", now[0])
+    outstanding = queue.outstanding
+    monkeypatch.setattr(queue, "outstanding", lambda: (original, second, *outstanding()))
+    for _ in range(2):
+        dispatcher.process(ticket(factory_config=ROUTED))
+        dispatcher.reconcile_jobs()
+    assert [(row.request.recipient, row.state) for row in jobs(queue)] == [
+        ("claude", "cancelled"), ("gemini", "cancelled"), ("cursor", "queued"),
+    ]
+    assert cancellations(queue) == [
+        (original.id, "rerouted-exhausted-harness"),
+        (second.id, "rerouted-exhausted-harness"),
+    ]
+
+
+@pytest.mark.parametrize("reason", ["lane", "account", "refusal", "busy"])
+def test_no_candidate_keeps_existing_queue_clock(rig, reason):
+    dispatcher, queue, now, roles = rig
+    original = enqueue(queue)
+    if reason == "busy":
+        running = queue.enqueue(replace(original.request, ticket_id="41"), dedupe_key="busy")
+        assert queue.claim("claude", excluded_job_ids={original.id}).id == running.id
+    else:
+        roles["build:feature"] = (CANDIDATES[0],)
+        exhaust(dispatcher, queue, original, reason, now[0])
+    now[0] += 60
+    if reason == "busy":
+        queue.heartbeat(running.id, owner="claude")
+    dispatcher.reconcile_jobs()
+    source = jobs(queue)[0]
+    assert source.state == ("failed" if reason == "refusal" else "queued")
+    assert cancellations(queue) == []
+    if reason in ("lane", "account"):
+        assert source.last_activity_at == now[0]
+        if reason == "account":
+            now[0] += 30
+            ok = account_doctor.SignIn("claude-default", "claude", "ok", None, None, None, now[0], "")
+            with queue.connect() as connection:
+                account_doctor.write(connection, [ok], dispatcher.devices.config, None, now[0])
+        else:
+            now[0] += 119
+        dispatcher.reconcile_jobs()
+        assert jobs(queue)[0].state == "queued"
+        now[0] = 220 if reason == "account" else 280
+        dispatcher.reconcile_jobs()
+        assert jobs(queue)[0].state == "failed"
+
+
+@pytest.mark.parametrize("case", ["legacy", "bad-detail", "unsupported", "stored"])
+def test_unrouted_loaded_factory_does_not_swap(rig, case):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(
+        queue, "update-from-main" if case == "unsupported" else "build",
+        **({"routing": {}} if case == "bad-detail" else {}),
+    )
+    if case == "legacy":
+        dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=factory())
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    dispatcher.reconcile_jobs()
+    if case == "stored":
+        assert jobs(queue)[1].request.recipient == "gemini"
+    else:
+        assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "queued")]
+        assert cancellations(queue) == []
+
+
+def test_reconcile_existing_dedupe_collision_keeps_source(rig):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(queue)
+    collision = queue.enqueue(
+        replace(original.request, recipient="gemini", ticket_id="other"),
+        dedupe_key=f"failover:{original.id}",
+    )
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    dispatcher.reconcile_jobs()
+    assert [(row.id, row.state) for row in jobs(queue)] == [
+        (original.id, "queued"), (collision.id, "queued"),
+    ]
+    assert cancellations(queue) == []
+
+
+@pytest.mark.parametrize("chain", ["missing", "invalid", "cyclic"])
+def test_reconcile_uncertain_ancestry_stays_queued(rig, chain):
+    dispatcher, queue, now, _ = rig
+    previous = "missing" if chain == "missing" else 123
+    if chain == "cyclic":
+        first = enqueue(queue, dedupe="historical")
+        queue.cancel(first.id, "rerouted-exhausted-harness")
+        with queue.connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET detail = json_set(detail, '$.failover_of', id) WHERE id = ?",
+                (first.id,),
+            )
+        previous = first.id
+    original = enqueue(queue, failover_of=previous)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    before = jobs(queue)
+    events = cancellations(queue)
+    dispatcher.reconcile_jobs()
+    assert jobs(queue) == before
+    assert cancellations(queue) == events
+
+
+def test_reconcile_uses_live_off_settings(rig):
+    from lib import routing_settings
+
+    dispatcher, queue, now, roles = rig
+    original = enqueue(queue)
+    config = RoutingConfig("medium", roles)
+    with queue.connect() as connection:
+        old = routing_settings.live_routing(connection, config)
+    dispatcher._polled[("owner/repo", "42")] = replace(
+        ticket(factory_config=ROUTED), routing_snapshot=old,
+    )
+    changed = routing_settings.change(
+        queue.path, config, request_id="switch", actor="alice", approver="alice",
+        action="save", expect=None, now=now[0], value={
+            "cursor": {"difficulty": "any", "build": 100},
+            "gemini": {"difficulty": "any", "review": 100},
+        },
+    )
+    assert (changed.result, changed.error) == ("applied", None)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    dispatcher.reconcile_jobs()
+    assert jobs(queue)[1].request.recipient == "cursor"
