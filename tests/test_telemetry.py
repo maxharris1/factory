@@ -508,11 +508,13 @@ def _session(
     environ=None,
     worker_env=False,
     skills=None,
+    clock=None,
+    text=True,
 ):
     db = tmp_path / "orch.db"
     messages: list[str] = []
     out = io.BytesIO()
-    clock = iter(range(2000, 100000))
+    ticks = iter(range(2000, 100000))
     session = Session(
         connect=connect or (lambda: sqlite3.connect(db)),
         job_id="job-abc",
@@ -524,9 +526,10 @@ def _session(
         scrub=Scrubber(environ or {}, blind=worker_env),
         log=messages.append,
         stdout=out,
-        clock=lambda: float(next(clock)),
+        clock=clock or (lambda: float(next(ticks))),
         worker_env=worker_env,
         skills=skills,
+        text=text,
     )
     return session, db, out, messages
 
@@ -1059,7 +1062,7 @@ def test_a_deeply_nested_line_never_stops_the_drain(tmp_path: Path, opener: str)
 def test_session_entry_points_never_raise_from_a_broken_summary(tmp_path: Path, monkeypatch) -> None:
     session, db, _, messages = _session(tmp_path)
 
-    def boom(self):
+    def boom(self, **kwargs):
         raise OverflowError("int too large")
 
     monkeypatch.setattr(Summary, "row", boom)
@@ -2417,6 +2420,150 @@ def test_live_activity_counts_tests_from_other_harnesses(harness: str) -> None:
     assert summary.row()["live_activity"] == "Running tests (42 passed)"
 
 
+@pytest.mark.parametrize("text", [True, False])
+def test_attention_quiet_time_in_persisted_rows(tmp_path: Path, text: bool) -> None:
+    now = 1000.0
+    session, db, _, messages = _session(tmp_path, clock=lambda: now, text=text)
+    for now, seconds, stuck in [(990.0, 0, False), (1089.9, 89, False), (1090.0, 90, True)]:
+        session.flush()
+        row = _row(db)
+        assert row["updated_at"] == now
+        assert json.loads(row["attention"]) == {
+            "quiet_seconds": seconds, "stuck": stuck, "looping": False, "tests_failing": False,
+        }
+    now = 1100.0
+    session.consume(io.BytesIO(b'{"type":"system","subtype":"init"}\n'))
+    for now, seconds, stuck in [(1100.0, 0, False), (1189.9, 89, False), (1190.0, 90, True)]:
+        session.flush()
+        assert json.loads(_row(db)["attention"])["quiet_seconds"] == seconds
+        assert json.loads(_row(db)["attention"])["stuck"] is stuck
+    now = 1200.0
+    session.finish(0)
+    row = _row(db)
+    assert row["finished_at"] == now
+    assert json.loads(row["attention"]) == {
+        "quiet_seconds": 100, "stuck": False, "looping": False, "tests_failing": False,
+    }
+    assert messages == []
+
+
+def _attention_events(harness: str, ident: int, command: str, *, failed: bool, output: str = "") -> tuple[dict, dict]:
+    if harness == "claude":
+        return _use(str(ident), "Bash", {"command": command}), _result(str(ident), output, error=failed)
+    if harness == "codex":
+        start, done = _exec(command), _exec_done(int(failed), output)
+        start["item"]["id"] = done["item"]["id"] = str(ident)
+        return start, done
+    if harness == "gemini":
+        params = {"CommandLine": command}
+        return (
+            _agy_tool_step("run_command", params, step_index=ident),
+            _agy_tool_done("run_command", params, step_index=ident, output=output, exit_code=int(failed)),
+        )
+    return (
+        {"type": "tool_call", "subtype": "started", "call_id": str(ident),
+         "tool_call": {"shellToolCall": {"args": {"command": command}}}},
+        {"type": "tool_call", "subtype": "completed", "call_id": str(ident),
+         "tool_call": {"shellToolCall": {"result": {"success": {"exitCode": int(failed), "stdout": output}}}}},
+    )
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor", "codex", "gemini"])
+def test_attention_identical_failed_commands_and_duplicate_events(harness: str) -> None:
+    summary = Summary(harness, Scrubber({}), text=False)
+    assert json.loads(summary.row()["attention"]) == {
+        "quiet_seconds": None, "stuck": False, "looping": False, "tests_failing": False,
+    }
+    for ident, command, failed, expected in [
+        (1, f"echo {ENV_SECRET}", True, False),
+        (2, f"echo {ENV_SECRET}", True, False),
+        (3, "echo other", True, False),
+        (4, f"echo {ENV_SECRET}", True, False),
+        (5, f"echo {ENV_SECRET}", True, False),
+        (6, f"echo {ENV_SECRET}", True, True),
+        (7, f"echo {ENV_SECRET}", False, False),
+        (8, f"echo {ENV_SECRET}", True, False),
+        (9, f"echo {ENV_SECRET}", True, False),
+        (10, f"echo {ENV_SECRET}", True, True),
+    ]:
+        start, done = _attention_events(harness, ident, command, failed=failed, output=f"result {ident}")
+        before = json.loads(summary.row()["attention"])["looping"]
+        _feed(summary, start, start)
+        assert json.loads(summary.row()["attention"])["looping"] is before
+        _feed(summary, done, done, start, done)
+        row = summary.row()
+        assert json.loads(row["attention"])["looping"] is expected
+        assert row["commands"] == ident
+        assert sum(json.loads(row["tool_calls"]).values()) == ident
+        no_secret(row)
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_attention_uses_updated_operands_until_completion(harness: str) -> None:
+    summary = Summary(harness, Scrubber({}))
+    earlier, _ = _attention_events(harness, 1, "echo earlier", failed=True)
+    latest, done = _attention_events(harness, 1, "echo latest", failed=True)
+    _feed(summary, earlier, latest, done, earlier, done, latest, done)
+    assert not json.loads(summary.row()["attention"])["looping"]
+    assert summary.row()["commands"] == 2
+    for ident, expected in [(2, False), (3, True)]:
+        _feed(summary, *_attention_events(harness, ident, "echo latest", failed=True))
+        assert json.loads(summary.row()["attention"])["looping"] is expected
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor", "codex", "gemini"])
+def test_attention_tests_failing_tracks_only_latest_completed_test(harness: str) -> None:
+    summary = Summary(harness, Scrubber({}))
+    for ident, command, output, failed, expected, counts in [
+        (1, "pytest", "4 passed, 1 failed", True, True, (4, 1)),
+        (2, "echo other", "99 passed", False, True, (4, 1)),
+        (3, "pytest", "unreported", True, False, (4, 1)),
+        (4, "pytest", "2 failed", True, True, (0, 2)),
+        (5, "pytest", "5 passed", False, False, (5, 0)),
+    ]:
+        start, done = _attention_events(harness, ident, command, failed=failed, output=output)
+        before = json.loads(summary.row()["attention"])["tests_failing"]
+        _feed(summary, start)
+        assert json.loads(summary.row()["attention"])["tests_failing"] is before
+        _feed(summary, done, done)
+        row = summary.row()
+        assert json.loads(row["attention"])["tests_failing"] is expected
+        assert (row["tests_passed"], row["tests_failed"]) == counts
+        assert row["test_runs"] == ident - int(ident >= 2)
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor", "codex", "gemini"])
+def test_attention_compares_structured_tool_operands_not_labels(harness: str) -> None:
+    summary = Summary(harness, Scrubber({}, blind=True))
+    for ident, name, args, expected in [
+        (1, "Read", {"file_path": "first"}, False),
+        (2, "Read", {"file_path": "second"}, False),
+        (3, "Read", {"file_path": "second"}, False),
+        (4, "Grep", {"file_path": "second"}, False),
+        (5, "Read", {"file_path": "second", "options": {"a": 1, "b": 2}}, False),
+        (6, "Read", {"options": {"b": 2, "a": 1}, "file_path": "second"}, False),
+        (7, "Read", {"file_path": "second", "options": {"a": 1, "b": 2}}, True),
+    ]:
+        if harness == "claude":
+            events = [_use(str(ident), name, args), _result(str(ident), "error", error=True)]
+        elif harness == "codex":
+            events = [{"type": "item.completed", "item": {
+                "id": str(ident), "type": "mcp_tool_call", "server": "files", "tool": name,
+                "arguments": args, "status": "failed", "error": {"message": f"failure {ident}"},
+            }}]
+        elif harness == "gemini":
+            events = [_agy_tool_done(name, args, step_index=ident, error=f"failure {ident}")]
+        else:
+            events = [
+                {"type": "tool_call", "subtype": "started", "call_id": str(ident),
+                 "tool_call": {name: {"args": args}}},
+                {"type": "tool_call", "subtype": "completed", "call_id": str(ident),
+                 "tool_call": {name: {"result": {"error": {"message": f"failure {ident}"}}}}},
+            ]
+        _feed(summary, *events)
+        assert json.loads(summary.row()["attention"])["looping"] is expected
+
+
 STREAM_COLUMNS = ("live_activity", "attention", "replay_dir")
 
 
@@ -2446,7 +2593,11 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     assert all(old[name] is None for name in LIVE_RUN)  # NULL: an older runner recorded nothing
     assert all(old[name] is None for name in STREAM_COLUMNS)
     assert row["live_activity"] == "Parsing the stream"
-    assert row["attention"] is row["replay_dir"] is None
+    assert json.loads(row["attention"]) == {
+        "quiet_seconds": int(row["updated_at"] - row["last_event_at"]),
+        "stuck": False, "looping": False, "tests_failing": False,
+    }
+    assert row["replay_dir"] is None
     with sqlite3.connect(db) as connection:
         connection.execute("UPDATE job_telemetry SET live_activity = 'Reading' WHERE job_id = 'old'")
         telemetry.ensure_table(connection)

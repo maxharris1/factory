@@ -22,9 +22,13 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import pytest
 
-from lib import item_owner
+from lib import health, item_owner
+from lib.dashboard import collect_snapshot, write_snapshot_pages
+from lib.dashboard_pages import machine
 from lib.dashboard_pages.qa_evidence import run_page
 from lib.qa_storage import check_id
+from tests.pool_helpers import TARGET_MACHINES_YML
+from tests.test_dashboard import NOW, make_db
 from tests.test_qa_evidence import RUN as QA_RUN
 from tests.test_qa_evidence_page import LANES, PNG, WEBM, Page, collect_run
 
@@ -3146,8 +3150,179 @@ def test_owner_settings_serialized_size(settings_client, owner_site, spool, monk
         assert list(spool.iterdir()) == []
 
 
+MACHINE_FAULTS = [
+    {"kind": "unreachable", "device": "pc", "title": "pc cannot be reached"},
+    {"kind": "down", "device": None, "title": "2 components down"},
+    {"kind": "old-code", "device": None, "title": "1 component on old code"},
+    {"kind": "ci-pool", "device": None, "title": "CI runner pool: 1 read failing"},
+]
+OWNER_FAULT = {"target": "owner", "op": "fault", "fault": "unreachable", "device": "pc"}
+
+
+@pytest.fixture
+def fault_site(actions_site):
+    snapshot = {**SNAPSHOT, "machine_faults": MACHINE_FAULTS}
+    (actions_site / "status.json").write_text(json.dumps(snapshot))
+    return actions_site
+
+
+@pytest.mark.parametrize(("payload", "device", "title"), [
+    (OWNER_FAULT, "pc", "pc cannot be reached"),
+    ({"target": "owner", "op": "fault", "fault": "down"}, None, "2 components down"),
+    ({**OWNER_FAULT, "fault": "old-code", "device": None}, None, "1 component on old code"),
+    ({**OWNER_FAULT, "fault": "ci-pool", "device": None}, None, "CI runner pool: 1 read failing"),
+])
+def test_fault_settings_round_trip(settings_client, fault_site, spool, payload, device, title):
+    status, answer = settings_client.post("/api/settings", payload)
+    assert status == 202 and set(answer) == {"id"}
+    (path,) = spool.iterdir()
+    assert path.name == f"{answer['id']}.json"
+    assert path.stat().st_mode & 0o777 == 0o640
+    body = path.read_bytes()
+    request = settings_apply.parse_request(body, path.stem)
+    assert isinstance(request, item_owner.OwnerFaultRequest)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
+    assert json.loads(body) == {
+        "id": answer["id"], "actor": "maxharris1", "requested_at": request.requested_at,
+        "target": "owner", "op": "fault", "fault": payload["fault"], "device": device, "text": title,
+    }
+    assert (request.fault, request.device, request.text) == (payload["fault"], device, title)
+
+
+def _publish_unreachable_fault(tmp_path, actions_site, monkeypatch, name, probe_age=60):
+    monkeypatch.setattr(health, "factory_version", lambda: "a123456789ab")
+    db = tmp_path / "orch.db"
+    make_db(db)
+    machines = tmp_path / "machines.yml"
+    machines.write_text(TARGET_MACHINES_YML.replace("name: box\n", f"name: {name}\n"))
+    clock = [NOW - 600]
+    store = health.HealthStore(db, devices={"pc", name, "mac"},
+                               clock=lambda: clock[0], uptime=lambda: None)
+    store.beat(health.WAITER, name, bot="claude-bot", pid=1)
+    clock[0] = NOW - probe_age
+    store.beat(health.DEVICE_PROBE, name, pid=7, interval=health.PROBE_SECONDS)
+    clock[0] = NOW - 30
+    store.checked(health.DEVICE_PROBE, name, pid=7, interval=health.PROBE_SECONDS)
+    clock[0] = NOW - 5
+    store.beat(health.WAITER, name, bot="codex-bot", pid=2, version="b123456789ab")
+    store.beat(health.DEVICE_PROBE, "pc", pid=7, interval=health.PROBE_SECONDS)
+    for bot in ("claude-bot", "codex-bot", "cursor-bot"):
+        store.beat(health.WAITER, "pc", bot=bot, pid=3)
+    store.beat(health.POLLER, "pc", pid=4)
+    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW, machines_path=machines)
+    write_snapshot_pages(actions_site, snapshot)
+
+
+@pytest.mark.parametrize(("name", "selector"), [
+    ("factory-workstation-us-east-2026-01", "[redacted]"),
+    ("xoxb-abcdefghijk", "[redacted-token]"),
+    ("a-xoxb-abcdefghijk", "a-[redacted-token]"),
+    ("factory-workstation-us-east-2026-01-xoxb-abcdefghijk", "[redacted][redacted-token]"),
+    ("a" * 47 + "-xoxb-abcdefghij", "a" * 47 + "-[redacted-token]"),
+    ("bearer", "bearer"),
+])
+def test_published_fault_settings_round_trip(
+    tmp_path, actions_site, settings_client, spool, monkeypatch, name, selector,
+):
+    _publish_unreachable_fault(tmp_path, actions_site, monkeypatch, name)
+    http_status, body = settings_client.raw("GET", "/status.json")
+    assert http_status == 200
+    published = json.loads(body)
+    title = f"{selector} cannot be reached"
+    if name != selector:
+        assert name.encode() not in body
+        assert settings_client.post("/api/settings", {**OWNER_FAULT, "device": name}) == (
+            409, {"error": "changed"})
+        assert list(spool.iterdir()) == []
+    status, answer = settings_client.post("/api/settings", {**OWNER_FAULT, "device": selector})
+    assert status == 202 and set(answer) == {"id"}
+    (path,) = spool.iterdir()
+    request = settings_apply.parse_request(path.read_bytes(), path.stem)
+    assert (request.fault, request.device, request.text) == ("unreachable", selector, title)
+    assert published["machine_faults"] == [
+        {"kind": fault.kind, "device": fault.device, "title": fault.title}
+        for fault in machine.needs_model(published).faults
+    ] == [{"kind": "unreachable", "device": selector, "title": title}]
+
+
+@pytest.mark.parametrize(("probe_age", "kind"), [(60, "old-code"), (3600, "down")])
+def test_published_unreachable_fault_does_not_authorize_hidden_aggregates(
+    tmp_path, actions_site, settings_client, spool, monkeypatch, probe_age, kind,
+):
+    _publish_unreachable_fault(tmp_path, actions_site, monkeypatch, "factory-workstation-us-east-2026-01", probe_age)
+    assert settings_client.post("/api/settings", {"target": "owner", "op": "fault", "fault": kind}) == (
+        409, {"error": "changed"})
+    assert list(spool.iterdir()) == []
+
+
+def test_fault_settings_refusals(settings_client, fault_site, spool):
+    for fields, status, code in [
+        ({"fault": ...}, 400, "bad-keys"), ({"op": ...}, 400, "bad-keys"),
+        ({"fault": "unknown"}, 400, "bad-value"), ({"fault": []}, 400, "bad-value"),
+        ({"device": ...}, 400, "bad-value"), ({"device": None}, 400, "bad-value"),
+        ({"device": True}, 400, "bad-value"), ({"device": "PC"}, 400, "bad-value"),
+        ({"device": "../pc"}, 400, "bad-value"), ({"device": "x" * 64}, 400, "bad-value"),
+        ({"fault": "down"}, 400, "bad-value"), ({"fault": "ci-pool"}, 400, "bad-value"),
+        ({"text": "client diagnosis"}, 400, "bad-keys"), ({"actor": "other"}, 400, "bad-keys"),
+        ({"id": "client-id"}, 400, "bad-keys"), ({"repo": REPO}, 400, "bad-keys"),
+        ({"note": "forged note"}, 400, "bad-keys"), ({"requested_at": "today"}, 400, "bad-keys"),
+        ({"device": "box"}, 409, "changed"),
+        ({"device": "[redacted]"}, 409, "changed"),
+        ({"device": "a-[redacted-token]"}, 409, "changed"),
+        ({"device": "[redacted-url]"}, 400, "bad-value"),
+        ({"device": "a[redacted-token]"}, 400, "bad-value"),
+        ({"device": "a" * 48 + "-[redacted-token]"}, 400, "bad-value"),
+    ]:
+        payload = {key: value for key, value in (OWNER_FAULT | fields).items() if value is not ...}
+        assert settings_client.post("/api/settings", payload) == (status, {"error": code}), fields
+        assert list(spool.iterdir()) == []
+    assert settings_client.post("/api/settings", OWNER_FAULT, **{"X-Factory-CSRF": None}) == (
+        403, {"error": "csrf"})
+    assert list(spool.iterdir()) == []
+    for snapshot in ({**SNAPSHOT, "machine_faults": []}, SNAPSHOT):
+        (fault_site / "status.json").write_text(json.dumps(snapshot))
+        assert settings_client.post("/api/settings", OWNER_FAULT) == (409, {"error": "changed"})
+        assert list(spool.iterdir()) == []
+    settings_client.cookies.clear()
+    assert settings_client.post("/api/settings", OWNER_FAULT) == (401, {"error": "no-session"})
+    assert list(spool.iterdir()) == []
+    _forge(settings_client, "someone-else")
+    assert settings_client.post("/api/settings", OWNER_FAULT) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []
+
+
+def test_fault_settings_full_spool(settings_client, fault_site, spool):
+    ids = seed(spool, 20)
+    assert settings_client.post("/api/settings", OWNER_FAULT) == (429, {"error": "busy"})
+    assert {p.name: p.read_bytes() for p in spool.iterdir()} == {f"{i}.json": b"{}" for i in ids}
+
+
+@pytest.mark.parametrize("size", [4096, 4097])
+def test_fault_settings_serialized_size(settings_client, fault_site, spool, monkeypatch, size):
+    rid = "fixedFaultRequest000001"
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: WINTER.utctimetuple())
+    envelope = {**OWNER_FAULT, "actor": "maxharris1", "id": rid,
+                "requested_at": "2026-01-15T20:04:00Z", "text": ""}
+    title = "x" * (size - len(server_module.spool_bytes(envelope)))
+    snapshot = {**SNAPSHOT, "machine_faults": [{**MACHINE_FAULTS[0], "title": title}]}
+    (fault_site / "status.json").write_text(json.dumps(snapshot))
+    status, answer = settings_client.post("/api/settings", OWNER_FAULT)
+    if size == 4096:
+        assert (status, answer) == (202, {"id": rid})
+        (path,) = spool.iterdir()
+        assert len(path.read_bytes()) == size
+        assert settings_apply.parse_request(path.read_bytes(), rid).text == title
+    else:
+        assert (status, answer) == (400, {"error": "too-large"})
+        assert list(spool.iterdir()) == []
+
+
 def test_owner_settings_constants_match_applier():
     assert server_module.OWNER_OPS == item_owner.OWNER_OPS
+    assert server_module.OWNER_FAULT_KINDS == item_owner.FAULT_KINDS == tuple(machine.FAULTS)
+    assert server_module.OWNER_DEVICE_FAULT_KINDS == item_owner.DEVICE_FAULT_KINDS == ("unreachable",)
+    assert server_module.OWNER_FAULT_DEVICE.pattern == item_owner.FAULT_DEVICE.pattern
     assert server_module.WAIT_SUBJECT == item_owner.WAIT_SUBJECT
     assert server_module.FLAG_PREFIX == item_owner.FLAG_PREFIX
     assert server_module.OWNER_ITEM_KEYS == item_owner._ITEM_KEYS
@@ -4760,3 +4935,69 @@ def test_script_drift_status_and_machine_warning_clear_on_the_next_build(
         check({"status": "unknown"})
         script.write_bytes(b"installed")
         check({"status": "matched"})
+
+
+JOB_HIGH = "abcd1234ef567890"
+RUNNING_JOB = JOB_HIGH + "a1" * 8
+QUEUED_JOB = JOB_HIGH + "b2" * 8
+SCRIPTED_JOB = JOB_HIGH + "c3" * 8
+STOP_JOB = {"target": "job", "op": "stop", "job_id": RUNNING_JOB}
+
+
+@pytest.fixture
+def stop_site(actions_site: Path) -> Path:
+    status = {
+        **SNAPSHOT,
+        "running": [{"job": JOB_HIGH[:8], "job_parts": [JOB_HIGH, RUNNING_JOB[16:]], "stoppable": True}],
+        "queued": [
+            {"job": JOB_HIGH[:8], "job_parts": [JOB_HIGH, QUEUED_JOB[16:]], "stoppable": True},
+            {"job": JOB_HIGH[:8], "job_parts": [JOB_HIGH, SCRIPTED_JOB[16:]], "stoppable": False},
+        ],
+    }
+    path = actions_site / "status.json"
+    path.write_text(json.dumps(status), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("job_id", [RUNNING_JOB, QUEUED_JOB])
+def test_job_stop_spools_the_exact_live_job(settings_client, stop_site, spool, job_id):
+    status, body = settings_client.post("/api/settings", {**STOP_JOB, "job_id": job_id})
+    assert status == 202
+    (request_file,) = spool.iterdir()
+    assert body == {"id": request_file.stem}
+    parsed = settings_apply.parse_request(request_file.read_bytes(), request_file.stem)
+    assert isinstance(parsed, settings_apply.JobStopRequest)
+    assert (parsed.id, parsed.actor, parsed.job_id) == (request_file.stem, "maxharris1", job_id)
+
+
+def test_job_stop_refuses_the_finished_job_sharing_a_live_prefix(settings_client, stop_site, spool):
+    status = json.loads(stop_site.read_text())
+    status["running"].clear()
+    stop_site.write_text(json.dumps(status), encoding="utf-8")
+    assert settings_client.post("/api/settings", STOP_JOB) == (409, {"error": "too-late"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("payload,code,error", [
+    ({**STOP_JOB, "job_id": SCRIPTED_JOB}, 409, "not-stoppable"),
+    ({**STOP_JOB, "job_id": "ef" * 8 + RUNNING_JOB[16:]}, 409, "too-late"),
+    ({**STOP_JOB, "actor": "someone-else"}, 400, "bad-keys"),
+    ({"op": "stop", "target": "job"}, 400, "bad-keys"),
+    ({**STOP_JOB, "op": "cancel"}, 400, "bad-op"),
+    ({**STOP_JOB, "job_id": JOB_HIGH[:8]}, 400, "bad-job-id"),
+    ({**STOP_JOB, "job_id": RUNNING_JOB.upper()}, 400, "bad-job-id"),
+    ({**STOP_JOB, "job_id": None}, 400, "bad-job-id"),
+])
+def test_job_stop_refusals_write_nothing(settings_client, stop_site, spool, payload, code, error):
+    assert settings_client.post("/api/settings", payload) == (code, {"error": error})
+    assert list(spool.iterdir()) == []
+
+
+def test_job_stop_requires_approver_session_and_csrf(settings_client, stop_site, spool):
+    assert settings_client.post("/api/settings", STOP_JOB, **{"X-Factory-CSRF": "wrong"}) == (
+        403, {"error": "csrf"})
+    settings_client.cookies.clear()
+    assert settings_client.post("/api/settings", STOP_JOB) == (401, {"error": "no-session"})
+    _forge(settings_client, "someone-else")
+    assert settings_client.post("/api/settings", STOP_JOB) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []

@@ -107,6 +107,8 @@ intake.paused in status.json. A body with target "restart" ({target, device,
 component}) asks the orch host to restart one service on a device shown in
 status.json, and one with target "update-code" ({target, device}) to bring
 that device's checkout up to date; the orch host judges reach and ownership.
+A job request ({target: "job", op: "stop", job_id}) stops the matching
+live harness job through the settings applier.
 An owner request passes a wait or flag to the driver or takes a batch back
 after checking each item's owner and expectation in status.json.
 Setting the spool without actions is a configuration error, and without it
@@ -1820,7 +1822,13 @@ ACCOUNT_DEVICES: dict[str, Callable[[dict], list]] = {
     "signout": lambda p: [p["device"]],
 }
 
-OWNER_OPS = ("pass", "take")
+OWNER_OPS = ("pass", "take", "fault")
+OWNER_FAULT_KINDS = ("unreachable", "down", "old-code", "ci-pool")
+OWNER_DEVICE_FAULT_KINDS = ("unreachable",)
+OWNER_FAULT_DEVICE = re.compile(
+    r"^(?:[a-z0-9][a-z0-9-]{0,62}|\[redacted\]|"
+    r"(?:[a-z0-9][a-z0-9-]{0,46}-|\[redacted\])?\[redacted-token\])$"
+)
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
@@ -2050,6 +2058,21 @@ def _flag_expect_reason(expect: object) -> str | None:
                 and expect["comment_id"] is None and _is_utf8_string(expect["why"])):
             return expect["why"]
     raise ApiError(400, "bad-value")
+
+
+def owner_fault(status: dict, payload: dict) -> dict:
+    fault, device = payload["fault"], payload.get("device")
+    if fault not in OWNER_FAULT_KINDS or not (
+        _fullmatch(OWNER_FAULT_DEVICE, device) if fault in OWNER_DEVICE_FAULT_KINDS else device is None
+    ):
+        raise ApiError(400, "bad-value")
+    rows = status.get("machine_faults")
+    for row in rows if isinstance(rows, list) else []:
+        if (isinstance(row, dict) and row.get("kind") == fault
+                and "device" in row and row["device"] == device
+                and _is_utf8_string(row.get("title")) and row["title"]):
+            return {"fault": fault, "device": device, "text": row["title"]}
+    raise ApiError(409, "changed")
 
 
 def owner_item(status: dict, item: object, required_owner: str) -> dict:
@@ -3392,6 +3415,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         require_approver(actions, session)
         if payload.get("target") == "account":
             return self._account_settings(session, payload)
+        if payload.get("target") == "job":
+            return self._job_settings(session, payload)
         if payload.get("target") == "owner":
             return self._owner_settings(session, payload)
         if payload.get("target") == "routing":
@@ -3464,21 +3489,53 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
         return 202, {"id": request["id"]}, []
 
+    def _job_settings(self, session: Session, payload: dict):
+        if set(payload) != {"target", "op", "job_id"}:
+            raise ApiError(400, "bad-keys")
+        if payload["op"] != "stop":
+            raise ApiError(400, "bad-op")
+        job_id = payload["job_id"]
+        if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise ApiError(400, "bad-job-id")
+        assert isinstance(self.server, SnapshotServer)
+        status = read_status(self.server.source)
+        parts = [job_id[:16], job_id[16:]]
+        row = next((row for state in ("running", "queued") for row in _listed(status, state)
+                    if isinstance(row, dict) and row.get("job_parts") == parts), None)
+        if row is None:
+            raise ApiError(409, "too-late")
+        if row.get("stoppable") is not True:
+            raise ApiError(409, "not-stoppable")
+        request = {
+            **payload,
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.server.spool.submit(request, applied_ids(status))
+        return 202, {"id": request["id"]}, []
+
     def _owner_settings(self, session: Session, payload: dict):
         if "op" not in payload:
             raise ApiError(400, "bad-keys")
         op = payload["op"]
         if op not in OWNER_OPS:
             raise ApiError(400, "bad-op")
-        required = {"target", "op"} | (OWNER_ITEM_KEYS if op == "pass" else {"items"})
-        if not required <= payload.keys() <= required | {"note"}:
+        if op == "fault":
+            required, optional = {"target", "op", "fault"}, {"device"}
+        else:
+            required = {"target", "op"} | (OWNER_ITEM_KEYS if op == "pass" else {"items"})
+            optional = {"note"}
+        if not required <= payload.keys() <= required | optional:
             raise ApiError(400, "bad-keys")
         note = payload.get("note", "")
         if not _is_utf8_string(note) or len(note) > OWNER_NOTE_LIMIT:
             raise ApiError(400, "bad-note")
         assert isinstance(self.server, SnapshotServer)
         status = read_status(self.server.source)
-        if op == "pass":
+        if op == "fault":
+            fields = owner_fault(status, payload)
+        elif op == "pass":
             item = {key: payload[key] for key in OWNER_ITEM_KEYS}
             fields = owner_item(status, item, "approver")
         else:

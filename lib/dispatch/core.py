@@ -25,6 +25,7 @@ from lib.dispatch.helpers import (
     _comment_order,
     _detail_round,
     _detail_routing,
+    _disabled_harnesses,
     _fallback_deprioritized,
     _family_errors,
     _is_planner_only_picks,
@@ -36,6 +37,7 @@ from lib.dispatch.helpers import (
     _route_picks,
     _review_pick,
     _router_picks,
+    _routing_config,
     _zero_shares,
     plan_mode_of,
     plan_slot_for,
@@ -59,11 +61,8 @@ from lib.factory_md import family_findings
 from lib.followups import OpenTicketRef
 from lib.role_router import (
     Candidate,
-    RoutingConfig,
     RoutingError,
-    ShareTable,
     build_role_for_ticket_type,
-    central_routing,
     family_for,
     slot_pool,
 )
@@ -567,12 +566,10 @@ class DispatcherBase:
                 ticket, row, actual_built_by.harness
             )
             if not actual_executed and str(row["state"]) == "queued" and not named_go:
-                central = central_routing()
-                if central is not None:
-                    central = self._apply_live_pools(central)
-                live = self._live_share_table(central) if central is not None else None
+                ticket = self._with_live_routing(ticket)
+                live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
                 override_active = live is not None and live.version is not None
-                build_off = live.build_off if override_active else frozenset()
+                build_off = _disabled_harnesses(live, "build")
                 old_builder = actual_built_by.harness
                 unavailable = old_builder in self.refused_harnesses or old_builder in build_off
                 guarded = False
@@ -597,17 +594,13 @@ class DispatcherBase:
             ticket, row, actual_built_by.harness
         )
         built_by = actual_built_by
-        central = central_routing()
-        if central is not None and not named_go:
-            central = self._apply_live_pools(central)
-        live = (
-            self._live_share_table(central)
-            if central is not None and not named_go
-            else None
-        )
+        if not named_go:
+            ticket = self._with_live_routing(ticket)
+        central = _routing_config(ticket)
+        live = None if named_go or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
         override_active = live is not None and live.version is not None
-        build_off = live.build_off if override_active else frozenset()
-        review_off = live.review_off if override_active else frozenset()
+        build_off = _disabled_harnesses(live, "build")
+        review_off = _disabled_harnesses(live, "review")
         guards = self._guards(ticket) if override_active else None
 
         builder_unavailable = (
@@ -873,15 +866,12 @@ class DispatcherBase:
         if not mismatched:
             return
         named_go = self._is_named_go_route(ticket)
-        central = central_routing()
-        live = (
-            self._live_share_table(central)
-            if central is not None and not named_go
-            else None
-        )
+        if not named_go:
+            ticket = self._with_live_routing(ticket)
+        live = None if named_go or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
         override_active = live is not None and live.version is not None
-        build_off = self.refused_harnesses | (live.build_off if override_active else frozenset())
-        review_off = self.refused_harnesses | (live.review_off if override_active else frozenset())
+        build_off = self.refused_harnesses | _disabled_harnesses(live, "build")
+        review_off = self.refused_harnesses | _disabled_harnesses(live, "review")
         if not override_active and not self.refused_harnesses:
             return
         guards = self._guards(ticket) if override_active else None
@@ -1139,21 +1129,20 @@ class DispatcherBase:
     def _fresh_route(
         self, ticket: TrackedTicket, built_by: Candidate | None, *, built_outside: bool = False
     ) -> TrackedTicket:
-        if built_by is None and not built_outside:
-            named = self._routed_by_first_go(ticket)
-            if named is not None:
-                return named
-        if built_by is None and built_outside:
-            base = ticket.factory_md or ticket.factory
-            built_by = Candidate(base.builder_harness, base.builder_model)
         try:
+            ticket = self._with_live_routing(ticket)
+            if built_by is None and not built_outside:
+                named = self._routed_by_first_go(ticket)
+                if named is not None:
+                    return named
+            if built_by is None and built_outside:
+                base = ticket.factory_md or ticket.factory
+                built_by = Candidate(base.builder_harness, base.builder_model)
             picks = _router_picks(
                 ticket,
                 self.refused_harnesses,
                 built_by=built_by,
                 guards=self._guards(ticket),
-                share_table=self._live_share_table,
-                routing_override=self._apply_live_pools,
             )
         except RoutingError as error:
             if built_by is None and not built_outside and self._pending_outside_ready(ticket):
@@ -1164,14 +1153,14 @@ class DispatcherBase:
             ) from error
         return ticket if picks is None else _route_picks(ticket, picks)
 
-    def _live_share_table(self, config: RoutingConfig) -> ShareTable:
+    def _with_live_routing(self, ticket: TrackedTicket) -> TrackedTicket:
+        if ticket.routing_snapshot is not None:
+            return ticket
+        config = _routing_config(ticket)
+        if config is None:
+            return ticket
         with self._connect() as connection:
-            return routing_settings.live_table(connection, config)
-
-    def _apply_live_pools(self, config: RoutingConfig) -> RoutingConfig:
-        with self._connect() as connection:
-            saved = routing_settings.live_override(connection)
-        return config if saved is None else saved.apply_pools(config)
+            return replace(ticket, routing_snapshot=routing_settings.live_routing(connection, config))
 
     def _routed_outside_queue(self, ticket: TrackedTicket) -> TrackedTicket:
         """A ticket with no stored route, routed for a build the queue did not

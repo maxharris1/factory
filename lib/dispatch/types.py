@@ -14,7 +14,7 @@ from lib.factory_md import FactoryConfig, no_ci_base
 from lib.hold import LabelEvent, MergeUpdate
 from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES
 from lib.queue import Job
-from lib.role_router import Candidate, Sample
+from lib.role_router import Candidate, RoutingConfig, Sample, ShareTable
 from lib.update_check import HeadDiff, MovedHead, RebaseScope, RetargetDelta, UpdateClass
 
 if TYPE_CHECKING:
@@ -526,6 +526,7 @@ class TrackedTicket:
     pr_commits: int | None = None
     stack: StackParent | None = None
     stacked_on: StackedOn | None = None
+    routing_snapshot: tuple[RoutingConfig, ShareTable] | None = field(default=None, compare=False, repr=False)
 
     @property
     def no_ci_base(self) -> str | None:

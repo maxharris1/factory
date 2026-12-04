@@ -32,7 +32,8 @@ cut out of the original text with the rest of its token, so decoding only
 ever widens what is hidden. The log tail also goes through
 `redact_key_blocks`, which removes private-key blocks that span lines, with
 markers matched in decoded form. The finished snapshot is walked once more so every
-string in it has been through `redact` before it is written. Enumerated
+source string in it has been through `redact` before it is written. Machine
+fault titles are derived from the scrubbed snapshot. Enumerated
 fields (including ticket workflow states) outside their known values are
 shown as "other".
 
@@ -220,7 +221,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from urllib.parse import unquote
 
 import yaml
@@ -256,7 +257,7 @@ from lib.dispatch.constants import (
 )
 from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
-from lib.dashboard_page import PAGES, STATIC_ASSETS, qa_evidence, render_page, render_pages, render_static_assets
+from lib.dashboard_page import PAGES, STATIC_ASSETS, machine, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
 from lib.dispatch.questions import extract_open_questions
 from lib.factory_md import QA_RUNNERS
@@ -296,7 +297,7 @@ from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import qa_id
 from lib.queue import (
-    ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
+    ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
@@ -1001,6 +1002,7 @@ def collect_snapshot(
         rules = read_project_rules(connection)  # issue #152
         holds = read_project_holds(connection)
         repo_routing = read_project_routing(connection)
+        saved_mix = routing_settings.live_override(connection)
         usage = read_usage(connection, now, machines)  # issue #151
         accounts = read_accounts(connection, now, machines)
         live = live_settings.peek(connection)
@@ -1146,7 +1148,8 @@ def collect_snapshot(
         "rules": rules_and_limits(chart),
         "usage": usage,
         "accounts": accounts,
-        "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing),
+        "routing": role_matrix(routing_path, waiters=waiters, repos=repo_routing,
+                               apply_pools=saved_mix.apply_pools if saved_mix is not None else None),
         "routing_editor": routing_editor,
         "intake": {
             "paused": pause is not None,
@@ -1169,7 +1172,12 @@ def collect_snapshot(
         RECORDS: records,
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
-    return _scrub(snapshot)  # type: ignore[return-value]
+    snapshot = cast(dict, _scrub(snapshot))
+    snapshot["machine_faults"] = [
+        {"kind": fault.kind, "device": fault.device, "title": fault.title}
+        for fault in machine.needs_model(snapshot).faults
+    ]
+    return snapshot
 
 
 
@@ -1494,7 +1502,12 @@ QA_RUN_STATES = ("queued", "running", "reported")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
-_QA_RUN_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _id_parts(identifier: str) -> list[str] | None:
+    if re.fullmatch(r"[0-9a-f]{32}", identifier):
+        return [identifier[:16], identifier[16:]]
+    return None
 
 
 def _json(text: object) -> object:
@@ -1563,7 +1576,7 @@ def _qa(
                 "passed": passed,
                 "total": total,
                 "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
-                "run": [run_id[:16], run_id[16:]] if _QA_RUN_ID.fullmatch(run_id) else None,
+                "run": _id_parts(run_id),
             })
     open_lanes = dict(connection.execute(
         "SELECT runner, COUNT(*) FROM qa_lanes WHERE state IN ('launching', 'running') GROUP BY runner"
@@ -1579,11 +1592,9 @@ def _qa(
 
 
 def _qa_run_parts(run_id: str) -> list[str] | None:
-    if _QA_RUN_ID.fullmatch(run_id):
-        return [run_id[:16], run_id[16:]]
     if re.fullmatch(r"[A-Za-z0-9._-]{1,31}", run_id):
         return [run_id]
-    return None
+    return _id_parts(run_id)
 
 
 def _chunk_qa_path(encoded_rel: str) -> list[str] | None:
@@ -2435,6 +2446,9 @@ def _read_db(
                         "tier": mark.tier, "own_tier": mark.own_tier}
                 queued.append(item)
                 active.append((item, str(row["repo"]), str(row["ticket_id"])))
+            parts = _id_parts(str(row["id"]))
+            item["job_parts"] = parts
+            item["stoppable"] = parts is not None and row["action"] in HARNESS_ACTIONS
             # Stuck / overdue: past the timeout, or (#75) a running job whose
             # heartbeat went stale or whose runner is dead.
             if age > timeout or job_state in (STALE, DEAD):
@@ -2531,6 +2545,7 @@ def _read_db(
             job_running = facts.get("running") is not None
             job_stopping = facts.get("stopping") is not None
             acting = {
+                "job_stopping": job_stopping,
                 "wait": wait.as_dict() if wait else None,
                 "actions": max_actions.applicable(
                     wait,

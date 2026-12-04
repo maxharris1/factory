@@ -126,6 +126,7 @@ one log line and never stops the job, its heartbeat or its cleanup.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -2348,6 +2349,16 @@ def _activity_path(root: Path | None, value: object, scrub: Callable[..., str]) 
     return relative if scrub(relative, SCRUB_LIMIT) == relative else None
 
 
+class _OpenCall(NamedTuple):
+    step: dict
+    command: str | None
+    identity: bytes
+
+
+def _call_identity(operation: object, operands: object) -> bytes:
+    return hashlib.sha256(json.dumps([operation, operands], sort_keys=True).encode()).digest()
+
+
 class Summary:
     """Everything the dashboard shows of one run, from its events.
 
@@ -2383,8 +2394,11 @@ class Summary:
         self.last_event_at: float | None = None
         self.cli_reason: str | None = None
         self.steps: deque[dict] = deque(maxlen=RECENT_STEPS)
-        self._open: dict[str, tuple[dict, str | None]] = {}
+        self._open: dict[str, _OpenCall] = {}
         self._seen_items: set[str] = set()
+        self._last_failure: bytes | None = None
+        self._failure_streak = 0
+        self._tests_failing = False
         self._messages: dict[str, tuple[int, int, int]] = {}
         self._step_usage: dict[str, tuple[int, int, int]] = {}
         self._totals = False
@@ -2435,16 +2449,29 @@ class Summary:
             self.files_touched += 1
         return True
 
+    def _new_call(self, call_id: str, identity: bytes) -> bool:
+        entry = self._open.get(call_id)
+        if call_id in self._seen_items and (entry is None or entry.identity == identity):
+            return False
+        self._seen_items.add(call_id)
+        return True
+
     def _finished(self, call_id: str, error: bool, output: str, *, ran: bool = True) -> None:
         if self.skills is not None:
             self.skills.finished(call_id, error, output if ran else "")
         entry = self._open.pop(call_id, None)
         if entry is None:
             return
-        step, command = entry
+        step, command, identity = entry
         step["status"] = "error" if error else "ok"
+        if error:
+            self._failure_streak = self._failure_streak + 1 if identity == self._last_failure else 1
+            self._last_failure = identity
+        else:
+            self._failure_streak = 0
+            self._last_failure = None
         if command is not None:
-            counts = self._tests(command, output)
+            counts = self._tests(command, output, ran=ran)
             if ran and counts is not None and self._activity is not None and self._activity[0] is step:
                 passed, failed = map(_int, counts)
                 details = f"{passed} passed" + (f", {failed} failed" if failed else "")
@@ -2453,11 +2480,13 @@ class Summary:
             if waited is not None:
                 self.suite_wait_seconds = (self.suite_wait_seconds or 0) + waited
 
-    def _tests(self, command: str, output: str) -> tuple[int, int] | None:
+    def _tests(self, command: str, output: str, *, ran: bool) -> tuple[int, int] | None:
         if not _TEST_COMMAND.search(command):
             return None
         self.test_runs += 1
         counts = count_tests(command, output)
+        if ran:
+            self._tests_failing = counts is not None and counts[1] > 0
         if counts is not None:
             self.tests_passed, self.tests_failed = counts
         return counts
@@ -2529,6 +2558,9 @@ class Summary:
         name = str(block.get("name") or "unknown")
         call_id = str(block.get("id") or f"call-{self.events}")
         data = block.get("input") if isinstance(block.get("input"), dict) else {}
+        identity = _call_identity(name, data)
+        if not self._new_call(call_id, identity):
+            return
         label = self._tool(name)
         command: str | None = None
         if name == "Bash":
@@ -2545,7 +2577,7 @@ class Summary:
                 self._record_activity(step, "Editing", path)
             elif name == "Read":
                 self._record_activity(step, "Reading", path)
-        self._open[call_id] = (step, command)
+        self._open[call_id] = _OpenCall(step, command, identity)
         if self.skills is not None:
             self.skills.claude_tool(call_id, name, data)
         if self.live is not None:
@@ -2626,13 +2658,16 @@ class Summary:
             if self.live is not None and subtype == "started":
                 self.live.cursor_plan_started(call_id, args)
         if subtype == "started" or first_plan_event:
+            identity = _call_identity(tool_key, args)
+            if not plan_call and not self._new_call(call_id, identity):
+                return
             lower = tool_key.lower()
             if "shell" in lower or "terminal" in lower or "bash" in lower:
                 command = _command_text(args.get("command"))
                 self._tool("shell")
                 self.commands += 1
                 step = self._step(now, "command", "command", "running")
-                self._open[call_id] = (step, command)
+                self._open[call_id] = _OpenCall(step, command, identity)
                 self._command_activity(step, command)
             else:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
@@ -2643,7 +2678,7 @@ class Summary:
                     self._record_activity(step, "Editing", path)
                 elif "read" in lower:
                     self._record_activity(step, "Reading", path)
-                self._open[call_id] = (step, None)
+                self._open[call_id] = _OpenCall(step, None, identity)
         if subtype == "completed":
             result = body.get("result")
             error = False
@@ -2738,7 +2773,7 @@ class Summary:
         if terminal:
             raw_output = _text_of(info.get("output"))
             entry = self._open.get(call_id)
-            is_command = entry is not None and entry[1] is not None
+            is_command = entry is not None and entry.command is not None
             wrapper_error, output = _agy_command_output(raw_output) if is_command else (False, raw_output)
             exit_code = info.get("exit_code")
             if exit_code is None:
@@ -2777,7 +2812,7 @@ class Summary:
                 self._record_activity(step, "Reading", path)
                 if self.skills is not None:
                     self.skills.file_read(call_id, path)
-        self._open[call_id] = (step, command)
+        self._open[call_id] = _OpenCall(step, command, _call_identity(name, params))
 
     # -- Codex: codex exec --json --
 
@@ -2851,6 +2886,7 @@ class Summary:
                 self.skills.command(ident, command)
             step = self._step(now, "command", "command", "running")
             self._command_activity(step, command)
+            operands = item.get("command")
         elif item_type == "file_change":
             self._tool("file_change")
             changes = item.get("changes") if isinstance(item.get("changes"), list) else []
@@ -2858,19 +2894,22 @@ class Summary:
             step = self._step(now, "tool", f"edit {count} file{'' if count == 1 else 's'}", "running")
             path = changes[0].get("path") if len(changes) == 1 and isinstance(changes[0], dict) else None
             self._record_activity(step, "Editing", path)
+            operands = changes
         elif item_type == "mcp_tool_call":
             label = self._tool(f"mcp:{item.get('server')}.{item.get('tool')}")
             step = self._step(now, "tool", label, "running")
+            operands = [item.get("server"), item.get("tool"), item.get("arguments")]
         elif item_type == "web_search":
             step = self._step(now, "tool", self._tool("web_search"), "running")
+            operands = item.get("query")
         elif item_type == "error":
             self._step(now, "error", "error", "error")
             return
         else:
             return  # agent_message, reasoning, todo_list: not steps
-        self._open[ident] = (step, command)
+        self._open[ident] = _OpenCall(step, command, _call_identity(item_type, operands))
 
-    def row(self) -> dict[str, Any]:
+    def row(self, *, now: float | None = None, started_at: float | None = None, finished: bool = False) -> dict[str, Any]:
         tokens_in = _int(self.tokens_in)
         tokens_cached = _int(self.tokens_cached)
         tokens_cache_write = _int(self.tokens_cache_write)
@@ -2893,6 +2932,10 @@ class Summary:
                 activity = activity[:traversal.start()] + "[path]"
             line = "".join(char if char.isprintable() else " " for char in activity)
             activity = _clip(" ".join(line.split()), ACTIVITY_LIMIT) or None
+        last = self.last_event_at if self.last_event_at is not None else started_at
+        quiet = None
+        if now is not None and last is not None and math.isfinite(now - last):
+            quiet = _int(now - last)
         return {
             "events": _int(self.events),
             "turns": _int(self.turns),
@@ -2914,6 +2957,12 @@ class Summary:
             "skill_reads": None if self.skills is None else self.skills.row(),
             **dict.fromkeys(STREAM_COLUMNS),
             "live_activity": activity,
+            "attention": json.dumps({
+                "quiet_seconds": quiet,
+                "stuck": not finished and quiet is not None and quiet >= 90,
+                "looping": self._failure_streak >= 3,
+                "tests_failing": self._tests_failing,
+            }),
             **live,
         }
 
@@ -3126,14 +3175,14 @@ class Session:
 
     def row(self, code: int | None, *, finished: bool) -> dict[str, Any]:
         with self._lock:
-            data = self.summary.row()
+            now = self.clock()
+            data = self.summary.row(now=now, started_at=self.started_at, finished=finished)
             cli_reason = self.summary.cli_reason
         lost = self._slot_hours_lost
         if lost is not None:
             cli_reason = f"wall-clock ({lost:.2f} slot-hours lost)"
         elif self._limit is not None:
             cli_reason = lane_limit.USAGE_LIMIT_REASON
-        now = self.clock()
         data.update(
             {
                 "job_id": self.job_id,

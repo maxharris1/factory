@@ -2,11 +2,12 @@ import builtins
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from lib import dashboard, exposure
+from lib import dashboard, exposure, project_rules, routing_settings
 from lib.dashboard import render_pages
 from lib.factory_md import parse_factory_md
 from lib.role_router import (
@@ -15,7 +16,7 @@ from lib.role_router import (
 )
 from lib.pstack_pin import ROOT
 from lib.wait import OWNING_BOTS
-from tests.test_dashboard import snapshot_for
+from tests.test_dashboard import NOW, seeded, snapshot_for
 from tests.test_dashboard_efficiency import _inner
 from tests.test_dashboard_layout import _run_page, _text, needs_node
 
@@ -246,6 +247,38 @@ def _role(panel: str, role: str) -> str:
 
 def test_the_snapshot_carries_the_shipped_matrix(base: dict) -> None:
     assert base["routing"] == role_matrix()
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_snapshot_shows_saved_plan_order_and_each_repositorys_pick(tmp_path: Path, render: str) -> None:
+    db, log = seeded(tmp_path)
+    plans = [{"harness": "gemini", "model": "gemini-plan", "effort": "low"},
+             {"harness": "codex", "model": "gpt-plan", "effort": "xhigh"},
+             {"harness": "claude", "model": "claude-plan", "effort": "max"}]
+    outcome = routing_settings.change(
+        db, central_routing(), request_id="plan-order", actor="max", approver="max",
+        action="save", expect=None, now=NOW, value={
+            "shares": {"claude": {"build": 100, "difficulty": "any"}, "codex": {"review": 100, "difficulty": "any"}},
+            "pools": {"plan": plans},
+        },
+    )
+    assert outcome.result == "applied", outcome
+    with sqlite3.connect(db) as connection:
+        project_rules.ensure_table(connection)
+        read = project_rules.FactoryRead("acme/widgets", _factory(CODEX_BUILD), None)
+        project_rules.record_reads(connection, [read], NOW)
+
+    snapshot = dashboard.collect_snapshot(db, log, now=NOW, waiters=BOTH_WAITERS)
+    plan = _row(snapshot["routing"], "plan")
+    assert [(c["rank"], c["harness"], c["model"], c["effort"]) for c in plan["candidates"]] == [
+        (i, p["harness"], p["model"], p["effort"]) for i, p in enumerate(plans, 1)]
+    [entry] = plan["repos"]
+    assert (entry["repo"], entry["harness"], entry["model"], entry["effort"], entry["plans_for"]) == (
+        "acme/widgets", "codex", "gpt-plan", "xhigh", list(BUILD_ROLES))
+    assert (entry["effective"]["effort"], entry["effective"]["effort_source"]) == ("xhigh", "saved pool")
+    panel = _role(_panel(tmp_path, snapshot, render), "plan")
+    assert "<td>saved pool</td>" in panel
+    assert "acme/widgets · saved pool" in _text(panel)
 
 
 def test_the_snapshot_carries_the_waiter_values_but_no_argv(tmp_path: Path) -> None:
@@ -605,14 +638,14 @@ def test_server_and_script_draw_the_same_launchers(tmp_path: Path, base: dict, t
 
 
 @pytest.mark.parametrize("render", BOTH)
-def test_panel_says_what_an_inherited_slot_and_an_unrouted_repository_run(tmp_path: Path, base: dict, render: str) -> None:
+def test_panel_says_what_an_inherited_slot_and_unset_values_use(tmp_path: Path, base: dict, render: str) -> None:
     panel = _panel(tmp_path, _with(base, _matrix(tmp_path, INHERITED_BUILD, {"claude-bot": PINNED_WAITER})), render)
     assert _role(panel, "build") == (
         '<td>inherit</td><td><span class="muted">falls back to factory.md builder: its model, else the waiter&#x27;s</span></td>')
     unrouted = re.search(r'<p class="rt-unrouted">(.*?)</p>', panel)
     assert unrouted and _text(unrouted.group(1)) == (
-        "A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
-        "waiter&#x27;s own values: claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
+        "For a model or effort that routing leaves unset, the job uses the corresponding waiter values: "
+        "claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
     assert ("A repository line is a project whose factory.md routing slots, budget or builder change what its job "
             "runs, as the poller last read it.") in panel
     assert "rt-unrouted" not in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
