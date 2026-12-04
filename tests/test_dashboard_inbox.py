@@ -1833,6 +1833,63 @@ def test_a_returned_wait_with_the_same_public_expect_is_passable(tmp_path: Path)
     ]
 
 
+@needs_node
+def test_a_returned_wait_is_passable_when_the_driver_snapshot_is_missed(tmp_path: Path) -> None:
+    from lib import item_owner
+    from tests.test_item_owner import (
+        _connect, _init_db, _pass_request, _seed_ticket, _snapshot, _snapshot_wait_expect,
+    )
+
+    db, _ = _init_db(tmp_path)
+    with _connect(db) as connection:
+        _seed_ticket(connection, "101", state="building", stuck=1, stuck_reason="first stop",
+                     stuck_source_comment_id="internal-1")
+    first = _snapshot(tmp_path, db)
+    expect = _snapshot_wait_expect(tmp_path, db)
+    assert expect == {"state": "building", "why": "stuck", "comment_id": None}
+    first_pass = item_owner.apply_pass(
+        db, _pass_request("first-pass", "101", expect=expect), approver="maxharris1", now=first["generated_at_epoch"])
+    assert first_pass.result == "applied", first_pass
+    _pass_audit(db, "first-pass")
+    with _connect(db) as connection:
+        connection.execute(
+            "UPDATE ticket_state SET stuck_reason = ?, stuck_source_comment_id = ? WHERE ticket_id = '101'",
+            ("second stop", "internal-2"),
+        )
+    returned = _snapshot(tmp_path, db)
+    again = next(row for row in returned["tickets"] if row["ticket_id"] == "101")
+    assert "owner" not in again and again["wait"]["detail"] == "second stop"
+    assert _snapshot_wait_expect(tmp_path, db) == expect
+    assert [row["result"] for row in returned["settings"]["results"] if row["id"] == "first-pass"] == ["applied"]
+    second_pass = item_owner.apply_pass(
+        db, _pass_request("second-pass", "101", expect=expect), approver="maxharris1",
+        now=first["generated_at_epoch"] + 1)
+    assert second_pass.result == "applied", second_pass
+    pick = ["click", {"attr": {"data-key": "maxharris1/factory#101"}}]
+    epoch = first["generated_at_epoch"]
+    out = run_harness(
+        tmp_path / "inbox", INBOX_HARNESS, render_static_assets(first)["app.js"], first, "inbox",
+        ["in-list", "in-card"],
+        [["settle", None], pick, ["settle", None], ["button", LET_DRIVER], ["settle", None],
+         ["poll", _epoch(returned, epoch + 2)], ["settle", None], pick, ["settle", None],
+         ["snap", ["in-card"]], ["force", LET_DRIVER], ["settle", None]],
+        evals=SESSION | {PASS_URL: [
+            {"status": 202, "body": {"id": "first-pass"}}, {"status": 202, "body": {"id": "second-pass"}}]})
+    card = next(step["snap"]["in-card"] for step in out["steps"] if "snap" in step)
+    assert "second stop" in card and "first stop" not in card
+    assert "applied" not in card and PASS_BUTTON in card
+    assert {"force": LET_DRIVER, "disabled": False} in out["steps"]
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [
+        {"url": PASS_URL, "body": {
+            "target": "owner", "op": "pass", "repo": "maxharris1/factory", "ticket_id": "101",
+            "subject": "wait", "expect": expect, "note": ""}},
+        {"url": PASS_URL, "body": {
+            "target": "owner", "op": "pass", "repo": "maxharris1/factory", "ticket_id": "101",
+            "subject": "wait", "expect": expect, "note": ""}},
+    ]
+
+
 REFUSED_CHANGED = 'class="in-pass-out bad" role="status">refused: changed</p>'
 
 
@@ -1904,6 +1961,159 @@ def test_a_queued_pass_shows_its_refusal_when_the_wait_changes_before_apply(tmp_
     posts = [post for post in shown["posts"] if post["url"] == PASS_URL]
     assert [body["expect"]["comment_id"] for body in (item["body"] for item in posts)] == ["123", "124"]
     assert posts[0]["body"]["note"] == note
+
+
+def _publish_audit(db: Path, box) -> None:
+    from lib.settings_apply import AUDIT_NAME
+
+    (db.parent / "settings-audit.jsonl").write_bytes((box.state / AUDIT_NAME).read_bytes())
+
+
+def _question_change_snapshots(tmp_path: Path):
+    import sqlite3
+    from contextlib import closing
+
+    from lib.dashboard import collect_snapshot
+    from tests.test_settings_apply import NOW, Box, _owner_db
+
+    db = _owner_db(tmp_path)
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "UPDATE ticket_state SET paused_question_id = '123' WHERE ticket_id = '42'")
+    opened = collect_snapshot(db, log, now=NOW)
+    ticket, = opened["tickets"]
+    assert ticket["wait"] == {"why": "question", "comment_id": "123", "detail": None}
+    note = "hold the merge"
+    request_id = "request-0001-abcdefghij"
+    pick = ["click", {"attr": {"data-key": "maxharris1/factory#42"}}]
+    asks = {
+        "/api/ask?repo=maxharris1%2Ffactory&id=123": {"status": 200, "body": {
+            "id": "123", "author": "grok-bot", "created_at": "2026-11-30T10:00:00Z",
+            "url": "https://github.com/maxharris1/factory/pull/42#issuecomment-123",
+            "text": "", "truncated": False, "parsed": QUESTION}},
+        "/api/ask?repo=maxharris1%2Ffactory&id=124": {"status": 200, "body": {
+            "id": "124", "author": "grok-bot", "created_at": "2026-11-30T10:05:00Z",
+            "url": "https://github.com/maxharris1/factory/pull/42#issuecomment-124",
+            "text": "", "truncated": False, "parsed": QUESTION}},
+    }
+    script = render_static_assets(opened)["app.js"]
+    captured = run_harness(
+        tmp_path / "capture", INBOX_HARNESS, script, opened, "inbox", ["in-list", "in-card"],
+        [["settle", None], pick, ["settle", None], ["focus", ["data-pass", "note"]], ["type", note],
+         ["button", LET_DRIVER], ["settle", None], ["snap", ["in-card"]]],
+        evals=SESSION | asks | {PASS_URL: {"status": 202, "body": {"id": request_id}}})
+    assert QUEUED_LINE in next(step["snap"]["in-card"] for step in captured["steps"] if "snap" in step)
+    post, = [post for post in captured["posts"] if post["url"] == PASS_URL]
+    box = Box(tmp_path, db=db)
+    payload = dict(post["body"], id=request_id, actor="maxharris1", requested_at="2026-11-17T10:00:00Z")
+    spool = box.spool / f"{request_id}.json"
+    spool.write_text(json.dumps(payload), encoding="utf-8")
+    spool.chmod(0o644)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'building', paused_question_id = NULL "
+            "WHERE ticket_id = '42'")
+    building = collect_snapshot(db, log, now=NOW)
+    gone, = building["tickets"]
+    assert gone.get("wait") is None
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'waiting-max', paused_question_id = '124' "
+            "WHERE ticket_id = '42'")
+    ahead = collect_snapshot(db, log, now=NOW)
+    moved, = ahead["tickets"]
+    assert moved["wait"]["comment_id"] == "124"
+    assert [row for row in ahead["settings"]["results"] if row["id"] == request_id] == []
+    return {
+        "db": db, "log": log, "box": box, "opened": opened, "script": script, "asks": asks,
+        "pick": pick, "note": note, "request_id": request_id, "post": post, "building": building,
+        "ahead": ahead,
+    }
+
+
+@needs_node
+def test_a_queued_pass_shows_its_refusal_when_a_poll_omits_the_wait(tmp_path: Path) -> None:
+    world = _question_change_snapshots(tmp_path)
+    box, db, log = world["box"], world["db"], world["log"]
+    entry, = box.run()
+    assert (entry.result, entry.error) == ("refused", "changed")
+    _publish_audit(db, box)
+    from lib.dashboard import collect_snapshot
+    from tests.test_settings_apply import NOW
+
+    refused = collect_snapshot(db, log, now=NOW)
+    assert [row for row in refused["settings"]["results"] if row["id"] == world["request_id"]][0]["result"] == "refused"
+    opened = world["opened"]
+    epoch = opened["generated_at_epoch"]
+    shown = run_harness(
+        tmp_path / "gap", INBOX_HARNESS, world["script"], opened, "inbox", ["in-list", "in-card"],
+        [["settle", None], world["pick"], ["settle", None], ["focus", ["data-pass", "note"]],
+         ["type", world["note"]], ["button", LET_DRIVER], ["settle", None],
+         ["poll", _epoch(world["building"], epoch + 2)], ["settle", None],
+         ["poll", _epoch(world["ahead"], epoch + 4)], ["settle", None], world["pick"], ["settle", None],
+         ["poll", _epoch(refused, epoch + 6)], ["settle", None], ["snap", ["in-card"]],
+         ["poll", _epoch(refused, epoch + 8)], ["settle", None], ["snap", ["in-card"]]],
+        evals=SESSION | world["asks"] | {PASS_URL: {"status": 202, "body": {"id": world["request_id"]}}})
+    cards = [step["snap"]["in-card"] for step in shown["steps"] if "snap" in step]
+    assert len(cards) == 2
+    assert all(REFUSED_CHANGED in card and PASS_BUTTON in card for card in cards)
+    posts = [post for post in shown["posts"] if post["url"] == PASS_URL]
+    assert len(posts) == 1 and posts[0]["body"]["expect"]["comment_id"] == "123"
+
+
+@needs_node
+def test_a_queued_pass_shows_its_refusal_beside_the_next_pass(tmp_path: Path) -> None:
+    world = _question_change_snapshots(tmp_path)
+    box, db, log = world["box"], world["db"], world["log"]
+    ahead = world["ahead"]
+    moved, = ahead["tickets"]
+    second_id = "request-0002-abcdefghij"
+    second = {
+        "id": second_id, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:01Z",
+        "target": "owner", "op": "pass", "repo": moved["repo"], "ticket_id": moved["ticket_id"],
+        "subject": "wait", "expect": {
+            "state": moved["state"], "why": moved["wait"]["why"], "comment_id": moved["wait"]["comment_id"]},
+        "note": "",
+    }
+    entry, = box.run()
+    assert (entry.result, entry.error) == ("refused", "changed")
+    _publish_audit(db, box)
+    from lib.dashboard import collect_snapshot
+    from tests.test_settings_apply import NOW
+
+    refused = collect_snapshot(db, log, now=NOW)
+    spool = box.spool / f"{second_id}.json"
+    spool.write_text(json.dumps(second), encoding="utf-8")
+    spool.chmod(0o644)
+    applied_entry, = box.run()
+    assert applied_entry.result == "applied", applied_entry
+    _publish_audit(db, box)
+    landed = collect_snapshot(db, log, now=NOW)
+    driver, = landed["tickets"]
+    assert driver["owner"]["who"] == "driver"
+    assert [row["result"] for row in landed["settings"]["results"] if row["id"] == second_id] == ["applied"]
+    opened = world["opened"]
+    epoch = opened["generated_at_epoch"]
+    shown = run_harness(
+        tmp_path / "beside", INBOX_HARNESS, world["script"], opened, "inbox",
+        ["in-owners", "in-list", "in-card", "in-driver"],
+        [["settle", None], world["pick"], ["settle", None], ["focus", ["data-pass", "note"]],
+         ["type", world["note"]], ["button", LET_DRIVER], ["settle", None],
+         ["poll", _epoch(ahead, epoch + 2)], ["settle", None],
+         ["button", LET_DRIVER], ["settle", None],
+         ["poll", _epoch(refused, epoch + 4)], ["settle", None], ["snap", ["in-card"]],
+         ["poll", _epoch(landed, epoch + 6)], ["settle", None], DRIVER_TAB],
+        evals=SESSION | world["asks"] | {PASS_URL: [
+            {"status": 202, "body": {"id": world["request_id"]}},
+            {"status": 202, "body": {"id": second_id}}]})
+    card = next(step["snap"]["in-card"] for step in shown["steps"] if "snap" in step)
+    assert REFUSED_CHANGED in card and QUEUED_LINE in card
+    posts = [post for post in shown["posts"] if post["url"] == PASS_URL]
+    assert [body["expect"]["comment_id"] for body in (item["body"] for item in posts)] == ["123", "124"]
+    driver_row = shown["html"]["in-driver"]
+    assert APPLIED_LINE in driver_row and REFUSED_CHANGED in driver_row and QUEUED not in driver_row
 
 
 @needs_node
