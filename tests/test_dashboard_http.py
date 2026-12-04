@@ -2778,7 +2778,7 @@ def test_the_server_account_rules_match_lib() -> None:
         machines_yml.default_account(harness) for harness in schema.HARNESSES}
 
 
-from lib import role_router, routing_settings  # noqa: E402
+from lib import factory_md, role_router, routing_settings  # noqa: E402
 
 ROUTING_VALUE = {
     "claude": {"difficulty": "hard", "build": 60, "review": 50},
@@ -3004,6 +3004,65 @@ def test_add_model_bad_token(settings_client: Client, spool: Path, model: object
     assert (spool / f"{answer['id']}.json").is_file()
 
 
+@pytest.mark.parametrize("harness", role_router.KNOWN_HARNESSES)
+@pytest.mark.parametrize("model", [
+    "claude-custom", "sonnet", "opus.4", "haiku:3", "fable5", "FABLE-CUSTOM",
+    "gpt4", "codex_custom", "o3", "O12-MINI", "o1.preview", "o1:mini", "o2_custom",
+    "gemini2", "Gemini-custom", "grok-custom", "GROK4",
+    "claudette", "sonneteer", "opusx", "haikux", "fablex", "gptcustom", "codexium",
+    "o3mini", "o", "geminix", "grokking", "custom-gpt", "custom",
+    "OPUS-MT-en", "GPT-J", "gpt-neo-custom",
+])
+def test_http_add_model_family_check_matches_add_model(tmp_path: Path, harness: str, model: str) -> None:
+    db = tmp_path / "orch.db"
+    sqlite3.connect(db).close()
+    try:
+        routing_settings.add_model(db, harness, model)
+    except routing_settings.OverrideRefused as refused:
+        assert refused.reason == "model-family-mismatch"
+        expected = refused.reason
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            assert not routing_settings._has_table(connection, "routing_models")
+    else:
+        expected = None
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            assert connection.execute("SELECT harness, model FROM routing_models").fetchall() == [(harness, model)]
+    if model == "custom":
+        assert expected == ("model-family-mismatch" if harness == "cursor" else None)
+    assert server_module._routing_model_family_fault(harness, model) == expected
+
+
+@pytest.mark.parametrize("harness,model,error", [
+    ("claude", "GPT-custom", "model-family-mismatch"),
+    ("codex", "fable-custom", "model-family-mismatch"),
+    ("gemini", "grok-custom", "model-family-mismatch"),
+    ("cursor", "opaque-model", "model-family-mismatch"),
+    ("claude", "opaque-model", None),
+    ("codex", "opaque-model", None),
+    ("gemini", "opaque-model", None),
+    ("cursor", "FABLE-custom", None),
+    ("cursor", "gpt-custom", None),
+    ("cursor", "gemini-custom", None),
+    ("cursor", "grok-custom", None),
+])
+def test_http_add_model_family_faults(
+    settings_client: Client, spool: Path, harness: str, model: str, error: str | None,
+) -> None:
+    body = {**ADD_MODEL_BODY, "harness": harness, "model": model}
+    status, answer = settings_client.post("/api/settings", body)
+    if error is not None:
+        assert (status, answer) == (400, {"error": error})
+        assert list(spool.iterdir()) == []
+    else:
+        assert status == 202 and set(answer) == {"id"}
+        rid = answer["id"]
+        (path,) = spool.iterdir()
+        assert path.name == f"{rid}.json"
+        envelope = json.loads(path.read_bytes())
+        assert envelope == {**body, "id": rid, "actor": "maxharris1", "requested_at": envelope["requested_at"]}
+        assert settings_apply.REQUESTED_AT.fullmatch(envelope["requested_at"])
+
+
 def test_the_server_routing_rules_match_lib() -> None:
     assert server_module.ROUTING_OPS == routing_settings.ACTIONS + ("add-model",)
     assert server_module.ROUTING_ROLES == routing_settings.ROLES
@@ -3018,6 +3077,15 @@ def test_the_server_routing_rules_match_lib() -> None:
         assert keys | {"id", "actor", "requested_at"} == settings_apply.ROUTING_OP_KEYS[op]
     assert all(server_module.ROUTING_HARNESS.fullmatch(h) for h in role_router.KNOWN_HARNESSES)
     assert len(role_router.KNOWN_HARNESSES) <= server_module.MAX_ROUTING_HARNESSES
+    assert server_module.ROUTING_KNOWN_HARNESSES == role_router.KNOWN_HARNESSES
+    assert [(pattern.pattern, family) for pattern, family in server_module.ROUTING_FAMILY_PATTERNS] == [
+        (pattern.pattern, family) for pattern, family in factory_md._FAMILY_PATTERNS
+    ]
+    assert server_module.ROUTING_OTHER_MODEL_LINES == factory_md._OTHER_MODEL_LINES
+    assert server_module.ROUTING_HARNESS_FAMILIES == {
+        harness: family for harness in role_router.KNOWN_HARNESSES
+        if (family := factory_md.resolved_family(harness, None)[0]) is not None
+    }
     config = role_router.central_routing()
     assert config is not None
     for share in [*range(-2, 103), True, False, None, 50.0, "50"]:
@@ -3107,6 +3175,29 @@ def _assert_live_routing(applier: settings_apply.Applier, expected: dict | None,
     assert (live.settings, live.pools, live.name) == (parsed.settings, parsed.pools, parsed.name)
 
 
+@pytest.mark.parametrize("harness", ["other", "CODEX", None, 7, ["codex"], {"name": "codex"}])
+def test_http_unknown_add_model_harness_is_deferred(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, harness: object,
+) -> None:
+    with contextlib.closing(sqlite3.connect(routing_host.db)) as connection:
+        before = list(connection.iterdump())
+    body = {**ADD_MODEL_BODY, "harness": harness}
+    assert server_module._routing_model_family_fault(harness, body["model"]) is None
+    status, answer = settings_client.post("/api/settings", body)
+    assert status == 202 and set(answer) == {"id"}
+    rid = answer["id"]
+    path = spool / f"{rid}.json"
+    request = settings_apply.parse_request(path.read_bytes(), rid)
+    assert isinstance(request, settings_apply.AddModelRequest)
+    assert (request.harness, request.model) == (harness, body["model"])
+    (entry,) = settings_apply.run_pass(routing_host, settings_apply.LocalSpool(spool), spool.owner())
+    assert (entry.id, entry.target, entry.field, entry.result, entry.error) == (
+        rid, "routing", "add-model", "refused", "unknown-harness")
+    with contextlib.closing(sqlite3.connect(routing_host.db)) as connection:
+        assert list(connection.iterdump()) == before
+    _assert_live_routing(routing_host, None, None)
+
+
 @pytest.mark.parametrize("siblings", [
     {"pools": ROUTING_POOLS, "name": "Night shift"},
     {"pools": ROUTING_POOLS},
@@ -3135,6 +3226,11 @@ def test_a_pools_post_round_trips_through_apply(
     ({"pools": {"plan": [_routing_candidate(model="gpt custom")]}}, "bad-model"),
     ({"pools": {"plan": [_routing_candidate(model="m" * 129)]}}, "bad-model"),
     ({"pools": {"plan": [_routing_candidate(model="")]}}, "bad-model"),
+    ({"pools": {"plan": [_routing_candidate(model="claude-custom")]}}, "model-family-mismatch"),
+    ({"pools": {"plan": [_routing_candidate(harness="cursor", model="opaque-model")]}}, "model-family-mismatch"),
+    ({"pools": {"plan": [_routing_candidate(model="claude-custom", effort=[])]}}, "model-family-mismatch"),
+    ({"pools": {"plan": [_routing_candidate(), _routing_candidate(model="claude-custom")]}},
+     "model-family-mismatch"),
     ({"pools": {"plan": [_routing_candidate(effort=[])]}}, "bad-effort"),
     ({"pools": {"plan": [_routing_candidate(effort="very high")]}}, "bad-effort"),
     ({"pools": {"plan": [_routing_candidate(), _routing_candidate(model="gpt-other")]}},
@@ -3169,6 +3265,10 @@ def test_http_non_string_pool_harness_is_bad_shape(settings_client: Client, spoo
     {"name": ""},
     {"name": "é" * 120},
     {"pools": {"plan": [_routing_candidate()], "qa": [_routing_candidate()]}},
+    {"pools": {"plan": [
+        _routing_candidate(model="opaque-model"),
+        _routing_candidate(harness="cursor", model="grok-custom"),
+    ]}},
 ])
 def test_http_valid_routing_siblings(
     settings_client: Client, spool: Path, siblings: dict,
@@ -3179,16 +3279,13 @@ def test_http_valid_routing_siblings(
     _queued_routing(settings_client, spool, 3, ROUTING_VALUE, **siblings)
 
 
-@pytest.mark.parametrize("candidate,reason", [
-    (_routing_candidate(harness="other"), "unknown-harness"),
-    (_routing_candidate(model="claude-custom"), "model-family-mismatch"),
-])
 def test_http_routing_catalog_checks_are_deferred(
-    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, candidate: dict, reason: str,
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier,
 ) -> None:
-    rid, _ = _queued_routing(settings_client, spool, None, ROUTING_VALUE, pools={"plan": [candidate]})
-    _apply_routing_spool(routing_host, spool, rid, error=reason)
-    assert _routing_audit_rows(routing_host) == [(rid, "refused", reason, "refused")]
+    rid, _ = _queued_routing(settings_client, spool, None, ROUTING_VALUE,
+                             pools={"plan": [_routing_candidate(harness="other")]})
+    _apply_routing_spool(routing_host, spool, rid, error="unknown-harness")
+    assert _routing_audit_rows(routing_host) == [(rid, "refused", "unknown-harness", "refused")]
     _assert_live_routing(routing_host, None, None)
 
 

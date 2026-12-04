@@ -103,8 +103,10 @@ expect, value for a save, plus optional pools and name on save}) keeps a
 bare share map as value. The server checks for body-local faults, verifies
 expect against routing_editor.version in status.json. An add-model
 request ({target: "routing", op: "add-model", harness, model}) checks the
-model token without comparing a version. Both request shapes have the
-MAX_REQUEST_BYTES limit. The orch host judges routing policy and audits.
+model token and known harness/model family compatibility without comparing
+a version. Saves also check family compatibility for pool candidates.
+Both request shapes have the MAX_REQUEST_BYTES limit. The orch host judges
+routing policy and audits.
 A body with target "intake" ({target, expect, value}, both booleans) pauses
 or resumes the feeder's intake when expect is still intake.paused in
 status.json. A body with target "restart" ({target, device,
@@ -1853,6 +1855,16 @@ ROUTING_POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
 ROUTING_EFFORTS = ("max", "xhigh", "high", "medium", "low")
 ROUTING_MODEL_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 ROUTING_HARNESS = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+ROUTING_KNOWN_HARNESSES = ("claude", "codex", "cursor", "gemini")
+ROUTING_FAMILY_PATTERNS = (
+    (re.compile(r"^(?:claude|sonnet|opus|haiku|fable)(?=$|[-._:0-9])"), "anthropic"),
+    (re.compile(r"^(?:gpt|codex)(?=$|[-._:0-9])"), "openai"),
+    (re.compile(r"^o[0-9]+(?=$|[-._:])"), "openai"),
+    (re.compile(r"^gemini(?=$|[-._:0-9])"), "google"),
+    (re.compile(r"^grok(?=$|[-._:0-9])"), "xai"),
+)
+ROUTING_OTHER_MODEL_LINES = ("opus-mt", "gpt-j", "gpt-neo")
+ROUTING_HARNESS_FAMILIES = {"claude": "anthropic", "codex": "openai", "gemini": "google"}
 RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|waiter:[a-z0-9-]{1,39}")
 MAX_ROUTING_HARNESSES = 8
 
@@ -1877,6 +1889,19 @@ def _is_routing_shape(value: object) -> bool:
     return (isinstance(value, dict) and len(value) <= MAX_ROUTING_HARNESSES
             and all(isinstance(name, str) and ROUTING_HARNESS.fullmatch(name)
                     and _is_routing_block(block) for name, block in value.items()))
+
+
+def _routing_model_family_fault(harness: object, model: str) -> str | None:
+    if not isinstance(harness, str) or harness not in ROUTING_KNOWN_HARNESSES:
+        return None
+    lowered = model.lower()
+    hint = None
+    if not lowered.startswith(ROUTING_OTHER_MODEL_LINES):
+        hint = next((family for pattern, family in ROUTING_FAMILY_PATTERNS if pattern.match(lowered)), None)
+    family = ROUTING_HARNESS_FAMILIES.get(harness, hint)
+    if family is None or (hint is not None and family != hint):
+        return "model-family-mismatch"
+    return None
 
 
 def _routing_mix_fault(payload: dict) -> str | None:
@@ -1904,6 +1929,8 @@ def _routing_mix_fault(payload: dict) -> str | None:
                 return "bad-shape"
             if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
                 return "bad-model"
+            if (fault := _routing_model_family_fault(harness, model)) is not None:
+                return fault
             if not isinstance(effort, str) or effort not in ROUTING_EFFORTS:
                 return "bad-effort"
             if harness in seen:
@@ -3618,6 +3645,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             model = payload["model"]
             if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
                 raise ApiError(400, "bad-model")
+            if (fault := _routing_model_family_fault(payload["harness"], model)) is not None:
+                raise ApiError(400, fault)
         else:
             expect = payload["expect"]
             if not _is_routing_version(expect) or (
