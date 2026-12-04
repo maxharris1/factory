@@ -604,3 +604,51 @@ def test_the_story_shows_real_snapshot_data_only(tmp_path: Path, kind: str) -> N
     assert not re.search(r"\[[^\]]*\]", text), re.search(r"\[[^\]]*\]", text)
     assert not re.search(r"\bNEW\b", text)
     assert [sample for sample in TICKET_SAMPLES if sample in text] == []
+
+
+def test_stop_snapshot_identifies_live_jobs_and_publishes_slot_release(tmp_path: Path) -> None:
+    import json
+
+    from lib.dashboard import collect_snapshot, redact, snapshot_text
+    from lib.device_pool import DevicePool
+    from tests.test_dashboard import NOW, add_job, add_ticket, make_db
+    from tests.test_remote_start import config_of, machines_file
+
+    db, log = tmp_path / "orch.db", tmp_path / "poller.log"
+    log.touch()
+    queue = make_db(db)
+    running = "abcd1234ef567890abcd1234ef567891"
+    queued = "abcd1234ef567890abcd1234ef567892"
+    scripted = "abcd1234ef567890abcd1234ef567893"
+    with queue.connect() as connection:
+        add_ticket(connection, "maxharris1/cleffy", "12")
+        add_job(connection, running)
+    pool = DevicePool(queue, config_of(machines_file(tmp_path)))
+    claimed = pool.claim("claude")
+    assert claimed is not None and claimed[0].id == running
+    with queue.connect() as connection:
+        add_job(connection, queued, ticket_id="13")
+        add_job(connection, scripted, action="qa", ticket_id="14")
+        add_job(connection, "legacy-job", ticket_id="15")
+
+    def status_text() -> str:
+        return snapshot_text(collect_snapshot(db, log, now=NOW), "status.json")
+
+    serialized = status_text()
+    status = json.loads(serialized)
+    for key, ticket, job_id, stoppable in [
+        ("running", "12", running, True), ("queued", "13", queued, True), ("queued", "14", scripted, False)
+    ]:
+        row = next(item for item in status[key] if item["ticket_id"] == ticket)
+        assert row["job"] == job_id[:8]
+        assert redact(job_id) != job_id and job_id not in serialized
+        assert row["job_parts"] == [job_id[:16], job_id[16:]]
+        assert all(redact(part) == part for part in row["job_parts"])
+        assert row["stoppable"] is stoppable
+    legacy = next(item for item in status["queued"] if item["ticket_id"] == "15")
+    assert legacy["job_parts"] is None and legacy["stoppable"] is False
+    assert status["tickets"][0]["job_stopping"] is False
+    assert queue.stop(running, actor="max").outcome == "stopped"
+    assert json.loads(status_text())["tickets"][0]["job_stopping"] is True
+    assert pool.release(running, owner="claude")
+    assert json.loads(status_text())["tickets"][0]["job_stopping"] is False

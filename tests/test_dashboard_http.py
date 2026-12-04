@@ -4760,3 +4760,69 @@ def test_script_drift_status_and_machine_warning_clear_on_the_next_build(
         check({"status": "unknown"})
         script.write_bytes(b"installed")
         check({"status": "matched"})
+
+
+JOB_HIGH = "abcd1234ef567890"
+RUNNING_JOB = JOB_HIGH + "a1" * 8
+QUEUED_JOB = JOB_HIGH + "b2" * 8
+SCRIPTED_JOB = JOB_HIGH + "c3" * 8
+STOP_JOB = {"target": "job", "op": "stop", "job_id": RUNNING_JOB}
+
+
+@pytest.fixture
+def stop_site(actions_site: Path) -> Path:
+    status = {
+        **SNAPSHOT,
+        "running": [{"job": JOB_HIGH[:8], "job_parts": [JOB_HIGH, RUNNING_JOB[16:]], "stoppable": True}],
+        "queued": [
+            {"job": JOB_HIGH[:8], "job_parts": [JOB_HIGH, QUEUED_JOB[16:]], "stoppable": True},
+            {"job": JOB_HIGH[:8], "job_parts": [JOB_HIGH, SCRIPTED_JOB[16:]], "stoppable": False},
+        ],
+    }
+    path = actions_site / "status.json"
+    path.write_text(json.dumps(status), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("job_id", [RUNNING_JOB, QUEUED_JOB])
+def test_job_stop_spools_the_exact_live_job(settings_client, stop_site, spool, job_id):
+    status, body = settings_client.post("/api/settings", {**STOP_JOB, "job_id": job_id})
+    assert status == 202
+    (request_file,) = spool.iterdir()
+    assert body == {"id": request_file.stem}
+    parsed = settings_apply.parse_request(request_file.read_bytes(), request_file.stem)
+    assert isinstance(parsed, settings_apply.JobStopRequest)
+    assert (parsed.id, parsed.actor, parsed.job_id) == (request_file.stem, "maxharris1", job_id)
+
+
+def test_job_stop_refuses_the_finished_job_sharing_a_live_prefix(settings_client, stop_site, spool):
+    status = json.loads(stop_site.read_text())
+    status["running"].clear()
+    stop_site.write_text(json.dumps(status), encoding="utf-8")
+    assert settings_client.post("/api/settings", STOP_JOB) == (409, {"error": "too-late"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("payload,code,error", [
+    ({**STOP_JOB, "job_id": SCRIPTED_JOB}, 409, "not-stoppable"),
+    ({**STOP_JOB, "job_id": "ef" * 8 + RUNNING_JOB[16:]}, 409, "too-late"),
+    ({**STOP_JOB, "actor": "someone-else"}, 400, "bad-keys"),
+    ({"op": "stop", "target": "job"}, 400, "bad-keys"),
+    ({**STOP_JOB, "op": "cancel"}, 400, "bad-op"),
+    ({**STOP_JOB, "job_id": JOB_HIGH[:8]}, 400, "bad-job-id"),
+    ({**STOP_JOB, "job_id": RUNNING_JOB.upper()}, 400, "bad-job-id"),
+    ({**STOP_JOB, "job_id": None}, 400, "bad-job-id"),
+])
+def test_job_stop_refusals_write_nothing(settings_client, stop_site, spool, payload, code, error):
+    assert settings_client.post("/api/settings", payload) == (code, {"error": error})
+    assert list(spool.iterdir()) == []
+
+
+def test_job_stop_requires_approver_session_and_csrf(settings_client, stop_site, spool):
+    assert settings_client.post("/api/settings", STOP_JOB, **{"X-Factory-CSRF": "wrong"}) == (
+        403, {"error": "csrf"})
+    settings_client.cookies.clear()
+    assert settings_client.post("/api/settings", STOP_JOB) == (401, {"error": "no-session"})
+    _forge(settings_client, "someone-else")
+    assert settings_client.post("/api/settings", STOP_JOB) == (403, {"error": "not-approver"})
+    assert list(spool.iterdir()) == []

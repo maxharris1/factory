@@ -107,6 +107,8 @@ intake.paused in status.json. A body with target "restart" ({target, device,
 component}) asks the orch host to restart one service on a device shown in
 status.json, and one with target "update-code" ({target, device}) to bring
 that device's checkout up to date; the orch host judges reach and ownership.
+A job request ({target: "job", op: "stop", job_id}) stops the matching
+live harness job through the settings applier.
 An owner request passes a wait or flag to the driver or takes a batch back
 after checking each item's owner and expectation in status.json.
 Setting the spool without actions is a configuration error, and without it
@@ -3392,6 +3394,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         require_approver(actions, session)
         if payload.get("target") == "account":
             return self._account_settings(session, payload)
+        if payload.get("target") == "job":
+            return self._job_settings(session, payload)
         if payload.get("target") == "owner":
             return self._owner_settings(session, payload)
         if payload.get("target") == "routing":
@@ -3462,6 +3466,32 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
+        return 202, {"id": request["id"]}, []
+
+    def _job_settings(self, session: Session, payload: dict):
+        if set(payload) != {"target", "op", "job_id"}:
+            raise ApiError(400, "bad-keys")
+        if payload["op"] != "stop":
+            raise ApiError(400, "bad-op")
+        job_id = payload["job_id"]
+        if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise ApiError(400, "bad-job-id")
+        assert isinstance(self.server, SnapshotServer)
+        status = read_status(self.server.source)
+        parts = [job_id[:16], job_id[16:]]
+        row = next((row for state in ("running", "queued") for row in _listed(status, state)
+                    if isinstance(row, dict) and row.get("job_parts") == parts), None)
+        if row is None:
+            raise ApiError(409, "too-late")
+        if row.get("stoppable") is not True:
+            raise ApiError(409, "not-stoppable")
+        request = {
+            **payload,
+            "id": secrets.token_urlsafe(16),
+            "actor": session.login,
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.server.spool.submit(request, applied_ids(status))
         return 202, {"id": request["id"]}, []
 
     def _owner_settings(self, session: Session, payload: dict):
