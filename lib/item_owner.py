@@ -27,6 +27,7 @@ FAULT_DEVICE = re.compile(
 WAIT_SUBJECT = "wait"
 FLAG_PREFIX = "flag:"
 NOTE_LIMIT = 500
+TAKE_ITEMS = 40
 PASS_DEDUPE_PREFIX = "owner-pass:"
 WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 _OTHER_ACTOR = "(other)"

@@ -3758,6 +3758,15 @@ def test_owner_settings_constants_match_applier():
     assert server_module.MAX_REQUEST_BYTES == settings_apply.MAX_REQUEST_BYTES == 16384
 
 
+def test_the_widest_take_chunk_fits_one_spool_request():
+    items = [{"repo": "r" * 39 + "/" + "r" * 100, "ticket_id": f"{n:064d}", "subject": "flag:" + "f" * 64,
+              "expect": None} for n in range(item_owner.TAKE_ITEMS)]
+    request = {"target": "owner", "op": "take", "items": items, "note": "n" * 500,
+               "id": "i" * 22, "actor": "a" * 39, "requested_at": "2026-12-04T21:00:00Z"}
+    assert len(server_module.spool_bytes(request)) <= settings_apply.MAX_REQUEST_BYTES
+    settings_apply.parse_request(server_module.spool_bytes(request), request["id"])
+
+
 INTAKE_BYTES = {
     True: (
         b'{"actor": "maxharris1", "expect": false, "id": "recordedIntakeId0000000", '
