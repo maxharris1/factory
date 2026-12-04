@@ -166,6 +166,7 @@ ROUTING_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "expect
 ROUTING_OP_KEYS: Mapping[routing_settings.Action, frozenset[str]] = MappingProxyType(
     {op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS}
 )
+_ROUTING_MIX_KEYS = ("pools", "name")
 INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
 JOB_STOP_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "job_id"})
 PREPARE_PROG = "orch accounts prepare"
@@ -205,6 +206,7 @@ class RoutingRequest:
     op: routing_settings.Action
     expect: object
     value: object = None
+    mix: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -263,7 +265,9 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
     keys = frozenset(data)
     op = data.get("op")
     if isinstance(op, str) and op in ROUTING_OP_KEYS:
-        if keys != ROUTING_OP_KEYS[op]:
+        allowed = ROUTING_OP_KEYS[op]
+        optional = allowed | set(_ROUTING_MIX_KEYS) if op == "save" else allowed
+        if not allowed <= keys <= optional:
             raise BadRequest("bad-keys")
     elif keys not in ROUTING_OP_KEYS.values():
         raise BadRequest("bad-keys")
@@ -277,6 +281,7 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
         op=op,
         expect=data["expect"],
         value=data.get("value"),
+        mix=MappingProxyType({key: data[key] for key in _ROUTING_MIX_KEYS if key in data}),
     )
 
 
@@ -1012,7 +1017,11 @@ class Applier:
                     approver=self.approver,
                     action=request.op,
                     expect=request.expect,
-                    value=request.value,
+                    value=(
+                        {"shares": request.value, **request.mix}
+                        if request.mix
+                        else request.value
+                    ),
                     now=now,
                 )
         except sqlite3.Error:

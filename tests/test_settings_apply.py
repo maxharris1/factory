@@ -1306,12 +1306,17 @@ def test_routing_refuses_invalid_override_and_keeps_live_table(
     [
         ({"op": "save", "expect": None, "value": ROUTING_SPLIT, "extra": 1}, "bad-keys"),
         ({"op": "reset", "expect": None, "value": ROUTING_SPLIT}, "bad-keys"),
+        ({"op": "reset", "expect": None, "pools": {}}, "bad-keys"),
+        ({"op": "reset", "expect": None, "name": "Night shift"}, "bad-keys"),
         ({"op": "save", "value": ROUTING_SPLIT, "omit": ("expect",)}, "bad-keys"),
         ({"op": "save", "expect": None}, "bad-keys"),
         ({"op": "delete", "expect": None}, "bad-op"),
         ({"op": "delete", "expect": None, "value": ROUTING_SPLIT}, "bad-op"),
     ],
-    ids=["extra-key", "reset-with-value", "save-without-expect", "save-without-value", "bad-op-6", "bad-op-7"],
+    ids=[
+        "extra-key", "reset-with-value", "reset-with-pools", "reset-with-name",
+        "save-without-expect", "save-without-value", "bad-op-6", "bad-op-7",
+    ],
 )
 def test_routing_refuses_wrong_key_sets_and_unknown_ops(
     tmp_path: Path, kwargs: dict, error: str
@@ -1333,6 +1338,156 @@ def test_routing_refuses_wrong_key_sets_and_unknown_ops(
         }
     ]
     assert _routing_audit(db) == []
+
+
+def _pool_candidate(harness: str, model: str, effort: str = "high") -> dict[str, str]:
+    return {"harness": harness, "model": model, "effort": effort}
+
+
+_POOL_MARK = "MARKER-7f3a"
+_NIGHT_POOL = {"plan": [_pool_candidate("codex", "gpt-custom")]}
+_DAY_POOL = {"qa": [_pool_candidate("claude", "claude-custom", "low")]}
+_ROUTING_SHARES = json.loads(CANONICAL_ROUTING_SPLIT)
+_OTHER_SHARES = {
+    "claude": {"build": 100, "difficulty": "any", "review": 0},
+    "codex": {"build": 0, "difficulty": "any", "review": 100},
+}
+
+
+def test_a_pools_save_stores_only_the_keys_that_were_sent(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("save", expect=None, value=ROUTING_SPLIT, pools=_NIGHT_POOL, name="Night shift")
+    box.routing("save", expect=1, value=ROUTING_SPLIT, pools=_DAY_POOL)
+    box.routing("save", expect=2, value=ROUTING_SPLIT, name="Day shift")
+
+    entries = box.run()
+
+    assert [entry.result for entry in entries] == ["applied", "applied", "applied"]
+    stored = [json.loads(row[8]) for row in _routing_audit(db)]
+    assert stored == [
+        {"name": "Night shift", "pools": _NIGHT_POOL, "shares": _ROUTING_SHARES},
+        {"pools": _DAY_POOL, "shares": _ROUTING_SHARES},
+        {"name": "Day shift", "pools": {}, "shares": _ROUTING_SHARES},
+    ]
+    assert [(line["previous"], line["new"], line["error"]) for line in box.audit()] == [
+        ("defaults", "v1", None),
+        ("v1", "v2", None),
+        ("v2", "v3", None),
+    ]
+
+
+def test_a_later_share_only_save_keeps_stored_pools_and_name(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.routing("save", expect=None, value=ROUTING_SPLIT, pools=_NIGHT_POOL, name="Night shift")
+    rid = box.routing("save", expect=1, value=OTHER_ROUTING)
+    body = json.loads((box.spool / f"{rid}.json").read_text(encoding="utf-8"))
+    assert set(body) == {"id", "actor", "requested_at", "target", "op", "expect", "value"}
+
+    entries = box.run()
+
+    assert [entry.result for entry in entries] == ["applied", "applied"]
+    assert json.loads(_routing_audit(db)[1][8]) == {
+        "name": "Night shift",
+        "pools": _NIGHT_POOL,
+        "shares": _OTHER_SHARES,
+    }
+    assert [(line["previous"], line["new"]) for line in box.audit()] == [
+        ("defaults", "v1"),
+        ("v1", "v2"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reason", "kwargs"),
+    [
+        ("bad-shape", {"value": ROUTING_SPLIT, "pools": "not-a-map", "name": _POOL_MARK}),
+        ("unknown-role", {
+            "value": ROUTING_SPLIT,
+            "pools": {_POOL_MARK: [_pool_candidate("codex", "gpt-custom")]},
+            "name": _POOL_MARK,
+        }),
+        ("empty-pool", {"value": ROUTING_SPLIT, "pools": {"plan": []}, "name": _POOL_MARK}),
+        ("duplicate-harness", {
+            "value": ROUTING_SPLIT,
+            "pools": {"plan": [
+                _pool_candidate("codex", "gpt-custom"),
+                _pool_candidate("codex", f"gpt-{_POOL_MARK}"),
+            ]},
+            "name": _POOL_MARK,
+        }),
+        ("bad-effort", {
+            "value": ROUTING_SPLIT,
+            "pools": {"plan": [_pool_candidate("codex", "gpt-custom", _POOL_MARK)]},
+            "name": _POOL_MARK,
+        }),
+        ("bad-model", {
+            "value": ROUTING_SPLIT,
+            "pools": {"plan": [_pool_candidate("codex", f"bad/{_POOL_MARK}")]},
+            "name": _POOL_MARK,
+        }),
+        ("bad-name", {
+            "value": ROUTING_SPLIT,
+            "pools": {"plan": [_pool_candidate("codex", f"gpt-{_POOL_MARK}")]},
+            "name": None,
+        }),
+        ("model-family-mismatch", {
+            "value": ROUTING_SPLIT,
+            "pools": {"plan": [_pool_candidate("codex", f"claude-{_POOL_MARK}")]},
+            "name": _POOL_MARK,
+        }),
+        ("unknown-harness", {
+            "value": {**ROUTING_SPLIT, "grok": {"difficulty": "any", "build": 0}},
+            "name": _POOL_MARK,
+        }),
+        ("build-total", {
+            "value": {**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}},
+            "name": _POOL_MARK,
+        }),
+        ("review-total", {
+            "value": {**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 50, "review": 40}},
+            "name": _POOL_MARK,
+        }),
+        ("no-cross-family-reviewer", {
+            "value": {
+                "claude": {"difficulty": "any", "build": 100},
+                "cursor": {"difficulty": "any", "review": 100},
+            },
+            "pools": {"review": [_pool_candidate("cursor", f"claude-{_POOL_MARK}")]},
+        }),
+    ],
+    ids=[
+        "bad-shape", "unknown-role", "empty-pool", "duplicate-harness", "bad-effort",
+        "bad-model", "bad-name", "model-family-mismatch", "unknown-harness",
+        "build-total", "review-total", "no-cross-family-reviewer",
+    ],
+)
+def test_apply_refuses_pool_and_catalog_faults_without_copying_request_text(
+    tmp_path: Path, reason: str, kwargs: dict
+) -> None:
+    box, db = _routing_box_v1(tmp_path)
+    config = role_router.central_routing()
+    assert config is not None
+    expected_live = routing_settings.parse_override(ROUTING_SPLIT, config).table(version=1)
+    rid = box.routing("save", expect=1, **kwargs)
+
+    (entry,) = box.run()
+
+    assert _routing_live(db) == expected_live
+    assert _routing_audit(db)[1] == (
+        2, NOW, "maxharris1", "save", rid, "refused", reason, CANONICAL_ROUTING_SPLIT, "refused"
+    )
+    assert box.audit()[1] == {
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": "save",
+        "previous": "v1", "new": "v1", "result": "refused", "error": reason,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "routing", "account": None,
+    }
+    assert entry.result == "refused" and entry.error == reason
+    assert _POOL_MARK not in (box.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
+    assert _POOL_MARK not in repr(_routing_audit(db)[1])
 
 
 def test_routing_never_leaks_a_token_into_either_audit_log(tmp_path: Path) -> None:
@@ -1789,6 +1944,43 @@ def test_routing_spool_size_boundary_through_cli(tmp_path: Path, capsys, monkeyp
         assert _routing_live(db) == role_router.defaults_table(config)
         with closing(sqlite3.connect(db)) as connection:
             assert routing_settings.live_override(connection) is None
+
+
+def test_a_pools_spool_between_4096_and_16384_applies(tmp_path: Path, capsys) -> None:
+    box = Box(tmp_path)
+    db = Db(box.state / "orch.db").path
+    roles = ("build", "review", "plan", "orchestrate", "qa")
+    harnesses = ("claude", "codex", "gemini", "cursor")
+
+    def model(harness: str) -> str:
+        return ("gpt-" + "x" * 122) if harness == "cursor" else ("m" + "x" * 125)
+
+    pools = {
+        role: [
+            {"harness": harness, "model": model(harness), "effort": "high"}
+            for harness in harnesses
+        ]
+        for role in roles
+    }
+    rid = box.routing(
+        "save", expect=None, value=ROUTING_SPLIT, pools=pools, name="n" * 120,
+    )
+    raw = (box.spool / f"{rid}.json").read_bytes()
+    assert 4096 < len(raw) <= 16384
+
+    code = settings_apply.main(
+        ["apply", "--state", str(box.state), "--orch", str(_orch_yml(tmp_path, box.spool))],
+        environ={"HOME": str(tmp_path)}, clock=lambda: NOW,
+    )
+
+    assert code == 0, capsys.readouterr().err
+    row = _routing_audit(db)[0]
+    assert (row[3], row[4], row[5], row[6]) == ("save", rid, "applied", None)
+    stored = json.loads(row[8])
+    assert stored["name"] == "n" * 120
+    assert stored["shares"] == _ROUTING_SHARES
+    assert set(stored["pools"]) == set(roles)
+    assert all(len(candidates) == 4 for candidates in stored["pools"].values())
 
 
 def _routing_live_row(db: Path) -> tuple | None:
