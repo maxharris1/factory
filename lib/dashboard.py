@@ -1537,7 +1537,7 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
     passed = total = 0
     for lane in newest.values():
         asked = [item for item in _list(_json(lane["scenarios"])) if isinstance(item, str)]
-        result = _json(lane["result"])
+        result = _json(lane["result"]) if lane["state"] == "reported" else None
         verified = {
             qa_id(item["id"]) for item in _list(result.get("scenarios") if isinstance(result, dict) else None)
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("result") == "verified"
@@ -1564,7 +1564,7 @@ def _qa(
     for key in sorted(heads):
         for row in sorted(heads[key], key=lambda row: (row["arm"] != "primary", row["rowid"])):
             found = connection.execute(
-                "SELECT slice, kind, attempt, scenarios, result FROM qa_lanes "
+                "SELECT slice, kind, attempt, scenarios, state, result FROM qa_lanes "
                 "WHERE run_id = ? AND kind != 'base-check'", (row["run_id"],)
             ).fetchall() if lanes else []
             state = _enum(row["state"], QA_RUN_STATES)
