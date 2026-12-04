@@ -13,9 +13,9 @@ import json
 from pathlib import Path
 
 from lib.dashboard_flow import flowmap_layout
-from lib.dashboard_pages import (
-    activity, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
-    routing_editor, settings, shell, story, system, ticket_detail, tickets, usage_chip,
+from lib.dashboard_pages import (  # noqa: F401
+    activity, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, qa_evidence,
+    routing, routing_editor, settings, shell, story, system, ticket_detail, tickets, usage_chip,
 )
 from lib.dashboard_pages.activity import (  # noqa: F401
     _ATTENTION, _HEALTH_LINK, _VERDICT, _attention, _health_link, _relay, relay_threads,

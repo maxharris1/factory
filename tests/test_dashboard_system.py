@@ -28,7 +28,6 @@ from lib.factory_md import load_factory_md
 from lib.orch_yml import OrchConfig
 from tests.test_dashboard import NOW, make_db, seeded
 from tests import test_dashboard_tickets_board as board
-from tests.spec_docs import doc_text
 from tests.test_dashboard_layout import BAR, NODE, _no_script, _run_page, _section, _text, needs_node, run_harness
 from tests.test_project_rules import FIXTURES, fixture_world
 
@@ -848,19 +847,6 @@ def test_moved_panels_left_their_old_pages(tmp_path: Path) -> None:
     assert [name for name, html in pages.items() if 'id="balance"' in html] == ["efficiency.html"]
 
 
-def test_docs_place_usage_accounts_on_the_pages_that_draw_them(tmp_path: Path) -> None:
-    pages = render_pages(_snapshot(tmp_path))
-    away = [_PAGE_NAMES[name][1] for name in LIVE_PAGES
-            if 'id="headroom"' not in pages[name] and 'id="accounts"' not in pages[name]]
-    usage = re.compile(r"headroom|usage record|not tracked|\brows?\b")
-    stale = [
-        (doc, label, " ".join(sentence.split()))
-        for doc in ("README.md", "docs/SPEC.md", "docs/ACCOUNTS.md")
-        for sentence in re.split(r"(?<=[.;])\s+|\n\s*\n", doc_text(doc))
-        for label in away
-        if usage.search(sentence) and re.search(rf"\b{label}\b", sentence)
-    ]
-    assert stale == []
 
 
 

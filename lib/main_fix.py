@@ -21,7 +21,7 @@ LOGGED_JOBS = 3
 LINE_CHARS = 300
 CHECKS_CHARS = 2_000
 TESTS_CHARS = 3_000
-_FENCE_LINE = re.compile(r"^(\s*)(?=```|~~~)")
+_FENCE_LINE = re.compile(r"^( {0,3})(?=```|~~~)")
 
 
 @dataclass(frozen=True)

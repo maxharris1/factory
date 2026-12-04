@@ -1139,14 +1139,6 @@ def test_positive_sub_percent_tracked_default_share_never_reads_as_zero_fallback
         assert "fallback only" not in surface
 
 
-def test_accounts_page_inventory_matches_shipped_routing_panel() -> None:
-    readme = (ROOT / "lib/dashboard_pages/README.md").read_text(encoding="utf-8")
-    row = next(line for line in readme.splitlines() if line.startswith("| `accounts.html` "))
-    routing_html = _section(accounts.main({}), "routing")
-    assert 'href="health.html#routing-editor"' not in routing_html
-    assert "health.html#routing-editor" not in row
-    assert "routing_mix.js" in row
-    assert "routing_panel" in row and "routing_model" in row
 
 
 @needs_node

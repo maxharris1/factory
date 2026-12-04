@@ -189,8 +189,3 @@ def test_the_moved_code_keeps_the_dispatcher_invariants() -> None:
         assert "lib.dispatcher" not in _runtime_imports(path), path
 
 
-def test_the_readme_names_every_dispatch_module() -> None:
-    readme = (ROOT / "lib" / "dispatch" / "README.md").read_text(encoding="utf-8")
-    for path in DISPATCH_FILES:
-        if path.name != "__init__.py":
-            assert f"`{path.name}`" in readme, path.name

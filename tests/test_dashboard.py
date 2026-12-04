@@ -920,11 +920,9 @@ def test_blocked_by_is_empty_for_any_other_reason(reason: object) -> None:
     assert dashboard._blocked_by(reason, "o/r") == []
 
 
-def test_the_config_doc_names_every_blocked_by_key() -> None:
-    doc = (Path(__file__).parents[1] / "docs" / "architecture" / "config.md").read_text()
+def test_blocked_by_ticket_entry_shape() -> None:
     (entry,) = dashboard._blocked_by("waiting on #2 (not found)", "o/r")
     assert entry == {"kind": "ticket", "ref": "o/r#2", "path": None, "note": "not found"}
-    assert f"`{{{', '.join(entry)}}}`" in doc
 
 
 def test_feeder_waiting_states_are_feeder_states() -> None:

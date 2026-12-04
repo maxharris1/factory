@@ -49,7 +49,7 @@ A factory job does not run `setup-pstack`. Its model lines come from the brief, 
 
 ## Cursor-only features (local CLI vs cloud)
 
-A local `cursor-bot` job runs in `cursor-agent -p` on a fleet host (`pc` or `box`), not in Cursor Automations or the `cursor-cloud` QA runner (`docs/SPEC.md`). When a pstack step calls for an IDE-only or cloud-automation feature, put one line in your reply, `Skipped in Cursor CLI: <step>. <reason>.`, then continue to the next step without stopping or asking.
+A local `cursor-bot` job runs in `cursor-agent -p` on a fleet host (`pc` or `box`), not in Cursor Automations or the `cursor-cloud` QA runner (`lib/brief/qa.py`). When a pstack step calls for an IDE-only or cloud-automation feature, put one line in your reply, `Skipped in Cursor CLI: <step>. <reason>.`, then continue to the next step without stopping or asking.
 
 | Feature | Local Cursor CLI (`cursor-bot`) |
 | --- | --- |

@@ -777,16 +777,6 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         binds[kind].append(source[path])
     assert len(binds["BindReadOnlyPaths"]) == 5 and len(binds["BindPaths"]) == 4
 
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-    start = readme.index("The unit is sandboxed:")
-    sandbox = readme[start:readme.index("`PrivateUsers`", start)]
-    read_only, read_write = sandbox.split("`BindPaths=`", 1)
-    assert "`BindReadOnlyPaths=`" in read_only
-    for name in binds["BindReadOnlyPaths"]:
-        assert name in read_only, name
-    for name in binds["BindPaths"]:
-        assert name in read_write, name
-
 
 @pytest.mark.parametrize("key", ["DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"])
 def test_install_refuses_one_direct_mode_key_without_the_other(

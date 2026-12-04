@@ -16,7 +16,7 @@ from lib.dispatch.helpers import (
     verdict_blocking,
 )
 from lib.dispatch.qa import QaFix, ReviewFix, Wait, failed_column
-from lib.dispatch.rebase import answers_rebase_review
+from lib.dispatch.shared_rules import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, Registration, TrackedTicket
 from lib.dispatch.verdict.convergence import Continue, Repeated, Stalled

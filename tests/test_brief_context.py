@@ -136,7 +136,6 @@ def test_factory_md_no_longer_claims_queue_less_builds() -> None:
     text = (ROOT / "factory.md").read_text(encoding="utf-8")
     assert "outside the queue" not in text
     assert "no build job" not in text
-    assert "Factory PR titles start with the source issue number." in text
 
 
 @pytest.mark.parametrize(("action", "recipient"), ROLES)

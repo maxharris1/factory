@@ -9,9 +9,8 @@ from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _scope, grant_open, red_checks
 from lib.dispatch.transitions import write_workflow_state
+from lib.dispatch.shared_rules import OVERRULE, _approved_round, _held_kind, _held_row
 from lib.dispatch.types import Comment, RouteError, RoundGrant, TrackedTicket
-from lib.dispatch.verdict.repeat import OVERRULE, _held_kind, _held_row
-from lib.dispatch.verdict.shipped import _approved_round
 from lib.queue import JobRequest
 
 

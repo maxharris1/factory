@@ -550,7 +550,7 @@ def test_rounds_and_handoffs_say_so_when_there_is_nothing_yet(empty: dict) -> No
 
 
 ARTBOARD = Path(__file__).resolve().parents[1] / (
-    "docs/design/mission-control/rethink/reference/artboards/Report.dc.html")
+    "tests/fixtures/dashboard/artboards/Report.dc.html")
 NUMBER = re.compile(r"\$?\d+(?:,\d{3})*(?:\.\d+)?(?:%| h|[BM])?")
 
 

@@ -22,7 +22,7 @@ from lib.dashboard import collect_snapshot, render_pages
 from tests.test_dashboard import NOW, seeded
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTBOARD = ROOT / "docs" / "design" / "mission-control" / "reference" / "artboards" / "PixelStrip.dc.html"
+ARTBOARD = ROOT / "tests" / "fixtures" / "dashboard" / "artboards" / "PixelStrip.dc.html"
 NODE = shutil.which("node")
 needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 

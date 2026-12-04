@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from lib.dispatch.rebase import answers_rebase_review
+from lib.dispatch.shared_rules import answers_rebase_review
 from lib.dispatch.types import TrackedTicket
 from lib.intake_risk import stored_risk
 

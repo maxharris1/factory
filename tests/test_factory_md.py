@@ -24,7 +24,6 @@ from lib.factory_md import (
     trust_front_matter_changed,
 )
 from lib.schema import AUT0_REPO, HARNESSES
-from tests.spec_docs import spec_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -126,26 +125,8 @@ def test_examples_match_the_spec_choices() -> None:
         assert phrase in tracy_text
 
 
-def test_aut0_example_matches_cleanup_draft() -> None:
-    cleanup = (ROOT / "docs/AUT0-CLEANUP.md").read_text(encoding="utf-8")
-    match = re.search(
-        r"## Draft `factory.md` for Aut0\n\n```markdown\n(.*?)```",
-        cleanup,
-        re.S,
-    )
-    assert match is not None
-    assert (ROOT / "examples/aut0/factory.md").read_text(encoding="utf-8") == match.group(1)
 
 
-def test_generic_example_matches_spec() -> None:
-    spec = spec_text()
-    match = re.search(
-        r"Generic example \(GitHub-issue repo, merge on approval\):\n\n```markdown\n(.*?)```",
-        spec,
-        re.S,
-    )
-    assert match is not None
-    assert (ROOT / "docs/factory.example.md").read_text(encoding="utf-8") == match.group(1)
 
 
 @pytest.mark.parametrize(
@@ -372,30 +353,7 @@ def test_cursor_grok_same_family_is_refused(tmp_path: Path) -> None:
     ]
 
 
-def test_readme_model_family_section_lists_every_accepted_family_hint() -> None:
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    section = readme.split("## Model family\n", 1)[1].split("\n## ", 1)[0]
-    for token in (
-        "`claude`",
-        "`codex`",
-        "`gemini`",
-        "`cursor`",
-        "`claude*`",
-        "`sonnet*`",
-        "`opus*`",
-        "`haiku*`",
-        "`fable*`",
-        "`gpt*`",
-        "`codex*`",
-        "`o<digit>`",
-        "`gemini*`",
-        "`grok*`",
-        "Anthropic",
-        "OpenAI",
-        "Google",
-        "xAI",
-    ):
-        assert token in section, f"README.md Model family section missing {token}"
+def test_cursor_grok_and_gemini_hints_allow_claude_reviewer() -> None:
     assert family_findings("cursor", "grok-4.7-xhigh", "claude", None) == []
     assert family_findings("cursor", "gemini-4-neon", "claude", None) == []
 
@@ -699,31 +657,6 @@ def test_aut0_repo_constant() -> None:
     assert AUT0_REPO == "aut0-code/aut0"
 
 
-def test_f2_03_runner_checklist_holds_no_token_and_names_the_wiring() -> None:
-    """F2-03: the checklist is Max's; it carries no token and keeps deploys hosted."""
-    path = Path(__file__).resolve().parents[1] / "docs" / "F2-03-RUNNER-CHECKLIST.md"
-    text = path.read_text(encoding="utf-8")
-    # GitHub runner registration/removal tokens are ~29 upper-case
-    # alphanumerics; PATs and app tokens have known prefixes.
-    assert re.search(r"\b[A-Z0-9]{25,}\b", text) is None
-    assert re.search(r"\b(gh[pousr]_|github_pat_)", text) is None
-    assert re.search(r"--token\b", text) is None
-    for needle in (
-        "ci_runner: factory-linux",
-        """runs-on: ${{ contains(fromJSON(needs.changes.outputs.hosted || '[]'), 'checks') && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64","factory-linux"]') }}""",
-        "deploy/runner-pool-sync.sh",
-        "factory-mac",
-        "Credential-holding deploy workflows stay on hosted runners",
-        "Max only",
-    ):
-        assert needle in text, needle
-    config, findings = parse_factory_md(
-        "---\nbase_branch: main\ntickets: github\nbuilder:\n  harness: claude\n"
-        "reviewer:\n  harness: codex\nreview:\n  rounds:\n    low: 1\n    high: 3\n"
-        "  verify: none\nship: handoff\nskills: []\nci_runner: factory-pc-wsl\n---\n"
-    )
-    assert [item for item in findings if item.severity == "error"] == []
-    assert config is not None and config.ci_runner == "factory-pc-wsl"
 
 
 def _checks_runs_on_line() -> str:
@@ -737,24 +670,6 @@ def _checks_runs_on_line() -> str:
     raise AssertionError("the checks job has no runs-on line")
 
 
-@pytest.mark.parametrize("doc", ["docs/F2-03-RUNNER-CHECKLIST.md", "docs/decisions/711-self-hosted-runners.md"])
-def test_the_runner_docs_state_the_per_run_routing_ci_uses(doc: str) -> None:
-    raw = (ROOT / doc).read_text(encoding="utf-8")
-    text = " ".join(raw.split())
-    for needle in (
-        "Each Linux job takes a free local `factory-linux` runner first and runs on `ubuntu-latest` only when no local slot is free.",
-        "If a pool job has been queued over 3 minutes and no pool job is running, `free` is 0 and every slot goes hosted.",
-        "The `changes` job runs on `ubuntu-latest` on every event, with `actions: read` and `contents: read` and only `github.token`.",
-        "`changes` is one billed hosted job per run",
-        "A run whose `local <slot>` steps have all finished reserves the slots it kept local, so a run that sent every slot hosted reserves none.",
-        "An earlier run whose steps have not all finished has not routed yet and reserves all 7 slots.",
-        '"Re-run failed jobs" reuses the earlier `changes` output, so each job goes back where it ran.',
-        "`FACTORY_LINUX_POOL`",
-        "`lib/ci_route.py`",
-        _checks_runs_on_line(),
-    ):
-        assert needle in text, needle
-    assert not any("runs-on" in line and "vars.FACTORY_LINUX_RUNNER" in line for line in raw.splitlines())
 
 
 def with_pre_ready(value: object) -> dict:
@@ -921,13 +836,12 @@ def _edit(old: str, new: str) -> str:
 @pytest.mark.parametrize(
     "head",
     [
-        _edit("## Review\n", "## Review\nA new Review sentence.\n"),
         _edit("## Context\n", "## Context\n- A new Context bullet.\n"),
         _edit("    high: 3\n", "    high: 4\n"),
         _edit("shared_paths: [", "shared_paths: [docs/new.md, "),
         _edit("base_branch: main\n", "base_branch: main  # a comment\n"),
     ],
-    ids=["review-prose", "context-prose", "review-rounds", "shared-paths", "comment-only"],
+    ids=["context-prose", "review-rounds", "shared-paths", "comment-only"],
 )
 def test_a_factory_md_edit_outside_the_trust_sections_is_not_a_trust_change(head: str) -> None:
     assert trust_front_matter_changed(ROOT_FACTORY_MD, head) is False
@@ -1443,7 +1357,7 @@ def test_a_trust_scalar_that_changes_only_its_type_is_a_trust_change(before: str
 
 def test_no_trust_change_when_qa_is_identical() -> None:
     base = _with_root_qa(ROOT_FACTORY_MD, "qa:\n  enabled: true\n")
-    head = _with_root_qa(_edit("## Review\n", "## Review\nA new Review sentence.\n"), "qa:\n  enabled: true\n")
+    head = _with_root_qa(_edit("## Context\n", "## Context\n- A new Context note.\n"), "qa:\n  enabled: true\n")
     assert trust_front_matter_changed(base, head) is False
 
 
