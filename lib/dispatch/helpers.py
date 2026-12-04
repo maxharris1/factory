@@ -1009,9 +1009,12 @@ def _route_go(
 ) -> TrackedTicket | None:
     base = ticket.factory_md or ticket.factory
     named = "builder" in fields or "reviewer" in fields
-    if not named and ticket.factory_md is not None and (
-        base.routing is not None
-        or ticket.router_picks is not None
+    if (
+        not named
+        and ticket.factory_md is not None
+        and (base.routing is not None or ticket.router_picks is not None)
+        and ticket.factory.builder_harness not in refused
+        and ticket.factory.reviewer_harness not in refused
     ):
         return None if _family_errors(ticket.factory) else ticket
     picks = _router_picks(

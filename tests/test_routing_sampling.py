@@ -1010,6 +1010,35 @@ def test_an_unnamed_go_replay_under_a_factory_md_build_pin_ignores_the_stored_sk
     assert again is not None and again.factory.builder_harness == "claude"
 
 
+def test_an_unnamed_go_repicks_a_refused_builder_from_factory_md_slots(tmp_path: Path) -> None:
+    pinned = replace(
+        factory(),
+        routing=FactoryRouting(
+            budget="medium",
+            slots={
+                "build": (("claude", None, None), ("gemini", None, None)),
+                "review": (("codex", None, None),),
+            },
+        ),
+    )
+    dispatcher, queue = setup(tmp_path)
+    first = comment("go-1", _go(), author="grok-login")
+    dispatcher.process(ticket(first, factory_config=pinned))
+    build = queue.claim("claude")
+    assert build is not None and build.request.action == "build"
+    queue.finish(build.id, owner="claude", handoff_comment_id="ready-1")
+
+    dispatcher.refused_harnesses = frozenset({"claude"})
+    second = comment("go-2", _go(), author="grok-login", created_at=2)
+    dispatcher.process(ticket(first, second, factory_config=pinned))
+
+    assert _outcome(queue, "go-2") == "queued-build"
+    new_build = queue.claim("gemini")
+    assert new_build is not None and new_build.request.action == "build"
+    routing = json.loads(new_build.request.detail)["routing"]
+    assert (routing["builder"], routing["reviewer"]) == ("gemini", "codex")
+
+
 _APPROVER = "alice"
 
 
