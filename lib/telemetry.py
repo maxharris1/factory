@@ -3149,12 +3149,13 @@ def _is_end_event(event: dict) -> bool:
     )
 
 
-def final_message(event: dict) -> str | None:
+def final_message(event: dict, harness: str | None = None) -> str | None:
     """The CLI's final answer text in this event, or None.
 
-    Delegates to each registered ``HarnessDriver.handoff_marker``.
+    Prefer the named harness's driver before trying other registered drivers.
     """
-    for driver in harnesses.all_drivers():
+    own = harnesses.find(harness)
+    for driver in sorted(harnesses.all_drivers(), key=lambda driver: driver is not own):
         text = driver.handoff_marker(event)
         if text is not None:
             return text
@@ -3334,7 +3335,7 @@ class Session:
             if self.harness == "claude":
                 self.add_usage(parse_rate_limit_event(event, self.clock()))
             try:
-                message = final_message(event)
+                message = final_message(event, self.harness)
             except Exception:
                 message = None
             delta = message is not None and event.get("delta") is True

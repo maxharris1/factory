@@ -196,7 +196,7 @@ def test_handoff_marker_accepts_only_comment_ids() -> None:
     )
     assert handoff_marker("ORCH-HANDOFF: failed") == "failed"
     for text in ("", "ORCH-HANDOFF: $(id)", "ORCH-HANDOFF: 12 34", "ORCH-HANDOFF:",
-                 "ORCH-HANDOFF: <comment-id>", "say ORCH-HANDOFF: 5"):
+                 "ORCH-HANDOFF: <comment-id>", "say ORCH-HANDOFF: 5", "ORCH-HANDOFF: 123 $(id)"):
         assert handoff_marker(text) is None, text
 
 
