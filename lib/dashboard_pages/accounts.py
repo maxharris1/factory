@@ -411,7 +411,7 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
     staged: list[dict] = []
     segments: list[BarSegment] = []
     remaining = 100
-    tracked_defaults = "version" in editor and editor["version"] is None
+    tracked_defaults = ("version" in editor and editor["version"] is None) or editor.get("shares_defaults") is True
     for harness in ordered_harnesses:
         row, seat = by_harness[harness]
         listed = bool(seat.get("listed"))
