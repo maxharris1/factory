@@ -43,7 +43,9 @@ from lib.dispatch.helpers import (
     _matching_head,
     _round_number,
     _scope,
+    ci_restart_phase,
     failed_checks,
+    mark_ci_restart_closed,
     own_close_at_head,
     record_own_close,
 )
@@ -276,7 +278,14 @@ class ReadyMixin:
             self._polled[(fresh.repo.lower(), fresh.ticket_id)] = fresh
             ticket = self._ready_route(fresh)
         if state == "fixing":
-            self._restart_ci(ticket, head)
+            with self._connect() as connection:
+                newest = newest_rebase(connection, (ticket.repo.lower(), ticket.ticket_id))
+            if (
+                newest is not None
+                and newest.onto_from is not None
+                and _matching_head(head, newest.from_head) is not None
+            ):
+                self._restart_ci(ticket, head)
         if rebase is not None and _matching_head(head, rebase.from_head) is not None:
             return self._rebase_noop(ticket, rebase)
         answered = self._verdict_after(
@@ -1450,25 +1459,30 @@ class ReadyMixin:
         return True, "rebase-noop"
 
     def _restart_ci(self, ticket: TrackedTicket, head: str) -> None:
-        """A retarget rebase that pushed no head fires no CI on the new base, so
-        close and reopen the PR to fire pull_request: reopened (#1496)."""
+        """Close and reopen the PR once for this head so GitHub fires
+        pull_request: reopened (#1496)."""
         with self._connect() as connection:
-            rebase = newest_rebase(connection, (ticket.repo.lower(), ticket.ticket_id))
+            phase = ci_restart_phase(connection, ticket, head)
             record = own_close_at_head(connection, ticket)
-            if (
-                rebase is None
-                or rebase.onto_from is None
-                or _matching_head(head, rebase.from_head) is None
-                or (record is not None and record[0] == "reopened")
+            same_head = _matching_head(head, ticket.current_head) is not None
+            if phase == "reopened" or (
+                same_head and record is not None and record[0] == "reopened"
             ):
                 return
-            record_own_close(connection, ticket, head, "closing", self.queue.now())
+            if phase == "closed" and not ticket.closed:
+                record_own_close(connection, ticket, head, "reopened", self.queue.now())
+                return
+            if phase is None:
+                record_own_close(connection, ticket, head, "closing", self.queue.now())
         actions = self._review_actions(ticket)
-        actions.close_pull(ticket)
+        if phase != "closed":
+            actions.close_pull(ticket)
+            with self._connect() as connection:
+                mark_ci_restart_closed(connection, ticket, head)
         actions.reopen(ticket)
         with self._connect() as connection:
             record_own_close(connection, ticket, head, "reopened", self.queue.now())
-        if self.log is not None:
+        if phase != "closed" and self.log is not None:
             self.log(
                 f"restarted CI: {ticket.repo}#{ticket.ticket_id} closed and reopened at {head[:12]}"
                 " after a retarget rebase pushed no head"

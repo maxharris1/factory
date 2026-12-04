@@ -648,6 +648,18 @@ class StateSchema:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS ci_head_restart (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    head TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    at REAL NOT NULL,
+                    PRIMARY KEY (repo, ticket_id, head)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS ci_stale (
                     repo TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,

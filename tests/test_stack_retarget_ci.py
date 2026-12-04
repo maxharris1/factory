@@ -272,6 +272,39 @@ class Restart(Actions):
         self.github.pulls[(STACK_REPO, CHILD_PR)]["state"] = "open"
 
 
+def restart_row(database: Path) -> tuple[str | None, str | None]:
+    with sqlite3.connect(database) as connection:
+        step = connection.execute("SELECT own_close_step FROM ticket_state").fetchone()
+        phase = connection.execute("SELECT phase FROM ci_head_restart").fetchone()
+    return (
+        None if step is None else step[0],
+        None if phase is None else phase[0],
+    )
+
+
+def phase_for(database: Path, head: str) -> str | None:
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT phase FROM ci_head_restart WHERE head = ?", (head,)
+        ).fetchone()
+    return None if row is None else row[0]
+
+
+class SnapshotRestart(Restart):
+    def __init__(self, github, database: Path) -> None:
+        super().__init__(github)
+        self.database = database
+        self.snapshots: list[tuple[str | None, str | None]] = []
+
+    def close_pull(self, ticket) -> None:
+        self.snapshots.append(restart_row(self.database))
+        super().close_pull(ticket)
+
+    def reopen(self, ticket) -> None:
+        self.snapshots.append(restart_row(self.database))
+        super().reopen(ticket)
+
+
 def noop_rebase(tmp_path: Path, **actions):
     queue, github, dispatcher = wired(tmp_path, state="review")
     dispatcher.review_actions = Restart(github, **actions)
@@ -323,7 +356,9 @@ def test_a_crash_between_the_close_and_the_reopen_reopens_on_the_next_poll(tmp_p
     assert github.pulls[(STACK_REPO, CHILD_PR)]["state"] == "closed"
     assert own_close(tmp_path) == (sha(3), "closing")
 
+    before_recovery = workflow_state(tmp_path)
     dispatcher.process(polled(tmp_path, github))
+    assert workflow_state(tmp_path) == before_recovery
 
     assert dispatcher.review_actions.pull_events == ["close", "reopen"]
     assert github.pulls[(STACK_REPO, CHILD_PR)]["state"] == "open"
@@ -377,6 +412,91 @@ def test_a_person_closing_the_pr_after_the_restart_still_abandons_the_ticket(tmp
 
     assert dispatcher.review_actions.pull_events == ["close", "reopen"]
     assert workflow_state(tmp_path) == "abandoned"
+
+
+def test_the_restart_commits_closing_before_github_and_closed_before_reopen(
+    tmp_path: Path,
+) -> None:
+    _queue, github, dispatcher = noop_rebase(tmp_path)
+    watcher = SnapshotRestart(github, tmp_path / "orch.db")
+    dispatcher.review_actions = watcher
+
+    dispatcher.process(polled(tmp_path, github))
+
+    assert watcher.snapshots == [("closing", "closing"), ("closing", "closed")]
+    assert own_close(tmp_path) == (sha(3), "reopened")
+    assert restart_row(tmp_path / "orch.db") == ("reopened", "reopened")
+
+
+def test_record_own_close_inserts_a_blank_ticket_state_row(tmp_path: Path) -> None:
+    from lib.dispatch.helpers import record_own_close
+
+    queue, github, dispatcher = noop_rebase(tmp_path)
+    ticket = polled(tmp_path, github)
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        connection.execute("DELETE FROM ticket_state")
+        connection.commit()
+
+    with dispatcher._connect() as connection:
+        record_own_close(connection, ticket, sha(3), "closing", queue.now())
+
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        row = connection.execute(
+            """
+            SELECT gate_count, stuck, generation, workflow_state, own_close_step
+            FROM ticket_state
+            """
+        ).fetchone()
+    assert row == (0, 0, 1, None, "closing")
+    assert phase_for(tmp_path / "orch.db", sha(3)) == "closing"
+
+
+def test_an_open_pull_whose_phase_is_closed_is_marked_reopened_without_another_close(
+    tmp_path: Path,
+) -> None:
+    queue, github, dispatcher = noop_rebase(tmp_path)
+    ticket = polled(tmp_path, github)
+    assert ticket.closed is False
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET own_close_head = ?, own_close_step = 'closing', own_close_at = ?
+            WHERE repo = ? AND ticket_id = ?
+            """,
+            (sha(3), queue.now(), ticket.repo.lower(), ticket.ticket_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at)
+            VALUES (?, ?, ?, 'closed', ?)
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, sha(3), queue.now()),
+        )
+        connection.commit()
+
+    dispatcher.process(polled(tmp_path, github))
+
+    assert dispatcher.review_actions.pull_events == []
+    assert own_close(tmp_path) == (sha(3), "reopened")
+    assert phase_for(tmp_path / "orch.db", sha(3)) == "reopened"
+
+
+def test_a_later_head_keeps_the_finished_sha(tmp_path: Path) -> None:
+    _queue, github, dispatcher = noop_rebase(tmp_path)
+    dispatcher.process(polled(tmp_path, github))
+    assert own_close(tmp_path) == (sha(3), "reopened")
+    assert phase_for(tmp_path / "orch.db", sha(3)) == "reopened"
+    ticket = polled(tmp_path, github)
+
+    dispatcher._restart_ci(ticket, sha(8))
+
+    assert own_close(tmp_path)[0] == sha(8)
+    assert phase_for(tmp_path / "orch.db", sha(3)) == "reopened"
+    events = list(dispatcher.review_actions.pull_events)
+    dispatcher._restart_ci(ticket, sha(3))
+    assert dispatcher.review_actions.pull_events == events
+    assert phase_for(tmp_path / "orch.db", sha(3)) == "reopened"
 
 
 def test_ci_fresh_holds_a_pre_retarget_green_and_clears_a_later_one() -> None:
