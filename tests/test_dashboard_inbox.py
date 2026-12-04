@@ -1162,6 +1162,40 @@ def test_a_running_bulk_batch_does_not_post_a_repeat_passed_to_the_driver(tmp_pa
 
 
 @needs_node
+def test_a_confirmed_bulk_send_keeps_the_wait_the_approver_confirmed(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _with_rows(seeded, _repeats(seeded["tickets"][0], 3))
+    moved = _bumped(snapshot)
+    moved["tickets"][1]["wait"]["comment_id"] = "NEXT-STOP"
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}, "hold": True},
+               {"status": 201, "body": {"url": COMMENT_URL}},
+               {"status": 201, "body": {"url": COMMENT_URL}}]
+    out = _bulk(tmp_path, snapshot, SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["button", "Send to all 3"], ["settle", None], ["poll", moved],
+                 ["release", None], ["settle", None]])
+    assert out["posts"] == [{"url": ACT_URL, "body": {
+        "repo": "acme/app", "ticket_id": f"R-{k}", "action": "another-round", "expect_state": "waiting-max",
+        "expect_why": "repeat-stop", "expect_comment_id": f"C{k}", "words": BULK_NOTE}}
+        for k in range(1, 4)]
+
+
+@needs_node
+def test_a_bulk_card_keeps_the_opened_wait_when_a_poll_moves_the_stop_before_send(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _with_rows(seeded, _repeats(seeded["tickets"][0], 3))
+    moved = _bumped(snapshot)
+    moved["tickets"][1]["wait"]["comment_id"] = "NEXT-STOP"
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}},
+               {"status": 201, "body": {"url": COMMENT_URL}},
+               {"status": 201, "body": {"url": COMMENT_URL}}]
+    out = _bulk(tmp_path, snapshot, SESSION | {ACT_URL: answers},
+                [OPEN_BULK, ["settle", None], ["poll", moved], ["settle", None],
+                 ["button", "Send to all 3"], ["settle", None]])
+    assert out["posts"] == [{"url": ACT_URL, "body": {
+        "repo": "acme/app", "ticket_id": f"R-{k}", "action": "another-round", "expect_state": "waiting-max",
+        "expect_why": "repeat-stop", "expect_comment_id": f"C{k}", "words": BULK_NOTE}}
+        for k in range(1, 4)]
+
+
+@needs_node
 @pytest.mark.parametrize("words", ["", "   ", "\n\t "])
 def test_bulk_send_is_disabled_with_a_blank_note(tmp_path: Path, repeats: dict, words: str) -> None:
     api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
@@ -1430,12 +1464,21 @@ def test_the_pack_says_how_many_flags_are_not_listed(tmp_path: Path, driver: dic
 @needs_node
 @pytest.mark.parametrize(("flags", "html"), [
     (None, '<p class="empty">The snapshot does not publish the driver&#x27;s flags.</p>'),
-    ([], ""),
+    ([], '<p class="empty">Nothing is flagged for the driver.</p>'),
 ])
 def test_an_empty_driver_tab_says_why(tmp_path: Path, driver: dict, flags: list | None, html: str) -> None:
     out = _drawn(tmp_path, _with_flags(driver, flags))
     assert out["html"]["in-driver"] == html
     assert out["hidden"]["in-driver"] is False
+
+
+@needs_node
+def test_a_snapshot_with_no_owner_keeps_the_empty_driver_message(tmp_path: Path, seeded: dict) -> None:
+    out = _drawn(tmp_path, _with_flags(_with_rows(seeded, []), []))
+    assert out["hidden"]["in-driver"] is False
+    assert out["html"]["in-driver"] == '<p class="empty">Nothing is flagged for the driver.</p>'
+    assert "The driver owns these" not in out["text"]["in-driver"]
+    assert "grouped by cause" not in out["text"]["in-driver"]
 
 
 @needs_node
