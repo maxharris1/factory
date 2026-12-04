@@ -11,7 +11,7 @@ import pytest
 from lib import qa_evidence
 from lib.dispatch.errors_text import scrub_detail
 from lib.qa_evidence import EvidenceRefused, collect
-from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError, lane_prefix
 from tests.qa_support import FakeStorage, bundle as _bundle
 
 REPO = "acme/shop"
@@ -47,7 +47,7 @@ def _storage(result: dict[str, object] | None, bundle: bytes | None) -> FakeStor
     return FakeStorage(objects)
 
 
-def _collect(evidence_root: Path, storage: FakeStorage, **overrides: object) -> dict | None:
+def _collect(evidence_root: Path, storage: FakeStorage, **overrides: object) -> dict | qa_evidence.PendingBundle | None:
     args: dict = {"storage": storage, "repo": REPO, "ticket": TICKET, "root": evidence_root}
     return collect(RUN, 1, **{**args, **overrides})
 
@@ -207,10 +207,65 @@ def test_unreadable_bundle_is_refused(root: Path) -> None:
     _assert_nothing_stored(root)
 
 
-def test_missing_bundle_is_refused(root: Path) -> None:
-    with pytest.raises(EvidenceRefused, match="bundle.tar.gz is missing"):
-        _collect(root, _storage(_result(), None))
+def test_missing_bundle_is_pending_until_it_arrives(root: Path) -> None:
+    result = _result()
+    storage = _storage(result, None)
+    pending = _collect(root, storage)
+    assert isinstance(pending, qa_evidence.PendingBundle)
+    assert pending.result == result
     _assert_nothing_stored(root)
+
+    storage.objects[PREFIX + BUNDLE_NAME] = _bundle(_file("a.txt", b"arrived"))
+    assert _collect(root, storage) == {**result, "mismatches": []}
+    assert (_lane_dir(root) / "a.txt").read_bytes() == b"arrived"
+
+
+def test_verdict_checkpoint_is_scoped_to_run_and_lane() -> None:
+    data = json.dumps({"run_id": RUN, "lane": 1, "commit": "c0ffee"}).encode()
+    storage = FakeStorage({PREFIX + "verdict.json": data})
+
+    assert qa_evidence.verdict_checkpoint(RUN, 1, "c0ffee", storage=storage, repo=REPO)
+    assert not qa_evidence.verdict_checkpoint(RUN, 2, "c0ffee", storage=storage, repo=REPO)
+    assert not qa_evidence.verdict_checkpoint("run-8", 1, "c0ffee", storage=storage, repo=REPO)
+    assert not qa_evidence.verdict_checkpoint(RUN, 1, "c0ffee", storage=storage, repo="acme/other")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"not json",
+        b"[]",
+        b"{}",
+        json.dumps({"run_id": RUN, "lane": 1}).encode(),
+        json.dumps({"run_id": RUN, "lane": True, "commit": "c0ffee"}).encode(),
+        json.dumps({"run_id": RUN, "lane": 1.0, "commit": "c0ffee"}).encode(),
+        json.dumps({"run_id": RUN, "lane": 2, "commit": "c0ffee"}).encode(),
+        json.dumps({"run_id": "run-8", "lane": 1, "commit": "c0ffee"}).encode(),
+        json.dumps({"run_id": RUN, "lane": 1, "commit": "wrong"}).encode(),
+    ],
+)
+def test_malformed_or_mismatched_verdict_checkpoint_is_refused(data: bytes) -> None:
+    storage = FakeStorage({PREFIX + "verdict.json": data})
+    with pytest.raises(EvidenceRefused):
+        qa_evidence.verdict_checkpoint(RUN, 1, "c0ffee", storage=storage, repo=REPO)
+
+
+def test_verdict_checkpoint_refusal_does_not_include_the_marker_contents() -> None:
+    data = json.dumps({"run_id": RUN, "lane": 1, "commit": SIGNED_LOG_LINE}).encode()
+    storage = FakeStorage({PREFIX + "verdict.json": data})
+
+    with pytest.raises(EvidenceRefused) as caught:
+        qa_evidence.verdict_checkpoint(RUN, 1, "c0ffee", storage=storage, repo=REPO)
+
+    assert SIGNED_LOG_LINE not in "".join(traceback.format_exception(caught.value))
+
+
+def test_verdict_checkpoint_abides_by_the_fetch_cap() -> None:
+    data = json.dumps({"run_id": RUN, "lane": 1, "commit": "c0ffee"}).encode().ljust(4097)
+    storage = FakeStorage({PREFIX + "verdict.json": data})
+
+    with pytest.raises(StorageError, match="4096 bytes"):
+        qa_evidence.verdict_checkpoint(RUN, 1, "c0ffee", storage=storage, repo=REPO)
 
 
 def test_absent_result_returns_none_and_stores_nothing(root: Path) -> None:

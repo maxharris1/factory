@@ -31,6 +31,8 @@ from lib.qa_storage import (
     BUNDLE_NAME,
     RESULT_CAP,
     RESULT_NAME,
+    VERDICT_CAP,
+    VERDICT_NAME,
     Storage,
     check_id,
     lane_prefix,
@@ -92,6 +94,11 @@ class EvidenceRefused(Exception):
 
 
 @dataclass(frozen=True)
+class PendingBundle:
+    result: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class Recycled:
     """`deleted` and `removed` hold posix paths relative to the evidence root."""
 
@@ -141,13 +148,27 @@ def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Pat
         connection.execute("UPDATE qa_runs SET visual = 1 WHERE run_id = ?", (run_id,))
 
 
+def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage, repo: str) -> bool:
+    """Check whether the lane posted its verdict marker for this commit."""
+    key = lane_prefix(repo, run_id, lane) + VERDICT_NAME
+    with tempfile.TemporaryDirectory() as folder:
+        marker = Path(folder) / VERDICT_NAME
+        if not storage.fetch(key, marker, VERDICT_CAP):
+            return False
+        data = _read_identity(marker, run_id, lane)
+        if data.get("commit") != commit:
+            raise EvidenceRefused(f"{VERDICT_NAME} names another commit")
+        return True
+
+
 def collect(
     run_id: str, lane: int, *, storage: Storage, repo: str, ticket: str, root: Path
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | PendingBundle | None:
     """Store lane `lane`'s evidence at root/<owner>/<name>/<ticket>/<run_id>/lane-<n>.
 
-    None when the lane uploaded no result.json. Returns the parsed result
-    with "mismatches" set to the artifact and scrub findings."""
+    None when the lane uploaded no result.json. PendingBundle when only
+    the result is available. Otherwise return the parsed result with
+    "mismatches" set to the artifact and scrub findings."""
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
 
@@ -163,7 +184,7 @@ def collect(
             raise EvidenceRefused(f"evidence for lane-{lane} is already stored")
         bundle = staging / BUNDLE_NAME
         if not storage.fetch(prefix + BUNDLE_NAME, bundle, BUNDLE_CAP):
-            raise EvidenceRefused(f"{BUNDLE_NAME} is missing")
+            return PendingBundle(result)
         unpack = staging / "unpack"
         mismatches = _intake(bundle, result_file, result, unpack, run_id, lane)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -260,15 +281,20 @@ def _extract(tar: tarfile.TarFile, members: list[tarfile.TarInfo], unpack: Path,
             raise EvidenceRefused(f"member collides with another member: {shown}") from None
 
 
-def _read_result(file: Path, run_id: str, lane: int) -> dict[str, Any]:
+def _read_identity(file: Path, run_id: str, lane: int) -> dict[str, Any]:
     try:
-        result = json.loads(file.read_bytes())
+        data = json.loads(file.read_bytes())
     except (ValueError, RecursionError):
-        raise EvidenceRefused(f"{RESULT_NAME} is not valid JSON") from None
-    if not isinstance(result, dict):
-        raise EvidenceRefused(f"{RESULT_NAME} is not a JSON object")
-    if result.get("run_id") != run_id or type(result.get("lane")) is not int or result["lane"] != lane:
-        raise EvidenceRefused(f"{RESULT_NAME} names another run or lane")
+        raise EvidenceRefused(f"{file.name} is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise EvidenceRefused(f"{file.name} is not a JSON object")
+    if data.get("run_id") != run_id or type(data.get("lane")) is not int or data["lane"] != lane:
+        raise EvidenceRefused(f"{file.name} names another run or lane")
+    return data
+
+
+def _read_result(file: Path, run_id: str, lane: int) -> dict[str, Any]:
+    result = _read_identity(file, run_id, lane)
     if not isinstance(result.get("artifacts", []), list):
         raise EvidenceRefused(f"{RESULT_NAME} artifacts is not a list")
     return result
