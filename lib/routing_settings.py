@@ -142,14 +142,17 @@ class HarnessSetting:
 
 @dataclass(frozen=True)
 class SavedMix:
-    settings: Mapping[str, HarnessSetting]
+    settings: Mapping[str, HarnessSetting] | None
     pools: Mapping[str, tuple[Candidate, ...]]
     name: str | None
 
     def apply_pools(self, config: RoutingConfig) -> RoutingConfig:
         return replace(config, saved_pools=self.pools) if self.pools else config
 
-    def with_seats(self, seats: Mapping[DrawRole, frozenset[str]]) -> Override:
+    def with_seats(self, config: RoutingConfig) -> Override:
+        if self.settings is None:
+            return Override(self.settings, self.pools, self.name, frozenset(), frozenset(), defaults_table(config))
+        seats = _seats(config)
         on = _on(self.settings)
         return Override(
             self.settings, self.pools, self.name,
@@ -161,8 +164,12 @@ class SavedMix:
 class Override(SavedMix):
     build_off: frozenset[str]
     review_off: frozenset[str]
+    tracked: ShareTable | None = None
 
     def table(self, *, version: int) -> ShareTable:
+        if self.tracked is not None:
+            return replace(self.tracked, version=version, shares_defaults=True)
+        assert self.settings is not None
         settings = self.settings.items()
         return ShareTable(
             build=tuple(BuildShare(h, s.build / 100, s.difficulty) for h, s in settings if s.build is not None),
@@ -246,8 +253,13 @@ def _parse_mix(value: object, previous: SavedMix | None = None) -> SavedMix:
         return SavedMix(settings, MappingProxyType({}), None)
     if set(value) - {"shares", "pools", "name"}:
         raise OverrideRefused("bad-shape")
-    settings = _parse_shape(value["shares"])
     pools = value.get("pools", {})
+    if value["shares"] is None:
+        if not pools:
+            raise OverrideRefused("bad-shape")
+        settings = None if previous is None else previous.settings
+    else:
+        settings = _parse_shape(value["shares"])
     if not isinstance(pools, dict):
         raise OverrideRefused("bad-shape")
     if any(role not in _POOL_ROLES for role in pools):
@@ -272,6 +284,16 @@ def _on(settings: Mapping[str, HarnessSetting]) -> dict[DrawRole, frozenset[str]
 def _parse(saved: SavedMix, config: RoutingConfig) -> Override:
     settings = saved.settings
     config = saved.apply_pools(config)
+    if settings is None:
+        if saved.pools.keys() & {"build", "review"}:
+            reviewers = {family_for(c.harness, c.model)[0] for c in central_pool(config, "review")}
+            builders = {
+                family_for(c.harness, c.model)[0]
+                for slot in _ROLE_POOLS["build"] for c in central_pool(config, slot)
+            }
+            if reviewers and any(not reviewers - {family} for family in builders):
+                raise OverrideRefused("no-cross-family-reviewer")
+        return saved.with_seats(config)
     seats = _seats(config)
     on = _on(settings)
     if any(h not in KNOWN_HARNESSES for h in settings) or any(not on[role] <= seats[role] for role in ROLES):
@@ -288,7 +310,7 @@ def _parse(saved: SavedMix, config: RoutingConfig) -> Override:
     built = {family_for(c.harness, c.model)[0] for r, p in pools if r == "build" for c in p if c.harness in builders}
     if review_pool and any(not reviewers - {f} for f in built):
         raise OverrideRefused("no-cross-family-reviewer")
-    return saved.with_seats(seats)
+    return saved.with_seats(config)
 
 
 def ensure_table(connection: sqlite3.Connection) -> None:
@@ -368,7 +390,7 @@ def _effective_routing(live: Live, config: RoutingConfig) -> tuple[RoutingConfig
         return config, defaults_table(config)
     version, saved = live
     config = saved.apply_pools(config)
-    return config, saved.with_seats(_seats(config)).table(version=version)
+    return config, saved.with_seats(config).table(version=version)
 
 
 def live_table(connection: sqlite3.Connection, config: RoutingConfig) -> ShareTable:
@@ -389,6 +411,8 @@ def _summary(raw: object) -> str:
         settings = _parse_mix(json.loads(raw)).settings
     except (ValueError, RecursionError):
         return "unreadable"
+    if settings is None:
+        return "defaults"
     parts = []
     for role in ROLES:
         entries = [
@@ -513,6 +537,7 @@ def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) ->
     return {
         "state": state,
         "version": _version(live),
+        **({"shares_defaults": True} if live is not None and live[1].settings is None else {}),
         "name": None if live is None else live[1].name,
         "pools": {} if live is None else {
             role: [asdict(candidate) for candidate in pool] for role, pool in live[1].pools.items()
@@ -636,7 +661,7 @@ def _version(live: Live) -> Version:
 
 
 def _canonical(saved: SavedMix) -> str:
-    shares = {
+    shares = None if saved.settings is None else {
         harness: {"difficulty": s.difficulty, **{r: getattr(s, r) for r in ROLES if getattr(s, r) is not None}}
         for harness, s in saved.settings.items()
         if harness in KNOWN_HARNESSES

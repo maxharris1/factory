@@ -3650,7 +3650,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         else:
             expect = payload["expect"]
             if not _is_routing_version(expect) or (
-                op == "save" and not _is_routing_shape(payload["value"])
+                op == "save" and not (
+                    _is_routing_shape(payload["value"])
+                    or (payload["value"] is None and isinstance(payload.get("pools"), dict) and payload["pools"])
+                )
             ):
                 raise ApiError(400, "bad-value")
             if op == "save" and (fault := _routing_mix_fault(payload)) is not None:

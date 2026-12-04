@@ -16,6 +16,7 @@ from lib.role_router import (
     ROLE_SLOTS,
     BuildShare,
     Candidate,
+    HarnessShares,
     ReviewShare,
     RoutingConfig,
     ShareTable,
@@ -1166,6 +1167,25 @@ def _candidate(harness="codex", model="gpt-custom", effort="high"):
 
 PLAN = [_candidate(), _candidate("claude", "claude-opus-5-5", "medium")]
 NAMED = {"shares": SPLIT, "pools": {"plan": PLAN, "qa": [_candidate(effort="low")]}, "name": "Night shift"}
+
+
+def test_inherited_shares_follow_tracked_share_changes_after_a_save(tmp_path):
+    db = tmp_path / "orch.db"
+    value = {"shares": None, "pools": {"plan": PLAN}}
+    assert _save(db, "overlay", value, expect=None).new == 1
+    drifted = replace(SHIPPED, shares={"gemini": HarnessShares(build=0.15, review=0.3)})
+    with closing(sqlite3.connect(db)) as conn:
+        config, table = routing_settings.live_routing(conn, drifted)
+        assert central_pool(config, "plan") == tuple(Candidate(**c) for c in PLAN)
+        assert table.build == (BuildShare("gemini", 0.15, "hard"),)
+        assert table.review == (ReviewShare("gemini", 0.3),)
+        assert table.build_off == table.review_off == frozenset()
+        assert table.version == 1
+
+
+def test_inherited_shares_cannot_save_a_same_family_only_review_pool():
+    with pytest.raises(OverrideRefused, match="^no-cross-family-reviewer$"):
+        parse_override({"shares": None, "pools": {"review": [_candidate()]}}, SHIPPED)
 
 
 def test_named_pool_round_trip_from_legacy_and_replay(tmp_path):

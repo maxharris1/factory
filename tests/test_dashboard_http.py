@@ -2878,6 +2878,7 @@ ROUTING_REFUSED = [
     ("reset", {"name": ""}, 400, "bad-keys"),
     ("save", {"pools": {}, "name": "", "extra": True}, 400, "bad-keys"),
     ("save", {"value": None, "pools": {}, "name": ""}, 400, "bad-value"),
+    ("save", {"value": None, "name": "poolless"}, 400, "bad-value"),
     ("save", {"expect": False, "pools": {}}, 400, "bad-value"),
     ("save", {"value": ...}, 400, "bad-keys"),
     ("save", {"expect": True}, 400, "bad-value"),
@@ -3126,7 +3127,7 @@ def _publish_routing_version(site: Path, applier: settings_apply.Applier) -> Non
     (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
 
 
-def _queued_routing(client: Client, spool: Path, expect: int | None, value: dict, **siblings) -> tuple[str, bytes]:
+def _queued_routing(client: Client, spool: Path, expect: int | None, value: dict | None, **siblings) -> tuple[str, bytes]:
     body = {"target": "routing", "op": "save", "expect": expect, "value": value, **siblings}
     status, answer = client.post("/api/settings", body)
     assert status == 202 and set(answer) == {"id"}, (status, answer)
@@ -3211,6 +3212,58 @@ def test_a_pools_post_round_trips_through_apply(
     expected = {"shares": ROUTING_VALUE, "pools": {}, **siblings}
     assert _routing_audit_rows(routing_host) == [(rid, "applied", None, expected)]
     _assert_live_routing(routing_host, expected, 1)
+
+
+def test_pool_only_posts_preserve_inherited_then_explicit_shares(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, actions_site: Path,
+) -> None:
+    config = role_router.central_routing()
+    assert config is not None
+    routing_path = ROOT / role_router.ROUTING_PATH
+    with contextlib.closing(sqlite3.connect(routing_host.db)) as conn:
+        defaults = routing_settings.editor(conn, routing_path, now=NOW)
+    first_pools = {"plan": [_routing_candidate()]}
+    second_pools = {"plan": [_routing_candidate(model="gpt-other")]}
+    expected = None
+    for version, pools, value, expected_shares in (
+        (1, first_pools, None, None),
+        (2, second_pools, None, None),
+        (3, None, ROUTING_VALUE, ROUTING_VALUE),
+        (4, first_pools, None, ROUTING_VALUE),
+    ):
+        previous = version - 1 if version > 1 else None
+        siblings = {} if pools is None else {"pools": pools}
+        rid, _ = _queued_routing(settings_client, spool, previous, value, **siblings)
+        _apply_routing_spool(routing_host, spool, rid)
+        expected = {"shares": expected_shares, "pools": pools if pools is not None else expected["pools"]}
+        assert _routing_audit_rows(routing_host)[-1] == (rid, "applied", None, expected)
+        with contextlib.closing(sqlite3.connect(routing_host.db)) as conn:
+            editor = routing_settings.editor(conn, routing_path, now=NOW)
+            assert editor["version"] == routing_settings.mix(conn)["version"] == version
+            assert editor["pools"] == expected["pools"]
+            if expected_shares is None:
+                assert editor["shares_defaults"] is True
+                assert editor["rows"] == defaults["rows"]
+                assert editor["audit"][0]["new"] == "defaults"
+                table = routing_settings.live_table(conn, config)
+                assert (table.build, table.review, table.build_off, table.review_off) == (
+                    role_router.defaults_table(config).build, role_router.defaults_table(config).review,
+                    frozenset(), frozenset(),
+                )
+            else:
+                assert "shares_defaults" not in editor
+                assert routing_settings.live_table(conn, config) == routing_settings.parse_override(
+                    expected, config,
+                ).table(version=version)
+        _publish_routing_version(actions_site, routing_host)
+    status, answer = routing(settings_client, op="reset", expect=4)
+    assert status == 202
+    (entry,) = settings_apply.run_pass(routing_host, settings_apply.LocalSpool(spool), spool.owner())
+    assert (entry.id, entry.result) == (answer["id"], "applied")
+    with contextlib.closing(sqlite3.connect(routing_host.db)) as conn:
+        editor = routing_settings.editor(conn, routing_path, now=NOW)
+        assert editor["version"] is None and "shares_defaults" not in editor
+        assert editor["rows"] == defaults["rows"] and editor["pools"] == {}
 
 
 @pytest.mark.parametrize("siblings,reason", [

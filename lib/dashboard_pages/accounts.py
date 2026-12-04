@@ -15,6 +15,7 @@ from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
+from lib.schema import EFFORTS, HARNESSES, MODEL_TOKEN
 
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
@@ -77,6 +78,9 @@ ROUTING_CONFIG = {
     "roles": ROLES,
     "drawnRoles": DRAWN_ROLES,
     "roleSlots": ROLE_SLOTS,
+    "harnesses": HARNESSES,
+    "efforts": EFFORTS,
+    "modelToken": MODEL_TOKEN.pattern,
     "harnessClasses": _HARNESS_CLASSES,
     "leanOrder": ("hard", "any", "easy"),
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
@@ -407,7 +411,7 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
     staged: list[dict] = []
     segments: list[BarSegment] = []
     remaining = 100
-    tracked_defaults = "version" in editor and editor["version"] is None
+    tracked_defaults = ("version" in editor and editor["version"] is None) or editor.get("shares_defaults") is True
     for harness in ordered_harnesses:
         row, seat = by_harness[harness]
         listed = bool(seat.get("listed"))
