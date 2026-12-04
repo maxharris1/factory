@@ -588,15 +588,18 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
     stubs = ""
     if session is not None:
         stubs += ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
-                  f"    Promise.resolve({json.dumps(session)})}});\n")
+                  f"    Promise.resolve({json.dumps(session)})}});\n"
+                  "  if (url === '/api/signout') return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve({})});\n")
     if reply is not None:
         replies = reply if isinstance(reply, list) else [reply]
-        preamble += f"const settingsReplies = {json.dumps(replies)};\nlet settingsReplyAt = 0;\n"
+        preamble += f"const settingsReplies = {json.dumps(replies)};\nlet settingsReplyAt = 0;\nconst heldSettings = [];\n"
         stubs += ("  if (url === '/api/settings') { steps.push({post: url, method: opts.method, body: JSON.parse(opts.body),\n"
                   "    csrf: opts.headers['X-Factory-CSRF']});\n"
                   "    const r = settingsReplies[Math.min(settingsReplyAt++, settingsReplies.length - 1)];\n"
-                  "    return Promise.resolve({ok: r.status < 300, status: r.status,\n"
-                  "      json: () => Promise.resolve(r.body)}); }\n")
+                  "    if (r.network) return Promise.reject(new Error('network'));\n"
+                  "    const response = {ok: r.status < 300, status: r.status, json: () => Promise.resolve(r.body)};\n"
+                  "    return r.defer ? new Promise(resolve => heldSettings.push(() => resolve(response)))\n"
+                  "      : Promise.resolve(response); }\n")
     fetch_decl = "global.fetch = (url, opts) => {"
     marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
     extra_actions = (
@@ -621,9 +624,18 @@ def _machine_harness(session: dict | None = None, reply: dict | list[dict] | Non
         "      }\n"
         "      if (!scope) throw new Error('missing scope: ' + JSON.stringify(arg));\n"
         "      const node = find(scope, n => n.tagName === 'button' && n.attrs['data-field'] === arg.field &&\n"
-        "        (arg.panel !== 'mc-fix' || n.attrs['data-device'] === arg.device));\n"
+        "        (arg.panel !== 'mc-fix' || n.attrs['data-device'] === (arg.device == null ? '' : arg.device)) &&\n"
+        "        (arg.fault === undefined || n.attrs['data-fault'] === arg.fault));\n"
         "      if (!node) throw new Error('missing button: ' + JSON.stringify(arg));\n"
         "      steps.push({clicked: arg, disabled: !!node.disabled, disabled_attr: node.hasAttribute('disabled')});\n"
+        "      fire(node, 'click');\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+        "    } else if (kind === 'settle_settings') {\n"
+        "      heldSettings.splice(0).forEach(resolve => resolve());\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
+        "    } else if (kind === 'sign_out') {\n"
+        "      const node = find(ids['mc-devices'], n => n.tagName === 'button' && n.textContent === 'Sign out');\n"
+        "      if (!node) throw new Error('missing Sign out button');\n"
         "      fire(node, 'click');\n"
         "      await new Promise(resolve => realSetTimeout(resolve, 30));\n"
         "    } else if (kind === 'read') {\n"
@@ -1694,3 +1706,190 @@ def test_an_unknown_dashboard_component_does_not_hide_a_down_one(tmp_path: Path,
     for html in (server, out["html"]["mc-plumb"]):
         row = re.search(r'<span class="mc-m-k">dashboard</span>(<span class="chip[^"]*">[^<]*</span>)', html)
         assert row and row.group(1) == '<span class="chip bad">down</span>', row and row.group(1)
+
+
+FAULT_SELECTORS = [("unreachable", "box"), ("down", None), ("old-code", None), ("ci-pool", None)]
+HANDOFF_BUTTON = "Hand it to the driver"
+HANDED_AT = "2026-11-17T12:05:30Z"
+
+
+def _handoff_snapshot(base: dict) -> dict:
+    snapshot = _faulty_machine(base)
+    snapshot["health"]["components"].append(_row("waiter", "down", device="mac", reason="no heartbeat"))
+    snapshot["slots"]["devices"].append(_device("all", _failed_probe(snapshot["generated_at_epoch"])))
+    snapshot["machine_faults"] = [
+        {"kind": kind, "device": device, "title": title}
+        for (kind, device), title in zip(FAULT_SELECTORS + [("unreachable", "all")], [
+            "box cannot be reached", "1 component down", "1 component on old code",
+            "CI runner pool: 1 read failing", "all cannot be reached",
+        ])
+    ]
+    snapshot["settings"]["results"] = []
+    return snapshot
+
+
+def _handoff_click(kind: str, device: str | None) -> list:
+    return ["click_in", {"panel": "mc-fix", "field": "fault", "fault": kind, "device": device}]
+
+
+def _handoff_box(html: str, snapshot: dict, kind: str, device: str | None) -> str:
+    row = next(r for r in snapshot["machine_faults"] if (r["kind"], r["device"]) == (kind, device))
+    pattern = rf'<div class="mc-m-fault"><h3>{re.escape(row["title"])}</h3>.*?</div>'
+    match = re.search(pattern, html, flags=re.S)
+    assert match, f"missing fault {kind}, {device}"
+    return match.group()
+
+
+def _handoff_row(req_id: str, result: str, error: str | None = None, **extra) -> dict:
+    return {"id": req_id, "device": None, "target": "owner", "field": "fault", "result": result,
+            "error": error, **extra}
+
+
+@needs_node
+@pytest.mark.parametrize(("kind", "device"), FAULT_SELECTORS)
+@pytest.mark.parametrize(("result", "error", "tone"), [
+    ("applied", None, "ok"), ("refused", "already-handed", "bad"), ("failed", "driver unavailable", "bad"),
+])
+def test_fault_handoff_posts_and_shows_result(
+    tmp_path: Path, base: dict, kind: str, device: str | None, result: str, error: str | None, tone: str,
+) -> None:
+    snapshot = _handoff_snapshot(base)
+    unrelated = copy.deepcopy(snapshot)
+    unrelated["generated_at_epoch"] += 2
+    unrelated["settings"]["results"] = [
+        _handoff_row("other", "applied"), _handoff_row("mine", "applied", target="restart"),
+        _handoff_row("mine", "applied", field="ticket"),
+    ]
+    later = copy.deepcopy(unrelated)
+    later["generated_at_epoch"] += 2
+    later["settings"]["results"].append(_handoff_row("mine", result, error))
+    click = _handoff_click(kind, device)
+    out = _run_machine(tmp_path, snapshot, session=SIGNED_IN, reply={"status": 202, "body": {"id": "mine"}},
+                       actions=[click, ["read", "queued"], click, ["poll", unrelated], ["read", "unrelated"],
+                                click, ["poll", later]])
+    assert [step for step in out["steps"] if "post" in step] == [
+        {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
+         "body": {"target": "owner", "op": "fault", "fault": kind, "device": device}},
+    ]
+    clicks = [step for step in out["steps"] if "clicked" in step]
+    assert [step["disabled"] for step in clicks] == [False, True, True]
+    for step in [step for step in out["steps"] if "read" in step]:
+        assert "Queued. Applies within about 2 minutes." in _handoff_box(step["fix_html"], snapshot, kind, device)
+        assert step["fix_html"].count("Queued. Applies within about 2 minutes.") == 1
+        assert "Queued. Applies within about 2 minutes." not in step["dev_html"]
+    html = out["html"]["mc-fix"]
+    text = result + (f": {error}" if error else "")
+    assert f'<span class="mc-m-out {tone}" role="status">{text}</span>' in _handoff_box(html, snapshot, kind, device)
+    assert text not in out["html"]["mc-devices"]
+    assert html.count(f'>{text}</span>') == 1
+
+
+@needs_node
+def test_fault_handoff_is_scoped_and_requires_sign_in(tmp_path: Path, base: dict) -> None:
+    snapshot = _handoff_snapshot(base)
+    snapshot["machine_faults"] = [r for r in snapshot["machine_faults"] if r["kind"] != "old-code"]
+    click = _handoff_click("unreachable", "box")
+    for session in (None, {"signed_in": False}):
+        out = _run_machine(tmp_path / str(session is None), snapshot, session=session,
+                           reply={"status": 202, "body": {"id": "never"}}, actions=[click])
+        assert not [step for step in out["steps"] if "post" in step]
+        assert next(step for step in out["steps"] if "clicked" in step)["disabled"]
+        if session is None:
+            assert out["html"]["mc-fix"] == _page_fix(snapshot)
+    out = _run_machine(tmp_path / "in", snapshot, session=SIGNED_IN,
+                       reply=[{"status": 403, "body": {"error": "not-approver"}},
+                              {"status": 202, "body": {"id": "box"}},
+                              {"status": 202, "body": {"id": "all"}},
+                              {"status": 202, "body": {"id": "disable"}}],
+                       actions=[click, ["read", "refused"], click, _handoff_click("unreachable", "all"),
+                                ["click_in", {"panel": "mc-fix", "device": "box", "field": "enabled"}]])
+    posts = [step["body"] for step in out["steps"] if "post" in step]
+    assert posts == [
+        {"target": "owner", "op": "fault", "fault": "unreachable", "device": "box"},
+        {"target": "owner", "op": "fault", "fault": "unreachable", "device": "box"},
+        {"target": "owner", "op": "fault", "fault": "unreachable", "device": "all"},
+        {"device": "box", "field": "enabled", "expect": True, "value": False},
+    ]
+    refused = next(step for step in out["steps"] if step.get("read") == "refused")
+    assert 'error: not-approver' in _handoff_box(refused["fix_html"], snapshot, "unreachable", "box")
+    assert 'error: not-approver' not in _handoff_box(refused["fix_html"], snapshot, "unreachable", "all")
+    assert 'error: not-approver' not in refused["dev_html"]
+    html = out["html"]["mc-fix"]
+    assert "1 component on old code" in html
+    assert html.count(HANDOFF_BUTTON) == len(snapshot["machine_faults"])
+    assert 'data-fault="old-code"' not in html
+    assert [step["disabled"] for step in out["steps"] if "clicked" in step] == [False] * 4
+
+
+@needs_node
+@pytest.mark.parametrize(("result", "error"), [("applied", None), ("refused", "already-handed")])
+def test_open_fault_handoff_hides_button_until_closed(tmp_path: Path, base: dict, result: str, error: str | None) -> None:
+    snapshot = _handoff_snapshot(base)
+    opened = copy.deepcopy(snapshot)
+    opened["generated_at_epoch"] += 2
+    opened["machine_faults"][0]["handed_at"] = HANDED_AT
+    opened["settings"]["results"] = [_handoff_row("mine", result, error)]
+    without_audit = copy.deepcopy(opened)
+    del without_audit["settings"]["results"]
+    server = _page_fix(without_audit)
+    assert _run_machine(tmp_path / "readonly", without_audit)["html"]["mc-fix"] == server
+    reloaded = _run_machine(tmp_path / "reload", without_audit, session=SIGNED_IN)["html"]["mc-fix"]
+    assert HANDOFF_BUTTON not in _handoff_box(reloaded, snapshot, "unreachable", "box")
+    box = _handoff_box(server, snapshot, "unreachable", "box")
+    assert f"Driver has it since {HANDED_AT}" in box and HANDOFF_BUTTON not in box
+    assert 'Take box out of the pool' in box
+    assert HANDOFF_BUTTON in _handoff_box(server, snapshot, "unreachable", "all")
+    closed = copy.deepcopy(snapshot)
+    closed["generated_at_epoch"] += 4
+    closed["settings"]["results"] = opened["settings"]["results"]
+    click = _handoff_click("unreachable", "box")
+    out = _run_machine(tmp_path / "live", snapshot, session=SIGNED_IN,
+                       reply={"status": 202, "body": {"id": "mine"}},
+                       actions=[click, ["read", "queued"], ["poll", opened], ["read", "open"], ["poll", closed]])
+    queued = next(step for step in out["steps"] if step.get("read") == "queued")
+    assert "Queued. Applies within about 2 minutes." in _handoff_box(queued["fix_html"], snapshot, "unreachable", "box")
+    live = next(step for step in out["steps"] if step.get("read") == "open")
+    box = _handoff_box(live["fix_html"], snapshot, "unreachable", "box")
+    assert f"Driver has it since {HANDED_AT}" in box and HANDOFF_BUTTON not in box
+    assert f'>{result + (f": {error}" if error else "")}</span>' in box
+    assert HANDOFF_BUTTON in _handoff_box(live["fix_html"], snapshot, "unreachable", "all")
+    box = _handoff_box(out["html"]["mc-fix"], snapshot, "unreachable", "box")
+    assert HANDOFF_BUTTON in box and "Driver has it since" not in box
+
+
+@needs_node
+def test_fault_handoff_audit_can_arrive_before_post_response(tmp_path: Path, base: dict) -> None:
+    snapshot = _handoff_snapshot(base)
+    opened = copy.deepcopy(snapshot)
+    opened["generated_at_epoch"] += 2
+    opened["machine_faults"][0]["handed_at"] = HANDED_AT
+    opened["settings"]["results"] = [_handoff_row("mine", "applied")]
+    click = _handoff_click("unreachable", "box")
+    out = _run_machine(tmp_path, snapshot, session=SIGNED_IN,
+                       reply={"status": 202, "body": {"id": "mine"}, "defer": True},
+                       actions=[click, ["read", "sending"], click, ["poll", opened], ["settle_settings", None]])
+    assert [step["disabled"] for step in out["steps"] if "clicked" in step] == [False, True]
+    assert len([step for step in out["steps"] if "post" in step]) == 1
+    sending = next(step for step in out["steps"] if step.get("read") == "sending")
+    assert "sending…" in _handoff_box(sending["fix_html"], snapshot, "unreachable", "box")
+    box = _handoff_box(out["html"]["mc-fix"], snapshot, "unreachable", "box")
+    assert f"Driver has it since {HANDED_AT}" in box
+    assert '<span class="mc-m-out ok" role="status">applied</span>' in box
+    assert HANDOFF_BUTTON not in box
+
+
+@needs_node
+def test_fault_handoff_network_error_retries_and_sign_out_ignores_late_response(tmp_path: Path, base: dict) -> None:
+    snapshot = _handoff_snapshot(base)
+    click = _handoff_click("down", None)
+    out = _run_machine(tmp_path, snapshot, session=SIGNED_IN,
+                       reply=[{"network": True}, {"status": 202, "body": {"id": "mine"}, "defer": True}],
+                       actions=[click, ["read", "network"], click, ["sign_out", None], ["read", "signed-out"],
+                                ["settle_settings", None], click])
+    assert [step["disabled"] for step in out["steps"] if "clicked" in step] == [False, False, True]
+    assert len([step for step in out["steps"] if "post" in step]) == 2
+    network = next(step for step in out["steps"] if step.get("read") == "network")
+    assert '<span class="mc-m-out bad" role="status">error: network</span>' in _handoff_box(
+        network["fix_html"], snapshot, "down", None)
+    signed_out = next(step for step in out["steps"] if step.get("read") == "signed-out")
+    assert signed_out["fix_html"] == out["html"]["mc-fix"] == _page_fix(snapshot)

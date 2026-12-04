@@ -42,6 +42,7 @@ class Fault(NamedTuple):
     count: int
     device: str | None = None
     disable: Lever | None = None
+    handoff: dict | None = None
 
 
 class Needs(NamedTuple):
@@ -188,7 +189,10 @@ def needs_model(snapshot: dict) -> Needs:
     health = snapshot.get("health") or {}
     items = broken_items(health)
     faults = tuple(fault for build in FAULTS.values() for fault in build(snapshot, items))
-    return Needs(bool(health.get("known")), health.get("error") or None, faults)
+    published = {(row["kind"], row["device"]): row for row in snapshot.get("machine_faults") or []}
+    return Needs(bool(health.get("known")), health.get("error") or None, tuple(
+        fault._replace(handoff=published.get((fault.kind, fault.device))) for fault in faults
+    ))
 
 
 def _reach(probe: dict | None) -> tuple[str, str]:
@@ -331,6 +335,14 @@ def _fault(fault: Fault) -> str:
             f'data-field="enabled" disabled="">Take {_e(fault.device)} out of the pool</button>'
             f'{lock}<span class="mc-m-out" role="status"></span></p>'
         )
+    if fault.handoff is not None:
+        handed_at = fault.handoff.get("handed_at")
+        handoff = (
+            _span("mc-m-out muted", f"Driver has it since {handed_at}") if handed_at else
+            f'<button class="mc-m-btn" type="button" data-field="fault" data-fault="{_e(fault.kind)}" '
+            f'data-device="{_e(fault.device or "")}" disabled="">Hand it to the driver</button>'
+        )
+        act += f'<p class="mc-m-act">{handoff}<span class="mc-m-out" role="status"></span></p>'
     return f'<div class="mc-m-fault"><h3>{_e(fault.title)}</h3>{chips}<ul class="mc-m-facts">{facts}</ul>{act}</div>'
 
 
