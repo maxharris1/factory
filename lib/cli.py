@@ -1678,6 +1678,8 @@ def _job_run_command(argv: list[str]) -> int:
             )
             checkout.append(made)
             environment["ORCH_JOB_WORKTREE"] = str(made.path)
+            if session is not None:
+                session.summary.checkout_root = made.path
             log(f"job worktree {made.path}")
         bot_harness = telemetry.HARNESS_BY_BOT.get(args.bot)
         exposure.record(queue.connect, args.job_id, lambda: exposure.gather(

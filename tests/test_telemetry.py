@@ -1954,9 +1954,9 @@ def test_counters_only_stores_no_live_run_text(tmp_path: Path, name: str, harnes
         session.finish(0)
         rows[mode] = _row(tmp_path / f"{mode}.db")
     full, counters = rows["full"], rows["counters"]
-    assert all(counters[name] is None for name in LIVE_RUN)
-    assert all(full[name] is not None for name in LIVE_RUN)
-    same = [name for name in telemetry.COLUMNS if name not in LIVE_RUN + ("started_at", "updated_at",
+    assert all(counters[name] is None for name in LIVE_RUN + ("live_activity",))
+    assert all(full[name] is not None for name in LIVE_RUN + ("live_activity",))
+    same = [name for name in telemetry.COLUMNS if name not in LIVE_RUN + ("live_activity", "started_at", "updated_at",
                                                                           "finished_at", "elapsed_seconds", "last_event_at", "steps")]
     assert {name: counters[name] for name in same} == {name: full[name] for name in same}
     texts = {item["text"] for item in json.loads(full["plan"])}
@@ -1979,6 +1979,164 @@ def test_counters_only_still_adds_the_stream_flags(tmp_path: Path) -> None:
         environ={"ORCH_TELEMETRY": "counters"},
     )
     assert session.flags.argv == ["claude", "--output-format", "stream-json", "--verbose", "-p"]
+
+
+def test_live_activity_prefers_current_task_then_falls_back_to_latest_work() -> None:
+    summary = Summary("claude", Scrubber({}))
+    assert summary.row()["live_activity"] is None
+    _feed(summary, _use("read", "Read", {"file_path": "/other/src/main.py"}))
+    assert summary.row()["live_activity"] == "Reading"
+    _feed(summary, _use("plan", "TodoWrite", _todos(("Parse stream", "in_progress"))),
+          _use("cmd", "Bash", {"command": "pytest -q"}), _result("cmd", "42 passed"))
+    assert summary.row()["live_activity"] == "Doing Parse stream"
+    _feed(summary, _use("done", "TodoWrite", _todos(("Parse stream", "completed"))))
+    assert summary.row()["live_activity"] == "Running tests (42 passed)"
+    _feed(summary, _use("shell", "Bash", {"command": f"echo {API_KEY} >/outside/path"}))
+    assert summary.row()["live_activity"] == "Running command"
+
+
+def test_live_activity_redacts_full_task_text_before_shortening() -> None:
+    secret = "walrus" * 12
+    summary = Summary("claude", Scrubber({"API_TOKEN": secret}))
+    task = {"todos": [{"content": "plan", "status": "in_progress",
+                       "activeForm": "A" * 85 + "\n" + secret + "\r\n" + "/outside/sensitive"}]}
+    _feed(summary, _use("plan", "TodoWrite", task))
+    activity = summary.row()["live_activity"]
+    assert len(activity) <= 100
+    assert activity.splitlines() == [activity]
+    assert "walrus" not in activity and "outside" not in activity
+    assert activity.startswith("A" * 85 + " [redacted")
+
+
+def test_live_activity_path_requires_verified_local_containment(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "main.py").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / "link").symlink_to(outside, target_is_directory=True)
+    (repo / "missing-link").symlink_to(outside / "missing", target_is_directory=True)
+    (repo / "inside-link").symlink_to(repo / "src", target_is_directory=True)
+    (repo / "loop").symlink_to("loop")
+    summary = Summary("claude", Scrubber({"API_TOKEN": ENV_SECRET}), checkout_root=repo)
+    for index, (path, expected) in enumerate([
+        (str(repo / "src" / "main.py"), "Reading src/main.py"),
+        ("src/main.py", "Reading src/main.py"),
+        (str(outside / "private.py"), "Reading"),
+        (str(repo / "link" / "private.py"), "Reading"),
+        ("inside-link/main.py", "Reading src/main.py"),
+        ("missing-link/private.py", "Reading"),
+        ("loop/private.py", "Reading"),
+        ("src/../main.py", "Reading"),
+        ("../outside/private.py", "Reading"),
+        (str(repo / f"src/{ENV_SECRET}.py"), "Reading"),
+        ("src/evil.py\nextra args", "Reading"),
+        ("src/evil.py\x00", "Reading"),
+        ("src/main.py --token=secret", "Reading"),
+        ("src/%2e%2e/private.py", "Reading"),
+        (r"src\\..\\outside.py", "Reading"),
+    ]):
+        _feed(summary, _use(f"read-{index}", "Read", {"file_path": path}))
+        assert summary.row()["live_activity"] == expected
+
+
+def test_live_activity_hides_unverified_and_blind_worker_paths(tmp_path: Path) -> None:
+    worker = Summary("claude", Scrubber({}, blind=True))
+    _feed(worker, _use("remote", "Read", {"file_path": "/home/worker/repo/src/main.py"}))
+    assert worker.row()["live_activity"] == "Reading"
+    _feed(worker, _use("task", "TodoWrite", _todos(("Worker task", "in_progress"))))
+    assert worker.row()["live_activity"] == telemetry.HIDDEN
+    worker.scrub.learn({"API_TOKEN": ENV_SECRET})
+    _feed(worker, _use("task-done", "TodoWrite", _todos(("Worker task", "completed"))),
+          _use("next-read", "Read", {"file_path": "src/main.py"}))
+    assert worker.row()["live_activity"] == "Reading"
+
+    blind = Summary("claude", Scrubber({}, blind=True), checkout_root=tmp_path)
+    _feed(blind, _use("read", "Read", {"file_path": "src/main.py"}))
+    assert blind.row()["live_activity"] == "Reading"
+    blind.scrub.learn({})
+    _feed(blind, _use("read-again", "Read", {"file_path": "src/main.py"}))
+    assert blind.row()["live_activity"] == "Reading src/main.py"
+
+
+def test_live_activity_has_no_control_characters() -> None:
+    summary = Summary("claude", Scrubber({}))
+    task = "doing\u0000\u001b work\u2028new line\u200b now"
+    _feed(summary, _use("task", "TodoWrite", _todos((task, "in_progress"))))
+    activity = summary.row()["live_activity"]
+    assert activity.splitlines() == [activity]
+    assert all(char.isprintable() for char in activity)
+
+
+def test_live_activity_omits_task_traversal_without_changing_current_task() -> None:
+    summary = Summary("claude", Scrubber({}))
+    _feed(summary, _use("task", "TodoWrite", _todos(("Read src/../../private/file.py", "in_progress"))))
+    row = summary.row()
+    assert row["current_task"] == "Doing Read src/../../private/file.py"
+    assert row["live_activity"] == "Doing Read [path]"
+
+
+def test_live_activity_shortens_long_verified_paths(tmp_path: Path) -> None:
+    name = "src/" + "a" * 120 + ".py"
+    summary = Summary("claude", Scrubber({}), checkout_root=tmp_path)
+    _feed(summary, _use("edit", "Write", {"file_path": name}))
+    activity = summary.row()["live_activity"]
+    assert len(activity) == 100
+    assert activity.startswith("Editing src/")
+    assert str(tmp_path) not in activity
+
+
+def test_live_activity_test_counts_belong_to_latest_started_step() -> None:
+    summary = Summary("claude", Scrubber({}))
+    _feed(summary, _use("one", "Bash", {"command": "pytest one"}))
+    assert summary.row()["live_activity"] == "Running tests"
+    _feed(summary, _use("two", "Bash", {"command": "pytest two"}), _result("two", "42 passed, 3 failed"))
+    assert summary.row()["live_activity"] == "Running tests (42 passed, 3 failed)"
+    _feed(summary, _result("one", "99 passed"))
+    assert summary.row()["live_activity"] == "Running tests (42 passed, 3 failed)"
+    _feed(summary, _use("three", "Bash", {"command": "pytest three"}),
+          _use("read", "Read", {"file_path": "src/main.py"}), _result("three", "5 passed"))
+    assert summary.row()["live_activity"] == "Reading"
+
+
+@pytest.mark.parametrize("harness, event, expected", [
+    ("cursor", {"type": "tool_call", "subtype": "started", "call_id": "read",
+                "tool_call": {"readToolCall": {"args": {"path": "src/main.py"}}}}, "Reading src/main.py"),
+    ("cursor", {"type": "tool_call", "subtype": "started", "call_id": "edit",
+                "tool_call": {"writeToolCall": {"args": {"path": "src/main.py"}}}}, "Editing src/main.py"),
+    ("gemini", {"event": "step_update", "step_update": {
+        "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "view_file",
+        "tool_info": {"name": "view_file", "parameters": {"AbsolutePath": "src/main.py"}}}}, "Reading src/main.py"),
+    ("codex", {"type": "item.started", "item": {
+        "id": "edit", "type": "file_change", "changes": [{"path": "src/main.py", "kind": "update"}]}}, "Editing src/main.py"),
+    ("codex", {"type": "item.started", "item": {
+        "id": "command", "type": "command_execution", "command": "cat src/main.py"}}, "Running command"),
+])
+def test_live_activity_from_other_harnesses(tmp_path: Path, harness: str, event: dict, expected: str) -> None:
+    summary = Summary(harness, Scrubber({}), checkout_root=tmp_path)
+    _feed(summary, event)
+    assert summary.row()["live_activity"] == expected
+
+
+@pytest.mark.parametrize("harness", ["cursor", "gemini", "codex"])
+def test_live_activity_counts_tests_from_other_harnesses(harness: str) -> None:
+    summary = Summary(harness, Scrubber({}))
+    if harness == "codex":
+        start, done = _exec("pytest"), _exec_done(0, "42 passed")
+    elif harness == "gemini":
+        params = {"CommandLine": "pytest"}
+        start = _agy_tool_step("run_command", params)
+        done = _agy_tool_done("run_command", params, output="42 passed")
+    else:
+        start = {"type": "tool_call", "subtype": "started", "call_id": "shell",
+                 "tool_call": {"shellToolCall": {"args": {"command": "pytest"}}}}
+        done = {"type": "tool_call", "subtype": "completed", "call_id": "shell",
+                "tool_call": {"shellToolCall": {"result": {"success": {"stdout": "42 passed", "exitCode": 0}}}}}
+    _feed(summary, start)
+    assert summary.row()["live_activity"] == "Running tests"
+    _feed(summary, done)
+    assert summary.row()["live_activity"] == "Running tests (42 passed)"
 
 
 STREAM_COLUMNS = ("live_activity", "attention", "replay_dir")
@@ -2009,7 +2167,8 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     old = _row(db, "old")
     assert all(old[name] is None for name in LIVE_RUN)  # NULL: an older runner recorded nothing
     assert all(old[name] is None for name in STREAM_COLUMNS)
-    assert all(row[name] is None for name in STREAM_COLUMNS)
+    assert row["live_activity"] == "Parsing the stream"
+    assert row["attention"] is row["replay_dir"] is None
     with sqlite3.connect(db) as connection:
         connection.execute("UPDATE job_telemetry SET live_activity = 'Reading' WHERE job_id = 'old'")
         telemetry.ensure_table(connection)
@@ -2078,7 +2237,8 @@ def test_cli_job_run_writes_the_live_run_and_counters_only_writes_none(tmp_path:
     assert rows["on"]["current_task"] == "Pushing with GH_TOKEN=[redacted-token]"
     assert len(json.loads(rows["on"]["subagents"])) == 4
     no_secret(rows["on"])
-    assert all(rows["counters"][name] is None for name in LIVE_RUN)
+    assert rows["on"]["live_activity"] == rows["on"]["current_task"]
+    assert all(rows["counters"][name] is None for name in LIVE_RUN + ("live_activity",))
     assert rows["counters"]["events"] == rows["on"]["events"] == 31
     assert rows["on"]["skill_reads"] == rows["counters"]["skill_reads"] == "[]"
 
