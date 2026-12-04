@@ -18,8 +18,7 @@ NOTE = ("The first eligible candidate in each list runs. A roles effort above th
         "whose factory.md routing slots, budget or builder change what its job runs, as the poller last read it.")
 REPO_WORDS = {"factory-override": "factory.md routing.slots", "factory-fallback": "factory.md fallback",
               "routing.yml": "routing.yml", "overlay": "saved pool"}
-UNROUTED = ("A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
-            "waiter's own values: ")
+UNROUTED = "For a model or effort that routing leaves unset, the job uses the corresponding waiter values: "
 
 
 def _value(value: str | None, source: str) -> str:

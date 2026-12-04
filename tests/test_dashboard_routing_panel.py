@@ -638,14 +638,14 @@ def test_server_and_script_draw_the_same_launchers(tmp_path: Path, base: dict, t
 
 
 @pytest.mark.parametrize("render", BOTH)
-def test_panel_says_what_an_inherited_slot_and_an_unrouted_repository_run(tmp_path: Path, base: dict, render: str) -> None:
+def test_panel_says_what_an_inherited_slot_and_unset_values_use(tmp_path: Path, base: dict, render: str) -> None:
     panel = _panel(tmp_path, _with(base, _matrix(tmp_path, INHERITED_BUILD, {"claude-bot": PINNED_WAITER})), render)
     assert _role(panel, "build") == (
         '<td>inherit</td><td><span class="muted">falls back to factory.md builder: its model, else the waiter&#x27;s</span></td>')
     unrouted = re.search(r'<p class="rt-unrouted">(.*?)</p>', panel)
     assert unrouted and _text(unrouted.group(1)) == (
-        "A repository whose factory.md has no routing: block, or a factory.md slot naming no model, runs each "
-        "waiter&#x27;s own values: claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
+        "For a model or effort that routing leaves unset, the job uses the corresponding waiter values: "
+        "claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
     assert ("A repository line is a project whose factory.md routing slots, budget or builder change what its job "
             "runs, as the poller last read it.") in panel
     assert "rt-unrouted" not in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
