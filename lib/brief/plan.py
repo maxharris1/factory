@@ -38,7 +38,8 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             *_first_plan_lines(facts),
             f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo.",
             *(journey_lines("plan", facts["qa_plan"]) if facts["qa_plan"] else []),
-            "3. Estimate the changed lines the build will add and remove, tests and docs included. "
+            "3. Estimate all added and deleted lines across all files, including production code, "
+            "tests, test fixtures, snapshots, and docs. "
             "Put the number on its own line in the plan body as `Estimate: <n>`, before any "
             "`## Proposed split`. `orch job done` refuses a plan without it.",
             "4. The size check multiplies the estimate by 1.35 and rounds up, because estimates run "
