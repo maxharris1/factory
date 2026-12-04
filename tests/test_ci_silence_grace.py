@@ -737,3 +737,69 @@ def test_a_superseded_closing_claim_releases_the_feeder_hold(tmp_path: Path) -> 
     assert board.actions.pull_events == ["close"]
     assert restart_claim(board)[0] == "closed"
     assert feeder_hold(board, "AUT-42") == set()
+
+
+def _other_pull_closing(board, pr, pull: str = "99") -> None:
+    with board.queue.connect() as connection:
+        updated = connection.execute(
+            """
+            UPDATE ticket_state
+            SET own_close_head = ?, own_close_step = 'closing', own_close_at = ?
+            WHERE repo = ? AND ticket_id = ?
+            """,
+            (pr.head, board.now[0], REPO.lower(), pr.number),
+        ).rowcount
+        assert updated == 1
+        connection.execute(
+            """
+            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at, pull)
+            VALUES (?, ?, ?, 'closed', ?, ?)
+            ON CONFLICT (repo, ticket_id, head) DO UPDATE SET
+                phase = excluded.phase, at = excluded.at, pull = excluded.pull
+            """,
+            (REPO.lower(), pr.number, pr.head, board.now[0], pull),
+        )
+
+
+def test_an_ordinary_poll_reads_the_provider_only_for_a_superseded_closing_hold(
+    tmp_path: Path,
+) -> None:
+    board, pr = ready_on_dev(tmp_path)
+    board.fresh_reads.clear()
+    board.poll()
+    assert board.fresh_reads == []
+
+    quiet = board_with(tmp_path / "quiet", on=False)
+    on_base(quiet, "dev")
+    built_with_ci_pending(quiet, sha(1))
+    quiet.fresh_reads.clear()
+    quiet.poll()
+    assert quiet.fresh_reads == []
+
+    _other_pull_closing(board, pr)
+    assert feeder_hold(board) == {(REPO, "42")}
+    board.fresh_reads.clear()
+    board.poll()
+    assert board.fresh_reads == ["42"]
+    assert feeder_hold(board) == set()
+
+    _other_pull_closing(board, pr)
+    saved = board.fresh_ticket
+
+    def claim_returns_to_this_pull(ref):
+        ticket = saved(ref)
+        with board.queue.connect() as connection:
+            connection.execute(
+                """
+                UPDATE ci_head_restart SET pull = ?
+                WHERE repo = ? AND ticket_id = ?
+                """,
+                (ref.ticket_id, REPO.lower(), ref.ticket_id),
+            )
+        return ticket
+
+    board.fresh_ticket = claim_returns_to_this_pull
+    board.fresh_reads.clear()
+    board.poll()
+    assert board.fresh_reads == ["42"]
+    assert feeder_hold(board) == {(REPO, "42")}

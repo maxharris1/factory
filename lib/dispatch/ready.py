@@ -55,6 +55,7 @@ from lib.dispatch.helpers import (
     record_own_close,
     release_superseded_closing_hold,
     retire_unclosed_restart,
+    superseded_closing_head,
 )
 from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
 from lib.dispatch.retry import _harness_job_active
@@ -697,9 +698,12 @@ class ReadyMixin:
         self._release_superseded_closing(ticket)
 
     def _release_superseded_closing(self, ticket: TrackedTicket) -> None:
-        if ticket.current_head is None or not self._open_pull_confirmed(
-            ticket, ticket.current_head
-        ):
+        if ticket.current_head is None:
+            return
+        with self._connect() as connection:
+            if superseded_closing_head(connection, ticket) is None:
+                return
+        if not self._open_pull_confirmed(ticket, ticket.current_head):
             return
         with self._connect() as connection:
             release_superseded_closing_hold(connection, ticket)

@@ -311,11 +311,11 @@ def record_own_close(
     return True
 
 
-def release_superseded_closing_hold(
+def superseded_closing_head(
     connection: sqlite3.Connection, ticket: TrackedTicket
-) -> None:
+) -> str | None:
     if action_pull_number(ticket) is None:
-        return
+        return None
     row = connection.execute(
         """
         SELECT own_close_head, own_close_step FROM ticket_state
@@ -323,21 +323,35 @@ def release_superseded_closing_hold(
         """,
         (ticket.repo.lower(), ticket.ticket_id),
     ).fetchone()
-    if (
-        row is None
-        or row[1] != "closing"
-        or row[0] is None
-        or not restart_owned_by_other_pull(connection, ticket, str(row[0]))
-    ):
+    if row is None or row[1] != "closing" or row[0] is None:
+        return None
+    head = str(row[0])
+    if not restart_owned_by_other_pull(connection, ticket, head):
+        return None
+    return head
+
+
+def release_superseded_closing_hold(
+    connection: sqlite3.Connection, ticket: TrackedTicket
+) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    head = superseded_closing_head(connection, ticket)
+    if head is None:
+        connection.rollback()
         return
-    connection.execute(
+    updated = connection.execute(
         """
         UPDATE ticket_state
         SET own_close_head = NULL, own_close_step = NULL, own_close_at = NULL
         WHERE repo = ? AND ticket_id = ?
+          AND own_close_step = 'closing'
+          AND own_close_head = ?
         """,
-        (ticket.repo.lower(), ticket.ticket_id),
-    )
+        (ticket.repo.lower(), ticket.ticket_id, head),
+    ).rowcount
+    if updated != 1:
+        connection.rollback()
+        return
     connection.commit()
 
 
