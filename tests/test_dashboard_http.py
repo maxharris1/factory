@@ -2874,6 +2874,11 @@ ROUTING_REFUSED = [
     ("save", {"id": "clientChosenId000000"}, 400, "bad-keys"),
     ("save", {"actor": "maxharris1"}, 400, "bad-keys"),
     ("reset", {"value": ROUTING_VALUE}, 400, "bad-keys"),
+    ("reset", {"pools": {}}, 400, "bad-keys"),
+    ("reset", {"name": ""}, 400, "bad-keys"),
+    ("save", {"pools": {}, "name": "", "extra": True}, 400, "bad-keys"),
+    ("save", {"value": None, "pools": {}, "name": ""}, 400, "bad-value"),
+    ("save", {"expect": False, "pools": {}}, 400, "bad-value"),
     ("save", {"value": ...}, 400, "bad-keys"),
     ("save", {"expect": True}, 400, "bad-value"),
     ("save", {"expect": 3.0}, 400, "bad-value"),
@@ -2969,6 +2974,10 @@ def test_the_server_routing_rules_match_lib() -> None:
     assert server_module.ROUTING_OPS == routing_settings.ACTIONS
     assert server_module.ROUTING_ROLES == routing_settings.ROLES
     assert server_module.ROUTING_DIFFICULTIES == routing_settings.DIFFICULTIES
+    assert server_module.ROUTING_POOL_ROLES == routing_settings._POOL_ROLES
+    assert server_module.ROUTING_EFFORTS == schema.EFFORTS
+    assert server_module.ROUTING_MODEL_TOKEN.pattern == schema.MODEL_TOKEN.pattern
+    assert server_module.ROUTING_MIX_KEYS == frozenset(settings_apply._ROUTING_MIX_KEYS)
     assert set(server_module.ROUTING_OP_KEYS) == set(settings_apply.ROUTING_OP_KEYS)
     for op, keys in server_module.ROUTING_OP_KEYS.items():
         assert keys | {"id", "actor", "requested_at"} == settings_apply.ROUTING_OP_KEYS[op]
@@ -2984,6 +2993,240 @@ def test_the_server_routing_rules_match_lib() -> None:
         except routing_settings.OverrideRefused as refused:
             lib_refuses = refused.reason == "bad-share"
         assert (not server_module._is_routing_shape(value)) == lib_refuses, share
+
+
+def _routing_candidate(**fields) -> dict:
+    return {"harness": "codex", "model": "gpt-custom", "effort": "high", **fields}
+
+
+ROUTING_POOLS = {"plan": [_routing_candidate()]}
+
+
+@pytest.fixture
+def routing_host(tmp_path: Path, actions_site: Path) -> settings_apply.Applier:
+    db = tmp_path / "orch.db"
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        routing_settings.ensure_table(connection)
+    applier = settings_apply.Applier(
+        machines=tmp_path / "machines.yml", state_dir=tmp_path, deploy=tmp_path / "deploy",
+        approver="maxharris1", environ={}, restart=(), pending=(), claims=contextlib.nullcontext,
+        clock=lambda: NOW, db=db,
+    )
+    _publish_routing_version(actions_site, applier)
+    return applier
+
+
+def _publish_routing_version(site: Path, applier: settings_apply.Applier) -> None:
+    with contextlib.closing(sqlite3.connect(applier.db)) as connection:
+        version = routing_settings.mix(connection)["version"]
+    snapshot = {**SNAPSHOT, "routing_editor": {"version": version}}
+    (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+
+
+def _queued_routing(client: Client, spool: Path, expect: int | None, value: dict, **siblings) -> tuple[str, bytes]:
+    body = {"target": "routing", "op": "save", "expect": expect, "value": value, **siblings}
+    status, answer = client.post("/api/settings", body)
+    assert status == 202 and set(answer) == {"id"}, (status, answer)
+    rid = answer["id"]
+    path = spool / f"{rid}.json"
+    assert path.stat().st_mode & 0o777 == 0o640
+    raw = path.read_bytes()
+    envelope = json.loads(raw)
+    assert set(envelope) == set(body) | {"id", "actor", "requested_at"}
+    assert {key: envelope[key] for key in body} == body
+    assert (envelope["id"], envelope["actor"]) == (rid, "maxharris1")
+    request = settings_apply.parse_request(raw, rid)
+    assert isinstance(request, settings_apply.RoutingRequest)
+    assert (request.op, request.expect, request.value, request.mix) == ("save", expect, value, siblings)
+    return rid, raw
+
+
+def _apply_routing_spool(applier: settings_apply.Applier, spool: Path, rid: str,
+                         *, error: str | None = None) -> None:
+    (entry,) = settings_apply.run_pass(applier, settings_apply.LocalSpool(spool), spool.owner())
+    result = "applied" if error is None else "refused"
+    assert (entry.id, entry.target, entry.field, entry.result, entry.error) == (
+        rid, "routing", "save", result, error)
+
+
+def _routing_audit_rows(applier: settings_apply.Applier) -> list[tuple]:
+    with contextlib.closing(sqlite3.connect(applier.db)) as connection:
+        return [
+            (rid, result, error, json.loads(new) if result == "applied" else new)
+            for rid, result, error, new in connection.execute(
+                "SELECT request_id, result, error, new FROM routing_audit ORDER BY id")
+        ]
+
+
+def _assert_live_routing(applier: settings_apply.Applier, expected: dict | None, version: int | None) -> None:
+    with contextlib.closing(sqlite3.connect(applier.db)) as connection:
+        live = routing_settings.live_override(connection)
+        assert routing_settings.mix(connection)["version"] == version
+    if expected is None:
+        assert live is None
+        return
+    config = role_router.central_routing()
+    assert config is not None
+    parsed = routing_settings.parse_override(expected, config)
+    assert live is not None
+    assert (live.settings, live.pools, live.name) == (parsed.settings, parsed.pools, parsed.name)
+
+
+@pytest.mark.parametrize("siblings", [
+    {"pools": ROUTING_POOLS, "name": "Night shift"},
+    {"pools": ROUTING_POOLS},
+    {"name": "Night shift"},
+])
+def test_a_pools_post_round_trips_through_apply(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, siblings: dict,
+) -> None:
+    rid, _ = _queued_routing(settings_client, spool, None, ROUTING_VALUE, **siblings)
+    _apply_routing_spool(routing_host, spool, rid)
+    expected = {"shares": ROUTING_VALUE, "pools": {}, **siblings}
+    assert _routing_audit_rows(routing_host) == [(rid, "applied", None, expected)]
+    _assert_live_routing(routing_host, expected, 1)
+
+
+@pytest.mark.parametrize("siblings,reason", [
+    ({"pools": None}, "bad-shape"),
+    ({"pools": []}, "bad-shape"),
+    ({"pools": {"other": [_routing_candidate()]}}, "unknown-role"),
+    ({"pools": {"plan": {}}}, "bad-shape"),
+    ({"pools": {"plan": []}}, "empty-pool"),
+    ({"pools": {"plan": ["codex"]}}, "bad-shape"),
+    ({"pools": {"plan": [{"harness": "codex", "model": "gpt-custom"}]}}, "bad-shape"),
+    ({"pools": {"plan": [_routing_candidate(extra=True)]}}, "bad-shape"),
+    ({"pools": {"plan": [_routing_candidate(model=None)]}}, "bad-model"),
+    ({"pools": {"plan": [_routing_candidate(model="gpt custom")]}}, "bad-model"),
+    ({"pools": {"plan": [_routing_candidate(model="m" * 129)]}}, "bad-model"),
+    ({"pools": {"plan": [_routing_candidate(model="")]}}, "bad-model"),
+    ({"pools": {"plan": [_routing_candidate(effort=[])]}}, "bad-effort"),
+    ({"pools": {"plan": [_routing_candidate(effort="very high")]}}, "bad-effort"),
+    ({"pools": {"plan": [_routing_candidate(), _routing_candidate(model="gpt-other")]}},
+     "duplicate-harness"),
+    ({"name": None}, "bad-name"),
+    ({"name": 42}, "bad-name"),
+    ({"name": "é" * 121}, "bad-name"),
+    ({"name": "Night\nshift"}, "bad-name"),
+    ({"name": "Night\u0085shift"}, "bad-name"),
+])
+def test_http_pool_faults_match_parse_override(
+    settings_client: Client, spool: Path, siblings: dict, reason: str,
+) -> None:
+    config = role_router.central_routing()
+    assert config is not None
+    with pytest.raises(routing_settings.OverrideRefused) as refused:
+        routing_settings.parse_override({"shares": ROUTING_VALUE, **siblings}, config)
+    assert refused.value.reason == reason
+    assert routing(settings_client, **siblings) == (400, {"error": reason})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("harness", [None, 7, []])
+def test_http_non_string_pool_harness_is_bad_shape(settings_client: Client, spool: Path, harness) -> None:
+    pools = {"plan": [_routing_candidate(harness=harness)]}
+    assert routing(settings_client, pools=pools) == (400, {"error": "bad-shape"})
+    assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("siblings", [
+    {"pools": {}},
+    {"name": ""},
+    {"name": "é" * 120},
+    {"pools": {"plan": [_routing_candidate()], "qa": [_routing_candidate()]}},
+])
+def test_http_valid_routing_siblings(
+    settings_client: Client, spool: Path, siblings: dict,
+) -> None:
+    config = role_router.central_routing()
+    assert config is not None
+    routing_settings.parse_override({"shares": ROUTING_VALUE, **siblings}, config)
+    _queued_routing(settings_client, spool, 3, ROUTING_VALUE, **siblings)
+
+
+@pytest.mark.parametrize("candidate,reason", [
+    (_routing_candidate(harness="other"), "unknown-harness"),
+    (_routing_candidate(model="claude-custom"), "model-family-mismatch"),
+])
+def test_http_routing_catalog_checks_are_deferred(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, candidate: dict, reason: str,
+) -> None:
+    rid, _ = _queued_routing(settings_client, spool, None, ROUTING_VALUE, pools={"plan": [candidate]})
+    _apply_routing_spool(routing_host, spool, rid, error=reason)
+    assert _routing_audit_rows(routing_host) == [(rid, "refused", reason, "refused")]
+    _assert_live_routing(routing_host, None, None)
+
+
+def test_a_share_only_routing_post_keeps_the_saved_mix(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, actions_site: Path,
+) -> None:
+    siblings = {"pools": ROUTING_POOLS, "name": "Night shift"}
+    first, _ = _queued_routing(settings_client, spool, None, ROUTING_VALUE, **siblings)
+    _apply_routing_spool(routing_host, spool, first)
+    _assert_live_routing(routing_host, {"shares": ROUTING_VALUE, **siblings}, 1)
+    _publish_routing_version(actions_site, routing_host)
+    changed = {**ROUTING_VALUE, "claude": {**ROUTING_VALUE["claude"], "build": 50},
+               "codex": {**ROUTING_VALUE["codex"], "build": 50}}
+    second, _ = _queued_routing(settings_client, spool, 1, changed)
+    _apply_routing_spool(routing_host, spool, second)
+    assert _routing_audit_rows(routing_host) == [
+        (first, "applied", None, {"shares": ROUTING_VALUE, **siblings}),
+        (second, "applied", None, {"shares": changed, **siblings}),
+    ]
+    _assert_live_routing(routing_host, {"shares": changed, **siblings}, 2)
+
+
+def test_a_pools_post_between_4096_and_16384_returns_202_and_applies(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier,
+) -> None:
+    pools = {
+        role: [
+            _routing_candidate(
+                harness=harness, model=("gpt-" + "x" * 124 if harness == "cursor" else "m" + "x" * 127))
+            for harness in ("claude", "codex", "gemini", "cursor")
+        ]
+        for role in ("build", "review", "plan", "orchestrate", "qa")
+    }
+    siblings = {"pools": pools, "name": "n" * 120}
+    rid, raw = _queued_routing(settings_client, spool, None, ROUTING_VALUE, **siblings)
+    assert 4096 < len(raw) <= 16384
+    _apply_routing_spool(routing_host, spool, rid)
+    expected = {"shares": ROUTING_VALUE, **siblings}
+    assert _routing_audit_rows(routing_host) == [(rid, "applied", None, expected)]
+    _assert_live_routing(routing_host, expected, 1)
+
+
+@pytest.mark.parametrize("size,effort,error", [
+    (16384, "high", None),
+    (16385, "high", "too-large"),
+    (16385, "invalid", "bad-effort"),
+])
+def test_a_routing_body_over_16384_is_too_large(
+    settings_client: Client, spool: Path, monkeypatch, size: int, effort: str, error: str | None,
+) -> None:
+    rid = "recordedRoutingId000000"
+    monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(
+        (2026, 11, 22, 9, 30, 0, 6, 326, 0)))
+    candidates = [_routing_candidate(harness=f"h{i}", model="m", effort=effort) for i in range(96)]
+    body = {**ROUTING_BODIES["save"], "pools": {"plan": candidates}}
+    envelope = {**body, "actor": "maxharris1", "id": rid, "requested_at": "2026-11-22T09:30:00Z"}
+    padding = size - len(server_module.spool_bytes(envelope))
+    for candidate in candidates:
+        count = min(127, padding)
+        candidate["model"] += "x" * count
+        padding -= count
+    expected = server_module.spool_bytes(envelope)
+    assert len(expected) == size
+    status, answer = settings_client.post("/api/settings", body)
+    if error is None:
+        assert (status, answer) == (202, {"id": rid})
+        (path,) = spool.iterdir()
+        assert path.read_bytes() == expected
+        assert settings_apply.parse_request(expected, rid).mix == {"pools": body["pools"]}
+    else:
+        assert (status, answer) == (400, {"error": error})
+        assert list(spool.iterdir()) == []
 
 
 def test_a_routing_spool_file_holds_no_session_secrets(
