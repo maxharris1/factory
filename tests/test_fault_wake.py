@@ -1,16 +1,19 @@
 import json
+import sqlite3
 import threading
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from lib.dashboard import LOG_TAIL_BYTES
+from lib import fault_wake
+from lib.dashboard import LOG_TAIL_BYTES, open_readonly
 from lib.dispatcher import Dispatcher
 from lib.fault_wake import hand_fault
 from lib.grok_delivery import PullDriverDelivery
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
-from lib.queue import SQLiteJobQueue
+from lib.queue import JobRequest, SQLiteJobQueue
 from tests.test_dispatcher import FakeReviewActions
 
 REPO = "maxharris1/factory"
@@ -196,3 +199,95 @@ def test_running_legacy_delivery_and_terminal_failure(queue):
     assert queue.unhandled_failures() == () and queue.outstanding() == ()
     assert claim_next(queue.path, claimer="driver") is None
     assert submit(queue, "after-failure").result == "applied"
+
+
+def open_faults(queue, repo=REPO):
+    with closing(open_readonly(queue.path)) as conn:
+        return fault_wake.read_open_faults(conn, repo)
+
+
+def test_open_fault_projection_follows_pull_lifecycle(queue):
+    assert open_faults(queue) == {}
+    opened = submit(queue, "first")
+    expected = {("unreachable", "mac"): "1970-01-01T00:16:40Z"}
+    assert open_faults(queue) == expected
+    queue.clock = lambda: 2000
+    assert submit(queue, "first", text="changed") == opened
+    assert open_faults(queue) == expected
+
+    deliver(queue)
+    assert open_faults(queue) == expected
+    claim = claim_next(queue.path, claimer="driver")
+    assert claim.job_id == opened.wake_job_id
+    assert open_faults(queue) == expected
+    assert ack_wake(queue.path, claim.job_id, lease_token=claim.lease_token)
+    assert open_faults(queue) == expected
+    assert finish_wake(queue.path, claim.job_id, lease_token=claim.lease_token)
+    assert open_faults(queue) == {}
+
+    assert submit(queue, "second").result == "applied"
+    assert open_faults(queue) == {("unreachable", "mac"): "1970-01-01T00:33:20Z"}
+
+
+def test_open_fault_projection_uses_repo_action_and_canonical_selector(queue):
+    for device in (None, "all", "mac"):
+        assert submit(queue, f"req-{device}", device=device).result == "applied"
+    assert hand_fault(queue, REPO.upper(), request_id="aggregate", fault="down",
+                      text="private diagnostic", actor="operator").result == "applied"
+    assert hand_fault(queue, "other/repo", request_id="other", fault="unreachable",
+                      device="pc", text="private diagnostic", actor="operator").result == "applied"
+    for action, ticket, device in (
+        ("build", "fault@unreachable:pc", "pc"),
+        ("fault-to-driver", "fault@unreachable:wrong", "wrong-device"),
+    ):
+        queue.enqueue(JobRequest(repo=REPO, ticket_id=ticket, action=action,
+                                 recipient="grok", source_comment_id=f"c-{action}", timeout_seconds=100,
+                                 detail=json.dumps({"fault": "unreachable", "device": device})),
+                      dedupe_key=action)
+    queue.enqueue(JobRequest(repo=REPO, ticket_id="fault@down:all", action="fault-to-driver",
+                             recipient="grok", source_comment_id="malformed", timeout_seconds=100,
+                             detail="not json"), dedupe_key="malformed")
+    assert open_faults(queue, REPO.upper()) == {
+        ("unreachable", None): "1970-01-01T00:16:40Z",
+        ("unreachable", "all"): "1970-01-01T00:16:40Z",
+        ("unreachable", "mac"): "1970-01-01T00:16:40Z",
+        ("down", None): "1970-01-01T00:16:40Z",
+    }
+
+
+@pytest.mark.parametrize("legacy_inbox", [False, True])
+def test_open_fault_projection_legacy_inbox_is_read_only(queue, legacy_inbox):
+    opened = submit(queue, "before-inbox")
+    with queue.connect() as conn:
+        conn.execute("DROP TABLE driver_inbox")
+        if legacy_inbox:
+            conn.execute("CREATE TABLE driver_inbox (job_id TEXT PRIMARY KEY, status TEXT)")
+            conn.execute("INSERT INTO driver_inbox VALUES (?, 'posted')", (opened.wake_job_id,))
+    expected = {("unreachable", "mac"): "1970-01-01T00:16:40Z"}
+    assert open_faults(queue) == expected
+    job = queue.claim("grok")
+    assert open_faults(queue) == expected
+    assert queue.mark_timed_out(job)
+    assert open_faults(queue) == {}
+
+
+def test_open_fault_projection_absent_jobs_is_read_only(tmp_path):
+    db = tmp_path / "empty.db"
+    with closing(sqlite3.connect(db)):
+        pass
+    with closing(open_readonly(db)) as conn:
+        assert fault_wake.read_open_faults(conn, REPO) == {}
+
+
+def test_open_fault_projection_resolves_repo_only_for_open_candidates(queue):
+    def no_repo():
+        pytest.fail("no open fault wakes should need the local repo")
+
+    assert open_faults(queue, no_repo) == {}
+    assert submit(queue, "queued").result == "applied"
+    assert open_faults(queue, lambda: None) == {}
+    assert open_faults(queue, lambda: REPO) == {
+        ("unreachable", "mac"): "1970-01-01T00:16:40Z",
+    }
+    assert queue.mark_timed_out(queue.claim("grok"))
+    assert open_faults(queue, no_repo) == {}

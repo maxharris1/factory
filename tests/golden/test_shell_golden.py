@@ -261,11 +261,16 @@ def test_every_page_links_the_static_css_and_script(site) -> None:
 
 @pytest.mark.parametrize("module", [machine, story], ids=["machine", "story"])
 @pytest.mark.parametrize(("asset", "attr"), [("app.css", "CSS"), ("app.js", "SCRIPT")])
-def test_served_machine_and_story_assets_match_shell_golden(module: ModuleType, asset: str, attr: str) -> None:
+@pytest.mark.parametrize("snapshot", [{}, {"statechart": load_chart()}], ids=["no-chart", "with-chart"])
+def test_served_machine_and_story_assets_match_shell_golden(
+    module: ModuleType, asset: str, attr: str, snapshot: dict,
+) -> None:
     fragment = getattr(module, attr)
-    served = page.render_static_assets({})[asset]
-    assert fragment in served
-    assert sha(fragment) == all_shell_golden()[key(module, attr)]
+    served = page.render_static_assets(snapshot)[asset]
+    assert served.count(fragment) == 1
+    start = served.index(fragment)
+    owner = module.__name__.rsplit(".", 1)[1]
+    assert sha(served[start:start + len(fragment)]) == load_fixtures()[owner][key(module, attr)]
 
 
 @pytest.mark.parametrize(("asset", "kind"), [("app.css", "css"), ("app.js", "script")])
