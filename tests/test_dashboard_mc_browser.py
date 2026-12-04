@@ -18,6 +18,7 @@ import pytest
 
 from lib import lane_limit
 from lib.dashboard import _blocked_by, render_pages
+from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, mc_shell
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
@@ -27,6 +28,7 @@ from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _r
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.test_dashboard_layout import _snapshot
 from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
+from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _with_ci
@@ -40,6 +42,7 @@ STRIPS = {
     "floor.html": {"caret", "band"} | LINE,
     "inbox.html": {"caret", "band"},
     "machine.html": {"caret", "band"},
+    "report.html": {"caret", "band"},
     "accounts.html": {"caret", "band"} | {
         f"head-{a['harness']}-{a['id']}"
         for a in json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8"))["accounts"]
@@ -140,6 +143,7 @@ def _open(chrome: _Chrome, site: _Site, name: str) -> None:
 PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-board canvas"],
           "machine.html": ["#mc-plumb .mc-m-kv"],
           "accounts.html": ["#mc-accounts h2", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
+          "report.html": ["#mc-rp-usage .mc-rp-shipped"],
           "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
@@ -154,7 +158,7 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                         f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html"]
+MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html", "report.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
@@ -164,6 +168,16 @@ MOVING = {"backlog.html": BOT_GATE, "tickets.html": LIVE_CARD}
 
 def _moving(name: str) -> list[str]:
     return ["band", MOVING[name]] if name in MOVING else ["band"]
+
+
+LONG_MODEL = "claude_sonnet_4_6_" * 8
+
+
+def _rich_report(tmp_path: Path) -> dict:
+    snapshot = _distinct(_snapshot(tmp_path))
+    snapshot["harness_report"]["since_mix"]["rows"][0]["model"] = LONG_MODEL
+    now = snapshot["generated_at_epoch"]
+    return _shipping(snapshot, [now - 60, now - 86400 - 60, now - 5 * 86400])
 
 
 def _full_floor(tmp_path: Path) -> dict:
@@ -177,6 +191,8 @@ def _motion(tmp_path: Path, name: str, **opts):
         return _chrome(tmp_path, height=3000, snapshot=_full_floor(tmp_path), **opts)
     if name == "accounts.html":
         return _chrome(tmp_path, overlay=json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8")), **opts)
+    if name == "report.html":
+        return _chrome(tmp_path, height=2400, snapshot=_rich_report(tmp_path), **opts)
     if name != "backlog.html":
         return _chrome(tmp_path, **opts)
     return _chrome(tmp_path, height=2400, pack=True, **opts)
@@ -1977,6 +1993,46 @@ def test_accounts_routing_stacks_and_wraps_long_rows_at_390(tmp_path: Path) -> N
     assert long_error in by_label["error"]["outText"]
 
 
+def test_accounts_scorecard_wraps_before_and_after_refresh_at_390(tmp_path: Path) -> None:
+    model = "retired" * 35
+    row = dict(accounts_test.SCORE_ROWS[0], model=model)
+    snapshot = _snapshot(tmp_path)
+    bundle = dict(accounts_test._bundle({}), model_scorecard=[row])
+    snapshot["evals"] = bundle
+    layout = """(() => {
+      const panel = document.getElementById('mc-a-scorecard');
+      const cells = Array.from(panel.querySelector('dl').children);
+      const model = cells[2].querySelector('dd');
+      const range = document.createRange();
+      range.selectNodeContents(model);
+      return {
+        width: innerWidth, overflow: panel.scrollWidth - panel.clientWidth,
+        lines: range.getClientRects().length, model: model.textContent, cost: cells.at(-1).textContent,
+        paired: cells.every(cell => {
+          const [label, value] = Array.from(cell.children, node => node.getBoundingClientRect());
+          return label.width > 0 && value.width > 0 && label.left >= 0 && label.right <= value.left &&
+            label.top === value.top && value.right <= innerWidth;
+        })
+      };
+    })()"""
+    with _chrome(tmp_path, width=390, snapshot=snapshot) as (chrome, site):
+        site.snapshot.pop("evals")
+        site.publish()
+        _open(chrome, site, "accounts.html")
+        initial = chrome.run(layout)
+        row["shadow_usd_per_ticket"] = 1.25
+        epoch = site.snapshot["generated_at_epoch"] + 1
+        (site.root / "evals.json").write_text(evals_json(bundle, epoch), encoding="utf-8")
+        site.next_snapshot()
+        chrome.wait_for("document.querySelector('#mc-a-scorecard dl').textContent.includes('$1.25')",
+                        "the new weekly cost arrived")
+        updated = chrome.run(layout)
+    for observed, cost in [(initial, "$0.13"), (updated, "$1.25")]:
+        assert observed["width"] == 390 and observed["overflow"] == 0
+        assert observed["paired"] and observed["lines"] > 1 and observed["model"] == model
+        assert observed["cost"] == "shadow $/ticket" + cost
+
+
 def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     policy = _load_server().SECURITY_HEADERS["Content-Security-Policy"]
     snapshot = _accounts_snapshot(tmp_path)
@@ -2203,3 +2259,128 @@ def test_accounts_rate_limit_label_and_max_length_device_do_not_overlap_or_overf
         assert row["cellOverlaps"] == [], row
         assert row["overRow"] == [], row
         assert row["overViewport"] == [], row
+
+
+REPORT = r"""
+(() => {
+  const box = n => {
+    const r = n.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+  };
+  const one = s => box(document.querySelector(s));
+  return {
+    tiles: [...document.querySelectorAll('#mc-rp-tiles .mc-rp-tile')].map(box),
+    rows: ['#mc-rp-tiles', '#mc-rp-ship', '#mc-rp-usage', '#mc-rp-models', '#mc-rp-digest', '#mc-rp-scorecard',
+           '#mc-rp-measures'].map(one),
+    panels: ['#mc-rp-tiles', '.mc-rp-rounds', '.mc-rp-hands', '.mc-rp-tokens', '.mc-rp-shipped', '#mc-rp-models',
+             '#mc-rp-digest', '#mc-rp-scorecard', '#mc-rp-measures'].map(one),
+    table: [...document.querySelectorAll('.mc-rp-tr')].map(row => {
+      const cells = [...row.children].filter(c => c.checkVisibility()).map(c => c.getBoundingClientRect());
+      return {box: box(row), stacked: cells.every((c, i) => !i || c.top >= cells[i - 1].bottom - 0.5)};
+    }),
+    model: [...document.querySelectorAll('#mc-rp-models .mc-rp-v')].some(n => n.textContent === LONG_MODEL),
+  };
+})()
+"""
+
+
+def _report(chrome: _Chrome) -> dict:
+    return chrome.run(REPORT.replace("LONG_MODEL", json.dumps(LONG_MODEL)))
+
+
+ARTBOARD_PAN_PAD = 16 + 16
+ARTBOARD_TILE_PAD = 14 + 14
+
+
+def _artboard_row(width: int, *boxes: tuple[int, int, int]) -> list[float]:
+    outer = [basis + pad for _, basis, pad in boxes]
+    free = width - 16 * (len(boxes) - 1) - sum(outer)
+    grows = sum(grow for grow, _, _ in boxes)
+    return [size + free * grow / grows for size, (grow, _, _) in zip(outer, boxes)]
+
+
+def _report_at(tmp_path: Path, width: int) -> dict:
+    with _chrome(tmp_path, width=width, snapshot=_rich_report(tmp_path)) as (chrome, site):
+        chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
+        _open(chrome, site, "report.html")
+        return _report(chrome) | {"scroll": chrome.run(SCROLL)}
+
+
+def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
+    page = _report_at(tmp_path, 1440)
+    scroll = page["scroll"]
+    tiles, rows, panels = page["tiles"], page["rows"], page["panels"]
+    tile_strip, rounds, hands, tokens, shipped, models, digest, scorecard, measures = panels
+    assert scroll == {"page": 0, "wider": []}
+    assert page["model"] and len(page["table"]) == 3 + 2 + 1 + 1, page["table"]
+    assert len(tiles) == 5 and len({tile[1] for tile in tiles}) == 1, tiles
+    assert tiles[0][0] == 24 and tiles[-1][2] == 1440 - 24, tiles
+    assert all(abs(left[2] + 12 - right[0]) <= 1 for left, right in zip(tiles, tiles[1:])), tiles
+    assert all(row[0] == 24 and row[2] == 1440 - 24 for row in rows), rows
+    assert all(abs(above[3] + 16 - below[1]) <= 1 for above, below in zip(rows, rows[1:])), rows
+    usage = _artboard_row(1440 - 48, (3, 520, ARTBOARD_PAN_PAD), (2, 440, ARTBOARD_PAN_PAD))
+    spend = _artboard_row(1440 - 48, (3, 560, ARTBOARD_PAN_PAD), (2, 400, ARTBOARD_PAN_PAD))
+    assert usage + spend == pytest.approx([763.2, 612.8, 803.2, 572.8])
+    for left, right, want in ((rounds, hands, usage), (tokens, shipped, spend)):
+        assert left[0] == 24 and left[1] == right[1] and abs(left[2] + 16 - right[0]) <= 1, (left, right)
+        assert right[2] == 1440 - 24, right
+        assert abs(left[0] + want[0] - left[2]) <= 1 and abs(right[2] - want[1] - right[0]) <= 1, (left, right, want)
+    for full in (tile_strip, models, digest, scorecard, measures):
+        assert full[0] == 24 and full[2] == 1440 - 24, full
+
+
+def test_report_wraps_its_tiles_where_the_artboard_does_at_1280(tmp_path: Path) -> None:
+    tiles = _report_at(tmp_path, 1280)["tiles"]
+    assert 4 * (220 + ARTBOARD_TILE_PAD) + 3 * 12 <= 1280 - 48 < 5 * (220 + ARTBOARD_TILE_PAD) + 4 * 12
+    assert [tile[1] for tile in tiles].count(tiles[0][1]) == 4, tiles
+    assert tiles[-1][0] == 24 and tiles[-1][2] == 1280 - 24, tiles
+
+
+def test_report_stacks_in_reading_order_at_390_without_horizontal_scroll(tmp_path: Path) -> None:
+    with _chrome(tmp_path, width=390, snapshot=_rich_report(tmp_path)) as (chrome, site):
+        _open(chrome, site, "report.html")
+        page = _report(chrome)
+        scroll = chrome.run(SCROLL)
+    panels, table = page["panels"], page["table"]
+    assert scroll == {"page": 0, "wider": []}
+    assert all(panel[0] == 12 and panel[2] == 390 - 12 for panel in panels), panels
+    assert all(above[3] <= below[1] for above, below in zip(panels, panels[1:])), panels
+    assert page["model"] and len(table) == 3 + 2 + 1 + 1, table
+    assert all(row["stacked"] and row["box"][2] <= 390 - 12 for row in table), table
+
+
+SHIPPED_SUB = "document.querySelector('#mc-rp-usage .mc-rp-shipped .mc-rp-sub').textContent"
+
+
+def _reshipped(chrome: _Chrome, site: _Site) -> None:
+    before = chrome.run(SHIPPED_SUB)
+    now = site.snapshot["generated_at_epoch"]
+    site.snapshot = _shipping(site.snapshot, [now - 120, now - 2 * 86400])
+    site.next_snapshot()
+    want = f"{int(before.split()[0]) + 2} shipped"
+    chrome.wait_for(f"{SHIPPED_SUB}.startsWith({json.dumps(want)})", "the shipped panel redrew the new count")
+
+
+def test_redrawing_the_report_does_not_restart_a_strip(tmp_path: Path) -> None:
+    with _motion(tmp_path, "report.html", clock=True) as (chrome, site):
+        _open(chrome, site, "report.html")
+        chrome.run("window.__clock = 9000; true")
+        time.sleep(0.3)
+        before = chrome.run(FRAMES)
+        _reshipped(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert set(before) == {"caret", "band"}
+    assert after == before
+
+
+def test_redrawing_the_report_keeps_still_frames_under_reduced_motion(tmp_path: Path) -> None:
+    with _motion(tmp_path, "report.html", reduced=True) as (chrome, site):
+        _open(chrome, site, "report.html")
+        first = chrome.run(FRAMES)
+        _reshipped(chrome, site)
+        time.sleep(0.3)
+        after = chrome.run(FRAMES)
+    assert set(first) == {"caret", "band"}
+    assert all(strip["lit"] for strip in first.values()), first
+    assert after == first

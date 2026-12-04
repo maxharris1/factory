@@ -30,7 +30,6 @@ empty = mc_empty
 busy = mc_busy
 
 EXPECTED_COLUMNS = ("Ask", "Plan", "Build", "Review", "Ship", "Stopped")
-README = Path(__file__).resolve().parents[1] / "lib" / "dashboard_pages" / "README.md"
 
 FOCUS_HARNESS = POLL_HARNESS.replace(
     "    } else if (kind === 'focused') {",
@@ -799,17 +798,6 @@ def test_ac2_saved_view_is_restored_on_load(tmp_path: Path, seeded: dict, stored
     assert start["view"] == view
     assert dict(start["pressed"])[view] == "true"
     assert clicked["view"] == "table"
-
-
-def test_dashboard_pages_readme_maps_every_built_mc_screen_to_its_owner() -> None:
-    text = README.read_text(encoding="utf-8")
-    assert '(each page says only "This screen is not built yet.")' not in text
-    table_rows = [line for line in text.splitlines() if line.startswith("|")]
-    built_pages = [page for page in mc_shell.MC_PAGES if page.main is not None]
-    assert built_pages
-    for page in built_pages:
-        owner = f"{page.main.__module__.rsplit('.', 1)[-1]}.py"
-        assert any(f"`{page.name}`" in row and f"`{owner}`" in row for row in table_rows), (page.name, owner)
 
 
 TITLED = "maxharris1/cleffy#12"

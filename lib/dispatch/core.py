@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
@@ -18,21 +19,29 @@ from lib.dispatch.constants import (
 )
 from lib.dispatch.helpers import (
     _REGISTERING_ACTIONS,
+    _UNQUEUEABLE,
     _base_mismatch,
+    _builder_pick,
     _comment_order,
     _detail_round,
     _detail_routing,
+    _fallback_deprioritized,
     _family_errors,
     _is_planner_only_picks,
     _matching_head,
     _normalize_trusted_logins,
+    _plan_pick,
     _route,
     _route_go,
     _route_picks,
     _review_pick,
     _router_picks,
+    _zero_shares,
+    plan_mode_of,
+    plan_slot_for,
     trusted_bots,
 )
+from lib.dispatch.detail import _routing_payload
 from lib.dispatch.eval_log import EvalLog
 from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.holds import HoldCoordinator
@@ -48,7 +57,17 @@ from lib.dispatch.transitions import write_workflow_state
 from lib import exposure, routing_settings
 from lib.factory_md import family_findings
 from lib.followups import OpenTicketRef
-from lib.role_router import Candidate, RoutingConfig, RoutingError, ShareTable
+from lib.role_router import (
+    Candidate,
+    RoutingConfig,
+    RoutingError,
+    ShareTable,
+    build_role_for_ticket_type,
+    central_routing,
+    family_for,
+    slot_pool,
+)
+from lib.ticket_type import ticket_type_of
 from lib.dispatch.types import (
     BaseCheck,
     BaseMismatch,
@@ -494,14 +513,59 @@ class DispatcherBase:
                 insert={"gate_count": 0, "stuck": 0},
             )
 
+    def _is_named_go_route(self, ticket: TrackedTicket) -> bool:
+        """True when the latest trusted planning/building `go` comment explicitly
+        pinned `builder=` or `reviewer=` (#1833: named go stays ahead of saved settings)."""
+        for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
+            if comment.edited_at is not None:
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if (
+                fields["kind"] != "go"
+                or fields.get("state") not in ("planning", "building")
+                or not (
+                    self._trusted(ticket, comment, fields, ORCHESTRATOR, role="orchestrator")
+                    or self.holds.approver_go(comment, fields)
+                )
+            ):
+                continue
+            return bool({"builder", "reviewer"} & fields.keys())
+        return False
+
     def _routed(self, ticket: TrackedTicket) -> TrackedTicket:
         if ticket.factory_md is not None:
             return ticket
         row = self._stored_route(ticket)
         routing = _detail_routing(None if row is None else row["detail"])
+        named_go = self._is_named_go_route(ticket)
         if routing is None:
-            built_by = None if row is None else self._stored_builder(ticket, row)
-            return self._fresh_route(ticket, built_by)
+            if row is None:
+                return self._fresh_route(ticket, None)
+            actual_built_by = self._stored_builder(ticket, row)
+            actual_executed, _, _ = self._builder_job_provenance(
+                ticket, row, actual_built_by.harness
+            )
+            if not actual_executed and str(row["state"]) == "queued" and not named_go:
+                central = central_routing()
+                if central is not None:
+                    central = self._apply_live_pools(central)
+                live = self._live_share_table(central) if central is not None else None
+                override_active = live is not None and live.version is not None
+                build_off = live.build_off if override_active else frozenset()
+                old_builder = actual_built_by.harness
+                unavailable = old_builder in self.refused_harnesses or old_builder in build_off
+                guarded = False
+                if not unavailable and override_active:
+                    guards = self._guards(ticket)
+                    if guards is not None:
+                        facts = guards(old_builder)
+                        guarded = facts.refused or facts.signed_out or facts.usage_held
+                if unavailable or guarded:
+                    return self._fresh_route(ticket, None)
+            return self._fresh_route(ticket, actual_built_by)
         builder, reviewer, picks = routing
         if (
             (ticket.factory_md or ticket.factory).routing is None
@@ -509,21 +573,235 @@ class DispatcherBase:
             and _is_planner_only_picks(picks)
         ):
             picks = None
-        built_by = self._stored_builder(ticket, row, builder, picks)
-        if reviewer in self.refused_harnesses:
-            fresh = _review_pick(
-                ticket,
-                self.refused_harnesses,
-                built_by,
-                drawn=picks.sample.review if picks is not None and picks.sample is not None else None,
+        base = ticket.factory_md or ticket.factory
+        actual_built_by = self._stored_builder(ticket, row, builder, picks)
+        actual_executed, _, _ = self._builder_job_provenance(
+            ticket, row, actual_built_by.harness
+        )
+        built_by = actual_built_by
+        central = central_routing()
+        if central is not None and not named_go:
+            central = self._apply_live_pools(central)
+        live = (
+            self._live_share_table(central)
+            if central is not None and not named_go
+            else None
+        )
+        override_active = live is not None and live.version is not None
+        build_off = live.build_off if override_active else frozenset()
+        review_off = live.review_off if override_active else frozenset()
+        guards = self._guards(ticket) if override_active else None
+
+        builder_unavailable = (
+            builder in self.refused_harnesses or (not named_go and builder in build_off)
+        )
+        builder_guarded = False
+        if not builder_unavailable and override_active and guards is not None:
+            facts = guards(builder)
+            builder_guarded = facts.refused or facts.signed_out or facts.usage_held
+
+        if (builder_unavailable or builder_guarded) and central is not None and not named_go:
+            brief = ticket.brief_comment
+            build_role = build_role_for_ticket_type(
+                None if brief is None else ticket_type_of(brief.body)
             )
-            if fresh is not None:
-                reviewer = fresh.harness
-                picks = (
-                    RouterPicks(built_by, fresh, None)
-                    if picks is None
-                    else replace(picks, reviewer=fresh)
+            build_pool, build_source = slot_pool(build_role, routing=central, factory=base)
+            if build_source == "routing.yml":
+                zero_build = _zero_shares(live, "build")
+                deprioritized_build = _fallback_deprioritized(
+                    "build",
+                    build_pool,
+                    guards,
+                    central.shares,
+                    skip_already=self.refused_harnesses | build_off | set(_UNQUEUEABLE),
                 )
+                has_healthy_alt = any(
+                    c.harness != builder
+                    and c.harness not in (self.refused_harnesses | build_off | set(_UNQUEUEABLE) | deprioritized_build)
+                    for c in build_pool
+                )
+                if builder_unavailable or has_healthy_alt:
+                    reviewer_ok = reviewer not in self.refused_harnesses and reviewer not in review_off
+                    reviewer_model = (
+                        picks.reviewer.model
+                        if picks is not None
+                        else (base.reviewer_model if reviewer == base.reviewer_harness else None)
+                    )
+                    reviewer_family = family_for(reviewer, reviewer_model)[0] if reviewer_ok else None
+                    same_family_builders = (
+                        {
+                            c.harness
+                            for c in build_pool
+                            if family_for(c.harness, c.model)[0] == reviewer_family
+                        }
+                        if reviewer_family is not None
+                        else set()
+                    )
+                    fresh_builder = None
+                    if same_family_builders:
+                        fresh_builder = _builder_pick(
+                            ticket,
+                            self.refused_harnesses,
+                            routing=central,
+                            off=build_off,
+                            unavailable=same_family_builders | {builder},
+                            zero_share=zero_build,
+                            deprioritized=deprioritized_build,
+                            override_active=override_active,
+                        )
+                        if fresh_builder is not None and fresh_builder.harness in deprioritized_build and has_healthy_alt:
+                            # Prefer a healthy builder even if it requires re-picking the reviewer.
+                            fresh_builder = None
+                    if fresh_builder is None:
+                        fresh_builder = _builder_pick(
+                            ticket,
+                            self.refused_harnesses,
+                            routing=central,
+                            off=build_off,
+                            unavailable={builder},
+                            zero_share=zero_build,
+                            deprioritized=deprioritized_build,
+                            override_active=override_active,
+                        )
+                    if fresh_builder is not None:
+                        builder = fresh_builder.harness
+                        built_by = fresh_builder
+                        existing_reviewer = (
+                            picks.reviewer
+                            if picks is not None
+                            else Candidate(
+                                reviewer,
+                                base.reviewer_model if reviewer == base.reviewer_harness else None,
+                            )
+                        )
+                        plan_slot = plan_slot_for(plan_mode_of(None if brief is None else brief.body))
+                        planner = _plan_pick(
+                            central,
+                            base,
+                            self.refused_harnesses,
+                            on=fresh_builder.harness,
+                            slot=plan_slot,
+                            require_slot=plan_slot == "plan:light",
+                        )
+                        if planner is None and plan_slot == "plan:light":
+                            planner = _plan_pick(
+                                central,
+                                base,
+                                self.refused_harnesses,
+                                on=fresh_builder.harness,
+                                slot="plan",
+                            )
+                        picks = (
+                            RouterPicks(fresh_builder, existing_reviewer, planner)
+                            if picks is None
+                            else replace(picks, builder=fresh_builder, planner=planner)
+                        )
+
+        reviewer_model = (
+            picks.reviewer.model
+            if picks is not None
+            else (base.reviewer_model if reviewer == base.reviewer_harness else None)
+        )
+        actual_family = (
+            family_for(actual_built_by.harness, actual_built_by.model)[0]
+            if actual_executed
+            else None
+        )
+        same_family_with_actual = actual_executed and any(
+            finding.severity == "error"
+            for finding in family_findings(
+                actual_built_by.harness,
+                actual_built_by.model,
+                reviewer_harness=reviewer,
+                reviewer_model=reviewer_model,
+            )
+        )
+        same_family_with_prospective = any(
+            finding.severity == "error"
+            for finding in family_findings(
+                built_by.harness,
+                built_by.model,
+                reviewer_harness=reviewer,
+                reviewer_model=reviewer_model,
+            )
+        )
+        same_family_now = same_family_with_actual or same_family_with_prospective
+        reviewer_off_now = not named_go and reviewer in review_off
+        reviewer_unavailable = (
+            reviewer in self.refused_harnesses or reviewer_off_now or same_family_now
+        )
+        reviewer_guarded = False
+        if not reviewer_unavailable and override_active and guards is not None:
+            rfacts = guards(reviewer)
+            reviewer_guarded = rfacts.refused or rfacts.signed_out or rfacts.usage_held
+
+        if reviewer_unavailable or reviewer_guarded:
+            zero_review = _zero_shares(live, "review")
+            deprioritized_review: frozenset[str] = frozenset()
+            actual_family_reviewers: set[str] = set()
+            can_repick = reviewer_unavailable
+            if central is not None:
+                review_pool, review_source = slot_pool("review", routing=central, factory=base)
+                if actual_family is not None:
+                    actual_family_reviewers = {
+                        c.harness
+                        for c in review_pool
+                        if family_for(c.harness, c.model)[0] == actual_family
+                    }
+                if override_active and review_source == "routing.yml":
+                    builder_family = family_for(built_by.harness, built_by.model)[0]
+                    deprioritized_review = _fallback_deprioritized(
+                        "review",
+                        review_pool,
+                        guards,
+                        central.shares,
+                        skip_already=(
+                            self.refused_harnesses
+                            | review_off
+                            | set(_UNQUEUEABLE)
+                            | actual_family_reviewers
+                        ),
+                        excluded_family=builder_family,
+                    )
+                    if not can_repick:
+                        can_repick = any(
+                            c.harness != reviewer
+                            and c.harness not in (
+                                self.refused_harnesses
+                                | review_off
+                                | set(_UNQUEUEABLE)
+                                | actual_family_reviewers
+                                | deprioritized_review
+                            )
+                            and family_for(c.harness, c.model)[0] != builder_family
+                            for c in review_pool
+                        )
+            if can_repick:
+                fresh = _review_pick(
+                    ticket,
+                    self.refused_harnesses,
+                    built_by,
+                    drawn=picks.sample.review if picks is not None and picks.sample is not None else None,
+                    routing=central,
+                    off=review_off if not named_go else frozenset(),
+                    unavailable=actual_family_reviewers,
+                    zero_share=zero_review,
+                    deprioritized=deprioritized_review,
+                    override_active=override_active,
+                )
+                if fresh is not None:
+                    reviewer = fresh.harness
+                    picks = (
+                        RouterPicks(built_by, fresh, None)
+                        if picks is None
+                        else replace(picks, reviewer=fresh)
+                    )
+                elif reviewer_off_now and not same_family_with_actual:
+                    raise RouteError(
+                        f"{ticket.repo}#{ticket.ticket_id} routing: no eligible cross-family "
+                        f"reviewer for {actual_built_by.harness}",
+                        str(row["source_comment_id"]),
+                    )
         if picks is None:
             routed = _route(ticket, builder, reviewer)
             routed = replace(
@@ -532,6 +810,17 @@ class DispatcherBase:
         else:
             routed = _route_picks(ticket, replace(picks, builder=built_by))
         errors = _family_errors(routed.factory)
+        if actual_executed:
+            errors.extend(
+                finding.message
+                for finding in family_findings(
+                    actual_built_by.harness,
+                    actual_built_by.model,
+                    reviewer_harness=routed.factory.reviewer_harness,
+                    reviewer_model=routed.factory.reviewer_model,
+                )
+                if finding.severity == "error"
+            )
         if errors:
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing "
@@ -539,6 +828,125 @@ class DispatcherBase:
                 str(row["source_comment_id"]),
             )
         return routed
+
+    def _retarget_off_queued_jobs(self, ticket: TrackedTicket) -> None:
+        """Retarget unclaimed queued jobs whose recipient is now refused, turned off
+        in live routing settings, or usage-held/signed-out while an active harness was picked."""
+        with self._connect() as connection:
+            candidates = connection.execute(
+                """
+                SELECT id, action, recipient FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
+                  AND action IN ('plan', 'build', 'fix', 'update-from-main', 'review')
+                ORDER BY created_at, id
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
+        mismatched = [
+            row
+            for row in candidates
+            if str(row["recipient"])
+            != (
+                ticket.factory.reviewer_harness
+                if str(row["action"]) == "review"
+                else ticket.factory.builder_harness
+            )
+        ]
+        if not mismatched:
+            return
+        named_go = self._is_named_go_route(ticket)
+        central = central_routing()
+        live = (
+            self._live_share_table(central)
+            if central is not None and not named_go
+            else None
+        )
+        override_active = live is not None and live.version is not None
+        build_off = self.refused_harnesses | (live.build_off if override_active else frozenset())
+        review_off = self.refused_harnesses | (live.review_off if override_active else frozenset())
+        if not override_active and not self.refused_harnesses:
+            return
+        guards = self._guards(ticket) if override_active else None
+        guard_cache: dict[str, bool] = {}
+
+        def _is_guarded(harness: str) -> bool:
+            if harness not in guard_cache:
+                if guards is None:
+                    guard_cache[harness] = False
+                else:
+                    facts = guards(harness)
+                    guard_cache[harness] = facts.refused or facts.signed_out or facts.usage_held
+            return guard_cache[harness]
+
+        now = self.queue.now()
+        updates: list[tuple[str, str, str, str]] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """
+                SELECT id, action, recipient, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued'
+                  AND action IN ('plan', 'build', 'fix', 'update-from-main', 'review')
+                ORDER BY created_at, id
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
+            for row in rows:
+                action = str(row["action"])
+                old = str(row["recipient"])
+                target = (
+                    ticket.factory.reviewer_harness
+                    if action == "review"
+                    else ticket.factory.builder_harness
+                )
+                if old == target:
+                    continue
+                off = review_off if action == "review" else build_off
+                if old not in off and not _is_guarded(old):
+                    continue
+                detail = json.loads(row["detail"]) if row["detail"] else {}
+                if isinstance(detail, dict):
+                    if ticket.factory_md is not None:
+                        detail["routing"] = _routing_payload(ticket)
+                    if action == "review":
+                        detail["reviewer_harness"] = target
+                    new_detail = json.dumps(detail, separators=(",", ":"), sort_keys=True)
+                else:
+                    new_detail = row["detail"]
+                cursor = connection.execute(
+                    """
+                    UPDATE jobs
+                    SET recipient = ?, detail = ?, last_activity_at = ?
+                    WHERE id = ? AND state = 'queued'
+                    """,
+                    (target, new_detail, now, str(row["id"])),
+                )
+                if cursor.rowcount:
+                    connection.execute(
+                        """
+                        INSERT INTO job_events (
+                            job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(row["id"]),
+                            ticket.repo.lower(),
+                            ticket.ticket_id,
+                            action,
+                            target,
+                            "rerouted",
+                            f"retargeted queued {action} from {old} to {target}",
+                            now,
+                        ),
+                    )
+                    updates.append((str(row["id"]), action, old, target))
+            connection.commit()
+        if self.log is not None:
+            for job_id, action, old, target in updates:
+                self.log(
+                    f"job {job_id[:8]} {ticket.repo}#{ticket.ticket_id} "
+                    f"{action}: rerouted: retargeted queued {action} from {old} to {target}"
+                )
 
     def _stored_route(
         self,
@@ -554,7 +962,7 @@ class DispatcherBase:
                 return self._stored_route(ticket, connection=owned)
         row = connection.execute(
             """
-            SELECT id, rowid, action, detail, recipient, source_comment_id, created_at FROM jobs
+            SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('plan', 'build', 'fix') AND attempt = 1
             ORDER BY created_at DESC, rowid DESC
@@ -566,7 +974,7 @@ class DispatcherBase:
             return row
         reviews = connection.execute(
             """
-            SELECT id, rowid, action, detail, recipient, source_comment_id, created_at FROM jobs
+            SELECT id, rowid, action, state, detail, recipient, source_comment_id, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
             ORDER BY created_at DESC, rowid DESC
             """,
@@ -725,8 +1133,9 @@ class DispatcherBase:
                 ticket,
                 self.refused_harnesses,
                 built_by=built_by,
-                guards=self._guards(ticket) if built_by is None or built_outside else None,
+                guards=self._guards(ticket),
                 share_table=self._live_share_table,
+                routing_override=self._apply_live_pools,
             )
         except RoutingError as error:
             if built_by is None and not built_outside and self._pending_outside_ready(ticket):
@@ -740,6 +1149,11 @@ class DispatcherBase:
     def _live_share_table(self, config: RoutingConfig) -> ShareTable:
         with self._connect() as connection:
             return routing_settings.live_table(connection, config)
+
+    def _apply_live_pools(self, config: RoutingConfig) -> RoutingConfig:
+        with self._connect() as connection:
+            saved = routing_settings.live_override(connection)
+        return config if saved is None else saved.apply_pools(config)
 
     def _routed_outside_queue(self, ticket: TrackedTicket) -> TrackedTicket:
         """A ticket with no stored route, routed for a build the queue did not

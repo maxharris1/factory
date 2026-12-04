@@ -256,9 +256,8 @@ from lib.dispatch.constants import (
 )
 from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
-from lib.dashboard_page import PAGES, STATIC_ASSETS, render_page, render_pages, render_static_assets
+from lib.dashboard_page import PAGES, STATIC_ASSETS, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
-from lib.dashboard_pages import qa_evidence
 from lib.dispatch.questions import extract_open_questions
 from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES

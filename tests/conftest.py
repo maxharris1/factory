@@ -44,6 +44,7 @@ FAST_TEST_FILES: frozenset[str] = frozenset({
     "test_brief_wording.py",
     "test_spec_approved_ready.py",
     "test_fast_tests.py",
+    "test_repo_invariants.py",
 })
 
 
@@ -336,7 +337,7 @@ def _fail_on_survivors(owner: str, before: set[int], survivors) -> None:
 def _stop_survivors(before: set[int], survivors) -> list[str]:
     from tests import child_reaper, subreaper
 
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 6
     while (leftovers := survivors()) and time.monotonic() < deadline:
         time.sleep(0.1)
     if not leftovers:

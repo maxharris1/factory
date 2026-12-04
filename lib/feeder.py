@@ -269,13 +269,23 @@ from lib.natural_intake import INTAKE_STATE_LABEL
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.pr_title import prefixed, read_sources
 from lib.schema import AUT0_REPO
+from lib import routing_settings
 from lib.queue import (
+    RECIPIENTS,
     JobRequest,
     SQLiteJobQueue,
     _has_table,
     ensure_priority_table,
     rank,
     set_ticket_priority,
+)
+from lib.role_router import (
+    RoutingConfig,
+    RoutingError,
+    ShareTable,
+    build_role_for_ticket_type,
+    central_routing,
+    slot_pool,
 )
 from lib.split_parent import close_split_parent, split_evidence
 from lib.ticket_type import TICKET_TYPES
@@ -1336,8 +1346,18 @@ class Feeder:
         self._record_priority(candidates, now)
         if gate_read:
             self._sync_attention(waits, critical, read_repos, read_errors == 0, now)
-        room = self._room({candidate.harness for candidate in candidates}, now)
-        share_room = self._share_room(candidates, now)
+        central, share_table = self._live_routing()
+        build_harnesses = {
+            candidate.ref: self._candidate_build_harnesses(candidate, central, share_table)
+            for candidate in candidates
+        }
+        review_harnesses = {
+            candidate.ref: self._candidate_review_harnesses(candidate, central, share_table)
+            for candidate in candidates
+        }
+        all_build = {h for hs in build_harnesses.values() for h in hs}
+        room, shared_devices = self._room_and_sharing(all_build, now)
+        share_room = self._share_room(candidates, now, harnesses_for=build_harnesses)
         fed: list[TicketRef] = []
         waiting = 0
         blocked = 0
@@ -1367,14 +1387,19 @@ class Feeder:
                     blocked_on.append((candidate, wait))
                 blocked += 1
                 continue
-            if (
-                candidate.harness in self.config.refused_harnesses
-                or candidate.context.config.reviewer_harness in self.config.refused_harnesses
-            ):
+            eligible_builders = build_harnesses[candidate.ref]
+            eligible_reviewers = review_harnesses[candidate.ref]
+            builder_refused = bool(eligible_builders) and all(
+                h in self.config.refused_harnesses for h in eligible_builders
+            )
+            reviewer_refused = bool(eligible_reviewers) and all(
+                h in self.config.refused_harnesses for h in eligible_reviewers
+            )
+            if builder_refused or reviewer_refused:
                 refused_role = (
-                    f"builder harness {candidate.harness}"
-                    if candidate.harness in self.config.refused_harnesses
-                    else f"reviewer harness {candidate.context.config.reviewer_harness}"
+                    f"builder harness {', '.join(eligible_builders)}"
+                    if builder_refused
+                    else f"reviewer harness {', '.join(eligible_reviewers)}"
                 )
                 reason = f"{refused_role} is in refused_harnesses"
                 writes.append(_state_write(candidate, "waiting-blocked", reason=reason))
@@ -1385,13 +1410,16 @@ class Feeder:
                 writes.append(_state_write(candidate, "waiting-blocked", reason=paused.reason))
                 blocked += 1
                 continue
-            if room.get(candidate.harness, 0) <= 0:
+            chosen = next((h for h in eligible_builders if room.get(h, 0) > 0), None)
+            if chosen is None:
                 if state not in IN_FLIGHT:
                     writes.append(_state_write(candidate, "waiting-capacity"))
                 busy.add(candidate.ref.repo)
                 waiting += 1
                 continue
-            room[candidate.harness] = room.get(candidate.harness, 0) - 1
+            affected = [h for h in room if h == chosen or h in shared_devices.get(chosen, ())]
+            for h in affected:
+                room[h] -= 1
             sharing = holds.co_holders(candidate.ref, candidate.lines)
             holds.take(candidate.ref, (), _holding(candidate.lines, candidate.ref in capped))
             self._go_published = False
@@ -1399,13 +1427,15 @@ class Feeder:
                 ref = self._feed(candidate, now, holds)
             except _Held as held:
                 holds.drop(candidate.ref)
-                room[candidate.harness] += 1
+                for h in affected:
+                    room[h] += 1
                 writes.append(_state_write(candidate, "waiting-blocked", reason=held.wait.reason))
                 blocked += 1
                 continue
             except _SplitParent as refusal:
                 holds.drop(candidate.ref)
-                room[candidate.harness] += 1
+                for h in affected:
+                    room[h] += 1
                 reason = f"already split into parts ({refusal.evidence})"
                 writes.append(_state_write(candidate, "split-parent", reason=reason))
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
@@ -1422,7 +1452,8 @@ class Feeder:
                 continue
             if ref is None:
                 holds.drop(candidate.ref)
-                room[candidate.harness] += 1
+                for h in affected:
+                    room[h] += 1
                 self.log(
                     f"feeder: {candidate.issue.repo}#{candidate.issue.key} not fed: "
                     "its PR was closed or merged"
@@ -2805,6 +2836,63 @@ class Feeder:
 
     # -- capacity --------------------------------------------------------------
 
+    def _live_routing(self) -> tuple[RoutingConfig | None, ShareTable | None]:
+        try:
+            central = central_routing()
+        except RoutingError:
+            return None, None
+        if central is None:
+            return None, None
+        with self.queue.connect() as connection:
+            table = routing_settings.live_table(connection, central)
+        return central, table
+
+    def _candidate_build_harnesses(
+        self,
+        candidate: _Candidate,
+        central: RoutingConfig | None,
+        table: ShareTable | None,
+    ) -> tuple[str, ...]:
+        config = candidate.context.config
+        override_active = table is not None and table.version is not None
+        if (config.routing is None and not override_active) or central is None:
+            return (candidate.harness,)
+        build_role = build_role_for_ticket_type(candidate.template.ticket_type)
+        pool, source = slot_pool(build_role, routing=central, factory=config)
+        pool_harnesses = tuple(dict.fromkeys(c.harness for c in pool if c.harness in RECIPIENTS))
+        if not pool_harnesses:
+            return (candidate.harness,)
+        if source == "routing.yml" and table is not None:
+            eligible_pool = tuple(h for h in pool_harnesses if h not in table.build_off)
+            if not eligible_pool:
+                return ()
+            shared_entries = [
+                entry for entry in table.build if entry.harness in eligible_pool and entry.share > 0
+            ]
+            shared = tuple(dict.fromkeys(entry.harness for entry in shared_entries))
+            shared_total = sum(entry.share for entry in shared_entries)
+            if shared and shared_total >= 1.0 - 1e-9:
+                return shared
+            return tuple(dict.fromkeys((*shared, *eligible_pool)))
+        return pool_harnesses
+
+    def _candidate_review_harnesses(
+        self,
+        candidate: _Candidate,
+        central: RoutingConfig | None,
+        table: ShareTable | None = None,
+    ) -> tuple[str, ...]:
+        config = candidate.context.config
+        override_active = table is not None and table.version is not None
+        if (config.routing is None and not override_active) or central is None:
+            return (config.reviewer_harness,)
+        pool, source = slot_pool("review", routing=central, factory=config)
+        pool_harnesses = tuple(dict.fromkeys(c.harness for c in pool if c.harness in RECIPIENTS))
+        if source == "routing.yml" and override_active and table is not None:
+            pool_harnesses = tuple(h for h in pool_harnesses if h not in table.review_off)
+            return pool_harnesses
+        return pool_harnesses or (config.reviewer_harness,)
+
     def _placement(
         self, connection: sqlite3.Connection, now: float
     ) -> tuple[MachinesConfig | None, Blocked]:
@@ -2814,27 +2902,94 @@ class Feeder:
             machines = live.placement_config(machines)
         return machines, placement_blocked(connection, now, machines, self.head())
 
-    def _room(self, harnesses: set[str], now: float) -> dict[str, int]:
+    def _harness_placeable(
+        self,
+        connection: sqlite3.Connection,
+        machines: MachinesConfig | None,
+        blocked: Blocked,
+        loads: object | None,
+        used: dict[str, int],
+        harness: str,
+        now: float,
+    ) -> bool:
+        if harness in self.config.refused_harnesses:
+            return False
+        serving = None if machines is None else machines.serving(harness)
+        if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
+            return False
+        if (
+            machines is not None
+            and loads is not None
+            and (loads.held or loads.closed or loads.signed_out)
+            and choose_pair(machines, harness, used, blocked, loads) is None
+        ):
+            return False
+        return True
+
+    def _queued_reserves_slot(
+        self,
+        connection: sqlite3.Connection,
+        machines: MachinesConfig | None,
+        loads: object | None,
+        harness: str,
+        now: float,
+    ) -> bool:
+        if harness in self.config.refused_harnesses:
+            return False
+        serving = None if machines is None else machines.serving(harness)
+        if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
+            return False
+        if (
+            machines is not None
+            and loads is not None
+            and (loads.held or loads.closed or loads.signed_out)
+        ):
+            configured = [
+                (device.name, account)
+                for device in machines.devices
+                if device.takes_new(harness)
+                for account in machines.accounts_on(device.name, harness)
+            ]
+            if configured and not any(
+                account in loads.taking_work(machines, device_name, harness)
+                and not loads.holds(account, device_name)
+                for device_name, account in configured
+            ):
+                return False
+        return True
+
+    def _room_and_sharing(
+        self, harnesses: set[str], now: float
+    ) -> tuple[dict[str, int], dict[str, set[str]]]:
         room: dict[str, int] = {}
+        shared_devices: dict[str, set[str]] = {}
         with self.queue.connect() as connection:
             machines, blocked = self._placement(connection, now)
             used = slots_in_use(connection, machines)
             loads = account_loads(connection, machines, now) if machines is not None else None
+            placeable_cache: dict[str, bool] = {}
+            reserves_cache: dict[str, bool] = {}
+
+            def is_placeable(name: str) -> bool:
+                cached = placeable_cache.get(name)
+                if cached is None:
+                    cached = self._harness_placeable(
+                        connection, machines, blocked, loads, used, name, now
+                    )
+                    placeable_cache[name] = cached
+                return cached
+
+            def reserves_slot(name: str) -> bool:
+                cached = reserves_cache.get(name)
+                if cached is None:
+                    cached = self._queued_reserves_slot(connection, machines, loads, name, now)
+                    reserves_cache[name] = cached
+                return cached
+
             for harness in harnesses:
-                if harness in self.config.refused_harnesses:
+                if not is_placeable(harness):
                     room[harness] = 0
-                    continue
-                serving = None if machines is None else machines.serving(harness)
-                if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
-                    room[harness] = 0
-                    continue
-                if (
-                    machines is not None
-                    and loads is not None
-                    and (loads.held or loads.closed or loads.signed_out)
-                    and choose_pair(machines, harness, used, blocked, loads) is None
-                ):
-                    room[harness] = 0
+                    shared_devices[harness] = {harness}
                     continue
                 free = free_slots(machines, harness, used, blocked) if machines else 0
                 sharing = sorted({harness, *(
@@ -2843,37 +2998,65 @@ class Feeder:
                     if device.takes_new(harness)
                     for other in device.harnesses
                 )})
+                shared_devices[harness] = set(sharing)
+                reserving_sharing = [other for other in sharing if reserves_slot(other)]
+                if reserving_sharing:
+                    q_marks = ",".join("?" * len(reserving_sharing))
+                    queued = connection.execute(
+                        f"SELECT COUNT(*) FROM jobs WHERE state = 'queued' AND recipient IN ({q_marks})",
+                        reserving_sharing,
+                    ).fetchone()[0]
+                else:
+                    queued = 0
                 marks = ",".join("?" * len(sharing))
-                queued = connection.execute(
-                    f"SELECT COUNT(*) FROM jobs WHERE state = 'queued' AND recipient IN ({marks})",
-                    sharing,
-                ).fetchone()[0]
                 pending = connection.execute(
                     f"{_FED_WITHOUT_JOB} AND item.harness IN ({marks})",
                     (now - FED_PENDING_SECONDS, *sharing),
                 ).fetchone()[0]
                 room[harness] = free - int(queued) - int(pending)
+        return room, shared_devices
+
+    def _room(self, harnesses: set[str], now: float) -> dict[str, int]:
+        room, _ = self._room_and_sharing(harnesses, now)
         return room
 
-    def _share_room(self, candidates: Sequence[_Candidate], now: float) -> dict[str, float]:
+    def _share_room(
+        self,
+        candidates: Sequence[_Candidate],
+        now: float,
+        *,
+        harnesses_for: Mapping[TicketRef, tuple[str, ...]] | None = None,
+    ) -> dict[str, float]:
         """For each project with a capacity_share, how many more tickets it
         is fed before other projects' tickets: its share of the schedulable
-        slots of its builder harness, minus its tickets in flight."""
-        shares: dict[str, tuple[float, str]] = {}
+        slots of its active build harnesses, minus its tickets in flight."""
+        shares: dict[str, tuple[float, set[str]]] = {}
         for c in candidates:
             assert c.project.intake is not None
             if c.project.intake.capacity_share is not None:
-                shares[c.ref.repo] = (c.project.intake.capacity_share, c.harness)
+                c_harnesses = (
+                    harnesses_for.get(c.ref, (c.harness,))
+                    if harnesses_for is not None
+                    else (c.harness,)
+                )
+                entry = shares.get(c.ref.repo)
+                if entry is None:
+                    shares[c.ref.repo] = (c.project.intake.capacity_share, set(c_harnesses))
+                else:
+                    entry[1].update(c_harnesses)
         room: dict[str, float] = {}
         if not shares:
             return room
         with self.queue.connect() as connection:
             machines, blocked = self._placement(connection, now)
-            for repo, (share, harness) in shares.items():
+            for repo, (share, repo_harnesses) in shares.items():
                 slots = sum(
                     device.slot_max or 0
                     for device in (machines.devices if machines else ())
-                    if device.takes_new(harness) and not blocked.blocks(device.name, harness)
+                    if any(
+                        device.takes_new(h) and not blocked.blocks(device.name, h)
+                        for h in repo_harnesses
+                    )
                 )
                 running = connection.execute(
                     "SELECT COUNT(DISTINCT ticket_id) FROM jobs WHERE lower(repo) = ?"

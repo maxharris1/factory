@@ -57,7 +57,6 @@ from tests.fake_docker import CREATED, Docker
 from tests.child_reaper import descendants
 from tests.pool_helpers import LOCAL_BOX_MACHINES, poller_adopts
 from tests.procs import alive
-from tests.spec_docs import spec_text
 from tests.test_brief import FACTORY_MD, detail
 from tests.test_wait import GO, dispatcher_for, hold_write_lock, tracked
 
@@ -1825,22 +1824,6 @@ def test_waiter_module_spawns_only_orch_job_run(tmp_path: Path) -> None:
     assert waiter_module.GH_ARGV_PREFIX == ("gh", "api", "-X", "GET")
 
 
-def test_spec_states_the_new_harness_rule_and_keeps_the_poller_rule() -> None:
-    spec = spec_text()
-    row = next(line for line in spec.splitlines()
-               if line.startswith("| Only the owning harness bot starts that harness |"))
-    assert "The dispatcher and `orch poll` exec no harness" in row
-    assert "running as the owning bot's own user and login, may start that bot's harness" in row
-    assert "under `orch job run` from the standard brief plus `factory.md`" in row
-    assert "no job, PR or comment text reaches a command line" in row
-    security = (ROOT / "docs" / "architecture" / "security.md").read_text(encoding="utf-8")
-    security = security[security.index("## 10. Security"):]
-    assert "The dispatcher and `orch poll` never exec `claude`, `codex`, or `cursor-agent`" in security
-    assert "`orch wait <bot> --autostart`" in security
-    assert "The dispatcher, `orch poll` and `orch wait` never exec" not in spec
-    assert "Let the waiter start the harness itself".lower() in spec.lower()
-    plan = (ROOT / "docs" / "archive" / "PLAN-2026-11.md").read_text(encoding="utf-8")
-    assert "The dispatcher and `orch poll` exec no harness" in plan
 
 
 def test_autostart_runs_with_only_remote_devices(tmp_path: Path) -> None:

@@ -249,7 +249,7 @@ class PlanCoordinator:
                 outcome = "waiting-max-size"
                 paused = {
                     "paused_action": "build",
-                    "paused_recipient": builder_harness,
+                    "paused_recipient": ticket.factory.builder_harness,
                     "paused_head": None,
                     "paused_generation": generation,
                     "paused_question_id": comment.id,
@@ -285,7 +285,7 @@ class PlanCoordinator:
                     repo=ticket.repo,
                     ticket_id=ticket.ticket_id,
                     action="build",
-                    recipient=builder_harness,
+                    recipient=ticket.factory.builder_harness,
                     source_comment_id=comment.id,
                     timeout_seconds=ticket.job_timeout_minutes * 60,
                     generation=generation,
@@ -333,7 +333,7 @@ class PlanCoordinator:
                         repo=ticket.repo,
                         ticket_id=ticket.ticket_id,
                         action="plan",
-                        recipient=builder_harness,
+                        recipient=ticket.factory.builder_harness,
                         source_comment_id=comment.id,
                         timeout_seconds=ticket.job_timeout_minutes * 60,
                         generation=generation,

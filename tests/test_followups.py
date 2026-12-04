@@ -210,14 +210,6 @@ def test_non_filing_review_brief_omits_followup_scope_and_tag(
     assert OMISSION_PHRASE not in brief
 
 
-def test_factory_md_documents_narrowed_followup_bar() -> None:
-    text = (ROOT / "factory.md").read_text(encoding="utf-8")
-    for category in PERMITTED_CATEGORIES:
-        assert category in text
-    assert "cosmetic naming, docstring and style-preference nits" in text
-    assert "Every other finding is `[follow-up]`" not in text
-
-
 NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 STALE_AT = NOW - FOLLOWUP_STALE_SECONDS
 REPO = "owner/repo"
@@ -3921,13 +3913,6 @@ def test_sweep_reconcile_requires_factory_closer_and_leaves_manual_closes_commen
             assert _filing_statuses(c_db) == [("44", "1044", 305, "commented")]
 
 
-def test_shipped_docs_document_auto_closed_followup_reuse_exclusion() -> None:
-    handoff_doc = (ROOT / "docs/architecture/handoff-format.md").read_text(encoding="utf-8")
-    factory_doc = (ROOT / "factory.md").read_text(encoding="utf-8")
-    for text in (handoff_doc, factory_doc):
-        assert "auto-closed" in text
-        assert "14-day" in text
-        assert "reopen" in text.lower()
 
 
 def test_dispatcher_sweep_skips_unconfigured_repos_and_never_falls_back_to_reader_writer(

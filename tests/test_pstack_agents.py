@@ -11,7 +11,6 @@ from tests.test_pstack_pin import tiny_tree
 PSTACK = ROOT / "skills" / "pstack"
 KIT = ROOT / "skills" / "cursor-team-kit"
 BUILDER = ROOT / "skills" / "factory" / "factory-builder" / "SKILL.md"
-NOTE = ROOT / "docs" / "decisions" / "178-plugin-dir-and-deslop.md"
 SKILL_DIRS = (".claude/skills", ".agents/skills", ".cursor/skills")
 AGENTS = ("poteto-agent", "comment-sicko")
 RULES = Path(".claude") / "rules" / "pstack-models.md"
@@ -214,19 +213,6 @@ def test_cli_refuses_remove_for_a_cloud_install(tmp_path: Path) -> None:
     result = run(["install-skills", "--cloud", "--project", str(tmp_path), "--remove-claude-extras"])
     assert result.returncode == 2
     assert "--remove-claude-extras" in result.stderr
-
-
-def test_note_records_the_path_the_evidence_the_license_and_the_revert() -> None:
-    text = NOTE.read_text(encoding="utf-8")
-    for needed in (
-        "--plugin-dir",
-        "docs/skill-loading.md",
-        "MIT",
-        "3dbd22ff12742fb28c9700b9760baa29ed41dc13",
-        "orch install-skills --remove-claude-extras",
-        "~/.claude/rules/pstack-models.md",
-    ):
-        assert needed in text, needed
 
 
 def test_builder_no_longer_skips_deslop() -> None:

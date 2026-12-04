@@ -1,0 +1,176 @@
+"""Executable repo invariants converted from unstructured agent-facing prose."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+from pathlib import Path
+
+import pytest
+
+from lib.markdown_fences import non_fenced_lines
+from lib.pr_title import validate_factory_pr_title
+from scripts import check_invariants as inv
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_dashboard_facade_boundary_holds() -> None:
+    assert inv.check_dashboard_facade_boundary(ROOT) == []
+
+
+def test_dashboard_facade_boundary_catches_direct_import(tmp_path: Path) -> None:
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "dashboard.py").write_text(
+        "from lib.dashboard_pages import qa_evidence\n", encoding="utf-8"
+    )
+    errors = inv.check_dashboard_facade_boundary(tmp_path)
+    assert len(errors) == 1 and "lib.dashboard_pages" in errors[0]
+
+
+def test_dispatch_isolation_holds_across_entire_package() -> None:
+    assert inv.check_dispatch_isolation(ROOT) == []
+
+
+def test_dispatch_isolation_catches_cross_mixin_and_subprocess(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "ready.py").write_text(
+        "import subprocess\nfrom lib.dispatch.jobs import JobsMixin\nfrom lib.dispatcher import Dispatcher\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_dispatch_isolation(tmp_path)
+    joined = "\n".join(errors)
+    assert "lib.dispatcher" in joined
+    assert "subprocess" in joined
+    assert "sibling mixin" in joined
+
+
+def test_no_secret_literals_in_tracked_configs() -> None:
+    assert inv.check_no_secret_literals(ROOT) == []
+
+
+def test_secret_literal_scanner_catches_leaked_token(tmp_path: Path) -> None:
+    (tmp_path / "orch.yml").write_text("token: ghp_1234567890abcdefghij123456\n", encoding="utf-8")
+    errors = inv.check_no_secret_literals(tmp_path)
+    assert len(errors) == 1 and "GitHub token" in errors[0]
+
+
+def test_test_isolation_guard_present() -> None:
+    assert inv.check_test_isolation(ROOT) == []
+
+
+def test_handoff_and_route_request_contracts_are_frozen() -> None:
+    assert inv.check_handoff_and_route_contract(ROOT) == []
+
+
+def test_dashboard_css_and_script_parts_follow_served_format() -> None:
+    """Replaces prose rule in lib/dashboard_pages/README.md (served CSS/SCRIPT part concatenation integrity)."""
+    src = (ROOT / "lib" / "dashboard_page.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    checked_css = 0
+    checked_js = 0
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in ("CSS", "SCRIPT"):
+                    for elt in node.value.args[0].elts:
+                        assert isinstance(elt, ast.Attribute) and isinstance(elt.value, ast.Name)
+                        mod = importlib.import_module(f"lib.dashboard_pages.{elt.value.id}")
+                        val = getattr(mod, elt.attr)
+                        assert isinstance(val, str) and val.strip(), f"{elt.value.id}.{elt.attr} is empty"
+                        if target.id == "CSS":
+                            if f"{elt.value.id}.{elt.attr}" != "common.CSS_BASE":
+                                assert not val.startswith("\n\n"), f"{elt.value.id}.{elt.attr} opens with extra blank line"
+                            checked_css += 1
+                        else:
+                            checked_js += 1
+    assert checked_css >= 20
+    assert checked_js >= 20
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "#115: feat(dispatch): enforce facade boundary",
+        "#2864: fix: handle empty head",
+        "AUT-2284: refactor(qa_lane): simplify boot",
+        "#42: docs(ci)!: drop deprecated key",
+    ],
+)
+def test_validate_factory_pr_title_accepts_valid(title: str) -> None:
+    assert validate_factory_pr_title(title) is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "",
+        "feat(dispatch): missing issue prefix",
+        "#115: badtype(dispatch): unknown conventional type",
+        "#115: feat(dispatch) missing colon",
+        "#115: feat(dispatch): line1\nline2",
+        "#115: feat: " + "x" * 260,
+    ],
+)
+def test_validate_factory_pr_title_rejects_invalid(title: str) -> None:
+    assert validate_factory_pr_title(title) is not None
+
+
+def test_prose_hygiene_holds_for_repo() -> None:
+    assert inv.check_prose_hygiene(ROOT) == []
+
+
+def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
+    assert inv.check_commonmark_fence_regexes(ROOT) == []
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "bad.py").write_text(
+        '_FENCE = re.compile(r"^[ \\t]*(`{3,}|~{3,})")\n', encoding="utf-8"
+    )
+    errors = inv.check_commonmark_fence_regexes(tmp_path)
+    assert len(errors) == 1 and "non-CommonMark fence regex" in errors[0]
+
+
+def test_non_fenced_lines_follows_commonmark_rules() -> None:
+    sample = (
+        "outside-1\n"
+        "   ```python\n"
+        "inside-backtick\n"
+        "   ```still-inside-due-to-info\n"
+        "   ~~~\n"
+        "   ```\n"
+        "outside-2\n"
+        "    ```\n"
+        "four-space-indented-is-NOT-fenced\n"
+        "\t```\n"
+        "tab-indented-is-NOT-fenced\n"
+        "```inline``` still-outside\n"
+        "~~~\n"
+        "inside-tilde\n"
+        "~~~~\n"
+        "outside-3\n"
+    )
+    assert list(non_fenced_lines(sample)) == [
+        "outside-1",
+        "outside-2",
+        "    ```",
+        "four-space-indented-is-NOT-fenced",
+        "\t```",
+        "tab-indented-is-NOT-fenced",
+        "```inline``` still-outside",
+        "outside-3",
+    ]
+
+
+def test_prose_hygiene_catches_dead_factory_sections_and_bot_drift(tmp_path: Path) -> None:
+    (tmp_path / "factory.md").write_text("---\nbase_branch: main\n---\n\n## Review\nDead.\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("x" * 7000, encoding="utf-8")
+    for bot, body in (("claude-bot", "# Claude Bot\nA\n"), ("codex-bot", "# Codex Bot\nB\n")):
+        d = tmp_path / "bots" / bot
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(body, encoding="utf-8")
+    errors = inv.check_prose_hygiene(tmp_path)
+    joined = "\n".join(errors)
+    assert "dead section `## Review`" in joined
+    assert "README.md" in joined
+    assert "drifted apart" in joined

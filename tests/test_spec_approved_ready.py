@@ -3,14 +3,8 @@ import re
 import pytest
 
 from tests.merge_queue_support import Board, sha
-from tests.spec_docs import spec_text
 
 
-def _approved_head_rule() -> str:
-    spec = spec_text()
-    match = re.search(r"^- \*\*A `ready` at an approved head .*$", spec, re.MULTILINE)
-    assert match is not None
-    return match.group(0)
 
 
 @pytest.mark.parametrize(
@@ -39,9 +33,3 @@ def test_ready_after_handoff_skips_only_the_approved_commit(tmp_path, finish_lin
     assert len(board.jobs("review")) == 2
 
 
-def test_spec_states_equal_patch_ready_after_handoff_is_reviewed():
-    rule = _approved_head_rule()
-    assert "a ready at the shipped or approved commit is `ready-already-shipped`" in rule
-    assert "re-enters review as T2 describes, even when its stable patch id equals" in rule
-    assert "Only the CI-fix path skips the review of an equal patch." in rule
-    assert "A ready never queues a second review" not in rule

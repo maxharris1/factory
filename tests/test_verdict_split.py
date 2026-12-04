@@ -154,7 +154,3 @@ def test_the_package_keeps_the_dispatcher_invariants() -> None:
         assert "job_timeout: 90" not in text, path
 
 
-def test_the_readme_names_every_verdict_module() -> None:
-    readme = (ROOT / "lib" / "dispatch" / "README.md").read_text(encoding="utf-8")
-    for path in VERDICT_FILES:
-        assert f"`verdict/{path.name}`" in readme, path.name

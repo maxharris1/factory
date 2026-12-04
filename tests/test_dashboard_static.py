@@ -279,7 +279,6 @@ def _named_pages(text: str, start: str, end: str) -> set[str]:
 
 
 @pytest.mark.parametrize(("doc", "start", "end"), [
-    ("README.md", "The HTTP server answers GET and HEAD", "Every other path"),
     ("deploy/factory-dashboard-http.py", "answers GET and HEAD for the snapshot", "Every other path"),
     ("lib/dashboard_cli.py", "`snapshot` writes", "tickets.json"),
 ])

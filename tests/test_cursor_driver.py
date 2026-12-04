@@ -352,28 +352,9 @@ def test_cursor_pstack_adapter_is_pinned_and_rendered_in_brief() -> None:
     assert "inherit-parent" in brief
 
 
-def _proposed_diff() -> str:
-    record = (ROOT / "docs" / "decisions" / "1411-cursor-accounts.md").read_text(encoding="utf-8")
-    return record.split("```diff\n", 1)[1].split("```", 1)[0]
-
-
 def test_the_shipped_machines_yml_does_not_declare_the_account_yet() -> None:
     config, _ = load_machines_yml(ROOT / "machines.yml", overlay=False)
     assert config is not None and config.accounts == ()
-
-
-def test_the_proposed_machines_yml_declares_the_account_on_box_mac_and_pc(tmp_path: Path) -> None:
-    (tmp_path / "machines.yml").write_bytes((ROOT / "machines.yml").read_bytes())
-    (tmp_path / "proposal.diff").write_text(_proposed_diff(), encoding="utf-8")
-    subprocess.run(["git", "apply", "proposal.diff"], cwd=tmp_path, check=True, capture_output=True)
-    config, findings = load_machines_yml(tmp_path / "machines.yml", overlay=False)
-    assert config is not None
-    assert not [item for item in findings if item.severity == "error"]
-    assert [item for item in config.accounts if item.harness == "cursor"] == [
-        Account("cursor-ultra", "cursor", plan="ultra", label="Cursor Ultra")
-    ]
-    for device in ("box", "mac", "pc"):
-        assert config.accounts_on(device, "cursor") == ("cursor-ultra",)
 
 
 def test_the_example_declares_the_cursor_login_beside_the_shared_pool() -> None:
@@ -384,11 +365,7 @@ def test_the_example_declares_the_cursor_login_beside_the_shared_pool() -> None:
     assert config.account("cursor-grok-ultra").harness == "external"
 
 
-def test_the_decision_record_holds_maxs_yes_and_orch_yml_runs_cursor() -> None:
-    record = (ROOT / "docs" / "decisions" / "1411-cursor-accounts.md").read_text(encoding="utf-8")
-    decision = " ".join(record.partition("## Build/review harness decision")[2].split())
-    assert '"Yes: allow Cursor to build and review, and drop it from refused_harnesses"' in decision
-    assert "https://github.com/maxharris1/factory/pull/1556#issuecomment-7165146292" in decision
+def test_shipped_orch_yml_runs_cursor() -> None:
     shipped, findings = load_orch_yml(ROOT / "orch.yml", allow_placeholders=True)
     assert shipped is not None and not [item for item in findings if item.severity == "error"]
     assert "cursor" not in shipped.refused_harnesses

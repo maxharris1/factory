@@ -643,11 +643,3 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
 
 
-def test_shipped_docs_describe_every_review_mode() -> None:
-    root = Path(__file__).resolve().parents[1]
-    handoff = " ".join((root / "docs/architecture/handoff-format.md").read_text().split())
-    config = " ".join((root / "docs/architecture/config.md").read_text().split())
-    assert "`update-check`" in handoff
-    assert "force-pushed" in handoff
-    assert "With `any-failure` or the key absent, nothing changes." not in handoff
-    assert "`any-failure` keeps today's review briefs and verdict handling byte for byte." not in config

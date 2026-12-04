@@ -20,6 +20,16 @@ from lib.dispatch.helpers import (
     _scope,
     verdict_blocking,
 )
+from lib.dispatch.shared_rules import (  # noqa: F401
+    ACCEPTED_REVISE_OUTCOMES,
+    OVERRULE,
+    STOP_OPTIONS,
+    Stop,
+    StopOption,
+    StopRecord,
+    _held_kind,
+    _held_row,
+)
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, RoundGrant, TrackedTicket
 from lib.dispatch.verdict.convergence import Convergence, Repeated, RoundFindings, review_step, stop_policy
@@ -27,52 +37,6 @@ from lib.handoff import HandoffError, parse_comment, repeat_id
 from lib.markdown_items import MARKDOWN
 from lib.queue import JobRequest
 
-Stop = Literal["repeat", "capped", "stalled", "unsat"]
-
-
-@dataclass(frozen=True)
-class StopOption:
-    name: str
-    consequence: str
-
-
-_SPLIT = StopOption("Split", "Close this PR and file smaller tickets. No more rounds run here.")
-OVERRULE = StopOption(
-    "Overrule the finding",
-    "An approver's /go that names this option records the decision and queues one review of the current head "
-    "at this round. No fix is queued and no round is spent. "
-    "Later briefs quote the decision, so the reviewer does not block on it again.",
-)
-_CAPPED_OPTIONS = (
-    StopOption("Another round", "An approver's /go adds one round and queues the fix."),
-    OVERRULE,
-    _SPLIT,
-)
-STOP_OPTIONS: dict[Stop, tuple[StopOption, ...]] = {
-    "repeat": (
-        StopOption(
-            "Another round",
-            "An approver's /go resumes the paused fix on this finding. At the review cap it also adds one round.",
-        ),
-        OVERRULE,
-        _SPLIT,
-    ),
-    "capped": _CAPPED_OPTIONS,
-    "stalled": _CAPPED_OPTIONS,
-    "unsat": (
-        StopOption(
-            "Change the criterion",
-            "An answers, a planning go or an approver's /go with the new wording "
-            "resumes the review at the same round against it. "
-            "No round is spent.",
-        ),
-        StopOption(
-            "Fix round",
-            "An approver's go with state=building sends the builder a fix round. The round counts.",
-        ),
-        _SPLIT,
-    ),
-}
 _STOP_OPENINGS: dict[Stop, str] = {
     "repeat": "The reviewer blocked {ids} again in round {round}.",
     "capped": "Round {round} reached the review cap with {ids} still blocking.",
@@ -81,29 +45,12 @@ _STOP_OPENINGS: dict[Stop, str] = {
 }
 _QUOTE_LIMIT = 800
 
-ACCEPTED_REVISE_OUTCOMES = (
-    "queued-review-fix",
-    "answered-fix",
-    "capped-review",
-    "waiting-max-repeat",
-    "waiting-max-unsat",
-)
-
 
 @dataclass(frozen=True)
 class _EarlierRevise:
     round: int
     comment: Comment
     blocking: frozenset[str]
-
-
-@dataclass(frozen=True)
-class StopRecord:
-    verdict_id: str
-    stop: Literal["capped", "stalled", "repeat"]
-    finding_ids: frozenset[str]
-    released_by: Literal["approver", "engine"] | None
-    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -235,32 +182,6 @@ def _released_by(
     ).fetchone() is not None:
         return "approver"
     return None
-
-
-def _held_row(connection: sqlite3.Connection, ticket: TrackedTicket) -> sqlite3.Row | None:
-    return connection.execute(
-        """
-        SELECT review_events.outcome, review_events.comment_id, review_events.stop FROM ticket_state
-        JOIN review_events
-          ON review_events.repo = ticket_state.repo
-         AND review_events.ticket_id = ticket_state.ticket_id
-        WHERE ticket_state.repo = ? AND ticket_state.ticket_id = ?
-          AND (
-            (ticket_state.workflow_state = 'waiting-max'
-             AND review_events.comment_id = ticket_state.paused_question_id
-             AND review_events.outcome IN ('waiting-max-repeat', 'waiting-max-unsat'))
-            OR (ticket_state.workflow_state = 'capped'
-                AND review_events.outcome = 'capped-review')
-          )
-        ORDER BY review_events.rowid DESC LIMIT 1
-        """,
-        (ticket.repo.lower(), ticket.ticket_id),
-    ).fetchone()
-
-
-def _held_kind(row: sqlite3.Row) -> Stop:
-    held: dict[str, Stop] = {"waiting-max-repeat": "repeat", "waiting-max-unsat": "unsat"}
-    return held.get(str(row["outcome"])) or ("stalled" if row["stop"] == "stalled" else "capped")
 
 
 class RepeatBlockMixin:

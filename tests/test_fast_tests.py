@@ -26,7 +26,7 @@ def test_every_fast_test_file_exists() -> None:
 
 
 def test_fast_selects_the_listed_files_and_no_other() -> None:
-    collected = _collected("-m", "fast", "tests/test_spec_approved_ready.py", "tests/test_qa_outbound_doc.py")
+    collected = _collected("-m", "fast", "tests/test_spec_approved_ready.py", "tests/test_pr_title.py")
     assert collected, "a listed file has fast tests"
     assert all(node.startswith("tests/test_spec_approved_ready.py::") for node in collected)
 
@@ -35,5 +35,6 @@ def test_pre_ready_runs_the_fast_tests_alongside_the_eval_report_check() -> None
     config, findings = load_factory_md(ROOT / "factory.md")
     assert config is not None and config.pre_ready is not None, findings
     command = config.pre_ready.command
+    assert "scripts/check_invariants.py --check-prose" in command
     assert "tests/test_eval_report.py" in command
     assert '"$ORCH_PYTHON" -m pytest -q -p no:cacheprovider -m fast' in command

@@ -1065,12 +1065,75 @@ def test_the_keeper_stays_through_stop_signals_until_it_is_alone_in_its_session(
         wait_until(
             lambda: not pid_alive(keeper, None),
             "the keeper exits once no live process shares its session",
-            2.0,
+            6.0,
         )
     finally:
         kill_all(keeper, companion)
         holder.kill()
         holder.wait()
+
+
+TICK = 2.0
+BURN = "import time\nwhile time.process_time() < 0.5: pass"
+MEMBERS = {
+    "one member": ("sleep 6", 6.0),
+    "member hands off to a child": (
+        "sh -c 'sleep 3; (sleep 5 </dev/null >/dev/null 2>&1 &)'",
+        8.0,
+    ),
+}
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="the keepers are Linux and macOS only")
+@pytest.mark.parametrize(
+    "members, delete_dir",
+    [("one member", False), ("one member", True), ("member hands off to a child", False)],
+)
+def test_the_keeper_stays_while_a_member_lives_and_leaves_within_two_ticks(
+    tmp_path: Path, members: str, delete_dir: bool
+) -> None:
+    """#2311: the keeper checks one witness every 2 s, so it costs under 2% of
+    a CPU, and leaves within two ticks once its session (Linux) or group
+    (macOS) holds nothing else, even with its job directory deleted. The old
+    0.2 s /proc loop costs about 3.7% on an idle machine, and a busy CI runner
+    measured the witness keeper at 1.02%."""
+    member, last_member_ends = MEMBERS[members]
+    keeper_script = remote.KEEPER if sys.platform == "linux" else remote._DARWIN_KEEPER
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    started = time.monotonic()
+    stranger = subprocess.Popen([sys.executable, "-c", BURN])
+    keeper = subprocess.Popen(
+        ["sh", "-c", f'({member} </dev/null >/dev/null 2>&1 &); exec sh -c "$K" orch-keeper $$'],
+        cwd=job_dir,
+        env={**os.environ, "K": keeper_script},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert keeper.stdout is not None
+        assert keeper.stdout.readline().strip() == str(keeper.pid), "the keeper ignores the stop signals"
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            os.kill(keeper.pid, signum)
+        if delete_dir:
+            shutil.rmtree(job_dir)
+        deadline = started + last_member_ends + 3 * TICK
+        while not (waited := os.wait4(keeper.pid, os.WNOHANG))[0] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        elapsed = time.monotonic() - started
+        assert waited[0] == keeper.pid, "the keeper leaves within three ticks"
+        keeper.returncode = os.waitstatus_to_exitcode(waited[1])
+    finally:
+        stranger.wait()
+        if keeper.poll() is None:
+            os.killpg(keeper.pid, signal.SIGKILL)
+            keeper.wait()
+    cpu = waited[2].ru_utime + waited[2].ru_stime
+    print(f"keeper held {elapsed:.2f}s and used {cpu:.3f}s of CPU ({100 * cpu / elapsed:.2f}%)")
+    assert elapsed >= last_member_ends, "the keeper stays while a member lives"
+    assert elapsed <= last_member_ends + 2 * TICK + 1, "the keeper leaves within two ticks"
+    assert cpu < 0.02 * elapsed, "the keeper costs under 2% of a CPU"
 
 
 def command_substitutions(script: str) -> list[str]:
