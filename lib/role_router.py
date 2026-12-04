@@ -743,6 +743,8 @@ def resolve_slot(
     refused_harnesses: Collection[str] = (),
     unavailable_harnesses: Collection[str] = (),
     drawn: Draw | None = None,
+    zero_share_harnesses: Collection[str] = (),
+    deprioritized_harnesses: Collection[str] = (),
 ) -> ResolvedSlot:
     """Resolve the best eligible `(harness, model, effort)` for `role`.
 
@@ -757,12 +759,14 @@ def resolve_slot(
 
     A `drawn` shapes a `routing.yml` pool from its stored fields alone. Its
     `off` harnesses leave the pool. A picked draw moves its harness to the
-    front. A draw from a versioned table skipped by a guard moves its harness
-    to the back, so it stays a last resort. A drawn harness skipped as
-    refused, signed out or usage-held moves to the back too, versioned or not.
-    A review draw whose harness and model share the builder's family is
-    recorded as lost with reason `same-family`, unless a guard already
-    skipped it.
+    front unless it is currently deprioritized. A draw from a versioned table
+    skipped by a guard moves its harness to the back, so it stays a last resort.
+    A drawn harness skipped as refused, signed out or usage-held moves to the
+    back too, versioned or not. `zero_share_harnesses` sit behind healthy
+    positive-share candidates and ahead of `deprioritized_harnesses`
+    (guard-skipped fallbacks). A review draw whose harness and model share the
+    builder's family is recorded as lost with reason `same-family`, unless a
+    guard already skipped it.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -793,13 +797,28 @@ def resolve_slot(
         and family_for(drawn.harness, drawn.model)[0] == excluded_family
     ):
         applied = replace(drawn, picked=False, skipped_reason=drawn.skipped_reason or "same-family")
-    if source == "routing.yml" and applied is not None:
-        if applied.picked:
-            pool = tuple(sorted(pool, key=lambda c: c.harness != applied.harness))
-        elif applied.skipped_reason in _HARD_SKIP_REASONS or (
-            isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS
-        ):
-            pool = tuple(sorted(pool, key=lambda c: c.harness == applied.harness))
+    if source == "routing.yml":
+        picked_harness: str | None = None
+        deprioritized = frozenset(deprioritized_harnesses)
+        zero_share = frozenset(zero_share_harnesses)
+        if applied is not None:
+            if applied.picked and applied.harness not in deprioritized:
+                picked_harness = applied.harness
+            elif applied.skipped_reason in _HARD_SKIP_REASONS or (
+                isinstance(applied.shares_version, int) and applied.skipped_reason in _GUARD_REASONS
+            ):
+                deprioritized = deprioritized | {applied.harness}
+        if picked_harness is not None or deprioritized or zero_share:
+            def _tier(candidate: Candidate) -> int:
+                if candidate.harness in deprioritized:
+                    return 3
+                if candidate.harness == picked_harness:
+                    return 0
+                if candidate.harness in zero_share:
+                    return 2
+                return 1
+
+            pool = tuple(sorted(pool, key=_tier))
 
     for candidate in pool:
         if candidate.harness in blocked:

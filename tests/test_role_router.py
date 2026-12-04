@@ -2141,3 +2141,34 @@ def test_a_skipped_draw_never_reorders_a_factory_md_pool(reason: str) -> None:
     fallback = resolve_slot("build", routing=None, factory=legacy, drawn=skipped)
     assert (override.harness, override.source) == ("claude", "factory-override")
     assert (fallback.harness, fallback.source) == ("claude", "factory-fallback")
+
+
+def test_fallback_ranks_healthy_positive_share_ahead_of_zero_share_and_deprioritized() -> None:
+    # claude builds; review pool order is codex (openai), claude (excluded), gemini (google), cursor (openai).
+    # codex is 0%-share + deprioritized (usage-held), cursor is 0%-share, gemini is positive-share.
+    slot = resolve_slot(
+        "review",
+        routing=_DRAW_ROUTING,
+        built_by=("claude", None),
+        zero_share_harnesses={"codex", "cursor"},
+        deprioritized_harnesses={"codex"},
+    )
+    assert slot.harness == "gemini"
+    # If gemini is ALSO deprioritized, healthy 0%-share cursor beats deprioritized codex/gemini.
+    fallback = resolve_slot(
+        "review",
+        routing=_DRAW_ROUTING,
+        built_by=("claude", None),
+        zero_share_harnesses={"codex", "cursor"},
+        deprioritized_harnesses={"codex", "gemini"},
+    )
+    assert fallback.harness == "cursor"
+    # If every candidate is deprioritized, it still falls back instead of failing closed.
+    last_resort = resolve_slot(
+        "review",
+        routing=_DRAW_ROUTING,
+        built_by=("claude", None),
+        zero_share_harnesses={"codex", "cursor"},
+        deprioritized_harnesses={"codex", "gemini", "cursor"},
+    )
+    assert last_resort.harness == "codex"

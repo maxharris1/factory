@@ -1352,7 +1352,7 @@ class Feeder:
             for candidate in candidates
         }
         review_harnesses = {
-            candidate.ref: self._candidate_review_harnesses(candidate, central)
+            candidate.ref: self._candidate_review_harnesses(candidate, central, share_table)
             for candidate in candidates
         }
         all_build = {h for hs in build_harnesses.values() for h in hs}
@@ -2854,7 +2854,8 @@ class Feeder:
         table: ShareTable | None,
     ) -> tuple[str, ...]:
         config = candidate.context.config
-        if config.routing is None or central is None:
+        override_active = table is not None and table.version is not None
+        if (config.routing is None and not override_active) or central is None:
             return (candidate.harness,)
         build_role = build_role_for_ticket_type(candidate.template.ticket_type)
         pool, source = slot_pool(build_role, routing=central, factory=config)
@@ -2879,12 +2880,17 @@ class Feeder:
         self,
         candidate: _Candidate,
         central: RoutingConfig | None,
+        table: ShareTable | None = None,
     ) -> tuple[str, ...]:
         config = candidate.context.config
-        if config.routing is None or central is None:
+        override_active = table is not None and table.version is not None
+        if (config.routing is None and not override_active) or central is None:
             return (config.reviewer_harness,)
-        pool, _ = slot_pool("review", routing=central, factory=config)
+        pool, source = slot_pool("review", routing=central, factory=config)
         pool_harnesses = tuple(dict.fromkeys(c.harness for c in pool if c.harness in RECIPIENTS))
+        if source == "routing.yml" and override_active and table is not None:
+            pool_harnesses = tuple(h for h in pool_harnesses if h not in table.review_off)
+            return pool_harnesses
         return pool_harnesses or (config.reviewer_harness,)
 
     def _placement(
