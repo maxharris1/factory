@@ -1500,6 +1500,145 @@ def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) 
     }]
 
 
+def test_failed_bind_closes_server_resources_once(site, monkeypatch):
+    attempts = []
+    failure = OSError("bind failed")
+
+    def fail_bind(server):
+        attempts.append(server)
+        raise failure
+
+    monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
+    with pytest.raises(OSError) as raised:
+        server_module.make_server("127.0.0.1", 0, site)
+    assert raised.value is failure
+    server, = attempts
+    assert server.fileno() == server.root_fd == -1
+    server.server_close()
+
+
+@pytest.mark.parametrize("stage", ["accepted", "qa-response"])
+def test_close_interrupts_a_read_and_keeps_its_resources_until_return(site, monkeypatch, stage):
+    server = server_module.make_server("127.0.0.1", 0, site)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+
+    def read_snapshot(*_):
+        entered.set()
+        assert release.wait(5)
+        observed.append(server.source.read("status.json"))
+        finished.set()
+
+    request, peer = socket.socketpair()
+    with peer:
+        if stage == "accepted":
+            monkeypatch.setattr(server, "finish_request", read_snapshot)
+        else:
+            qa = site / "qa" / "run-1"
+            qa.mkdir(parents=True)
+            (qa / "index.html").write_text(INDEX)
+
+            def qa_head(handler, code, content_type, length, headers):
+                assert code == 200 and length == len(INDEX)
+                read_snapshot()
+
+            monkeypatch.setattr(server_module.SnapshotHandler, "_send_head", qa_head)
+            peer.sendall(b"GET /qa/runs/run-1 HTTP/1.0\r\n\r\n")
+        server.process_request(request, ("127.0.0.1", 0))
+        close = threading.Thread(target=server.server_close)
+        try:
+            assert entered.wait(2)
+            close.start()
+            close.join(2)
+            assert not close.is_alive(), "server close waited for a read-only worker"
+            peer.settimeout(1)
+            assert peer.recv(1) == b""
+            assert server.fileno() == -1
+        finally:
+            release.set()
+            if close.ident is not None:
+                close.join(3)
+        assert finished.wait(2)
+        assert observed == [STATUS.encode()]
+        _wait_until(lambda: server.root_fd == -1, timeout=2)
+        server.server_close()
+
+
+@pytest.mark.parametrize("stage", ["reading-body", "posted"])
+def test_close_bounds_actions_and_preserves_admitted_work(
+    act_client, fake_github, audit, monkeypatch, stage,
+):
+    server = act_client.server
+    entered, release = threading.Event(), threading.Event()
+    if stage == "posted":
+        owner, method = server.actions, "post_as_approver"
+        monkeypatch.setattr(server_module, "REQUEST_DRAIN_SECONDS", 0.05, raising=False)
+    else:
+        owner, method = server_module.SnapshotHandler, "_read_json"
+    original = getattr(owner, method)
+
+    def pause_action(*args):
+        result = original(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    def send_action():
+        with contextlib.suppress(http.client.RemoteDisconnected):
+            act(act_client, "43", "answer")
+
+    monkeypatch.setattr(owner, method, pause_action)
+    client = threading.Thread(target=send_action)
+    close = threading.Thread(target=server.server_close)
+    client.start()
+    try:
+        assert entered.wait(3)
+        server.shutdown()
+        close.start()
+        close.join(2)
+        assert not close.is_alive(), "server close exceeded the mutation grace period"
+        assert server.fileno() == -1
+        assert server.audit.fd >= 0
+    finally:
+        release.set()
+        client.join(3)
+        if close.ident is not None:
+            close.join(3)
+    _wait_until(lambda: server.audit.fd == -1, timeout=2)
+    if stage == "posted":
+        assert len(fake_github.posts) == 1
+        entry, = audit_lines(audit)
+        assert entry["result"] == "posted"
+    else:
+        assert fake_github.posts == []
+        assert audit_lines(audit) == []
+
+
+def test_server_drains_posted_action_before_closing_audit(
+    act_client: Client, fake_github, audit: Path, monkeypatch,
+) -> None:
+    server = act_client.server
+    close = threading.Thread(target=server.server_close)
+    reply = FakeGitHubHandler._reply
+
+    def reply_during_shutdown(handler, status, payload):
+        if status == 201:
+            server.shutdown()
+            close.start()
+            assert server.draining.wait(3)
+            assert server.fileno() >= 0
+        reply(handler, status, payload)
+
+    monkeypatch.setattr(FakeGitHubHandler, "_reply", reply_during_shutdown)
+    status, answer = act(act_client, "43", "answer")
+    close.join(timeout=5)
+    assert not close.is_alive()
+    assert status == 201
+    assert len(fake_github.posts) == 1
+    entry, = audit_lines(audit)
+    assert (entry["result"], entry["url"]) == ("posted", answer["url"])
+
+
 def test_words_are_quoted_line_by_line_and_blank_lines_kept(act_client, fake_github) -> None:
     assert act(act_client, "43", "answer", "  one  \n\n  two\r\nthree   \n\n")[0] == 201
     assert fake_github.posts[0][2].endswith(
@@ -4429,3 +4568,195 @@ def test_direct_mode_server_closes_the_snapshot_and_exits_zero_on_sigterm(
     assert process.returncode == 0, stderr
     assert stdout == "snapshot closed\n"
     assert "Traceback" not in stderr
+
+
+SCRIPT_WARNING = "Dashboard HTTP script differs from checkout. Run dashboard-http-service.sh install as root."
+
+
+@pytest.mark.parametrize("layout", ["loose", "packed", "detached"])
+def test_checkout_head_at_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    git = tmp_path / ".git"
+    git.mkdir()
+    sha = "a" * 40
+    (git / "HEAD").write_text(sha if layout == "detached" else "ref: refs/heads/main")
+    if layout == "loose":
+        (git / "refs/heads").mkdir(parents=True)
+        (git / "refs/heads/main").write_text(sha)
+    elif layout == "packed":
+        (git / "packed-refs").write_text(f"# pack-refs with: peeled\n{sha} refs/heads/main\n")
+    (tmp_path / "lib").symlink_to(ROOT / "lib")
+    direct = server_module.DirectConfig(where.db, tmp_path, 3)
+    with server_module.make_server("127.0.0.1", 0, site, direct=direct) as server:
+        assert server.checkout.loaded_sha == sha
+
+
+def test_checkout_reload_discards_a_moving_head_and_throttles_failed_preflights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    head = tmp_path / ".git/HEAD"
+    head.parent.mkdir()
+    head.write_text("a" * 40)
+    checkout = server_module.DirectCheckout(tmp_path)
+    checked = []
+    clock = [100.0]
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def preflight():
+        checked.append(head.read_text())
+        if checked[-1] == "b" * 40:
+            head.write_text("c" * 40)
+            return None
+        return "invalid snapshot" if checked[-1] == "c" * 40 else None
+
+    monkeypatch.setattr(server_module, "checkout_preflight", preflight)
+    head.unlink()
+    assert checkout.valid_update() is None
+    head.write_text("b" * 40)
+    assert checkout.valid_update() is None
+    assert checkout.valid_update() is None
+    assert "invalid snapshot" in capsys.readouterr().err
+    assert checkout.valid_update() is None
+    clock[0] += server_module.CHECKOUT_RETRY_SECONDS
+    assert checkout.valid_update() is None
+    head.write_text("d" * 40)
+    assert checkout.valid_update() == "d" * 40
+    assert checked == [char * 40 for char in "bccd"]
+    assert checkout.loaded_sha == "a" * 40
+
+
+def _wait_until(predicate, timeout: float = 20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    pytest.fail(f"condition did not become true within {timeout}s")
+
+
+def test_checkout_reload_keeps_serving_then_execs_valid_code_on_the_same_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    checkout = tmp_path / "checkout"
+    lib = checkout / "lib"
+    lib.mkdir(parents=True)
+    (lib / "__init__.py").write_text(f"__path__.append({str(ROOT / 'lib')!r})\n")
+    direct_module = lib / "dashboard_direct.py"
+    original = (ROOT / "lib/dashboard_direct.py").read_text()
+
+    def revision(value):
+        return original + f"""
+collect_snapshot = collect
+def collect(*args, **kwargs):
+    return dict(collect_snapshot(*args, **kwargs), test_revision={value!r})
+"""
+
+    direct_module.write_text(revision("initial"))
+    head = checkout / ".git/HEAD"
+    head.parent.mkdir()
+    head.write_text("a" * 40)
+    port_file = tmp_path / "port"
+    events = tmp_path / "events"
+    stop_on_exec = tmp_path / "stop-on-exec"
+    entry = tmp_path / SERVER_PATH.name
+    probe = f"""
+CHECKOUT_POLL_SECONDS = 0.1
+port_file = Path({str(port_file)!r})
+def record(event):
+    with Path({str(events)!r}).open('a') as log:
+        print(event, file=log)
+make = make_server
+def make_server(host, port, *args):
+    server = make('127.0.0.1', int(port_file.read_text()) if port_file.exists() else 0, *args)
+    port_file.write_text(str(server.server_address[1]))
+    record('serving')
+    return server
+close = SnapshotServer.server_close
+def closing(self):
+    close(self)
+    record('closed')
+SnapshotServer.server_close = closing
+execv = os.execv
+def exec_or_stop(path, argv):
+    if Path({str(stop_on_exec)!r}).exists():
+        signal.raise_signal(signal.SIGTERM)
+    record('exec')
+    execv(path, argv)
+os.execv = exec_or_stop
+if sys.argv[1:] == ['--check']:
+    record('preflight')
+"""
+    entry.write_text(SERVER_PATH.read_text().replace('if __name__ == "__main__":', probe + '\nif __name__ == "__main__":'))
+    env = _direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))
+    env.update(DASHBOARD_FACTORY_DIR=str(checkout), PATH=os.environ.get("PATH", ""))
+    diagnostic = tmp_path / "stderr"
+    with diagnostic.open("w") as log, subprocess.Popen(
+        [sys.executable, "-I", str(entry)], env=env, stderr=log, stdout=subprocess.DEVNULL,
+    ) as process:
+        def wait_for(predicate):
+            _wait_until(lambda: process.poll() is not None or predicate(), timeout=60)
+            assert process.poll() is None, f"dashboard exited {process.returncode}: {diagnostic.read_text()}"
+
+        try:
+            wait_for(lambda: events.exists() and "serving" in events.read_text())
+            port = int(port_file.read_text())
+
+            def served_revision():
+                code, _, body = _direct_fetch(port, "/status.json")
+                assert code == 200, body
+                return json.loads(body)["test_revision"]
+
+            assert served_revision() == "initial"
+            direct_module.write_text("raise ValueError('broken checkout fixture')\n")
+            head.write_text("b" * 40)
+            wait_for(lambda: "broken checkout fixture" in diagnostic.read_text())
+            assert served_revision() == "initial"
+            assert events.read_text().splitlines() == ["serving", "preflight"]
+            direct_module.write_text(revision("recovered"))
+            head.write_text("c" * 40)
+            wait_for(lambda: events.read_text().splitlines()[-3:] == ["closed", "exec", "serving"])
+            assert served_revision() == "recovered"
+            assert events.read_text().splitlines() == ["serving", "preflight", "preflight", "closed", "exec", "serving"]
+            stop_on_exec.touch()
+            head.write_text("d" * 40)
+            assert process.wait(timeout=60) == 0, diagnostic.read_text()
+            assert events.read_text().splitlines()[-2:] == ["preflight", "closed"]
+        finally:
+            process.kill()
+
+
+def test_script_drift_status_and_machine_warning_clear_on_the_next_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    entry = tmp_path / SERVER_PATH.name
+    entry.write_bytes(b"installed")
+    monkeypatch.setattr(server_module, "ENTRY_SCRIPT", entry)
+    checkout = tmp_path / "checkout"
+    script = checkout / "deploy" / SERVER_PATH.name
+    script.parent.mkdir(parents=True)
+    script.write_bytes(entry.read_bytes())
+    (checkout / "lib").symlink_to(ROOT / "lib")
+    env = _direct_env(site, where.db, DASHBOARD_DB_TTL_SECONDS="1")
+    env["DASHBOARD_FACTORY_DIR"] = str(checkout)
+    with _serving(site, env) as port:
+        def health():
+            code, _, body = _direct_fetch(port, "/status.json")
+            assert code == 200, body
+            return json.loads(body)["health"]["dashboard_http_script"]
+
+        def check(expected):
+            _wait_until(lambda: health() == expected)
+            code, _, page = _direct_fetch(port, "/machine.html")
+            assert code == 200
+            assert (SCRIPT_WARNING.encode() in page) == ("warning" in expected)
+
+        check({"status": "matched"})
+        entry.write_bytes(b"replacement on disk")
+        script.write_bytes(entry.read_bytes())
+        check({"status": "different", "warning": SCRIPT_WARNING})
+        script.unlink()
+        check({"status": "unknown"})
+        script.write_bytes(b"installed")
+        check({"status": "matched"})

@@ -56,8 +56,13 @@ DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_D
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
 those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
-the first build at startup, before any request, and on SIGTERM or SIGINT
-waits for a running refresh and exits 0. `--check` also does one build.
+the first build at startup, before any request. On SIGTERM, SIGINT or reload
+the server interrupts reads and gives admitted mutations up to 15 seconds
+to finish. A running refresh can finish in the remaining time before exit.
+Every 10 seconds it checks the checkout HEAD. A new commit that passes
+an isolated `--check` triggers a clean close and re-exec of the installed
+script. A failed check keeps the listener up and is retried after a minute.
+`--check` also does one build.
 Without DASHBOARD_DB_PATH the other two are ignored and nothing outside the
 standard library is imported.
 
@@ -198,7 +203,9 @@ import pwd
 import re
 import secrets
 import signal
+import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -701,10 +708,93 @@ class DirSource:
         return data
 
 
+ENTRY_SCRIPT = Path(__file__).resolve()
+CHECKOUT_POLL_SECONDS = 10
+CHECKOUT_RETRY_SECONDS = 60
+CHECKOUT_CHECK_TIMEOUT = 30
+SCRIPT_WARNING = "Dashboard HTTP script differs from checkout. Run dashboard-http-service.sh install as root."
+
+
+def _script_digest(path: Path) -> bytes | None:
+    try:
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").digest()
+    except OSError:
+        return None
+
+
+def checkout_preflight() -> str | None:
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(ENTRY_SCRIPT), "--check"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=CHECKOUT_CHECK_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return f"--check timed out after {CHECKOUT_CHECK_TIMEOUT}s"
+    except OSError as exc:
+        return str(exc)
+    if result.returncode:
+        detail = " ".join(result.stderr[-512:].decode(errors="replace").split())
+        return f"--check exited {result.returncode}: {detail}"
+    return None
+
+
+class DirectCheckout:
+    def __init__(self, factory: Path):
+        if str(factory) not in sys.path:
+            sys.path.insert(0, str(factory))
+        try:
+            from lib.health import checkout_sha
+        except Exception as exc:
+            raise ConfigError(
+                f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
+            ) from None
+        self.factory = factory
+        self._checkout_sha = checkout_sha
+        self.loaded_sha = checkout_sha(factory)
+        self._installed_digest = _script_digest(ENTRY_SCRIPT)
+        self._failed_sha: str | None = None
+        self._retry_at = 0.0
+        self.reload_sha: str | None = None
+
+    def script_health(self) -> dict[str, str]:
+        current = _script_digest(self.factory / "deploy" / "factory-dashboard-http.py")
+        if current is None or self._installed_digest is None:
+            return {"status": "unknown"}
+        if current != self._installed_digest:
+            return {"status": "different", "warning": SCRIPT_WARNING}
+        return {"status": "matched"}
+
+    def valid_update(self) -> str | None:
+        candidate = self._checkout_sha(self.factory)
+        if candidate is None or candidate == self.loaded_sha:
+            return None
+        if candidate == self._failed_sha and time.monotonic() < self._retry_at:
+            return None
+        failure = checkout_preflight()
+        if failure is not None:
+            self._failed_sha = candidate
+            self._retry_at = time.monotonic() + CHECKOUT_RETRY_SECONDS
+            print(f"factory-dashboard-http: checkout {candidate} failed preflight: {failure}",
+                  file=sys.stderr, flush=True)
+            return None
+        return candidate if self._checkout_sha(self.factory) == candidate else None
+
+    def watch(self, stop: threading.Event, shutdown: Callable[[], None]) -> None:
+        while not stop.wait(CHECKOUT_POLL_SECONDS):
+            candidate = self.valid_update()
+            if candidate is not None and not stop.is_set():
+                self.reload_sha = candidate
+                shutdown()
+                return
+
+
 class DirectSource:
-    def __init__(self, config: DirectConfig, report: Callable[[str], None] | None = None):
-        if str(config.factory) not in sys.path:
-            sys.path.insert(0, str(config.factory))
+    def __init__(
+        self, config: DirectConfig, report: Callable[[str], None] | None = None,
+        *, checkout: DirectCheckout | None = None,
+    ):
+        checkout = checkout or DirectCheckout(config.factory)
         try:
             from lib import dashboard_direct
         except Exception as exc:
@@ -713,7 +803,8 @@ class DirectSource:
             ) from None
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
-            config.db, ttl=config.ttl, **({} if report is None else {"report": report})
+            config.db, ttl=config.ttl, script_health=checkout.script_health,
+            **({} if report is None else {"report": report}),
         )
 
     def read(self, name: str) -> bytes | None:
@@ -741,6 +832,7 @@ MAX_FLOWS = 4
 MAX_COMMENT = 65536
 MAX_REQUEST = 512 * 1024
 GITHUB_TIMEOUT = 10
+REQUEST_DRAIN_SECONDS = GITHUB_TIMEOUT + 5
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 SHA = re.compile(r"[0-9a-f]{40}")
 REFUSED_FIRST_LINE = re.compile(r"\s*(?:<!--\s*orch:v1\b|`orch:v1\b|/ok\b)")
@@ -3006,6 +3098,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
             session = self._session(actions) if needs_session else None
+            if (handler not in (SnapshotHandler._head, SnapshotHandler._label_state)
+                    and not self.server.admit_mutation(self.connection)):
+                return
             status, body, cookies = handler(self, actions, session, payload)
         except ApiError as exc:
             self._json(exc.status, exc.body, self._ended_session_cookies(actions, exc))
@@ -3651,7 +3746,7 @@ SIGNIN_ROUTES = {
 
 
 class SnapshotServer(ThreadingHTTPServer):
-    daemon_threads = True
+    block_on_close = False
 
     def __init__(
         self,
@@ -3660,6 +3755,10 @@ class SnapshotServer(ThreadingHTTPServer):
         actions: ActionsConfig | None = None,
         direct: DirectConfig | None = None,
     ):
+        self._request_condition = threading.Condition()
+        self._reads: set[socket.socket] = set()
+        self._mutations: set[socket.socket] = set()
+        self.draining = threading.Event()
         self.root = root
         self.session_store: SessionStore | None = None
         self.actions: Actions | None = None
@@ -3671,7 +3770,8 @@ class SnapshotServer(ThreadingHTTPServer):
         self.sweeper: threading.Thread | None = None
         self.root_fd = open_root(root)
         try:
-            self.source = DirectSource(direct) if direct else DirSource(self.root_fd)
+            self.checkout = DirectCheckout(direct.factory) if direct else None
+            self.source = DirectSource(direct, checkout=self.checkout) if direct else DirSource(self.root_fd)
             if actions is not None and actions.session_store is not None:
                 self.session_store = SessionStore(actions.session_store)
             if actions is not None:
@@ -3690,10 +3790,7 @@ class SnapshotServer(ThreadingHTTPServer):
             }
             super().__init__(address, SnapshotHandler)
         except BaseException:
-            os.close(self.root_fd)
-            for held in (self.session_store, self.spool, self.audit, self.relay):
-                if held is not None:
-                    held.close()
+            self.server_close()
             raise
         if self.relay is not None:
             self.sweeper = threading.Thread(target=self._sweep, args=(self.relay,), daemon=True)
@@ -3706,11 +3803,65 @@ class SnapshotServer(ThreadingHTTPServer):
             with contextlib.suppress(OSError):
                 relay.sweep(time.time())
 
+    def process_request_thread(self, request: socket.socket, client_address: tuple) -> None:
+        with self._request_condition:
+            if self.draining.is_set():
+                self.shutdown_request(request)
+                return
+            self._reads.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._request_condition:
+                self._reads.discard(request)
+                self._mutations.discard(request)
+                self._request_condition.notify_all()
+
+    def admit_mutation(self, request: socket.socket) -> bool:
+        with self._request_condition:
+            if self.draining.is_set():
+                return False
+            self._reads.remove(request)
+            self._mutations.add(request)
+            return True
+
+    def handle_error(self, request: socket.socket, client_address: tuple) -> None:
+        if self.draining.is_set() and isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
     def server_close(self) -> None:
-        super().server_close()
-        if isinstance(self.source, DirectSource):
+        deadline = time.monotonic() + REQUEST_DRAIN_SECONDS
+        with self._request_condition:
+            if self.draining.is_set():
+                return
+            self.draining.set()
+            self.sweep_stop.set()
+            self._interrupt(self._reads)
+            self._request_condition.wait_for(
+                lambda: not self._mutations, timeout=deadline - time.monotonic()
+            )
+            self._interrupt(self._mutations)
+            workers_done = not (self._reads or self._mutations)
+
+        cleanup = threading.Thread(target=self._close_resources_after_requests_finish, daemon=True)
+        cleanup.start()
+        if workers_done:
+            cleanup.join(max(0, deadline - time.monotonic()))
+        if hasattr(self, "socket"):
+            super().server_close()
+
+    @staticmethod
+    def _interrupt(requests: set[socket.socket]) -> None:
+        for request in requests:
+            with contextlib.suppress(OSError):
+                request.shutdown(socket.SHUT_RDWR)
+
+    def _close_resources_after_requests_finish(self) -> None:
+        with self._request_condition:
+            self._request_condition.wait_for(lambda: not (self._reads or self._mutations))
+        if isinstance(getattr(self, "source", None), DirectSource):
             self.source.close()
-        self.sweep_stop.set()
         if self.sweeper is not None:
             self.sweeper.join()
         if self.root_fd >= 0:
@@ -3764,14 +3915,38 @@ def main(argv: list[str]) -> int:
     except ConfigError as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    terminating = False
+    closed = False
+    stop_watcher = threading.Event()
+    watcher = None
+
+    def terminate(*_) -> None:
+        nonlocal terminating
+        if closed:
+            raise SystemExit(0)
+        if not terminating:
+            terminating = True
+            threading.Thread(target=server.shutdown).start()
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    if server.checkout is not None:
+        watcher = threading.Thread(target=server.checkout.watch, args=(stop_watcher, server.shutdown),
+                                   name="dashboard-checkout")
+        watcher.start()
     source = f" and the snapshot from {direct.db}" if direct else ""
     print(f"factory-dashboard-http: serving {root}{source} on {host}:{port}", file=sys.stderr)
     try:
-        with contextlib.suppress(KeyboardInterrupt):
-            server.serve_forever()
+        server.serve_forever()
     finally:
+        stop_watcher.set()
         server.server_close()
+        if watcher is not None:
+            watcher.join()
+        closed = True
+    if server.checkout is not None and server.checkout.reload_sha and not terminating:
+        print(f"factory-dashboard-http: reloading checkout {server.checkout.reload_sha}", file=sys.stderr, flush=True)
+        os.execv(sys.executable, [sys.executable, "-I", str(ENTRY_SCRIPT)])
     return 0
 
 

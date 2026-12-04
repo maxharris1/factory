@@ -1584,11 +1584,14 @@ def _plumbing_cases(base: dict) -> dict:
     absent = copy.deepcopy(base)
     absent["poller"]["log"] = {"present": False, "age_seconds": None, "tail": []}
     absent["poller"]["linear_budget"] = None
-    return {"faulty": _faulty_machine(base), "base": base, "absent": absent}
+    drift = _with_health(base, {"dashboard_http_script": {
+        "status": "different", "warning": "Dashboard HTTP script differs from checkout. Run dashboard-http-service.sh install as root.",
+    }})
+    return {"faulty": _faulty_machine(base), "base": base, "absent": absent, "drift": drift}
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["faulty", "base", "absent"])
+@pytest.mark.parametrize("case", ["faulty", "base", "absent", "drift"])
 def test_the_script_plumbing_and_log_are_the_server_panels(tmp_path: Path, base: dict, case: str) -> None:
     snapshot = _plumbing_cases(base)[case]
     html = render_pages(snapshot)["machine.html"]
