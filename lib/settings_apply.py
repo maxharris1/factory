@@ -47,10 +47,11 @@ each request it has not seen:
   harness's logout there instead, refused while the pair holds a running job.
   A signin request is the sign-in broker's (lib/signin_broker.py): the
   applier skips it, untrusted or malformed ones too, and writes no line.
-* A body with `target: "routing"` is a routing save or reset: it applies
-  through `lib/routing_settings.py` against `config/routing.yml` and `orch.db`
-  without reading or writing `machines.yml`, taking the claim lock, or
-  restarting services.
+* A body with `target: "routing"` is a routing save, reset or add-model
+  request. Save and reset use `config/routing.yml` and `orch.db`; add-model
+  registers a catalog slug in the DB without changing the mix or its audit.
+  All three use `lib/routing_settings.py` without editing `machines.yml`,
+  taking the claim lock, or restarting services.
 * A body with `target: "intake"` pauses or resumes the feeder's intake
   (lib/intake_pause.py): from the approver only, when `expect` still equals
   the `feeder_pause` flag in an existing `orch.db`, checked and written in one
@@ -106,7 +107,7 @@ from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol
 
 from lib import (
     account_doctor,
@@ -163,9 +164,11 @@ REQUEST_NAME = re.compile(r"^([A-Za-z0-9_-]{16,64})\.json$")
 REQUESTED_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 REQUEST_KEYS = frozenset({"id", "actor", "requested_at", "device", "field", "expect", "value"})
 ROUTING_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "expect"})
-ROUTING_OP_KEYS: Mapping[routing_settings.Action, frozenset[str]] = MappingProxyType(
-    {op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS}
-)
+ADD_MODEL_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "harness", "model"})
+ROUTING_OP_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
+    **{op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS},
+    "add-model": ADD_MODEL_KEYS,
+})
 _ROUTING_MIX_KEYS = ("pools", "name")
 INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
 JOB_STOP_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "job_id"})
@@ -207,6 +210,16 @@ class RoutingRequest:
     expect: object
     value: object = None
     mix: Mapping[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AddModelRequest:
+    op: ClassVar[Literal["add-model"]] = "add-model"
+    id: str
+    actor: str
+    requested_at: str
+    harness: object
+    model: object
 
 
 @dataclass(frozen=True)
@@ -261,7 +274,7 @@ def _parse_intake(data: dict, stem: str) -> IntakeRequest:
                          expect=data["expect"], value=data["value"])
 
 
-def _parse_routing(data: dict, stem: str) -> RoutingRequest:
+def _parse_routing(data: dict, stem: str) -> RoutingRequest | AddModelRequest:
     keys = frozenset(data)
     op = data.get("op")
     if isinstance(op, str) and op in ROUTING_OP_KEYS:
@@ -274,6 +287,8 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest:
     else:
         raise BadRequest("bad-op")
     _validate_envelope(data, stem)
+    if op == "add-model":
+        return AddModelRequest(data["id"], data["actor"], data["requested_at"], data["harness"], data["model"])
     return RoutingRequest(
         id=data["id"],
         actor=data["actor"],
@@ -292,6 +307,7 @@ def parse_request(
     | AccountRequest
     | PairRequest
     | RoutingRequest
+    | AddModelRequest
     | IntakeRequest
     | JobStopRequest
     | RestartRequest
@@ -950,6 +966,7 @@ class Applier:
             | AccountRequest
             | PairRequest
             | RoutingRequest
+            | AddModelRequest
             | IntakeRequest
             | JobStopRequest
             | RestartRequest
@@ -959,6 +976,8 @@ class Applier:
     ) -> AuditEntry:
         if isinstance(request, RoutingRequest):
             return self._apply_routing(request)
+        if isinstance(request, AddModelRequest):
+            return self._apply_add_model(request)
         if isinstance(request, JobStopRequest):
             return self._apply_job_stop(request)
         if isinstance(request, IntakeRequest):
@@ -1037,6 +1056,23 @@ class Applier:
             error=outcome.error,
         )
 
+    def _apply_add_model(self, request: AddModelRequest) -> AuditEntry:
+        now = self.clock()
+        if not is_approver(request.actor, self.approver):
+            return self._routing_entry(request, now, actor="(other)", result=REFUSED, error="not-approver")
+        actor = self.approver
+        if self.db is None or not _has_file(self.db):
+            return self._routing_entry(request, now, actor=actor, result=REFUSED, error="no-orch-db")
+        try:
+            with closing(sqlite3.connect(self.db)) as connection:
+                label = routing_settings.label(routing_settings.mix(connection)["version"])
+            routing_settings.add_model(self.db, request.harness, request.model)
+        except routing_settings.OverrideRefused as refusal:
+            return self._routing_entry(request, now, actor=actor, result=REFUSED, error=refusal.reason)
+        except sqlite3.Error:
+            return self._routing_entry(request, now, actor=actor, result=FAILED, error="routing-db")
+        return self._routing_entry(request, now, actor=actor, result=APPLIED, previous=label, new=label)
+
     def _apply_job_stop(self, request: JobStopRequest) -> AuditEntry:
         authorized = is_approver(request.actor, self.approver)
 
@@ -1087,7 +1123,7 @@ class Applier:
 
     def _routing_entry(
         self,
-        request: RoutingRequest,
+        request: RoutingRequest | AddModelRequest,
         now: float,
         *,
         actor: str | None,

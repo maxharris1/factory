@@ -101,11 +101,13 @@ request file <id>.json into that directory. The orch host applies it
 anything. A body with target "routing" ({target, op: "save" or "reset",
 expect, value for a save, plus optional pools and name on save}) keeps a
 bare share map as value. The server checks for body-local faults, verifies
-expect against routing_editor.version in status.json, and limits the
-serialized request to MAX_REQUEST_BYTES. The orch host judges routing
-policy and audits. A body with target "intake" ({target, expect, value},
-both booleans) pauses or resumes the feeder's intake when expect is still
-intake.paused in status.json. A body with target "restart" ({target, device,
+expect against routing_editor.version in status.json. An add-model
+request ({target: "routing", op: "add-model", harness, model}) checks the
+model token without comparing a version. Both request shapes have the
+MAX_REQUEST_BYTES limit. The orch host judges routing policy and audits.
+A body with target "intake" ({target, expect, value}, both booleans) pauses
+or resumes the feeder's intake when expect is still intake.paused in
+status.json. A body with target "restart" ({target, device,
 component}) asks the orch host to restart one service on a device shown in
 status.json, and one with target "update-code" ({target, device}) to bring
 that device's checkout up to date; the orch host judges reach and ownership.
@@ -1838,12 +1840,13 @@ OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
 OWNER_WAIT_EXPECT_KEYS = frozenset({"state", "why", "comment_id"})
 OWNER_NOTE_LIMIT = 500
 
-ROUTING_OPS = ("save", "reset")
+ROUTING_OPS = ("save", "reset", "add-model")
 ROUTING_ROLES = ("build", "review")
 ROUTING_DIFFICULTIES = ("hard", "any", "easy")
 ROUTING_OP_KEYS = {
     "save": frozenset({"target", "op", "expect", "value"}),
     "reset": frozenset({"target", "op", "expect"}),
+    "add-model": frozenset({"target", "op", "harness", "model"}),
 }
 ROUTING_MIX_KEYS = frozenset({"pools", "name"})
 ROUTING_POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
@@ -3611,21 +3614,27 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         allowed = required | ROUTING_MIX_KEYS if op == "save" else required
         if not required <= set(payload) <= allowed:
             raise ApiError(400, "bad-keys")
-        expect = payload["expect"]
-        if not _is_routing_version(expect) or (
-            op == "save" and not _is_routing_shape(payload["value"])
-        ):
-            raise ApiError(400, "bad-value")
-        if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
-            raise ApiError(400, fault)
+        if op == "add-model":
+            model = payload["model"]
+            if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
+                raise ApiError(400, "bad-model")
+        else:
+            expect = payload["expect"]
+            if not _is_routing_version(expect) or (
+                op == "save" and not _is_routing_shape(payload["value"])
+            ):
+                raise ApiError(400, "bad-value")
+            if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
+                raise ApiError(400, fault)
         status = read_status(self.server.source)  # type: ignore[attr-defined]
-        editor = status.get("routing_editor")
-        if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
-            editor["version"]
-        ):
-            raise ApiError(404, "not-in-snapshot")
-        if type(expect) is not type(editor["version"]) or expect != editor["version"]:
-            raise ApiError(409, "changed")
+        if op != "add-model":
+            editor = status.get("routing_editor")
+            if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
+                editor["version"]
+            ):
+                raise ApiError(404, "not-in-snapshot")
+            if type(expect) is not type(editor["version"]) or expect != editor["version"]:
+                raise ApiError(409, "changed")
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
