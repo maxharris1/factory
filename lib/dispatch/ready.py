@@ -62,6 +62,7 @@ from lib.dispatch.types import (
     FailedCheck,
     Registration,
     RouteError,
+    TicketRef,
     TrackedTicket,
     stale_units,
 )
@@ -599,37 +600,87 @@ class ReadyMixin:
                 f"no check run or status on {head[:12]} after "
                 f"{CI_SILENT_SECONDS / 60:.0f} minutes {where}"
             )[:SHIP_ERROR_LIMIT]
-        if have_row == want_row and have_flag == want_flag:
-            return
+        written = True
+        if have_row != want_row or have_flag != want_flag:
 
-        def work(connection: sqlite3.Connection) -> None:
-            if want_row is None:
-                connection.execute("DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key)
-            else:
+            def work(connection: sqlite3.Connection) -> None:
+                if want_row is None:
+                    connection.execute(
+                        "DELETE FROM ci_silence WHERE repo = ? AND ticket_id = ?", key
+                    )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO ci_silence (repo, ticket_id, head, since) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (repo, ticket_id) DO UPDATE SET
+                            head = excluded.head, since = excluded.since
+                        """,
+                        (*key, *want_row),
+                    )
+                if have_flag == want_flag:
+                    return
                 connection.execute(
-                    """
-                    INSERT INTO ci_silence (repo, ticket_id, head, since) VALUES (?, ?, ?, ?)
-                    ON CONFLICT (repo, ticket_id) DO UPDATE SET
-                        head = excluded.head, since = excluded.since
-                    """,
-                    (*key, *want_row),
+                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (*key, CI_SILENT_REASON),
                 )
-            if have_flag == want_flag:
-                return
-            connection.execute(
-                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                (*key, CI_SILENT_REASON),
-            )
-            if want_flag is not None:
-                self._flag_attention_once(
-                    connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
-                )
+                if want_flag is not None:
+                    self._flag_attention_once(
+                        connection, ticket.repo, ticket.ticket_id, CI_SILENT_REASON, want_flag
+                    )
 
-        written = bookkeeping_write(
-            self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger
+            written = bookkeeping_write(
+                self._connect, work, site="_watch_ci_silence", ledger=self.lock_ledger
+            )
+            if not written and want_row is not None:
+                self.ci_silence_pending[key] = want_row
+
+        if (
+            written
+            and want_row is not None
+            and now - want_row[1] >= ticket.factory.ci_silence_grace_minutes * 60
+        ):
+            self._restart_silent_ci(ticket, want_row[0])
+
+    def _restart_silent_ci(self, ticket: TrackedTicket, head: str) -> None:
+        with self._connect() as connection:
+            phase = ci_restart_phase(connection, ticket, head)
+        if phase == "reopened":
+            return
+        if phase not in ("closing", "closed") and not self._silent_ci_confirmed(ticket, head):
+            return
+        self._restart_ci(ticket, head)
+
+    def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
+        reader = self._fresh_reader
+        if reader is None:
+            return False
+        tracker = self._tracker(ticket.repo, ticket.ticket_id)
+        if tracker is None:
+            return False
+        try:
+            fresh = reader(TicketRef(ticket.repo, ticket.ticket_id, tracker))
+        except Exception:
+            return False
+        if (
+            fresh is None
+            or fresh.closed
+            or fresh.merged
+            or fresh.pr_base is None
+            or fresh.no_ci_base is not None
+            or _matching_head(head, fresh.current_head) is None
+        ):
+            return False
+        result = next(
+            (item for key, item in fresh.ci.items() if _matching_head(head, key) is not None),
+            None,
         )
-        if not written and want_row is not None:
-            self.ci_silence_pending[key] = want_row
+        return (
+            result is not None
+            and result.reported is False
+            and result.status == "pending"
+            and not result.checks
+            and not result.statuses
+        )
 
     def _ci_stale_state(self, ticket: TrackedTicket) -> str | None:
         if self._review_context(ticket)[0] in TERMINAL_STATES:

@@ -69,6 +69,15 @@ class BoardActions(FakeReviewActions):
     def __init__(self, board: Board):
         super().__init__()
         self.board = board
+        self.pull_events: list[str] = []
+
+    def close_pull(self, ticket: TrackedTicket) -> None:
+        self.pull_events.append("close")
+        self.board.pr(ticket.ticket_id, ticket.repo).closed = True
+
+    def reopen(self, ticket: TrackedTicket) -> None:
+        self.pull_events.append("reopen")
+        self.board.pr(ticket.ticket_id, ticket.repo).closed = False
 
     def merge(self, ticket: TrackedTicket, *, squash: bool, match_head_commit: str) -> None:
         super().merge(ticket, squash=squash, match_head_commit=match_head_commit)
