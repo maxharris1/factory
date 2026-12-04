@@ -380,12 +380,12 @@ def test_a_claim_that_never_closed_is_retired_when_ci_reports(tmp_path: Path) ->
     assert pr.closed is False
 
 
-def feeder_hold(board) -> set[tuple[str, str]]:
+def feeder_hold(board, ticket_id: str = "42") -> set[tuple[str, str]]:
     from lib.feeder import Feeder
 
     feeder = Feeder.__new__(Feeder)
     feeder.queue = board.queue
-    return feeder._own_closing({(REPO, "42")})
+    return feeder._own_closing({(REPO, ticket_id)})
 
 
 def test_a_missed_close_does_not_hold_the_next_head_or_a_later_close_of_the_old_one(
@@ -635,3 +635,91 @@ def test_a_human_close_after_an_unfinished_claim_stays_closed(tmp_path: Path) ->
 
     assert pr.closed is True
     assert board.actions.pull_events == []
+
+
+def linear_ready(tmp_path: Path):
+    board = board_with(tmp_path, on=False)
+    on_base(board, "dev")
+    board.factory = replace(board.factory, tickets="linear", ci_silence_grace_minutes=1)
+    pr = board.open("AUT-42", sha(1))
+    pr.ci[sha(1)] = "pending"
+    shown = {"number": "42"}
+    inner = board.snapshot
+
+    def with_number(pr, *, fresh: bool = False):
+        return replace(inner(pr, fresh=fresh), pr_number=shown["number"])
+
+    board.snapshot = with_number
+    with board.queue.connect() as connection:
+        connection.execute(
+            "UPDATE tracked_tickets SET tracker = 'linear' WHERE ticket_id = ?",
+            ("AUT-42",),
+        )
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    board.ready(pr, pr.head)
+    return board, pr, shown
+
+
+def test_a_replacement_pull_restarts_a_head_at_most_once(tmp_path: Path) -> None:
+    board, pr, shown = linear_ready(tmp_path)
+    events: list[tuple[str, str | None]] = []
+    saved_close = board.actions.close_pull
+    saved_reopen = board.actions.reopen
+
+    def close_pull(ticket) -> None:
+        events.append(("close", ticket.pr_number))
+        saved_close(ticket)
+
+    def reopen(ticket) -> None:
+        events.append(("reopen", ticket.pr_number))
+        saved_reopen(ticket)
+
+    board.actions.close_pull = close_pull
+    board.actions.reopen = reopen
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+
+    assert events == [("close", "42"), ("reopen", "42")]
+    assert restart_claim(board) == ("reopened", "reopened")
+
+    shown["number"] = "43"
+    board.ready(pr, pr.head, "ready-replacement")
+    board.poll()
+    board.now[0] += 60
+    board.poll()
+    board.poll()
+
+    assert [event for event in events if event[1] == "43"] == []
+    assert events == [("close", "42"), ("reopen", "42")]
+
+
+def test_a_superseded_closing_claim_releases_the_feeder_hold(tmp_path: Path) -> None:
+    board, pr, shown = linear_ready(tmp_path)
+    board.poll()
+    saved = board.actions.reopen
+
+    def reopen(ticket) -> None:
+        raise RuntimeError("reopen failed before the pull changed")
+
+    board.actions.reopen = reopen
+    board.now[0] += 60
+    board.poll()
+
+    assert pr.closed is True
+    assert restart_claim(board) == ("closed", "closing")
+
+    board.actions.reopen = saved
+    shown["number"] = "43"
+    pr.closed = False
+    pr.ci[pr.head] = "success"
+    board.poll()
+    board.now[0] += 600
+    board.poll()
+
+    assert pr.closed is False
+    assert board.actions.pull_events == ["close"]
+    assert restart_claim(board)[0] == "closed"
+    assert feeder_hold(board, "AUT-42") == set()

@@ -128,6 +128,15 @@ def _pull_matches(pull: str | None, ticket: TrackedTicket) -> bool:
     return pull is None or number is None or pull == number
 
 
+def restart_owned_by_other_pull(
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+) -> bool:
+    matches = _ci_restart_matches(connection, ticket.repo, ticket.ticket_id, head)
+    if not matches:
+        return False
+    return not any(_pull_matches(pull, ticket) for _stored, _phase, pull in matches)
+
+
 def ci_restart_phase(
     connection: sqlite3.Connection, ticket: TrackedTicket, head: str
 ) -> str | None:
@@ -251,14 +260,16 @@ def preserve_finished_own_closes(connection: sqlite3.Connection, at: float) -> N
 
 def record_own_close(
     connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float
-) -> None:
+) -> bool:
     repo = ticket.repo.lower()
     pull = action_pull_number(ticket)
     preserve_finished_own_close(connection, repo, ticket.ticket_id, at)
     matched = _ci_restart_matches(connection, repo, ticket.ticket_id, head)
-    if any(phase == "reopened" for _stored, phase, _pull in matched):
+    if restart_owned_by_other_pull(connection, ticket, head) or any(
+        phase == "reopened" for _stored, phase, _pull in matched
+    ):
         connection.commit()
-        return
+        return False
     exists = connection.execute(
         "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ?",
         (repo, ticket.ticket_id),
@@ -296,6 +307,37 @@ def record_own_close(
                 """,
                 (step, at, pull, repo, ticket.ticket_id, stored),
             )
+    connection.commit()
+    return True
+
+
+def release_superseded_closing_hold(
+    connection: sqlite3.Connection, ticket: TrackedTicket
+) -> None:
+    if action_pull_number(ticket) is None:
+        return
+    row = connection.execute(
+        """
+        SELECT own_close_head, own_close_step FROM ticket_state
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+    if (
+        row is None
+        or row[1] != "closing"
+        or row[0] is None
+        or not restart_owned_by_other_pull(connection, ticket, str(row[0]))
+    ):
+        return
+    connection.execute(
+        """
+        UPDATE ticket_state
+        SET own_close_head = NULL, own_close_step = NULL, own_close_at = NULL
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    )
     connection.commit()
 
 

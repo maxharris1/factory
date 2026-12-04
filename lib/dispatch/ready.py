@@ -53,6 +53,7 @@ from lib.dispatch.helpers import (
     own_close_at_head,
     preserve_finished_own_close,
     record_own_close,
+    release_superseded_closing_hold,
     retire_unclosed_restart,
 )
 from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
@@ -683,6 +684,7 @@ class ReadyMixin:
             elif phase == "closing":
                 closing.append(stored)
         if not closing and not finished:
+            self._release_superseded_closing(ticket)
             return
         if not self._open_pull_confirmed(ticket, ticket.current_head):
             return
@@ -692,6 +694,15 @@ class ReadyMixin:
         for stored in finished:
             with self._connect() as connection:
                 record_own_close(connection, ticket, stored, "reopened", self.queue.now())
+        self._release_superseded_closing(ticket)
+
+    def _release_superseded_closing(self, ticket: TrackedTicket) -> None:
+        if ticket.current_head is None or not self._open_pull_confirmed(
+            ticket, ticket.current_head
+        ):
+            return
+        with self._connect() as connection:
+            release_superseded_closing_hold(connection, ticket)
 
     def _silent_ci_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
         reader = self._fresh_reader
@@ -1575,7 +1586,12 @@ class ReadyMixin:
             return
         if phase != "closed":
             with self._connect() as connection:
-                record_own_close(connection, ticket, head, "closing", self.queue.now())
+                claimed = record_own_close(
+                    connection, ticket, head, "closing", self.queue.now()
+                )
+            if not claimed:
+                self._release_superseded_closing(ticket)
+                return
         actions = self._review_actions(ticket)
         if phase != "closed":
             with self._connect() as connection:
