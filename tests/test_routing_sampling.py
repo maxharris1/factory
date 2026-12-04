@@ -1364,6 +1364,32 @@ def test_review_never_runs_in_the_actual_builders_family_when_prospective_builde
     assert reviews == []
 
 
+def test_review_waits_until_a_cross_family_reviewer_is_enabled(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = comment("go-1", _go(), author="grok-login")
+    _change(tmp_path, "save", None, _override(claude={"build": 100, "review": 0}, codex={"review": 100}))
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    _claimed(queue, "claude", "build", "ready-1")
+
+    _change(tmp_path, "save", 1, _override(codex={"build": 100}, claude={"review": 100}))
+    ready = _handoff("ready-1", "ready", "claude", "builder", 3, f"head={HEAD} ")
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED)
+    )
+    with queue.connect() as connection:
+        reviews = connection.execute(
+            "SELECT action, recipient FROM jobs WHERE action = 'review'"
+        ).fetchall()
+    assert reviews == []
+
+    _change(tmp_path, "save", 2, _override(codex={"build": 100}, gemini={"review": 100}))
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=ROUTED)
+    )
+    review = queue.claim("gemini")
+    assert review is not None and review.request.action == "review"
+
+
 def test_live_review_enablement_replaces_historical_off_set_when_repicking_reviewer(tmp_path: Path) -> None:
     # f-2: Save 1 enables only codex review (gemini off); Claude finishes build.
     # Save 2 enables only gemini review (codex off); ready-1 must queue gemini, not codex.

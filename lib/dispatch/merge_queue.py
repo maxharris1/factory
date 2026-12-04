@@ -748,6 +748,8 @@ class MergeQueueMixin:
                     ticket, approved, head, verdict.reason, from_state=str(row["workflow_state"])
                 )
                 return False
+            if self._review_waiting_on_enablement(ticket):
+                return False
             try:
                 queued, _answered = self._queue_review(
                     ticket, source, head=head, generation=generation, update=verdict.scope

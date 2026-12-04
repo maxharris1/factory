@@ -1424,7 +1424,7 @@ class Feeder:
             holds.take(candidate.ref, (), _holding(candidate.lines, candidate.ref in capped))
             self._go_published = False
             try:
-                ref = self._feed(candidate, now, holds)
+                ref = self._feed(candidate, now, holds, chosen)
             except _Held as held:
                 holds.drop(candidate.ref)
                 for h in affected:
@@ -3249,7 +3249,9 @@ class Feeder:
 
     # -- one ticket ----------------------------------------------------------------
 
-    def _feed(self, candidate: _Candidate, now: float, holds: Holds) -> TicketRef | None:
+    def _feed(
+        self, candidate: _Candidate, now: float, holds: Holds, harness: str | None = None
+    ) -> TicketRef | None:
         """Feed one ticket; None when its recorded PR is no longer open.
 
         Raises _Held, before any write, when the open PR it would reuse is
@@ -3412,7 +3414,14 @@ class Feeder:
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
         else:
             self._go_published = True
-        self._record(candidate, go_comment_id=go_id, state="fed", fed_at=now, error=None)
+        self._record(
+            candidate,
+            go_comment_id=go_id,
+            state="fed",
+            fed_at=now,
+            error=None,
+            harness=harness or candidate.harness,
+        )
         return TicketRef(repo, ticket_id, issue.tracker)
 
     def _stack_parent(

@@ -363,6 +363,8 @@ class ReadyMixin:
         )
         generation = self._generation(ticket.repo, ticket.ticket_id)
         if covering is None and recorded_status in ("pending", "success", "not-run"):
+            if self._review_waiting_on_enablement(ticket):
+                return False, "review-awaiting-reviewer"
             queued, answered = self._queue_review(
                 ticket,
                 comment,
@@ -1125,6 +1127,8 @@ class ReadyMixin:
                 self._reject_route(ticket, error)
                 return
             self._record_ci_result(ticket, head, "success")
+            if self._review_waiting_on_enablement(ticket):
+                return
             self._queue_review(
                 ticket,
                 source,
@@ -1891,6 +1895,8 @@ class ReadyMixin:
         comment: Comment,
         current_head: str,
     ) -> tuple[bool, str]:
+        if self._review_waiting_on_enablement(ticket):
+            return False, "review-awaiting-reviewer"
         try:
             queued, _answered = self._queue_review(
                 ticket,

@@ -579,6 +579,13 @@ class DispatcherBase:
             ticket, row, actual_built_by.harness
         )
         built_by = actual_built_by
+        head_done = (
+            row is not None
+            and str(row["action"]) in ("build", "fix")
+            and str(row["state"]) == "done"
+        )
+        pending_builder: Candidate | None = None
+        pending_planner: Candidate | None = None
         central = central_routing()
         if central is not None and not named_go:
             central = self._apply_live_pools(central)
@@ -664,16 +671,6 @@ class DispatcherBase:
                             override_active=override_active,
                         )
                     if fresh_builder is not None:
-                        builder = fresh_builder.harness
-                        built_by = fresh_builder
-                        existing_reviewer = (
-                            picks.reviewer
-                            if picks is not None
-                            else Candidate(
-                                reviewer,
-                                base.reviewer_model if reviewer == base.reviewer_harness else None,
-                            )
-                        )
                         plan_slot = plan_slot_for(plan_mode_of(None if brief is None else brief.body))
                         planner = _plan_pick(
                             central,
@@ -691,11 +688,27 @@ class DispatcherBase:
                                 on=fresh_builder.harness,
                                 slot="plan",
                             )
-                        picks = (
-                            RouterPicks(fresh_builder, existing_reviewer, planner)
-                            if picks is None
-                            else replace(picks, builder=fresh_builder, planner=planner)
-                        )
+                        if head_done:
+                            pending_builder = fresh_builder
+                            pending_planner = planner
+                        else:
+                            builder = fresh_builder.harness
+                            built_by = fresh_builder
+                            existing_reviewer = (
+                                picks.reviewer
+                                if picks is not None
+                                else Candidate(
+                                    reviewer,
+                                    base.reviewer_model
+                                    if reviewer == base.reviewer_harness
+                                    else None,
+                                )
+                            )
+                            picks = (
+                                RouterPicks(fresh_builder, existing_reviewer, planner)
+                                if picks is None
+                                else replace(picks, builder=fresh_builder, planner=planner)
+                            )
 
         reviewer_model = (
             picks.reviewer.model
@@ -796,12 +809,32 @@ class DispatcherBase:
                         if picks is None
                         else replace(picks, reviewer=fresh)
                     )
-                elif reviewer_off_now and not same_family_with_actual:
-                    raise RouteError(
-                        f"{ticket.repo}#{ticket.ticket_id} routing: no eligible cross-family "
-                        f"reviewer for {actual_built_by.harness}",
-                        str(row["source_comment_id"]),
+        if pending_builder is not None:
+            reviewer_model = (
+                picks.reviewer.model
+                if picks is not None and picks.reviewer.harness == reviewer
+                else (base.reviewer_model if reviewer == base.reviewer_harness else None)
+            )
+
+            def _clashes(candidate: Candidate) -> bool:
+                return any(
+                    finding.severity == "error"
+                    for finding in family_findings(
+                        candidate.harness,
+                        candidate.model,
+                        reviewer_harness=reviewer,
+                        reviewer_model=reviewer_model,
                     )
+                )
+
+            if not _clashes(actual_built_by) and not _clashes(pending_builder):
+                builder = pending_builder.harness
+                built_by = pending_builder
+                picks = (
+                    RouterPicks(pending_builder, Candidate(reviewer, reviewer_model), pending_planner)
+                    if picks is None
+                    else replace(picks, builder=pending_builder, planner=pending_planner)
+                )
         if picks is None:
             routed = _route(ticket, builder, reviewer)
             routed = replace(
@@ -828,6 +861,45 @@ class DispatcherBase:
                 str(row["source_comment_id"]),
             )
         return routed
+
+    def _review_waiting_on_enablement(self, ticket: TrackedTicket) -> bool:
+        if self._is_named_go_route(ticket):
+            return False
+        row = self._stored_route(ticket)
+        if (
+            row is None
+            or str(row["state"]) != "done"
+            or str(row["action"]) not in ("build", "fix")
+        ):
+            return False
+        author = self._stored_builder(ticket, row)
+        reviewer = ticket.factory.reviewer_harness
+        reviewer_model = ticket.factory.reviewer_model
+        if any(
+            finding.severity == "error"
+            for finding in family_findings(
+                author.harness,
+                author.model,
+                reviewer_harness=reviewer,
+                reviewer_model=reviewer_model,
+            )
+        ):
+            return True
+        if reviewer in self.refused_harnesses:
+            return True
+        central = central_routing()
+        if central is not None:
+            central = self._apply_live_pools(central)
+        live = self._live_share_table(central) if central is not None else None
+        if live is None or live.version is None:
+            return False
+        if reviewer in live.review_off:
+            return True
+        guards = self._guards(ticket)
+        if guards is None:
+            return False
+        facts = guards(reviewer)
+        return facts.refused or facts.signed_out or facts.usage_held
 
     def _retarget_off_queued_jobs(self, ticket: TrackedTicket) -> None:
         """Retarget unclaimed queued jobs whose recipient is now refused, turned off

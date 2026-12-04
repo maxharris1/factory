@@ -2444,3 +2444,44 @@ def test_queued_jobs_on_lagging_harness_still_reserve_shared_slot_when_unrelated
     db_rows = rows(tmp_path / "orch.db")
     assert db_rows["10"]["state"] == "waiting-capacity"
     assert db_rows["11"]["state"] == "waiting-capacity"
+
+
+def test_a_fed_ticket_reserves_the_harness_that_was_selected(tmp_path: Path) -> None:
+    from lib import lane_limit, routing_settings
+    from lib.role_router import central_routing
+
+    feeder, queue, github, _ = make_feeder(tmp_path, box=1)
+    outcome = routing_settings.change(
+        tmp_path / "orch.db",
+        central_routing(),
+        request_id="save-split",
+        actor="maxharris1",
+        approver="maxharris1",
+        action="save",
+        expect=None,
+        value={
+            "claude": {"build": 50, "difficulty": "any"},
+            "codex": {"build": 50, "difficulty": "any"},
+            "gemini": {"review": 100, "difficulty": "any"},
+        },
+        now=10_000.0,
+    )
+    assert outcome.result == "applied"
+    with queue.connect() as connection:
+        connection.execute(lane_limit.DDL)
+        connection.execute(
+            f"INSERT INTO {lane_limit.TABLE} (recipient, harness, bot, limited_at, until, source, job_id)"
+            " VALUES ('claude', 'claude', 'claude-bot', 9900.0, 20000.0, 'event', 'job-limited')"
+        )
+        connection.commit()
+    github.issues["owner/app"] = [issue(1)]
+    assert feeder._room({"claude", "codex"}, 10_000.0) == {"claude": 0, "codex": 1}
+
+    assert len(feeder.feed_once().fed) == 1
+    assert rows(tmp_path / "orch.db")["1"]["harness"] == "codex"
+
+    github.issues["owner/app"] = [issue(1), issue(2)]
+    assert feeder._room({"claude", "codex"}, 10_000.0) == {"claude": 0, "codex": 0}
+    report = feeder.feed_once()
+    assert report.fed == ()
+    assert rows(tmp_path / "orch.db")["2"]["state"] == "waiting-capacity"
