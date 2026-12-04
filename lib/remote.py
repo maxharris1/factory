@@ -1372,7 +1372,8 @@ _FLOCK_ON_START_OR_LOGIN_PATH = (
 # rolls back to may be on no branch. They land in a scratch bare repo,
 # `.git/orch-refetch`, because git can neither fetch past a HEAD it cannot
 # read nor index a pack that repeats an object its alternate holds corrupt.
-# Its auto maintenance is off, so no detached repack deletes a pack mid-move.
+# Fetch can start detached maintenance: a repack can remove packs mid-move
+# or during verification, and gc can expire the reflogs being preserved.
 # Their packs move into `.git`, the alternates file moves aside to
 # `.git/orch-alternates`, and the objects of every ref, reflog and the index
 # are verified, as `fsck` reads them. Any failure puts the alternates back, so
@@ -1407,7 +1408,8 @@ _CHECKOUT = (
     '&& for x in "$@" $(kept); do git --git-dir="$r" cat-file -e "$x" 2>/dev/null '
     '|| git --git-dir="$r" -c fetch.unpackLimit=1 fetch -q "$u" "+$x:refs/orch/$x" 2>/dev/null || :; done '
     '&& mv -f -- "$r"/objects/pack/* .git/objects/pack/ && mv -f -- "$a" "$s" '
-    '&& git fetch -q --prune origin && held && rm -f -- "$s" && rm -rf -- "$r" && return 0; '
+    '&& git -c maintenance.auto=false fetch -q --prune origin && held '
+    '&& rm -f -- "$s" && rm -rf -- "$r" && return 0; '
     'rm -rf -- "$r"; [ ! -e "$s" ] || mv -f -- "$s" "$a"; return 1; }; '
     "if [ -d .git ] && t=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null); then "
     'if [ -e .git/orch-alternates ] || { [ -e .git/objects/info/alternates ] && ! held; }; then '
