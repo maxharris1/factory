@@ -1244,6 +1244,7 @@ def test_add_model_refuses_non_approver(tmp_path: Path, actor: str) -> None:
     ("codex", "bad/MARKER-7f3a", "bad-model"),
     ("unknown-harness", "gpt-MARKER-7f3a", "unknown-harness"),
     ("gemini", "gpt-MARKER-7f3a", "model-family-mismatch"),
+    ("cursor", "opaque-MARKER-7f3a", "model-family-mismatch"),
     ("codex", ["gpt-MARKER-7f3a"], "bad-model"),
     (["codex"], "gpt-MARKER-7f3a", "unknown-harness"),
 ])
