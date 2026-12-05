@@ -4266,6 +4266,7 @@ def test_account_signin_poll_shows_a_codex_url_and_code_and_drops_other_keys(
     ({"expires_at": True}, {}),
     ({"expires_at": "1795000000"}, {}),
     ({"expires_at": 1795000000.5}, {"expires_at": 1795000000.5}),
+    ({"expires_at": "2026-12-05T04:27:48Z"}, {"expires_at": 1796444868.0}),
     ({"result": "ok", "error": None}, {"result": "ok"}),
     ({"result": "mismatch", "error": "shared-identity"},
      {"result": "mismatch", "error": "shared-identity"}),
@@ -4313,6 +4314,61 @@ def test_only_the_newest_attempts_are_kept(signin_client: Client) -> None:
     ids = [started(signin_client) for _ in range(server_module.MAX_SIGNINS + 1)]
     assert poll_signin(signin_client, ids[0]) == (404, {"error": "no-attempt"})
     assert all(poll_signin(signin_client, rid)[0] == 200 for rid in ids[1:])
+
+
+def test_account_signin_poll_surfaces_relay_permission_error(
+    signin_client: Client, relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = started(signin_client)
+    real_open = os.open
+
+    def deny_relay(path, flags, *args, **kwargs):
+        if path == f"{rid}.relay":
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(server_module.os, "open", deny_relay)
+    assert poll_signin(signin_client, rid) == (
+        200,
+        {**EMPTY_VIEW, "result": "failed", "error": "relay-unreadable"},
+    )
+
+
+def test_checkout_watcher_defers_reload_while_signin_is_active(
+    signin_client: Client, relay: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = started(signin_client)
+    assert signin_client.server.has_active_signins() is True
+    checkout = server_module.DirectCheckout.__new__(server_module.DirectCheckout)
+    checkout.factory = tmp_path
+    checkout.loaded_sha = "aaaa"
+    checkout._checkout_sha = lambda _p: "bbbb"
+    checkout._failed_sha = None
+    checkout._retry_at = 0.0
+    checkout.reload_sha = None
+    monkeypatch.setattr(server_module, "CHECKOUT_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(server_module, "checkout_preflight", lambda: None)
+
+    shutdown_called = threading.Event()
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=checkout.watch,
+        args=(stop, shutdown_called.set),
+        kwargs={"busy": signin_client.server.has_active_signins},
+    )
+    thread.start()
+    try:
+        # While sign-in is active, reload must be deferred.
+        assert not shutdown_called.wait(0.08)
+        assert checkout.reload_sha is None
+        # Once the relay records a terminal result, reload proceeds promptly.
+        publish(relay, rid, {"result": "ok", "error": None})
+        assert shutdown_called.wait(1.0)
+        assert checkout.reload_sha == "bbbb"
+        assert signin_client.server.has_active_signins() is False
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
 
 
 def send_code(client: Client, rid: str, code: object = "pasted.Code_1~#-abc"):

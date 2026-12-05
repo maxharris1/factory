@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO
 
-from lib import account_diagnostics, account_doctor, heal
+from lib import account_diagnostics, account_doctor
 from lib.account_doctor import SignIn
 from lib.account_signin import (
     GROUP_LINE_BYTES,
@@ -115,7 +115,16 @@ class Runner:
         if config is None:
             raise ValueError("machines.yml is invalid")
         before = self._others(
-            config, attempt, account_doctor.observe(config, self.transport, self.clock(), repo=self.repo)
+            config,
+            attempt,
+            account_doctor.observe(
+                config,
+                self.transport,
+                self.clock(),
+                repo=self.repo,
+                devices=(attempt.device.name,),
+                harnesses=(attempt.harness,),
+            ),
         )
         end, raw_output = self._session_with_output(attempt)
         self._publish(attempt.request.id, {"state": "verifying"})
@@ -164,7 +173,7 @@ class Runner:
                     view: dict[str, object] = {
                         "state": state,
                         "url": prompt.url,
-                        "expires_at": heal.stamp(self.clock() + left),
+                        "expires_at": int(self.clock() + left),
                     }
                     if prompt.code is not None:
                         view["code"] = prompt.code
@@ -219,7 +228,14 @@ class Runner:
     def _verdict(self, config: MachinesConfig, attempt: Attempt, before: Mapping[str, SignIn],
                  end: End, *, raw_output: bytes = b"") -> tuple[Outcome, str | None]:
         now = self.clock()
-        rows, gh = account_doctor.observe_with_gh(config, self.transport, now, repo=self.repo)
+        rows, gh = account_doctor.observe_with_gh(
+            config,
+            self.transport,
+            now,
+            repo=self.repo,
+            devices=(attempt.device.name,),
+            harnesses=(attempt.harness,),
+        )
         after = self._others(config, attempt, rows)
         at = next((index for index, row in enumerate(rows) if (row.account, row.device) ==
                    (attempt.request.account, attempt.device.name)), None)
@@ -235,7 +251,7 @@ class Runner:
         )
         try:
             with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
-                account_doctor.write(connection, rows, config, self.repo, now, gh=gh)
+                account_doctor.write(connection, rows, config, self.repo, now, gh=gh, scoped=True)
                 account_diagnostics.record(
                     connection,
                     account=attempt.request.account,
