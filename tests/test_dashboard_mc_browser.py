@@ -2124,7 +2124,29 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         chrome.wait_for("!!document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]')",
                         "signed-in routing controls under CSP")
 
-        _select_role(chrome, "review")
+        review_model = '#routing select[data-role=review][data-harness=claude][data-field=model]'
+        review_effort = '#routing select[data-role=review][data-harness=claude][data-field=effort]'
+        review_pool = [
+            {"harness": "claude", "model": "cla-plan", "effort": "max"},
+            {"harness": "codex", "model": "cdx-rev", "effort": "medium"},
+        ]
+
+        def edit_review() -> None:
+            _select_role(chrome, "review")
+            for selector, value in ((review_model, "cla-plan"), (review_effort, "max")):
+                chrome.run(
+                    f"(() => {{ const sel = document.querySelector('{selector}');"
+                    f" sel.value = '{value}'; sel.dispatchEvent(new Event('change', {{bubbles: true}}));"
+                    " return true; })()"
+                )
+            assert chrome.run(f"document.querySelector('{review_model}').value") == "cla-plan"
+            assert chrome.run(f"document.querySelector('{review_effort}').value") == "max"
+            assert chrome.run("!!document.querySelector('#routing button[data-role=review][data-harness=claude][data-step=\"5\"]')")
+
+        edit_review()
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=discard]').click(); true")
+        assert chrome.run(f"document.querySelector('{review_model}').value") == "cla-rev"
+        assert chrome.run(f"document.querySelector('{review_effort}').value") == "high"
         _select_role(chrome, "plan")
         plan_summary = '#routing button[data-role=plan] .mc-a-rt-rs'
         model = '#routing select[data-role=plan][data-harness=codex][data-field=model]'
@@ -2177,6 +2199,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         )
 
         chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
+        edit_review()
         _select_role(chrome, "plan")
         edit_plan()
         chrome.run(f"document.querySelector('{save}').click(); true")
@@ -2256,7 +2279,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert posted == [
         {"target": "routing", "op": "save", "expect": 7, "name": "browser-mix",
-         "pools": {"plan": plan_pool, "qa": qa_pool},
+         "pools": {"plan": plan_pool, "qa": qa_pool, "review": review_pool},
          "value": {
              "claude": {"difficulty": "hard", "build": 55, "review": 70},
              "gemini": {"difficulty": "easy", "build": 40},
