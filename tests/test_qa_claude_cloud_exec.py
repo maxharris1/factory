@@ -1716,7 +1716,7 @@ def test_sha_branch_probe_http_404_never_falls_back_to_raw_sha(tmp_path: Path) -
         thread.join(timeout=2)
     assert resp["ok"] is False
     assert resp["kind"] == "git_error"
-    assert "503" not in str(resp["stderr"])
+    assert "503" not in str(resp["stderr"]).replace(f"127.0.0.1:{port}", "")
     assert len(requests) == 1
 
 
