@@ -20,13 +20,14 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
-from lib import job_cleanup, job_leftovers, remote, worktrees
-from lib.job_cleanup import Plan
+from lib import job_cleanup, job_leftovers, remote, waiter, worktrees
+from lib.job_cleanup import UNREADABLE, JobRow, Plan, ReplayHome, ReplayReport, ReplayRow
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Called, RemoteTarget
@@ -36,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NOW = 1_800_000_000.0
 OLD = NOW - 3 * 86400
 HOUR = 3600.0
+DAY = 86400.0
 
 pytestmark = pytest.mark.serial
 
@@ -3368,3 +3370,137 @@ def test_a_pass_removes_a_finished_jobs_temp_dir_left_without_its_folder(
                     grace_hours=6, dry_run=False)
 
     assert temp.exists() is not named
+
+
+OLD_REPLAY = NOW - 30 * DAY
+REPLAY_CUTOFF = NOW - 14 * DAY
+
+
+def replay_row(job_id: str = "J1", *, finished_at: object = OLD_REPLAY, state: str = "done",
+               job_finished_at: object = OLD_REPLAY, job: bool = True, replay_dir: str = "/x",
+               bot: str = "claude-bot") -> ReplayRow:
+    row = JobRow(job_id, "o/r", "t1", state, job_finished_at, bot) if job else None
+    return ReplayRow(job_id, bot, replay_dir, finished_at, row)
+
+
+@pytest.mark.parametrize(("offset", "reason"), [(-1, None), (0, "recent"), (1, "recent")])
+@pytest.mark.parametrize("on_job", [False, True])
+def test_replay_cutoff_keeps_the_exact_second(offset: int, reason: str | None, on_job: bool) -> None:
+    cutoff = job_cleanup.replay_cutoff(NOW, {})
+    at = REPLAY_CUTOFF + offset
+    row = replay_row(job_finished_at=at) if on_job else replay_row(finished_at=at)
+
+    assert cutoff == REPLAY_CUTOFF
+    assert job_cleanup.replay_keep_reason(row, cutoff) == reason
+
+
+@pytest.mark.parametrize("days", ["2", "0.5"])
+def test_replay_retention_env_moves_the_cutoff(days: str) -> None:
+    cutoff = job_cleanup.replay_cutoff(NOW, {"ORCH_REPLAY_RETENTION_DAYS": days})
+    expected = NOW - float(days) * DAY
+
+    assert cutoff == expected
+    assert job_cleanup.replay_keep_reason(replay_row(finished_at=expected, job_finished_at=expected),
+                                          cutoff) == "recent"
+    assert job_cleanup.replay_keep_reason(replay_row(finished_at=expected - 1, job_finished_at=expected - 1),
+                                          cutoff) is None
+
+
+def test_empty_replay_retention_uses_fourteen_days() -> None:
+    assert job_cleanup.replay_cutoff(NOW, {"ORCH_REPLAY_RETENTION_DAYS": ""}) == REPLAY_CUTOFF
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "nan", "inf", "abc", " ", "1e400"])
+def test_bad_replay_retention_raises(raw: str) -> None:
+    with pytest.raises(ValueError, match="ORCH_REPLAY_RETENTION_DAYS"):
+        job_cleanup.replay_cutoff(NOW, {"ORCH_REPLAY_RETENTION_DAYS": raw})
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "held"])
+def test_replay_kept_while_the_job_is_not_finished(state: str) -> None:
+    assert job_cleanup.replay_keep_reason(replay_row(state=state), REPLAY_CUTOFF) == "live"
+
+
+BAD_FINISHES = [UNREADABLE, float("nan"), float("inf"), float("-inf")]
+
+
+@pytest.mark.parametrize(("row", "reason"), [
+    (replay_row(job=False), "unknown"),
+    (replay_row(finished_at=None), "recent"),
+    *[(replay_row(finished_at=bad), "bad-finished-at") for bad in BAD_FINISHES],
+    *[(replay_row(job_finished_at=bad), "bad-finished-at") for bad in BAD_FINISHES],
+    (replay_row(finished_at=UNREADABLE, job=False), "bad-finished-at"),
+    (replay_row(job_finished_at=None), "recent"),
+    (replay_row(), None),
+])
+def test_replay_kept_for_unknown_recent_or_bad_finish(row: ReplayRow, reason: str | None) -> None:
+    assert job_cleanup.replay_keep_reason(row, REPLAY_CUTOFF) == reason
+
+
+@pytest.mark.parametrize("case", ["db-dir", "default-state", "state-dir", "replay-root"])
+def test_replay_homes_accept_the_exact_homes(tmp_path: Path, monkeypatch, case: str) -> None:
+    home = tmp_path / "home"
+    environ = {"HOME": str(home)}
+    state_dirs: list[Path] = []
+    dedicated = False
+    if case == "db-dir":
+        replay_dir = f"{tmp_path}/telemetry-claude-bot/J1"
+    elif case == "default-state":
+        monkeypatch.setenv("HOME", str(home))
+        state_dirs = [waiter.default_state_dir("claude-bot")]
+        replay_dir = f"{state_dirs[0]}/jobs/J1"
+    elif case == "state-dir":
+        state_dirs = [tmp_path / "state"]
+        replay_dir = f"{tmp_path}/state/jobs/J1"
+    else:
+        environ["ORCH_REPLAY_ROOT"] = f"{tmp_path}/replay"
+        replay_dir = f"{tmp_path}/replay/claude-bot/J1"
+        dedicated = True
+
+    homes = job_cleanup.replay_homes(replay_row(replay_dir=replay_dir), tmp_path / "orch.db", environ, state_dirs)
+
+    assert homes == (ReplayHome(Path(replay_dir), dedicated),)
+
+
+REFUSED_HOMES = {
+    "relative": lambda t: ("telemetry-claude-bot/J1", {}, []),
+    "dot-dot": lambda t: (f"{t}/telemetry-claude-bot/../telemetry-claude-bot/J1", {}, []),
+    "double-slash": lambda t: (f"/{t}/telemetry-claude-bot/J1", {}, []),
+    "trailing-slash": lambda t: (f"{t}/telemetry-claude-bot/J1/", {}, []),
+    "double-slash-state": lambda t: ("//srv/state/jobs/J1", {}, [Path("//srv/state")]),
+    "other-job": lambda t: (f"{t}/telemetry-claude-bot/J2", {}, []),
+    "other-bot": lambda t: (f"{t}/telemetry-codex/J1", {}, []),
+    "root-unset": lambda t: (f"{t}/replay/claude-bot/J1", {}, []),
+    "root-is-home": lambda t: (f"{t}/home/claude-bot/J1", {"ORCH_REPLAY_ROOT": f"{t}/home"}, []),
+    "relative-root": lambda t: ("replay/claude-bot/J1", {"ORCH_REPLAY_ROOT": "replay"}, []),
+    "root-holds-db-dir": lambda t: (f"{t}/claude-bot/J1", {"ORCH_REPLAY_ROOT": str(t)}, []),
+    "unnormalized-state": lambda t: (f"{t}/a/../state/jobs/J1", {}, [Path(f"{t}/a/../state")]),
+    "state-not-listed": lambda t: (f"{t}/state/jobs/J1", {}, []),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_HOMES))
+def test_replay_homes_refuse_other_paths(tmp_path: Path, case: str) -> None:
+    replay_dir, extra, state_dirs = REFUSED_HOMES[case](tmp_path)
+    environ = {"HOME": f"{tmp_path}/home", **extra}
+
+    assert job_cleanup.replay_homes(replay_row(replay_dir=replay_dir), tmp_path / "orch.db",
+                                    environ, state_dirs) == ()
+
+
+@pytest.mark.parametrize(("job_id", "bot"), [("J.1", "claude-bot"), ("J1", "claude bot")])
+def test_replay_homes_refuse_a_job_id_or_bot_that_is_not_plain(tmp_path: Path, job_id: str,
+                                                              bot: str) -> None:
+    row = replay_row(job_id, bot=bot, replay_dir=f"{tmp_path}/telemetry-{bot}/{job_id}")
+
+    assert job_cleanup.replay_homes(row, tmp_path / "orch.db", {"HOME": f"{tmp_path}/home"}, []) == ()
+
+
+@pytest.mark.parametrize(("value", "name"), [
+    (replay_row(), "bot"),
+    (ReplayHome(Path("/x"), False), "dedicated"),
+    (ReplayReport(), "failed"),
+])
+def test_replay_types_are_frozen(value: object, name: str) -> None:
+    with pytest.raises(FrozenInstanceError):
+        setattr(value, name, None)

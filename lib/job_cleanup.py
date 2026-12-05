@@ -83,7 +83,7 @@ import sys
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
@@ -91,7 +91,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TextIO
 
-from lib import health, job_leftovers, remote, scratch, worktrees
+from lib import health, job_leftovers, remote, scratch, telemetry, worktrees
 from lib.device_deploy import PICK_PYTHON, PROBE_JOB, Target, targets
 from lib.job_leftovers import GONE, WORKER_RECORD, disk_bytes
 from lib.remote import (
@@ -187,6 +187,83 @@ def _finish_time(value: object) -> float | None | Unreadable:
     if isinstance(value, (int, float)) and math.isfinite(value):
         return float(value)
     return UNREADABLE
+
+
+REPLAY_RETENTION_ENV = "ORCH_REPLAY_RETENTION_DAYS"
+DEFAULT_REPLAY_DAYS = 14.0
+
+
+@dataclass(frozen=True)
+class ReplayRow:
+    job_id: str
+    bot: str
+    replay_dir: str
+    finished_at: float | None | Unreadable
+    job: JobRow | None
+
+
+@dataclass(frozen=True)
+class ReplayHome:
+    path: Path
+    dedicated: bool
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    removed: dict[str, int] = field(default_factory=dict)
+    kept: dict[str, str] = field(default_factory=dict)
+    failed: str | None = None
+
+
+def replay_cutoff(now: float, environ: Mapping[str, str]) -> float:
+    raw = environ.get(REPLAY_RETENTION_ENV, "")
+    if raw == "":
+        return now - DEFAULT_REPLAY_DAYS * 86400
+    try:
+        days = float(raw)
+    except ValueError:
+        days = math.nan
+    if not (math.isfinite(days) and days > 0 and math.isfinite(days * 86400)):
+        raise ValueError(f"{REPLAY_RETENTION_ENV} must be a positive number of days, not {raw!r}")
+    return now - days * 86400
+
+
+def _age_reason(finished_at: float | None | Unreadable, cutoff: float) -> str | None:
+    if finished_at is UNREADABLE or (finished_at is not None and not math.isfinite(finished_at)):
+        return BAD_FINISHED_AT
+    if finished_at is None or finished_at >= cutoff:
+        return RECENT
+    return None
+
+
+def replay_keep_reason(row: ReplayRow, cutoff: float) -> str | None:
+    reason = _age_reason(row.finished_at, cutoff)
+    if reason is not None:
+        return reason
+    if row.job is None:
+        return UNKNOWN
+    if row.job.state not in FINISHED:
+        return LIVE
+    return _age_reason(row.job.finished_at, cutoff)
+
+
+def _normalized(path: str) -> bool:
+    return (path.startswith("/") and not path.startswith("//") and "\0" not in path
+            and path == posixpath.normpath(path))
+
+
+def replay_homes(row: ReplayRow, db: Path, environ: Mapping[str, str],
+                 state_dirs: Sequence[Path]) -> tuple[ReplayHome, ...]:
+    if not (_normalized(row.replay_dir) and _JOB_ID.fullmatch(row.job_id)
+            and telemetry._REPLAY_NAME.fullmatch(row.bot)):
+        return ()
+    private = f"{Path(db).absolute().parent}/telemetry-{row.bot}/{row.job_id}"
+    candidates = [(private, False), *((f"{state}/jobs/{row.job_id}", False) for state in state_dirs)]
+    target = telemetry.replay_target(row.job_id, row.bot, Path(private), environ)
+    if target.shared_root is not None and target.refused is None:
+        candidates.append((f"{target.shared_root}/{row.bot}/{row.job_id}", True))
+    return tuple(ReplayHome(Path(path), dedicated) for path, dedicated in candidates
+                 if _normalized(path) and path == row.replay_dir)
 
 
 def read_jobs(db: Path) -> list[JobRow]:
