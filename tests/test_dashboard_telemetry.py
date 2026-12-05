@@ -935,3 +935,44 @@ def test_a_running_session_publishes_its_update_and_its_final_state(tmp_path: Pa
     recent = [row for row in final_status["telemetry"]["recent"] if row["job"] == "r-codex-"]
     assert recent[0]["exit_code"] == 0 and recent[0]["has_stream"] is True
     assert str(state) not in final_text and "stream.jsonl" not in final_text
+
+
+def test_a_session_written_wake_attempt_counts_under_its_parent(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    add_telemetry(db, "d-claude-build-1", harness="claude", tokens_unknown=0, cost_usd=1.0, finished_at=NOW - 10,
+                  exit_code=0)
+
+    def readings() -> tuple[dict, dict]:
+        rollup = collect_snapshot(db, log, now=NOW)["telemetry"]
+        with sqlite3.connect(db) as connection:
+            connection.row_factory = sqlite3.Row
+            ticket = dashboard_telemetry.ticket_totals(connection)[("maxharris1/cleffy", "12")]
+        return rollup, ticket
+
+    def grown(before: dict, after: dict) -> dict:
+        return {k: round(after[k] - before[k], 4) for k in ("tokens_in", "tokens_out", "cost_usd")}
+
+    rollup0, ticket0 = readings()
+    session = telemetry.Session(
+        connect=lambda: sqlite3.connect(db), job_id="wake-run-1", parent_job_id="d-claude-build-1",
+        bot="orchestrator", repo="maxharris1/cleffy", harness="claude", flags=telemetry.stream_flags(["claude"]),
+        raw_log=None, scrub=telemetry.Scrubber({}), log=lambda _line: None, stdout=io.BytesIO(), clock=lambda: NOW,
+    )
+    usage = {"input_tokens": 100, "cache_read_input_tokens": 1000, "output_tokens": 200}
+    stream = [{"type": "system", "subtype": "init", "model": "claude-opus-5-5", "session_id": "s"},
+              {"type": "result", "subtype": "success", "result": "ok", "usage": usage, "total_cost_usd": 0.25}]
+    session.consume(io.BytesIO("".join(json.dumps(e) + "\n" for e in stream).encode()))
+    session.flush()
+    with sqlite3.connect(db) as connection:
+        live = connection.execute("SELECT finished_at FROM job_telemetry WHERE job_id = 'wake-run-1'").fetchone()
+    assert live == (None,)
+    attempt = {"tokens_in": 1100, "tokens_out": 200, "cost_usd": 0.25}
+    rollup1, ticket1 = readings()
+    assert grown(rollup0["totals"], rollup1["totals"]) == grown(ticket0, ticket1) == attempt
+    assert ticket1["jobs"] == ticket0["jobs"]
+
+    session.finish(0)
+    rollup2, ticket2 = readings()
+    assert grown(rollup0["totals"], rollup2["totals"]) == grown(ticket0, ticket2) == attempt
+    assert ticket2["jobs"] == ticket0["jobs"]
+    assert [row["exit_code"] for row in rollup2["recent"] if row["job"] == "wake-run"] == [0]

@@ -4,14 +4,17 @@ Backs `orch wait orchestrator` and `orch orchestrator ack|heartbeat|finish`
 using lease/pull columns on `driver_inbox`. Any AI harness (Claude, Codex,
 Gemini, Grok, Cursor) can block at zero token cost until a wake arrives,
 claim it atomically with a random per-claim lease token (stored hashed in
-SQLite), renew its lease while working, and record orchestrator token/USD
-spend in `job_telemetry` (`bot = 'orchestrator'`) on completion so Monday
-weekly evals capture orchestrator cost. Each claim gets a fresh run id, and
-its spend lands in its own row keyed by that id with `parent_job_id` set to
-the wake job, so the wake job's own row is never written. When the claim's
-telemetry Session wrote that row first, finish stores its usage as
-`explicit_usage` and takes over the row's usage only if the Session's tokens
-are unknown, leaving a row another job owns untouched.
+SQLite), and renew its lease while working. Orchestrator token/USD spend
+lands in `job_telemetry` (`bot = 'orchestrator'`) so Monday weekly evals
+capture orchestrator cost. Each claim gets a fresh run id, and its spend
+lands in its own row keyed by that id with `parent_job_id` set to the wake
+job, so the wake job's own row is never written. Under the autostart runner,
+the claim's telemetry Session records the spend it parses from the harness
+output in that row. Finish's token and cost flags are the fallback: finish
+stores them as `explicit_usage`, and they take over the row's usage only
+while the Session's tokens are unknown. Without a Session (telemetry off, or
+a manual pull loop) they are the only record. Finish leaves a row another
+job owns untouched.
 """
 
 from __future__ import annotations
