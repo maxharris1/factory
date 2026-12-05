@@ -12,6 +12,8 @@ from lib.handoff import HandoffError, parse_comment
 
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _MAX_WORDS = "**Max's words**"
+_DEFAULT_WORDS = "**Default wording**"
+_WORDS_LABELS = (_MAX_WORDS, _DEFAULT_WORDS)
 _OPTION = "**Option**"
 _STOP = "**Stop**"
 
@@ -97,7 +99,7 @@ def answer_blocks(body: str) -> list[tuple[str, str]]:
 
 def unquoted(body: str) -> str:
     first, _, rest = body.strip().partition("\n")
-    if not first.startswith(_MAX_WORDS):
+    if not first.startswith(_WORDS_LABELS):
         return body.strip()
     return "\n".join(line.removeprefix(">").removeprefix(" ") for line in rest.splitlines()).strip()
 
@@ -105,7 +107,7 @@ def unquoted(body: str) -> str:
 def _max_words_block(rest: str) -> str:
     lines = rest.splitlines()
     for index, line in enumerate(lines):
-        if line.startswith(_MAX_WORDS):
+        if line.startswith(_WORDS_LABELS):
             quoted: list[str] = []
             for entry in lines[index + 1 :]:
                 if not entry.startswith(">"):
@@ -134,7 +136,7 @@ def chosen_stop(body: str) -> str | None:
     except HandoffError:
         return None
     for index, line in enumerate(lines[2:-1], start=2):
-        if line.startswith(_MAX_WORDS):
+        if line.startswith(_WORDS_LABELS):
             return None
         if line.strip() == _STOP:
             return lines[index + 1].strip().rpartition("#issuecomment-")[2] or None
