@@ -115,7 +115,6 @@ _QA_HALF = re.compile(r"[0-9a-f]{16}")
 
 
 def qa_href(halves: object) -> str | None:
-    """A QA run's /qa/runs/<run_id> evidence page from its two id halves (qaHref in the script), or None."""
     if not (
         isinstance(halves, list) and len(halves) == 2
         and all(isinstance(half, str) and _QA_HALF.fullmatch(half) for half in halves)
