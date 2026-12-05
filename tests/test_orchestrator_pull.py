@@ -399,6 +399,53 @@ def test_wake_accounting_never_writes_the_worker_row(tmp_path: Path) -> None:
     assert len(_attempt_rows(db, job.id)) == 2
 
 
+def _account_totals(db: Path) -> list[dict[str, object]]:
+    return json.loads(eval_report.render_metrics_json(eval_report.build_metrics(db)))["weekly_digest"]["account_totals"]
+
+
+def _release_then_finish(db: Path, queue: SQLiteJobQueue, clock: list[float], job: Job) -> None:
+    usage = OrchestratorUsage("codex", tokens_in=100, tokens_out=10, cost_usd=1.25)
+    for release in (True, False):
+        wake = claim_next(db, claimer="orch", now=lambda: clock[0])
+        assert wake is not None
+        clock[0] += 1
+        assert finish_wake(db, job.id, lease_token=wake.lease_token, release=release, usage=usage, now=lambda: clock[0])
+
+
+def test_account_totals_keep_every_attempt_of_a_wake(tmp_path: Path) -> None:
+    db, queue, clock = _make_db(tmp_path)
+    job = _make_job(queue, action="clarify")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, job, "lk-account", now=clock[0])
+        conn.commit()
+
+    _release_then_finish(db, queue, clock, job)
+
+    assert _account_totals(db) == [
+        dict(account="unknown", jobs=1, tokens_in=200, tokens_cached=0, tokens_out=20, shadow_usd=2.5)
+    ]
+
+
+def test_account_totals_count_a_worker_job_once_beside_its_attempts(tmp_path: Path) -> None:
+    db, queue, clock = _make_db(tmp_path)
+    job = _make_job(queue, action="clarify")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, job, "lk-worker-account", now=clock[0])
+        conn.commit()
+    _seed_legacy_telemetry_row(
+        db, job.id, cost_usd=0.75, cost_estimated=0, tokens_unknown=0, tokens_in=900, tokens_out=90, bot="claude-bot"
+    )
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE job_telemetry SET account = 'team-plan' WHERE job_id = ?", (job.id,))
+
+    _release_then_finish(db, queue, clock, job)
+
+    assert _account_totals(db) == [
+        dict(account="team-plan", jobs=1, tokens_in=900, tokens_cached=0, tokens_out=90, shadow_usd=0.75),
+        dict(account="unknown", jobs=0, tokens_in=200, tokens_cached=0, tokens_out=20, shadow_usd=2.5),
+    ]
+
+
 def test_pre_upgrade_claim_gets_a_run_id_at_finish(tmp_path: Path) -> None:
     db, queue, clock = _make_db(tmp_path, now_val=1_800_000_000.0)
     job = _make_job(queue, action="clarify")
