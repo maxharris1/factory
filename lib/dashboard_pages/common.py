@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 import urllib.parse
 
@@ -26,7 +27,10 @@ CSS_MISC = read_asset("css/common_misc.css")
 CSS_TAIL = read_asset("css/common_tail.css")
 
 
-SCRIPT_HEAD = read_asset("js/common_head.js")
+QA_TONES = {"queued": "muted", "running": "accent", "PASS": "ok", "FAIL": "bad", "BLOCKED": "warn"}
+
+
+SCRIPT_HEAD = read_asset("js/common_head.js").replace("__QA_TONES__", json.dumps(QA_TONES, separators=(",", ":")))
 
 
 SCRIPT_GITHUB = read_asset("js/common_github.js")
@@ -105,6 +109,23 @@ def github_comment_href(row: dict, comment_id: object) -> str | None:
     if refs is None or not _GH_NUMBER.fullmatch(comment_id):
         return None
     return f"https://github.com/{refs['repo']}/issues/{refs['pr'] or refs['issue']}#issuecomment-{comment_id}"
+
+
+_QA_HALF = re.compile(r"[0-9a-f]{16}")
+
+
+def qa_href(halves: object) -> str | None:
+    """A QA run's /qa/runs/<run_id> evidence page from its two id halves (qaHref in the script), or None."""
+    if not (
+        isinstance(halves, list) and len(halves) == 2
+        and all(isinstance(half, str) and _QA_HALF.fullmatch(half) for half in halves)
+    ):
+        return None
+    return f"/qa/runs/{''.join(halves)}"
+
+
+def qa_tone(run: dict) -> str:
+    return QA_TONES.get(run["result"] or run["state"], "muted")
 
 
 def github_links(row: dict) -> str:

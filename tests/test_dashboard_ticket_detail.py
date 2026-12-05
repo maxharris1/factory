@@ -3058,3 +3058,61 @@ def test_each_qa_job_s_model_names_its_review_round(tmp_path: Path, script: bool
     SQLiteJobQueue(db, clock=lambda: 1_800_000_002.0).finish(rounds[2], owner="qa", handoff_comment_id="q2")
     for markup in _qa_round_views(tmp_path / "finished", db, script=script):
         _assert_qa_rounds(markup, rounds, running=False)
+
+
+QA_RUN_ID = "0123456789abcdef" * 2
+QA_COMMENT = "4242"
+
+
+def _qa_runner_ticket(tmp_path: Path) -> tuple[dict, str, str]:
+    from lib.dashboard import collect_snapshot
+    from lib.queue import JobRequest, SQLiteJobQueue
+
+    db, qa_job = _qa_ticket(tmp_path, None)
+    SQLiteJobQueue(db, clock=lambda: NOW).enqueue(JobRequest(repo="maxharris1/factory", ticket_id="1014", action="build",
+                                          recipient="claude", source_comment_id="c-build", timeout_seconds=600),
+                               dedupe_key="k-build")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+            "comment_id, started_at, finished_at, evidence_dir) "
+            "VALUES (?, 'maxharris1/factory', '1014', 'h1', 1, 'full', 'cursor-cloud', 'primary', ?, 'reported', "
+            "'PASS', ?, ?, ?, '/srv/qa-evidence-private/run')",
+            (QA_RUN_ID, qa_job, QA_COMMENT, NOW - 60, NOW - 1),
+        )
+        (build_job,) = connection.execute("SELECT id FROM jobs WHERE action = 'build'").fetchone()
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
+    return snapshot, qa_job[:8], build_job[:8]
+
+
+def _qa_marks(markup: str, job: str) -> tuple[str, str]:
+    item = re.search(
+        rf'<span class="exp-job"><span class="job">{job}</span>.*?<span class="model">([^<]*)</span>'
+        r'(?:<span class="wait">[^<]*</span>)?</span>'
+        r'(<span class="exp-qa">.*?</span>(?=<span class="exp-job">|</div>))?', markup, re.S)
+    assert item, job
+    return item.group(1), item.group(2) or ""
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_a_qa_job_without_exposure_shows_its_runner_verdict_and_links(tmp_path: Path, render: str) -> None:
+    (tmp_path / "db").mkdir()
+    snapshot, qa_job, build_job = _qa_runner_ticket(tmp_path / "db")
+    jobs = _record_jobs(snapshot)
+    assert jobs[qa_job]["qa"] == {"runner": "cursor-cloud", "state": "reported", "result": "PASS",
+                                  "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]], "evidence": "present",
+                                  "comment": QA_COMMENT}
+    assert jobs[build_job]["qa"] is None
+    if render == "server":
+        markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
+    else:
+        views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
+        assert views["script"] == views["server"]
+        markup = views["script"]
+    model, qa = _qa_marks(markup, qa_job)
+    assert model == "cursor-cloud"
+    assert '<span class="chip ok">QA PASS</span>' in qa
+    assert f'<a href="/qa/runs/{QA_RUN_ID}">evidence</a>' in qa
+    assert (f'<a href="https://github.com/maxharris1/factory/issues/1014#issuecomment-{QA_COMMENT}" '
+            'rel="noopener noreferrer" target="_blank">QA comment</a>') in qa
+    assert _qa_marks(markup, build_job) == ("unknown", "")

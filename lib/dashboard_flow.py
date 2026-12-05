@@ -192,6 +192,7 @@ class JobStep(NamedTuple):
     exposure: dict | None = None
     suite_wait_seconds: int | None = None
     verdict: str | None = None
+    qa: dict | None = None
 
 
 class Visit(NamedTuple):
@@ -583,7 +584,8 @@ def job_flow(
     {state, who, started_at, duration_seconds, time_known, off_chart,
     reason, current, jobs}, where `jobs` is the visit's steps, oldest
     first, as {job, action, recipient, exposure, suite_wait_seconds,
-    verdict}, verdict being a review job's handoff comment id. When there is a visit,
+    verdict, qa}, verdict being a review job's handoff comment id and qa the
+    job's QA run facts, or None. When there is a visit,
     every job in `history` sits in exactly one visit's `jobs`. A visit ends
     when the next one starts, else when its last job finished; the current
     visit counts up to `now`. Unknown times are None."""
@@ -640,7 +642,7 @@ def job_flow(
             "current": i == at,
             "jobs": [
                 {"job": step.job, "action": step.action, "recipient": step.recipient, "exposure": step.exposure,
-                 "suite_wait_seconds": step.suite_wait_seconds, "verdict": step.verdict}
+                 "suite_wait_seconds": step.suite_wait_seconds, "verdict": step.verdict, "qa": step.qa}
                 for step in sorted(jobs[i], key=lambda step: step.created_at)
             ],
         })

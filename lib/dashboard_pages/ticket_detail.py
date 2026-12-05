@@ -14,7 +14,7 @@ from lib.dashboard_flow import FLOWMAP_SCRIPT, flowmap_layout, ticket_phases
 from lib.dashboard_telemetry import NO_DATA
 from lib.dashboard_pages.cockpit import ticket_cockpit_html
 from lib.dashboard_pages.common import (
-    anchor, _bot, _chip, duration, _e, model_effort, _span, _state_chip,
+    anchor, _bot, _chip, duration, _e, github_comment_href, model_effort, qa_href, qa_tone, _span, _state_chip,
     _thread_key, ticket_address, _tile_label,
 )
 from lib.dashboard_pages import journey_canvas
@@ -439,7 +439,7 @@ def _reason(visit: dict) -> str:
     return FIRST_REASON if visit["index"] == 0 else ""
 
 
-def _runlog_row(key: str, visit: dict, model: dict) -> str:
+def _runlog_row(key: str, visit: dict, model: dict, row: dict) -> str:
     tint = _who_tint(visit["who"])
     tag = _visit_tag(visit, model)
     cls = " ".join(c for c in ("visit", tag, "stop" if visit["stop"] else "") if c)
@@ -456,21 +456,36 @@ def _runlog_row(key: str, visit: dict, model: dict) -> str:
         f'{_span("dur", _visit_dur(visit, model))}'
         + (_span("offchip", "off-chart") if visit["off_chart"] else "")
         + f'</span>{_span("note", _reason(visit))}</span></button>'
-        + _runlog_jobs(key, visit)
+        + _runlog_jobs(key, visit, row)
         + "</li>"
     )
 
 
-def _runlog_job(job: dict) -> str:
+def _runlog_qa(qa: dict | None, row: dict) -> str:
+    if qa is None:
+        return ""
+    label = f'QA {qa["result"] or qa["state"]}'
+    href = qa_href(qa["run"])
+    evidence = f'<a href="{href}">evidence</a>' if qa["evidence"] == "present" and href else ""
+    comment_href = github_comment_href(row, qa["comment"])
+    comment = (
+        f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>' if comment_href else ""
+    )
+    return f'<span class="exp-qa">{_chip(label, qa_tone(qa))}{evidence}{comment}</span>'
+
+
+def _runlog_job(job: dict, row: dict) -> str:
     found = job["exposure"]
+    qa = job.get("qa")
     number = "" if found["round"] == UNKNOWN else _span("rnd", f'round {found["round"]}')
     waited = job.get("suite_wait_seconds")
     wait = "" if waited is None else _span("wait", f"suite wait {waited}s")
+    model = model_effort(found) or (qa and qa["runner"]) or "unknown"
     return (f'<span class="exp-job">{_span("job", job["job"])}{_span("act", job["action"])}{number}'
-            f'{_span("model", model_effort(found) or "unknown")}{wait}</span>')
+            f'{_span("model", model)}{wait}</span>{_runlog_qa(qa, row)}')
 
 
-def _runlog_jobs(key: str, visit: dict) -> str:
+def _runlog_jobs(key: str, visit: dict, row: dict) -> str:
     jobs = visit.get("jobs") or []
     if not jobs:
         return ""
@@ -479,13 +494,14 @@ def _runlog_jobs(key: str, visit: dict) -> str:
         f'<tbody>{_exposure_rows(job["exposure"])}</tbody></table>'
         for job in jobs
     )
-    line = "".join(_runlog_job(job) for job in jobs)
+    line = "".join(_runlog_job(job, row) for job in jobs)
     label = f'{len(jobs)} job{"" if len(jobs) == 1 else "s"} · metadata'
     return f'<div class="exp-jobs">{line}</div><details class="exp-more" data-key="runlog-jobs:{_e(key)}:{visit["index"]}"><summary>{label}</summary>{tables}</details>'
 
 
-def _runlog(key: str, model: dict) -> str:
-    rows = "".join(_runlog_row(key, v, model) for v in model["visits"])
+def _runlog(key: str, model: dict, row: dict | None = None) -> str:
+    # The golden test replays its two-argument call against older commits, where row did not exist.
+    rows = "".join(_runlog_row(key, v, model, row or {}) for v in model["visits"])
     count = f"{len(model['visits'])} visits · oldest first"
     body = f'<ol class="runlog">{rows}</ol>' if rows else '<p class="empty">no visits recorded</p>'
     return (
@@ -912,7 +928,7 @@ SECTIONS = {
 
 def _cols(part: dict, sections: tuple[str, ...]) -> str:
     after = "next" if "next" in sections else "journey"
-    log = _runlog(part["key"], part["model"])
+    log = _runlog(part["key"], part["model"], part["row"])
     stack = "".join(SECTIONS[name](part) + (log if name == after else "") for name in sections)
     return f'<div class="jd-cols">{stack}</div>'
 
