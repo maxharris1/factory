@@ -3814,8 +3814,6 @@ def test_replay_same_job_starts_new_sequence_and_drops_old_backup(tmp_path: Path
     assert [(event["seq"], event["text"]) for event in _replay(tmp_path)] == [(1, "new run")]
 
 
-# --- an opt-in ORCH_REPLAY_ROOT publishes only the normalized stream (#3056) ----------------
-
 BOT = "claude-bot"
 JOB = "job-abc"
 SERVER_PATH = ROOT / "deploy" / "factory-dashboard-http.py"
@@ -3932,6 +3930,20 @@ def test_replay_root_publishes_only_the_normalized_stream(tmp_path: Path) -> Non
             assert [json.loads(line)["seq"] for line in replay.current.read().splitlines()] == list(range(1, 21))
     finally:
         source.close()
+
+
+@pytest.mark.parametrize("value", [
+    "replay", "/srv/../replay", "/srv/replay/", "/srv//replay", "/srv/./replay", "/srv\\replay", "/srv\0replay",
+    "/srv/replay", "/srv/factory/replay",
+])
+def test_replay_root_accepts_exactly_the_paths_the_dashboard_accepts(tmp_path: Path, value: str) -> None:
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http_paths", SERVER_PATH)
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    target = telemetry.replay_target(JOB, BOT, tmp_path / "state", {
+        telemetry.REPLAY_ROOT_ENV: value, "HOME": str(tmp_path / "home"),
+    })
+    assert (target.refused is None) == (server._absolute_path(value) is not None)
 
 
 def test_replay_root_rotation_keeps_both_generations_group_readable(tmp_path: Path) -> None:

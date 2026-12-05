@@ -424,9 +424,6 @@ def state_dir(job_id: str, bot: str, database: Path, environ: Mapping[str, str])
 
 
 class ReplayTarget(NamedTuple):
-    """Where one run's normalized stream goes. Lexical only; opening the log
-    validates the disk. shared_root None: private (0700 dir, 0600 files).
-    refused: why a configured ORCH_REPLAY_ROOT is not used; nothing opens."""
     directory: Path
     shared_root: str | None = None
     refused: str | None = None
@@ -436,8 +433,6 @@ _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 
 
 def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
-    # Must match deploy/factory-dashboard-http.py `_absolute_path` and
-    # `check_replay_root`: the operator sets one string on both sides.
     if not root.startswith("/") or "\\" in root or "\0" in root:
         return "replay root is not an absolute path"
     if any(part in ("", ".", "..") for part in root[1:].split("/")):
@@ -456,8 +451,6 @@ def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str
 
 
 def replay_target(job_id: str, bot: str, private_dir: Path, environ: Mapping[str, str]) -> ReplayTarget:
-    """$ORCH_REPLAY_ROOT/<bot>/<job-id> when that variable is set, else
-    private_dir. A setting that fails the lexical checks is refused."""
     root = environ.get(REPLAY_ROOT_ENV, "")
     if not root:
         return ReplayTarget(Path(private_dir))
@@ -468,8 +461,6 @@ def replay_target(job_id: str, bot: str, private_dir: Path, environ: Mapping[str
 
 
 def _shared_job_dir(root: str, directory: Path) -> int:
-    """Check the replay root and `<bot>` without following symlinks, make or
-    reuse the 0750 job directory, and return the group the stream is shared with."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     euid = os.geteuid()
     fds = [os.open("/", flags)]
@@ -718,9 +709,7 @@ def worker_environ(line: bytes) -> dict[str, str] | None:
 
 
 class EventLog:
-    """Private event log with one older generation. Records start a fresh run.
-    shared_root: the file sits in a checked `<root>/<bot>/<job-id>` and each
-    generation is made 0640 in the bot directory's group."""
+    """Private event log with one older generation. Records start a fresh run."""
 
     def __init__(
         self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False,
