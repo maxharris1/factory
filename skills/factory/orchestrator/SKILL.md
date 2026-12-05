@@ -9,7 +9,7 @@ You are the factory's central orchestrator. Pull wakes from `driver_inbox` via `
 
 ## Pull Loop
 
-Under `orch wait orchestrator --autostart` (`deploy/orch-orchestrator.service`), the wake is already claimed and acked: read it from `$ORCH_WAKE_FILE`, skip steps 1, 2, and 4 (the runner renews the lease), and finish with `orch orchestrator finish "$ORCH_WAKE_JOB_ID" --token "$ORCH_WAKE_LEASE_TOKEN" --db "$ORCH_DB" ...` as in step 5.
+Under `orch wait orchestrator --autostart` (`deploy/orch-orchestrator.service`), the wake is already claimed and acked: read it from `$ORCH_WAKE_FILE`, skip steps 1, 2, and 4 (the runner renews the lease), and finish with `orch orchestrator finish "$ORCH_WAKE_JOB_ID" --token "$ORCH_WAKE_LEASE_TOKEN" --db "$ORCH_DB" ...` as in step 5, where its usage flags are the fallback.
 
 1. Wait at zero token cost: `orch wait orchestrator --db "$ORCH_DB" --lease-seconds 300` (prints JSON with `job_id`, `logical_key`, `lease_token`, `claimer`, `lease_until`, `attempts`, `run_id`, `wake`).
 2. Ack immediately: `orch orchestrator ack <job_id> --token <lease_token> --db "$ORCH_DB"`.
@@ -21,6 +21,7 @@ Under `orch wait orchestrator --autostart` (`deploy/orch-orchestrator.service`),
      --tokens-in <in> --tokens-cached <cached> --tokens-out <out> --cost-usd <usd> \
      --result "<short outcome>" --db "$ORCH_DB"
    ```
+   Under `--autostart` the runner records parsed spend, and the `--tokens-*`/`--cost-usd` flags are the fallback if the stream reports no usage. In a manual pull loop, pass them as shown.
    On transient outage, pass `--release` to return the wake to the inbox.
 
 ## Do not
