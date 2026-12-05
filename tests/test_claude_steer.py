@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -190,6 +191,7 @@ FAKE_CLI = textwrap.dedent(r'''
     transcript = open(sys.argv[1], "a", buffering=1)
     deaf = "--deaf" in sys.argv
     delay = float(sys.argv[sys.argv.index("--delay") + 1]) if "--delay" in sys.argv else 0.0
+    startup = float(sys.argv[sys.argv.index("--startup") + 1]) if "--startup" in sys.argv else 0.0
     lock = threading.Lock()
     inbox = queue.Queue()
 
@@ -213,6 +215,7 @@ FAKE_CLI = textwrap.dedent(r'''
         note("> EOF")
         inbox.put(None)
 
+    time.sleep(startup)
     threading.Thread(target=read, daemon=True).start()
     active = False
     while (frame := inbox.get()) is not None:
@@ -255,6 +258,25 @@ def drain(tee: Tee) -> None:
         pass
 
 
+class StampedPipe:
+    def __init__(self, pipe, writes: list[tuple[float, bytes]]) -> None:
+        self._pipe = pipe
+        self._writes = writes
+        self._pending = b""
+
+    def write(self, data: bytes) -> None:
+        self._pipe.write(data)
+        self._pending += data
+
+    def flush(self) -> None:
+        self._pipe.flush()
+        self._writes.append((time.monotonic(), self._pending))
+        self._pending = b""
+
+    def close(self) -> None:
+        self._pipe.close()
+
+
 @dataclass
 class Live:
     proc: subprocess.Popen
@@ -262,6 +284,7 @@ class Live:
     transcript: Path
     records: list[tuple] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
+    writes: list[tuple[float, bytes]] = field(default_factory=list)
     feeder: threading.Thread | None = None
 
     def enqueue(self, op: str, text: str | None = None) -> str:
@@ -304,7 +327,7 @@ def live(tmp_path):
                             record_steer=lambda *args: run.records.append(args), log=run.logs.append,
                             poll_seconds=0.02, interrupt_wait=interrupt_wait)
         threading.Thread(target=tee_output(drain, steer.observe), args=(proc.stdout,), daemon=True).start()
-        run.feeder = threading.Thread(target=steer.feed, args=(proc.stdin,), daemon=True)
+        run.feeder = threading.Thread(target=steer.feed, args=(StampedPipe(proc.stdin, run.writes),), daemon=True)
         run.feeder.start()
         return run, ids
 
@@ -337,9 +360,8 @@ def test_a_mid_turn_nudge_waits_for_the_interrupt_response_before_the_follow_up(
 
 
 def test_a_deaf_cli_gets_the_follow_up_after_the_interrupt_wait(live):
-    run, [nudge] = live("LONG brief", "--deaf", queued=(("nudge", "short"),), interrupt_wait=0.3)
-    stamped = run.finish()
-    assert [line for _, line in stamped] == [
+    run, [nudge] = live("LONG brief", "--deaf", "--startup", "0.15", queued=(("nudge", "short"),), interrupt_wait=0.3)
+    assert run.lines() == [
         "> user:LONG brief",
         "> control_request:interrupt",
         "> user:short",
@@ -347,8 +369,10 @@ def test_a_deaf_cli_gets_the_follow_up_after_the_interrupt_wait(live):
         "< result:completed",
         "> EOF",
     ]
-    gap = stamped[2][0] - stamped[1][0]
-    assert gap >= 0.27, f"follow-up held for the interrupt fallback, got {gap:.3f}s"
+    [(_, brief), (interrupted, interrupt), (followed, follow_up)] = run.writes
+    assert (brief, interrupt, follow_up) == (user_frame("LONG brief"), interrupt_frame(f"interrupt-{nudge}"),
+                                             user_frame("short"))
+    assert followed - interrupted >= 0.3, f"follow-up held for the interrupt fallback, got {followed - interrupted:.3f}s"
     assert run.records == [("ops", "nudge", "short", "applied", False)]
     assert run.acks() == {nudge: "applied"}
 
@@ -400,3 +424,110 @@ def test_a_spool_error_is_logged_once_and_polling_continues(live):
     assert len(run.logs) == 1, run.logs
     assert run.records == [("ops", "nudge", "short", "applied", False)]
     assert run.acks() == {nudge: "applied"}
+
+
+def failing_first_ack(monkeypatch, failures: int = 1) -> None:
+    real = steer_control.ack_request
+    left = [failures]
+
+    def ack(spool, request_id, status, detail=""):
+        if left[0]:
+            left[0] -= 1
+            raise OSError("spool is read-only")
+        return real(spool, request_id, status, detail)
+
+    monkeypatch.setattr(steer_control, "ack_request", ack)
+
+
+def wait_for(predicate, seconds: float = 5) -> None:
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "condition never held"
+        time.sleep(0.01)
+
+
+def test_a_failed_ack_is_retried_without_replaying_the_nudge(live, monkeypatch):
+    failing_first_ack(monkeypatch)
+    run, [nudge] = live("LONG brief", queued=(("nudge", "LONG follow-up"),))
+    wait_for(lambda: run.acks().get(nudge))
+    stop = run.enqueue("stop")
+    assert [line for line in run.lines() if line.startswith("> user")] == ["> user:LONG brief", "> user:LONG follow-up"]
+    assert run.records == [("ops", "nudge", "LONG follow-up", "applied", False), ("ops", "stop", None, "applied", False)]
+    assert run.acks() == {nudge: "applied", stop: "applied"}
+    assert run.logs == [f"steer: ack {nudge} failed: spool is read-only"]
+
+
+def test_a_failed_ack_keeps_its_outcome_after_a_stop_closes_stdin(live, monkeypatch):
+    failing_first_ack(monkeypatch)
+    run, [nudge, stop] = live("LONG brief", queued=(("nudge", "LONG follow-up"), ("stop", None)))
+    assert [line for line in run.lines() if line.startswith("> user")] == ["> user:LONG brief", "> user:LONG follow-up"]
+    assert run.records == [("ops", "nudge", "LONG follow-up", "applied", False), ("ops", "stop", None, "applied", False)]
+    assert run.acks() == {nudge: "applied", stop: "applied"}
+
+
+class Gate:
+    def __init__(self, code, nth: int) -> None:
+        self.code, self.nth = code, nth
+        self.reached, self.release = threading.Event(), threading.Event()
+
+    def run(self, target, *args) -> threading.Thread:
+        def traced():
+            sys.settrace(self._trace)
+            try:
+                target(*args)
+            finally:
+                sys.settrace(None)
+        thread = threading.Thread(target=traced, daemon=True)
+        thread.start()
+        return thread
+
+    def _trace(self, frame, event, arg):
+        if frame.f_code is not self.code:
+            return None
+        if event == "call" and self.nth == 0:
+            self._hold()
+            return None
+        return self._line
+
+    def _line(self, frame, event, arg):
+        if event == "line":
+            self.nth -= 1
+            if self.nth == 0:
+                self._hold()
+        return self._line
+
+    def _hold(self) -> None:
+        self.reached.set()
+        assert self.release.wait(10)
+
+
+def test_a_nudge_accepted_against_the_last_result_keeps_stdin_open(tmp_path):
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    request = steer_control.new_request(JOB, "nudge", "ops", text="follow-up")
+    steer_control.enqueue_request(spool, request)
+    read_end, write_end = os.pipe()
+    stdin = os.fdopen(write_end, "wb")
+    records = []
+    steer = ClaudeSteer(brief="brief", spool=spool, job_id=JOB, record_steer=lambda *args: records.append(args),
+                        log=print, interrupt_wait=0.05)
+    steer._stdin = stdin
+    steer.ledger.wrote_user()
+    try:
+        accepted = Gate(ClaudeSteer._nudge.__code__, nth=2)
+        closing = Gate(ClaudeSteer._close.__code__, nth=0)
+        feeder = accepted.run(steer._apply, request)
+        assert accepted.reached.wait(10)
+        observer = closing.run(steer.observe, {"type": "result", "terminal_reason": "completed"})
+        wait_for(lambda: closing.reached.is_set() or not observer.is_alive())
+        accepted.release.set()
+        feeder.join(10)
+        closing.release.set()
+        observer.join(10)
+        assert records == [("ops", "nudge", "follow-up", "applied", False)]
+        assert (steer.ledger.outstanding, stdin.closed) == (1, False)
+    finally:
+        accepted.release.set()
+        closing.release.set()
+        stdin.close()
+        os.close(read_end)

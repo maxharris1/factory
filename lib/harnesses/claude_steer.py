@@ -60,6 +60,11 @@ class TurnLedger:
         with self._lock:
             self.outstanding += 1
 
+    def begin_steer(self) -> bool:
+        with self._lock:
+            self.steering = not self.closed
+            return self.steering
+
     def follow_up(self) -> None:
         with self._lock:
             self.outstanding += 1
@@ -134,6 +139,7 @@ class ClaudeSteer:
     _stdin: IO[bytes] | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_poll_error: str | None = field(default=None, init=False, repr=False)
+    _unacked: dict[str, Outcome] = field(default_factory=dict, init=False, repr=False)
 
     def feed(self, stdin: IO[bytes]) -> None:
         self._stdin = stdin
@@ -169,23 +175,29 @@ class ClaudeSteer:
         return requests
 
     def _apply(self, request: SteerRequest) -> None:
+        if request.id not in self._unacked:
+            self._unacked[request.id] = self._run(request)
+            self.record_steer(request.actor, request.op, request.text, self._unacked[request.id][0],
+                              request.pin_to_pr)
         try:
-            status, detail = OPS[request.op](self, request)
-        except ValueError:
-            status, detail = SESSION_ENDED
-        except OSError as exc:
-            self._close()
-            status, detail = "failed", f"write failed: {exc}"
-        self.record_steer(request.actor, request.op, request.text, status, request.pin_to_pr)
-        try:
-            steer_control.ack_request(self.spool, request.id, status, detail)
+            steer_control.ack_request(self.spool, request.id, *self._unacked[request.id])
         except (SteerError, OSError) as exc:
             self.log(f"steer: ack {request.id} failed: {exc}")
+            return
+        del self._unacked[request.id]
+
+    def _run(self, request: SteerRequest) -> Outcome:
+        try:
+            return OPS[request.op](self, request)
+        except ValueError:
+            return SESSION_ENDED
+        except OSError as exc:
+            self._close()
+            return ("failed", f"write failed: {exc}")
 
     def _nudge(self, request: SteerRequest) -> Outcome:
-        if self.ledger.closed:
+        if not self.ledger.begin_steer():
             return SESSION_ENDED
-        self.ledger.steering = True
         try:
             self._interrupt(request)
         finally:
