@@ -390,10 +390,10 @@ def run(
     the pipe closes. After the command exits run waits up to
     OUTPUT_GRACE_SECONDS for it, then returns either way.
 
-    `duplex` takes the command's stdin and stdout: when given, both are
-    pipes and `duplex(stdin, stdout)` runs where `output` would, with the
+    `duplex` (#3284) takes the command's stdin and stdout: when given, both
+    are pipes and `duplex(stdin, stdout)` runs where `output` would, with the
     same wait. It owns stdin, so closing it is how the command sees EOF.
-    `output` and `duplex` are never given together.
+    Passing both `output` and `duplex` raises ValueError.
 
     `budget` (#199): a command still running when it runs out gets SIGTERM,
     then SIGKILL after budget.grace seconds; run returns once it is reaped,

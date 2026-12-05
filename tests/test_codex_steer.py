@@ -48,12 +48,24 @@ ROWS = [
         id="bypass",
     ),
     pytest.param(["--yolo"], [], {"sandbox": "danger-full-access", "approvalPolicy": "never"}, id="yolo"),
-    pytest.param(["-a", "on-request"], [], {"approvalPolicy": "on-request"}, id="approval"),
-    pytest.param(["--ask-for-approval", "untrusted"], [], {"approvalPolicy": "untrusted"}, id="approval-long"),
     pytest.param(
-        ["-c", "approval_policy='on-failure'"],
-        ["-c", "approval_policy='on-failure'"],
-        {"approvalPolicy": "on-failure"},
+        ["-c", "sandbox_mode=danger-full-access"],
+        ["-c", "sandbox_mode=danger-full-access"],
+        {"sandbox": "danger-full-access"},
+        id="sandbox-config-bare",
+    ),
+    pytest.param(
+        ["-c", 'sandbox_mode = "workspace-write" # pinned'],
+        ["-c", 'sandbox_mode = "workspace-write" # pinned'],
+        {"sandbox": "workspace-write"},
+        id="sandbox-config-comment",
+    ),
+    pytest.param(["-a", "never"], [], {"approvalPolicy": "never"}, id="approval"),
+    pytest.param(["--ask-for-approval", "never"], [], {"approvalPolicy": "never"}, id="approval-long"),
+    pytest.param(
+        ["-c", "approval_policy='never'"],
+        ["-c", "approval_policy='never'"],
+        {"approvalPolicy": "never"},
         id="approval-config",
     ),
     pytest.param(["-C", "sub/dir"], [], {"cwd": "/jobs/job-1/sub/dir"}, id="cd-relative"),
@@ -145,6 +157,7 @@ def test_launch_carries_a_positional_prompt() -> None:
 
 def test_launch_carries_the_prompt_after_a_double_dash() -> None:
     assert _launched("exec", "--", "-not an option").prompt == "-not an option"
+    assert _launched("exec", "--", "review").prompt == "review"
 
 
 def test_launch_reads_the_brief_from_stdin_with_no_prompt_or_a_dash() -> None:
@@ -191,9 +204,37 @@ def test_launch_resolves_the_sandbox_as_codex_sandbox_does(options: list[str], s
     assert _launched("exec", *options, "-").thread["sandbox"] == sandbox
 
 
-def test_launch_lets_the_approval_flag_beat_its_config() -> None:
-    result = _launched("exec", "-a", "on-request", "-c", "approval_policy=untrusted", "-")
-    assert result.thread["approvalPolicy"] == "on-request"
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("-a", "on-request"),
+        ("--ask-for-approval", "untrusted"),
+        ("-c", 'approval_policy="on-failure"'),
+    ],
+)
+def test_launch_refuses_an_approval_policy_nothing_answers(option: str, value: str) -> None:
+    result = launch(["codex", "exec", option, value, "-"], WORKTREE)
+    assert isinstance(result, Refusal)
+    assert result.option == option
+    assert "approvals that nothing answers" in result.reason
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [("-s", "bogus"), ("--sandbox", "readonly"), ("-c", 'sandbox_mode="full"')],
+)
+def test_launch_refuses_an_unknown_sandbox(option: str, value: str) -> None:
+    result = launch(["codex", "exec", option, value, "-"], WORKTREE)
+    assert isinstance(result, Refusal)
+    assert result.option == option
+    assert result.reason.startswith("names an unknown sandbox")
+
+
+@pytest.mark.parametrize("subcommand", ["resume", "review", "help"])
+def test_launch_refuses_an_exec_subcommand(subcommand: str) -> None:
+    assert launch(["codex", "exec", "--json", subcommand, "abc"], WORKTREE) == Refusal(
+        subcommand, "is an exec subcommand"
+    )
 
 
 def test_launch_uses_the_last_cd() -> None:

@@ -1,4 +1,4 @@
-"""Turn a `codex exec` job's argv into a steerable `codex app-server` launch (#3220).
+"""Turn a `codex exec` job's argv into a steerable `codex app-server` launch (#3220, #3284).
 
 `orch job run` builds a Codex job's argv for `codex exec`, which takes no
 input once it starts. `launch` turns that argv into `codex [-c k=v ...]
@@ -6,22 +6,20 @@ app-server --listen stdio://` plus the `thread/start` params (cwd, sandbox,
 approvalPolicy, ephemeral: false) and the prompt, if one was given.
 
 Each exec option has one row in OPTION_RULES. A row either maps the option
-or refuses it; an option with no row is refused too. A Refusal names the
-option, so the job runs plain `codex exec` and says why: a flag is never
-dropped without a row that says it only shapes exec's own output.
+or refuses it; an option with no row is refused too, and the Refusal names it.
 
-The sandbox and approval policy resolve as lib/codex_sandbox.py resolves
-the sandbox: a bypass flag beats an explicit flag, which beats `-c`, which
-beats `--full-auto`; the last one of the same rank wins.
+Nobody is there to answer an approval request during a job, so an approval
+policy other than `never` is refused rather than carried.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
 from types import MappingProxyType
 
@@ -31,11 +29,19 @@ APP_SERVER = ("app-server", "--listen", "stdio://")
 DEFAULT_SANDBOX = "read-only"
 DEFAULT_APPROVAL = "never"
 DANGER_FULL_ACCESS = "danger-full-access"
+SANDBOXES = frozenset({DEFAULT_SANDBOX, WORKSPACE_WRITE, DANGER_FULL_ACCESS})
 STDIN_PROMPT = "-"
+EXEC_SUBCOMMANDS = frozenset({"resume", "review", "help"})
 
-IMPLIED, CONFIG, FLAG, BYPASS = range(4)
 
-_SETTING = re.compile(r"""^\s*([A-Za-z0-9_.-]+)\s*=\s*(['"]?)(.*?)\2\s*$""")
+class Rank(IntEnum):
+    """Where a sandbox or approval setting came from; as in lib/codex_sandbox.py,
+    the highest rank wins and the last setting of that rank breaks a tie."""
+
+    IMPLIED = 0
+    CONFIG = 1
+    FLAG = 2
+    BYPASS = 3
 
 
 @dataclass(frozen=True)
@@ -57,49 +63,62 @@ class Refusal:
 @dataclass(frozen=True)
 class Effect:
     config: tuple[str, ...] = ()
-    sandbox: tuple[int, str] | None = None
-    approval: tuple[int, str] | None = None
+    sandbox: tuple[Rank, str] | None = None
+    approval: tuple[Rank, str] | None = None
     cd: str | None = None
 
 
 @dataclass(frozen=True)
 class Rule:
     takes_value: bool
-    effect: Callable[[str], Effect] | None = None
+    effect: Callable[[str], Effect | str] | None = None
 
 
-def _config(value: str) -> Effect:
-    match = _SETTING.match(value)
-    key, setting = (match.group(1), match.group(3)) if match else (None, "")
-    return Effect(
-        config=(value,),
-        sandbox=(CONFIG, setting) if key == "sandbox_mode" else None,
-        approval=(CONFIG, setting) if key == "approval_policy" else None,
-    )
+def _config(value: str) -> Effect | str:
+    key, _, raw = value.partition("=")
+    key = key.strip()
+    if key == "sandbox_mode":
+        return _sandbox(_toml_value(raw), Rank.CONFIG, (value,))
+    if key == "approval_policy":
+        return _approval(_toml_value(raw), Rank.CONFIG, (value,))
+    return Effect(config=(value,))
+
+
+def _toml_value(raw: str) -> str:
+    try:
+        return str(tomllib.loads(f"v = {raw}")["v"])
+    except tomllib.TOMLDecodeError:
+        return raw.strip()
 
 
 def _model(value: str) -> Effect:
     return Effect(config=(f"model={json.dumps(value)}",))
 
 
-def _sandbox(value: str) -> Effect:
-    return Effect(sandbox=(FLAG, value))
+def _sandbox(value: str, rank: Rank = Rank.FLAG, config: tuple[str, ...] = ()) -> Effect | str:
+    if value not in SANDBOXES:
+        return f"names an unknown sandbox {value!r}"
+    return Effect(config=config, sandbox=(rank, value))
 
 
-def _approval(value: str) -> Effect:
-    return Effect(approval=(FLAG, value))
+def _approval(value: str, rank: Rank = Rank.FLAG, config: tuple[str, ...] = ()) -> Effect | str:
+    if value != DEFAULT_APPROVAL:
+        return f"asks for {value!r} approvals that nothing answers"
+    return Effect(config=config, approval=(rank, value))
 
 
 def _cd(value: str) -> Effect:
     return Effect(cd=value)
 
 
-def _ignored(_value: str) -> Effect:
+def _exec_only(_value: str) -> Effect:
     return Effect()
 
 
-_FULL_AUTO = Effect(sandbox=(IMPLIED, WORKSPACE_WRITE))
-_BYPASS = Effect(sandbox=(BYPASS, DANGER_FULL_ACCESS), approval=(BYPASS, DEFAULT_APPROVAL))
+_FULL_AUTO = Effect(sandbox=(Rank.IMPLIED, WORKSPACE_WRITE))
+_BYPASS = Effect(
+    sandbox=(Rank.BYPASS, DANGER_FULL_ACCESS), approval=(Rank.BYPASS, DEFAULT_APPROVAL)
+)
 _REFUSED = Rule(takes_value=True)
 
 OPTION_RULES: Mapping[str, Rule] = MappingProxyType(
@@ -117,10 +136,10 @@ OPTION_RULES: Mapping[str, Rule] = MappingProxyType(
         "--yolo": Rule(False, lambda _value: _BYPASS),
         "-C": Rule(True, _cd),
         "--cd": Rule(True, _cd),
-        "--json": Rule(False, _ignored),
-        "--experimental-json": Rule(False, _ignored),
-        "--skip-git-repo-check": Rule(False, _ignored),
-        "--color": Rule(True, _ignored),
+        "--json": Rule(False, _exec_only),
+        "--experimental-json": Rule(False, _exec_only),
+        "--skip-git-repo-check": Rule(False, _exec_only),
+        "--color": Rule(True, _exec_only),
         "--add-dir": _REFUSED,
         "-p": _REFUSED,
         "--profile": _REFUSED,
@@ -134,7 +153,6 @@ OPTION_RULES: Mapping[str, Rule] = MappingProxyType(
 
 
 def launch(exec_argv: Sequence[str], cwd: Path) -> AppServerLaunch | Refusal:
-    """The app-server launch for a `codex exec` argv, or why it has none."""
     argv = list(exec_argv)
     at = exec_index(argv)
     if at is None:
@@ -151,6 +169,8 @@ def launch(exec_argv: Sequence[str], cwd: Path) -> AppServerLaunch | Refusal:
             words.extend(argv[index:])
             break
         if not part.startswith("-") or part == STDIN_PROMPT:
+            if not words and part in EXEC_SUBCOMMANDS:
+                return Refusal(part, "is an exec subcommand")
             words.append(part)
             continue
         name, value = _split(part)
@@ -166,7 +186,10 @@ def launch(exec_argv: Sequence[str], cwd: Path) -> AppServerLaunch | Refusal:
                 return Refusal(name, "has no value")
             value = argv[index]
             index += 1
-        effects.append(rule.effect(value or ""))
+        effect = rule.effect(value or "")
+        if isinstance(effect, str):
+            return Refusal(name, effect)
+        effects.append(effect)
     if len(words) > 1:
         return Refusal(words[1], "is a second prompt")
     cd = next((effect.cd for effect in reversed(effects) if effect.cd is not None), None)
@@ -190,7 +213,7 @@ def _split(part: str) -> tuple[str, str | None]:
     return part, None
 
 
-def _resolve(settings: list[tuple[int, str] | None], default: str) -> str:
+def _resolve(settings: list[tuple[Rank, str] | None], default: str) -> str:
     ranked = [setting for setting in settings if setting is not None]
     if not ranked:
         return default
