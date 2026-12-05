@@ -268,7 +268,7 @@ class FrameStore:
                 "frame_id": f"{seq:06d}", "ts": ts, "url": scrub_url(self.scrub, url),
                 "title": self.scrub(title, TASK_TEXT_LIMIT), "action": action, "key_moment": bool(key_moment),
             }
-            _write_all(self._fd, (json.dumps(record, ensure_ascii=False) + "\n").encode())
+            _write_all(self._fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", errors="replace"))
             return record["frame_id"]
         except OSError as exc:
             self._fail(exc)

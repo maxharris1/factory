@@ -576,7 +576,7 @@ def test_shared_root_makes_new_browser_dirs_0750_under_umask_077(replay_base, tm
     assert log == []
     gid = (root / BOT).stat().st_gid
     for path in (directory / "browser", directory / "browser" / "frames"):
-        assert _mode(path) & ~stat.S_ISGID == 0o750
+        assert _mode(path) == 0o2750
         assert path.stat().st_gid == gid
 
 
@@ -593,3 +593,59 @@ def test_shared_root_new_browser_dirs_take_the_bot_dirs_group_without_setgid(rep
     for path in (directory / "browser", directory / "browser" / "frames"):
         assert path.stat().st_gid == gid
         assert _mode(path) & ~stat.S_ISGID == 0o750
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_shared_root_nonmember_bot_keeps_group_inheritance(replay_base, monkeypatch, umask):
+    root = _shared_root(replay_base)
+    (root / BOT).chmod(0o2750)
+    directory = root / BOT / JOB
+    directory.mkdir()
+    directory.chmod(0o2750)
+    real_fchmod = os.fchmod
+    chowned: list[int] = []
+
+    def nonmember_fchown(fd: int, uid: int, gid: int) -> None:
+        chowned.append(fd)
+        raise PermissionError(1, "Operation not permitted")
+
+    def nonmember_fchmod(fd: int, mode: int) -> None:
+        real_fchmod(fd, mode & ~stat.S_ISGID if stat.S_ISDIR(os.fstat(fd).st_mode) else mode)
+
+    monkeypatch.setattr(os, "fchown", nonmember_fchown)
+    monkeypatch.setattr(os, "fchmod", nonmember_fchmod)
+    log: list[str] = []
+    old_umask = os.umask(umask)
+    try:
+        events = telemetry.EventLog(directory / "stream.jsonl", log=log.append, records=True, shared_root=str(root))
+        store = _store(telemetry.ReplayTarget(directory, str(root)), log)
+    finally:
+        os.umask(old_umask)
+    assert events.available and store.available, log
+    assert _add(store, b"one") == "000001"
+    store.close()
+    events.close()
+    assert log == [] and chowned == []
+    gid = (root / BOT).stat().st_gid
+    for path in (directory, directory / "browser", directory / "browser" / "frames"):
+        assert _mode(path) == 0o2750, path
+        assert path.stat().st_gid == gid
+    for path in (directory / "browser" / "timeline.jsonl", directory / "browser" / "frames" / "000001.jpg"):
+        assert _mode(path) == 0o640
+        assert path.stat().st_gid == gid
+
+
+@pytest.mark.parametrize("field", ["url", "title", "action"])
+def test_lone_surrogate_in_a_record_field_is_replaced(tmp_path, field):
+    directory = tmp_path / "job"
+    log: list[str] = []
+    store = _store(telemetry.ReplayTarget(directory), log)
+    fields = {"url": "https://host.example/", "title": "page", "action": "click"}
+    fields[field] += json.loads(r'"\ud83d"')
+    assert store.add(b"jpeg", 1.0, fields["url"], fields["title"], fields["action"], False) == "000001"
+    store.close()
+    assert store.available and log == []
+    [record] = _timeline(directory)
+    assert record["frame_id"] == "000001"
+    assert record[field].endswith("?")
+    assert _frames(directory) == ["000001.jpg"]

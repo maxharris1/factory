@@ -498,10 +498,15 @@ def _check_job_dir(fd: int, gid: int, name: str) -> None:
         raise OSError(f"replay {name} directory must be owned by this user with mode 0750 and the bot directory's group")
 
 
-def _publish_dir(fd: int, gid: int) -> None:
-    if os.fstat(fd).st_gid != gid:
-        os.fchown(fd, -1, gid)
-    os.fchmod(fd, 0o750)
+def _make_subdir(name: str, dir_fd: int) -> bool:
+    old_umask = os.umask(0o027)
+    try:
+        os.mkdir(name, 0o750, dir_fd=dir_fd)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        os.umask(old_umask)
 
 
 def _shared_job_dir(root: str, directory: Path, subdirs: tuple[str, ...] = ()) -> int:
@@ -523,16 +528,18 @@ def _shared_job_dir(root: str, directory: Path, subdirs: tuple[str, ...] = ()) -
         if not all(_reader_may(component, gid, 0o5) for component in path):
             raise OSError("replay root and each of its parents must be readable and searchable "
                           "by the bot directory's group or others")
-        for name, label in ((directory.name, "job"), *((sub, sub) for sub in subdirs)):
-            try:
-                os.mkdir(name, 0o750, dir_fd=fds[-1])
-                publish = label != "job"
-            except FileExistsError:
-                publish = False
-            fds.append(os.open(name, flags, dir_fd=fds[-1]))
-            if publish:
-                _publish_dir(fds[-1], gid)
-            _check_job_dir(fds[-1], gid, label)
+        try:
+            os.mkdir(directory.name, 0o750, dir_fd=fds[-1])
+        except FileExistsError:
+            pass
+        fds.append(os.open(directory.name, flags, dir_fd=fds[-1]))
+        _check_job_dir(fds[-1], gid, "job")
+        for sub in subdirs:
+            made = _make_subdir(sub, fds[-1])
+            fds.append(os.open(sub, flags, dir_fd=fds[-1]))
+            if made and os.fstat(fds[-1]).st_gid != gid:
+                os.fchown(fds[-1], -1, gid)
+            _check_job_dir(fds[-1], gid, sub)
         return gid
     finally:
         for fd in fds:
