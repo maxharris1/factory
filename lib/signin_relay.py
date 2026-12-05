@@ -80,6 +80,12 @@ class LocalRelay:
             with os.fdopen(fd, "wb") as out:
                 out.write(_view(view))
                 out.flush()
+                try:
+                    dir_gid = os.stat(self.relay).st_gid
+                    if dir_gid != os.getegid() and dir_gid in os.getgroups():
+                        os.fchown(out.fileno(), -1, dir_gid)
+                except OSError:
+                    pass
                 os.fchmod(out.fileno(), MODE)
                 os.fsync(out.fileno())
             os.replace(temp, self.relay / name)

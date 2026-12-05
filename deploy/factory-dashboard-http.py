@@ -1055,10 +1055,20 @@ class DirectCheckout:
             return None
         return candidate if self._checkout_sha(self.factory) == candidate else None
 
-    def watch(self, stop: threading.Event, shutdown: Callable[[], None]) -> None:
+    def watch(
+        self,
+        stop: threading.Event,
+        shutdown: Callable[[], None],
+        *,
+        busy: Callable[[], bool] | None = None,
+    ) -> None:
         while not stop.wait(CHECKOUT_POLL_SECONDS):
+            if busy is not None and busy():
+                continue
             candidate = self.valid_update()
             if candidate is not None and not stop.is_set():
+                if busy is not None and busy():
+                    continue
                 self.reload_sha = candidate
                 shutdown()
                 return
@@ -3379,8 +3389,26 @@ class RelayDir:
         self.fd = open_root(path)
 
     def read_view(self, rid: str) -> dict | None:
-        fd = open_under(self.fd, (f"{rid}.relay",))
-        if fd is None:
+        name = f"{rid}.relay"
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=self.fd)
+        except PermissionError:
+            print(
+                f"factory-dashboard-http: permission denied reading sign-in relay {name} "
+                "(check group/setgid 2770 on DASHBOARD_SIGNIN_RELAY)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return {"result": "failed", "error": "relay-unreadable"}
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            os.close(fd)
+            return None
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+            os.close(fd)
             return None
         with os.fdopen(fd, "rb") as handle:
             data = handle.read(MAX_VIEW + 1)
@@ -3441,6 +3469,7 @@ class SignInAttempt:
         self.harness = harness
         self.started = started
         self.code_used = False
+        self.finished = False
 
 
 class SignIns:
@@ -3468,6 +3497,29 @@ class SignIns:
             raise ApiError(404, "no-attempt")
         return attempt
 
+    def mark_finished(self, rid: str) -> None:
+        with self.lock:
+            attempt = self.attempts.get(rid)
+            if attempt is not None:
+                attempt.finished = True
+
+    def has_active(self, relay: RelayDir | None = None) -> bool:
+        with self.lock:
+            self._prune(time.monotonic())
+            live = [(rid, attempt) for rid, attempt in self.attempts.items() if not attempt.finished]
+        if not live:
+            return False
+        if relay is None:
+            return True
+        active = False
+        for rid, _ in live:
+            view = relay.read_view(rid)
+            if isinstance(view, dict) and view.get("result") in SIGNIN_RESULTS:
+                self.mark_finished(rid)
+            else:
+                active = True
+        return active
+
     def use_code(self, attempt: SignInAttempt, write: Callable[[], bool]) -> None:
         with self.lock:
             if attempt.code_used:
@@ -3485,6 +3537,22 @@ def _fullmatch(pattern: re.Pattern[str], value: object) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+_ISO_EXPIRES = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
+
+
+def _signin_expires_at(value: object) -> int | float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    if isinstance(value, str) and _ISO_EXPIRES.fullmatch(value) is not None:
+        try:
+            iso = value[:-1] + "+00:00" if value.endswith("Z") else value
+            ts = datetime.fromisoformat(iso).timestamp()
+            return ts if math.isfinite(ts) else None
+        except ValueError:
+            return None
+    return None
+
+
 def sanitized_signin_view(harness: str, view: dict | None) -> dict:
     view = view or {}
     state, expires, result = view.get("state"), view.get("expires_at"), view.get("result")
@@ -3496,8 +3564,7 @@ def sanitized_signin_view(harness: str, view: dict | None) -> dict:
         "code": view.get("code") if harness == "codex" and _fullmatch(SIGNIN_CODE, view.get("code"))
         else None,
         **({} if cb_port is None else {"callback_port": cb_port}),
-        "expires_at": expires if isinstance(expires, (int, float)) and not isinstance(expires, bool)
-        and math.isfinite(expires) else None,
+        "expires_at": _signin_expires_at(expires),
         "result": result if isinstance(result, str) and result in SIGNIN_RESULTS else None,
         "error": view.get("error") if _fullmatch(SIGNIN_ERROR, view.get("error")) else None,
     }
@@ -3679,7 +3746,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         except ApiError as exc:
             self._json(exc.status, exc.body)
             return
-        self._json(200, sanitized_signin_view(attempt.harness, relay.read_view(rid)))
+        sanitized = sanitized_signin_view(attempt.harness, relay.read_view(rid))
+        if sanitized.get("result") is not None:
+            self.server.signins.mark_finished(rid)  # type: ignore[attr-defined]
+        self._json(200, sanitized)
 
     def _is_https(self) -> bool:
         actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
@@ -4439,6 +4509,9 @@ class SnapshotServer(ThreadingHTTPServer):
         if isinstance(self.source, DirectSource):
             self.source.warm()
 
+    def has_active_signins(self) -> bool:
+        return self.signins.has_active(self.relay)
+
     def _sweep(self, relay: RelayDir) -> None:
         while not self.sweep_stop.wait(SWEEP_SECONDS):
             with contextlib.suppress(OSError):
@@ -4576,8 +4649,12 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
     if server.checkout is not None:
-        watcher = threading.Thread(target=server.checkout.watch, args=(stop_watcher, server.shutdown),
-                                   name="dashboard-checkout")
+        watcher = threading.Thread(
+            target=server.checkout.watch,
+            args=(stop_watcher, server.shutdown),
+            kwargs={"busy": server.has_active_signins},
+            name="dashboard-checkout",
+        )
         watcher.start()
     source = f" and the snapshot from {direct.db}" if direct else ""
     print(f"factory-dashboard-http: serving {root}{source} on {host}:{port}", file=sys.stderr)
