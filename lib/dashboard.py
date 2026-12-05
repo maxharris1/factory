@@ -224,8 +224,9 @@ status.json and the pages, and written in tickets.json's format:
     history:  {state, round, round_cap, hops, retries, ci, qa, spend, blocks, latest_job}
 
 `round_cap` is the cap of the newest job whose detail.round is `<n>/<cap>`.
-`ci` is the newest ci_jobs check {check, status, conclusion}. `qa` is the
-primary-arm run at the newest QA head {result, passed, total, evidence},
+`ci` is the ci_jobs check that ran newest {check, status, conclusion}, by
+its own created, started or completed time before the poll that saw it. `qa`
+is the primary-arm run at the newest QA head {result, passed, total, evidence},
 where evidence is the `/qa/runs/` path as parts to join, or null unless
 present. `spend` is {jobs, tokens_in, tokens_out, cost_usd}. `blocks` lists
 the feeder items whose `blocked_by` names the ticket. `latest_job` is the
@@ -1902,7 +1903,7 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
     if "ci_jobs" in tables:
         for row in connection.execute(
             "SELECT repo, ticket_id, check_name, status, conclusion FROM ci_jobs "
-            f"ORDER BY {epoch.sql('COALESCE(created_at, seen_at)')}, check_name"
+            f"ORDER BY {epoch.sql('COALESCE(created_at, started_at, completed_at, seen_at)')}, check_name"
         ):
             of(row)["ci"] = {
                 "check": _capped("check", row["check_name"]),

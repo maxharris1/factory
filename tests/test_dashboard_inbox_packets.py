@@ -247,6 +247,21 @@ def test_round_cap_and_stream_follow_the_newest_jobs(tmp_path: Path) -> None:
     assert history["latest_job"] == {"job_id": "c9d8e7f6", "has_stream": False}
 
 
+@pytest.mark.parametrize("old_times", [
+    {"started_at": NOW - 800, "completed_at": NOW - 700},
+    {"completed_at": NOW - 700},
+])
+def test_ci_is_the_check_that_ran_newest_not_the_one_polled_last(tmp_path: Path, old_times: dict) -> None:
+    db, log = strip_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ci_jobs")
+        add_ci(connection, WAITING, "a" * 40, "old-lint", "completed", "failure",
+               created_at=None, seen_at=NOW - 60, **old_times)
+        add_ci(connection, WAITING, "a" * 40, "new-tests", "in_progress",
+               created_at=NOW - 120, started_at=NOW - 110, seen_at=NOW - 60)
+    assert packet(db, log)["history"]["ci"] == {"check": "new-tests", "status": "in_progress", "conclusion": None}
+
+
 def test_history_strip_degrades_on_a_db_missing_tables(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     with sqlite3.connect(db) as connection:
