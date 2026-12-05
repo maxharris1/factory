@@ -1380,10 +1380,13 @@ from types import SimpleNamespace  # noqa: E402
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
 from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
+from lib.dispatch import decisions  # noqa: E402
 from lib.dispatch.types import Comment  # noqa: E402
 from lib.dispatch.verdict.repeat import STOP_OPTIONS, StopExchange, stop_question  # noqa: E402
 
 LINEAR_REPO = "maxharris1/aut0"
+UUID = "3f1c2a9e-8b7d-4c6e-9a51-0d2e4f6b8c13"
+OTHER_UUID = "a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d"
 
 
 def _row(ticket_id: str, state: str, why: str | None, actions: list[str], *,
@@ -1412,6 +1415,12 @@ ROWS = {
                   repo=LINEAR_REPO, source="AUT-7"),
     "AUT-8": _row("AUT-8", "blocked", "blocked", ["resume", "close", "hand-off"], repo=LINEAR_REPO,
                   pr="56", source="AUT-8"),
+    "48": _row("48", "waiting-max", "unsat", ["change-criterion", "another-round", "split-stop", "close"],
+               repo=LINEAR_REPO, pr="58", source="AUT-48", comment_id=UUID),
+    "AUT-9": _row("AUT-9", "waiting-max", "question", ["answer", "close", "hand-off"], repo=LINEAR_REPO,
+                  pr="59", source="AUT-9", comment_id=UUID),
+    "49": _row("49", "waiting-max", "plan-size", ["approve-plan", "split", "close", "hand-off"],
+               repo=LINEAR_REPO, pr="60", source="AUT-49", comment_id=UUID),
 }
 ACT_SNAPSHOT = {**SNAPSHOT, "tickets": list(ROWS.values())}
 WINTER = datetime(2026, 1, 15, 20, 4, tzinfo=timezone.utc)
@@ -1469,6 +1478,12 @@ def act_client(serve_actions, fake_github, actions_site: Path, audit: Path, monk
     ("46", "change-criterion", WINTER, {"expect_comment_id": "9006"}, REPO, 56,
      f"{ANSWERS_LINE}\n\n**Option**\nChange the criterion\n\n"
      f"**Stop**\nhttps://github.com/{REPO}/issues/56#issuecomment-9006\n\n{WINTER_WORDS}"),
+    ("48", "change-criterion", SUMMER, {"expect_comment_id": UUID}, LINEAR_REPO, 58,
+     f"{ANSWERS_LINE}\n\n**Option**\nChange the criterion\n\n**Stop**\n{UUID}\n\n{SUMMER_WORDS}"),
+    ("AUT-9", "answer", WINTER, {"expect_comment_id": UUID}, LINEAR_REPO, 59,
+     f"{ANSWERS_LINE}\n\n{WINTER_WORDS}"),
+    ("49", "split", SUMMER, {}, LINEAR_REPO, 60,
+     f"{CLOSE_LINE}\n\nSplit per the plan's Proposed split.\n\n{SUMMER_WORDS}"),
     ("42", "overrule", WINTER, {}, REPO, 52,
      f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n{WINTER_WORDS}"),
     ("45", "overrule", SUMMER, {}, REPO, 55,
@@ -1501,6 +1516,16 @@ def test_each_action_posts_its_body_as_max(
         "action": action, "expect_state": ROWS[ticket_id]["state"], "head": extra.get("head"),
         "result": "posted", "url": answer["url"],
     }]
+
+
+@pytest.mark.parametrize("ticket_id,stop", [("46", "9006"), ("48", UUID)])
+def test_a_changed_criterion_names_the_stop_the_dispatcher_reads(
+    act_client: Client, fake_github, ticket_id: str, stop: str
+) -> None:
+    assert act(act_client, ticket_id, "change-criterion", expect_comment_id=stop)[0] == 201
+    body = fake_github.posts[0][2]
+    assert decisions.chosen_stop(body) == stop
+    assert ("issuecomment-" in body) == stop.isdigit()
 
 
 def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) -> None:
@@ -1857,6 +1882,7 @@ def test_ask_refuses_a_session_that_is_not_the_approver(
     (f"repo={REPO}&id=-1", "bad-id"),
     (f"repo={REPO}&id={'9' * 21}", "bad-id"),
     (f"repo={REPO}&id={ASK_ID}&id={ASK_ID}", "bad-id"),
+    (f"repo={REPO}&id={UUID}", "bad-id"),
 ])
 def test_a_malformed_ask_is_400(ask_client: Client, fake_github, query: str, code: str) -> None:
     assert ask(ask_client, query) == (400, {"error": code})
@@ -2342,6 +2368,10 @@ def test_without_an_audit_file_act_is_an_unknown_route(max_client: Client, fake_
     ("46", "change-criterion", {"expect_comment_id": None}, 400, "bad-comment-id"),
     ("46", "change-criterion", {"expect_comment_id": "revise-1"}, 400, "bad-comment-id"),
     ("46", "change-criterion", {"expect_comment_id": "9005"}, 409, "already-answered"),
+    ("48", "change-criterion", {"expect_comment_id": UUID.upper()}, 400, "bad-comment-id"),
+    ("48", "change-criterion", {"expect_comment_id": OTHER_UUID}, 409, "already-answered"),
+    ("43", "answer", {"expect_comment_id": "revise-1"}, 400, "bad-comment-id"),
+    ("43", "answer", {"expect_comment_id": UUID}, 409, "already-answered"),
     ("46", "change-criterion", {"words": ""}, 400, "bad-words"),
     ("46", "change-criterion", {"words": " \n\t "}, 400, "bad-words"),
     ("13", "close", {}, 409, "not-applicable"),
