@@ -1575,7 +1575,7 @@ def _ci_runs(
     }
 
 
-QA_RUN_STATES = ("queued", "running", "reported")
+QA_RUN_STATES = ("queued", "running", "reported", "cancelled", "stale")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED")

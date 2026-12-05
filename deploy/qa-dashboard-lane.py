@@ -38,6 +38,8 @@ WEEKS = (
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
              ("fixing", "fix", "claude", None))
+QA_RUN = {"run_id": "0123456789abcdef" * 2, "runner": "cursor-cloud", "comment_id": "9000000005",
+          "evidence_dir": "/srv/qa-evidence-private/qa-lane"}
 
 
 def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
@@ -74,7 +76,26 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float) -> None:
         if handoff is not None:
             clock[0] = at[state] + 80
             queue.finish(job.id, owner=recipient, handoff_comment_id=handoff)
+    seed_qa_job(queue, clock, walked(TICKETS[1][4], now)["ship"])
     clock[0] = now
+
+
+def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float) -> None:
+    clock[0] = at + 5
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id="5", action="qa", recipient="qa", source_comment_id="qa-5-qa", timeout_seconds=600,
+    ), dedupe_key="qa-lane-5-qa")
+    job = queue.claim("qa")
+    clock[0] = at + 80
+    queue.finish(job.id, owner="qa", handoff_comment_id=QA_RUN["comment_id"])
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+            "comment_id, started_at, finished_at, evidence_dir) "
+            "VALUES (?, ?, '5', 'qa-lane-head', 1, 'full', ?, 'primary', ?, 'reported', 'PASS', ?, ?, ?, ?)",
+            (QA_RUN["run_id"], REPO, QA_RUN["runner"], job.id, QA_RUN["comment_id"], at + 5, at + 80,
+             QA_RUN["evidence_dir"]),
+        )
 
 
 def write_weeks(evals: Path, today: date) -> None:

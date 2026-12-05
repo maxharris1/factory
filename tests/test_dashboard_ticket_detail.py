@@ -7,6 +7,7 @@ Can come next lists normal ways on, then human waits, then stops.
 """
 
 import copy
+import dataclasses
 import functools
 import hashlib
 import html
@@ -3064,11 +3065,14 @@ QA_RUN_ID = "0123456789abcdef" * 2
 QA_COMMENT = "4242"
 
 
-def _qa_runner_ticket(tmp_path: Path) -> tuple[dict, str, str]:
+def _qa_runner_ticket(
+    tmp_path: Path, written: Exposure | None = None, *, runner: str = "cursor-cloud", stale: bool = False
+) -> tuple[dict, str, str]:
     from lib.dashboard import collect_snapshot
+    from lib.dispatch import qa
     from lib.queue import JobRequest, SQLiteJobQueue
 
-    db, qa_job = _qa_ticket(tmp_path, None)
+    db, qa_job = _qa_ticket(tmp_path, written)
     SQLiteJobQueue(db, clock=lambda: NOW).enqueue(JobRequest(repo="maxharris1/factory", ticket_id="1014", action="build",
                                           recipient="claude", source_comment_id="c-build", timeout_seconds=600),
                                dedupe_key="k-build")
@@ -3076,10 +3080,16 @@ def _qa_runner_ticket(tmp_path: Path) -> tuple[dict, str, str]:
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
             "comment_id, started_at, finished_at, evidence_dir) "
-            "VALUES (?, 'maxharris1/factory', '1014', 'h1', 1, 'full', 'cursor-cloud', 'primary', ?, 'reported', "
+            "VALUES (?, 'maxharris1/factory', '1014', 'h1', 1, 'full', ?, 'primary', ?, 'reported', "
             "'PASS', ?, ?, ?, '/srv/qa-evidence-private/run')",
-            (QA_RUN_ID, qa_job, QA_COMMENT, NOW - 60, NOW - 1),
+            (QA_RUN_ID, runner, qa_job, QA_COMMENT, NOW - 60, NOW - 1),
         )
+        if stale:
+            connection.execute(
+                "UPDATE qa_runs SET state = 'running', result = NULL, comment_id = NULL, finished_at = NULL, "
+                "evidence_dir = NULL WHERE run_id = ?", (QA_RUN_ID,),
+            )
+            qa.record_stale(connection, QA_RUN_ID, NOW)
         (build_job,) = connection.execute("SELECT id FROM jobs WHERE action = 'build'").fetchone()
     snapshot = collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
     return snapshot, qa_job[:8], build_job[:8]
@@ -3116,3 +3126,24 @@ def test_a_qa_job_without_exposure_shows_its_runner_verdict_and_links(tmp_path: 
     assert (f'<a href="https://github.com/maxharris1/factory/issues/1014#issuecomment-{QA_COMMENT}" '
             'rel="noopener noreferrer" target="_blank">QA comment</a>') in qa
     assert _qa_marks(markup, build_job) == ("unknown", "")
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_a_qa_job_whose_exposure_has_no_model_shows_its_runner(tmp_path: Path, render: str) -> None:
+    (tmp_path / "db").mkdir()
+    snapshot, qa_job, _ = _qa_runner_ticket(
+        tmp_path / "db", dataclasses.replace(REAL, model="unknown", effort="high"), runner="claude-cloud"
+    )
+    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS) if render == "script" else {"server": _ticket_server(snapshot, EXPOSURE_ADDRESS)}
+    assert len(set(views.values())) == 1
+    assert _qa_marks(views["server"], qa_job)[0] == "claude-cloud · high"
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_a_qa_job_whose_run_went_stale_shows_stale(tmp_path: Path, render: str) -> None:
+    (tmp_path / "db").mkdir()
+    snapshot, qa_job, _ = _qa_runner_ticket(tmp_path / "db", stale=True)
+    assert _record_jobs(snapshot)[qa_job]["qa"]["state"] == "stale"
+    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS) if render == "script" else {"server": _ticket_server(snapshot, EXPOSURE_ADDRESS)}
+    assert len(set(views.values())) == 1
+    assert _qa_marks(views["server"], qa_job)[1] == '<span class="exp-qa"><span class="chip muted">QA stale</span></span>'

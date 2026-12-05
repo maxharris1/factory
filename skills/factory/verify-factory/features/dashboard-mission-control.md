@@ -1,6 +1,6 @@
 # Dashboard Mission Control
 
-An operator opens Mission Control on the default seeded lane and checks Floor, Inbox, Tickets, Report, and Machine. Each screen renders the seeded tickets (`factory#4` fixing with 3 jobs, `factory#5` merged, `factory#6` stuck with `"the build never went green"`), 3 queued jobs, and 5 weekly evals, and responds to interactive controls without console or network errors.
+An operator opens Mission Control on the default seeded lane and checks Floor, Inbox, Tickets, Report, and Machine. Each screen renders the seeded tickets (`factory#4` fixing with 3 jobs, `factory#5` merged with a finished `qa` job whose `cursor-cloud` run reported `PASS`, `factory#6` stuck with `"the build never went green"`), 3 queued jobs, and 5 weekly evals, and responds to interactive controls without console or network errors.
 
 ## Sub-features
 
@@ -8,6 +8,7 @@ An operator opens Mission Control on the default seeded lane and checks Floor, I
 - `mission-control-inbox` lists waiting items under `Yours` and `The driver's` and displays the selected ticket decision card in `#in-card`.
 - `mission-control-tickets` filters tickets through `#mc-tk-search` and switches between `Board` and `Table` views.
 - `mission-control-report` loads weekly evals, switches time windows (`week`, `last 4 weeks`, `all time`), and keeps the chosen window in the URL hash.
+- `mission-control-ticket-runlog` opens a ticket page and shows each `qa` job's runner, QA chip, evidence link and QA comment link in its Run log.
 - `mission-control-machine` renders the Machine heading in read-only mode when no `/api/session` auth is configured.
 
 ## How to get to it (user POV)
@@ -26,6 +27,7 @@ Preconditions:
 - **Inbox screen.** Click the navigation link `Inbox` (`getByRole('link', { name: /Inbox/ })`). Confirm the `Yours` button (`[data-owner="yours"]`) has `aria-pressed="true"`, displays count `1`, and lists `factory#6` under `Stopped, needs a call`. Click `[data-key="maxharris1/factory#6"]` and confirm `#in-card` (`The decision`) shows `the build never went green`. Click `The driver's` (`[data-owner="driver"]`), then click `Yours` (`[data-owner="yours"]`) to return.
 - **Tickets screen.** Click the navigation link `Tickets` (`getByRole('link', { name: 'Tickets' })`). Fill `factory#4` into `Find any ticket` (`#mc-tk-search`), verify only matching rows remain, then clear `#mc-tk-search`. Click `Table` (`[data-tk-view="table"]`) and confirm `#mc-tk-body[data-view="table"]` renders table rows for `factory#4` and `factory#6`. Click `Board` (`[data-tk-view="board"]`) to switch back.
 - **Report screen.** Click the navigation link `Report` (`getByRole('link', { name: 'Report' })`). Confirm `No weekly report yet.` is absent. Click `last 4 weeks` (`[data-window="four_weeks"]`) and confirm that button has `aria-pressed="true"`, `#mc-rp-week` updates, and the URL hash is `#window=four_weeks`. Reload `/report.html#window=four_weeks` and wait until `[data-window="four_weeks"]` has `aria-pressed="true"` (the server HTML shows `week` until `evals.json` redraws). Save `report-window-four-weeks.png` in the evidence directory on that screen. Click `all time` (`[data-window="all"]`) and confirm `aria-pressed="true"`, `#mc-rp-week` updates, and the URL hash is `#window=all`. Click `week` (`[data-window="week"]`) and confirm `aria-pressed="true"`, `#mc-rp-week` updates, and the URL has no `window` hash.
+- **Ticket Run log.** Open `/ticket.html#t=maxharris1%2Ffactory%235` and wait as on the Floor screen. Click the `Run log` summary (`[data-sec="runlog"] > summary`) and confirm `details[data-sec="runlog"]` is open. In the `ship` visit, the `.exp-job` row whose `.act` is `qa` shows `.model` `cursor-cloud` (never `unknown`), and the `.exp-qa` span after it holds `QA PASS` with class `chip ok`, an `evidence` link with `href` `/qa/runs/0123456789abcdef0123456789abcdef`, and a `QA comment` link with `href` `https://github.com/maxharris1/factory/issues/5#issuecomment-9000000005`, `target="_blank"` and `rel="noopener noreferrer"`. Save `ticket-runlog-qa.png`. Wait for two `/status.json` responses (the script redraws the page), then confirm the Run log is still open and the same runner, chip and both `href`s are present. Do not follow the links: the lane serves no `/qa/runs/` page.
 - **Machine screen.** Click the navigation link `Machine` (`getByRole('link', { name: 'Machine' })`). Confirm the `Machine` heading is visible and no write action controls are enabled without `/api/session`.
 - **Proof.** Verify zero unexpected console errors, zero pageerrors, and zero HTTP `>=400` responses other than `GET /api/session -> 404`. Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
 
@@ -48,6 +50,7 @@ Preconditions:
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_pages/tickets.py`
 - `lib/dashboard_pages/tickets2.py`
+- `lib/dashboard_pages/ticket_detail.py`
 - `lib/dashboard_pages/report.py`
 - `lib/dashboard_pages/machine.py`
 - `lib/dashboard_pages/mc_shell.py`
@@ -56,6 +59,7 @@ Preconditions:
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/tickets.js`
 - `lib/dashboard_static/js/tickets2.js`
+- `lib/dashboard_static/js/ticket_detail.js`
 - `lib/dashboard_static/js/report.js`
 - `lib/dashboard_static/js/machine.js`
 - `lib/dashboard_static/js/mc_shell.js`
@@ -64,6 +68,7 @@ Preconditions:
 - `lib/dashboard_static/css/inbox.css`
 - `lib/dashboard_static/css/tickets.css`
 - `lib/dashboard_static/css/tickets2.css`
+- `lib/dashboard_static/css/ticket_detail.css`
 - `lib/dashboard_static/css/report.css`
 - `lib/dashboard_static/css/machine.css`
 - `lib/dashboard_static/css/mc_shell.css`

@@ -481,7 +481,8 @@ def _runlog_job(job: dict, github: dict) -> str:
     number = "" if found["round"] == UNKNOWN else _span("rnd", f'round {found["round"]}')
     waited = job.get("suite_wait_seconds")
     wait = "" if waited is None else _span("wait", f"suite wait {waited}s")
-    model = model_effort(found) or (qa and qa["runner"]) or "unknown"
+    shown = {"model": qa["runner"], "effort": found["effort"]} if qa and found["model"] == UNKNOWN else found
+    model = model_effort(shown) or "unknown"
     return (f'<span class="exp-job">{_span("job", job["job"])}{_span("act", job["action"])}{number}'
             f'{_span("model", model)}{wait}</span>{_runlog_qa(qa, github)}')
 
