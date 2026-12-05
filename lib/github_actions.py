@@ -1263,6 +1263,8 @@ class GitHubReviewActions:
             if not isinstance(runs, list):
                 raise GitHubAdapterError("workflow runs page has no workflow_runs list")
             for run in map(_object, runs):
+                if run.get("conclusion") == "cancelled":
+                    continue
                 run_id = run.get("id")
                 if isinstance(run_id, bool) or not isinstance(run_id, int):
                     raise GitHubAdapterError("workflow run has no numeric id")

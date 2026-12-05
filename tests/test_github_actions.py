@@ -35,7 +35,7 @@ from lib.github_actions import (
     NotFastForwardError,
     rate_limited,
 )
-from lib.evidence.ci import base_red, ci_evidence
+from lib.evidence.ci import base_red, ci_evidence, main_red
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.queue import Job, SQLiteJobQueue
@@ -2947,6 +2947,25 @@ def test_base_checks_reads_each_workflows_latest_completed_run_by_job_name() -> 
         "statechart": BaseCheck("statechart", "timed_out", "502", "9003", "sha502"),
     }
     assert gh.count(base_jobs(501)) == 0
+
+
+def test_base_checks_skips_a_run_a_newer_push_cancelled_for_the_last_decided_run() -> None:
+    actions, gh = adapter()
+    cancelled = {**base_run(503), "conclusion": "cancelled"}
+    gh.route(
+        BASE_RUNS,
+        json_result({"workflow_runs": [cancelled, {**base_run(502), "conclusion": "success"}]}),
+    )
+    gh.route(
+        base_jobs(502),
+        json_result({"jobs": [{"id": 9002, "name": "test (1/3)", "conclusion": "success"}]}),
+    )
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks == {"test (1/3)": BaseCheck("test (1/3)", "success", "502", "9002", "sha502")}
+    assert main_red(checks, ["test (*)"]) is None
+    assert gh.count(base_jobs(503)) == 0
 
 
 def test_base_checks_never_reads_a_run_still_going_on_the_base_tip() -> None:
