@@ -12,7 +12,8 @@ from lib.dashboard_config import is_approver
 from lib.handoff import HandoffError, parse_header_line
 from lib.linear_upload import LinearClient, LinearError
 from lib.max_actions import ACTIONS, WHYS, ActionName, CommentId, Why, public_comment_id
-from lib.settings_apply import APPLIED, FAILED, REFUSED, AuditEntry, BadRequest, _clip, _has_file, _validate_envelope
+from lib.settings_apply import (APPLIED, FAILED, REFUSED, AuditEntry, BadRequest, Deferred, _clip, _has_file,
+                                _validate_envelope)
 
 KEYS = frozenset({"id", "actor", "requested_at", "target", "repo", "ticket_id", "action", "expect_state",
                   "expect_why", "expect_comment_id", "body"})
@@ -97,7 +98,7 @@ def _post(request: LinearActRequest, linear: LinearClient) -> str:
 
 
 def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: Callable[[], float],
-          linear: LinearClient | None = None) -> AuditEntry:
+          linear: LinearClient | None = None, linear_configured: bool = False) -> AuditEntry:
     new = None
     if not is_approver(request.actor, approver):
         result, error = REFUSED, "not-approver"
@@ -111,6 +112,8 @@ def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: C
         else:
             if reason:
                 result, error = REFUSED, reason
+            elif linear is None and linear_configured:
+                raise Deferred("linear-act (no-linear-key)")
             elif linear is None:
                 result, error = FAILED, "no-linear-key"
             else:

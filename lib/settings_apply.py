@@ -74,8 +74,11 @@ each request it has not seen:
   waits on Max (lib/linear_act.py): from the approver only, re-checked
   against `orch.db` with `max_actions.ticket_wait`. One that passes is
   posted once on the Linear issue with a `<!-- dashboard-act <id> -->`
-  marker line and audited `applied` with the comment id; without the
-  `linear.api_key_env` key it is `failed no-linear-key`.
+  marker line and audited `applied` with the comment id. Without the
+  `linear.api_key_env` key it is `failed no-linear-key` when `orch.yml`
+  has no `linear` section; with one, the pass leaves it unaudited for a
+  pass that has the key (self-heal and the poll watcher load different env
+  files), and the poll watcher does not wake for it.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -251,6 +254,10 @@ class JobStopRequest:
 
 
 class BadRequest(ValueError):
+    pass
+
+
+class Deferred(Exception):
     pass
 
 
@@ -440,6 +447,16 @@ def asked_at(body: bytes) -> str:
         return ""
     asked = data.get("requested_at") if isinstance(data, dict) else None
     return asked if isinstance(asked, str) else ""
+
+
+def _target(body: bytes) -> object:
+    if len(body) > MAX_REQUEST_BYTES:
+        return None
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data.get("target") if isinstance(data, dict) else None
 
 
 def is_broker_request(body: bytes) -> bool:
@@ -998,6 +1015,7 @@ class Applier:
     look: Callable[[float], Host] | None = None
     deploys: Deploys | None = None
     linear: LinearClient | None = None
+    linear_configured: bool = False
 
     @property
     def audit_path(self) -> Path:
@@ -1046,7 +1064,7 @@ class Applier:
 
         if isinstance(request, linear_act.LinearActRequest):
             return linear_act.apply(request, approver=self.approver, db=self.db, clock=self.clock,
-                                    linear=self.linear)
+                                    linear=self.linear, linear_configured=self.linear_configured)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -1753,6 +1771,9 @@ def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
                 entry = applier.apply(request)
             except BadRequest as exc:
                 reason = str(exc)
+            except Deferred as exc:
+                print(f"settings: {stem} deferred {exc}", file=sys.stderr)
+                continue
         if reason is not None:
             entry = AuditEntry(stem, None, None, heal.stamp(applier.clock()), None, None,
                                None, None, REFUSED, reason)
@@ -1843,7 +1864,7 @@ def _migration_blocked(state_dir: Path, config_dir: Path) -> bool:
     return _retired_marker(config_dir) is not None or _orch_move_drain(state_dir) is not None
 
 
-def _local_has_work(spool: LocalSpool, audit_path: Path) -> bool:
+def _local_has_work(spool: LocalSpool, audit_path: Path, *, keyless: bool = False) -> bool:
     try:
         info = os.lstat(spool.path)
     except OSError:
@@ -1871,7 +1892,7 @@ def _local_has_work(spool: LocalSpool, audit_path: Path) -> bool:
             continue
         if not item.regular:
             return True
-        if is_broker_request(item.body):
+        if is_broker_request(item.body) or (keyless and _target(item.body) == "linear-act"):
             continue
         return True
     return False
@@ -2058,7 +2079,8 @@ def settings_watcher_for(
         env,
         SSH_WATCH_SECONDS if ssh else LOCAL_WATCH_SECONDS,
         has_work=None if ssh else functools.partial(
-            _local_has_work, LocalSpool(Path(config.spool)), resolved_state / AUDIT_NAME
+            _local_has_work, LocalSpool(Path(config.spool)), resolved_state / AUDIT_NAME,
+            keyless=linear_key_env is not None and linear_key_env not in env,
         ),
         blocked=functools.partial(_migration_blocked, resolved_state, home / ".config/factory"),
         spawn=spawn,
@@ -2159,6 +2181,7 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
                     deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
                                                         clock),
                     linear=linear_upload.HttpLinear(key) if key else None,
+                    linear_configured=orch_config.linear is not None,
                 )
                 entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),
                                    settings.spool_owner)

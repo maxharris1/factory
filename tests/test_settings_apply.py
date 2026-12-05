@@ -5723,22 +5723,70 @@ def _linear_main(tmp_path: Path, monkeypatch, linear, environ: dict[str, str]):
     return box, rid, db, code, keys
 
 
-@pytest.mark.parametrize(("environ", "result", "error", "new", "keys"), [
-    ({"TEST_LINEAR_KEY": "lin_api_TEST"}, "applied", None, "comment-1", ["lin_api_TEST"]),
-    ({}, "failed", "no-linear-key", None, []),
-], ids=["key-set", "key-unset"])
-def test_main_builds_the_linear_client_from_api_key_env(
-    tmp_path: Path, monkeypatch, capsys, environ: dict, result: str, error: str | None,
-    new: str | None, keys: list[str]
+def test_main_builds_the_linear_client_from_api_key_env(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
+
+    box, rid, _, code, seen = _linear_main(tmp_path, monkeypatch, fake, {"TEST_LINEAR_KEY": "lin_api_TEST"})
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == ["lin_api_TEST"]
+    (line,) = box.audit()
+    assert (line["id"], line["result"], line["error"], line["new"]) == (rid, "applied", None, "comment-1")
+
+
+def test_a_keyless_pass_leaves_a_configured_linear_act_for_a_keyed_pass(
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
     fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
 
-    box, rid, _, code, seen = _linear_main(tmp_path, monkeypatch, fake, environ)
+    box, rid, db, code, seen = _linear_main(tmp_path, monkeypatch, fake, {})
 
-    assert code == (0 if result == "applied" else 1), capsys.readouterr().err
-    assert seen == keys
+    assert code == 0, capsys.readouterr().err
+    assert seen == []
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+    assert (box.spool / f"{rid}.json").exists()
+    assert f"settings: {rid} deferred linear-act (no-linear-key)" in capsys.readouterr().err
+    status = health.read_settings_apply(db)
+    assert status is not None and status.status == "ok"
+
+    code = settings_apply.main(
+        ["apply", "--state", str(box.state), "--orch", str(tmp_path / "orch.yml"),
+         "--machines", str(box.machines), "--deploy", str(box.deploy), "--config", str(tmp_path / "config")],
+        environ={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "ORCH_DB": str(db),
+                 "TEST_LINEAR_KEY": "lin_api_TEST"},
+        clock=lambda: NOW)
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == ["lin_api_TEST"]
     (line,) = box.audit()
-    assert (line["id"], line["result"], line["error"], line["new"]) == (rid, result, error, new)
+    assert (line["id"], line["result"], line["error"], line["new"]) == (rid, "applied", None, "comment-1")
+    assert fake.comments == {"issue-uuid": [("comment-1", _marked(ANSWER_BODY, rid))]}
+
+
+@pytest.mark.parametrize(("environ", "expected"), [
+    ({"LINEAR_API_KEY": "lin_api_TEST"}, True),
+    ({}, False),
+], ids=["key-set", "key-unset"])
+def test_a_keyless_watcher_does_not_count_a_linear_act_as_work(
+    tmp_path: Path, environ: dict[str, str], expected: bool
+) -> None:
+    box = _linear_act_box(tmp_path, _linear_act_db(tmp_path))
+    box.linear_act()
+    watcher = settings_apply.settings_watcher_for(
+        SettingsConfig(spool=str(box.spool), spool_owner=OWNER, approver="maxharris1"),
+        PushConfig(transport="none"),
+        db=tmp_path / "orch.db",
+        state_dir=box.state,
+        environ={"HOME": str(tmp_path), **environ},
+        spawn=_FakeWatcherSpawn(finish=0),
+        log=lambda line: None,
+        linear_key_env="LINEAR_API_KEY",
+    )
+
+    assert watcher is not None and watcher.has_work is not None
+    assert watcher.has_work() is expected
+    box.request()
+    assert watcher.has_work() is True
 
 
 def test_a_linear_error_through_main_exits_1_and_records_health(
