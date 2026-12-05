@@ -2661,3 +2661,54 @@ def test_a_take_stays_queued_until_a_later_request_is_logged_even_when_its_flags
     assert {"force": "Take it", "disabled": True} in out["steps"]
     assert len([post for post in out["posts"] if post["url"] == PASS_URL]) == 1
     assert 'class="in-pass-out bad" role="status">refused: not-waiting</p>' in out["html"]["in-driver"]
+
+
+def _broker_tail(path: Path, result: str, error: str) -> list[dict]:
+    from types import SimpleNamespace
+
+    from lib.account_settings import PairRequest
+    from lib.settings_apply import append_audit
+    from lib.signin_broker import Broker
+
+    signin = PairRequest(id="signin-1", actor="maxharris1", requested_at=LOGGED_AT, op="signin",
+                         account="test-account", device="box")
+    path.mkdir(parents=True, exist_ok=True)
+    audit = path / dashboard.SETTINGS_AUDIT
+    append_audit(audit, Broker._entry(SimpleNamespace(clock=lambda: 0.0), signin, result, None, error))
+    return dashboard._settings_results(audit, None)
+
+
+@needs_node
+def test_a_take_stays_queued_when_only_the_signin_broker_logged_a_later_request(
+    tmp_path: Path, empty: dict,
+) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "driver")])
+    tail = _broker_tail(tmp_path / "audit", "failed", "cli-exit")
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None],
+         ["poll", _polled(snapshot, 1, [_gate("301", "driver")], tail)], ["settle", None],
+         ["snap", ["in-driver"]], ["force", "Take it"], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued_at("take-1", "take-2")})
+    held = [step["snap"] for step in out["steps"] if "snap" in step][0]
+    assert QUEUED_LINE in _section_of(held["in-driver"], "gate")
+    assert {"force": "Take it", "disabled": True} in out["steps"]
+    assert len([post for post in out["posts"] if post["url"] == PASS_URL]) == 1
+
+
+@needs_node
+def test_a_pass_stays_queued_when_only_the_signin_broker_logged_a_later_request(
+    tmp_path: Path, empty: dict,
+) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "approver")])
+    tail = _broker_tail(tmp_path / "audit", "refused", "unreachable")
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], ["focus", ["data-give", "note"]], ["type", "please check"], ["force", LET_DRIVER],
+         ["settle", None], ["poll", _polled(snapshot, 1, [_gate("301", "approver")], tail)], ["settle", None],
+         ["snap", ["in-yours"]], ["force", LET_DRIVER], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued_at("give-1", "give-2")})
+    held = [step["snap"] for step in out["steps"] if "snap" in step][0]
+    assert QUEUED_LINE in held["in-yours"]
+    assert {"force": LET_DRIVER, "disabled": True} in out["steps"]
+    assert [post["body"] for post in out["posts"] if post["url"] == PASS_URL] == [_give_body("301", "please check")]
