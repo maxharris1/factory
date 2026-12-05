@@ -307,46 +307,44 @@ TRUST_PROMPT_OWNER = "lib/qa_runners/_claude_cloud_exec.py"
 _TRUST_PROMPT_NAMES = frozenset({"_looks_like_trust_prompt", "looks_like_trust_prompt"})
 
 
+def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str]]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError):
+        return []
+    found: list[tuple[str, int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _TRUST_PROMPT_NAMES:
+            found.append((rel, node.lineno, node.name))
+    return found
+
+
 def check_trust_prompt_detector(root: Path = ROOT) -> list[str]:
     """One packed-PTY trust-prompt detector, the copy the SSH helper ships."""
     errors: list[str] = []
     lib_dir = root / "lib"
     if not lib_dir.is_dir():
         return errors
-    owner = root / TRUST_PROMPT_OWNER
-    owner_missing = (
-        f"{TRUST_PROMPT_OWNER}: define `_looks_like_trust_prompt` here; "
-        "the local runner calls this SSH-shipped copy"
-    )
-    if owner.is_file():
-        try:
-            owner_tree = ast.parse(owner.read_text(encoding="utf-8"), filename=str(owner))
-        except (OSError, SyntaxError):
-            owner_tree = None
-        defined = {
-            node.name
-            for node in (owner_tree.body if owner_tree is not None else [])
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        if "_looks_like_trust_prompt" not in defined:
-            errors.append(owner_missing)
-    elif (lib_dir / "qa_runners" / "claude_cloud.py").is_file():
-        errors.append(owner_missing)
+    hits: list[tuple[str, int, str]] = []
     for path in sorted(lib_dir.rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
-        if rel == TRUST_PROMPT_OWNER:
+        hits.extend(_trust_prompt_defs(path, path.relative_to(root).as_posix()))
+    owner_hits = [hit for hit in hits if hit[0] == TRUST_PROMPT_OWNER and hit[2] == "_looks_like_trust_prompt"]
+    kept = owner_hits[0] if owner_hits else None
+    for rel, lineno, _name in hits:
+        if kept is not None and (rel, lineno, _name) == kept:
             continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except (OSError, SyntaxError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _TRUST_PROMPT_NAMES:
-                errors.append(
-                    f"{rel}:{node.lineno}: trust-prompt detector copied here; "
-                    "call `_claude_cloud_exec._looks_like_trust_prompt` "
-                    f"(the copy shipped over SSH in {TRUST_PROMPT_OWNER})"
-                )
+        errors.append(
+            f"{rel}:{lineno}: trust-prompt detector copied here; "
+            "call `_claude_cloud_exec._looks_like_trust_prompt` "
+            f"(the copy shipped over SSH in {TRUST_PROMPT_OWNER})"
+        )
+    runner_present = (lib_dir / "qa_runners" / "claude_cloud.py").is_file()
+    owner_present = (root / TRUST_PROMPT_OWNER).is_file()
+    if (owner_present or runner_present) and not owner_hits:
+        errors.append(
+            f"{TRUST_PROMPT_OWNER}: define `_looks_like_trust_prompt` here; "
+            "the local runner calls this SSH-shipped copy"
+        )
     return errors
 
 
