@@ -3367,11 +3367,10 @@ def _is_end_event(event: dict) -> bool:
 
 
 def final_message(event: dict, harness: str | None = None) -> str | None:
-    """The CLI's final answer text in this event, or None.
-
-    Prefer the named harness's driver before trying other registered drivers.
-    """
+    """The CLI's final answer text in this event, or None."""
     own = harnesses.find(harness)
+    if own is not None and own.handles_event(own.event_kind(event)):
+        return own.handoff_marker(event)
     for driver in sorted(harnesses.all_drivers(), key=lambda driver: driver is not own):
         text = driver.handoff_marker(event)
         if text is not None:
