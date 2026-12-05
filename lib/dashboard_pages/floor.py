@@ -6,6 +6,7 @@ Tape, the newest finished handoffs."""
 from __future__ import annotations
 
 import json
+import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
@@ -147,6 +148,18 @@ def _out_of_reach(snapshot: dict, name: str) -> bool:
     return lanes.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
 
 
+def _slot_cell(row: dict, seed: int) -> str:
+    tile, parts = lanes._slot(row, seed), row.get("job_parts")
+    if not (isinstance(parts, list) and len(parts) == 2
+            and all(isinstance(p, str) and re.fullmatch(r"[a-f0-9]{16}", p) for p in parts)):
+        return tile
+    job = "".join(parts)
+    return (
+        f'<span class="tile-wrap">{tile}<button type="button" class="tile-live" data-drawer-job="{_e(job)}" '
+        f'aria-haspopup="dialog" aria-label="{_e(f"Open the live session of job {job[:8]}")}">Live</button></span>'
+    )
+
+
 def _device_row(snapshot: dict, device: dict, index: int) -> str:
     name, cap = device["name"], device["slot_max"]
     down = _out_of_reach(snapshot, name)
@@ -161,7 +174,7 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
         f'<span class="fl-rail{"" if device["enabled"] else " off"}"><span class="fl-rail-n">· {idle} {word}</span>'
         f'<span class="fl-rail-sqs" aria-label="{idle} {word} slots">{"<i></i>" * idle}</span></span>'
     ) if idle else ""
-    tiles = [lanes._slot(row, seed) for seed, row in enumerate(device["jobs"], 1)]
+    tiles = [_slot_cell(row, seed) for seed, row in enumerate(device["jobs"], 1)]
     seed = len(tiles)
     if down:
         rest = device["used"] - seed + _free(device)

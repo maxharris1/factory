@@ -15,7 +15,7 @@ from pathlib import Path
 from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (  # noqa: F401
     activity, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, qa_evidence,
-    routing, routing_editor, settings, shell, story, system, ticket_detail, tickets, usage_chip,
+    routing, routing_editor, session_drawer, settings, shell, story, system, ticket_detail, tickets, usage_chip,
 )
 from lib.dashboard_pages.activity import (  # noqa: F401
     _ATTENTION, _HEALTH_LINK, _VERDICT, _attention, _health_link, _relay, relay_threads,
@@ -67,7 +67,7 @@ CSS = "".join((
     common.CSS_BASE, shell.CSS, common.CSS_PANEL, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
     system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
     routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
-    shell.CSS_PX, inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS,
+    shell.CSS_PX, inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
@@ -75,7 +75,7 @@ SCRIPT = "".join((
     system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT, usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT,
     routing_editor.SCRIPT, common.SCRIPT_GITHUB, cockpit.SCRIPT, ticket_detail.SCRIPT, settings.SCRIPT,
     common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, inbox.SCRIPT, mc_shell.SCRIPT, machine.SCRIPT, story.SCRIPT,
-    floor.SCRIPT,
+    session_drawer.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
 ))
 
