@@ -159,6 +159,21 @@ def test_trust_prompt_detector_lint_catches_a_second_copy_in_the_helper(tmp_path
     assert inv.check_trust_prompt_detector(ROOT) == []
 
 
+def test_trust_prompt_detector_lint_rejects_a_method_standing_in_for_the_helper(tmp_path: Path) -> None:
+    helper = tmp_path / "lib" / "qa_runners" / "_claude_cloud_exec.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "class PromptChecks:\n"
+        "    def _looks_like_trust_prompt(self, text):\n"
+        "        return 'trust this folder' in text.lower()\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_trust_prompt_detector(tmp_path)
+    joined = "\n".join(errors)
+    assert f"{inv.TRUST_PROMPT_OWNER}: define `_looks_like_trust_prompt` here" in joined
+    assert "lib/qa_runners/_claude_cloud_exec.py:2:" in joined
+
+
 def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
     assert inv.check_commonmark_fence_regexes(ROOT) == []
     (tmp_path / "lib").mkdir()

@@ -307,15 +307,20 @@ TRUST_PROMPT_OWNER = "lib/qa_runners/_claude_cloud_exec.py"
 _TRUST_PROMPT_NAMES = frozenset({"_looks_like_trust_prompt", "looks_like_trust_prompt"})
 
 
-def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str]]:
+def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str, bool]]:
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError):
         return []
-    found: list[tuple[str, int, str]] = []
+    module_level = {
+        id(node)
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _TRUST_PROMPT_NAMES
+    }
+    found: list[tuple[str, int, str, bool]] = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _TRUST_PROMPT_NAMES:
-            found.append((rel, node.lineno, node.name))
+            found.append((rel, node.lineno, node.name, id(node) in module_level))
     return found
 
 
@@ -325,13 +330,16 @@ def check_trust_prompt_detector(root: Path = ROOT) -> list[str]:
     lib_dir = root / "lib"
     if not lib_dir.is_dir():
         return errors
-    hits: list[tuple[str, int, str]] = []
+    hits: list[tuple[str, int, str, bool]] = []
     for path in sorted(lib_dir.rglob("*.py")):
         hits.extend(_trust_prompt_defs(path, path.relative_to(root).as_posix()))
-    owner_hits = [hit for hit in hits if hit[0] == TRUST_PROMPT_OWNER and hit[2] == "_looks_like_trust_prompt"]
+    owner_hits = [
+        hit for hit in hits
+        if hit[0] == TRUST_PROMPT_OWNER and hit[2] == "_looks_like_trust_prompt" and hit[3]
+    ]
     kept = owner_hits[0] if owner_hits else None
-    for rel, lineno, _name in hits:
-        if kept is not None and (rel, lineno, _name) == kept:
+    for rel, lineno, name, _module_level in hits:
+        if kept is not None and (rel, lineno, name) == kept[:3]:
             continue
         errors.append(
             f"{rel}:{lineno}: trust-prompt detector copied here; "
