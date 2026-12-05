@@ -121,6 +121,25 @@ def test_prose_hygiene_holds_for_repo() -> None:
     assert inv.check_prose_hygiene(ROOT) == []
 
 
+def test_trust_prompt_detector_is_defined_once() -> None:
+    assert inv.check_trust_prompt_detector(ROOT) == []
+
+
+def test_trust_prompt_detector_lint_catches_a_second_copy(tmp_path: Path) -> None:
+    copied = tmp_path / "lib" / "qa_runners"
+    copied.mkdir(parents=True)
+    (copied / "claude_cloud.py").write_text(
+        "def _looks_like_trust_prompt(text):\n"
+        "    low = text.lower()\n"
+        "    return 'quick safety check' in low and 'trust this folder' in low\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_trust_prompt_detector(tmp_path)
+    joined = "\n".join(errors)
+    assert "trust-prompt detector copied here" in joined
+    assert "_claude_cloud_exec._looks_like_trust_prompt" in joined
+
+
 def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
     assert inv.check_commonmark_fence_regexes(ROOT) == []
     (tmp_path / "lib").mkdir()
