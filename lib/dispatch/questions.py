@@ -73,6 +73,7 @@ class _Offer:
     depth: int
     options: tuple[str, ...]
     tag: str | None = None
+    default: str | None = None
 
 
 def decisions_of(question: Comment | None, answer: Comment) -> list[Decision]:
@@ -111,7 +112,8 @@ def _offers(asked: str) -> list[_Offer]:
         text = classified.group(2) if classified else item.group(2) if item else line.strip()
         depth = len(item.group(1)) if item else -1
         tag = classified.group(1) if classified else None
-        offers.append(_Offer(text, classified is not None, depth, _options_after(lines[index + 1 :], depth), tag))
+        options, default = _options_after(lines[index + 1 :], depth)
+        offers.append(_Offer(text, classified is not None, depth, options, tag, default))
     return offers
 
 
@@ -130,24 +132,32 @@ def extract_open_questions(raw_body: str, *, limit: int = 8) -> list[dict[str, o
     if product:
         chosen = product[:limit]
     else:
-        top_bullets = [offer for offer in offers if offer.depth == 0 and offer.tag is None]
-        prose = [offer for offer in offers if offer.depth < 0]
+        owners = [
+            index for index, offer in enumerate(offers) if offer.depth < 0 and "?" in offer.text and offer.options
+        ]
+        owned = {index + 1 + step for index in owners for step in range(len(offers[index].options))}
+        loose = [(index, offer) for index, offer in enumerate(offers) if index not in owned]
+        top_bullets = [offer for _, offer in loose if offer.depth == 0 and offer.tag is None]
+        prose = [offer for _, offer in loose if offer.depth < 0]
         if top_bullets and any("?" in offer.text or offer.options for offer in top_bullets):
-            chosen = top_bullets[:limit]
+            chosen = [offer for index, offer in loose if index in owners or offer in top_bullets][:limit]
+        elif owners:
+            chosen = [offers[index] for index in owners][:limit]
         elif prose:
             opts = tuple(offer.text for offer in top_bullets)
-            chosen = [_Offer(prose[0].text, False, -1, prose[0].options or opts)]
+            chosen = [_Offer(prose[0].text, False, -1, prose[0].options or opts, default=prose[0].default)]
         else:
             chosen = [offer for offer in offers if offer.tag is None][:limit]
     return [
-        {"text": offer.text, "options": list(offer.options)}
+        {"text": offer.text, "options": list(offer.options), "default": offer.default}
         for offer in chosen
         if offer.text.strip()
     ]
 
 
-def _options_after(lines: list[str], depth: int) -> tuple[str, ...]:
+def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
     options: list[str] = []
+    first_default: str | None = None
     for line in lines:
         item = _LIST_ITEM.match(line)
         default = _DEFAULT.match(line)
@@ -159,7 +169,10 @@ def _options_after(lines: list[str], depth: int) -> tuple[str, ...]:
         if len(found.group(1)) <= depth or (item and _CLASSIFIED.fullmatch(item.group(2))):
             break
         options.append(found.group(2))
-    return tuple(options)
+        named = default or _DEFAULT.match(found.group(2))
+        if named and first_default is None:
+            first_default = named.group(2)
+    return tuple(options), first_default
 
 
 def _options_for(offers: list[_Offer], question: str) -> tuple[str, ...]:

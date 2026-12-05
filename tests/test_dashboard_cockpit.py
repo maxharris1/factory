@@ -157,6 +157,7 @@ def test_extract_open_questions_prioritizes_product_questions_and_options() -> N
         {
             "text": "Which Gemini auth mode should we use?",
             "options": ["Google sign-in OAuth", "API key"],
+            "default": None,
         }
     ]
     prose = (
@@ -169,7 +170,42 @@ def test_extract_open_questions_prioritizes_product_questions_and_options() -> N
         {
             "text": "Should Cursor run as a build harness?",
             "options": ["Yes, allow Cursor", "No, review only"],
+            "default": None,
         }
+    ]
+
+
+def test_extract_open_questions_names_the_default() -> None:
+    body = (
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n"
+        "- [product] Retry backoff seconds?\n"
+        "  - 5s\n"
+        "  - 30s\n"
+        "  - Default: 30s\n"
+        "- [product] Which region?\n"
+        "  - us-east\n"
+    )
+    assert extract_open_questions(body) == [
+        {"text": "Retry backoff seconds?", "options": ["5s", "30s", "Default: 30s"], "default": "30s"},
+        {"text": "Which region?", "options": ["us-east"], "default": None},
+    ]
+    prose = (
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n"
+        "Should Cursor run as a build harness?\n"
+        "Default: No, review only\n"
+    )
+    assert extract_open_questions(prose) == [
+        {"text": "Should Cursor run as a build harness?", "options": ["No, review only"],
+         "default": "No, review only"},
+    ]
+    owned = (
+        "Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support\n\n"
+        "Which environment goes first?\n- Staging\n- Production\n"
+    )
+    assert extract_open_questions(owned) == [
+        {"text": "Which button label should we use?", "options": ["Need help?", "Contact support", "Contact support"],
+         "default": "Contact support"},
+        {"text": "Which environment goes first?", "options": ["Staging", "Production"], "default": None},
     ]
 
 
