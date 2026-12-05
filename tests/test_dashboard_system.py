@@ -946,6 +946,7 @@ class _ChromeHost:
              "--remote-debugging-pipe", f"--user-data-dir={profile}", "--window-size=1440,900",
              "about:blank"],
             pass_fds=(to_chrome_r, from_chrome_w), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         os.close(to_chrome_r)
         os.close(from_chrome_w)
@@ -975,6 +976,10 @@ class _ChromeHost:
         return self._proc.poll() is None
 
     def close(self) -> None:
+        import signal
+
+        with contextlib.suppress(OSError):
+            os.killpg(self._proc.pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             self._proc.kill()
         self._proc.wait()
@@ -984,6 +989,12 @@ class _ChromeHost:
 
 
 _SHARED_HOST: _ChromeHost | None = None
+
+
+def shared_chrome_pid() -> int | None:
+    if _SHARED_HOST is not None and _SHARED_HOST.alive():
+        return _SHARED_HOST._proc.pid
+    return None
 
 
 @contextlib.contextmanager

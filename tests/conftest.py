@@ -336,6 +336,23 @@ def _sweep_spawned_groups(tmp_path_factory: pytest.TempPathFactory):
         )
 
 
+def _shared_chrome_pids() -> set[int]:
+    mod = sys.modules.get("tests.test_dashboard_system")
+    if mod is None:
+        return set()
+    host_pid = mod.shared_chrome_pid()
+    if host_pid is None:
+        return set()
+    from tests import child_reaper
+
+    table = child_reaper._table()
+    return (
+        {host_pid}
+        | child_reaper.descendants(host_pid, table)
+        | {pid for pid, (_, pgid) in table.items() if pgid == host_pid}
+    )
+
+
 @pytest.fixture(autouse=True)
 def _0_no_leaked_processes(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory):
     """#358. pytest orders a module's autouse fixtures by name, so `_0_` is set
@@ -346,7 +363,7 @@ def _0_no_leaked_processes(request: pytest.FixtureRequest, tmp_path_factory: pyt
     yield
     root = tmp_path_factory.getbasetemp()
     tag = request.node.stash.get(child_reaper._tag, "")
-    _fail_on_survivors("test", before, lambda: child_reaper.leaked(before, tag, root))
+    _fail_on_survivors("test", before, lambda: child_reaper.leaked(before, tag, root) - _shared_chrome_pids())
 
 
 def _fail_on_survivors(owner: str, before: set[int], survivors) -> None:
