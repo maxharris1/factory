@@ -4117,6 +4117,9 @@ def test_build_add_lost_to_a_poll_keeps_no_share_edit(tmp_path, saved, other):
 
 CURSOR_BUILD_MORE = {"attr": {"aria-label": "5 more in 100 for cursor build"}}
 CURSOR_BUILD_LESS = {"attr": {"aria-label": "5 fewer in 100 for cursor build"}}
+GEMINI_BUILD_LESS = {"attr": {"aria-label": "5 fewer in 100 for gemini build"}}
+CLAUDE_BUILD_MORE = {"attr": {"aria-label": "5 more in 100 for claude build"}}
+CLAUDE_BUILD_LESS = {"attr": {"aria-label": "5 fewer in 100 for claude build"}}
 DONOR_SHARES = {
     "claude": {"difficulty": "hard", "build": 25, "review": 50},
     "codex": {"difficulty": "any", "build": 75, "review": 50},
@@ -4126,7 +4129,7 @@ DONOR_SHARES = {
 
 
 @needs_node
-@pytest.mark.parametrize("edits", ["transfer", "net-zero", "lean-back", "other-transfer"])
+@pytest.mark.parametrize("edits", ["transfer", "net-zero", "lean-back", "other-net-zero", "detour", "other-transfer"])
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_build_add_lost_to_a_poll_returns_its_shares(tmp_path, saved, edits):
     db, log = live_editor.seeded(tmp_path / "db")
@@ -4145,6 +4148,8 @@ def test_build_add_lost_to_a_poll_returns_its_shares(tmp_path, saved, edits):
         "net-zero": [["click", CURSOR_BUILD_MORE], ["click", CURSOR_BUILD_LESS]],
         "lean-back": [live_editor._set(CURSOR_BUILD_LEAN, value="hard"), ["poll", unchanged],
                       live_editor._set(CURSOR_BUILD_LEAN, value=lean)],
+        "other-net-zero": [["click", GEMINI_BUILD_MORE], ["click", GEMINI_BUILD_LESS]],
+        "detour": [*[["click", CURSOR_BUILD_MORE]] * 8, ["click", CLAUDE_BUILD_MORE], ["click", CLAUDE_BUILD_LESS]],
         "other-transfer": [["click", CURSOR_BUILD_MORE], ["click", GEMINI_BUILD_MORE]],
     }[edits]
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -4167,6 +4172,39 @@ def test_build_add_lost_to_a_poll_returns_its_shares(tmp_path, saved, edits):
     (post,) = live_editor._posts(out)
     assert "pools" not in post["body"] and "cursor" not in post["body"]["value"]
     assert {h: f"{v['build']}%" for h, v in post["body"]["value"].items() if "build" in v} == shares
+    assert _apply(db, later_yml, post["body"]).result == "applied"
+
+
+@needs_node
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_build_add_keeps_its_share_when_its_donor_leaves(tmp_path, saved):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("cursor", "build"),))
+    donor = "codex" if saved else "claude"
+    later_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), (donor, "build")), name="later.yml")
+    if saved:
+        assert live_editor._save(db, yml, "req-1", {"shares": DONOR_SHARES}, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    later = live_editor._snapshot(db, log, later_yml)
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["click", _add_btn("build", "cursor")], ["click", CURSOR_BUILD_MORE],
+        live_editor._set(CURSOR_BUILD_LEAN, value="hard"), ["poll", later], ["grab", "routing"],
+        ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    (html,) = _grabs(out)
+    rows = _parse_routing_detail(html)["rows"]
+    shares = {r["harness"]: r["value"] for r in rows if r["harness"] != donor}
+    expected = {"claude": "95%", "gemini": "0%", "cursor": "5%"} if saved else {
+        "codex": "70%", "gemini": "25%", "cursor": "5%"}
+    assert shares == expected
+    assert _row_of(html, "cursor")["lean_select"]["value"] == "hard"
+    (save,) = live_editor._reads(out)
+    assert not save["disabled"]
+    (post,) = live_editor._posts(out)
+    assert post["body"]["pools"]["build"][-1]["harness"] == "cursor"
+    assert post["body"]["value"]["cursor"]["difficulty"] == "hard"
+    assert {h: f"{v['build']}%" for h, v in post["body"]["value"].items() if "build" in v} == expected
     assert _apply(db, later_yml, post["body"]).result == "applied"
 
 
