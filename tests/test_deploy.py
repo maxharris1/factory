@@ -723,8 +723,8 @@ def test_ci_cancels_superseded_pr_runs_and_runs_every_shard_and_serial_test() ->
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     concurrency = workflow["concurrency"]
-    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-    assert "github.event.pull_request.number || github.run_id" in concurrency["group"]
+    assert concurrency["cancel-in-progress"] is True
+    assert "github.event.pull_request.number || github.ref" in concurrency["group"]
 
     test = workflow["jobs"]["test"]
     shards = test["strategy"]["matrix"]["shard"]
@@ -735,7 +735,7 @@ def test_ci_cancels_superseded_pr_runs_and_runs_every_shard_and_serial_test() ->
     assert "--shard ${{ matrix.shard }}/${{ strategy.job-total }}" in pytest_runs[0]
 
     runs = [step.get("run", "") for job in workflow["jobs"].values() for step in job["steps"]]
-    assert "pytest -m serial -p no:xdist" in runs
+    assert any(run.startswith("pytest -m serial -p no:xdist") for run in runs)
 
 
 def _ci_jobs() -> dict:
@@ -744,21 +744,21 @@ def _ci_jobs() -> dict:
     return yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
 
 
-def _py311_compile_runs() -> list[str]:
-    jobs = [
-        job
-        for job in _ci_jobs().values()
-        if any(step.get("with", {}).get("python-version") == "3.11" for step in job["steps"])
+def _py311_compile_step() -> str:
+    steps = [
+        step["run"]
+        for step in _ci_jobs()["checks"]["steps"]
+        if step.get("name") == "Byte-compile on Python 3.11"
     ]
-    assert len(jobs) == 1
-    return [step["run"] for step in jobs[0]["steps"] if "run" in step]
+    assert len(steps) == 1
+    return steps[0]
 
 
 def test_ci_byte_compiles_lib_and_bin_on_python_311() -> None:
-    runs = _py311_compile_runs()
-    assert "python -m compileall -q lib bin" in runs
-    assert "python -m py_compile bin/orch bin/skill-probe" in runs
-    assert any("sys.version_info[:2] == (3, 11)" in run for run in runs)
+    script = _py311_compile_step()
+    assert "python3.11 -m compileall -q lib bin" in script
+    assert "python3.11 -m py_compile bin/orch bin/skill-probe" in script
+    assert "sys.version_info[:2] == (3, 11)" in script
 
     steps = _ci_jobs()["test"]["steps"]
     setup_uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
@@ -774,14 +774,14 @@ def test_ci_py311_compile_job_fails_on_a_pep701_fstring(tmp_path: Path, bad: str
         pytest.skip("no Python 3.11 here")
     shims = tmp_path / "shims"
     shims.mkdir()
-    (shims / "python").symlink_to(python)
+    (shims / "python3.11").symlink_to(python)
     tree = tmp_path / "tree"
     for name in ("lib/dashboard_pages/ok.py", "bin/orch", "bin/skill-probe"):
         (tree / name).parent.mkdir(parents=True, exist_ok=True)
         (tree / name).write_text("x = {'k': 1}\nprint(f\"{x['k']}\")\n", encoding="utf-8")
     if bad:
         (tree / bad).write_text("x = {'k': 1}\nprint(f\"{x[\"k\"]}\")\n", encoding="utf-8")
-    script = "set -e\n" + "\n".join(_py311_compile_runs())
+    script = "set -e\n" + _py311_compile_step()
     env = {**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"}
     result = subprocess.run(["bash", "-c", script], cwd=tree, env=env, capture_output=True, text=True)
     assert (result.returncode == 0) == (bad is None), result.stdout + result.stderr

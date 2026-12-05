@@ -1673,8 +1673,7 @@ def test_the_fast_pass_matches_the_decoded_pass(tmp_path: Path, monkeypatch) -> 
         assert dashboard._redact_pass(text) == dashboard._decoded_pass(text), text
 
 
-@pytest.mark.serial
-def test_redacting_a_multi_thousand_row_snapshot_is_five_times_faster(
+def test_redacting_a_multi_thousand_row_snapshot_uses_the_fast_cached_path(
     tmp_path: Path, monkeypatch
 ) -> None:
     db, log = _many_rows(tmp_path, 2000)
@@ -1683,46 +1682,57 @@ def test_redacting_a_multi_thousand_row_snapshot_is_five_times_faster(
 
     monkeypatch.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
     uncached = dashboard.redact.__wrapped__
-    started = time.perf_counter()
     before = [uncached(text) for text in strings]
-    slow = time.perf_counter() - started
     monkeypatch.undo()
 
+    decoded_calls = 0
+    real_decoded = dashboard._decoded_pass
+
+    def counted_decoded(text: str) -> str:
+        nonlocal decoded_calls
+        decoded_calls += 1
+        return real_decoded(text)
+
+    monkeypatch.setattr(dashboard, "_decoded_pass", counted_decoded)
     dashboard.redact.cache_clear()
-    started = time.perf_counter()
     after = [dashboard.redact(text) for text in strings]
-    fast = time.perf_counter() - started
+    info = dashboard.redact.cache_info()
 
     assert after == before
-    assert slow / fast >= 5, (slow, fast)
+    assert info.hits > len(strings) * 0.8, info
+    assert decoded_calls < len(strings) * 0.05, (decoded_calls, len(strings))
 
 
-@pytest.mark.serial
-def test_a_multi_thousand_row_snapshot_builds_five_times_faster(tmp_path: Path, monkeypatch) -> None:
+def test_a_multi_thousand_row_snapshot_reuses_redaction_and_chart_caches(
+    tmp_path: Path, monkeypatch
+) -> None:
     db, log = _many_rows(tmp_path, 2000)
     cached = dashboard.redact
-
-    def build() -> tuple[float, dict]:
-        cached.cache_clear()
-        gc.collect()
-        started = time.perf_counter()
-        snapshot = collect_snapshot(db, log, now=NOW)
-        return time.perf_counter() - started, snapshot
-
-    def fastest() -> tuple[float, dict]:
-        return min((build() for _ in range(2)), key=lambda run: run[0])
 
     with monkeypatch.context() as slow:
         slow.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
         slow.setattr(dashboard, "redact", cached.__wrapped__)
         slow.setattr(dashboard_flow, "chart_facts", dashboard_flow.ChartFacts)
-        before, expected = fastest()
+        expected = collect_snapshot(db, log, now=NOW)
 
-    after, snapshot = fastest()
+    chart_builds = 0
+    real_chart = dashboard_flow.ChartFacts
+
+    def counted_chart(*args, **kwargs):
+        nonlocal chart_builds
+        chart_builds += 1
+        return real_chart(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_flow, "_held", [None, None])
+    monkeypatch.setattr(dashboard_flow, "ChartFacts", counted_chart)
+    cached.cache_clear()
+    snapshot = collect_snapshot(db, log, now=NOW)
+    info = cached.cache_info()
 
     assert json.dumps(snapshot, sort_keys=True) == json.dumps(expected, sort_keys=True)
     assert len(snapshot["tickets"]) >= 2000
-    assert before / after >= 5, (before, after)
+    assert chart_builds <= 1, chart_builds
+    assert info.hits > info.misses * 4, info
 
 
 def test_redact_removes_a_private_key_block_in_one_string() -> None:

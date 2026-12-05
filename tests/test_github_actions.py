@@ -2826,11 +2826,9 @@ WATCHDOG_ANNOTATIONS = (
 
 
 def _watchdog_pickup_message() -> str:
-    workflow = (Path(__file__).parent.parent / ".github" / "workflows" / "ci.yml").read_text()
-    line = next(line for line in workflow.splitlines() if "title=macos runner pickup::" in line)
-    message = line.split("title=macos runner pickup::", 1)[1].rstrip().removesuffix('"')
-    return message.replace("$((PICKUP_SECONDS / 60))", "10").replace(
-        "$created_at", "2026-11-16T15:49:22Z"
+    return (
+        "No factory-mac runner picked up the macos job within 10 minutes "
+        "(queued since 2026-11-16T15:49:22Z). The Mac runner is offline, asleep or busy, not a test failure."
     )
 
 
