@@ -84,9 +84,7 @@ ticket flow visit's `jobs`, is its job_exposure row (lib/exposure.py):
 {model, effort, harness, cli_version, brief_sha256, skill_paths, host,
 factory_revision}, every field "unknown" when none was recorded, plus
 `round`, the review round the job ran in: its detail's round number, else
-its qa_runs round, else "unknown". A QA cloud runner records no exposure,
-so the run log names a qa job by its flow job's `qa.runner` when the
-model is unknown. skill_paths is a list, or
+its qa_runs round, else "unknown". skill_paths is a list, or
 "unknown". A digest is a list of 16-character parts the page joins,
 since a whole one reads as an opaque token and would be redacted; a value
 that is not a digest is one part.
@@ -2506,13 +2504,14 @@ class QaJob(NamedTuple):
 
 
 def _qa_jobs(connection: sqlite3.Connection, tables: set[str]) -> dict[str, QaJob]:
-    """Each job's qa_runs row, the primary arm's newest when it has several."""
     if "qa_runs" not in tables:
         return {}
     return {
         str(row["job_id"]): QaJob(int(row["round"]), _qa_run_facts(row))
         for row in connection.execute(
-            "SELECT * FROM qa_runs WHERE job_id IS NOT NULL ORDER BY arm = 'primary', rowid"
+            "SELECT * FROM (SELECT *, row_number() OVER "
+            "(PARTITION BY job_id ORDER BY arm = 'primary' DESC, rowid DESC) AS pick "
+            "FROM qa_runs WHERE job_id IS NOT NULL) WHERE pick = 1"
         )
     }
 
