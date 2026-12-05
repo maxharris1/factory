@@ -165,6 +165,8 @@ HeadHeld == HoldsHead(IF state = "handed-off-externally" THEN external ELSE stat
 CiFollowsHead ==
   ci' = IF ~HoldsHead(state', paused') THEN "none" ELSE IF HeadHeld THEN ci ELSE "green"
 
+CiFollowsHeadOrPending == CiFollowsHead \/ (flags.startBeforeCi /\ ci' = "pending")
+
 QaCovers == ~qa.gate \/ qa.run \in {"pass", "not-required"}
 
 \* Valid config: brief posted, questions step starts. Invalid config: refused.
@@ -643,7 +645,7 @@ T4PatchDiffers ==
   /\ flags' = [flags EXCEPT !.covered = FALSE]
   /\ counts' = counts
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ CiFollowsHeadOrPending
 
 T4ShipMerge ==
   /\ "T4" \notin Omit
@@ -771,7 +773,7 @@ T4HoldPatchDiffers ==
   /\ flags' = [flags EXCEPT !.covered = FALSE]
   /\ counts' = counts
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ CiFollowsHeadOrPending
 
 T4HoldBaseUpdate ==
   /\ "T4" \notin Omit
@@ -1564,6 +1566,10 @@ StartBeforeCiDecided ==
             ENABLED (RebaseReady /\ ci' = "pending" /\ counts'.gate = counts.gate)
        /\ ENABLED UpdateNonTrivial =>
             ENABLED (UpdateNonTrivial /\ ci' = "pending" /\ counts'.gate = counts.gate)
+       /\ ENABLED T4PatchDiffers =>
+            ENABLED (T4PatchDiffers /\ ci' = "pending" /\ counts' = counts)
+       /\ ENABLED T4HoldPatchDiffers =>
+            ENABLED (T4HoldPatchDiffers /\ ci' = "pending" /\ counts' = counts)
   /\ state = "review" /\ ci = "pending" =>
        /\ ENABLED (CiSettles /\ ci' = "green") /\ ENABLED (CiSettles /\ ci' = "red")
        /\ ENABLED T3Unsat /\ ENABLED T7Blocked
