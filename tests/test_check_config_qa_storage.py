@@ -104,10 +104,22 @@ def test_placeholder_mode_accepts_an_unpaired_path_with_a_warning(
     assert "--factory owner/name=PATH" in out.err
 
 
-def test_qa_enabled_with_a_storage_entry_passes(
+def test_qa_enabled_with_a_storage_entry_and_no_evidence_url_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     orch = write_orch(tmp_path, ENTRY)
+    factory = qa_factory_md(tmp_path)
+
+    status = cli._check_config(["--orch", str(orch), "--factory", f"owner/repo={factory}"])
+
+    assert status == 1
+    assert "owner/repo's qa_storage has no evidence_url" in capsys.readouterr().err
+
+
+def test_qa_enabled_with_a_storage_entry_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orch = write_orch(tmp_path, ENTRY + "      evidence_url: https://dash.example.ts.net\n")
     factory = qa_factory_md(tmp_path)
 
     status = cli._check_config(["--orch", str(orch), "--factory", f"owner/repo={factory}"])

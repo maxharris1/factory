@@ -509,11 +509,15 @@ def qa_storage_findings(
         project = next(
             (item for item in config.projects if item.repo.lower() == repo.lower()), None
         )
-        if project is not None and project.qa_storage is not None:
+        storage = project.qa_storage if project is not None else None
+        if storage is not None and storage.evidence_url is not None:
             return []
         message = (
             f"qa.enabled is true but {repo} has no qa_storage entry "
             "(set it under its project in orch.local.yml)"
+            if storage is None
+            else f"qa.enabled is true but {repo}'s qa_storage has no evidence_url, "
+            "so reviews cannot link its QA evidence (set it in orch.local.yml)"
         )
     if allow_placeholders:
         return [Finding("warning", f"accepted: {message}; qa_storage is host-local")]

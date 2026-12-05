@@ -1089,7 +1089,7 @@ class QaCoordinator:
         )
 
     def review_evidence(
-        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str, origin: str | None
     ) -> dict[str, str | None] | None:
         columns = "SELECT run_id, head, result, reason, comment_id, evidence_dir, bucket_deleted_at FROM qa_runs"
         row = connection.execute(
@@ -1116,14 +1116,14 @@ class QaCoordinator:
         report_url = (report and report.url) or (
             f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}#issuecomment-{report_id}"
         )
-        evidence_url = None if report is None else _report_links(report)[1]
-        retained = evidence_status(source["evidence_dir"], source["bucket_deleted_at"]) == "present"
+        kept = origin is not None and evidence_status(source["evidence_dir"], source["bucket_deleted_at"]) == "present"
         return {
             "report_id": report_id,
             "result": row["result"] or source["result"],
             "report_url": report_url,
-            "evidence_url": evidence_url,
-            "evidence_run": source["run_id"] if evidence_url is None and retained else None,
+            "evidence_url": (report and _report_links(report)[1]) or (
+                f"{origin}/qa/runs/{source['run_id']}" if kept else None
+            ),
             "tested_head": source["head"],
         }
 

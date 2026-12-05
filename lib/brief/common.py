@@ -183,6 +183,15 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "local_gate": _local_gate(detail.get("local_gate"), context) if no_ci_base is not None else None,
         "local_gate_head": gate_head if isinstance(gate_head, str) and _HEAD.fullmatch(gate_head) else None,
         "verify": verify,
+        "verify_skills": {
+            f".claude/skills/{skill}/SKILL.md"
+            for skill in (
+                verify,
+                context and context.config.verify,
+                context and context.config.qa and context.config.qa.verify,
+            )
+            if skill
+        },
         "verify_unavailable": (
             context is not None
             and context.config.verify_unavailable
@@ -428,9 +437,7 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         )
         + "Past it, `orch job run` stops you and the job fails `wall-clock`.",
     ]
-    skills = [
-        item for item in facts["skills"] if kind != "review" or item != f".claude/skills/{facts['verify']}/SKILL.md"
-    ]
+    skills = [item for item in facts["skills"] if kind != "review" or item not in facts["verify_skills"]]
     if skills:
         lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in skills))
     if remote_device is None:

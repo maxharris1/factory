@@ -739,7 +739,10 @@ class DetailMixin:
             "ci": asdict(ci) if ci is not None else None,
         }
         if request.action == "review" and ticket.factory.qa is not None and request.head:
-            qa = self.qa.review_evidence(connection, ticket, request.head)
+            project = self.wake_routes.get(ticket.repo.lower())
+            storage = project.qa_storage if project is not None else None
+            origin = storage.evidence_url if storage is not None else None
+            qa = self.qa.review_evidence(connection, ticket, request.head, origin)
             if qa is not None:
                 detail["evidence"]["qa"] = qa
         return replace(

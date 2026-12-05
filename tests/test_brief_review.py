@@ -205,7 +205,6 @@ QA_REPORT = {
     "result": "PASS",
     "report_url": "https://github.com/owner/repo/pull/42#issuecomment-7431000001",
     "evidence_url": "https://example.test/run/1",
-    "evidence_run": None,
 }
 QA_MODE_CASES = {"full": "review", "fix-check": "review-user-impact-round-2", "update-check": "review-update"}
 LANE_LINES = (

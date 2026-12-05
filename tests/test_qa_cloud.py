@@ -22,7 +22,7 @@ from lib.commands import qa as qa_command
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
-from lib.orch_yml import QaStorage, load_orch_yml
+from lib.orch_yml import Project, QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     Decision, LaneRow, QaWorker, Stale, audited, decide, newest, plan_slices, qa_id, render_comment, s_id, save_name,
@@ -418,7 +418,9 @@ class Lab:
     ):
         qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=5)
         qa = replace(qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name))
-        self.run = Harness(tmp_path, qa)
+        self.root = (tmp_path / "evidence").resolve()
+        self.evidence = evidence(self.root)
+        self.run = Harness(tmp_path, qa, projects=(Project(REPO, qa_storage=self.evidence[REPO.lower()]),))
         self.backend = _backend()
         self.fakes: dict[str, RunnerDouble] = {
             name: _runner_double(name, tmp_path) for name in ("claude-cloud", "cursor-cloud")
@@ -433,8 +435,6 @@ class Lab:
         self.current_head = HEAD_A
         self.posted: dict[str, tuple[int, str]] = {}
         self.storage = LabStorage(self)
-        self.root = (tmp_path / "evidence").resolve()
-        self.evidence = evidence(self.root)
         self.logs: list[str] = []
         self.cap = cap
         self.shares_usage_with = shares_usage_with or {}
@@ -1719,8 +1719,15 @@ def test_a_lanes_table_capped_at_lane_three_is_widened_and_keeps_its_rows(tmp_pa
     ]
 
 
+EVIDENCE_ORIGIN = "https://dash.test"
+
+
 def evidence(root: Path, **gib: int) -> dict[str, QaStorage]:
-    return {REPO.lower(): QaStorage("factory-qa", "us-east-1", None, "QA_KEY", "QA_SECRET", root, **gib)}
+    return {
+        REPO.lower(): QaStorage(
+            "factory-qa", "us-east-1", None, "QA_KEY", "QA_SECRET", root, **gib, evidence_url=EVIDENCE_ORIGIN
+        )
+    }
 
 
 def test_worker_recycles_each_tick(tmp_path: Path) -> None:

@@ -338,7 +338,6 @@ CASES: dict[str, tuple[str, str, int, str | None, dict[str, object]]] = {
         "result": "PASS",
         "report_url": "https://github.com/owner/repo/pull/42#issuecomment-7431000001",
         "evidence_url": "https://example.test/run/1",
-        "evidence_run": None,
         "tested_head": HEAD,
     }}}),
     "review-round-3": ("review", "codex", 1, HEAD, {"round": "3/3"}),

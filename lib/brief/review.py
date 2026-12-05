@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from lib.brief.common import (
@@ -12,7 +11,6 @@ from lib.factory_md import padded_estimate, padding_text
 from lib.followups import followup_start, followups_active
 
 MAX_LISTED_COMMITS = 50
-_RUN = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _CI_WHILE_RUNNING = (
     "CI may still be running on that head. Read its result if it has finished. "
     "Do not wait for it, and do not block or REVISE on its status alone. The poller ships only on green CI."
@@ -148,14 +146,8 @@ def _qa_evidence_section(qa: dict[str, object], head: str | None) -> str | None:
 def _qa_evidence_link(qa: dict[str, object]) -> str:
     if link := _url(qa.get("evidence_url")):
         return link
-    run = qa.get("evidence_run")
-    if isinstance(run, str) and _RUN.fullmatch(run):
-        return (
-            f"the report has no `Evidence:` line. QA run `{run}` kept its screenshots and logs, "
-            f"on the factory dashboard at `/qa/runs/{run}`"
-        )
     if qa.get("evidence_url") is None:
-        return "the report names no evidence link, and the factory kept none for its run"
+        return "the report names no evidence link, and the factory serves none for its run"
     return "see the report's `Evidence:` line"
 
 
