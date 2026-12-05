@@ -481,8 +481,8 @@ def _shared_job_dir(root: str, directory: Path) -> int:
         if info.st_uid != euid or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750:
             raise OSError("replay bot directory must be owned by this user with mode 0750")
         gid = info.st_gid
-        if not all(_reader_may(parent, gid, 0o1) for parent in path[:-1]) or not _reader_may(path[-1], gid, 0o5):
-            raise OSError("replay root must be readable and searchable, and its parents searchable, "
+        if not all(_reader_may(component, gid, 0o5) for component in path):
+            raise OSError("replay root and each of its parents must be readable and searchable "
                           "by the bot directory's group or others")
         try:
             os.mkdir(directory.name, 0o750, dir_fd=fds[-1])

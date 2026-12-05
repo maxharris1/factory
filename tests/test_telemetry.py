@@ -3823,7 +3823,7 @@ SERVER_PATH = ROOT / "deploy" / "factory-dashboard-http.py"
 @pytest.fixture
 def replay_base():
     base = Path(tempfile.mkdtemp(prefix="replay-", dir="/tmp")).resolve()
-    base.chmod(0o711)
+    base.chmod(0o755)
     yield base
     shutil.rmtree(base)
 
@@ -4046,6 +4046,8 @@ FAIL_CLOSED = {
     "root 0711": lambda tmp, root, mp: root.chmod(0o711),
     "root 0705 in the bot dir's group": lambda tmp, root, mp: root.chmod(0o705),
     "root under a private parent": lambda tmp, root, mp: {"root": _root_under_private_parent(tmp)},
+    "parent 0711": lambda tmp, root, mp: root.parent.chmod(0o711),
+    "parent 0715 in the bot dir's group": lambda tmp, root, mp: root.parent.chmod(0o715),
     "root is home": lambda tmp, root, mp: {"environ": {"HOME": str(root)}},
     "root above home": lambda tmp, root, mp: {"environ": {"HOME": str(root / BOT / "home")}},
     "missing bot dir": lambda tmp, root, mp: (root / BOT).rmdir(),
@@ -4108,6 +4110,30 @@ def test_replay_root_publishes_when_the_reader_can_open_the_root(tmp_path: Path,
     root.chmod(mode)
     row, log = _run_with_root(tmp_path, root, messages=1)
     assert row["replay_dir"] == str(root / BOT / JOB), log
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o711, 0o715, 0o751, 0o705], ids=oct)
+def test_replay_root_publishes_only_when_the_dashboard_reader_can_open_every_parent(
+    tmp_path: Path, replay_base: Path, mode: int,
+) -> None:
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http_parents", SERVER_PATH)
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    root = _shared_root(replay_base)
+    assert replay_base.stat().st_gid == (root / BOT).stat().st_gid
+    replay_base.chmod(mode)
+    row, log = _run_with_root(tmp_path, root, messages=1)
+    replay_base.chmod((mode & 0o070) << 3)
+    try:
+        os.close(server.open_replay_root(root))
+        opened = True
+    except server.ConfigError:
+        opened = False
+    finally:
+        replay_base.chmod(0o755)
+    assert (row["replay_dir"] is not None) == opened, (oct(mode), log)
+    assert row["events"] == 1 and "message 0" in (tmp_path / "state" / "events.jsonl").read_text()
 
 
 def test_replay_root_same_job_rerun_restarts_sequence_and_drops_backup(tmp_path: Path, replay_base: Path) -> None:
