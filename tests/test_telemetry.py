@@ -4354,6 +4354,8 @@ def test_a_session_never_writes_over_a_row_another_parent_owns(tmp_path: Path, o
     session._write = lambda *args, **kwargs: writes.append(kwargs) or write(*args, **kwargs)
     session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
     assert len(writes) == 1 and armed == []
+    session.consume(io.BytesIO(_stream(_use("agent", "Agent", {"description": "Find it", "subagent_type": "Explore", "prompt": "p"}))))
+    assert len(writes) == 1 and len(armed) == 1
     assert write(0, finished=True) == "refused"
     session.finish(0)
     assert _row(db, "run-1") == seeded

@@ -3585,6 +3585,9 @@ class Session:
                     ).fetchone()
                     if stored is not None and stored[0] != self.parent_job_id:
                         self._warn("parent", f"telemetry: run {self.job_id} belongs to {stored[0] or 'a worker'}, not written")
+                        if event:
+                            with self._lock:
+                                self._last_event_publish_at = self.monotonic()
                         return "refused"
                     explicit = None if stored is None else stored[1]
                     published = last_seen(connection, self.job_id)
