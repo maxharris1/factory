@@ -120,8 +120,9 @@ the scrubber is blind and every tool name and live run text is stored as
 `[redacted-env]`. Assistant text and tool output are never stored in the table. In full
 telemetry mode, a private, normalized stream.jsonl beside events.jsonl
 stores replay events (assistant, tool_start, tool_end, plan, subagent,
-error, steer), with a sequence and timestamp. Text previews are scrubbed before
-being clipped to 4096 UTF-8 bytes. Prompts, raw tool arguments and the
+error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
+being clipped to 4096 UTF-8 bytes. A browser event's URL keeps only its
+scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
 20 MiB per generation with one backup; only its directory is stored in the
 table. The dashboard (lib/dashboard_telemetry.py) shows only summaries
@@ -164,6 +165,7 @@ import stat
 import sys
 import threading
 import time
+import urllib.parse
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
@@ -263,6 +265,7 @@ COLUMNS = (
     *STREAM_COLUMNS,
     "parent_job_id",
     "explicit_usage",
+    "has_browser",
 )
 LIVE_RUN_COLUMNS = ("plan", "current_task", "last_finished", "subagents")
 ADDED_COLUMNS = {
@@ -276,6 +279,7 @@ ADDED_COLUMNS = {
     **dict.fromkeys(STREAM_COLUMNS, "TEXT"),
     "parent_job_id": "TEXT",
     "explicit_usage": "TEXT",
+    "has_browser": "INTEGER",
 }
 
 DDL = f"""
@@ -318,7 +322,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     attention TEXT,
     replay_dir TEXT,
     parent_job_id TEXT,
-    explicit_usage TEXT
+    explicit_usage TEXT,
+    has_browser INTEGER
 )
 """
 INDEX = f"CREATE INDEX IF NOT EXISTS {TABLE}_updated ON {TABLE} (updated_at)"
@@ -720,6 +725,33 @@ class Scrubber:
 
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_WEB_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+
+
+def scrub_url(scrub: Scrubber, url: str) -> str:
+    """The host and the path are scrubbed apart: `redact` would hide a whole URL."""
+    if scrub.blind:
+        return HIDDEN
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return HIDDEN
+    scheme = parts.scheme.lower()
+    if scheme in _WEB_SCHEMES:
+        host = parts.hostname or ""
+        host = f"[{host}]" if ":" in host else host
+        place = scrub(host, TASK_TEXT_LIMIT) + ("" if port is None else f":{port}")
+        text = f"{scheme}://{place}" + (scrub(parts.path, TASK_TEXT_LIMIT) if parts.path else "")
+    elif scheme == "about":
+        text = f"about:{scrub(parts.path, TASK_TEXT_LIMIT)}"
+    elif scheme:
+        text = f"{scheme}:"
+    else:
+        return HIDDEN
+    return _clip(text, TASK_TEXT_LIMIT)
 
 
 def worker_environ(line: bytes) -> dict[str, str] | None:
@@ -3404,6 +3436,7 @@ class Session:
         self._limit_recorded = False
         self._signout = False
         self._signout_recorded = False
+        self._has_browser = False
 
     # Runs on the reader thread until the command's stdout closes.
     def consume(self, stream: IO[bytes]) -> None:
@@ -3577,6 +3610,7 @@ class Session:
             str(self.replay.log.path.parent.absolute())
             if self.replay is not None and self.replay.log.available else None
         )
+        data["has_browser"] = 1 if self._has_browser else None
         lost = self._slot_hours_lost
         if lost is not None:
             cli_reason = f"wall-clock ({lost:.2f} slot-hours lost)"
@@ -3800,6 +3834,24 @@ class Session:
             now,
         )
         self._signout_recorded = True
+
+    def record_browser_frame(self, frame_id: object, url: str, action: object, key_moment: bool) -> None:
+        """`has_browser` is on the row from the next flush on."""
+        try:
+            with self._lock:
+                if self._finished:
+                    return
+                first = not self._has_browser
+                self._has_browser = True
+                if self.replay is not None:
+                    self.replay.emit(
+                        self.clock(), "browser", frame_id=self.scrub(frame_id), url=scrub_url(self.scrub, url),
+                        action=self.scrub(action), key_moment=bool(key_moment),
+                    )
+            if first:
+                self._coalesce_live_flush()
+        except Exception as exc:
+            self._warn("browser", f"telemetry: browser frame skipped ({type(exc).__name__})")
 
     def add_usage(self, readings: list[Reading], account: str | None = None, own_login: bool = False) -> None:
         """Keep each window's newest reading per account; the next flush stores them (#151)."""
