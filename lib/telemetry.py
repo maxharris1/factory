@@ -457,6 +457,7 @@ class ReplayTarget(NamedTuple):
 
 
 _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
+HARNESS_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 
 def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
@@ -2651,6 +2652,7 @@ class Summary:
         self._totals = False
         self._last_total_by_thread: dict[str, dict] = {}
         self.thread_id: str | None = None
+        self.harness_session_id: str | None = None
         self.model: str | None = None
         self.paused = False
 
@@ -2784,6 +2786,10 @@ class Summary:
 
     # -- Claude Code: --output-format stream-json --
 
+    def _harness_session(self, value: object) -> None:
+        if isinstance(value, str) and HARNESS_SESSION_ID.fullmatch(value):
+            self.harness_session_id = value
+
     def _claude(self, kind: str, event: dict, now: float) -> None:
         message = event.get("message")
         if self.replay is not None and kind in ("user", "result"):
@@ -2795,6 +2801,8 @@ class Summary:
             subtype = event.get("subtype")
             if subtype == "init" and self.model is None:
                 self.model = exposure.reported_model(event.get("model"))
+            if subtype == "init" and self.harness == "cursor":
+                self._harness_session(event.get("session_id"))
             if self.live is not None and isinstance(subtype, str) and subtype in _TASK_EVENTS:
                 self.live.task_event(subtype, event, now)
             return
@@ -3040,6 +3048,7 @@ class Summary:
         if kind == "init":
             if self.model is None:
                 self.model = exposure.reported_model(payload.get("model"))
+            self._harness_session(event.get("conversation_id"))
         elif kind == "step_update":
             self._agy_step(payload, now)
         elif kind == "result":
@@ -3571,6 +3580,11 @@ class Session:
             changed = self.summary.set_paused(paused)
         if changed:
             self._coalesce_live_flush()
+
+    @property
+    def harness_session_id(self) -> str | None:
+        with self._lock:
+            return self.summary.harness_session_id
 
     def record_steer(self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False) -> None:
         """Add one steer record to the replay log; the table row is unchanged."""
