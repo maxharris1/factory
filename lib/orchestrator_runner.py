@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -10,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import IO
 
 from lib import orchestrator_pull, telemetry
 from lib.job_run import OUTPUT_GRACE_SECONDS
@@ -88,32 +90,34 @@ def _deliver(
         session = _start_session(db, harness, wake, env, log)
         argv = list(harness) if session is None else session.flags.argv
         stdout = None if session is None else subprocess.PIPE
+        lease = _Lease(db, wake, lease_seconds)
         try:
             child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout, env=env, start_new_session=True)
         except OSError as exc:
-            _end_session(session, None, 127, log)
+            _end_session(session, None, lease, 127, log)
             orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
             raise RunnerError(f"cannot start harness {harness[0]}: {exc}; released {wake.job_id}") from exc
-        reader = None
-        if session is not None:
-            reader = threading.Thread(
-                target=session.consume, args=(child.stdout,), name="orch-wake-output", daemon=True
-            )
-            reader.start()
+        try:
+            reader = _start_reader(session, child, log)
+        except RuntimeError as exc:
+            _kill_harness_session(child)
+            _end_session(session, None, lease, 128 + signal.SIGTERM, log)
+            orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
+            raise RunnerError(f"cannot read harness output: {exc}; released {wake.job_id}") from exc
         _flush(session, log)
         try:
             child.stdin.write(PROMPT.encode("utf-8"))
             child.stdin.close()
         except BrokenPipeError:
             pass
-        code = _await(db, child, wake, lease_seconds=lease_seconds, stop=stop, session=session, log=log)
+        code = _await(child, lease, stop=stop, session=session, log=log)
         if code is None:
             _kill_harness_session(child)
-            _end_session(session, reader, 128 + signal.SIGTERM, log)
+            _end_session(session, reader, lease, 128 + signal.SIGTERM, log)
             orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
             log(f"{wake.job_id}: stopped, harness ended and wake released")
             return
-        _end_session(session, reader, code if code >= 0 else 128 - code, log)
+        _end_session(session, reader, lease, code if code >= 0 else 128 - code, log)
         if code == 0:
             settled = orchestrator_pull.finish_wake(db, wake.job_id, lease_token=token, result="runner exited 0")
             outcome = "done" if settled else "finished by harness"
@@ -125,30 +129,62 @@ def _deliver(
         Path(wake_file).unlink(missing_ok=True)
 
 
+class _Lease:
+    def __init__(self, db: Path, wake: ClaimedWake, lease_seconds: float) -> None:
+        self.db = db
+        self.wake = wake
+        self.lease_seconds = lease_seconds
+        self.interval = lease_seconds / 3
+        self.next_beat = time.monotonic() + self.interval
+        self.held = True
+
+    def renew(self) -> bool:
+        if time.monotonic() < self.next_beat:
+            return False
+        if self.held:
+            self.held = orchestrator_pull.heartbeat_wake(
+                self.db, self.wake.job_id, lease_token=self.wake.lease_token, lease_seconds=self.lease_seconds
+            )
+        self.next_beat += self.interval
+        return True
+
+
 def _await(
-    db: Path,
     child: subprocess.Popen[bytes],
-    wake: ClaimedWake,
+    lease: _Lease,
     *,
-    lease_seconds: float,
     stop: Stop,
     session: telemetry.Session | None,
     log: Callable[[str], None],
 ) -> int | None:
-    interval = lease_seconds / 3
-    next_beat = time.monotonic() + interval
-    beating = True
     while (code := child.poll()) is None:
         if stop.wait(CHILD_POLL_SECONDS):
             return None
-        if time.monotonic() >= next_beat:
-            if beating:
-                beating = orchestrator_pull.heartbeat_wake(
-                    db, wake.job_id, lease_token=wake.lease_token, lease_seconds=lease_seconds
-                )
+        if lease.renew():
             _flush(session, log)
-            next_beat += interval
     return code
+
+
+def _start_reader(
+    session: telemetry.Session | None, child: subprocess.Popen[bytes], log: Callable[[str], None]
+) -> threading.Thread | None:
+    if session is None:
+        return None
+    reader = threading.Thread(
+        target=_read, args=(session, child.stdout, log), name="orch-wake-output", daemon=True
+    )
+    reader.start()
+    return reader
+
+
+def _read(session: telemetry.Session, stream: IO[bytes], log: Callable[[str], None]) -> None:
+    try:
+        session.consume(stream)
+    except Exception as exc:
+        log(f"telemetry: output reader failed ({type(exc).__name__}), discarding the rest")
+        with contextlib.suppress(OSError, ValueError):
+            while stream.read(1 << 16):
+                pass
 
 
 def _start_session(
@@ -182,13 +218,20 @@ def _flush(session: telemetry.Session | None, log: Callable[[str], None]) -> Non
 
 
 def _end_session(
-    session: telemetry.Session | None, reader: threading.Thread | None, code: int, log: Callable[[str], None]
+    session: telemetry.Session | None,
+    reader: threading.Thread | None,
+    lease: _Lease,
+    code: int,
+    log: Callable[[str], None],
 ) -> None:
     if session is None:
         return
+    if reader is not None:
+        deadline = time.monotonic() + OUTPUT_GRACE_SECONDS
+        while reader.is_alive() and (left := deadline - time.monotonic()) > 0:
+            reader.join(min(left, CHILD_POLL_SECONDS))
+            lease.renew()
     try:
-        if reader is not None:
-            reader.join(OUTPUT_GRACE_SECONDS)
         session.finish(code)
     except Exception as exc:
         log(f"telemetry: finish skipped ({type(exc).__name__})")

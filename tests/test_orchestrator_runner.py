@@ -6,6 +6,7 @@ import json
 import shlex
 import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -399,11 +400,68 @@ def test_wake_session_flushes_after_failed_heartbeat(tmp_path, telemetry_env):
         beats.append(args)
         return False
     telemetry_env.setattr(orchestrator_pull, "heartbeat_wake", refused)
+    flushes = []
+    flush = telemetry.Session.flush
+    def counted(self):
+        flushes.append(time.monotonic())
+        flush(self)
+    telemetry_env.setattr(telemetry.Session, "flush", counted)
     command, record = stub_config(tmp_path, quiet=4.0)
     deliver(db, command, lease_seconds=5)
     first, last = json.loads(record.read_text(encoding="utf-8"))["seen"]["updated_at"]
     assert len(beats) == 1
+    assert len(flushes) >= 3, "no cadence flush after the failed heartbeat"
     assert first is not None and last - first > 5 / 3
+
+
+def test_lease_outlives_output_drain(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    holder = "import subprocess, sys; sys.stdin.read(); subprocess.Popen(['sleep', '6'], stderr=subprocess.DEVNULL)"
+    lines = deliver(db, [sys.executable, "-c", holder], lease_seconds=5)
+    assert inbox_row(db)["pull_state"] == "done"
+    assert claim_next(db, claimer="next") is None
+    assert any(line.endswith("harness exited 0, done") for line in lines)
+
+
+def test_reader_start_failure_ends_harness_and_releases(tmp_path, telemetry_env):
+    db, job = paid_wake(tmp_path)
+    children = []
+    popen = subprocess.Popen
+    def tracked(*args, **kwargs):
+        children.append(popen(*args, **kwargs))
+        return children[-1]
+    def refused(self):
+        raise RuntimeError("can't start new thread")
+    telemetry_env.setattr(orchestrator_runner.subprocess, "Popen", tracked)
+    telemetry_env.setattr(threading.Thread, "start", refused)
+    command, record = stub_config(tmp_path, before=[INIT], after=[RESULT])
+    try:
+        with pytest.raises(RunnerError):
+            deliver(db, command)
+        [child] = children
+        assert child.poll() is not None
+        assert inbox_row(db)["pull_state"] == "queued"
+        [row] = telemetry_rows(db)
+        assert row["finished_at"] is not None
+        assert list(Path(tempfile.gettempdir()).glob(f"orch-wake-{job.id}-*")) == []
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def test_reader_failure_keeps_draining_harness_output(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    def broken(self, stream):
+        raise RuntimeError("consume broke")
+    telemetry_env.setattr(telemetry.Session, "consume", broken)
+    command, record = stub_config(tmp_path, big=True, after=[RESULT], timeout=5)
+    deliver(db, command)
+    assert record.exists()
+    assert inbox_row(db)["pull_state"] == "done"
+    [row] = telemetry_rows(db)
+    assert row["exit_code"] == 0
 
 
 def test_stopping_the_runner_records_stop_row(tmp_path, telemetry_env):
