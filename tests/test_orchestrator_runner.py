@@ -423,6 +423,27 @@ def test_lease_outlives_output_drain(tmp_path, telemetry_env):
     assert any(line.endswith("harness exited 0, done") for line in lines)
 
 
+@pytest.mark.parametrize("held", [True, False])
+def test_output_drain_flushes_on_lease_cadence(tmp_path, telemetry_env, held):
+    db, _ = paid_wake(tmp_path)
+    telemetry_env.setenv("ORCH_TELEMETRY", "counters")
+    events = []
+    heartbeat = orchestrator_pull.heartbeat_wake
+    def beat(*args, **kwargs):
+        events.append("beat")
+        return heartbeat(*args, **kwargs) if held else False
+    telemetry_env.setattr(orchestrator_pull, "heartbeat_wake", beat)
+    flush = telemetry.Session.flush
+    def counted(self):
+        events.append("flush")
+        flush(self)
+    telemetry_env.setattr(telemetry.Session, "flush", counted)
+    holder = "import subprocess, sys; sys.stdin.read(); subprocess.Popen(['sleep', '6'], stderr=subprocess.DEVNULL)"
+    deliver(db, [sys.executable, "-c", holder], lease_seconds=5)
+    assert events[0] == "flush"
+    assert events.count("flush") >= 4, f"drain skipped cadence flushes: {events}"
+
+
 def test_reader_start_failure_ends_harness_and_releases(tmp_path, telemetry_env):
     db, job = paid_wake(tmp_path)
     children = []

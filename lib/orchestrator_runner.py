@@ -160,9 +160,13 @@ def _await(
     while (code := child.poll()) is None:
         if stop.wait(CHILD_POLL_SECONDS):
             return None
-        if lease.renew():
-            _flush(session, log)
+        _tick(lease, session, log)
     return code
+
+
+def _tick(lease: _Lease, session: telemetry.Session | None, log: Callable[[str], None]) -> None:
+    if lease.renew():
+        _flush(session, log)
 
 
 def _start_reader(
@@ -230,7 +234,7 @@ def _end_session(
         deadline = time.monotonic() + OUTPUT_GRACE_SECONDS
         while reader.is_alive() and (left := deadline - time.monotonic()) > 0:
             reader.join(min(left, CHILD_POLL_SECONDS))
-            lease.renew()
+            _tick(lease, session, log)
     try:
         session.finish(code)
     except Exception as exc:
