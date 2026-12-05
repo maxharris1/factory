@@ -459,17 +459,16 @@ class ReplayTarget(NamedTuple):
 _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 
 
-def _replay_root_shape_refusal(root: str) -> str | None:
+def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
     if not root.startswith("/") or "\\" in root or "\0" in root:
         return "replay root is not an absolute path"
     if any(part in ("", ".", "..") for part in root[1:].split("/")):
         return "replay root is not a normalized path"
-    return None
-
-
-def replay_root_refusal(root: str, home: Path, private: Path) -> str | None:
-    if refused := _replay_root_shape_refusal(root):
-        return refused
+    try:
+        home = Path(environ.get("HOME") or pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+        private = Path(private_dir).resolve()
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return "replay root cannot be checked against the home directory"
     path = Path(root)
     if path == home or path in home.parents:
         return "replay root is $HOME or above it"
@@ -478,28 +477,14 @@ def replay_root_refusal(root: str, home: Path, private: Path) -> str | None:
     return None
 
 
-def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
-    if refused := _replay_root_shape_refusal(root):
-        return refused
-    try:
-        home = Path(environ.get("HOME") or pwd.getpwuid(os.geteuid()).pw_dir).resolve()
-        private = Path(private_dir).resolve()
-    except (OSError, RuntimeError, ValueError, KeyError):
-        return "replay root cannot be checked against the home directory"
-    return replay_root_refusal(root, home, private)
-
-
-def shared_replay_target(job_id: str, bot: str, root: str, refused: str | None) -> ReplayTarget:
-    if refused is None and not all(_REPLAY_NAME.fullmatch(name) for name in (bot, job_id)):
-        refused = "replay root needs a plain bot and job id"
-    return ReplayTarget(Path(root, bot, job_id), root, refused)
-
-
 def replay_target(job_id: str, bot: str, private_dir: Path, environ: Mapping[str, str]) -> ReplayTarget:
     root = environ.get(REPLAY_ROOT_ENV, "")
     if not root:
         return ReplayTarget(Path(private_dir))
-    return shared_replay_target(job_id, bot, root, _replay_root_refusal(root, private_dir, environ))
+    refused = _replay_root_refusal(root, private_dir, environ)
+    if refused is None and not all(_REPLAY_NAME.fullmatch(name) for name in (bot, job_id)):
+        refused = "replay root needs a plain bot and job id"
+    return ReplayTarget(Path(root, bot, job_id), root, refused)
 
 
 def _reader_may(info: os.stat_result, gid: int, bits: int) -> bool:
