@@ -253,17 +253,20 @@ class FrameStore:
                 return None
             else:
                 seq = self._seq + 1
-                fd = os.open(self.frames / f"{seq:06d}.jpg",
-                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                self._evict(self.cap - len(data))
+                path = self.frames / f"{seq:06d}.jpg"
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
                 try:
                     _write_all(fd, data)
                     _publish_fd(fd, self._gid)
+                except OSError:
+                    path.unlink(missing_ok=True)
+                    raise
                 finally:
                     os.close(fd)
                 self._seq, self._last_sha = seq, sha
                 self._ring.append(FrameEntry(seq, len(data), key_moment))
                 self._total += len(data)
-                self._evict()
             record = {
                 "frame_id": f"{seq:06d}", "ts": ts, "url": scrub_url(self.scrub, url),
                 "title": self.scrub(title, TASK_TEXT_LIMIT), "action": action, "key_moment": bool(key_moment),
@@ -277,12 +280,12 @@ class FrameStore:
     def _key_bytes(self) -> int:
         return sum(entry.size for entry in self._ring if entry.key_moment)
 
-    def _evict(self) -> None:
-        while self._total > self.cap:
+    def _evict(self, room: int) -> None:
+        while self._total > room:
             victim = next((entry for entry in self._ring if not entry.key_moment), self._ring[0])
+            os.unlink(self.frames / f"{victim.seq:06d}.jpg")
             self._ring.remove(victim)
             self._total -= victim.size
-            os.unlink(self.frames / f"{victim.seq:06d}.jpg")
 
     def close(self) -> None:
         if self._fd >= 0:

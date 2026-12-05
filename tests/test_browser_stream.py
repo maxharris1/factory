@@ -477,6 +477,44 @@ def test_frames_dir_gone_mid_run_turns_store_off_once(tmp_path):
     assert len(log) == 1
 
 
+def _failing_frame_write(monkeypatch, failing: bytes, stage: str) -> None:
+    import lib.browser_stream as browser_stream
+    write_all, publish = browser_stream._write_all, browser_stream._publish_fd
+    pending: list[int] = []
+
+    def write(fd: int, data: bytes) -> None:
+        if data != failing:
+            return write_all(fd, data)
+        if stage == "write":
+            os.write(fd, data[:5])
+            raise OSError(28, "No space left on device")
+        write_all(fd, data)
+        pending.append(fd)
+
+    def publish_fd(fd: int, gid: int, truncate: bool = False) -> None:
+        if fd in pending:
+            raise OSError(1, "Operation not permitted")
+        publish(fd, gid, truncate=truncate)
+
+    monkeypatch.setattr(browser_stream, "_write_all", write)
+    monkeypatch.setattr(browser_stream, "_publish_fd", publish_fd)
+
+
+@pytest.mark.parametrize("stage", ["write", "publish"])
+def test_failed_frame_write_leaves_frames_under_cap(tmp_path, monkeypatch, stage):
+    directory = tmp_path / "job"
+    log: list[str] = []
+    store = _store(telemetry.ReplayTarget(directory), log, cap=10)
+    assert _add(store, b"a" * 8) == "000001"
+    _failing_frame_write(monkeypatch, b"b" * 8, stage)
+    assert _add(store, b"b" * 8) is None
+    assert store.available is False
+    assert len(log) == 1 and log[0].startswith("browser: frame store off (")
+    frames = directory / "browser" / "frames"
+    assert sum(path.stat().st_size for path in frames.iterdir()) <= 10
+    assert "000002.jpg" not in _frames(directory)
+
+
 def test_refused_target_logs_once(tmp_path):
     log: list[str] = []
     store = _store(telemetry.ReplayTarget(tmp_path / "job", "/srv/replay", "replay root is $HOME or above it"), log)
