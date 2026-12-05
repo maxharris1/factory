@@ -16,21 +16,28 @@ from pathlib import Path
 import pytest
 
 from lib import feeder, telemetry
+from lib.max_actions import WHYS
 from lib.dispatch import ci_board
+from lib.dispatch.questions import extract_open_questions
 from lib.dispatch.types import CIResult, RunJob, TrackedTicket
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
 from lib.github_actions import _check_row
+from lib.handoff import HandoffError, parse_comment
+from lib.orchestrate import ClassifiedQuestion, TicketFlow
 from lib.dashboard import (
     CAPS,
     INBOX,
     LIST_CAPS,
     SNAPSHOT_FILES,
+    SUBSTANCE,
+    _clean,
     collect_snapshot,
     snapshot_text,
     wait_key,
     write_snapshot_pages,
 )
 from tests.test_dashboard import NOW, _fail_replacing, add_job, add_ticket, seeded
+from tests import test_ask_parse as ask_parse
 from tests.test_ci_board import check
 from tests.test_dashboard_ci import add_ci
 from tests.test_dashboard_direct import direct, state
@@ -103,7 +110,7 @@ def test_a_packet_carries_the_ref_fields_tracker_why_and_wait_key(tmp_path: Path
     assert set(inbox) == {"schema", "generated_at_epoch", "tickets"}
     assert inbox["schema"] == 1
     assert inbox["generated_at_epoch"] == NOW
-    assert {key: {name: value for name, value in packet.items() if name != "history"}
+    assert {key: {name: value for name, value in packet.items() if name not in ("history", "substance")}
             for key, packet in inbox["tickets"].items()} == {
         "aut0-code/aut0#AUT-7": {
             "wait_key": "stuck|stuck||job-timeout",
@@ -410,3 +417,392 @@ def test_every_packet_string_is_within_its_cap(tmp_path: Path) -> None:
         assert history["ci"] is None or len(history["ci"]["check"]) <= CAPS["check"]
         assert all(len(part) <= CAPS["evidence"] for part in (history["qa"] or {}).get("evidence") or []
                    if part != "/qa/runs/")
+
+
+PLAN = """<!-- orch:v1 kind=plan from=claude-bot role=builder -->
+Estimate: 900
+
+## Proposed split
+
+### Inbox packet file
+- ac-1: inbox.json is written.
+Estimate: 300
+
+### Inbox substance
+- ac-1: each packet carries its substance.
+Estimate: 400
+Depends on: part 1
+"""
+OVER_SIZE = json.dumps({
+    "detail": "plan-over-size: estimate=900 x1.5=1350 (line 1000), criteria=7 (line 6), "
+              "https://github.com/maxharris1/cleffy/pull/40#issuecomment-901\n### Inbox packet file",
+    "link": "https://github.com/maxharris1/cleffy/pull/40#issuecomment-901",
+    "project_bot": "grok-bot",
+})
+QUESTIONS = """<!-- orch:v1 kind=questions from=claude-bot role=builder -->
+
+- [product] Which auth mode should the bridge use?
+  - Google sign-in
+  - API key
+  - Default: API key
+- [product] Ship behind a flag?
+"""
+LINEAR_COMMENT = "0f3c2a4e-9b1d-4c7a-8e2f-5a6b7c8d9e0f"
+
+
+def _ticket_state(connection: sqlite3.Connection, ticket_id: str, **columns: object) -> None:
+    connection.execute(
+        f"UPDATE ticket_state SET {', '.join(f'{name} = ?' for name in columns)} WHERE repo = ? AND ticket_id = ?",
+        (*columns.values(), REPO, ticket_id),
+    )
+
+
+def _plan_size(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="waiting-max", paused_action="build")
+    _ticket_state(connection, WAITING, paused_question_id="901", paused_plan_text=PLAN)
+    connection.execute("INSERT INTO plan_events VALUES (?, ?, '901', 'waiting-max-size')", (REPO, WAITING))
+    add_job(connection, "c1a2r3i4-clarify", action="clarify", recipient="grok", ticket_id=WAITING, state="done",
+            created_at=NOW - 500, detail=OVER_SIZE)
+    connection.execute("UPDATE jobs SET source_comment_id = '901' WHERE id = 'c1a2r3i4-clarify'")
+
+
+def _question(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="waiting-max", paused_action="build")
+    _ticket_state(connection, WAITING, paused_question_id="902", paused_question_text=QUESTIONS)
+
+
+def _stuck(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="review", stuck=1, stuck_reason="job-timeout", paused_action="review")
+    add_job(connection, "w4k3j0b1-review", action="review", recipient="codex", ticket_id=WAITING, state="failed",
+            created_at=NOW - 900)
+    _ticket_state(connection, WAITING, stuck_since=NOW - 700, stuck_wake_job_id="w4k3j0b1-review")
+
+
+def _waiting_external(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="waiting-external")
+    _ticket_state(connection, WAITING, external_at=NOW - 3600)
+    connection.execute(
+        "INSERT INTO linear_states (repo, ticket_id, state_name, state_type, read_at) VALUES (?, ?, ?, ?, ?)",
+        (REPO, WAITING, "In Review", "started", NOW - 60),
+    )
+
+
+SUBSTANCES = {
+    "plan-size": (_plan_size, {
+        "estimate": 900,
+        "padded": 1350,
+        "cap_lines": 1000,
+        "criteria": 7,
+        "cap_criteria": 6,
+        "parts": [{"title": "Inbox packet file", "estimate": 300}, {"title": "Inbox substance", "estimate": 400}],
+    }),
+    "question": (_question, {
+        "questions": [
+            {"text": "Which auth mode should the bridge use?",
+             "options": ["Google sign-in", "API key"], "default": "API key"},
+            {"text": "Ship behind a flag?", "options": [], "default": None},
+        ],
+        "asked_on": "github",
+    }),
+    "stuck": (_stuck, {
+        "stuck_reason": "job-timeout",
+        "stuck_since": NOW - 700,
+        "failing_step": {"action": "review", "recipient": "codex"},
+    }),
+    "waiting-external": (_waiting_external, {"linear_state": "In Review", "external_at": NOW - 3600}),
+}
+
+
+def substance_db(tmp_path: Path, seed) -> tuple[Path, Path]:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        seed(connection)
+    return db, log
+
+
+def test_substance_registry_covers_every_why() -> None:
+    assert set(SUBSTANCE) == set(WHYS)
+
+
+@pytest.mark.parametrize("why", list(SUBSTANCES))
+def test_substance_for_each_wait_reason(tmp_path: Path, why: str) -> None:
+    seed, expected = SUBSTANCES[why]
+    found = packet(*substance_db(tmp_path, seed))
+    assert found["why"] == why
+    assert found["substance"] == expected
+
+
+def test_every_packet_carries_the_substance_of_its_why(tmp_path: Path) -> None:
+    _, _, inbox = published(tmp_path)
+    assert {key: (found["why"], sorted(found["substance"])) for key, found in inbox["tickets"].items()} == {
+        "aut0-code/aut0#AUT-7": ("stuck", ["failing_step", "stuck_reason", "stuck_since"]),
+        "maxharris1/tracy-harris-coaching#5": ("question", ["asked_on", "questions"]),
+    }
+
+
+def test_plan_size_caps_are_null_without_the_parking_clarify_job(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _plan_size(connection)
+        connection.execute("DELETE FROM jobs WHERE id = 'c1a2r3i4-clarify'")
+
+    substance = packet(*substance_db(tmp_path, seed))["substance"]
+    assert {field: substance[field] for field in ("estimate", "padded", "cap_lines", "criteria", "cap_criteria")} == {
+        "estimate": 900, "padded": None, "cap_lines": None, "criteria": None, "cap_criteria": None,
+    }
+
+
+@pytest.mark.parametrize(("detail", "expected"), [
+    ("plan-over-size: estimate=321 x1e+16=3210000000000000000 (line 400), criteria=2 (line 5), link",
+     {"padded": 3210000000000000000, "cap_lines": 400, "criteria": 2, "cap_criteria": 5}),
+    ("plan-over-size: lines=401 (line 400), criteria=2 (line 5), link",
+     {"padded": None, "cap_lines": 400, "criteria": 2, "cap_criteria": 5}),
+])
+def test_plan_size_keeps_every_number_the_clarify_detail_holds(tmp_path: Path, detail: str, expected: dict) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _plan_size(connection)
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = 'c1a2r3i4-clarify'",
+                           (json.dumps({"detail": detail}),))
+
+    substance = packet(*substance_db(tmp_path, seed))["substance"]
+    assert {field: substance[field] for field in expected} == expected
+
+
+def test_stuck_failing_step_falls_back_to_the_paused_action(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, WAITING, state="building", stuck=1, stuck_reason="ci-never-started",
+                   paused_action="fix")
+        _ticket_state(connection, WAITING, paused_recipient="claude", stuck_since=NOW - 200)
+
+    assert packet(*substance_db(tmp_path, seed))["substance"] == {
+        "stuck_reason": "ci-never-started",
+        "stuck_since": NOW - 200,
+        "failing_step": {"action": "fix", "recipient": "claude"},
+    }
+
+
+def test_pre_pr_linear_question_carries_parsed_questions(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, "OPS-60", tracker="linear", state="waiting-max", paused_action="clarify")
+        _ticket_state(connection, "OPS-60", paused_question_id=LINEAR_COMMENT, paused_question_text=QUESTIONS)
+
+    db, log = substance_db(tmp_path, seed)
+    found = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"][f"{REPO}#OPS-60"]
+    assert (found["tracker"], found.get("pr"), found["why"]) == ("linear", None, "question")
+    assert found["substance"] == {**SUBSTANCES["question"][1], "asked_on": "linear"}
+
+
+def _parametrized_bodies(test: object) -> list[str]:
+    bodies = []
+    for mark in getattr(test, "pytestmark", []):
+        if mark.name != "parametrize":
+            continue
+        names, rows = mark.args[0], mark.args[1]
+        names = [name.strip() for name in names.split(",")] if isinstance(names, str) else list(names)
+        if "body" not in names:
+            continue
+        at = names.index("body")
+        for row in rows:
+            values = row.values if hasattr(row, "values") else row if len(names) > 1 else (row,)
+            bodies.append(values[at])
+    return [body for body in bodies if isinstance(body, str)]
+
+
+def accepted_asks() -> list[str]:
+    found = [ask_parse.AGENT_BODY, ask_parse.WRITTEN, ask_parse.ORDINARY_QUESTION, ask_parse.STOP_BODY]
+    for test in vars(ask_parse).values():
+        if callable(test) and getattr(test, "__name__", "").startswith("test_"):
+            found += _parametrized_bodies(test)
+    asks = []
+    for body in dict.fromkeys(found):
+        posted = body if ask_parse.server.is_question_handoff(body.split("\n", 1)[0]) else ask_parse.HEADER + body
+        if ask_parse.server.parse_ask(posted).get("kind") in ("questions", "stop"):
+            asks.append(posted)
+    return asks
+
+
+def parsed_by_the_server(posted: str) -> list[dict]:
+    parsed = ask_parse.server.parse_ask(posted)
+    if parsed["kind"] == "stop":
+        asked = [(parsed["opening"], [option["name"] for option in parsed["options"]], None)]
+    else:
+        product = [q for q in parsed["questions"] if q["tag"] == "product"]
+        asked = [(q["text"], q["options"], q["default"]) for q in product or parsed["questions"]]
+    return [
+        {"text": _clean(text, CAPS["question"]),
+         "options": [_clean(option, CAPS["option"]) for option in options[: LIST_CAPS["options"]]],
+         "default": None if default is None else _clean(default, CAPS["option"])}
+        for text, options, default in asked[: LIST_CAPS["questions"]]
+    ]
+
+
+def stored_ask(posted: str) -> str:
+    try:
+        return parse_comment(posted).body.strip()
+    except HandoffError:
+        return posted
+
+
+def test_every_accepted_ask_fixture_is_collected() -> None:
+    asks = accepted_asks()
+    assert len(asks) > 60
+    assert ask_parse.ORDINARY_QUESTION in asks and ask_parse.HEADER + ask_parse.STOP_BODY in asks
+
+
+@pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "904"),
+                                                                 ("OPS-61", "linear", LINEAR_COMMENT)])
+def test_packet_and_cockpit_read_every_accepted_ask_as_the_server_parses_it(
+        tmp_path: Path, ticket_id: str, tracker: str, comment_id: str) -> None:
+    asks = accepted_asks()
+    ids = [f"{ticket_id}-{n}" for n in range(len(asks))]
+
+    def seed(connection: sqlite3.Connection) -> None:
+        for each, posted in zip(ids, asks):
+            add_ticket(connection, REPO, each, tracker=tracker, state="waiting-max", paused_action="build")
+            _ticket_state(connection, each, paused_question_id=comment_id, paused_question_text=stored_ask(posted))
+
+    db, log = substance_db(tmp_path, seed)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    inbox = json.loads(snapshot_text(snapshot, "inbox.json"))["tickets"]
+    rows = {row["record"]: row for row in json.loads(snapshot_text(snapshot, "status.json"))["tickets"]}
+    for each, posted in zip(ids, asks):
+        key = f"{REPO}#{each}"
+        expected = parsed_by_the_server(posted)
+        assert inbox[key]["substance"] == {"questions": expected, "asked_on": tracker}, posted
+        shown = [{"text": entry["text"], "options": entry["options"]} for entry in expected]
+        assert rows[key].get("questions", []) == shown, posted
+
+
+HEADER = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+ASK_FORMATS = {
+    "prose-owns-its-bullets": (
+        f"{HEADER}Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support",
+        [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support"],
+          "default": "Contact support"}],
+    ),
+    "two-prose-questions": (
+        f"{HEADER}Which region should we use?\n\nWhich export format?\n- CSV\n- JSON",
+        [{"text": "Which region should we use?", "options": [], "default": None},
+         {"text": "Which export format?", "options": ["CSV", "JSON"], "default": None}],
+    ),
+    "classified-default-able": (
+        f"{HEADER}- [default-able] Retry backoff seconds?\n  - Default: 5s\n",
+        [{"text": "Retry backoff seconds?", "options": [], "default": "5s"}],
+    ),
+    "options-heading-under-a-prose-question": (
+        ask_parse.ORDINARY_QUESTION,
+        [{"text": "We still need an export format. Which option settles it?",
+          "options": ["CSV: Preserves rows.", "JSON: Preserves nesting."], "default": None}],
+    ),
+    "intro-over-numbered-questions": (
+        f"{HEADER}Could you confirm these two decisions?\n1. Which region?\n2. Which export format?",
+        [{"text": "Which region?", "options": [], "default": None},
+         {"text": "Which export format?", "options": [], "default": None}],
+    ),
+    "intro-over-numbered-questions-with-options": (
+        f"{HEADER}Could you confirm these two decisions?\n1. Which region?\n   - East\n   - West\n"
+        "   - Default: East\n2. Which export format?\n   - CSV\n   - JSON\n   - Default: CSV",
+        [{"text": "Which region?", "options": ["East", "West"], "default": "East"},
+         {"text": "Which export format?", "options": ["CSV", "JSON"], "default": "CSV"}],
+    ),
+    "stop-ask": (
+        ask_parse.STOP_BODY,
+        [{"text": "The reviewer blocked f-1 again in round 3. Which option settles it?",
+          "options": ["Another round", "Overrule the finding", "Split"], "default": None}],
+    ),
+}
+
+
+@pytest.mark.parametrize("ask", list(ASK_FORMATS))
+@pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "904"),
+                                                                 ("OPS-61", "linear", LINEAR_COMMENT)])
+def test_every_accepted_ask_format_keeps_each_question_with_its_own_options_and_default(
+        tmp_path: Path, ask: str, ticket_id: str, tracker: str, comment_id: str) -> None:
+    body, expected = ASK_FORMATS[ask]
+
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=stored_ask(body))
+
+    db, log = substance_db(tmp_path, seed)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    key = f"{REPO}#{ticket_id}"
+    found = json.loads(snapshot_text(snapshot, "inbox.json"))["tickets"][key]
+    assert found["substance"] == {"questions": expected, "asked_on": tracker}
+    status = json.loads(snapshot_text(snapshot, "status.json"))
+    row = next(item for item in status["tickets"] if item["record"] == key)
+    assert row["questions"] == [{"text": entry["text"], "options": entry["options"]} for entry in expected]
+
+
+@pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "905"),
+                                                                 ("OPS-62", "linear", LINEAR_COMMENT)])
+def test_the_product_question_survives_the_cap_behind_other_classifications(
+        tmp_path: Path, ticket_id: str, tracker: str, comment_id: str) -> None:
+    asked = [ClassifiedQuestion(f"Does log {n} exist?", "observable") for n in range(LIST_CAPS["questions"])]
+    asked.append(ClassifiedQuestion("Retry backoff seconds?", "default-able", default="5s"))
+    asked.append(ClassifiedQuestion("May exports include names?", "product"))
+    posted = TicketFlow().post_questions("Prepare exports", asked)
+
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=stored_ask(posted))
+
+    db, log = substance_db(tmp_path, seed)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    key = f"{REPO}#{ticket_id}"
+    found = json.loads(snapshot_text(snapshot, "inbox.json"))["tickets"][key]
+    product = {"text": "May exports include names?", "options": [], "default": None}
+    assert found["substance"]["questions"] == [product]
+    assert [entry["text"] for entry in extract_open_questions(stored_ask(posted))] == [product["text"]]
+    status = json.loads(snapshot_text(snapshot, "status.json"))
+    row = next(item for item in status["tickets"] if item["record"] == key)
+    assert row["questions"] == [{"text": product["text"], "options": []}]
+
+
+def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:
+    secret_line = f"{SECRET} {EMAIL} " + "q" * 5000
+    plan = PLAN.replace("### Inbox packet file", f"### {secret_line}")
+    questions = (
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n"
+        f"- [product] {secret_line}?\n  - {secret_line}\n  - Default: {secret_line}\n"
+    )
+
+    def plan_seed(connection: sqlite3.Connection) -> None:
+        _plan_size(connection)
+        _ticket_state(connection, WAITING, paused_plan_text=plan)
+        add_ticket(connection, REPO, "41", state="waiting-max", paused_action="build")
+        _ticket_state(connection, "41", paused_question_id="903", paused_question_text=questions)
+        add_ticket(connection, REPO, "42", state="review", stuck=1, stuck_reason=secret_line)
+
+    db, log = substance_db(tmp_path, plan_seed)
+    raw = snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json")
+    assert SECRET not in raw
+    assert EMAIL not in raw
+    inbox = json.loads(raw)["tickets"]
+    title = inbox[f"{REPO}#{WAITING}"]["substance"]["parts"][0]["title"]
+    asked = inbox[f"{REPO}#41"]["substance"]["questions"][0]
+    reason = inbox[f"{REPO}#42"]["substance"]["stuck_reason"]
+    assert title.startswith("[redacted-token]") and len(title) == CAPS["part_title"]
+    assert asked["text"].startswith("[redacted-token]") and len(asked["text"]) == CAPS["question"]
+    assert all("[redacted-token]" in option and len(option) == CAPS["option"] for option in asked["options"])
+    assert asked["default"].startswith("[redacted-token]") and len(asked["default"]) == CAPS["option"]
+    assert reason.startswith("[redacted-token]") and len(reason) == CAPS["stuck_reason"]
+
+
+def test_substance_lists_are_capped(tmp_path: Path) -> None:
+    parts = "".join(f"\n### Part {n}\n- ac-1: part {n} works.\nEstimate: 10\n" for n in range(15))
+    questions = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n" + "".join(
+        f"- [product] Question {n}?\n" + "".join(f"  - option {m}\n" for m in range(12)) for n in range(12)
+    )
+
+    def seed(connection: sqlite3.Connection) -> None:
+        _plan_size(connection)
+        _ticket_state(connection, WAITING, paused_plan_text=f"Estimate: 900\n\n## Proposed split\n{parts}")
+        add_ticket(connection, REPO, "41", state="waiting-max", paused_action="build")
+        _ticket_state(connection, "41", paused_question_id="903", paused_question_text=questions)
+
+    db, log = substance_db(tmp_path, seed)
+    inbox = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"]
+    assert len(inbox[f"{REPO}#{WAITING}"]["substance"]["parts"]) == LIST_CAPS["parts"]
+    asked = inbox[f"{REPO}#41"]["substance"]["questions"]
+    assert len(asked) == LIST_CAPS["questions"]
+    assert all(len(entry["options"]) == LIST_CAPS["options"] for entry in asked)

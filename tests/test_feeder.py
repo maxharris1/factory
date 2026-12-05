@@ -2473,3 +2473,16 @@ def test_queued_jobs_on_lagging_harness_still_reserve_shared_slot_when_unrelated
     db_rows = rows(tmp_path / "orch.db")
     assert db_rows["10"]["state"] == "waiting-capacity"
     assert db_rows["11"]["state"] == "waiting-capacity"
+
+
+def test_feeder_start_commit_includes_skip_ci(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues["owner/app"] = [issue(42, title="Tighten CI")]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    assert len(github.commits) == 1
+    _, _, message = github.commits[0]
+    assert message.startswith("Start #42: Tighten CI")
+    assert "[skip ci]" in message

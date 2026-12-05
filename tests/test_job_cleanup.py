@@ -15,6 +15,7 @@ import pwd
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -39,8 +40,6 @@ NOW = 1_800_000_000.0
 OLD = NOW - 3 * 86400
 HOUR = 3600.0
 DAY = 86400.0
-
-pytestmark = pytest.mark.serial
 
 FLOCK = """#!{python}
 import fcntl, sys, time
@@ -68,6 +67,12 @@ def flock_on_path(tmp_path_factory, monkeypatch) -> None:
     (shim / "flock").write_text(FLOCK.format(python=sys.executable))
     (shim / "flock").chmod(0o755)
     monkeypatch.setenv("PATH", f"{shim}:{os.environ['PATH']}")
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_replay_env(monkeypatch) -> None:
+    monkeypatch.delenv("ORCH_REPLAY_ROOT", raising=False)
+    monkeypatch.delenv("ORCH_REPLAY_RETENTION_DAYS", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -294,10 +299,11 @@ def test_cli_backlog_pass_prints_a_summary_and_one_line_per_id(tmp_path: Path, c
     code, out = cleanup(["run", "--backlog", "--db", str(db)], ShellTransport(tmp_path), capsys)
 
     assert code == 0
-    summary, removed = out.splitlines()
+    summary, removed, replay = out.splitlines()
     assert summary.startswith(f"pc claude-bot {root}: removed 1 checkouts (")
     assert summary.endswith("kept 0")
     assert re.fullmatch(rf"pc claude-bot {root}: removed done1 \d+ bytes", removed), removed
+    assert replay == "replay: would remove 0 (0.00 GiB), kept 0"
 
 
 def test_run_without_backlog_is_refused(tmp_path: Path, capsys) -> None:
@@ -821,7 +827,7 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
 }
-TAG = "0123456789abcdef" * 2
+TAG = f"0123456789abcdef{os.getpid():016x}"
 
 
 def wall_clock_days_ago(days: float = 3) -> float:
@@ -1078,7 +1084,7 @@ def test_a_claim_moves_a_set_aside_checkout_back_and_leaves_one_beside_a_present
 
 
 DEAD_BOOT = "00000000-0000-0000-0000-000000000000"
-TAG = "0123456789abcdef0123456789abcdef"
+TAG = f"0123456789abcdef{os.getpid():016x}"
 
 
 def snapshot(jobs: Path, job_id: str) -> dict[str, bytes | None]:
@@ -2575,10 +2581,11 @@ def test_cli_bot_pass_keeps_jobs_inside_its_ten_minute_grace(
 
     assert code == 0, out
     label = f"pc claude-bot {root}"
-    summary, removed, kept = out.splitlines()
+    summary, removed, kept, replay = out.splitlines()
     assert summary.startswith(f"{label}: removed 1 checkouts (")
     assert re.fullmatch(rf"{label}: removed old \d+ bytes", removed), removed
     assert kept == f"{label}: kept fresh recent"
+    assert replay == "replay: would remove 0 (0.00 GiB), kept 0"
     assert (root / "jobs" / "fresh" / "repo" / "README").exists()
 
 
@@ -3591,3 +3598,511 @@ def test_replay_homes_touch_no_filesystem(monkeypatch, case: str) -> None:
 def test_replay_types_are_frozen(value: object, name: str) -> None:
     with pytest.raises(FrozenInstanceError):
         setattr(value, name, None)
+
+
+def replay_telemetry(db: Path, job_id: str, bot: str, replay_dir: Path | str, *,
+                     finished_at: float | None = OLD_REPLAY, parent: str | None = None) -> None:
+    with sqlite3.connect(db) as connection:
+        telemetry.ensure_table(connection)
+        connection.execute(
+            "INSERT INTO job_telemetry (job_id, bot, harness, repo, started_at, updated_at, finished_at,"
+            " elapsed_seconds, events, turns, tool_calls, files_touched, commands, test_runs, tokens_in,"
+            " tokens_cached, tokens_out, steps, replay_dir, parent_job_id)"
+            " VALUES (?, ?, 'claude', 'o/r', 0, 0, ?, 0, 0, 0, '{}', 0, 0, 0, 0, 0, 0, '[]', ?, ?)",
+            (job_id, bot, finished_at, str(replay_dir), parent),
+        )
+    connection.close()
+
+
+def replay_files(home: Path, *, when: float = OLD_REPLAY, sizes: tuple[int, ...] = (100, 50)) -> Path:
+    home.mkdir(parents=True, exist_ok=True)
+    for name, size in zip(job_cleanup.GENERATIONS, sizes):
+        (home / name).write_bytes(b"x" * size)
+    age(home, when)
+    return home
+
+
+def replay_home(tmp_path: Path, job_id: str = "J1", bot: str = "claude-bot") -> Path:
+    return tmp_path / f"telemetry-{bot}" / job_id
+
+
+def expire(tmp_path: Path, *, bot: str | None = "claude-bot", environ: dict[str, str] | None = None,
+           state_dirs: dict[str, list[Path]] | None = None) -> ReplayReport:
+    return job_cleanup.expire_replays(tmp_path / "orch.db", now=NOW,
+                                      environ=environ or {"HOME": str(tmp_path / "home")},
+                                      bot=bot, state_dirs=state_dirs or {})
+
+
+def one_replay(tmp_path: Path, home: Path | None = None) -> Path:
+    home = home or replay_home(tmp_path)
+    replay_telemetry(database(tmp_path, [("J1", "t1", "done", OLD_REPLAY)]), "J1", "claude-bot", home)
+    return home
+
+
+def test_old_generations_are_reported_with_their_bytes(tmp_path: Path) -> None:
+    replay_files(one_replay(tmp_path))
+
+    assert expire(tmp_path) == ReplayReport(removed={"J1": 150})
+
+
+def test_old_generations_under_a_state_dir_home_are_reported(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    replay_files(one_replay(tmp_path, state / "jobs" / "J1"))
+
+    assert expire(tmp_path, state_dirs={"claude-bot": [state]}) == ReplayReport(removed={"J1": 150})
+
+
+def _symlinked_bot_dir(tmp_path: Path) -> None:
+    replay_files(tmp_path / "elsewhere" / "J1")
+    (tmp_path / "telemetry-claude-bot").symlink_to(tmp_path / "elsewhere")
+
+
+def _symlinked_job_dir(tmp_path: Path) -> None:
+    replay_files(tmp_path / "elsewhere")
+    (tmp_path / "telemetry-claude-bot").mkdir()
+    replay_home(tmp_path).symlink_to(tmp_path / "elsewhere")
+
+
+def _file_as_job_dir(tmp_path: Path) -> None:
+    (tmp_path / "telemetry-claude-bot").mkdir()
+    replay_home(tmp_path).write_bytes(b"x" * 100)
+
+
+@pytest.mark.parametrize("make", [_symlinked_bot_dir, _symlinked_job_dir, _file_as_job_dir])
+def test_symlinked_or_non_directory_replay_component_is_unsafe(tmp_path: Path, make) -> None:
+    one_replay(tmp_path)
+    make(tmp_path)
+
+    assert expire(tmp_path) == ReplayReport(kept={"J1": "unsafe-path"})
+
+
+def _symlinked_generation(home: Path) -> None:
+    replay_files(home, sizes=(0, 50))
+    (home / "stream.jsonl").unlink()
+    replay_files(home.parent / "target", sizes=(4096,))
+    (home / "stream.jsonl").symlink_to(home.parent / "target" / "stream.jsonl")
+
+
+def _hard_linked_generation(home: Path) -> None:
+    replay_files(home)
+    os.link(home / "stream.jsonl.1", home / "other")
+
+
+def _fifo_generation(home: Path) -> None:
+    home.mkdir(parents=True)
+    os.mkfifo(home / "stream.jsonl")
+    age(home, OLD_REPLAY)
+
+
+@pytest.mark.parametrize("make", [_symlinked_generation, _hard_linked_generation, _fifo_generation])
+def test_symlinked_hard_linked_or_fifo_generation_is_unsafe(tmp_path: Path, make) -> None:
+    make(one_replay(tmp_path))
+
+    assert expire(tmp_path) == ReplayReport(kept={"J1": "unsafe-path"})
+
+
+def test_foreign_euid_keeps_the_replay_not_owner(tmp_path: Path, monkeypatch) -> None:
+    replay_files(one_replay(tmp_path))
+    euid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: euid + 1)
+
+    assert expire(tmp_path) == ReplayReport(kept={"J1": "not-owner"})
+
+
+def stat_of(*, mode: int = stat.S_IFREG | 0o600, nlink: int = 1, uid: int = 1000,
+            mtime: float = REPLAY_CUTOFF - 1) -> os.stat_result:
+    return os.stat_result((mode, 0, 0, nlink, uid, 0, 10, mtime, mtime, mtime))
+
+
+@pytest.mark.parametrize(("info", "reason"), [
+    (stat_of(mode=stat.S_IFLNK | 0o777), "unsafe-path"),
+    (stat_of(mode=stat.S_IFIFO | 0o600), "unsafe-path"),
+    (stat_of(mode=stat.S_IFDIR | 0o700), "unsafe-path"),
+    (stat_of(nlink=2), "unsafe-path"),
+    (stat_of(nlink=2, uid=1001), "unsafe-path"),
+    (stat_of(uid=1001), "not-owner"),
+    (stat_of(mtime=REPLAY_CUTOFF), "young"),
+    (stat_of(mtime=REPLAY_CUTOFF - 1), None),
+])
+def test_generation_reason_classifies_each_stat(info: os.stat_result, reason: str | None) -> None:
+    assert job_cleanup.generation_reason(info, 1000, REPLAY_CUTOFF) == reason
+
+
+def test_unstatable_generation_cannot_be_scanned(tmp_path: Path, monkeypatch) -> None:
+    replay_files(one_replay(tmp_path))
+    real = os.stat
+
+    def refuse(path, *args, **kwargs):
+        if path == "stream.jsonl":
+            raise PermissionError(13, "denied", path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", refuse)
+
+    assert expire(tmp_path) == ReplayReport(kept={"J1": "cannot-scan"})
+
+
+def test_young_generation_keeps_the_row(tmp_path: Path) -> None:
+    replay_files(one_replay(tmp_path), when=REPLAY_CUTOFF, sizes=(100,))
+
+    assert expire(tmp_path) == ReplayReport(kept={"J1": "young-generation"})
+
+
+def test_only_old_generation_bytes_are_counted(tmp_path: Path) -> None:
+    home = replay_files(one_replay(tmp_path))
+    os.utime(home / "stream.jsonl", (REPLAY_CUTOFF, REPLAY_CUTOFF))
+
+    assert expire(tmp_path) == ReplayReport(removed={"J1": 50})
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_missing_replay_home_counts_zero_bytes(tmp_path: Path, created: bool) -> None:
+    home = one_replay(tmp_path)
+    if created:
+        home.mkdir(parents=True)
+
+    assert expire(tmp_path) == ReplayReport(removed={"J1": 0})
+
+
+@pytest.mark.parametrize("ddl", [
+    None,
+    "CREATE TABLE job_telemetry (job_id TEXT, bot TEXT, finished_at REAL, parent_job_id TEXT)",
+    "CREATE TABLE job_telemetry (job_id TEXT, bot TEXT, finished_at REAL, replay_dir TEXT)",
+])
+def test_older_schema_gives_an_empty_replay_report(tmp_path: Path, ddl: str | None) -> None:
+    db = database(tmp_path, [("J1", "t1", "done", OLD_REPLAY)])
+    if ddl:
+        with sqlite3.connect(db) as connection:
+            connection.execute(ddl)
+            connection.execute("INSERT INTO job_telemetry (job_id, bot) VALUES ('J1', 'claude-bot')")
+        connection.close()
+    replay_files(replay_home(tmp_path))
+
+    assert expire(tmp_path) == ReplayReport()
+
+
+def scoped_replays(tmp_path: Path) -> Path:
+    db = database(tmp_path, [("J1", "t1", "done", OLD_REPLAY), ("J2", "t2", "done", OLD_REPLAY),
+                             ("W1", "t1", "done", OLD_REPLAY), ("J3", "t3", "running", None),
+                             ("J4", "t4", "done", NOW - DAY)])
+    for job_id, bot, parent in [("J1", "claude-bot", None), ("J2", "codex-bot", None),
+                                ("W1", "claude-bot", "J1"), ("J3", "claude-bot", None),
+                                ("J4", "claude-bot", None)]:
+        home = replay_home(tmp_path, job_id, bot)
+        replay_telemetry(db, job_id, bot, home, parent=parent)
+        replay_files(home)
+    return db
+
+
+def test_replay_sweep_reads_only_bot_rows_in_scope(tmp_path: Path) -> None:
+    scoped_replays(tmp_path)
+
+    assert expire(tmp_path) == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert expire(tmp_path, bot=None) == ReplayReport(removed={"J1": 150, "J2": 150}, kept={"J3": "live"})
+    assert expire(tmp_path, bot="codex-bot") == ReplayReport(removed={"J2": 150})
+
+
+@pytest.mark.parametrize("name", ["with space", "with#hash", "with?query", "with%20escape"])
+def test_orch_db_under_any_directory_name_is_read(tmp_path: Path, name: str) -> None:
+    folder = tmp_path / name
+    folder.mkdir()
+    scoped_replays(folder)
+
+    assert expire(folder) == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert {row.id for row in job_cleanup.read_jobs(folder / "orch.db")} == {"J1", "J2", "J3", "J4", "W1"}
+
+
+def test_replay_sweep_reads_an_idle_wal_db_in_a_read_only_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    scoped_replays(folder)
+    folder.chmod(0o555)
+    try:
+        report = expire(folder)
+        jobs = {row.id for row in job_cleanup.read_jobs(folder / "orch.db")}
+        listing = sorted(os.listdir(folder))
+    finally:
+        folder.chmod(0o755)
+
+    assert report == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert jobs == {"J1", "J2", "J3", "J4", "W1"}
+    assert listing == ["orch.db", "telemetry-claude-bot", "telemetry-codex-bot"]
+
+
+def test_replay_sweep_beside_an_open_writer_changes_no_db_or_wal_byte(tmp_path: Path) -> None:
+    db = scoped_replays(tmp_path)
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute("UPDATE jobs SET ticket_id = ticket_id WHERE id = 'J1'")
+        writer.commit()
+        before = {name: Path(f"{db}{name}").read_bytes() for name in ("", "-wal")}
+
+        report = expire(tmp_path)
+
+        after = {name: Path(f"{db}{name}").read_bytes() for name in ("", "-wal")}
+    finally:
+        writer.close()
+
+    assert report == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert after == before
+
+
+def test_bad_replay_retention_fails_the_sweep(tmp_path: Path) -> None:
+    replay_files(one_replay(tmp_path))
+    environ = {"HOME": str(tmp_path / "home"), "ORCH_REPLAY_RETENTION_DAYS": "abc"}
+
+    report = expire(tmp_path, environ=environ)
+
+    assert (report.removed, report.kept) == ({}, {})
+    assert "ORCH_REPLAY_RETENTION_DAYS" in report.failed
+
+
+def tree_snapshot(top: Path) -> dict[str, tuple]:
+    snapshot = {}
+    for root, directories, files in os.walk(top):
+        for name in (*directories, *files):
+            path = os.path.join(root, name)
+            info = os.lstat(path)
+            body = Path(path).read_bytes() if stat.S_ISREG(info.st_mode) else None
+            snapshot[path] = (info.st_size, info.st_mtime_ns, info.st_mode, info.st_nlink, body)
+    return snapshot
+
+
+def rows_snapshot(db: Path) -> tuple[list, list]:
+    with sqlite3.connect(db) as connection:
+        rows = (connection.execute("SELECT * FROM jobs ORDER BY id").fetchall(),
+                connection.execute("SELECT * FROM job_telemetry ORDER BY job_id").fetchall())
+    connection.close()
+    return rows
+
+
+def test_replay_sweep_changes_no_file_or_row(tmp_path: Path, monkeypatch) -> None:
+    db = scoped_replays(tmp_path)
+    for job_id, make in [("S1", _symlinked_generation), ("H1", _hard_linked_generation),
+                         ("F1", _fifo_generation)]:
+        database(tmp_path, [(job_id, "t9", "done", OLD_REPLAY)])
+        replay_telemetry(db, job_id, "claude-bot", replay_home(tmp_path, job_id))
+        make(replay_home(tmp_path, job_id))
+    replay_telemetry(db, "Y1", "claude-bot", replay_home(tmp_path, "Y1"))
+    database(tmp_path, [("Y1", "t9", "done", OLD_REPLAY)])
+    replay_files(replay_home(tmp_path, "Y1"), when=NOW)
+    rows = rows_snapshot(db)
+    files = tree_snapshot(tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the sweep wrote")
+
+    with monkeypatch.context() as patched:
+        for name in ("unlink", "rename", "replace", "utime", "chmod", "mkdir", "rmdir"):
+            patched.setattr(os, name, refuse)
+        patched.setattr(shutil, "rmtree", refuse)
+        first = expire(tmp_path, bot=None)
+        after_first = tree_snapshot(tmp_path)
+        reports = [expire(tmp_path, bot=None), expire(tmp_path)]
+        after_rest = tree_snapshot(tmp_path)
+
+    assert first.kept == {"J3": "live", "S1": "unsafe-path", "H1": "unsafe-path",
+                          "F1": "unsafe-path", "Y1": "young-generation"}
+    assert first.removed == {"J1": 150, "J2": 150}
+    assert reports == [first, ReplayReport(removed={"J1": 150}, kept=first.kept)]
+    assert after_first == files
+    assert after_rest == files
+    assert rows_snapshot(db) == rows
+    assert job_cleanup.read_jobs(db) and tree_snapshot(tmp_path) == files
+
+
+def test_replay_lines_format() -> None:
+    report = ReplayReport(removed={"J2": 3 * 2**29, "J1": 2**29},
+                          kept={"K2": "live", "K1": "unsafe-path", "K3": "live"})
+
+    assert job_cleanup.replay_lines(report) == [
+        "replay: would remove 2 (2.00 GiB), kept 3 (live 2, unsafe-path 1)",
+        f"replay: would remove J1 {2**29} bytes",
+        f"replay: would remove J2 {3 * 2**29} bytes",
+        "replay: kept K1 unsafe-path",
+        "replay: kept K2 live",
+        "replay: kept K3 live",
+    ]
+    assert job_cleanup.replay_lines(ReplayReport(removed={"J1": 150})) == [
+        "replay: would remove 1 (0.00 GiB), kept 0", "replay: would remove J1 150 bytes"]
+    assert job_cleanup.replay_lines(ReplayReport(failed="bad days")) == ["replay: failed: bad days"]
+
+
+def empty_machines(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = tmp_path / "machines.yml"
+    path.write_text("")
+    return path
+
+
+BOT_REPLAY_LINES = ["replay: would remove 1 (0.00 GiB), kept 1 (live 1)",
+                    "replay: would remove J1 150 bytes", "replay: kept J3 live"]
+BACKLOG_REPLAY_LINES = ["replay: would remove 2 (0.00 GiB), kept 1 (live 1)",
+                        "replay: would remove J1 150 bytes", "replay: would remove J2 150 bytes",
+                        "replay: kept J3 live"]
+
+
+@pytest.mark.parametrize(("sweep", "lines"), [(["--bot", "claude-bot"], BOT_REPLAY_LINES),
+                                              (["--backlog"], BACKLOG_REPLAY_LINES)],
+                         ids=["bot", "backlog"])
+def test_replay_sweep_runs_with_no_device_targets(
+    tmp_path: Path, capsys, monkeypatch, sweep: list[str], lines: list[str]
+) -> None:
+    listed = empty_machines(tmp_path, monkeypatch)
+    db = scoped_replays(tmp_path)
+
+    code, out = cleanup(["run", *sweep, "--db", str(db), "--machines", str(listed)], NoCalls(), capsys)
+
+    assert code == 0, out
+    assert out.splitlines() == lines
+
+
+def test_cli_bot_pass_names_only_its_own_replays(tmp_path: Path, capsys, monkeypatch) -> None:
+    listed = empty_machines(tmp_path, monkeypatch)
+    db = scoped_replays(tmp_path)
+
+    def named(*sweep: str) -> set[str]:
+        code, out = cleanup(["run", *sweep, "--db", str(db), "--machines", str(listed)], NoCalls(), capsys)
+        assert code == 0, out
+        return {re.fullmatch(r"replay: (?:would remove|kept) (\w+) .*", line)[1]
+                for line in out.splitlines()[1:]}
+
+    assert named("--bot", "claude-bot") == {"J1", "J3"}
+    assert named("--bot", "codex-bot") == {"J2"}
+    assert named("--backlog") == {"J1", "J2", "J3"}
+
+
+def test_backlog_root_pass_has_no_replay_sweep(tmp_path: Path, capsys, monkeypatch) -> None:
+    old, db = retired_jobs(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    database(tmp_path, [("J1", "t9", "done", OLD_REPLAY)])
+    replay_telemetry(db, "J1", "claude-bot", replay_home(tmp_path))
+    replay_files(replay_home(tmp_path))
+    assert expire(tmp_path) == ReplayReport(removed={"J1": 150})
+
+    code, out = cleanup(["run", "--backlog", "--root", f"pc:{old}", "--db", str(db)],
+                        ShellTransport(tmp_path), capsys)
+
+    assert code == 0, out
+    assert out and not [line for line in out.splitlines() if line.startswith("replay:")]
+
+
+def test_state_dir_with_root_is_refused(tmp_path: Path, capsys) -> None:
+    db = database(tmp_path, [])
+
+    code = job_cleanup.main(["run", "--backlog", "--root", "pc:/old/work", "--state-dir",
+                             str(tmp_path / "state"), "--db", str(db)], clock=lambda: NOW)
+
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.err == "orch cleanup run: --state-dir does not apply to --root\n"
+    assert captured.out == ""
+
+
+def test_state_dir_home_is_named(tmp_path: Path, capsys, monkeypatch) -> None:
+    listed = empty_machines(tmp_path, monkeypatch)
+    db = database(tmp_path, [("J1", "t1", "done", OLD_REPLAY), ("J2", "t2", "done", OLD_REPLAY)])
+    state = replay_files(tmp_path / "state" / "jobs" / "J1")
+    waiter_home = replay_files(waiter.default_state_dir("claude-bot") / "jobs" / "J2")
+    assert waiter_home.is_relative_to(tmp_path / "home")
+    replay_telemetry(db, "J1", "claude-bot", state)
+    replay_telemetry(db, "J2", "claude-bot", waiter_home)
+    monkeypatch.chdir(tmp_path)
+
+    def lines(*flags: str) -> list[str]:
+        code, out = cleanup(["run", "--bot", "claude-bot", "--db", str(db), "--machines", str(listed),
+                             *flags], NoCalls(), capsys)
+        assert code == 0, out
+        return out.splitlines()[1:]
+
+    assert lines() == ["replay: would remove J2 150 bytes", "replay: kept J1 unsafe-path"]
+    named = ["replay: would remove J1 150 bytes", "replay: would remove J2 150 bytes"]
+    assert lines("--state-dir", str(tmp_path / "other"), "--state-dir", str(tmp_path / "state")) == named
+    assert lines("--state-dir", "state") == named
+
+
+def test_replay_sweep_runs_after_the_device_lines_under_the_bot_lock(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = work_root(tmp_path)
+    job_folder(root, "done1")
+    db = database(tmp_path, [("done1", "t1", "done", OLD), ("J1", "t2", "done", OLD_REPLAY)])
+    replay_telemetry(db, "J1", "claude-bot", replay_home(tmp_path))
+    replay_files(replay_home(tmp_path))
+    monkeypatch.setattr(job_cleanup.health, "load_machines", lambda _: machines(tmp_path, "pc"))
+    real = job_cleanup.expire_replays
+    locked = []
+
+    def under_the_lock(db: Path, **kwargs) -> ReplayReport:
+        with open(db.parent / "cleanup-claude-bot.lock", "a") as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked.append(True)
+        return real(db, **kwargs)
+
+    monkeypatch.setattr(job_cleanup, "expire_replays", under_the_lock)
+
+    code, out = cleanup(["run", "--bot", "claude-bot", "--db", str(db)], ShellTransport(tmp_path), capsys)
+
+    assert code == 0, out
+    assert locked == [True]
+    lines = out.splitlines()
+    device = [index for index, line in enumerate(lines) if line.startswith("pc claude-bot ")]
+    replay = [index for index, line in enumerate(lines) if line.startswith("replay: ")]
+    assert device and replay and max(device) < min(replay), lines
+    assert "replay: would remove J1 150 bytes" in lines
+
+
+BAD_DAYS = ("orch cleanup run: failed: replay: ORCH_REPLAY_RETENTION_DAYS must be a positive number"
+            " of days, not 'abc'")
+
+
+@pytest.mark.parametrize("devices", [(), ("pc",)], ids=["no targets", "an offline target"])
+def test_bad_replay_retention_fails_the_cli_pass(
+    tmp_path: Path, capsys, monkeypatch, devices: tuple[str, ...]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ORCH_REPLAY_RETENTION_DAYS", "abc")
+    db = database(tmp_path, [("J1", "t1", "done", OLD_REPLAY)])
+    replay_telemetry(db, "J1", "claude-bot", replay_home(tmp_path))
+    replay_files(replay_home(tmp_path))
+    monkeypatch.setattr(job_cleanup.health, "load_machines", lambda _: machines(tmp_path, *devices))
+    transport = ShellTransport(tmp_path)
+    transport.offline.add("pc-claude-bot")
+
+    code, out = cleanup(["run", "--bot", "claude-bot", "--db", str(db)], transport, capsys)
+
+    assert code == 1, out
+    lines = out.splitlines()
+    assert [line for line in lines if line.startswith("replay: failed: ")] == [
+        "replay: failed: ORCH_REPLAY_RETENTION_DAYS must be a positive number of days, not 'abc'"]
+    assert not [line for line in lines if "would remove" in line], lines
+    if devices:
+        assert lines[-1] == f"orch cleanup run: failed: pc claude-bot {work_root(tmp_path)}: ssh failed"
+    else:
+        assert lines[-1] == BAD_DAYS
+
+
+def test_cli_replay_pass_changes_no_file_or_row(tmp_path: Path, capsys, monkeypatch) -> None:
+    listed = empty_machines(tmp_path, monkeypatch)
+    db = scoped_replays(tmp_path)
+    for job_id, make in [("S1", _symlinked_generation), ("H1", _hard_linked_generation),
+                         ("F1", _fifo_generation)]:
+        database(tmp_path, [(job_id, "t9", "done", OLD_REPLAY)])
+        replay_telemetry(db, job_id, "claude-bot", replay_home(tmp_path, job_id))
+        make(replay_home(tmp_path, job_id))
+    database(tmp_path, [("Y1", "t9", "done", OLD_REPLAY)])
+    replay_telemetry(db, "Y1", "claude-bot", replay_home(tmp_path, "Y1"))
+    replay_files(replay_home(tmp_path, "Y1"), when=NOW)
+    (tmp_path / "cleanup-claude-bot.lock").touch()
+    rows = rows_snapshot(db)
+    files = tree_snapshot(tmp_path)
+
+    outs = [cleanup(["run", *sweep, "--db", str(db), "--machines", str(listed)], NoCalls(), capsys)
+            for sweep in (["--bot", "claude-bot"], ["--backlog"])]
+
+    assert [code for code, _ in outs] == [0, 0], outs
+    assert all("replay: kept Y1 young-generation" in out.splitlines() for _, out in outs), outs
+    assert tree_snapshot(tmp_path) == files
+    assert rows_snapshot(db) == rows
