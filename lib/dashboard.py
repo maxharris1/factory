@@ -1904,13 +1904,17 @@ class InboxFacts(NamedTuple):
     stored: dict
 
 
-_OVER_SIZE = re.compile(r"plan-over-size: estimate=\d+ x[\d.]+=(\d+) \(line (\d+)\), criteria=(\d+) \(line (\d+)\)")
+_OVER_SIZE_LINES = re.compile(r"(?:estimate=\d+ x\S+=(\d+)|lines=\d+) \(line (\d+)\)")
+_OVER_SIZE_CRITERIA = re.compile(r"criteria=(\d+) \(line (\d+)\)")
 
 
 def _over_size(detail: object) -> dict:
-    found = _OVER_SIZE.match(detail) if isinstance(detail, str) else None
-    values = (int(value) for value in found.groups()) if found else (None,) * 4
-    return dict(zip(("padded", "cap_lines", "criteria", "cap_criteria"), values))
+    reason = detail.partition("\n")[0] if isinstance(detail, str) and detail.startswith("plan-over-size: ") else ""
+    lines = _OVER_SIZE_LINES.search(reason)
+    criteria = _OVER_SIZE_CRITERIA.search(reason)
+    found = (lines.groups() if lines else (None, None)) + (criteria.groups() if criteria else (None, None))
+    fields = ("padded", "cap_lines", "criteria", "cap_criteria")
+    return {field: None if value is None else int(value) for field, value in zip(fields, found)}
 
 
 def _plan_size_substance(facts: InboxFacts) -> dict:

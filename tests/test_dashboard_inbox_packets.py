@@ -546,6 +546,22 @@ def test_plan_size_caps_are_null_without_the_parking_clarify_job(tmp_path: Path)
     }
 
 
+@pytest.mark.parametrize(("detail", "expected"), [
+    ("plan-over-size: estimate=321 x1e+16=3210000000000000000 (line 400), criteria=2 (line 5), link",
+     {"padded": 3210000000000000000, "cap_lines": 400, "criteria": 2, "cap_criteria": 5}),
+    ("plan-over-size: lines=401 (line 400), criteria=2 (line 5), link",
+     {"padded": None, "cap_lines": 400, "criteria": 2, "cap_criteria": 5}),
+])
+def test_plan_size_keeps_every_number_the_clarify_detail_holds(tmp_path: Path, detail: str, expected: dict) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _plan_size(connection)
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = 'c1a2r3i4-clarify'",
+                           (json.dumps({"detail": detail}),))
+
+    substance = packet(*substance_db(tmp_path, seed))["substance"]
+    assert {field: substance[field] for field in expected} == expected
+
+
 def test_stuck_failing_step_falls_back_to_the_paused_action(tmp_path: Path) -> None:
     def seed(connection: sqlite3.Connection) -> None:
         add_ticket(connection, REPO, WAITING, state="building", stuck=1, stuck_reason="ci-never-started",
@@ -568,6 +584,28 @@ def test_pre_pr_linear_question_carries_parsed_questions(tmp_path: Path) -> None
     found = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"][f"{REPO}#OPS-60"]
     assert (found["tracker"], found.get("pr"), found["why"]) == ("linear", None, "question")
     assert found["substance"] == {**SUBSTANCES["question"][1], "asked_on": "linear"}
+
+
+PROSE_QUESTION = "Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support"
+
+
+@pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "904"),
+                                                                 ("OPS-61", "linear", LINEAR_COMMENT)])
+def test_a_prose_question_keeps_its_own_options_and_default(
+        tmp_path: Path, ticket_id: str, tracker: str, comment_id: str) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=PROSE_QUESTION)
+
+    db, log = substance_db(tmp_path, seed)
+    inbox = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"]
+    found = inbox[f"{REPO}#{ticket_id}"]
+    assert found["substance"] == {
+        "questions": [{"text": "Which button label should we use?",
+                       "options": ["Need help?", "Contact support", "Contact support"],
+                       "default": "Contact support"}],
+        "asked_on": tracker,
+    }
 
 
 def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:
