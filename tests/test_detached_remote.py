@@ -843,6 +843,25 @@ def test_a_steer_lands_with_exact_modes_under_a_default_acl(box: Box, acl: str, 
     assert stat.S_IMODE(the_steer_file(box, request).stat().st_mode) == 0o640
 
 
+@pytest.mark.parametrize(
+    "steer_mode", [None, 0o3755, 0o2700], ids=["made", "pre-made-setgid-sticky", "pre-made-setgid"]
+)
+def test_a_steer_dir_drops_inherited_special_bits(box: Box, steer_mode: int | None) -> None:
+    start = box.run_dir()
+    start.mkdir(parents=True)
+    start.chmod(0o2750)
+    if steer_mode is not None:
+        (start / "steer").mkdir()
+        (start / "steer").chmod(steer_mode)
+    request, body, name = steer_request(box)
+
+    result = box.send(remote.steer_relay_script(box.target, request.id, name), brief=body)
+
+    assert steer_word(result.stdout) == "relayed", result
+    assert stat.S_IMODE((start / "steer").stat().st_mode) == 0o700
+    assert stat.S_IMODE(the_steer_file(box, request).stat().st_mode) == 0o640
+
+
 def test_a_steer_for_a_missing_start_creates_nothing(box: Box) -> None:
     request, body, name = steer_request(box)
     script = remote.steer_relay_script(box.target, request.id, name)

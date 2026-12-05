@@ -1160,7 +1160,7 @@ def steer_relay_script(target: RemoteTarget, request_id: str, name: str) -> str:
         f'T={start}; S="$T/steer"; '
         '[ -d "$T" ] && [ ! -L "$T" ] || exit 0; '
         'mkdir -m 700 -- "$S" 2>/dev/null; '
-        '[ -d "$S" ] && [ ! -L "$S" ] && chmod 700 -- "$S" || exit 0; '
+        '[ -d "$S" ] && [ ! -L "$S" ] && chmod u=rwx,go=,ug-s,-t -- "$S" || exit 0; '
         f'for f in "$S"/*-{request_id}.json; do [ -e "$f" ] && {{ say already; exit 0; }}; done; '
         f'i="$S/.{request_id}.$$.tmp"; '
         'umask 077; { : > "$i" && chmod 640 -- "$i" && cat > "$i"; } || { rm -f -- "$i"; exit 0; }; '
