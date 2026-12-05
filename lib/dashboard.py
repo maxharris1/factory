@@ -160,12 +160,14 @@ ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream}.
 one. `run` and `lane` are the run and lane ids as two 16-character halves,
 or None when an id is not 32 hex. A page can open `/replay/<lane_id>` from
 `lane`. `agent_url` is the lane's cloud agent URL for claude-cloud and
-cursor-cloud alike. It must be https with a host, no userinfo, only
-characters from a strict allowlist and no secret-shaped part, else it is
-None. It is a QaAgentUrl, so the final scrub keeps it. `has_stream` is true
-when a job_telemetry row keyed by the lane_id has a non-empty replay_dir.
-It is false when that table or column is missing. Missing tables read as
-no runs, no open lanes, no queued jobs and no lanes.
+cursor-cloud alike. It must be https with a host whose labels are nonempty
+letters, digits, `_` and `-`, or a dotted-quad IPv4 address when the last
+label is numeric, no userinfo, only characters from a strict allowlist and
+no secret-shaped part, else it is None. It is a QaAgentUrl, so the final
+scrub keeps it. `has_stream` is true when a job_telemetry row keyed by the
+lane_id has a non-empty replay_dir. It is false when that table or column
+is missing. Missing tables read as no runs, no open lanes, no queued jobs
+and no lanes.
 
 Ticket rows (#670, #671): each status.json `tickets` row carries
 `state_age_seconds`, its record's value below (null when unknown), and
@@ -262,6 +264,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -1685,6 +1688,17 @@ def _qa_runs(
     return runs
 
 
+def _qa_host(host: str) -> bool:
+    labels = host.removesuffix(".").split(".")
+    if re.fullmatch(r"[0-9]+|0[xX][0-9A-Fa-f]*", labels[-1]):
+        try:
+            ipaddress.IPv4Address(".".join(labels))
+        except ValueError:
+            return False
+        return True
+    return all(re.fullmatch(r"[A-Za-z0-9_-]+", label) for label in labels)
+
+
 def _qa_agent_url(value: object) -> QaAgentUrl | None:
     if not isinstance(value, str) or len(value) > 512 or not value.startswith("https://"):
         return None
@@ -1695,7 +1709,7 @@ def _qa_agent_url(value: object) -> QaAgentUrl | None:
         _ = parts.port
     except ValueError:
         return None
-    if not parts.hostname or parts.username is not None or parts.password is not None:
+    if not parts.hostname or not _qa_host(parts.hostname) or parts.username is not None or parts.password is not None:
         return None
     text = re.sub(r"[/?&#]", " ", value.removeprefix("https://"))
     if _apply_rules(text, _NON_OPAQUE_RULES)[2]:

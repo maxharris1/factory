@@ -471,7 +471,14 @@ CLAUDE_URL = "https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m
 CURSOR_URL = "https://cursor.com/agents/bc-3f2a9c1e-7b4d-4e2a-9c1f-0a1b2c3d4e5f"
 
 
-@pytest.mark.parametrize("url", [CLAUDE_URL, CURSOR_URL, "https://cursor.com/agents?id=bc-1", AGENT_URL])
+@pytest.mark.parametrize("url", [
+    CLAUDE_URL,
+    CURSOR_URL,
+    "https://cursor.com/agents?id=bc-1",
+    AGENT_URL,
+    "https://192.168.1.10/session",
+    "https://cursor.com./agents/bc-1",
+])
 def test_an_https_agent_url_with_nothing_secret_in_it_is_kept(url: str) -> None:
     assert _qa_agent_url(url) == url
 
@@ -500,6 +507,12 @@ def test_an_https_agent_url_with_nothing_secret_in_it_is_kept(url: str) -> None:
     "https://example.invalid:abc/session",
     "https://cursor.com:99999/agents/bc-1",
     "https://cursor.com:1:2/agents/bc-1",
+    "https://192.168.1.256/session",
+    "https://1.2.3.4.5/session",
+    "https://cursor.256/agents/bc-1",
+    "https://cursor.0x/agents/bc-1",
+    "https://cursor..com/agents/bc-1",
+    "https://.cursor.com/agents/bc-1",
 ])
 def test_an_agent_url_that_is_not_plain_https_or_carries_a_secret_is_null(value: object) -> None:
     assert _qa_agent_url(value) is None
@@ -557,6 +570,17 @@ def test_lanes_list_active_lanes_then_recently_closed_ones_with_links_for_both_r
     ]
     shown = json.dumps(snapshot)
     assert "abcdef0123" not in shown and "/srv/replay" not in shown
+
+
+def test_a_lane_whose_agent_url_has_a_malformed_host_gets_no_link(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        connection.execute(
+            "UPDATE qa_lanes SET agent_url = 'https://192.168.1.256/session' WHERE lane_id = ?", (ACTIVE_CURSOR,)
+        )
+
+    [lane, *_] = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert (lane["lane"][0], lane["agent_url"]) == (ACTIVE_CURSOR[:16], None)
 
 
 def test_only_the_newest_recently_closed_lanes_are_listed(tmp_path: Path) -> None:
