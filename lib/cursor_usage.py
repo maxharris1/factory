@@ -1,14 +1,10 @@
 """A Cursor account's weekly usage, read on the account's own device.
 
-`read_usage(url)` first asks the CLI: when `cursor-agent --help` lists a
-`usage` command, it runs `cursor-agent usage --output-format json`. Failing
-that it reads the login token from the first `auth.json` among
-`$XDG_CONFIG_HOME/cursor/`, `~/.config/cursor/` and `~/.cursor/`, and POSTs
-`{}` to `url` with it as a bearer token. The token stays in this process: it
-never goes into argv or the environment, the request skips every proxy, and a
-redirect is refused, not followed, so the header reaches that one URL only.
+The login token stays in this process: it never goes into argv or the
+environment, the request skips every proxy, and a redirect is refused, not
+followed, so the header reaches that one URL only.
 
-Of either reply only finite numbers are kept, as
+Of the CLI's or the endpoint's reply only finite numbers are kept, as
 `{"weekly": {"used": <0..1>, "resetsAt": <epoch seconds>}, "via": "cli" | "unofficial"}`;
 `resetsAt` is left out when the reply has no billing cycle end. Any other
 outcome is `{"weekly": None, "why": <word>}`, the word one of WHY. No reply
