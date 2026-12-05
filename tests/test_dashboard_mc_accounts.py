@@ -2510,10 +2510,20 @@ READ_STATUS = ["read", MIX_STATUS]
 QUEUED_REPLY = {"status": 202, "body": {"id": "mix-request"}}
 
 
+DOUBLE_CLICK = (
+    "    } else if (kind === 'double') {\n"
+    "      const node = pick(arg);\n"
+    "      if (!node) throw new Error('nothing to double click: ' + JSON.stringify(arg));\n"
+    "      fire(node, 'click');\n"
+    "      fire(node, 'click');\n"
+)
+
+
 def _drive_mix(tmp_path, snapshot, actions, *, replies=(QUEUED_REPLY,), session=SIGNED_IN):
+    harness = live_editor._editor_harness(session, replies)
     return run_harness(
-        tmp_path, live_editor._editor_harness(session, replies), render_static_assets(snapshot)["app.js"],
-        snapshot, "accounts", ["routing"], actions,
+        tmp_path, harness.replace(live_editor.ACT_KEY, DOUBLE_CLICK + live_editor.ACT_KEY),
+        render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], actions,
     )
 
 
@@ -3361,6 +3371,7 @@ def test_ordered_roles_incomplete_snapshot_stays_read_only(tmp_path, base, probl
     out = _drive_mix(tmp_path, snapshot, [_ordered_role("plan")])
     html = out["html"]["routing"]
     assert 'data-field="model"' not in html and 'data-move=' not in html and 'data-op="save"' not in html
+    assert 'data-ctl="add"' not in html
     assert not live_editor._posts(out)
 
 
@@ -3409,12 +3420,17 @@ def test_ordered_roles_keep_current_model_outside_catalog_and_keyboard_focus(tmp
     effort = _ordered_ctl("plan", "gemini", **{"data-field": "effort"})
     later = copy.deepcopy(snapshot)
     later["generated_at_epoch"] += 5
+    changed = copy.deepcopy(later)
+    changed["generated_at_epoch"] += 5
+    next(r for r in changed["routing"]["roles"] if r["role"] == "qa")["candidates"][1]["effort"] = "high"
     out = _drive_mix(tmp_path, snapshot, [
         _ordered_role("plan"), ["read", model], ["focus", ["aria-label", "gemini plan model"]],
         live_editor._set(model, value="gem-orch"), ["focused", "aria-label"],
         ["focus", ["aria-label", "Move codex plan up"]], ["click", move], ["focused", "aria-label"],
         ["focus", ["aria-label", "gemini plan effort"]], live_editor._set(effort, value="max"),
         ["focused", "aria-label"], ["poll", later], ["focused", "aria-label"], ["read", effort],
+        ["focus", ["aria-label", "Add cursor to plan"]], ["poll", changed], ["focused", "aria-label"],
+        ["click", _add_btn("plan", "cursor")], ["focused", "aria-label"], ["grab", "routing"],
     ])
     selected = live_editor._reads(out)[0]
     assert selected["value"] == "gem-plan" and selected["text"] == "gem-plangem-orch"
@@ -3422,7 +3438,177 @@ def test_ordered_roles_keep_current_model_outside_catalog_and_keyboard_focus(tmp
     assert [step["focused"] for step in out["steps"] if "focused" in step] == [
         ["select", "gemini plan model"], ["button", "Move codex plan up"],
         ["select", "gemini plan effort"], ["select", "gemini plan effort"],
+        ["button", "Add cursor to plan"], ["select", "cursor plan model"],
     ]
+    html = next(step["grab"] for step in out["steps"] if "grab" in step)
+    assert [r["harness"] for r in _parse_routing_detail(html)["rows"]] == ["gemini", "codex", "claude", "cursor"]
+    assert "style=" not in html and "<form" not in html and not re.search(r"\son[a-z]+=", html)
+
+
+def _add_btn(role, harness):
+    return {"attr": {"data-role": role, "data-add": harness}}
+
+
+def _attrs(markup):
+    return {k: unescape(v) for k, v in re.findall(r'([a-z-]+)="([^"]*)"', markup)}
+
+
+def _add_group(html):
+    match = re.search(r'<div class="mc-a-rt-add"([^>]*)>(.*?)</div>', html, flags=re.S)
+    if not match:
+        return None
+    body = match.group(2)
+    label = re.search(r'<span class="mc-a-rt-add-label">([^<]*)</span>', body)
+    note = re.search(r'<p class="mc-a-rt-add-none">([^<]*)</p>', body)
+    buttons = [_attrs(attrs) | {"text": unescape(text)}
+               for attrs, text in re.findall(r'<button([^>]*)>([^<]*)</button>', body)]
+    return {"attrs": _attrs(match.group(1)), "label": label and unescape(label.group(1)),
+            "note": note and unescape(note.group(1)), "buttons": {b["data-add"]: b for b in buttons}}
+
+
+EVERY_EFFORT = ["max", "xhigh", "high", "medium", "low"]
+
+
+@needs_node
+def test_ordered_add_offers_only_usable_absent_harnesses_and_exhausts(tmp_path, base):
+    snapshot = _ordered_catalog_snapshot(base)
+    roles = {r["role"]: r for r in snapshot["routing"]["roles"]}
+    roles["plan"]["candidates"] = [c for c in roles["plan"]["candidates"] if c["harness"] != "codex"]
+    roles["qa"]["candidates"] = [c for c in roles["qa"]["candidates"] if c["harness"] != "cursor"]
+    catalog = snapshot["routing_editor"]["catalog"]
+    catalog["codex"] = [{"model": "bad token", "efforts": EVERY_EFFORT}, {"model": "cdx-new", "efforts": EVERY_EFFORT},
+                        {"model": "cdx-plan", "efforts": EVERY_EFFORT}]
+    catalog["cursor"] = [{"model": "cur-qa", "efforts": EVERY_EFFORT[1:]}]
+    model = _ordered_ctl("plan", "codex", **{"data-field": "model"})
+    effort = _ordered_ctl("plan", "codex", **{"data-field": "effort"})
+    out = _drive_mix(tmp_path, snapshot, [
+        _ordered_role("plan"), ["grab", "routing"], ["read", live_editor.SAVE],
+        ["double", _add_btn("plan", "codex")], ["grab", "routing"], ["read", model], ["read", effort],
+        ["click", _ordered_ctl("plan", "codex", **{"data-move": "up"})],
+        live_editor._set(model, value="cdx-plan"), live_editor._set(effort, value="max"), ["grab", "routing"],
+        _ordered_role("orchestrate"), ["grab", "routing"], _ordered_role("qa"), ["grab", "routing"],
+        _ordered_role("build"), ["grab", "routing"], _ordered_role("review"), ["grab", "routing"],
+        SAVE_MIX, SETTLE,
+    ])
+    grabs = [step["grab"] for step in out["steps"] if "grab" in step]
+    initial, added, edited, orchestrate, qa, build, review = grabs
+    group = _add_group(initial)
+    assert group["attrs"] == {"role": "group", "data-ctl": "add", "data-role": "plan",
+                              "aria-label": "Add a harness to plan"}
+    assert group["label"] == "+ Add a harness" and group["note"] is None
+    assert group["buttons"] == {"codex": {"class": "mc-a-rt-btn", "type": "button", "data-role": "plan",
+                                          "data-add": "codex", "aria-label": "Add codex to plan", "text": "codex"}}
+    clean_save, new_model, new_effort = live_editor._reads(out)
+    assert clean_save["disabled"]
+    rows = _parse_routing_detail(added)["rows"]
+    assert [(r["harness"], r["value"], r["note"]) for r in rows] == [
+        ("gemini", "1st", "first in configured order"), ("claude", "2nd", "later in configured order"),
+        ("codex", "3rd", "later in configured order")]
+    assert (new_model["value"], new_model["text"], new_effort["value"]) == ("cdx-new", "cdx-newcdx-plan", "low")
+    assert _add_group(added) == {**group, "buttons": {}, "note": "No more harnesses to add."}
+    assert [(r["harness"], r["value"]) for r in _parse_routing_detail(edited)["rows"]] == [
+        ("gemini", "1st"), ("codex", "2nd"), ("claude", "3rd")]
+    assert _add_group(orchestrate)["attrs"]["aria-label"] == "Add a harness to orchestrate"
+    assert {h: b["aria-label"] for h, b in _add_group(orchestrate)["buttons"].items()} == {
+        "claude": "Add claude to orchestrate"}
+    assert list(_add_group(qa)["buttons"]) == ["codex", "gemini"]
+    assert 'data-ctl="add"' not in build and 'data-ctl="add"' not in review
+    for html in grabs:
+        shown = _add_group(html)
+        if shown:
+            assert not set(shown["buttons"]) & {r["harness"] for r in _parse_routing_detail(html)["rows"]}
+    (post,) = live_editor._posts(out)
+    assert post["body"]["value"] is None
+    assert post["body"]["pools"] == {"plan": [
+        {"harness": "gemini", "model": "gem-plan", "effort": "medium"},
+        {"harness": "codex", "model": "cdx-plan", "effort": "max"},
+        {"harness": "claude", "model": "cla-plan", "effort": "low"},
+    ]}
+    signed_out = _drive_mix(tmp_path / "out", snapshot, [_ordered_role("plan")], session={"signed_in": False})
+    assert 'data-ctl="add"' not in signed_out["html"]["routing"]
+
+
+@needs_node
+@pytest.mark.parametrize("poll", ["same", "changed", "upstream"])
+def test_ordered_add_survives_dirty_poll_and_rebases(tmp_path, base, poll):
+    snapshot = _ordered_catalog_snapshot(base)
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 5
+    plan = next(r for r in later["routing"]["roles"] if r["role"] == "plan")
+    if poll == "changed":
+        plan["candidates"][0]["model"] = "gem-orch"
+    elif poll == "upstream":
+        plan["candidates"].append(_cand("cursor", "cur-qa", "high", rank=4))
+    up = _ordered_ctl("plan", "cursor", **{"data-move": "up"})
+    out = _drive_mix(tmp_path, snapshot, [
+        _ordered_role("plan"), ["click", _add_btn("plan", "cursor")], ["click", up], ["click", up],
+        live_editor._set(_ordered_ctl("plan", "cursor", **{"data-field": "effort"}), value="max"),
+        ["poll", later], ["grab", "routing"], ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    html = next(step["grab"] for step in out["steps"] if "grab" in step)
+    shown = [{"harness": r["harness"], "model": r["model_select"]["value"], "effort": r["effort_select"]["value"]}
+             for r in _parse_routing_detail(html)["rows"]]
+    (save,) = live_editor._reads(out)
+    gemini = {"harness": "gemini", "model": "gem-orch" if poll == "changed" else "gem-plan", "effort": "medium"}
+    claude = {"harness": "claude", "model": "cla-plan", "effort": "low"}
+    codex = {"harness": "codex", "model": "cdx-plan", "effort": "medium"}
+    if poll == "upstream":
+        assert shown == [gemini, claude, codex, {"harness": "cursor", "model": "cur-qa", "effort": "high"}]
+        assert save["disabled"] and not live_editor._posts(out)
+        assert _add_group(html)["note"] == "No more harnesses to add."
+    else:
+        pool = [gemini, {"harness": "cursor", "model": "cur-perf", "effort": "max"}, claude, codex]
+        assert shown == pool and not save["disabled"]
+        (post,) = live_editor._posts(out)
+        assert (post["body"]["value"], post["body"]["pools"]) == (None, {"plan": pool})
+
+
+@needs_node
+def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    qa = [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}]
+    saved = {"pools": {"qa": qa}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
+    assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("plan"), ["click", _add_btn("plan", "cursor")],
+        ["click", _ordered_ctl("plan", "cursor", **{"data-move": "up"})],
+        live_editor._set(_ordered_ctl("plan", "cursor", **{"data-field": "effort"}), value="low"),
+        SAVE_MIX, SETTLE,
+    ])
+    plan = [
+        {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
+        {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "low"},
+        {"harness": "gemini", "model": "gemini-4-neon", "effort": "high"},
+    ]
+    assert live_editor._posts(out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "save", "expect": 1, "value": None,
+                 "pools": {"qa": qa, "plan": plan}, "name": "Monday mix"},
+    }]
+    request = settings_apply.parse_request(json.dumps({
+        **live_editor._posts(out)[0]["body"], "id": "req-2", "actor": "max",
+        "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), "req-2")
+    assert isinstance(request, settings_apply.RoutingRequest)
+    applied = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+    assert applied.result == "applied"
+    updated = live_editor._snapshot(db, log, yml)
+    assert updated["routing_editor"]["pools"]["plan"] == plan
+    assert _pool_of(updated, "plan") == plan
+    reloaded = _drive_mix(tmp_path / "reload", updated, [
+        _ordered_role("plan"), ["grab", "routing"], ["read", live_editor.SAVE],
+    ])
+    html = next(step["grab"] for step in reloaded["steps"] if "grab" in step)
+    assert [r["harness"] for r in _parse_routing_detail(html)["rows"]] == [c["harness"] for c in plan]
+    assert live_editor._reads(reloaded)[0]["disabled"]
+    assert _add_group(html)["note"] == "No more harnesses to add."
+    ssr = accounts.routing_panel(accounts.routing_model(updated), "plan")
+    assert [(r["harness"], r["value"]) for r in _parse_routing_detail(ssr)["rows"]] == [
+        ("claude", "1st"), ("codex", "2nd"), ("cursor", "3rd"), ("gemini", "4th")]
+    assert 'data-ctl="add"' not in ssr
 
 
 @needs_node

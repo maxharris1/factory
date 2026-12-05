@@ -166,6 +166,9 @@ ROUTING_CONFIG = {
         "lessAria": "5 fewer in 100",
         "moreAria": "5 more in 100",
         "leanAria": " build lean",
+        "addLabel": "+ Add a harness",
+        "addAria": "Add a harness to ",
+        "addNone": "No more harnesses to add.",
     },
 }
 
