@@ -249,7 +249,7 @@ class FrameStore:
                     return None
                 seq = self._seq
                 self._ring = [entry._replace(key_moment=True) if entry.seq == seq else entry for entry in self._ring]
-            elif len(data) > self.cap:
+            elif len(data) + (0 if key_moment else self._key_bytes()) > self.cap:
                 return None
             else:
                 seq = self._seq + 1
@@ -274,10 +274,12 @@ class FrameStore:
             self._fail(exc)
             return None
 
+    def _key_bytes(self) -> int:
+        return sum(entry.size for entry in self._ring if entry.key_moment)
+
     def _evict(self) -> None:
         while self._total > self.cap:
-            older = self._ring[:-1]
-            victim = next((entry for entry in older if not entry.key_moment), older[0])
+            victim = next((entry for entry in self._ring if not entry.key_moment), self._ring[0])
             self._ring.remove(victim)
             self._total -= victim.size
             os.unlink(self.frames / f"{victim.seq:06d}.jpg")

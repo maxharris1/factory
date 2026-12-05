@@ -377,9 +377,32 @@ def test_eviction_keeps_key_moments_and_stays_under_cap(tmp_path):
     assert _frames(directory) == ["000001.jpg", "000005.jpg", "000006.jpg"]
     _add(store, b"g" * frame, key_moment=True)
     assert _frames(directory) == ["000005.jpg", "000006.jpg", "000007.jpg"]
-    assert _add(store, b"h" * frame) == "000008"
-    assert _frames(directory) == ["000006.jpg", "000007.jpg", "000008.jpg"]
+    assert _add(store, b"h" * frame) is None
+    assert _frames(directory) == ["000005.jpg", "000006.jpg", "000007.jpg"]
     assert disk() <= 3 * frame
+
+
+@pytest.mark.parametrize("keys, plain", [([b"a", b"b"], b"c"), ([b"a", b"b", b"c"], b"xyz")])
+def test_new_non_key_frame_never_evicts_a_key_moment(tmp_path, keys, plain):
+    directory = tmp_path / "job"
+    store = _store(telemetry.ReplayTarget(directory), cap=len(b"".join(keys)))
+    for data in keys:
+        _add(store, data, key_moment=True)
+    kept = [f"{seq:06d}.jpg" for seq in range(1, len(keys) + 1)]
+    assert _add(store, plain) is None
+    assert _frames(directory) == kept
+    assert [record["frame_id"] for record in _timeline(directory)] == [name[:6] for name in kept]
+
+
+def test_dropped_frame_is_not_the_dedupe_target(tmp_path):
+    directory = tmp_path / "job"
+    store = _store(telemetry.ReplayTarget(directory), cap=2)
+    _add(store, b"a", key_moment=True)
+    _add(store, b"b", key_moment=True)
+    assert _add(store, b"c") is None
+    assert _add(store, b"c", key_moment=True) == "000003"
+    assert _frames(directory) == ["000002.jpg", "000003.jpg"]
+    assert (directory / "browser" / "frames" / "000003.jpg").read_bytes() == b"c"
 
 
 def test_frame_larger_than_cap_is_dropped(tmp_path):
@@ -531,3 +554,42 @@ def test_shared_root_refuses_a_loose_browser_dir(replay_base):
     store = _store(telemetry.ReplayTarget(directory, str(root)), log)
     assert len(log) == 1 and "browser: frame store off" in log[0]
     assert _add(store, b"one") is None
+
+
+def test_shared_root_makes_new_browser_dirs_0750_under_umask_077(replay_base, tmp_path):
+    root = _shared_root(replay_base)
+    (root / BOT).chmod(0o2750)
+    directory = root / BOT / JOB
+    directory.mkdir()
+    directory.chmod(0o2750)
+    log: list[str] = []
+    old_umask = os.umask(0o077)
+    try:
+        events = telemetry.EventLog(directory / "stream.jsonl", log=log.append, records=True, shared_root=str(root))
+        store = _store(telemetry.ReplayTarget(directory, str(root)), log)
+    finally:
+        os.umask(old_umask)
+    assert events.available and store.available, log
+    assert _add(store, b"one") == "000001"
+    store.close()
+    events.close()
+    assert log == []
+    gid = (root / BOT).stat().st_gid
+    for path in (directory / "browser", directory / "browser" / "frames"):
+        assert _mode(path) & ~stat.S_ISGID == 0o750
+        assert path.stat().st_gid == gid
+
+
+def test_shared_root_new_browser_dirs_take_the_bot_dirs_group_without_setgid(replay_base):
+    root = _shared_root(replay_base)
+    gid = _other_group(root / BOT)
+    directory = root / BOT / JOB
+    directory.mkdir()
+    directory.chmod(0o750)
+    os.chown(directory, -1, gid)
+    log: list[str] = []
+    store = _store(telemetry.ReplayTarget(directory, str(root)), log)
+    assert store.available, log
+    for path in (directory / "browser", directory / "browser" / "frames"):
+        assert path.stat().st_gid == gid
+        assert _mode(path) & ~stat.S_ISGID == 0o750

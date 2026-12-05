@@ -498,6 +498,12 @@ def _check_job_dir(fd: int, gid: int, name: str) -> None:
         raise OSError(f"replay {name} directory must be owned by this user with mode 0750 and the bot directory's group")
 
 
+def _publish_dir(fd: int, gid: int) -> None:
+    if os.fstat(fd).st_gid != gid:
+        os.fchown(fd, -1, gid)
+    os.fchmod(fd, 0o750)
+
+
 def _shared_job_dir(root: str, directory: Path, subdirs: tuple[str, ...] = ()) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     euid = os.geteuid()
@@ -520,9 +526,12 @@ def _shared_job_dir(root: str, directory: Path, subdirs: tuple[str, ...] = ()) -
         for name, label in ((directory.name, "job"), *((sub, sub) for sub in subdirs)):
             try:
                 os.mkdir(name, 0o750, dir_fd=fds[-1])
+                publish = label != "job"
             except FileExistsError:
-                pass
+                publish = False
             fds.append(os.open(name, flags, dir_fd=fds[-1]))
+            if publish:
+                _publish_dir(fds[-1], gid)
             _check_job_dir(fds[-1], gid, label)
         return gid
     finally:
