@@ -159,6 +159,17 @@ def test_trust_prompt_detector_lint_catches_a_second_copy_in_the_helper(tmp_path
     assert inv.check_trust_prompt_detector(ROOT) == []
 
 
+def test_trust_prompt_detector_lint_catches_a_bom_prefixed_copy(tmp_path: Path) -> None:
+    helper = tmp_path / "lib" / "qa_runners" / "_claude_cloud_exec.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("def _looks_like_trust_prompt(text):\n    return False\n", encoding="utf-8")
+    probe = tmp_path / "lib" / "review_probe.py"
+    probe.write_text("def _looks_like_trust_prompt(text):\n    return False\n", encoding="utf-8-sig")
+    compile(probe.read_bytes(), str(probe), "exec")
+    errors = inv.check_trust_prompt_detector(tmp_path)
+    assert any(err.startswith("lib/review_probe.py:1:") and "copied here" in err for err in errors)
+
+
 def test_trust_prompt_detector_lint_rejects_a_method_standing_in_for_the_helper(tmp_path: Path) -> None:
     helper = tmp_path / "lib" / "qa_runners" / "_claude_cloud_exec.py"
     helper.parent.mkdir(parents=True)

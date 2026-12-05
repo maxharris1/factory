@@ -12,6 +12,7 @@ import argparse
 import ast
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -307,10 +308,22 @@ TRUST_PROMPT_OWNER = "lib/qa_runners/_claude_cloud_exec.py"
 _TRUST_PROMPT_NAMES = frozenset({"_looks_like_trust_prompt", "looks_like_trust_prompt"})
 
 
-def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str, bool]]:
+def _python_source(path: Path) -> str | None:
+    """Read a Python file the way the interpreter does, including a UTF-8 BOM."""
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError):
+        with tokenize.open(path) as handle:
+            return handle.read()
+    except (OSError, SyntaxError, UnicodeError):
+        return None
+
+
+def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str, bool]]:
+    source = _python_source(path)
+    if source is None:
+        return []
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
         return []
     module_level = {
         id(node)
