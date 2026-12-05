@@ -1509,7 +1509,7 @@ def test_this_repo_turns_the_rule_engine_on() -> None:
     assert config.rule_engine == "on"
 
 
-def test_this_repo_runs_live_app_qa_in_report_mode() -> None:
+def test_this_repo_runs_live_app_qa_in_block_mode() -> None:
     from lib.feeder_gates import path_matches
 
     config, findings = parse_factory_md(ROOT_FACTORY_MD)
@@ -1517,7 +1517,7 @@ def test_this_repo_runs_live_app_qa_in_report_mode() -> None:
     assert config.verify == "none"
     qa = config.qa
     assert qa.verify == "verify-factory"
-    assert (qa.gate, qa.visual_hold) == ("report", False)
+    assert (qa.gate, qa.visual_hold) == ("block", False)
     assert [(runner.name, runner.environment) for runner in qa.runners] == [
         ("claude-cloud", "factory-qa"),
         ("cursor-cloud", "factory-qa"),
