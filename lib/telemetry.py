@@ -754,15 +754,14 @@ class EventLog:
         return self.path.with_name(self.path.name + ".1")
 
     def _open(self) -> int:
-        fd = os.open(
-            self.path,
-            os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if self.records else os.O_APPEND) | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
+        shared = self.shared_root is not None
+        mode = (0 if shared else os.O_TRUNC) if self.records else os.O_APPEND
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            if self.shared_root is not None:
+            if shared:
                 self._publish(fd)
+            else:
+                os.fchmod(fd, 0o600)
         except OSError:
             os.close(fd)
             raise
@@ -772,8 +771,11 @@ class EventLog:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
             raise OSError("replay file must be a single-link regular file owned by this user")
+        os.fchmod(fd, 0o600)
         if info.st_gid != self._gid:
             os.fchown(fd, -1, self._gid)
+        if self.records:
+            os.ftruncate(fd, 0)
         os.fchmod(fd, 0o640)
 
     def write(self, data: bytes) -> bool:

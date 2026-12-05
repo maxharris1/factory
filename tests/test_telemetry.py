@@ -4062,6 +4062,8 @@ def test_replay_root_fails_closed(tmp_path: Path, monkeypatch, case: str) -> Non
         assert not (root / BOT).exists()
     if case == "symlinked stream":
         assert (tmp_path / "elsewhere").read_text() == "untouched\n"
+    if case == "hardlinked stream":
+        assert (root / BOT / JOB / "second-link").read_text() == "old\n"
     if case == "fchown refused":
         assert _mode(root / BOT / JOB / "stream.jsonl") == 0o600
 
