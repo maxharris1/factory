@@ -2476,8 +2476,8 @@ def test_a_pass_finishes_when_its_results_left_the_audit_tail(tmp_path: Path, em
     app = render_static_assets(snapshot)["app.js"]
     flags = snapshot["driver_inbox"]
     owned = lambda *owners: [{**flag, "owner": {"who": who}} for flag, who in zip(flags, owners)]
-    other = [{"id": f"other-{n}", "target": "intake", "field": "paused", "result": "applied", "error": None}
-             for n in range(dashboard.SETTINGS_RESULTS - 1)]
+    other = _asked([{"id": f"other-{n}", "target": "intake", "field": "paused", "result": "applied", "error": None}
+                    for n in range(dashboard.SETTINGS_RESULTS - 1)], LOGGED_AT)
     give0 = [_owner_pass("give-0", "applied", None)]
     tail = [_owner_pass("give-1", "applied", None), *other]
     out = run_harness(
@@ -2489,14 +2489,14 @@ def test_a_pass_finishes_when_its_results_left_the_audit_tail(tmp_path: Path, em
          ["poll", _polled(snapshot, 3, owned("approver", "approver", "driver"),
                           [*tail[1:], _owner_take("take-1", "applied", None)])], ["settle", None],
          YOURS_TAB, ["force", LET_DRIVER], ["settle", None]],
-        evals=SESSION | {PASS_URL: _queued("give-0", "give-1", "take-1", "give-2", "give-3")})
+        evals=SESSION | {PASS_URL: _queued_at("give-0", "give-1", "take-1", "give-2", "give-3")})
     assert {"force": LET_DRIVER, "disabled": False} in out["steps"]
     assert len([post for post in out["posts"] if post["url"] == PASS_URL]) == 5
     unseen = run_harness(
         tmp_path / "unseen", INBOX_HARNESS, app, snapshot, "inbox", INBOX_IDS,
         [["settle", None], ["force", LET_DRIVER], ["settle", None],
          ["poll", _polled(snapshot, 1, owned("driver", "driver", "driver"), other)], ["settle", None]],
-        evals=SESSION | {PASS_URL: _queued("give-0", "give-1")})
+        evals=SESSION | {PASS_URL: _queued_at("give-0", "give-1")})
     gate = _section_of(unseen["html"]["in-driver"], "gate")
     assert APPLIED_LINE in gate and QUEUED not in gate
 
@@ -2508,14 +2508,15 @@ def _panes(out: dict) -> str:
 @needs_node
 def test_a_take_whose_refusal_left_the_audit_tail_unlocks_its_cause(tmp_path: Path, empty: dict) -> None:
     snapshot = _with_flags(empty, [_gate("301", "driver"), _gate("302", "driver")])
-    other = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS)]
+    other = _asked([_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS)],
+                   LOGGED_AT)
     later = [_gate("301", "driver")]
     out = run_harness(
         tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
         [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None],
          ["poll", _polled(snapshot, 1, later, other)], ["settle", None],
          ["poll", _polled(snapshot, 2, later, other)], ["settle", None], ["force", "Take it"], ["settle", None]],
-        evals=SESSION | {PASS_URL: _queued("take-1", "take-2")})
+        evals=SESSION | {PASS_URL: _queued_at("take-1", "take-2")})
     assert {"force": "Take it", "disabled": False} in out["steps"]
     bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
     assert bodies[1] == {"target": "owner", "op": "take", "items": [_flag_item("301", "critical-path-blocker")]}
@@ -2524,7 +2525,8 @@ def test_a_take_whose_refusal_left_the_audit_tail_unlocks_its_cause(tmp_path: Pa
 @needs_node
 def test_a_pass_whose_refusal_left_the_audit_tail_unlocks_its_cause(tmp_path: Path, empty: dict) -> None:
     snapshot = _given_flags(empty)
-    other = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS - 1)]
+    other = _asked([_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS - 1)],
+                   LOGGED_AT)
     tail = [_owner_pass("give-1", "applied", None), *other]
     later = [_gate("306", "driver"), _gate("399", "approver"), _flag("304", "ci-silent", "no check run")]
     out = run_harness(
@@ -2533,7 +2535,7 @@ def test_a_pass_whose_refusal_left_the_audit_tail_unlocks_its_cause(tmp_path: Pa
          ["poll", _polled(snapshot, 1, later, tail)], ["settle", None],
          ["poll", _polled(snapshot, 2, later, tail)], ["settle", None],
          ["snap", ["in-yours", "in-driver"]], ["force", LET_DRIVER], ["settle", None]],
-        evals=SESSION | {PASS_URL: _queued("give-0", "give-1", "give-2")})
+        evals=SESSION | {PASS_URL: _queued_at("give-0", "give-1", "give-2")})
     shown = [step["snap"] for step in out["steps"] if "snap" in step][0]
     assert 'class="in-pass-out bad" role="status">refused: not-waiting</p>' in "".join(shown.values())
     assert {"force": LET_DRIVER, "disabled": False} in out["steps"]
@@ -2578,6 +2580,7 @@ def test_a_pass_shows_its_own_refusal_after_another_tab_passed_the_flag(tmp_path
 
 
 ASKED_AT = "2026-12-04T10:00:00Z"
+LOGGED_AT = "2026-12-04T10:00:05Z"
 UNLOGGED_LINE = 'class="in-pass-out muted" role="status">unknown: its result left the settings log</p>'
 
 
@@ -2607,21 +2610,22 @@ def test_a_take_whose_flags_recurred_unlocks_once_a_later_request_is_logged(tmp_
              ["settle", None]],
             evals=SESSION | {PASS_URL: _queued_at("take-1", "take-2")})
 
-    later = run(tmp_path / "later", "2026-12-04T10:00:05Z")
+    later = run(tmp_path / "later", LOGGED_AT)
     assert {"force": "Take it", "disabled": False} in later["steps"]
     assert [post["body"] for post in later["posts"] if post["url"] == PASS_URL] == [
         {"target": "owner", "op": "take", "items": items}] * 2
-    earlier = run(tmp_path / "earlier", "2026-12-04T09:59:59Z")
-    assert {"force": "Take it", "disabled": True} in earlier["steps"]
-    assert len([post for post in earlier["posts"] if post["url"] == PASS_URL]) == 1
-    assert QUEUED_LINE in _section_of(earlier["html"]["in-driver"], "gate")
+    for name, at in (("earlier", "2026-12-04T09:59:59Z"), ("same second", ASKED_AT)):
+        held = run(tmp_path / name, at)
+        assert {"force": "Take it", "disabled": True} in held["steps"]
+        assert len([post for post in held["posts"] if post["url"] == PASS_URL]) == 1
+        assert QUEUED_LINE in _section_of(held["html"]["in-driver"], "gate")
 
 
 @needs_node
 def test_a_pass_whose_flag_recurred_unlocks_once_a_later_request_is_logged(tmp_path: Path, empty: dict) -> None:
     snapshot = _given_flags(empty)
     later = [_owner_take(f"other-{n}", "applied", None) for n in range(dashboard.SETTINGS_RESULTS - 2)]
-    tail = [_owner_pass("give-1", "applied", None), *_asked(later, "2026-12-04T10:00:05Z")]
+    tail = [_owner_pass("give-1", "applied", None), *_asked(later, LOGGED_AT)]
     flags = [_gate("303", "approver"), _gate("306", "driver"), _gate("399", "approver"),
              _flag("304", "ci-silent", "no check run")]
     out = run_harness(
@@ -2636,3 +2640,24 @@ def test_a_pass_whose_flag_recurred_unlocks_once_a_later_request_is_logged(tmp_p
     assert {"force": LET_DRIVER, "disabled": False} in out["steps"]
     bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
     assert bodies == [_give_body("303", ""), _give_body("306", ""), _give_body("303", ""), _give_body("399", "")]
+
+
+@needs_node
+def test_a_take_stays_queued_until_a_later_request_is_logged_even_when_its_flags_changed(
+    tmp_path: Path, empty: dict,
+) -> None:
+    snapshot = _with_flags(empty, [_gate("301", "driver"), _gate("302", "driver")])
+    cleared = [_gate("301", "driver")]
+    unrelated = [_owner_take("other-1", "applied", None)]
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", INBOX_IDS,
+        [["settle", None], DRIVER_TAB, TAKE_GATE, ["settle", None],
+         ["poll", _polled(snapshot, 1, cleared, _asked(unrelated, ASKED_AT))], ["settle", None],
+         ["snap", ["in-driver"]], ["force", "Take it"], ["settle", None],
+         ["poll", _polled(snapshot, 2, cleared, _asked(unrelated, LOGGED_AT))], ["settle", None]],
+        evals=SESSION | {PASS_URL: _queued_at("take-1")})
+    held = [step["snap"] for step in out["steps"] if "snap" in step][0]
+    assert QUEUED_LINE in _section_of(held["in-driver"], "gate")
+    assert {"force": "Take it", "disabled": True} in out["steps"]
+    assert len([post for post in out["posts"] if post["url"] == PASS_URL]) == 1
+    assert 'class="in-pass-out bad" role="status">refused: not-waiting</p>' in out["html"]["in-driver"]

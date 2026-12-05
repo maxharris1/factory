@@ -1091,6 +1091,16 @@ def test_the_approver_queues_exactly_the_request(
         assert secret not in text
 
 
+def test_a_spooled_request_is_never_stamped_before_an_earlier_one(
+    settings_client: Client, spool: Path, monkeypatch
+) -> None:
+    clock = iter([(2026, 12, 4, 10, 0, 5, 4, 338, 0), (2026, 12, 4, 10, 0, 0, 4, 338, 0)])
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(next(clock)))
+    first, second = (change(settings_client)[1]["id"] for _ in range(2))
+    stamps = [json.loads((spool / f"{rid}.json").read_text())["requested_at"] for rid in (first, second)]
+    assert stamps == ["2026-12-04T10:00:05Z", "2026-12-04T10:00:05Z"]
+
+
 @pytest.mark.parametrize("fields,status,code", [
     ({"field": "name"}, 400, "bad-field"),
     ({"field": "local"}, 400, "bad-field"),

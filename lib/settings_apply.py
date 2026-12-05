@@ -415,6 +415,17 @@ def append_audit(path: Path, entry: AuditEntry) -> None:
         os.fsync(out.fileno())
 
 
+def asked_at(body: bytes) -> str:
+    if len(body) > MAX_REQUEST_BYTES:
+        return ""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    asked = data.get("requested_at") if isinstance(data, dict) else None
+    return asked if isinstance(asked, str) else ""
+
+
 def is_broker_request(body: bytes) -> bool:
     if len(body) > MAX_REQUEST_BYTES:
         return False
@@ -1673,9 +1684,11 @@ def _signin(connection: sqlite3.Connection, request: PairRequest) -> str | None:
 
 
 def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
-    """Apply each request in the spool whose id is not in the audit log,
-    code updates last; one that moved this checkout leaves the rest for the
-    next pass, which runs the new code."""
+    """Apply each request in the spool whose id is not in the audit log, in
+    requested_at order with code updates last; one that moved this checkout
+    leaves the rest for the next pass, which runs the new code. The dashboard
+    stamps requested_at as it writes, so a logged request proves every request
+    stamped strictly before it was logged first."""
     from lib import device_requests
 
     done = audited_ids(applier.audit_path)
@@ -1691,10 +1704,11 @@ def run_pass(applier: Applier, spool: Spool, owner: str) -> list[AuditEntry]:
                 request = parse_request(item.body, stem)
             except BadRequest as exc:
                 reason = str(exc)
-        parsed.append((stem, request, reason))
-    parsed.sort(key=lambda found: isinstance(found[1], device_requests.UpdateCodeRequest))
+        parsed.append((isinstance(request, device_requests.UpdateCodeRequest), asked_at(item.body),
+                       stem, request, reason))
+    parsed.sort(key=lambda found: found[:2])
     entries = []
-    for stem, request, reason in parsed:
+    for _, _, stem, request, reason in parsed:
         if request is not None:
             try:
                 entry = applier.apply(request)

@@ -3276,17 +3276,21 @@ def spool_bytes(request: dict) -> bytes:
 
 class Spool:
     """The settings request directory, pinned like the served root. This
-    process is its only writer, so the lock makes the pending cap exact."""
+    process is its only writer, so the lock makes the pending cap exact, and
+    stamps requested_at so no request is written before an earlier-stamped one."""
 
     def __init__(self, path: Path):
         self.fd = open_root(path)
         self.lock = threading.Lock()
+        self.stamped = ""
 
-    def submit(self, request: dict, applied: set[str]) -> None:
-        self.submit_bytes(request["id"], spool_bytes(request), applied)
-
-    def submit_bytes(self, request_id: str, data: bytes, applied: set[str]) -> None:
+    def submit(self, request: dict, applied: set[str], limit: int | None = None) -> None:
         with self.lock:
+            self.stamped = max(self.stamped, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            request["requested_at"] = self.stamped
+            data = spool_bytes(request)
+            if limit is not None and len(data) > limit:
+                raise ApiError(400, "too-large")
             pending = 0
             for name in os.listdir(self.fd):
                 found = REQUEST_FILE.fullmatch(name)
@@ -3299,7 +3303,7 @@ class Spool:
                     pending += 1
             if pending >= MAX_PENDING:
                 raise ApiError(429, "busy")
-            self._write(request_id, data)
+            self._write(request["id"], data)
 
     def _write(self, request_id: str, data: bytes) -> None:
         temp, final = f".{request_id}.tmp", f"{request_id}.json"
@@ -3898,7 +3902,6 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "device": row["name"],
             "field": field,
             "expect": expect,
@@ -3944,7 +3947,6 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
@@ -3971,7 +3973,6 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             **payload,
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         self.server.spool.submit(request, applied_ids(status))
         return 202, {"id": request["id"]}, []
@@ -4014,14 +4015,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             "target": "owner", "op": op, **fields,
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         if "note" in payload:
             request["note"] = note
-        data = spool_bytes(request)
-        if len(data) > MAX_REQUEST_BYTES:
-            raise ApiError(400, "too-large")
-        self.server.spool.submit_bytes(request["id"], data, applied_ids(status))
+        self.server.spool.submit(request, applied_ids(status), MAX_REQUEST_BYTES)
         return 202, {"id": request["id"], "requested_at": request["requested_at"]}, []
 
     def _routing_settings(self, session: Session, payload: dict):
@@ -4061,13 +4058,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             **payload,
         }
-        data = spool_bytes(request)
-        if len(data) > MAX_REQUEST_BYTES:
-            raise ApiError(400, "too-large")
-        self.server.spool.submit_bytes(request["id"], data, applied_ids(status))
+        self.server.spool.submit(request, applied_ids(status), MAX_REQUEST_BYTES)
         return 202, {"id": request["id"]}, []
 
     def _intake_settings(self, session: Session, payload: dict):
@@ -4085,7 +4078,6 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             **payload,
         }
         self.server.spool.submit(request, applied_ids(status))  # type: ignore[attr-defined]
@@ -4103,7 +4095,6 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             **payload,
             "device": row["name"],
         }
@@ -4136,7 +4127,6 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         request = {
             "id": secrets.token_urlsafe(16),
             "actor": session.login,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "target": "account",
             "op": "signin",
             "account": name,

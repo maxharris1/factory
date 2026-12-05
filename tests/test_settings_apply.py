@@ -526,6 +526,18 @@ def test_two_applies_in_one_second_keep_both_backups(tmp_path: Path) -> None:
     assert "drain" not in second.read_text() and "slot_max: 4" in second.read_text()
 
 
+def test_a_pass_applies_requests_in_the_order_they_were_asked_for(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    later = box.owner("fault", omit=("repo", "ticket_id", "subject", "expect"), fault="unreachable",
+                      device="pc", text="pc cannot be reached", requested_at="2026-12-04T10:00:05Z")
+    earlier = box.owner("fault", omit=("repo", "ticket_id", "subject", "expect"), fault="unreachable",
+                        device="pc", text="pc cannot be reached", requested_at="2026-12-04T10:00:00Z")
+
+    box.run()
+
+    assert [row["id"] for row in box.audit()] == [earlier, later]
+
+
 def test_the_ssh_spool_lists_and_reads_the_spool_in_one_call(tmp_path: Path) -> None:
     box = Box(tmp_path)
     rid = box.request()
