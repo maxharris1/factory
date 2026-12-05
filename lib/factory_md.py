@@ -37,10 +37,9 @@ waits for a person as before.
 plan.max_lines and plan.max_criteria are optional (issue #502): positive
 integers, default 400 and 5. plan.padding_factor is optional (issue #3093):
 a finite number of at least 1, default 1.6. A plan's Estimate is multiplied
-by it exactly and rounded up before the comparison. 1.6 is the observed p75
-(1.57) of actual over estimated lines across 33 recently merged planned
-Factory PRs, rounded up to the next tenth; the sample is Factory-only, a
-convenience sample, and counts fixes between plan and merge. A plan
+by it exactly and rounded up before the comparison. 1.6 rounds up the p75
+of actual over estimated lines in 33 merged Factory PRs; the plan on #3091
+gives the sample and its limits. A plan
 whose padded estimate is over max_lines, or a ticket with more builder
 criteria, waits for Max instead of queuing the build.
 
