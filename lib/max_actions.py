@@ -1,10 +1,12 @@
 """What Max can do from the dashboard for a ticket that waits on him (#822).
 
 Each ticket that waits on Max or is paused gets a `wait`: why it waits
-(`Why`) and the comment that explains it. `ACTIONS` names, for every
-action, the reasons it applies to. `applicable` reads that table, and the
+(`Why`) and the comment that explains it. A wait's comment id is a GitHub
+comment id or a Linear comment UUID. `ACTIONS` names, for every action,
+the reasons it applies to. `applicable` reads that table, and the
 snapshot writes its answer onto the ticket row as `actions`, so the
 Activity page and deploy/factory-dashboard-http.py read one list.
+`ticket_wait` reads the same state, wait and actions for one ticket.
 
 The server builds each action's comment body itself; it is one standard
 library file and cannot import this module, so tests/test_max_actions.py
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -133,8 +136,16 @@ def applicable(
     ]
 
 
-def public_comment_id(value: object) -> str | None:
-    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) else None
+COMMENT_ID = re.compile(r"[0-9]{1,20}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+class CommentId(str):
+    """A comment id `public_comment_id` checked. The dashboard's redactor keeps
+    it as written, since a Linear UUID otherwise reads as an opaque key."""
+
+
+def public_comment_id(value: object) -> CommentId | None:
+    return CommentId(value) if isinstance(value, str) and COMMENT_ID.fullmatch(value) else None
 
 
 def wait_of(
@@ -169,6 +180,64 @@ def wait_of(
     if state == "waiting-external":
         return Wait(state, question_id)
     return None
+
+
+@dataclass(frozen=True)
+class TicketWait:
+    state: str
+    wait: Wait | None
+    actions: list[ActionName]
+
+
+def ticket_wait_of(
+    state: str,
+    stuck: bool,
+    reason: str | None,
+    paused_action: str | None,
+    facts: Mapping[str, str | None],
+) -> TicketWait:
+    wait = wait_of(
+        state, stuck,
+        stuck_reason=reason,
+        stuck_comment_id=public_comment_id(facts.get("stuck_comment_id")),
+        question_id=public_comment_id(facts.get("question_id")),
+        parked_outcome=facts.get("parked"),
+        approve_comment_id=public_comment_id(facts.get("approve_comment_id")),
+        hold_reasons=facts.get("hold_reasons"),
+        stop_comment_id=public_comment_id(facts.get("stop_comment_id")),
+        queue_hold_head=facts.get("queue_hold_head"),
+    )
+    running = facts.get("running") is not None
+    stopping = facts.get("stopping") is not None
+    return TicketWait(state, wait, applicable(
+        wait,
+        hand_off=may_hand_off(state, stuck, paused_action, running or stopping),
+        running=running,
+        stopping=stopping,
+    ))
+
+
+def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+    """The state, wait and actions the snapshot shows for one tracked ticket,
+    or None when it is not tracked."""
+    if not {"tracked_tickets", "ticket_state"} <= _tables(connection):
+        return None
+    row = connection.execute(
+        """
+        SELECT COALESCE(state.workflow_state, 'intake'), COALESCE(state.stuck, 0),
+               state.stuck_reason, state.paused_action
+        FROM tracked_tickets AS tracked
+        LEFT JOIN ticket_state AS state
+          ON state.repo = tracked.repo AND state.ticket_id = tracked.ticket_id
+        WHERE lower(tracked.repo) = ? AND tracked.ticket_id = ?
+        """,
+        (repo.casefold(), ticket_id),
+    ).fetchone()
+    if row is None:
+        return None
+    state, stuck, reason, paused_action = tuple(row)
+    facts = wait_facts(connection).get((repo.casefold(), ticket_id), {})
+    return ticket_wait_of(str(state), bool(stuck), reason, paused_action, facts)
 
 
 def _tables(connection: sqlite3.Connection) -> set[str]:

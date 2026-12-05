@@ -147,8 +147,8 @@ else "no evidence" or "evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
 report comment id (max_actions.public_comment_id), which the page links
-on GitHub. The evidence folder, the prune time and the cloud agents' URLs
-are not carried. `cap` is orch.yml
+on GitHub when it is a GitHub id. The evidence folder, the prune time and
+the cloud agents' URLs are not carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
 its lanes launching or running. `queued` is {repo, count} of queued qa
@@ -816,7 +816,7 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
-_SCRUB_KEEPS = frozenset({int, bool, type(None)})
+_SCRUB_KEEPS = frozenset({int, bool, type(None), max_actions.CommentId})
 
 
 def _scrub(value: object) -> object:
@@ -2559,33 +2559,14 @@ def _read_db(
             reason = (
                 _clean(row["stuck_reason"], 200) if row["stuck_reason"] is not None else None
             )
-            wait = max_actions.wait_of(
-                str(row["workflow_state"]), stuck,
-                stuck_reason=reason,
-                stuck_comment_id=max_actions.public_comment_id(facts.get("stuck_comment_id")),
-                question_id=max_actions.public_comment_id(facts.get("question_id")),
-                parked_outcome=facts.get("parked"),
-                approve_comment_id=max_actions.public_comment_id(facts.get("approve_comment_id")),
-                hold_reasons=facts.get("hold_reasons"),
-                stop_comment_id=max_actions.public_comment_id(facts.get("stop_comment_id")),
-                queue_hold_head=facts.get("queue_hold_head"),
+            derived = max_actions.ticket_wait_of(
+                str(row["workflow_state"]), stuck, reason, row["paused_action"], facts
             )
-            job_running = facts.get("running") is not None
-            job_stopping = facts.get("stopping") is not None
+            wait = derived.wait
             acting = {
-                "job_stopping": job_stopping,
+                "job_stopping": facts.get("stopping") is not None,
                 "wait": wait.as_dict() if wait else None,
-                "actions": max_actions.applicable(
-                    wait,
-                    hand_off=max_actions.may_hand_off(
-                        str(row["workflow_state"]),
-                        stuck,
-                        row["paused_action"],
-                        job_running or job_stopping,
-                    ),
-                    running=job_running,
-                    stopping=job_stopping,
-                ),
+                "actions": derived.actions,
             }
             ticket_info[key] = TicketInfo(
                 _enum(row["tracker"], TRACKERS), stuck, state,
