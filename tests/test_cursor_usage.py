@@ -217,6 +217,24 @@ def test_a_signal_while_the_source_loads_still_prints_one_line(tmp_path: Path, s
     assert (child.returncode, stdout) == (0, json.dumps({"weekly": None, "why": "failed"}).encode() + b"\n")
 
 
+LAUNCH_WITH_A_PENDING_SIGNAL = """
+import os, signal, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGHUP, signal.SIGINT))
+os.kill(os.getpid(), int(sys.argv[1]))
+os.execv(sys.executable, [sys.executable, "-I", "-S", "-c", sys.argv[2]])
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_signal_before_the_first_statement_still_prints_one_line(tmp_path: Path, signum: int) -> None:
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path), "PATH": str(tmp_path)}
+    argv = [sys.executable, "-I", "-S", "-c", LAUNCH_WITH_A_PENDING_SIGNAL, str(int(signum)), SOURCE]
+    run = subprocess.run(argv, env=env, cwd=tmp_path, capture_output=True, timeout=10)
+
+    failed = json.dumps({"weekly": None, "why": "failed"}).encode() + b"\n"
+    assert (run.returncode, run.stdout, run.stderr) == (0, failed, b"")
+
+
 def test_the_reader_is_stdlib_only() -> None:
     imported = set()
     for node in ast.walk(ast.parse(SOURCE)):

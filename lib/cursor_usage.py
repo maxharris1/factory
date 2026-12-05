@@ -12,6 +12,11 @@ text, header or error message is kept.
 
 `run` prints one JSON line and returns 0 on every outcome: an internal
 error, an oversized reply, the deadline, SIGTERM, SIGHUP or SIGINT included.
+The launcher starts it with those three signals blocked: the reader unblocks
+them once its handler is in place, so a signal sent from launch on is held
+until then, not lost. A reader launched with them unblocked has no such cover
+before its first statement runs, and a signal there ends it with the signal's
+default action.
 
 The file is stdlib only and has no repo imports: it runs as
 `python3 -I -S -c <source>`, and `main` takes its URL from ENDPOINT alone.
@@ -27,6 +32,7 @@ if __name__ == "__main__":
 
     for _signum in (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGINT):
         _signal.signal(_signum, _failed_before_run)
+    _signal.pthread_sigmask(_signal.SIG_UNBLOCK, (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGINT))
 
 import json
 import math
