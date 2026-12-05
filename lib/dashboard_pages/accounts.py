@@ -170,6 +170,8 @@ ROUTING_CONFIG = {
         "addLabel": "+ Add a harness",
         "addAria": "Add a harness to ",
         "addNone": "No more harnesses to add.",
+        "addNeedsSeatPrefix": "Turn on a ",
+        "addNeedsSeatSuffix": " seat before adding a fallback.",
     },
 }
 
