@@ -283,6 +283,7 @@ def _fake_gh_store(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest
     monkeypatch.setenv("FAKE_POST_HANDOFF", str(Path(__file__).with_name("post_handoff.py")))
     monkeypatch.setenv("FAKE_GH_HANDOFFS", str(Path(__file__).with_name("fake_gh.py")))
     yield store
+    shutil.rmtree(store.parent, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True, scope="session")
