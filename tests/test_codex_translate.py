@@ -295,3 +295,18 @@ def test_collab_calls_carry_tool_status_and_every_agent_state():
         "agents_states": {"a": {"status": "pending_init", "message": None}, "b": {"status": "not_found", "message": "x"}},
         "status": "failed",
     }}]
+
+
+@pytest.mark.parametrize(
+    "status, native",
+    [("inProgress", "in_progress"), ("completed", "completed"), ("failed", "failed"), ("declined", "failed")],
+)
+def test_file_change_status_matches_native_exec(status, native):
+    item = {"id": "edit", "type": "fileChange", "status": status,
+            "changes": [{"path": "test.txt", "kind": {"type": "add"}, "diff": "+foo"}]}
+    ours, _ = translate("item/completed", {"threadId": "parent", "turnId": "turn", "item": item})
+    theirs = [{"type": "item.completed", "item": {
+        "id": "edit", "type": "file_change", "changes": [{"path": "test.txt", "kind": "add"}], "status": native,
+    }}]
+    assert ours == theirs
+    assert summarize(ours).steps == summarize(theirs).steps

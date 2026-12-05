@@ -34,6 +34,10 @@ def _kind(value: object) -> object:
     return value.get("type") if isinstance(value, Mapping) else value
 
 
+def _patch_status(value: object) -> object:
+    return "failed" if value == "declined" else _snake(value)
+
+
 def _mcp_result(result: object) -> dict | None:
     if not isinstance(result, Mapping):
         return None
@@ -68,7 +72,7 @@ ITEM_TYPES: Mapping[str, Callable[[Mapping], dict]] = {
             {"path": change.get("path"), "kind": _kind(change.get("kind"))}
             for change in item.get("changes") or [] if isinstance(change, Mapping)
         ],
-        "status": _snake(item.get("status")),
+        "status": _patch_status(item.get("status")),
     },
     "mcpToolCall": lambda item: {
         "id": item.get("id"), "type": "mcp_tool_call", "server": item.get("server"), "tool": item.get("tool"),
