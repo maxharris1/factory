@@ -286,7 +286,10 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
     "const timers = [];\n"
     "global.setTimeout = (fn, ms) => { (ms === 1500 ? polls : timers).push(fn); return 0; };",
-).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches,")
+).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches,").replace(
+    "getElementById: (id) => ids[id] || null,",
+    "getElementById: (id) => ids[id] && ids[id].isConnected ? ids[id] : null,",
+)
 SESSION = {"/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "c"}}}
 SIGNED_OUT = {"/api/session": {"status": 200, "body": {"signed_in": False}}}
 ASK_URL = "/api/ask?repo=acme%2Fapp&id=C1"
@@ -1646,7 +1649,7 @@ def test_let_the_driver_decide_posts_pass_and_shows_queued_then_applied(tmp_path
     assert QUEUED not in shown["in-card"]
     assert 'data-key="acme/app#W-1"' in shown["in-list"]
     assert {"force": LET_DRIVER, "disabled": True} in out["steps"]
-    assert out["html"]["in-card"] == EMPTY_CARD
+    assert "title question" in out["html"]["in-card"] and LET_DRIVER not in out["html"]["in-card"]
     assert 'data-key="acme/app#W-1"' not in out["html"]["in-list"]
     driver = out["html"]["in-driver"]
     assert 'data-key="acme/app#W-1"' in driver and "hold the merge" in driver
@@ -1699,7 +1702,7 @@ def test_a_queued_pass_shows_its_result_when_the_row_leaves_yours(tmp_path: Path
         evals=api)
     posts = [post for post in out["posts"] if post["url"] == PASS_URL]
     assert posts == [{"url": PASS_URL, "body": _pass_body("question", "C1", note)}]
-    assert out["html"]["in-card"] == EMPTY_CARD
+    assert "title question" in out["html"]["in-card"] and LET_DRIVER not in out["html"]["in-card"]
     assert 'data-key="acme/app#W-1"' not in out["html"]["in-list"]
     assert out["hidden"]["in-driver"] is False
     driver = out["html"]["in-driver"]
@@ -1717,7 +1720,7 @@ def test_a_queued_pass_shows_its_result_when_the_row_leaves_yours(tmp_path: Path
     gap = next(step["snap"] for step in later["steps"] if "snap" in step)
     assert gap["in-card"] == EMPTY_CARD
     assert note in gap["in-driver"] and QUEUED_LINE in gap["in-driver"] and APPLIED_LINE not in gap["in-driver"]
-    assert later["html"]["in-card"] == EMPTY_CARD
+    assert "title question" in later["html"]["in-card"] and LET_DRIVER not in later["html"]["in-card"]
     assert 'data-key="acme/app#W-1"' not in later["html"]["in-list"]
     landed_row = later["html"]["in-driver"]
     assert note in landed_row and APPLIED_LINE in landed_row and QUEUED not in landed_row
@@ -2712,3 +2715,53 @@ def test_a_pass_stays_queued_when_only_the_signin_broker_logged_a_later_request(
     assert QUEUED_LINE in held["in-yours"]
     assert {"force": LET_DRIVER, "disabled": True} in out["steps"]
     assert [post["body"] for post in out["posts"] if post["url"] == PASS_URL] == [_give_body("301", "please check")]
+
+
+CARD_IDS = INBOX_IDS + ["in-card"]
+PASSED_ROW = 'data-key="acme/app#W-1" tabindex="0" aria-current="true"'
+
+
+def _passed(seeded: dict, owner: str = "driver") -> dict:
+    template = seeded["tickets"][0]
+    row = dict(_waiting(template, "stuck", comment_id=None, actions=("retry", "close")),
+               owner={"who": owner, "note": "hold the merge"})
+    return _with_flags(_with_rows(seeded, [row, _waiting(template, "question", comment_id=None, ticket_id="W-2")]), [])
+
+
+def _on_card(tmp_path: Path, snapshot: dict, api: dict, owner: str, actions: list) -> dict:
+    tab = [DRIVER_TAB] if owner == "driver" else []
+    return run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
+                       [["settle", None], *tab, PICK, ["settle", None], *actions], evals=api)
+
+
+@needs_node
+def test_a_passed_row_shows_its_options_on_the_driver_tab_across_a_poll(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _passed(seeded)
+    out = _on_card(tmp_path, snapshot, SESSION, "driver", [["snap", CARD_IDS], ["poll", _bumped(snapshot)],
+                                                           ["snap", CARD_IDS], YOURS_TAB, ["record", "yours"]])
+    snaps = [step for step in out["steps"] if "snap" in step]
+    assert len(snaps) == 2
+    for step in snaps:
+        card, panel = step["snap"]["in-card"], step["snap"]["in-driver"]
+        assert _acts(card) == [("retry", "Requeue"), ("close", "Close")]
+        assert 'id="in-card"' in panel and PASSED_ROW in panel
+        assert step["hidden"]["in-driver"] is False
+        assert LET_DRIVER not in card
+    assert out["html"]["in-card"] == EMPTY_CARD
+    assert 'id="in-card"' not in out["html"]["in-driver"]
+    (record,) = [step for step in out["steps"] if "record" in step]
+    assert record["kids"].index("in-card") == record["kids"].index("in-list") + 1
+
+
+@needs_node
+@pytest.mark.parametrize("owner", ["approver", "driver"])
+def test_send_on_a_passed_row_posts_the_yours_act_body(tmp_path: Path, seeded: dict, owner: str) -> None:
+    api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _on_card(tmp_path, _passed(seeded, owner), api, owner, [
+        ["press", ["data-act", "close"]], ["settle", None], ["type", "Not needed."], ["button", "Send"],
+        ["settle", None]])
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"] == {"repo": "acme/app", "ticket_id": "W-1", "action": "close", "expect_state": "waiting-max",
+                            "expect_why": "stuck", "words": "Not needed."}
+    assert POSTED in out["text"]["in-card"]
+    assert f'href="{COMMENT_URL}"' in out["html"]["in-card"]
