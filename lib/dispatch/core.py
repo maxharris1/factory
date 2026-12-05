@@ -535,9 +535,10 @@ class DispatcherBase:
                 insert={"gate_count": 0, "stuck": 0},
             )
 
-    def _is_named_go_route(self, ticket: TrackedTicket) -> bool:
-        """True when the latest trusted planning/building `go` comment explicitly
-        pinned `builder=` or `reviewer=` (#1833: named go stays ahead of saved settings)."""
+    def _named_go_roles(self, ticket: TrackedTicket) -> tuple[bool, bool]:
+        """Return ``(named_builder, named_reviewer)`` from the latest trusted
+        planning/building ``go`` comment (#1833: each pinned role stays ahead of
+        saved settings without bypassing disabled harnesses on the unpinned role)."""
         for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
             if comment.edited_at is not None:
                 continue
@@ -554,15 +555,20 @@ class DispatcherBase:
                 )
             ):
                 continue
-            return bool({"builder", "reviewer"} & fields.keys())
-        return False
+            return ("builder" in fields, "reviewer" in fields)
+        return (False, False)
+
+    def _is_named_go_route(self, ticket: TrackedTicket) -> bool:
+        """True when the latest trusted planning/building `go` comment explicitly
+        pinned `builder=` or `reviewer=` (#1833: named go stays ahead of saved settings)."""
+        return any(self._named_go_roles(ticket))
 
     def _routed(self, ticket: TrackedTicket) -> TrackedTicket:
         if ticket.factory_md is not None:
             return ticket
         row = self._stored_route(ticket)
         routing = _detail_routing(None if row is None else row["detail"])
-        named_go = self._is_named_go_route(ticket)
+        named_builder, named_reviewer = self._named_go_roles(ticket)
         if routing is None:
             if row is None:
                 return self._fresh_route(ticket, None)
@@ -570,7 +576,7 @@ class DispatcherBase:
             actual_executed, _, _ = self._builder_job_provenance(
                 ticket, row, actual_built_by.harness
             )
-            if not actual_executed and str(row["state"]) == "queued" and not named_go:
+            if not actual_executed and str(row["state"]) == "queued" and not named_builder:
                 ticket = self._with_live_routing(ticket)
                 live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
                 share_override = live is not None and live.has_share_override
@@ -599,25 +605,25 @@ class DispatcherBase:
             ticket, row, actual_built_by.harness
         )
         built_by = actual_built_by
-        if not named_go:
+        if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
         central = _routing_config(ticket)
-        live = None if named_go or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
+        live = None if (named_builder and named_reviewer) or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
         mix_active = live is not None and live.version is not None
         share_override = live is not None and live.has_share_override
-        build_off = _disabled_harnesses(live, "build")
-        review_off = _disabled_harnesses(live, "review")
+        build_off = frozenset() if named_builder else _disabled_harnesses(live, "build")
+        review_off = frozenset() if named_reviewer else _disabled_harnesses(live, "review")
         guards = self._guards(ticket) if share_override else None
 
         builder_unavailable = (
-            builder in self.refused_harnesses or (not named_go and builder in build_off)
+            builder in self.refused_harnesses or (not named_builder and builder in build_off)
         )
         builder_guarded = False
-        if not builder_unavailable and guards is not None:
+        if not named_builder and not builder_unavailable and guards is not None:
             facts = guards(builder)
             builder_guarded = facts.refused or facts.signed_out or facts.usage_held
 
-        if (builder_unavailable or builder_guarded) and central is not None and not named_go:
+        if (builder_unavailable or builder_guarded) and central is not None and not named_builder:
             brief = ticket.brief_comment
             build_role = build_role_for_ticket_type(
                 None if brief is None else ticket_type_of(brief.body)
@@ -743,12 +749,12 @@ class DispatcherBase:
             )
         )
         same_family_now = same_family_with_actual or same_family_with_prospective
-        reviewer_off_now = not named_go and reviewer in review_off
+        reviewer_off_now = not named_reviewer and reviewer in review_off
         reviewer_unavailable = (
             reviewer in self.refused_harnesses or reviewer_off_now or same_family_now
         )
         reviewer_guarded = False
-        if not reviewer_unavailable and guards is not None:
+        if not named_reviewer and not reviewer_unavailable and guards is not None:
             rfacts = guards(reviewer)
             reviewer_guarded = rfacts.refused or rfacts.signed_out or rfacts.usage_held
 
@@ -800,7 +806,7 @@ class DispatcherBase:
                     built_by,
                     drawn=picks.sample.review if picks is not None and picks.sample is not None else None,
                     routing=central,
-                    off=review_off if not named_go else frozenset(),
+                    off=review_off if not named_reviewer else frozenset(),
                     unavailable=actual_family_reviewers,
                     zero_share=zero_review,
                     deprioritized=deprioritized_review,
@@ -872,13 +878,15 @@ class DispatcherBase:
         ]
         if not mismatched:
             return
-        named_go = self._is_named_go_route(ticket)
-        if not named_go:
+        named_builder, named_reviewer = self._named_go_roles(ticket)
+        if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
-        live = None if named_go or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
+        live = None if (named_builder and named_reviewer) or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
         share_override = live is not None and live.has_share_override
-        build_off = self.refused_harnesses | _disabled_harnesses(live, "build")
-        review_off = self.refused_harnesses | _disabled_harnesses(live, "review")
+        live_build_off = frozenset() if named_builder else _disabled_harnesses(live, "build")
+        live_review_off = frozenset() if named_reviewer else _disabled_harnesses(live, "review")
+        build_off = self.refused_harnesses | live_build_off
+        review_off = self.refused_harnesses | live_review_off
         if not share_override and not self.refused_harnesses:
             return
         guards = self._guards(ticket) if share_override else None
@@ -918,13 +926,16 @@ class DispatcherBase:
                 if old == target:
                     continue
                 off = review_off if action == "review" else build_off
+                live_off = live_review_off if action == "review" else live_build_off
                 if old not in off and not _is_guarded(old):
                     continue
                 detail = json.loads(row["detail"]) if row["detail"] else {}
                 if isinstance(detail, dict):
-                    if "failover_of" in detail and not self._harness_placeability(
-                        connection, placement, now
-                    )(old):
+                    if (
+                        "failover_of" in detail
+                        and old not in live_off
+                        and not self._harness_placeability(connection, placement, now)(old)
+                    ):
                         continue
                     if ticket.factory_md is not None:
                         detail["routing"] = _routing_payload(ticket)

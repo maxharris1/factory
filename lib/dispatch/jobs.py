@@ -536,12 +536,29 @@ class JobsMixin:
             return False
         ticket = self._polled.get((request.repo.lower(), request.ticket_id))
         factory = None if ticket is None else ticket.factory_md or ticket.factory
-        if factory is not None and factory.routing is None:
-            return False
         if _detail_routing(request.detail) is None:
             return False
         with self._connect() as connection:
-            if self._harness_placeability(connection, placement, now)(request.recipient):
+            central = helpers.central_routing()
+            off_build = off_review = frozenset()
+            share_override = False
+            if central is not None:
+                central, table = routing_settings.live_routing(connection, central)
+                share_override = table.has_share_override
+                off_build, off_review = table.build_off, table.review_off
+            named_builder, named_reviewer = (
+                self._named_go_roles(ticket) if ticket is not None else (False, False)
+            )
+            role_pinned = named_reviewer if request.action == "review" else named_builder
+            live_off = (
+                frozenset()
+                if not share_override or role_pinned
+                else (off_review if request.action == "review" else off_build)
+            )
+            disabled = request.recipient in live_off
+            if not disabled and factory is not None and factory.routing is None:
+                return False
+            if not disabled and self._harness_placeability(connection, placement, now)(request.recipient):
                 return False
 
             connection.execute("BEGIN IMMEDIATE")
@@ -556,22 +573,38 @@ class JobsMixin:
             ).fetchone() is not None:
                 return False
             placeable = self._harness_placeability(connection, placement, now)
-            if placeable(request.recipient):
+            central = helpers.central_routing()
+            off_build = off_review = frozenset()
+            share_override = False
+            if central is not None:
+                central, table = routing_settings.live_routing(connection, central)
+                share_override = table.has_share_override
+                off_build, off_review = table.build_off, table.review_off
+            live_off = (
+                frozenset()
+                if not share_override or role_pinned
+                else (off_review if request.action == "review" else off_build)
+            )
+            disabled = request.recipient in live_off
+            if disabled:
+                pass
+            elif factory is not None and factory.routing is None:
+                return False
+            if not disabled and placeable(request.recipient):
                 return False
 
             detail = job_detail.as_object(request.detail)
             routing = _detail_routing(request.detail)
             if detail is None or routing is None:
                 return False
-            used = _failover_harnesses(connection, locked)
+            used = (
+                frozenset({request.recipient})
+                if disabled
+                else _failover_harnesses(connection, locked)
+            )
             if used is None:
                 return False
             builder, reviewer, picks = routing
-            central = helpers.central_routing()
-            off_build = off_review = frozenset()
-            if central is not None:
-                central, table = routing_settings.live_routing(connection, central)
-                off_build, off_review = table.build_off, table.review_off
             candidate = fallback_candidate(
                 action=request.action,
                 recipient=request.recipient,
@@ -588,6 +621,26 @@ class JobsMixin:
                 factory=factory,
                 central=central,
             )
+            if candidate is None and disabled:
+                # Never leave a queued job on a harness explicitly turned off in
+                # live routing settings: move it to an enabled cross-family
+                # candidate even if that candidate is currently busy/waiting.
+                candidate = fallback_candidate(
+                    action=request.action,
+                    recipient=request.recipient,
+                    routing_enabled=True,
+                    ticket_type=_detail_field(request.detail, "ticket_type"),
+                    plan_mode=_stored_plan_mode(detail),
+                    builder=(builder, None if picks is None else picks.builder.model),
+                    reviewer=(reviewer, None if picks is None else picks.reviewer.model),
+                    refused=self.refused_harnesses,
+                    used=used,
+                    off_build=off_build,
+                    off_review=off_review,
+                    placeable=lambda _h: True,
+                    factory=factory,
+                    central=central,
+                )
             if candidate is None:
                 return False
             replacement = replace(
@@ -598,7 +651,8 @@ class JobsMixin:
                     separators=(",", ":"), sort_keys=True,
                 ),
             )
-            self.queue.cancel(locked.id, "rerouted-exhausted-harness", connection=connection)
+            reason = "rerouted-disabled-harness" if disabled else "rerouted-exhausted-harness"
+            self.queue.cancel(locked.id, reason, connection=connection)
             successor = self.queue.enqueue_in_transaction(
                 connection, replacement, dedupe_key=dedupe_key
             )
@@ -609,6 +663,68 @@ class JobsMixin:
                 raise QueueError(f"failover {locked.id}: replacement was not inserted")
             connection.commit()
             return True
+
+    def _retarget_disabled_retry(
+        self, job: Job, request: JobRequest, polled: TrackedTicket | None
+    ) -> JobRequest:
+        """Retarget an automatic T6 retry off a harness explicitly turned off in
+        live routing settings before enqueuing it, so a waiter for the disabled
+        harness can never claim the retry."""
+        if request.action not in ("plan", "build", "fix", "review") or request.recipient == "grok":
+            return request
+        detail = job_detail.as_object(request.detail)
+        routing = _detail_routing(request.detail)
+        if detail is None or routing is None:
+            return request
+        central = helpers.central_routing()
+        if central is None:
+            return request
+        named_builder, named_reviewer = (
+            self._named_go_roles(polled) if polled is not None else (False, False)
+        )
+        role_pinned = named_reviewer if request.action == "review" else named_builder
+        if role_pinned:
+            return request
+        placement = self._placement_config()
+        now = self.queue.now()
+        with self._connect() as connection:
+            central, table = routing_settings.live_routing(connection, central)
+            if not table.has_share_override:
+                return request
+            live_off = table.review_off if request.action == "review" else table.build_off
+            if request.recipient not in live_off:
+                return request
+            placeable = self._harness_placeability(connection, placement, now)
+            builder, reviewer, picks = routing
+            factory = None if polled is None else polled.factory_md or polled.factory
+            kwargs = dict(
+                action=request.action,
+                recipient=request.recipient,
+                routing_enabled=True,
+                ticket_type=_detail_field(request.detail, "ticket_type"),
+                plan_mode=_stored_plan_mode(detail),
+                builder=(builder, None if picks is None else picks.builder.model),
+                reviewer=(reviewer, None if picks is None else picks.reviewer.model),
+                refused=self.refused_harnesses,
+                used=frozenset({request.recipient}),
+                off_build=table.build_off,
+                off_review=table.review_off,
+                factory=factory,
+                central=central,
+            )
+            candidate = fallback_candidate(**kwargs, placeable=placeable)
+            if candidate is None:
+                candidate = fallback_candidate(**kwargs, placeable=lambda _h: True)
+        if candidate is None:
+            return request
+        updated = routing_after_failover(detail, request.action, candidate, job.id)
+        updated.pop("failover_of", None)
+        updated.pop("resume", None)
+        return replace(
+            request,
+            recipient=candidate.harness,
+            detail=json.dumps(updated, separators=(",", ":"), sort_keys=True),
+        )
 
     def reconcile_jobs(self) -> None:
         deferred_grok_jobs: set[str] = set()
@@ -1315,6 +1431,7 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
+            request = self._retarget_disabled_retry(job, request, polled)
             self.queue.enqueue_retry(
                 job.id,
                 request,

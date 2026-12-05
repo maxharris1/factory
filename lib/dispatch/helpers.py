@@ -916,12 +916,13 @@ def _router_picks(
             blocked |= set(KNOWN_HARNESSES) - {only}
         zero_share: frozenset[str] = frozenset()
         deprioritized: frozenset[str] = frozenset()
-        if only is None and central is not None and looked_up is not None:
+        if only is None and central is not None:
             pool, source = slot_pool(role, routing=central, factory=base)
             draw_role: DrawRole = "review" if role == "review" else "build"
-            if source == "routing.yml":
-                if live is not None and live.has_share_override:
-                    zero_share = _zero_shares(live, draw_role)
+            if source == "routing.yml" and live is not None and live.has_share_override:
+                blocked |= _disabled_harnesses(live, draw_role)
+                zero_share = _zero_shares(live, draw_role)
+                if looked_up is not None:
                     excluded_family = (
                         family_for(built_by[0], built_by[1])[0]
                         if role == "review" and built_by is not None

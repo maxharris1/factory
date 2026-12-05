@@ -800,9 +800,10 @@ class RetryCoordinator:
                 assert current_head is not None
                 next_round = int(row["review_round"]) + 1
                 cap = self.port._effective_cap(ticket, connection)
+                reviewer_changed = target.request.recipient != ticket.factory.reviewer_harness
                 matched = (
                     None
-                    if target.request.head is None
+                    if target.request.head is None or reviewer_changed
                     else _matching_head(target.request.head, current_head)
                 )
                 if matched is None:
@@ -812,11 +813,12 @@ class RetryCoordinator:
                         head=current_head,
                         round_number=next_round,
                         cap=cap,
-                        resume=True,
+                        resume=not reviewer_changed,
                         connection=connection,
                     )
                     return replace(
                         target.request,
+                        recipient=ticket.factory.reviewer_harness,
                         generation=generation,
                         attempt=attempt,
                         head=current_head,
