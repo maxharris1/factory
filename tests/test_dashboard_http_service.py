@@ -1,9 +1,11 @@
 import http.client
 import os
 import socket
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -67,7 +69,8 @@ FAKE_GETENT = """#!/usr/bin/env bash
 dir="$(dirname "$0")"
 if [[ "$1 $2" == "passwd factory-dash" && -f "$dir/factory-dash.exists" ]]; then
     uid="$(cat "$dir/factory-dash.exists")"
-    echo "factory-dash:x:${uid:-999}:999::/nonexistent:/usr/sbin/nologin"
+    home="$(cat "$dir/factory-dash.home" 2>/dev/null || echo /nonexistent)"
+    echo "factory-dash:x:${uid:-999}:999::${home}:/usr/sbin/nologin"
     exit 0
 fi
 if [[ "$1 $2" == "group cursor-bot" || "$1 $2" == "group factory-dash" ]]; then
@@ -755,13 +758,14 @@ def test_install_without_the_database_ignores_the_poll_log_and_state_dir(
 
 
 def test_readme_sandbox_names_every_bind_the_installer_writes(
-        tmp_path: Path, node: Node, app: HTTPServer, direct: Direct) -> None:
+        tmp_path: Path, node: Node, app: HTTPServer, direct: Direct, replay_base: Path) -> None:
     sessions = tmp_path / "sessions"
     sessions.mkdir(mode=0o700)
     sessions.chmod(0o700)
     (node.bin / "factory-dash.exists").write_text(str(os.getuid()), encoding="utf-8")
     evidence = tmp_path / "qa-evidence"
     _mkdir(evidence, 0o755)
+    replay = _replay_root(replay_base)
     keys = {
         "DASHBOARD_SETTINGS_SPOOL": tmp_path / "spool",
         "DASHBOARD_SIGNIN_RELAY": tmp_path / "relay",
@@ -770,6 +774,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         "ORCH_POLL_LOG": direct.logs / "poller.log",
         "ORCH_STATE_DIR": direct.evals,
         "DASHBOARD_QA_EVIDENCE_DIR": evidence,
+        "DASHBOARD_REPLAY_ROOT": replay,
     }
     node.write_env(app.server_address[1], **direct.keys(**{k: str(v) for k, v in keys.items()}))
     assert node.install().returncode == 0
@@ -780,6 +785,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         str(direct.logs): "`ORCH_POLL_LOG`",
         str(direct.evals): "`ORCH_STATE_DIR`",
         str(evidence): "`DASHBOARD_QA_EVIDENCE_DIR`",
+        str(replay): "`DASHBOARD_REPLAY_ROOT`",
         str(keys["DASHBOARD_SETTINGS_SPOOL"]): "`DASHBOARD_SETTINGS_SPOOL`",
         str(keys["DASHBOARD_SIGNIN_RELAY"]): "`DASHBOARD_SIGNIN_RELAY`",
         str(keys["DASHBOARD_ACTIONS_AUDIT"].parent): "`DASHBOARD_ACTIONS_AUDIT`",
@@ -789,7 +795,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
     for line in _drop_in(node)[1:]:
         kind, path = line.split("=", 1)
         binds[kind].append(source[path])
-    assert len(binds["BindReadOnlyPaths"]) == 6 and len(binds["BindPaths"]) == 4
+    assert len(binds["BindReadOnlyPaths"]) == 7 and len(binds["BindPaths"]) == 4
 
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
     start = readme.index("The unit is sandboxed:")
@@ -845,9 +851,11 @@ def test_install_refuses_a_missing_database_checkout_or_dir(
     ("ORCH_STATE_DIR", "/srv/./state"),
     ("DASHBOARD_QA_EVIDENCE_DIR", "qa-evidence"),
     ("DASHBOARD_QA_EVIDENCE_DIR", "/srv/a:b/qa-evidence"),
+    ("DASHBOARD_REPLAY_ROOT", "replay"),
+    ("DASHBOARD_REPLAY_ROOT", "/srv/a:b/replay"),
 ], ids=["db-in-root", "db-dotdot", "db-colon", "db-relative", "checkout-root",
         "checkout-specifier", "log-in-root", "log-space", "state-root", "state-dot",
-        "evidence-relative", "evidence-colon"])
+        "evidence-relative", "evidence-colon", "replay-relative", "replay-colon"])
 def test_install_refuses_an_unsafe_direct_mode_path(
         node: Node, app: HTTPServer, direct: Direct, key: str, value: str) -> None:
     node.write_env(app.server_address[1], **direct.keys(**{key: value}))
@@ -898,12 +906,13 @@ def test_install_binds_the_qa_evidence_dir_read_only(
     assert stat.S_IMODE(node.dashboard.stat().st_mode) == 0o750
 
 
+@pytest.mark.parametrize("key", ["DASHBOARD_QA_EVIDENCE_DIR", "DASHBOARD_REPLAY_ROOT"])
 @pytest.mark.parametrize("case", ["neither", "db-only", "factory-only"])
 def test_install_refuses_qa_evidence_dir_without_direct_mode(
-        node: Node, app: HTTPServer, direct: Direct, case: str) -> None:
+        node: Node, app: HTTPServer, direct: Direct, case: str, key: str) -> None:
     evidence = direct.checkout.parent / "qa-evidence"
     _mkdir(evidence, 0o755)
-    keys: dict[str, str] = {"DASHBOARD_QA_EVIDENCE_DIR": str(evidence)}
+    keys: dict[str, str] = {key: str(evidence)}
     if case == "db-only":
         keys["DASHBOARD_DB_PATH"] = str(direct.db)
     elif case == "factory-only":
@@ -913,11 +922,11 @@ def test_install_refuses_qa_evidence_dir_without_direct_mode(
     assert result.returncode == 78, result.stdout + result.stderr
     node.assert_untouched()
     if case == "neither":
-        for key in ("DASHBOARD_QA_EVIDENCE_DIR", "DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"):
-            assert key in result.stderr
+        for name in (key, "DASHBOARD_DB_PATH", "DASHBOARD_FACTORY_DIR"):
+            assert name in result.stderr
     else:
         assert "go together" in result.stderr
-        assert "DASHBOARD_QA_EVIDENCE_DIR" not in result.stderr
+        assert key not in result.stderr
 
 
 @pytest.mark.parametrize("case", [
@@ -986,6 +995,200 @@ def test_unit_and_readme_state_the_qa_evidence_dir_rules() -> None:
     end = readme.find("\n## ", start + 1)
     section = readme[start:] if end < 0 else readme[start:end]
     assert "DASHBOARD_QA_EVIDENCE_DIR" in section
+
+
+
+BOT = "claude-bot"
+REPLAY_UNIT_LINES = [
+    "[Unit]", "Description=Factory dashboard server (tailnet only, read-only)",
+    "Conflicts=factory-dashboard.service", "After=tailscaled.service network-online.target",
+    "Wants=network-online.target",
+    "[Service]", "Type=simple", "User=factory-dash", "Group=factory-dash",
+    "SupplementaryGroups=cursor-bot", "EnvironmentFile=/etc/factory-dashboard/http.env",
+    "ExecStartPre=/usr/bin/python3 -I /usr/local/lib/factory-dashboard/factory-dashboard-http.py --check",
+    "ExecStart=/usr/bin/python3 -I /usr/local/lib/factory-dashboard/factory-dashboard-http.py",
+    "Restart=on-failure", "RestartSec=30",
+    "NoNewPrivileges=yes", "PrivateUsers=yes", "ProtectSystem=strict", "ProtectHome=tmpfs",
+    "BindReadOnlyPaths=/home/cursor-bot/factory-dashboard", "PrivateTmp=yes", "PrivateDevices=yes",
+    "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
+    "RestrictAddressFamilies=AF_INET AF_UNIX", "RestrictNamespaces=yes", "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes", "LockPersonality=yes", "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service", "UMask=0077",
+    "[Install]", "WantedBy=multi-user.target",
+]
+
+
+@pytest.fixture
+def replay_base():
+    base = Path(tempfile.mkdtemp(prefix="replay-", dir="/tmp")).resolve()
+    base.chmod(0o755)
+    yield base
+    for top, dirs, _ in os.walk(base):
+        for name in dirs:
+            path = Path(top) / name
+            if not path.is_symlink():
+                path.chmod(0o755)
+    base.chmod(0o755)
+    shutil.rmtree(base)
+
+
+def _replay_root(base: Path, name: str = "replay") -> Path:
+    root = base / name
+    root.mkdir()
+    root.chmod(0o755)
+    (root / BOT).mkdir()
+    (root / BOT).chmod(0o2750)
+    return root
+
+
+def _owners(*paths: Path) -> dict[Path, tuple[int, int, int]]:
+    return {path: (path.lstat().st_mode, path.lstat().st_uid, path.lstat().st_gid) for path in paths}
+
+
+def test_install_binds_the_replay_root_read_only(
+        node: Node, app: HTTPServer, direct: Direct, replay_base: Path) -> None:
+    root = _replay_root(replay_base)
+    bot = root / BOT
+    job = bot / "job-abc"
+    job.mkdir()
+    job.chmod(0o2750)
+    stream = job / "stream.jsonl"
+    stream.write_bytes(b'{"seq": 1}\n')
+    stream.chmod(0o640)
+    before = _owners(root, bot, job, stream)
+    evidence = direct.checkout.parent / "qa-evidence"
+    _mkdir(evidence, 0o755)
+    keys = direct.keys(DASHBOARD_QA_EVIDENCE_DIR=str(evidence),
+                       ORCH_POLL_LOG=str(direct.logs / "poller.log"), ORCH_STATE_DIR=str(direct.evals))
+    node.write_env(app.server_address[1], **keys)
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    without = node.drop_in.read_bytes()
+    assert without.decode().splitlines() == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}",
+        f"BindReadOnlyPaths={direct.logs}", f"BindReadOnlyPaths={direct.evals}",
+        f"BindReadOnlyPaths={evidence}"]
+
+    node.write_env(app.server_address[1], **keys, DASHBOARD_REPLAY_ROOT=str(root))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert node.drop_in.read_bytes() == without + f"BindReadOnlyPaths={root}\n".encode()
+    assert _owners(root, bot, job, stream) == before
+    assert not list(root.rglob("events.jsonl*"))
+
+
+def test_install_binds_the_replay_root_once_when_already_bound(
+        node: Node, app: HTTPServer, direct: Direct, replay_base: Path) -> None:
+    root = _replay_root(replay_base)
+    node.write_env(app.server_address[1], **direct.keys(
+        ORCH_STATE_DIR=str(root), DASHBOARD_REPLAY_ROOT=str(root)))
+    result = node.install()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _drop_in(node) == [
+        "[Service]", f"BindReadOnlyPaths={node.dashboard}",
+        f"BindReadOnlyPaths={direct.state}", f"BindReadOnlyPaths={direct.checkout}",
+        f"BindReadOnlyPaths={root}"]
+
+
+REPLAY_REFUSALS = {
+    "symlink": "has a symlink component",
+    "symlink-parent": "has a symlink component",
+    "missing": "does not exist",
+    "file": "is not a directory",
+    "group-writable": "is group- or world-writable",
+    "world-writable": "is group- or world-writable",
+    "unreadable": "is not readable and searchable by factory-dash at every level",
+    "parent-unsearchable": "is not readable and searchable by factory-dash at every level",
+    "dashboard-dir": "overlaps DASHBOARD_DIR",
+    "inside-dashboard-dir": "overlaps DASHBOARD_DIR",
+    "contains-dashboard-dir": "overlaps DASHBOARD_DIR",
+    "above-factory-dash-home": "is a home directory or above one",
+    "factory-dash-home": "is a home directory or above one",
+    "system-home": "is a home directory or above one",
+}
+
+
+@pytest.mark.parametrize("case", list(REPLAY_REFUSALS))
+def test_install_refuses_an_unsafe_replay_root(
+        node: Node, app: HTTPServer, direct: Direct, replay_base: Path, case: str) -> None:
+    keys: dict[str, str] = {}
+    root = replay_base / "replay"
+    if case == "symlink":
+        real = _replay_root(replay_base, "real")
+        root.symlink_to(real, target_is_directory=True)
+    elif case == "symlink-parent":
+        real = replay_base / "real"
+        real.mkdir()
+        real.chmod(0o755)
+        _replay_root(real)
+        (replay_base / "link").symlink_to(real, target_is_directory=True)
+        root = replay_base / "link" / "replay"
+    elif case == "missing":
+        pass
+    elif case == "file":
+        root.write_bytes(b"nope")
+    elif case in ("group-writable", "world-writable", "unreadable"):
+        _replay_root(replay_base).chmod(
+            {"group-writable": 0o775, "world-writable": 0o757, "unreadable": 0o700}[case])
+    elif case == "parent-unsearchable":
+        _replay_root(replay_base)
+        replay_base.chmod(0o744)
+    elif case == "dashboard-dir":
+        keys["DASHBOARD_DIR"] = str(_replay_root(replay_base))
+    elif case == "inside-dashboard-dir":
+        dashboard = replay_base / "dashboard"
+        dashboard.mkdir()
+        dashboard.chmod(0o755)
+        root = _replay_root(dashboard)
+        keys["DASHBOARD_DIR"] = str(dashboard)
+    elif case == "contains-dashboard-dir":
+        keys["DASHBOARD_DIR"] = str(_replay_root(replay_base) / BOT)
+    elif case in ("above-factory-dash-home", "factory-dash-home"):
+        _replay_root(replay_base)
+        home = root / BOT / "home" if case == "above-factory-dash-home" else root
+        (node.bin / "factory-dash.exists").write_text(str(os.getuid()), encoding="utf-8")
+        (node.bin / "factory-dash.home").write_text(str(home), encoding="utf-8")
+    elif case == "system-home":
+        home = Path("/home")
+        info = home.lstat() if home.exists() else None
+        if info is None or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o027 != 0o005:
+            pytest.skip("needs /home as a directory others can read and search but not write")
+        root = home
+    node.write_env(app.server_address[1], **direct.keys(DASHBOARD_REPLAY_ROOT=str(root), **keys))
+    try:
+        result = node.install()
+    finally:
+        replay_base.chmod(0o755)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "DASHBOARD_REPLAY_ROOT" in result.stderr
+    assert REPLAY_REFUSALS[case] in result.stderr
+    assert str(replay_base) not in result.stderr
+    node.assert_untouched()
+
+
+def test_unit_and_readme_state_the_replay_root_rules() -> None:
+    unit = (ROOT / "deploy" / "factory-dashboard-http.service").read_text(encoding="utf-8")
+    comment = " ".join(line.lstrip("# ") for line in unit.split("[Unit]", 1)[0].splitlines())
+    for rule in (
+        "DASHBOARD_REPLAY_ROOT=<optional absolute replay publication root, the same string "
+        "as the waiters' ORCH_REPLAY_ROOT>",
+        "and, when set, the QA evidence directory and the replay root read-only",
+        "The replay root bind does not grant permission either.",
+        'Root provisions the tree as README "Replay root" says.',
+        "install refuses (exit 78) a replay root that is missing, has a symlink component, is not a "
+        "directory, is not readable and searchable by factory-dash at every level, is group- or "
+        "world-writable, overlaps DASHBOARD_DIR, or is a home directory or above one.",
+    ):
+        assert rule in comment, rule
+    assert [line for line in unit.splitlines() if line.strip() and not line.startswith("#")] == REPLAY_UNIT_LINES
+
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    start = readme.index("**Replay root.**")
+    replay = readme[start:readme.index("The unit is sandboxed:", start)]
+    assert ("`install` binds it read-only in direct mode, does no chmod, and exits 78 on each unsafe "
+            "root the unit lists.") in replay
+    assert "`DASHBOARD_QA_EVIDENCE_DIR` and `DASHBOARD_REPLAY_ROOT` when each is set." in readme
 
 
 def _session_store(tmp_path: Path, node: Node, case: str) -> Path:
