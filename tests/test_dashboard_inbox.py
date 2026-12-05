@@ -748,7 +748,7 @@ def test_picking_a_head_bound_row_reads_the_head_once(tmp_path: Path, seeded: di
     assert [post["body"] for post in out["posts"] if post["url"] == HEAD_URL] == [{"repo": "acme/app", "pr": 7}]
     (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
     assert post["body"]["head"] == HEAD
-    assert post["body"]["words"] == "Merge OK from Mission Control."
+    assert "words" not in post["body"]
     assert POSTED in out["text"]["in-card"]
 
     visual = _sole(seeded, _waiting(seeded["tickets"][0], "visual-qa-review", comment_id=None,
@@ -858,7 +858,7 @@ def test_a_moved_head_reads_in_words_and_sends_the_new_head(tmp_path: Path, seed
 
 
 @needs_node
-@pytest.mark.parametrize("name", list(ACTIONS))
+@pytest.mark.parametrize("name", ["request-changes", "answer", "change-criterion"])
 @pytest.mark.parametrize("words", ["", "   ", "\n\t "])
 def test_send_is_disabled_with_blank_words(tmp_path: Path, seeded: dict, name: str, words: str) -> None:
     why = next(why for why in WHYS if why in ACTIONS[name].applies)
@@ -870,6 +870,36 @@ def test_send_is_disabled_with_blank_words(tmp_path: Path, seeded: dict, name: s
     assert out["steps"][-1] == {"force": "Send", "disabled": True}
     assert ACT_URL not in out["api"]
     assert POSTED not in out["text"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize(("why", "action", "api"), [("awaiting-ok", "ok", HEAD_OK), ("stuck", "close", {})])
+@pytest.mark.parametrize("words", ["", "   "])
+def test_a_blank_note_sends_no_words(tmp_path: Path, seeded: dict, why: str, action: str, api: dict,
+                                     words: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=(action, "close")))
+    out = _card(tmp_path, snapshot, SESSION | api | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}, [
+        ["press", ["data-act", action]], ["settle", None], ["type", words], ["force", "Send"], ["settle", None]])
+    assert out["steps"][-1] == {"force": "Send", "disabled": False}
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert "words" not in post["body"]
+    assert post["body"].get("head") == (HEAD if action == "ok" else None)
+    assert POSTED in out["text"]["in-card"]
+
+
+@needs_node
+def test_a_typed_note_is_sent_as_typed(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    api = SESSION | HEAD_OK | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _send(tmp_path, snapshot, api, "ok", "  Looks good.\n")
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == "  Looks good.\n"
+
+
+def test_the_inbox_script_carries_no_cockpit_note() -> None:
+    assert re.search(r"CK_NOTES|ckDefaultNote", read_asset("js/inbox.js")) is None
+    cockpit = read_asset("js/cockpit.js")
+    assert re.search(r"CK_NOTES", cockpit) and re.search(r"ckDefaultNote", cockpit)
 
 
 @needs_node
@@ -896,9 +926,11 @@ def test_a_criterion_change_names_the_stop_it_was_opened_for_after_a_poll(tmp_pa
 
 @needs_node
 def test_send_is_enabled_once_words_are_typed(tmp_path: Path, seeded: dict) -> None:
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("close",)))
-    out = _card(tmp_path, snapshot, SESSION, [["press", ["data-act", "close"]], ["settle", None], ["type", "  "],
-                                              ["force", "Send"], ["type", "Done."], ["force", "Send"]])
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "visual-qa-review", comment_id=None,
+                                      actions=("request-changes",)))
+    out = _card(tmp_path, snapshot, SESSION | HEAD_OK, [
+        ["press", ["data-act", "request-changes"]], ["settle", None], ["type", "  "],
+        ["force", "Send"], ["type", "Done."], ["force", "Send"]])
     assert [step["disabled"] for step in out["steps"] if "force" in step] == [True, False]
     assert ACT_URL in out["api"]
 
