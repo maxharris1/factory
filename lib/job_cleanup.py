@@ -74,6 +74,9 @@ following symlinks. It keeps the replay `unsafe-path` when a component is a
 symlink or no directory or a generation is not a single-link regular file,
 `not-owner` when another user owns the home or a generation, and
 `young-generation` when every generation present is newer than the cutoff.
+It reads an idle WAL orch.db without creating `-wal` or `-shm`. While another
+connection holds the database open, SQLite may update the read marks in the
+existing `-shm`; the database and `-wal` bytes stay unchanged.
 """
 
 from __future__ import annotations
@@ -281,18 +284,18 @@ def replay_homes(row: ReplayRow, db: Path, shared: telemetry.ReplayTarget,
                  if _normalized(path) and path == row.replay_dir)
 
 
+def _job_rows(connection: sqlite3.Connection) -> list[JobRow]:
+    return [
+        JobRow(id, repo, ticket, state, _finish_time(finished_at), recipient, bool(handled))
+        for id, repo, ticket, state, finished_at, recipient, handled in connection.execute(
+            "SELECT id, repo, ticket_id, state, finished_at, recipient, failure_handled"
+            " FROM jobs"
+        )
+    ]
+
+
 def read_jobs(db: Path) -> list[JobRow]:
-    connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        return [
-            JobRow(id, repo, ticket, state, _finish_time(finished_at), recipient, bool(handled))
-            for id, repo, ticket, state, finished_at, recipient, handled in connection.execute(
-                "SELECT id, repo, ticket_id, state, finished_at, recipient, failure_handled"
-                " FROM jobs"
-            )
-        ]
-    finally:
-        connection.close()
+    return health._read_orch_ro(db, _job_rows)
 
 
 GENERATIONS = (telemetry.REPLAY_LOG_NAME, telemetry.REPLAY_LOG_NAME + ".1")
@@ -374,11 +377,7 @@ def expire_replays(db: Path, *, now: float, environ: Mapping[str, str], bot: str
         cutoff = replay_cutoff(now, environ)
     except ValueError as exc:
         return ReplayReport(failed=str(exc))
-    connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        rows = _replay_rows(connection, bot)
-    finally:
-        connection.close()
+    rows = health._read_orch_ro(db, lambda connection: _replay_rows(connection, bot))
     euid = os.geteuid()
     removed: dict[str, int] = {}
     kept: dict[str, str] = {}

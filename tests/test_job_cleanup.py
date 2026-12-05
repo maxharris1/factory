@@ -3796,6 +3796,51 @@ def test_replay_sweep_reads_only_bot_rows_in_scope(tmp_path: Path) -> None:
     assert expire(tmp_path, bot="codex-bot") == ReplayReport(removed={"J2": 150})
 
 
+@pytest.mark.parametrize("name", ["with space", "with#hash", "with?query", "with%20escape"])
+def test_orch_db_under_any_directory_name_is_read(tmp_path: Path, name: str) -> None:
+    folder = tmp_path / name
+    folder.mkdir()
+    scoped_replays(folder)
+
+    assert expire(folder) == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert {row.id for row in job_cleanup.read_jobs(folder / "orch.db")} == {"J1", "J2", "J3", "J4", "W1"}
+
+
+def test_replay_sweep_reads_an_idle_wal_db_in_a_read_only_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    scoped_replays(folder)
+    folder.chmod(0o555)
+    try:
+        report = expire(folder)
+        jobs = {row.id for row in job_cleanup.read_jobs(folder / "orch.db")}
+        listing = sorted(os.listdir(folder))
+    finally:
+        folder.chmod(0o755)
+
+    assert report == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert jobs == {"J1", "J2", "J3", "J4", "W1"}
+    assert listing == ["orch.db", "telemetry-claude-bot", "telemetry-codex-bot"]
+
+
+def test_replay_sweep_beside_an_open_writer_changes_no_db_or_wal_byte(tmp_path: Path) -> None:
+    db = scoped_replays(tmp_path)
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute("UPDATE jobs SET ticket_id = ticket_id WHERE id = 'J1'")
+        writer.commit()
+        before = {name: Path(f"{db}{name}").read_bytes() for name in ("", "-wal")}
+
+        report = expire(tmp_path)
+
+        after = {name: Path(f"{db}{name}").read_bytes() for name in ("", "-wal")}
+    finally:
+        writer.close()
+
+    assert report == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
+    assert after == before
+
+
 def test_bad_replay_retention_fails_the_sweep(tmp_path: Path) -> None:
     replay_files(one_replay(tmp_path))
     environ = {"HOME": str(tmp_path / "home"), "ORCH_REPLAY_RETENTION_DAYS": "abc"}
@@ -3850,14 +3895,11 @@ def test_replay_sweep_changes_no_file_or_row(tmp_path: Path, monkeypatch) -> Non
         reports = [expire(tmp_path, bot=None), expire(tmp_path)]
         after_rest = tree_snapshot(tmp_path)
 
-    wal, shm = str(db) + "-wal", str(db) + "-shm"
     assert first.kept == {"J3": "live", "S1": "unsafe-path", "H1": "unsafe-path",
                           "F1": "unsafe-path", "Y1": "young-generation"}
     assert first.removed == {"J1": 150, "J2": 150}
     assert reports == [first, ReplayReport(removed={"J1": 150}, kept=first.kept)]
-    assert {path: after_first[path] for path in files} == files
-    assert after_first.keys() - files.keys() <= {wal, shm}
-    assert after_first.get(wal, (0,))[0] == 0
-    assert {path: entry for path, entry in after_rest.items() if path != shm} == {
-        path: entry for path, entry in after_first.items() if path != shm}
+    assert after_first == files
+    assert after_rest == files
     assert rows_snapshot(db) == rows
+    assert job_cleanup.read_jobs(db) and tree_snapshot(tmp_path) == files
