@@ -4362,6 +4362,61 @@ def test_a_session_never_writes_over_a_row_another_parent_owns(tmp_path: Path, o
     assert len(messages) == 1
 
 
+def _orchestrator_session(tmp_path: Path, messages: list[str]):
+    session = start_session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"),
+        database=tmp_path / "orch.db",
+        job_id="run-1",
+        bot="orchestrator",
+        repo="acme/widgets",
+        command=[sys.executable, "stub.py"],
+        log=messages.append,
+        environ={},
+        stdout=io.BytesIO(),
+        parent_job_id="wake-p",
+    )
+    assert session is not None and session.harness == "other"
+    return session
+
+
+def test_start_session_writes_its_parent(tmp_path: Path) -> None:
+    messages: list[str] = []
+    session = _orchestrator_session(tmp_path, messages)
+    session.flush()
+    session.finish(0)
+    assert _row(tmp_path / "orch.db", "run-1")["parent_job_id"] == "wake-p"
+
+
+def test_start_session_leaves_a_worker_row_with_its_id_untouched(tmp_path: Path) -> None:
+    seeded = _seed_attempt(tmp_path, None)
+    messages: list[str] = []
+    session = _orchestrator_session(tmp_path, messages)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    session.flush()
+    session.finish(0)
+    assert _row(tmp_path / "orch.db", "run-1") == seeded
+    assert messages[1:] == ["telemetry: run run-1 belongs to a worker, not written"]
+    assert messages[0].startswith("telemetry: stream flags")
+
+
+def test_an_other_session_keeps_its_parents_stored_harness(tmp_path: Path) -> None:
+    _seed_attempt(tmp_path, "wake-p")
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        connection.execute("UPDATE job_telemetry SET harness = 'codex' WHERE job_id = 'run-1'")
+    session, db, _, messages, state, _ = _driven(tmp_path, harness="other", job_id="run-1", parent_job_id="wake-p")
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    assert _row(db, "run-1")["live_activity"] == "Reading"
+    assert _row(db, "run-1")["harness"] == "codex"
+    state["wall"] += 30
+    session.flush()
+    assert _row(db, "run-1")["harness"] == "codex"
+    session.finish(0)
+    final = _row(db, "run-1")
+    assert final["harness"] == "codex"
+    assert final["exit_code"] == 0 and final["finished_at"] is not None
+    assert messages == []
+
+
 def test_explicit_usage_survives_every_live_flush_of_its_own_parent(tmp_path: Path) -> None:
     explicit = json.dumps(_EXPLICIT)
     _seed_attempt(tmp_path, "wake-p", _EXPLICIT)

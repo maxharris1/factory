@@ -419,8 +419,8 @@ def _claimed_wake(tmp_path: Path):
     )
 
 
-def _session_write(tmp_path: Path, run_id: str, parent: str | None, event: dict) -> None:
-    session, _, _, messages = telemetry_session(tmp_path, job_id=run_id, parent_job_id=parent)
+def _session_write(tmp_path: Path, run_id: str, parent: str | None, event: dict, harness: str = "claude") -> None:
+    session, _, _, messages = telemetry_session(tmp_path, harness=harness, job_id=run_id, parent_job_id=parent)
     session.consume(io.BytesIO((json.dumps(event) + "\n").encode()))
     session.finish(0)
     assert messages == []
@@ -437,13 +437,14 @@ def test_finish_and_session_charge_one_attempt_once_in_either_order(
 ) -> None:
     db, job, wake, finish = _claimed_wake(tmp_path)
     if session_first:
-        _session_write(tmp_path, wake.run_id, job.id, event)
+        _session_write(tmp_path, wake.run_id, job.id, event, harness="other")
     assert finish() is True
     if not session_first:
-        _session_write(tmp_path, wake.run_id, job.id, event)
+        _session_write(tmp_path, wake.run_id, job.id, event, harness="other")
 
     [row] = _attempt_rows(db, job.id)
     assert tuple(row[name] for name in telemetry.USAGE_COLUMNS) == expected
+    assert row["harness"] == _EXPLICIT_USAGE.harness
     assert _spend(db)[0] == pytest.approx(expected[4])
 
 

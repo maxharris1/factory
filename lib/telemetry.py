@@ -3579,7 +3579,7 @@ class Session:
                         self.guard(connection)
                     ensure_table(connection)
                     stored = connection.execute(
-                        f"SELECT parent_job_id, explicit_usage FROM {TABLE} WHERE job_id = ?", (self.job_id,)
+                        f"SELECT parent_job_id, explicit_usage, harness FROM {TABLE} WHERE job_id = ?", (self.job_id,)
                     ).fetchone()
                     if stored is not None and stored[0] != self.parent_job_id:
                         self._warn("parent", f"telemetry: run {self.job_id} belongs to {stored[0] or 'a worker'}, not written")
@@ -3598,6 +3598,8 @@ class Session:
                         if published is not None and published > at:
                             at = published
                         data = reconcile_usage(self._locked_row(code, finished=finished, now=at), explicit)
+                        if stored is not None and self.parent_job_id is not None and self.harness == "other":
+                            data["harness"] = stored[2]
                         data["explicit_usage"] = explicit
                         buckets = [
                             (account, self._own_login[account], list(windows.values()))
@@ -3837,6 +3839,7 @@ def start_session(
     own_login: bool = True,
     guard: Guard | None = None,
     skills_root: str | None = None,
+    parent_job_id: str | None = None,
 ) -> Session | None:
     """A session for one `orch job run`, or None when ORCH_TELEMETRY is off.
 
@@ -3850,7 +3853,9 @@ def start_session(
     guard: runs in each summary write's transaction and refuses it by
     raising.
 
-    skills_root: the placed device's skills tree, for `skill_reads` (#505)."""
+    skills_root: the placed device's skills tree, for `skill_reads` (#505).
+
+    parent_job_id: the job whose attempt this run is."""
     env = os.environ if environ is None else environ
     if not enabled(env):
         return None
@@ -3885,4 +3890,5 @@ def start_session(
         guard=guard,
         skills=skill_reads(skills_root, log),
         replay_target=replay,
+        parent_job_id=parent_job_id,
     )

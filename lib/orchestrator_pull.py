@@ -600,7 +600,8 @@ def _record_orchestrator_telemetry(
     )
     connection.execute(
         f"INSERT INTO {telemetry.TABLE} ({', '.join(values)}) VALUES ({', '.join('?' for _ in values)}) "
-        f"ON CONFLICT(job_id) DO UPDATE SET explicit_usage = excluded.explicit_usage, {keep_parsed} "
+        f"ON CONFLICT(job_id) DO UPDATE SET explicit_usage = excluded.explicit_usage, {keep_parsed}, "
+        f"harness = CASE WHEN {telemetry.TABLE}.harness = 'other' THEN excluded.harness ELSE {telemetry.TABLE}.harness END "
         f"WHERE {telemetry.TABLE}.parent_job_id = excluded.parent_job_id",
         tuple(values.values()),
     )
