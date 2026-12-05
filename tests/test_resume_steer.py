@@ -15,6 +15,8 @@ from lib.harnesses.resume_steer import (
     Unsupported,
     resume_command,
 )
+from lib.role_router import routing_argv_for_detail
+from lib.telemetry import stream_flags
 
 from tests.test_telemetry import _assistant, _row, _session, _stream, fixture_lines
 
@@ -215,3 +217,42 @@ def test_resume_argv(
 )
 def test_unsupported(driver: str, base: tuple[str, ...], reason: str) -> None:
     assert resume_command(driver, base) == Unsupported(reason)
+
+
+@pytest.mark.parametrize(
+    ("driver", "waiter", "model", "expected"),
+    [
+        (
+            "gemini",
+            ["agy", "-p", WAITER_PROMPT, "--dangerously-skip-permissions"],
+            "gemini-4-neon",
+            (
+                "agy", "--conversation", "S-1", "--output-format", "stream-json",
+                "-p", "msg", "--dangerously-skip-permissions",
+                "--model", "gemini-4-neon", "--effort", "high",
+            ),
+        ),
+        (
+            "cursor",
+            ["cursor-agent", "-p", "--force"],
+            "gpt-5.4",
+            (
+                "cursor-agent", "--resume", "S-1", "--output-format", "stream-json",
+                "-p", "--force", "--model", "gpt-5.4", "msg",
+            ),
+        ),
+    ],
+)
+def test_resume_argv_of_a_routed_stream_flagged_waiter(
+    driver: str, waiter: list[str], model: str, expected: tuple[str, ...]
+) -> None:
+    detail = json.dumps(
+        {
+            "action": "build",
+            "routing": {"builder": driver, "builder_model": model, "builder_effort": "high"},
+        }
+    )
+    flags = stream_flags(routing_argv_for_detail(waiter, harness=driver, detail=detail), driver)
+    command = resume_command(flags.harness, flags.argv)
+    assert isinstance(command, ResumeCommand)
+    assert command.argv("S-1", "msg") == expected

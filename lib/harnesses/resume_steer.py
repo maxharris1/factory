@@ -34,7 +34,15 @@ RESUME_SPECS: dict[str, ResumeSpec] = {
         print_flags=frozenset({"-p", "--print", "--prompt"}),
         prompt_prefixes=("--prompt=", "--print="),
         value_options=frozenset(
-            {"-o", "--output-format", "--model", "-m", "--input-format", "--print-timeout"}
+            {
+                "-o",
+                "--output-format",
+                "--model",
+                "-m",
+                "--effort",
+                "--input-format",
+                "--print-timeout",
+            }
         ),
     ),
 }
