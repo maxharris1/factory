@@ -100,7 +100,7 @@
 .mc-a-rt-btn:hover:not(:disabled){background:var(--panel-hi);border-color:var(--text-2)}
 .mc-a-rt-btn:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
 .mc-a-rt-btn:disabled{border-color:var(--line);background:var(--dim);color:var(--muted);cursor:not-allowed;opacity:.45}
-.mc-a-rt-add{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+.mc-a-rt-add,.mc-a-rt-slug{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
 .mc-a-rt-add-label{font:500 12px/1.5 var(--mono);color:var(--text-2)}
 .mc-a-rt-add-none{margin:0;font:12px/1.5 var(--mono);color:var(--muted)}
 .mc-a-rt-live{color:var(--text)}
@@ -121,7 +121,7 @@
 .mc-a-rt-actions button:disabled{border-color:var(--line);background:var(--dim);color:var(--muted);cursor:not-allowed;opacity:.55}
 .mc-a-rt-actions button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .mc-a-rt-actions .re-confirm{min-width:0;overflow-wrap:anywhere}
-.mc-a-rt-actions .re-out{min-width:0;overflow-wrap:anywhere}
+.mc-a-rt-actions .re-out,.mc-a-rt-slug .re-out{min-width:0;overflow-wrap:anywhere}
 .mc-a-rt-report{color:var(--text-2)}
 .mc-a-rt-report a{color:var(--accent);text-decoration:none}
 .mc-a-rt-report a:hover{text-decoration:underline}
