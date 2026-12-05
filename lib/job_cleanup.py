@@ -66,7 +66,7 @@ once per ssh login the device lists (or once as LOGIN). Its device steps get
 `not-owner`, and old `jobs-kept/` archives are pruned only when this user owns
 that folder. A root without `jobs/` fails that target.
 
-`expire_replays` (issue #3228) only reads. It names each bot replay (a
+`expire_replays` only reads. It names each bot replay (a
 `job_telemetry` row with a `replay_dir` and no `parent_job_id`) whose row and
 job finished before `ORCH_REPLAY_RETENTION_DAYS` (default 14), with the bytes
 of its old `stream.jsonl` and `stream.jsonl.1`. It walks to the home without
