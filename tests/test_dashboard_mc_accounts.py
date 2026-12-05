@@ -3181,6 +3181,53 @@ def test_review_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp
 
 
 @needs_node
+def test_build_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    shares = {
+        "claude": {"difficulty": "hard", "build": 50},
+        "codex": {"difficulty": "any", "review": 100},
+        "cursor": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "build": 25},
+    }
+    assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
+    routing_settings.add_model(db, "cursor", "gpt-6.2-astra")
+    snapshot = live_editor._snapshot(db, log, yml)
+    saved_model = next(c["model"] for c in _pool_of(snapshot, "build") if c["harness"] == "cursor")
+    edited = [{**c, "model": "gpt-6.2-astra"} if c["harness"] == "cursor" else c
+              for c in _pool_of(snapshot, "build")]
+    expected = {"target": "routing", "op": "save", "expect": 1, "value": shares, "pools": {"build": edited}}
+    refusal = _feed(db, yml, expected, "mix-request")
+    assert (refusal.result, refusal.error) == ("refused", "no-cross-family-reviewer")
+    refused = live_editor._with_results(snapshot, live_editor._result_row(
+        "mix-request", result="refused", new=None, error=refusal.error))
+    assert live_editor._reset(db, yml, "reset-request", expect=1).result == "applied"
+    defaults = live_editor._snapshot(db, log, yml)
+    defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
+    defaults = live_editor._with_results(defaults, live_editor._result_row(
+        "reset-request", op="reset", previous="v1", new="defaults"))
+    model = _ordered_ctl("build", "cursor", **{"data-field": "model"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), live_editor._set(model, value="gpt-6.2-astra"), SAVE_MIX, SETTLE,
+        ["poll", refused], READ_STATUS, ["read", model], ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+        ["click", live_editor.DISCARD], ["read", model], live_editor._set(model, value="gpt-6.2-astra"),
+        ["click", live_editor.RESET], ["click", live_editor.CONFIRM_RESET], SETTLE, ["read", model],
+        ["poll", defaults], READ_STATUS, ["read", model], ["read", live_editor.SAVE],
+    ], replies=[QUEUED_REPLY, {"status": 409, "body": {"error": "changed"}},
+                {"status": 202, "body": {"id": "reset-request"}}])
+    status, kept, kept_save, discarded, resetting, reset_status, reset_model, reset_save = live_editor._reads(out)
+    assert status["text"] == "refused: a builder would have no reviewer from another model family"
+    assert kept["value"] == "gpt-6.2-astra" and not kept_save["disabled"], "refusal keeps the edit"
+    assert discarded["value"] == saved_model == "grok-4.7-xhigh"
+    assert resetting["value"] == "gpt-6.2-astra" and resetting["disabled"], "edit stays locked while reset is pending"
+    assert reset_status["text"] == "applied: tracked defaults"
+    assert reset_model["value"] == "grok-4.7-xhigh" and not reset_model["disabled"] and reset_save["disabled"]
+    first, again, reset = [p["body"] for p in live_editor._posts(out)]
+    assert first == again == expected, "refusal keeps the edit and the expect"
+    assert reset == {"target": "routing", "op": "reset", "expect": 1}
+
+
+@needs_node
 @pytest.mark.parametrize(("role", "mutate", "drop", "move"), [
     ("review", _drop_gemini_review_effort, (("cursor", "review"),), None),
     ("plan", _swap_first_two("plan"), (), "gemini"),
