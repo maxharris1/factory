@@ -224,7 +224,7 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
     out = tmp_path / "out"
     snapshot = snapshot_for(tmp_path)
     paths = write_snapshot_pages(out, {**snapshot, EVALS: bundle})
-    assert [path.name for path in paths[-2:]] == ["tickets.json", "evals.json"]
+    assert [path.name for path in paths[-3:]] == ["tickets.json", "inbox.json", "evals.json"]
     status = json.loads((out / "status.json").read_text(encoding="utf-8"))
     assert {EVALS, "weekly_digest", "model_scorecard"}.isdisjoint(status)
     assert bundle == {
