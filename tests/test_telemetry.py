@@ -517,6 +517,7 @@ def _session(
     schedule=None,
     text=True,
     job_id: str = "job-abc",
+    parent_job_id: str | None = None,
 ):
     db = tmp_path / "orch.db"
     messages: list[str] = []
@@ -542,6 +543,7 @@ def _session(
         worker_env=worker_env,
         skills=skills,
         text=text,
+        parent_job_id=parent_job_id,
         **timing,
     )
     return session, db, out, messages
@@ -2691,6 +2693,7 @@ def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
         assert messages == []
         assert json.loads(_row(db, job)["plan"]) == []
         assert _row(db, job)["parent_job_id"] is None
+        assert _row(db, job)["explicit_usage"] is None
     with sqlite3.connect(db) as connection:
         columns = connection.execute("PRAGMA table_info(job_telemetry)").fetchall()
     assert [row[1] for row in columns] == list(telemetry.COLUMNS)
@@ -2698,6 +2701,7 @@ def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
     assert declarations["cost_estimated"] == ("INTEGER", 0, None)
     assert declarations["account"] == ("TEXT", 0, None)
     assert declarations["parent_job_id"] == ("TEXT", 0, None)
+    assert declarations["explicit_usage"] == ("TEXT", 0, None)
     assert all(declarations[key] == ("TEXT", 0, None) for key in STREAM_COLUMNS)
 
 
@@ -4184,6 +4188,7 @@ def _driven(
     text: bool = True,
     connect=None,
     job_id: str = "job-abc",
+    parent_job_id: str | None = None,
 ):
     state = {"wall": wall, "mono": 0.0}
     armed: list[dict] = []
@@ -4206,6 +4211,7 @@ def _driven(
         monotonic=lambda: state["mono"],
         schedule=schedule,
         job_id=job_id,
+        parent_job_id=parent_job_id,
     )
     return session, db, out, messages, state, armed
 
@@ -4304,6 +4310,71 @@ def test_heartbeat_publishes_stuck_and_a_change_still_inside_the_window(tmp_path
     assert armed[0]["live"] is False
     assert row["finished_at"] is None
     session.finish(0)
+
+
+_PARSED = dict(zip(telemetry.USAGE_COLUMNS, (500, 0, 50, 0, 0.3, 0)))
+_EXPLICIT = dict(zip(telemetry.USAGE_COLUMNS, (900, 100, 90, 0, 1.5, 0)))
+_UNKNOWN = dict(zip(telemetry.USAGE_COLUMNS, (0, 0, 0, 1, None, None)))
+_PAID_RESULT = {"type": "result", "subtype": "success", "total_cost_usd": 0.3,
+                "usage": {"input_tokens": 500, "output_tokens": 50}}
+
+
+@pytest.mark.parametrize(
+    ("parsed", "explicit", "expected"),
+    [
+        pytest.param(_PARSED, _EXPLICIT, _PARSED, id="parsed-known-stands"),
+        pytest.param(_UNKNOWN, _EXPLICIT, _EXPLICIT, id="unknown-takes-explicit-bundle"),
+        pytest.param(_UNKNOWN, None, _UNKNOWN, id="unknown-without-explicit"),
+    ],
+)
+def test_reconcile_usage_takes_one_whole_bundle_never_a_sum(parsed, explicit, expected) -> None:
+    row = {"job_id": "run-1", **parsed}
+    stored = None if explicit is None else json.dumps(explicit)
+    assert telemetry.reconcile_usage(row, stored) == {"job_id": "run-1", **expected}
+    assert row == {"job_id": "run-1", **parsed}
+
+
+def _seed_attempt(tmp_path: Path, parent: str | None, explicit: dict | None = None) -> dict:
+    session, db, _, messages = _session(tmp_path, job_id="run-1", parent_job_id=parent)
+    session.consume(io.BytesIO(_stream(_PAID_RESULT)))
+    session.finish(0)
+    assert messages == []
+    if explicit is not None:
+        with sqlite3.connect(db) as connection:
+            connection.execute("UPDATE job_telemetry SET explicit_usage = ?", (json.dumps(explicit),))
+    return _row(db, "run-1")
+
+
+@pytest.mark.parametrize(("owner", "intruder"), [("wake-p", "wake-q"), (None, "wake-p")])
+def test_a_session_never_writes_over_a_row_another_parent_owns(tmp_path: Path, owner, intruder) -> None:
+    seeded = _seed_attempt(tmp_path, owner)
+    session, db, _, messages, _, armed = _driven(tmp_path, job_id="run-1", parent_job_id=intruder)
+    write = session._write
+    writes = []
+    session._write = lambda *args, **kwargs: writes.append(kwargs) or write(*args, **kwargs)
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    assert len(writes) == 1 and armed == []
+    assert write(0, finished=True) == "refused"
+    session.finish(0)
+    assert _row(db, "run-1") == seeded
+    assert len(messages) == 1
+
+
+def test_explicit_usage_survives_every_live_flush_of_its_own_parent(tmp_path: Path) -> None:
+    explicit = json.dumps(_EXPLICIT)
+    _seed_attempt(tmp_path, "wake-p", _EXPLICIT)
+    session, db, _, messages, state, _ = _driven(tmp_path, job_id="run-1", parent_job_id="wake-p")
+    session.consume(io.BytesIO(_stream(_use("read", "Read", {"file_path": "src/main.py"}))))
+    assert _row(db, "run-1")["live_activity"] == "Reading"
+    assert _row(db, "run-1")["explicit_usage"] == explicit
+    state["wall"] += 30
+    session.flush()
+    assert _row(db, "run-1")["explicit_usage"] == explicit
+    session.finish(0)
+    final = _row(db, "run-1")
+    assert final["explicit_usage"] == explicit
+    assert {name: final[name] for name in telemetry.USAGE_COLUMNS} == _EXPLICIT
+    assert messages == []
 
 
 def test_a_late_event_flush_cannot_replace_the_final_row(tmp_path: Path) -> None:

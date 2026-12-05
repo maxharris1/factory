@@ -223,6 +223,7 @@ Cancel = Callable[[], None]
 Schedule = Callable[[float, Callable[[], None]], Cancel]
 
 STREAM_COLUMNS = ("live_activity", "attention", "replay_dir")
+USAGE_COLUMNS = ("tokens_in", "tokens_cached", "tokens_out", "tokens_unknown", "cost_usd", "cost_estimated")
 COLUMNS = (
     "job_id",
     "bot",
@@ -260,6 +261,7 @@ COLUMNS = (
     "account",
     *STREAM_COLUMNS,
     "parent_job_id",
+    "explicit_usage",
 )
 LIVE_RUN_COLUMNS = ("plan", "current_task", "last_finished", "subagents")
 ADDED_COLUMNS = {
@@ -272,6 +274,7 @@ ADDED_COLUMNS = {
     "account": "TEXT",
     **dict.fromkeys(STREAM_COLUMNS, "TEXT"),
     "parent_job_id": "TEXT",
+    "explicit_usage": "TEXT",
 }
 
 DDL = f"""
@@ -313,7 +316,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     live_activity TEXT,
     attention TEXT,
     replay_dir TEXT,
-    parent_job_id TEXT
+    parent_job_id TEXT,
+    explicit_usage TEXT
 )
 """
 INDEX = f"CREATE INDEX IF NOT EXISTS {TABLE}_updated ON {TABLE} (updated_at)"
@@ -324,6 +328,15 @@ def owner_job(columns: Collection[str], alias: str) -> str:
     if "parent_job_id" in columns:
         return f"COALESCE({alias}.parent_job_id, {alias}.job_id)"
     return f"{alias}.job_id"
+
+
+def reconcile_usage(row: dict[str, Any], explicit: str | None) -> dict[str, Any]:
+    """The row with one whole usage bundle: its parsed one when the tokens are
+    known, else the explicit one manual finish stored, never a mix of both."""
+    if row["tokens_unknown"] == 0 or explicit is None:
+        return dict(row)
+    bundle = json.loads(explicit)
+    return {**row, **{name: bundle[name] for name in USAGE_COLUMNS}}
 
 
 def ensure_table(connection: sqlite3.Connection) -> None:
@@ -3320,8 +3333,10 @@ class Session:
         guard: Guard | None = None,
         skills: SkillReads | None = None,
         replay_target: ReplayTarget | None = None,
+        parent_job_id: str | None = None,
     ):
         self.connect = connect
+        self.parent_job_id = parent_job_id
         self.guard = guard
         self.device = device
         self.account = account or default_account(harness)
@@ -3548,7 +3563,8 @@ class Session:
                 "exit_code": code if finished else None,
                 "exit_reason": exit_reason(code, cli_reason) if finished else None,
                 "slot_hours_lost": lost,
-                "parent_job_id": None,
+                "parent_job_id": self.parent_job_id,
+                "explicit_usage": None,
             }
         )
         return data
@@ -3564,6 +3580,13 @@ class Session:
                     if self.guard is not None:
                         self.guard(connection)
                     ensure_table(connection)
+                    stored = connection.execute(
+                        f"SELECT parent_job_id, explicit_usage FROM {TABLE} WHERE job_id = ?", (self.job_id,)
+                    ).fetchone()
+                    if stored is not None and stored[0] != self.parent_job_id:
+                        self._warn("parent", f"telemetry: run {self.job_id} belongs to {stored[0] or 'a worker'}, not written")
+                        return "refused"
+                    explicit = None if stored is None else stored[1]
                     published = last_seen(connection, self.job_id)
                     with self._lock:
                         if self._final_row_stands(finished=finished):
@@ -3573,7 +3596,8 @@ class Session:
                         at = self.clock()
                         if published is not None and published > at:
                             at = published
-                        data = self._locked_row(code, finished=finished, now=at)
+                        data = reconcile_usage(self._locked_row(code, finished=finished, now=at), explicit)
+                        data["explicit_usage"] = explicit
                         buckets = [
                             (account, self._own_login[account], list(windows.values()))
                             for account, windows in self.usage.items()
@@ -3687,7 +3711,7 @@ class Session:
                 with self._lock:
                     self._event_inflight = False
                     follow = (
-                        status != "failed"
+                        status in ("published", "skipped")
                         and not self._finished
                         and self._event_dirty
                         and self._dispatch_event_write()

@@ -8,7 +8,10 @@ SQLite), renew its lease while working, and record orchestrator token/USD
 spend in `job_telemetry` (`bot = 'orchestrator'`) on completion so Monday
 weekly evals capture orchestrator cost. Each claim gets a fresh run id, and
 its spend lands in its own row keyed by that id with `parent_job_id` set to
-the wake job, so the wake job's own row is never written.
+the wake job, so the wake job's own row is never written. When the claim's
+telemetry Session wrote that row first, finish stores its usage as
+`explicit_usage` and takes over the row's usage only if the Session's tokens
+are unknown, leaving a row another job owns untouched.
 """
 
 from __future__ import annotations
@@ -560,45 +563,46 @@ def _record_orchestrator_telemetry(
         tokens_cached=tokens_cached,
         tokens_out=tokens_out,
     )
+    usage_bundle = dict(
+        zip(
+            telemetry.USAGE_COLUMNS,
+            (tokens_in, tokens_cached, tokens_out, tokens_unknown, cost.cost_usd, cost.flag),
+        )
+    )
+    values = {
+        "job_id": row["telemetry_run_id"] or uuid.uuid4().hex,
+        "bot": ORCHESTRATOR_BOT,
+        "harness": usage.harness,
+        "repo": repo,
+        "started_at": claimed_at,
+        "updated_at": finished_at,
+        "last_event_at": finished_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": elapsed,
+        "events": max(1, int(usage.turns)),
+        "turns": max(0, int(usage.turns)),
+        "tool_calls": "{}",
+        "files_touched": 0,
+        "commands": 0,
+        "test_runs": 0,
+        "tests_passed": None,
+        "tests_failed": None,
+        "exit_code": int(usage.exit_code),
+        "exit_reason": usage.exit_reason,
+        "steps": "[]",
+        "parent_job_id": job_id,
+        **usage_bundle,
+        "explicit_usage": json.dumps(usage_bundle),
+    }
+    keep_parsed = ", ".join(
+        f"{name} = CASE WHEN {telemetry.TABLE}.tokens_unknown = 0 THEN {telemetry.TABLE}.{name} ELSE excluded.{name} END"
+        for name in telemetry.USAGE_COLUMNS
+    )
     connection.execute(
-        f"""
-        INSERT INTO {telemetry.TABLE} (
-            job_id, bot, harness, repo, started_at, updated_at, last_event_at,
-            finished_at, elapsed_seconds, events, turns, tool_calls,
-            files_touched, commands, test_runs, tests_passed, tests_failed,
-            tokens_in, tokens_cached, tokens_out, cost_usd, exit_code,
-            exit_reason, steps, tokens_unknown, cost_estimated, parent_job_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            row["telemetry_run_id"] or uuid.uuid4().hex,
-            ORCHESTRATOR_BOT,
-            usage.harness,
-            repo,
-            claimed_at,
-            finished_at,
-            finished_at,
-            finished_at,
-            elapsed,
-            max(1, int(usage.turns)),
-            max(0, int(usage.turns)),
-            "{}",
-            0,
-            0,
-            0,
-            None,
-            None,
-            tokens_in,
-            tokens_cached,
-            tokens_out,
-            cost.cost_usd,
-            int(usage.exit_code),
-            usage.exit_reason,
-            "[]",
-            tokens_unknown,
-            cost.flag,
-            job_id,
-        ),
+        f"INSERT INTO {telemetry.TABLE} ({', '.join(values)}) VALUES ({', '.join('?' for _ in values)}) "
+        f"ON CONFLICT(job_id) DO UPDATE SET explicit_usage = excluded.explicit_usage, {keep_parsed} "
+        f"WHERE {telemetry.TABLE}.parent_job_id = excluded.parent_job_id",
+        tuple(values.values()),
     )
 
 
