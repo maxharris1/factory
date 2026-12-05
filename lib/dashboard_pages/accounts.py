@@ -124,6 +124,7 @@ ROUTING_CONFIG = {
         "sharesUnavailable": "routing shares unavailable",
         "orderUnavailable": "routing order unavailable",
         "poolConflict": "routing changed before save; model and effort edits discarded",
+        "addLost": "catalog changed before save; added harness removed",
         "unavailable": "unavailable",
         "harnessDefault": "harness default",
         "listOrder": "list order",
@@ -166,6 +167,9 @@ ROUTING_CONFIG = {
         "lessAria": "5 fewer in 100",
         "moreAria": "5 more in 100",
         "leanAria": " build lean",
+        "addLabel": "+ Add a harness",
+        "addAria": "Add a harness to ",
+        "addNone": "No more harnesses to add.",
     },
 }
 

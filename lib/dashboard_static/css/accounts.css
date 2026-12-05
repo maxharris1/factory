@@ -100,6 +100,9 @@
 .mc-a-rt-btn:hover:not(:disabled){background:var(--panel-hi);border-color:var(--text-2)}
 .mc-a-rt-btn:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
 .mc-a-rt-btn:disabled{border-color:var(--line);background:var(--dim);color:var(--muted);cursor:not-allowed;opacity:.45}
+.mc-a-rt-add{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+.mc-a-rt-add-label{font:500 12px/1.5 var(--mono);color:var(--text-2)}
+.mc-a-rt-add-none{margin:0;font:12px/1.5 var(--mono);color:var(--muted)}
 .mc-a-rt-live{color:var(--text)}
 .mc-a-rt-dim{color:var(--muted)}
 .mc-a-rt-note{flex:1 1 150px;min-width:0;font:12px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}

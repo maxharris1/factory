@@ -2113,6 +2113,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         {"harness": "codex", "model": "cdx-new-plan", "effort": "max"},
         {"harness": "gemini", "model": "gem-plan", "effort": "medium"},
         {"harness": "claude", "model": "cla-plan", "effort": "low"},
+        {"harness": "cursor", "model": "cur-perf", "effort": "low"},
     ]
     posted: list[dict] = []
     handler = _accounts_handler(signed_in=True, policy=policy, posted=posted)
@@ -2153,6 +2154,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         effort = '#routing select[data-role=plan][data-harness=codex][data-field=effort]'
         move = '#routing button[data-role=plan][data-harness=codex][data-move=up]'
         save = '#routing .mc-a-rt-actions button[data-op=save]'
+        add_cursor = '#routing button[data-role=plan][data-add=cursor]'
 
         def edit_plan() -> None:
             for selector, value in ((model, "cdx-new-plan"), (effort, "max")):
@@ -2177,6 +2179,14 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         assert chrome.run(f"document.querySelector('{model}').value") == "cdx-plan"
         assert chrome.run(f"document.querySelector('{effort}').value") == "medium"
         assert chrome.run(f"document.querySelector('{save}').disabled")
+        chrome.run(f"document.querySelector('{add_cursor}').click(); true")
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex › cursor"
+        assert chrome.run("document.activeElement.getAttribute('aria-label')") == "cursor plan model"
+        _assert_ordered_controls(chrome.run(ACCOUNTS_LAYOUT), "plan", ["gemini", "claude", "codex", "cursor"])
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-add-none').textContent") == "No more harnesses to add."
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=discard]').click(); true")
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex"
+        assert chrome.run(f"!document.querySelector('{add_cursor}').disabled")
         _select_role(chrome, "build")
 
         chrome.run(
@@ -2229,6 +2239,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         edit_review()
         _select_role(chrome, "plan")
         edit_plan()
+        chrome.run(f"document.querySelector('{add_cursor}').click(); true")
         chrome.run(f"document.querySelector('{save}').click(); true")
         chrome.wait_for(
             "(document.querySelector('#routing .mc-a-rt-actions .re-out')?.textContent || '').includes('queued')",
@@ -2263,7 +2274,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             "applied snapshot reconciled",
         )
 
-        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex › gemini › claude"
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex › gemini › claude › cursor"
         assert chrome.run(f"document.querySelector('{model}').value") == "cdx-new-plan"
         assert chrome.run(f"document.querySelector('{effort}').value") == "max"
         assert chrome.run(f"document.querySelector('{save}').disabled")
