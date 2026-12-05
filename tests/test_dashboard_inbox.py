@@ -2822,3 +2822,62 @@ def test_opening_the_yours_batch_keeps_the_driver_tab_pick(tmp_path: Path, seede
     assert "Send to all 2" in yours["in-card"]
     assert _acts(driver["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
     assert PASSED_ROW in driver["in-driver"]
+
+
+PICK_W2 = ["click", {"attr": {"data-key": "acme/app#W-2"}}]
+NOTE = "Not needed."
+
+
+def _all_driver(snapshot: dict) -> dict:
+    fresh = _bumped(snapshot)
+    for row in fresh["tickets"]:
+        row["owner"] = {"who": "driver", "note": "hold the merge"}
+    return fresh
+
+
+def _two_picks(tmp_path: Path, snapshot: dict, first: list, second: list, poll: dict) -> dict:
+    return run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
+                       [["settle", None], *first, ["settle", None], *second, ["settle", None],
+                        ["press", ["data-act", "close"]], ["settle", None], ["type", NOTE], ["poll", poll],
+                        ["settle", None], ["value", None]], evals=SESSION)
+
+
+@needs_node
+def test_a_poll_keeps_the_driver_pick_and_its_draft_when_a_yours_pick_joins_the_driver_tab(tmp_path: Path,
+                                                                                           seeded: dict) -> None:
+    snapshot = _passed(seeded)
+    out = _two_picks(tmp_path, snapshot, [PICK_W2], [DRIVER_TAB, PICK], _all_driver(snapshot))
+    card = out["html"]["in-card"]
+    assert "title stuck" in card and "title question" not in card
+    assert ">Send</button>" in card and {"value": NOTE} in out["steps"]
+    assert PASSED_ROW in out["html"]["in-driver"]
+
+
+@needs_node
+def test_a_poll_keeps_the_driver_pick_while_its_send_is_in_flight(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _passed(seeded)
+    api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}, "hold": True}}
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
+                      [["settle", None], PICK_W2, ["settle", None], DRIVER_TAB, PICK, ["settle", None],
+                       ["press", ["data-act", "close"]], ["settle", None], ["type", NOTE], ["button", "Send"],
+                       ["settle", None], ["poll", _all_driver(snapshot)], ["settle", None], ["release", None],
+                       ["settle", None]], evals=api)
+    assert [post["body"]["ticket_id"] for post in out["posts"] if post["url"] == ACT_URL] == ["W-1"]
+    assert "title stuck" in out["html"]["in-card"]
+    assert POSTED in out["text"]["in-card"]
+    assert PASSED_ROW in out["html"]["in-driver"]
+
+
+@needs_node
+def test_a_poll_keeps_the_yours_pick_when_a_driver_pick_comes_back_to_yours(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    picked = _waiting(template, "stuck", comment_id=None, actions=("retry", "close"))
+    passed = dict(_waiting(template, "question", comment_id=None, ticket_id="W-2"),
+                  owner={"who": "driver", "note": "hold the merge"})
+    snapshot = _with_flags(_with_rows(seeded, [picked, passed]), [])
+    back = _bumped(snapshot)
+    back["tickets"][1]["owner"] = {"who": "approver", "note": None}
+    out = _two_picks(tmp_path, snapshot, [DRIVER_TAB, PICK_W2], [YOURS_TAB, PICK], back)
+    card = out["html"]["in-card"]
+    assert "title stuck" in card and "title question" not in card
+    assert 'data-key="acme/app#W-1" tabindex="0" aria-current="true"' in out["html"]["in-list"]
