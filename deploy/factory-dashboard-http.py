@@ -153,9 +153,15 @@ take the action's default line, labelled as default wording; answer,
 change-criterion and request-changes refuse them. An expect_comment_id is a
 GitHub comment id or a Linear comment UUID, and GitHub comment links stay
 numeric-only. A merge OK re-reads the PR head first and posts nothing if it
-moved. Every request that reaches the route with a valid session and CSRF,
-posted or refused, appends one audit line (time, login, ticket, action,
-expected state, head, result, url; never the words, token, cookie or CSRF).
+moved. A Linear ticket with no PR has no comment target. With the settings
+spool set, an action there that is neither head-bound nor stop-bound passes
+the same checks, then the server writes its body as one `linear-act` request
+for the orch host to post on the Linear issue and answers 202 {"id"}. Any
+other action there, or any such ticket on a server without the spool, is
+409 no-target. Every request that reaches the route with a valid session and
+CSRF, posted, spooled or refused, appends one audit line (time, login,
+ticket, action, expected state, head, result, url, plus request_id when
+spooled; never the words, token, cookie or CSRF).
 A request refused before that (no session, bad CSRF, wrong content type or
 origin) writes none. Setting the audit file without actions is a
 configuration error, and without it /api/act is 404.
@@ -2394,11 +2400,27 @@ def default_block(text: str, at: datetime) -> str:
 class ActFacts(NamedTuple):
     repo: str
     ticket_id: str
-    number: int
+    number: int | None
     head: str | None
     comment_id: str | None
     words: str
     why: str | None = None
+
+
+class ActOutcome(NamedTuple):
+    result: Literal["posted", "spooled"]
+    status: int
+    body: dict
+
+
+def _act_body(spec: ActionSpec, row: dict, wait: dict, words: str, head: str | None, number: int | None) -> str:
+    cid = wait.get("comment_id")
+    return spec.body(ActFacts(
+        row["repo"], row["ticket_id"], number, head,
+        cid if isinstance(cid, str) and WAIT_COMMENT_ID.fullmatch(cid) else None,
+        words_block(words, clock()) if words.strip() else default_block(spec.default, clock()),
+        why if isinstance(why := wait.get("why"), str) else None,
+    ))
 
 
 def _option_body(header: str, option: str) -> Callable[[ActFacts], str]:
@@ -2406,7 +2428,7 @@ def _option_body(header: str, option: str) -> Callable[[ActFacts], str]:
 
 
 def _github_comment_url(facts: ActFacts) -> str | None:
-    if facts.comment_id is None or COMMENT_ID.fullmatch(facts.comment_id) is None:
+    if facts.number is None or facts.comment_id is None or COMMENT_ID.fullmatch(facts.comment_id) is None:
         return None
     return f"{GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.comment_id}"
 
@@ -3871,15 +3893,18 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                  **{key: _audit_value(payload.get(key)) for key in AUDIT_FIELDS}}
         audit: Audit = self.server.audit  # type: ignore[attr-defined]
         try:
-            url = self._post_act(actions, session, payload)
+            outcome = self._post_act(actions, session, payload)
         except ApiError as exc:
             status = {"github_status": exc.body["github_status"]} if "github_status" in exc.body else {}
             audit.append({**entry, "result": exc.body["error"], **status, "url": None})
             raise
-        audit.append({**entry, "result": "posted", "url": url})
-        return 201, {"url": url}, []
+        if outcome.result == "spooled":
+            audit.append({**entry, "result": "spooled", "url": None, "request_id": outcome.body["id"]})
+        else:
+            audit.append({**entry, "result": "posted", "url": outcome.body["url"]})
+        return outcome.status, outcome.body, []
 
-    def _post_act(self, actions: Actions, session: Session, payload: dict) -> str:
+    def _post_act(self, actions: Actions, session: Session, payload: dict) -> ActOutcome:
         require_approver(actions, session)
         name = payload.get("action")
         spec = ACTIONS.get(name) if isinstance(name, str) else None
@@ -3913,20 +3938,36 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if not isinstance(listed, list) or name not in listed:
             raise ApiError(409, "not-applicable")
         target = comment_target(row)
+        if (
+            target is None and row.get("tracker") == "linear" and LINEAR_KEY.fullmatch(row["ticket_id"])
+            and not spec.head_bound and not spec.stop_bound and (spool := self.server.spool) is not None
+        ):
+            body = _act_body(spec, row, wait, words, head, None)
+            if len(body) > MAX_COMMENT:
+                raise ApiError(400, "too-large")
+            cid = wait.get("comment_id")
+            request = {
+                "id": secrets.token_urlsafe(16),
+                "actor": session.login,
+                "target": "linear-act",
+                "repo": row["repo"],
+                "ticket_id": row["ticket_id"],
+                "action": name,
+                "expect_state": row["state"],
+                "expect_why": wait.get("why"),
+                "expect_comment_id": cid if isinstance(cid, str) and WAIT_COMMENT_ID.fullmatch(cid) else None,
+                "body": body,
+            }
+            spool.submit(request, applied_ids(status), MAX_REQUEST_BYTES)
+            return ActOutcome("spooled", 202, {"id": request["id"]})
         if target is None or (spec.head_bound and target.kind != "pull"):
             raise ApiError(409, "no-target")
         if spec.head_bound:
             current = actions.head(session, target)
             if current != head:
                 raise ApiError(409, "head-changed", head=current)
-        cid = wait.get("comment_id")
-        facts = ActFacts(
-            target.repo, row["ticket_id"], target.number, head,
-            cid if isinstance(cid, str) and WAIT_COMMENT_ID.fullmatch(cid) else None,
-            words_block(words, clock()) if words.strip() else default_block(spec.default, clock()),
-            why if isinstance(why := wait.get("why"), str) else None,
-        )
-        return actions.post_as_approver(session, target, spec.body(facts))
+        url = actions.post_as_approver(session, target, _act_body(spec, row, wait, words, head, target.number))
+        return ActOutcome("posted", 201, {"url": url})
 
     def _label(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None

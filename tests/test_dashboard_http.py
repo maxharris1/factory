@@ -1392,6 +1392,7 @@ from types import SimpleNamespace  # noqa: E402
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
 from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
+from lib import linear_act  # noqa: E402
 from lib.dispatch import decisions  # noqa: E402
 from lib.dispatch.types import Comment  # noqa: E402
 from lib.dispatch.verdict.repeat import STOP_OPTIONS, StopExchange, stop_question  # noqa: E402
@@ -1406,7 +1407,8 @@ def _row(ticket_id: str, state: str, why: str | None, actions: list[str], *,
          comment_id: str | None = None) -> dict:
     wait = None if why is None else {"why": why, "comment_id": comment_id, "detail": None}
     return {"repo": repo, "ticket_id": ticket_id, "source": source or f"#{ticket_id}", "pr": pr,
-            "state": state, "wait": wait, "actions": actions}
+            "state": state, "wait": wait, "actions": actions,
+            "tracker": "linear" if repo == LINEAR_REPO else "github"}
 
 
 ROWS = {
@@ -1435,6 +1437,14 @@ ROWS = {
                   pr="59", source="AUT-9", comment_id=UUID),
     "49": _row("49", "waiting-max", "plan-size", ["approve-plan", "split", "close", "hand-off"],
                repo=LINEAR_REPO, pr="60", source="AUT-49", comment_id=UUID),
+    "AUT-10": _row("AUT-10", "waiting-max", "question", ["answer", "close", "hand-off"], repo=LINEAR_REPO,
+                   source="AUT-10", comment_id=UUID),
+    "AUT-11": _row("AUT-11", "awaiting-ok", "awaiting-ok", ["ok", "rerun-qa", "close", "hand-off"],
+                   repo=LINEAR_REPO, source="AUT-11"),
+    "AUT-12": _row("AUT-12", "waiting-max", "unsat", ["change-criterion", "another-round", "close"],
+                   repo=LINEAR_REPO, source="AUT-12", comment_id=UUID),
+    "AUT-13": _row("AUT-13", "waiting-max", "plan-size", ["approve-plan", "split", "close", "hand-off"],
+                   repo=LINEAR_REPO, source="AUT-13", comment_id="9013"),
 }
 ACT_SNAPSHOT = {**SNAPSHOT, "tickets": list(ROWS.values())}
 WINTER = datetime(2026, 1, 15, 20, 4, tzinfo=timezone.utc)
@@ -1582,6 +1592,125 @@ def test_blank_words_post_the_actions_default_line(
     assert (line["action"], line["result"], line["url"]) == (action, "posted", answer["url"])
     parsed = parse_comment(body).as_dict()
     assert {key: parsed.get(key) for key in fields} == fields
+
+
+@pytest.fixture
+def linear_act_client(serve_actions, fake_github, actions_site: Path, audit: Path, spool: Path, monkeypatch):
+    (actions_site / "status.json").write_text(json.dumps(ACT_SNAPSHOT), encoding="utf-8")
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    client = serve_actions(audit=audit, spool=spool)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    fake_github.calls.clear()
+    return client
+
+
+def _default(line: str) -> str:
+    return f"**Default wording** (Max 2026-01-15 3:04 PM ET)\n> {line}\n"
+
+
+@pytest.mark.parametrize("ticket_id,action,words,extra,body", [
+    ("AUT-7", "close", "first line\nsecond line", {}, f"{CLOSE_LINE}\n\n{WINTER_WORDS}"),
+    ("AUT-7", "close", OMITTED, {}, f"{CLOSE_LINE}\n\n{_default('Close.')}"),
+    ("AUT-7", "hand-off", "first line\nsecond line", {}, f"{HANDOFF_LINE}\n\n{WINTER_WORDS}"),
+    ("AUT-7", "hand-off", OMITTED, {}, f"{HANDOFF_LINE}\n\n{_default('Hand off.')}"),
+    ("AUT-10", "answer", "first line\nsecond line", {"expect_comment_id": UUID}, f"{ANSWERS_LINE}\n\n{WINTER_WORDS}"),
+    ("AUT-13", "split", "first line\nsecond line", {},
+     f"{CLOSE_LINE}\n\nSplit per the plan's Proposed split.\n\n{WINTER_WORDS}"),
+])
+def test_a_pre_pr_linear_act_is_spooled_for_the_orch_host(
+    linear_act_client: Client, fake_github, audit: Path, spool: Path, ticket_id, action, words, extra, body
+) -> None:
+    row = ROWS[ticket_id]
+    status, answer = act(linear_act_client, ticket_id, action, words, **extra)
+    assert status == 202 and set(answer) == {"id"}
+    rid = answer["id"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{16,64}", rid)
+    (path,) = spool.iterdir()
+    assert path.name == f"{rid}.json"
+    assert path.stat().st_mode & 0o777 == 0o640
+    text = path.read_text(encoding="utf-8")
+    request = json.loads(text)
+    assert linear_act.parse(dict(request), rid).body == body
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.pop("requested_at"))
+    assert request == {
+        "id": rid, "actor": "maxharris1", "target": "linear-act", "repo": LINEAR_REPO,
+        "ticket_id": ticket_id, "action": action, "expect_state": row["state"],
+        "expect_why": row["wait"]["why"], "expect_comment_id": row["wait"]["comment_id"], "body": body,
+    }
+    assert "github.com" not in body
+    session = linear_act_client.server.actions.session
+    for secret in (MAX_TOKEN, session.session_id, session.csrf, "127.0.0.1"):
+        assert secret not in text
+    assert fake_github.calls == []
+    assert audit_lines(audit) == [{
+        "at": "2026-01-15T20:04:00Z", "login": "maxharris1", "repo": LINEAR_REPO, "ticket_id": ticket_id,
+        "action": action, "expect_state": row["state"], "head": None,
+        "result": "spooled", "url": None, "request_id": rid,
+    }]
+
+
+def test_a_spooled_act_spools_the_snapshot_spelling_of_the_repo(linear_act_client: Client, spool: Path) -> None:
+    assert act(linear_act_client, "AUT-7", "close", repo=LINEAR_REPO.upper())[0] == 202
+    (path,) = spool.iterdir()
+    assert json.loads(path.read_text(encoding="utf-8"))["repo"] == LINEAR_REPO
+
+
+def test_a_spooled_act_without_csrf_is_403_and_spools_nothing(
+    linear_act_client: Client, fake_github, audit: Path, spool: Path
+) -> None:
+    payload = {"repo": LINEAR_REPO, "ticket_id": "AUT-7", "action": "close",
+               "expect_state": "waiting-external", "expect_why": "waiting-external", "words": "x"}
+    assert linear_act_client.post("/api/act", payload, **{"X-Factory-CSRF": None}) == (403, {"error": "csrf"})
+    assert list(spool.iterdir()) == [] and fake_github.calls == [] and audit.read_text() == ""
+
+
+@pytest.mark.parametrize("ticket_id,action,extra", [
+    ("AUT-11", "ok", {"head": HEAD}),
+    ("AUT-11", "rerun-qa", {"head": HEAD}),
+    ("AUT-12", "change-criterion", {"expect_comment_id": UUID}),
+])
+def test_a_head_or_stop_bound_pre_pr_linear_act_stays_no_target(
+    linear_act_client: Client, fake_github, audit: Path, spool: Path, ticket_id, action, extra
+) -> None:
+    assert act(linear_act_client, ticket_id, action, **extra) == (409, {"error": "no-target"})
+    assert list(spool.iterdir()) == [] and fake_github.calls == []
+    (line,) = audit_lines(audit)
+    assert (line["ticket_id"], line["action"], line["result"]) == (ticket_id, action, "no-target")
+    assert "request_id" not in line
+
+
+@pytest.mark.parametrize("ticket_id,action,overrides,code", [
+    ("AUT-7", "close", {"expect_state": "capped"}, "changed"),
+    ("AUT-7", "close", {"expect_why": "plan-size"}, "changed"),
+    ("AUT-10", "answer", {"expect_comment_id": OTHER_UUID}, "already-answered"),
+    ("AUT-7", "answer", {}, "not-applicable"),
+])
+def test_a_stale_pre_pr_linear_act_spools_nothing(
+    linear_act_client: Client, fake_github, audit: Path, spool: Path, ticket_id, action, overrides, code
+) -> None:
+    assert act(linear_act_client, ticket_id, action, **overrides) == (409, {"error": code})
+    assert list(spool.iterdir()) == [] and fake_github.calls == []
+    (line,) = audit_lines(audit)
+    assert (line["result"], line["url"]) == (code, None)
+    assert "request_id" not in line
+
+
+def test_a_spooled_act_over_the_comment_limit_is_too_large(
+    linear_act_client: Client, fake_github, audit: Path, spool: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(server_module, "MAX_COMMENT", 100)
+    assert act(linear_act_client, "AUT-7", "close", "x" * 200) == (400, {"error": "too-large"})
+    assert list(spool.iterdir()) == [] and fake_github.calls == []
+    assert audit_lines(audit)[0]["result"] == "too-large"
+
+
+def test_a_pre_pr_linear_act_without_a_spool_stays_no_target(
+    act_client: Client, fake_github, audit: Path, spool: Path
+) -> None:
+    before = list(fake_github.calls)
+    assert act(act_client, "AUT-7", "close") == (409, {"error": "no-target"})
+    assert list(spool.iterdir()) == [] and fake_github.calls == before
+    assert audit_lines(audit)[0]["result"] == "no-target"
 
 
 def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) -> None:
