@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
-from lib import cli, orchestrator_pull, orchestrator_runner, telemetry
+from lib import cli, eval_report, orchestrator_pull, orchestrator_runner, telemetry
 from lib.commands import wait as wait_command
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake
 from lib.orchestrator_runner import RunnerError, run_wakes
@@ -248,6 +248,13 @@ if config.get("big"):
     out.write(b'{"type": "system", "pad": "' + b"y" * (1024 * 1024 + 10) + b'"}\\n')
     out.flush()
 stdin = sys.stdin.read()
+if "finish" in config:
+    import contextlib
+    sys.path.insert(0, config["root"])
+    from lib import cli
+    with contextlib.redirect_stdout(sys.stderr):
+        cli.main(["orchestrator", "finish", os.environ["ORCH_WAKE_JOB_ID"], "--token",
+                  os.environ["ORCH_WAKE_LEASE_TOKEN"], "--db", os.environ["ORCH_DB"], *config["finish"]])
 seen = {}
 if config.get("watch_live"):
     seen["live"] = poll(lambda: (r := row()) and r["finished_at"] is None and r["live_activity"] and r)
@@ -270,6 +277,7 @@ INIT = {"type": "system", "subtype": "init", "model": "claude-opus-5-5", "sessio
 TOOL = {"type": "assistant", "message": {"id": "m1", "content": [
     {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "orch status"}}]}}
 RESULT = {"type": "result", "subtype": "success", "result": "wake handled", "usage": USAGE}
+PRICED = {**RESULT, "total_cost_usd": 0.25}
 SECRET = "zq-synthetic-secret-8f3a1c7d"
 
 
@@ -287,7 +295,7 @@ def stub_config(tmp_path, *, missing=False, **stub):
     script.write_text(f"#!{sys.executable}\n" + STUB, encoding="utf-8")
     script.chmod(0o755)
     record = tmp_path / "stub-record.json"
-    (bin_dir / "stub.json").write_text(json.dumps({"record": str(record), "timeout": 20, **stub}), encoding="utf-8")
+    (bin_dir / "stub.json").write_text(json.dumps({"record": str(record), "root": str(ROOT), "timeout": 20, **stub}), encoding="utf-8")
     command = [str(tmp_path / "missing" / "claude") if missing else str(script), "-p"]
     config = tmp_path / "waiter-orchestrator.yml"
     config.write_text(json.dumps({"bot": "orchestrator", "command": command}), encoding="utf-8")
@@ -544,3 +552,72 @@ def test_telemetry_start_failure_falls_back_to_passthrough(tmp_path, telemetry_e
     assert inbox_row(db)["pull_state"] == "done"
     assert any(line.startswith("telemetry: off for this run") for line in lines)
     assert list(Path(tempfile.gettempdir()).glob(f"orch-wake-{job.id}-*")) == []
+
+
+FINISH = ["--harness", "claude", "--tokens-in", "10", "--tokens-out", "5", "--cost-usd", "1.5",
+          "--result", "harness done"]
+USAGE_KEYS = ("tokens_in", "tokens_cached", "tokens_out", "cost_usd", "tokens_unknown")
+EXPLICIT = {"tokens_in": 10, "tokens_out": 5, "cost_usd": 1.5}
+
+
+def spend(db):
+    with sqlite3.connect(db) as c:
+        tables = {str(r[0]) for r in c.execute("select name from sqlite_master where type = 'table'")}
+        productive, wasted, _ = eval_report._spend_split(c, tables, eval_report.MetricWindow())
+    return productive, wasted
+
+
+@pytest.mark.parametrize(
+    ("stub", "usage", "explicit", "productive", "result"),
+    [
+        ({"before": [INIT, TOOL], "finish": FINISH, "after": [PRICED]}, (1100, 1000, 200, 0.25, 0), EXPLICIT,
+         0.25, "harness done"),
+        ({"before": [INIT, TOOL], "finish": FINISH}, (10, 0, 5, 1.5, 0), EXPLICIT, 1.5, "harness done"),
+        ({"before": [INIT, TOOL], "after": [PRICED]}, (1100, 1000, 200, 0.25, 0), None, 0.25, "runner exited 0"),
+    ],
+    ids=["finish-before-eof", "explicit-only", "parsed-only"],
+)
+def test_wake_spend_reconciles_parsed_and_explicit_usage(
+    tmp_path, telemetry_env, stub, usage, explicit, productive, result
+):
+    db, job = paid_wake(tmp_path)
+    command, _ = stub_config(tmp_path, **stub)
+    deliver(db, command)
+    [row] = telemetry_rows(db)
+    assert (row["parent_job_id"], row["bot"], row["harness"]) == (job.id, "orchestrator", "claude")
+    assert row["job_id"] != job.id
+    assert tuple(row[k] for k in USAGE_KEYS) == usage
+    stored = row["explicit_usage"] and json.loads(row["explicit_usage"])
+    assert (stored and {k: stored[k] for k in EXPLICIT}) == explicit
+    assert spend(db) == (productive, 0.0)
+    assert tuple(inbox_row(db)) == ("done", result)
+
+
+def test_failed_wake_retry_writes_two_attempt_rows(tmp_path, telemetry_env):
+    db, job = paid_wake(tmp_path)
+    worker = {"job_id": job.id, "bot": "grok", "harness": "grok", "repo": "example/repo", "started_at": 50.0,
+              "updated_at": 90.0, "finished_at": 90.0, "elapsed_seconds": 40.0, "events": 3, "turns": 1,
+              "tool_calls": "{}", "files_touched": 0, "commands": 0, "test_runs": 0, "tokens_in": 0,
+              "tokens_cached": 0, "tokens_out": 0, "tokens_unknown": 1, "cost_usd": 0.75, "cost_estimated": 0,
+              "exit_code": 0, "steps": "[]"}
+    with sqlite3.connect(db) as c:
+        telemetry.ensure_table(c)
+        c.execute(f"insert into job_telemetry ({', '.join(worker)}) values ({', '.join('?' for _ in worker)})",
+                  tuple(worker.values()))
+    [snapshot] = telemetry_rows(db)
+
+    command, _ = stub_config(tmp_path, before=[INIT], after=[PRICED], exit=1)
+    deliver(db, command)
+    assert inbox_row(db)["pull_state"] == "queued"
+    command, _ = stub_config(tmp_path, before=[INIT], after=[PRICED])
+    deliver(db, command)
+
+    rows = {r["job_id"]: r for r in telemetry_rows(db)}
+    attempts = [r for r in rows.values() if r["parent_job_id"] == job.id]
+    assert len(attempts) == 2 and job.id not in {r["job_id"] for r in attempts}
+    assert sorted(r["exit_code"] for r in attempts) == [0, 1]
+    assert sum(r["cost_usd"] for r in attempts) == 0.5
+    assert rows[job.id] == snapshot
+    with sqlite3.connect(db) as c:
+        assert c.execute("select pull_state, pull_attempts from driver_inbox").fetchone() == ("done", 2)
+    assert sum(spend(db)) == 0.75 + 0.5
