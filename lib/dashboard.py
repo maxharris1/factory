@@ -1691,6 +1691,10 @@ def _qa_agent_url(value: object) -> QaAgentUrl | None:
     if not re.fullmatch(r"[A-Za-z0-9._~:/?#&=+-]+", value):
         return None
     parts = urlsplit(value)
+    try:
+        _ = parts.port
+    except ValueError:
+        return None
     if not parts.hostname or parts.username is not None or parts.password is not None:
         return None
     text = re.sub(r"[/?&#]", " ", value.removeprefix("https://"))
@@ -1702,6 +1706,7 @@ def _qa_agent_url(value: object) -> QaAgentUrl | None:
 def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> list[dict]:
     if "qa_lanes" not in tables:
         return []
+    epoch.register(connection)
     telemetry = (
         {str(row["name"]) for row in connection.execute("PRAGMA table_info(job_telemetry)")}
         if "job_telemetry" in tables else set()
@@ -1719,11 +1724,11 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
     )
     rows = [
         *connection.execute(
-            select + "WHERE l.state IN ('launching', 'running') ORDER BY l.started_at DESC, l.rowid"
+            select + f"WHERE l.state IN ('launching', 'running') ORDER BY {epoch.sql('l.started_at')} DESC, l.rowid"
         ),
         *connection.execute(
-            select + "WHERE l.state NOT IN ('launching', 'running') AND l.finished_at >= ? "
-            "ORDER BY l.finished_at DESC, l.rowid LIMIT ?",
+            select + f"WHERE l.state NOT IN ('launching', 'running') AND {epoch.sql('l.finished_at')} >= ? "
+            f"ORDER BY {epoch.sql('l.finished_at')} DESC, l.rowid LIMIT ?",
             (now - QA_LANE_WINDOW, RECENT_QA_LANES),
         ),
     ]

@@ -497,6 +497,9 @@ def test_an_https_agent_url_with_nothing_secret_in_it_is_kept(url: str) -> None:
     "https://cursor.com/agents/ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     "https://cursor.com/agents/eyJhbGciOiJIUzI1NiJ9.e30",
     "https://cursor.com/" + "a" * 600,
+    "https://example.invalid:abc/session",
+    "https://cursor.com:99999/agents/bc-1",
+    "https://cursor.com:1:2/agents/bc-1",
 ])
 def test_an_agent_url_that_is_not_plain_https_or_carries_a_secret_is_null(value: object) -> None:
     assert _qa_agent_url(value) is None
@@ -565,6 +568,22 @@ def test_only_the_newest_recently_closed_lanes_are_listed(tmp_path: Path) -> Non
     lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
     assert [lane["lane"] for lane in lanes] == [
         [f"{n:032x}"[:16], f"{n:032x}"[16:]] for n in range(RECENT_QA_LANES)
+    ]
+
+
+def test_lanes_order_and_cut_off_sqlite_datetime_stamps_like_numeric_ones(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        connection.execute(
+            "UPDATE qa_lanes SET started_at = datetime(started_at, 'unixepoch') WHERE lane_id = ?", (ACTIVE_CLAUDE,)
+        )
+        connection.execute(
+            "UPDATE qa_lanes SET finished_at = datetime(finished_at, 'unixepoch') WHERE lane_id = ?", (OLD,)
+        )
+
+    lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert [lane["lane"][0] for lane in lanes] == [
+        lane_id[:16] for lane_id in (ACTIVE_CURSOR, ACTIVE_CLAUDE, CLOSED_CLAUDE, CLOSED_CURSOR)
     ]
 
 
