@@ -413,10 +413,7 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         ),
         f"- round cap: {facts['cap']}" if facts["cap"] else "- round cap: unknown",
         *(
-            [
-                f"- reviewer harness: {facts['reviewer']}" if facts["reviewer"] else "- reviewer harness: see factory.md",
-                f"- verify skill: {facts['verify']}" if facts["verify"] else "- verify skill: see factory.md",
-            ]
+            [f"- reviewer harness: {facts['reviewer']}" if facts["reviewer"] else "- reviewer harness: see factory.md"]
             if kind == "review"
             else []
         ),
@@ -431,8 +428,11 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         )
         + "Past it, `orch job run` stops you and the job fails `wall-clock`.",
     ]
-    if facts["skills"]:
-        lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in facts["skills"]))
+    skills = [
+        item for item in facts["skills"] if kind != "review" or item != f".claude/skills/{facts['verify']}/SKILL.md"
+    ]
+    if skills:
+        lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in skills))
     if remote_device is None:
         lines.append(
             "- working directory: this job's git worktree (`$ORCH_JOB_WORKTREE`); "

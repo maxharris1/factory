@@ -333,7 +333,12 @@ CASES: dict[str, tuple[str, str, int, str | None, dict[str, object]]] = {
     "rebase": ("fix", "claude", 1, HEAD, {"kind": "rebase", "gitBranchName": "factory/issue-42", "round": "1/3"}),
     "review": ("review", "codex", 1, HEAD, {"round": "1/3", "risk": "low"}),
     "review-qa-block": ("review", "codex", 1, HEAD, {"round": "1/3", "risk": "low", "evidence": QA_EVIDENCE}),
-    "review-qa-report": ("review", "codex", 1, HEAD, {"round": "1/3", "risk": "low"}),
+    "review-qa-report": ("review", "codex", 1, HEAD, {"round": "1/3", "risk": "low", "evidence": {"qa": {
+        "report_id": "7431000001",
+        "result": "PASS",
+        "report_url": "https://github.com/owner/repo/pull/42#issuecomment-7431000001",
+        "evidence_url": "https://example.test/run/1",
+    }}}),
     "review-round-3": ("review", "codex", 1, HEAD, {"round": "3/3"}),
     "review-evidence": ("review", "codex", 1, HEAD, {"round": "1/3", "evidence": evidence_bundle(1)}),
     "review-round-2-evidence": ("review", "codex", 1, HEAD, {"round": "2/3", "evidence": evidence_bundle(2)}),

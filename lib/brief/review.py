@@ -108,14 +108,34 @@ def _tags(facts: dict) -> str:
 
 
 def evidence_sections(detail: dict[str, object], facts: dict) -> list[str]:
+    qa = _qa_evidence_section(evidence_part(detail, "qa"))
+    sections = [qa] if qa else []
     if (
         (facts["round_number"] or 1) > 1
         or facts.get("rebased")
         or facts.get("prior_findings")
         or facts.get("rebase")
     ):
-        return [_earlier_rounds_section(evidence_part(detail, "findings"), facts.get("prior_findings") or ())]
-    return []
+        sections.append(_earlier_rounds_section(evidence_part(detail, "findings"), facts.get("prior_findings") or ()))
+    return sections
+
+
+def _qa_evidence_section(qa: dict[str, object]) -> str | None:
+    report_id, report = qa.get("report_id"), _url(qa.get("report_url"))
+    if not (isinstance(report_id, str) and report_id.isdigit() and report):
+        return None
+    result = qa.get("result")
+    reported = f"reported `{result}`" if result in ("PASS", "FAIL", "BLOCKED") else "reported no result"
+    evidence = qa.get("evidence_url")
+    shown = _url(evidence) or (
+        "the report names no evidence link" if evidence is None else "see the report's `Evidence:` line"
+    )
+    return (
+        f"## QA evidence\nThe primary QA lane {reported} for this head in report {report_id}.\n"
+        f"- Report: {report}\n- Evidence: {shown}\n"
+        "For each `qa` criterion, say whether this evidence proves it, and cite the report or evidence line. "
+        "Do not boot the app or rerun QA."
+    )
 
 
 def criteria_url(detail: dict[str, object], facts: dict) -> str:
