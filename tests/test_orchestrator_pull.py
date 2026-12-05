@@ -35,6 +35,7 @@ from tests.test_dispatcher import QUESTIONS, FakeReviewActions, factory
 from tests.test_driver_inbox import FlakyGrok, make, wake
 from tests.test_driver_wake import flags, poll
 from tests.test_resume_plan import ResumeFlow
+from tests.test_telemetry import _session as telemetry_session
 
 REPO = "maxharris1/factory"
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -397,6 +398,62 @@ def test_wake_accounting_never_writes_the_worker_row(tmp_path: Path) -> None:
 
     assert _telemetry_row(db, job.id) == worker
     assert len(_attempt_rows(db, job.id)) == 2
+
+
+_EXPLICIT_USAGE = OrchestratorUsage(harness="claude", tokens_in=900, tokens_cached=100, tokens_out=90, cost_usd=1.5)
+_PAID = {"type": "result", "subtype": "success", "total_cost_usd": 0.3, "usage": {"input_tokens": 500, "output_tokens": 50}}
+_BLIND = {"type": "result", "subtype": "success"}
+
+
+def _claimed_wake(tmp_path: Path):
+    db, queue, clock = _make_db(tmp_path, now_val=1_800_000_000.0)
+    job = _make_job(queue, action="clarify")
+    with queue.connect() as conn:
+        enqueue_pull_wake(conn, job, "lk-both", now=clock[0])
+        conn.commit()
+    wake = claim_next(db, claimer="orch", now=lambda: clock[0])
+    assert wake is not None
+    clock[0] += 1
+    return db, job, wake, lambda: finish_wake(
+        db, job.id, lease_token=wake.lease_token, usage=_EXPLICIT_USAGE, now=lambda: clock[0]
+    )
+
+
+def _session_write(tmp_path: Path, run_id: str, parent: str | None, event: dict) -> None:
+    session, _, _, messages = telemetry_session(tmp_path, job_id=run_id, parent_job_id=parent)
+    session.consume(io.BytesIO((json.dumps(event) + "\n").encode()))
+    session.finish(0)
+    assert messages == []
+
+
+@pytest.mark.parametrize("session_first", [True, False], ids=["session-first", "finish-first"])
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [pytest.param(_PAID, (500, 0, 50, 0, 0.3, 0), id="parsed-known"),
+     pytest.param(_BLIND, (900, 100, 90, 0, 1.5, 0), id="parsed-unknown")],
+)
+def test_finish_and_session_charge_one_attempt_once_in_either_order(
+    tmp_path: Path, session_first: bool, event: dict, expected: tuple
+) -> None:
+    db, job, wake, finish = _claimed_wake(tmp_path)
+    if session_first:
+        _session_write(tmp_path, wake.run_id, job.id, event)
+    assert finish() is True
+    if not session_first:
+        _session_write(tmp_path, wake.run_id, job.id, event)
+
+    [row] = _attempt_rows(db, job.id)
+    assert tuple(row[name] for name in telemetry.USAGE_COLUMNS) == expected
+    assert _spend(db)[0] == pytest.approx(expected[4])
+
+
+@pytest.mark.parametrize("owner", ["other-wake", None], ids=["other-parent", "worker"])
+def test_finish_leaves_a_row_another_parent_owns_untouched(tmp_path: Path, owner: str | None) -> None:
+    db, _, wake, finish = _claimed_wake(tmp_path)
+    _session_write(tmp_path, wake.run_id, owner, _PAID)
+    before = _telemetry_row(db, wake.run_id)
+    assert finish() is True
+    assert _telemetry_row(db, wake.run_id) == before
 
 
 def _account_totals(db: Path) -> list[dict[str, object]]:
