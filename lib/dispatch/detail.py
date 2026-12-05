@@ -805,7 +805,7 @@ class DetailMixin:
         unmapped: str | None = None,
         qa_findings: QaFix | None = None,
         source: str | None = None,
-        size_flag: dict[str, int] | None = None,
+        size_flag: dict[str, int | float] | None = None,
         resume_answer_ids: tuple[str, ...] = (),
         workflow_state: str | None = None,
         connection: sqlite3.Connection | None = None,

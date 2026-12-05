@@ -261,21 +261,27 @@ def test_the_size_line_is_not_read_as_a_finding() -> None:
     assert [(f.id, f.rule) for f in evidence.findings] == [("f-1", "keep one owner per criterion")]
 
 
-def sized_review_steps(size_flag: object) -> list[str]:
+def sized_review_steps(size_flag: object, plan: str = "") -> list[str]:
     action, recipient, attempt, head, extra = snapshots.CASES["review"]
     job = snapshots._job(action, recipient, attempt, head, {**extra, "round": "1/3", "size_flag": size_flag})
-    factory_md = snapshots.FACTORY_MD.replace("ship: merge\n", "ship: merge\nplan:\n  max_lines: 500\n")
+    factory_md = snapshots.FACTORY_MD.replace("ship: merge\n", f"ship: merge\nplan:\n  max_lines: 500\n{plan}")
     context, findings = parse_factory_context(factory_md)
     assert context is not None and context.config.plan_max_lines == 500, findings
     return steps(render_brief(job, bot="codex-bot", context=context, factory_root=snapshots.BOX_FACTORY_ROOT))
 
 
-def test_a_size_flag_is_one_step_that_never_blocks() -> None:
-    flagged = [step for step in sized_review_steps({"changed_lines": 777, "estimate": 290}) if "Size flag" in step]
+@pytest.mark.parametrize(
+    ("plan", "padding"),
+    [("", "x1.6 (464)"), ("  padding_factor: 1.25\n", "x1.25 (363)"), ("  padding_factor: 1.250001\n", "x1.250001 (363)")],
+)
+def test_a_size_flag_is_one_step_that_never_blocks(plan: str, padding: str) -> None:
+    flagged = [
+        step for step in sized_review_steps({"changed_lines": 777, "estimate": 290}, plan) if "Size flag" in step
+    ]
 
     assert len(flagged) == 1
     assert flagged[0].endswith(
-        "Size flag: the PR changes 777 lines, over both the plan's estimate of 290 x1.35 (392) and the "
+        f"Size flag: the PR changes 777 lines, over both the plan's estimate of 290 {padding} and the "
         "500-line plan line. It is not a finding and does not block. Use the estimate in your closing `Size:` line."
     )
 
@@ -286,6 +292,23 @@ def test_a_size_flag_is_one_step_that_never_blocks() -> None:
 def test_no_valid_size_flag_leaves_the_steps_unchanged(size_flag: object) -> None:
     assert sized_review_steps(size_flag) == sized_review_steps(None)
     assert not any("Size flag" in step for step in sized_review_steps(size_flag))
+
+
+@pytest.mark.parametrize(
+    ("size_flag", "padding"),
+    [
+        ({"changed_lines": 777, "estimate": 290, "padding_factor": 1.25, "max_lines": 300}, "x1.25 (363) and the 300"),
+        ({"changed_lines": 777, "estimate": 290}, "x1.6 (464) and the 500"),
+    ],
+)
+def test_the_size_flag_step_names_the_padding_and_line_the_flag_carries(size_flag: dict, padding: str) -> None:
+    [flagged] = [step for step in sized_review_steps(size_flag) if "Size flag" in step]
+
+    assert f"estimate of 290 {padding}-line plan line." in flagged
+
+
+def test_a_legacy_flag_the_current_line_covers_is_dropped() -> None:
+    assert sized_review_steps({"changed_lines": 464, "estimate": 290}) == sized_review_steps(None)
 
 
 def rebased_review_steps(source: str | None) -> list[str]:

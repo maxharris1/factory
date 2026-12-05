@@ -2020,7 +2020,7 @@ class ReadyMixin:
         self.qa.enqueue(ticket, comment, head=head, review_round=review_round)
         return True, answered
 
-    def _size_flag(self, ticket: TrackedTicket) -> dict[str, int] | None:
+    def _size_flag(self, ticket: TrackedTicket) -> dict[str, int | float] | None:
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT plan_estimate FROM ticket_state WHERE repo = ? AND ticket_id = ?",
@@ -2028,13 +2028,11 @@ class ReadyMixin:
             ).fetchone()
         estimate = None if row is None else row["plan_estimate"]
         changed = ticket.changed_lines
-        if (
-            estimate is None
-            or changed is None
-            or changed <= max(ticket.factory.plan_max_lines, padded_estimate(estimate))
-        ):
+        factor = ticket.factory.plan_padding_factor
+        max_lines = ticket.factory.plan_max_lines
+        if estimate is None or changed is None or changed <= max(max_lines, padded_estimate(estimate, factor)):
             return None
-        return {"changed_lines": changed, "estimate": estimate}
+        return {"changed_lines": changed, "estimate": estimate, "padding_factor": factor, "max_lines": max_lines}
 
     def _review_dedupe_key(
         self, ticket: TrackedTicket, head: str, review_round: int
