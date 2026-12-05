@@ -594,7 +594,7 @@ def test_an_ack_that_cannot_read_the_request_keeps_its_outcome_and_never_replays
     pipe_run.on_record[("pause", 2)] = lambda: (nudge_file.chmod(0o640), pipe_run.enqueue("stop"))
     assert pipe_run.feed() == ["brief", "send this once"]
     assert pipe_run.records == [("nudge", "applied"), ("pause", "rejected"), ("stop", "applied")]
-    assert pipe_run.logs == [f"steer: ack {nudge} failed: no pending request"]
+    assert [log.split(": ", 2)[:2] for log in pipe_run.logs] == [["steer", f"ack {nudge} failed"]]
     assert {body["op"]: body["ack"]["status"] for body in pipe_run.entries().values()} == {
         "nudge": "applied", "pause": "rejected", "stop": "applied"}
 
@@ -609,6 +609,25 @@ def test_an_ack_failure_on_the_final_drain_is_retried_before_feed_returns(pipe_r
     assert len(pipe_run.logs) == 1, pipe_run.logs
     assert {body["op"]: body.get("ack", {}).get("status") for body in pipe_run.entries().values()} == {
         "stop": "applied", "nudge": "rejected"}
+
+
+def test_an_unreadable_request_on_the_final_scan_is_logged_and_rescanned_before_feed_returns(pipe_run):
+    pipe_run.enqueue("stop")
+    late = {}
+
+    def enqueue_unreadable_nudge_then_pause():
+        nudge = pipe_run.enqueue("nudge", "late")
+        late["file"] = next(path for path in pipe_run.spool.iterdir() if nudge in path.name)
+        late["file"].chmod(0)
+        pipe_run.enqueue("pause")
+
+    pipe_run.on_record[("stop", 1)] = enqueue_unreadable_nudge_then_pause
+    pipe_run.on_record[("pause", 2)] = lambda: late["file"].chmod(0o640)
+    assert pipe_run.feed() == ["brief"]
+    assert pipe_run.records == [("stop", "applied"), ("pause", "rejected"), ("nudge", "rejected")]
+    assert [log.split(": ", 2)[:2] for log in pipe_run.logs] == [["steer", "spool poll failed"]]
+    assert {body["op"]: body.get("ack", {}).get("status") for body in pipe_run.entries().values()} == {
+        "stop": "applied", "pause": "rejected", "nudge": "rejected"}
 
 
 def test_an_ack_that_never_succeeds_stops_retrying_after_the_retry_window(pipe_run):

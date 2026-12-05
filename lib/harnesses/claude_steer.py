@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from lib import steer_control
-from lib.steer_control import SteerError, SteerRequest
+from lib.steer_control import SpoolReadError, SteerError, SteerRequest
 
 ABORTED = "aborted_streaming"
 
@@ -174,14 +174,20 @@ class ClaudeSteer:
     def _poll(self) -> list[SteerRequest]:
         try:
             requests = steer_control.poll_requests(self.spool, self.job_id)
+        except SpoolReadError as exc:
+            self._poll_failed(exc)
+            return exc.requests
         except (SteerError, OSError) as exc:
-            message = f"steer: spool poll failed: {exc}"
-            if message != self._last_poll_error:
-                self.log(message)
-            self._last_poll_error = message
+            self._poll_failed(exc)
             return []
         self._last_poll_error = None
         return requests
+
+    def _poll_failed(self, exc: Exception) -> None:
+        message = f"steer: spool poll failed: {exc}"
+        if message != self._last_poll_error:
+            self.log(message)
+        self._last_poll_error = message
 
     def _apply(self, request: SteerRequest) -> None:
         if request.id not in self._unacked:
