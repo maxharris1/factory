@@ -6,12 +6,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from lib import harnesses
 from lib.machines_yml import ACCOUNTS_DIR, MachinesConfig
 from lib.pstack_pin import CLAUDE_EXTRAS, CLAUDE_HOME, RULES_PATH
 
 Action = Literal["made", "mode", "linked", "conflict"]
 CLAUDE_LINKS = ("skills", *CLAUDE_EXTRAS, RULES_PATH.parent.name, "settings.json")
 LINKS = {"claude": CLAUDE_LINKS}
+ISOLATED_HOME_SUBDIRS = (
+    ".config",
+    ".local",
+    ".local/share",
+    ".local/state",
+    ".cache",
+)
+# Non-secret bot-level configs shared across isolated_home accounts on the same
+# device so git identity and GitHub App tokens stay decoupled from LLM accounts.
+ISOLATED_HOME_LINKS = (
+    ".gitconfig",
+    ".config/factory",
+    ".config/gh",
+)
 PRIVATE = 0o700
 
 
@@ -43,12 +58,53 @@ def prepare(
     for harness, folder in folders:
         made = _ensure_dir(folder)
         changes.append(made)
-        if made is None or made.action != "conflict":
+        if made is not None and made.action == "conflict":
+            continue
+        driver = harnesses.find(harness)
+        iso = None if driver is None else driver.account_isolation()
+        if iso is not None and iso.mode == "isolated_home":
+            changes.extend(_prepare_isolated_home(folder, home, driver.skills_dir))
+        else:
             changes.extend(
                 _link(folder / name, str(home / CLAUDE_HOME / name))
                 for name in LINKS.get(harness, ())
             )
     return [change for change in changes if change is not None]
+
+
+def _prepare_isolated_home(folder: Path, home: Path, skills_dir: str) -> list[Change | None]:
+    """Prepare private XDG subdirs and shared non-secret symlinks for an isolated_home account."""
+    changes: list[Change | None] = []
+    blocked: set[Path] = set()
+    for rel in ISOLATED_HOME_SUBDIRS:
+        sub = folder / rel
+        if any(parent in blocked for parent in sub.parents):
+            continue
+        made = _ensure_dir(sub)
+        changes.append(made)
+        if made is not None and made.action == "conflict":
+            blocked.add(sub)
+    for rel in ISOLATED_HOME_LINKS:
+        target = folder / rel
+        if any(parent in blocked for parent in target.parents):
+            continue
+        changes.append(_link(target, str(home / rel)))
+    skills_rel = Path(skills_dir)
+    if len(skills_rel.parts) >= 2:
+        cur = folder
+        for part in skills_rel.parts[:-1]:
+            cur = cur / part
+            if any(parent in blocked for parent in cur.parents):
+                blocked.add(cur)
+                break
+            made = _ensure_dir(cur)
+            changes.append(made)
+            if made is not None and made.action == "conflict":
+                blocked.add(cur)
+                break
+        if cur not in blocked:
+            changes.append(_link(folder / skills_rel, str(home / skills_rel)))
+    return changes
 
 
 def _folders(

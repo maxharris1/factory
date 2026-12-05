@@ -71,7 +71,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping, Sequence
+from typing import Literal, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -82,7 +83,8 @@ from lib.schema import HARNESSES
 PLACEHOLDER_PREFIX = "REPLACE_WITH_"
 BOT_USERS = MappingProxyType({harness: f"{harness}-bot" for harness in HARNESSES})
 FORBIDDEN_WORKDIR_ROOT = "/mnt"
-DEVICE_LOGIN_ONLY = frozenset({"cursor", "gemini"})
+DEVICE_LOGIN_ONLY: frozenset[str] = frozenset()
+_INLINE_LOGIN_COMPAT = frozenset({"cursor", "gemini"})
 BOT_TOKEN = "{bot}"
 DEFAULT_ORCH_HOST = "box"
 
@@ -93,7 +95,27 @@ _TOP_KEYS = {"devices", "orch_host", "accounts"}
 EXTERNAL = "external"
 ACCOUNT_HARNESSES = (*HARNESSES, EXTERNAL)
 ACCOUNT_ID = re.compile(r"^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$")
-_ACCOUNT_KEYS = {"id", "harness", "plan", "label", "signed_in_on", "max_jobs", "paused"}
+_ACCOUNT_KEYS = {
+    "id",
+    "harness",
+    "plan",
+    "label",
+    "signed_in_on",
+    "max_jobs",
+    "paused",
+    "auth_mode",
+    "endpoint",
+    "endpoint_scope",
+    "placement",
+    "shard_count",
+}
+AUTH_MODES = ("oauth", "api_key", "endpoint")
+ENDPOINT_SCOPES = ("local", "tailnet")
+PLACEMENT_MODES = ("explicit", "all", "shard")
+AuthMode = Literal["oauth", "api_key", "endpoint"]
+EndpointScope = Literal["local", "tailnet"]
+PlacementMode = Literal["explicit", "all", "shard"]
+_ENDPOINT_MAX = 256
 ACCOUNTS_DIR = ".factory-accounts"
 _ACCOUNT_TEXT_MAX = 100
 _HARNESS_VALUE_KEYS = {"bot", "account"}
@@ -136,6 +158,11 @@ class Account:
     signed_in_on: frozenset[str] = frozenset()
     max_jobs: int | None = None
     paused: bool = False
+    auth_mode: AuthMode = "oauth"
+    endpoint: str | None = None
+    endpoint_scope: EndpointScope | None = None
+    placement: PlacementMode = "explicit"
+    shard_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -487,6 +514,63 @@ def _accounts(
                 Finding("error", f"{prefix}.max_jobs must be a positive integer")
             )
         paused = _bool(item, "paused", False, prefix, findings)
+        auth_mode = item.get("auth_mode", "oauth")
+        if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
+            findings.append(
+                Finding("error", f"{prefix}.auth_mode must be one of {', '.join(AUTH_MODES)}")
+            )
+        elif harness == EXTERNAL and "auth_mode" in item:
+            findings.append(
+                Finding("error", f"{prefix}.auth_mode must be omitted for an external account")
+            )
+        endpoint = item.get("endpoint")
+        if auth_mode == "endpoint":
+            if not _valid_endpoint_url(endpoint):
+                findings.append(
+                    Finding(
+                        "error",
+                        f"{prefix}.endpoint must be an http:// or https:// URL without credentials",
+                    )
+                )
+        elif "endpoint" in item and endpoint is not None:
+            findings.append(
+                Finding("error", f"{prefix}.endpoint is only allowed when auth_mode is 'endpoint'")
+            )
+        endpoint_scope = item.get("endpoint_scope")
+        if "endpoint_scope" in item and endpoint_scope is not None:
+            if auth_mode != "endpoint":
+                findings.append(
+                    Finding(
+                        "error",
+                        f"{prefix}.endpoint_scope is only allowed when auth_mode is 'endpoint'",
+                    )
+                )
+            elif not isinstance(endpoint_scope, str) or endpoint_scope not in ENDPOINT_SCOPES:
+                findings.append(
+                    Finding(
+                        "error",
+                        f"{prefix}.endpoint_scope must be one of {', '.join(ENDPOINT_SCOPES)}",
+                    )
+                )
+        placement = item.get("placement", "explicit")
+        if not isinstance(placement, str) or placement not in PLACEMENT_MODES:
+            findings.append(
+                Finding("error", f"{prefix}.placement must be one of {', '.join(PLACEMENT_MODES)}")
+            )
+        elif harness == EXTERNAL and "placement" in item:
+            findings.append(
+                Finding("error", f"{prefix}.placement must be omitted for an external account")
+            )
+        shard_count = item.get("shard_count")
+        if placement == "shard":
+            if not (is_strict_int(shard_count) and shard_count >= 1):
+                findings.append(
+                    Finding("error", f"{prefix}.shard_count must be a positive integer when placement is 'shard'")
+                )
+        elif "shard_count" in item and shard_count is not None:
+            findings.append(
+                Finding("error", f"{prefix}.shard_count is only allowed when placement is 'shard'")
+            )
         if _error_count(findings) > errors_before:
             continue
         if account_id in accounts:
@@ -501,6 +585,11 @@ def _accounts(
             frozenset(signed_in_on),
             max_jobs,
             paused,
+            auth_mode=auth_mode,
+            endpoint=endpoint if auth_mode == "endpoint" else None,
+            endpoint_scope=endpoint_scope if auth_mode == "endpoint" else None,
+            placement=placement,
+            shard_count=shard_count if placement == "shard" else None,
         )
     return accounts, positions
 
@@ -575,6 +664,25 @@ def _account_text(value: object) -> bool:
         isinstance(value, str)
         and 0 < len(value) <= _ACCOUNT_TEXT_MAX
         and all(unicodedata.category(char)[0] != "C" for char in value)
+    )
+
+
+def _valid_endpoint_url(value: object) -> bool:
+    if not isinstance(value, str) or not (0 < len(value) <= _ENDPOINT_MAX):
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and not parts.fragment
     )
 
 
@@ -906,7 +1014,7 @@ def _device(
             if resolved is None:
                 continue
             harnesses[harness], device_accounts[harness] = resolved
-            if isinstance(user, dict) and "account" in user and harness not in DEVICE_LOGIN_ONLY:
+            if isinstance(user, dict) and "account" in user and harness not in _INLINE_LOGIN_COMPAT:
                 findings.append(
                     Finding(
                         "warning",

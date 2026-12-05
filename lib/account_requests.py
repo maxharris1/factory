@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 COMMON_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "account"})
+ADD_OPTIONAL_KEYS = frozenset({"auth_mode", "endpoint", "endpoint_scope", "placement", "shard_count"})
 OPS: Mapping[str, frozenset[str]] = MappingProxyType({
     "add": frozenset({"harness", "max_jobs", "signed_in_on"}),
     "set": frozenset({"field", "expect", "value"}),
@@ -18,12 +19,14 @@ OPS: Mapping[str, frozenset[str]] = MappingProxyType({
     "prepare": frozenset({"device"}),
     "doctor": frozenset({"device"}),
     "signout": frozenset({"device"}),
+    "reset-auth": frozenset({"device"}),
+    "smoke-probe": frozenset({"device"}),
+    "refresh-gh": frozenset({"device"}),
 })
-BROKER_OPS: Mapping[str, frozenset[str]] = MappingProxyType({"signin": frozenset({"device"})})
+BROKER_OPS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "signin": frozenset({"device"}),
+    "push-secret": frozenset({"device"}),
+})
 SET_FIELDS = frozenset({"max_jobs", "signed_in_on", "paused"})
 REMOVE_EXPECT_KEYS = frozenset({"harness", "max_jobs", "paused", "signed_in_on"})
-ADD_REFUSED: Mapping[str, str] = MappingProxyType({
-    harness: f"a {harness} account is a device's {harness} login: set "
-             f"harnesses.{harness}: {{bot: {harness}-bot, account: <id>}} on each device in machines.yml"
-    for harness in ("cursor", "gemini")
-})
+ADD_REFUSED: Mapping[str, str] = MappingProxyType({})

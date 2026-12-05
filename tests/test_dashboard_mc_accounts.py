@@ -86,15 +86,15 @@ def accounts_needing_attention(base: dict) -> dict:
     return _with(base, accounts=[
         {"id": "claude-b", "harness": "claude", "signed_in_on": [
             {"device": "mac", "status": "signed-out", "signin_supported": False,
-             "signin_href": "settings.html#signin=claude-b@mac", "token": "SYNTHETIC_TOKEN"},
+             "signin_href": "accounts.html#signin=claude-b@mac", "token": "SYNTHETIC_TOKEN"},
             {"device": "mac", "held": True, "signin_href": "SYNTHETIC_DUPLICATE"},
-            {"device": "pc", "held": True, "status": "ok", "signin_href": "settings.html#signin=claude-b@pc",
+            {"device": "pc", "held": True, "status": "ok", "signin_href": "accounts.html#signin=claude-b@pc",
              "hold_reason": "SYNTHETIC_DIAGNOSTIC", "fingerprint": "SYNTHETIC_FINGERPRINT"},
             {"device": "healthy", "status": "ok"},
         ]},
         {"id": "codex-b", "harness": "codex", "signed_in_on": [
-            {"device": "pc", "status": "signed-out", "signin_href": "settings.html#signin=claude-b@pc"},
-            {"device": "<box>", "held": True, "signin_href": "settings.html#signin=codex-b@<box>"},
+            {"device": "pc", "status": "signed-out", "signin_href": "accounts.html#signin=claude-b@pc"},
+            {"device": "<box>", "held": True, "signin_href": "accounts.html#signin=codex-b@<box>"},
             {"device": "runner", "held": True, "signin_href": "SYNTHETIC_ACTION"},
             {"device": "laptop", "held": True},
         ]},
@@ -114,8 +114,8 @@ def test_accounts_alert_rows_show_only_the_pair_status_and_valid_action(accounts
         ["codex-b@runner", "held"],
         ["codex-b@laptop", "held"],
     ]
-    assert re.findall(r'href="([^"]*)"', rows[0]) == ["settings.html#signin=claude-b@mac"]
-    assert re.findall(r'href="([^"]*)"', rows[1]) == ["settings.html#signin=claude-b@pc"]
+    assert re.findall(r'href="([^"]*)"', rows[0]) == ["accounts.html#signin=claude-b@mac"]
+    assert re.findall(r'href="([^"]*)"', rows[1]) == ["accounts.html#signin=claude-b@pc"]
     assert all("<a " not in row for row in rows[2:])
 
 
@@ -140,11 +140,11 @@ def test_accounts_alert_poll_matches_server_through_recovery(tmp_path: Path, acc
     assert all("SYNTHETIC_" not in panel for panel in panels)
     partial_alerts = re.findall(r'<li class="mc-a-alert">(.*?)</li>', panels[1])
     assert len(partial_alerts) == 1
-    assert re.findall(r'href="([^"]+)"', partial_alerts[0]) == ["settings.html#signin=claude-b@pc"]
+    assert re.findall(r'href="([^"]+)"', partial_alerts[0]) == ["accounts.html#signin=claude-b@pc"]
 
     recovered = panels[2]
     assert 'class="mc-a-alert"' not in recovered
-    assert 'href="settings.html#signin=' not in recovered
+    assert 'href="accounts.html#signin=' not in recovered
     assert re.findall(r'<b class="mc-a-id">([^<]+)</b>', recovered) == ["claude-b", "codex-b"]
     assert _parse_account_squares(recovered, "claude-b") == [("mac", "ok"), ("pc", "ok"), ("healthy", "ok")]
     assert _parse_account_squares(recovered, "codex-b") == [
@@ -1357,7 +1357,10 @@ def test_accounts_loads_no_external_asset(base: dict) -> None:
         for name, text in (("accounts.html", _page(snapshot)), ("main", accounts.main(snapshot)), ("CSS", accounts.CSS),
                            ("SCRIPT", accounts.SCRIPT)):
             if name == "SCRIPT":
-                text = text.replace(r"/^https:\/\/(claude\.com|auth\.openai\.com)\//", "")
+                text = text.replace(
+                    r"/^https:\/\/(claude\.com|auth\.openai\.com|cursor\.com|authenticator\.cursor\.sh|accounts\.google\.com)\//",
+                    "",
+                )
             for pattern in EXTERNAL:
                 assert not re.search(pattern, text), (name, pattern)
             if name != "accounts.html":
@@ -4428,7 +4431,7 @@ def _signin_row(html, device):
 
 
 @needs_node
-@pytest.mark.parametrize("harness,relay", [("cursor", True), ("gemini", True), ("claude", False)])
+@pytest.mark.parametrize("harness,relay", [("claude", False), ("cursor", False), ("gemini", False)])
 def test_one_device_sign_in_without_broker_has_only_at_device_text(tmp_path, base, harness, relay):
     snap = _signin_snapshot(base, harness)
     server = _inner(accounts.main(snap), "mc-accounts")
@@ -4445,7 +4448,7 @@ def test_one_device_sign_in_without_broker_has_only_at_device_text(tmp_path, bas
 
 @needs_node
 @pytest.mark.parametrize("case,count", [
-    ("one", 1), ("two", 2), ("cursor", 0), ("gemini", 0), ("no-relay", 0),
+    ("one", 1), ("two", 2), ("cursor", 1), ("gemini", 1), ("no-relay", 0),
     ("healthy", 0), ("unsupported", 0), ("invalid", 0), ("read-only", 0), ("unchecked", 0),
 ])
 def test_sign_in_everywhere_button_only_when_a_broker_device_is_missing(tmp_path, base, case, count):
@@ -4467,7 +4470,7 @@ def test_sign_in_everywhere_button_only_when_a_broker_device_is_missing(tmp_path
     assert html.count('data-op="signin-everywhere"') == bool(count)
     assert 'data-op="signin"' not in html
     assert "runner: sign in at the device" in html
-    assert ("pc: sign in at the device" in html) == (case in ("cursor", "gemini", "no-relay", "unsupported", "read-only"))
+    assert ("pc: sign in at the device" in html) == (case in ("no-relay", "unsupported", "read-only"))
     assert ("mac: sign in at the device" in html) is False
     if count:
         assert f'Sign in on {count} device{"s" if count != 1 else ""}' in html

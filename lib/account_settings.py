@@ -34,7 +34,17 @@ from lib.account_requests import ADD_REFUSED, COMMON_KEYS
 from lib.config_overlay import entry_keys
 from lib.device_pool import RunningPair
 from lib.load import is_strict_int
-from lib.machines_yml import ACCOUNT_ID, EXTERNAL, Account, MachinesConfig, default_account
+from lib.machines_yml import (
+    ACCOUNT_ID,
+    AUTH_MODES,
+    ENDPOINT_SCOPES,
+    EXTERNAL,
+    PLACEMENT_MODES,
+    Account,
+    MachinesConfig,
+    _valid_endpoint_url,
+    default_account,
+)
 from lib.schema import HARNESSES
 from lib.settings_apply import (
     _ITEM,
@@ -53,7 +63,11 @@ from lib.settings_apply import (
 )
 
 ADD_KEYS = ("harness", "max_jobs", "signed_in_on")
-PAIR_OPS = frozenset({"prepare", "doctor", "signout", *account_requests.BROKER_OPS})
+ADD_EXTRA_KEYS = ("auth_mode", "endpoint", "endpoint_scope", "placement", "shard_count")
+PAIR_OPS = frozenset({
+    "prepare", "doctor", "signout", "reset-auth", "smoke-probe", "refresh-gh",
+    *account_requests.BROKER_OPS,
+})
 REQUEST_KEYS = {**account_requests.OPS, **account_requests.BROKER_OPS}
 _HEAD = re.compile(r"^accounts:(?P<empty>[ 	]*\[\])?(?P<rest>[ 	]*(?:#.*)?)$")
 
@@ -116,7 +130,9 @@ def parse(data: dict, stem: str) -> AccountRequest | PairRequest:
     op = data.get("op")
     if not isinstance(op, str) or op not in REQUEST_KEYS:
         raise BadRequest("bad-op")
-    if set(data) != COMMON_KEYS | REQUEST_KEYS[op]:
+    required = COMMON_KEYS | REQUEST_KEYS[op]
+    allowed = required | account_requests.ADD_OPTIONAL_KEYS if op == "add" else required
+    if not (required <= set(data) <= allowed):
         raise BadRequest("bad-keys")
     for key in ("id", "actor", "requested_at", "account", "device"):
         if key in data and not isinstance(data[key], str):
@@ -202,6 +218,16 @@ def add_account(text: str, account: Account) -> str | None:
         block.append(f"{indent}signed_in_on: {_render(sorted(account.signed_in_on))}")
     if account.max_jobs is not None:
         block.append(f"{indent}max_jobs: {account.max_jobs}")
+    if account.auth_mode != "oauth":
+        block.append(f"{indent}auth_mode: {account.auth_mode}")
+    if account.endpoint is not None:
+        block.append(f"{indent}endpoint: {_yaml_str(account.endpoint)}")
+    if account.endpoint_scope is not None:
+        block.append(f"{indent}endpoint_scope: {account.endpoint_scope}")
+    if account.placement != "explicit":
+        block.append(f"{indent}placement: {account.placement}")
+    if account.shard_count is not None:
+        block.append(f"{indent}shard_count: {account.shard_count}")
     lines[at + 1:at + 1] = [line + eol for line in block]
     return "".join(lines)
 
@@ -291,9 +317,39 @@ def _plan_add(request: AccountRequest, old: MachinesConfig, machines: Path) -> P
         raise Refused(ADD_REFUSED[harness])
     if (max_jobs is not None and not _is_max_jobs(max_jobs)) or not _is_devices(devices):
         raise Refused("bad-value")
+    auth_mode = request.value.get("auth_mode", "oauth")
+    if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
+        raise Refused("bad-value")
+    endpoint = request.value.get("endpoint")
+    if auth_mode == "endpoint":
+        if not _valid_endpoint_url(endpoint):
+            raise Refused("bad-value")
+    elif endpoint is not None:
+        raise Refused("bad-value")
+    endpoint_scope = request.value.get("endpoint_scope")
+    if endpoint_scope is not None and (auth_mode != "endpoint" or endpoint_scope not in ENDPOINT_SCOPES):
+        raise Refused("bad-value")
+    placement = request.value.get("placement", "explicit")
+    if not isinstance(placement, str) or placement not in PLACEMENT_MODES:
+        raise Refused("bad-value")
+    shard_count = request.value.get("shard_count")
+    if placement == "shard":
+        if not (is_strict_int(shard_count) and 1 <= shard_count <= SLOT_MAX_LIMIT):
+            raise Refused("bad-value")
+    elif shard_count is not None:
+        raise Refused("bad-value")
     _check_devices(old, harness, devices, None)
-    account = Account(request.account, harness, signed_in_on=frozenset(devices),
-                      max_jobs=max_jobs)
+    account = Account(
+        request.account,
+        harness,
+        signed_in_on=frozenset(devices),
+        max_jobs=max_jobs,
+        auth_mode=auth_mode,
+        endpoint=endpoint if auth_mode == "endpoint" else None,
+        endpoint_scope=endpoint_scope if auth_mode == "endpoint" else None,
+        placement=placement,
+        shard_count=shard_count if placement == "shard" else None,
+    )
     return (*old.accounts, account), None, lambda text: add_account(text, account)
 
 
@@ -326,7 +382,14 @@ OPS: Mapping[str, _Op] = MappingProxyType({
                lambda data: (data["field"], data["expect"], data["value"]),
                _plan_set, "the edit changed more than that field"),
     "add": _Op(account_requests.OPS["add"],
-               lambda data: ("add", None, {key: data[key] for key in ADD_KEYS}),
+               lambda data: (
+                   "add",
+                   None,
+                   {
+                       **{key: data[key] for key in ADD_KEYS},
+                       **{key: data[key] for key in ADD_EXTRA_KEYS if key in data},
+                   },
+               ),
                _plan_add, "the edit changed more than that account"),
     "remove": _Op(account_requests.OPS["remove"],
                   lambda data: ("remove", data["expect"], None),

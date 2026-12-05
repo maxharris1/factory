@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from lib import account_doctor, account_signin, heal, health, self_deploy, settings_apply
+from lib import account_diagnostics, account_doctor, account_signin, account_vault, heal, health, self_deploy, settings_apply
 from lib.account_settings import PairRequest
 from lib.machines_yml import (
     ACCOUNT_ID,
@@ -85,7 +85,7 @@ def action_href(account: str, device: str) -> str | None:
         or device == EXTERNAL
     ):
         return None
-    return f"settings.html#signin={account}@{device}"
+    return f"accounts.html#signin={account}@{device}"
 
 
 def parse_pair_id(ticket_id: object) -> tuple[str, str] | None:
@@ -262,6 +262,8 @@ class Broker:
             return self._close(AuditEntry(stem, None, None, heal.stamp(self.clock()), None, None,
                                           None, None, REFUSED, reason))
         assert isinstance(request, PairRequest)
+        if request.op == "push-secret":
+            return self._handle_push_secret(request)
         previous = self._previous(request)
         try:
             attempt = self._admit(request, previous)
@@ -272,6 +274,56 @@ class Broker:
             self._activity_seq += 1
         self.spawn(lambda: self._run(attempt))
         return None
+
+    def _handle_push_secret(self, request: PairRequest) -> AuditEntry:
+        from lib.dashboard_config import is_approver
+        from lib.machines_yml import load_machines_yml
+
+        def finish(result: str, error: str | None = None, new: object = None) -> AuditEntry:
+            entry = AuditEntry(
+                id=request.id, actor=_clip(request.actor), requested_at=request.requested_at,
+                applied_at=heal.stamp(self.clock()), device=_clip(request.device), field="push-secret",
+                previous=None, new=_clip(new), result=result, error=error,
+                target="account", account=_clip(request.account),
+            )
+            return self._close(entry)
+
+        if not is_approver(request.actor, self.approver):
+            return finish(REFUSED, "not-approver")
+        config, _ = load_machines_yml(self.machines)
+        if config is None:
+            return finish(REFUSED, "machines.yml is invalid")
+        account = config.account(request.account)
+        if account is None or account.harness == EXTERNAL or account.id in DEFAULT_ACCOUNT_IDS:
+            return finish(REFUSED, "unknown-account")
+        try:
+            raw = self.relay.take(request.id, "secret")
+        except (SpoolError, OSError):
+            return finish(FAILED, "relay")
+        if raw is None:
+            return finish(FAILED, "missing-secret")
+        vault_root = account_vault.vault_root_of(os.environ)
+        try:
+            account_vault.store_secret(vault_root, account.id, raw)
+        except (account_vault.VaultError, OSError):
+            return finish(REFUSED, "bad-secret")
+        targets = None if request.device == "*" else (request.device,)
+        pushed = account_vault.fanout_account(vault_root, config, self.transport, account.id, devices=targets)
+        failed = sorted(dev for dev, ok in pushed.items() if not ok)
+        if self.db.is_file():
+            try:
+                with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                    account_doctor.run(connection, config, self.transport, self.clock(), self.owner)
+                    for dev, ok in pushed.items():
+                        account_diagnostics.record(
+                            connection, account=account.id, device=dev, now=self.clock(),
+                            source="signin", detail="secret synced" if ok else "secret push failed",
+                        )
+            except sqlite3.Error:
+                pass
+        if failed:
+            return finish(FAILED, "push-failed: " + ", ".join(failed[:4]), f"{sum(pushed.values())}/{len(pushed)}")
+        return finish("ok", None, f"{len(pushed)} synced")
 
     def _run(self, attempt: Attempt) -> None:
         try:

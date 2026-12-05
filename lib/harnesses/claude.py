@@ -6,7 +6,7 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from lib.harnesses import AccountIsolation, StreamFlags, register
+from lib.harnesses import AccountIsolation, SignInSpec, StreamFlags, register
 
 CLAUDE_BG_WAIT_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
 CLAUDE_SECURE_STORAGE_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
@@ -34,6 +34,14 @@ class ClaudeDriver:
 
     def dropped_account_env(self) -> tuple[str, ...]:
         return (CLAUDE_SECURE_STORAGE_ENV,)
+
+    def signin_spec(self) -> SignInSpec:
+        return SignInSpec(
+            login_command="claude auth login --claudeai",
+            logout_command="claude auth logout",
+            flow="paste_code",
+            url_pattern=r"https://claude\.com/cai/oauth/authorize(?:\?[A-Za-z0-9._~%&=+-]*)?",
+        )
 
     def matches_binary(self, basename: str) -> bool:
         return basename == "claude"

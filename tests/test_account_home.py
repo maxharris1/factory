@@ -264,3 +264,54 @@ def test_help_lists_accounts_prepare(capsys) -> None:
     out = capsys.readouterr().out
     assert "\n  accounts " in out
     assert "accounts prepare --device NAME [--account ID] [--machines PATH]" in out
+
+
+@pytest.mark.parametrize(
+    ("harness", "bot", "skills_dir"),
+    [("cursor", "cursor-bot", ".cursor/skills"), ("gemini", "gemini-bot", ".gemini/skills")],
+)
+def test_isolated_home_harness_makes_private_xdg_dirs_and_links_shared_git_gh_and_skills(
+    tmp_path: Path, harness: str, bot: str, skills_dir: str
+) -> None:
+    machines_path = tmp_path / "machines.yml"
+    machines_path.write_text(
+        "orch_host: pc\n"
+        "accounts:\n"
+        f"  - {{id: {harness}-b, harness: {harness}, signed_in_on: [pc]}}\n"
+        f"  - {{id: {harness}-c, harness: {harness}, signed_in_on: [pc]}}\n"
+        "devices:\n"
+        "  - name: pc\n"
+        "    tailscale_name: pc.example.ts.net\n"
+        "    slot_max: 2\n"
+        f"    harnesses: {{{harness}: {bot}}}\n"
+        "    workdir_root: /home/{bot}/work\n"
+        "    ssh_alias: pc-{bot}\n"
+        "    factory_root: /srv/factory\n"
+        f"    home: {tmp_path}/{{bot}}\n",
+        encoding="utf-8",
+    )
+    loaded, findings = load_machines_yml(machines_path, overlay=False)
+    assert loaded is not None, findings
+    home = tmp_path / bot
+    (home / skills_dir).mkdir(parents=True)
+    (home / ".config" / "factory").mkdir(parents=True)
+    (home / ".config" / "gh").mkdir(parents=True)
+    (home / ".gitconfig").write_text("[user]\n\tname = Bot\n", encoding="utf-8")
+
+    changes = prepare(loaded, "pc", bot, home)
+    assert {c.action for c in changes} == {"made", "linked"}
+
+    for account in (f"{harness}-b", f"{harness}-c"):
+        folder = home / ".factory-accounts" / account
+        for rel in ("", ".config", ".local", ".local/share", ".local/state", ".cache"):
+            d = folder / rel if rel else folder
+            assert stat.S_IMODE(os.lstat(d).st_mode) == 0o700
+        for rel in (".gitconfig", ".config/factory", ".config/gh", skills_dir):
+            link = folder / rel
+            assert link.is_symlink(), rel
+            assert os.readlink(link) == str(home / rel)
+        # Provider-specific auth directories stay private (never symlinked to bot home).
+        assert not (folder / ".config" / "cursor").exists()
+
+    # Second run is a complete no-op.
+    assert prepare(loaded, "pc", bot, home) == []

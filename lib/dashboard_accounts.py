@@ -14,7 +14,7 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import get_args
 
-from lib import account_doctor, device_pool, epoch, usage_readings, usage_refresh
+from lib import account_diagnostics, account_doctor, account_sharding, device_pool, epoch, harnesses, usage_readings, usage_refresh
 from lib.machines_yml import EXTERNAL, Account, Device, MachinesConfig
 from lib.queue import ACTIONS
 from lib.schema import HARNESSES
@@ -123,6 +123,20 @@ def _command(machines: MachinesConfig, device: str, account: Account, detail: ob
     return account_doctor.login_command(account.harness, home)
 
 
+def _diagnostic_dict(diag: account_diagnostics.Diagnostic | None) -> dict[str, object] | None:
+    if diag is None:
+        return None
+    return {
+        "source": diag.source,
+        "updated_at": epoch.cell(diag.updated_at),
+        "cli_version": diag.cli_version or None,
+        "fingerprint_short": diag.fingerprint_short or None,
+        "gh_status": diag.gh_status or None,
+        "detail": diag.detail or None,
+        "redacted_output": diag.redacted_output or None,
+    }
+
+
 def _signed_in_on(
     machines: MachinesConfig,
     account: Account,
@@ -131,12 +145,15 @@ def _signed_in_on(
     refresh_statuses: Mapping[tuple[str, str], usage_refresh.RefreshStatus],
     listed: frozenset[str],
     freshness: dict[tuple[str, str], usage_readings.Freshness],
+    diagnostics: Mapping[tuple[str, str], account_diagnostics.Diagnostic],
 ) -> list[dict]:
     from lib import signin_broker
 
     entries = []
     tracked = account.harness not in usage_readings.NOT_TRACKED
     methods = account_doctor.AUTH_METHODS.get(account.harness, frozenset())
+    spec = harnesses.signin_spec_for(account.harness)
+    signin_flow = None if spec is None else spec.flow
     for device in declared_devices(machines, account):
         pair = (account.id, device.name)
         raw_status, method, subscription, raw_checked_at, raw_detail = sign_ins.get(
@@ -158,6 +175,7 @@ def _signed_in_on(
         reading, age, reason = (
             freshness.get(pair, usage_readings.UNREAD) if tracked else (None, None, None)
         )
+        diag = diagnostics.get(pair)
         entries.append({
             "device": device.name,
             "device_hash": identity_hash(device.name),
@@ -175,8 +193,11 @@ def _signed_in_on(
             "reading_reason": reason,
             "held": held,
             "hold_reason": hold_reason,
-            "signin_supported": bool(action is not None and action.broker_eligible),
+            "gh_status": None if health is None or not health.gh_status else health.gh_status,
+            "signin_supported": bool(action is not None and action.broker_eligible and account.auth_mode == "oauth"),
+            "signin_flow": signin_flow if account.auth_mode == "oauth" else account.auth_mode,
             "signin_href": None if action is None else action.href,
+            "diagnostic": _diagnostic_dict(diag),
             "refreshed_at": None if refresh is None else epoch.cell(refresh.refreshed_at),
             "headroom_pct": None if refresh is None else _headroom_pct(refresh.headroom_pct),
             "resets_at": None if refresh is None else _resets_at(refresh.resets_at),
@@ -229,6 +250,8 @@ def read_accounts(
     sign_ins = _sign_ins(connection)
     health_by_pair = {(item.account, item.device): item for item in account_doctor.health_matrix(connection, machines)}
     refresh_statuses = _refresh_statuses(connection)
+    diagnostics = account_diagnostics.read_all(connection)
+    rebalance = account_sharding.rebalance_plan(machines)
     stored = _stored(connection)
     windows = usage_readings.newest_by_account(stored, now)
     freshness = usage_readings.freshness_by_pair(stored, now)
@@ -247,12 +270,18 @@ def read_accounts(
             "account_hash": identity_hash(account.id),
             "harness": account.harness,
             "plan": safe_text(account.plan),
+            "auth_mode": account.auth_mode,
+            "endpoint": account.endpoint,
+            "endpoint_scope": account.endpoint_scope,
+            "placement": account.placement,
+            "shard_count": account.shard_count,
+            "recommended_devices": list(rebalance[account.id]) if account.id in rebalance else None,
             "not_tracked": None if readings else usage_readings.NOT_TRACKED.get(account.harness),
             "max_jobs": account.max_jobs,
             "paused": account.paused,
             "read_only": read_only,
             "signed_in_on": _signed_in_on(
-                machines, account, sign_ins, health_by_pair, refresh_statuses, listed, freshness
+                machines, account, sign_ins, health_by_pair, refresh_statuses, listed, freshness, diagnostics
             ),
             **{f"{window}_used": _used(readings.get(window), now) for window in usage_readings.WINDOWS},
             "headroom": usage_readings.headroom(list(readings.values()), now),

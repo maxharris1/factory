@@ -241,8 +241,19 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
             "reading_reason": None,
             "held": False,
             "hold_reason": None,
+            "gh_status": None,
             "signin_supported": True,
-            "signin_href": "settings.html#signin=claude-b@pc",
+            "signin_flow": "paste_code",
+            "signin_href": "accounts.html#signin=claude-b@pc",
+            "diagnostic": {
+                "source": "doctor",
+                "updated_at": NOW - 300,
+                "cli_version": None,
+                "fingerprint_short": hashlib.sha256(b"aaaaaaaaaaaa").hexdigest()[:8],
+                "gh_status": None,
+                "detail": "same sign-in as account claude-default",
+                "redacted_output": None,
+            },
             "refreshed_at": None,
             "headroom_pct": None,
             "resets_at": None,
@@ -263,8 +274,19 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
             "reading_reason": None,
             "held": True,
             "hold_reason": account_doctor.NOT_LOGGED_IN,
+            "gh_status": None,
             "signin_supported": True,
-            "signin_href": "settings.html#signin=claude-b@mac",
+            "signin_flow": "paste_code",
+            "signin_href": "accounts.html#signin=claude-b@mac",
+            "diagnostic": {
+                "source": "doctor",
+                "updated_at": NOW - 300,
+                "cli_version": None,
+                "fingerprint_short": None,
+                "gh_status": None,
+                "detail": account_doctor.NOT_LOGGED_IN,
+                "redacted_output": None,
+            },
             "refreshed_at": None,
             "headroom_pct": None,
             "resets_at": None,
@@ -287,11 +309,14 @@ def test_each_signed_in_device_carries_the_doctor_status_and_a_sign_in_command_w
 ENTRY_KEYS = [
     "device", "device_hash", "status", "auth_method", "subscription_type", "checked_at", "same_login_as", "command",
     "login", "reading", "reading_age", "reading_reason",
-    "held", "hold_reason", "signin_supported", "signin_href",
+    "held", "hold_reason", "gh_status", "signin_supported", "signin_flow", "signin_href", "diagnostic",
     "refreshed_at", "headroom_pct", "resets_at", "refresh_failure",
 ]
-ACCOUNT_KEYS = ["id", "account_hash", "harness", "plan", "not_tracked", "max_jobs", "paused", "read_only",
-                "signed_in_on", "five_hour_used", "seven_day_used", "headroom", "floor", "running"]
+ACCOUNT_KEYS = [
+    "id", "account_hash", "harness", "plan", "auth_mode", "endpoint", "endpoint_scope",
+    "placement", "shard_count", "recommended_devices", "not_tracked", "max_jobs", "paused", "read_only",
+    "signed_in_on", "five_hour_used", "seven_day_used", "headroom", "floor", "running",
+]
 
 
 def test_an_expected_pair_carries_its_sign_in_state_and_reading_age(tmp_path: Path) -> None:
@@ -408,15 +433,21 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot",
          "command": "env -u CURSOR_API_KEY -u CURSOR_AUTH_TOKEN -u CURSOR_CONFIG_DIR cursor-agent login",
          "reading": None, "reading_age": None, "reading_reason": None,
-         "held": False, "hold_reason": None, "signin_supported": False,
-         "signin_href": "settings.html#signin=cursor-default@box",
+         "held": False, "hold_reason": None, "gh_status": None, "signin_supported": False,
+         "signin_flow": "device_approval", "signin_href": "accounts.html#signin=cursor-default@box",
+         "diagnostic": {"source": "doctor", "updated_at": NOW - 300, "cli_version": None,
+                        "fingerprint_short": None, "gh_status": None, "detail": "partly signed in",
+                        "redacted_output": None},
          "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None},
         {"device": "pc", "device_hash": hashlib.sha256(b"pc").hexdigest()[:16], "status": "ok",
          "auth_method": "login", "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot", "command": None,
          "reading": None, "reading_age": None, "reading_reason": None,
-         "held": False, "hold_reason": None, "signin_supported": False,
-         "signin_href": "settings.html#signin=cursor-default@pc",
+         "held": False, "hold_reason": None, "gh_status": None, "signin_supported": False,
+         "signin_flow": "device_approval", "signin_href": "accounts.html#signin=cursor-default@pc",
+         "diagnostic": {"source": "doctor", "updated_at": NOW - 300, "cli_version": None,
+                        "fingerprint_short": hashlib.sha256(b"bbbbbbbbbbbb").hexdigest()[:8],
+                        "gh_status": None, "detail": None, "redacted_output": None},
          "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None},
     ]
 
@@ -540,8 +571,12 @@ def test_a_device_that_stops_taking_work_keeps_its_account_sign_in_and_running_j
           "checked_at": NOW - 300, "same_login_as": [], "command": "env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude auth login",
           "login": "claude-bot", "reading": "no reading", "reading_age": None,
           "reading_reason": None,
-          "held": True, "hold_reason": account_doctor.NOT_LOGGED_IN,
-          "signin_supported": False, "signin_href": "settings.html#signin=claude-default@box",
+          "held": True, "hold_reason": account_doctor.NOT_LOGGED_IN, "gh_status": None,
+          "signin_supported": False, "signin_flow": "paste_code",
+          "signin_href": "accounts.html#signin=claude-default@box",
+          "diagnostic": {"source": "doctor", "updated_at": NOW - 300, "cli_version": None,
+                         "fingerprint_short": None, "gh_status": None,
+                         "detail": account_doctor.NOT_LOGGED_IN, "redacted_output": None},
           "refreshed_at": None, "headroom_pct": None, "resets_at": None, "refresh_failure": None}],
         [{"ticket": "17", "kind": "build", "device": "box"}],
     )]
@@ -750,13 +785,13 @@ def test_signed_in_on_publishes_health_eligibility_and_refresh_fields(tmp_path: 
         claude_default_pc["resets_at"],
         claude_default_pc["refresh_failure"],
     ) == (
-        "ok", False, None, False, "settings.html#signin=claude-default@pc",
+        "ok", False, None, False, "accounts.html#signin=claude-default@pc",
         NOW - 45, 62.5, FIVE_HOUR_RESET, None,
     )
 
     claude_b_box = _entry(accounts, "claude-b", "box")
     assert (claude_b_box["signin_supported"], claude_b_box["signin_href"]) == (
-        False, "settings.html#signin=claude-b@box",
+        False, "accounts.html#signin=claude-b@box",
     )
 
     claude_b_pc = _entry(accounts, "claude-b", "pc")
@@ -771,7 +806,7 @@ def test_signed_in_on_publishes_health_eligibility_and_refresh_fields(tmp_path: 
         claude_b_pc["resets_at"],
         claude_b_pc["refresh_failure"],
     ) == (
-        "signed-out", True, account_doctor.NOT_LOGGED_IN, True, "settings.html#signin=claude-b@pc",
+        "signed-out", True, account_doctor.NOT_LOGGED_IN, True, "accounts.html#signin=claude-b@pc",
         NOW - 90, None, None, long_failure,
     )
 
@@ -784,7 +819,7 @@ def test_signed_in_on_publishes_health_eligibility_and_refresh_fields(tmp_path: 
         claude_b_mac["signin_href"],
         claude_b_mac["command"],
     ) == (
-        "signed-out", True, account_doctor.GH_NOT_LOGGED_IN, False, "settings.html#signin=claude-b@mac",
+        "signed-out", True, account_doctor.GH_NOT_LOGGED_IN, False, "accounts.html#signin=claude-b@mac",
         account_doctor.gh_login_command(),
     )
 
@@ -799,15 +834,15 @@ def test_signed_in_on_publishes_health_eligibility_and_refresh_fields(tmp_path: 
         codex_b_pc["resets_at"],
         codex_b_pc["refresh_failure"],
     ) == (
-        "signed-out", True, "signed-out", True, "settings.html#signin=codex-b@pc",
+        "signed-out", True, "signed-out", True, "accounts.html#signin=codex-b@pc",
         100.0, SEVEN_DAY_RESET, None,
     )
 
     assert (_entry(accounts, "cursor-b", "pc")["signin_supported"], _entry(accounts, "cursor-b", "pc")["signin_href"]) == (
-        False, "settings.html#signin=cursor-b@pc",
+        False, "accounts.html#signin=cursor-b@pc",
     )
     assert (_entry(accounts, "gemini-b", "pc")["signin_supported"], _entry(accounts, "gemini-b", "pc")["signin_href"]) == (
-        False, "settings.html#signin=gemini-b@pc",
+        False, "accounts.html#signin=gemini-b@pc",
     )
 
 
@@ -830,7 +865,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
                     "held": True,
                     "hold_reason": account_doctor.NOT_LOGGED_IN,
                     "signin_supported": True,
-                    "signin_href": "settings.html#signin=claude-b@pc",
+                    "signin_href": "accounts.html#signin=claude-b@pc",
                     "secret_extra": "must-not-leak",
                 },
                 {
@@ -839,7 +874,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
                     "held": True,
                     "hold_reason": account_doctor.NOT_LOGGED_IN,
                     "signin_supported": True,
-                    "signin_href": "settings.html#signin=claude-b@pc",
+                    "signin_href": "accounts.html#signin=claude-b@pc",
                 },
                 {
                     "device": "mac",
@@ -847,7 +882,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
                     "held": False,
                     "hold_reason": None,
                     "signin_supported": True,
-                    "signin_href": "settings.html#signin=claude-b@mac",
+                    "signin_href": "accounts.html#signin=claude-b@mac",
                 },
                 {
                     "device": "box",
@@ -855,7 +890,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
                     "held": False,
                     "hold_reason": None,
                     "signin_supported": False,
-                    "signin_href": "settings.html#signin=claude-b@box",
+                    "signin_href": "accounts.html#signin=claude-b@box",
                 },
             ],
         },
@@ -869,7 +904,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
                     "held": False,
                     "hold_reason": None,
                     "signin_supported": False,
-                    "signin_href": "settings.html#signin=cursor-default@box",
+                    "signin_href": "accounts.html#signin=cursor-default@box",
                 },
             ],
         },
@@ -885,7 +920,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
             "held": True,
             "hold_reason": account_doctor.NOT_LOGGED_IN,
             "signin_supported": True,
-            "signin_href": "settings.html#signin=claude-b@pc",
+            "signin_href": "accounts.html#signin=claude-b@pc",
         },
         {
             "account": "cursor-default",
@@ -895,7 +930,7 @@ def test_attention_helpers_dedupe_and_filter_pairs() -> None:
             "held": False,
             "hold_reason": None,
             "signin_supported": False,
-            "signin_href": "settings.html#signin=cursor-default@box",
+            "signin_href": "accounts.html#signin=cursor-default@box",
         },
     ]
     assert attention_count(accounts) == 2
@@ -935,7 +970,7 @@ def test_attention_adds_signin_links_dedupes_pairs_and_leaves_malformed_or_other
     valid_items = [item for item in items if item["ticket_id"] == "claude-b@pc"]
     assert len(valid_items) == 1
     assert valid_items[0]["repo"] == "owner/repo-a"
-    assert valid_items[0]["link"] == "settings.html#signin=claude-b@pc"
+    assert valid_items[0]["link"] == "accounts.html#signin=claude-b@pc"
     assert "component" not in valid_items[0]
     assert "first detail" in valid_items[0]["detail"]
 
@@ -978,7 +1013,7 @@ def test_account_doctor_ok_clears_hold_attention_count_and_signin_attention_row(
         item for item in before_snapshot["attention"]["items"] if item["ticket_id"] == "claude-b@mac"
     ]
     assert len(before_signin_items) == 1
-    assert before_signin_items[0]["link"] == "settings.html#signin=claude-b@mac"
+    assert before_signin_items[0]["link"] == "accounts.html#signin=claude-b@mac"
 
     ok_rows = (
         sign_in("claude-default", "box", "ok", fingerprint="aaaaaaaaaaaa"),
@@ -1084,7 +1119,7 @@ def test_read_accounts_marks_declared_reserved_default_account_not_signin_suppor
 
     assert _entry(accounts, "named", "pc")["signin_supported"] is False
     assert _entry(accounts, "claude-default", "pc")["signin_supported"] is False
-    assert _entry(accounts, "claude-default", "pc")["signin_href"] == "settings.html#signin=claude-default@pc"
+    assert _entry(accounts, "claude-default", "pc")["signin_href"] == "accounts.html#signin=claude-default@pc"
     assert _entry(accounts, "claude-extra", "pc")["signin_supported"] is True
 
 

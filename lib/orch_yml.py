@@ -90,7 +90,7 @@ _TOP_KEYS = {
 }
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 DEFAULT_MAX_CLOUD_LANES = 10
-_GITHUB_APP_KEYS = {"enabled", "apps"}
+_GITHUB_APP_KEYS = {"enabled", "apps", "default_app"}
 _APP_KEYS = {"bot_login", "app_id", "installations", "private_key_file"}
 _MOVED_APP_KEYS = ("bot_login", "app_id", "installations", "private_key_file")
 Driver = Literal["grok", "claude", "pull"]
@@ -283,6 +283,15 @@ class GitHubApp:
 class GitHubApps:
     apps: Mapping[str, GitHubApp]
     enabled: bool = False
+    default_app: str | None = None
+
+    def app_for(self, bot: str) -> GitHubApp | None:
+        """Return bot's dedicated App, else the configured default_app fallback."""
+        if bot in self.apps:
+            return self.apps[bot]
+        if self.default_app is not None:
+            return self.apps.get(self.default_app)
+        return None
 
 
 @dataclass(frozen=True)
@@ -1605,9 +1614,18 @@ def _github_app(data: dict, findings: list[Finding]) -> GitHubApps | None:
                     )
                 )
             seen.setdefault(key, bot)
+    default_app = value.get("default_app")
+    if "default_app" in value:
+        if not isinstance(default_app, str) or default_app not in apps:
+            findings.append(
+                Finding(
+                    "error",
+                    "github_app.default_app must name a bot configured under github_app.apps",
+                )
+            )
     if len(findings) > start:
         return None
-    return GitHubApps(apps=MappingProxyType(apps), enabled=enabled)
+    return GitHubApps(apps=MappingProxyType(apps), enabled=enabled, default_app=default_app)
 
 
 def _poller_reads_app(

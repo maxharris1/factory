@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from lib.handoff_marker import recover_glued_marker
-from lib.harnesses import AccountIsolation, StreamFlags, register
+from lib.harnesses import AccountIsolation, SignInSpec, StreamFlags, register
 
 CURSOR_BINARIES = frozenset({"cursor-agent", "agent"})
 CURSOR_EVENTS = frozenset({"system", "assistant", "user", "tool_call", "thinking", "result"})
@@ -35,16 +35,33 @@ class CursorDriver:
         return None
 
     def account_isolation(self) -> AccountIsolation | None:
-        # CURSOR_CONFIG_DIR moves cli-config.json only. The login stays in
-        # ~/.config/cursor/auth.json on Linux and the cursor-* keychain items
-        # on macOS, so each device's cursor-bot login is its one account.
-        return None
+        # CURSOR_CONFIG_DIR moves cli-config.json only; on Linux auth.json lives
+        # under $XDG_CONFIG_HOME/cursor/ (or $HOME/.config/cursor/). Isolating
+        # HOME + XDG_* + CURSOR_CONFIG_DIR lets a device run unlimited Cursor
+        # accounts under one cursor-bot OS user.
+        return AccountIsolation(
+            "CURSOR_CONFIG_DIR",
+            ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"),
+            mode="isolated_home",
+            config_dir_subpath=".cursor",
+        )
 
     def extra_env(self) -> Mapping[str, str]:
         return {}
 
     def dropped_account_env(self) -> tuple[str, ...]:
         return ()
+
+    def signin_spec(self) -> SignInSpec:
+        return SignInSpec(
+            login_command="cursor-agent login",
+            logout_command="cursor-agent logout",
+            flow="device_approval",
+            url_pattern=(
+                r"https://(?:www\.)?(?:cursor\.com|authenticator\.cursor\.sh)"
+                r"/[A-Za-z0-9._~/%+-]+(?:\?[A-Za-z0-9._~%&=+-]*)?"
+            ),
+        )
 
     def matches_binary(self, basename: str) -> bool:
         return basename in CURSOR_BINARIES

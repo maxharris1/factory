@@ -5,9 +5,12 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 
+from lib import harnesses
 from lib.account_doctor import ACCOUNT_TOKEN_VARIABLES, TOKEN_AUTH, Harness, SignIn, harness_status
-from lib.harness_env import ACCOUNT_ISOLATION
+from lib.harness_env import account_home_env, account_unset
+from lib.harnesses import SignInFlow
 from lib.remote import _UNTRACE, _login
 
 
@@ -37,21 +40,106 @@ class _Allow:
     code: re.Pattern[str] | None
 
 
+def _specs() -> dict[str, harnesses.SignInSpec]:
+    specs: dict[str, harnesses.SignInSpec] = {}
+    for driver in harnesses.all_drivers():
+        spec = harnesses.signin_spec_for(driver.name)
+        if spec is not None:
+            specs[driver.name] = spec
+    return specs
+
+
+_SPECS = _specs()
 _ALLOW: dict[Harness, _Allow] = {
-    "claude": _Allow(re.compile(r"https://claude\.com/cai/oauth/authorize(?:\?[A-Za-z0-9._~%&=+-]*)?"), None),
-    "codex": _Allow(re.compile(r"https://auth\.openai\.com/codex/device"), re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4,5}")),
+    name: _Allow(re.compile(spec.url_pattern), None if spec.code_pattern is None else re.compile(spec.code_pattern))
+    for name, spec in _SPECS.items()
 }
+_FLOW: dict[str, SignInFlow] = {name: spec.flow for name, spec in _SPECS.items()}
 _ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", re.DOTALL)
+_CALLBACK_MAX_BYTES = 2048
+_CALLBACK_ALLOWED = re.compile(r"^[!-~]{1,2048}$")
+
+
+def signin_flow(harness: str) -> SignInFlow:
+    spec = harnesses.signin_spec_for(harness)
+    if spec is not None:
+        return spec.flow
+    return _FLOW[harness]
 
 
 def parse_output(harness: Harness, output: bytes) -> Prompt | None:
     allow = _ALLOW[harness]
     tokens = _ESCAPE.sub(" ", output.decode("utf-8", errors="replace")).split()
-    url = next((token for token in tokens if allow.url.fullmatch(token)), None)
+    url = next(
+        (token for token in tokens if allow.url.fullmatch(token) and ".." not in urlsplit(token).path),
+        None,
+    )
     code = None if allow.code is None else next((token for token in tokens if allow.code.fullmatch(token)), None)
     if url is None or (allow.code is not None and code is None):
         return None
     return Prompt(url, code)
+
+
+def callback_port(url: str) -> int | None:
+    """Return the localhost redirect_uri port declared in an OAuth authorize URL, or None."""
+    try:
+        query = parse_qs(urlsplit(url).query)
+    except ValueError:
+        return None
+    for raw in query.get("redirect_uri", ()):
+        try:
+            parts = urlsplit(raw)
+            port = parts.port
+        except ValueError:
+            continue
+        if (
+            parts.scheme == "http"
+            and parts.hostname in ("127.0.0.1", "localhost")
+            and parts.username is None
+            and parts.password is None
+            and port is not None
+            and 1024 <= port <= 65535
+        ):
+            return port
+    return None
+
+
+def validate_callback_url(raw: bytes, expected_port: int | None = None) -> str | None:
+    """Strictly validate a user-pasted localhost OAuth callback URL."""
+    if len(raw) > _CALLBACK_MAX_BYTES:
+        return None
+    try:
+        text = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if not text or _CALLBACK_ALLOWED.fullmatch(text) is None or "#" in text:
+        return None
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme != "http"
+        or parts.hostname not in ("127.0.0.1", "localhost")
+        or parts.username is not None
+        or parts.password is not None
+        or port is None
+        or not (1024 <= port <= 65535)
+    ):
+        return None
+    if expected_port is not None and port != expected_port:
+        return None
+    return text
+
+
+def callback_script(url: str) -> str:
+    """Invoke a validated localhost OAuth callback URL on the target device."""
+    validated = validate_callback_url(url.encode("ascii"))
+    if validated is None:
+        raise ValueError("invalid localhost callback URL")
+    inner = f"{_UNTRACE}curl -fsS --max-time 15 -- {shlex.quote(validated)} >/dev/null 2>&1"
+    return _login(inner, "orch-signin-callback", ())
 
 
 def judge(new: SignIn, before: Mapping[str, SignIn], after: Mapping[str, SignIn]) -> Outcome:
@@ -88,8 +176,8 @@ def _unchanged(row: SignIn, later: SignIn | None) -> bool:
 
 
 _TOKENS = " ".join(ACCOUNT_TOKEN_VARIABLES)
-_LOGIN: dict[Harness, str] = {"claude": "claude auth login --claudeai", "codex": "codex login --device-auth"}
-_LOGOUT: dict[Harness, str] = {"claude": "claude auth logout", "codex": "codex logout"}
+_LOGIN: dict[Harness, str] = {name: spec.login_command for name, spec in _SPECS.items()}
+_LOGOUT: dict[Harness, str] = {name: spec.logout_command for name, spec in _SPECS.items()}
 
 
 def login_script(harness: Harness, home: str) -> str:
@@ -118,6 +206,12 @@ def first_process_group(output: bytes) -> int | None:
 
 
 def _account_cli(harness: Harness, home: str, command: str, name: str, before: str = "") -> str:
-    inner = (f"{_UNTRACE}{before}unset {_TOKENS} CLAUDE_SECURESTORAGE_CONFIG_DIR; exec env "
-             f"{ACCOUNT_ISOLATION[harness].home}={shlex.quote(home)} {command}")
+    home_env = account_home_env(harness, home)
+    assigns = " ".join(f"{key}={shlex.quote(val)}" for key, val in sorted(home_env.items()))
+    extra_unset = [
+        var for var in account_unset(harness, home)
+        if var not in ACCOUNT_TOKEN_VARIABLES and var != "CLAUDE_SECURESTORAGE_CONFIG_DIR" and var not in home_env
+    ]
+    unset_list = " ".join((_TOKENS, "CLAUDE_SECURESTORAGE_CONFIG_DIR", *extra_unset))
+    inner = f"{_UNTRACE}{before}unset {unset_list}; exec env {assigns} {command}"
     return _login(inner, name, ())

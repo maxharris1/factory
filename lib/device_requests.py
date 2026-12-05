@@ -34,12 +34,14 @@ if TYPE_CHECKING:
 
 RESTART = "restart"
 UPDATE_CODE = "update-code"
+BOOTSTRAP = "bootstrap"
 WAITERS = "waiters"
 COMPONENTS = frozenset({*heal.HOST_SERVICES, *(f"waiter:{bot}" for bot in OWNING_BOTS), WAITERS})
 FIELDS = ("id", "actor", "requested_at", "device", "component")
 KEYS = {
     RESTART: frozenset({"target", *FIELDS}),
     UPDATE_CODE: frozenset({"target", *FIELDS} - {"component"}),
+    BOOTSTRAP: frozenset({"target", *FIELDS} - {"component"}),
 }
 MAX_AGE_SECONDS = 15 * 60
 HOST_RESULTS: Mapping[str, tuple[str, bool]] = {
@@ -65,6 +67,14 @@ class RestartRequest:
 
 @dataclass(frozen=True)
 class UpdateCodeRequest:
+    id: str
+    actor: str
+    requested_at: str
+    device: str
+
+
+@dataclass(frozen=True)
+class BootstrapRequest:
     id: str
     actor: str
     requested_at: str
@@ -107,7 +117,7 @@ def _asked(requested_at: str) -> float:
     return calendar.timegm(time.strptime(requested_at, "%Y-%m-%dT%H:%M:%SZ"))
 
 
-def parse(data: dict, stem: str) -> RestartRequest | UpdateCodeRequest:
+def parse(data: dict, stem: str) -> RestartRequest | UpdateCodeRequest | BootstrapRequest:
     if frozenset(data) != KEYS[data["target"]]:
         raise BadRequest("bad-keys")
     for key in FIELDS:
@@ -122,6 +132,8 @@ def parse(data: dict, stem: str) -> RestartRequest | UpdateCodeRequest:
     fields = {k: v for k, v in data.items() if k != "target"}
     if data["target"] == UPDATE_CODE:
         return UpdateCodeRequest(**fields)
+    if data["target"] == BOOTSTRAP:
+        return BootstrapRequest(**fields)
     if data["component"] not in COMPONENTS:
         raise BadRequest("bad-component")
     return RestartRequest(**fields)
@@ -169,7 +181,7 @@ def budget_labels_by_service(host: Host, device: str) -> dict[str, tuple[str, ..
     return {service: tuple(found) for service, found in labels.items() if service in serving}
 
 
-def _refusal(request: RestartRequest | UpdateCodeRequest, host: Host, approver: str,
+def _refusal(request: RestartRequest | UpdateCodeRequest | BootstrapRequest, host: Host, approver: str,
              now: float) -> str | None:
     if not is_approver(request.actor, approver):
         return "not-approver"

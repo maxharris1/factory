@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from lib.codex_sandbox import exec_index
-from lib.harnesses import AccountIsolation, StreamFlags, register
+from lib.harnesses import AccountIsolation, SignInSpec, StreamFlags, register
 
 CODEX_EVENTS = frozenset(
     {
@@ -41,6 +41,15 @@ class CodexDriver:
 
     def dropped_account_env(self) -> tuple[str, ...]:
         return ()
+
+    def signin_spec(self) -> SignInSpec:
+        return SignInSpec(
+            login_command="codex login --device-auth",
+            logout_command="codex logout",
+            flow="device_approval",
+            url_pattern=r"https://auth\.openai\.com/codex/device",
+            code_pattern=r"[A-Z0-9]{4}-[A-Z0-9]{4,5}",
+        )
 
     def matches_binary(self, basename: str) -> bool:
         return basename == "codex"
