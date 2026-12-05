@@ -412,7 +412,7 @@ class ReadyMixin:
             self._set_workflow_state(ticket, "review")
             return True, "answered-review" if answered else "queued-review"
         assert result is not None
-        if self._mark_stuck_on_third_red(ticket, comment, head, count):
+        if self._mark_stuck_on_third_red(ticket, comment, head, count, accepted_ready=True):
             return True, "stuck-ci-red-3"
         carried = ticket.factory.start_before_ci and self._ci_failure_carried(ticket, head)
         if carried is _HANDOFF_UNREAD:
@@ -530,9 +530,7 @@ class ReadyMixin:
         ticket = self._polled.get(key, ticket)
         current = _matching_head(reported_head, ticket.current_head)
         with self._connect() as connection:
-            if outcome in ("ci-red-in-flight", "held-ci-fix-ready") or outcome.startswith(
-                "approval-covers:ship-already-completed-"
-            ):
+            if outcome in ("ci-red-in-flight", "held-ci-fix-ready"):
                 self._capture_upkeep(connection, ticket, current, merged=False)
             if outcome not in CI_WAIT_REASONS:
                 connection.execute(
@@ -1508,7 +1506,8 @@ class ReadyMixin:
         return any(_matching_head(str(row["head"] or ""), head) is not None for row in rows)
 
     def _mark_stuck_on_third_red(
-        self, ticket: TrackedTicket, comment: Comment, head: str, count: int
+        self, ticket: TrackedTicket, comment: Comment, head: str, count: int,
+        *, accepted_ready: bool = False,
     ) -> bool:
         if count < 3:
             return False
@@ -1518,6 +1517,7 @@ class ReadyMixin:
             source_comment_id=comment.id,
             timeout_seconds=ticket.job_timeout_minutes * 60,
             reason="ci-red-3",
+            accepted_ready=ticket if accepted_ready else None,
             detail=self._project_wake_detail(
                 ticket,
                 f"CI failed three times in a row; latest head {head}",
@@ -2202,6 +2202,8 @@ class ReadyMixin:
         ticket: TrackedTicket,
         comment: Comment,
         current_head: str,
+        *,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         try:
             queued, _answered = self._queue_review(
@@ -2210,6 +2212,7 @@ class ReadyMixin:
                 head=current_head,
                 generation=self._generation(ticket.repo, ticket.ticket_id),
                 detail=f"Approval does not cover current head {current_head}",
+                accepted_ready=accepted_ready,
             )
         except RouteError as error:
             self._reject_route(ticket, error)

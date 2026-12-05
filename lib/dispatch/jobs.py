@@ -2048,10 +2048,11 @@ class JobsMixin:
         timeout_seconds: int,
         reason: str,
         detail: str,
+        accepted_ready: TrackedTicket | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._set_stuck_in_transaction(
+            changed = self._set_stuck_in_transaction(
                 connection,
                 repo=repo,
                 ticket_id=ticket_id,
@@ -2059,6 +2060,8 @@ class JobsMixin:
                 timeout_seconds=timeout_seconds,
                 reason=reason,
             )
+            if changed and accepted_ready is not None:
+                self._capture_upkeep(connection, accepted_ready, accepted_ready.current_head, merged=False)
             self._ensure_stuck_wake_in_transaction(
                 connection,
                 repo=repo,
@@ -2076,8 +2079,8 @@ class JobsMixin:
         source_comment_id: str,
         timeout_seconds: int,
         reason: str,
-    ) -> None:
-        connection.execute(
+    ) -> bool:
+        return connection.execute(
             """
             INSERT INTO ticket_state (
                 repo, ticket_id, gate_count, stuck, stuck_reason,
@@ -2101,7 +2104,7 @@ class JobsMixin:
                 timeout_seconds,
                 STOPPED_BY_APPROVER,
             ),
-        )
+        ).rowcount == 1
 
     def _ensure_all_stuck_wakes(self) -> None:
         with self._connect() as connection:
