@@ -169,10 +169,11 @@ def disturbed(before: Mapping[str, SignIn], after: Mapping[str, SignIn]) -> list
 
 
 def _unchanged(row: SignIn, later: SignIn | None) -> bool:
-    return (
-        later is not None
-        and (harness_status(later), later.fingerprint) == (harness_status(row), row.fingerprint)
-    )
+    if later is None:
+        return False
+    if later.status == "unreachable":
+        return True
+    return (harness_status(later), later.fingerprint) == (harness_status(row), row.fingerprint)
 
 
 _TOKENS = " ".join(ACCOUNT_TOKEN_VARIABLES)

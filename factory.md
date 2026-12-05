@@ -31,7 +31,7 @@ feeder:
   required_checks: ["test (*)"]
 qa:
   enabled: true
-  gate: report
+  gate: block
   visual_hold: false
   runners: [claude-cloud, cursor-cloud]
   claude_cloud:

@@ -100,10 +100,16 @@ BEFORE = {"claude-b": _row("claude-b", fingerprint=FP_B), "claude-d": _row("clau
      Outcome("mismatch", "shared-identity", "mismatch")),
     (_row("claude-c", "signed-out", detail=account_doctor.NOT_LOGGED_IN), BEFORE,
      {**BEFORE, "claude-b": _row("claude-b", "signed-out")}, Outcome("mismatch", "disturbed-account", "signed-out")),
+    (NEW_OK, BEFORE, {**BEFORE, "claude-b": _row("claude-b", "unreachable", method=None, detail=account_doctor.SSH_DOWN)},
+     Outcome("ok", None, "ok")),
+    (_row("claude-c", "unreachable", method=None, detail=account_doctor.SSH_DOWN), BEFORE,
+     {**BEFORE, "claude-b": _row("claude-b", "unreachable", method=None, detail=account_doctor.SSH_DOWN)},
+     Outcome("failed", "unreachable", "unreachable")),
 ], ids=["ok", "ok-alone", "ok-other-signed-in-meanwhile", "profile-token-login", "token-method-never-ok",
         "still-signed-out", "unreachable", "other-signed-out", "other-fingerprint-changed", "other-missing",
         "other-shares-new-fingerprint", "previously-out-other-shares-new-fingerprint", "doctor-mismatch",
-        "failed-login-that-disturbs-another-is-mismatch"])
+        "failed-login-that-disturbs-another-is-mismatch", "other-unreachable-not-disturbed",
+        "both-unreachable-not-disturbed"])
 def test_judge_table(new: SignIn, before: dict[str, SignIn], after: dict[str, SignIn], expected: Outcome) -> None:
     assert judge(new, before, after) == expected
 

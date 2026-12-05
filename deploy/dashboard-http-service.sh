@@ -524,9 +524,10 @@ direct_binds() {
 }
 
 install_service() {
-    local conf dashboard_dir drop_in tmp reason
+    local conf dashboard_dir signin_relay drop_in tmp reason
     conf="$(paths_conf)" || return
     dashboard_dir="$(env_value DASHBOARD_DIR)"
+    signin_relay="$(env_value DASHBOARD_SIGNIN_RELAY)"
 
     if [[ -z "$(getent passwd factory-dash || true)" ]]; then
         say "adding system user factory-dash"
@@ -534,6 +535,9 @@ install_service() {
         conf="$(paths_conf)" || return
     fi
     chmod g+rx "$dashboard_dir"
+    if [[ -n "$signin_relay" && -d "$signin_relay" ]]; then
+        chmod g+s "$signin_relay"
+    fi
 
     drop_in="${UNIT_DIR}/${HTTP_UNIT}.d"
     mkdir -p "$LIB_DIR" "$drop_in"
