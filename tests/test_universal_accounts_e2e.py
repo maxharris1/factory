@@ -438,3 +438,51 @@ def test_machine_ui_bootstrap_button_posts_and_tracks_result(tmp_path: Path, mc_
     )
     assert [step["body"] for step in out["steps"] if "post" in step] == [{"target": "bootstrap", "device": "pc"}]
     assert "applied · gh+accounts ready" in _card(out["html"]["mc-devices"], "pc")
+
+
+@needs_node
+def test_pair_drawer_cursor_oauth_signin_stays_anchored_and_shows_clear_auto_approval_flow(
+    tmp_path: Path, mc_base: dict
+) -> None:
+    snap = _signin_snapshot(mc_base, "cursor", single=True)
+    snap["accounts"][0]["id"] = "cursor-ultra"
+    snap["accounts"][0]["signed_in_on"][0]["signin_flow"] = "device_approval"
+    later = copy.deepcopy(snap)
+    later["generated_at_epoch"] += 5
+    row = {"attr": {"data-account": "cursor-ultra"}}
+    drawer = {"attr": {"data-pair": "cursor-ultra@pc"}}
+    cursor_url = "https://cursor.com/loginDeepControl?challenge=tok123"
+    out = _drive_signin(
+        tmp_path,
+        snap,
+        [
+            ["click", {"attr": {"data-device": "pc"}, "within": row}],
+            ["click", {"attr": {"data-op": "pair-signin"}, "within": drawer}],
+            ["snap", "accepted"],
+            legacy.TICK,
+            ["poll", later],
+            ["snap", "waiting"],
+        ],
+        [
+            legacy.START,
+            legacy._view(
+                state="awaiting-approval",
+                url=cursor_url,
+                expires_at="2027-01-15T12:15:00Z",
+            ),
+        ],
+    )
+    accepted = legacy._snap(out, "accepted")
+    assert "Starting Cursor OAuth on pc" in accepted
+    assert 'data-field="signin-code"' not in accepted
+    assert legacy.REMIND not in accepted
+
+    waiting = legacy._snap(out, "waiting")
+    assert f'href="{cursor_url}" rel="noopener noreferrer" target="_blank"' in waiting
+    assert "Open Cursor sign-in" in waiting
+    assert "nothing to paste" in waiting
+    assert "NaN" not in waiting and "left" in waiting
+    assert 'data-field="signin-code"' not in waiting
+    assert legacy.REMIND not in waiting
+    # Sign-in card remains anchored inside the open pair drawer across snapshot polls.
+    assert waiting.index('data-pair="cursor-ultra@pc"') < waiting.index('class="mc-a-signin"')
