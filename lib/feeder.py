@@ -1873,7 +1873,7 @@ class Feeder:
                 if base_sha is None:
                     raise ValueError(f"base branch {base} does not exist on {repo}")
                 start = self.github.create_start_commit(
-                    repo, base_sha, f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+                    repo, base_sha, _start_commit_message(issue)
                 )
                 self.github.create_branch(repo, branch, start)
             number = self.github.open_draft_pull(
@@ -3303,7 +3303,7 @@ class Feeder:
         if number is None:
             if not branch_found:
                 start = self.github.create_start_commit(
-                    repo, base_sha, f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+                    repo, base_sha, _start_commit_message(issue)
                 )
                 self.github.create_branch(repo, branch, start)
             number = self.github.open_draft_pull(
@@ -3724,6 +3724,11 @@ def _factory_pull(connection: sqlite3.Connection, repo: str, pulls: Mapping[int,
 
 def _ticket_name(issue: IntakeIssue) -> str:
     return issue.key if issue.tracker == "linear" else f"#{issue.key}"
+
+
+def _start_commit_message(issue: IntakeIssue) -> str:
+    subject = f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+    return f"{subject}\n\n[skip ci]"
 
 
 def _pull_title(issue: IntakeIssue) -> str:
