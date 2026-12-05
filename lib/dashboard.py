@@ -255,9 +255,10 @@ and blocked. stop is the Stop kind, options its STOP_OPTIONS names, and
 context the question of the clarify job that event woke. engine_outcome is
 the engine decision on that event, null without one. hold_reasons and
 approver come from the ship hold, empty and null without one. qa is the
-newest primary run at the held head, null without a hold or a run, with a
-null result while that run is not reported. media_count counts the
-ticket's visual QA media, which keep the previous run's while a rerun waits.
+newest primary run at the held head, null without a hold or a run, with
+result, passed and total null while that run is not reported. media_count
+counts the ticket's visual QA media, which keep the previous run's while a
+rerun waits.
 """
 
 from __future__ import annotations
