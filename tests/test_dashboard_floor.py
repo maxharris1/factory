@@ -1061,6 +1061,15 @@ DRAWER_DOM = (
 )
 
 
+FIRE = ("function fire(target, type, extra) {\n"
+        "  const ev = Object.assign({type, target, button: 0, defaultPrevented: false,\n"
+        "    preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}}, extra || {});\n"
+        "  for (let n = target; n; n = n.parentNode) (n.listeners[type] || []).forEach(fn => fn.call(n, ev));\n"
+        "  (docListeners[type] || []).forEach(fn => fn(ev));\n"
+        "  return ev;\n"
+        "}\n")
+
+
 def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
     snap = "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n"
     drawer = ("      const sd = ids['session-drawer'], head = sd && find(sd, n => n.className === 'sd-head');\n"
@@ -1073,7 +1082,21 @@ def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
     query = ("global.document.querySelector = (sel) => { const m = /^\\[([\\w-]+)=\"([^\"]*)\"\\]$/.exec(sel);\n"
              "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];\n"
              "const heldStatus = [];\nconst holdStatus = JSON.parse(actionsText).some(([kind]) => kind === 'release');")
-    actions = ("    } else if (kind === 'tab') {\n"
+    events = ("const winCapture = {};\n"
+              "global.addEventListener = (type, fn, capture) => {\n"
+              "  if (capture) (winCapture[type] = winCapture[type] || []).push(fn); };\n"
+              "function fire(target, type, extra) { let stopped = false;\n"
+              "  const ev = Object.assign({type, target, button: 0, defaultPrevented: false,\n"
+              "    preventDefault() { this.defaultPrevented = true; }, stopPropagation() { stopped = true; }}, extra || {});\n"
+              "  (winCapture[type] || []).forEach(fn => { if (!stopped) fn(ev); });\n"
+              "  for (let n = target; n && !stopped; n = n.parentNode) (n.listeners[type] || []).forEach(fn => fn.call(n, ev));\n"
+              "  if (!stopped) (docListeners[type] || []).forEach(fn => fn(ev));\n"
+              "  return ev;\n"
+              "}\n"
+              "Node.prototype.click = function () { steps.push({navigated: this.attrs.href || this.attrs.id}); };\n")
+    actions = ("    } else if (kind === 'keyon') {\n"
+               "      fire(arg[0] === 'body' ? body : focusedNode, 'keydown', {key: arg[1]});\n"
+               "    } else if (kind === 'tab') {\n"
                "      steps.push({tab: arg, prevented: fire(focusedNode, 'keydown', {key: 'Tab', shiftKey: arg}).defaultPrevented});\n"
                "    } else if (kind === 'seed') {\n"
                "      const b = ids['fl-work'].appendChild(new Node('button'));\n"
@@ -1088,21 +1111,23 @@ def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
             "    : Promise.resolve(res); };")
     harness = (_floor_harness(session, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
                .replace("class Node {", DRAWER_DOM, 1).replace("    } else if (kind === 'key') {", actions, 1)
+               .replace(FIRE, events, 1)
                .replace(reply, held, 1)
                .replace("  closest(tag) { let n = this; while (n && n.tagName !== tag) n = n.parentNode; return n || null; }",
                         "  closest(sel) { let n = this; while (n && !matches(n, sel)) n = n.parentNode; return n || null; }\n"
                         "  querySelectorAll(sel) { return all(this, sel); }", 1))
     for needle in ("drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
-                   "closest(sel)"):
+                   "closest(sel)", "winCapture[type] || []", "stopped = true"):
         assert needle in harness, needle
     return harness
 
 
 def _run_drawer(tmp_path: Path, snapshot: dict, actions: list) -> dict:
     out = run_harness(tmp_path, _drawer_harness(SIGNED_IN, []), render_static_assets(snapshot)["app.js"],
-                      snapshot, "floor", ["fl-work"], [["snap", "start"], *actions])
+                      snapshot, "floor", ["fl-work", "mc-find"], [["snap", "start"], *actions])
     return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
-        "tabs": [step["prevented"] for step in out["steps"] if "tab" in step]}
+        "tabs": [step["prevented"] for step in out["steps"] if "tab" in step],
+        "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step]}
 
 
 OPEN_A = ["click", {"attr": {"data-drawer-job": JOB_A}}]
@@ -1165,6 +1190,16 @@ def test_the_open_drawer_keeps_keyboard_focus_inside_it(tmp_path: Path, live: di
     for name in ("back", "on"):
         assert snap[name]["hidden"] is False and snap[name]["focus"]["cls"] == "sd-close", name
     assert snap["closed"]["outside"] == snap["start"]["outside"] and snap["closed"]["focus"] == BACK_ON_A
+
+
+@needs_node
+@pytest.mark.parametrize("target", ["focus", "body"])
+def test_the_open_drawer_keeps_background_shortcuts_from_firing(tmp_path: Path, live: dict, target: str) -> None:
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["keyon", [target, "/"]], ["snap", "open"], ["key", "Escape"],
+                                        ["keyon", ["body", "/"]], ["snap", "closed"]])
+    assert snap["open"]["hidden"] is False and snap["open"]["focus"]["cls"] == "sd-close"
+    assert snap["closed"]["hidden"] is True
+    assert snap["navigated"] == ["mc-find"]
 
 
 def test_the_drawer_ships_in_the_bundle_without_html_sinks(seeded: dict) -> None:
