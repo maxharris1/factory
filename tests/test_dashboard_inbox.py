@@ -210,6 +210,34 @@ def test_the_script_list_is_the_server_list(tmp_path: Path, request, case: str) 
 
 
 @needs_node
+def test_the_script_list_matches_that_order(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _ranked(seeded)
+    listed = _script(tmp_path, snapshot, ["in-list"])["html"]["in-list"]
+    assert listed == _list(render_pages(snapshot)["inbox.html"])
+    assert re.findall(r'data-key="([^"]*)"', listed) == [key for keys in RANKED.values() for key in keys]
+
+    template = seeded["tickets"][0]
+    passed = _with_flags(_with_rows(seeded, [
+        dict(_row(template, "1", "question", age=10), urgent=True, owner={"who": "driver", "note": "a"}),
+        dict(_row(template, "2", "question", age=500), owner={"who": "driver", "note": "b"}),
+    ]), [_flag("1", "critical-path-blocker", "gates others")])
+    passed["feeder"] = _feeder([_hold("50", "acme/app#1")])
+    panel = _drawn(tmp_path, passed)["html"]["in-driver"]
+    body = panel.split('<h2 class="in-pass">Passed to the driver by you</h2>', 1)[1]
+    assert re.findall(r'data-key="([^"]*)"', body) == ["acme/app#2", "acme/app#1"]
+
+    first, second, young = _repeats(template, 3)
+    first["state_age_seconds"] = 5000
+    young.update(state_age_seconds=10, urgent=True)
+    bulk = _with_rows(seeded, [first, second, young])
+    bulk["feeder"] = _feeder([_hold("50", "acme/app#R-3")])
+    out = _bulk(tmp_path, bulk, SESSION, [OPEN_BULK, ["settle", None], ["snap", ["in-list", "in-card"]]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert re.findall(r'data-key="([^"]*)"', opened["in-list"]) == ["acme/app#R-3", "acme/app#R-1", "acme/app#R-2"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-2", "app#R-3"]
+
+
+@needs_node
 def test_a_poll_that_answers_a_row_drops_it_from_the_list(tmp_path: Path, every_why: dict) -> None:
     answered = copy.deepcopy(every_why)
     answered["tickets"][WHYS.index("question")]["wait"] = None
