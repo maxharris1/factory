@@ -3722,7 +3722,7 @@ def test_review_add_projects_a_zero_share_seat(tmp_path, saved):
     assert after == {**before, "cursor": "5%", "codex": f"{int(before['codex'][:-1]) - 5}%"}
     summary = _parse_routing_detail(bumped)["buttons"]["review"]["summary"]
     assert "cursor 5" in summary.split(" · ")
-    assert 'data-ctl="add"' not in build
+    assert (_add_group(build)["buttons"], _add_group(build)["note"]) == ({}, "No more harnesses to add.")
     signed_out = _drive_mix(tmp_path / "out", snapshot, [
         _ordered_role("review"), ["grab", "routing"], _ordered_role("build"), ["grab", "routing"],
     ], session={"signed_in": False})
@@ -3889,6 +3889,189 @@ def test_review_add_preview_keeps_the_rebased_pool_order(tmp_path):
     reloaded = _drive_mix(tmp_path / "reload", updated, [_ordered_role("review"), ["grab", "routing"]])
     (html,) = _grabs(reloaded)
     assert [r["harness"] for r in _parse_routing_detail(html)["rows"]] == sent
+
+
+BUILD_ADD_SHARES = {
+    "claude": {"difficulty": "hard", "build": 50, "review": 50},
+    "codex": {"difficulty": "any", "build": 25, "review": 50},
+    "cursor": {"difficulty": "any", "build": 25},
+    "gemini": {"difficulty": "easy", "review": 0},
+}
+GEMINI_BUILD_MORE = {"attr": {"aria-label": "5 more in 100 for gemini build"}}
+GEMINI_BUILD_LEAN = {"attr": {"aria-label": "gemini build lean"}}
+CURSOR_BUILD_LEAN = {"attr": {"aria-label": "cursor build lean"}}
+OTHER_LEAN = {"easy": "hard", "hard": "easy"}
+
+
+def _build_add_fixture(tmp_path, saved):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("gemini", "build"),))
+    if saved:
+        mix = {"pools": {"qa": REVIEW_ADD_QA}, "name": "Monday mix", "shares": BUILD_ADD_SHARES}
+        assert live_editor._save(db, yml, "req-1", mix, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    assert "gemini" not in [c["harness"] for c in _pool_of(snapshot, "build")]
+    gemini = next(row for row in snapshot["routing_editor"]["rows"] if row["harness"] == "gemini")
+    assert (gemini["difficulty"], gemini["build"]["listed"]) == ("easy" if saved else "hard", False)
+    return db, log, yml, snapshot
+
+
+def _row_of(html, harness):
+    return next(r for r in _parse_routing_detail(html)["rows"] if r["harness"] == harness)
+
+
+@needs_node
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_build_add_projects_a_zero_share_seat(tmp_path, saved):
+    _, _, _, snapshot = _build_add_fixture(tmp_path, saved)
+    lean = "easy" if saved else "hard"
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["grab", "routing"], ["click", _add_btn("build", "gemini")],
+        ["focused", "data-harness"], ["focused", "data-field"], ["grab", "routing"],
+        ["click", GEMINI_BUILD_MORE], ["grab", "routing"],
+        live_editor._set(GEMINI_BUILD_LEAN, value=OTHER_LEAN[lean]), ["grab", "routing"],
+    ])
+    initial, added, bumped, leaned = _grabs(out)
+    group = _add_group(initial)
+    assert group["attrs"] == {"role": "group", "data-ctl": "add", "data-role": "build",
+                              "aria-label": "Add a harness to build"}
+    assert list(group["buttons"]) == ["gemini"]
+    assert group["buttons"]["gemini"]["aria-label"] == "Add gemini to build"
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [
+        ["select", "gemini"], ["select", "model"]]
+    gemini = _row_of(added, "gemini")
+    assert (gemini["seat"], gemini["value"], gemini["note"]) == ("fallback", "0%", "fallback only")
+    assert gemini["lean_select"]["value"] == lean
+    assert not gemini["more"]["disabled"] and gemini["less"]["disabled"]
+    assert _add_group(added) == {**group, "buttons": {}, "note": "No more harnesses to add."}
+    before = _review_shares(added)
+    peer = "claude"
+    assert before[peer] == ("50%" if saved else "100%")
+    assert _review_shares(bumped) == {**before, "gemini": "5%", peer: f"{int(before[peer][:-1]) - 5}%"}
+    assert "gemini 5" in _parse_routing_detail(bumped)["buttons"]["build"]["summary"].split(" · ")
+    assert _row_of(leaned, "gemini")["lean_select"]["value"] == OTHER_LEAN[lean]
+    assert _review_shares(leaned) == _review_shares(bumped)
+    signed_out = _drive_mix(tmp_path / "out", snapshot, [_ordered_role("build"), ["grab", "routing"]],
+                            session={"signed_in": False})
+    assert all('data-ctl="add"' not in html for html in _grabs(signed_out))
+
+
+@needs_node
+def test_build_add_lean_any_without_a_row_and_kept(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")))
+    routing_settings.add_model(db, "cursor", "grok-4.7-xhigh")
+    snapshot = live_editor._snapshot(db, log, yml)
+    assert "cursor" not in [row["harness"] for row in snapshot["routing_editor"]["rows"]]
+    assert snapshot["routing_editor"]["catalog"]["cursor"]
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["click", _add_btn("build", "cursor")], ["grab", "routing"],
+        live_editor._set(CURSOR_BUILD_LEAN, value="hard"), ["grab", "routing"], SAVE_MIX, SETTLE,
+    ])
+    added, leaned = _grabs(out)
+    assert _row_of(added, "cursor")["lean_select"]["value"] == "any"
+    cursor = _row_of(leaned, "cursor")
+    assert (cursor["value"], cursor["lean_select"]["value"]) == ("0%", "hard")
+    (post,) = live_editor._posts(out)
+    assert post["body"]["value"]["cursor"] == {"difficulty": "hard", "build": 0}
+    assert post["body"]["pools"]["build"][-1]["harness"] == "cursor"
+    assert _apply(db, yml, post["body"]).result == "applied"
+    rows = live_editor._snapshot(db, log, yml)["routing_editor"]["rows"]
+    row = next(r for r in rows if r["harness"] == "cursor")
+    assert (row["difficulty"], row["build"]["listed"], row["build"]["on"], row["build"]["share"]) == (
+        "hard", True, True, 0)
+
+
+@needs_node
+@pytest.mark.parametrize("bump", [False, True], ids=["zero", "five"])
+@pytest.mark.parametrize("poll", ["same", "changed"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_build_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
+    _, _, _, snapshot = _build_add_fixture(tmp_path, saved)
+    lean = OTHER_LEAN["easy" if saved else "hard"]
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 5
+    if poll == "changed":
+        for role in later["routing"]["roles"]:
+            if role["role"].split(":")[0] == "build":
+                for cand in role["candidates"]:
+                    if cand["harness"] == "claude":
+                        cand["model"] = "claude-sonnet-5-5"
+        seats = {row["harness"]: row["build"] for row in later["routing_editor"]["rows"]}
+        seats["claude"]["model"] = "claude-sonnet-5-5"
+        if not saved:
+            seats["claude"]["share"], seats["codex"]["share"] = 40, 35
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["click", _add_btn("build", "gemini")],
+        *([["click", GEMINI_BUILD_MORE]] if bump else []), live_editor._set(GEMINI_BUILD_LEAN, value=lean),
+        ["grab", "routing"], ["poll", later], ["grab", "routing"], ["read", live_editor.SAVE],
+    ])
+    before, after = _grabs(out)
+    rows_before = _parse_routing_detail(before)["rows"]
+    rows_after = _parse_routing_detail(after)["rows"]
+    assert [(r["harness"], r["value"]) for r in rows_after] == [(r["harness"], r["value"]) for r in rows_before]
+    gemini = _row_of(after, "gemini")
+    assert (gemini["value"], gemini["lean_select"]["value"]) == ("5%" if bump else "0%", lean)
+    assert (_parse_routing_detail(after)["buttons"]["build"]["summary"]
+            == _parse_routing_detail(before)["buttons"]["build"]["summary"])
+    claude = _row_of(after, "claude")
+    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-5")
+    (save,) = live_editor._reads(out)
+    assert not save["disabled"]
+
+
+GEMINI_BUILD = {"harness": "gemini", "model": "gemini-3.8-flash", "effort": "high"}
+BUILD_ADD_VALUES = {
+    "saved": {**BUILD_ADD_SHARES, "gemini": {"difficulty": "easy", "build": 0, "review": 0}},
+    "defaults": {
+        "claude": {"difficulty": "any", "build": 100, "review": 0},
+        "codex": {"difficulty": "any", "build": 0, "review": 100},
+        "cursor": {"difficulty": "any", "build": 0, "review": 0},
+        "gemini": {"difficulty": "hard", "build": 0, "review": 0},
+    },
+}
+
+
+@needs_node
+@pytest.mark.parametrize("bump", [False, True], ids=["zero", "five"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_build_add_save_matches_request_and_reads_back(tmp_path, saved, bump):
+    db, log, yml, snapshot = _build_add_fixture(tmp_path, saved)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["click", _add_btn("build", "gemini")],
+        *([["click", GEMINI_BUILD_MORE]] if bump else []), SAVE_MIX, SETTLE,
+    ])
+    (post,) = live_editor._posts(out)
+    values = copy.deepcopy(BUILD_ADD_VALUES["saved" if saved else "defaults"])
+    if bump:
+        values["gemini"]["build"] = 5
+        values["claude"]["build"] -= 5
+    build = [*_pool_of(snapshot, "build"), GEMINI_BUILD]
+    body = {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": values,
+            "pools": {"qa": REVIEW_ADD_QA, "build": build} if saved else {"build": build}}
+    if saved:
+        body["name"] = "Monday mix"
+    assert post == {"url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"], "body": body}
+    assert _apply(db, yml, post["body"]).result == "applied"
+    updated = live_editor._snapshot(db, log, yml)
+    editor = updated["routing_editor"]
+    assert editor["pools"]["build"] == build and _pool_of(updated, "build") == build
+    seats = {row["harness"]: row["build"] for row in editor["rows"]}
+    share = 5 if bump else 0
+    assert (seats["gemini"]["listed"], seats["gemini"]["on"], seats["gemini"]["share"]) == (True, True, share)
+    assert sum(seat["share"] or 0 for seat in seats.values()) == 100
+    gemini_row = next(row for row in editor["rows"] if row["harness"] == "gemini")
+    assert gemini_row["difficulty"] == values["gemini"]["difficulty"]
+    reloaded = _drive_mix(tmp_path / "reload", updated, [
+        _ordered_role("build"), ["grab", "routing"], ["read", live_editor.SAVE],
+    ])
+    (html,) = _grabs(reloaded)
+    assert _row_of(html, "gemini")["value"] == f"{share}%"
+    assert live_editor._reads(reloaded)[0]["disabled"]
+    ssr = accounts.routing_panel(accounts.routing_model(updated), "build")
+    gemini = _row_of(ssr, "gemini")
+    assert (gemini["value"], gemini["note"]) == (("5%", "5 of every 100 jobs") if bump else ("0%", "fallback only"))
+    assert 'data-ctl="add"' not in ssr
 
 
 @needs_node
