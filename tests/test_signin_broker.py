@@ -582,9 +582,9 @@ def test_the_applier_leaves_signin_requests_to_the_broker(intake: Intake) -> Non
 def test_oversized_signin_request_is_refused_by_applier(intake: Intake) -> None:
     rid = intake.box.request("signin")
     path = intake.box.spool / f"{rid}.json"
-    body = path.read_bytes().ljust(16385, b" ")
+    body = path.read_bytes().ljust(settings_apply.MAX_REQUEST_BYTES + 1, b" ")
     path.write_bytes(body)
-    assert path.stat().st_size == 16385
+    assert path.stat().st_size == settings_apply.MAX_REQUEST_BYTES + 1
 
     assert intake.tick() == []
     assert intake.launched == []

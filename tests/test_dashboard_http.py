@@ -23,7 +23,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import pytest
 
-from lib import health, item_owner
+from lib import dashboard, health, item_owner
 from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.dashboard_pages import machine
 from lib.dashboard_pages.qa_evidence import run_page
@@ -1089,6 +1089,16 @@ def test_the_approver_queues_exactly_the_request(
     session = settings_client.server.actions.session
     for secret in (MAX_TOKEN, session.session_id, session.csrf, "127.0.0.1"):
         assert secret not in text
+
+
+def test_a_spooled_request_is_never_stamped_before_an_earlier_one(
+    settings_client: Client, spool: Path, monkeypatch
+) -> None:
+    clock = iter([(2026, 12, 4, 10, 0, 5, 4, 338, 0), (2026, 12, 4, 10, 0, 0, 4, 338, 0)])
+    monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(next(clock)))
+    first, second = (change(settings_client)[1]["id"] for _ in range(2))
+    stamps = [json.loads((spool / f"{rid}.json").read_text())["requested_at"] for rid in (first, second)]
+    assert stamps == ["2026-12-04T10:00:05Z", "2026-12-04T10:00:05Z"]
 
 
 @pytest.mark.parametrize("fields,status,code", [
@@ -3384,18 +3394,19 @@ def test_a_pools_post_between_4096_and_16384_returns_202_and_applies(
 
 
 @pytest.mark.parametrize("size,effort,error", [
-    (16384, "high", None),
-    (16385, "high", "too-large"),
-    (16385, "invalid", "bad-effort"),
+    (server_module.MAX_REQUEST_BYTES, "high", None),
+    (server_module.MAX_REQUEST_BYTES + 1, "high", "too-large"),
+    (server_module.MAX_REQUEST_BYTES + 1, "invalid", "bad-effort"),
 ])
-def test_a_routing_body_over_16384_is_too_large(
+def test_a_routing_body_over_the_request_cap_is_too_large(
     settings_client: Client, spool: Path, monkeypatch, size: int, effort: str, error: str | None,
 ) -> None:
     rid = "recordedRoutingId000000"
     monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
     monkeypatch.setattr(server_module.time, "gmtime", lambda: time.struct_time(
         (2026, 11, 22, 9, 30, 0, 6, 326, 0)))
-    candidates = [_routing_candidate(harness=f"h{i}", model="m", effort=effort) for i in range(96)]
+    candidates = [_routing_candidate(harness=f"h{i}", model="m", effort=effort)
+                  for i in range(server_module.MAX_REQUEST_BYTES // 127 + 1)]
     body = {**ROUTING_BODIES["save"], "pools": {"plan": candidates}}
     envelope = {**body, "actor": "maxharris1", "id": rid, "requested_at": "2026-11-22T09:30:00Z"}
     padding = size - len(server_module.spool_bytes(envelope))
@@ -3475,7 +3486,7 @@ def owner_site(actions_site):
 def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
     status, answer = settings_client.post("/api/settings", payload,
                                           **{"X-Forwarded-For": "203.0.113.77"})
-    assert status == 202 and set(answer) == {"id"}
+    assert status == 202 and set(answer) == {"id", "requested_at"}
     (path,) = spool.iterdir()
     assert path.name == f"{answer['id']}.json"
     assert path.stat().st_mode & 0o777 == 0o640
@@ -3483,6 +3494,7 @@ def test_owner_settings_round_trip(settings_client, owner_site, spool, payload):
     request = settings_apply.parse_request(body, path.stem)
     assert request.id == answer["id"] and request.actor == "maxharris1"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
+    assert answer["requested_at"] == request.requested_at
     assert request.note == payload.get("note", "")
     assert set(json.loads(body)) == set(payload) | {"actor", "requested_at", "id"}
     if payload["op"] == "pass":
@@ -3572,7 +3584,7 @@ def test_owner_settings_serialized_size(settings_client, owner_site, spool, monk
     envelope.update(note=payload["note"])
     assert len((json.dumps(envelope, sort_keys=True) + "\n").encode()) == size
     status, answer = settings_client.post("/api/settings", payload)
-    assert (status, answer) == (202, {"id": rid})
+    assert (status, answer) == (202, {"id": rid, "requested_at": "2026-01-15T20:04:00Z"})
     (path,) = spool.iterdir()
     assert path.read_bytes() == (json.dumps(envelope, sort_keys=True) + "\n").encode()
 
@@ -3601,13 +3613,14 @@ def fault_site(actions_site):
 ])
 def test_fault_settings_round_trip(settings_client, fault_site, spool, payload, device, title):
     status, answer = settings_client.post("/api/settings", payload)
-    assert status == 202 and set(answer) == {"id"}
+    assert status == 202 and set(answer) == {"id", "requested_at"}
     (path,) = spool.iterdir()
     assert path.name == f"{answer['id']}.json"
     assert path.stat().st_mode & 0o777 == 0o640
     body = path.read_bytes()
     request = settings_apply.parse_request(body, path.stem)
     assert isinstance(request, item_owner.OwnerFaultRequest)
+    assert answer["requested_at"] == request.requested_at
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", request.requested_at)
     assert json.loads(body) == {
         "id": answer["id"], "actor": "maxharris1", "requested_at": request.requested_at,
@@ -3662,7 +3675,7 @@ def test_published_fault_settings_round_trip(
             409, {"error": "changed"})
         assert list(spool.iterdir()) == []
     status, answer = settings_client.post("/api/settings", {**OWNER_FAULT, "device": selector})
-    assert status == 202 and set(answer) == {"id"}
+    assert status == 202 and set(answer) == {"id", "requested_at"}
     (path,) = spool.iterdir()
     request = settings_apply.parse_request(path.read_bytes(), path.stem)
     assert (request.fault, request.device, request.text) == ("unreachable", selector, title)
@@ -3724,7 +3737,7 @@ def test_fault_settings_full_spool(settings_client, fault_site, spool):
     assert {p.name: p.read_bytes() for p in spool.iterdir()} == {f"{i}.json": b"{}" for i in ids}
 
 
-@pytest.mark.parametrize("size", [16384, 16385])
+@pytest.mark.parametrize("size", [server_module.MAX_REQUEST_BYTES, server_module.MAX_REQUEST_BYTES + 1])
 def test_fault_settings_serialized_size(settings_client, fault_site, spool, monkeypatch, size):
     rid = "fixedFaultRequest000001"
     monkeypatch.setattr(server_module.secrets, "token_urlsafe", lambda n: rid)
@@ -3735,8 +3748,8 @@ def test_fault_settings_serialized_size(settings_client, fault_site, spool, monk
     snapshot = {**SNAPSHOT, "machine_faults": [{**MACHINE_FAULTS[0], "title": title}]}
     (fault_site / "status.json").write_text(json.dumps(snapshot))
     status, answer = settings_client.post("/api/settings", OWNER_FAULT)
-    if size == 16384:
-        assert (status, answer) == (202, {"id": rid})
+    if size == server_module.MAX_REQUEST_BYTES:
+        assert (status, answer) == (202, {"id": rid, "requested_at": "2026-01-15T20:04:00Z"})
         (path,) = spool.iterdir()
         assert len(path.read_bytes()) == size
         assert settings_apply.parse_request(path.read_bytes(), rid).text == title
@@ -3755,7 +3768,23 @@ def test_owner_settings_constants_match_applier():
     assert server_module.OWNER_ITEM_KEYS == item_owner._ITEM_KEYS
     assert server_module.OWNER_WAIT_EXPECT_KEYS == item_owner._WAIT_EXPECT_KEYS
     assert server_module.OWNER_NOTE_LIMIT == item_owner.NOTE_LIMIT
-    assert server_module.MAX_REQUEST_BYTES == settings_apply.MAX_REQUEST_BYTES == 16384
+    assert server_module.MAX_REQUEST_BYTES == settings_apply.MAX_REQUEST_BYTES == 80 * 1024
+
+
+def test_one_take_of_the_widest_full_driver_group_is_queued_and_parsed(settings_client, actions_site, spool):
+    repo = "r" * 39 + "/" + "r" * 100
+    flags = [{"repo": repo, "ticket_id": f"{n:064d}", "reason": "f" * 64}
+             for n in range(dashboard.DRIVER_INBOX_LIMIT)]
+    (actions_site / "status.json").write_text(json.dumps({**SNAPSHOT, "driver_inbox": flags}))
+    items = [{"repo": repo, "ticket_id": flag["ticket_id"], "subject": "flag:" + flag["reason"], "expect": None}
+             for flag in flags]
+    status, answer = settings_client.post("/api/settings", {**take(*items), "note": "n" * item_owner.NOTE_LIMIT})
+    assert status == 202
+    (path,) = spool.iterdir()
+    request = settings_apply.parse_request(path.read_bytes(), answer["id"])
+    assert isinstance(request, item_owner.OwnerTakeRequest)
+    assert [(item.repo, item.ticket_id, item.subject) for item in request.items] == [
+        (repo, item["ticket_id"], item["subject"]) for item in items]
 
 
 INTAKE_BYTES = {
