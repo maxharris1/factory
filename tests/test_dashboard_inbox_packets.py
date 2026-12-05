@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 
 from lib import feeder, telemetry
+from lib.dispatch import ci_board
+from lib.dispatch.types import CIResult, RunJob, TrackedTicket
 from lib.dashboard import (
     CAPS,
     INBOX,
@@ -26,9 +28,11 @@ from lib.dashboard import (
     write_snapshot_pages,
 )
 from tests.test_dashboard import NOW, _fail_replacing, add_job, add_ticket, seeded
+from tests.test_ci_board import check
 from tests.test_dashboard_ci import add_ci
 from tests.test_dashboard_direct import direct, state
 from tests.test_dashboard_qa import _lane, _run
+from tests.test_dispatcher import factory
 
 ROOT = Path(__file__).resolve().parents[1]
 INBOX_JS = ROOT / "lib" / "dashboard_static" / "js" / "inbox.js"
@@ -260,6 +264,37 @@ def test_ci_is_the_check_that_ran_newest_not_the_one_polled_last(tmp_path: Path,
         add_ci(connection, WAITING, "a" * 40, "new-tests", "in_progress",
                created_at=NOW - 120, started_at=NOW - 110, seen_at=NOW - 60)
     assert packet(db, log)["history"]["ci"] == {"check": "new-tests", "status": "in_progress", "conclusion": None}
+
+
+def test_ci_is_the_newest_check_when_an_older_queued_check_is_still_polled(tmp_path: Path) -> None:
+    db, log = strip_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ci_jobs")
+    old = check("old-queued", "queued", run="11", job="100")
+    new = check("new-tests", "in_progress", run="12", job="101", started=NOW - 180)
+    runs = {"12": (RunJob("101", "new-tests", "in_progress", created_at=NOW - 200, started_at=NOW - 180),)}
+
+    def poll(now: float, *checks) -> None:
+        ticket = TrackedTicket(repo=REPO, ticket_id=WAITING, factory=factory(), comments=(), current_head="a" * 40,
+                               ci={"a" * 40: CIResult("pending", checks=checks)}, risk="low", pr_number=WAITING)
+        ci_board.record(lambda: sqlite3.connect(db), [ticket], now,
+                        run_jobs=lambda _repo, run: runs.get(run, ()), job_log=None, log=None)
+
+    poll(NOW - 600, old)
+    poll(NOW - 120, old, new)
+    assert packet(db, log)["history"]["ci"] == {"check": "new-tests", "status": "in_progress", "conclusion": None}
+
+
+@pytest.mark.parametrize("blocker", ["39", "40"])
+def test_blocks_match_a_feeder_blocker_naming_the_source_issue_or_the_pr(tmp_path: Path, blocker: str) -> None:
+    db, log = strip_db(tmp_path, blocked=())
+    with sqlite3.connect(db) as connection:
+        connection.execute("INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, '#39', 40)",
+                           (REPO, WAITING))
+        _feeder_item(connection, "41", f"waiting on {REPO}#{blocker}")
+    found = packet(db, log)
+    assert (found["source"], found["pr"]) == ("#39", "40")
+    assert found["history"]["blocks"] == [f"{REPO}#41"]
 
 
 def test_history_strip_degrades_on_a_db_missing_tables(tmp_path: Path) -> None:

@@ -1901,9 +1901,11 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
             if (found := _round(row["round"])) is not None:
                 item["round_cap"] = int(found.split("/")[1])
     if "ci_jobs" in tables:
+        ci_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ci_jobs)")}
+        first_seen = "first_seen_at, " if "first_seen_at" in ci_columns else ""
+        ran_at = epoch.sql(f"COALESCE(created_at, started_at, {first_seen}completed_at, seen_at)")
         for row in connection.execute(
-            "SELECT repo, ticket_id, check_name, status, conclusion FROM ci_jobs "
-            f"ORDER BY {epoch.sql('COALESCE(created_at, started_at, completed_at, seen_at)')}, check_name"
+            f"SELECT repo, ticket_id, check_name, status, conclusion FROM ci_jobs ORDER BY {ran_at}, check_name"
         ):
             of(row)["ci"] = {
                 "check": _capped("check", row["check_name"]),
@@ -2705,7 +2707,11 @@ def _read_db(
             )
             owner = owners.get((*key, item_owner.WAIT_SUBJECT)) if wait is not None else None
             issue = ref["source"].removeprefix("#") if ref.get("source") else str(row["ticket_id"])
-            labels[(f"{row['repo']}#{issue}" if row["tracker"] == "github" else str(row["ticket_id"])).casefold()] = key
+            if row["tracker"] == "github":
+                for number in {issue, ref.get("pr") or issue}:
+                    labels[f"{row['repo']}#{number}".casefold()] = key
+            else:
+                labels[str(row["ticket_id"]).casefold()] = key
             tickets.append(
                 {
                     **ref,

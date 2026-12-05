@@ -33,8 +33,8 @@ _BACKOFF = "INSERT OR REPLACE INTO ci_pool_backoff VALUES (?, ?, ?)"
 _UPSERT = f"""
     INSERT INTO ci_jobs (
         repo, ticket_id, head, workflow, check_name, pr, run_id, job_id, log_url,
-        status, conclusion, started_at, completed_at, seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        status, conclusion, started_at, completed_at, seen_at, first_seen_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (repo, ticket_id, head, workflow, check_name) DO UPDATE SET
         pr = excluded.pr,
         run_id = excluded.run_id,
@@ -52,7 +52,10 @@ _UPSERT = f"""
         created_at = CASE WHEN {_SAME_JOB} THEN ci_jobs.created_at END,
         runner_name = CASE WHEN {_SAME_JOB} THEN ci_jobs.runner_name END,
         runner_kind = CASE WHEN {_SAME_JOB} THEN ci_jobs.runner_kind END,
-        failing_tests = CASE WHEN {_SAME_JOB} THEN ci_jobs.failing_tests END
+        failing_tests = CASE WHEN {_SAME_JOB} THEN ci_jobs.failing_tests END,
+        first_seen_at = CASE WHEN {_SAME_JOB}
+            THEN COALESCE(ci_jobs.first_seen_at, ci_jobs.seen_at)
+            ELSE excluded.first_seen_at END
 """
 _UPSERT_HISTORY = """
     INSERT INTO ci_job_history (
@@ -114,6 +117,7 @@ def _rows(ticket: TrackedTicket, now: float) -> list[tuple[object, ...]]:
             check.conclusion,
             check.started_at,
             _completed_at(check, now),
+            now,
             now,
         )
         for check in _checks(ticket)

@@ -573,10 +573,12 @@ class StateSchema:
                     runner_kind TEXT,
                     failing_tests TEXT,
                     seen_at REAL NOT NULL,
+                    first_seen_at REAL,
                     PRIMARY KEY (repo, ticket_id, head, workflow, check_name)
                 )
                 """
             )
+            _add_missing_columns(connection, "ci_jobs", {"first_seen_at": "REAL"})
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_job_history (

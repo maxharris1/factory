@@ -288,6 +288,20 @@ def test_a_queued_check_spends_no_runner_read(tmp_path: Path) -> None:
     assert board.github.spent() == 0
 
 
+def test_a_check_keeps_its_first_seen_time_until_a_rerun_replaces_it(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+
+    board.cycle(pr("1", HEAD, check("pytest", "queued", job="1")))
+    board.now[0] = 1100.0
+    board.cycle(pr("1", HEAD, check("pytest", "in_progress", job="1")))
+    assert (board.row("1", "pytest")["first_seen_at"], board.row("1", "pytest")["seen_at"]) == (1000.0, 1100.0)
+
+    board.now[0] = 1200.0
+    board.cycle(pr("1", HEAD, check("pytest", "queued", job="2")))
+    assert board.row("1", "pytest")["first_seen_at"] == 1200.0
+
+
 def test_a_job_that_ran_without_a_runner_is_read_once(tmp_path: Path) -> None:
     board = Board(tmp_path)
     board.track("1")
