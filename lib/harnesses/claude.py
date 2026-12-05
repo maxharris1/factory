@@ -87,7 +87,7 @@ class ClaudeDriver:
         return usage_readings.parse_rate_limit_event(payload, now)
 
     def handoff_marker(self, event: Mapping[str, Any]) -> str | None:
-        if event.get("type") != "result":
+        if event.get("type") != "result" or event.get("terminal_reason") == "aborted_streaming":
             return None
         text = event.get("result")
         return text if isinstance(text, str) else None
