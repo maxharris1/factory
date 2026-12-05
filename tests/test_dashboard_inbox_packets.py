@@ -725,6 +725,29 @@ def test_hold_qa_is_the_held_heads_run_not_a_newer_heads(tmp_path: Path) -> None
     assert found["substance"]["qa"] == {"result": "PASS", "passed": 1, "total": 2}
 
 
+def test_hold_qa_is_the_current_attempt_while_a_rerun_is_queued(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _visual_qa_review(connection)
+        connection.execute("UPDATE qa_runs SET state = 'cancelled', reason = 'rerun-qa' WHERE run_id = ?", (QA_RUN,))
+        _run(connection, "fedcba9876543210" * 2, WAITING, repo=REPO, state="queued")
+
+    found = packet(*substance_db(tmp_path, seed))
+    assert found["substance"]["qa"] == {"result": None, "passed": None, "total": None}
+    assert found["substance"]["media_count"] == 2
+
+
+def test_hold_qa_of_a_carried_run_counts_its_source_runs_scenarios(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, WAITING, state="awaiting-ok")
+        _ship_hold(connection, HOLD_REASONS)
+        _run(connection, QA_RUN, WAITING, repo=REPO, head="h1", result="PASS", finished_at=NOW - 400)
+        _lane(connection, QA_RUN, 0, ["qa-1", "qa-2"], results={"qa-1": "verified", "qa-2": "failed"})
+        _run(connection, "fedcba9876543210" * 2, WAITING, repo=REPO, scope="none", result="PASS",
+             reason=f"carried:{QA_RUN}", finished_at=NOW - 100)
+
+    assert packet(*substance_db(tmp_path, seed))["substance"]["qa"] == {"result": "PASS", "passed": 1, "total": 2}
+
+
 def test_hold_qa_reads_a_qa_runs_table_without_evidence_columns(tmp_path: Path) -> None:
     def seed(connection: sqlite3.Connection) -> None:
         _awaiting_ok(connection)

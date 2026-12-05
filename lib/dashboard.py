@@ -255,8 +255,9 @@ and blocked. stop is the Stop kind, options its STOP_OPTIONS names, and
 context the question of the clarify job that event woke. engine_outcome is
 the engine decision on that event, null without one. hold_reasons and
 approver come from the ship hold, empty and null without one. qa is the
-primary run at the held head, null without a hold or a run. media_count
-counts the ticket's visual QA media.
+newest primary run at the held head, null without a hold or a run, with a
+null result while that run is not reported. media_count counts the
+ticket's visual QA media, which keep the previous run's while a rerun waits.
 """
 
 from __future__ import annotations
@@ -2199,11 +2200,20 @@ def _ship_holds(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[
     )
     holds = []
     for row in connection.execute(f"SELECT repo, ticket_id, {columns} FROM ship_holds"):
-        run = (
-            _held_qa_run(connection, (str(row["repo"]).casefold(), str(row["ticket_id"])), str(row["head"]), qa_columns)
-            if qa_columns and row["head"] is not None else None
-        )
-        holds.append((row, None if run is None else _held_qa(connection, tables, run)))
+        key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
+        current = connection.execute(
+            "SELECT state FROM qa_runs WHERE lower(repo) = ? AND ticket_id = ? AND head = ? AND arm = 'primary' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (*key, row["head"]),
+        ).fetchone() if qa_columns and row["head"] is not None else None
+        if current is None:
+            qa = None
+        elif current["state"] != "reported":
+            qa = {"result": None, "passed": None, "total": None}
+        else:
+            run = _held_qa_run(connection, key, str(row["head"]), qa_columns)
+            qa = None if run is None else _held_qa(connection, tables, run)
+        holds.append((row, qa))
     return holds
 
 
