@@ -4250,6 +4250,120 @@ def test_build_add_keeps_its_share_when_its_donor_leaves(tmp_path, saved):
     assert _apply(db, later_yml, post["body"]).result == "applied"
 
 
+ADD_REFUSAL_SHARES = {
+    "claude": {"difficulty": "hard", "build": 50},
+    "codex": {"difficulty": "any", "review": 100},
+    "cursor": {"difficulty": "any", "build": 25},
+    "gemini": {"difficulty": "easy", "build": 25},
+}
+REFUSED_AGAIN = {"status": 409, "body": {"error": "changed"}}
+RESET_QUEUED = {"status": 202, "body": {"id": "reset-request"}}
+
+
+def _refused_then_defaults(db, log, yml, snapshot, refusal, *, expect):
+    refused = live_editor._with_results(snapshot, live_editor._result_row(
+        "mix-request", result="refused", new=None, error=refusal.error))
+    assert live_editor._reset(db, yml, "reset-request", expect=expect).result == "applied"
+    defaults = live_editor._snapshot(db, log, yml)
+    defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
+    return refused, live_editor._with_results(defaults, live_editor._result_row(
+        "reset-request", op="reset", previous=f"v{expect}", new="defaults"))
+
+
+@needs_node
+def test_build_add_cross_family_refusal_keeps_addition_then_discard_and_reset(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("codex", "build"),))
+    assert live_editor._save(db, yml, "req-1", ADD_REFUSAL_SHARES, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    build = _pool_of(snapshot, "build")
+    assert "codex" not in [c["harness"] for c in build]
+    value = copy.deepcopy(ADD_REFUSAL_SHARES)
+    value["codex"]["build"], value["claude"]["build"] = 5, 45
+    added = {"harness": "codex", "model": "gpt-6-luna", "effort": build[-1]["effort"]}
+    expected = {"target": "routing", "op": "save", "expect": 1, "value": value,
+                "pools": {"build": [*build, added]}}
+    refusal = _feed(db, yml, expected, "mix-request")
+    assert (refusal.result, refusal.error) == ("refused", "no-cross-family-reviewer")
+    refused, defaults = _refused_then_defaults(db, log, yml, snapshot, refusal, expect=1)
+    add = _add_btn("build", "codex")
+    model = _ordered_ctl("build", "codex", **{"data-field": "model"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["click", add], ["click", MORE_CODEX], SAVE_MIX, SETTLE,
+        ["poll", refused], READ_STATUS, ["grab", "routing"], ["read", model], ["read", live_editor.SAVE],
+        SAVE_MIX, SETTLE, ["click", live_editor.DISCARD], ["grab", "routing"], ["read", live_editor.SAVE],
+        ["click", add], ["click", live_editor.RESET], ["read", model],
+        ["click", live_editor.CONFIRM_RESET], SETTLE, ["read", model],
+        ["poll", defaults], READ_STATUS, ["grab", "routing"], ["read", add], ["read", live_editor.SAVE],
+    ], replies=[QUEUED_REPLY, REFUSED_AGAIN, RESET_QUEUED])
+    status, kept, kept_save, clean_save, resetting, confirmed, reset_status, reset_add, reset_save = (
+        live_editor._reads(out))
+    kept_html, discarded_html, reset_html = _grabs(out)
+    assert status["text"] == "refused: a builder would have no reviewer from another model family"
+    assert _row_of(kept_html, "codex")["value"] == "5%" and _row_of(kept_html, "claude")["value"] == "45%"
+    assert kept["value"] == "gpt-6-luna" and not kept["disabled"] and not kept_save["disabled"]
+    first, again, reset = [p["body"] for p in live_editor._posts(out)]
+    assert first == again == expected, "refusal keeps the addition and the expect"
+    assert "codex" not in [r["harness"] for r in _parse_routing_detail(discarded_html)["rows"]]
+    assert list(_add_group(discarded_html)["buttons"]) == ["codex"]
+    assert _row_of(discarded_html, "claude")["value"] == "50%" and clean_save["disabled"]
+    assert resetting["disabled"] and confirmed["disabled"], "addition stays locked while reset is pending"
+    assert reset == {"target": "routing", "op": "reset", "expect": 1}
+    assert reset_status["text"] == "applied: tracked defaults"
+    assert "codex" not in [r["harness"] for r in _parse_routing_detail(reset_html)["rows"]]
+    assert list(_add_group(reset_html)["buttons"]) == ["codex"]
+    assert not reset_add["disabled"] and reset_save["disabled"]
+
+
+@needs_node
+def test_plan_add_changed_refusal_keeps_addition_then_discard_and_reset(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    mix = {"pools": {"qa": REVIEW_ADD_QA}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
+    assert live_editor._save(db, yml, "req-1", mix, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    plan = _pool_of(snapshot, "plan")
+    assert [c["harness"] for c in plan] == ["claude", "codex", "gemini"]
+    added = {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": plan[-1]["effort"]}
+    expected = {"target": "routing", "op": "save", "expect": 1, "value": None,
+                "pools": {"qa": REVIEW_ADD_QA, "plan": [*plan, added]}, "name": "Monday mix"}
+    assert live_editor._save(db, yml, "req-2", {**mix, "name": "Tuesday mix"}, expect=1).result == "applied"
+    refusal = _feed(db, yml, expected, "mix-request")
+    assert (refusal.result, refusal.error) == ("refused", "changed")
+    later = live_editor._snapshot(db, log, yml)
+    assert later["routing_editor"]["version"] == 2 and _pool_of(later, "plan") == plan
+    refused, defaults = _refused_then_defaults(db, log, yml, later, refusal, expect=2)
+    add = _add_btn("plan", "cursor")
+    model = _ordered_ctl("plan", "cursor", **{"data-field": "model"})
+    effort = _ordered_ctl("plan", "cursor", **{"data-field": "effort"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("plan"), ["click", add], SAVE_MIX, SETTLE,
+        ["poll", refused], READ_STATUS, ["grab", "routing"], ["read", model], ["read", live_editor.SAVE],
+        SAVE_MIX, SETTLE, ["click", live_editor.DISCARD], ["grab", "routing"], ["read", live_editor.SAVE],
+        ["click", add], ["click", live_editor.RESET], ["read", model], ["read", effort],
+        ["click", live_editor.CONFIRM_RESET], SETTLE, ["read", model], ["read", effort],
+        ["poll", defaults], READ_STATUS, ["grab", "routing"], ["read", add], ["read", live_editor.SAVE],
+    ], replies=[QUEUED_REPLY, REFUSED_AGAIN, RESET_QUEUED])
+    (status, kept, kept_save, clean_save, resetting, resetting_effort, confirmed, confirmed_effort,
+     reset_status, reset_add, reset_save) = live_editor._reads(out)
+    kept_html, discarded_html, reset_html = _grabs(out)
+    assert status["text"] == "refused: another change was saved first"
+    assert _row_of(kept_html, "cursor")["value"] == "4th"
+    assert kept["value"] == "grok-4.7-xhigh" and not kept["disabled"] and not kept_save["disabled"]
+    first, again, reset = [p["body"] for p in live_editor._posts(out)]
+    assert first == again == expected, "refusal keeps the addition, the expect and the name"
+    assert [r["harness"] for r in _parse_routing_detail(discarded_html)["rows"]] == ["claude", "codex", "gemini"]
+    assert list(_add_group(discarded_html)["buttons"]) == ["cursor"] and clean_save["disabled"]
+    locked = (resetting, resetting_effort, confirmed, confirmed_effort)
+    assert all(read["disabled"] for read in locked), "addition stays locked while reset is pending"
+    assert reset == {"target": "routing", "op": "reset", "expect": 2}
+    assert reset_status["text"] == "applied: tracked defaults"
+    assert [r["harness"] for r in _parse_routing_detail(reset_html)["rows"]] == [
+        c["harness"] for c in _pool_of(defaults, "plan")] == ["claude", "codex", "gemini"]
+    assert list(_add_group(reset_html)["buttons"]) == ["cursor"]
+    assert not reset_add["disabled"] and reset_save["disabled"]
+
+
 @needs_node
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
