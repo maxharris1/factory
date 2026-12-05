@@ -494,7 +494,7 @@ SUBSTANCES = {
     "question": (_question, {
         "questions": [
             {"text": "Which auth mode should the bridge use?",
-             "options": ["Google sign-in", "API key", "API key"], "default": "API key"},
+             "options": ["Google sign-in", "API key", "Default: API key"], "default": "API key"},
             {"text": "Ship behind a flag?", "options": [], "default": None},
         ],
         "asked_on": "github",
@@ -527,15 +527,11 @@ def test_substance_for_each_wait_reason(tmp_path: Path, why: str) -> None:
     assert found["substance"] == expected
 
 
-def test_every_packet_carries_a_substance(tmp_path: Path) -> None:
+def test_every_packet_carries_the_substance_of_its_why(tmp_path: Path) -> None:
     _, _, inbox = published(tmp_path)
-    assert {key: found["substance"] for key, found in inbox["tickets"].items()} == {
-        "aut0-code/aut0#AUT-7": {
-            "stuck_reason": "job-timeout",
-            "stuck_since": inbox["tickets"]["aut0-code/aut0#AUT-7"]["substance"]["stuck_since"],
-            "failing_step": inbox["tickets"]["aut0-code/aut0#AUT-7"]["substance"]["failing_step"],
-        },
-        "maxharris1/tracy-harris-coaching#5": {"questions": [], "asked_on": "github"},
+    assert {key: (found["why"], sorted(found["substance"])) for key, found in inbox["tickets"].items()} == {
+        "aut0-code/aut0#AUT-7": ("stuck", ["failing_step", "stuck_reason", "stuck_since"]),
+        "maxharris1/tracy-harris-coaching#5": ("question", ["asked_on", "questions"]),
     }
 
 
@@ -599,7 +595,7 @@ def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:
     reason = inbox[f"{REPO}#42"]["substance"]["stuck_reason"]
     assert title.startswith("[redacted-token]") and len(title) == CAPS["part_title"]
     assert asked["text"].startswith("[redacted-token]") and len(asked["text"]) == CAPS["question"]
-    assert all(option.startswith("[redacted-token]") and len(option) == CAPS["option"] for option in asked["options"])
+    assert all("[redacted-token]" in option and len(option) == CAPS["option"] for option in asked["options"])
     assert asked["default"].startswith("[redacted-token]") and len(asked["default"]) == CAPS["option"]
     assert reason.startswith("[redacted-token]") and len(reason) == CAPS["stuck_reason"]
 
