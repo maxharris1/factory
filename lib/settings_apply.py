@@ -1331,7 +1331,15 @@ class Applier:
                 account_doctor.ensure_table(connection)
                 previous = _signin(connection, request)
                 error = prepare_pair(self.transport, self.machines, config, device, harness, request.account)
-                account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+                account_doctor.run(
+                    connection,
+                    config,
+                    self.transport,
+                    self.clock(),
+                    self.repo,
+                    devices=(device.name,),
+                    harnesses=(harness,),
+                )
                 new = _signin(connection, request)
         except sqlite3.Error as exc:
             error = "; ".join(filter(None, (error, f"doctor: {type(exc).__name__}")))
@@ -1367,8 +1375,16 @@ class Applier:
                 try:
                     error = blocked or self._logout(
                         device, harness, config.account_home(device.name, harness, request.account))
-                    rows = account_doctor.run(connection, config, self.transport, self.clock(), self.repo,
-                                              deliberate=(request.account, device.name))
+                    rows = account_doctor.run(
+                        connection,
+                        config,
+                        self.transport,
+                        self.clock(),
+                        self.repo,
+                        deliberate=(request.account, device.name),
+                        devices=(device.name,),
+                        harnesses=(harness,),
+                    )
                     new = _signin(connection, request)
                 finally:
                     account_doctor.release_pair(connection, request.account, device.name, request.id)
@@ -1426,8 +1442,14 @@ class Applier:
                         else:
                             error = None if exchanged.code == 0 else f"reset exited {exchanged.code}"
                     account_doctor.run(
-                        connection, config, self.transport, self.clock(), self.repo,
+                        connection,
+                        config,
+                        self.transport,
+                        self.clock(),
+                        self.repo,
                         deliberate=(request.account, device.name),
+                        devices=(device.name,),
+                        harnesses=(harness,),
                     )
                     new = _signin(connection, request)
                     account_diagnostics.record(
@@ -1464,7 +1486,15 @@ class Applier:
                     )
                     if not ver_ex.timed_out and ver_ex.code == 0:
                         version = ver_ex.stdout.decode("utf-8", errors="replace").strip().splitlines()[0] if ver_ex.stdout.strip() else ""
-                rows = account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+                rows = account_doctor.run(
+                    connection,
+                    config,
+                    self.transport,
+                    self.clock(),
+                    self.repo,
+                    devices=(device.name,),
+                    harnesses=(harness,),
+                )
                 new = _signin(connection, request)
                 row = next((r for r in rows if (r.account, r.device) == (request.account, device.name)), None)
                 account_diagnostics.record(
@@ -1514,7 +1544,15 @@ class Applier:
                             code = self.run([str(installer), "once"], env=dict(self.environ))
                             if code != 0:
                                 error = f"app-token refresh exited {code}"
-                account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+                account_doctor.run(
+                    connection,
+                    config,
+                    self.transport,
+                    self.clock(),
+                    self.repo,
+                    devices=(device.name,),
+                    harnesses=(harness,),
+                )
                 new = _signin(connection, request)
                 account_diagnostics.record(
                     connection, account=request.account, device=device.name,
