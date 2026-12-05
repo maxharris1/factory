@@ -132,10 +132,17 @@ def extract_open_questions(raw_body: str, *, limit: int = 8) -> list[dict[str, o
     if product:
         chosen = product[:limit]
     else:
-        top_bullets = [offer for offer in offers if offer.depth == 0 and offer.tag is None]
-        prose = [offer for offer in offers if offer.depth < 0]
+        owners = [
+            index for index, offer in enumerate(offers) if offer.depth < 0 and "?" in offer.text and offer.options
+        ]
+        owned = {index + 1 + step for index in owners for step in range(len(offers[index].options))}
+        loose = [(index, offer) for index, offer in enumerate(offers) if index not in owned]
+        top_bullets = [offer for _, offer in loose if offer.depth == 0 and offer.tag is None]
+        prose = [offer for _, offer in loose if offer.depth < 0]
         if top_bullets and any("?" in offer.text or offer.options for offer in top_bullets):
-            chosen = top_bullets[:limit]
+            chosen = [offer for index, offer in loose if index in owners or offer in top_bullets][:limit]
+        elif owners:
+            chosen = [offers[index] for index in owners][:limit]
         elif prose:
             opts = tuple(offer.text for offer in top_bullets)
             chosen = [_Offer(prose[0].text, False, -1, prose[0].options or opts, default=prose[0].default)]
