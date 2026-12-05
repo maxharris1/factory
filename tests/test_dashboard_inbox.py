@@ -497,6 +497,20 @@ def test_a_row_with_no_comment_reads_its_detail_and_links_the_ticket(tmp_path: P
 
 
 @needs_node
+def test_a_linear_question_reads_no_ask_from_github(tmp_path: Path, seeded: dict) -> None:
+    linear_id = "3f1c2a9e-8b7d-4c6e-9a51-0d2e4f6b8c13"
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", comment_id=linear_id,
+                                      detail="the detail", actions=("answer", "close")))
+    linear_ask = f"/api/ask?repo=acme%2Fapp&id={linear_id}"
+    out = _card(tmp_path, snapshot, SESSION | {linear_ask: {"status": 400, "body": {"error": "bad-id"}}})
+    card = out["text"]["in-card"]
+    assert "the detail" in card
+    assert not any(call.startswith("/api/ask") for call in out["api"])
+    for failure in ("Reading the ask", "did not return", "did not answer", "cannot read"):
+        assert failure not in card, failure
+
+
+@needs_node
 @pytest.mark.parametrize(("status", "body", "sentence"), [
     (404, {"error": "not-in-snapshot"}, "The snapshot no longer names this comment; the next poll will catch up."),
     (429, {"error": "rate-limited", "retry_after": 12}, "GitHub is rate-limiting reads; retry in 12 s."),

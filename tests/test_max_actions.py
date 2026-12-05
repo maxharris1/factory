@@ -17,7 +17,10 @@ from lib.device_pool import DevicePool
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.dispatcher import Dispatcher
 from lib.handoff import parse_comment
-from lib.max_actions import ACTIONS, Wait, applicable, may_hand_off, wait_facts, wait_of
+from lib.dashboard_pages.common import github_comment_href
+from lib.max_actions import (
+    ACTIONS, Wait, applicable, may_hand_off, public_comment_id, ticket_wait, wait_facts, wait_of,
+)
 from lib.orch_yml import Approvals
 from lib.queue import SLOTS_TABLE, STOPPED_BY_APPROVER, JobRequest, SQLiteJobQueue
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
@@ -841,3 +844,208 @@ def test_stale_hand_off_from_snapshot_refused_while_cancelled_slot_held_then_suc
 
     assert handled_outcome(queue, "hand-off-free") == "handed-off"
     assert workflow_state(queue) == "handed-off"
+
+
+UUID = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f"
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("9006", "9006"), ("9" * 20, "9" * 20), (UUID, UUID),
+    ("revise-1", None), ("9" * 21, None), ("", None), ("-1", None), (UUID.upper(), None),
+    (UUID.replace("-", ""), None), (f"{{{UUID}}}", None), (f" {UUID}", None), (f"{UUID} ", None),
+    (f"{UUID}\n", None), (9006, None), (None, None),
+])
+def test_public_comment_id_keeps_github_ids_and_linear_uuids(value: object, expected: str | None) -> None:
+    assert public_comment_id(value) == expected
+
+
+def test_a_linear_comment_uuid_gets_no_github_link() -> None:
+    row = {"repo": "owner/repo", "ticket_id": "12", "source": "#12"}
+    assert github_comment_href(row, "9006") is not None
+    assert github_comment_href(row, UUID) is None
+
+
+def _seed_waits(connection) -> None:
+    repo = "owner/repo"
+    add_ticket(connection, repo, "1", state="waiting-max")
+    add_ticket(connection, repo, "ENG-2", tracker="linear", state="waiting-max")
+    add_ticket(connection, repo, "3", state="waiting-max")
+    add_ticket(connection, repo, "4", state="waiting-max", paused_action="plan")
+    add_ticket(connection, repo, "5", state="capped")
+    add_ticket(connection, repo, "6", state="awaiting-ok")
+    add_ticket(connection, repo, "7", state="building", stuck=1, stuck_reason="build failed")
+    add_ticket(connection, repo, "8", state="waiting-max", paused_action="fix")
+    add_ticket(connection, repo, "9", state="building")
+    connection.executemany(
+        "UPDATE ticket_state SET paused_question_id = ? WHERE repo = ? AND ticket_id = ?",
+        [("9006", repo, "1"), (UUID, repo, "ENG-2"), ("revise-1", repo, "3"),
+         ("plan-4", repo, "4"), ("revise-8", repo, "8")],
+    )
+    connection.execute(
+        "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, '4', 'plan-4', 'waiting-max-size')",
+        (repo,),
+    )
+    connection.executemany(
+        "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+        [(repo, "5", "7005", "capped-review"), (repo, "8", "revise-8", "waiting-max-repeat")],
+    )
+    connection.execute(
+        "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+        "VALUES (?, '6', ?, 'maxharris1', 'label', '7006', ?)",
+        (repo, HEAD, NOW - 60),
+    )
+    add_job(connection, "run-8", repo=repo, ticket_id="8", state="running")
+
+
+def test_ticket_wait_matches_the_snapshot_row(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        _seed_waits(connection)
+        connection.commit()
+
+    rows = {row["ticket_id"]: row for row in collect_snapshot(db, log, now=NOW)["tickets"]}
+    with queue.connect() as connection:
+        derived = {ticket_id: ticket_wait(connection, "owner/repo", ticket_id) for ticket_id in rows}
+
+    assert sorted(rows) == ["1", "3", "4", "5", "6", "7", "8", "9", "ENG-2"]
+    for ticket_id, row in rows.items():
+        tw = derived[ticket_id]
+        assert tw is not None
+        assert (tw.state, tw.wait.as_dict() if tw.wait else None, tw.actions) == (
+            row["state"], row["wait"], row["actions"],
+        ), ticket_id
+    assert rows["ENG-2"]["wait"] == {"why": "question", "comment_id": UUID, "detail": None}
+    assert rows["1"]["wait"]["comment_id"] == "9006"
+    assert rows["3"]["wait"] == {"why": "question", "comment_id": None, "detail": None}
+    assert rows["4"]["wait"]["why"] == "plan-size"
+    assert rows["5"]["wait"] == {"why": "capped", "comment_id": "7005", "detail": None}
+    assert rows["6"]["wait"] == {"why": "awaiting-ok", "comment_id": "7006", "detail": None}
+    assert rows["7"]["wait"] == {"why": "stuck", "comment_id": None, "detail": "build failed"}
+    assert rows["8"]["wait"]["why"] == "repeat-stop"
+    assert "overrule" not in rows["8"]["actions"]
+    assert rows["9"]["wait"] is None and rows["9"]["actions"] == []
+
+
+def test_ticket_wait_reads_one_tracked_ticket(tmp_path: Path) -> None:
+    queue = make_db(tmp_path / "orch.db")
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "5", state="capped")
+        connection.execute(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) "
+            "VALUES ('owner/repo', '5', '7005', 'capped-review')"
+        )
+        connection.commit()
+
+        found = ticket_wait(connection, "OWNER/Repo", "5")
+        assert found is not None
+        assert found.state == "capped"
+        assert found.wait == Wait("capped", "7005")
+        assert "another-round" in found.actions
+        assert ticket_wait(connection, "owner/repo", "6") is None
+
+        connection.execute("DROP TABLE ticket_state")
+        assert ticket_wait(connection, "owner/repo", "5") is None
+
+
+def test_ticket_wait_details_a_long_stuck_reason_as_the_snapshot_does(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "95", state="stuck", stuck=1, stuck_reason="why\x07 " * 100)
+        add_ticket(connection, "owner/repo", "96", state="no-such-state")
+        connection.commit()
+
+    rows = {row["ticket_id"]: row for row in collect_snapshot(db, log, now=NOW)["tickets"]}
+    with queue.connect() as connection:
+        derived = {ticket_id: ticket_wait(connection, "owner/repo", ticket_id) for ticket_id in rows}
+
+    assert len(rows["95"]["wait"]["detail"]) == 200
+    for ticket_id, row in rows.items():
+        tw = derived[ticket_id]
+        assert tw is not None
+        assert (tw.state, tw.wait.as_dict() if tw.wait else None, tw.actions) == (
+            row["state"], row["wait"], row["actions"],
+        ), ticket_id
+
+
+def test_ticket_wait_reads_one_snapshot_across_a_concurrent_commit(tmp_path: Path) -> None:
+    from lib.dispatch.questions import _PAUSE_CLEARS
+    from lib.dispatch.transitions import write_workflow_state
+
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "3", state="waiting-max", paused_action="build")
+        connection.execute(
+            "UPDATE ticket_state SET paused_question_id = '9006' WHERE ticket_id = '3'"
+        )
+        connection.commit()
+        before = ticket_wait(connection, "owner/repo", "3")
+    assert before is not None and before.wait == Wait("question", "9006")
+
+    with queue.connect() as reader, queue.connect() as writer:
+        seen = []
+
+        def commit_between_reads(statement: str) -> None:
+            if "FROM sqlite_master" not in statement:
+                return
+            seen.append(statement)
+            if len(seen) == 2:
+                write_workflow_state(
+                    writer, "owner/repo", "3", "building",
+                    source="t5-answers", at=NOW, also=_PAUSE_CLEARS,
+                )
+                writer.commit()
+
+        reader.set_trace_callback(commit_between_reads)
+        found = ticket_wait(reader, "owner/repo", "3")
+        reader.set_trace_callback(None)
+        after = ticket_wait(reader, "owner/repo", "3")
+        assert not reader.in_transaction
+
+    assert len(seen) >= 2
+    assert found == before
+    assert after is not None and (after.state, after.wait, after.actions) == ("building", None, [])
+
+
+@pytest.mark.parametrize("mode", [{}, {"autocommit": True}], ids=["legacy", "autocommit"])
+def test_ticket_wait_ends_its_read_so_the_next_call_sees_a_later_commit(
+    tmp_path: Path, mode: dict[str, bool],
+) -> None:
+    import sqlite3
+
+    from lib.dispatch.questions import _PAUSE_CLEARS
+    from lib.dispatch.transitions import write_workflow_state
+
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "1", state="waiting-max", paused_action="build")
+        connection.commit()
+
+    reader = sqlite3.connect(db, **mode)
+    try:
+        first = ticket_wait(reader, "owner/repo", "1")
+        assert first is not None and first.state == "waiting-max"
+        assert not reader.in_transaction
+        with queue.connect() as writer:
+            write_workflow_state(
+                writer, "owner/repo", "1", "building",
+                source="t5-answers", at=NOW, also=_PAUSE_CLEARS,
+            )
+            writer.commit()
+        second = ticket_wait(reader, "owner/repo", "1")
+    finally:
+        reader.close()
+
+    row = collect_snapshot(db, log, now=NOW)["tickets"][0]
+    assert second is not None
+    assert (second.state, second.wait, second.actions) == (row["state"], None, row["actions"])
+    assert row["state"] == "building"

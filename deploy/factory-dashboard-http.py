@@ -148,14 +148,15 @@ neither it nor its directory group- or world-writable), opened once at
 startup. POST /api/act, from the signed-in approver, checks the ticket row
 in the served status.json still has the state and wait reason the page
 showed and still lists the action, builds the comment on the server, and
-posts it as Max on the row's PR, else its issue. A merge OK re-reads the PR
-head first and posts nothing if it moved. Every request that reaches the
-route with a valid session and CSRF, posted or refused, appends one audit
-line (time, login, ticket, action, expected state, head, result, url; never
-the words, token, cookie or CSRF). A request refused before that (no
-session, bad CSRF, wrong content type or origin) writes none. Setting the
-audit file without actions is a configuration error, and without it
-/api/act is 404.
+posts it as Max on the row's PR, else its issue. An expect_comment_id is a
+GitHub comment id or a Linear comment UUID, and GitHub comment links stay
+numeric-only. A merge OK re-reads the PR head first and posts nothing if it
+moved. Every request that reaches the route with a valid session and CSRF,
+posted or refused, appends one audit line (time, login, ticket, action,
+expected state, head, result, url; never the words, token, cookie or CSRF).
+A request refused before that (no session, bad CSRF, wrong content type or
+origin) writes none. Setting the audit file without actions is a
+configuration error, and without it /api/act is 404.
 
 POST /api/label {op: "ready" | "urgent" | "hold" | "release", ref: "<owner/repo>#<n>"},
 on with /api/act, changes one GitHub label as the approver. `ready` adds a
@@ -2343,6 +2344,7 @@ def applied_ids(status: dict) -> set[str]:
 EASTERN = ZoneInfo("America/New_York")
 MAX_WORDS = MAX_COMMENT // 2
 COMMENT_ID = re.compile(r"[0-9]{1,20}")
+WAIT_COMMENT_ID = re.compile(r"[0-9]{1,20}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ISSUE_NUMBER = re.compile(r"[1-9][0-9]{0,9}")
 AUDIT_FIELDS = ("repo", "ticket_id", "action", "expect_state", "head")
 GO_HEADER = "<!-- orch:v1 kind=go from=approver role=approver state=building -->"
@@ -2373,7 +2375,7 @@ class ActFacts(NamedTuple):
     ticket_id: str
     number: int
     head: str | None
-    plan_comment_id: str | None
+    comment_id: str | None
     words: str
     why: str | None = None
 
@@ -2382,20 +2384,23 @@ def _option_body(header: str, option: str) -> Callable[[ActFacts], str]:
     return lambda facts: f"{header}\n\n**Option**\n{option}\n\n{facts.words}"
 
 
+def _github_comment_url(facts: ActFacts) -> str | None:
+    if facts.comment_id is None or COMMENT_ID.fullmatch(facts.comment_id) is None:
+        return None
+    return f"{GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.comment_id}"
+
+
 def _change_criterion_body(facts: ActFacts) -> str:
     return (
         f"{ANSWERS_HEADER}\n\n**Option**\nChange the criterion\n\n"
-        f"**Stop**\n{GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.plan_comment_id}\n\n"
+        f"**Stop**\n{_github_comment_url(facts) or facts.comment_id}\n\n"
         f"{facts.words}"
     )
 
 
 def _split_body(facts: ActFacts) -> str:
-    link = (
-        f": {GITHUB_WEB}/{facts.repo}/issues/{facts.number}#issuecomment-{facts.plan_comment_id}"
-        if facts.plan_comment_id
-        else "."
-    )
+    url = _github_comment_url(facts)
+    link = f": {url}" if url else "."
     return f"{CLOSE_HEADER}\n\nSplit per the plan's Proposed split{link}\n\n{facts.words}"
 
 
@@ -3811,9 +3816,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(409, "changed")
         if "expect_comment_id" in payload or spec.stop_bound:
             expected_cid = payload.get("expect_comment_id")
-            if expected_cid is not None and not isinstance(expected_cid, str):
+            if expected_cid is None and spec.stop_bound:
                 raise ApiError(400, "bad-comment-id")
-            if spec.stop_bound and not (isinstance(expected_cid, str) and COMMENT_ID.fullmatch(expected_cid)):
+            if expected_cid is not None and not (
+                isinstance(expected_cid, str) and WAIT_COMMENT_ID.fullmatch(expected_cid)
+            ):
                 raise ApiError(400, "bad-comment-id")
             if wait.get("comment_id") != expected_cid:
                 raise ApiError(409, "already-answered")
@@ -3827,10 +3834,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             current = actions.head(session, target)
             if current != head:
                 raise ApiError(409, "head-changed", head=current)
-        plan = wait.get("comment_id")
+        cid = wait.get("comment_id")
         facts = ActFacts(
             target.repo, row["ticket_id"], target.number, head,
-            plan if isinstance(plan, str) and COMMENT_ID.fullmatch(plan) else None,
+            cid if isinstance(cid, str) and WAIT_COMMENT_ID.fullmatch(cid) else None,
             words_block(words, clock()),
             why if isinstance(why := wait.get("why"), str) else None,
         )
