@@ -121,16 +121,21 @@ def test_failed_harness_releases_wake_for_retry(tmp_path):
 
 def test_harness_finish_records_spend_once(tmp_path):
     db, job = paid_wake(tmp_path)
-    config, _ = harness_config(tmp_path, finish=True)
+    config, record = harness_config(tmp_path, finish=True)
     code, stderr = run_unit(db, config)
     assert code == 0, stderr
     row = inbox_row(db)
     assert (row["pull_state"], row["result"]) == ("done", "harness done")
+    run_id = json.loads(record.read_text(encoding="utf-8"))["wake"]["run_id"]
     with sqlite3.connect(db) as c:
         spend = c.execute(
-            "select bot, harness, cost_usd from job_telemetry where job_id = ?", (job.id,)
+            "select bot, harness, cost_usd from job_telemetry where parent_job_id = ?", (job.id,)
         ).fetchall()
+        attempt = c.execute("select job_id from job_telemetry where parent_job_id = ?", (job.id,)).fetchall()
+        worker = c.execute("select * from job_telemetry where job_id = ?", (job.id,)).fetchall()
     assert spend == [("orchestrator", "codex", 1.5)]
+    assert attempt == [(run_id,)]
+    assert worker == []
 
 
 def test_runner_renews_lease_while_harness_runs(tmp_path):

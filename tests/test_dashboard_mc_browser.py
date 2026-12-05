@@ -1707,6 +1707,63 @@ def test_inbox_bulk_ended_offers_sign_in_at_390(tmp_path: Path) -> None:
     assert min(height for _, height in code["taps"]) >= 44, code["taps"]
 
 
+PASSED_CARD = r"""
+(() => {
+  const rect = n => { const r = n.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+  const card = document.getElementById('in-card');
+  const text = card.querySelector('textarea');
+  return {
+    home: !!card.closest('#in-driver .in-dr-split'),
+    card: card.checkVisibility() ? rect(card) : null,
+    passed: rect(document.querySelector('#in-driver .in-passed')),
+    tiles: [...card.querySelectorAll('button.in-opt')].filter(n => n.checkVisibility()).map(n => n.dataset.act),
+    focused: !!text && document.activeElement === text,
+    words: text ? text.value : null,
+  };
+})()
+"""
+PASSED_ROW = "document.querySelector('#in-driver li[data-key=\"acme/app#105\"]')"
+CLOSE_TILE = "document.querySelector('#in-card button.in-opt[data-act=\"close\"]')"
+
+
+def _passed_row(snapshot: dict) -> dict:
+    template = snapshot["tickets"][0]
+    snapshot["tickets"] = snapshot["tickets"] + [dict(
+        template, repo="acme/app", ticket_id="105", state="stuck", title="ticket 105", state_age_seconds=3000,
+        wait={"why": "stuck", "comment_id": None, "detail": None}, actions=["retry", "close"],
+        owner={"who": "driver", "note": "hold the merge"})]
+    return snapshot
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_a_passed_row_keeps_its_card_and_draft_on_the_driver_tab_across_a_poll(tmp_path: Path, width: int) -> None:
+    with _chrome(tmp_path, width=width, snapshot=_passed_row(_snapshot(tmp_path)),
+                 overlay=json.loads(DRIVER_PACK.read_text()), handler=_bulk_site(201)) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        _open_driver(chrome)
+        chrome.run(f"{PASSED_ROW}.click(); true")
+        chrome.wait_for(f"!!{CLOSE_TILE}", "the passed row's options drew once signed in")
+        chrome.run(f"{CLOSE_TILE}.click(); true")
+        chrome.wait_for("!!document.querySelector('#in-card textarea')", "the close form opened")
+        chrome.run("const t = document.querySelector('#in-card textarea'); t.focus(); t.value = 'Not needed.';"
+                   "t.dispatchEvent(new Event('input')); window.__row = " + PASSED_ROW + "; true")
+        before = chrome.run(PASSED_CARD)
+        site.next_snapshot()
+        chrome.wait_for(f"!!window.__row && !!{PASSED_ROW} && {PASSED_ROW} !== window.__row",
+                        "the driver tab re-rendered by a poll")
+        after = chrome.run(PASSED_CARD)
+        scroll = chrome.run(SCROLL)
+    assert scroll == {"page": 0, "wider": []}
+    for page in (before, after):
+        assert page["home"] and page["card"], page
+        assert page["tiles"] == ["retry", "close"]
+        assert page["focused"] and page["words"] == "Not needed."
+    if width == 390:
+        assert after["card"][3] <= after["passed"][1], (after["card"], after["passed"])
+    else:
+        assert after["card"][0] >= after["passed"][2], (after["card"], after["passed"])
+
+
 def _accounts_handler(*, signed_in: bool = True, policy: str | None = None,
                       post_status: int = 202, post_body: dict | None = None,
                       posted: list[dict] | None = None):
@@ -2237,6 +2294,11 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
         edit_build()
         edit_review()
+        chrome.run("document.querySelector('#routing button[data-role=review][data-add=cursor]').click(); true")
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "0%"
+        assert chrome.run("document.activeElement.getAttribute('aria-label')") == "cursor review model"
+        _select_role(chrome, "build")
+        assert chrome.run("!document.querySelector('#routing [data-ctl=add]')")
         _select_role(chrome, "plan")
         edit_plan()
         chrome.run(f"document.querySelector('{add_cursor}').click(); true")
@@ -2317,12 +2379,13 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert posted == [
         {"target": "routing", "op": "save", "expect": 7, "name": "browser-mix",
-         "pools": {"build": build_pool, "plan": plan_pool, "qa": qa_pool, "review": review_pool},
+         "pools": {"build": build_pool, "plan": plan_pool, "qa": qa_pool,
+                   "review": [*review_pool, {"harness": "cursor", "model": "cur-perf", "effort": "medium"}]},
          "value": {
              "claude": {"difficulty": "hard", "build": 55, "review": 70},
              "gemini": {"difficulty": "easy", "build": 40},
              "codex": {"difficulty": "any", "build": 5, "review": 30},
-             "cursor": {"difficulty": "any"},
+             "cursor": {"difficulty": "any", "review": 0},
          }},
         {"target": "routing", "op": "reset", "expect": 8},
     ], posted

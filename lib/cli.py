@@ -799,7 +799,8 @@ orchestrator (ack | heartbeat | finish) <job-id> --token TOKEN [--db PATH] ...
   pull orchestrator wake. finish accepts optional telemetry flags (--harness,
   --repo, --tokens-in, --tokens-cached, --tokens-out, --cost-usd,
   --elapsed-seconds, --turns, --exit-code) to record orchestrator spend in
-  job_telemetry (bot='orchestrator').
+  job_telemetry (bot='orchestrator') as one attempt row per claim, keyed by
+  the claim's run id with parent_job_id set to the wake job.
 """
 
 

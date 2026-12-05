@@ -2,7 +2,7 @@
 
 Each test serves a scratch directory on loopback through `make_server`
 (the tailnet-only bind is enforced by `load_config`, tested in
-tests/test_deploy.py) and checks that only the snapshot files (status.json, the pages and tickets.json)
+tests/test_deploy.py) and checks that only the snapshot files (status.json, the pages, tickets.json and inbox.json)
 are served, never anything outside the directory, never a listing.
 """
 
@@ -121,6 +121,18 @@ def test_serves_tickets_json_with_the_locked_down_headers(site: Path, get) -> No
     assert headers["cache-control"] == "no-store"
     assert headers["x-content-type-options"] == "nosniff"
     assert "default-src 'none'" in headers["content-security-policy"]
+
+
+def test_serves_inbox_json_with_the_locked_down_headers(site: Path, get) -> None:
+    assert get("/inbox.json")[0] == 404
+    inbox = '{"generated_at_epoch":1.0,"schema":1,"tickets":{}}\n'
+    (site / "inbox.json").write_text(inbox, encoding="utf-8")
+    status, headers, body = get("/inbox.json")
+    assert status == 200
+    assert body.decode() == inbox
+    assert headers["content-type"] == "application/json"
+    for name, value in server_module.SECURITY_HEADERS.items():
+        assert headers[name.lower()] == value, name
 
 
 def test_responses_carry_locked_down_headers(get) -> None:
@@ -4750,6 +4762,20 @@ def _session_set_cookies(client: Client, since: int) -> list[str]:
     ]
 
 
+def test_inbox_json_needs_a_session_when_reads_need_auth(
+    serve_actions, fake_github: FakeGitHub, actions_site: Path
+) -> None:
+    inbox = '{"generated_at_epoch":1.0,"schema":1,"tickets":{}}\n'
+    for name in ("inbox.json", "tickets.json"):
+        (actions_site / name).write_text(inbox, encoding="utf-8")
+    client = serve_actions(require_auth_reads=True)
+    for path in ("/inbox.json", "/tickets.json"):
+        status, body = client.raw("GET", path)
+        assert (status, json.loads(body)) == (401, {"error": "no-session"}), path
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert client.raw("GET", "/inbox.json") == (200, inbox.encode())
+
+
 @pytest.mark.parametrize("route", ["GET /", "HEAD /", "POST /api/head"])
 def test_every_session_lookup_slides_the_browser_cookie(
     serve_actions, fake_github: FakeGitHub, session_store: Path, advance_clock, route: str
@@ -5062,6 +5088,17 @@ def test_direct_mode_sees_a_new_commit_after_the_ttl(
             time.sleep(0.05)
 
 
+def test_direct_mode_serves_inbox_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    with _serving(site, _direct_env(site, where.db)) as port:
+        code, content_type, body = _direct_fetch(port, "/inbox.json")
+    assert (code, content_type) == (200, "application/json")
+    built_at = json.loads(body)["generated_at_epoch"]
+    snapshot = collect_snapshot(where.db, where.log, now=built_at)
+    assert body == dashboard.snapshot_text(snapshot, "inbox.json").encode()
+    assert json.loads(body)["tickets"]
+
+
 def test_direct_mode_answers_503_before_any_good_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5069,7 +5106,7 @@ def test_direct_mode_answers_503_before_any_good_build(
     broken = tmp_path / "broken.db"
     broken.write_bytes(b"not a database")
     with _serving(site, _direct_env(site, broken, DASHBOARD_DB_TTL_SECONDS="1")) as port:
-        for path in ("/status.json", "/tickets.json", "/evals.json", "/", "/ticket.html", "/app.js"):
+        for path in ("/status.json", "/tickets.json", "/inbox.json", "/evals.json", "/", "/ticket.html", "/app.js"):
             code, content_type, body = _direct_fetch(port, path)
             assert (code, content_type) == (503, "application/json"), path
             assert json.loads(body) == {"error": "snapshot-unavailable"}

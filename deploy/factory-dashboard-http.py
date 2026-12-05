@@ -20,8 +20,8 @@ empty. This server:
   /job.html, /health.html, /ticket.html, /settings.html), the new shell's
   pages (/floor.html, /inbox.html, /backlog.html, /tickets.html, /story.html,
   /report.html, /machine.html, /accounts.html), /tickets.json (the ticket
-  records) and /evals.json (the weekly eval bundle), the files `orch dashboard
-  push` writes. Every other path, including the weekly-*.json reports, dot-files
+  records), /inbox.json (the Inbox packets) and /evals.json (the weekly eval
+  bundle), the files `orch dashboard push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
   404, and no directory is ever listed;
 - also answers GET and HEAD for a QA run's evidence (qa/<run_id>/ under the
@@ -53,7 +53,7 @@ orch.db, a regular file. DASHBOARD_FACTORY_DIR, the absolute factory checkout
 holding lib/dashboard_direct.py, is then required, and DASHBOARD_DB_TTL_SECONDS
 (an integer from 1 to 60, default 3) is how long a build is served. Only then
 is that checkout put on sys.path and its lib imported (it needs PyYAML), and
-status.json, tickets.json, evals.json, the pages and the static assets are all
+status.json, tickets.json, inbox.json, evals.json, the pages and the static assets are all
 built in process from the database opened read-only instead of read from
 DASHBOARD_DIR, which then holds QA evidence only. DASHBOARD_QA_EVIDENCE_DIR,
 an absolute normalized path and only valid in direct mode, makes the server
@@ -274,13 +274,15 @@ ROUTES = {
     "/": "index.html",
     "/status.json": "status.json",
     "/tickets.json": "tickets.json",
+    "/inbox.json": "inbox.json",
     "/evals.json": "evals.json",
     **{f"/{name}": name for name in PAGES},
 }
-JSON_READS = ("/status.json", "/tickets.json", "/evals.json")
+JSON_READS = ("/status.json", "/tickets.json", "/inbox.json", "/evals.json")
 CONTENT_TYPES = {
     "status.json": "application/json",
     "tickets.json": "application/json",
+    "inbox.json": "application/json",
     "evals.json": "application/json",
     **{name: "text/html; charset=utf-8" for name in PAGES},
 }

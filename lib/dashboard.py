@@ -1,10 +1,10 @@
-"""Read-only, redacted dashboard snapshot (status.json, the pages and tickets.json).
+"""Read-only, redacted dashboard snapshot (status.json, the pages, tickets.json and inbox.json).
 
 `orch dashboard snapshot` opens the dispatcher database with a SQLite
 `mode=ro` URI and reads the tail of poller.log. It never writes either.
 It writes status.json, the self-contained pages (PAGES: index.html,
 job.html, activity.html, efficiency.html, evals.html, health.html, settings.html, ticket.html and the
-new shell's eight; see lib/dashboard_page.py) and tickets.json to an output directory, each
+new shell's eight; see lib/dashboard_page.py), tickets.json and inbox.json to an output directory, each
 atomically (temp file in the same directory, fsync, then rename), as one
 set: a failed rename puts back every file already renamed. Each page's inline script fetches status.json every 1 to 2
 seconds and updates in place. The Evals table is not in status.json; the
@@ -213,6 +213,14 @@ puts the ticket in its Stopped column; a stuck flag on a state that is not a
 stop reads as stopped in "stuck". A record is shaped so the ticket page's
 `_detail_model({"flow": record}, chart)` reads it as it reads a job row. A
 job whose ticket is not tracked has no record.
+
+Inbox packets: inbox.json holds one packet per status.json ticket
+row whose `wait` is set, keyed by that row's tickets.json key. They are
+built from the scrubbed rows and carried under INBOX, kept out of
+status.json and the pages, and written in tickets.json's format:
+
+    {schema: 1, generated_at_epoch, tickets: {<tickets.json key>: packet}}
+    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why}
 """
 
 from __future__ import annotations
@@ -319,8 +327,10 @@ from lib.worktrees import pid_alive
 
 SCHEMA = "factory-dashboard/v1"
 RECORDS = "ticket_records"
+INBOX = "inbox"
 EVALS = "evals"
 TICKETS_SCHEMA = 1
+INBOX_SCHEMA = 1
 LOG_TAIL_LINES = 50
 LOG_TAIL_BYTES = 256 * 1024
 RAW_LINE_LIMIT = 4096
@@ -1190,6 +1200,7 @@ def collect_snapshot(
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
     snapshot = cast(dict, _scrub(snapshot))
+    snapshot[INBOX] = inbox_packets(snapshot["tickets"])
     snapshot["machine_faults"] = []
     for fault in machine.needs_model(snapshot).faults:
         row = {"kind": fault.kind, "device": fault.device, "title": fault.title}
@@ -1810,6 +1821,23 @@ def _acting(row: dict) -> dict:
 
 def _same_ref(row: dict) -> dict:
     return {key: row[key] for key in ("repo", "ticket_id", "source", "pr") if key in row}
+
+
+def wait_key(state: str | None, wait: dict) -> str:
+    return "|".join(part or "" for part in (state, wait["why"], wait.get("comment_id"), wait.get("detail")))
+
+
+def inbox_packets(tickets: list[dict]) -> dict[str, dict]:
+    return {
+        row["record"]: {
+            "wait_key": wait_key(row["state"], row["wait"]),
+            **_same_ref(row),
+            "tracker": row["tracker"],
+            "why": row["wait"]["why"],
+        }
+        for row in tickets
+        if row["wait"]
+    }
 
 
 def _signin_pair(row: Mapping[str, object]) -> tuple[str, str] | None:
@@ -3326,9 +3354,10 @@ def write_snapshot(out_dir: Path, snapshot: dict) -> tuple[Path, Path]:
 
 def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
     """Write status.json, the static assets (STATIC_ASSETS), every page (PAGES),
-    tickets.json and evals.json from one snapshot, as a set.
+    tickets.json, inbox.json and evals.json from one snapshot, as a set.
 
-    The ticket records (RECORDS) go to tickets.json only and the weekly eval
+    The ticket records (RECORDS) go to tickets.json only, the Inbox packets
+    (INBOX) to inbox.json only, and the weekly eval
     bundle (EVALS, lib/dashboard_evals.py) to evals.json only, a "no dir"
     bundle when the snapshot has none, with the snapshot's generated_at_epoch
     so the page can tell an evals.json older than status.json; status.json and
@@ -3339,7 +3368,7 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
     already renamed is put back as it was (or removed if there was none), so the
     directory never mixes files from this snapshot with files from an earlier
     one. Returns every path: status.json, STATIC_ASSETS, the pages in PAGES
-    order, then tickets.json and evals.json.
+    order, then tickets.json, inbox.json and evals.json.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     texts = {name: snapshot_text(snapshot, name) for name in SNAPSHOT_FILES}
@@ -3372,11 +3401,11 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
     return tuple(targets)
 
 
-SNAPSHOT_FILES = ("status.json", *STATIC_ASSETS, *PAGES, "tickets.json", "evals.json")
+SNAPSHOT_FILES = ("status.json", *STATIC_ASSETS, *PAGES, "tickets.json", "inbox.json", "evals.json")
 
 
 def snapshot_text(snapshot: dict, name: str) -> str:
-    paged = {key: value for key, value in snapshot.items() if key != RECORDS}
+    paged = {key: value for key, value in snapshot.items() if key not in (RECORDS, INBOX)}
     status = {key: value for key, value in paged.items() if key != EVALS}
     if name == "status.json":
         return json.dumps(status, indent=2, sort_keys=True, allow_nan=False) + "\n"
@@ -3386,19 +3415,29 @@ def snapshot_text(snapshot: dict, name: str) -> str:
         return render_page(paged, name)
     if name == "tickets.json":
         return tickets_json(snapshot)
+    if name == "inbox.json":
+        return inbox_json(snapshot)
     if name == "evals.json":
         return evals_json(snapshot.get(EVALS), snapshot.get("generated_at_epoch"))
     raise KeyError(name)
 
 
 def tickets_json(snapshot: dict) -> str:
-    """The ticket records as compact JSON, with <, > and & written as JSON
-    escapes so no markup survives in the file even outside a JSON parser."""
+    return _compact_json(TICKETS_SCHEMA, snapshot, snapshot.get(RECORDS, {}))
+
+
+def inbox_json(snapshot: dict) -> str:
+    return _compact_json(INBOX_SCHEMA, snapshot, snapshot.get(INBOX, {}))
+
+
+def _compact_json(schema: int, snapshot: dict, tickets: dict) -> str:
+    """Compact JSON with sorted keys, and <, > and & written as JSON escapes
+    so no markup survives in the file even outside a JSON parser."""
     text = json.dumps(
         {
-            "schema": TICKETS_SCHEMA,
+            "schema": schema,
             "generated_at_epoch": snapshot.get("generated_at_epoch"),
-            "tickets": snapshot.get(RECORDS, {}),
+            "tickets": tickets,
         },
         separators=(",", ":"),
         sort_keys=True,
