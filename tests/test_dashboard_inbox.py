@@ -2765,3 +2765,60 @@ def test_send_on_a_passed_row_posts_the_yours_act_body(tmp_path: Path, seeded: d
                             "expect_why": "stuck", "words": "Not needed."}
     assert POSTED in out["text"]["in-card"]
     assert f'href="{COMMENT_URL}"' in out["html"]["in-card"]
+
+
+def _passed_with_repeats(seeded: dict) -> dict:
+    snapshot = _passed(seeded)
+    snapshot["tickets"].extend(_repeats(seeded["tickets"][0], 2))
+    return snapshot
+
+
+def _card_snaps(out: dict) -> list[dict]:
+    return [step["snap"] for step in out["steps"] if "snap" in step]
+
+
+@needs_node
+def test_a_running_yours_batch_does_not_block_picking_a_passed_row_on_the_driver_tab(tmp_path: Path,
+                                                                                      seeded: dict) -> None:
+    snapshot = _passed_with_repeats(seeded)
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}, "hold": True},
+               {"status": 201, "body": {"url": COMMENT_URL}}]
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
+                      [["settle", None], OPEN_BULK, ["settle", None], ["button", "Send to all 2"], ["settle", None],
+                       DRIVER_TAB, PICK, ["settle", None], ["posted", None], ["snap", CARD_IDS],
+                       ["release", None], ["settle", None], YOURS_TAB, ["settle", None], ["snap", CARD_IDS]],
+                      evals=SESSION | {ACT_URL: answers})
+    driver, yours = _card_snaps(out)
+    assert {"posted": 1} in out["steps"]
+    assert _acts(driver["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
+    assert PASSED_ROW in driver["in-driver"]
+    assert [post["body"]["ticket_id"] for post in out["posts"] if post["url"] == ACT_URL] == ["R-1", "R-2"]
+    assert _results(yours["in-card"]) == ["posted the comment ↗", "posted the comment ↗"]
+
+
+@needs_node
+def test_picking_a_passed_row_keeps_the_unread_yours_batch_results(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _passed_with_repeats(seeded)
+    answers = [{"status": 201, "body": {"url": COMMENT_URL}, "hold": True},
+               {"status": 409, "body": {"error": "not-applicable"}}]
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
+                      [["settle", None], OPEN_BULK, ["settle", None], ["button", "Send to all 2"], ["settle", None],
+                       DRIVER_TAB, ["release", None], ["settle", None], PICK, ["settle", None], ["snap", CARD_IDS],
+                       YOURS_TAB, ["settle", None], ["snap", CARD_IDS]],
+                      evals=SESSION | {ACT_URL: answers})
+    driver, yours = _card_snaps(out)
+    assert _acts(driver["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
+    assert _results(yours["in-card"]) == ["posted the comment ↗", "not applicable"]
+
+
+@needs_node
+def test_opening_the_yours_batch_keeps_the_driver_tab_pick(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _passed_with_repeats(seeded)
+    out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
+                      [["settle", None], DRIVER_TAB, PICK, ["settle", None], YOURS_TAB, OPEN_BULK, ["settle", None],
+                       ["snap", CARD_IDS], DRIVER_TAB, ["settle", None], ["snap", CARD_IDS]],
+                      evals=SESSION)
+    yours, driver = _card_snaps(out)
+    assert "Send to all 2" in yours["in-card"]
+    assert _acts(driver["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
+    assert PASSED_ROW in driver["in-driver"]
