@@ -2220,7 +2220,7 @@ def _ship_holds(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[
 
 def _held_qa(connection: sqlite3.Connection, tables: set[str], run: sqlite3.Row) -> dict:
     lanes = connection.execute(
-        "SELECT slice, attempt, scenarios, result FROM qa_lanes WHERE run_id = ? AND kind = 'head'", (run["run_id"],)
+        "SELECT slice, attempt, scenarios, result, state FROM qa_lanes WHERE run_id = ? AND kind = 'head'", (run["run_id"],)
     ).fetchall() if run["state"] == "reported" and "qa_lanes" in tables else None
     passed, total = (None, None) if lanes is None else _qa_scenarios(lanes)
     return {
