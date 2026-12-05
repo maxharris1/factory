@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import shlex
 import signal
 import sqlite3
@@ -248,13 +249,18 @@ if config.get("big"):
     out.write(b'{"type": "system", "pad": "' + b"y" * (1024 * 1024 + 10) + b'"}\\n')
     out.flush()
 stdin = sys.stdin.read()
+finish = None
 if "finish" in config:
+    finish = [os.environ["ORCH_WAKE_JOB_ID"], "--token", os.environ["ORCH_WAKE_LEASE_TOKEN"],
+              "--db", os.environ["ORCH_DB"], *config["finish"]]
+if "documented_finish" in config:
+    finish = [os.path.expandvars(arg) for arg in config["documented_finish"]]
+if finish is not None:
     import contextlib
     sys.path.insert(0, config["root"])
     from lib import cli
     with contextlib.redirect_stdout(sys.stderr):
-        cli.main(["orchestrator", "finish", os.environ["ORCH_WAKE_JOB_ID"], "--token",
-                  os.environ["ORCH_WAKE_LEASE_TOKEN"], "--db", os.environ["ORCH_DB"], *config["finish"]])
+        cli.main(["orchestrator", "finish", *finish])
 seen = {}
 if config.get("watch_live"):
     seen["live"] = poll(lambda: (r := row()) and r["finished_at"] is None and r["live_activity"] and r)
@@ -591,6 +597,32 @@ def test_wake_spend_reconciles_parsed_and_explicit_usage(
     assert (stored and {k: stored[k] for k in EXPLICIT}) == explicit
     assert spend(db) == (productive, 0.0)
     assert tuple(inbox_row(db)) == ("done", result)
+
+
+SKILL_FILE = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
+DOCUMENTED_FINISH = re.compile(r'orch orchestrator finish "\$ORCH_WAKE_JOB_ID"[^`\n]*')
+FILLED = {"<outcome>": "outcome", "<harness>": "claude", "<in>": "1100", "<out>": "200", "<usd>": "0.25"}
+
+
+def documented_finish(text):
+    [line] = DOCUMENTED_FINISH.findall(text)
+    return [FILLED.get(arg, arg) for arg in shlex.split(line)[3:]]
+
+
+@pytest.mark.parametrize("source", ["prompt", "skill"])
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_documented_autostart_finish_records_spend_once(tmp_path, telemetry_env, source, mode):
+    if mode == "off":
+        telemetry_env.setenv("ORCH_TELEMETRY", "off")
+    text = orchestrator_runner.PROMPT if source == "prompt" else SKILL_FILE.read_text(encoding="utf-8")
+    db, job = paid_wake(tmp_path)
+    command, _ = stub_config(tmp_path, before=[PRICED], documented_finish=documented_finish(text))
+    deliver(db, command)
+    assert inbox_row(db)["pull_state"] == "done"
+    [row] = telemetry_rows(db)
+    assert row["parent_job_id"] == job.id
+    assert (row["tokens_in"], row["tokens_out"], row["cost_usd"]) == (1100, 200, 0.25)
+    assert spend(db) == (0.25, 0.0)
 
 
 def test_failed_wake_retry_writes_two_attempt_rows(tmp_path, telemetry_env):
