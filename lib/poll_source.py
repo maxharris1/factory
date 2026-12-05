@@ -3166,6 +3166,7 @@ class LivePollSource:
             pr_number=number,
             grok_bot=project.grok_bot,
             merged=True,
+            changed_lines=_changed_lines(pull),
         )
 
     def _with_run_created(self, repo: str, ci: CIResult) -> CIResult:
@@ -4888,10 +4889,14 @@ def _linear_closed(issue: Mapping[str, Any]) -> bool:
     return isinstance(state, dict) and state.get("type") in ("completed", "canceled")
 
 
+def _changed_lines(pull: Mapping[str, Any]) -> int | None:
+    sizes = (pull.get("additions"), pull.get("deletions"))
+    return sum(sizes) if all(type(size) is int for size in sizes) else None
+
+
 def _pull_facts(pull: Mapping[str, Any], *, fresh: bool) -> dict[str, Any]:
     merged = pull.get("merged") is True
     mergeable = pull.get("mergeable")
-    sizes = (pull.get("additions"), pull.get("deletions"))
     closed = pull.get("state") == "closed" and not merged
     return {
         "merged": merged and fresh,
@@ -4900,7 +4905,7 @@ def _pull_facts(pull: Mapping[str, Any], *, fresh: bool) -> dict[str, Any]:
         "closed": closed,
         "closed_at": _iso_time(pull.get("closed_at")) if closed else None,
         "draft": pull["draft"] if isinstance(pull.get("draft"), bool) else None,
-        "changed_lines": sum(sizes) if all(type(size) is int for size in sizes) else None,
+        "changed_lines": _changed_lines(pull),
         "pr_base": _pr_base(pull),
         "pr_base_sha": _pr_base_sha(pull),
         "pr_commits": pull["commits"] if type(pull.get("commits")) is int else None,

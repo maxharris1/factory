@@ -626,7 +626,11 @@ class CommentsMixin:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (repo, ticket_id, comment_id) DO UPDATE
                 SET posted_at = COALESCE(verdict_heads.posted_at, excluded.posted_at),
-                    changed_lines = COALESCE(verdict_heads.changed_lines, excluded.changed_lines),
+                    changed_lines = CASE
+                        WHEN verdict_heads.head = excluded.head
+                        THEN COALESCE(verdict_heads.changed_lines, excluded.changed_lines)
+                        ELSE verdict_heads.changed_lines
+                    END,
                     verdict = COALESCE(verdict_heads.verdict, excluded.verdict)
                 """,
                 rows,

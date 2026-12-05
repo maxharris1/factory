@@ -3157,7 +3157,10 @@ def _merged_runner(gh: FakeGh):
             gh.calls.append(list(argv))
             return GhResult(
                 0,
-                json.dumps({"merged": True, "head": {"sha": gh.head}, "html_url": "u"}),
+                json.dumps({
+                    "merged": True, "head": {"sha": gh.head}, "html_url": "u",
+                    "additions": 100, "deletions": 50,
+                }),
                 "",
             )
         return gh(argv, timeout)
@@ -3179,6 +3182,7 @@ def test_merged_github_pr_passes_a_label_ticket_to_the_sink() -> None:
     [(repo, number, state, merged)] = sunk
     assert (repo, number, state) == ("acme/widgets", "12", "merged")
     assert (merged.pr_number, merged.current_head, merged.merged) == ("12", gh.head, True)
+    assert merged.changed_lines == 150
 
 
 def test_merged_pr_with_a_replay_is_recorded_and_still_returned() -> None:

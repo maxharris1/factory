@@ -38,9 +38,9 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             *_first_plan_lines(facts),
             f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo.",
             *(journey_lines("plan", facts["qa_plan"]) if facts["qa_plan"] else []),
-            "3. Estimate the changed lines the build will add and remove, tests and docs included. "
-            "Put the number on its own line in the plan body as `Estimate: <n>`, before any "
-            "`## Proposed split`. `orch job done` refuses a plan without it.",
+            "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
+            "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
+            "`## Proposed split`. `orch job done` requires it.",
             "4. The size check multiplies the estimate by 1.35 and rounds up, because estimates run "
             f"low. When that padded number is over {facts['plan_max_lines']} lines, or the ticket has "
             f"more than {facts['plan_max_criteria']} acceptance criteria, add a `## Proposed split` "
