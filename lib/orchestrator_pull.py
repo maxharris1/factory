@@ -6,7 +6,9 @@ Gemini, Grok, Cursor) can block at zero token cost until a wake arrives,
 claim it atomically with a random per-claim lease token (stored hashed in
 SQLite), renew its lease while working, and record orchestrator token/USD
 spend in `job_telemetry` (`bot = 'orchestrator'`) on completion so Monday
-weekly evals capture orchestrator cost.
+weekly evals capture orchestrator cost. Each claim gets a fresh run id, and
+its spend lands in its own row keyed by that id with `parent_job_id` set to
+the wake job, so the wake job's own row is never written.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import secrets
 import signal
 import sqlite3
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +68,7 @@ PULL_COLUMNS: dict[str, str] = {
     "finished_at": "REAL",
     "pull_attempts": "INTEGER NOT NULL DEFAULT 0",
     "result": "TEXT",
+    "telemetry_run_id": "TEXT",
 }
 
 _DRIVER_INBOX_DDL = """
@@ -96,6 +100,7 @@ class ClaimedWake:
     claimer: str
     lease_until: float
     attempts: int
+    run_id: str
     wake: dict[str, object]
 
     def as_dict(self) -> dict[str, object]:
@@ -106,6 +111,7 @@ class ClaimedWake:
             "claimer": self.claimer,
             "lease_until": self.lease_until,
             "attempts": self.attempts,
+            "run_id": self.run_id,
             "wake": self.wake,
         }
 
@@ -253,7 +259,8 @@ def reclaim_expired(connection: sqlite3.Connection, *, now: float) -> int:
             claimed_by = NULL,
             lease_token_hash = NULL,
             claimed_at = NULL,
-            lease_until = NULL
+            lease_until = NULL,
+            telemetry_run_id = NULL
         WHERE pull_state IN ('claimed', 'acked')
           AND lease_until IS NOT NULL
           AND lease_until <= ?
@@ -299,6 +306,7 @@ def claim_next(
             token = secrets.token_hex(24)
             lease_until = ts + lease
             attempts = int(row["pull_attempts"] or 0) + 1
+            run_id = uuid.uuid4().hex
             connection.execute(
                 """
                 UPDATE driver_inbox
@@ -307,10 +315,11 @@ def claim_next(
                     lease_token_hash = ?,
                     claimed_at = ?,
                     lease_until = ?,
-                    pull_attempts = ?
+                    pull_attempts = ?,
+                    telemetry_run_id = ?
                 WHERE job_id = ? AND pull_state = 'queued'
                 """,
-                (claimer.strip(), _token_hash(token), ts, lease_until, attempts, row["job_id"]),
+                (claimer.strip(), _token_hash(token), ts, lease_until, attempts, run_id, row["job_id"]),
             )
             connection.commit()
             raw_payload = row["payload"] or "{}"
@@ -327,6 +336,7 @@ def claim_next(
                 claimer=claimer.strip(),
                 lease_until=lease_until,
                 attempts=attempts,
+                run_id=run_id,
                 wake=wake,
             )
         finally:
@@ -343,7 +353,7 @@ def _check_active_lease(
 ) -> sqlite3.Row | None:
     row = connection.execute(
         """
-        SELECT job_id, pull_state, lease_token_hash, lease_until, claimed_at, payload
+        SELECT job_id, pull_state, lease_token_hash, lease_until, claimed_at, payload, telemetry_run_id
         FROM driver_inbox
         WHERE job_id = ?
         """,
@@ -477,6 +487,7 @@ def finish_wake(
                             lease_token_hash = NULL,
                             claimed_at = NULL,
                             lease_until = NULL,
+                            telemetry_run_id = NULL,
                             result = ?
                         WHERE job_id = ?
                         """,
@@ -556,45 +567,11 @@ def _record_orchestrator_telemetry(
             finished_at, elapsed_seconds, events, turns, tool_calls,
             files_touched, commands, test_runs, tests_passed, tests_failed,
             tokens_in, tokens_cached, tokens_out, cost_usd, exit_code,
-            exit_reason, steps, tokens_unknown, cost_estimated
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(job_id) DO UPDATE SET
-            bot = excluded.bot,
-            harness = excluded.harness,
-            repo = excluded.repo,
-            updated_at = excluded.updated_at,
-            last_event_at = excluded.last_event_at,
-            finished_at = excluded.finished_at,
-            elapsed_seconds = elapsed_seconds + excluded.elapsed_seconds,
-            events = events + excluded.events,
-            turns = turns + excluded.turns,
-            tokens_in = tokens_in + excluded.tokens_in,
-            tokens_cached = tokens_cached + excluded.tokens_cached,
-            tokens_out = tokens_out + excluded.tokens_out,
-            cost_usd = CASE
-                WHEN cost_usd IS NULL THEN excluded.cost_usd
-                WHEN excluded.cost_usd IS NULL THEN cost_usd
-                ELSE cost_usd + excluded.cost_usd
-            END,
-            cost_estimated = CASE
-                WHEN cost_usd IS NULL THEN excluded.cost_estimated
-                WHEN excluded.cost_usd IS NULL THEN cost_estimated
-                WHEN cost_estimated = 1 OR excluded.cost_estimated = 1 THEN 1
-                WHEN cost_estimated IS NULL OR excluded.cost_estimated IS NULL THEN NULL
-                ELSE 0
-            END,
-            exit_code = excluded.exit_code,
-            exit_reason = excluded.exit_reason,
-            tokens_unknown = CASE
-                WHEN tokens_unknown = 0 OR excluded.tokens_unknown = 0 THEN 0
-                WHEN tokens_unknown IS NULL AND (tokens_in > 0 OR tokens_cached > 0 OR tokens_out > 0) THEN 0
-                WHEN tokens_unknown IS NULL THEN excluded.tokens_unknown
-                WHEN excluded.tokens_unknown IS NULL THEN tokens_unknown
-                ELSE 1
-            END
+            exit_reason, steps, tokens_unknown, cost_estimated, parent_job_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            job_id,
+            row["telemetry_run_id"] or uuid.uuid4().hex,
             ORCHESTRATOR_BOT,
             usage.harness,
             repo,
@@ -620,6 +597,7 @@ def _record_orchestrator_telemetry(
             "[]",
             tokens_unknown,
             cost.flag,
+            job_id,
         ),
     )
 
