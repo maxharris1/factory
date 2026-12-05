@@ -137,6 +137,8 @@ PICK_PYTHON = (
     """w=$(sed -n 's/^exec "\\{0,1\\}\\([^" ]*\\)"\\{0,1\\} .*/\\1/p' "$HOME/.local/bin/orch" | head -n 1); """
     '[ -n "$w" ] && [ -x "$w" ] && py=$w; '
     "fi; "
+    '[ "$py" = python3 ] && [ -x "$HOME/.local/share/factory/venv/bin/python" ] '
+    '&& py="$HOME/.local/share/factory/venv/bin/python"; '
 )
 _DEPLOY = (
     _CHECKOUT

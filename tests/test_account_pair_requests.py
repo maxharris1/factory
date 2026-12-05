@@ -699,3 +699,51 @@ def test_a_logout_that_actually_signs_out_the_harness_succeeds_even_when_gh_is_b
     line = _signout_line(box)
     assert (line["result"], line["error"]) == ("signed-out", None)
     assert entry.result == "signed-out"
+
+
+def test_prepare_merges_machines_local_overlay_and_uses_venv_python(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """prepare_pair must merge machines.local.yml onto stdin and fall back to
+    ~/.local/share/factory/venv/bin/python when ~/.local/bin/orch is absent
+    and system python3 lacks PyYAML."""
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY", raising=False)
+    # Move `home:` and `claude-c` into machines.local.yml while leaving base machines.yml minimal.
+    base_text = (
+        "orch_host: pc\n"
+        "devices:\n"
+        "  - name: pc\n"
+        "    tailscale_name: pc.tail.ts.net\n"
+        "    slot_max: 2\n"
+        "    harnesses:\n"
+        "      claude: claude-bot\n"
+        f"    workdir_root: {box.world.device_home / 'work'}\n"
+        "    ssh_alias: pc-{bot}\n"
+        f"    factory_root: {ROOT}\n"
+    )
+    overlay_text = (
+        "accounts:\n"
+        "  - {id: claude-b, harness: claude, signed_in_on: [pc]}\n"
+        "  - {id: claude-c, harness: claude, signed_in_on: [pc]}\n"
+        "devices:\n"
+        "  - name: pc\n"
+        f"    home: {box.world.device_home}\n"
+    )
+    box.machines.write_text(base_text, encoding="utf-8")
+    box.machines.with_name("machines.local.yml").write_text(overlay_text, encoding="utf-8")
+    # Break PATH python3 and install the working Python only at ~/.local/share/factory/venv/bin/python.
+    bad_py = box.world.bin / "python3"
+    bad_py.write_text("#!/bin/sh\necho 'No module named yaml' >&2\nexit 1\n", encoding="utf-8")
+    bad_py.chmod(0o755)
+    venv_py = box.world.device_home / ".local" / "share" / "factory" / "venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    venv_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    venv_py.chmod(0o755)
+
+    box.request("prepare", account="claude-c", device="pc")
+    (entry,) = box.run()
+
+    assert entry.error is None, entry
+    folder = box.world.device_home / ".factory-accounts" / "claude-c"
+    assert folder.is_dir()
+    assert (folder.stat().st_mode & 0o777) == 0o700

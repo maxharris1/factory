@@ -109,6 +109,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol
 
+import yaml
+
 from lib import (
     account_doctor,
     account_requests,
@@ -122,8 +124,9 @@ from lib import (
     routing_settings,
     self_deploy,
 )
-from lib.config_overlay import entry_keys, overlay_path
+from lib.config_overlay import apply_overlay, entry_keys, overlay_enabled, overlay_path
 from lib.dashboard_config import PushConfig, SettingsConfig, is_approver
+from lib.device_deploy import PICK_PYTHON
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
@@ -858,6 +861,20 @@ def resolve_pair(request: PairRequest, machines: Path, approver: str,
     return config, device, account.harness
 
 
+def _effective_machines_bytes(machines: Path) -> bytes:
+    """Return machines.yml bytes with its host-local overlay merged when active."""
+    if overlay_enabled() and overlay_path(machines).is_file():
+        try:
+            base = load_yaml(machines.read_text(encoding="utf-8"))
+            if isinstance(base, dict):
+                merged, findings = apply_overlay(machines, base)
+                if merged is not None and not any(f.severity == "error" for f in findings):
+                    return yaml.safe_dump(merged, sort_keys=False).encode("utf-8")
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+            pass
+    return machines.read_bytes()
+
+
 def prepare_pair(transport: ByteTransport, machines: Path, config: MachinesConfig, device: Device,
                  harness: str, account: str) -> str | None:
     """Run `orch accounts prepare` for the pair on its device; the error, or None."""
@@ -870,9 +887,11 @@ def prepare_pair(transport: ByteTransport, machines: Path, config: MachinesConfi
                           "--device", device.name, "--account", account,
                           "--machines", "/dev/stdin"])
     exchanged = transport.exchange(
-        account_doctor.ssh_argv(device, harness,
-                                _login(f"{_UNTRACE}exec {command}", "orch-accounts-prepare", ())),
-        timeout=PROBE_TIMEOUT_SECONDS, input=machines.read_bytes())
+        account_doctor.ssh_argv(
+            device, harness,
+            _login(f'{_UNTRACE}{PICK_PYTHON}exec "$py" {command}', "orch-accounts-prepare", ()),
+        ),
+        timeout=PROBE_TIMEOUT_SECONDS, input=_effective_machines_bytes(machines))
     if exchanged.code == 0:
         return None
     said = _orch_lines_only(exchanged.stderr)
