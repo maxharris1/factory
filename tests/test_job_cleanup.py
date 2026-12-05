@@ -41,8 +41,6 @@ OLD = NOW - 3 * 86400
 HOUR = 3600.0
 DAY = 86400.0
 
-pytestmark = pytest.mark.serial
-
 FLOCK = """#!{python}
 import fcntl, sys, time
 args = sys.argv[1:]
@@ -822,7 +820,7 @@ GIT_ENV = {
     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
 }
-TAG = "0123456789abcdef" * 2
+TAG = f"0123456789abcdef{os.getpid():016x}"
 
 
 def wall_clock_days_ago(days: float = 3) -> float:
@@ -1079,7 +1077,7 @@ def test_a_claim_moves_a_set_aside_checkout_back_and_leaves_one_beside_a_present
 
 
 DEAD_BOOT = "00000000-0000-0000-0000-000000000000"
-TAG = "0123456789abcdef0123456789abcdef"
+TAG = f"0123456789abcdef{os.getpid():016x}"
 
 
 def snapshot(jobs: Path, job_id: str) -> dict[str, bytes | None]:
