@@ -17,7 +17,7 @@ projects:
     #   access_key_env: QA_S3_KEY_ID
     #   secret_key_env: QA_S3_SECRET
     #   evidence_root: /srv/factory/qa-evidence
-    #   evidence_url: https://pc-wsl-bots.example.ts.net  # required with qa; QA reports and reviews link /qa/runs/<run_id>
+    #   evidence_url: https://pc-wsl-bots.example.ts.net  # required; QA reports and reviews link /qa/runs/<run_id>
 trusted_linear_users:
   REPLACE_WITH_LINEAR_USER_ID:
     - grok-bot

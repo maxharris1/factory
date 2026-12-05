@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -137,10 +139,10 @@ def _qa_section(text: str) -> str:
     return text.split("## QA evidence\n", 1)[1].split("\n## ", 1)[0]
 
 
-def _lab_report(lab: Lab) -> str:
+def _lab_report(lab: Lab, posted: Callable[[str], str] = str) -> str:
     run_id = _ready_thread(lab)
     lab.tick(6)
-    lab.run.post("101", lab.only_comment())
+    lab.run.post("101", posted(lab.only_comment()))
     lab.run.poll()
     assert lab.run.rows("SELECT state, result, comment_id FROM qa_runs") == [("reported", "PASS", "101")]
     _revise_and_ready(lab.run, "201", "202", HEAD_A, "2/3")
@@ -165,10 +167,8 @@ def test_a_report_without_an_evidence_line_links_the_runs_kept_evidence_at_the_c
     tmp_path: Path,
 ) -> None:
     lab = Lab(tmp_path, lanes=1, gate="block")
-    lab.evidence = {repo: replace(entry, evidence_url=None) for repo, entry in lab.evidence.items()}
-    lab.worker = lab.new_worker()
-    run_id = _lab_report(lab)
-    assert "Evidence:" not in lab.only_comment()
+    run_id = _lab_report(lab, lambda body: re.sub(r"(?m)^Evidence: .*\n", "", body))
+    assert "Evidence:" not in next(comment.body for comment in lab.run.thread.comments if comment.id == "101")
 
     qa = _review_evidence(lab.run)[-1]["qa"]
     assert qa["evidence_url"] == f"{EVIDENCE_ORIGIN}/qa/runs/{run_id}"
@@ -209,3 +209,34 @@ def test_a_stored_review_detail_naming_the_qa_verify_skill_renders_without_it(tm
     text = render_brief(job, bot="codex-bot", context=context, factory_root=BOX_FACTORY_ROOT)
     assert "- repo skills: `.claude/skills/other/SKILL.md`\n" in text
     assert ".claude/skills/verify-cleffy/SKILL.md" not in text
+
+
+def _review_with_verify_skills(tmp_path: Path, drop: tuple[str, ...]) -> str:
+    run = Harness(tmp_path, replace(qa_config(gate="report"), verify="verify-cleffy"))
+    base = run.thread.base
+    run.thread.base = replace(base, factory=replace(base.factory, verify="none", skills=("verify-cleffy", "other")))
+    _first_review(run)
+    job = run.queue.claim("codex")
+    assert job is not None and job.request.action == "review"
+    detail = json.loads(job.request.detail)
+    detail["repo_skill_paths"] = [".claude/skills/verify-cleffy/SKILL.md", ".claude/skills/other/SKILL.md"]
+    for key in drop:
+        detail.pop(key, None)
+    job = replace(job, request=replace(job.request, detail=json.dumps(detail)))
+    return render_brief(job, bot="codex-bot", context=None, factory_root=BOX_FACTORY_ROOT)
+
+
+def test_a_review_whose_factory_md_read_fails_still_drops_the_recorded_qa_verify_skill(tmp_path: Path) -> None:
+    text = _review_with_verify_skills(tmp_path, ())
+
+    assert "- repo skills: `.claude/skills/other/SKILL.md`\n" in text
+    assert ".claude/skills/verify-cleffy/SKILL.md" not in text
+
+
+def test_a_stored_review_detail_with_no_record_of_its_verify_skills_names_no_repo_skill_without_factory_md(
+    tmp_path: Path,
+) -> None:
+    text = _review_with_verify_skills(tmp_path, ("verify_skills",))
+
+    assert ".claude/skills/verify-cleffy/SKILL.md" not in text
+    assert "- repo skills:" not in text

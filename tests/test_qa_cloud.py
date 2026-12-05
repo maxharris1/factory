@@ -1983,7 +1983,7 @@ def test_a_low_floor_project_on_the_same_root_keeps_the_other_paused(tmp_path: P
     lines: list[str] = []
     lab.worker.evidence = {
         **evidence(root, min_free_gib=5),
-        other: QaStorage("factory-qa", "us-east-1", None, "QA_KEY", "QA_SECRET", root, min_free_gib=1),
+        other: QaStorage("factory-qa", "us-east-1", None, "QA_KEY", "QA_SECRET", root, EVIDENCE_ORIGIN, min_free_gib=1),
     }
     lab.worker.free_bytes = lambda path: 2 * GIB
     lab.worker.log = lines.append
@@ -2051,6 +2051,7 @@ def test_qa_worker_gets_each_project_storage(tmp_path: Path, monkeypatch: pytest
         "      bucket: factory-qa-owner\n      region: us-east-1\n"
         "      access_key_env: QA_S3_KEY_ID\n      secret_key_env: QA_S3_SECRET\n"
         "      evidence_root: /srv/factory/qa-evidence\n"
+        "      evidence_url: https://dash.test\n"
         "      evidence_budget_gib: 40\n      min_free_gib: 5\n"
         "  - repo: owner/other\n",
         encoding="utf-8",

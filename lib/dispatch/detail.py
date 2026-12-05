@@ -836,6 +836,7 @@ class DetailMixin:
                 for skill in ticket.factory.skills
                 if action != "review" or skill not in _verify_skills(ticket.factory)
             ],
+            **({"verify_skills": sorted(_verify_skills(ticket.factory))} if action == "review" else {}),
             "post_to": _post_to(ticket.pr_number),
             "action": action,
             "head": head,
@@ -1147,4 +1148,4 @@ def _review_bases(details: list[str]) -> dict[int, str]:
 
 
 def _verify_skills(factory: FactoryConfig) -> set[str]:
-    return {factory.verify, *((factory.qa.verify,) if factory.qa is not None else ())}
+    return {name for name in (factory.verify, factory.qa and factory.qa.verify) if name}

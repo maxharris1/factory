@@ -124,7 +124,8 @@ _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",
     "evidence_budget_gib", "min_free_gib", "lifecycle_days", "evidence_url",
 }
-_QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", "evidence_root")
+_QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", "evidence_root", "evidence_url")
+_LINKABLE_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _REGION = re.compile(r"^[a-z0-9-]{1,32}$")
 _INTAKE_KEYS = {
@@ -196,10 +197,10 @@ class QaStorage:
     access_key_env: str
     secret_key_env: str
     evidence_root: Path
+    evidence_url: str
     evidence_budget_gib: int | None = None
     min_free_gib: int | None = None
     lifecycle_days: int = 30
-    evidence_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -509,15 +510,11 @@ def qa_storage_findings(
         project = next(
             (item for item in config.projects if item.repo.lower() == repo.lower()), None
         )
-        storage = project.qa_storage if project is not None else None
-        if storage is not None and storage.evidence_url is not None:
+        if project is not None and project.qa_storage is not None:
             return []
         message = (
             f"qa.enabled is true but {repo} has no qa_storage entry "
             "(set it under its project in orch.local.yml)"
-            if storage is None
-            else f"qa.enabled is true but {repo}'s qa_storage has no evidence_url, "
-            "so reviews cannot link its QA evidence (set it in orch.local.yml)"
         )
     if allow_placeholders:
         return [Finding("warning", f"accepted: {message}; qa_storage is host-local")]
@@ -1901,15 +1898,23 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
     days = value.get("lifecycle_days", 30)
     if type(days) is not int or days < 1:
         findings.append(Finding("error", "qa_storage.lifecycle_days must be a positive integer (days)"))
-    evidence_url = value.get("evidence_url")
-    if evidence_url is not None and not _https_url(evidence_url):
+    evidence_url = _evidence_base(value["evidence_url"])
+    if evidence_url is None:
         findings.append(Finding("error", "qa_storage.evidence_url must be an https URL"))
-    if len(findings) > before or access is None or secret is None or root is None:
+    if len(findings) > before or access is None or secret is None or root is None or evidence_url is None:
         return None
     return QaStorage(
-        bucket, region, endpoint, access, secret, root, value.get("evidence_budget_gib"), value.get("min_free_gib"),
-        days, evidence_url.rstrip("/") if evidence_url is not None else None,
+        bucket, region, endpoint, access, secret, root, evidence_url, value.get("evidence_budget_gib"),
+        value.get("min_free_gib"), days,
     )
+
+
+def _evidence_base(value: object) -> str | None:
+    if not _https_url(value):
+        return None
+    parts = urlsplit(str(value))
+    origin = f"https://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+    return origin if _LINKABLE_URL.fullmatch(origin) else None
 
 
 def _https_url(value: object) -> bool:

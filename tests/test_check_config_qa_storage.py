@@ -3,6 +3,8 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.brief.review import _url as _brief_url
+from lib.commands.common import _runtime_config
 from lib.orch_yml import QaStorage, load_orch_yml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +26,9 @@ projects:
       access_key_env: QA_S3_KEY_ID
       secret_key_env: QA_S3_SECRET
       evidence_root: /srv/factory/qa-evidence
+      evidence_url: https://dash.example.ts.net
 """
+NO_EVIDENCE_URL = ENTRY.replace("      evidence_url: https://dash.example.ts.net\n", "")
 
 
 @pytest.fixture(autouse=True)
@@ -104,22 +108,22 @@ def test_placeholder_mode_accepts_an_unpaired_path_with_a_warning(
     assert "--factory owner/name=PATH" in out.err
 
 
-def test_qa_enabled_with_a_storage_entry_and_no_evidence_url_is_refused(
+def test_a_storage_entry_without_an_evidence_url_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    orch = write_orch(tmp_path, ENTRY)
+    orch = write_orch(tmp_path, NO_EVIDENCE_URL)
     factory = qa_factory_md(tmp_path)
 
     status = cli._check_config(["--orch", str(orch), "--factory", f"owner/repo={factory}"])
 
     assert status == 1
-    assert "owner/repo's qa_storage has no evidence_url" in capsys.readouterr().err
+    assert "missing required field 'projects[0].qa_storage.evidence_url'" in capsys.readouterr().err
 
 
 def test_qa_enabled_with_a_storage_entry_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    orch = write_orch(tmp_path, ENTRY + "      evidence_url: https://dash.example.ts.net\n")
+    orch = write_orch(tmp_path, ENTRY)
     factory = qa_factory_md(tmp_path)
 
     status = cli._check_config(["--orch", str(orch), "--factory", f"owner/repo={factory}"])
@@ -152,6 +156,7 @@ def test_a_storage_entry_parses_from_the_local_overlay(tmp_path: Path) -> None:
         access_key_env="QA_S3_KEY_ID",
         secret_key_env="QA_S3_SECRET",
         evidence_root=Path("/srv/factory/qa-evidence"),
+        evidence_url="https://dash.example.ts.net",
     )
 
 
@@ -261,16 +266,43 @@ def test_a_misspelled_lifecycle_days_is_refused(tmp_path: Path) -> None:
 
 
 def test_evidence_url_parses_without_a_trailing_slash(tmp_path: Path) -> None:
-    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY + "      evidence_url: https://dash.example.ts.net/\n"))
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + "      evidence_url: https://dash.example.ts.net/\n"))
 
     assert findings == []
     assert config.projects[0].qa_storage.evidence_url == "https://dash.example.ts.net"
-    assert load_orch_yml(write_orch(tmp_path, ENTRY))[0].projects[0].qa_storage.evidence_url is None
 
 
 @pytest.mark.parametrize("value", ["http://dash.example", "dash.example", "https://dash.example/?a=1", "7"])
 def test_a_bad_evidence_url_is_refused(tmp_path: Path, value: str) -> None:
-    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY + f"      evidence_url: {value}\n"))
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + f"      evidence_url: {value}\n"))
+
+    assert config is None
+    assert "qa_storage.evidence_url must be an https URL" in [finding.message for finding in findings]
+
+
+def test_the_runtime_loader_refuses_a_storage_entry_without_an_evidence_url(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="qa_storage.evidence_url"):
+        _runtime_config(write_orch(tmp_path, NO_EVIDENCE_URL))
+
+
+@pytest.mark.parametrize(
+    ("value", "origin"),
+    [
+        ("HTTPS://Dash.Test/", "https://dash.test"),
+        ("https://dash.test:8443/factory/", "https://dash.test:8443/factory"),
+    ],
+)
+def test_an_accepted_evidence_url_is_one_a_review_brief_links(tmp_path: Path, value: str, origin: str) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + f"      evidence_url: {value}\n"))
+
+    assert findings == [], findings
+    stored = config.projects[0].qa_storage.evidence_url
+    assert stored == origin
+    assert _brief_url(f"{stored}/qa/runs/run-1") == f"{origin}/qa/runs/run-1"
+
+
+def test_an_evidence_url_a_review_brief_cannot_link_is_refused(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + "      evidence_url: https://dash.test/qa<runs>\n"))
 
     assert config is None
     assert "qa_storage.evidence_url must be an https URL" in [finding.message for finding in findings]

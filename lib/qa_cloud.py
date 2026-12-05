@@ -910,7 +910,7 @@ class QaWorker:
 
     def _evidence_link(self, repo: str, run_id: str) -> str | None:
         entry = self.evidence.get(repo.lower())
-        if entry is None or entry.evidence_url is None:
+        if entry is None:
             return None
         with self.queue.connect() as connection:
             row = connection.execute("SELECT evidence_dir FROM qa_runs WHERE run_id = ?", (run_id,)).fetchone()
