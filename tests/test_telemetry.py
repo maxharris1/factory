@@ -2690,13 +2690,20 @@ def test_two_runners_migrating_at_once_both_write(tmp_path: Path) -> None:
         session.finish(0)
         assert messages == []
         assert json.loads(_row(db, job)["plan"]) == []
+        assert _row(db, job)["parent_job_id"] is None
     with sqlite3.connect(db) as connection:
         columns = connection.execute("PRAGMA table_info(job_telemetry)").fetchall()
     assert [row[1] for row in columns] == list(telemetry.COLUMNS)
     declarations = {row[1]: row[2:5] for row in columns}
     assert declarations["cost_estimated"] == ("INTEGER", 0, None)
     assert declarations["account"] == ("TEXT", 0, None)
+    assert declarations["parent_job_id"] == ("TEXT", 0, None)
     assert all(declarations[key] == ("TEXT", 0, None) for key in STREAM_COLUMNS)
+
+
+def test_owner_job_reads_the_parent_only_where_the_column_exists() -> None:
+    assert telemetry.owner_job({"job_id", "parent_job_id"}, "t") == "COALESCE(t.parent_job_id, t.job_id)"
+    assert telemetry.owner_job({"job_id"}, "t") == "t.job_id"
 
 
 def test_cli_job_run_writes_the_live_run_and_counters_only_writes_none(tmp_path: Path) -> None:

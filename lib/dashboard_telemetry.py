@@ -65,6 +65,7 @@ from lib.telemetry import (
     TABLE,
     TASK_TEXT_LIMIT,
     cut_host_paths,
+    owner_job,
 )
 from lib import epoch
 from lib.dashboard_static import read_asset
@@ -374,7 +375,7 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
         # rollup columns over the entire window, and load detailed summaries only
         # for recent/active jobs.
         job_state_col = "j.state AS job_state" if has_jobs else "NULL AS job_state"
-        job_join = f"LEFT JOIN jobs j ON j.id = t.job_id" if has_jobs else ""
+        job_join = f"LEFT JOIN jobs j ON j.id = {owner_job(cols, 't')}" if has_jobs else ""
         rollup_cursor = connection.execute(
             f"SELECT t.job_id, t.harness, t.repo, t.tokens_in, t.tokens_cached, t.tokens_out, "
             f"{flags}, t.cost_usd, t.exit_code, {job_state_col} "
@@ -470,21 +471,25 @@ def ticket_totals(connection: sqlite3.Connection) -> dict[tuple[str, str], dict]
         if TABLE in tables
         else set()
     )
-    joined = "job_id" in present
-    columns = _optional_columns(
-        ("harness", "tokens_in", "tokens_cached", "tokens_out", "tokens_unknown", "cost_usd", "cost_estimated"),
-        present if joined else set(),
-    )
     totals: dict[tuple[str, str], dict] = {}
-    for row in connection.execute(
-        f"SELECT jobs.repo, jobs.ticket_id, {columns} FROM jobs"
-        + (f" LEFT JOIN {TABLE} t ON t.job_id = jobs.id" if joined else "")
-    ):
-        key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
+    owners: dict[str, dict] = {}
+    for job_id, repo, ticket_id in connection.execute("SELECT id, repo, ticket_id FROM jobs"):
         item = totals.setdefault(
-            key, {"jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None}
+            (str(repo).casefold(), str(ticket_id)),
+            {"jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None},
         )
         item["jobs"] += 1
+        owners[job_id] = item
+    if "job_id" not in present:
+        return totals
+    columns = _optional_columns(
+        ("harness", "tokens_in", "tokens_cached", "tokens_out", "tokens_unknown", "cost_usd", "cost_estimated"),
+        present,
+    )
+    for row in connection.execute(f"SELECT {owner_job(present, 't')} AS owner, {columns} FROM {TABLE} t"):
+        item = owners.get(row["owner"])
+        if item is None:
+            continue
         if _tokens_known(row):
             item["tokens_in"] = (item["tokens_in"] or 0) + _count(row["tokens_in"])
             item["tokens_out"] = (item["tokens_out"] or 0) + _count(row["tokens_out"])

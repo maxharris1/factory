@@ -164,7 +164,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import IO, Any, NamedTuple
@@ -259,6 +259,7 @@ COLUMNS = (
     "cost_estimated",
     "account",
     *STREAM_COLUMNS,
+    "parent_job_id",
 )
 LIVE_RUN_COLUMNS = ("plan", "current_task", "last_finished", "subagents")
 ADDED_COLUMNS = {
@@ -270,6 +271,7 @@ ADDED_COLUMNS = {
     "cost_estimated": "INTEGER",
     "account": "TEXT",
     **dict.fromkeys(STREAM_COLUMNS, "TEXT"),
+    "parent_job_id": "TEXT",
 }
 
 DDL = f"""
@@ -310,10 +312,18 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     account TEXT,
     live_activity TEXT,
     attention TEXT,
-    replay_dir TEXT
+    replay_dir TEXT,
+    parent_job_id TEXT
 )
 """
 INDEX = f"CREATE INDEX IF NOT EXISTS {TABLE}_updated ON {TABLE} (updated_at)"
+
+
+def owner_job(columns: Collection[str], alias: str) -> str:
+    """The SQL for the job a telemetry row's spend belongs to."""
+    if "parent_job_id" in columns:
+        return f"COALESCE({alias}.parent_job_id, {alias}.job_id)"
+    return f"{alias}.job_id"
 
 
 def ensure_table(connection: sqlite3.Connection) -> None:
@@ -3538,6 +3548,7 @@ class Session:
                 "exit_code": code if finished else None,
                 "exit_reason": exit_reason(code, cli_reason) if finished else None,
                 "slot_hours_lost": lost,
+                "parent_job_id": None,
             }
         )
         return data

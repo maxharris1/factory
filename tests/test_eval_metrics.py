@@ -895,6 +895,37 @@ def test_spend_distinguishes_estimates_from_reported_costs(
     assert empty["estimated-cost-usd"] == 0.0
 
 
+@pytest.mark.parametrize(
+    ("state", "legacy", "productive", "wasted", "estimated", "lost_seconds"),
+    [
+        ("failed", False, 0.0, 6.0, 3.0, 3000.0),
+        ("done", False, 6.0, 0.0, 3.0, 0.0),
+        ("failed", True, 0.0, 1.0, 0.0, 600.0),
+    ],
+    ids=["failed-owner", "done-owner", "legacy"],
+)
+def test_attempt_spend_counts_under_its_owner_job(
+    tmp_path: Path, state: str, legacy: bool, productive: float, wasted: float,
+    estimated: float, lost_seconds: float,
+) -> None:
+    _dispatcher, queue = setup(tmp_path)
+    owner = _job(queue, "1", "build", "owner", state=state)
+    with sqlite3.connect(queue.path) as connection:
+        telemetry.ensure_table(connection)
+        _telemetry(connection, owner, {}, elapsed=600.0, tokens_unknown=0, cost_usd=1.0, cost_estimated=0)
+        _telemetry(connection, "attempt-1", {}, elapsed=1200.0, tokens_unknown=0, cost_usd=2.0, cost_estimated=0)
+        _telemetry(connection, "attempt-2", {}, elapsed=1200.0, tokens_unknown=0, cost_usd=3.0, cost_estimated=1)
+        connection.execute("UPDATE job_telemetry SET parent_job_id = ? WHERE job_id != ?", (owner, owner))
+        if legacy:
+            connection.execute("ALTER TABLE job_telemetry DROP COLUMN parent_job_id")
+
+    values = _values(build_metrics(queue.path))
+    assert values["productive-cost-usd"] == productive
+    assert values["wasted-cost-usd"] == wasted
+    assert values["estimated-cost-usd"] == estimated
+    assert values["slot-hours-lost"] == pytest.approx(lost_seconds / 3600)
+
+
 @pytest.mark.parametrize(("unknown", "estimated"), [(0, 3.0), (1, 0.0)])
 def test_productive_spend_only_estimates_known_usage(
     tmp_path: Path, unknown: int, estimated: float,

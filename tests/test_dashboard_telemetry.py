@@ -304,6 +304,37 @@ def test_estimated_spend_preserves_reported_dashboard_costs(
     assert snapshot["ticket_records"]["maxharris1/cleffy#12"]["shipped"]["cost_usd"] == 1.25
 
 
+@pytest.mark.parametrize(
+    ("legacy", "spend", "rows", "cost"),
+    [(False, (0.0, 5.0), 3, 5.0), (True, (4.0, 1.0), 1, 1.0)],
+    ids=["parent", "legacy"],
+)
+def test_attempt_rows_count_under_their_owner_job(
+    tmp_path: Path, legacy: bool, spend: tuple[float, float], rows: int, cost: float,
+) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "12", state="building")
+        add_job(connection, "owner", state="failed")
+    priced = {"harness": "claude", "tokens_unknown": 0, "cost_estimated": 0, "finished_at": NOW}
+    add_telemetry(db, "owner", cost_usd=1.0, exit_code=1, **priced)
+    for attempt in ("attempt-1", "attempt-2"):
+        add_telemetry(db, attempt, cost_usd=2.0, exit_code=0, parent_job_id="owner", **priced)
+    if legacy:
+        with sqlite3.connect(db) as connection:
+            connection.execute("ALTER TABLE job_telemetry DROP COLUMN parent_job_id")
+
+    rollup = collect_snapshot(db, tmp_path / "poller.log", now=NOW)["telemetry"]
+    assert (rollup["spend"]["productive_usd"], rollup["spend"]["wasted_usd"]) == spend
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        totals = dashboard_telemetry.ticket_totals(connection)
+    assert totals[("maxharris1/cleffy", "12")] == {
+        "jobs": 1, "tokens_in": rows * 24763, "tokens_out": rows * 1220, "cost_usd": cost,
+    }
+
+
 def test_an_older_or_odd_table_reads_as_unreadable_not_an_error(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:

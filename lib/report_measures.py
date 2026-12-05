@@ -4,6 +4,7 @@ from typing import NamedTuple
 from lib import epoch
 from lib.dispatch.types import CHECK_FAILED
 from lib.eval_report import NoRatio, percentile, shipped
+from lib.telemetry import owner_job
 
 APPROVER_STATES = frozenset({"waiting-max", "awaiting-ok", "capped", "blocked"})
 WINDOWS = (("last_7_days", 7 * 86400), ("last_28_days", 28 * 86400))
@@ -238,10 +239,10 @@ def _working(connection: sqlite3.Connection, schema: Schema) -> dict[Key, float]
     return {
         (repo, str(ticket_id)): float(seconds)
         for repo, ticket_id, seconds in connection.execute(
-            """
+            f"""
             SELECT lower(j.repo), j.ticket_id, SUM(t.elapsed_seconds)
             FROM jobs AS j
-            JOIN job_telemetry AS t ON t.job_id = j.id
+            JOIN job_telemetry AS t ON {owner_job(schema["job_telemetry"], "t")} = j.id
             WHERE t.elapsed_seconds IS NOT NULL
             GROUP BY lower(j.repo), j.ticket_id
             """
