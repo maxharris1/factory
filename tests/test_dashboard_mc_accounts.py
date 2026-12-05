@@ -4175,6 +4175,48 @@ def test_build_add_lost_to_a_poll_returns_its_shares(tmp_path, saved, edits):
     assert _apply(db, later_yml, post["body"]).result == "applied"
 
 
+GEMINI_ADD_SHARES = {**DONOR_SHARES, "gemini": {"difficulty": "any", "review": 0}}
+SPLIT_SHARES = {
+    "claude": {"difficulty": "hard", "build": 45, "review": 50},
+    "codex": {"difficulty": "any", "build": 50, "review": 50},
+    "cursor": {"difficulty": "easy", "review": 0},
+    "gemini": {"difficulty": "any", "build": 5, "review": 0},
+}
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["saved-chain", "defaults-chain", "saved-split"])
+def test_build_add_lost_to_a_poll_refunds_its_own_donor(tmp_path, case):
+    db, log = live_editor.seeded(tmp_path / "db")
+    chain = case.endswith("chain")
+    drop = (("cursor", "build"), ("gemini", "build")) if chain else (("cursor", "build"),)
+    yml = live_editor._yml(tmp_path, drop=drop)
+    later_yml = live_editor._yml(tmp_path, drop=(*drop, ("cursor", "review")), name="later.yml")
+    if case.startswith("saved"):
+        shares = GEMINI_ADD_SHARES if chain else SPLIT_SHARES
+        assert live_editor._save(db, yml, "req-1", {"shares": shares}, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    later = live_editor._snapshot(db, log, later_yml)
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    gemini_edits = [["click", _add_btn("build", "gemini")], *[["click", GEMINI_BUILD_MORE]] * 11]
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), *(gemini_edits if chain else []), ["grab", "routing"],
+        ["click", _add_btn("build", "cursor")], ["click", CURSOR_BUILD_MORE],
+        *([] if chain else [["click", GEMINI_BUILD_MORE]]),
+        ["poll", later], ["grab", "routing"], SAVE_MIX, SETTLE,
+    ])
+    before, after = _grabs(out)
+    expected = {r["harness"]: r["value"] for r in _parse_routing_detail(before)["rows"]}
+    if not chain:
+        expected = {"claude": "40%", "codex": "50%", "gemini": "10%"}
+    assert {r["harness"]: r["value"] for r in _parse_routing_detail(after)["rows"]} == expected
+    (post,) = live_editor._posts(out)
+    assert {h: f"{v['build']}%" for h, v in post["body"]["value"].items() if "build" in v} == expected
+    assert _apply(db, later_yml, post["body"]).result == "applied"
+    seats = {row["harness"]: row["build"] for row in live_editor._snapshot(db, log, later_yml)["routing_editor"]["rows"]}
+    assert {h: f"{seats[h]['share'] or 0}%" for h in expected} == expected
+
+
 @needs_node
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_build_add_keeps_its_share_when_its_donor_leaves(tmp_path, saved):
