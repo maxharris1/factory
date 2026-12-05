@@ -2237,6 +2237,11 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
         edit_build()
         edit_review()
+        chrome.run("document.querySelector('#routing button[data-role=review][data-add=cursor]').click(); true")
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "0%"
+        assert chrome.run("document.activeElement.getAttribute('aria-label')") == "cursor review model"
+        _select_role(chrome, "build")
+        assert chrome.run("!document.querySelector('#routing [data-ctl=add]')")
         _select_role(chrome, "plan")
         edit_plan()
         chrome.run(f"document.querySelector('{add_cursor}').click(); true")
@@ -2317,12 +2322,13 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert posted == [
         {"target": "routing", "op": "save", "expect": 7, "name": "browser-mix",
-         "pools": {"build": build_pool, "plan": plan_pool, "qa": qa_pool, "review": review_pool},
+         "pools": {"build": build_pool, "plan": plan_pool, "qa": qa_pool,
+                   "review": [*review_pool, {"harness": "cursor", "model": "cur-perf", "effort": "medium"}]},
          "value": {
              "claude": {"difficulty": "hard", "build": 55, "review": 70},
              "gemini": {"difficulty": "easy", "build": 40},
              "codex": {"difficulty": "any", "build": 5, "review": 30},
-             "cursor": {"difficulty": "any"},
+             "cursor": {"difficulty": "any", "review": 0},
          }},
         {"target": "routing", "op": "reset", "expect": 8},
     ], posted

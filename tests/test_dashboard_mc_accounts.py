@@ -3513,7 +3513,7 @@ def test_ordered_add_offers_only_usable_absent_harnesses_and_exhausts(tmp_path, 
     assert {h: b["aria-label"] for h, b in _add_group(orchestrate)["buttons"].items()} == {
         "claude": "Add claude to orchestrate"}
     assert list(_add_group(qa)["buttons"]) == ["codex", "gemini"]
-    assert 'data-ctl="add"' not in build and 'data-ctl="add"' not in review
+    assert 'data-ctl="add"' not in build and list(_add_group(review)["buttons"]) == ["gemini"]
     for html in grabs:
         shown = _add_group(html)
         if shown:
@@ -3665,6 +3665,154 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
     ssr = accounts.routing_panel(accounts.routing_model(updated), "plan")
     assert [(r["harness"], r["value"]) for r in _parse_routing_detail(ssr)["rows"]] == [
         ("claude", "1st"), ("codex", "2nd"), ("cursor", "3rd"), ("gemini", "4th")]
+    assert 'data-ctl="add"' not in ssr
+
+
+REVIEW_ADD_QA = [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}]
+CURSOR_REVIEW_MORE = {"attr": {"aria-label": "5 more in 100 for cursor review"}}
+CURSOR_REVIEW = {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"}
+
+
+def _review_add_fixture(tmp_path, saved):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("cursor", "review"),))
+    if saved:
+        mix = {"pools": {"qa": REVIEW_ADD_QA}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
+        assert live_editor._save(db, yml, "req-1", mix, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    assert "cursor" not in [c["harness"] for c in _pool_of(snapshot, "review")]
+    assert snapshot["routing_editor"]["catalog"]["cursor"]
+    return db, log, yml, snapshot
+
+
+def _grabs(out):
+    return [step["grab"] for step in out["steps"] if "grab" in step]
+
+
+def _review_shares(html):
+    return {r["harness"]: r["value"] for r in _parse_routing_detail(html)["rows"]}
+
+
+@needs_node
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_review_add_projects_a_zero_share_seat(tmp_path, saved):
+    _, _, _, snapshot = _review_add_fixture(tmp_path, saved)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["grab", "routing"], ["click", _add_btn("review", "cursor")],
+        ["focused", "data-harness"], ["focused", "data-field"], ["grab", "routing"],
+        ["click", CURSOR_REVIEW_MORE], ["grab", "routing"], _ordered_role("build"), ["grab", "routing"],
+    ])
+    initial, added, bumped, build = _grabs(out)
+    group = _add_group(initial)
+    assert group["attrs"] == {"role": "group", "data-ctl": "add", "data-role": "review",
+                              "aria-label": "Add a harness to review"}
+    assert list(group["buttons"]) == ["cursor"]
+    assert group["buttons"]["cursor"]["aria-label"] == "Add cursor to review"
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [
+        ["select", "cursor"], ["select", "model"]]
+    rows = _parse_routing_detail(added)["rows"]
+    cursor = rows[-1]
+    assert (cursor["harness"], cursor["seat"], cursor["value"], cursor["note"]) == (
+        "cursor", "fallback", "0%", "fallback only")
+    assert (cursor["model_select"]["value"], cursor["effort_select"]["value"]) == ("grok-4.7-xhigh", "high")
+    assert not cursor["more"]["disabled"] and cursor["less"]["disabled"]
+    assert _add_group(added) == {**group, "buttons": {}, "note": "No more harnesses to add."}
+    before = _review_shares(added)
+    after = _review_shares(bumped)
+    assert after == {**before, "cursor": "5%", "codex": f"{int(before['codex'][:-1]) - 5}%"}
+    summary = _parse_routing_detail(bumped)["buttons"]["review"]["summary"]
+    assert "cursor 5" in summary.split(" · ")
+    assert 'data-ctl="add"' not in build
+    signed_out = _drive_mix(tmp_path / "out", snapshot, [
+        _ordered_role("review"), ["grab", "routing"], _ordered_role("build"), ["grab", "routing"],
+    ], session={"signed_in": False})
+    assert all('data-ctl="add"' not in html for html in _grabs(signed_out))
+
+
+@needs_node
+@pytest.mark.parametrize("bump", [False, True], ids=["zero", "five"])
+@pytest.mark.parametrize("poll", ["same", "changed"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_review_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
+    _, _, _, snapshot = _review_add_fixture(tmp_path, saved)
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 5
+    review = next(r for r in later["routing"]["roles"] if r["role"] == "review")
+    if poll == "changed":
+        review["candidates"][1]["model"] = "claude-sonnet-5-5"
+        if not saved:
+            seats = {row["harness"]: row["review"] for row in later["routing_editor"]["rows"]}
+            seats["codex"]["share"], seats["claude"]["share"] = 40, 60
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["click", _add_btn("review", "cursor")],
+        *([["click", CURSOR_REVIEW_MORE]] if bump else []), ["grab", "routing"], ["poll", later], ["grab", "routing"], ["read", live_editor.SAVE],
+    ])
+    before, after = _grabs(out)
+    rows_before = _parse_routing_detail(before)["rows"]
+    rows_after = _parse_routing_detail(after)["rows"]
+    assert [(r["harness"], r["value"]) for r in rows_after] == [(r["harness"], r["value"]) for r in rows_before]
+    assert (rows_after[-1]["harness"], rows_after[-1]["value"]) == ("cursor", "5%" if bump else "0%")
+    assert (_parse_routing_detail(after)["buttons"]["review"]["summary"]
+            == _parse_routing_detail(before)["buttons"]["review"]["summary"])
+    claude = next(r for r in rows_after if r["harness"] == "claude")
+    assert claude["model_select"]["value"] == ("claude-sonnet-5-5" if poll == "changed" else "claude-opus-5-5")
+    (save,) = live_editor._reads(out)
+    assert not save["disabled"]
+
+
+REVIEW_ADD_VALUES = {
+    "saved": {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50},
+        "codex": {"difficulty": "any", "build": 25, "review": 50},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+        "cursor": {"difficulty": "any", "review": 0},
+    },
+    "defaults": {
+        "claude": {"difficulty": "any", "build": 75, "review": 0},
+        "codex": {"difficulty": "any", "build": 0, "review": 100},
+        "cursor": {"difficulty": "any", "build": 0, "review": 0},
+        "gemini": {"difficulty": "hard", "build": 25, "review": 0},
+    },
+}
+
+
+@needs_node
+@pytest.mark.parametrize("bump", [False, True], ids=["zero", "five"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_review_add_save_matches_request_and_reads_back(tmp_path, saved, bump):
+    db, log, yml, snapshot = _review_add_fixture(tmp_path, saved)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["click", _add_btn("review", "cursor")],
+        *([["click", CURSOR_REVIEW_MORE]] if bump else []), SAVE_MIX, SETTLE,
+    ])
+    values = copy.deepcopy(REVIEW_ADD_VALUES["saved" if saved else "defaults"])
+    if bump:
+        values["cursor"]["review"] = 5
+        values["codex"]["review"] -= 5
+    review = [*_pool_of(snapshot, "review"), CURSOR_REVIEW]
+    body = {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": values,
+            "pools": {"qa": REVIEW_ADD_QA, "review": review} if saved else {"review": review}}
+    if saved:
+        body["name"] = "Monday mix"
+    (post,) = live_editor._posts(out)
+    assert post == {"url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"], "body": body}
+    assert _apply(db, yml, post["body"]).result == "applied"
+    updated = live_editor._snapshot(db, log, yml)
+    editor = updated["routing_editor"]
+    assert editor["pools"]["review"] == review and _pool_of(updated, "review") == review
+    seats = {row["harness"]: row["review"] for row in editor["rows"]}
+    share = 5 if bump else 0
+    assert (seats["cursor"]["listed"], seats["cursor"]["on"], seats["cursor"]["share"]) == (True, True, share)
+    assert sum(seat["share"] or 0 for seat in seats.values()) == 100
+    reloaded = _drive_mix(tmp_path / "reload", updated, [
+        _ordered_role("review"), ["grab", "routing"], ["read", live_editor.SAVE],
+    ])
+    (html,) = _grabs(reloaded)
+    assert _parse_routing_detail(html)["rows"][-1]["harness"] == "cursor"
+    assert live_editor._reads(reloaded)[0]["disabled"]
+    ssr = accounts.routing_panel(accounts.routing_model(updated), "review")
+    cursor = next(r for r in _parse_routing_detail(ssr)["rows"] if r["harness"] == "cursor")
+    assert (cursor["value"], cursor["note"]) == (("5%", "5 of every 100 jobs") if bump else ("0%", "fallback only"))
     assert 'data-ctl="add"' not in ssr
 
 
