@@ -1011,3 +1011,41 @@ def test_ticket_wait_reads_one_snapshot_across_a_concurrent_commit(tmp_path: Pat
     assert len(seen) >= 2
     assert found == before
     assert after is not None and (after.state, after.wait, after.actions) == ("building", None, [])
+
+
+@pytest.mark.parametrize("mode", [{}, {"autocommit": True}], ids=["legacy", "autocommit"])
+def test_ticket_wait_ends_its_read_so_the_next_call_sees_a_later_commit(
+    tmp_path: Path, mode: dict[str, bool],
+) -> None:
+    import sqlite3
+
+    from lib.dispatch.questions import _PAUSE_CLEARS
+    from lib.dispatch.transitions import write_workflow_state
+
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "1", state="waiting-max", paused_action="build")
+        connection.commit()
+
+    reader = sqlite3.connect(db, **mode)
+    try:
+        first = ticket_wait(reader, "owner/repo", "1")
+        assert first is not None and first.state == "waiting-max"
+        assert not reader.in_transaction
+        with queue.connect() as writer:
+            write_workflow_state(
+                writer, "owner/repo", "1", "building",
+                source="t5-answers", at=NOW, also=_PAUSE_CLEARS,
+            )
+            writer.commit()
+        second = ticket_wait(reader, "owner/repo", "1")
+    finally:
+        reader.close()
+
+    row = collect_snapshot(db, log, now=NOW)["tickets"][0]
+    assert second is not None
+    assert (second.state, second.wait, second.actions) == (row["state"], None, row["actions"])
+    assert row["state"] == "building"

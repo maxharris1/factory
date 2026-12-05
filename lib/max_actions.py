@@ -224,7 +224,7 @@ def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> Ti
     try:
         return _ticket_wait(connection, repo, ticket_id)
     finally:
-        connection.rollback()
+        connection.execute("ROLLBACK")
 
 
 def _ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
