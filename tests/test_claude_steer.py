@@ -1,12 +1,21 @@
 import io
 import json
 import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
+from lib import steer_control
 from lib.harnesses.claude import ClaudeDriver
-from lib.harnesses.claude_steer import Tee, TurnLedger, interrupt_frame, steer_argv, tee_output, user_frame
+from lib.harnesses.claude_steer import (
+    ClaudeSteer, Tee, TurnLedger, interrupt_frame, steer_argv, tee_output, user_frame,
+)
 from lib.telemetry import MAX_LINE_BYTES, Scrubber, Session, stream_flags
 
 PLAN = Path(__file__).resolve().parents[1] / "docs/plans/live-steering-cli-measurements.md"
@@ -173,3 +182,221 @@ def test_an_aborted_result_never_becomes_the_handoff(tmp_path):
     run.consume(io.BytesIO(with_results("1,\nORCH-HANDOFF: 123", "FOLLOWUP-2967")))
     run.finish(0)
     assert out.getvalue() == b"plain text\n"
+
+
+FAKE_CLI = textwrap.dedent(r'''
+    import json, os, queue, sys, threading, time
+
+    transcript = open(sys.argv[1], "a", buffering=1)
+    deaf = "--deaf" in sys.argv
+    delay = float(sys.argv[sys.argv.index("--delay") + 1]) if "--delay" in sys.argv else 0.0
+    lock = threading.Lock()
+    inbox = queue.Queue()
+
+    def note(line):
+        with lock:
+            transcript.write(f"{time.monotonic():.6f} {line}\n")
+
+    def emit(*events):
+        lines = [json.dumps(event) for event in events]
+        for line in lines:
+            note("< " + line)
+        print("\n".join(lines), flush=True)
+
+    def result(reason):
+        return {"type": "result", "terminal_reason": reason}
+
+    def read():
+        for raw in sys.stdin:
+            note("> " + raw.rstrip("\n"))
+            inbox.put(json.loads(raw))
+        note("> EOF")
+        inbox.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    active = False
+    while (frame := inbox.get()) is not None:
+        if frame["type"] == "control_request":
+            if not deaf:
+                time.sleep(delay)
+                ack = {"type": "control_response", "response": {"subtype": "success", "request_id": frame["request_id"]}}
+                emit(ack, result("aborted_streaming")) if active else emit(ack)
+                active = False
+            continue
+        content = frame["message"]["content"]
+        if content == "EXIT":
+            os._exit(0)
+        if active:
+            emit(result("completed"))
+        active = content.startswith("LONG")
+        if not active:
+            emit(result("completed"))
+''')
+
+JOB = "job-steer"
+
+
+def tag(line: str) -> str:
+    direction, payload = line.split(" ", 1)
+    if payload == "EOF":
+        return line
+    frame = json.loads(payload)
+    detail = {
+        "user": lambda: frame["message"]["content"],
+        "control_request": lambda: frame["request"]["subtype"],
+        "control_response": lambda: frame["response"]["request_id"],
+        "result": lambda: frame["terminal_reason"],
+    }[frame["type"]]()
+    return f"{direction} {frame['type']}:{detail}"
+
+
+def drain(tee: Tee) -> None:
+    while tee.readline():
+        pass
+
+
+@dataclass
+class Live:
+    proc: subprocess.Popen
+    spool: Path
+    transcript: Path
+    records: list[tuple] = field(default_factory=list)
+    logs: list[str] = field(default_factory=list)
+    feeder: threading.Thread | None = None
+
+    def enqueue(self, op: str, text: str | None = None) -> str:
+        request = steer_control.new_request(JOB, op, "ops", text=text)
+        steer_control.enqueue_request(self.spool, request)
+        return request.id
+
+    def finish(self) -> list[tuple[float, str]]:
+        self.feeder.join(10)
+        assert not self.feeder.is_alive(), "feed returned"
+        assert self.proc.wait(10) == 0
+        rows = (row.split(" ", 1) for row in self.transcript.read_text().splitlines())
+        return [(float(stamp), tag(line)) for stamp, line in rows]
+
+    def lines(self) -> list[str]:
+        return [line for _, line in self.finish()]
+
+    def acks(self) -> dict[str, str]:
+        bodies = [json.loads(path.read_text()) for path in self.spool.glob("*.json")]
+        return {body["id"]: body["ack"]["status"] for body in bodies if "ack" in body}
+
+
+@pytest.fixture
+def live(tmp_path):
+    started: list[subprocess.Popen] = []
+    fake = tmp_path / "fake_cli.py"
+    fake.write_text(FAKE_CLI)
+
+    def start(brief: str, *flags: str, queued: tuple[tuple[str, str | None], ...] = (),
+              spool_ready: bool = True, interrupt_wait: float = 2.0) -> tuple[Live, list[str]]:
+        transcript = tmp_path / "transcript.log"
+        proc = subprocess.Popen([sys.executable, str(fake), str(transcript), *flags],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        started.append(proc)
+        run = Live(proc, tmp_path / "spool", transcript)
+        if spool_ready:
+            run.spool.mkdir(mode=0o700)
+        ids = [run.enqueue(op, text) for op, text in queued]
+        steer = ClaudeSteer(brief=brief, spool=run.spool, job_id=JOB,
+                            record_steer=lambda *args: run.records.append(args), log=run.logs.append,
+                            poll_seconds=0.02, interrupt_wait=interrupt_wait)
+        threading.Thread(target=tee_output(drain, steer.observe), args=(proc.stdout,), daemon=True).start()
+        run.feeder = threading.Thread(target=steer.feed, args=(proc.stdin,), daemon=True)
+        run.feeder.start()
+        return run, ids
+
+    yield start
+    for proc in started:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_the_brief_is_the_first_frame_and_its_result_closes_stdin(live):
+    run, _ = live("short")
+    assert run.lines() == ["> user:short", "< result:completed", "> EOF"]
+    assert run.records == []
+
+
+def test_a_mid_turn_nudge_waits_for_the_interrupt_response_before_the_follow_up(live):
+    run, [nudge] = live("LONG brief", "--delay", "0.3", queued=(("nudge", "short"),))
+    assert run.lines() == [
+        "> user:LONG brief",
+        "> control_request:interrupt",
+        f"< control_response:interrupt-{nudge}",
+        "< result:aborted_streaming",
+        "> user:short",
+        "< result:completed",
+        "> EOF",
+    ]
+    assert run.records == [("ops", "nudge", "short", "applied", False)]
+    assert run.acks() == {nudge: "applied"}
+
+
+def test_a_deaf_cli_gets_the_follow_up_after_the_interrupt_wait(live):
+    run, [nudge] = live("LONG brief", "--deaf", queued=(("nudge", "short"),), interrupt_wait=0.3)
+    stamped = run.finish()
+    assert [line for _, line in stamped] == [
+        "> user:LONG brief",
+        "> control_request:interrupt",
+        "> user:short",
+        "< result:completed",
+        "< result:completed",
+        "> EOF",
+    ]
+    gap = stamped[2][0] - stamped[1][0]
+    assert gap >= 0.27, f"follow-up held for the interrupt fallback, got {gap:.3f}s"
+    assert run.records == [("ops", "nudge", "short", "applied", False)]
+    assert run.acks() == {nudge: "applied"}
+
+
+def test_stop_interrupts_the_turn_then_closes_stdin_and_rejects_a_queued_nudge(live):
+    run, [stop, nudge] = live("LONG brief", "--delay", "0.1", queued=(("stop", None), ("nudge", "late")))
+    assert run.lines() == [
+        "> user:LONG brief",
+        "> control_request:interrupt",
+        f"< control_response:interrupt-{stop}",
+        "< result:aborted_streaming",
+        "> EOF",
+    ]
+    assert run.records == [("ops", "stop", None, "applied", False), ("ops", "nudge", "late", "rejected", False)]
+    assert run.acks() == {stop: "applied", nudge: "rejected"}
+
+
+def test_pause_is_rejected_without_writing_a_frame(live):
+    run, [pause, stop] = live("LONG brief", queued=(("pause", None), ("stop", None)))
+    assert run.lines() == [
+        "> user:LONG brief",
+        "> control_request:interrupt",
+        f"< control_response:interrupt-{stop}",
+        "< result:aborted_streaming",
+        "> EOF",
+    ]
+    assert run.records == [("ops", "pause", None, "rejected", False), ("ops", "stop", None, "applied", False)]
+    assert run.acks() == {pause: "rejected", stop: "applied"}
+
+
+def test_a_write_after_the_cli_exits_is_acked_failed(live):
+    run, _ = live("EXIT")
+    run.proc.wait(10)
+    nudge = run.enqueue("nudge", "too late")
+    run.finish()
+    assert run.records == [("ops", "nudge", "too late", "failed", False)]
+    assert run.acks() == {nudge: "failed"}
+
+
+def test_a_spool_error_is_logged_once_and_polling_continues(live):
+    run, _ = live("LONG brief", spool_ready=False)
+    deadline = time.monotonic() + 5
+    while not run.logs and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    run.spool.mkdir(mode=0o700)
+    nudge = run.enqueue("nudge", "short")
+    assert run.lines()[-3:] == ["> user:short", "< result:completed", "> EOF"]
+    assert len(run.logs) == 1, run.logs
+    assert run.records == [("ops", "nudge", "short", "applied", False)]
+    assert run.acks() == {nudge: "applied"}

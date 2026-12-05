@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import IO, Any
+
+from lib import steer_control
+from lib.steer_control import SteerError, SteerRequest
 
 ABORTED = "aborted_streaming"
 
@@ -53,6 +59,11 @@ class TurnLedger:
     def wrote_user(self) -> None:
         with self._lock:
             self.outstanding += 1
+
+    def follow_up(self) -> None:
+        with self._lock:
+            self.outstanding += 1
+            self.steering = False
 
     def sent_interrupt(self, request_id: str) -> None:
         with self._lock:
@@ -104,3 +115,117 @@ def tee_output(
     consume: Callable[[Tee], None], observe: Callable[[dict[str, Any]], object],
 ) -> Callable[[IO[bytes]], None]:
     return lambda pipe: consume(Tee(pipe, observe))
+
+
+Outcome = tuple[str, str]
+SESSION_ENDED: Outcome = ("rejected", "session ended")
+
+
+@dataclass
+class ClaudeSteer:
+    brief: str
+    spool: Path
+    job_id: str
+    record_steer: Callable[[str, str, str | None, str, bool], None]
+    log: Callable[[str], None]
+    ledger: TurnLedger = field(default_factory=TurnLedger)
+    poll_seconds: float = 0.5
+    interrupt_wait: float = 2.0
+    _stdin: IO[bytes] | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _last_poll_error: str | None = field(default=None, init=False, repr=False)
+
+    def feed(self, stdin: IO[bytes]) -> None:
+        self._stdin = stdin
+        self.ledger.wrote_user()
+        try:
+            self._write(user_frame(self.brief))
+        except (OSError, ValueError) as exc:
+            self.log(f"steer: brief write failed: {exc}")
+            self._close()
+        while not self.ledger.closed:
+            self._drain()
+            time.sleep(self.poll_seconds)
+        self._drain()
+
+    def _drain(self) -> None:
+        for request in self._poll():
+            self._apply(request)
+
+    def observe(self, event: dict[str, Any]) -> None:
+        if self.ledger.observe(event):
+            self._close()
+
+    def _poll(self) -> list[SteerRequest]:
+        try:
+            requests = steer_control.poll_requests(self.spool, self.job_id)
+        except (SteerError, OSError) as exc:
+            message = f"steer: spool poll failed: {exc}"
+            if message != self._last_poll_error:
+                self.log(message)
+            self._last_poll_error = message
+            return []
+        self._last_poll_error = None
+        return requests
+
+    def _apply(self, request: SteerRequest) -> None:
+        try:
+            status, detail = OPS[request.op](self, request)
+        except ValueError:
+            status, detail = SESSION_ENDED
+        except OSError as exc:
+            self._close()
+            status, detail = "failed", f"write failed: {exc}"
+        self.record_steer(request.actor, request.op, request.text, status, request.pin_to_pr)
+        try:
+            steer_control.ack_request(self.spool, request.id, status, detail)
+        except (SteerError, OSError) as exc:
+            self.log(f"steer: ack {request.id} failed: {exc}")
+
+    def _nudge(self, request: SteerRequest) -> Outcome:
+        if self.ledger.closed:
+            return SESSION_ENDED
+        self.ledger.steering = True
+        try:
+            self._interrupt(request)
+        finally:
+            self.ledger.follow_up()
+        self._write(user_frame(request.text or ""))
+        return ("applied", "")
+
+    def _stop(self, request: SteerRequest) -> Outcome:
+        if self.ledger.closed:
+            return SESSION_ENDED
+        self._interrupt(request)
+        self._close()
+        return ("applied", "")
+
+    def _unsupported(self, request: SteerRequest) -> Outcome:
+        return ("rejected", f"{request.op} is not supported yet")
+
+    def _interrupt(self, request: SteerRequest) -> None:
+        if self.ledger.outstanding == 0:
+            return
+        interrupt_id = f"interrupt-{request.id}"
+        self.ledger.sent_interrupt(interrupt_id)
+        self._write(interrupt_frame(interrupt_id))
+        self.ledger.interrupt_acked.wait(self.interrupt_wait)
+
+    def _write(self, data: bytes) -> None:
+        with self._lock:
+            self._stdin.write(data)
+            self._stdin.flush()
+
+    def _close(self) -> None:
+        self.ledger.closed = True
+        with self._lock, contextlib.suppress(OSError, ValueError):
+            if self._stdin is not None:
+                self._stdin.close()
+
+
+OPS: Mapping[str, Callable[[ClaudeSteer, SteerRequest], Outcome]] = {
+    "nudge": ClaudeSteer._nudge,
+    "stop": ClaudeSteer._stop,
+    "pause": ClaudeSteer._unsupported,
+    "resume": ClaudeSteer._unsupported,
+}
