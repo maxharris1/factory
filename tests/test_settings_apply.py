@@ -53,11 +53,13 @@ from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
 from lib.grok_delivery import PullDriverDelivery
 from lib.orchestrator_pull import claim_next
+from lib.poll_source import HTTPResult
 from lib.machines_yml import load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.settings_apply import Applier, LocalSpool, SshSpool, run_pass
 from lib.worktrees import pid_alive, process_start
+from tests.test_linear_upload import Recorder, ok, page
 from tests import test_remote_start as remote
 from tests import test_waiter
 from tests.pool_helpers import poller_adopts
@@ -5626,3 +5628,236 @@ def test_a_linear_act_close_also_reaches_no_linear_key(tmp_path: Path, linear_sp
 
     assert (entry.result, entry.error, entry.field) == ("failed", "no-linear-key", "close")
     assert linear_spy == []
+
+
+CLOSE_BODY = "<!-- orch:v1 kind=answers from=approver role=approver state=abandoned -->\nClosing."
+ISSUE_FOUND = ok({"issue": {"id": "issue-uuid"}})
+NO_MARKER = page([{"id": "lin-c-0", "body": "an unrelated comment"}])
+CREATED = ok({"commentCreate": {"success": True, "comment": {"id": "lin-c-1"}}})
+HTTP_502 = HTTPResult(502, "")
+
+
+def _linear_box(tmp_path: Path, linear) -> tuple[Box, Path]:
+    db = _linear_act_db(tmp_path)
+    box = _linear_act_box(tmp_path, db)
+    box.applier = dataclasses.replace(box.applier, linear=linear)
+    return box, db
+
+
+def _marked(body: str, rid: str) -> str:
+    return body.rstrip("\n") + f"\n\n<!-- dashboard-act {rid} -->"
+
+
+@pytest.mark.parametrize(("action", "body"), [("answer", ANSWER_BODY), ("close", CLOSE_BODY)],
+                         ids=["answer", "close"])
+def test_a_linear_act_request_that_passes_every_check_is_posted_once(
+    tmp_path: Path, action: str, body: str
+) -> None:
+    post = Recorder(ISSUE_FOUND, NO_MARKER, CREATED)
+    box, db = _linear_box(tmp_path, linear_upload.HttpLinear("key", post=post))
+    before = db.read_bytes()
+    rid = box.linear_act(action=action, body=body)
+
+    (entry,) = box.run()
+
+    queries = [json.loads(call[2]) for call in post.calls]
+    assert len(queries) == 3
+    assert "issue(" in queries[0]["query"] and queries[0]["variables"] == {"id": "ENG-7"}
+    assert "comments(" in queries[1]["query"] and queries[1]["variables"]["id"] == "issue-uuid"
+    assert "commentCreate(" in queries[2]["query"]
+    assert queries[2]["variables"] == {"issueId": "issue-uuid", "body": _marked(body, rid)}
+    assert box.audit() == [{
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": action,
+        "previous": "waiting-max", "new": "lin-c-1", "result": "applied", "error": None,
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "linear-act", "account": None,
+    }]
+    assert settings_apply.describe(entry) == (
+        f'settings: {rid} applied linear-act.{action} "waiting-max" -> "lin-c-1"')
+    assert db.read_bytes() == before
+    box.unchanged()
+
+
+@pytest.mark.parametrize(("replies", "error"), [
+    ([HTTP_502], "issue: HTTP 502"),
+    ([ISSUE_FOUND, HTTP_502], "comments: HTTP 502"),
+    ([ISSUE_FOUND, NO_MARKER, HTTP_502], "commentCreate: HTTP 502"),
+    ([ISSUE_FOUND, NO_MARKER, ok({"commentCreate": {"success": False, "comment": None}})],
+     "commentCreate: not created"),
+])
+def test_a_linear_error_fails_the_linear_act_request_naming_the_operation(
+    tmp_path: Path, replies: list, error: str
+) -> None:
+    post = Recorder(*replies)
+    box, _ = _linear_box(tmp_path, linear_upload.HttpLinear("key", post=post))
+    rid = box.linear_act()
+
+    (entry,) = box.run()
+
+    assert (entry.id, entry.result, entry.error, entry.new) == (rid, "failed", error, None)
+    assert len(post.calls) == len(replies)
+    assert post.replies == []
+
+
+def _linear_main(tmp_path: Path, monkeypatch, linear, environ: dict[str, str]):
+    db = _linear_act_db(tmp_path)
+    box = _linear_act_box(tmp_path, db)
+    rid = box.linear_act()
+    orch = _orch_yml(tmp_path, box.spool)
+    data = yaml.safe_load(orch.read_text(encoding="utf-8"))
+    data["linear"] = {"api_key_env": "TEST_LINEAR_KEY"}
+    orch.write_text(yaml.safe_dump(data), encoding="utf-8")
+    keys: list[str] = []
+
+    def build(api_key: str, **kwargs):
+        keys.append(api_key)
+        return linear
+
+    monkeypatch.setattr(linear_upload, "HttpLinear", build)
+    code = settings_apply.main(
+        ["apply", "--state", str(box.state), "--orch", str(orch), "--machines", str(box.machines),
+         "--deploy", str(box.deploy), "--config", str(tmp_path / "config")],
+        environ={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "ORCH_DB": str(db), **environ},
+        clock=lambda: NOW)
+    return box, rid, db, code, keys
+
+
+def test_main_builds_the_linear_client_from_api_key_env(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
+
+    box, rid, _, code, seen = _linear_main(tmp_path, monkeypatch, fake, {"TEST_LINEAR_KEY": "lin_api_TEST"})
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == ["lin_api_TEST"]
+    (line,) = box.audit()
+    assert (line["id"], line["result"], line["error"], line["new"]) == (rid, "applied", None, "comment-1")
+
+
+def test_a_keyless_pass_leaves_a_configured_linear_act_for_a_keyed_pass(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
+
+    box, rid, db, code, seen = _linear_main(tmp_path, monkeypatch, fake, {})
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == []
+    assert not (box.state / settings_apply.AUDIT_NAME).exists()
+    assert (box.spool / f"{rid}.json").exists()
+    assert f"settings: {rid} deferred linear-act (no-linear-key)" in capsys.readouterr().err
+    status = health.read_settings_apply(db)
+    assert status is not None and status.status == "ok"
+
+    code = settings_apply.main(
+        ["apply", "--state", str(box.state), "--orch", str(tmp_path / "orch.yml"),
+         "--machines", str(box.machines), "--deploy", str(box.deploy), "--config", str(tmp_path / "config")],
+        environ={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "ORCH_DB": str(db),
+                 "TEST_LINEAR_KEY": "lin_api_TEST"},
+        clock=lambda: NOW)
+
+    assert code == 0, capsys.readouterr().err
+    assert seen == ["lin_api_TEST"]
+    (line,) = box.audit()
+    assert (line["id"], line["result"], line["error"], line["new"]) == (rid, "applied", None, "comment-1")
+    assert fake.comments == {"issue-uuid": [("comment-1", _marked(ANSWER_BODY, rid))]}
+
+
+@pytest.mark.parametrize(("environ", "expected"), [
+    ({"LINEAR_API_KEY": "lin_api_TEST"}, True),
+    ({}, False),
+], ids=["key-set", "key-unset"])
+def test_a_keyless_watcher_does_not_count_a_linear_act_as_work(
+    tmp_path: Path, environ: dict[str, str], expected: bool
+) -> None:
+    box = _linear_act_box(tmp_path, _linear_act_db(tmp_path))
+    box.linear_act()
+    watcher = settings_apply.settings_watcher_for(
+        SettingsConfig(spool=str(box.spool), spool_owner=OWNER, approver="maxharris1"),
+        PushConfig(transport="none"),
+        db=tmp_path / "orch.db",
+        state_dir=box.state,
+        environ={"HOME": str(tmp_path), **environ},
+        spawn=_FakeWatcherSpawn(finish=0),
+        log=lambda line: None,
+        linear_key_env="LINEAR_API_KEY",
+    )
+
+    assert watcher is not None and watcher.has_work is not None
+    assert watcher.has_work() is expected
+    box.request()
+    assert watcher.has_work() is True
+
+
+def test_a_linear_error_through_main_exits_1_and_records_health(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    client = linear_upload.HttpLinear("key", post=Recorder(HTTP_502))
+
+    _, _, db, code, _ = _linear_main(tmp_path, monkeypatch, client, {"TEST_LINEAR_KEY": "k"})
+
+    assert code == 1, capsys.readouterr().err
+    status = health.read_settings_apply(db)
+    assert status is not None
+    assert (status.status, status.reason) == ("error", "1 request failed: issue: HTTP 502")
+
+
+def test_settings_watcher_forwards_only_the_linear_key(tmp_path: Path) -> None:
+    secrets = {
+        "GH_TOKEN": TOKEN,
+        "FACTORY_WEBHOOK_SECRET": WEBHOOK,
+        "LINEAR_API_KEY": "lin_api_FAKEKEYFAKEKEYFAKEKEY123456",
+        "ANTHROPIC_API_KEY": "sk-ant-FAKEKEYFAKEKEYFAKEKEY123456",
+    }
+    watcher = settings_apply.settings_watcher_for(
+        SettingsConfig(spool=str(tmp_path), spool_owner=OWNER, approver="maxharris1"),
+        PushConfig(transport="none"),
+        db=tmp_path / "orch.db",
+        state_dir=tmp_path / "state",
+        environ={"HOME": str(tmp_path), **secrets},
+        spawn=_FakeWatcherSpawn(finish=0),
+        log=lambda line: None,
+        linear_key_env="LINEAR_API_KEY",
+    )
+
+    assert watcher is not None
+    assert watcher.env["LINEAR_API_KEY"] == secrets["LINEAR_API_KEY"]
+    assert set(watcher.env) & set(secrets) == {"LINEAR_API_KEY"}
+
+
+def test_an_audited_linear_act_id_is_not_posted_again(tmp_path: Path) -> None:
+    fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
+    box, _ = _linear_box(tmp_path, fake)
+    rid = box.linear_act()
+
+    box.run()
+
+    assert box.run() == []
+    assert fake.comments == {"issue-uuid": [("comment-1", _marked(ANSWER_BODY, rid))]}
+    assert len(box.audit()) == 1
+
+
+def test_a_linear_act_already_marked_on_linear_posts_nothing(tmp_path: Path) -> None:
+    fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
+    box, _ = _linear_box(tmp_path, fake)
+    rid = box.linear_act()
+    fake.comments["issue-uuid"] = [("lin-c-0", _marked(ANSWER_BODY, rid))]
+    before = {key: list(value) for key, value in fake.comments.items()}
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.new, entry.error) == ("applied", "lin-c-0", None)
+    assert fake.comments == before
+
+
+def test_a_linear_act_replay_after_a_crash_posts_nothing_more(tmp_path: Path, monkeypatch) -> None:
+    fake = linear_upload.FakeLinear(issues={"ENG-7": "issue-uuid"})
+    box, _ = _linear_box(tmp_path, fake)
+    rid = box.linear_act()
+
+    entry = _crash_then_replay(box, monkeypatch)
+
+    assert (entry.result, entry.new, entry.error) == ("applied", "comment-1", None)
+    assert fake.comments == {"issue-uuid": [("comment-1", _marked(ANSWER_BODY, rid))]}
+    (line,) = box.audit()
+    assert (line["result"], line["new"]) == ("applied", "comment-1")

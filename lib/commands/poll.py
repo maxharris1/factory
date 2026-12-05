@@ -161,6 +161,7 @@ def _settings_watcher(
         machines=machines_path,
         environ=os.environ,
         log=log,
+        linear_key_env=config.linear.api_key_env if config.linear else None,
     )
 
 

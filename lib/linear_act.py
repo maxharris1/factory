@@ -10,8 +10,10 @@ from pathlib import Path
 from lib import heal, max_actions
 from lib.dashboard_config import is_approver
 from lib.handoff import HandoffError, parse_header_line
+from lib.linear_upload import LinearClient, LinearError
 from lib.max_actions import ACTIONS, WHYS, ActionName, CommentId, Why, public_comment_id
-from lib.settings_apply import FAILED, REFUSED, AuditEntry, BadRequest, _clip, _has_file, _validate_envelope
+from lib.settings_apply import (APPLIED, FAILED, REFUSED, AuditEntry, BadRequest, Deferred, _clip, _has_file,
+                                _validate_envelope)
 
 KEYS = frozenset({"id", "actor", "requested_at", "target", "repo", "ticket_id", "action", "expect_state",
                   "expect_why", "expect_comment_id", "body"})
@@ -88,7 +90,16 @@ def _refusal(request: LinearActRequest, db: Path) -> str | None:
     return None
 
 
-def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: Callable[[], float]) -> AuditEntry:
+def _post(request: LinearActRequest, linear: LinearClient) -> str:
+    issue = linear.issue_id(request.ticket_id)
+    marker = f"<!-- dashboard-act {request.id} -->"
+    found = linear.find_comment(issue, marker)
+    return found if found is not None else linear.comment(issue, request.body.rstrip("\n") + "\n\n" + marker)
+
+
+def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: Callable[[], float],
+          linear: LinearClient | None = None, linear_configured: bool = False) -> AuditEntry:
+    new = None
     if not is_approver(request.actor, approver):
         result, error = REFUSED, "not-approver"
     elif db is None or not _has_file(db):
@@ -99,9 +110,19 @@ def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: C
         except sqlite3.Error:
             result, error = FAILED, "orch-db"
         else:
-            result, error = (REFUSED, reason) if reason else (FAILED, "no-linear-key")
+            if reason:
+                result, error = REFUSED, reason
+            elif linear is None and linear_configured:
+                raise Deferred("linear-act (no-linear-key)")
+            elif linear is None:
+                result, error = FAILED, "no-linear-key"
+            else:
+                try:
+                    result, error, new = APPLIED, None, _post(request, linear)
+                except LinearError as exc:
+                    result, error = FAILED, str(exc)
     return AuditEntry(
         id=request.id, actor=_clip(request.actor), requested_at=request.requested_at,
         applied_at=heal.stamp(clock()), device=None, field=request.action, previous=request.expect_state,
-        new=None, result=result, error=error, target="linear-act",
+        new=new, result=result, error=error, target="linear-act",
     )
