@@ -18,6 +18,7 @@ import pytest
 from lib.qa_storage import (
     BUNDLE_CAP,
     RESULT_CAP,
+    VERDICT_CAP,
     LaneLinks,
     S3Storage,
     StorageError,
@@ -109,17 +110,20 @@ def _storage(opener=None, endpoint: str | None = None) -> S3Storage:
                      opener=opener or Opener(b""), now=lambda: NOW)
 
 
-def test_ac1_links_for_lane_signs_two_capped_uploads_and_one_download_per_pack():
+def test_ac1_links_for_lane_signs_three_capped_uploads_and_one_download_per_pack():
     storage = FakeStorage()
 
     links = links_for_lane("run-42", 3, ["pack-a", "pack-b"], 1800, storage=storage, repo="acme/widgets")
 
-    uploads = [links.result, links.bundle]
-    assert all("run-42" in link.key and "lane-3" in link.key for link in uploads)
-    assert links.result.key != links.bundle.key
-    assert [link.max_bytes for link in uploads] == [1024 * 1024, 500 * 1024 * 1024]
-    assert (RESULT_CAP, BUNDLE_CAP) == (1024 * 1024, 500 * 1024 * 1024)
-    assert [link.expires_s for link in uploads] == [1800, 1800]
+    uploads = [links.result, links.bundle, links.verdict]
+    assert [link.key for link in uploads] == [
+        "qa/widgets/run-42/lane-3/result.json",
+        "qa/widgets/run-42/lane-3/bundle.tar.gz",
+        "qa/widgets/run-42/lane-3/verdict.json",
+    ]
+    assert [link.max_bytes for link in uploads] == [1024 * 1024, 500 * 1024 * 1024, 4096]
+    assert (RESULT_CAP, BUNDLE_CAP, VERDICT_CAP) == (1024 * 1024, 500 * 1024 * 1024, 4096)
+    assert [link.expires_s for link in uploads] == [1800, 1800, 1800]
     assert [(link.key, link.expires_s) for link in links.packs] == [("packs/pack-a", 1800),
                                                                     ("packs/pack-b", 1800)]
 
@@ -292,16 +296,28 @@ def test_ac5_fetch_404_returns_false_and_writes_nothing(tmp_path, caplog):
     _assert_no_link(caplog.text, opener.urls[0])
 
 
+def test_verdict_post_policy_pins_key_size_and_expiry():
+    link = links_for_lane("run-42", 3, [], 300, storage=_storage(), repo="acme/widgets").verdict
+    policy = json.loads(base64.b64decode(link.fields["policy"]))
+
+    assert policy["expiration"] == "2026-11-17T12:35:05Z"
+    assert {"key": "qa/widgets/run-42/lane-3/verdict.json"} in policy["conditions"]
+    assert ["content-length-range", 0, 4096] in policy["conditions"]
+
+
 def test_ac5_reprs_hold_no_url_or_signature():
     storage = _storage()
     upload = storage.sign_upload(KEY, 10, 60)
     download = storage.sign_download("packs/p1", 60)
-    links = LaneLinks(result=upload, bundle=upload, packs=(download,))
+    verdict = storage.sign_upload("qa/widgets/run-42/lane-3/verdict.json", 4096, 60)
+    links = LaneLinks(result=upload, bundle=upload, verdict=verdict, packs=(download,))
 
-    for text in (repr(upload), repr(download), repr(links), repr(storage)):
+    for text in (repr(upload), repr(download), repr(links.verdict), repr(links), repr(storage)):
         assert "https://" not in text
         assert upload.fields["x-amz-signature"] not in text
         assert upload.fields["policy"] not in text
+        assert verdict.fields["x-amz-signature"] not in text
+        assert verdict.fields["policy"] not in text
         assert _signature(download.url) not in text
         assert AWS_SECRET not in text
 
@@ -412,7 +428,7 @@ class FakeS3:
 
 
 RUN_KEYS = ["qa/widgets/run-7/lane-1/result.json", "qa/widgets/run-7/lane-1/bundle.tar.gz",
-            "qa/widgets/run-7/lane-2/result.json"]
+            "qa/widgets/run-7/lane-1/verdict.json", "qa/widgets/run-7/lane-2/result.json"]
 KEPT_KEYS = ["qa/widgets/run-70/lane-1/result.json", "qa/widgets/run-8/lane-1/result.json",
              "packs/pack-a"]
 

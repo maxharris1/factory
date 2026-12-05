@@ -26,8 +26,10 @@ from urllib.request import urlopen
 
 RESULT_NAME = "result.json"
 BUNDLE_NAME = "bundle.tar.gz"
+VERDICT_NAME = "verdict.json"
 RESULT_CAP = 1024 * 1024
 BUNDLE_CAP = 500 * 1024 * 1024
+VERDICT_CAP = 4096
 
 _ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _KEY = re.compile(r"[A-Za-z0-9._/-]+")
@@ -88,6 +90,7 @@ class DownloadLink:
 class LaneLinks:
     result: UploadLink
     bundle: UploadLink
+    verdict: UploadLink
     packs: tuple[DownloadLink, ...]
 
 
@@ -129,6 +132,7 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
     return LaneLinks(
         result=storage.sign_upload(prefix + RESULT_NAME, RESULT_CAP, timeout),
         bundle=storage.sign_upload(prefix + BUNDLE_NAME, BUNDLE_CAP, timeout),
+        verdict=storage.sign_upload(prefix + VERDICT_NAME, VERDICT_CAP, timeout),
         packs=tuple(storage.sign_download(key, timeout) for key in packs),
     )
 
