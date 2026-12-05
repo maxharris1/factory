@@ -148,8 +148,8 @@ def test_the_dispatcher_decodes_only_the_servers_default_block() -> None:
     go = "<!-- orch:v1 kind=go from=approver role=approver -->\n\n"
     stop = "**Stop**\nhttps://github.com/owner/repo/pull/42#issuecomment-7\n"
 
-    assert dispatch_decisions.unquoted(block) == "Run one more round."
-    assert dispatch_decisions.unquoted(PROSE) == PROSE
+    assert dispatch_decisions.unquoted(block, defaults=True) == "Run one more round."
+    assert dispatch_decisions.unquoted(PROSE, defaults=True) == PROSE
     assert dispatch_decisions.explicit_choice(f"{go}**Option**\nSplit\n\n{block}") == ("Split", "Run one more round.")
     assert dispatch_decisions.explicit_choice(f"{go}**Option**\nSplit\n\n{PROSE}") == ("Split", PROSE)
     assert dispatch_decisions.chosen_stop(f"{go}**Option**\nSplit\n{block}{stop}") is None
@@ -201,6 +201,16 @@ RETRY = {"kind": "retry", "from": "approver", "role": "approver"}
 ])
 def test_each_default_body_parses_to_its_header(action: str, fields: dict) -> None:
     assert parse_comment(body(action, None, head=HEAD, plan_comment_id="9")).as_dict() == fields
+
+
+def test_the_dispatcher_decodes_defaults_on_every_default_action_and_no_text_required_answer() -> None:
+    carries = {
+        name: dispatch_decisions._carries_default(parse_comment(body(name, head=HEAD, plan_comment_id="9")))
+        for name in server.ACTIONS
+    }
+
+    assert all(carries[name] for name, spec in server.ACTIONS.items() if spec.default is not None)
+    assert not carries["answer"] and not carries["change-criterion"]
 
 
 STOP_FOR_WHY = {
@@ -423,6 +433,31 @@ def test_a_manual_criterion_change_that_fences_a_default_label_keeps_its_words(t
 
     [choice] = [decision["choice"] for decision in decisions(flow)]
     assert choice.startswith("Change the criterion: ") and choice.endswith(rationale)
+
+
+PASTED_DEFAULT = "**Default wording** (Max 2026-11-18 3:04 PM ET)\n"
+
+
+@pytest.mark.parametrize("pasted", [
+    f"{PASTED_DEFAULT}> Run one more round.\n\n",
+    PASTED_DEFAULT,
+], ids=["quoted-default", "bare-header"])
+def test_a_manual_criterion_change_that_pastes_a_default_block_keeps_its_words(
+    tmp_path: Path, pasted: str
+) -> None:
+    flow = unsat_stop(tmp_path, "7001")
+    rationale = f"{pasted}AC-1 must render the words Save locally."
+
+    assert flow.post("different", manual("change-criterion", rationale, plan_comment_id="7001"), MAX) == "resumed-review"
+
+    [choice] = [decision["choice"] for decision in decisions(flow)]
+    assert choice.startswith("Change the criterion: ") and choice.endswith(rationale)
+
+
+def test_an_answer_that_pastes_a_default_block_keeps_its_words() -> None:
+    answer = f"{PASTED_DEFAULT}> Merge OK.\n\nUse the new flag name."
+
+    assert dispatch_decisions.answer_text(manual("answer", answer)) == answer
 
 
 def test_a_manual_overrule_that_fences_a_default_block_records_the_whole_rationale(tmp_path: Path) -> None:

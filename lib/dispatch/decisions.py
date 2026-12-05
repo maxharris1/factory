@@ -9,7 +9,7 @@ from itertools import takewhile
 
 from lib.approver_commands import parse_slash_go
 from lib.dispatch.types import TrackedTicket
-from lib.handoff import HandoffError, parse_comment
+from lib.handoff import Handoff, HandoffError, parse_comment
 
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _MAX_WORDS = "**Max's words**"
@@ -64,13 +64,18 @@ def record_decisions(
     )
 
 
+def _carries_default(handoff: Handoff) -> bool:
+    fields = handoff.as_dict()
+    return fields["kind"] != "answers" or "state" in fields
+
+
 def answer_text(body: str) -> str:
     try:
-        text = parse_comment(body).body
+        handoff = parse_comment(body)
     except HandoffError:
         slash = parse_slash_go(body)
-        text = body if slash is None else slash.instruction or "/go"
-    return unquoted(text)
+        return unquoted(body if slash is None else slash.instruction or "/go", defaults=False)
+    return unquoted(handoff.body, defaults=_carries_default(handoff))
 
 
 def answer_blocks(body: str) -> list[tuple[str, str]]:
@@ -99,18 +104,18 @@ def answer_blocks(body: str) -> list[tuple[str, str]]:
     ]
 
 
-def _words_label(line: str) -> bool:
-    return line.startswith(_MAX_WORDS) or _DEFAULT_HEADER.fullmatch(line.rstrip()) is not None
+def _words_label(line: str, defaults: bool) -> bool:
+    return line.startswith(_MAX_WORDS) or (defaults and _DEFAULT_HEADER.fullmatch(line.rstrip()) is not None)
 
 
-def unquoted(body: str) -> str:
+def unquoted(body: str, *, defaults: bool) -> str:
     first, _, rest = body.strip().partition("\n")
-    if not _words_label(first):
+    if not _words_label(first, defaults):
         return body.strip()
     return "\n".join(line.removeprefix(">").removeprefix(" ") for line in rest.splitlines()).strip()
 
 
-def _words_start(lines: list[str]) -> int | None:
+def _words_start(lines: list[str], defaults: bool) -> int | None:
     index = 0
     while index < len(lines):
         line = lines[index].strip()
@@ -119,13 +124,13 @@ def _words_start(lines: list[str]) -> int | None:
         elif line in _SECTIONS:
             index += 2
         else:
-            return index if _words_label(lines[index]) else None
+            return index if _words_label(lines[index], defaults) else None
     return None
 
 
-def _max_words_block(rest: str) -> str:
+def _max_words_block(rest: str, defaults: bool) -> str:
     lines = rest.splitlines()
-    start = _words_start(lines)
+    start = _words_start(lines, defaults)
     if start is None:
         return rest
     quoted = takewhile(lambda entry: entry.startswith(">"), lines[start + 1 :])
@@ -134,23 +139,24 @@ def _max_words_block(rest: str) -> str:
 
 def explicit_choice(body: str) -> tuple[str, str] | None:
     try:
-        text = parse_comment(body).body
+        handoff = parse_comment(body)
     except HandoffError:
         return None
-    lines = text.strip().splitlines()
+    lines = handoff.body.strip().splitlines()
     if len(lines) < 2 or lines[0].strip() != _OPTION or not lines[1].strip():
         return None
     option = lines[1].strip()
     rest = "\n".join(lines[2:]).strip()
-    return option, _max_words_block(rest)
+    return option, _max_words_block(rest, _carries_default(handoff))
 
 
 def chosen_stop(body: str) -> str | None:
     try:
-        lines = parse_comment(body).body.strip().splitlines()
+        handoff = parse_comment(body)
     except HandoffError:
         return None
-    start = _words_start(lines[2:])
+    lines = handoff.body.strip().splitlines()
+    start = _words_start(lines[2:], _carries_default(handoff))
     end = len(lines) - 1 if start is None else 2 + start
     for index, line in enumerate(lines[2:end], start=2):
         if line.strip() == _STOP:
