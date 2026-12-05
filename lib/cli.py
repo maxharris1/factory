@@ -516,6 +516,8 @@ job run <bot> <job-id> [--db PATH] [--machines PATH] [--interval SECONDS]
   heartbeat and at exit, with the agent's plan, current and last finished
   task and sub-agents (issue #147). ORCH_TELEMETRY=counters keeps the
   counters but stores no such text; ORCH_TELEMETRY=off runs COMMAND as given.
+  ORCH_REPLAY_ROOT publishes only the normalized stream.jsonl, group-readable,
+  under <root>/<bot>/<job-id> (issue #3056).
   The job must hold the device slot orch wait claimed for this bot. On a
   remote device COMMAND runs there as the bot's user over the device's
   ssh_alias (ssh -l <bot> -- <alias>), under its login shell (bash -lc),
