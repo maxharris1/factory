@@ -29,8 +29,12 @@
 # set, DASHBOARD_QA_EVIDENCE_DIR is set without both of those, a direct
 # mode file, checkout or directory is missing, or that evidence directory
 # is a symlink, not a directory, missing group read or group execute,
-# world-writable, or a group other than cursor-bot or factory-dash. It adds a
-# missing factory-dash before checking that owner.
+# world-writable, or a group other than cursor-bot or factory-dash. It also
+# refuses DASHBOARD_REPLAY_ROOT set without both direct mode keys, or a replay
+# root that is missing, has a symlink or non-directory component, is not
+# readable and searchable by factory-dash at every level, is group- or
+# world-writable, overlaps DASHBOARD_DIR, or is a home directory or above one.
+# It adds a missing factory-dash before checking that owner.
 # restart refuses (exit 3) unless the HTTP unit is enabled and
 # factory-dashboard.service is inactive or failed.
 # Overrides: DASHBOARD_SYSTEMCTL, DASHBOARD_ENV_FILE, DASHBOARD_PROBE_ADDR,
@@ -375,6 +379,37 @@ if info.st_gid not in gids:
 ' "$1" "$2" "$3" "$4" "$5" 2>&1
 }
 
+replay_root_problem() {
+    python3 -I -c '
+import os, stat, sys
+root, dashboard, home, gid = sys.argv[1:]
+prefix = "/"
+for part in [""] + root.split("/")[1:]:
+    prefix = os.path.join(prefix, part)
+    try:
+        info = os.lstat(prefix)
+    except FileNotFoundError:
+        sys.exit("does not exist")
+    except OSError:
+        sys.exit("cannot be checked; run as root")
+    if stat.S_ISLNK(info.st_mode):
+        sys.exit("has a symlink component")
+    if not stat.S_ISDIR(info.st_mode):
+        sys.exit("is not a directory")
+    granted = info.st_mode >> 3 if gid.isdigit() and info.st_gid == int(gid) else info.st_mode
+    if granted & 0o5 != 0o5:
+        sys.exit("is not readable and searchable by factory-dash at every level")
+if info.st_mode & 0o022:
+    sys.exit("is group- or world-writable")
+dashboard = os.path.realpath(dashboard)
+if os.path.commonpath([root, dashboard]) in (root, dashboard):
+    sys.exit("overlaps DASHBOARD_DIR")
+for path in ("/home", "/root", "/run/user", home):
+    if path and os.path.commonpath([root, os.path.realpath(path)]) == root:
+        sys.exit("is a home directory or above one")
+' "$1" "$2" "$3" "$4" 2>&1
+}
+
 paths_conf() {
     local key value bind problem missing=()
     if [[ ! -e "$ENV_FILE" ]]; then
@@ -435,23 +470,24 @@ paths_conf() {
 }
 
 direct_binds() {
-    local db factory evidence key value bind problem
+    local db factory key value bind problem
     local -a bound=("$(env_value DASHBOARD_DIR)")
     db="$(env_value DASHBOARD_DB_PATH)"
     factory="$(env_value DASHBOARD_FACTORY_DIR)"
-    evidence="$(env_value DASHBOARD_QA_EVIDENCE_DIR)"
     if [[ ( -z "$db" || -z "$factory" ) && ( -n "$db" || -n "$factory" ) ]]; then
         refuse "DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR in ${ENV_FILE} go together: set both or neither"
         return 78
     fi
     if [[ -z "$db" && -z "$factory" ]]; then
-        if [[ -n "$evidence" ]]; then
-            refuse "DASHBOARD_QA_EVIDENCE_DIR in ${ENV_FILE} requires DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR"
-            return 78
-        fi
+        for key in DASHBOARD_QA_EVIDENCE_DIR DASHBOARD_REPLAY_ROOT; do
+            if [[ -n "$(env_value "$key")" ]]; then
+                refuse "${key} in ${ENV_FILE} requires DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR"
+                return 78
+            fi
+        done
         return 0
     fi
-    for key in DASHBOARD_DB_PATH DASHBOARD_FACTORY_DIR ORCH_POLL_LOG ORCH_STATE_DIR DASHBOARD_QA_EVIDENCE_DIR; do
+    for key in DASHBOARD_DB_PATH DASHBOARD_FACTORY_DIR ORCH_POLL_LOG ORCH_STATE_DIR DASHBOARD_QA_EVIDENCE_DIR DASHBOARD_REPLAY_ROOT; do
         value="$(env_value "$key")"
         [[ -n "$value" ]] || continue
         bind="$value"
@@ -470,6 +506,11 @@ direct_binds() {
                 problem="$(qa_evidence_dir_problem "$value" \
                     cursor-bot "$(getent group cursor-bot | cut -d: -f3 || true)" \
                     factory-dash "$(getent group factory-dash | cut -d: -f3 || true)")"
+                ;;
+            DASHBOARD_REPLAY_ROOT)
+                problem="$(replay_root_problem "$value" "$(env_value DASHBOARD_DIR)" \
+                    "$(getent passwd factory-dash | cut -d: -f6 || true)" \
+                    "$(getent group factory-dash | cut -d: -f3 || true)")"
                 ;;
         esac
         if [[ -n "$problem" ]]; then

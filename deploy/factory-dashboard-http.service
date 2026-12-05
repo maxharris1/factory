@@ -19,17 +19,23 @@
 # Optional direct mode (README "Dashboard"): the server builds the pages from
 # orch.db instead of reading pushed JSON. dashboard-http-service.sh install
 # binds the database's directory, the checkout, any separate poll log or
-# state directory, and, when set, the QA evidence directory read-only. Set
-# both of the first two or neither:
+# state directory, and, when set, the QA evidence directory and the replay
+# root read-only. Set both of the first two or neither:
 #   DASHBOARD_DB_PATH=<absolute path of orch.db>
 #   DASHBOARD_FACTORY_DIR=<absolute factory checkout with lib/dashboard_direct.py>
 #   DASHBOARD_DB_TTL_SECONDS=<optional 1-60; default 3>
 #   ORCH_POLL_LOG=<optional absolute poll log path; default poller.log beside orch.db>
 #   ORCH_STATE_DIR=<optional absolute orch state directory; evals.json reads its evals/>
 #   DASHBOARD_QA_EVIDENCE_DIR=<optional absolute directory of QA lane evidence>
+#   DASHBOARD_REPLAY_ROOT=<optional absolute replay publication root, the same string as the waiters' ORCH_REPLAY_ROOT>
 # Lane directories and files must already be group-readable by cursor-bot or
 # factory-dash, because the bind does not grant permission. The service is
 # not run as user factory and the tree is not made world-readable.
+# The replay root bind does not grant permission either. Root provisions the
+# tree as README "Replay root" says. install refuses (exit 78) a replay root
+# that is missing, has a symlink component, is not a directory, is not
+# readable and searchable by factory-dash at every level, is group- or
+# world-writable, overlaps DASHBOARD_DIR, or is a home directory or above one.
 #
 # Never run it as cursor-bot or another bot account: a bot that shares the
 # process's user could read the in-memory GitHub token.

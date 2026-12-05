@@ -14,6 +14,7 @@ import os
 import socket
 import signal
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -6071,6 +6072,82 @@ def test_job_stream_never_exposes_raw(job_stream) -> None:
     assert status == 200 and _ids(body) == [1, 2, 3, 4, 5]
     assert RAW_CANARY not in body
     assert str(job_stream.dir).encode() not in body and str(job_stream.root).encode() not in body
+
+
+WRITER_CANARY = "replay-writer-canary-" + "Vb3" * 6
+
+
+def test_job_stream_serves_a_writer_published_replay_root(
+        tmp_path, monkeypatch, actions_site, serve_actions, fake_github) -> None:
+    import tempfile
+
+    from lib.telemetry import REPLAY_ROOT_ENV, start_session
+    from tests.test_dashboard_direct import state
+
+    where = state(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))
+    base = Path(tempfile.mkdtemp(prefix="replay-", dir="/tmp")).resolve()
+    try:
+        base.chmod(0o755)
+        root = base / "replay"
+        root.mkdir()
+        root.chmod(0o755)
+        bot = root / "claude-bot"
+        bot.mkdir()
+        bot.chmod(0o2750)
+        private = tmp_path / "private"
+        job = "job-writer-1"
+        session = start_session(
+            connect=lambda: sqlite3.connect(where.db), database=where.db, job_id=job, bot=bot.name,
+            repo="acme/widgets", command=["claude", "-p", "go"], log=lambda line: None,
+            environ={"ORCH_JOB_STATE_DIR": str(private), REPLAY_ROOT_ENV: str(root),
+                     "DEPLOY_SECRET": WRITER_CANARY},
+            stdout=io.BytesIO())
+        assert session is not None
+        raw = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": f"pass {WRITER_CANARY}"}]}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": f"deploy {WRITER_CANARY}"}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": f"ok {WRITER_CANARY}"}]}},
+        ]
+        session.consume(io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in raw)))
+        session.finish(0)
+        assert WRITER_CANARY.encode() in (private / "events.jsonl").read_bytes()
+        published = bot / job
+        records = [json.loads(line) for name in ("stream.jsonl.1", "stream.jsonl")
+                   if (published / name).exists()
+                   for line in (published / name).read_text().splitlines()]
+        assert records
+
+        direct = server_module.load_config(
+            _direct_env(actions_site, where.db, DASHBOARD_REPLAY_ROOT=str(root)), process_user="x")[3]
+        client = serve_actions(direct=direct)
+        assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        status, _, body = _get_stream(client, job)
+        assert status == 200
+        frames = _frames(body)
+        assert frames[-1] == END
+        assert [int(frame["id"]) for frame in frames[:-1]] == [record["seq"] for record in records]
+        assert [json.loads(frame["data"]) for frame in frames[:-1]] == records
+        assert WRITER_CANARY.encode() not in body
+        assert str(private).encode() not in body
+
+        group = bot.stat().st_gid
+        for top, dirs, files in os.walk(root):
+            for name in files:
+                info = (Path(top) / name).lstat()
+                assert name in ("stream.jsonl", "stream.jsonl.1")
+                assert (stat.S_IMODE(info.st_mode), info.st_gid) == (0o640, group)
+            for path in [Path(top), *(Path(top) / name for name in dirs)]:
+                info = path.lstat()
+                granted = info.st_mode >> 3 if info.st_gid == group else info.st_mode
+                assert granted & 0o5 == 0o5, path
+        assert sorted(path.name for path in private.iterdir()) == ["events.jsonl"]
+        assert stat.S_IMODE(private.lstat().st_mode) == 0o700
+        assert stat.S_IMODE((private / "events.jsonl").lstat().st_mode) == 0o600
+    finally:
+        shutil.rmtree(base)
 
 
 def test_job_stream_replays_finished_in_order(job_stream) -> None:
