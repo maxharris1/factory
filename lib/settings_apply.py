@@ -77,8 +77,7 @@ each request it has not seen:
   marker line and audited `applied` with the comment id. Without the
   `linear.api_key_env` key it is `failed no-linear-key` when `orch.yml`
   has no `linear` section; with one, the pass leaves it unaudited for a
-  pass that has the key (self-heal and the poll watcher load different env
-  files), and the poll watcher does not wake for it.
+  pass that has the key.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
