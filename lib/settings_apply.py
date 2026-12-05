@@ -333,7 +333,7 @@ def parse_request(
             return _parse_job_stop(data, stem)
         if data["target"] == "intake":
             return _parse_intake(data, stem)
-        if data["target"] in ("restart", "update-code"):
+        if data["target"] in ("restart", "update-code", "bootstrap"):
             from lib import device_requests
 
             return device_requests.parse(data, stem)
@@ -995,10 +995,20 @@ class Applier:
             return device_requests.apply_update(
                 request, look=self.look, deploys=self.deploys, approver=self.approver,
                 clock=self.clock)
+        if isinstance(request, device_requests.BootstrapRequest):
+            return self._apply_bootstrap(request)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
-            return self._apply_signout(request) if request.op == "signout" else self._apply_pair(request)
+            if request.op == "signout":
+                return self._apply_signout(request)
+            if request.op == "reset-auth":
+                return self._apply_reset_auth(request)
+            if request.op == "smoke-probe":
+                return self._apply_smoke_probe(request)
+            if request.op == "refresh-gh":
+                return self._apply_refresh_gh(request)
+            return self._apply_pair(request)
         try:
             with self.claims() as held:
                 old_bytes, new_text, previous = self._plan(request, held)
@@ -1304,6 +1314,214 @@ class Applier:
         entry = self._entry(request, FAILED if error else SIGNED_OUT, previous, error)
         return replace(entry, new=_clip(new))
 
+    def _apply_reset_auth(self, request: PairRequest) -> AuditEntry:
+        from lib import account_diagnostics, account_vault
+
+        try:
+            config, device, harness = resolve_pair(request, self.machines, self.approver, self.db)
+        except Refused as refusal:
+            return self._entry(request, REFUSED, None, refusal.error)
+        if request.account == config.accounts_on(device.name, harness)[0]:
+            return self._entry(request, REFUSED, None, "default-account")
+        blocked = account_doctor.no_ssh_path(device, harness)
+        previous = None
+        try:
+            with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                account_doctor.ensure_table(connection)
+                previous = _signin(connection, request)
+                try:
+                    with self.claims() as held:
+                        busy = any(pair.account == request.account and pair.device == device.name
+                                   for pair in held.pairs(config))
+                        taken = busy or blocked is not None or held.hold(
+                            request.account, device.name, request.id, self.clock())
+                except sqlite3.Error:
+                    return self._entry(request, REFUSED, previous, "cannot read running jobs")
+                if busy:
+                    return self._entry(request, REFUSED, previous, "running-job")
+                if not taken:
+                    return self._entry(request, REFUSED, previous, "signing-in")
+                try:
+                    home = config.account_home(device.name, harness, request.account)
+                    if blocked is not None:
+                        error = blocked
+                    elif home is None:
+                        error = "no-home"
+                    else:
+                        exchanged = self.transport.exchange(
+                            account_doctor.ssh_argv(device, harness, account_vault.reset_auth_script(home)),
+                            timeout=PROBE_TIMEOUT_SECONDS,
+                        )
+                        if exchanged.timed_out:
+                            error = "reset-timeout"
+                        elif exchanged.code == SSH_UNREACHABLE:
+                            error = "unreachable"
+                        else:
+                            error = None if exchanged.code == 0 else f"reset exited {exchanged.code}"
+                    account_doctor.run(
+                        connection, config, self.transport, self.clock(), self.repo,
+                        deliberate=(request.account, device.name),
+                    )
+                    new = _signin(connection, request)
+                    account_diagnostics.record(
+                        connection, account=request.account, device=device.name,
+                        now=self.clock(), source="reset",
+                        detail=error or "auth folder reset",
+                    )
+                finally:
+                    account_doctor.release_pair(connection, request.account, device.name, request.id)
+        except sqlite3.Error:
+            return self._entry(request, FAILED, previous, "doctor-db")
+        entry = self._entry(request, FAILED if error else APPLIED, previous, error)
+        return replace(entry, new=_clip(new))
+
+    def _apply_smoke_probe(self, request: PairRequest) -> AuditEntry:
+        from lib import account_diagnostics
+
+        try:
+            config, device, harness = resolve_pair(request, self.machines, self.approver, self.db)
+        except Refused as refusal:
+            return self._entry(request, REFUSED, None, refusal.error)
+        previous = error = None
+        version = ""
+        try:
+            with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                account_doctor.ensure_table(connection)
+                previous = _signin(connection, request)
+                error = prepare_pair(self.transport, self.machines, config, device, harness, request.account)
+                if error is None and account_doctor.no_ssh_path(device, harness) is None:
+                    cli_bin = {"claude": "claude", "codex": "codex", "cursor": "cursor-agent", "gemini": "agy"}[harness]
+                    ver_cmd = _login(f"{_UNTRACE}{cli_bin} --version 2>&1 | head -n 1", "orch-smoke-ver", ())
+                    ver_ex = self.transport.exchange(
+                        account_doctor.ssh_argv(device, harness, ver_cmd), timeout=PROBE_TIMEOUT_SECONDS
+                    )
+                    if not ver_ex.timed_out and ver_ex.code == 0:
+                        version = ver_ex.stdout.decode("utf-8", errors="replace").strip().splitlines()[0] if ver_ex.stdout.strip() else ""
+                rows = account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+                new = _signin(connection, request)
+                row = next((r for r in rows if (r.account, r.device) == (request.account, device.name)), None)
+                account_diagnostics.record(
+                    connection, account=request.account, device=device.name,
+                    now=self.clock(), source="smoke",
+                    cli_version=version,
+                    fingerprint=None if row is None else row.fingerprint,
+                    detail=error or ("" if row is None else row.detail),
+                )
+        except sqlite3.Error as exc:
+            error = "; ".join(filter(None, (error, f"doctor: {type(exc).__name__}")))
+            return self._entry(request, FAILED, previous, error)
+        entry = self._entry(request, FAILED if error else APPLIED, previous, error)
+        return replace(entry, new=_clip(new))
+
+    def _apply_refresh_gh(self, request: PairRequest) -> AuditEntry:
+        from lib import account_diagnostics, github_app_token
+
+        try:
+            config, device, harness = resolve_pair(request, self.machines, self.approver, self.db)
+        except Refused as refusal:
+            return self._entry(request, REFUSED, None, refusal.error)
+        previous = error = None
+        try:
+            with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                account_doctor.ensure_table(connection)
+                previous = _signin(connection, request)
+                unreachable = account_doctor.no_ssh_path(device, harness)
+                if unreachable is not None:
+                    error = unreachable
+                else:
+                    froot = device.factory_root_for(harness)
+                    home = device.home_for(harness)
+                    if froot and home:
+                        token_dir = f"{home.rstrip('/')}/{github_app_token.REMOTE_DIR}"
+                        ex = self.transport.exchange(
+                            account_doctor.ssh_argv(device, harness, github_app_token.bootstrap_gh_script(froot, token_dir)),
+                            timeout=PROBE_TIMEOUT_SECONDS,
+                        )
+                        if ex.timed_out:
+                            error = "gh-bootstrap-timeout"
+                        elif ex.code != 0:
+                            error = f"gh-bootstrap exited {ex.code}"
+                    if error is None:
+                        installer = self.deploy / "app-token-service.sh"
+                        if installer.is_file():
+                            code = self.run([str(installer), "once"], env=dict(self.environ))
+                            if code != 0:
+                                error = f"app-token refresh exited {code}"
+                account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+                new = _signin(connection, request)
+                account_diagnostics.record(
+                    connection, account=request.account, device=device.name,
+                    now=self.clock(), source="bootstrap",
+                    detail=error or "gh refreshed",
+                )
+        except sqlite3.Error as exc:
+            error = "; ".join(filter(None, (error, f"doctor: {type(exc).__name__}")))
+            return self._entry(request, FAILED, previous, error)
+        entry = self._entry(request, FAILED if error else APPLIED, previous, error)
+        return replace(entry, new=_clip(new))
+
+    def _apply_bootstrap(self, request: object) -> AuditEntry:
+        from lib import account_vault, github_app_token
+
+        now = self.clock()
+
+        def entry(result: str, error: str | None = None, new: str | None = None) -> AuditEntry:
+            return AuditEntry(
+                id=request.id, actor=_clip(request.actor), requested_at=request.requested_at,
+                applied_at=heal.stamp(now), device=_clip(request.device), field="bootstrap",
+                previous=None, new=new, result=result, error=error, target="bootstrap",
+            )
+
+        if not is_approver(request.actor, self.approver):
+            return entry(REFUSED, "not-approver")
+        config, _ = load_machines_yml(self.machines)
+        if config is None:
+            return entry(REFUSED, "machines.yml is invalid")
+        device = config.device(request.device)
+        if device is None:
+            return entry(REFUSED, "unknown-device")
+        errors: list[str] = []
+        prepared = 0
+        for harness in sorted(device.harnesses):
+            if account_doctor.no_ssh_path(device, harness) is not None:
+                continue
+            froot = device.factory_root_for(harness)
+            home = device.home_for(harness)
+            if froot and home:
+                token_dir = f"{home.rstrip('/')}/{github_app_token.REMOTE_DIR}"
+                ex = self.transport.exchange(
+                    account_doctor.ssh_argv(device, harness, github_app_token.bootstrap_gh_script(froot, token_dir)),
+                    timeout=PROBE_TIMEOUT_SECONDS,
+                )
+                if ex.timed_out or ex.code != 0:
+                    errors.append(f"{harness} gh-bootstrap failed")
+            for acct_id in config.accounts_on(device.name, harness)[1:]:
+                err = prepare_pair(self.transport, self.machines, config, device, harness, acct_id)
+                if err is not None:
+                    errors.append(f"{acct_id}: {err}")
+                else:
+                    prepared += 1
+        installer = self.deploy / "app-token-service.sh"
+        if installer.is_file():
+            code = self.run([str(installer), "once"], env=dict(self.environ))
+            if code != 0:
+                errors.append(f"app-token refresh exited {code}")
+        vault_root = account_vault.vault_root_of(self.environ)
+        fanout = account_vault.fanout_device(vault_root, config, self.transport, device.name)
+        for acct_id, ok in fanout.items():
+            if not ok:
+                errors.append(f"{acct_id}: secret sync failed")
+        if self.db is not None and _has_file(self.db):
+            try:
+                with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                    account_doctor.run(connection, config, self.transport, self.clock(), self.repo)
+            except sqlite3.Error:
+                errors.append("doctor-db")
+        summary = f"{prepared} prepared, {sum(fanout.values())} secrets synced"
+        if errors:
+            return entry(FAILED, "; ".join(errors[:4]), summary)
+        return entry(APPLIED, None, summary)
+
     def _logout(self, device: Device, harness: str, home: str) -> str | None:
         exchanged = self.transport.exchange(
             account_doctor.ssh_argv(device, harness, account_signin.logout_script(harness, home)),
@@ -1500,6 +1718,11 @@ def describe(entry: AuditEntry) -> str:
         text = f"settings: {entry.id} {entry.result} update-code@{entry.device}"
         if entry.new:
             text += f" {entry.previous} -> {entry.new}" if entry.previous else f" at {entry.new}"
+        return text + _describe_tail(entry)
+    if entry.target == "bootstrap":
+        text = f"settings: {entry.id} {entry.result} bootstrap@{entry.device}"
+        if entry.new:
+            text += f" ({entry.new})"
         return text + _describe_tail(entry)
     subject = entry.device
     if entry.target == "account":

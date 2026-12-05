@@ -100,6 +100,18 @@ ACCOUNT_HOME = "/home/claude-bot/.factory-accounts/acct-a"
             ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
         ),
         ("codex", {"CODEX_HOME": ACCOUNT_HOME}, ("OPENAI_API_KEY", "CODEX_API_KEY")),
+        (
+            "cursor",
+            {
+                "HOME": ACCOUNT_HOME,
+                "XDG_CONFIG_HOME": f"{ACCOUNT_HOME}/.config",
+                "XDG_DATA_HOME": f"{ACCOUNT_HOME}/.local/share",
+                "XDG_STATE_HOME": f"{ACCOUNT_HOME}/.local/state",
+                "XDG_CACHE_HOME": f"{ACCOUNT_HOME}/.cache",
+                "CURSOR_CONFIG_DIR": f"{ACCOUNT_HOME}/.cursor",
+            },
+            ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"),
+        ),
     ],
 )
 def test_an_account_home_names_its_folder_and_the_tokens_to_drop(
@@ -109,13 +121,13 @@ def test_an_account_home_names_its_folder_and_the_tokens_to_drop(
     assert account_tokens(harness, ACCOUNT_HOME) == tokens
 
 
-@pytest.mark.parametrize("harness", ["claude", "codex", "cursor"])
+@pytest.mark.parametrize("harness", ["claude", "codex", "cursor", "gemini"])
 def test_without_a_home_nothing_is_dropped(harness: str) -> None:
     assert account_tokens(harness) == ()
 
 
 def test_a_home_for_a_harness_without_account_isolation_is_refused() -> None:
     with pytest.raises(ValueError):
-        harness_env("cursor", ACCOUNT_HOME)
+        harness_env("unisolated-harness", ACCOUNT_HOME)
     with pytest.raises(ValueError):
-        account_tokens("cursor", ACCOUNT_HOME)
+        account_tokens("unisolated-harness", ACCOUNT_HOME)

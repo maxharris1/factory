@@ -882,6 +882,36 @@ def test_cursor_account_is_each_devices_cursor_login(tmp_path: Path) -> None:
     assert config.serving("cursor") == frozenset({"cursor-ultra"})
 
 
+def test_multiple_cursor_accounts_can_sign_in_on_the_same_devices(tmp_path: Path) -> None:
+    text = (
+        "orch_host: pc\naccounts:\n"
+        '  - {id: cursor-ultra, harness: cursor, plan: ultra, label: "Cursor Ultra"}\n'
+        '  - {id: cursor-pro-2, harness: cursor, plan: pro, signed_in_on: [pc, box]}\n'
+        "devices:\n"
+        + "".join(
+            remote(
+                name=name,
+                tailscale_name=f"{name}.example.ts.net",
+                harnesses=CURSOR_LOGIN,
+                home="/home/{bot}",
+            )
+            for name in ("pc", "box")
+        )
+    )
+
+    config, findings = load_machines_yml(write(tmp_path, text))
+
+    assert config is not None, findings
+    assert findings == []
+    for device in ("pc", "box"):
+        assert config.accounts_on(device, "cursor") == ("cursor-ultra", "cursor-pro-2")
+        assert config.account_home(device, "cursor", "cursor-ultra") is None
+        assert config.account_home(device, "cursor", "cursor-pro-2") == (
+            "/home/cursor-bot/.factory-accounts/cursor-pro-2"
+        )
+    assert config.serving("cursor") == frozenset({"cursor-ultra", "cursor-pro-2"})
+
+
 def signed_in(account: str, **device: str) -> str:
     fields = {"harnesses": "{claude: claude-bot}", "home": "/home/{bot}", **device}
     return (
@@ -930,21 +960,6 @@ def signed_in(account: str, **device: str) -> str:
             "an external account is not signed in on a device",
         ),
         (
-            "orch_host: pc\naccounts:\n  - {id: cursor-a, harness: cursor, signed_in_on: [pc]}\n"
-            "devices:\n" + remote(harnesses="{cursor: cursor-bot}", home="/home/{bot}"),
-            "accounts[0].signed_in_on is not supported for a cursor account",
-        ),
-        (
-            "orch_host: pc\naccounts:\n  - {id: cursor-ultra, harness: cursor, signed_in_on: [pc, box, mac]}\n"
-            "devices:\n"
-            + "".join(
-                remote(name=name, tailscale_name=f"{name}.example.ts.net",
-                       harnesses="{cursor: cursor-bot}", home="/home/{bot}")
-                for name in ("pc", "box", "mac")
-            ),
-            "accounts[0].signed_in_on is not supported for a cursor account",
-        ),
-        (
             signed_in(
                 "signed_in_on: [pc]",
                 harnesses="{claude: {bot: claude-bot, account: claude-a}}",
@@ -966,8 +981,7 @@ def signed_in(account: str, **device: str) -> str:
         ),
         (
             "accounts:\n  - {id: cursor-pro, harness: cursor}\ndevices:\n" + remote(),
-            "account 'cursor-pro' is not signed in on any device; "
-            "name it as a device's cursor login",
+            "account 'cursor-pro' is not signed in on any device; list it in signed_in_on",
         ),
         (
             signed_in("signed_in_on: [pc]", ssh_user="box"),

@@ -40,7 +40,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Sequence, TextIO
@@ -469,6 +469,30 @@ def _warn_unreadable(token_root: Path, holders: Mapping[str, Holder], out: TextI
                 print(f"app-token: warning: {holder.user} cannot read {path}", file=out)
 
 
+def bootstrap_gh_script(factory_root: str, token_dir: str) -> str:
+    """Install the bot's ~/.local/bin/gh wrapper and git credential helper with an absolute token dir."""
+    import shlex
+
+    installer = f"{factory_root.rstrip('/')}/deploy/app-token-service.sh"
+    return (
+        f"exec bash -lc {shlex.quote(f'exec {shlex.quote(installer)} install-harness {shlex.quote(token_dir)}')} "
+        "orch-bootstrap-gh"
+    )
+
+
+def effective_apps(github_app: object, bots: Iterable[str]) -> list["GitHubApp"]:
+    """Dedicated Apps plus any bot falling back to github_app.default_app."""
+    apps_map = dict(getattr(github_app, "apps", {}))
+    default_name = getattr(github_app, "default_app", None)
+    default = apps_map.get(default_name) if default_name else None
+    result = list(apps_map.values())
+    if default is not None:
+        for bot in bots:
+            if bot not in apps_map:
+                result.append(replace(default, bot=bot))
+    return result
+
+
 def _command_refresh(args: argparse.Namespace) -> int:
     from datetime import datetime as _dt
 
@@ -501,7 +525,7 @@ def _command_refresh(args: argparse.Namespace) -> int:
                 login = device.login_for(harness)
                 shared = bot if login != device.harnesses[harness] else None
                 remotes.setdefault(bot, []).append(Remote(device.name, login, alias, shared))
-    apps = list(config.github_app.apps.values())
+    apps = effective_apps(config.github_app, OWNING_BOTS)
     holders = box_holders((app.bot for app in apps), users)
     token_root = Path(args.token_root).expanduser() if args.token_root else token_root_of(os.environ)
     token_root.mkdir(parents=True, exist_ok=True)

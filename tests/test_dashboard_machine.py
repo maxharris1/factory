@@ -1303,7 +1303,8 @@ def test_each_device_card_offers_restart_and_update_code(base: dict) -> None:
         '<option value="">a component…</option><option value="waiters">all waiters</option>'
         '<option value="poller">poller</option><option value="waiter:codex-bot">waiter · codex-bot</option>'
         '</select></label><button class="mc-m-btn" type="button" data-field="restart" disabled="">Restart</button>'
-        '<button class="mc-m-btn" type="button" data-field="update-code" disabled="">Update code</button></div>'
+        '<button class="mc-m-btn" type="button" data-field="update-code" disabled="">Update code</button>'
+        '<button class="mc-m-btn" type="button" data-field="bootstrap" disabled="">Bootstrap / Repair</button></div>'
     ) in pc
     assert "out of reach." not in pc
     assert ('<option value="">a component…</option><option value="waiters">all waiters</option>'

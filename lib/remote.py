@@ -697,6 +697,7 @@ def start_script(
     env_file: str | None = None,
     unset: Sequence[str] = (),
     cpu_cap: int = CPU_CAP,
+    secret_env: tuple[str, str] | None = None,
 ) -> str:
     """The remote script that runs command as the job's tagged worker.
 
@@ -746,6 +747,21 @@ def start_script(
             for path in guarded_dirs
         )
         guard = f"{insert_at} {len(guarded_dirs)} {pairs} "
+    if secret_env is not None:
+        sec_var, sec_path = secret_env
+        if not _ENV_NAME.fullmatch(sec_var) or sec_var in {*env, "ORCH_JOB_WORKDIR", TAG_ENV, *TEMP_VARIABLES}:
+            raise RemoteError(f"cannot bind secret environment name {sec_var!r}")
+        secret_load = (
+            f'if [ -s {shlex.quote(sec_path)} ]; then '
+            f'IFS= read -r {sec_var} < {shlex.quote(sec_path)} || exit {START_REFUSED}; '
+            f'export {sec_var}; fi; '
+        )
+        never_report = (*dropped, sec_var)
+        dropped_exec = tuple(name for name in dropped if name != sec_var)
+    else:
+        secret_load = ""
+        never_report = dropped if unset else ()
+        dropped_exec = dropped
     script = (
         ("exec 1>&3 3>&-; " if report_env else "")
         + f'{_UNTRACE}cd -- "$1" || exit {START_REFUSED}; shift; '
@@ -758,9 +774,10 @@ def start_script(
         + 'command -v "$1" >/dev/null 2>&1 '
         + '|| { printf "%s: %s: not found on the login PATH\\n" "$0" "$1" >&2; exit 127; }; '
         + f"echo {tag} > {shlex.quote(launch_record(target))} || exit {START_REFUSED}; "
-        + (_report_env(env_file, dropped if unset else ()) if report_env else "")
+        + (_report_env(env_file, never_report) if report_env else "")
+        + secret_load
         + "exec /usr/bin/env "
-        + "".join(f"-u {name} " for name in dropped)
+        + "".join(f"-u {name} " for name in dropped_exec)
         + f'"${{@: -{count}}}" /bin/sh -c \'exec "$@"\' sh "${{@:1:$#-{count}}}"'
     )
     login = (

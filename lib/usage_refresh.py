@@ -176,7 +176,7 @@ READERS: dict[str, Reader] = {
     ),
     "codex": Reader(usage_probe.codex_usage_remote_script, b"", _parse_codex),
     "gemini": Reader(
-        lambda _home: usage_probe.gemini_remote_script(), b"", _sourced("gemini", usage_readings.parse_agy_usage)
+        usage_probe.gemini_remote_script, b"", _sourced("gemini", usage_readings.parse_agy_usage)
     ),
 }
 

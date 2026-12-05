@@ -211,7 +211,7 @@ def _value(value: object) -> str:
     return json.dumps(value) if isinstance(value, bool) else str(value)
 
 
-_ACTIONS = ("restart", "update-code")
+_ACTIONS = ("restart", "update-code", "bootstrap")
 
 
 def _latest(snapshot: dict, name: str, targets: tuple[str | None, ...]) -> dict | None:
@@ -240,7 +240,8 @@ def _row_text(row: dict) -> tuple[str, str]:
     why = [str(error)] if error else []
     if result == "applied":
         moved = [f"at {row['new']}"] if row.get("target") == "update-code" and row.get("new") else []
-        return "ok", " · ".join(["applied", *ran, *moved, *why])
+        boot = [str(row["new"])] if row.get("target") == "bootstrap" and row.get("new") else []
+        return "ok", " · ".join(["applied", *ran, *moved, *boot, *why])
     if result in ("pending", "refused", "failed"):
         details = [*ran, *notes, *why]
         tone = "warn" if result == "pending" else "bad"
@@ -401,6 +402,7 @@ def _card(card: Card) -> str:
         f'aria-label="component to restart on {_e(card.name)}" disabled="">{options}</select></label>'
         '<button class="mc-m-btn" type="button" data-field="restart" disabled="">Restart</button>'
         '<button class="mc-m-btn" type="button" data-field="update-code" disabled="">Update code</button>'
+        '<button class="mc-m-btn" type="button" data-field="bootstrap" disabled="">Bootstrap / Repair</button>'
         '</div>'
     )
     locked = [(lever.field, lever.locked) for lever in card.levers if lever.locked]

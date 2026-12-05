@@ -80,6 +80,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lib import device_sync
+from lib import harnesses
 from lib.account_home import LINKS as ACCOUNT_LINKS
 from lib.device_monitor import remote_target
 from lib.health import checkout_sha
@@ -217,9 +218,14 @@ def skills_dir(bot: str) -> str:
 
 
 def account_skills(account_home: str | None, harness: str) -> str | None:
-    if account_home is None or "skills" not in ACCOUNT_LINKS.get(harness, ()):
+    if account_home is None:
         return None
-    return f"{account_home}/skills"
+    if "skills" in ACCOUNT_LINKS.get(harness, ()):
+        return f"{account_home}/skills"
+    driver = harnesses.find(harness)
+    if driver is not None and (iso := driver.account_isolation()) is not None and iso.mode == "isolated_home":
+        return f"{account_home}/{driver.skills_dir}"
+    return None
 
 
 def wanted(

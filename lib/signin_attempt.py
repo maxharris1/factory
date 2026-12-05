@@ -18,13 +18,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO
 
-from lib import account_doctor, heal
+from lib import account_diagnostics, account_doctor, heal
 from lib.account_doctor import SignIn
 from lib.account_signin import (
     GROUP_LINE_BYTES,
     GROUP_MARKER,
     End,
     Outcome,
+    callback_port,
+    callback_script,
     disturbed,
     first_process_group,
     judge,
@@ -32,6 +34,8 @@ from lib.account_signin import (
     login_script,
     parse_output,
     settle,
+    signin_flow,
+    validate_callback_url,
 )
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.remote import PROBE_TIMEOUT_SECONDS, ByteTransport, SshTransport
@@ -113,50 +117,87 @@ class Runner:
         before = self._others(
             config, attempt, account_doctor.observe(config, self.transport, self.clock(), repo=self.repo)
         )
-        end = self._session(attempt)
+        end, raw_output = self._session_with_output(attempt)
         self._publish(attempt.request.id, {"state": "verifying"})
-        outcome, new = self._verdict(config, attempt, before, end)
+        outcome, new = self._verdict(config, attempt, before, end, raw_output=raw_output)
         finish(attempt, outcome.result, outcome.error, new)
 
     def _session(self, attempt: Attempt) -> End:
+        end, _ = self._session_with_output(attempt)
+        return end
+
+    def _session_with_output(self, attempt: Attempt) -> tuple[End, bytes]:
         rid, harness = attempt.request.id, attempt.harness
         process = self.start(account_doctor.ssh_argv(
             attempt.device, harness, login_script(harness, attempt.home), tty=True))
         output = _Output(process.stdout)
         started = self.monotonic()
         prompt = None
+        flow = signin_flow(harness)
+        expected_port: int | None = None
         shown = typed = False
         self._publish(rid, {"state": "awaiting-url"})
         try:
             while True:
                 if process.poll() is not None:
-                    return "exit"
+                    return "exit", output.bytes()
                 now = self.monotonic()
                 if now - started >= self.expiry_seconds:
-                    return "expired"
+                    return "expired", output.bytes()
                 if self.stop.is_set() or self._take(rid, "cancel") is not None:
-                    return "cancelled"
+                    return "cancelled", output.bytes()
                 seen = output.bytes()
                 if prompt is None:
                     prompt = parse_output(harness, seen)
                     if prompt is None and now - started >= self.unrecognized_seconds:
-                        return "unrecognized-output"
+                        return "unrecognized-output", seen
+                    if prompt is not None and flow == "localhost_callback":
+                        expected_port = callback_port(prompt.url)
                 if prompt is not None and not shown:
                     left = self.expiry_seconds - (now - started)
-                    shown = self._publish(rid, {
-                        "state": "awaiting-code" if prompt.code is None else "awaiting-approval",
-                        "url": prompt.url, **({} if prompt.code is None else {"code": prompt.code}),
-                        "expires_at": heal.stamp(self.clock() + left)})
-                if prompt is not None and prompt.code is None:
+                    if flow == "paste_code":
+                        state = "awaiting-code"
+                    elif flow == "localhost_callback":
+                        state = "awaiting-callback"
+                    else:
+                        state = "awaiting-approval"
+                    view: dict[str, object] = {
+                        "state": state,
+                        "url": prompt.url,
+                        "expires_at": heal.stamp(self.clock() + left),
+                    }
+                    if prompt.code is not None:
+                        view["code"] = prompt.code
+                    if expected_port is not None:
+                        view["callback_port"] = expected_port
+                    shown = self._publish(rid, view)
+                if prompt is not None and flow == "paste_code":
                     code = self._take(rid, "code")
                     if code is not None and not typed:
                         typed = _type(process, code)
+                elif prompt is not None and flow == "localhost_callback" and not typed:
+                    raw_cb = self._take(rid, "callback")
+                    if raw_cb is not None:
+                        cb_url = validate_callback_url(raw_cb, expected_port)
+                        if cb_url is not None:
+                            typed = self._deliver_callback(attempt, cb_url)
+                    else:
+                        code = self._take(rid, "code")
+                        if code is not None:
+                            typed = _type(process, code)
                 self.stop.wait(self.tick_seconds)
         finally:
             if process.poll() is None:
                 self._stop(process, attempt, output)
             for stream in (process.stdin, process.stdout):
                 stream.close()
+
+    def _deliver_callback(self, attempt: Attempt, url: str) -> bool:
+        exchanged = self.transport.exchange(
+            account_doctor.ssh_argv(attempt.device, attempt.harness, callback_script(url)),
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+        return not exchanged.timed_out and exchanged.code == 0
 
     def _stop(self, process: subprocess.Popen, attempt: Attempt, output: _Output) -> None:
         output.grouped.wait(self.startup_grace_seconds)
@@ -176,7 +217,7 @@ class Runner:
             print(f"signin attempt: kill on {attempt.device.name} exited {exchanged.code}", file=sys.stderr)
 
     def _verdict(self, config: MachinesConfig, attempt: Attempt, before: Mapping[str, SignIn],
-                 end: End) -> tuple[Outcome, str | None]:
+                 end: End, *, raw_output: bytes = b"") -> tuple[Outcome, str | None]:
         now = self.clock()
         rows, gh = account_doctor.observe_with_gh(config, self.transport, now, repo=self.repo)
         after = self._others(config, attempt, rows)
@@ -187,14 +228,30 @@ class Runner:
         if outcome is not None and changed and rows[at].status != "mismatch":
             rows[at] = replace(rows[at], status="mismatch",
                                detail=account_doctor.DISTURBED_ACCOUNT.format(", ".join(changed)))
+        settled = (
+            settle(end, Outcome("failed", "no-doctor-row", None))
+            if outcome is None
+            else settle(end, outcome)
+        )
         try:
             with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
                 account_doctor.write(connection, rows, config, self.repo, now, gh=gh)
+                account_diagnostics.record(
+                    connection,
+                    account=attempt.request.account,
+                    device=attempt.device.name,
+                    now=now,
+                    source="signin",
+                    fingerprint=None if at is None else rows[at].fingerprint,
+                    gh_status=gh.get((attempt.request.account, attempt.device.name), ""),
+                    detail=settled.error or ("" if at is None else rows[at].detail),
+                    raw_output=b"" if settled.result == "ok" else raw_output,
+                )
         except sqlite3.Error:
             return settle(end, Outcome("failed", "doctor-db", None)), None
         if outcome is None:
-            return settle(end, Outcome("failed", "no-doctor-row", None)), None
-        return settle(end, outcome), rows[at].status
+            return settled, None
+        return settled, rows[at].status
 
     @staticmethod
     def _others(config: MachinesConfig, attempt: Attempt, rows: list[SignIn]) -> dict[str, SignIn]:

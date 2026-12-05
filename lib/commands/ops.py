@@ -329,8 +329,37 @@ def _accounts(argv: list[str]) -> int:
     doctor.add_argument("--machines", type=Path)
     doctor.add_argument("--json", action="store_true")
     doctor.set_defaults(run=_accounts_doctor)
+    migrate = commands.add_parser("migrate-defaults", allow_abbrev=False)
+    migrate.add_argument("--machines", type=Path)
+    migrate.add_argument("--apply", action="store_true")
+    migrate.set_defaults(run=_accounts_migrate_defaults)
     args = parser.parse_args(argv)
     return args.run(args, f"orch accounts {args.command}")
+
+
+def _accounts_migrate_defaults(args: argparse.Namespace, prog: str) -> int:
+    from lib import account_migrate
+
+    try:
+        machines_path = args.machines or ROOT / "machines.yml"
+        machines = _machines_config(machines_path, required=True)
+        assert machines is not None
+        text = machines_path.read_text(encoding="utf-8")
+        plan = account_migrate.plan_migrate_defaults(machines, text)
+    except (ValueError, OSError) as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 2
+    if not plan.added:
+        print("ok: no default accounts to migrate")
+        return 0
+    for account in plan.added:
+        print(f"migrate {account.harness}-default -> {account.id} on {', '.join(sorted(account.signed_in_on))}")
+    if args.apply:
+        machines_path.write_text(plan.updated_text, encoding="utf-8")
+        print(f"applied: wrote {len(plan.added)} account(s) to {machines_path}")
+    else:
+        print("dry-run: pass --apply to write machines.yml")
+    return 0
 
 
 def _accounts_prepare(args: argparse.Namespace, prog: str) -> int:

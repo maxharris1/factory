@@ -30,6 +30,7 @@ from lib import (
     queue,
     schema,
     telemetry,
+    usage_probe,
     usage_readings,
     wait,
     waiter,
@@ -64,16 +65,31 @@ def test_gemini_is_first_class_in_schema_wait_queue_and_registry() -> None:
     assert driver.family_for_model("gemini-3.1-pro") == "google"
     assert driver.family_for_model(None) == "google"
     assert harnesses.driver_for_bot("gemini-bot") is driver
-    assert driver.account_isolation() is None
-    assert "gemini" in DEVICE_LOGIN_ONLY
+    assert driver.account_isolation() == harnesses.AccountIsolation(
+        "GEMINI_CLI_HOME",
+        AUTH_OVERRIDES,
+        mode="isolated_home",
+    )
+    assert "gemini" not in DEVICE_LOGIN_ONLY
     assert driver.probe_usage({}, NOW) == []
     assert "gemini" not in usage_readings.NOT_TRACKED
 
 
-def test_a_gemini_account_cannot_run_from_a_folder_of_its_own() -> None:
-    assert "gemini" not in harness_env.ACCOUNT_ISOLATION
-    with pytest.raises(ValueError, match="cannot run from an account folder"):
-        harness_env.account_environ({"PATH": "/usr/bin"}, "gemini", "/home/gemini-bot/.factory-accounts/gemini-ultra")
+def test_a_gemini_account_isolates_home_and_xdg_while_dropping_auth_overrides() -> None:
+    acct_home = "/home/gemini-bot/.factory-accounts/gemini-ultra"
+    assert "gemini" in harness_env.ACCOUNT_ISOLATION
+    scrubbed = harness_env.account_environ(
+        {"PATH": "/usr/bin", "GEMINI_API_KEY": "secret", "GEMINI_CLI_HOME": "/elsewhere", "HOME": "/home/gemini-bot"},
+        "gemini",
+        acct_home,
+    )
+    assert "GEMINI_API_KEY" not in scrubbed
+    assert "GEMINI_CLI_HOME" not in scrubbed
+    assert scrubbed["HOME"] == acct_home
+    assert scrubbed["XDG_CONFIG_HOME"] == f"{acct_home}/.config"
+    assert scrubbed["XDG_DATA_HOME"] == f"{acct_home}/.local/share"
+    assert scrubbed["XDG_STATE_HOME"] == f"{acct_home}/.local/state"
+    assert scrubbed["XDG_CACHE_HOME"] == f"{acct_home}/.cache"
 
 
 
@@ -892,19 +908,28 @@ def test_a_gemini_account_is_each_devices_gemini_bot_login_with_no_folder(tmp_pa
     assert not (bot_home / ".factory-accounts").exists()
 
 
-def test_settings_refuses_to_add_every_device_login_harness_with_the_machines_yml_step() -> None:
-    assert set(ADD_REFUSED) == DEVICE_LOGIN_ONLY
-    assert "harnesses.gemini" in ADD_REFUSED["gemini"] and "machines.yml" in ADD_REFUSED["gemini"]
+def test_settings_allows_adding_every_registered_harness() -> None:
+    assert set(ADD_REFUSED) == DEVICE_LOGIN_ONLY == set()
 
 
-def test_a_gemini_account_signed_in_from_a_folder_is_refused(tmp_path: Path) -> None:
+def test_a_gemini_account_can_sign_in_from_an_isolated_folder(tmp_path: Path) -> None:
     machines = tmp_path / "machines.yml"
     machines.write_text(GEMINI_MACHINES.format(
         signed_in_on=", signed_in_on: [pc]", harness="gemini-bot", home="/home/gemini-bot",
     ), encoding="utf-8")
     config, findings = load_machines_yml(machines, overlay=False)
-    assert config is None
-    assert any("signed_in_on is not supported for a gemini account" in item.message for item in findings)
+    assert config is not None and findings == []
+    assert config.accounts_on("pc", "gemini") == ("gemini-default", "gemini-ultra")
+    assert config.account_home("pc", "gemini", "gemini-ultra") == "/home/gemini-bot/.factory-accounts/gemini-ultra"
+    script = account_doctor.status_script(
+        "gemini",
+        [None, "/home/gemini-bot/.factory-accounts/gemini-ultra"],
+    )
+    assert "HOME=/home/gemini-bot/.factory-accounts/gemini-ultra" in script
+    assert "XDG_CONFIG_HOME=/home/gemini-bot/.factory-accounts/gemini-ultra/.config" in script
+    usage_script = usage_probe.gemini_remote_script("/home/gemini-bot/.factory-accounts/gemini-ultra")
+    assert "HOME=/home/gemini-bot/.factory-accounts/gemini-ultra" in usage_script
+    assert "-u GEMINI_CLI_HOME" in usage_script
 
 
 GEMINI_BOT_SKILL = "bots/gemini-bot/SKILL.md"

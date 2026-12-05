@@ -61,7 +61,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from lib import codex_app_server, codex_rollout, telemetry
-from lib.harness_env import ACCOUNT_ISOLATION
+from lib.harness_env import ACCOUNT_ISOLATION, account_home_env
 from lib.harnesses.gemini import UNSET as GEMINI_UNSET
 from lib.job_token import PROOF_ENV
 from lib.machines_yml import MachinesConfig
@@ -171,9 +171,12 @@ def claude_remote_script(home: str | None = None) -> str:
     return _login(f'cd && exec {_as_account("claude")} claude "${{@:2}}"', (home, *CLAUDE_ARGS))
 
 
-def gemini_remote_script() -> str:
+def gemini_remote_script(home: str | None = None) -> str:
     dropped = "".join(f"-u {name} " for name in GEMINI_UNSET)
-    return _login(f'cd && exec /usr/bin/env {dropped}agy "$@"', GEMINI_ARGS)
+    if home is None:
+        return _login(f'cd && exec /usr/bin/env {dropped}agy "$@"', GEMINI_ARGS)
+    assigns = "".join(f"{name}={shlex.quote(value)} " for name, value in sorted(account_home_env("gemini", home).items()))
+    return _login(f'cd && exec /usr/bin/env {dropped}{assigns}agy "$@"', GEMINI_ARGS)
 
 
 def codex_remote_script(thread_id: str | None, home: str | None = None) -> str:
@@ -224,9 +227,10 @@ def gemini_remote(
     transport: Transport,
     target: RemoteTarget,
     *,
+    home: str | None = None,
     timeout: float = TIMEOUT_SECONDS,
 ) -> bytes:
-    return _exchange(transport, ssh_argv(target, gemini_remote_script()), b"", timeout)
+    return _exchange(transport, ssh_argv(target, gemini_remote_script(home)), b"", timeout)
 
 
 def codex_remote(

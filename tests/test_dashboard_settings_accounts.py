@@ -509,13 +509,9 @@ def _add_form_after(tmp_path: Path, harness: list[str]) -> str:
 
 @needs_node
 @pytest.mark.parametrize("harness", ["cursor", "gemini"])
-def test_choosing_a_device_login_harness_in_the_add_form_shows_the_refusal(tmp_path: Path, harness: str) -> None:
-    refusal = ADD_REFUSED[harness]
-    assert f"harnesses.{harness}" in refusal and "machines.yml" in refusal
+def test_choosing_cursor_or_gemini_in_the_add_form_keeps_add_enabled(tmp_path: Path, harness: str) -> None:
+    assert harness not in ADD_REFUSED
     form = _add_form_after(tmp_path / harness, [harness])
-    assert re.search(ADD_BUTTON, form).group(1) == ' disabled=""', form
-    assert form.endswith(f'role="status">{html.escape(refusal)}'), form
-    form = _add_form_after(tmp_path / "back", [harness, "codex"])
     assert re.search(ADD_BUTTON, form).group(1) is None, form
     assert form.endswith('role="status">'), form
 
@@ -793,11 +789,11 @@ def test_with_the_relay_each_signed_in_device_has_sign_in_and_sign_out(tmp_path:
 
 
 @needs_node
-def test_a_cursor_account_has_no_sign_in_button(tmp_path: Path) -> None:
+def test_a_cursor_account_has_sign_in_buttons(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     next(a for a in snapshot["accounts"] if a["id"] == "claude-b")["harness"] = "cursor"
     claude_b = _card(_relay(tmp_path, [], snapshot=snapshot)["html"]["accounts"], "claude-b")
-    assert 'data-op="signin"' not in claude_b
+    assert re.findall(r'data-op="signin" data-pair="([^"]+)"', claude_b) == ["pc", "mac"]
     assert re.findall(r'data-op="signout" data-pair="([^"]+)"', claude_b) == ["pc", "mac"]
 
 

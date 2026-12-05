@@ -9,14 +9,38 @@ harnesses does not scatter ``if harness == ...`` branches across the codebase.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
+
+
+IsolationMode = Literal["config_dir", "isolated_home"]
+SignInFlow = Literal["paste_code", "device_approval", "localhost_callback"]
+
+
+class SignInSpec(NamedTuple):
+    """Per-harness interactive broker sign-in specification."""
+
+    login_command: str
+    logout_command: str
+    flow: SignInFlow
+    url_pattern: str
+    code_pattern: str | None = None
 
 
 class AccountIsolation(NamedTuple):
-    """Per-harness isolated account home env var and token vars to strip."""
+    """Per-harness isolated account home env var, token vars to strip, and isolation mode.
+
+    ``config_dir`` sets ``home`` directly to the account folder (e.g. CLAUDE_CONFIG_DIR,
+    CODEX_HOME). ``isolated_home`` isolates the process under a per-account synthetic
+    ``HOME`` and ``XDG_*`` hierarchy (applied after login-shell profile init) so CLIs
+    that ignore custom config env vars (Cursor, Gemini/agy, and future CLIs) can run
+    unlimited accounts per machine. When ``config_dir_subpath`` is set in
+    ``isolated_home`` mode, ``home`` is also pointed at ``<account_home>/<subpath>``.
+    """
 
     home: str
     tokens: tuple[str, ...]
+    mode: IsolationMode = "config_dir"
+    config_dir_subpath: str | None = None
 
 
 class StreamFlags(NamedTuple):
@@ -138,6 +162,15 @@ def driver_for_command(basename: str, bot_harness: str | None = None) -> Harness
         if driver.matches_binary(basename):
             return driver
     return find(bot_harness)
+
+
+def signin_spec_for(name: str | None) -> SignInSpec | None:
+    """Return the SignInSpec for ``name``, or None if the driver does not support broker sign-in."""
+    driver = find(name)
+    if driver is None:
+        return None
+    fn = getattr(driver, "signin_spec", None)
+    return fn() if callable(fn) else None
 
 
 # Register built-in drivers when the package is imported.

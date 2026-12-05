@@ -4,7 +4,7 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from lib.harnesses import AccountIsolation, StreamFlags, register
+from lib.harnesses import AccountIsolation, SignInSpec, StreamFlags, register
 
 GEMINI_EVENTS = frozenset({"init", "step_update", "result"})
 AUTH_OVERRIDES = (
@@ -33,15 +33,28 @@ class GeminiDriver:
         return "google"
 
     def account_isolation(self) -> AccountIsolation | None:
-        # The #1639 live check of agy 1.5.15 found that only a different HOME
-        # moves its login, so each device's gemini-bot login is its one account.
-        return None
+        # agy resolves its login from HOME (ignoring GEMINI_CLI_HOME), so
+        # isolating HOME + XDG_* while dropping GEMINI_CLI_HOME lets a device
+        # run unlimited Gemini accounts under one gemini-bot OS user.
+        return AccountIsolation(
+            "GEMINI_CLI_HOME",
+            AUTH_OVERRIDES,
+            mode="isolated_home",
+        )
 
     def extra_env(self) -> Mapping[str, str]:
         return {}
 
     def dropped_account_env(self) -> tuple[str, ...]:
-        return ()
+        return ("GEMINI_CLI_HOME",)
+
+    def signin_spec(self) -> SignInSpec:
+        return SignInSpec(
+            login_command="agy login",
+            logout_command="agy logout",
+            flow="localhost_callback",
+            url_pattern=r"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth(?:\?[A-Za-z0-9._~%&=+-]*)?",
+        )
 
     def matches_binary(self, basename: str) -> bool:
         return basename == "agy"

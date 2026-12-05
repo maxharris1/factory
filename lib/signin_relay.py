@@ -37,10 +37,10 @@ from lib.settings_apply import (
 
 MODE = 0o640
 RID = re.compile(r"[A-Za-z0-9_-]{16,64}")
-KINDS = ("code", "cancel")
+KINDS = ("code", "callback", "secret", "cancel")
 _CLAIMED = b"+"
 
-Kind = Literal["code", "cancel"]
+Kind = Literal["code", "callback", "secret", "cancel"]
 
 
 class Relay(Protocol):

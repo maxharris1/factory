@@ -138,3 +138,28 @@
 .mc-a-add .mc-m-out:empty{display:none}
 .mc-a-add p{margin:0;font:13px/1.5 var(--sans);color:var(--text-2)}
 .mc-a-add p.muted{color:var(--muted)}
+.mc-a-add-extra{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;min-width:0;font:12px/1.5 var(--mono);color:var(--text-2)}
+.mc-a-add-extra[hidden],.mc-a-add-extra label[hidden],.mc-a-add-devices[hidden]{display:none}
+.mc-a-add-extra label{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%}
+.mc-a-add-extra input,.mc-a-add-extra select{min-width:0;max-width:100%;padding:5px 8px;border:1px solid var(--line-hi);background:var(--field);font:12px/1.4 var(--mono);color:var(--text)}
+.mc-a-add-extra input[data-field=endpoint]{width:220px}
+.mc-a-add-extra input[data-field=shard_count]{width:74px}
+.mc-a-add-extra input[data-field=api_key]{width:170px}
+.mc-a-dv-btn{cursor:pointer;padding:1px 4px}
+.mc-a-dv-btn:hover{background:var(--panel-hi)}
+.mc-a-dv-btn:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+.mc-a-drawer,.mc-a-manage{flex:1 1 100%;display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px 14px;border-top:1px solid var(--line);background:var(--bg);box-shadow:var(--elev);overflow-wrap:anywhere}
+.mc-a-drawer-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.mc-a-drawer-head>b{font-size:14px;color:var(--text)}
+.mc-a-diag-meta{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0;font:12px/1.5 var(--mono)}
+.mc-a-diag-meta>div{display:flex;gap:6px;min-width:0}
+.mc-a-diag-meta dt{color:var(--muted)}
+.mc-a-diag-meta dd{margin:0;color:var(--text)}
+.mc-a-diag-warn{margin:0;color:var(--warn);font:12px/1.5 var(--mono)}
+.mc-a-diag-bad{margin:0;color:var(--bad);font:12px/1.5 var(--mono)}
+.mc-a-diag-box{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border:1px solid var(--line);background:var(--dim)}
+.mc-a-diag-head{font:11px/1.4 var(--mono);color:var(--muted)}
+.mc-a-diag-detail{margin:0;font:12px/1.4 var(--mono);color:var(--text)}
+.mc-a-diag-out{margin:0;padding:6px 8px;max-height:180px;overflow:auto;background:var(--bg);border:1px solid var(--line);font:11px/1.4 var(--mono);color:var(--text-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.mc-a-diag-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.mc-a-inline{display:inline-flex;align-items:center;gap:6px;font:12px/1.4 var(--mono);color:var(--text-2)}

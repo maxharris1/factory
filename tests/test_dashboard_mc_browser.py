@@ -2335,14 +2335,15 @@ ACCOUNTS_ADD_LAYOUT = r"""
     const r = n.getBoundingClientRect();
     return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
   };
+  const visible = n => !n.closest('[hidden]');
   const card = document.querySelector('#mc-accounts .mc-a-add');
   return {
     panels: ['.mc-m-head', '#mc-accounts', '#routing', '#rules'].map(s => box(document.querySelector(s))),
     head: ['.mc-m-title', '.mc-m-sub'].map(s => box(document.querySelector(s))),
     card: box(card),
     rows: [...document.querySelectorAll('#mc-accounts .mc-a-row')].map(box),
-    form: [...card.querySelectorAll('[data-field], button[data-op="add"]')].map(box),
-    labels: [...card.querySelectorAll('label')].map(box),
+    form: [...card.querySelectorAll('[data-field], button[data-op="add"]')].filter(visible).map(box),
+    labels: [...card.querySelectorAll('label')].filter(visible).map(box),
     deviceNames: [...card.querySelectorAll('input[data-device]')].map(n => n.dataset.device),
   };
 })()
@@ -2371,7 +2372,7 @@ def test_accounts_add_card_matches_artboard_and_wraps(tmp_path: Path, width: int
     assert all(above[3] < below[1] for above, below in zip(panels, panels[1:])), panels
     assert card[0] == panels[1][0] + 16 and card[2] == panels[1][2] - 16, layout
     assert layout["rows"][-1][3] < card[1] < card[3] < panels[1][3], layout
-    assert len(form) == 4, layout
+    assert len(form) == 6, layout
     assert all(card[0] <= b[0] < b[2] <= card[2] and card[1] <= b[1] < b[3] <= card[3]
                for b in form + layout["labels"]), layout
     if width == 1440:
