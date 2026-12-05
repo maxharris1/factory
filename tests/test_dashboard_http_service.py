@@ -997,7 +997,6 @@ def test_unit_and_readme_state_the_qa_evidence_dir_rules() -> None:
     assert "DASHBOARD_QA_EVIDENCE_DIR" in section
 
 
-
 BOT = "claude-bot"
 REPLAY_UNIT_LINES = [
     "[Unit]", "Description=Factory dashboard server (tailnet only, read-only)",

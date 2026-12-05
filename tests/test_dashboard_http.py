@@ -6074,7 +6074,6 @@ def test_job_stream_never_exposes_raw(job_stream) -> None:
     assert str(job_stream.dir).encode() not in body and str(job_stream.root).encode() not in body
 
 
-
 WRITER_CANARY = "replay-writer-canary-" + "Vb3" * 6
 
 
