@@ -126,6 +126,20 @@ worker environment report are excluded. Like the raw log it is capped at
 table. The dashboard (lib/dashboard_telemetry.py) shows only summaries
 and step labels.
 
+ORCH_REPLAY_ROOT is an opt-in publication root for the normalized stream
+(#3056). When it is set, stream.jsonl and its backup go to
+`<root>/<bot>/<job-id>/` and never to the state dir. The root must be the
+same string as the dashboard's DASHBOARD_REPLAY_ROOT: absolute, normalized,
+free of symlinks, not $HOME or above it, and not holding the state dir. It
+must be owned by root or the bot and not group or other writable. The bot
+directory must exist, be owned by the bot and have mode 0750. Its group is
+the publication group. The job directory is made 0750 in that group, or
+reused when it already matches. Each generation is created 0600, must be a
+single-link regular file, takes the publication group and only then
+becomes 0640. Rotation repeats the file checks. A failed check turns replay
+off for the run with one log line and stores replay_dir NULL. There is no
+fallback to the state dir. The raw events.jsonl is never published.
+
 Counters are clamped to 0..MAX_COUNT and a cost must be finite, so every
 value fits a SQLite INTEGER and standard JSON. A telemetry failure (an
 unwritable log, a locked database, a malformed or deeply nested event) is
@@ -141,9 +155,11 @@ import json
 import math
 import os
 import posixpath
+import pwd
 import re
 import shlex
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -175,6 +191,7 @@ STATE_DIR_ENV = "ORCH_JOB_STATE_DIR"
 TELEMETRY_ENV = "ORCH_TELEMETRY"
 RAW_LOG_NAME = "events.jsonl"
 REPLAY_LOG_NAME = "stream.jsonl"
+REPLAY_ROOT_ENV = "ORCH_REPLAY_ROOT"
 PREVIEW_BYTES = 4096
 MAX_LOG_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -406,6 +423,81 @@ def state_dir(job_id: str, bot: str, database: Path, environ: Mapping[str, str])
     return Path(database).absolute().parent / f"telemetry-{bot}" / job_id
 
 
+class ReplayTarget(NamedTuple):
+    directory: Path
+    shared_root: str | None = None
+    refused: str | None = None
+
+
+_REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
+
+
+def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
+    if not root.startswith("/") or "\\" in root or "\0" in root:
+        return "replay root is not an absolute path"
+    if any(part in ("", ".", "..") for part in root[1:].split("/")):
+        return "replay root is not a normalized path"
+    try:
+        home = Path(environ.get("HOME") or pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+        private = Path(private_dir).resolve()
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return "replay root cannot be checked against the home directory"
+    path = Path(root)
+    if path == home or path in home.parents:
+        return "replay root is $HOME or above it"
+    if private.is_relative_to(path):
+        return "replay root holds the private state dir"
+    return None
+
+
+def replay_target(job_id: str, bot: str, private_dir: Path, environ: Mapping[str, str]) -> ReplayTarget:
+    root = environ.get(REPLAY_ROOT_ENV, "")
+    if not root:
+        return ReplayTarget(Path(private_dir))
+    refused = _replay_root_refusal(root, private_dir, environ)
+    if refused is None and not all(_REPLAY_NAME.fullmatch(name) for name in (bot, job_id)):
+        refused = "replay root needs a plain bot and job id"
+    return ReplayTarget(Path(root, bot, job_id), root, refused)
+
+
+def _reader_may(info: os.stat_result, gid: int, bits: int) -> bool:
+    granted = info.st_mode >> 3 if info.st_gid == gid else info.st_mode
+    return granted & bits == bits
+
+
+def _shared_job_dir(root: str, directory: Path) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    euid = os.geteuid()
+    fds = [os.open("/", flags)]
+    try:
+        for part in Path(root).parts[1:]:
+            fds.append(os.open(part, flags, dir_fd=fds[-1]))
+        path = [os.fstat(fd) for fd in fds]
+        info = path[-1]
+        if info.st_uid not in (0, euid) or info.st_mode & 0o022:
+            raise OSError("replay root must be owned by root or this user and not group or other writable")
+        fds.append(os.open(directory.parent.name, flags, dir_fd=fds[-1]))
+        info = os.fstat(fds[-1])
+        if info.st_uid != euid or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750:
+            raise OSError("replay bot directory must be owned by this user with mode 0750")
+        gid = info.st_gid
+        if not all(_reader_may(component, gid, 0o5) for component in path):
+            raise OSError("replay root and each of its parents must be readable and searchable "
+                          "by the bot directory's group or others")
+        try:
+            os.mkdir(directory.name, 0o750, dir_fd=fds[-1])
+        except FileExistsError:
+            pass
+        fds.append(os.open(directory.name, flags, dir_fd=fds[-1]))
+        info = os.fstat(fds[-1])
+        if info.st_uid != euid or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750 or info.st_gid != gid:
+            raise OSError("replay job directory must be owned by this user with mode 0750 and the bot directory's group")
+        return gid
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 # --- scrubbing ------------------------------------------------------------------
 
 _SECRET_NAME = re.compile(
@@ -628,17 +720,25 @@ def worker_environ(line: bytes) -> dict[str, str] | None:
 class EventLog:
     """Private event log with one older generation. Records start a fresh run."""
 
-    def __init__(self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False):
+    def __init__(
+        self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False,
+        shared_root: str | None = None,
+    ):
         self.path = path
         self.records = records
+        self.shared_root = shared_root
+        self._gid = -1
         self.available = False
         self.max_bytes = max_bytes
         self.log = log
         self._fd = -1
         self._size = 0
         try:
-            path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path.parent.mkdir(mode=0o700, exist_ok=True)
+            if shared_root is None:
+                path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+            else:
+                self._gid = _shared_job_dir(shared_root, path.parent)
             if records:
                 self.rotated.unlink(missing_ok=True)
             self._fd = self._open()
@@ -652,17 +752,29 @@ class EventLog:
         return self.path.with_name(self.path.name + ".1")
 
     def _open(self) -> int:
-        fd = os.open(
-            self.path,
-            os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if self.records else os.O_APPEND) | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
+        shared = self.shared_root is not None
+        mode = (0 if shared else os.O_TRUNC) if self.records else os.O_APPEND
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            if shared:
+                self._publish(fd)
+            else:
+                os.fchmod(fd, 0o600)
         except OSError:
             os.close(fd)
             raise
         return fd
+
+    def _publish(self, fd: int) -> None:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            raise OSError("replay file must be a single-link regular file owned by this user")
+        os.fchmod(fd, 0o600)
+        if info.st_gid != self._gid:
+            os.fchown(fd, -1, self._gid)
+        if self.records:
+            os.ftruncate(fd, 0)
+        os.fchmod(fd, 0o640)
 
     def write(self, data: bytes) -> bool:
         if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
@@ -3197,6 +3309,7 @@ class Session:
         text: bool = True,
         guard: Guard | None = None,
         skills: SkillReads | None = None,
+        replay_target: ReplayTarget | None = None,
     ):
         self.connect = connect
         self.guard = guard
@@ -3224,10 +3337,14 @@ class Session:
         self._event_flush_token: object | None = None
         self.replay = None
         if text and raw_log is not None:
-            replay_log = EventLog(raw_log.path.with_name(REPLAY_LOG_NAME),
-                                  max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), log=log, records=True)
-            if replay_log.available:
-                self.replay = Replay(replay_log, scrub)
+            target = replay_target or ReplayTarget(raw_log.path.parent)
+            if target.refused is not None:
+                log(f"telemetry: replay log off ({target.refused})")
+            else:
+                replay_log = EventLog(target.directory / REPLAY_LOG_NAME, log=log, records=True,
+                                      max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), shared_root=target.shared_root)
+                if replay_log.available:
+                    self.replay = Replay(replay_log, scrub)
         self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
         self.started_at = clock()
         self._started = monotonic()
@@ -3705,9 +3822,9 @@ def start_session(
         flags = stream_flags(command, HARNESS_BY_BOT.get(bot))
         harness = flags.harness or HARNESS_BY_BOT.get(bot, "other")
         scrub = Scrubber(env, blind=worker_env)
-        raw = EventLog(
-            state_dir(job_id, bot, database, env) / RAW_LOG_NAME, max_bytes=max_log_bytes, log=log
-        )
+        state = state_dir(job_id, bot, database, env)
+        raw = EventLog(state / RAW_LOG_NAME, max_bytes=max_log_bytes, log=log)
+        replay = replay_target(job_id, bot, state, env)
     except Exception as exc:  # telemetry never stops a job: run the command as given
         log(f"telemetry: off for this run ({type(exc).__name__})")
         return None
@@ -3731,4 +3848,5 @@ def start_session(
         text=text_enabled(env),
         guard=guard,
         skills=skill_reads(skills_root, log),
+        replay_target=replay,
     )
