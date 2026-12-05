@@ -344,7 +344,7 @@ class FakeGitHub(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
         self.grant: str | None = None
         self.expires_in = 900
-        self.heads = {(REPO, 34): HEAD, (REPO, 35): HEAD}
+        self.heads = {(REPO, 34): HEAD, (REPO, 35): HEAD, (REPO, 58): HEAD}
         self.posts: list[tuple[str, int, str, str]] = []
         self.comments: dict[tuple[str, str], dict] = {}
         self.calls: list[str] = []
@@ -1423,6 +1423,8 @@ ROWS = {
     "46": _row("46", "waiting-max", "unsat",
                ["change-criterion", "another-round", "split-stop", "close", "hand-off"], pr="56", comment_id="9006"),
     "47": _row("47", "waiting-max", "repeat-stop", ["another-round", "close"], pr="57", comment_id="9007"),
+    "50": _row("50", "awaiting-ok", "visual-qa-review", ["ok", "request-changes", "rerun-qa", "close", "hand-off"],
+               pr="58", comment_id="9008"),
     "AUT-7": _row("AUT-7", "waiting-external", "waiting-external", ["close", "hand-off"],
                   repo=LINEAR_REPO, source="AUT-7"),
     "AUT-8": _row("AUT-8", "blocked", "blocked", ["resume", "close", "hand-off"], repo=LINEAR_REPO,
@@ -1443,6 +1445,8 @@ GO_LINE = "<!-- orch:v1 kind=go from=approver role=approver state=building -->"
 ANSWERS_LINE = "<!-- orch:v1 kind=answers from=approver role=approver -->"
 CLOSE_LINE = "<!-- orch:v1 kind=answers from=approver role=approver state=abandoned -->"
 HANDOFF_LINE = "<!-- orch:v1 kind=answers from=approver role=approver state=handed-off -->"
+RETRY_LINE = "<!-- orch:v1 kind=retry from=approver role=approver -->"
+OMITTED = object()
 
 
 def act(client: Client, ticket_id: str, action: str,
@@ -1451,7 +1455,7 @@ def act(client: Client, ticket_id: str, action: str,
     payload = {"repo": row["repo"], "ticket_id": ticket_id, "action": action,
                "expect_state": row["state"], "expect_why": (row["wait"] or {}).get("why"),
                "words": words, **overrides}
-    return client.post("/api/act", payload)
+    return client.post("/api/act", {key: value for key, value in payload.items() if value is not OMITTED})
 
 
 def audit_lines(path: Path) -> list[dict]:
@@ -1483,10 +1487,10 @@ def act_client(serve_actions, fake_github, actions_site: Path, audit: Path, monk
      f"{CLOSE_LINE}\n\nSplit per the plan's Proposed split.\n\n{SUMMER_WORDS}"),
     ("42", "another-round", WINTER, {}, REPO, 52,
      f"{GO_LINE}\n\n**Option**\nAnother round\n\n**Ticket**\n{REPO}#42\n\n{WINTER_WORDS}\n"
-     "**Instruction**\nRun one more round, as Max's words above say.\n"),
+     "**Instruction**\nRun one more round, as the words above say.\n"),
     ("46", "another-round", SUMMER, {}, REPO, 56,
      f"{GO_LINE}\n\n**Option**\nFix round\n\n**Ticket**\n{REPO}#46\n\n{SUMMER_WORDS}\n"
-     "**Instruction**\nRun one more round, as Max's words above say.\n"),
+     "**Instruction**\nRun one more round, as the words above say.\n"),
     ("46", "change-criterion", WINTER, {"expect_comment_id": "9006"}, REPO, 56,
      f"{ANSWERS_LINE}\n\n**Option**\nChange the criterion\n\n"
      f"**Stop**\nhttps://github.com/{REPO}/issues/56#issuecomment-9006\n\n{WINTER_WORDS}"),
@@ -1538,6 +1542,46 @@ def test_a_changed_criterion_names_the_stop_the_dispatcher_reads(
     body = fake_github.posts[0][2]
     assert decisions.chosen_stop(body) == stop
     assert ("issuecomment-" in body) == stop.isdigit()
+
+
+GO_FIELDS = {"kind": "go", "state": "building"}
+CLOSE_FIELDS = {"kind": "answers", "state": "abandoned"}
+
+
+@pytest.mark.parametrize("words", [OMITTED, None, "", " \n\t "], ids=["omitted", "null", "empty", "blank"])
+@pytest.mark.parametrize("ticket_id,action,extra,number,before,after,default,fields", [
+    ("12", "ok", {"head": HEAD}, 34, f"<!-- orch:v1 kind=ok head={HEAD} -->\n\n", "", "Merge OK.",
+     {"kind": "ok", "head": HEAD}),
+    ("50", "rerun-qa", {"head": HEAD}, 58, f"{RETRY_LINE}\n\n**Re-run QA** (head `{HEAD}`)\n\n", "",
+     "Re-run QA.", {"kind": "retry"}),
+    ("40", "approve-plan", {}, 40, f"{GO_LINE}\n\n", "", "Approve the plan as-is.", GO_FIELDS),
+    ("40", "split", {}, 40, f"{CLOSE_LINE}\n\nSplit per the plan's Proposed split: "
+     f"https://github.com/{REPO}/issues/40#issuecomment-9001\n\n", "", "Split as the plan proposes.", CLOSE_FIELDS),
+    ("42", "another-round", {}, 52, f"{GO_LINE}\n\n**Option**\nAnother round\n\n**Ticket**\n{REPO}#42\n\n",
+     "\n**Instruction**\nRun one more round, as the words above say.\n", "Run one more round.", GO_FIELDS),
+    ("45", "overrule", {}, 55, f"{GO_LINE}\n\n**Option**\nOverrule the finding\n\n", "",
+     "Overrule the finding.", GO_FIELDS),
+    ("46", "split-stop", {}, 56, f"{CLOSE_LINE}\n\n**Option**\nSplit\n\n", "", "Split.", CLOSE_FIELDS),
+    ("44", "retry", {}, 44, f"{RETRY_LINE}\n\n", "", "Requeue the job.", {"kind": "retry"}),
+    ("AUT-8", "resume", {}, 56, f"{GO_LINE}\n\n", "", "Resume.", GO_FIELDS),
+    ("43", "close", {}, 43, f"{CLOSE_LINE}\n\n", "", "Close.", CLOSE_FIELDS),
+    ("42", "hand-off", {}, 52, f"{HANDOFF_LINE}\n\n", "", "Hand off.", {"kind": "answers", "state": "handed-off"}),
+])
+def test_blank_words_post_the_actions_default_line(
+    act_client: Client, fake_github, audit: Path, ticket_id, action, extra, number, before, after, default, fields,
+    words,
+) -> None:
+    status, answer = act(act_client, ticket_id, action, words, **extra)
+    assert status == 201
+    repo = ROWS[ticket_id]["repo"]
+    ((posted_repo, posted_number, body, author),) = fake_github.posts
+    assert (posted_repo, posted_number, author) == (repo, number, "maxharris1")
+    assert body == f"{before}**Default wording** (Max 2026-01-15 3:04 PM ET)\n> {default}\n{after}"
+    assert "**Max's words**" not in body
+    (line,) = audit_lines(audit)
+    assert (line["action"], line["result"], line["url"]) == (action, "posted", answer["url"])
+    parsed = parse_comment(body).as_dict()
+    assert {key: parsed.get(key) for key in fields} == fields
 
 
 def test_act_on_driver_owned_wait(act_client, actions_site, fake_github, audit) -> None:
@@ -2394,6 +2438,12 @@ def test_without_an_audit_file_act_is_an_unknown_route(max_client: Client, fake_
     ("43", "answer", {"repo": LINEAR_REPO}, 404, "not-in-snapshot"),
     ("43", "answer", {"words": ""}, 400, "bad-words"),
     ("43", "answer", {"words": " \n\t "}, 400, "bad-words"),
+    ("43", "answer", {"words": None}, 400, "bad-words"),
+    ("43", "answer", {"words": OMITTED}, 400, "bad-words"),
+    ("50", "request-changes", {"head": HEAD, "words": ""}, 400, "bad-words"),
+    ("50", "request-changes", {"head": HEAD, "words": " \n\t "}, 400, "bad-words"),
+    ("50", "request-changes", {"head": HEAD, "words": None}, 400, "bad-words"),
+    ("50", "request-changes", {"head": HEAD, "words": OMITTED}, 400, "bad-words"),
     ("43", "answer", {"words": ["x"]}, 400, "bad-words"),
     ("43", "answer", {"words": "x" * 32769}, 400, "bad-words"),
     ("43", "comment", {}, 400, "bad-action"),

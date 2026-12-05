@@ -14,6 +14,7 @@ import pytest
 
 from lib.dashboard import collect_snapshot
 from lib.device_pool import DevicePool
+from lib.dispatch import decisions as dispatch_decisions
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.dispatcher import Dispatcher
 from lib.handoff import parse_comment
@@ -54,6 +55,7 @@ from tests.test_repeat import (
     work,
 )
 from tests.test_dispatcher import GO as GO_COMMENT
+from tests.test_plan_size import SizeFlow, estimated
 from tests.test_remote_start import config_of, machines_file
 from tests.test_rounds_and_caps import HEADS
 from tests.test_unsatisfiable_criterion import park_with_ready_starts_review, revise
@@ -128,12 +130,38 @@ ANSWERS = {"kind": "answers", "from": "approver", "role": "approver"}
 CLOSE = {**ANSWERS, "state": "abandoned"}
 
 
-def body(action: str, words: str = "Ship it.", *, repo: str = "owner/repo",
+def test_the_server_requires_words_for_exactly_three_actions() -> None:
+    assert {name for name, item in server.ACTIONS.items() if item.default is None} == {
+        "answer", "change-criterion", "request-changes",
+    }
+
+
+def test_the_server_and_dispatcher_share_the_default_label() -> None:
+    assert server.DEFAULT_WORDS == dispatch_decisions._DEFAULT_WORDS
+
+
+PROSE = "**Default wording** is fine. Overrule the finding."
+
+
+def test_the_dispatcher_decodes_only_the_servers_default_block() -> None:
+    block = server.default_block("Run one more round.", AT)
+    go = "<!-- orch:v1 kind=go from=approver role=approver -->\n\n"
+    stop = "**Stop**\nhttps://github.com/owner/repo/pull/42#issuecomment-7\n"
+
+    assert dispatch_decisions.unquoted(block, defaults=True) == "Run one more round."
+    assert dispatch_decisions.unquoted(PROSE, defaults=True) == PROSE
+    assert dispatch_decisions.explicit_choice(f"{go}**Option**\nSplit\n\n{block}") == ("Split", "Run one more round.")
+    assert dispatch_decisions.explicit_choice(f"{go}**Option**\nSplit\n\n{PROSE}") == ("Split", PROSE)
+    assert dispatch_decisions.chosen_stop(f"{go}**Option**\nSplit\n{block}{stop}") is None
+    assert dispatch_decisions.chosen_stop(f"{go}**Option**\nSplit\n{PROSE}\n{stop}") == "7"
+
+
+def body(action: str, words: str | None = "Ship it.", *, repo: str = "owner/repo",
          ticket_id: str = "42", number: int = 42, head: str | None = None,
          plan_comment_id: str | None = None, why: str | None = None) -> str:
     spec = server.ACTIONS[action]
-    facts = server.ActFacts(repo, ticket_id, number, head, plan_comment_id,
-                            server.words_block(words, AT), why)
+    block = server.default_block(spec.default, AT) if words is None else server.words_block(words, AT)
+    facts = server.ActFacts(repo, ticket_id, number, head, plan_comment_id, block, why)
     return spec.body(facts)
 
 
@@ -153,6 +181,36 @@ def body(action: str, words: str = "Ship it.", *, repo: str = "owner/repo",
 ])
 def test_each_body_parses_to_its_header(action: str, fields: dict) -> None:
     assert parse_comment(body(action, head=HEAD, plan_comment_id="9")).as_dict() == fields
+
+
+RETRY = {"kind": "retry", "from": "approver", "role": "approver"}
+
+
+@pytest.mark.parametrize("action,fields", [
+    ("ok", {"kind": "ok", "head": HEAD}),
+    ("rerun-qa", RETRY),
+    ("approve-plan", GO),
+    ("split", CLOSE),
+    ("another-round", GO),
+    ("overrule", GO),
+    ("split-stop", CLOSE),
+    ("retry", RETRY),
+    ("resume", GO),
+    ("close", CLOSE),
+    ("hand-off", {**ANSWERS, "state": "handed-off"}),
+])
+def test_each_default_body_parses_to_its_header(action: str, fields: dict) -> None:
+    assert parse_comment(body(action, None, head=HEAD, plan_comment_id="9")).as_dict() == fields
+
+
+def test_the_dispatcher_decodes_defaults_on_every_default_action_and_no_text_required_answer() -> None:
+    carries = {
+        name: dispatch_decisions._carries_default(parse_comment(body(name, head=HEAD, plan_comment_id="9")))
+        for name in server.ACTIONS
+    }
+
+    assert all(carries[name] for name, spec in server.ACTIONS.items() if spec.default is not None)
+    assert not carries["answer"] and not carries["change-criterion"]
 
 
 STOP_FOR_WHY = {
@@ -319,6 +377,105 @@ def test_max_taking_another_round_on_a_stop_records_its_option(
     assert flow.post("round-1", body("another-round", "Try again."), MAX) == outcome
 
     assert decisions(flow)[-1]["choice"].startswith(prefix)
+
+
+def test_max_approving_a_plan_with_default_wording_builds(tmp_path: Path) -> None:
+    flow = SizeFlow(tmp_path)
+    assert flow.plan("500", "ac=met", estimated(760)) == "waiting-max-size"
+
+    assert flow.say("501", body("approve-plan", None), MAX) == "resumed-build"
+
+    assert flow.state()["workflow_state"] == "building"
+
+
+@pytest.mark.parametrize(("make", "outcome", "why", "choice"), [
+    (repeat_stop, "resumed-fix", "repeat-stop", "Another round: Run one more round."),
+    (capped_stop, "queued-fix", "capped", "Another round: Run one more round."),
+    (unsat_stop, "queued-fix", "unsat", "Fix round: Run one more round."),
+], ids=["repeat", "capped", "unsat"])
+def test_max_taking_another_round_with_default_wording(
+    tmp_path: Path, make, outcome: str, why: str, choice: str
+) -> None:
+    flow = make(tmp_path)
+
+    assert flow.post("round-1", body("another-round", None, why=why), MAX) == outcome
+
+    assert decisions(flow)[-1]["choice"] == choice
+
+
+def test_max_overruling_a_stop_with_default_wording_records_the_line(tmp_path: Path) -> None:
+    flow = repeat_stop(tmp_path)
+    before = work(flow)
+
+    assert flow.post("overrule-1", body("overrule", None), MAX) == "overruled-finding"
+
+    assert work(flow) == {**before, "review": before["review"] + 1, "review_round": 1}
+    assert decisions(flow)[-1]["choice"] == "Overrule the finding."
+
+
+FENCE = "`" * 3
+
+
+def fenced_default(text: str) -> str:
+    return f"{FENCE}markdown\n{server.default_block(text, AT)}{FENCE}"
+
+
+def manual(action: str, rationale: str, **facts: str) -> str:
+    return body(action, **facts).partition("**Max's words**")[0] + rationale
+
+
+def test_a_manual_criterion_change_that_fences_a_default_label_keeps_its_words(tmp_path: Path) -> None:
+    flow = unsat_stop(tmp_path, "7001")
+    fenced = f"{FENCE}markdown\n**Default wording** (Max 2026-11-18 3:04 PM ET)\n{FENCE}"
+    rationale = f"AC-1 must render the attribution exactly as follows.\n\n{fenced}"
+
+    assert flow.post("different", manual("change-criterion", rationale, plan_comment_id="7001"), MAX) == "resumed-review"
+
+    [choice] = [decision["choice"] for decision in decisions(flow)]
+    assert choice.startswith("Change the criterion: ") and choice.endswith(rationale)
+
+
+PASTED_DEFAULT = "**Default wording** (Max 2026-11-18 3:04 PM ET)\n"
+
+
+@pytest.mark.parametrize("pasted", [
+    f"{PASTED_DEFAULT}> Run one more round.\n\n",
+    PASTED_DEFAULT,
+], ids=["quoted-default", "bare-header"])
+def test_a_manual_criterion_change_that_pastes_a_default_block_keeps_its_words(
+    tmp_path: Path, pasted: str
+) -> None:
+    flow = unsat_stop(tmp_path, "7001")
+    rationale = f"{pasted}AC-1 must render the words Save locally."
+
+    assert flow.post("different", manual("change-criterion", rationale, plan_comment_id="7001"), MAX) == "resumed-review"
+
+    [choice] = [decision["choice"] for decision in decisions(flow)]
+    assert choice.startswith("Change the criterion: ") and choice.endswith(rationale)
+
+
+def test_an_answer_that_pastes_a_default_block_keeps_its_words() -> None:
+    answer = f"{PASTED_DEFAULT}> Merge OK.\n\nUse the new flag name."
+
+    assert dispatch_decisions.answer_text(manual("answer", answer)) == answer
+
+
+def test_a_manual_overrule_that_fences_a_default_block_records_the_whole_rationale(tmp_path: Path) -> None:
+    flow = repeat_stop(tmp_path)
+    rationale = f"Keep handling legacy flags. The prior decision was:\n\n{fenced_default('Run one more round.')}"
+
+    assert flow.post("overrule-1", manual("overrule", rationale), MAX) == "overruled-finding"
+
+    assert decisions(flow)[-1]["choice"] == f"Overrule the finding: {rationale}"
+
+
+def test_a_fenced_wording_block_before_the_stop_link_does_not_hide_it() -> None:
+    go = "<!-- orch:v1 kind=answers from=approver role=approver -->\n\n"
+    stop = "**Stop**\nhttps://github.com/owner/repo/pull/42#issuecomment-7\n"
+
+    for label in ("**Max's words**", "**Default wording**"):
+        fenced = f"{FENCE}\n{label} (Max 2026-11-18 3:04 PM ET)\n> Quoted.\n{FENCE}\n"
+        assert dispatch_decisions.chosen_stop(f"{go}**Option**\nChange the criterion\n{fenced}{stop}") == "7"
 
 
 @pytest.mark.parametrize(("state", "paused_action", "parked", "idle_actions"), [

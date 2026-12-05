@@ -351,6 +351,36 @@ def test_answers_that_quote_the_unsat_question_record_only_the_answer(tmp_path: 
     assert decision["choice"] == "Change the criterion: ac-1 now reads: the CLI exits 2."
 
 
+@pytest.mark.parametrize(
+    ("make", "body", "login", "outcome", "choice"),
+    [
+        (
+            repeat_stop,
+            "/go\n**Default wording** is fine. Overrule the finding.",
+            MAX,
+            "overruled-finding",
+            "Overrule the finding: **Default wording** is fine. Overrule the finding.",
+        ),
+        (
+            unsat_stop,
+            ANSWERS.replace("Answers.", '**Default wording** should say "Export CSV".'),
+            "grok-login",
+            "resumed-review",
+            'Change the criterion: **Default wording** should say "Export CSV".',
+        ),
+    ],
+    ids=["slash-go", "answers"],
+)
+def test_an_instruction_that_starts_with_the_default_label_is_recorded_whole(
+    tmp_path: Path, make, body: str, login: str, outcome: str, choice: str
+) -> None:
+    flow = make(tmp_path)
+
+    assert flow.post("answer-1", body, login) == outcome
+
+    assert decisions(flow)[-1]["choice"] == choice
+
+
 ABANDONED = "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state=abandoned -->\nSplit: file smaller tickets.\n"
 
 

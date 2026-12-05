@@ -148,7 +148,9 @@ neither it nor its directory group- or world-writable), opened once at
 startup. POST /api/act, from the signed-in approver, checks the ticket row
 in the served status.json still has the state and wait reason the page
 showed and still lists the action, builds the comment on the server, and
-posts it as Max on the row's PR, else its issue. An expect_comment_id is a
+posts it as Max on the row's PR, else its issue. Blank or missing words
+take the action's default line, labelled as default wording; answer,
+change-criterion and request-changes refuse them. An expect_comment_id is a
 GitHub comment id or a Linear comment UUID, and GitHub comment links stay
 numeric-only. A merge OK re-reads the PR head first and posts nothing if it
 moved. Every request that reaches the route with a valid session and CSRF,
@@ -2352,22 +2354,31 @@ ANSWERS_HEADER = "<!-- orch:v1 kind=answers from=approver role=approver -->"
 CLOSE_HEADER = "<!-- orch:v1 kind=answers from=approver role=approver state=abandoned -->"
 RETRY_HEADER = "<!-- orch:v1 kind=retry from=approver role=approver -->"
 HANDOFF_HEADER = "<!-- orch:v1 kind=answers from=approver role=approver state=handed-off -->"
+DEFAULT_WORDS = "**Default wording**"
 
 
 def clock() -> datetime:
     return datetime.now(EASTERN)
 
 
-def words_block(words: str, at: datetime) -> str:
-    """Max's words, each line quoted and any HTML comment marker escaped, so
-    nothing he types can be a comment's first line or close a header."""
+def _quoted_block(label: str, text: str, at: datetime) -> str:
+    """Each line quoted and any HTML comment marker escaped, so nothing Max
+    types can be a comment's first line or close a header."""
     at = at.astimezone(EASTERN)
     stamp = f"{at:%Y-%m-%d} {at.hour % 12 or 12}:{at:%M %p} ET"
     quoted = []
-    for line in words.strip().splitlines():
+    for line in text.strip().splitlines():
         line = line.rstrip().replace("<!--", "&lt;!--").replace("-->", "--&gt;")
         quoted.append(f"> {line}" if line else ">")
-    return f"**Max's words** (Max {stamp})\n" + "\n".join(quoted) + "\n"
+    return f"{label} (Max {stamp})\n" + "\n".join(quoted) + "\n"
+
+
+def words_block(words: str, at: datetime) -> str:
+    return _quoted_block("**Max's words**", words, at)
+
+
+def default_block(text: str, at: datetime) -> str:
+    return _quoted_block(DEFAULT_WORDS, text, at)
 
 
 class ActFacts(NamedTuple):
@@ -2408,7 +2419,7 @@ def _another_round_body(facts: ActFacts) -> str:
     option = "Fix round" if facts.why == "unsat" else "Another round"
     return (
         f"{GO_HEADER}\n\n**Option**\n{option}\n\n**Ticket**\n{facts.repo}#{facts.ticket_id}\n\n{facts.words}\n"
-        "**Instruction**\nRun one more round, as Max's words above say.\n"
+        "**Instruction**\nRun one more round, as the words above say.\n"
     )
 
 
@@ -2429,6 +2440,7 @@ def _rerun_qa_body(facts: ActFacts) -> str:
 class ActionSpec(NamedTuple):
     head_bound: bool
     body: Callable[[ActFacts], str]
+    default: str | None
     option: str | None = None
     stop_bound: bool = False
 
@@ -2436,21 +2448,23 @@ class ActionSpec(NamedTuple):
 # Mirrors lib/max_actions.py ACTIONS; tests/test_max_actions.py checks they match.
 ACTIONS: dict[str, ActionSpec] = {
     "ok": ActionSpec(
-        True, lambda facts: f"<!-- orch:v1 kind=ok head={facts.head} -->\n\n{facts.words}"
+        True, lambda facts: f"<!-- orch:v1 kind=ok head={facts.head} -->\n\n{facts.words}", "Merge OK."
     ),
-    "request-changes": ActionSpec(True, _request_changes_body),
-    "rerun-qa": ActionSpec(True, _rerun_qa_body),
-    "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
-    "split": ActionSpec(False, _split_body),
-    "change-criterion": ActionSpec(False, _change_criterion_body, "Change the criterion", stop_bound=True),
-    "another-round": ActionSpec(False, _another_round_body),
-    "overrule": ActionSpec(False, _option_body(GO_HEADER, "Overrule the finding"), "Overrule the finding"),
-    "split-stop": ActionSpec(False, _option_body(CLOSE_HEADER, "Split"), "Split"),
-    "answer": ActionSpec(False, lambda facts: f"{ANSWERS_HEADER}\n\n{facts.words}"),
-    "retry": ActionSpec(False, lambda facts: f"{RETRY_HEADER}\n\n{facts.words}"),
-    "resume": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}"),
-    "close": ActionSpec(False, lambda facts: f"{CLOSE_HEADER}\n\n{facts.words}"),
-    "hand-off": ActionSpec(False, lambda facts: f"{HANDOFF_HEADER}\n\n{facts.words}"),
+    "request-changes": ActionSpec(True, _request_changes_body, None),
+    "rerun-qa": ActionSpec(True, _rerun_qa_body, "Re-run QA."),
+    "approve-plan": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}", "Approve the plan as-is."),
+    "split": ActionSpec(False, _split_body, "Split as the plan proposes."),
+    "change-criterion": ActionSpec(False, _change_criterion_body, None, "Change the criterion", stop_bound=True),
+    "another-round": ActionSpec(False, _another_round_body, "Run one more round."),
+    "overrule": ActionSpec(
+        False, _option_body(GO_HEADER, "Overrule the finding"), "Overrule the finding.", "Overrule the finding"
+    ),
+    "split-stop": ActionSpec(False, _option_body(CLOSE_HEADER, "Split"), "Split.", "Split"),
+    "answer": ActionSpec(False, lambda facts: f"{ANSWERS_HEADER}\n\n{facts.words}", None),
+    "retry": ActionSpec(False, lambda facts: f"{RETRY_HEADER}\n\n{facts.words}", "Requeue the job."),
+    "resume": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}", "Resume."),
+    "close": ActionSpec(False, lambda facts: f"{CLOSE_HEADER}\n\n{facts.words}", "Close."),
+    "hand-off": ActionSpec(False, lambda facts: f"{HANDOFF_HEADER}\n\n{facts.words}", "Hand off."),
 }
 
 
@@ -3802,7 +3816,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if spec is None:
             raise ApiError(400, "bad-action")
         words = payload.get("words")
-        if not isinstance(words, str) or not words.strip() or len(words) > MAX_WORDS:
+        words = "" if words is None else words
+        if not isinstance(words, str) or len(words) > MAX_WORDS or not (words.strip() or spec.default):
             raise ApiError(400, "bad-words")
         head = payload.get("head") if spec.head_bound else None
         if spec.head_bound and (not isinstance(head, str) or SHA.fullmatch(head) is None):
@@ -3838,7 +3853,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         facts = ActFacts(
             target.repo, row["ticket_id"], target.number, head,
             cid if isinstance(cid, str) and WAIT_COMMENT_ID.fullmatch(cid) else None,
-            words_block(words, clock()),
+            words_block(words, clock()) if words.strip() else default_block(spec.default, clock()),
             why if isinstance(why := wait.get("why"), str) else None,
         )
         return actions.post_as_approver(session, target, spec.body(facts))
