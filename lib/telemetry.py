@@ -3308,6 +3308,12 @@ class Session:
                 if chunk.lstrip().startswith(b"{") and self.replay is not None:
                     with self._lock:
                         self.replay.invalidate_pending()
+                if self._limit is None:
+                    self._limit = lane_limit.detect_line(
+                        self.harness, chunk.decode("utf-8", errors="replace"), self.clock()
+                    )
+                    if self._limit is not None:
+                        self.flush()
                 self._passthrough(chunk)
                 continue
             now = self.clock()
