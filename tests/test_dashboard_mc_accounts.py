@@ -3024,6 +3024,31 @@ def test_build_pool_only_save_sends_saved_shares_without_the_unlisted_row(tmp_pa
     assert _pool_of(live_editor._snapshot(db, log, yml), "build:perf") == build
 
 
+def _review_inherits(roles):
+    roles["review"] = "inherit"
+
+
+@needs_node
+@pytest.mark.parametrize("edit", ["pool", "shares"])
+def test_build_save_skips_the_total_of_a_role_with_no_seats(tmp_path, edit):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = _after_yml(tmp_path, _review_inherits)
+    shares = {h: {k: v for k, v in s.items() if k != "review"} for h, s in live_editor.OVERRIDE.items()}
+    assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    assert not any(row["review"]["listed"] for row in snapshot["routing_editor"]["rows"])
+    change = (live_editor._set(_ordered_ctl("build", "codex", **{"data-field": "effort"}), value="max")
+              if edit == "pool" else ["click", MORE_CODEX])
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), change, ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    (save,) = live_editor._reads(out)
+    assert save["disabled"] is False
+    (post,) = live_editor._posts(out)
+    assert all("review" not in seat for seat in post["body"]["value"].values())
+    assert _apply(db, yml, post["body"]).result == "applied"
+
+
 def _swap_first_two(role):
     def mutate(roles):
         roles[role][0], roles[role][1] = roles[role][1], roles[role][0]
