@@ -52,7 +52,7 @@ _REFUSED_VERDICT_OUTCOMES = (
 )
 _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
-_DEFAULT = re.compile(r"^(\s*)(?:(?:[-*]|[0-9]+[.)])\s+)?Default:\s*(\S.*?)\s*$")
+_DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
 
 _PAUSE_CLEARS = {
@@ -154,7 +154,7 @@ def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str |
     for line in lines:
         item = _LIST_ITEM.match(line)
         default = _DEFAULT.match(line)
-        found = default or item
+        found = item or default
         if found is None:
             if line.strip():
                 break
@@ -162,8 +162,9 @@ def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str |
         if len(found.group(1)) <= depth or (item and _CLASSIFIED.fullmatch(item.group(2))):
             break
         options.append(found.group(2))
-        if default and first_default is None:
-            first_default = default.group(2)
+        named = default or _DEFAULT.match(found.group(2))
+        if named and first_default is None:
+            first_default = named.group(2)
     return tuple(options), first_default
 
 

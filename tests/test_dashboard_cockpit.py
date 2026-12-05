@@ -186,7 +186,7 @@ def test_extract_open_questions_names_the_default() -> None:
         "  - us-east\n"
     )
     assert extract_open_questions(body) == [
-        {"text": "Retry backoff seconds?", "options": ["5s", "30s", "30s"], "default": "30s"},
+        {"text": "Retry backoff seconds?", "options": ["5s", "30s", "Default: 30s"], "default": "30s"},
         {"text": "Which region?", "options": ["us-east"], "default": None},
     ]
     prose = (
