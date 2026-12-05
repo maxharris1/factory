@@ -294,6 +294,18 @@ def test_min_available_gib_takes_a_whole_or_fractional_gib(tmp_path: Path, value
     assert config.devices[0].min_available_gib == value
 
 
+def test_min_available_gib_is_held_as_a_float_the_memory_reason_can_print(tmp_path: Path) -> None:
+    config, findings = load_machines_yml(
+        write(tmp_path, "orch_host: pc\ndevices:\n" + remote(min_available_gib=str(10**300)))
+    )
+
+    assert findings == []
+    assert config is not None
+    (pc,) = config.devices
+    assert pc.min_available_gib == float(10**300)
+    assert isinstance(pc.min_available_gib, float)
+
+
 def test_draining_device_stays_enabled_and_eligible_but_takes_no_new_jobs(
     tmp_path: Path,
 ) -> None:
@@ -365,6 +377,8 @@ def test_placeholder_device_loads_with_a_warning_and_is_never_eligible(
         ("devices:\n" + remote(min_available_gib="true"), "devices[0].min_available_gib must be a positive"),
         ("devices:\n" + remote(min_available_gib="many"), "devices[0].min_available_gib must be a positive"),
         ("devices:\n" + remote(min_available_gib=".inf"), "devices[0].min_available_gib must be a positive"),
+        ("devices:\n" + remote(min_available_gib=str(-10**309)), "devices[0].min_available_gib must be a positive"),
+        ("devices:\n" + remote(min_available_gib=str(10**309)), "devices[0].min_available_gib must be a positive"),
         ("devices:\n" + remote(enabled="yes please"), "devices[0].enabled must be true or false"),
         ("devices:\n" + remote(drain='"yes"'), "devices[0].drain must be true or false"),
         (

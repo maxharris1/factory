@@ -772,6 +772,16 @@ def _orch_host(
     return host
 
 
+def _positive_gib(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        gib = float(raw)
+    except OverflowError:
+        return None
+    return gib if math.isfinite(gib) and gib > 0 else None
+
+
 def _device(
     item: object,
     prefix: str,
@@ -988,13 +998,8 @@ def _device(
             Finding("error", f"{prefix}.test_suite_max must be a positive integer")
         )
 
-    min_available_gib = item.get("min_available_gib", MIN_AVAILABLE_GIB)
-    if not (
-        isinstance(min_available_gib, (int, float))
-        and not isinstance(min_available_gib, bool)
-        and math.isfinite(min_available_gib)
-        and min_available_gib > 0
-    ):
+    min_available_gib = _positive_gib(item.get("min_available_gib", MIN_AVAILABLE_GIB))
+    if min_available_gib is None:
         findings.append(
             Finding("error", f"{prefix}.min_available_gib must be a positive number (GiB)")
         )
