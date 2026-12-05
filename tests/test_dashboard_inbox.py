@@ -714,6 +714,26 @@ def test_close_sends_no_comment_id(tmp_path: Path, seeded: dict) -> None:
 
 
 @needs_node
+@pytest.mark.parametrize(("why", "comment_id", "action", "sent_id"), [
+    ("question", "3f1c2a9e-8b7d-4c6e-9a51-0d2e4f6b8c13", "answer", True),
+    ("stuck", None, "close", False),
+])
+def test_a_spooled_pre_pr_linear_act_shows_posted_without_a_comment_link(
+        tmp_path: Path, seeded: dict, why: str, comment_id: str | None, action: str, sent_id: bool) -> None:
+    row = _waiting(seeded["tickets"][0], why, comment_id=comment_id, actions=("answer", "close"))
+    row.update(pr=None, tracker="linear")
+    out = _send(tmp_path, _sole(seeded, row), SESSION | {ACT_URL: {"status": 202, "body": {"id": "r-1"}}}, action,
+                "Ship it.")
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"] == {"repo": "acme/app", "ticket_id": "W-1", "action": action, "expect_state": "waiting-max",
+                            "expect_why": why, "words": "Ship it.",
+                            **({"expect_comment_id": comment_id} if sent_id else {})}
+    assert POSTED in out["text"]["in-card"]
+    assert "href=" not in out["html"]["in-card"].split(POSTED, 1)[1]
+    assert "the comment" not in out["text"]["in-card"]
+
+
+@needs_node
 def test_merge_ok_reads_the_head_and_sends_it_with_the_default_note(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
     api = SESSION | {"/api/head": {"status": 200, "body": {"head": HEAD}},
