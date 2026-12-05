@@ -39,11 +39,22 @@
 .st-comment textarea{width:100%;box-sizing:border-box}
 .st-page .jd-hero .body{gap:16px 24px;padding:16px 18px 18px}
 .st-page .jd-hero .who{flex:999 1 520px}
+.st-aside{flex:1 1 420px;min-width:0;display:flex;flex-direction:column;gap:10px}
+.st-page .st-aside .jd-tiles{flex:none}
 .st-page .jd-tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
+.st-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.st-hold{box-sizing:border-box;min-height:32px;padding:0 12px;font:12px var(--mono);color:var(--text);background:var(--field);border:1px solid var(--line-hi);cursor:pointer}
+.st-hold:disabled{cursor:default;opacity:.6}
+.st-hold:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.st-hold-note,.st-hold-out{min-width:0;font:12px/1.5 var(--sans);color:var(--text-2)}
+.st-hold-out.ok{color:var(--ok)}
+.st-hold-out.bad{color:var(--bad)}
 @media (max-width:699.98px){
 .st-page .jd-hero>canvas.px{height:24px!important}
 .st-page .jd-hero .body{padding:12px}
 .st-page .jd-hero .who{flex:none}
+.st-aside{flex:none;width:100%}
+.st-hold{min-height:44px}
 .st-page .jd-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
 .st-cols{flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:12px}
 .st-main,.st-side{display:contents}

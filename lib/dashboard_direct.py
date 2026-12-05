@@ -23,8 +23,10 @@ starting after.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -33,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-from lib.dashboard import RAW_LINE_LIMIT, SNAPSHOT_FILES, DashboardError, snapshot_text
+from lib.dashboard import RAW_LINE_LIMIT, SNAPSHOT_FILES, DashboardError, open_readonly, snapshot_text
 from lib.dashboard_cli import collect, load_config, poll_log
 from lib.health import et
 
@@ -205,6 +207,26 @@ class DirectSnapshot:
         if self._clock() >= self._due:
             self._refresh()
         return bodies[name]
+
+    def replay_metadata(self, job_id: str) -> tuple[str, int | float | None] | None:
+        try:
+            with contextlib.closing(open_readonly(self._db)) as conn:
+                rows = conn.execute(
+                    "SELECT replay_dir, finished_at FROM job_telemetry WHERE job_id = ? COLLATE BINARY LIMIT 2",
+                    (job_id,),
+                ).fetchall()
+        except (DashboardError, sqlite3.Error, OSError, ValueError):
+            return None
+        if len(rows) != 1:
+            return None
+        directory, finished_at = rows[0]
+        if not isinstance(directory, str):
+            return None
+        if finished_at is not None and (
+            not isinstance(finished_at, (int, float)) or not math.isfinite(finished_at)
+        ):
+            return None
+        return directory, finished_at
 
     def _first_build(self) -> dict[str, bytes]:
         with self._lock:

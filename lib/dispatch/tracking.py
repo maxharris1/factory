@@ -14,7 +14,7 @@ from lib.dispatch.constants import (
     STOPPED_STATES,
     WATCHED_STATES,
 )
-from lib.dispatch.helpers import _matching_head, _post_to, _spread
+from lib.dispatch.helpers import _is_full_sha, _matching_head, _post_to, _spread
 from lib.dispatch.eval_log import remember_repo
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PollSource, TicketRef, TrackedTicket
@@ -95,6 +95,7 @@ class TrackingMixin:
                     ticket_id,
                     "observed",
                     merged_head=ticket.current_head if ticket is not None else None,
+                    changed_lines=ticket.changed_lines if ticket is not None else None,
                 )
             else:
                 entered = False
@@ -140,6 +141,42 @@ class TrackingMixin:
         for row in queued:
             self.queue.cancel(str(row["id"]), f"merged:{reason}", connection=connection)
 
+    def _log_plan_calibration(
+        self,
+        connection: sqlite3.Connection,
+        repo: str,
+        ticket_id: str,
+        head: str | None,
+        changed_lines: int | None,
+        finish: str,
+    ) -> None:
+        if self.log is None or head is None or not _is_full_sha(head):
+            return
+        row = connection.execute(
+            "SELECT plan_estimate FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+            (repo.lower(), ticket_id),
+        ).fetchone()
+        estimate = row["plan_estimate"] if row is not None else None
+        if estimate is None or estimate <= 0:
+            return
+        if changed_lines is None:
+            row = connection.execute(
+                """
+                SELECT changed_lines FROM verdict_heads
+                WHERE repo = ? AND ticket_id = ? AND head = ?
+                  AND changed_lines IS NOT NULL
+                ORDER BY posted_at DESC, comment_id DESC LIMIT 1
+                """,
+                (repo.lower(), ticket_id, head),
+            ).fetchone()
+            changed_lines = row["changed_lines"] if row is not None else None
+        if changed_lines is None or changed_lines < 0:
+            return
+        self.log(
+            f"plan-calibration: repo={repo} ticket={ticket_id} head={head} finish={finish} "
+            f"estimate={estimate} actual={changed_lines} ratio={changed_lines / estimate:.4f}"
+        )
+
     def _enter_merged(
         self,
         connection: sqlite3.Connection,
@@ -148,6 +185,7 @@ class TrackingMixin:
         reason: str,
         *,
         merged_head: str | None = None,
+        changed_lines: int | None = None,
     ) -> bool:
         key = (repo.lower(), ticket_id)
         prior = connection.execute(
@@ -187,6 +225,9 @@ class TrackingMixin:
         newly_merged = prior is None or prior["workflow_state"] != "merged"
         if newly_merged:
             self.merged_this_poll.add(repo.lower())
+            self._log_plan_calibration(
+                connection, repo, ticket_id, merged_head, changed_lines, "merged"
+            )
         return newly_merged
 
     def _follow_current_pull(self, ticket: TrackedTicket) -> None:

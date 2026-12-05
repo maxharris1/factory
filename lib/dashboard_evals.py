@@ -77,6 +77,7 @@ ROLLUP_SCHEMA = {
         "role": "text", "harness": "text", "model": "text", "effort": "text", "jobs": "count", "tickets": "count",
         "r1_approve_pct": "nullable_number", "avg_review_rounds": "nullable_number", "fail_pct": "nullable_number",
         "median_elapsed_seconds": "nullable_number", "shadow_usd_per_ticket": "nullable_number",
+        "avg_total_tokens": "optional_number", "exit0_fail_pct": "optional_number",
     }],
 }
 
@@ -205,7 +206,14 @@ def _rollups(report: dict) -> dict:
 
 def _project(shape: object, value: object) -> object:
     if isinstance(shape, dict) and isinstance(value, dict):
-        return {key: _project(field, value[key]) for key, field in shape.items()}
+        projected = {}
+        for key, field in shape.items():
+            if key not in value:
+                if field == "optional_number":
+                    continue
+                raise KeyError(key)
+            projected[key] = _project(field, value[key])
+        return projected
     if isinstance(shape, list) and isinstance(value, list):
         return [_project(shape[0], row) for row in value]
     if shape == "text" and isinstance(value, str):
@@ -214,9 +222,9 @@ def _project(shape: object, value: object) -> object:
         return redact(value)
     if shape == "count" and type(value) is int and 0 <= value < 2**53:
         return value
-    if shape == "nullable_number" and value is None:
+    if shape in ("nullable_number", "optional_number") and value is None:
         return None
-    if shape in ("number", "nullable_number") and value is not None and _value(value) != UNRECORDED:
+    if shape in ("number", "nullable_number", "optional_number") and value is not None and _value(value) != UNRECORDED:
         return value
     raise ValueError("invalid rollup field")
 

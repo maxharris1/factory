@@ -116,7 +116,7 @@
 .mc-a-rt-report a{color:var(--accent);text-decoration:none}
 .mc-a-rt-report a:hover{text-decoration:underline}
 @media (max-width:640px){.mc-a-rt-roles{max-width:none}.mc-a-rt-val{text-align:left}}
-.mc-a-score-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) minmax(0,2fr) repeat(8,minmax(0,1fr));gap:8px;margin:0;padding:10px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.mc-a-score-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) minmax(0,2fr) repeat(10,minmax(0,1fr));gap:8px;margin:0;padding:10px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .mc-a-score-row dt{color:var(--muted)}
 .mc-a-score-row dd{margin:0;color:var(--text)}
 @media (max-width:800px){

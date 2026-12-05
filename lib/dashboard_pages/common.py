@@ -99,6 +99,14 @@ def github_refs(row: dict) -> dict | None:
     return {"repo": repo, "issue": issue, "pr": pr} if issue or pr else None
 
 
+def github_comment_href(row: dict, comment_id: object) -> str | None:
+    refs = github_refs(row)
+    comment_id = str(comment_id)
+    if refs is None or not _GH_NUMBER.fullmatch(comment_id):
+        return None
+    return f"https://github.com/{refs['repo']}/issues/{refs['pr'] or refs['issue']}#issuecomment-{comment_id}"
+
+
 def github_links(row: dict) -> str:
     """The issue and PR links on github.com (ghLinks in the script)."""
     refs = github_refs(row)

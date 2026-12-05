@@ -9,7 +9,7 @@ import pytest
 from lib.brief import render_brief
 from lib.dispatch.plan import plan_mode_of, plan_slot_for
 from lib.dispatcher import Dispatcher, TrackedTicket
-from lib.factory_md import FactoryConfig, FactoryRouting, load_factory_md
+from lib.factory_md import FactoryConfig, FactoryContext, FactoryRouting, load_factory_md
 from lib.orch_yml import Approvals
 from lib.queue import Job, SQLiteJobQueue
 from lib.role_router import central_routing, resolve_slot, routing_argv_for_detail
@@ -31,13 +31,13 @@ from tests.test_dispatcher import (
     setup,
     ticket,
 )
-from tests.test_plan_size import SizeFlow, estimated
+from tests.test_plan_size import CUSTOM, SizeFlow, estimated
 from tests.test_resume_plan import ResumeFlow
 from tests.test_rounds_and_caps import HEADS, round_of
 
 FLAG = (
-    "Size flag: the PR changes {changed_lines} lines, over both the plan's estimate of {estimate} x1.35 "
-    "({padded}) and the 400-line plan line. It is not a finding and does not block. Use the estimate in "
+    "Size flag: the PR changes {changed_lines} lines, over both the plan's estimate of {estimate} x{factor} "
+    "({padded}) and the {max_lines}-line plan line. It is not a finding and does not block. Use the estimate in "
     "your closing `Size:` line."
 )
 
@@ -62,8 +62,10 @@ def review(flow: Lines, changed_lines: int | None) -> Job:
     return job
 
 
-def planned_review(tmp_path: Path, estimate: int, changed_lines: int | None) -> tuple[Sized, Job]:
-    flow = Sized(tmp_path)
+def planned_review(
+    tmp_path: Path, estimate: int, changed_lines: int | None, **settings: float
+) -> tuple[Sized, Job]:
+    flow = Sized(tmp_path, **settings)
     assert flow.plan("500", "ac=met", estimated(estimate)) == "queued-plan-build"
     return flow, review(flow, changed_lines)
 
@@ -72,28 +74,59 @@ def size_flag(job: Job) -> dict | None:
     return json.loads(job.request.detail or "{}").get("size_flag")
 
 
-def brief(job: Job) -> str:
-    return render_brief(job, bot="codex-bot", factory_root=FACTORY_ROOT, context=None)
+def brief(flow: Sized, job: Job) -> str:
+    context = FactoryContext(config=flow.factory, body="")
+    return render_brief(job, bot="codex-bot", factory_root=FACTORY_ROOT, context=context)
 
 
-def test_a_ready_far_over_its_estimate_carries_the_flag_into_the_review_brief(tmp_path: Path) -> None:
-    _flow, job = planned_review(tmp_path, 290, 401)
-
-    assert size_flag(job) == {"changed_lines": 401, "estimate": 290}
-    assert brief(job).count(FLAG.format(changed_lines=401, estimate=290, padded=392)) == 1
-
-
-@pytest.mark.parametrize(("estimate", "changed_lines"), [(290, 400), (100, 390), (290, None)])
-def test_a_ready_within_the_line_or_of_unknown_size_has_no_flag(
-    tmp_path: Path, estimate: int, changed_lines: int | None
+@pytest.mark.parametrize(
+    ("settings", "estimate", "changed_lines", "flag"),
+    [
+        ({}, 250, 401, FLAG.format(changed_lines=401, estimate=250, factor="1.6", padded=400, max_lines=400)),
+        (CUSTOM, 80, 101, FLAG.format(changed_lines=101, estimate=80, factor="1.25", padded=100, max_lines=100)),
+    ],
+)
+def test_a_ready_far_over_its_estimate_carries_the_flag_into_the_review_brief(
+    tmp_path: Path, settings: dict, estimate: int, changed_lines: int, flag: str
 ) -> None:
-    _flow, job = planned_review(tmp_path, estimate, changed_lines)
+    flow, job = planned_review(tmp_path, estimate, changed_lines, **settings)
+
+    assert size_flag(job) == {
+        "changed_lines": changed_lines,
+        "estimate": estimate,
+        "padding_factor": flow.factory.plan_padding_factor,
+        "max_lines": flow.factory.plan_max_lines,
+    }
+    assert brief(flow, job).count(flag) == 1
+
+
+def test_the_review_advisory_keeps_the_padding_the_ready_was_judged_on(tmp_path: Path) -> None:
+    flow, job = planned_review(tmp_path, 80, 101, **CUSTOM)
+    flow.factory = replace(flow.factory, plan_padding_factor=1.6)
+
+    text = brief(flow, job)
+
+    assert text.count(FLAG.format(changed_lines=101, estimate=80, factor="1.25", padded=100, max_lines=100)) == 1
+    assert "x1.6" not in text
+
+
+@pytest.mark.parametrize(
+    ("settings", "estimate", "changed_lines"),
+    [({}, 250, 400), ({}, 100, 390), ({}, 250, None), (CUSTOM, 80, 100)],
+)
+def test_a_ready_within_the_line_or_of_unknown_size_has_no_flag(
+    tmp_path: Path, settings: dict, estimate: int, changed_lines: int | None
+) -> None:
+    flow, job = planned_review(tmp_path, estimate, changed_lines, **settings)
 
     assert size_flag(job) is None
-    assert "Size flag:" not in brief(job)
+    assert "Size flag:" not in brief(flow, job)
 
 
-@pytest.mark.parametrize(("changed_lines", "flag"), [(540, None), (541, {"changed_lines": 541, "estimate": 400})])
+@pytest.mark.parametrize(
+    ("changed_lines", "flag"),
+    [(640, None), (641, {"changed_lines": 641, "estimate": 400, "padding_factor": 1.6, "max_lines": 400})],
+)
 def test_a_plan_parked_for_size_and_resumed_is_judged_on_its_padded_estimate(
     tmp_path: Path, changed_lines: int, flag: dict | None
 ) -> None:
@@ -113,7 +146,7 @@ def test_a_ticket_built_without_a_plan_has_no_flag(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("changed_lines", [400, 401])
 def test_the_flag_does_not_change_how_an_approve_is_handled(tmp_path: Path, changed_lines: int) -> None:
-    flow, job = planned_review(tmp_path, 290, changed_lines)
+    flow, job = planned_review(tmp_path, 250, changed_lines)
     flow.queue.finish(job.id, owner="codex", handoff_comment_id="verdict-1")
     approve = VERDICT.format(round=round_of(job), head=HEADS[1], verdict="APPROVE", risk="high")
 

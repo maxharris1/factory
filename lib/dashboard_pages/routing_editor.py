@@ -127,7 +127,7 @@ def _total(role: str, rows: list[dict], saved: bool) -> str:
 
 def _table(editor: dict) -> str:
     rows = editor["rows"]
-    saved = editor["version"] is not None
+    saved = editor["version"] is not None and not editor.get("shares_defaults")
     head = "".join(f"<th>{name}</th>" for name in ("harness", *ROLES, "difficulty"))
     body = "".join(_row(row) for row in rows)
     totals = "".join(_total(role, rows, saved) for role in ROLES)

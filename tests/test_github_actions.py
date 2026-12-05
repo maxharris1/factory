@@ -1020,7 +1020,9 @@ def test_ci_status_is_pending_when_pages_hold_fewer_runs_than_total_count(
     gh.route(CHECKS, served(*pages))
     gh.route(STATUS, served("status-success.json"))
 
-    assert actions.ci_status("owner/repo", HEAD).status == "pending"
+    result = actions.ci_status("owner/repo", HEAD)
+    assert result.status == "pending"
+    assert not result.observation_complete
 
 
 @pytest.mark.parametrize(
@@ -1038,7 +1040,9 @@ def test_ci_status_is_pending_when_total_count_does_not_match_the_runs(
     gh.route(CHECKS, served(*pages))
     gh.route(STATUS, served("status-success.json"))
 
-    assert actions.ci_status("owner/repo", HEAD).status == "pending"
+    result = actions.ci_status("owner/repo", HEAD)
+    assert result.status == "pending"
+    assert not result.observation_complete
 
 
 def test_ci_status_is_success_when_every_counted_run_arrived() -> None:
@@ -1056,7 +1060,9 @@ def test_ci_status_is_success_when_every_counted_run_arrived() -> None:
     )
     gh.route(STATUS, served("status-empty.json"))
 
-    assert actions.ci_status("owner/repo", HEAD).status == "success"
+    result = actions.ci_status("owner/repo", HEAD)
+    assert result.status == "success"
+    assert result.observation_complete
 
 
 TRANSCRIPTS = FIXTURES / "gh-transcripts"

@@ -22,6 +22,10 @@ review:
 ship: merge
 # finish_line: merge  # optional; omitted, it follows ship
 # rule_engine: off  # optional; on lets the rule engine rule at the cap, repeat and moved-head sites
+# plan:  # optional; the size line a plan must fit before its build starts
+#   max_lines: 400
+#   max_criteria: 5
+#   padding_factor: 1.6  # estimate x factor, rounded up, must fit max_lines
 # ci:  # optional; the bases CI runs on. A PR into another base gets no CI wait, and briefs ask for local results
 #   branches: [main]
 #   local_checks: [pytest]

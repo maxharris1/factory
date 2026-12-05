@@ -21,16 +21,21 @@ REPORTED = ("501", "0123456789abcdef" * 2)
 SHOOTOUT = ("501", "fedcba9876543210" * 2)
 NO_QA = "502"
 CAP = 2
+EVIDENCE_ROOT = "/srv/qa-evidence-private"
+REPORT_COMMENT, SHOOTOUT_COMMENT = "9001", "9002"
 
 
 def _run(connection, run_id: str, ticket_id: str, *, repo: str = REPO, head: str = "h2", scope: str = "full",
          runner: str = "claude-cloud", arm: str = "primary", state: str = "reported", result: str | None = None,
-         reason: str | None = None, started_at: float = NOW - 900, finished_at: float | None = None) -> None:
+         reason: str | None = None, started_at: float = NOW - 900, finished_at: float | None = None,
+         evidence_dir: str | None = None, bucket_deleted_at: float | None = None,
+         comment_id: str | None = None) -> None:
     connection.execute(
         "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
-        "reason, started_at, finished_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id) "
+        "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (run_id, repo, ticket_id, head, scope, runner, arm, None if scope == "none" else f"j-{run_id[:8]}",
-         state, result, reason, started_at, finished_at),
+         state, result, reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id),
     )
 
 
@@ -54,15 +59,18 @@ def qa_snapshot(tmp_path: Path) -> dict:
     with sqlite3.connect(db) as connection:
         for ticket_id, state in ((RUNNING[0], "ship"), (REPORTED[0], "ship"), (NO_QA, "review")):
             add_ticket(connection, REPO, ticket_id, state=state)
-        _run(connection, RUNNING[1], RUNNING[0], repo=REPO.upper(), state="running", started_at=NOW - 125)
+        _run(connection, RUNNING[1], RUNNING[0], repo=REPO.upper(), state="running", started_at=NOW - 125,
+             comment_id="12ab")
         _lane(connection, RUNNING[1], 0, ["qa-1"], state="running")
         _lane(connection, RUNNING[1], 1, ["qa-2"], state="launching")
 
         _run(connection, "a" * 32, REPORTED[0], head="h1", result="PASS", finished_at=NOW - 2000)
         _run(connection, SHOOTOUT[1], SHOOTOUT[0], runner="cursor-cloud", arm="shootout", result="FAIL",
-             finished_at=NOW - 400)
+             finished_at=NOW - 400, evidence_dir=f"{EVIDENCE_ROOT}/{SHOOTOUT[1]}", bucket_deleted_at=NOW - 100,
+             comment_id=SHOOTOUT_COMMENT)
         _lane(connection, SHOOTOUT[1], 0, ["qa-1"], runner="cursor-cloud", results={"qa-1": "failed"})
-        _run(connection, REPORTED[1], REPORTED[0], result="PASS", finished_at=NOW - 300)
+        _run(connection, REPORTED[1], REPORTED[0], result="PASS", finished_at=NOW - 300,
+             evidence_dir=f"{EVIDENCE_ROOT}/{REPORTED[1]}", comment_id=REPORT_COMMENT)
         _lane(connection, REPORTED[1], 0, ["qa-1", "qa-2"], results={"qa-1": "verified", "qa-2": "failed"})
         _lane(connection, REPORTED[1], 1, ["qa-3", "qa-4"], state="gap")
         _lane(connection, REPORTED[1], 1, ["qa-3", "qa-4"], attempt=2,
@@ -91,13 +99,15 @@ def test_the_snapshot_carries_each_tracked_tickets_runs_at_its_newest_head(snaps
     assert snapshot["qa"]["runs"] == [
         {"repo": REPO.upper(), "ticket_id": RUNNING[0], "runner": "claude-cloud", "arm": "primary",
          "state": "running", "scope": "full", "result": None, "lanes": 2, "passed": None, "total": None,
-         "elapsed_seconds": 125, "run": None},
+         "elapsed_seconds": 125, "run": None, "evidence": "none", "evidence_label": "no evidence", "comment": None},
         {"repo": REPO, "ticket_id": REPORTED[0], "runner": "claude-cloud", "arm": "primary",
          "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 3, "total": 4,
-         "elapsed_seconds": 600, "run": [REPORTED[1][:16], REPORTED[1][16:]]},
+         "elapsed_seconds": 600, "run": [REPORTED[1][:16], REPORTED[1][16:]], "evidence": "present",
+         "evidence_label": None, "comment": REPORT_COMMENT},
         {"repo": REPO, "ticket_id": SHOOTOUT[0], "runner": "cursor-cloud", "arm": "shootout",
          "state": "reported", "scope": "full", "result": "FAIL", "lanes": 1, "passed": 0, "total": 1,
-         "elapsed_seconds": 500, "run": [SHOOTOUT[1][:16], SHOOTOUT[1][16:]]},
+         "elapsed_seconds": 500, "run": [SHOOTOUT[1][:16], SHOOTOUT[1][16:]], "evidence": "pruned",
+         "evidence_label": "evidence pruned", "comment": SHOOTOUT_COMMENT},
     ]
     assert snapshot["qa"]["cap"] == CAP
     assert snapshot["qa"]["runners"] == [
@@ -106,7 +116,29 @@ def test_the_snapshot_carries_each_tracked_tickets_runs_at_its_newest_head(snaps
         {"runner": "local-docker", "open": 0},
     ]
     assert snapshot["qa"]["queued"] == [{"repo": "maxharris1/cleffy", "count": 2}, {"repo": REPO, "count": 1}]
-    assert "agent.example" not in json.dumps(snapshot)
+    shown = json.dumps(snapshot)
+    assert "agent.example" not in shown
+    for private in (REPORTED[1], SHOOTOUT[1], EVIDENCE_ROOT, "evidence_dir", "bucket_deleted_at"):
+        assert private not in shown
+
+
+def test_a_database_without_the_evidence_columns_reads_as_no_evidence(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        connection.execute("ALTER TABLE qa_runs DROP COLUMN evidence_dir")
+        connection.execute("ALTER TABLE qa_runs DROP COLUMN bucket_deleted_at")
+        _legacy_run(connection, "e" * 32, RUNNING[0])
+
+    [run] = _one_ticket(tmp_path, build)["qa"]["runs"]
+    assert (run["evidence"], run["evidence_label"], run["comment"]) == ("none", "no evidence", "77")
+
+
+def _legacy_run(connection, run_id: str, ticket_id: str) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+        "comment_id, started_at, finished_at) "
+        "VALUES (?, ?, ?, 'h2', 1, 'full', 'claude-cloud', 'primary', 'j-1', 'reported', 'PASS', '77', ?, ?)",
+        (run_id, REPO, ticket_id, NOW - 900, NOW - 300),
+    )
 
 
 def test_a_database_without_qa_tables_reads_as_no_qa(tmp_path: Path) -> None:
@@ -131,6 +163,19 @@ def _qa_lines(card: dict) -> list[str]:
             and _text(line).startswith("QA")]
 
 
+def _marks(card: dict) -> list[list[tuple[str, str, str | None]]]:
+    return [
+        [(kid["tag"], _text(kid), kid["attrs"].get("href")) for kid in line["kids"]
+         if isinstance(kid, dict) and (kid["tag"] == "a" or "class" not in kid["attrs"])]
+        for line in card["kids"][-1]["kids"]
+        if "tk-run" in line["attrs"].get("class", "") and _text(line).startswith("QA")
+    ]
+
+
+def _comment_href(number: str, comment: str) -> str:
+    return f"https://github.com/{REPO}/issues/{number}#issuecomment-{comment}"
+
+
 def _links(card: dict) -> list[str]:
     found = []
 
@@ -147,17 +192,65 @@ def _links(card: dict) -> list[str]:
 
 def test_ac1_a_running_run_shows_runner_state_scope_lanes_and_elapsed(snapshot: dict) -> None:
     card = _card(_server(snapshot)["pipeline"], f"{REPO}#{RUNNING[0]}")
-    assert _qa_lines(card) == ["QAclaude-cloudrunning · full · 2 lanes2m 05s"]
+    assert _qa_lines(card) == ["QAclaude-cloudrunning · full · 2 lanesno evidence2m 05s"]
+    assert _marks(card) == [[("span", "no evidence", None)]]
     assert _links(card) == []
 
 
 def test_ac1_ac2_a_reported_head_shows_scenarios_evidence_and_primary_before_shootout(snapshot: dict) -> None:
     card = _card(_server(snapshot)["pipeline"], f"{REPO}#{REPORTED[0]}")
     assert _qa_lines(card) == [
-        "QA PASSclaude-cloudreported · full · 2 lanes · 3/4 scenariosevidence10m 00s",
-        "QA FAILcursor-cloudshootoutreported · full · 1 lane · 0/1 scenariosevidence8m 20s",
+        "QA PASSclaude-cloudreported · full · 2 lanes · 3/4 scenariosevidenceQA comment10m 00s",
+        "QA FAILcursor-cloudshootoutreported · full · 1 lane · 0/1 scenariosevidence prunedQA comment8m 20s",
     ]
-    assert _links(card) == [f"/qa/runs/{REPORTED[1]}", f"/qa/runs/{SHOOTOUT[1]}"]
+    assert _marks(card) == [
+        [("a", "evidence", f"/qa/runs/{REPORTED[1]}"), ("a", "QA comment", _comment_href(REPORTED[0], REPORT_COMMENT))],
+        [("span", "evidence pruned", None), ("a", "QA comment", _comment_href(REPORTED[0], SHOOTOUT_COMMENT))],
+    ]
+    assert _links(card) == [f"/qa/runs/{REPORTED[1]}"]
+
+
+def _with_ticket_refs(snapshot: dict, ticket_id: str, **refs) -> dict:
+    changed = copy.deepcopy(snapshot)
+    for row in changed["tickets"]:
+        if row["ticket_id"] == ticket_id:
+            row.update(refs)
+    return changed
+
+
+def test_the_qa_comment_falls_back_to_the_source_issue_and_needs_github_refs(snapshot: dict) -> None:
+    key = f"{REPO}#{REPORTED[0]}"
+    issue = _card(_server(_with_ticket_refs(snapshot, REPORTED[0], pr=None, source="#77"))["pipeline"], key)
+    assert [marks[-1] for marks in _marks(issue)] == [
+        ("a", "QA comment", _comment_href("77", REPORT_COMMENT)),
+        ("a", "QA comment", _comment_href("77", SHOOTOUT_COMMENT)),
+    ]
+    bare = _card(_server(_with_ticket_refs(snapshot, REPORTED[0], pr=None, source=None))["pipeline"], key)
+    assert _marks(bare) == [[("a", "evidence", f"/qa/runs/{REPORTED[1]}")], [("span", "evidence pruned", None)]]
+
+
+def _malformed(snapshot: dict) -> dict:
+    changed = copy.deepcopy(snapshot)
+    base = next(run for run in changed["qa"]["runs"] if run["ticket_id"] == REPORTED[0])
+    halves = [
+        [REPORTED[1][:16], REPORTED[1][16:]],
+        None,
+        [REPORTED[1]],
+        [REPORTED[1][:15], REPORTED[1][15:]],
+        [REPORTED[1][:16].upper(), REPORTED[1][16:]],
+        ["0123456789abcdeg", REPORTED[1][16:]],
+        [1234567890123456, 1234567890123456],
+        [REPORTED[1][:16], REPORTED[1][16:], ""],
+    ]
+    changed["qa"]["runs"] = [
+        run for run in changed["qa"]["runs"] if run["ticket_id"] != REPORTED[0]
+    ] + [{**base, "run": run, "comment": "7x" if run is None else None} for run in halves]
+    return changed
+
+
+def test_a_present_run_links_only_when_its_halves_are_two_lowercase_hex_strings(snapshot: dict) -> None:
+    card = _card(_server(_malformed(snapshot))["pipeline"], f"{REPO}#{REPORTED[0]}")
+    assert _marks(card) == [[("a", "evidence", f"/qa/runs/{REPORTED[1]}")]] + [[("span", "", None)]] * 7
 
 
 def test_ac1_the_chip_tone_follows_state_and_result(snapshot: dict) -> None:
@@ -185,10 +278,19 @@ def test_ac4_a_card_with_no_run_is_byte_identical_to_one_without_qa(snapshot: di
 
 @layout.needs_node
 def test_the_script_draws_the_qa_lines_like_the_server(tmp_path: Path, snapshot: dict) -> None:
-    out = _script(tmp_path, snapshot)
+    out = _script(tmp_path / "board", snapshot)
     server = _server(snapshot)
     assert out["html"]["pipeline"] == server["pipeline"]
-    assert f'href="/qa/runs/{REPORTED[1]}"' in out["html"]["pipeline"]
+    assert f'<a href="/qa/runs/{REPORTED[1]}">evidence</a>' in out["html"]["pipeline"]
+    assert f'href="/qa/runs/{SHOOTOUT[1]}"' not in out["html"]["pipeline"]
+    assert "<span>evidence pruned</span>" in out["html"]["pipeline"]
+    assert "<span>no evidence</span>" in out["html"]["pipeline"]
+    assert (
+        f'<a href="{_comment_href(REPORTED[0], REPORT_COMMENT)}" rel="noopener noreferrer" target="_blank">'
+        "QA comment</a>"
+    ) in out["html"]["pipeline"]
+    malformed = _malformed(snapshot)
+    assert _script(tmp_path / "malformed", malformed)["html"]["pipeline"] == _server(malformed)["pipeline"]
 
 
 def _qa_lane(lanes: str) -> str:
@@ -257,7 +359,8 @@ def test_ac1_scenarios_count_only_the_head_slices_and_lanes_count_every_launched
     [run] = snapshot["qa"]["runs"]
     assert (run["lanes"], run["passed"], run["total"]) == (3, 2, 2)
     card = _card(_server(snapshot)["pipeline"], f"{REPO}#{RUNNING[0]}")
-    assert _qa_lines(card) == ["QA PASSclaude-cloudreported · full · 3 lanes · 2/2 scenariosevidence10m 00s"]
+    assert _qa_lines(card) == ["QA PASSclaude-cloudreported · full · 3 lanes · 2/2 scenariosno evidence10m 00s"]
+    assert _marks(card) == [[("span", "no evidence", None)]]
 
 
 @pytest.mark.parametrize("newer", [
@@ -316,3 +419,27 @@ def test_qa_no_scenarios_renders_clean_card_and_classifies_rejected_rerun(tmp_pa
     assert "BLOCKED" not in card_text
     assert "error" not in card_text.lower()
     assert _script(tmp_path, snapshot)["html"]["pipeline"] == pipeline
+
+
+def test_the_qa_comment_link_uses_the_qa_runs_comment_not_the_wait_comment(tmp_path: Path) -> None:
+    held, run_id = "504", "f" * 32
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, REPO, held, state="awaiting-ok")
+        connection.execute(
+            "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+            "VALUES (?, ?, 'h2', 'maxharris1', 'label', '55', ?)",
+            (REPO, held, NOW - 60),
+        )
+        _run(connection, run_id, held, result="PASS", finished_at=NOW - 300, bucket_deleted_at=NOW - 30,
+             evidence_dir=f"{EVIDENCE_ROOT}/{run_id}", comment_id=REPORT_COMMENT)
+    log = tmp_path / "poller.log"
+    log.write_text("cycle\n", encoding="utf-8")
+    snapshot = collect_snapshot(db, log, now=NOW, chart_path=CHART)
+
+    [ticket] = [row for row in snapshot["tickets"] if row["ticket_id"] == held]
+    [run] = snapshot["qa"]["runs"]
+    assert (ticket["wait"]["comment_id"], run["comment"]) == ("55", REPORT_COMMENT)
+    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{held}")
+    assert _marks(card) == [[("span", "evidence pruned", None), ("a", "QA comment", _comment_href(held, REPORT_COMMENT))]]

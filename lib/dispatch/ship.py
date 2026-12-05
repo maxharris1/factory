@@ -113,7 +113,18 @@ class ShipPort(Protocol):
         reason: str,
         *,
         merged_head: str | None = None,
+        changed_lines: int | None = None,
     ) -> bool: ...
+
+    def _log_plan_calibration(
+        self,
+        connection: sqlite3.Connection,
+        repo: str,
+        ticket_id: str,
+        head: str | None,
+        changed_lines: int | None,
+        finish: str,
+    ) -> None: ...
 
     def _is_stuck(self, ticket: TrackedTicket) -> bool: ...
 
@@ -311,7 +322,7 @@ class ShipCoordinator:
     ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            merged_head = self._intent_head(connection, ticket, comment_id)
+            shipped_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
                 UPDATE ship_intents
@@ -321,7 +332,7 @@ class ShipCoordinator:
                 (ticket.repo.lower(), ticket.ticket_id, comment_id),
             )
             self._enter_ship_state(
-                connection, ticket.repo, ticket.ticket_id, state, merged_head=merged_head
+                connection, ticket, state, shipped_head=shipped_head
             )
             if approval is not None:
                 self.port._record_approval(connection, ticket, *approval)
@@ -565,7 +576,7 @@ class ShipCoordinator:
         scope = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            merged_head = self._intent_head(connection, ticket, comment_id)
+            shipped_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
                 UPDATE ship_intents SET status = 'completed', error = NULL
@@ -575,7 +586,7 @@ class ShipCoordinator:
                 (*scope, comment_id),
             )
             self._enter_ship_state(
-                connection, ticket.repo, ticket.ticket_id, state, merged_head=merged_head
+                connection, ticket, state, shipped_head=shipped_head
             )
             if approval is not None:
                 self.port._record_approval(connection, ticket, *approval)
@@ -625,27 +636,63 @@ class ShipCoordinator:
     def _enter_ship_state(
         self,
         connection: sqlite3.Connection,
-        repo: str,
-        ticket_id: str,
+        ticket: TrackedTicket,
         state: str,
         *,
-        merged_head: str | None = None,
-    ) -> None:
+        shipped_head: str | None,
+        reconcile: bool = False,
+    ) -> bool:
+        changed_lines = ticket.changed_lines if ticket.current_head == shipped_head else None
         if state == "merged":
-            self.port._enter_merged(
-                connection, repo, ticket_id, "shipped", merged_head=merged_head
+            return self.port._enter_merged(
+                connection, ticket.repo, ticket.ticket_id, "shipped",
+                merged_head=shipped_head, changed_lines=changed_lines,
             )
-            return
-        write_workflow_state(
-            connection,
-            repo,
-            ticket_id,
-            state,
-            source="ship-state",
-            at=self.queue.now(),
-            also=SETTLE_CLEARS,
-            guard=_NOT_FINISHED,
+        first_handoff = (
+            state == "handed-off"
+            and ticket.factory.finish_line == "ready-for-review"
+            and connection.execute(
+                """
+                SELECT 1 FROM ticket_state AS state
+                WHERE state.repo = ? AND state.ticket_id = ?
+                  AND state.workflow_state IS NOT 'handed-off'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM ticket_transitions AS transition
+                    WHERE transition.repo = state.repo AND transition.ticket_id = state.ticket_id
+                      AND transition.to_state = 'handed-off'
+                      AND transition.source IN ('ship-state', 'handoff-reconcile')
+                  )
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone() is not None
         )
+        if reconcile:
+            written = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                state,
+                source="handoff-reconcile",
+                at=self.queue.now(),
+                also=SETTLE_CLEARS,
+                guard="workflow_state = 'building'",
+            )
+        else:
+            written = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                state,
+                source="ship-state",
+                at=self.queue.now(),
+                also=SETTLE_CLEARS,
+                guard=_NOT_FINISHED,
+            )
+        if written and first_handoff:
+            self.port._log_plan_calibration(
+                connection, ticket.repo, ticket.ticket_id, shipped_head, changed_lines, "handed-off"
+            )
+        return written
 
     def reconcile_handoff(
         self,
@@ -690,15 +737,9 @@ class ShipCoordinator:
                     """,
                     (ticket.repo.lower(), ticket.ticket_id, approve.id, head),
                 )
-            written = write_workflow_state(
-                connection,
-                ticket.repo,
-                ticket.ticket_id,
-                "handed-off",
-                source="handoff-reconcile",
-                at=self.queue.now(),
-                also=SETTLE_CLEARS,
-                guard="workflow_state = 'building'",
+            written = self._enter_ship_state(
+                connection, ticket, "handed-off", shipped_head=head,
+                reconcile=True,
             )
             if written:
                 if covering and standing is not None and head is not None:
@@ -959,7 +1000,9 @@ class ShipCoordinator:
             ).fetchone()
             merged_head = str(row["head"]) if row is not None else ticket.current_head
             self.port._enter_merged(
-                connection, ticket.repo, ticket.ticket_id, "shipped", merged_head=merged_head
+                connection, ticket.repo, ticket.ticket_id, "shipped",
+                merged_head=merged_head,
+                changed_lines=ticket.changed_lines if ticket.current_head == merged_head else None,
             )
             connection.commit()
         self.port._write_state_label(ticket, "merged")

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from lib.brief.common import (
     _HEAD, _URL, Lead, command_code, evidence_part, fenced, local_checks, pr_ref, review_resume_lines, stack_lines,
 )
-from lib.factory_md import padded_estimate
+from lib.factory_md import padded_estimate, padding_text
 from lib.followups import followup_start, followups_active
 
 MAX_LISTED_COMMITS = 50
@@ -342,10 +342,12 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
 
 def _size_flag_step(facts: dict) -> str:
     flag = facts["size_flag"]
+    factor = flag["padding_factor"]
     return (
         f"Size flag: the PR changes {flag['changed_lines']} lines, over both the plan's estimate of "
-        f"{flag['estimate']} x1.35 ({padded_estimate(flag['estimate'])}) and the {facts['plan_max_lines']}-line "
-        "plan line. It is not a finding and does not block. Use the estimate in your closing `Size:` line."
+        f"{flag['estimate']} x{padding_text(factor)} ({padded_estimate(flag['estimate'], factor)}) and the "
+        f"{flag['max_lines']}-line plan line. It is not a finding and does not block. "
+        "Use the estimate in your closing `Size:` line."
     )
 
 

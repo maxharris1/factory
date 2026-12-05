@@ -1,0 +1,3 @@
+# QA evidence on the dashboard
+
+A direct host with DASHBOARD_QA_EVIDENCE_DIR set serves /qa/runs/<run_id> and its lane files without a copy. It looks the run up read-only in orch.db and reads the evidence root through serve_qa in lib/qa_evidence.py. No index.html is written. A host that leaves the variable unset serves the pushed qa/ tree under DASHBOARD_DIR as before. Setting the variable without direct mode is a configuration error. `--check` refuses a root that is missing, not a directory, or reached through a symlink. A database or root that cannot be opened answers 503 with snapshot-unavailable. When signed-in reads are required, a request without a session gets 401 before any evidence is touched.

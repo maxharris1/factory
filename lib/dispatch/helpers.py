@@ -259,7 +259,9 @@ def preserve_finished_own_closes(connection: sqlite3.Connection, at: float) -> N
 
 
 def record_own_close(
-    connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float
+    connection: sqlite3.Connection, ticket: TrackedTicket, head: str, step: str, at: float,
+    *,
+    silence_restart: bool = False,
 ) -> bool:
     repo = ticket.repo.lower()
     pull = action_pull_number(ticket)
@@ -293,19 +295,42 @@ def record_own_close(
     if not matched:
         connection.execute(
             """
-            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at, pull)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO ci_head_restart (repo, ticket_id, head, phase, at, pull, post_reopen_state)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (repo, ticket.ticket_id, head, step, at, pull),
+            (
+                repo, ticket.ticket_id, head, step, at, pull,
+                None if silence_restart and step == "closing" else "resolved",
+            ),
         )
     else:
-        for stored, _phase, _pull in matched:
+        for stored, _phase, bound_pull in matched:
+            recovery = None
+            if step == "reopened":
+                eligible = (
+                    pull is not None
+                    and bound_pull == pull
+                    and stored == head == ticket.current_head
+                    and _is_full_sha(head)
+                    and ticket.pr_base is not None
+                    and ticket.no_ci_base is None
+                    and _base_mismatch(ticket) is None
+                )
+                observation = eligible and connection.execute(
+                    """
+                    SELECT 1 FROM ci_silence
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND since < ?
+                    """,
+                    (repo, ticket.ticket_id, head, at),
+                ).fetchone() is not None
+                recovery = "waiting" if observation else "resolved"
             connection.execute(
                 """
-                UPDATE ci_head_restart SET phase = ?, at = ?, pull = COALESCE(?, pull)
+                UPDATE ci_head_restart SET phase = ?, at = ?, pull = COALESCE(?, pull),
+                    post_reopen_state = COALESCE(post_reopen_state, ?)
                 WHERE repo = ? AND ticket_id = ? AND head = ?
                 """,
-                (step, at, pull, repo, ticket.ticket_id, stored),
+                (step, at, pull, recovery, repo, ticket.ticket_id, stored),
             )
     connection.commit()
     return True
@@ -802,14 +827,14 @@ def _resolve_plan_routing(
 
 
 def _disabled_harnesses(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
-    if table is None or table.version is None:
+    if table is None or not table.has_share_override:
         return frozenset()
     entries = table.build if role == "build" else table.review
     return frozenset(KNOWN_HARNESSES) - {entry.harness for entry in entries}
 
 
 def _zero_shares(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
-    if table is None or table.version is None:
+    if table is None or not table.has_share_override:
         return frozenset()
     entries = table.build if role == "build" else table.review
     return frozenset(entry.harness for entry in entries if entry.share <= 0)
@@ -895,7 +920,7 @@ def _router_picks(
             pool, source = slot_pool(role, routing=central, factory=base)
             draw_role: DrawRole = "review" if role == "review" else "build"
             if source == "routing.yml":
-                if live is not None and live.version is not None:
+                if live is not None and live.has_share_override:
                     zero_share = _zero_shares(live, draw_role)
                     excluded_family = (
                         family_for(built_by[0], built_by[1])[0]
@@ -1023,15 +1048,15 @@ def _builder_pick(
     unavailable: Collection[str] = (),
     zero_share: Collection[str] = (),
     deprioritized: Collection[str] = (),
-    override_active: bool = False,
+    mix_active: bool = False,
 ) -> Candidate | None:
     base = ticket.factory_md or ticket.factory
-    if base.routing is None and not override_active:
+    if base.routing is None and not mix_active:
         return None
     central = central_routing() if routing is None else routing
     brief = ticket.brief_comment
     build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
-    drawn = _neutral_off_draw("build", off, versioned=override_active) if off else None
+    drawn = _neutral_off_draw("build", off, versioned=True) if off else None
     try:
         slot = resolve_slot(
             build_role,
@@ -1059,14 +1084,15 @@ def _review_pick(
     unavailable: Collection[str] = (),
     zero_share: Collection[str] = (),
     deprioritized: Collection[str] = (),
-    override_active: bool = False,
+    mix_active: bool = False,
+    share_override: bool = False,
 ) -> Candidate | None:
     base = ticket.factory_md or ticket.factory
-    if base.routing is None and not override_active:
+    if base.routing is None and not mix_active:
         return None
     deprioritized_set = frozenset(deprioritized)
     effective_drawn = drawn
-    if override_active:
+    if share_override:
         if effective_drawn is not None:
             # Live enablement replaces historical off sets when re-picking (f-2),
             # and a currently off/deprioritized harness must not keep a stale win (f-3).

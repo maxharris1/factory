@@ -93,7 +93,8 @@ MODEL_COLS = ("role", "harness", "model", "risk band", "share", "jobs", "rounds 
 ACCOUNT_COLS = ("account", "jobs", "tokens in", "cached", "tokens out", "shadow USD")
 SCORECARD_COLS = (
     "role", "harness", "model", "effort", "jobs", "tickets",
-    "r1 approve", "avg rounds", "fail rate", "median time", "shadow $/ticket",
+    "r1 approve", "avg rounds", "fail rate", "exit-0 fail", "avg tokens",
+    "median time", "shadow $/ticket",
 )
 _ROWS = {row.metric: row for row in EVAL_ROWS}
 
@@ -309,6 +310,8 @@ class ScorecardRow(NamedTuple):
     r1_approve: str | None
     avg_rounds: str | None
     fail_rate: str | None
+    exit0_fail: str | None
+    avg_tokens: str | None
     median_time: str | None
     shadow_usd: str | None
 
@@ -434,6 +437,8 @@ def scorecard_view(snapshot: dict) -> Scorecard:
         r1 = _known(row.get("r1_approve_pct"))
         rounds = _known(row.get("avg_review_rounds"))
         fail = _known(row.get("fail_pct"))
+        exit0 = _known(row.get("exit0_fail_pct"))
+        avg_tokens = _known(row.get("avg_total_tokens"))
         elapsed = _known(row.get("median_elapsed_seconds"))
         shadow = _known(row.get("shadow_usd_per_ticket"))
         rows.append(ScorecardRow(
@@ -446,6 +451,8 @@ def scorecard_view(snapshot: dict) -> Scorecard:
             None if r1 is None else _pct100(r1),
             None if rounds is None else _tenths(math.floor(rounds * 10 + 0.5)),
             None if fail is None else _pct100(fail),
+            None if exit0 is None else _pct100(exit0),
+            None if avg_tokens is None else _num(math.floor(avg_tokens + 0.5)),
             None if elapsed is None else duration(elapsed),
             None if shadow is None else _usd(shadow),
         ))
@@ -840,8 +847,10 @@ def _scorecard_row_html(row: ScorecardRow) -> str:
         f'{_cell(SCORECARD_COLS[6], row.r1_approve)}'
         f'{_cell(SCORECARD_COLS[7], row.avg_rounds)}'
         f'{_cell(SCORECARD_COLS[8], row.fail_rate)}'
-        f'{_cell(SCORECARD_COLS[9], row.median_time)}'
-        f'{_cell(SCORECARD_COLS[10], row.shadow_usd, bold=True)}'
+        f'{_cell(SCORECARD_COLS[9], row.exit0_fail)}'
+        f'{_cell(SCORECARD_COLS[10], row.avg_tokens)}'
+        f'{_cell(SCORECARD_COLS[11], row.median_time)}'
+        f'{_cell(SCORECARD_COLS[12], row.shadow_usd, bold=True)}'
         "</div>"
     )
 

@@ -20,10 +20,12 @@ import tempfile
 import time
 import zlib
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, BinaryIO, Literal, get_args
 
+from lib.dashboard_pages.qa_evidence import NO_EVIDENCE, PRUNED, run_page, status_page
 from lib.dispatch.errors_text import scrub_detail
 from lib.qa_audit import canonical_path
 from lib.qa_storage import (
@@ -109,6 +111,32 @@ class RunFile:
     mtime_ns: int
 
 
+@dataclass(frozen=True)
+class QaPage:
+    html: str
+
+
+@dataclass(frozen=True)
+class QaFile:
+    """Valid only inside the `serve_qa` block that yielded it."""
+
+    handle: BinaryIO
+    size: int
+
+
+@dataclass(frozen=True)
+class QaMissing:
+    what: Literal["run", "file"]
+
+
+@dataclass(frozen=True)
+class QaUnavailable:
+    what: Literal["database", "root"]
+
+
+QaResult = QaPage | QaFile | QaMissing | QaUnavailable
+
+
 def run_dir(root: Path, repo: str, ticket: str, run_id: str) -> Path:
     check_id(run_id, "run_id")
     check_id(ticket, "ticket")
@@ -130,6 +158,12 @@ def stored(folder: Path) -> dict[str, Any]:
     result = json.loads((folder / RESULT_NAME).read_bytes())
     manifest = json.loads((folder / MANIFEST_NAME).read_bytes())
     return {**result, "mismatches": manifest["mismatches"]}
+
+
+def evidence_status(evidence_dir: str | None, bucket_deleted_at: float | None) -> Literal["pruned", "none", "present"]:
+    if bucket_deleted_at is not None:
+        return "pruned"
+    return "none" if evidence_dir is None else "present"
 
 
 def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Path) -> None:
@@ -621,6 +655,88 @@ def _tree_bytes(fd: int) -> int:
     return total
 
 
+@contextmanager
+def serve_qa(db_path: Path, evidence_root: Path, run_id: str, lane_parts: tuple[str, ...]) -> Iterator[QaResult]:
+    """A run's page when `lane_parts` is empty, else one of its lane files.
+    Every descriptor opened for the result is closed when the block exits."""
+    with ExitStack() as stack:
+        yield _serve(stack, db_path, evidence_root, run_id, lane_parts)
+
+
+def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, lane_parts: tuple[str, ...]) -> QaResult:
+    from lib.dashboard import DashboardError, open_readonly
+
+    try:
+        check_id(run_id, "run_id")
+    except ValueError:
+        return QaMissing("run")
+    if lane_parts and not _lane_file(lane_parts):
+        return QaMissing("file")
+    try:
+        with closing(open_readonly(db_path)) as connection:
+            row = connection.execute(
+                "SELECT evidence_dir, bucket_deleted_at FROM qa_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+    except (DashboardError, sqlite3.Error):
+        return QaUnavailable("database")
+    if row is None:
+        return QaMissing("run")
+    evidence_dir, bucket_deleted_at = row
+    status = evidence_status(evidence_dir, bucket_deleted_at)
+    if status != "present":
+        return QaPage(status_page(run_id, PRUNED if status == "pruned" else NO_EVIDENCE))
+    try:
+        root_fd = open_evidence_root(evidence_root)
+    except OSError:
+        return QaUnavailable("root")
+    stack.callback(os.close, root_fd)
+    run_fd = _open_run(root_fd, _resolve(run_id, evidence_dir, os.fspath(evidence_root)))
+    if run_fd is not None:
+        stack.callback(os.close, run_fd)
+    if not lane_parts:
+        return QaPage(run_page(run_fd, run_id))
+    if run_fd is None:
+        return QaMissing("file")
+    try:
+        handle = stack.enter_context(_open_file(run_fd, lane_parts))
+    except OSError:
+        return QaMissing("file")
+    return QaFile(handle, os.fstat(handle.fileno()).st_size)
+
+
+def _lane_file(parts: tuple[str, ...]) -> bool:
+    return (
+        len(parts) >= 2
+        and _LANE.fullmatch(parts[0]) is not None
+        and all(part and not part.startswith(".") and not {"/", "\\", "\x00"} & set(part) for part in parts)
+    )
+
+
+def _open_run(root_fd: int, parts: tuple[str, ...] | str) -> int | None:
+    if isinstance(parts, str):
+        return None
+    try:
+        return _open_unlinked(root_fd, parts)
+    except OSError:
+        return None
+
+
+def _open_file(run_fd: int, parts: tuple[str, ...]) -> BinaryIO:
+    folder_fd = _open_unlinked(run_fd, parts[:-1])
+    try:
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder_fd)
+    finally:
+        os.close(folder_fd)
+    try:
+        info = os.fstat(fd)
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+            raise OSError("not a singly linked regular file")
+        return open(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _resolve(run_id: str, evidence_dir: object, real_root: str) -> tuple[str, ...] | str:
     if not isinstance(evidence_dir, str) or "\x00" in evidence_dir or not os.path.isabs(evidence_dir):
         return "evidence folder is not an absolute path"
@@ -635,6 +751,15 @@ def _resolve(run_id: str, evidence_dir: object, real_root: str) -> tuple[str, ..
     if parts[-1] != run_id:
         return "evidence folder belongs to another run id"
     return parts
+
+
+def open_evidence_root(root: Path) -> int:
+    """A descriptor for `root`, refused when it is relative, not normalized,
+    or reached through a symlink anywhere along its path."""
+    real_root = os.fspath(root)
+    if not os.path.isabs(real_root) or os.path.normpath(real_root) != real_root:
+        raise OSError(f"evidence root is not an absolute normalized path: {real_root}")
+    return _open_root(real_root)
 
 
 def _open_root(real_root: str) -> int:

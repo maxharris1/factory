@@ -9,6 +9,7 @@ are served, never anything outside the directory, never a listing.
 import contextlib
 import http.client
 import importlib.util
+import io
 import os
 import socket
 import signal
@@ -638,7 +639,8 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
               relay: Path | None = None, own_address: str | None = None,
               session_store: Path | None = None,
               session_seconds: int | None = None,
-              require_auth_reads: bool = False) -> Client:
+              require_auth_reads: bool = False,
+              direct: server_module.DirectConfig | None = None) -> Client:
         seconds = (
             session_seconds
             if session_seconds is not None
@@ -662,7 +664,7 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
             session_store=session_store,
             session_seconds=seconds,
         )
-        server = server_module.make_server("127.0.0.1", 0, actions_site, config)
+        server = server_module.make_server("127.0.0.1", 0, actions_site, config, direct)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         servers.append((server, thread))
@@ -2878,6 +2880,7 @@ ROUTING_REFUSED = [
     ("reset", {"name": ""}, 400, "bad-keys"),
     ("save", {"pools": {}, "name": "", "extra": True}, 400, "bad-keys"),
     ("save", {"value": None, "pools": {}, "name": ""}, 400, "bad-value"),
+    ("save", {"value": None, "name": "poolless"}, 400, "bad-value"),
     ("save", {"expect": False, "pools": {}}, 400, "bad-value"),
     ("save", {"value": ...}, 400, "bad-keys"),
     ("save", {"expect": True}, 400, "bad-value"),
@@ -3126,7 +3129,7 @@ def _publish_routing_version(site: Path, applier: settings_apply.Applier) -> Non
     (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
 
 
-def _queued_routing(client: Client, spool: Path, expect: int | None, value: dict, **siblings) -> tuple[str, bytes]:
+def _queued_routing(client: Client, spool: Path, expect: int | None, value: dict | None, **siblings) -> tuple[str, bytes]:
     body = {"target": "routing", "op": "save", "expect": expect, "value": value, **siblings}
     status, answer = client.post("/api/settings", body)
     assert status == 202 and set(answer) == {"id"}, (status, answer)
@@ -3211,6 +3214,58 @@ def test_a_pools_post_round_trips_through_apply(
     expected = {"shares": ROUTING_VALUE, "pools": {}, **siblings}
     assert _routing_audit_rows(routing_host) == [(rid, "applied", None, expected)]
     _assert_live_routing(routing_host, expected, 1)
+
+
+def test_pool_only_posts_preserve_inherited_then_explicit_shares(
+    settings_client: Client, spool: Path, routing_host: settings_apply.Applier, actions_site: Path,
+) -> None:
+    config = role_router.central_routing()
+    assert config is not None
+    routing_path = ROOT / role_router.ROUTING_PATH
+    with contextlib.closing(sqlite3.connect(routing_host.db)) as conn:
+        defaults = routing_settings.editor(conn, routing_path, now=NOW)
+    first_pools = {"plan": [_routing_candidate()]}
+    second_pools = {"plan": [_routing_candidate(model="gpt-other")]}
+    expected = None
+    for version, pools, value, expected_shares in (
+        (1, first_pools, None, None),
+        (2, second_pools, None, None),
+        (3, None, ROUTING_VALUE, ROUTING_VALUE),
+        (4, first_pools, None, ROUTING_VALUE),
+    ):
+        previous = version - 1 if version > 1 else None
+        siblings = {} if pools is None else {"pools": pools}
+        rid, _ = _queued_routing(settings_client, spool, previous, value, **siblings)
+        _apply_routing_spool(routing_host, spool, rid)
+        expected = {"shares": expected_shares, "pools": pools if pools is not None else expected["pools"]}
+        assert _routing_audit_rows(routing_host)[-1] == (rid, "applied", None, expected)
+        with contextlib.closing(sqlite3.connect(routing_host.db)) as conn:
+            editor = routing_settings.editor(conn, routing_path, now=NOW)
+            assert editor["version"] == routing_settings.mix(conn)["version"] == version
+            assert editor["pools"] == expected["pools"]
+            if expected_shares is None:
+                assert editor["shares_defaults"] is True
+                assert editor["rows"] == defaults["rows"]
+                assert editor["audit"][0]["new"] == "defaults"
+                table = routing_settings.live_table(conn, config)
+                assert (table.build, table.review, table.build_off, table.review_off) == (
+                    role_router.defaults_table(config).build, role_router.defaults_table(config).review,
+                    frozenset(), frozenset(),
+                )
+            else:
+                assert "shares_defaults" not in editor
+                assert routing_settings.live_table(conn, config) == routing_settings.parse_override(
+                    expected, config,
+                ).table(version=version)
+        _publish_routing_version(actions_site, routing_host)
+    status, answer = routing(settings_client, op="reset", expect=4)
+    assert status == 202
+    (entry,) = settings_apply.run_pass(routing_host, settings_apply.LocalSpool(spool), spool.owner())
+    assert (entry.id, entry.result) == (answer["id"], "applied")
+    with contextlib.closing(sqlite3.connect(routing_host.db)) as conn:
+        editor = routing_settings.editor(conn, routing_path, now=NOW)
+        assert editor["version"] is None and "shares_defaults" not in editor
+        assert editor["rows"] == defaults["rows"] and editor["pools"] == {}
 
 
 @pytest.mark.parametrize("siblings,reason", [
@@ -5454,3 +5509,774 @@ def test_universal_accounts_callback_secret_zero_ssh_ops_and_bootstrap(
         },
     )
     assert st_add == 202 and body_add["id"]
+
+
+@pytest.fixture
+def replay_root(tmp_path: Path) -> Path:
+    root = tmp_path / "replays"
+    root.mkdir()
+    return root
+
+
+def _replay_config(site: Path, db: Path, root: Path):
+    return server_module.load_config(
+        _direct_env(site, db, DASHBOARD_REPLAY_ROOT=str(root)), process_user="x"
+    )[3]
+
+
+def _replay_db(db: Path, rows: list[tuple]) -> None:
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, replay_dir, finished_at)")
+        connection.executemany("INSERT INTO job_telemetry VALUES (?, ?, ?)", rows)
+
+
+def test_replay_config_and_startup(tmp_path, monkeypatch, replay_root):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    assert server_module.check_direct(_env(site, DASHBOARD_REPLAY_ROOT="invalid")) is None
+    disabled = server_module.check_direct(_direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=""))
+    assert disabled == server_module.DirectConfig(where.db, ROOT, 3)
+    assert disabled.replay_root is None
+    with server_module.make_server("127.0.0.1", 0, site, direct=disabled) as server:
+        assert server._replay_source is None
+    config = _replay_config(site, where.db, replay_root)
+    assert config.replay_root == replay_root
+    result = _check(_direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=str(replay_root),
+                                ORCH_STATE_DIR=str(where.root)))
+    assert result.returncode == 0, result.stderr
+    assert str(replay_root) not in result.stdout + result.stderr
+    with server_module.make_server("127.0.0.1", 0, site, direct=config) as server:
+        assert server._replay_source is not None
+
+
+@pytest.mark.parametrize("kind", ["relative", "missing", "file", "root", "home", "home-parent",
+                                  "symlink", "symlink-parent", "evidence", "evidence-child",
+                                  "evidence-parent", "dot", "empty-component", "trailing", "denied"])
+def test_replay_config_refuses_unsafe_roots(tmp_path, site, replay_root, monkeypatch, kind):
+    db = tmp_path / "db"
+    db.touch()
+    link = tmp_path / "link"
+    link.symlink_to(replay_root, target_is_directory=True)
+    child = replay_root / "child"
+    child.mkdir()
+    evidence_child = site / "child"
+    evidence_child.mkdir()
+    roots = {
+        "relative": "relative", "missing": tmp_path / "missing", "file": db,
+        "root": "/", "home": child, "home-parent": replay_root, "symlink": link,
+        "symlink-parent": link / "child", "evidence": site, "evidence-child": evidence_child,
+        "evidence-parent": tmp_path, "dot": f"{replay_root}/./child",
+        "empty-component": f"{replay_root}//child", "trailing": f"{replay_root}/",
+        "denied": replay_root,
+    }
+    if kind == "denied":
+        real_open = os.open
+
+        def denied(path, *args, **kwargs):
+            if path == replay_root.name:
+                raise PermissionError("scratch path must not be disclosed")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", denied)
+    env = _direct_env(site, db, DASHBOARD_REPLAY_ROOT=str(roots[kind]), HOME=str(child))
+    if kind not in ("home", "home-parent"):
+        env["HOME"] = "/nonexistent-home"
+    with pytest.raises(server_module.ConfigError, match="DASHBOARD_REPLAY_ROOT") as error:
+        server_module.load_config(env, process_user="x")
+    assert str(tmp_path) not in str(error.value)
+    if kind != "denied":
+        result = _check(env)
+        assert result.returncode == 1
+        assert "DASHBOARD_REPLAY_ROOT" in result.stderr and str(tmp_path) not in result.stderr
+
+
+def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    directory = replay_root / "job"
+    directory.mkdir()
+    (directory / "stream.jsonl").write_bytes(b"original")
+    add_telemetry(where.db, "job", replay_dir=str(directory))
+    config = _replay_config(site, where.db, replay_root)
+    server = server_module.make_server("127.0.0.1", 0, site, direct=config)
+    source = server._replay_source
+    fd = source.root_fd
+    try:
+        replay_root.rename(tmp_path / "old")
+        directory.mkdir(parents=True)
+        (directory / "stream.jsonl").write_bytes(b"replacement")
+        with source.open("job") as replay:
+            assert [handle.read() for handle in replay.handles] == [b"original"]
+    finally:
+        server.server_close()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    server.server_close()
+
+    attempts = []
+
+    def fail_bind(server):
+        attempts.append(server._replay_source.root_fd)
+        raise OSError("bind failed")
+
+    monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
+    with pytest.raises(OSError, match="bind failed"):
+        server_module.make_server("127.0.0.1", 0, site, direct=config)
+    failed_fd, = attempts
+    with pytest.raises(OSError):
+        os.fstat(failed_fd)
+
+
+def test_replay_open_uses_direct_source(tmp_path, replay_root, monkeypatch):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    directory = replay_root / "job"
+    directory.mkdir()
+    (directory / "stream.jsonl").write_bytes(b"normalized")
+
+    def replay_metadata(source, job_id):
+        return (str(directory), 123.5) if job_id == "job" else None
+
+    monkeypatch.setattr(server_module.DirectSource, "replay_metadata", replay_metadata, raising=False)
+    monkeypatch.setattr(server_module.DirectSource, "warm", lambda source: None)
+    config = _replay_config(site, where.db, replay_root)
+    with server_module.make_server("127.0.0.1", 0, site, direct=config) as server:
+        with server._replay_source.open("job") as replay:
+            assert replay is not None
+            assert replay.finished_at == 123.5
+            assert [handle.read() for handle in replay.handles] == [b"normalized"]
+
+
+def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch):
+    from tests.test_dashboard_direct import READ_PRAGMAS, WRITES
+
+    db = tmp_path / "db"
+    rows = []
+    for job, finished in (("job-prefix-a", None), ("job-prefix-b", 123.5)):
+        directory = replay_root / job
+        directory.mkdir()
+        (directory / "stream.jsonl").write_text(job)
+        rows.append((job, str(directory), finished))
+    _replay_db(db, rows)
+    before = db.read_bytes()
+    real_connect = sqlite3.connect
+    connections = []
+    writes = []
+
+    def watched(target, *args, **kwargs):
+        assert "mode=ro" in target and kwargs["uri"]
+        connection = real_connect(target, *args, **kwargs)
+        connections.append(connection)
+
+        def authorizer(action, arg1, arg2, database, trigger):
+            if action in WRITES or (
+                action == sqlite3.SQLITE_PRAGMA and arg2 is not None and arg1 not in READ_PRAGMAS
+            ):
+                writes.append(action)
+            if action == sqlite3.SQLITE_READ and arg1 == "job_telemetry":
+                assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorizer)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", watched)
+    direct = server_module.DirectSource(server_module.DirectConfig(db, ROOT, 3))
+    source = server_module._ReplaySource(direct, replay_root)
+    try:
+        for job, _, finished in rows:
+            with source.open(job) as replay:
+                assert replay.finished_at == finished
+                assert [handle.read() for handle in replay.handles] == [job.encode()]
+                handles = replay.handles
+                assert all(not handle.writable() for handle in handles)
+            assert all(handle.closed for handle in handles)
+        with source.open("job-prefix") as replay:
+            assert replay is None
+        for invalid in ("", "a" * 65, "with space", "job/child"):
+            with source.open(invalid) as replay:
+                assert replay is None
+        with pytest.raises(RuntimeError), source.open("job-prefix-a") as replay:
+            handles = replay.handles
+            raise RuntimeError("consumer failed")
+        assert all(handle.closed for handle in handles)
+    finally:
+        source.close()
+        direct.close()
+    assert len(connections) == 4
+    assert not writes
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["missing-db", "bad-db", "missing-table", "legacy", "unknown",
+                                  "bad-id", "null-dir", "empty-dir", "non-text", "bad-time", "infinite"])
+def test_replay_unavailable_rows(tmp_path, replay_root, capsys, kind):
+    db = tmp_path / "db"
+    directory = replay_root / "job"
+    directory.mkdir()
+    (directory / "stream.jsonl").write_bytes(b"normalized")
+    job = "job"
+    if kind == "bad-db":
+        db.write_bytes(b"invalid")
+    elif kind in ("missing-table", "legacy"):
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            if kind == "legacy":
+                connection.execute("CREATE TABLE job_telemetry(job_id TEXT)")
+    elif kind != "missing-db":
+        stored_id = "other" if kind == "unknown" else "invalid id" if kind == "bad-id" else job
+        if kind == "bad-id":
+            job = stored_id
+        stored_dir = {"null-dir": None, "empty-dir": "", "non-text": 1}.get(kind, str(directory))
+        terminal = {"bad-time": "invalid", "infinite": float("inf")}.get(kind)
+        _replay_db(db, [(stored_id, stored_dir, terminal)])
+    direct = server_module.DirectSource(server_module.DirectConfig(db, ROOT, 3))
+    source = server_module._ReplaySource(direct, replay_root)
+    try:
+        with source.open(job) as replay:
+            assert replay is None
+    finally:
+        source.close()
+        direct.close()
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    if kind == "missing-db":
+        assert not db.exists()
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("both", [b"old", b"current"]), ("current", [b"current"]), ("rotated", [b"old"]),
+    ("raw-only", []), ("outside", []), ("root", []), ("relative", []),
+    ("dot", []), ("parent", []), ("empty-component", []), ("symlink-dir", []),
+    ("symlink-leaf", []), ("hardlink", []), ("directory", []), ("fifo", []),
+    ("unsafe-current", [b"old"]), ("unsafe-rotated", [b"current"]),
+])
+def test_replay_confined_generations(tmp_path, replay_root, kind, expected):
+    db = tmp_path / "db"
+    directory = replay_root / "job"
+    directory.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "stream.jsonl"
+    target.write_bytes(b"not a replay")
+    for name in ("events.jsonl", "events.jsonl.1"):
+        (directory / name).write_bytes(b"raw")
+    current = directory / "stream.jsonl"
+    stored = str(directory)
+    if kind in ("both", "current", "unsafe-rotated"):
+        current.write_bytes(b"current")
+    if kind in ("both", "rotated", "unsafe-current"):
+        (directory / "stream.jsonl.1").write_bytes(b"old")
+    if kind in ("outside", "root", "relative", "dot", "parent", "empty-component"):
+        current.write_bytes(b"current")
+        (replay_root / "stream.jsonl").write_bytes(b"not a job directory")
+        stored = {"outside": str(outside), "root": str(replay_root), "relative": "job",
+                  "dot": f"{replay_root}/./job", "parent": f"{directory}/../job",
+                  "empty-component": f"{replay_root}//job"}[kind]
+    elif kind == "symlink-dir":
+        link = replay_root / "link"
+        link.symlink_to(outside, target_is_directory=True)
+        stored = str(link)
+    elif kind in ("symlink-leaf", "unsafe-current"):
+        current.symlink_to(target)
+    elif kind == "unsafe-rotated":
+        (directory / "stream.jsonl.1").symlink_to(target)
+    elif kind == "hardlink":
+        current.hardlink_to(target)
+    elif kind == "directory":
+        current.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(current)
+    _replay_db(db, [("job", stored, None)])
+    direct = server_module.DirectSource(server_module.DirectConfig(db, ROOT, 3))
+    source = server_module._ReplaySource(direct, replay_root)
+    try:
+        with source.open("job") as replay:
+            assert (None if replay is None else [handle.read() for handle in replay.handles]) == (
+                expected or None)
+    finally:
+        source.close()
+        direct.close()
+
+
+def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    where, site = _direct_state(tmp_path, monkeypatch)
+    directory = replay_root / "job"
+    directory.mkdir()
+    for name in ("events.jsonl", "stream.jsonl", "stream.jsonl.1"):
+        (directory / name).write_bytes(b"private-replay")
+    job = "r-codex-review"
+    add_telemetry(where.db, job, replay_dir=str(directory))
+    with _serving(site, _direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=str(replay_root))) as port:
+        for path in ("/status.json", "/tickets.json", "/job.html"):
+            status, _, body = _direct_fetch(port, path)
+            assert status == 200
+            assert str(directory).encode() not in body and b"private-replay" not in body
+        for path in (f"/api/jobs/{job}/stream", "/events.jsonl", "/stream.jsonl", "/stream.jsonl.1"):
+            for method in ("GET", "HEAD"):
+                assert _direct_fetch(port, path, method)[0] == 404
+
+
+STREAM_JOB = "job-stream-1"
+STREAM_RECORDS = [{"seq": n, "ts": NOW + n, "kind": "message", "text": f"record {n}"}
+                  for n in range(1, 6)]
+RAW_CANARY = b"raw-events-canary-Qx7"
+NOT_FOUND = b'{"error": "not-found"}'
+
+
+def _jsonl(*records: object) -> bytes:
+    return b"".join(json.dumps(record).encode() + b"\n" for record in records)
+
+
+@pytest.fixture
+def job_stream(tmp_path, monkeypatch, replay_root, actions_site, serve_actions, fake_github):
+    from tests.test_dashboard_direct import state
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    where = state(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))
+    directory = replay_root / STREAM_JOB
+    directory.mkdir()
+    (directory / "stream.jsonl.1").write_bytes(_jsonl(*STREAM_RECORDS[:3]))
+    (directory / "stream.jsonl").write_bytes(_jsonl(*STREAM_RECORDS[3:]))
+    (directory / "events.jsonl").write_bytes(RAW_CANARY + b"\n")
+    add_telemetry(where.db, STREAM_JOB, replay_dir=str(directory), finished_at=NOW)
+
+    def start(replay: bool = True, sign_in: bool = True, **kwargs) -> Client:
+        extra = {"DASHBOARD_REPLAY_ROOT": str(replay_root)} if replay else {}
+        direct = server_module.load_config(
+            _direct_env(actions_site, where.db, **extra), process_user="x")[3]
+        client = serve_actions(direct=direct, **kwargs)
+        if sign_in:
+            assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        return client
+
+    return SimpleNamespace(start=start, db=where.db, dir=directory, root=replay_root,
+                           add=lambda job, **values: add_telemetry(where.db, job, **values))
+
+
+@pytest.fixture
+def replay_reads(monkeypatch) -> list[str]:
+    reads: list[str] = []
+    real_open = server_module._ReplaySource.open
+    real_metadata = server_module.DirectSource.replay_metadata
+
+    def opening(source, job_id):
+        reads.append(f"open {job_id}")
+        return real_open(source, job_id)
+
+    def metadata(source, job_id):
+        reads.append(f"metadata {job_id}")
+        return real_metadata(source, job_id)
+
+    monkeypatch.setattr(server_module._ReplaySource, "open", opening)
+    monkeypatch.setattr(server_module.DirectSource, "replay_metadata", metadata)
+    return reads
+
+
+def _get_stream(client: Client, job: str = STREAM_JOB, method: str = "GET", **headers: str):
+    status, body = client.raw(method, f"/api/jobs/{job}/stream", headers=headers)
+    return status, dict(client.seen[-1][1]), body
+
+
+def _frames(body: bytes) -> list[dict[str, str]]:
+    assert body.endswith(b"\n\n")
+    return [dict(line.split(": ", 1) for line in block.split("\n"))
+            for block in body.decode().split("\n\n")[:-1]]
+
+
+def _ids(body: bytes) -> list[int]:
+    frames = _frames(body)
+    assert frames[-1] == {"event": "end", "data": "{}"}
+    assert all("event" not in frame for frame in frames[:-1])
+    return [int(frame["id"]) for frame in frames[:-1]]
+
+
+def test_job_stream_gates_before_replay_io(job_stream, replay_reads) -> None:
+    anonymous = job_stream.start(sign_in=False)
+    assert _get_stream(anonymous)[::2] == (401, b'{"error": "no-session"}')
+    unlisted = job_stream.start(sign_in=False, clients=("100.64.0.9",))
+    assert _get_stream(unlisted)[::2] == (403, b'{"error": "forbidden-client"}')
+    assert unlisted.raw("GET", "/api/session") == (404, NOT_FOUND)
+    _forge(anonymous, "someone-else")
+    assert _get_stream(anonymous)[::2] == (403, b'{"error": "not-approver"}')
+    assert replay_reads == []
+
+    approver = job_stream.start()
+    assert _get_stream(approver)[0] == 200
+    assert replay_reads == [f"open {STREAM_JOB}", f"metadata {STREAM_JOB}"]
+
+
+def test_job_stream_off_modes_404(job_stream) -> None:
+    client = job_stream.start(replay=False)
+    assert _get_stream(client)[::2] == (404, NOT_FOUND)
+
+
+def test_job_stream_headers(job_stream, session_store: Path, advance_clock) -> None:
+    client = job_stream.start(session_store=session_store)
+    raw_cookie = client.cookies["factory_session"]
+    advance_clock(2 * 86400)
+    seen = len(client.seen)
+    status, headers, _ = _get_stream(client)
+    assert status == 200
+    assert headers["Content-Type"] == "text/event-stream; charset=utf-8"
+    assert headers["X-Accel-Buffering"] == "no"
+    for key, value in server_module.SECURITY_HEADERS.items():
+        assert headers[key] == value
+    assert "Content-Length" not in headers
+    (renewed,) = _session_set_cookies(client, seen)
+    assert renewed.startswith(f"factory_session={raw_cookie};")
+
+
+@pytest.mark.parametrize("case", ["slash", "encoded-slash", "too-long", "encoded-dots", "dots",
+                                  "unknown", "null-dir", "outside", "missing-files", "running"])
+def test_job_stream_generic_404(job_stream, tmp_path: Path, case: str) -> None:
+    job = {"slash": "a/b", "encoded-slash": "a%2Fb", "too-long": "a" * 65,
+           "encoded-dots": "%2e%2e", "dots": "..", "unknown": "never-ran"}.get(case, "job-x")
+    outside = tmp_path / "outside" / "job-x"
+    outside.mkdir(parents=True)
+    (outside / "stream.jsonl").write_bytes(_jsonl(STREAM_RECORDS[0]))
+    inside = job_stream.root / "job-x"
+    inside.mkdir()
+    if case != "missing-files":
+        (inside / "stream.jsonl").write_bytes(_jsonl(STREAM_RECORDS[0]))
+    replay_dir = {"null-dir": None, "outside": str(outside)}.get(case, str(inside))
+    job_stream.add("job-x", replay_dir=replay_dir,
+                   finished_at=None if case == "running" else NOW)
+    client = job_stream.start()
+    status, _, body = _get_stream(client, job)
+    assert (status, body) == (404, NOT_FOUND)
+
+
+def test_job_stream_head_does_not_stream(job_stream, replay_reads) -> None:
+    client = job_stream.start()
+    assert _get_stream(client, method="HEAD")[::2] == (404, b"")
+    assert replay_reads == []
+
+
+def test_job_stream_never_exposes_raw(job_stream) -> None:
+    status, _, body = _get_stream(job_stream.start())
+    assert status == 200 and _ids(body) == [1, 2, 3, 4, 5]
+    assert RAW_CANARY not in body
+    assert str(job_stream.dir).encode() not in body and str(job_stream.root).encode() not in body
+
+
+def test_job_stream_replays_finished_in_order(job_stream) -> None:
+    (job_stream.dir / "stream.jsonl").write_bytes(
+        _jsonl(*STREAM_RECORDS[3:]) + b"not json\n" + _jsonl(STREAM_RECORDS[3], {"seq": True},
+                                                             {"seq": 2, "late": 1})
+        + b'{"seq": 6, "kind": "partial"')
+    status, _, body = _get_stream(job_stream.start())
+    assert status == 200
+    frames = _frames(body)
+    assert _ids(body) == [1, 2, 3, 4, 5]
+    assert [json.loads(frame["data"]) for frame in frames[:-1]] == STREAM_RECORDS
+
+
+@pytest.mark.parametrize("last,expected", [("3", [4, 5]), ("5", []), ("garbage", [1, 2, 3, 4, 5]),
+                                           ("-1", [1, 2, 3, 4, 5]), ("03", [1, 2, 3, 4, 5])])
+def test_job_stream_resumes_from_last_event_id(job_stream, last: str, expected: list[int]) -> None:
+    client = job_stream.start()
+    status, _, body = _get_stream(client, **{"Last-Event-ID": last})
+    assert status == 200 and _ids(body) == expected
+
+
+def test_job_stream_frames_skip_oversize_and_nan(monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "REPLAY_LINE_LIMIT", 32)
+    oversize = b'{"seq": 1, "pad": "' + b"x" * 80 + b'"}\n'
+    exact = b'{"seq": 2, "pad": "' + b"y" * 11 + b'"}\n'
+    assert len(exact) == 33
+    current = io.BytesIO(oversize + exact + b'{"seq": 3, "v": NaN}\n' + b'{"seq": 4}\n'
+                         + b'{"seq": 5}')
+    rotated = io.BytesIO(b"\xff\xfe\n" + b"[1]\n" + b'{"seq": "1"}\n')
+    frames = list(server_module.replay_frames((rotated, current), 1))
+    assert frames == [
+        b'id: 2\ndata: {"seq":2,"pad":"' + b"y" * 11 + b'"}\n\n',
+        b'id: 4\ndata: {"seq":4}\n\n',
+    ]
+
+
+QA_SHOT = f"{QA_PAGE}/lane-1/login/shot.png"
+QA_LOG = f"{QA_PAGE}/lane-1/app.log"
+QA_STATUS_TEXT = {"null": "No evidence captured for this run.", "pruned": "Evidence pruned for this run."}
+QA_MARK = "outside-marker-3098"
+
+
+def _qa_get(port: int, path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.putrequest(method, path, skip_accept_encoding=True)
+        connection.endheaders()
+        response = connection.getresponse()
+        return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+    finally:
+        connection.close()
+
+
+def _qa_row(db: Path, evidence_dir: str | None, pruned_at: float | None = None) -> None:
+    from tests.test_qa_evidence_recycle import _run
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        _run(connection, QA_RUN, None)
+        connection.execute(
+            "UPDATE qa_runs SET evidence_dir = ?, bucket_deleted_at = ? WHERE run_id = ?",
+            (evidence_dir, pruned_at, QA_RUN),
+        )
+        connection.commit()
+
+
+def _has_qa_headers(headers: dict[str, str]) -> bool:
+    return all(headers.get(key.lower()) == value for key, value in server_module.QA_HEADERS.items())
+
+
+@pytest.fixture
+def qa_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    from lib import qa_evidence
+
+    calls = {"serve_qa": 0, "open_under": 0}
+    real_serve, real_open = qa_evidence.serve_qa, server_module.open_under
+
+    def serve(*args, **kwargs):
+        calls["serve_qa"] += 1
+        return real_serve(*args, **kwargs)
+
+    def open_under(*args, **kwargs):
+        calls["open_under"] += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(qa_evidence, "serve_qa", serve)
+    monkeypatch.setattr(server_module, "open_under", open_under)
+    return calls
+
+
+@pytest.fixture
+def direct_qa(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    private = tmp_path / "private.txt"
+    private.write_text(PRIVATE, encoding="utf-8")
+    root = (tmp_path / "evidence").resolve()
+    root.mkdir()
+    run = collect_run(root)
+    env = _direct_env(site, where.db, DASHBOARD_QA_EVIDENCE_DIR=str(root))
+    return SimpleNamespace(where=where, site=site, root=root, run=run, env=env, private=private)
+
+
+def test_direct_qa_evidence_page_and_lane_files(direct_qa: SimpleNamespace, qa_calls: dict[str, int]) -> None:
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        def fetch(path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
+            before = qa_calls["serve_qa"]
+            answer = _qa_get(port, path, method)
+            assert qa_calls["serve_qa"] == before + 1, (method, path)
+            return answer
+
+        status, headers, body = fetch(QA_PAGE)
+        assert (status, headers["content-type"]) == (200, "text/html; charset=utf-8")
+        assert _has_qa_headers(headers) and "content-disposition" not in headers
+        page = Page(body.decode())
+        for scenarios in LANES.values():
+            for scenario, outcome in scenarios.items():
+                assert scenario in page.text and outcome in page.text
+        head = fetch(QA_PAGE, "HEAD")
+        assert (head[0], _without_date(head[1]), head[2]) == (200, _without_date(headers), b"")
+
+        served = {"img": ("image/png", PNG), "video": ("video/webm", WEBM)}
+        assert {tag for tag, _ in page.links} >= set(served)
+        for tag, link in page.links:
+            path = urlsplit(urljoin(QA_PAGE, link)).path
+            status, headers, body = fetch(path)
+            assert status == 200, path
+            if tag in served:
+                assert (headers["content-type"], body) == served[tag], path
+                assert "media-src 'self'" in headers["content-security-policy"]
+            head = fetch(path, "HEAD")
+            assert (head[0], _without_date(head[1]), head[2]) == (200, _without_date(headers), b""), path
+
+        for name in ("app.log", "login/dom.html"):
+            status, headers, _ = fetch(f"{QA_PAGE}/lane-1/{name}")
+            assert (status, headers["content-type"]) == (200, "text/plain; charset=utf-8"), name
+            assert headers["content-disposition"] == "attachment"
+            head = fetch(f"{QA_PAGE}/lane-1/{name}", "HEAD")
+            assert (head[0], _without_date(head[1]), head[2]) == (200, _without_date(headers), b"")
+    assert not list(direct_qa.root.rglob("index.html"))
+    assert list(direct_qa.site.iterdir()) == []
+
+
+def _direct_plant(relative: str, make: Callable[[Path, Path], object]) -> Callable[[Path, Path], None]:
+    def plant(run: Path, private: Path) -> None:
+        target = run / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target.unlink()
+        make(target, private)
+    return plant
+
+
+@pytest.mark.parametrize("path,plant", [
+    pytest.param(f"{QA_PAGE}/lane-1/login/leak.png",
+                 _direct_plant("lane-1/login/leak.png", lambda t, private: t.symlink_to(private)),
+                 id="file-symlink"),
+    pytest.param(f"{QA_PAGE}/lane-1/outside/private.txt",
+                 _direct_plant("lane-1/outside",
+                               lambda t, private: t.symlink_to(private.parent, target_is_directory=True)),
+                 id="directory-symlink"),
+    pytest.param(f"{QA_PAGE}/lane-1/login/hard.png",
+                 _direct_plant("lane-1/login/hard.png", lambda t, private: os.link(private, t)),
+                 id="hard-link"),
+    pytest.param(QA_SHOT, _direct_plant("lane-1/login/shot.png", lambda t, _private: os.mkfifo(t)), id="fifo"),
+    pytest.param(f"{QA_PAGE}/lane-1/../../../../../../private.txt", None, id="dot-dot"),
+    pytest.param(f"{QA_PAGE}/lane-1/%2e%2e/%2e%2e/%2e%2e/%2e%2e/%2e%2e/%2e%2e/private.txt", None,
+                 id="encoded-dot-dot"),
+    pytest.param(f"{QA_PAGE}/lane-1/login%2fshot.png", None, id="encoded-slash"),
+    pytest.param(f"{QA_PAGE}/lane-1/login%5cshot.png", None, id="encoded-backslash"),
+    pytest.param(f"{QA_PAGE}/lane-1/login/shot.png%00", None, id="encoded-nul"),
+])
+def test_direct_qa_evidence_refuses_unsafe_files(
+    direct_qa: SimpleNamespace, qa_calls: dict[str, int], path: str, plant
+) -> None:
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+    if plant is not None:
+        plant(direct_qa.run, direct_qa.private)
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        for method in ("GET", "HEAD"):
+            status, _, body = _qa_get(port, path, method)
+            assert status == 404, (method, path)
+            assert PRIVATE.encode() not in body
+    assert qa_calls["serve_qa"] == (2 if plant is not None else 0)
+
+
+def test_direct_qa_evidence_outside_root_is_missing(
+    direct_qa: SimpleNamespace, tmp_path: Path, qa_calls: dict[str, int]
+) -> None:
+    from tests.test_qa_evidence_page import MISSING
+
+    outside = collect_run((tmp_path / "outside").resolve())
+    (outside / "lane-1" / "marker.txt").write_text(QA_MARK, encoding="utf-8")
+    _qa_row(direct_qa.where.db, str(outside))
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        status, _, body = _qa_get(port, QA_PAGE)
+        assert status == 200
+        assert MISSING in Page(body.decode()).text
+        for leak in (QA_MARK, str(outside), str(tmp_path), str(tmp_path.resolve())):
+            assert leak.encode() not in body, leak
+        status, _, body = _qa_get(port, f"{QA_PAGE}/lane-1/marker.txt")
+        assert status == 404 and QA_MARK.encode() not in body
+
+
+def test_direct_qa_evidence_unset_serves_the_pushed_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qa_calls: dict[str, int]
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    run = site / "qa" / QA_RUN
+    run.parent.mkdir()
+    collect_run(tmp_path / "evidence").rename(run)
+    (run / "index.html").write_text(run_page(run, QA_RUN), encoding="utf-8")
+    with _serving(site, _direct_env(site, where.db)) as port:
+        status, _, body = _qa_get(port, QA_PAGE)
+        assert (status, body) == (200, (run / "index.html").read_bytes())
+        assert _qa_get(port, QA_SHOT)[::2] == (200, PNG)
+    assert qa_calls["serve_qa"] == 0
+
+
+def test_qa_evidence_dir_needs_direct_mode(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    with pytest.raises(server_module.ConfigError, match="needs direct mode"):
+        server_module.load_config(_env(site, DASHBOARD_QA_EVIDENCE_DIR=str(evidence)), process_user="x")
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"")
+    for bad in ("evidence", f"{evidence}/", f"{evidence}/../evidence", f"{tmp_path}//evidence"):
+        with pytest.raises(server_module.ConfigError, match="DASHBOARD_QA_EVIDENCE_DIR"):
+            server_module.load_config(_direct_env(site, db, DASHBOARD_QA_EVIDENCE_DIR=bad), process_user="x")
+    *_, direct, _ = server_module.load_config(
+        _direct_env(site, db, DASHBOARD_QA_EVIDENCE_DIR=str(evidence)), process_user="x")
+    assert direct.qa_evidence == evidence
+
+
+def test_direct_qa_evidence_check_refuses_a_bad_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    base = tmp_path.resolve()
+    real = base / "real"
+    real.mkdir()
+    (base / "linked").symlink_to(real, target_is_directory=True)
+    (real / "inner").mkdir()
+    (base / "file").write_text("x", encoding="utf-8")
+    for bad in (base / "missing", base / "linked", base / "linked" / "inner", base / "file"):
+        failed = _check(_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root),
+                                    DASHBOARD_QA_EVIDENCE_DIR=str(bad)))
+        assert failed.returncode == 1, bad
+        assert failed.stdout == ""
+        assert failed.stderr.count("\n") == 1 and "DASHBOARD_QA_EVIDENCE_DIR" in failed.stderr, failed.stderr
+        assert str(bad) in failed.stderr
+    ok = _check(_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root), DASHBOARD_QA_EVIDENCE_DIR=str(real)))
+    assert ok.returncode == 0, ok.stderr
+    assert f" and QA evidence from {real}" in ok.stdout
+
+
+def test_direct_qa_evidence_unavailable_is_503(direct_qa: SimpleNamespace, tmp_path: Path) -> None:
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database")
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+
+    def assert_unavailable(port: int) -> None:
+        for path in (QA_PAGE, QA_SHOT):
+            status, headers, body = _qa_get(port, path)
+            assert (status, headers["content-type"]) == (503, "application/json"), path
+            assert json.loads(body) == {"error": "snapshot-unavailable"}
+            assert _qa_get(port, path, "HEAD")[::2] == (503, b"")
+
+    with _serving(direct_qa.site, {**direct_qa.env, "DASHBOARD_DB_PATH": str(broken)}) as port:
+        assert_unavailable(port)
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        assert _qa_get(port, QA_PAGE)[0] == 200
+        shutil.rmtree(direct_qa.root)
+        assert_unavailable(port)
+
+
+def test_direct_qa_evidence_needs_a_session_first(direct_qa: SimpleNamespace, qa_calls: dict[str, int]) -> None:
+    _qa_row(direct_qa.where.db, str(direct_qa.run))
+    *_, direct, _ = server_module.load_config(direct_qa.env, process_user="factory-dash")
+    actions = server_module.ActionsConfig(
+        client_id="Ov23liTESTCLIENT", approver="maxharris1",
+        clients=frozenset({server_module.ipaddress.IPv4Address("127.0.0.1")}),
+        api_base="http://127.0.0.1:9", web_base="http://127.0.0.1:9", require_auth_reads=True,
+    )
+    server = server_module.make_server("127.0.0.1", 0, direct_qa.site, actions, direct)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path in (QA_PAGE, QA_SHOT, QA_LOG):
+            status, headers, body = _qa_get(server.server_address[1], path)
+            assert (status, headers["content-type"]) == (401, "application/json"), path
+            assert json.loads(body) == {"error": "no-session"}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert qa_calls == {"serve_qa": 0, "open_under": 0}
+
+
+@pytest.mark.parametrize("case", ["null", "pruned", "unknown"])
+def test_direct_qa_evidence_run_status(direct_qa: SimpleNamespace, qa_calls: dict[str, int], case: str) -> None:
+    if case == "null":
+        _qa_row(direct_qa.where.db, None)
+    elif case == "pruned":
+        _qa_row(direct_qa.where.db, str(direct_qa.run), NOW)
+    with _serving(direct_qa.site, direct_qa.env) as port:
+        for path in (QA_PAGE, QA_SHOT, QA_LOG):
+            status, headers, body = _qa_get(port, path)
+            if case == "unknown":
+                assert (status, body) == (404, b"not found\n"), path
+            else:
+                assert (status, headers["content-type"]) == (200, "text/html; charset=utf-8"), path
+                assert _has_qa_headers(headers) and "content-disposition" not in headers, path
+                assert QA_STATUS_TEXT[case] in Page(body.decode()).text, path
+                assert PNG not in body
+            head = _qa_get(port, path, "HEAD")
+            assert (head[0], _without_date(head[1]), head[2]) == (status, _without_date(headers), b""), path
+    assert qa_calls["serve_qa"] == 6
