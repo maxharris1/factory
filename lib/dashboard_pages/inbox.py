@@ -3,6 +3,8 @@
 `KINDS` maps each `Why` a ticket can wait on Max for to a heading and a tone;
 `waiting-external` waits on someone else and has no kind. `js/inbox.js` is
 the list's twin and reads the same table as `__INBOX_KINDS__`.
+Inside a kind, rows that hold up other work come first, then urgent ones,
+then the longest wait.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import json
 from typing import NamedTuple
 
 from lib.account_requests import BROKER_OPS
+from lib.dashboard_pages.backlog import _blocker_key, _row_keys
 from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_pages.machine import QUEUED
 from lib.dashboard_static import read_asset
@@ -178,11 +181,17 @@ def yours_waiting(snapshot: dict) -> int:
 def groups(snapshot: dict) -> list[tuple[Kind, list[dict]]]:
     rows = [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
 
-    def longest_first(row: dict) -> tuple[bool, float, str]:
-        age = row.get("state_age_seconds")
-        return age is None, -(age or 0), row_key(row)
+    flags = snapshot.get("driver_inbox")
+    hot = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
+           for entry in item.get("blocked_by") or ()}
+    hot.update(key for flag in (flags if isinstance(flags, list) else ())
+               if flag.get("reason") == "critical-path-blocker" for key in _row_keys(flag))
 
-    found = [(kind, sorted((row for row in rows if _kind(row) is kind), key=longest_first)) for kind in KINDS]
+    def rank(row: dict) -> tuple[bool, bool, bool, float, str]:
+        age = row.get("state_age_seconds")
+        return not _row_keys(row) & hot, not row.get("urgent"), age is None, -(age or 0), row_key(row)
+
+    found = [(kind, sorted((row for row in rows if _kind(row) is kind), key=rank)) for kind in KINDS]
     return [(kind, kind_rows) for kind, kind_rows in found if kind_rows]
 
 

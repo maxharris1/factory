@@ -140,6 +140,42 @@ def test_groups_keep_the_kinds_order_and_list_the_longest_wait_first(seeded: dic
     ]
 
 
+def _hold(issue: str, ref: str, kind: str = "ticket") -> dict:
+    return {"repo": "acme/app", "issue": issue, "state": "waiting-blocked",
+            "blocked_by": [{"kind": kind, "ref": ref, "path": "lib/x.py" if kind == "file" else None, "note": None}]}
+
+
+RANKED = {"A question for you": ["acme/app#4", "acme/app#5", "acme/app#78", "acme/app#2", "acme/app#3",
+                                 "acme/app#1", "acme/app#8", "acme/app#9"],
+          "Stopped, needs a call": ["acme/app#10", "acme/app#11"]}
+
+
+def _ranked(seeded: dict) -> dict:
+    template = seeded["tickets"][0]
+    snapshot = _with_flags(_with_rows(seeded, [
+        _row(template, "1", "question", age=900),
+        dict(_row(template, "2", "question", age=10), urgent=True),
+        dict(_row(template, "3", "question"), urgent=True),
+        dict(_row(template, "4", "question", age=5), urgent=True),
+        _row(template, "5", "question", age=7),
+        _row(template, "78", "question", age=3, pr="78", source="#77"),
+        _row(template, "8", "question", age=20),
+        _row(template, "9", "question"),
+        _row(template, "11", "stuck", age=500),
+        _row(template, "10", "stuck", age=1),
+    ]), [_flag("77", "critical-path-blocker", "gates others"), _flag("8", "ci-silent", "not a blocker")])
+    snapshot["feeder"] = _feeder([_hold("50", "acme/app#4"), _hold("51", "acme/app#5", "file"),
+                                  _hold("52", "acme/app#10")])
+    return snapshot
+
+
+def test_groups_order_critical_path_then_urgent_then_longest_wait(seeded: dict) -> None:
+    snapshot = _ranked(seeded)
+    assert [(kind.heading, [inbox.row_key(row) for row in rows]) for kind, rows in inbox.groups(snapshot)] == list(
+        RANKED.items())
+    assert [(label, keys) for label, _, keys in _groups(render_pages(snapshot)["inbox.html"])] == list(RANKED.items())
+
+
 def test_a_row_reads_its_tone_id_pr_age_and_title(hostile: dict) -> None:
     rows = re.findall(r'<li class="in-row" data-key="[^"]*" tabindex="0">(.*?)</li>',_list(render_pages(hostile)["inbox.html"]))
     shown = "script&gt;#"
