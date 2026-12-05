@@ -163,7 +163,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, Mapping, NamedTuple, Sequence, assert_never
@@ -1752,7 +1752,8 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
     if not {"created_at", "id"} <= jobs:
         return ()
     columns = _columns(db, "job_telemetry")
-    join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in columns else ""
+    join = f"LEFT JOIN job_telemetry t ON {owner_job(columns, 't')} = j.id" if "job_id" in columns else ""
+    own = "t.job_id IS NULL OR t.job_id = j.id" if join else "1"
     fields = ", ".join(
         f"t.{name}" if join and name in columns else "NULL"
         for name in ("account", "harness", "cost_usd", "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
@@ -1760,10 +1761,16 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
     placement = "j.placed_account" if "placed_account" in jobs else "NULL"
     clause, bounds = window.sql(epoch.sql("j.created_at"))
     placed = _placed_accounts(db)
-    rows = db.execute(f"SELECT j.id, {placement}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
+    rows = db.execute(f"SELECT j.id, {placement}, {own}, {fields} FROM jobs j {join} WHERE {clause}", bounds)
     totals: dict[str, AccountTotals] = {}
-    for job, assigned, measured, harness, cost, unknown, t_in, cached, t_out in rows:
-        account = measured or assigned or placed.get(job) or "unknown"
+    job_accounts: dict[str, str] = {}
+    for job, assigned, is_own, measured, harness, cost, unknown, t_in, cached, t_out in rows:
+        fallback = assigned or placed.get(job) or "unknown"
+        account = measured or fallback
+        if is_own:
+            job_accounts[job] = account
+        else:
+            job_accounts.setdefault(job, fallback)
         old = totals.get(account, AccountTotals(account))
         t_in, cached, t_out = (0 if unknown else max(0, _count(n)) for n in (t_in, cached, t_out))
         usd = resolve_cost(
@@ -1771,9 +1778,12 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
             tokens_in=t_in, tokens_cached=cached, tokens_out=t_out,
         ).cost_usd
         totals[account] = AccountTotals(
-            account, old.jobs + 1, old.tokens_in + t_in, old.tokens_cached + cached,
+            account, old.jobs, old.tokens_in + t_in, old.tokens_cached + cached,
             old.tokens_out + t_out, old.shadow_usd + (usd or 0.0),
         )
+    for account in job_accounts.values():
+        old = totals.get(account, AccountTotals(account))
+        totals[account] = replace(old, jobs=old.jobs + 1)
     return tuple(totals[name] for name in sorted(totals))
 
 
