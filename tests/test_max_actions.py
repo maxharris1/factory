@@ -403,6 +403,46 @@ def test_max_overruling_a_stop_with_default_wording_records_the_line(tmp_path: P
     assert decisions(flow)[-1]["choice"] == "Overrule the finding."
 
 
+FENCE = "`" * 3
+
+
+def fenced_default(text: str) -> str:
+    return f"{FENCE}markdown\n{server.default_block(text, AT)}{FENCE}"
+
+
+def manual(action: str, rationale: str, **facts: str) -> str:
+    return body(action, **facts).partition("**Max's words**")[0] + rationale
+
+
+def test_a_manual_criterion_change_that_fences_a_default_label_keeps_its_words(tmp_path: Path) -> None:
+    flow = unsat_stop(tmp_path, "7001")
+    fenced = f"{FENCE}markdown\n**Default wording** (Max 2026-11-18 3:04 PM ET)\n{FENCE}"
+    rationale = f"AC-1 must render the attribution exactly as follows.\n\n{fenced}"
+
+    assert flow.post("different", manual("change-criterion", rationale, plan_comment_id="7001"), MAX) == "resumed-review"
+
+    [choice] = [decision["choice"] for decision in decisions(flow)]
+    assert choice.startswith("Change the criterion: ") and choice.endswith(rationale)
+
+
+def test_a_manual_overrule_that_fences_a_default_block_records_the_whole_rationale(tmp_path: Path) -> None:
+    flow = repeat_stop(tmp_path)
+    rationale = f"Keep handling legacy flags. The prior decision was:\n\n{fenced_default('Run one more round.')}"
+
+    assert flow.post("overrule-1", manual("overrule", rationale), MAX) == "overruled-finding"
+
+    assert decisions(flow)[-1]["choice"] == f"Overrule the finding: {rationale}"
+
+
+def test_a_fenced_wording_block_before_the_stop_link_does_not_hide_it() -> None:
+    go = "<!-- orch:v1 kind=answers from=approver role=approver -->\n\n"
+    stop = "**Stop**\nhttps://github.com/owner/repo/pull/42#issuecomment-7\n"
+
+    for label in ("**Max's words**", "**Default wording**"):
+        fenced = f"{FENCE}\n{label} (Max 2026-11-18 3:04 PM ET)\n> Quoted.\n{FENCE}\n"
+        assert dispatch_decisions.chosen_stop(f"{go}**Option**\nChange the criterion\n{fenced}{stop}") == "7"
+
+
 @pytest.mark.parametrize(("state", "paused_action", "parked", "idle_actions"), [
     ("waiting-max", "fix", "waiting-max-repeat",
      ["another-round", "overrule", "split-stop", "close", "hand-off"]),

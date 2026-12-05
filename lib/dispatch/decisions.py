@@ -5,6 +5,7 @@ import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import takewhile
 
 from lib.approver_commands import parse_slash_go
 from lib.dispatch.types import TrackedTicket
@@ -16,6 +17,7 @@ _DEFAULT_WORDS = "**Default wording**"
 _DEFAULT_HEADER = re.compile(re.escape(_DEFAULT_WORDS) + r" \(Max \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} [AP]M ET\)")
 _OPTION = "**Option**"
 _STOP = "**Stop**"
+_SECTIONS = (_STOP, "**Ticket**")
 
 
 @dataclass(frozen=True)
@@ -108,17 +110,26 @@ def unquoted(body: str) -> str:
     return "\n".join(line.removeprefix(">").removeprefix(" ") for line in rest.splitlines()).strip()
 
 
+def _words_start(lines: list[str]) -> int | None:
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        if not line:
+            index += 1
+        elif line in _SECTIONS:
+            index += 2
+        else:
+            return index if _words_label(lines[index]) else None
+    return None
+
+
 def _max_words_block(rest: str) -> str:
     lines = rest.splitlines()
-    for index, line in enumerate(lines):
-        if _words_label(line):
-            quoted: list[str] = []
-            for entry in lines[index + 1 :]:
-                if not entry.startswith(">"):
-                    break
-                quoted.append(entry.removeprefix(">").removeprefix(" "))
-            return "\n".join(quoted).strip()
-    return rest
+    start = _words_start(lines)
+    if start is None:
+        return rest
+    quoted = takewhile(lambda entry: entry.startswith(">"), lines[start + 1 :])
+    return "\n".join(entry.removeprefix(">").removeprefix(" ") for entry in quoted).strip()
 
 
 def explicit_choice(body: str) -> tuple[str, str] | None:
@@ -139,9 +150,9 @@ def chosen_stop(body: str) -> str | None:
         lines = parse_comment(body).body.strip().splitlines()
     except HandoffError:
         return None
-    for index, line in enumerate(lines[2:-1], start=2):
-        if _words_label(line):
-            return None
+    start = _words_start(lines[2:])
+    end = len(lines) - 1 if start is None else 2 + start
+    for index, line in enumerate(lines[2:end], start=2):
         if line.strip() == _STOP:
             return lines[index + 1].strip().rpartition("#issuecomment-")[2] or None
     return None
