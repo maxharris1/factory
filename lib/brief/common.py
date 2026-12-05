@@ -183,6 +183,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "local_gate": _local_gate(detail.get("local_gate"), context) if no_ci_base is not None else None,
         "local_gate_head": gate_head if isinstance(gate_head, str) and _HEAD.fullmatch(gate_head) else None,
         "verify": verify,
+        "verify_skills": _known_verify_skill_paths(detail.get("verify_skills"), verify, context),
         "verify_unavailable": (
             context is not None
             and context.config.verify_unavailable
@@ -216,6 +217,18 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
+
+
+def _known_verify_skill_paths(recorded: object, verify: str | None, context: FactoryContext | None) -> set[str] | None:
+    if not isinstance(recorded, list) and context is None:
+        return None
+    names = [
+        *(recorded if isinstance(recorded, list) else ()),
+        verify,
+        context and context.config.verify,
+        context and context.config.qa and context.config.qa.verify,
+    ]
+    return {f".claude/skills/{name}/SKILL.md" for name in names if isinstance(name, str) and _SKILL.fullmatch(name)}
 
 
 def _stack(stack: object) -> dict | None:
@@ -413,10 +426,7 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         ),
         f"- round cap: {facts['cap']}" if facts["cap"] else "- round cap: unknown",
         *(
-            [
-                f"- reviewer harness: {facts['reviewer']}" if facts["reviewer"] else "- reviewer harness: see factory.md",
-                f"- verify skill: {facts['verify']}" if facts["verify"] else "- verify skill: see factory.md",
-            ]
+            [f"- reviewer harness: {facts['reviewer']}" if facts["reviewer"] else "- reviewer harness: see factory.md"]
             if kind == "review"
             else []
         ),
@@ -431,8 +441,11 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         )
         + "Past it, `orch job run` stops you and the job fails `wall-clock`.",
     ]
-    if facts["skills"]:
-        lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in facts["skills"]))
+    skills, known = facts["skills"], facts["verify_skills"]
+    if kind == "review":
+        skills = [] if known is None else [item for item in skills if item not in known]
+    if skills:
+        lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in skills))
     if remote_device is None:
         lines.append(
             "- working directory: this job's git worktree (`$ORCH_JOB_WORKTREE`); "

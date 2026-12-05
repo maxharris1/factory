@@ -163,7 +163,7 @@ def test_review_brief_states_the_round_and_the_verdict_header() -> None:
         "verdict=<APPROVE|REVISE|BLOCKED> risk=high repeat=<id> unsat=<id> -->"
     ) in text
     assert "A reviewer never merges." in text
-    assert "verify-cleffy" in text
+    assert "verify-cleffy" not in text
 
 
 def test_implement_and_fix_briefs_end_in_a_ready_comment() -> None:
