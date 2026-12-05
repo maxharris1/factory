@@ -31,9 +31,13 @@ def steer_argv(argv: Sequence[str]) -> list[str]:
     rest = cmd[1:]
     if "-p" not in rest and "--print" not in rest:
         return cmd
-    if any(part == "--input-format" or part.startswith("--input-format=") for part in rest):
-        return cmd
-    return [cmd[0], "--input-format", "stream-json", *rest]
+    kept, parts = [], iter(rest)
+    for part in parts:
+        if part == "--input-format":
+            next(parts, None)
+        elif not part.startswith("--input-format="):
+            kept.append(part)
+    return [cmd[0], "--input-format", "stream-json", *kept]
 
 
 @dataclass
@@ -79,19 +83,20 @@ class Tee:
     def __init__(self, stream: IO[bytes], observe: Callable[[dict[str, Any]], object]) -> None:
         self._stream = stream
         self._observe = observe
-        self._mid_line = False
+        self._line: list[bytes] = []
 
     def readline(self, size: int = -1) -> bytes:
         chunk = self._stream.readline(size)
-        whole = chunk.endswith(b"\n")
-        if whole and not self._mid_line:
+        self._line.append(chunk)
+        if chunk.endswith(b"\n") or not chunk:
+            line = b"".join(self._line)
+            self._line.clear()
             try:
-                event = json.loads(chunk)
+                event = json.loads(line) if line.endswith(b"\n") else None
             except (ValueError, RecursionError):
                 event = None
             if isinstance(event, dict):
                 self._observe(event)
-        self._mid_line = bool(chunk) and not whole
         return chunk
 
 

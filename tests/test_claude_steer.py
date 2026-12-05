@@ -7,7 +7,7 @@ import pytest
 
 from lib.harnesses.claude import ClaudeDriver
 from lib.harnesses.claude_steer import Tee, TurnLedger, interrupt_frame, steer_argv, tee_output, user_frame
-from lib.telemetry import Scrubber, Session, stream_flags
+from lib.telemetry import MAX_LINE_BYTES, Scrubber, Session, stream_flags
 
 PLAN = Path(__file__).resolve().parents[1] / "docs/plans/live-steering-cli-measurements.md"
 
@@ -52,12 +52,26 @@ def test_frames_match_the_measured_stdin_writes():
     (["/opt/bin/claude-harness", "--print"], ["/opt/bin/claude-harness", "--input-format", "stream-json", "--print"]),
     (["claude", "hi"], ["claude", "hi"]),
     (["codex", "-p"], ["codex", "-p"]),
-    (["claude", "-p", "--input-format", "text"], ["claude", "-p", "--input-format", "text"]),
-    (["claude", "-p", "--input-format=text"], ["claude", "-p", "--input-format=text"]),
     ([], []),
 ])
 def test_steer_argv_adds_stream_json_input_to_claude_print_only(argv, expected):
     assert steer_argv(argv) == expected
+
+
+@pytest.mark.parametrize("input_format", [
+    ["--input-format", "text"],
+    ["--input-format=text"],
+    ["--input-format", "stream-json"],
+    ["--input-format=stream-json", "--input-format", "text"],
+    ["--input-format"],
+])
+@pytest.mark.parametrize("harness", ["claude", "claude-harness"])
+def test_a_flagged_print_argv_always_reads_stream_json_input(input_format, harness):
+    flags = stream_flags([harness, "-p", "--model", "opus", *input_format], "claude")
+    assert flags.added
+    argv = steer_argv(flags.argv)
+    assert argv == [harness, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "-p", "--model", "opus"]
 
 
 def test_interrupt_then_follow_up_closes_only_after_the_follow_up_result():
@@ -98,6 +112,23 @@ def test_tee_returns_every_byte_and_observes_only_whole_json_lines():
     chunks = iter(lambda: tee.readline(24), b"")
     assert b"".join(chunks) == data
     assert seen == [{"type": "result"}, {"type": "system"}]
+
+
+def test_tee_observes_a_json_line_split_across_chunks():
+    data = json.dumps({"type": "result", "terminal_reason": "completed", "result": "x" * 100}).encode() + b"\n"
+    seen = []
+    tee = Tee(io.BytesIO(data + b'{"type":"system"}\n'), seen.append)
+    assert b"".join(iter(lambda: tee.readline(24), b"")) == data + b'{"type":"system"}\n'
+    assert seen == [json.loads(data), {"type": "system"}]
+
+
+def test_an_oversized_result_still_closes_stdin_through_the_session(tmp_path):
+    ledger = TurnLedger()
+    ledger.wrote_user()
+    run, _ = session(tmp_path)
+    oversized = {"type": "result", "terminal_reason": "completed", "result": "x" * MAX_LINE_BYTES}
+    tee_output(run.consume, ledger.observe)(io.BytesIO(json.dumps(oversized).encode() + b"\n"))
+    assert ledger.outstanding == 0 and ledger.closed
 
 
 def session(tmp_path: Path) -> tuple[Session, io.BytesIO]:
