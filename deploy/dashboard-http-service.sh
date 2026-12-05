@@ -401,10 +401,11 @@ for part in [""] + root.split("/")[1:]:
         sys.exit("is not readable and searchable by factory-dash at every level")
 if info.st_mode & 0o022:
     sys.exit("is group- or world-writable")
+dashboard = os.path.realpath(dashboard)
 if os.path.commonpath([root, dashboard]) in (root, dashboard):
     sys.exit("overlaps DASHBOARD_DIR")
 for path in ("/home", "/root", "/run/user", home):
-    if path and os.path.commonpath([root, os.path.normpath(path)]) == root:
+    if path and os.path.commonpath([root, os.path.realpath(path)]) == root:
         sys.exit("is a home directory or above one")
 ' "$1" "$2" "$3" "$4" 2>&1
 }

@@ -1,4 +1,5 @@
 import http.client
+import importlib.util
 import os
 import socket
 import shutil
@@ -1102,6 +1103,9 @@ REPLAY_REFUSALS = {
     "dashboard-dir": "overlaps DASHBOARD_DIR",
     "inside-dashboard-dir": "overlaps DASHBOARD_DIR",
     "contains-dashboard-dir": "overlaps DASHBOARD_DIR",
+    "dashboard-dir-symlink-inside": "overlaps DASHBOARD_DIR",
+    "dashboard-dir-symlink-above": "overlaps DASHBOARD_DIR",
+    "factory-dash-home-symlink": "is a home directory or above one",
     "above-factory-dash-home": "is a home directory or above one",
     "factory-dash-home": "is a home directory or above one",
     "system-home": "is a home directory or above one",
@@ -1143,9 +1147,18 @@ def test_install_refuses_an_unsafe_replay_root(
         keys["DASHBOARD_DIR"] = str(dashboard)
     elif case == "contains-dashboard-dir":
         keys["DASHBOARD_DIR"] = str(_replay_root(replay_base) / BOT)
-    elif case in ("above-factory-dash-home", "factory-dash-home"):
+    elif case in ("dashboard-dir-symlink-inside", "dashboard-dir-symlink-above"):
+        target = _replay_root(replay_base) / BOT
+        if case.endswith("above"):
+            target = replay_base
+        (replay_base / "dashboard").symlink_to(target, target_is_directory=True)
+        keys["DASHBOARD_DIR"] = str(replay_base / "dashboard")
+    elif case in ("above-factory-dash-home", "factory-dash-home", "factory-dash-home-symlink"):
         _replay_root(replay_base)
         home = root / BOT / "home" if case == "above-factory-dash-home" else root
+        if case == "factory-dash-home-symlink":
+            home = replay_base / "home"
+            home.symlink_to(root, target_is_directory=True)
         (node.bin / "factory-dash.exists").write_text(str(os.getuid()), encoding="utf-8")
         (node.bin / "factory-dash.home").write_text(str(home), encoding="utf-8")
     elif case == "system-home":
@@ -1164,6 +1177,21 @@ def test_install_refuses_an_unsafe_replay_root(
     assert REPLAY_REFUSALS[case] in result.stderr
     assert str(replay_base) not in result.stderr
     node.assert_untouched()
+    if "dashboard-dir" in case or "home" in case:
+        service = _service_module()
+        dashboard = keys.get("DASHBOARD_DIR", str(node.dashboard))
+        with pytest.raises(service.ConfigError, match="overlap DASHBOARD_DIR|HOME"):
+            service.check_replay_root(
+                str(root), str(home) if "home" in case else None, service.check_root(dashboard, None))
+
+
+def _service_module():
+    spec = importlib.util.spec_from_file_location(
+        "factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_unit_and_readme_state_the_replay_root_rules() -> None:
