@@ -112,6 +112,7 @@ ROUTING_CONFIG = {
         "routingUnavailable": "routing unavailable",
         "sharesUnavailable": "routing shares unavailable",
         "orderUnavailable": "routing order unavailable",
+        "poolConflict": "routing changed before save; model and effort edits discarded",
         "unavailable": "unavailable",
         "harnessDefault": "harness default",
         "listOrder": "list order",
@@ -613,7 +614,7 @@ def _routing_row_html(row: RoutingRow) -> str:
     val_cls = "mc-a-rt-val mc-a-rt-live" if row.live else "mc-a-rt-val mc-a-rt-dim"
     return (
         f'<div class="mc-a-rt-row mc-a-rt-seat-{row.seat_kind}" '
-        f'data-harness="{_e(row.harness)}" data-seat="{row.seat_kind}">'
+        f'data-harness="{_e(row.harness)}">'
         f'<span class="mc-a-rt-chip mc-a-rt-h-{row.harness_cls}">{_e(row.harness)}</span>'
         f'<span class="mc-a-rt-field mc-a-rt-model">{_e(row.model)}</span>'
         f'<span class="mc-a-rt-field mc-a-rt-effort">{_e(row.effort)}</span>'

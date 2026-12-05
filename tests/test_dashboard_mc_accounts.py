@@ -10,6 +10,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+import yaml
 
 from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, settings_apply, usage_readings
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
@@ -341,10 +342,10 @@ def test_routing_scorecard_preserves_ssr_until_each_accepted_sidecar(tmp_path: P
 def _routing_rows(html: str) -> list[dict[str, object]]:
     rows = []
     pattern = re.compile(
-        r'<div class="mc-a-rt-row [^"]*" data-harness="([^"]+)" data-seat="([^"]+)">(.*?)</div>',
+        r'<div class="mc-a-rt-row mc-a-rt-seat-([a-z_]+)" data-harness="([^"]+)">(.*?)</div>',
         flags=re.S,
     )
-    for harness, seat_kind, body in pattern.findall(html):
+    for seat_kind, harness, body in pattern.findall(html):
         model = re.search(r'<span class="mc-a-rt-field mc-a-rt-model">([^<]*)</span>', body)
         effort = re.search(r'<span class="mc-a-rt-field mc-a-rt-effort">([^<]*)</span>', body)
         lean = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
@@ -1504,10 +1505,10 @@ def _parse_routing_detail(html: str) -> dict[str, object]:
     bar_match = re.search(r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', html, flags=re.S)
     rows = []
     row_pattern = re.compile(
-        r'<div class="mc-a-rt-row [^"]*" data-harness="([^"]+)" data-seat="([^"]+)">(.*?)</div>',
+        r'<div class="mc-a-rt-row mc-a-rt-seat-([a-z_]+)" data-harness="([^"]+)">(.*?)</div>',
         flags=re.S,
     )
-    for harness, seat_kind, body in row_pattern.findall(html):
+    for seat_kind, harness, body in row_pattern.findall(html):
         val = re.search(r'<b class="(mc-a-rt-val[^"]*)">([^<]*)</b>', body)
         note = re.search(r'<span class="mc-a-rt-note">([^<]*)</span>', body)
         lean_span = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
@@ -2859,10 +2860,83 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
     assert [(r["harness"], r["value"]) for r in signed_in["rows"] if r["seat"] in ("share", "fallback")] == [
         ("codex", "55%"), ("claude", "45%"), ("gemini", "0%")]
     ssr = accounts.routing_panel(accounts.routing_model(updated), "review")
-    claude_ssr = re.search(r'data-harness="claude" data-seat="share">(.*?)</div>', ssr, re.S)
+    claude_ssr = re.search(r'mc-a-rt-seat-share" data-harness="claude">(.*?)</div>', ssr, re.S)
     assert claude_ssr and ">claude-sonnet-5-5<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
     ssr = _inner(accounts.main(updated), "routing")
     assert _parse_role_buttons(ssr)["review"]["summary"] == "codex 55 · claude 45"
+
+
+def _after_yml(tmp_path, mutate, *, drop=()):
+    path = live_editor._yml(tmp_path, drop=drop, name="after.yml")
+    table = yaml.safe_load(path.read_text(encoding="utf-8"))
+    mutate(table["roles"])
+    path.write_text(yaml.safe_dump(table), encoding="utf-8")
+    return path
+
+
+def _swap_first_two(role):
+    def mutate(roles):
+        roles[role][0], roles[role][1] = roles[role][1], roles[role][0]
+    return mutate
+
+
+def _drop_gemini_review_effort(roles):
+    next(c for c in roles["review"] if c["harness"] == "gemini").pop("effort")
+
+
+@needs_node
+def test_review_pool_edit_rebases_onto_reordered_tracked_pool(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    snapshot = live_editor._snapshot(db, log, live_editor._yml(tmp_path))
+    after_yml = _after_yml(tmp_path, _swap_first_two("review"))
+    after = live_editor._snapshot(db, log, after_yml)
+    after["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    assert [c["harness"] for c in _pool_of(after, "review")][:2] == [
+        c["harness"] for c in _pool_of(snapshot, "review")][1::-1]
+    model = _ordered_ctl("review", "claude", **{"data-field": "model"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), live_editor._set(model, value="claude-sonnet-5-5"),
+        ["poll", after], ["grab", "routing"], SAVE_MIX, SETTLE,
+    ])
+    rebased = [{**c, "model": "claude-sonnet-5-5"} if c["harness"] == "claude" else c
+               for c in _pool_of(after, "review")]
+    (post,) = live_editor._posts(out)
+    assert post["body"]["pools"] == {"review": rebased}
+    request = settings_apply.parse_request(json.dumps({
+        **post["body"], "id": "req-2", "actor": "max", "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), "req-2")
+    applied = live_editor._save(db, after_yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+    assert applied.result == "applied"
+    assert _pool_of(live_editor._snapshot(db, log, after_yml), "review") == rebased
+
+
+@needs_node
+@pytest.mark.parametrize(("role", "mutate", "drop", "move"), [
+    ("review", _drop_gemini_review_effort, (("cursor", "review"),), None),
+    ("plan", _swap_first_two("plan"), (), "gemini"),
+], ids=["review-default-effort", "plan-both-reordered"])
+def test_pool_edit_that_cannot_rebase_is_discarded_not_saved(tmp_path, role, mutate, drop, move):
+    db, log = live_editor.seeded(tmp_path / "db")
+    snapshot = live_editor._snapshot(db, log, live_editor._yml(tmp_path))
+    after = live_editor._snapshot(db, log, _after_yml(tmp_path, mutate, drop=drop))
+    after["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    assert after["routing_editor"]["state"] == "ok"
+    assert snapshot["routing_editor"]["version"] is after["routing_editor"]["version"] is None
+    model = _ordered_ctl(role, "claude", **{"data-field": "model"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role(role), live_editor._set(model, value="claude-sonnet-5-5"),
+        *([["click", {"attr": {"data-role": role, "data-harness": move, "data-move": "up"}}]] if move else []),
+        ["poll", after], ["grab", "routing"], READ_STATUS, ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    assert not live_editor._posts(out)
+    status, save = live_editor._reads(out)
+    assert status["text"] == accounts.ROUTING_CONFIG["text"]["poolConflict"]
+    assert save["disabled"]
+    html = next(step["grab"] for step in out["steps"] if "grab" in step)
+    claude = next(r for r in _parse_routing_detail(html)["rows"] if r["harness"] == "claude")
+    span = next(r for r in _routing_rows(html) if r["harness"] == "claude")["model"]
+    assert (claude["model_select"] or {"value": span})["value"] == next(
+        c["model"] for c in _pool_of(after, role) if c["harness"] == "claude")
 
 
 @needs_node
@@ -2919,7 +2993,7 @@ def test_ordered_roles_keep_dirty_pool_and_pinned_overlay_on_poll_and_refusal(tm
         ["read", effort], ["grab", "routing"],
     ], replies=[QUEUED_REPLY if receipt else {"status": 409, "body": {"error": "changed"}}])
     earlier, discarded = [step["grab"] for step in out["steps"] if "grab" in step]
-    assert _parse_role_buttons(earlier)["plan"]["summary"] == "gemini › claude › codex"
+    assert _parse_role_buttons(earlier)["plan"]["summary"] == "codex › claude › gemini"
     assert _parse_role_buttons(earlier)["qa"]["summary"] == "claude"
     assert _parse_role_buttons(discarded)["plan"]["summary"] == "codex › claude › gemini"
     body = live_editor._posts(out)[0]["body"]
@@ -4282,6 +4356,25 @@ def test_sign_in_everywhere_keeps_retry_allowance_when_device_disappears(tmp_pat
     assert "too-many" in _signin_row(legacy._snap(out, "retry-refused"), "pc")
     assert _signin_posts(out) == [{"account": "team", "device": name}
                                   for name in ("pc", "mac", "pc")]
+
+
+@needs_node
+def test_signin_focus_never_moves_to_another_accounts_button(tmp_path, base):
+    snap = _signin_snapshot(base, single=True)
+    snap["accounts"].append({**copy.deepcopy(snap["accounts"][0]), "id": "other"})
+    later = copy.deepcopy(snap)
+    later["generated_at_epoch"] += 1
+    for entry in later["accounts"][0]["signed_in_on"][:2]:
+        entry["status"] = "ok"
+    out = _drive_signin(tmp_path, snap, [
+        ["focus", {"pick": _signin_button("team"), "props": {}}], ["snap", "before"],
+        ["poll", later], ["snap", "after"],
+    ])
+    assert legacy._focused(out, "before")["op"] == "signin-everywhere"
+    polled = legacy._snap(out, "after")
+    assert polled.count('data-op="signin-everywhere"') == 1
+    assert (legacy._focused(out, "after") or {}).get("op") != "signin-everywhere"
+    assert not legacy._requests(out)
 
 
 @needs_node
