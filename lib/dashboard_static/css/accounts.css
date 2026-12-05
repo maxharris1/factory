@@ -27,8 +27,15 @@
 .mc-a-signin{flex:1 1 100%;display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px 14px;border-top:1px solid var(--line);background:var(--bg);overflow-wrap:anywhere}
 .mc-a-signin-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 .mc-a-signin-head>b{font-size:15px;color:var(--text)}
-.mc-a-signin-item{min-width:0;border-top:1px solid var(--line);padding-top:8px}
+.mc-a-signin-item{min-width:0;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:10px}
 .mc-a-signin-item a{max-width:100%;overflow-wrap:anywhere}
+.mc-a-signin-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;font:500 12px/1.4 var(--mono);color:var(--text)}
+.mc-a-signin-step{margin:0;display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;font:13px/1.5 var(--sans);color:var(--text-2)}
+.mc-a-signin-open{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border:1px solid var(--ok);background:var(--brand-soft);color:var(--ok);font:600 12px/1.4 var(--mono);text-decoration:none}
+.mc-a-signin-open:hover{background:var(--panel-hi);text-decoration:none}
+.mc-a-signin-open:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.mc-a-signin-code{display:inline-flex;align-items:center;gap:6px;font:12px/1.4 var(--mono);color:var(--text-2)}
+.mc-a-signin-code code{padding:3px 8px;border:1px solid var(--line-hi);background:var(--field);font:600 14px/1.3 var(--mono);letter-spacing:.06em;color:var(--text)}
 .mc-a-ro{flex:0 1 auto;max-width:100%;min-width:0}
 .mc-a-ro .chip{white-space:normal;overflow-wrap:anywhere}
 .mc-a-alert{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:8px 0;border-top:1px solid var(--line);font:13px/1.5 var(--mono)}
