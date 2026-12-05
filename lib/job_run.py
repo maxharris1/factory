@@ -242,18 +242,47 @@ class Budget:
         *,
         grace: float = KILL_GRACE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        max_pause_seconds: float = 1800,
     ):
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError("the wall-clock budget must be a number of seconds above 0")
+        if not math.isfinite(max_pause_seconds) or max_pause_seconds < 0:
+            raise ValueError("the pause credit must be a number of seconds of at least 0")
         self.seconds = seconds
         self.grace = grace
         self.clock = clock
+        self.max_pause_seconds = max_pause_seconds
         self.started = clock()
         self.expired = False
         self.signum: int | None = None
+        self._lock = threading.Lock()
+        self._paused_at: float | None = None
+        self._paused_for = 0.0
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused_at is not None
+
+    def pause(self) -> None:
+        with self._lock:
+            if self._paused_at is None:
+                self._paused_at = self.clock()
+
+    def resume(self) -> None:
+        with self._lock:
+            if self._paused_at is not None:
+                self._paused_for += self.clock() - self._paused_at
+                self._paused_at = None
 
     def remaining(self) -> float:
-        return max(0.0, self.started + self.seconds - self.clock())
+        with self._lock:
+            now = self.clock()
+            paused_for = self._paused_for
+            if self._paused_at is not None:
+                paused_for += now - self._paused_at
+        credit = min(self.max_pause_seconds, paused_for)
+        return max(0.0, self.started + self.seconds + credit - now)
 
     def elapsed(self) -> float:
         return max(0.0, self.clock() - self.started)

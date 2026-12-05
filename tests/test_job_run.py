@@ -650,6 +650,122 @@ def test_macos_a_command_past_its_budget_that_ignores_sigterm_is_killed_with_the
         _kill_if_alive(command)
 
 
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_a_paused_budget_keeps_its_remaining_time_while_elapsed_counts_wall_clock() -> None:
+    clock = _FakeClock()
+    budget = job_run.Budget(100, clock=clock)
+    clock.advance(30)
+    assert not budget.paused
+    budget.pause()
+    assert budget.paused
+    clock.advance(50)
+    assert budget.remaining() == 70
+    assert budget.elapsed() == 80
+    budget.resume()
+    assert not budget.paused
+    clock.advance(20)
+    assert budget.remaining() == 50
+    assert budget.elapsed() == 100
+
+
+def test_the_pause_credit_is_capped_across_several_pauses() -> None:
+    clock = _FakeClock()
+    budget = job_run.Budget(100, clock=clock, max_pause_seconds=10)
+    for _ in range(2):
+        budget.pause()
+        clock.advance(4)
+        budget.resume()
+        clock.advance(1)
+    assert budget.remaining() == 100 - 10 + 8
+    budget.pause()
+    clock.advance(4)
+    budget.resume()
+    assert budget.remaining() == 100 - 14 + 10
+    budget.pause()
+    clock.advance(30)
+    budget.resume()
+    assert budget.remaining() == 100 - 44 + 10
+    assert budget.elapsed() == 44
+
+
+def test_a_budget_still_paused_past_its_credit_drains_and_runs_out() -> None:
+    clock = _FakeClock()
+    budget = job_run.Budget(10, clock=clock, max_pause_seconds=5)
+    budget.pause()
+    clock.advance(5)
+    assert budget.remaining() == 10
+    clock.advance(3)
+    assert budget.paused
+    assert budget.remaining() == 7
+    clock.advance(7)
+    assert budget.remaining() == 0
+    clock.advance(100)
+    assert budget.remaining() == 0
+
+
+def test_repeated_pause_and_resume_calls_change_nothing() -> None:
+    clock = _FakeClock()
+    budget = job_run.Budget(100, clock=clock)
+    budget.resume()
+    assert not budget.paused
+    clock.advance(10)
+    assert budget.remaining() == 90
+    budget.pause()
+    clock.advance(10)
+    budget.pause()
+    clock.advance(10)
+    assert budget.remaining() == 90
+    budget.resume()
+    clock.advance(10)
+    budget.resume()
+    clock.advance(10)
+    assert budget.remaining() == 70
+
+
+@pytest.mark.parametrize("bad", [-1, -0.001, float("nan"), float("inf"), float("-inf")])
+def test_a_budget_rejects_a_bad_max_pause(bad: float) -> None:
+    with pytest.raises(ValueError):
+        job_run.Budget(60, max_pause_seconds=bad)
+
+
+def test_a_budget_defaults_to_half_an_hour_of_pause_credit_and_accepts_zero() -> None:
+    assert job_run.Budget(60).max_pause_seconds == 1800
+    clock = _FakeClock()
+    budget = job_run.Budget(60, clock=clock, max_pause_seconds=0)
+    budget.pause()
+    clock.advance(10)
+    assert budget.remaining() == 50
+
+
+def test_a_paused_budget_does_not_expire_a_command_that_outlives_the_unpaused_budget() -> None:
+    budget = job_run.Budget(0.5, grace=0.1)
+    budget.pause()
+    started = time.monotonic()
+    code = job_run.run(
+        [sys.executable, "-c", "import time; time.sleep(1.5)"],
+        beat=lambda: None,
+        interval=5,
+        started=lambda _pid: None,
+        budget=budget,
+        log=lambda _m: None,
+    )
+    assert time.monotonic() - started >= 1.5
+    assert code == 0
+    assert not budget.expired
+    assert budget.signum is None
+    assert budget.remaining() == pytest.approx(0.5, abs=0.05)
+
+
 # --- the CLI, against a real dispatcher database -----------------------------
 
 
