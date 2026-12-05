@@ -3549,3 +3549,103 @@ def test_staggered_extra_gh_owner_recovery_merges_and_clears_both_holds(tmp_path
     assert attention_rows(connection) == []
     by_account = {item.account: item for item in account_doctor.health_matrix(connection, config)}
     assert by_account["claude-default"].gh_status == account_doctor.GH_OK
+
+
+def test_stale_full_doctor_write_never_overwrites_newer_signin_reading(tmp_path: Path) -> None:
+    """A slow fleet-wide doctor that started before a sign-in must not clobber the newer ok row."""
+    config = poller_config(tmp_path)
+    connection = connect(tmp_path / "orch.db")
+
+    # T = NOW + 60: sign-in finishes and writes a fresh ok reading for claude-b@pc.
+    fresh_rows = [
+        SignIn("claude-default", "pc", "ok", "claude.ai", "max", "fp-default", NOW + 60, ""),
+        SignIn("claude-b", "pc", "ok", "claude.ai", "max", "fp-b", NOW + 60, ""),
+    ]
+    account_doctor.write(
+        connection,
+        fresh_rows,
+        config,
+        "owner/factory",
+        NOW + 60,
+        gh={("claude-default", "pc"): account_doctor.GH_OK, ("claude-b", "pc"): account_doctor.GH_OK},
+        scoped=True,
+    )
+
+    # T = NOW + 110: a slow fleet doctor that started probing at T = NOW finally writes its stale
+    # signed-out reading for claude-b@pc alongside codex-default@pc (which has no newer row yet).
+    stale_rows = [
+        SignIn("claude-default", "pc", "ok", "claude.ai", "max", "fp-default", NOW, ""),
+        SignIn("claude-b", "pc", "signed-out", None, None, None, NOW, account_doctor.NOT_LOGGED_IN),
+        SignIn("codex-default", "pc", "ok", "chatgpt", None, None, NOW, ""),
+    ]
+    account_doctor.write(
+        connection,
+        stale_rows,
+        config,
+        "owner/factory",
+        NOW,
+        gh={
+            ("claude-default", "pc"): account_doctor.GH_OK,
+            ("claude-b", "pc"): account_doctor.GH_OK,
+            ("codex-default", "pc"): account_doctor.GH_OK,
+        },
+    )
+
+    rows = {
+        (acct, dev): (status, checked_at, detail)
+        for acct, dev, status, checked_at, detail in connection.execute(
+            f"SELECT account, device, status, checked_at, detail FROM {account_doctor.TABLE}"
+        )
+    }
+    assert rows[("claude-b", "pc")] == ("ok", NOW + 60, "")
+    assert rows[("codex-default", "pc")] == ("ok", NOW, "")
+    assert holds(connection) == []
+    assert attention_rows(connection) == []
+
+
+def test_scoped_run_probes_only_requested_device_and_harness(tmp_path: Path) -> None:
+    """Scoped account_doctor.run only touches the target (device, harness) and keeps other rows."""
+    path = tmp_path / "machines.yml"
+    path.write_text(
+        DOCTOR_MACHINES
+        + PLACEHOLDER_MAC.replace("REPLACE_WITH_SSH_ALIAS", "mac-{bot}").replace(
+            "REPLACE_WITH_HOME", "/Users/{bot}"
+        ),
+        encoding="utf-8",
+    )
+    config = config_of(path)
+    connection = connect(tmp_path / "orch.db")
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+    transport.replies["mac-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+    account_doctor.run(connection, config, transport, NOW, "owner/factory")
+
+    transport.exchanges.clear()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "success")
+    )
+    account_doctor.run(
+        connection,
+        config,
+        transport,
+        NOW + 60,
+        "owner/factory",
+        devices=("pc",),
+        harnesses=("claude",),
+    )
+
+    assert transport.exchanges == ["pc-claude-bot"]
+    rows = {
+        (acct, dev): status
+        for acct, dev, status in connection.execute(
+            f"SELECT account, device, status FROM {account_doctor.TABLE}"
+        )
+    }
+    assert rows[("claude-b", "pc")] == "ok"
+    assert rows[("claude-b", "mac")] == "signed-out"
+    assert rows[("codex-default", "pc")] == "ok"
+    assert [(a, d) for a, d, *_ in holds(connection)] == [("claude-b", "mac")]
