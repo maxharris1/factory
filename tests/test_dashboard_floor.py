@@ -1050,24 +1050,59 @@ def test_while_paused_the_button_reads_resume_intake_and_confirming_resumes(tmp_
     assert _status(out["snaps"]["resumed"]) == "applied"
 
 
+DRAWER_DOM = (
+    "function matches(n, sel) { return sel.split(',').some(one => { const m = /^\\s*(\\w+)(?:\\[([\\w-]+)\\])?\\s*$/.exec(one);\n"
+    "  return n.tagName === m[1] && (!m[2] || m[2] in n.attrs); }); }\n"
+    "function stops(root) { const out = []; const walk = (n, off) => { off = off || n.hidden || n.inert;\n"
+    "  if (!off && matches(n, 'button, a[href]') && !n.disabled) out.push(n); n.children.forEach(c => walk(c, off)); };\n"
+    "  walk(root, false); return out; }\n"
+    "function all(root, sel) { return root.children.flatMap(c => (matches(c, sel) ? [c] : []).concat(all(c, sel))); }\n"
+    "class Node {"
+)
+
+
 def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
     snap = "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n"
     drawer = ("      const sd = ids['session-drawer'], head = sd && find(sd, n => n.className === 'sd-head');\n"
+              "      const panel = sd && find(sd, n => n.className === 'sd-panel');\n"
               "      steps.push({drawer: arg, hidden: sd ? !!sd.hidden : null, head: head ? head.textContent : null,\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
+              "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
               "        focus: focusedNode && {cls: focusedNode.className, job: focusedNode.attrs['data-drawer-job'] || null,\n"
               "          connected: focusedNode.isConnected}});\n")
     query = ("global.document.querySelector = (sel) => { const m = /^\\[([\\w-]+)=\"([^\"]*)\"\\]$/.exec(sel);\n"
-             "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];")
-    harness = _floor_harness(session, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
-    assert "drawer: arg" in harness and "querySelector" in harness
+             "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];\n"
+             "const heldStatus = [];\nconst holdStatus = JSON.parse(actionsText).some(([kind]) => kind === 'release');")
+    actions = ("    } else if (kind === 'tab') {\n"
+               "      steps.push({tab: arg, prevented: fire(focusedNode, 'keydown', {key: 'Tab', shiftKey: arg}).defaultPrevented});\n"
+               "    } else if (kind === 'seed') {\n"
+               "      const b = ids['fl-work'].appendChild(new Node('button'));\n"
+               "      Object.entries(arg).forEach(([k, v]) => b.setAttribute(k, v));\n"
+               "    } else if (kind === 'release') {\n"
+               "      heldStatus.splice(0).forEach(fn => fn());\n"
+               "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+               "    } else if (kind === 'key') {")
+    reply = "return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };"
+    held = ("const res = {ok: true, status: 200, json: () => Promise.resolve(status)};\n"
+            "  return holdStatus && fetches === 1 ? new Promise(resolve => heldStatus.push(() => resolve(res)))\n"
+            "    : Promise.resolve(res); };")
+    harness = (_floor_harness(session, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
+               .replace("class Node {", DRAWER_DOM, 1).replace("    } else if (kind === 'key') {", actions, 1)
+               .replace(reply, held, 1)
+               .replace("  closest(tag) { let n = this; while (n && n.tagName !== tag) n = n.parentNode; return n || null; }",
+                        "  closest(sel) { let n = this; while (n && !matches(n, sel)) n = n.parentNode; return n || null; }\n"
+                        "  querySelectorAll(sel) { return all(this, sel); }", 1))
+    for needle in ("drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
+                   "closest(sel)"):
+        assert needle in harness, needle
     return harness
 
 
-def _run_drawer(tmp_path: Path, snapshot: dict, actions: list) -> dict[str, dict]:
+def _run_drawer(tmp_path: Path, snapshot: dict, actions: list) -> dict:
     out = run_harness(tmp_path, _drawer_harness(SIGNED_IN, []), render_static_assets(snapshot)["app.js"],
                       snapshot, "floor", ["fl-work"], [["snap", "start"], *actions])
-    return {step["drawer"]: step for step in out["steps"] if "drawer" in step}
+    return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
+        "tabs": [step["prevented"] for step in out["steps"] if "tab" in step]}
 
 
 OPEN_A = ["click", {"attr": {"data-drawer-job": JOB_A}}]
@@ -1105,6 +1140,31 @@ def test_the_drawer_survives_a_poll_and_focus_returns_to_the_new_live_button(tmp
     assert polled["hidden"] is False and polled["mounted"] == 1 and "looping" in polled["head"]
     assert snap["closed"]["hidden"] is True and snap["closed"]["focus"] == BACK_ON_A
     assert snap["reopened"]["hidden"] is False and snap["reopened"]["mounted"] == 1
+
+
+@needs_node
+def test_the_server_rendered_live_button_opens_the_drawer_before_the_first_status_reply(tmp_path: Path,
+                                                                                        live: dict) -> None:
+    button = LIVE.search(_work(render_pages(live)["floor.html"]))
+    assert button[1] == JOB_A
+    snap = _run_drawer(tmp_path, live, [["seed", dict(re.findall(r'([\w-]+)="([^"]*)"', button[0]))], OPEN_A,
+                                        ["snap", "held"], ["release"], ["snap", "replied"]])
+    held = snap["held"]
+    assert held["hidden"] is False and held["head"] == f"job {JOB_A[:8]}"
+    assert held["focus"] == {"cls": "sd-close", "job": None, "connected": True}
+    assert snap["replied"]["hidden"] is False and "tests failing" in snap["replied"]["head"]
+
+
+@needs_node
+def test_the_open_drawer_keeps_keyboard_focus_inside_it(tmp_path: Path, live: dict) -> None:
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "open"], ["tab", True], ["snap", "back"], ["tab", False],
+                                        ["snap", "on"], ["key", "Escape"], ["snap", "closed"]])
+    assert "tile-live" in snap["start"]["outside"]
+    assert snap["open"]["outside"] == []
+    assert snap["tabs"] == [True, True]
+    for name in ("back", "on"):
+        assert snap[name]["hidden"] is False and snap[name]["focus"]["cls"] == "sd-close", name
+    assert snap["closed"]["outside"] == snap["start"]["outside"] and snap["closed"]["focus"] == BACK_ON_A
 
 
 def test_the_drawer_ships_in_the_bundle_without_html_sinks(seeded: dict) -> None:
