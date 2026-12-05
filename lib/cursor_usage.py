@@ -17,7 +17,16 @@ The file is stdlib only and has no repo imports: it runs as
 `python3 -I -S -c <source>`, and `main` takes its URL from ENDPOINT alone.
 """
 
-from __future__ import annotations
+if __name__ == "__main__":
+    import _signal
+    import posix
+
+    def _failed_before_run(signum: int, frame: object) -> None:
+        posix.write(1, b'{"weekly": null, "why": "failed"}\n')
+        posix._exit(0)
+
+    for _signum in (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGINT):
+        _signal.signal(_signum, _failed_before_run)
 
 import json
 import math
@@ -58,7 +67,7 @@ def _no(why: str) -> dict:
     return {"weekly": None, "why": WHY[WHY.index(why)]}
 
 
-def _finite(value: object, text: bool = False) -> float | None:
+def _finite(value: object, text: bool = False) -> "float | None":
     if isinstance(value, bool) or not isinstance(value, (int, float, str) if text else (int, float)):
         return None
     try:
@@ -68,7 +77,7 @@ def _finite(value: object, text: bool = False) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _weekly(reply: object) -> dict | None:
+def _weekly(reply: object) -> "dict | None":
     if not isinstance(reply, dict):
         return None
     plan = reply.get("planUsage") if isinstance(reply.get("planUsage"), dict) else {}
@@ -113,7 +122,7 @@ def _cursor_agent(*args: str) -> bytes:
     return out
 
 
-def _cli() -> dict | None:
+def _cli() -> "dict | None":
     try:
         lines = _cursor_agent("--help").decode(errors="replace").splitlines()
         if not any(line.split()[:1] == ["usage"] for line in lines):
@@ -123,7 +132,7 @@ def _cli() -> dict | None:
         return None
 
 
-def _token() -> str | None:
+def _token() -> "str | None":
     home = os.environ.get("HOME", "")
     folders = [os.path.join(home, ".config", "cursor"), os.path.join(home, ".cursor")]
     if os.environ.get("XDG_CONFIG_HOME"):

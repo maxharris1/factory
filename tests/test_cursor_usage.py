@@ -198,6 +198,25 @@ def test_a_signal_still_prints_one_line(tmp_path: Path, serve, signum: int) -> N
     assert server.requests == [("/usage", f"Bearer {TOKEN}")]
 
 
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_signal_while_the_source_loads_still_prints_one_line(tmp_path: Path, signum: int) -> None:
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path), "PATH": str(tmp_path)}
+    argv = [sys.executable, "-I", "-S", "-X", "importtime", "-c", SOURCE]
+    child = subprocess.Popen(argv, env=env, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for line in child.stderr:
+            if line.rstrip().endswith(b"| json"):
+                break
+        child.send_signal(signal.SIGSTOP)
+        child.send_signal(signum)
+        child.send_signal(signal.SIGCONT)
+        stdout, _ = child.communicate(timeout=10)
+    finally:
+        child.kill()
+
+    assert (child.returncode, stdout) == (0, json.dumps({"weekly": None, "why": "failed"}).encode() + b"\n")
+
+
 def test_the_reader_is_stdlib_only() -> None:
     imported = set()
     for node in ast.walk(ast.parse(SOURCE)):
