@@ -75,6 +75,7 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             assert [(job["action"], job["qa"]) for job in ship["jobs"]] == [("qa", {
                 "runner": "cursor-cloud", "state": "reported", "result": "PASS",
                 "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "comment": "9000000005",
+                "pr": None,
             })]
             assert stopped["stopped"] is not None
             with urllib.request.urlopen(url + "evals.json", timeout=5) as response:

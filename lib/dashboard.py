@@ -147,7 +147,10 @@ else "no evidence" or "evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
 report comment id (max_actions.public_comment_id): a GitHub comment id
-or a Linear comment UUID. The evidence folder, the prune time and the
+or a Linear comment UUID. `pr` is the run's QA job's PR number (its
+detail's pr_number, all digits), the PR the QA worker posted that
+comment on, or None. The page's QA comment link goes to `pr`, else to
+the ticket's PR or source issue. The evidence folder, the prune time and the
 cloud agents' URLs are not carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
@@ -196,7 +199,7 @@ every <, > and & is written as a JSON escape:
                `verdict` is a review job's handoff comment id when it is
                all digits, else null; `qa` is null for a job with no
                qa_runs row, else {runner, state, result, run, evidence,
-               comment} of its row (the primary arm's newest), each
+               comment, pr} of its row (the primary arm's newest), each
                valued as in a QA run's entry
     shipped:  null | {at, how: "merged" | "handed-off", intake_to_ship_seconds,
                revise_rounds, jobs, tokens_in, tokens_out, cost_usd}
@@ -1624,7 +1627,9 @@ def _qa_runs(
     newest: dict[tuple[str, str], object] = {}
     heads: dict[tuple[str, str], list[sqlite3.Row]] = {}
     if "qa_runs" in tables:
-        for row in connection.execute("SELECT rowid, * FROM qa_runs ORDER BY rowid DESC"):
+        for row in connection.execute(
+            f"SELECT q.rowid AS rowid, q.*, {_job_pr(tables)} AS job_pr FROM qa_runs q ORDER BY q.rowid DESC"
+        ):
             key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
             if key not in tracked or newest.setdefault(key, row["head"]) != row["head"]:
                 continue
@@ -1659,8 +1664,15 @@ def _qa_runs(
     return runs
 
 
+def _job_pr(tables: set[str]) -> str:
+    if "jobs" not in tables:
+        return "NULL"
+    return "(SELECT json_extract(j.detail, '$.pr_number') FROM jobs j WHERE j.id = q.job_id AND json_valid(j.detail))"
+
+
 def _qa_run_facts(row: sqlite3.Row) -> dict:
     columns = row.keys()
+    pr = str(row["job_pr"])
     return {
         "runner": _enum(row["runner"], QA_RUNNERS),
         "state": _enum(row["state"], QA_RUN_STATES),
@@ -1671,6 +1683,7 @@ def _qa_run_facts(row: sqlite3.Row) -> dict:
             row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
         ),
         "comment": max_actions.public_comment_id(row["comment_id"]),
+        "pr": pr if re.fullmatch(r"[0-9]{1,16}", pr) else None,
     }
 
 
@@ -2509,9 +2522,9 @@ def _qa_jobs(connection: sqlite3.Connection, tables: set[str]) -> dict[str, QaJo
     return {
         str(row["job_id"]): QaJob(int(row["round"]), _qa_run_facts(row))
         for row in connection.execute(
-            "SELECT * FROM (SELECT *, row_number() OVER "
-            "(PARTITION BY job_id ORDER BY arm = 'primary' DESC, rowid DESC) AS pick "
-            "FROM qa_runs WHERE job_id IS NOT NULL) WHERE pick = 1"
+            f"SELECT * FROM (SELECT q.*, {_job_pr(tables)} AS job_pr, row_number() OVER "
+            "(PARTITION BY q.job_id ORDER BY q.arm = 'primary' DESC, q.rowid DESC) AS pick "
+            "FROM qa_runs q WHERE q.job_id IS NOT NULL) WHERE pick = 1"
         )
     }
 

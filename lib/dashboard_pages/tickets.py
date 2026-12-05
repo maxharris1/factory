@@ -10,7 +10,7 @@ from lib.dispatch.constants import HANDED_OFF_EXTERNALLY
 from lib.dashboard_pages.activity import _VERDICT
 from lib.dashboard_pages.lanes import TILE_STATE
 from lib.dashboard_pages.common import (
-    _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_comment_href, github_links, _panel,
+    _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_links, _panel, qa_comment_href,
     qa_href, qa_tone, _short, _span, _td, _ticket, ticket_page_href,
 )
 from lib.dashboard_static import read_asset
@@ -241,7 +241,7 @@ def _qa_line(ticket: dict, run: dict) -> str:
         f'<a href="{href}">evidence</a>' if run["evidence"] == "present" and href
         else _span(None, run["evidence_label"] or "")
     )
-    comment_href = github_comment_href(ticket, run["comment"])
+    comment_href = qa_comment_href(ticket, run)
     if comment_href:
         evidence += f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>'
     return (

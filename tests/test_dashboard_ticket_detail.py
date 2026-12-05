@@ -3066,7 +3066,8 @@ QA_COMMENT = "4242"
 
 
 def _qa_runner_ticket(
-    tmp_path: Path, written: Exposure | None = None, *, runner: str = "cursor-cloud", stale: bool = False
+    tmp_path: Path, written: Exposure | None = None, *, runner: str = "cursor-cloud", stale: bool = False,
+    job_pr: str | None = None, ticket_pr: str | None = None,
 ) -> tuple[dict, str, str]:
     from lib.dashboard import collect_snapshot
     from lib.dispatch import qa
@@ -3090,6 +3091,13 @@ def _qa_runner_ticket(
                 "evidence_dir = NULL WHERE run_id = ?", (QA_RUN_ID,),
             )
             qa.record_stale(connection, QA_RUN_ID, NOW)
+        if job_pr is not None:
+            connection.execute("UPDATE jobs SET detail = json_object('pr_number', ?) WHERE id = ?", (job_pr, qa_job))
+        if ticket_pr is not None:
+            connection.execute(
+                "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+                ("maxharris1/factory", "1014", "#1014", ticket_pr),
+            )
         (build_job,) = connection.execute("SELECT id FROM jobs WHERE action = 'build'").fetchone()
     snapshot = collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
     return snapshot, qa_job[:8], build_job[:8]
@@ -3111,7 +3119,7 @@ def test_a_qa_job_without_exposure_shows_its_runner_verdict_and_links(tmp_path: 
     jobs = _record_jobs(snapshot)
     assert jobs[qa_job]["qa"] == {"runner": "cursor-cloud", "state": "reported", "result": "PASS",
                                   "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]], "evidence": "present",
-                                  "comment": QA_COMMENT}
+                                  "comment": QA_COMMENT, "pr": None}
     assert jobs[build_job]["qa"] is None
     if render == "server":
         markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
@@ -3126,6 +3134,18 @@ def test_a_qa_job_without_exposure_shows_its_runner_verdict_and_links(tmp_path: 
     assert (f'<a href="https://github.com/maxharris1/factory/issues/1014#issuecomment-{QA_COMMENT}" '
             'rel="noopener noreferrer" target="_blank">QA comment</a>') in qa
     assert _qa_marks(markup, build_job) == ("unknown", "")
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_a_qa_job_s_comment_link_names_the_pr_the_job_reported_on(tmp_path: Path, render: str) -> None:
+    (tmp_path / "db").mkdir()
+    snapshot, qa_job, _ = _qa_runner_ticket(tmp_path / "db", job_pr="1338", ticket_pr="1462")
+    assert _record_jobs(snapshot)[qa_job]["qa"]["pr"] == "1338"
+    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS) if render == "script" else {"server": _ticket_server(snapshot, EXPOSURE_ADDRESS)}
+    assert len(set(views.values())) == 1
+    qa = _qa_marks(views["server"], qa_job)[1]
+    assert f'href="https://github.com/maxharris1/factory/issues/1338#issuecomment-{QA_COMMENT}"' in qa
+    assert "1462" not in qa
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])

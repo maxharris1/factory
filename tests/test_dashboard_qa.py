@@ -99,15 +99,16 @@ def test_the_snapshot_carries_each_tracked_tickets_runs_at_its_newest_head(snaps
     assert snapshot["qa"]["runs"] == [
         {"repo": REPO.upper(), "ticket_id": RUNNING[0], "runner": "claude-cloud", "arm": "primary",
          "state": "running", "scope": "full", "result": None, "lanes": 2, "passed": None, "total": None,
-         "elapsed_seconds": 125, "run": None, "evidence": "none", "evidence_label": "no evidence", "comment": None},
+         "elapsed_seconds": 125, "run": None, "evidence": "none", "evidence_label": "no evidence", "comment": None,
+         "pr": None},
         {"repo": REPO, "ticket_id": REPORTED[0], "runner": "claude-cloud", "arm": "primary",
          "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 3, "total": 4,
          "elapsed_seconds": 600, "run": [REPORTED[1][:16], REPORTED[1][16:]], "evidence": "present",
-         "evidence_label": None, "comment": REPORT_COMMENT},
+         "evidence_label": None, "comment": REPORT_COMMENT, "pr": None},
         {"repo": REPO, "ticket_id": SHOOTOUT[0], "runner": "cursor-cloud", "arm": "shootout",
          "state": "reported", "scope": "full", "result": "FAIL", "lanes": 1, "passed": 0, "total": 1,
          "elapsed_seconds": 500, "run": [SHOOTOUT[1][:16], SHOOTOUT[1][16:]], "evidence": "pruned",
-         "evidence_label": "evidence pruned", "comment": SHOOTOUT_COMMENT},
+         "evidence_label": "evidence pruned", "comment": SHOOTOUT_COMMENT, "pr": None},
     ]
     assert snapshot["qa"]["cap"] == CAP
     assert snapshot["qa"]["runners"] == [
@@ -456,3 +457,31 @@ def test_the_qa_comment_link_uses_the_qa_runs_comment_not_the_wait_comment(tmp_p
     assert (ticket["wait"]["comment_id"], run["comment"]) == ("55", REPORT_COMMENT)
     card = _card(_server(snapshot)["pipeline"], f"{REPO}#{held}")
     assert _marks(card) == [[("span", "evidence pruned", None), ("a", "QA comment", _comment_href(held, REPORT_COMMENT))]]
+
+
+def test_a_run_s_qa_comment_names_the_pr_its_job_reported_on(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, REPO, REPORTED[0], state="ship")
+        connection.execute(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, '#77', '1462')",
+            (REPO, REPORTED[0]),
+        )
+        _run(connection, REPORTED[1], REPORTED[0], result="PASS", finished_at=NOW - 300, comment_id=REPORT_COMMENT)
+        add_job(connection, f"j-{REPORTED[1][:8]}", action="qa", recipient="qa", repo=REPO, ticket_id=REPORTED[0],
+                state="done", detail=json.dumps({"pr_number": "1338"}))
+    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW, chart_path=CHART)
+    assert [run["pr"] for run in snapshot["qa"]["runs"]] == ["1338"]
+    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{REPORTED[0]}")
+    assert [marks[-1] for marks in _marks(card)] == [("a", "QA comment", _comment_href("1338", REPORT_COMMENT))]
+
+
+@layout.needs_node
+def test_the_script_links_a_run_s_qa_comment_to_its_job_s_pr(tmp_path: Path, snapshot: dict) -> None:
+    changed = copy.deepcopy(snapshot)
+    for run in changed["qa"]["runs"]:
+        run["pr"] = "1338"
+    pipeline = _script(tmp_path / "board", changed)["html"]["pipeline"]
+    assert pipeline == _server(changed)["pipeline"]
+    assert f'href="{_comment_href("1338", REPORT_COMMENT)}"' in pipeline

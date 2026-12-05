@@ -14,7 +14,7 @@ from lib.dashboard_flow import FLOWMAP_SCRIPT, flowmap_layout, ticket_phases
 from lib.dashboard_telemetry import NO_DATA
 from lib.dashboard_pages.cockpit import ticket_cockpit_html
 from lib.dashboard_pages.common import (
-    anchor, _bot, _chip, duration, _e, github_comment_href, model_effort, qa_href, qa_tone, _span, _state_chip,
+    anchor, _bot, _chip, duration, _e, model_effort, qa_comment_href, qa_href, qa_tone, _span, _state_chip,
     _thread_key, ticket_address, _tile_label,
 )
 from lib.dashboard_pages import journey_canvas
@@ -468,7 +468,7 @@ def _runlog_qa(qa: dict | None, github: dict) -> str:
     label = f'QA {qa["result"] or qa["state"]}'
     href = qa_href(qa["run"])
     evidence = f'<a href="{href}">evidence</a>' if qa["evidence"] == "present" and href else ""
-    comment_href = github_comment_href(github, qa["comment"])
+    comment_href = qa_comment_href(github, qa)
     comment = (
         f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>' if comment_href else ""
     )

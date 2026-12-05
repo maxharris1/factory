@@ -111,6 +111,10 @@ def github_comment_href(row: dict, comment_id: object) -> str | None:
     return f"https://github.com/{refs['repo']}/issues/{refs['pr'] or refs['issue']}#issuecomment-{comment_id}"
 
 
+def qa_comment_href(row: dict, run: dict) -> str | None:
+    return github_comment_href({**row, "pr": run["pr"] or row.get("pr")}, run["comment"])
+
+
 _QA_HALF = re.compile(r"[0-9a-f]{16}")
 
 
