@@ -345,7 +345,8 @@ def _size_flag_step(facts: dict) -> str:
     factor = facts["plan_padding_factor"]
     return (
         f"Size flag: the PR changes {flag['changed_lines']} lines, over both the plan's estimate of "
-        f"{flag['estimate']} x{factor:g} ({padded_estimate(flag['estimate'], factor)}) and the {facts['plan_max_lines']}-line "
+        f"{flag['estimate']} x{factor:g} ({padded_estimate(flag['estimate'], factor)}) and the "
+        f"{facts['plan_max_lines']}-line "
         "plan line. It is not a finding and does not block. Use the estimate in your closing `Size:` line."
     )
 

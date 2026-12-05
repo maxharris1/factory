@@ -31,7 +31,7 @@ from tests.test_dispatcher import (
     setup,
     ticket,
 )
-from tests.test_plan_size import SizeFlow, estimated
+from tests.test_plan_size import CUSTOM, SizeFlow, estimated
 from tests.test_resume_plan import ResumeFlow
 from tests.test_rounds_and_caps import HEADS, round_of
 
@@ -60,9 +60,6 @@ def review(flow: Lines, changed_lines: int | None) -> Job:
     job = flow.queue.claim("codex")
     assert job is not None and job.request.action == "review"
     return job
-
-
-CUSTOM = {"padding_factor": 1.25, "max_lines": 100}
 
 
 def planned_review(

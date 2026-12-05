@@ -8,13 +8,13 @@ import pytest
 
 from lib.brief import render_brief
 from lib.evidence import TEXT_LIMIT
-from lib.factory_md import padded_estimate
+from lib.factory_md import padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
 from lib.dispatch.types import TrackedTicket
 from lib.followups import has_marker, proposed_split, split_link_marker
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
-from tests.test_brief import FACTORY_ROOT
+from tests.test_brief import FACTORY_MD, FACTORY_ROOT
 from tests.test_dispatcher import ANSWERS, GO, comment, handled_outcome, job_count
 from tests.test_followup_findings import FollowupActions
 from tests.test_resume_plan import PR, ResumeFlow
@@ -67,6 +67,15 @@ class SizeFlow(ResumeFlow):
         return job
 
 
+def yaml_plan(plan: str) -> dict:
+    project, findings = parse_factory_context(FACTORY_MD.replace("---\n", f"---\nplan:\n{plan}", 1))
+    assert project is not None, findings
+    return {"padding_factor": project.config.plan_padding_factor, "max_lines": project.config.plan_max_lines}
+
+
+CUSTOM = yaml_plan("  padding_factor: 1.25\n  max_lines: 100\n")
+
+
 def size_wakes(flow: SizeFlow) -> list[dict]:
     return [json.loads(row["detail"]) for row in grok_wakes(flow, "clarify") if row["source_comment_id"] == "500"]
 
@@ -84,8 +93,8 @@ def test_the_estimate_is_padded_exactly_and_rounded_up(estimate: int, factor: fl
     [
         ({}, 250, "queued-plan-build", ""),
         ({}, 251, "waiting-max-size", "estimate=251 x1.6=402 (line 400)"),
-        ({"padding_factor": 1.25, "max_lines": 100}, 80, "queued-plan-build", ""),
-        ({"padding_factor": 1.25, "max_lines": 100}, 81, "waiting-max-size", "estimate=81 x1.25=102 (line 100)"),
+        (CUSTOM, 80, "queued-plan-build", ""),
+        (CUSTOM, 81, "waiting-max-size", "estimate=81 x1.25=102 (line 100)"),
     ],
 )
 def test_the_line_sits_between_the_padded_estimates(
