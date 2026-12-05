@@ -460,6 +460,11 @@ def replay_target(job_id: str, bot: str, private_dir: Path, environ: Mapping[str
     return ReplayTarget(Path(root, bot, job_id), root, refused)
 
 
+def _reader_may(info: os.stat_result, gid: int, bits: int) -> bool:
+    granted = info.st_mode >> 3 if info.st_gid == gid else info.st_mode
+    return granted & bits == bits
+
+
 def _shared_job_dir(root: str, directory: Path) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     euid = os.geteuid()
@@ -467,7 +472,8 @@ def _shared_job_dir(root: str, directory: Path) -> int:
     try:
         for part in Path(root).parts[1:]:
             fds.append(os.open(part, flags, dir_fd=fds[-1]))
-        info = os.fstat(fds[-1])
+        path = [os.fstat(fd) for fd in fds]
+        info = path[-1]
         if info.st_uid not in (0, euid) or info.st_mode & 0o022:
             raise OSError("replay root must be owned by root or this user and not group or other writable")
         fds.append(os.open(directory.parent.name, flags, dir_fd=fds[-1]))
@@ -475,6 +481,9 @@ def _shared_job_dir(root: str, directory: Path) -> int:
         if info.st_uid != euid or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750:
             raise OSError("replay bot directory must be owned by this user with mode 0750")
         gid = info.st_gid
+        if not all(_reader_may(parent, gid, 0o1) for parent in path[:-1]) or not _reader_may(path[-1], gid, 0o5):
+            raise OSError("replay root must be readable and searchable, and its parents searchable, "
+                          "by the bot directory's group or others")
         try:
             os.mkdir(directory.name, 0o750, dir_fd=fds[-1])
         except FileExistsError:

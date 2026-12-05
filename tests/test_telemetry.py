@@ -20,6 +20,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -3819,8 +3820,16 @@ JOB = "job-abc"
 SERVER_PATH = ROOT / "deploy" / "factory-dashboard-http.py"
 
 
-def _shared_root(tmp_path: Path) -> Path:
-    root = tmp_path.resolve() / "replay"
+@pytest.fixture
+def replay_base():
+    base = Path(tempfile.mkdtemp(prefix="replay-", dir="/tmp")).resolve()
+    base.chmod(0o711)
+    yield base
+    shutil.rmtree(base)
+
+
+def _shared_root(base: Path) -> Path:
+    root = base / "replay"
     root.mkdir()
     root.chmod(0o755)
     (root / BOT).mkdir()
@@ -3897,8 +3906,8 @@ def test_replay_stays_private_when_replay_root_is_unset_or_empty(tmp_path: Path,
     assert not [line for line in log if "replay" in line]
 
 
-def test_replay_root_publishes_only_the_normalized_stream(tmp_path: Path) -> None:
-    root = _shared_root(tmp_path)
+def test_replay_root_publishes_only_the_normalized_stream(tmp_path: Path, replay_base: Path) -> None:
+    root = _shared_root(replay_base)
     row, log = _run_with_root(tmp_path, root)
     job = root / BOT / JOB
     stream_file = job / "stream.jsonl"
@@ -3946,8 +3955,8 @@ def test_replay_root_accepts_exactly_the_paths_the_dashboard_accepts(tmp_path: P
     assert (target.refused is None) == (server._absolute_path(value) is not None)
 
 
-def test_replay_root_rotation_keeps_both_generations_group_readable(tmp_path: Path) -> None:
-    root = _shared_root(tmp_path)
+def test_replay_root_rotation_keeps_both_generations_group_readable(tmp_path: Path, replay_base: Path) -> None:
+    root = _shared_root(replay_base)
     row, _ = _run_with_root(tmp_path, root, max_log_bytes=200)
     job = root / BOT / JOB
     generations = sorted(job.glob("stream.jsonl*"))
@@ -3964,8 +3973,8 @@ def test_replay_root_rotation_keeps_both_generations_group_readable(tmp_path: Pa
     assert {_mode(path) for path in raw} == {0o600}
 
 
-def test_replay_root_files_take_the_producer_directory_group(tmp_path: Path) -> None:
-    root = _shared_root(tmp_path)
+def test_replay_root_files_take_the_producer_directory_group(tmp_path: Path, replay_base: Path) -> None:
+    root = _shared_root(replay_base)
     gid = _other_group(root / BOT)
     os.chown(root / BOT, -1, gid)
     (root / BOT).chmod(0o2750)
@@ -3977,9 +3986,16 @@ def test_replay_root_files_take_the_producer_directory_group(tmp_path: Path) -> 
         assert path.stat().st_gid == gid and _mode(path) == 0o640
 
 
-def _symlinked_root(tmp_path: Path, root: Path) -> str:
-    (tmp_path / "root-link").symlink_to(root)
-    return str(tmp_path.resolve() / "root-link")
+def _symlinked_root(root: Path) -> str:
+    (root.parent / "root-link").symlink_to(root)
+    return str(root.parent / "root-link")
+
+
+def _root_under_private_parent(tmp_path: Path) -> str:
+    parent = tmp_path / "private"
+    parent.mkdir()
+    parent.chmod(0o700)
+    return str(_shared_root(parent))
 
 
 def _symlinked_bot(tmp_path: Path, root: Path) -> None:
@@ -4024,8 +4040,12 @@ FAIL_CLOSED = {
     "dot-dot root": lambda tmp, root, mp: {"root": f"{root}/../replay"},
     "trailing slash": lambda tmp, root, mp: {"root": f"{root}/"},
     "missing root": lambda tmp, root, mp: {"root": f"{root}-missing"},
-    "symlinked root": lambda tmp, root, mp: {"root": _symlinked_root(tmp, root)},
+    "symlinked root": lambda tmp, root, mp: {"root": _symlinked_root(root)},
     "group-writable root": lambda tmp, root, mp: root.chmod(0o775),
+    "root 0700": lambda tmp, root, mp: root.chmod(0o700),
+    "root 0711": lambda tmp, root, mp: root.chmod(0o711),
+    "root 0705 in the bot dir's group": lambda tmp, root, mp: root.chmod(0o705),
+    "root under a private parent": lambda tmp, root, mp: {"root": _root_under_private_parent(tmp)},
     "root is home": lambda tmp, root, mp: {"environ": {"HOME": str(root)}},
     "root above home": lambda tmp, root, mp: {"environ": {"HOME": str(root / BOT / "home")}},
     "missing bot dir": lambda tmp, root, mp: (root / BOT).rmdir(),
@@ -4049,11 +4069,11 @@ FAIL_CLOSED = {
 
 
 @pytest.mark.parametrize("case", FAIL_CLOSED)
-def test_replay_root_fails_closed(tmp_path: Path, monkeypatch, case: str) -> None:
-    root = _shared_root(tmp_path)
+def test_replay_root_fails_closed(tmp_path: Path, replay_base: Path, monkeypatch, case: str) -> None:
+    root = _shared_root(replay_base)
     options = FAIL_CLOSED[case](tmp_path, root, monkeypatch) or {}
     state = options.get("state", tmp_path / "state")
-    before = _tree(tmp_path)
+    before = _tree(tmp_path) | _tree(replay_base)
     old_umask = os.umask(options.get("umask", 0o022))
     try:
         row, log = _run_with_root(
@@ -4067,7 +4087,7 @@ def test_replay_root_fails_closed(tmp_path: Path, monkeypatch, case: str) -> Non
     assert not (state / "stream.jsonl").exists()
     assert "message 0" in (state / "events.jsonl").read_text()
     assert row["events"] == 1
-    created = {path for path in _tree(tmp_path) - before
+    created = {path for path in (_tree(tmp_path) | _tree(replay_base)) - before
                if not path.is_relative_to(state) and not path.name.startswith("orch.db")}
     assert all(path.is_relative_to(root / BOT) and not path.is_symlink() for path in created), created
     if case == "missing bot dir":
@@ -4080,8 +4100,18 @@ def test_replay_root_fails_closed(tmp_path: Path, monkeypatch, case: str) -> Non
         assert _mode(root / BOT / JOB / "stream.jsonl") == 0o600
 
 
-def test_replay_root_same_job_rerun_restarts_sequence_and_drops_backup(tmp_path: Path) -> None:
-    root = _shared_root(tmp_path)
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o705])
+def test_replay_root_publishes_when_the_reader_can_open_the_root(tmp_path: Path, replay_base: Path, mode: int) -> None:
+    root = _shared_root(replay_base)
+    if mode == 0o705:
+        os.chown(root, -1, _other_group(root / BOT))
+    root.chmod(mode)
+    row, log = _run_with_root(tmp_path, root, messages=1)
+    assert row["replay_dir"] == str(root / BOT / JOB), log
+
+
+def test_replay_root_same_job_rerun_restarts_sequence_and_drops_backup(tmp_path: Path, replay_base: Path) -> None:
+    root = _shared_root(replay_base)
     job = root / BOT / JOB
     _run_with_root(tmp_path, root, max_log_bytes=200)
     assert (job / "stream.jsonl.1").exists()
@@ -4094,8 +4124,8 @@ def test_replay_root_same_job_rerun_restarts_sequence_and_drops_backup(tmp_path:
     assert _mode(job) & ~stat.S_ISGID == 0o750 and job.stat().st_gid == gid
 
 
-def test_replay_root_counters_and_off_publish_nothing(tmp_path: Path) -> None:
-    root = _shared_root(tmp_path)
+def test_replay_root_counters_and_off_publish_nothing(tmp_path: Path, replay_base: Path) -> None:
+    root = _shared_root(replay_base)
     row, _ = _run_with_root(tmp_path, root, environ={"ORCH_TELEMETRY": "counters"})
     assert row["replay_dir"] is None
     assert not list((root / BOT).iterdir())
