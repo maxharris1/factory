@@ -34,6 +34,13 @@ ROWS = [
     pytest.param(["-s", "workspace-write"], [], {"sandbox": "workspace-write"}, id="sandbox"),
     pytest.param(["--sandbox", "danger-full-access"], [], {"sandbox": "danger-full-access"}, id="sandbox-long"),
     pytest.param(["-sworkspace-write"], [], {"sandbox": "workspace-write"}, id="sandbox-joined"),
+    pytest.param(["-s=workspace-write"], [], {"sandbox": "workspace-write"}, id="sandbox-short-equals"),
+    pytest.param(["-m=gpt-5.5"], ["-c", 'model="gpt-5.5"'], {}, id="model-short-equals"),
+    pytest.param(
+        ["-c=model_reasoning_effort=high"], ["-c", "model_reasoning_effort=high"], {}, id="effort-short-equals"
+    ),
+    pytest.param(["-C=sub/dir"], [], {"cwd": "/jobs/job-1/sub/dir"}, id="cd-short-equals"),
+    pytest.param(["-a=never"], [], {"approvalPolicy": "never"}, id="approval-short-equals"),
     pytest.param(
         ["-c", 'sandbox_mode="workspace-write"'],
         ["-c", 'sandbox_mode="workspace-write"'],
@@ -113,7 +120,9 @@ def test_launch_refuses_each_option_with_no_app_server_form(option: str) -> None
     assert str(result) == f"steering off: {option} has no app-server form"
 
 
-@pytest.mark.parametrize("word,option", [("--add-dir=/state", "--add-dir"), ("-ishot.png", "-i")])
+@pytest.mark.parametrize(
+    "word,option", [("--add-dir=/state", "--add-dir"), ("-ishot.png", "-i"), ("-i=shot.png", "-i")]
+)
 def test_launch_refuses_a_refused_option_in_its_joined_form(word: str, option: str) -> None:
     assert launch(["codex", "exec", word, "-"], WORKTREE) == Refusal(option, "has no app-server form")
 

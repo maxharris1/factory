@@ -209,7 +209,7 @@ def _split(part: str) -> tuple[str, str | None]:
         name, equals, value = part.partition("=")
         return name, value if equals else None
     if len(part) > 2 and part[:2] in OPTION_RULES:
-        return part[:2], part[2:]
+        return part[:2], part[2:].removeprefix("=")
     return part, None
 
 

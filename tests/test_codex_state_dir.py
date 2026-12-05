@@ -78,6 +78,7 @@ def _add_dirs(argv: list[str]) -> list[str]:
         ["codex", "exec", "-s", "workspace-write", "-"],
         ["codex", "exec", "--sandbox=workspace-write", "-"],
         ["codex", "exec", "-sworkspace-write", "-"],
+        ["codex", "exec", "-s=workspace-write", "-"],
         ["/home/codex-bot/.local/bin/codex", "exec", "--sandbox", "workspace-write", "-"],
         # global options before the subcommand, and the `e` alias
         ["codex", "-m", "gpt-5", "-s", "workspace-write", "exec", "-"],
@@ -424,6 +425,8 @@ def test_the_box_adds_no_state_dir_that_does_not_exist(tmp_path: Path) -> None:
          DeviceCommand(("codex", "exec", "--cd=/p", "-"), ("s",), 3, "/p")),
         (["codex", "exec", "--add-dir", "s", "-C/p", "-"],
          DeviceCommand(("codex", "exec", "-C/p", "-"), ("s",), 2, "/p")),
+        (["codex", "exec", "--add-dir", "s", "-C=/p", "-"],
+         DeviceCommand(("codex", "exec", "-C=/p", "-"), ("s",), 2, "/p")),
         (["codex", "-C", "/a", "exec", "-C", "/b", "--add-dir", "s", "-"],
          DeviceCommand(("codex", "-C", "/a", "exec", "-C", "/b", "-"), ("s",), 6, "/b")),
         (["codex", "exec", "--add-dir", "s", "--", "-C", "/p"],
