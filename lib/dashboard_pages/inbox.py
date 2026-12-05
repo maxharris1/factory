@@ -182,14 +182,15 @@ def groups(snapshot: dict) -> list[tuple[Kind, list[dict]]]:
     rows = [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
 
     flags = snapshot.get("driver_inbox")
-    hot = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
-           for entry in item.get("blocked_by") or ()}
-    hot.update(key for flag in (flags if isinstance(flags, list) else ())
-               if flag.get("reason") == "critical-path-blocker" for key in _row_keys(flag))
+    critical_keys = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
+                     for entry in item.get("blocked_by") or ()}
+    critical_keys.update(key for flag in (flags if isinstance(flags, list) else ())
+                         if flag.get("reason") == "critical-path-blocker" for key in _row_keys(flag))
 
     def rank(row: dict) -> tuple[bool, bool, bool, float, str]:
+        critical = bool(_row_keys(row) & critical_keys)
         age = row.get("state_age_seconds")
-        return not _row_keys(row) & hot, not row.get("urgent"), age is None, -(age or 0), row_key(row)
+        return not critical, not row.get("urgent"), age is None, -(age or 0), row_key(row)
 
     found = [(kind, sorted((row for row in rows if _kind(row) is kind), key=rank)) for kind in KINDS]
     return [(kind, kind_rows) for kind, kind_rows in found if kind_rows]
