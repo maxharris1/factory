@@ -16,7 +16,7 @@ activity.html, efficiency.html, evals.html, health.html, settings.html,
 ticket.html), the new shell's pages (floor.html, inbox.html, backlog.html,
 tickets.html, story.html, report.html, machine.html, accounts.html),
 tickets.json (a record per
-tracked ticket) and evals.json (the newest weekly eval reports in the evals
+tracked ticket), inbox.json (a packet per ticket waiting on Max) and evals.json (the newest weekly eval reports in the evals
 dir, lib/dashboard_evals.py); `push` sends them all and, over ssh, each
 settled QA run's evidence folder (lib/qa_evidence_push.py).
 `push --status-only` sends status.json alone (the live pushes `orch poll`
@@ -71,7 +71,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="orch dashboard", add_help=True)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     snapshot = commands.add_parser(
-        "snapshot", help="write status.json, the pages, tickets.json and evals.json"
+        "snapshot", help="write status.json, the pages, tickets.json, inbox.json and evals.json"
     )
     push = commands.add_parser("push", help="snapshot and push when configured")
     for sub in (snapshot, push):

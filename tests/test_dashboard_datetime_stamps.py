@@ -12,7 +12,7 @@ from lib import (
     account_doctor, dashboard, dashboard_cli, device_pool, device_sync, feeder, lane_limit, linear_webhook,
     qa_evidence_push, telemetry,
 )
-from lib.dashboard import HANDED_OFF_EXTERNALLY, _age, _read_db, collect_snapshot
+from lib.dashboard import HANDED_OFF_EXTERNALLY, SNAPSHOT_FILES, _age, _read_db, collect_snapshot
 from lib.role_router import central_routing
 from lib.routing_settings import change, live_table
 from tests.job_times_support import storing_bad_times
@@ -85,6 +85,12 @@ class _Capture:
         self.sent.append(tuple(paths))
 
 
+def published(paths) -> list[str]:
+    names = sorted(path.name for path in paths)
+    assert {"status.json", "tickets.json", "inbox.json", "evals.json"} <= set(names)
+    return names
+
+
 def _push(tmp_path: Path, db: Path, log: Path, monkeypatch) -> tuple[int, _Capture]:
     capture = _Capture()
     monkeypatch.delenv("ORCH_DB", raising=False)
@@ -105,6 +111,7 @@ def test_a_push_publishes_with_cleffy_213s_finished_at_left_as_is(
     assert code == 0
     assert len(capture.sent) == 1
     assert all(path.is_file() for path in capture.sent[0])
+    assert published(capture.sent[0]) == sorted(SNAPSHOT_FILES)
     with sqlite3.connect(db) as connection:
         assert connection.execute(
             "SELECT finished_at FROM jobs WHERE id = '2b81e0489a1349e78012ee59ef76692c'"
@@ -445,8 +452,8 @@ def test_a_push_publishes_with_an_active_limit_limited_at_a_datetime_string(
         code, capture = _push(run, db, log, monkeypatch)
         assert code == 0
         assert len(capture.sent) == 1
-        sent[limited_at] = sorted(path.name for path in capture.sent[0])
-    assert len(sent[STAMP]) == 22
+        sent[limited_at] = published(capture.sent[0])
+    assert sent[STAMP] == sorted(SNAPSHOT_FILES)
     assert sent[STAMP] == sent[STAMP_EPOCH]
 
 
