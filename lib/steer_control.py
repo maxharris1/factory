@@ -20,6 +20,7 @@ SPOOL_ENV = "ORCH_STEER_SPOOL"
 ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,64}")
 JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
 SPOOL_NAME_PATTERN = re.compile(r"\d{20}-([A-Za-z0-9_-]{16,64})\.json")
+SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 ACK_STATUSES = ("applied", "rejected", "failed")
 MODE = 0o640
 MAX_BODY_BYTES = 64 * 1024
@@ -37,20 +38,20 @@ def _matches(pattern: re.Pattern[str]) -> Callable[[object], bool]:
 
 _is_job_id_shape = _matches(JOB_ID_PATTERN)
 
+
+def _is_text(value: object, max_chars: int) -> bool:
+    return isinstance(value, str) and len(value) <= max_chars and SURROGATE_PATTERN.search(value) is None
+
+
 VALIDATORS: Mapping[str, Callable[[object], bool]] = {
     "id": _matches(ID_PATTERN),
     "job_id": lambda value: _is_job_id_shape(value) and value not in (".", ".."),
     "op": lambda value: isinstance(value, str) and value in OPS,
-    "actor": lambda value: (
-        isinstance(value, str)
-        and bool(value.strip())
-        and len(value) <= MAX_ACTOR_CHARS
-        and value.isprintable()
-    ),
+    "actor": lambda value: _is_text(value, MAX_ACTOR_CHARS) and bool(value.strip()) and value.isprintable(),
     "created_at": lambda value: (
         isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < math.inf
     ),
-    "text": lambda value: value is None or (isinstance(value, str) and len(value) <= MAX_TEXT_CHARS),
+    "text": lambda value: value is None or _is_text(value, MAX_TEXT_CHARS),
     "pin_to_pr": lambda value: type(value) is bool,
 }
 
@@ -142,7 +143,7 @@ def _write(spool: Path, name: str, body: Mapping[str, object]) -> Path:
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, MODE)
     try:
         with os.fdopen(fd, "wb") as out:
-            out.write(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+            out.write(json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"))
             out.flush()
             os.fchmod(out.fileno(), MODE)
             os.fsync(out.fileno())
@@ -161,7 +162,7 @@ def _read(path: Path) -> object | None:
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BODY_BYTES:
                 return None
             raw = handle.read(MAX_BODY_BYTES + 1)
-        return json.loads(raw.decode("utf-8", "surrogatepass")) if len(raw) <= MAX_BODY_BYTES else None
+        return json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BODY_BYTES else None
     except (OSError, ValueError):
         return None
 
@@ -180,7 +181,7 @@ def _entries(spool: Path, request_id: str | None = None) -> list[tuple[Path, obj
 
 ACK_VALIDATORS: Mapping[str, Callable[[object], bool]] = {
     "status": lambda value: isinstance(value, str) and value in ACK_STATUSES,
-    "detail": lambda value: isinstance(value, str) and len(value) <= MAX_DETAIL_CHARS,
+    "detail": lambda value: _is_text(value, MAX_DETAIL_CHARS),
     "acked_at": VALIDATORS["created_at"],
 }
 
@@ -246,11 +247,12 @@ def ack_request(
     _check_root(spool_dir)
     if not VALIDATORS["id"](request_id):
         raise SteerError("invalid steer request id")
-    if status not in ACK_STATUSES:
-        raise SteerError(f"invalid ack status: {status!r}")
     if not isinstance(detail, str):
         raise SteerError("ack detail must be a string")
     ack = {"status": status, "detail": detail[:MAX_DETAIL_CHARS], "acked_at": now()}
+    for name, valid in ACK_VALIDATORS.items():
+        if not valid(ack[name]):
+            raise SteerError(f"invalid ack field: {name}")
     acked = False
     for path, body in _entries(spool_dir, request_id):
         request = _pending(body)

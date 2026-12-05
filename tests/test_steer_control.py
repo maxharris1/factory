@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 import stat
@@ -464,23 +465,23 @@ def test_poll_prunes_old_acked_records(spool):
 
 
 def read_body(path):
-    return json.loads(path.read_bytes().decode("utf-8", "surrogatepass"))
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        os.fsdecode(b"report-\xff.txt"),
         "\U0001f600" * steer_control.MAX_TEXT_CHARS,
-        "nul\x00 \udcff end",
-        chr(0xD83D) + chr(0xDE00),
-        (chr(0xD83D) + chr(0xDE00) + "\U0001f600") * (steer_control.MAX_TEXT_CHARS // 3),
+        "nul\x00 caf\u00e9 \ufffd end",
+        ("\U0001f600" + "\u00e9" + "\uffff") * (steer_control.MAX_TEXT_CHARS // 3),
     ],
-    ids=["surrogateescape", "max-astral", "nul-and-lone-surrogate", "surrogate-pair", "max-pairs-and-astral"],
+    ids=["max-astral", "nul-and-non-ascii", "max-mixed"],
 )
 def test_accepted_request_and_ack_detail_round_trip(spool, text):
     request = new_request(JOB, "nudge", "alice", text=text)
     request_path = enqueue_request(spool, request)
+    assert read_body(request_path)["text"] == text
     assert poll_requests(spool, JOB) == [request]
     other = make(2)
     path = enqueue_request(spool, other)
@@ -493,6 +494,55 @@ def test_accepted_request_and_ack_detail_round_trip(spool, text):
     assert (acked["text"], acked["ack"]["detail"]) == (text, detail)
     assert poll_requests(spool, JOB) == []
     assert ack_request(spool, request.id, "applied", detail) is False
+
+
+SURROGATE_TEXTS = pytest.mark.parametrize(
+    "text",
+    [os.fsdecode(b"report-\xff.txt"), "nul\x00 \udcff end", chr(0xD83D) + chr(0xDE00)],
+    ids=["surrogateescape", "lone-surrogate", "surrogate-pair"],
+)
+
+
+@SURROGATE_TEXTS
+def test_request_with_surrogate_text_is_rejected(spool, text):
+    with pytest.raises(SteerError, match="text"):
+        new_request(JOB, "nudge", "alice", text=text)
+    with pytest.raises(SteerError, match="text"):
+        enqueue_request(spool, {**valid(), "text": text})
+    with pytest.raises(SteerError, match="actor"):
+        enqueue_request(spool, {**valid(), "actor": "al" + text})
+    assert names(spool) == []
+
+
+@SURROGATE_TEXTS
+def test_ack_with_surrogate_detail_is_rejected_and_request_stays_pending(spool, text):
+    path = enqueue_request(spool, make(1))
+    before = path.read_bytes()
+    with pytest.raises(SteerError, match="detail"):
+        ack_request(spool, make(1).id, "failed", text)
+    assert path.read_bytes() == before
+    assert names(spool) == [path.name]
+    assert poll_requests(spool, JOB) == [make(1)]
+
+
+@pytest.mark.parametrize("acked_at", [math.nan, math.inf, -1.0])
+def test_ack_with_non_finite_time_is_rejected_and_request_stays_pending(spool, acked_at):
+    path = enqueue_request(spool, make(1))
+    before = path.read_bytes()
+    with pytest.raises(SteerError, match="acked_at"):
+        ack_request(spool, make(1).id, "applied", now=lambda: acked_at)
+    assert path.read_bytes() == before
+    assert names(spool) == [path.name]
+
+
+def test_poll_skips_non_utf8_record_and_leaves_it(spool):
+    body = {**dataclasses.asdict(make(2)), "text": "x\udcff"}
+    planted = spool / f"{1:020d}-{make(2).id}.json"
+    planted.write_bytes(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+    good = enqueue_request(spool, make(1))
+    assert poll_requests(spool, JOB) == [make(1)]
+    assert ack_request(spool, make(2).id, "applied") is False
+    assert names(spool) == sorted([planted.name, good.name])
 
 
 def corrupt_ack(body):
