@@ -261,21 +261,24 @@ def test_the_size_line_is_not_read_as_a_finding() -> None:
     assert [(f.id, f.rule) for f in evidence.findings] == [("f-1", "keep one owner per criterion")]
 
 
-def sized_review_steps(size_flag: object) -> list[str]:
+def sized_review_steps(size_flag: object, plan: str = "") -> list[str]:
     action, recipient, attempt, head, extra = snapshots.CASES["review"]
     job = snapshots._job(action, recipient, attempt, head, {**extra, "round": "1/3", "size_flag": size_flag})
-    factory_md = snapshots.FACTORY_MD.replace("ship: merge\n", "ship: merge\nplan:\n  max_lines: 500\n")
+    factory_md = snapshots.FACTORY_MD.replace("ship: merge\n", f"ship: merge\nplan:\n  max_lines: 500\n{plan}")
     context, findings = parse_factory_context(factory_md)
     assert context is not None and context.config.plan_max_lines == 500, findings
     return steps(render_brief(job, bot="codex-bot", context=context, factory_root=snapshots.BOX_FACTORY_ROOT))
 
 
-def test_a_size_flag_is_one_step_that_never_blocks() -> None:
-    flagged = [step for step in sized_review_steps({"changed_lines": 777, "estimate": 290}) if "Size flag" in step]
+@pytest.mark.parametrize(("plan", "padding"), [("", "x1.6 (464)"), ("  padding_factor: 1.25\n", "x1.25 (363)")])
+def test_a_size_flag_is_one_step_that_never_blocks(plan: str, padding: str) -> None:
+    flagged = [
+        step for step in sized_review_steps({"changed_lines": 777, "estimate": 290}, plan) if "Size flag" in step
+    ]
 
     assert len(flagged) == 1
     assert flagged[0].endswith(
-        "Size flag: the PR changes 777 lines, over both the plan's estimate of 290 x1.35 (392) and the "
+        f"Size flag: the PR changes 777 lines, over both the plan's estimate of 290 {padding} and the "
         "500-line plan line. It is not a finding and does not block. Use the estimate in your closing `Size:` line."
     )
 

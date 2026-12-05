@@ -796,6 +796,32 @@ def test_plan_thresholds_that_are_not_positive_integers_are_refused(
     assert [f.severity for f in warnings] == ["warning"]
 
 
+def factory_with_plan(plan: str) -> str:
+    return f"---\n{yaml.safe_dump(VALID, sort_keys=False)}plan:\n{plan}---\n"
+
+
+def test_padding_factor_is_read_from_factory_md_and_defaults_to_1_6() -> None:
+    config, findings = parse_factory_md(factory_with_plan("  padding_factor: 1.25\n  max_lines: 100\n"))
+    assert findings == []
+    assert config is not None
+    assert (config.plan_padding_factor, config.plan_max_lines) == (1.25, 100)
+    default, _ = parse_factory_md(factory_with_plan("  max_lines: 100\n"))
+    assert default is not None and default.plan_padding_factor == 1.6
+
+
+@pytest.mark.parametrize("value", ["'1.5'", "true", "null", ".inf", ".nan", "0.9", "1" + "0" * 400])
+def test_a_padding_factor_that_is_not_a_finite_number_of_at_least_1_is_refused(value: str) -> None:
+    text = factory_with_plan(f"  padding_factor: {value}\n")
+    config, findings = parse_factory_md(text)
+    assert config is None
+    assert [(f.severity, f.message) for f in findings] == [
+        ("error", "plan.padding_factor must be a finite number of at least 1")
+    ]
+    lenient, warnings = parse_factory_md(text, strict=False)
+    assert lenient is not None and lenient.plan_padding_factor == 1.6
+    assert [f.severity for f in warnings] == ["warning"]
+
+
 def test_plan_must_be_a_mapping_and_its_unknown_keys_warn_when_lenient(tmp_path: Path) -> None:
     data = copy.deepcopy(VALID)
     data["plan"] = 400

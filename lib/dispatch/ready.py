@@ -2028,10 +2028,11 @@ class ReadyMixin:
             ).fetchone()
         estimate = None if row is None else row["plan_estimate"]
         changed = ticket.changed_lines
+        factory = ticket.factory
         if (
             estimate is None
             or changed is None
-            or changed <= max(ticket.factory.plan_max_lines, padded_estimate(estimate))
+            or changed <= max(factory.plan_max_lines, padded_estimate(estimate, factory.plan_padding_factor))
         ):
             return None
         return {"changed_lines": changed, "estimate": estimate}

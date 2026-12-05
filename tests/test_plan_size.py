@@ -38,10 +38,22 @@ def brief(criteria: int, pad: str = "") -> str:
 
 class SizeFlow(ResumeFlow):
     def __init__(
-        self, tmp_path: Path, *, criteria: int = 2, max_lines: int = 400, max_criteria: int = 5, pad: str = ""
+        self,
+        tmp_path: Path,
+        *,
+        criteria: int = 2,
+        max_lines: int = 400,
+        max_criteria: int = 5,
+        padding_factor: float = 1.6,
+        pad: str = "",
     ):
         super().__init__(tmp_path, enabled=True)
-        self.factory = replace(self.factory, plan_max_lines=max_lines, plan_max_criteria=max_criteria)
+        self.factory = replace(
+            self.factory,
+            plan_max_lines=max_lines,
+            plan_max_criteria=max_criteria,
+            plan_padding_factor=padding_factor,
+        )
         self.comments.append(comment("brief-1", brief(criteria, pad), author="grok-login", created_at=self.now[0]))
         assert self.say("1", GO.format(state="planning"), "grok-login") == "queued-plan"
 
@@ -59,17 +71,27 @@ def size_wakes(flow: SizeFlow) -> list[dict]:
     return [json.loads(row["detail"]) for row in grok_wakes(flow, "clarify") if row["source_comment_id"] == "500"]
 
 
-def test_the_estimate_is_padded_by_1_35_and_rounded_up() -> None:
-    assert (padded_estimate(296), padded_estimate(297), padded_estimate(300)) == (400, 401, 405)
-    assert (padded_estimate(0), padded_estimate(1)) == (0, 2)
+@pytest.mark.parametrize(
+    ("estimate", "factor", "padded"),
+    [(250, 1.6, 400), (251, 1.6, 402), (0, 1.6, 0), (80, 1.25, 100), (81, 1.25, 102), (10, 1.1, 11)],
+)
+def test_the_estimate_is_padded_exactly_and_rounded_up(estimate: int, factor: float, padded: int) -> None:
+    assert padded_estimate(estimate, factor) == padded
 
 
 @pytest.mark.parametrize(
-    ("estimate", "outcome"),
-    [(296, "queued-plan-build"), (297, "waiting-max-size")],
+    ("settings", "estimate", "outcome", "padding"),
+    [
+        ({}, 250, "queued-plan-build", ""),
+        ({}, 251, "waiting-max-size", "estimate=251 x1.6=402 (line 400)"),
+        ({"padding_factor": 1.25, "max_lines": 100}, 80, "queued-plan-build", ""),
+        ({"padding_factor": 1.25, "max_lines": 100}, 81, "waiting-max-size", "estimate=81 x1.25=102 (line 100)"),
+    ],
 )
-def test_the_line_sits_between_estimates_296_and_297(tmp_path: Path, estimate: int, outcome: str) -> None:
-    flow = SizeFlow(tmp_path)
+def test_the_line_sits_between_the_padded_estimates(
+    tmp_path: Path, settings: dict, estimate: int, outcome: str, padding: str
+) -> None:
+    flow = SizeFlow(tmp_path, **settings)
 
     assert flow.plan("500", "ac=met", estimated(estimate)) == outcome
 
@@ -84,7 +106,7 @@ def test_the_line_sits_between_estimates_296_and_297(tmp_path: Path, estimate: i
     assert job_count(flow.queue, "build") == 0
     [wake] = size_wakes(flow)
     assert wake["detail"] == (
-        f"plan-over-size: estimate=297 x1.35=401 (line 400), criteria=2 (line 5), {PR}500\n{SPLIT.strip()}"
+        f"plan-over-size: {padding}, criteria=2 (line 5), {PR}500\n{SPLIT.strip()}"
     )
 
 
@@ -111,7 +133,7 @@ def test_the_project_sets_its_own_line(tmp_path: Path) -> None:
     assert flow.plan("500", "ac=met", estimated(40, "Plan.\n")) == "waiting-max-size"
     [wake] = size_wakes(flow)
     assert wake["detail"] == (
-        f"plan-over-size: estimate=40 x1.35=54 (line 50), criteria=2 (line 1), {PR}500\nno split proposed"
+        f"plan-over-size: estimate=40 x1.6=64 (line 50), criteria=2 (line 1), {PR}500\nno split proposed"
     )
 
 
@@ -415,13 +437,18 @@ def test_max_closing_the_pr_mid_split_stops_the_drain(tmp_path: Path) -> None:
     assert flow.transitions("abandoned") == [("plan-check", "closed-unmerged")]
 
 
-def test_estimate_296_with_a_parsed_split_still_queues_build(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("estimate", "outcome", "filed"),
+    [(249, "queued-plan-build", []), (250, "queued-plan-build", []), (251, "auto-split", [300, 301])],
+)
+def test_a_parsed_split_auto_files_only_over_the_line(
+    tmp_path: Path, estimate: int, outcome: str, filed: list[int]
+) -> None:
     flow = SplitFlow(tmp_path)
 
-    assert flow.plan("500", "ac=met", estimated(296, SPLIT_BODY)) == "queued-plan-build"
+    assert flow.plan("500", "ac=met", estimated(estimate, SPLIT_BODY)) == outcome
 
-    assert flow.actions.issues == {}
-    assert flow.state()["workflow_state"] == "building"
+    assert list(flow.actions.issues) == filed
 
 
 @pytest.mark.parametrize(
@@ -439,7 +466,7 @@ def test_a_split_that_does_not_parse_or_a_linear_or_unlabelled_repo_still_parks(
 ) -> None:
     flow = SplitFlow(tmp_path, tickets=tickets, intake_label=intake_label)
 
-    assert flow.plan("500", "ac=met", estimated(300, body)) == "waiting-max-size"
+    assert flow.plan("500", "ac=met", estimated(251, body)) == "waiting-max-size"
 
     assert flow.actions.issues == {}
     assert flow.state()["workflow_state"] == "waiting-max"

@@ -14,6 +14,7 @@ from lib.factory_md import (
     CheckCommand,
     DEFAULT_PLAN_MAX_CRITERIA,
     DEFAULT_PLAN_MAX_LINES,
+    DEFAULT_PLAN_PADDING_FACTOR,
     FactoryContext,
 )
 from lib.github_actions import TOKEN_VARIABLES
@@ -197,6 +198,9 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "unmapped": unmapped if isinstance(unmapped, str) and _UNMAPPED.fullmatch(unmapped) else None,
         "plan_max_lines": (
             context.config.plan_max_lines if context is not None else DEFAULT_PLAN_MAX_LINES
+        ),
+        "plan_padding_factor": (
+            context.config.plan_padding_factor if context is not None else DEFAULT_PLAN_PADDING_FACTOR
         ),
         "plan_max_criteria": (
             context.config.plan_max_criteria if context is not None else DEFAULT_PLAN_MAX_CRITERIA

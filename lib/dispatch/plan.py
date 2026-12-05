@@ -546,11 +546,12 @@ class PlanCoordinator:
         )
         max_lines = ticket.factory.plan_max_lines
         max_criteria = ticket.factory.plan_max_criteria
-        padded = padded_estimate(estimate)
+        factor = ticket.factory.plan_padding_factor
+        padded = padded_estimate(estimate, factor)
         if padded <= max_lines and criteria <= max_criteria:
             return None
         return (
-            f"estimate={estimate} x1.35={padded} (line {max_lines}), "
+            f"estimate={estimate} x{factor:g}={padded} (line {max_lines}), "
             f"criteria={criteria} (line {max_criteria})"
         )
 

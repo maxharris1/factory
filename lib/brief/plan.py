@@ -41,8 +41,8 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
             "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
             "`## Proposed split`. `orch job done` requires it.",
-            "4. The size check multiplies the estimate by 1.35 and rounds up, because estimates run "
-            f"low. When that padded number is over {facts['plan_max_lines']} lines, or the ticket has "
+            f"4. The size check multiplies the estimate by {facts['plan_padding_factor']:g} and rounds up, "
+            f"because estimates run low. When that padded number is over {facts['plan_max_lines']} lines, or the ticket has "
             f"more than {facts['plan_max_criteria']} acceptance criteria, add a `## Proposed split` "
             "section with one `### <title>` block per smaller ticket. Under each title put its "
             "criteria as `- ac-<n>: ...` lines, its expected lines as `Estimate: <n>`, and "

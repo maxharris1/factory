@@ -35,8 +35,12 @@ itself while ticket_state.cap_extra is below it; after that the ticket
 waits for a person as before.
 
 plan.max_lines and plan.max_criteria are optional (issue #502): positive
-integers, default 400 and 5. A plan's Estimate is multiplied by 1.35 and
-rounded up before the comparison (issue #1021). A plan
+integers, default 400 and 5. plan.padding_factor is optional (issue #3093):
+a finite number of at least 1, default 1.6. A plan's Estimate is multiplied
+by it exactly and rounded up before the comparison. 1.6 is the observed p75
+(1.57) of actual over estimated lines across 33 recently merged planned
+Factory PRs, rounded up to the next tenth; the sample is Factory-only, a
+convenience sample, and counts fixes between plan and merge. A plan
 whose padded estimate is over max_lines, or a ticket with more builder
 criteria, waits for Max instead of queuing the build.
 
@@ -235,9 +239,9 @@ _CI_KEYS = {
 }
 DEFAULT_CI_FORCE_RERUN_PATHS = (".github/workflows/**",)
 DEFAULT_CI_SILENCE_GRACE_MINUTES = 10
-_PLAN_KEYS = {"max_lines", "max_criteria"}
+_PLAN_KEYS = {"max_lines", "max_criteria", "padding_factor"}
 DEFAULT_PLAN_MAX_LINES = 400
-PLAN_ESTIMATE_FACTOR = Fraction(27, 20)
+DEFAULT_PLAN_PADDING_FACTOR = 1.6
 DEFAULT_PLAN_MAX_CRITERIA = 5
 _HOLD_KEYS = {"label", "approver", "paths"}
 TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", "rule_engine", "human_reviewers", "routing")
@@ -372,6 +376,7 @@ class FactoryConfig:
     pre_ready: CheckCommand | None = None
     plan_max_lines: int = DEFAULT_PLAN_MAX_LINES
     plan_max_criteria: int = DEFAULT_PLAN_MAX_CRITERIA
+    plan_padding_factor: float = DEFAULT_PLAN_PADDING_FACTOR
     ci_branches: tuple[str, ...] | None = None
     ci_local_checks: tuple[str, ...] = ()
     ci_required_checks: tuple[str, ...] = ()
@@ -440,8 +445,8 @@ def _typed(value: object) -> object:
     return (type(value), value)
 
 
-def padded_estimate(estimate: int) -> int:
-    return math.ceil(estimate * PLAN_ESTIMATE_FACTOR)
+def padded_estimate(estimate: int, factor: float) -> int:
+    return math.ceil(estimate * Fraction(str(factor)))
 
 
 def default_finish_line(ship: str) -> str:
@@ -525,7 +530,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
     shared_paths = _path_list(data.get("shared_paths"), "shared_paths", findings)
     human_reviewers = _human_reviewers(data.get("human_reviewers"), findings)
     max_holders_per_path, exclusive_paths, required_checks = _feeder(data, findings, unknown)
-    plan_max_lines, plan_max_criteria = _plan(data, findings, unknown)
+    plan_max_lines, plan_max_criteria, plan_padding_factor = _plan(data, findings, unknown)
     (
         ci_branches,
         ci_local_checks,
@@ -615,6 +620,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         exclusive_paths=exclusive_paths,
         required_checks=required_checks,
         plan_max_lines=plan_max_lines,
+        plan_padding_factor=plan_padding_factor,
         plan_max_criteria=plan_max_criteria,
         ci_branches=ci_branches,
         ci_local_checks=ci_local_checks,
@@ -1121,15 +1127,16 @@ def _glob_names(value: object, field: str, findings: list[Finding]) -> tuple[str
     return tuple(names)
 
 
-def _plan(data: dict, findings: list[Finding], unknown: str) -> tuple[int, int]:
+def _plan(data: dict, findings: list[Finding], unknown: str) -> tuple[int, int, float]:
     value = data.get("plan", {})
     if not isinstance(value, dict):
         findings.append(Finding("error", "plan must be a mapping"))
-        return DEFAULT_PLAN_MAX_LINES, DEFAULT_PLAN_MAX_CRITERIA
+        return DEFAULT_PLAN_MAX_LINES, DEFAULT_PLAN_MAX_CRITERIA, DEFAULT_PLAN_PADDING_FACTOR
     findings.extend(_unknown(value, _PLAN_KEYS, "plan", unknown))
     return (
         _positive(value, "max_lines", DEFAULT_PLAN_MAX_LINES, findings, unknown),
         _positive(value, "max_criteria", DEFAULT_PLAN_MAX_CRITERIA, findings, unknown),
+        _padding_factor(value, findings, unknown),
     )
 
 
@@ -1429,6 +1436,19 @@ def _positive(
         findings.append(Finding(severity, f"plan.{key} must be a positive integer"))
         return default
     return int(value)
+
+
+def _padding_factor(plan: dict, findings: list[Finding], severity: str) -> float:
+    value = plan.get("padding_factor", DEFAULT_PLAN_PADDING_FACTOR)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            factor = float(value)
+        except OverflowError:
+            factor = math.inf
+        if math.isfinite(factor) and factor >= 1:
+            return factor
+    findings.append(Finding(severity, "plan.padding_factor must be a finite number of at least 1"))
+    return DEFAULT_PLAN_PADDING_FACTOR
 
 
 def _path_list(value: object, name: str, findings: list[Finding]) -> tuple[str, ...]:
