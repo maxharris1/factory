@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import re
+import stat
 
 import pytest
 
-from lib.steer_control import SPOOL_ENV, SteerError, SteerRequest, new_request, parse_request, spool_dir
+from lib import steer_control
+from lib.steer_control import (
+    SPOOL_ENV,
+    SteerError,
+    SteerRequest,
+    ack_request,
+    enqueue_request,
+    new_request,
+    parse_request,
+    poll_requests,
+    spool_dir,
+)
 
 
 def valid() -> dict[str, object]:
@@ -230,3 +243,221 @@ def test_spool_dir_rejects_world_access(tmp_path, mode):
     os.chmod(spool, mode)
     with pytest.raises(SteerError):
         spool_dir({SPOOL_ENV: str(spool)})
+
+
+JOB = "0490b757c82f4a73"
+
+
+def make(n: int, job_id: str = JOB) -> SteerRequest:
+    return parse_request({**valid(), "id": f"{n:032d}", "job_id": job_id})
+
+
+@pytest.fixture
+def spool(tmp_path):
+    path = tmp_path / "spool"
+    path.mkdir(mode=0o700)
+    return path
+
+
+def names(path):
+    return sorted(os.listdir(path))
+
+
+def test_enqueue_writes_request_file(spool):
+    request = make(1)
+    path = enqueue_request(spool, request)
+    assert path.parent == spool
+    assert re.fullmatch(r"\d{20}-" + request.id + r"\.json", path.name)
+    assert stat.S_IMODE(os.lstat(path).st_mode) == 0o640
+    assert parse_request(json.loads(path.read_text())) == request
+    assert names(spool) == [path.name]
+
+
+def test_enqueue_mode_ignores_umask(spool):
+    old = os.umask(0o077)
+    try:
+        path = enqueue_request(spool, make(1))
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.lstat(path).st_mode) == 0o640
+
+
+def test_enqueue_validates_mapping(spool):
+    path = enqueue_request(spool, {**valid(), "id": "b" * 20})
+    assert parse_request(json.loads(path.read_text())).id == "b" * 20
+    with pytest.raises(SteerError):
+        enqueue_request(spool, {**valid(), "id": "../" + "a" * 16})
+    assert names(spool) == [path.name]
+
+
+@pytest.mark.parametrize("request_", [None, "x", ["a"]])
+def test_enqueue_rejects_non_request(spool, request_):
+    with pytest.raises(SteerError):
+        enqueue_request(spool, request_)
+    assert names(spool) == []
+
+
+def bad_roots(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    os.symlink(real, link)
+    file = tmp_path / "file"
+    file.write_text("")
+    return real, [link, file, tmp_path / "absent"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda root: enqueue_request(root, make(1)),
+        lambda root: poll_requests(root, JOB),
+        lambda root: ack_request(root, make(1).id, "applied"),
+    ],
+    ids=["enqueue", "poll", "ack"],
+)
+def test_rejects_bad_spool_root(tmp_path, call):
+    real, roots = bad_roots(tmp_path)
+    for root in roots:
+        with pytest.raises(SteerError):
+            call(root)
+    assert names(real) == []
+
+
+def test_enqueue_refuses_planted_temp_symlink(spool, tmp_path, monkeypatch):
+    request = make(1)
+    monkeypatch.setattr(steer_control.time, "time_ns", lambda: 7)
+    monkeypatch.setattr(steer_control.secrets, "token_hex", lambda n: "ab" * n)
+    name = f"{7:020d}-{request.id}.json"
+    target = tmp_path / "target"
+    target.write_text("original")
+    trap = spool / f".{name}.{'ab' * 6}.tmp"
+    os.symlink(target, trap)
+    with pytest.raises(OSError):
+        enqueue_request(spool, request)
+    assert os.path.islink(trap)
+    assert target.read_text() == "original"
+    assert names(spool) == [trap.name]
+
+
+def test_enqueue_failure_after_temp_cleans_up(spool, monkeypatch):
+    def boom(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(steer_control.os, "fsync", boom)
+    with pytest.raises(OSError):
+        enqueue_request(spool, make(1))
+    assert names(spool) == []
+
+
+def test_poll_returns_requests_in_enqueue_order(spool):
+    requests = [make(n) for n in (3, 1, 2)]
+    for request in requests:
+        enqueue_request(spool, request)
+    enqueue_request(spool, make(9, job_id="other-job"))
+    assert poll_requests(spool, JOB) == requests
+    assert poll_requests(spool, JOB) == requests
+    assert poll_requests(spool, "other-job") == [make(9, job_id="other-job")]
+
+
+@pytest.mark.parametrize("job_id", ["..", "a/b", "", 7])
+def test_poll_rejects_bad_job_id(spool, job_id):
+    with pytest.raises(SteerError):
+        poll_requests(spool, job_id)
+
+
+def test_poll_skips_unsafe_entries_and_leaves_them(spool, tmp_path):
+    good = enqueue_request(spool, make(1))
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(dataclasses.asdict(make(2))))
+    planted = {
+        "link": f"{1:020d}-{make(2).id}.json",
+        "dir": f"{2:020d}-{make(3).id}.json",
+        "big": f"{3:020d}-{make(4).id}.json",
+        "bad": f"{4:020d}-{make(5).id}.json",
+        "invalid": f"{5:020d}-{make(6).id}.json",
+        "fifo": f"{6:020d}-{make(7).id}.json",
+    }
+    os.symlink(outside, spool / planted["link"])
+    (spool / planted["dir"]).mkdir()
+    big = {**dataclasses.asdict(make(4)), "text": "x" * 4000}
+    (spool / planted["big"]).write_text(json.dumps(big) + " " * (64 * 1024))
+    (spool / planted["bad"]).write_text("{not json")
+    (spool / planted["invalid"]).write_text(json.dumps({**valid(), "id": make(6).id, "op": "kill"}))
+    os.mkfifo(spool / planted["fifo"])
+    (spool / "stray.json").write_text(json.dumps(dataclasses.asdict(make(8))))
+    assert poll_requests(spool, JOB) == [make(1)]
+    assert names(spool) == sorted([good.name, "stray.json", *planted.values()])
+
+
+def test_ack_marks_request_in_place(spool):
+    first = enqueue_request(spool, make(1))
+    enqueue_request(spool, make(2))
+    assert ack_request(spool, make(1).id, "applied", "done", now=lambda: 1234.5) is True
+    body = json.loads(first.read_text())
+    assert body["ack"] == {"status": "applied", "detail": "done", "acked_at": 1234.5}
+    assert parse_request({k: v for k, v in body.items() if k != "ack"}) == make(1)
+    assert stat.S_IMODE(os.lstat(first).st_mode) == 0o640
+    assert poll_requests(spool, JOB, now=lambda: 1234.5) == [make(2)]
+    assert len(names(spool)) == 2
+
+
+def test_ack_repeat_and_unknown_return_false(spool):
+    enqueue_request(spool, make(1))
+    assert ack_request(spool, make(1).id, "rejected") is True
+    assert ack_request(spool, make(1).id, "applied") is False
+    assert ack_request(spool, make(5).id, "applied") is False
+
+
+def test_ack_ignores_symlinked_request(spool, tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(dataclasses.asdict(make(1))))
+    os.symlink(outside, spool / f"{1:020d}-{make(1).id}.json")
+    assert ack_request(spool, make(1).id, "applied") is False
+    assert "ack" not in json.loads(outside.read_text())
+
+
+@pytest.mark.parametrize(
+    ("request_id", "status", "detail"),
+    [
+        ("a" * 32, "done", ""),
+        ("a" * 32, None, ""),
+        ("../" + "a" * 16, "applied", ""),
+        ("short", "applied", ""),
+        ("a" * 32, "applied", 5),
+        ("a" * 32, "applied", None),
+    ],
+)
+def test_ack_rejects_bad_input(spool, request_id, status, detail):
+    with pytest.raises(SteerError):
+        ack_request(spool, request_id, status, detail)
+
+
+def test_ack_clips_detail(spool):
+    path = enqueue_request(spool, make(1))
+    assert ack_request(spool, make(1).id, "failed", "d" * 900)
+    assert json.loads(path.read_text())["ack"]["detail"] == "d" * 500
+
+
+def test_ack_replace_failure_keeps_request_pending(spool, monkeypatch):
+    path = enqueue_request(spool, make(1))
+
+    def boom(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(steer_control.os, "replace", boom)
+    with pytest.raises(OSError):
+        ack_request(spool, make(1).id, "applied")
+    monkeypatch.undo()
+    assert poll_requests(spool, JOB) == [make(1)]
+    assert names(spool) == [path.name]
+
+
+def test_poll_prunes_old_acked_records(spool):
+    old = enqueue_request(spool, make(1))
+    fresh = enqueue_request(spool, make(2))
+    ack_request(spool, make(1).id, "applied", now=lambda: 1000.0)
+    ack_request(spool, make(2).id, "applied", now=lambda: 1000.0 + 3600)
+    assert poll_requests(spool, JOB, now=lambda: 1000.0 + 24 * 3600 + 1) == []
+    assert names(spool) == [fresh.name]
+    assert not old.exists()
