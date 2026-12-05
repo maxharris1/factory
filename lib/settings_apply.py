@@ -72,9 +72,10 @@ each request it has not seen:
   wait for the new code.
 * A body with `target: "linear-act"` asks to act on a Linear ticket that
   waits on Max (lib/linear_act.py): from the approver only, re-checked
-  against `orch.db` with `max_actions.ticket_wait`. The applier has no
-  Linear client, so a request that passes every check is
-  `failed no-linear-key`.
+  against `orch.db` with `max_actions.ticket_wait`. One that passes is
+  posted once on the Linear issue with a `<!-- dashboard-act <id> -->`
+  marker line and audited `applied` with the comment id; without the
+  `linear.api_key_env` key it is `failed no-linear-key`.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -145,6 +146,7 @@ if TYPE_CHECKING:
     from lib.account_settings import AccountRequest, PairRequest
     from lib.device_requests import Deploys, Host, RestartRequest, UpdateCodeRequest
     from lib.linear_act import LinearActRequest
+    from lib.linear_upload import LinearClient
 
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_NAME = "settings-audit.jsonl"
@@ -995,6 +997,7 @@ class Applier:
     routing: Path = ROOT / ROUTING_PATH
     look: Callable[[float], Host] | None = None
     deploys: Deploys | None = None
+    linear: LinearClient | None = None
 
     @property
     def audit_path(self) -> Path:
@@ -1042,7 +1045,8 @@ class Applier:
         from lib import linear_act
 
         if isinstance(request, linear_act.LinearActRequest):
-            return linear_act.apply(request, approver=self.approver, db=self.db, clock=self.clock)
+            return linear_act.apply(request, approver=self.approver, db=self.db, clock=self.clock,
+                                    linear=self.linear)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -2024,6 +2028,7 @@ def settings_watcher_for(
     spawn: dashboard_push.Spawn = subprocess.Popen,
     clock: Callable[[], float] = time.monotonic,
     log: Callable[[str], None],
+    linear_key_env: str | None = None,
 ) -> SettingsWatcher | None:
     if config is None:
         return None
@@ -2045,6 +2050,8 @@ def settings_watcher_for(
     env = {name: environ[name] for name in dashboard_push.CHILD_ENV if name in environ}
     env["ORCH_DB"] = str(db)
     env["PYTHONUNBUFFERED"] = "1"
+    if linear_key_env is not None and linear_key_env in environ:
+        env[linear_key_env] = environ[linear_key_env]
     ssh = push.transport == "ssh"
     return SettingsWatcher(
         argv,
@@ -2137,7 +2144,9 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
                 return skip_code
             db = Path(environ.get("ORCH_DB") or state_dir / "orch.db")
             try:
-                from lib import device_requests
+                from lib import device_requests, linear_upload
+
+                key = raw.get(orch_config.linear.api_key_env) if orch_config.linear else None
 
                 restart, pending = services(config_dir, state_dir)
                 applier = Applier(
@@ -2149,6 +2158,7 @@ def main(argv: list[str], *, environ: Mapping[str, str] | None = None,
                                            config_dir, state_dir, db),
                     deploys=device_requests.deploys_for(args.machines, args.orch, state_dir, db, raw,
                                                         clock),
+                    linear=linear_upload.HttpLinear(key) if key else None,
                 )
                 entries = run_pass(applier, spool_for(settings, orch_config.dashboard.push),
                                    settings.spool_owner)
