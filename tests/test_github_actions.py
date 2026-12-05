@@ -1750,6 +1750,7 @@ def test_ci_status_lists_every_latest_attempt_check_without_another_read() -> No
             log_url="https://github.com/owner/repo/actions/runs/123456/job/31000000004",
             run_id="123456",
             job_id="31000000004",
+            check_id="31000000004",
             workflow="actions-run:123456",
         ),
         CheckRow(
@@ -1758,6 +1759,7 @@ def test_ci_status_lists_every_latest_attempt_check_without_another_read() -> No
             "failure",
             started_at=epoch("2026-11-10T19:50:00"),
             completed_at=epoch("2026-11-10T19:56:00"),
+            check_id="31000000005",
             workflow="suite:77",
         ),
     )
