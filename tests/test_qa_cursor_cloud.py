@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import logging
 from pathlib import Path
 import socket
@@ -241,12 +241,12 @@ def test_ping_rejects_malformed_or_non_object_json_response(body: str) -> None:
         assert isinstance(exc_info.value, LaunchError)
 
 
-def _capture_ping_error(runner: CursorCloudRunner) -> LaunchError:
+def _capture_error(call: Callable[[], object]) -> LaunchError:
     try:
-        runner.ping()
+        call()
     except LaunchError as exc:
         return exc
-    pytest.fail("expected ping() to raise LaunchError")
+    pytest.fail("expected the call to raise LaunchError")
 
 
 def test_failed_call_leaks_no_key_or_authorization_header(
@@ -273,45 +273,32 @@ def test_failed_call_leaks_no_key_or_authorization_header(
         runner = _make_runner(primary.base_url, env={DEFAULT_KEY_ENV: sentinel})
         closed_runner = _make_runner(_closed_local_base_url(), env={DEFAULT_KEY_ENV: sentinel})
 
-        scenarios: list[tuple[CursorCloudRunner, type[LaunchError]]] = [
-            (runner, LaunchFailed),
-            (runner, LaunchFailed),
-            (runner, RunnerOutage),
-            (runner, UsageLimit),
-            (runner, LaunchFailed),
-            (runner, LaunchFailed),
-            (closed_runner, RunnerOutage),
+        primary.queue_response(
+            401,
+            {"code": "unauthorized", "message": f"Rejected Authorization: Bearer {sentinel}"},
+        )
+        primary.queue_redirect(302, f"{redirect_target.base_url}/steal-activity")
+
+        scenarios: list[tuple[Callable[[], object], type[LaunchError]]] = [
+            (runner.ping, LaunchFailed),
+            (runner.ping, LaunchFailed),
+            (runner.ping, RunnerOutage),
+            (runner.ping, UsageLimit),
+            (runner.ping, LaunchFailed),
+            (runner.ping, LaunchFailed),
+            (closed_runner.ping, RunnerOutage),
+            (lambda: runner.activity("bc-1"), LaunchFailed),
+            (lambda: runner.activity("bc-1"), LaunchFailed),
         ]
 
-        for target_runner, expected_exc in scenarios:
-            exc = _capture_ping_error(target_runner)
+        for call, expected_exc in scenarios:
+            exc = _capture_error(call)
             assert isinstance(exc, expected_exc)
             captured = capsys.readouterr()
             surfaces = (
                 str(exc),
                 repr(exc),
                 "".join(traceback.format_exception(exc)),
-                caplog.text,
-                captured.out,
-                captured.err,
-            )
-            for surface in surfaces:
-                assert sentinel not in surface
-                assert "authorization" not in surface.lower()
-
-        primary.queue_response(
-            401,
-            {"code": "unauthorized", "message": f"Rejected Authorization: Bearer {sentinel}"},
-        )
-        primary.queue_redirect(302, f"{redirect_target.base_url}/steal-activity")
-        for _ in range(2):
-            with pytest.raises(LaunchFailed) as activity_exc:
-                runner.activity("bc-1")
-            captured = capsys.readouterr()
-            surfaces = (
-                str(activity_exc.value),
-                repr(activity_exc.value),
-                "".join(traceback.format_exception(activity_exc.value)),
                 caplog.text,
                 captured.out,
                 captured.err,

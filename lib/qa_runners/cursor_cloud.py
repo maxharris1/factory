@@ -18,6 +18,8 @@ import urllib.parse
 import urllib.request
 
 from lib.qa_runners import (
+    ActivityEntry,
+    ActivityKind,
     AgentInfo,
     AgentStatus,
     Lane,
@@ -56,11 +58,17 @@ _RUN_ID_PATTERN = re.compile(r"\Arun-[A-Za-z0-9-]+\Z")
 _ALIVE_RUN_STATUSES = frozenset({"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"})
 _ENDED_RUN_STATUSES = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED"})
 _RUN_NOT_CANCELLABLE = frozenset({(409, "run_not_cancellable")})
+_ABSENT_STATUSES = frozenset({404, 405, 501})
+_MESSAGE_KINDS: dict[str, ActivityKind] = {"assistant_message": "assistant"}
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 
 class _NotFound(LaunchFailed):
+    pass
+
+
+class _BadPayload(LaunchFailed):
     pass
 
 
@@ -177,6 +185,28 @@ def _redact(text: str, secret: str) -> str:
     cleaned = _AUTH_TOKEN_PATTERN.sub("<redacted>", cleaned)
     cleaned = _AUTH_WORD_PATTERN.sub("<redacted>", cleaned)
     return cleaned
+
+
+def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEntry]:
+    messages = reply.get("messages")
+    if not isinstance(messages, list):
+        return []
+    entries: list[ActivityEntry] = []
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        entry_id = item.get("id")
+        message_type = item.get("type")
+        text = item.get("text")
+        if (
+            isinstance(entry_id, str)
+            and entry_id
+            and isinstance(message_type, str)
+            and message_type in _MESSAGE_KINDS
+            and isinstance(text, str)
+        ):
+            entries.append(ActivityEntry(entry_id, _MESSAGE_KINDS[message_type], _redact(text, secret)))
+    return entries
 
 
 def _trim_detail(text: str, secret: str) -> str:
@@ -397,6 +427,7 @@ class CursorCloudRunner:
         payload: Mapping[str, object] | None = None,
         timeout: float | None = None,
         tolerated: frozenset[tuple[int, str]] = frozenset(),
+        absent: frozenset[int] = frozenset(),
     ) -> dict[str, object]:
         if not path.startswith("/") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in path):
             raise LaunchFailed("request path must start with '/' and contain no control characters")
@@ -434,6 +465,8 @@ class CursorCloudRunner:
                     exc.close()
                 except (OSError, http.client.HTTPException):
                     pass
+            if exc.code in absent:
+                return {}
             if tolerated:
                 tolerated_body = _tolerated_body(exc.code, err_body[:_MAX_RESPONSE_BYTES], tolerated)
                 if tolerated_body is not None:
@@ -458,13 +491,13 @@ class CursorCloudRunner:
             ) from None
 
         if len(raw_body) > _MAX_RESPONSE_BYTES:
-            raise LaunchFailed(f"{RUNNER_NAME} {method} {template} response exceeded size limit")
+            raise _BadPayload(f"{RUNNER_NAME} {method} {template} response exceeded size limit")
         try:
             parsed = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            raise LaunchFailed(f"{RUNNER_NAME} {method} {template} returned invalid JSON") from None
+            raise _BadPayload(f"{RUNNER_NAME} {method} {template} returned invalid JSON") from None
         if not isinstance(parsed, dict):
-            raise LaunchFailed(f"{RUNNER_NAME} {method} {template} returned unexpected JSON payload") from None
+            raise _BadPayload(f"{RUNNER_NAME} {method} {template} returned unexpected JSON payload") from None
         return parsed
 
     def ping(self) -> str:
@@ -547,6 +580,19 @@ class CursorCloudRunner:
         env = agent.get("env")
         machine = env.get("id") if isinstance(env, dict) else None
         return AgentInfo(machine if isinstance(machine, str) and machine else "unknown", API_VERSION)
+
+    def activity(self, agent_id: str) -> list[ActivityEntry]:
+        checked = _checked_id(agent_id, _AGENT_ID_PATTERN, "agent id")
+        try:
+            reply = self._request(
+                "GET",
+                f"/v0/agents/{checked}/conversation",
+                path_template="/v0/agents/{id}/conversation",
+                absent=_ABSENT_STATUSES,
+            )
+        except _BadPayload:
+            return []
+        return _activity_entries(reply, self._read_api_key())
 
 
 register(RUNNER_NAME, CursorCloudRunner)
