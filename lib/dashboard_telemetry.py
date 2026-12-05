@@ -25,6 +25,7 @@ Snapshot shape:
     attention:     null | {quiet_seconds: int >= 0 | null,
                            stuck: bool, looping: bool, tests_failing: bool}
     has_stream:    bool (the row has a replay directory)
+    has_browser:   bool (the run recorded a browser frame)
     plan:          null | [{text: str<=TASK_TEXT_LIMIT,
                             status: "pending" | "in_progress" | "done"}]
                    (at most PLAN_ITEMS)
@@ -234,6 +235,7 @@ def _live(row: sqlite3.Row | dict, now: float) -> dict:
         "live_activity": activity or None,
         "attention": _attention(row["attention"]),
         "has_stream": bool(row["has_stream"]),
+        "has_browser": bool(row["has_browser"]),
         "plan": _plan(row["plan"]),
         "current_task": _line(row["current_task"]),
         "last_finished": _line(row["last_finished"]),
@@ -420,7 +422,10 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
                 h_bucket["effective_cost_usd"] = round(h_bucket["effective_cost_usd"], 4)
         live = _optional_columns((*LIVE_RUN_COLUMNS, "live_activity", "attention"), cols)
         has_stream = "typeof(t.replay_dir) = 'text' AND t.replay_dir <> ''" if "replay_dir" in cols else "0"
-        col_list = ", ".join([*(f"t.{c}" for c in _COLUMNS), live, f"{has_stream} AS has_stream", flags])
+        has_browser = "t.has_browser IS 1" if "has_browser" in cols else "0"
+        col_list = ", ".join(
+            [*(f"t.{c}" for c in _COLUMNS), live, f"{has_stream} AS has_stream", f"{has_browser} AS has_browser", flags]
+        )
         detail_rows = connection.execute(
             f"SELECT {col_list} FROM {TABLE} t WHERE {updated_at} >= ? "
             f"ORDER BY {updated_at} DESC LIMIT ?",
