@@ -227,11 +227,10 @@ status.json and the pages, and written in tickets.json's format:
 `ci` is the newest ci_jobs check {check, status, conclusion}. `qa` is the
 primary-arm run at the newest QA head {result, passed, total, evidence},
 where evidence is the `/qa/runs/` path as parts to join, or null unless
-present. `spend` is the ticket_totals entry. `blocks` lists the feeder
-items whose `blocked_by` names the ticket. `latest_job` is the newest job
-{job_id (8 characters), has_stream}. Each of round_cap, ci, qa and
-latest_job is null when its table or row is missing. Every string goes
-through `_clean` capped by CAPS, and each list by LIST_CAPS.
+present. `spend` is {jobs, tokens_in, tokens_out, cost_usd}. `blocks` lists
+the feeder items whose `blocked_by` names the ticket. `latest_job` is the
+newest job {job_id (8 characters), has_stream}. Each of round_cap, ci, qa
+and latest_job is null when its table or row is missing.
 """
 
 from __future__ import annotations
@@ -1876,9 +1875,6 @@ def _capped(field: str, value: object) -> str:
 
 
 def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], dict]:
-    """{(repo casefolded, ticket id): {round_cap, latest_job, ci}}: the cap of
-    the newest job whose detail carries a round, the newest job, and the
-    newest CI check."""
     epoch.register(connection)
     facts: dict[tuple[str, str], dict] = {}
 
@@ -1929,9 +1925,7 @@ def _primary_qa(runs: list[dict]) -> dict | None:
     }
 
 
-def _blocks(feeder: dict | None, labels: dict[str, tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
-    """The refs of the feeder items each tracked ticket blocks, the inverse of
-    their `blocked_by`, sorted and capped at LIST_CAPS["blocks"]."""
+def _blocked_feeder_refs(feeder: dict | None, labels: dict[str, tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
     found: dict[tuple[str, str], set[str]] = {}
     for item in feeder["items"] if feeder else []:
         ref = f"{item['repo']}#{item['issue']}" if item["issue"].isdigit() else item["issue"]
@@ -2879,7 +2873,7 @@ def _read_db(
         }
     qa_runs = _qa_runs(connection, now, tables, ticket_info)
     facts = _inbox_facts(connection, tables)
-    blocks = _blocks(feeder, labels)
+    blocks = _blocked_feeder_refs(feeder, labels)
     inbox_history = {
         record_keys[key]: {
             "state": row["state"],
