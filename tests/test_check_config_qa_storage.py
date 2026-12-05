@@ -3,7 +3,6 @@ from pathlib import Path
 import pytest
 
 from lib import cli
-from lib.brief.review import _url as _brief_url
 from lib.commands.common import _runtime_config
 from lib.orch_yml import QaStorage, load_orch_yml
 
@@ -296,16 +295,14 @@ def test_the_runtime_loader_keeps_starting_on_an_overlay_written_before_evidence
         ("https://dash.test:8443/factory/", "https://dash.test:8443/factory"),
     ],
 )
-def test_an_accepted_evidence_url_is_one_a_review_brief_links(tmp_path: Path, value: str, origin: str) -> None:
+def test_an_evidence_url_is_stored_as_its_lowercased_origin_without_a_trailing_slash(tmp_path: Path, value: str, origin: str) -> None:
     config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + f"      evidence_url: {value}\n"))
 
     assert findings == [], findings
-    stored = config.projects[0].qa_storage.evidence_url
-    assert stored == origin
-    assert _brief_url(f"{stored}/qa/runs/run-1") == f"{origin}/qa/runs/run-1"
+    assert config.projects[0].qa_storage.evidence_url == origin
 
 
-def test_an_evidence_url_a_review_brief_cannot_link_is_refused(tmp_path: Path) -> None:
+def test_an_evidence_url_with_characters_a_link_cannot_carry_is_refused(tmp_path: Path) -> None:
     config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + "      evidence_url: https://dash.test/qa<runs>\n"))
 
     assert config is None

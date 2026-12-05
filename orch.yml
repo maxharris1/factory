@@ -132,7 +132,7 @@ projects:
 #     access_key_env: QA_S3_KEY_ID      # variable names only, never values
 #     secret_key_env: QA_S3_SECRET
 #     evidence_root: /srv/factory/qa-evidence
-#     evidence_url: https://...         # serves /qa/runs/<run_id>, the Evidence: link; unset, check-config warns
+#     evidence_url: https://...         # https origin serving /qa/runs/<run_id>; unset, check-config warns
 # Optional Linear webhook listener (README "Linear webhook"). Off unless
 # this section is present; the poller then behaves exactly as without it.
 # Max saves the Linear signing secret to secret_file (chmod 600).

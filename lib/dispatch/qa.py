@@ -25,7 +25,7 @@ from lib.dispatch.types import Comment, QaDiff, TrackedTicket
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, parse_comment
-from lib.qa_evidence import evidence_status, has_visual_evidence
+from lib.qa_evidence import has_visual_evidence
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
 from lib.update_check import HeadDiff
 
@@ -1083,51 +1083,12 @@ class QaCoordinator:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
         if report is None:
             return QaFix(f"comment:{report_id}", None, ())
+        evidence = _EVIDENCE.search(report.body)
         return QaFix(
-            *_report_links(report),
+            _comment_link(report),
+            evidence.group(1) if evidence else None,
             tuple(qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"),
         )
-
-    def review_evidence(
-        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str, origin: str | None
-    ) -> dict[str, str | None] | None:
-        columns = "SELECT run_id, head, result, reason, comment_id, evidence_dir, bucket_deleted_at FROM qa_runs"
-        row = connection.execute(
-            f"""
-            {columns}
-            WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary' AND state = 'reported'
-            ORDER BY rowid DESC LIMIT 1
-            """,
-            (ticket.repo.lower(), ticket.ticket_id, head),
-        ).fetchone()
-        source, seen = row, set()
-        while source is not None and source["comment_id"] is None and source["run_id"] not in seen:
-            seen.add(source["run_id"])
-            reason = source["reason"] or ""
-            source = (
-                connection.execute(f"{columns} WHERE run_id = ?", (reason.removeprefix("carried:"),)).fetchone()
-                if reason.startswith("carried:")
-                else None
-            )
-        if source is None or source["comment_id"] is None:
-            return None
-        report_id = source["comment_id"]
-        report = next((comment for comment in ticket.comments if comment.id == report_id), None)
-        report_url = (report and report.url) or (
-            f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}#issuecomment-{report_id}"
-        )
-        kept = evidence_status(source["evidence_dir"], source["bucket_deleted_at"]) == "present"
-        linked = (report and _report_links(report)[1]) or (
-            f"{origin}/qa/runs/{source['run_id']}" if kept and origin is not None else None
-        )
-        return {
-            "report_id": report_id,
-            "result": row["result"] or source["result"],
-            "report_url": report_url,
-            "evidence_url": linked,
-            "tested_head": source["head"],
-            **({"unlinked_run": source["run_id"]} if kept and linked is None else {}),
-        }
 
     def wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
@@ -1372,11 +1333,6 @@ class QaCoordinator:
             connection.commit()
         self.port._record_job_event_once(job, "qa-no-retry", "a qa job is never retried")
         self.queue.mark_failure_handled(job.id)
-
-
-def _report_links(report: Comment) -> tuple[str, str | None]:
-    evidence = _EVIDENCE.search(report.body)
-    return _comment_link(report), evidence.group(1) if evidence else None
 
 
 def _followed(row: sqlite3.Row, current_head: str | None) -> tuple[str, str | None]:

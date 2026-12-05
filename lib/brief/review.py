@@ -108,52 +108,14 @@ def _tags(facts: dict) -> str:
 
 
 def evidence_sections(detail: dict[str, object], facts: dict) -> list[str]:
-    qa = _qa_evidence_section(evidence_part(detail, "qa"), facts["head"])
-    sections = [qa] if qa else []
     if (
         (facts["round_number"] or 1) > 1
         or facts.get("rebased")
         or facts.get("prior_findings")
         or facts.get("rebase")
     ):
-        sections.append(_earlier_rounds_section(evidence_part(detail, "findings"), facts.get("prior_findings") or ()))
-    return sections
-
-
-def _qa_evidence_section(qa: dict[str, object], head: str | None) -> str | None:
-    report_id, report = qa.get("report_id"), _url(qa.get("report_url"))
-    if not (isinstance(report_id, str) and report_id.isdigit() and report):
-        return None
-    result = qa.get("result")
-    reported = f"reported `{result}`" if result in ("PASS", "FAIL", "BLOCKED") else "reported no result"
-    tested = qa.get("tested_head")
-    if head is not None and tested == head:
-        lead = f"The primary QA lane {reported} for this head in report {report_id}."
-    else:
-        at = f"head `{tested}`" if isinstance(tested, str) and _HEAD.fullmatch(tested) else "another head"
-        lead = (
-            f"No QA lane ran at this head. Report {report_id} tested {at} and {reported}. "
-            "The dispatcher carried that result to this head without a new run, "
-            "so check that the diff since the tested head cannot change what the evidence shows."
-        )
-    return (
-        f"## QA evidence\n{lead}\n- Report: {report}\n- Evidence: {_qa_evidence_link(qa)}\n"
-        "For each `qa` criterion, say whether this evidence proves it, and cite the report or evidence line. "
-        "Do not boot the app or rerun QA."
-    )
-
-
-def _qa_evidence_link(qa: dict[str, object]) -> str:
-    if link := _url(qa.get("evidence_url")):
-        return link
-    if qa.get("evidence_url") is None and isinstance(qa.get("unlinked_run"), str):
-        return (
-            "the factory keeps this run's evidence, but `qa_storage.evidence_url` is unset on its host, "
-            "so there is no link; judge from the report's scenario rows"
-        )
-    if qa.get("evidence_url") is None:
-        return "the report names no evidence link, and the factory serves none for its run"
-    return "see the report's `Evidence:` line"
+        return [_earlier_rounds_section(evidence_part(detail, "findings"), facts.get("prior_findings") or ())]
+    return []
 
 
 def criteria_url(detail: dict[str, object], facts: dict) -> str:

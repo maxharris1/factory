@@ -200,12 +200,6 @@ def test_the_reviewer_never_boots_the_app_and_runs_no_verify_skill(case: str) ->
         assert gone not in text
 
 
-QA_REPORT = {
-    "report_id": "7431000001",
-    "result": "PASS",
-    "report_url": "https://github.com/owner/repo/pull/42#issuecomment-7431000001",
-    "evidence_url": "https://example.test/run/1",
-}
 QA_MODE_CASES = {"full": "review", "fix-check": "review-user-impact-round-2", "update-check": "review-update"}
 LANE_LINES = (
     "- verify skill:",
@@ -219,10 +213,8 @@ LANE_LINES = (
 )
 
 
-def case_brief(case: str, factory_md: str, qa: dict[str, object] | None = None) -> str:
-    action, recipient, attempt, head, extra = snapshots.CASES[case]
-    evidence = {**(extra.get("evidence") or {}), **({"qa": {"tested_head": head, **qa}} if qa else {})}
-    job = snapshots._job(action, recipient, attempt, head, {**extra, **({"evidence": evidence} if evidence else {})})
+def case_brief(case: str, factory_md: str) -> str:
+    job = snapshots._job(*snapshots.CASES[case])
     context, findings = parse_factory_context(factory_md)
     assert context is not None, findings
     return render_brief(
@@ -237,32 +229,20 @@ def qa_factory_md(case: str, gate: str) -> str:
     return md.replace("---\n\n## Review", snapshots.QA_BLOCK.format(gate=gate) + "---\n\n## Review")
 
 
-@pytest.mark.parametrize("mode", list(QA_MODE_CASES))
-def test_qa_evidence_names_both_links_in_every_mode(mode: str) -> None:
-    case = QA_MODE_CASES[mode]
-    text = case_brief(case, qa_factory_md(case, "block"), QA_REPORT)
-    assert f"Mode: `{mode}`." in text
-    section = text.split("## QA evidence\n", 1)[1].split("\n## ", 1)[0]
-    assert "reported `PASS` for this head in report 7431000001" in section
-    assert f"- Report: {QA_REPORT['report_url']}" in section
-    assert f"- Evidence: {QA_REPORT['evidence_url']}" in section
-    assert "say whether this evidence proves it" in section
-    assert "Do not boot the app or rerun QA." in section
-    assert "## QA evidence" not in case_brief(case, qa_factory_md(case, "block"))
-
-
-def test_qa_evidence_without_an_evidence_link_says_so() -> None:
-    text = case_brief("review", qa_factory_md("review", "report"), {**QA_REPORT, "evidence_url": None})
-    assert "- Evidence: the report names no evidence link" in text
-
-
 @pytest.mark.parametrize("gate", ["block", "report"])
-@pytest.mark.parametrize("with_report", [False, True])
 @pytest.mark.parametrize("case", [name for name in snapshots.CASES if name.startswith("review")])
-def test_no_review_brief_boots_the_lane_or_names_the_verify_skill(case: str, with_report: bool, gate: str) -> None:
-    text = case_brief(case, qa_factory_md(case, gate), QA_REPORT if with_report else None)
+def test_no_review_brief_boots_the_lane_or_names_the_verify_skill(case: str, gate: str) -> None:
+    text = case_brief(case, qa_factory_md(case, gate))
     for gone in LANE_LINES:
         assert gone not in text
+
+
+@pytest.mark.parametrize("mode", list(QA_MODE_CASES))
+def test_every_review_mode_drops_the_verify_skill(mode: str) -> None:
+    case = QA_MODE_CASES[mode]
+    text = case_brief(case, qa_factory_md(case, "block"))
+    assert f"Mode: `{mode}`." in text
+    assert "verify-cleffy" not in text
 
 
 def test_the_review_rules_name_no_verify_skill() -> None:

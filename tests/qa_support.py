@@ -13,7 +13,7 @@ from pathlib import Path
 from lib.brief.qa import RECEIPTS
 from lib.dispatcher import CIResult, Comment, Dispatcher, TrackedTicket
 from lib.factory_md import QaConfig, QaLane, QaRunner
-from lib.orch_yml import Approvals, Project
+from lib.orch_yml import Approvals
 from lib.qa_storage import DownloadLink, StorageError, UploadLink
 from lib.queue import SQLiteJobQueue
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, factory
@@ -202,7 +202,6 @@ class Harness:
         approvals: Approvals = APPROVALS,
         brief: Comment | None = None,
         issue_body: str | None = None,
-        projects: Sequence[Project] = (),
     ):
         self.now = [1000.0]
         path = tmp_path / "orch.db"
@@ -216,7 +215,6 @@ class Harness:
             review_actions=self.actions,
             grok_delivery=FakeGrokDelivery(),
             approvals=approvals,
-            projects=projects,
             **kwargs,
         )
         base = TrackedTicket(

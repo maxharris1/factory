@@ -197,10 +197,10 @@ class QaStorage:
     access_key_env: str
     secret_key_env: str
     evidence_root: Path
-    evidence_url: str | None
     evidence_budget_gib: int | None = None
     min_free_gib: int | None = None
     lifecycle_days: int = 30
+    evidence_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1903,8 +1903,8 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
         findings.append(
             Finding(
                 "warning",
-                f"{where}.evidence_url is unset: QA reports and reviews cannot link kept evidence "
-                "until it names the https origin that serves /qa/runs/<run_id>",
+                f"{where}.evidence_url is unset: set it to the https origin that serves /qa/runs/<run_id> "
+                "before QA evidence links ship",
             )
         )
     elif (evidence_url := _evidence_base(value["evidence_url"])) is None:
@@ -1912,8 +1912,8 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
     if any(item.severity == "error" for item in findings[before:]) or access is None or secret is None or root is None:
         return None
     return QaStorage(
-        bucket, region, endpoint, access, secret, root, evidence_url, value.get("evidence_budget_gib"),
-        value.get("min_free_gib"), days,
+        bucket, region, endpoint, access, secret, root, value.get("evidence_budget_gib"), value.get("min_free_gib"),
+        days, evidence_url,
     )
 
 
