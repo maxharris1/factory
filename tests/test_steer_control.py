@@ -463,22 +463,34 @@ def test_poll_prunes_old_acked_records(spool):
     assert not old.exists()
 
 
+def read_body(path):
+    return json.loads(path.read_bytes().decode("utf-8", "surrogatepass"))
+
+
 @pytest.mark.parametrize(
     "text",
-    [os.fsdecode(b"report-\xff.txt"), "\U0001f600" * steer_control.MAX_TEXT_CHARS, "nul\x00 \udcff end"],
-    ids=["surrogateescape", "max-astral", "nul-and-lone-surrogate"],
+    [
+        os.fsdecode(b"report-\xff.txt"),
+        "\U0001f600" * steer_control.MAX_TEXT_CHARS,
+        "nul\x00 \udcff end",
+        chr(0xD83D) + chr(0xDE00),
+        (chr(0xD83D) + chr(0xDE00) + "\U0001f600") * (steer_control.MAX_TEXT_CHARS // 3),
+    ],
+    ids=["surrogateescape", "max-astral", "nul-and-lone-surrogate", "surrogate-pair", "max-pairs-and-astral"],
 )
 def test_accepted_request_and_ack_detail_round_trip(spool, text):
     request = new_request(JOB, "nudge", "alice", text=text)
-    enqueue_request(spool, request)
+    request_path = enqueue_request(spool, request)
     assert poll_requests(spool, JOB) == [request]
     other = make(2)
     path = enqueue_request(spool, other)
     detail = text[: steer_control.MAX_DETAIL_CHARS]
     assert ack_request(spool, other.id, "failed", detail, now=lambda: 5.0) is True
-    assert json.loads(path.read_text())["ack"] == {"status": "failed", "detail": detail, "acked_at": 5.0}
+    assert read_body(path)["ack"] == {"status": "failed", "detail": detail, "acked_at": 5.0}
     assert poll_requests(spool, JOB) == [request]
     assert ack_request(spool, request.id, "applied", detail) is True
+    acked = read_body(request_path)
+    assert (acked["text"], acked["ack"]["detail"]) == (text, detail)
     assert poll_requests(spool, JOB) == []
     assert ack_request(spool, request.id, "applied", detail) is False
 

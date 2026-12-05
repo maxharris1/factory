@@ -142,7 +142,7 @@ def _write(spool: Path, name: str, body: Mapping[str, object]) -> Path:
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, MODE)
     try:
         with os.fdopen(fd, "wb") as out:
-            out.write(json.dumps(body).encode("ascii"))
+            out.write(json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass"))
             out.flush()
             os.fchmod(out.fileno(), MODE)
             os.fsync(out.fileno())
@@ -161,7 +161,7 @@ def _read(path: Path) -> object | None:
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BODY_BYTES:
                 return None
             raw = handle.read(MAX_BODY_BYTES + 1)
-        return json.loads(raw) if len(raw) <= MAX_BODY_BYTES else None
+        return json.loads(raw.decode("utf-8", "surrogatepass")) if len(raw) <= MAX_BODY_BYTES else None
     except (OSError, ValueError):
         return None
 
