@@ -943,6 +943,7 @@ class _ChromeHost:
         self._proc = subprocess.Popen(
             ["bash", "-c", f'exec "$0" "$@" 3<&{to_chrome_r} 4>&{from_chrome_w}', CHROME,
              "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
+             "--disable-crash-reporter", "--disable-breakpad",
              "--remote-debugging-pipe", f"--user-data-dir={profile}", "--window-size=1440,900",
              "about:blank"],
             pass_fds=(to_chrome_r, from_chrome_w), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -952,6 +953,7 @@ class _ChromeHost:
         os.close(from_chrome_w)
         self._buf = b""
         self._next = 0
+        self.send("Browser.getVersion")
 
     def send(self, method: str, session: str | None = None, **params: object) -> dict:
         self._next += 1
@@ -978,6 +980,10 @@ class _ChromeHost:
     def close(self) -> None:
         import signal
 
+        with contextlib.suppress(Exception):
+            if self.alive():
+                self.send("Browser.close")
+                self._proc.wait(timeout=3)
         with contextlib.suppress(OSError):
             os.killpg(self._proc.pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
