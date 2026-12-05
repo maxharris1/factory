@@ -140,6 +140,22 @@ def test_the_server_and_dispatcher_share_the_default_label() -> None:
     assert server.DEFAULT_WORDS == dispatch_decisions._DEFAULT_WORDS
 
 
+PROSE = "**Default wording** is fine. Overrule the finding."
+
+
+def test_the_dispatcher_decodes_only_the_servers_default_block() -> None:
+    block = server.default_block("Run one more round.", AT)
+    go = "<!-- orch:v1 kind=go from=approver role=approver -->\n\n"
+    stop = "**Stop**\nhttps://github.com/owner/repo/pull/42#issuecomment-7\n"
+
+    assert dispatch_decisions.unquoted(block) == "Run one more round."
+    assert dispatch_decisions.unquoted(PROSE) == PROSE
+    assert dispatch_decisions.explicit_choice(f"{go}**Option**\nSplit\n\n{block}") == ("Split", "Run one more round.")
+    assert dispatch_decisions.explicit_choice(f"{go}**Option**\nSplit\n\n{PROSE}") == ("Split", PROSE)
+    assert dispatch_decisions.chosen_stop(f"{go}**Option**\nSplit\n{block}{stop}") is None
+    assert dispatch_decisions.chosen_stop(f"{go}**Option**\nSplit\n{PROSE}\n{stop}") == "7"
+
+
 def body(action: str, words: str | None = "Ship it.", *, repo: str = "owner/repo",
          ticket_id: str = "42", number: int = 42, head: str | None = None,
          plan_comment_id: str | None = None, why: str | None = None) -> str:

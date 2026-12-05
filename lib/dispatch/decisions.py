@@ -13,7 +13,7 @@ from lib.handoff import HandoffError, parse_comment
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _MAX_WORDS = "**Max's words**"
 _DEFAULT_WORDS = "**Default wording**"
-_WORDS_LABELS = (_MAX_WORDS, _DEFAULT_WORDS)
+_DEFAULT_HEADER = re.compile(re.escape(_DEFAULT_WORDS) + r" \(Max \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} [AP]M ET\)")
 _OPTION = "**Option**"
 _STOP = "**Stop**"
 
@@ -97,9 +97,13 @@ def answer_blocks(body: str) -> list[tuple[str, str]]:
     ]
 
 
+def _words_label(line: str) -> bool:
+    return line.startswith(_MAX_WORDS) or _DEFAULT_HEADER.fullmatch(line.rstrip()) is not None
+
+
 def unquoted(body: str) -> str:
     first, _, rest = body.strip().partition("\n")
-    if not first.startswith(_WORDS_LABELS):
+    if not _words_label(first):
         return body.strip()
     return "\n".join(line.removeprefix(">").removeprefix(" ") for line in rest.splitlines()).strip()
 
@@ -107,7 +111,7 @@ def unquoted(body: str) -> str:
 def _max_words_block(rest: str) -> str:
     lines = rest.splitlines()
     for index, line in enumerate(lines):
-        if line.startswith(_WORDS_LABELS):
+        if _words_label(line):
             quoted: list[str] = []
             for entry in lines[index + 1 :]:
                 if not entry.startswith(">"):
@@ -136,7 +140,7 @@ def chosen_stop(body: str) -> str | None:
     except HandoffError:
         return None
     for index, line in enumerate(lines[2:-1], start=2):
-        if line.startswith(_WORDS_LABELS):
+        if _words_label(line):
             return None
         if line.strip() == _STOP:
             return lines[index + 1].strip().rpartition("#issuecomment-")[2] or None
