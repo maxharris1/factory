@@ -4074,6 +4074,47 @@ def test_build_add_save_matches_request_and_reads_back(tmp_path, saved, bump):
     assert 'data-ctl="add"' not in ssr
 
 
+CURSOR_REVIEW_SHARES = {
+    "claude": {"difficulty": "hard", "build": 75, "review": 50},
+    "codex": {"difficulty": "any", "build": 0, "review": 25},
+    "cursor": {"difficulty": "easy", "review": 25},
+    "gemini": {"difficulty": "any", "build": 25, "review": 0},
+}
+
+
+@needs_node
+@pytest.mark.parametrize("other", [False, True], ids=["alone", "claude-lean"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_build_add_lost_to_a_poll_keeps_no_share_edit(tmp_path, saved, other):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("cursor", "build"),))
+    later_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="later.yml")
+    if saved:
+        assert live_editor._save(db, yml, "req-1", {"shares": CURSOR_REVIEW_SHARES}, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    later = live_editor._snapshot(db, log, later_yml)
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    assert snapshot["routing_editor"]["catalog"]["cursor"] and not later["routing_editor"]["catalog"]["cursor"]
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["click", _add_btn("build", "cursor")],
+        live_editor._set(CURSOR_BUILD_LEAN, value="hard"),
+        *([live_editor._set(CLAUDE_LEAN, value="easy")] if other else []),
+        ["poll", later], ["grab", "routing"], READ_STATUS, ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    (html,) = _grabs(out)
+    assert "cursor" not in [r["harness"] for r in _parse_routing_detail(html)["rows"]]
+    status, save = live_editor._reads(out)
+    assert status["text"] == "catalog changed before save; added harness removed"
+    assert save["disabled"] is not other
+    posts = live_editor._posts(out)
+    if not other:
+        assert posts == []
+        return
+    (post,) = posts
+    assert "pools" not in post["body"] and "cursor" not in post["body"]["value"]
+    assert post["body"]["value"]["claude"]["difficulty"] == "easy"
+
+
 @needs_node
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
