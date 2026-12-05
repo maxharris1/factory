@@ -65,11 +65,21 @@ once per ssh login the device lists (or once as LOGIN). Its device steps get
 `--owner-guard`: a job with any entry under `jobs/` another user owns is kept
 `not-owner`, and old `jobs-kept/` archives are pruned only when this user owns
 that folder. A root without `jobs/` fails that target.
+
+`expire_replays` (issue #3228) only reads. It names each bot replay (a
+`job_telemetry` row with a `replay_dir` and no `parent_job_id`) whose row and
+job finished before `ORCH_REPLAY_RETENTION_DAYS` (default 14), with the bytes
+of its old `stream.jsonl` and `stream.jsonl.1`. It walks to the home without
+following symlinks. It keeps the replay `unsafe-path` when a component is a
+symlink or no directory or a generation is not a single-link regular file,
+`not-owner` when another user owns the home or a generation, and
+`young-generation` when every generation present is newer than the cutoff.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import math
@@ -78,6 +88,7 @@ import posixpath
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -282,6 +293,105 @@ def read_jobs(db: Path) -> list[JobRow]:
         ]
     finally:
         connection.close()
+
+
+GENERATIONS = (telemetry.REPLAY_LOG_NAME, telemetry.REPLAY_LOG_NAME + ".1")
+UNSAFE_PATH = "unsafe-path"
+YOUNG_GENERATION = "young-generation"
+YOUNG = "young"
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def generation_reason(info: os.stat_result, euid: int, cutoff: float) -> str | None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return UNSAFE_PATH
+    if info.st_uid != euid:
+        return NOT_OWNER
+    if info.st_mtime >= cutoff:
+        return YOUNG
+    return None
+
+
+def _replay_rows(connection: sqlite3.Connection, bot: str | None) -> list[ReplayRow]:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+    if not {"replay_dir", "parent_job_id"} <= columns:
+        return []
+    query = ("SELECT t.job_id, t.bot, t.replay_dir, t.finished_at, j.id, j.repo, j.ticket_id, j.state,"
+             " j.finished_at, j.recipient, j.failure_handled FROM job_telemetry t"
+             " LEFT JOIN jobs j ON j.id = t.job_id"
+             " WHERE t.replay_dir IS NOT NULL AND t.parent_job_id IS NULL")
+    params = () if bot is None else (bot,)
+    return [
+        ReplayRow(job_id, row_bot, replay_dir, _finish_time(finished_at),
+                  None if id is None else JobRow(id, repo, ticket, state, _finish_time(job_finished),
+                                                 recipient, bool(handled)))
+        for job_id, row_bot, replay_dir, finished_at, id, repo, ticket, state, job_finished, recipient, handled
+        in connection.execute(query + ("" if bot is None else " AND t.bot = ?"), params)
+    ]
+
+
+def _open_home(path: Path, euid: int, fds: ExitStack) -> int | str | None:
+    try:
+        fd = os.open("/", _DIRECTORY)
+        fds.callback(os.close, fd)
+        for part in path.parts[1:]:
+            fd = os.open(part, _DIRECTORY, dir_fd=fd)
+            fds.callback(os.close, fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return UNSAFE_PATH if exc.errno in (errno.ELOOP, errno.ENOTDIR) else CANNOT_SCAN
+    return NOT_OWNER if os.fstat(fd).st_uid != euid else fd
+
+
+def _replay_outcome(home: Path, euid: int, cutoff: float) -> int | str:
+    with ExitStack() as fds:
+        fd = _open_home(home, euid, fds)
+        if fd is None or isinstance(fd, str):
+            return fd or 0
+        present, old = 0, []
+        for name in GENERATIONS:
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return CANNOT_SCAN
+            reason = generation_reason(info, euid, cutoff)
+            if reason not in (None, YOUNG):
+                return reason
+            present += 1
+            if reason is None:
+                old.append(info.st_size)
+        return YOUNG_GENERATION if present and not old else sum(old)
+
+
+def expire_replays(db: Path, *, now: float, environ: Mapping[str, str], bot: str | None,
+                   state_dirs: Mapping[str, Sequence[Path]]) -> ReplayReport:
+    try:
+        cutoff = replay_cutoff(now, environ)
+    except ValueError as exc:
+        return ReplayReport(failed=str(exc))
+    connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        rows = _replay_rows(connection, bot)
+    finally:
+        connection.close()
+    euid = os.geteuid()
+    removed: dict[str, int] = {}
+    kept: dict[str, str] = {}
+    for row in rows:
+        outcome = replay_keep_reason(row, cutoff)
+        if outcome == RECENT:
+            continue
+        if outcome is None:
+            homes = replay_homes(row, db, replay_target(row, db, environ), state_dirs.get(row.bot, ()))
+            outcome = _replay_outcome(homes[0].path, euid, cutoff) if homes else UNSAFE_PATH
+        if isinstance(outcome, str):
+            kept[row.job_id] = outcome
+        else:
+            removed[row.job_id] = outcome
+    return ReplayReport(removed, kept)
 
 
 def _job_ids(value: object, name: str) -> frozenset[str]:
