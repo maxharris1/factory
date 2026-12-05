@@ -331,8 +331,6 @@ def owner_job(columns: Collection[str], alias: str) -> str:
 
 
 def reconcile_usage(row: dict[str, Any], explicit: str | None) -> dict[str, Any]:
-    """The row with one whole usage bundle: its parsed one when the tokens are
-    known, else the explicit one manual finish stored, never a mix of both."""
     if row["tokens_unknown"] == 0 or explicit is None:
         return dict(row)
     bundle = json.loads(explicit)
