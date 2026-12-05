@@ -70,6 +70,11 @@ each request it has not seen:
   (lib/device_deploy.py). These apply after every other request in the
   pass, and one that moved the orch host's HEAD ends the pass, so the rest
   wait for the new code.
+* A body with `target: "linear-act"` asks to act on a Linear ticket that
+  waits on Max (lib/linear_act.py): from the approver only, re-checked
+  against `orch.db` with `max_actions.ticket_wait`. The applier has no
+  Linear client, so a request that passes every check is
+  `failed no-linear-key`.
 * After every pass, failed or not and still under the lock,
   `routing_settings.refresh_observed` rewrites the one-row `routing_live`
   table in `orch.db` with the last 7 days of build and review shares from the
@@ -139,6 +144,7 @@ from lib.wait import OWNING_BOTS
 if TYPE_CHECKING:
     from lib.account_settings import AccountRequest, PairRequest
     from lib.device_requests import Deploys, Host, RestartRequest, UpdateCodeRequest
+    from lib.linear_act import LinearActRequest
 
 ROOT = Path(__file__).resolve().parent.parent
 AUDIT_NAME = "settings-audit.jsonl"
@@ -315,6 +321,7 @@ def parse_request(
     | JobStopRequest
     | RestartRequest
     | UpdateCodeRequest
+    | LinearActRequest
     | item_owner.OwnerRequest
 ):
     """The request in a spool file named `<stem>.json`; values are checked
@@ -340,6 +347,10 @@ def parse_request(
             from lib import device_requests
 
             return device_requests.parse(data, stem)
+        if data["target"] == "linear-act":
+            from lib import linear_act
+
+            return linear_act.parse(data, stem)
         if data["target"] == "owner":
             try:
                 return item_owner.parse_request(data, stem, requested_at_re=REQUESTED_AT)
@@ -1001,6 +1012,7 @@ class Applier:
             | JobStopRequest
             | RestartRequest
             | UpdateCodeRequest
+            | LinearActRequest
             | item_owner.OwnerRequest
         ),
     ) -> AuditEntry:
@@ -1027,6 +1039,10 @@ class Applier:
                 clock=self.clock)
         if isinstance(request, device_requests.BootstrapRequest):
             return self._apply_bootstrap(request)
+        from lib import linear_act
+
+        if isinstance(request, linear_act.LinearActRequest):
+            return linear_act.apply(request, approver=self.approver, db=self.db, clock=self.clock)
         from lib.account_settings import PairRequest
 
         if isinstance(request, PairRequest):
@@ -1760,7 +1776,7 @@ def describe(entry: AuditEntry) -> str:
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
-    elif entry.target in ("routing", "intake", "owner", "job"):
+    elif entry.target in ("routing", "intake", "owner", "job", "linear-act"):
         subject = entry.target
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")

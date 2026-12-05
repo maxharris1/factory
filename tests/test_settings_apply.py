@@ -34,7 +34,10 @@ from lib import (
     health,
     intake_pause,
     item_owner,
+    linear_act,
+    linear_upload,
     live_settings,
+    max_actions,
     role_router,
     routing_settings,
     settings_apply,
@@ -62,6 +65,7 @@ from tests.test_dashboard_http import (  # noqa: F401
     Client, SNAPSHOT, actions_site, fake_github, serve_actions, settings_client, site, spool,
 )
 from tests.procs import alive
+from tests.test_dashboard import add_ticket, make_db
 from tests.test_dashboard_layout import _no_script, _section
 from tests.test_harness_report import Db
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
@@ -123,6 +127,9 @@ def holding(running: dict[str, int]):
 
 
 _OMIT = object()
+LINEAR_UUID = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f"
+OTHER_UUID = "0f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f"
+ANSWER_BODY = "<!-- orch:v1 kind=answers from=approver role=approver -->\n\nThe answer."
 
 
 class Box:
@@ -240,6 +247,22 @@ class Box:
     def fault(self, **kwargs) -> str:
         fields = {"fault": "unreachable", "device": "pc", "text": "pc cannot be reached", **kwargs}
         return self.owner("fault", omit=("repo", "ticket_id", "subject", "expect"), **fields)
+
+    def linear_act(self, *, omit: tuple[str, ...] = (), **overrides) -> str:
+        self.count += 1
+        rid = f"request-{self.count:04d}-abcdefghij"
+        body: dict[str, object] = {
+            "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+            "target": "linear-act", "repo": "owner/repo", "ticket_id": "ENG-7", "action": "answer",
+            "expect_state": "waiting-max", "expect_why": "question",
+            "expect_comment_id": LINEAR_UUID, "body": ANSWER_BODY, **overrides,
+        }
+        for key in omit:
+            body.pop(key)
+        path = self.spool / f"{rid}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        path.chmod(0o644)
+        return rid
 
     def run(self, owner: str = OWNER):
         return run_pass(self.applier, LocalSpool(self.spool), owner)
@@ -5404,3 +5427,202 @@ def test_settings_watcher_migration_blocked_and_skipped_exit_state_machine() -> 
     watcher.tick()
     assert len(spawn.calls) == 5
     assert len(logs) == 1
+
+
+def _linear_act_db(tmp_path: Path) -> Path:
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "ENG-7", tracker="linear", state="waiting-max")
+        connection.execute(
+            "UPDATE ticket_state SET paused_question_id = ? WHERE repo = 'owner/repo' AND ticket_id = 'ENG-7'",
+            (LINEAR_UUID,),
+        )
+        connection.commit()
+    return db
+
+
+def _linear_act_box(tmp_path: Path, db: Path | None) -> Box:
+    box = Box(tmp_path, db=db)
+
+    @contextmanager
+    def forbid_claims():
+        raise AssertionError("linear-act requests must not take the claim lock")
+        yield
+
+    box.applier = dataclasses.replace(box.applier, claims=forbid_claims)
+    return box
+
+
+@pytest.fixture
+def linear_spy(monkeypatch) -> list[str]:
+    calls: list[str] = []
+
+    def graphql(self, operation, *args, **kwargs):
+        calls.append(operation)
+        raise AssertionError("linear-act must not call Linear")
+
+    def upload(self, *args, **kwargs):
+        calls.append("upload")
+        raise AssertionError("linear-act must not call Linear")
+
+    monkeypatch.setattr(linear_upload.HttpLinear, "_graphql", graphql)
+    monkeypatch.setattr(linear_upload.HttpLinear, "upload", upload)
+    return calls
+
+
+def test_the_linear_act_spy_sees_a_linear_call(linear_spy: list[str]) -> None:
+    with pytest.raises(AssertionError):
+        linear_upload.HttpLinear("key").comment("issue", "body")
+    assert linear_spy == ["commentCreate"]
+
+
+def test_the_seeded_linear_act_ticket_waits_on_a_question(tmp_path: Path) -> None:
+    db = _linear_act_db(tmp_path)
+    with closing(sqlite3.connect(db)) as connection:
+        found = max_actions.ticket_wait(connection, "owner/repo", "ENG-7")
+    assert found is not None and found.wait is not None
+    assert (found.state, found.wait.why, found.wait.comment_id) == ("waiting-max", "question", LINEAR_UUID)
+    assert "answer" in found.actions and "close" in found.actions and "retry" not in found.actions
+
+
+@pytest.mark.parametrize(("overrides", "omit", "error"), [
+    ({"extra": 1}, (), "bad-keys"),
+    ({}, ("body",), "bad-keys"),
+    ({"id": 7}, (), "bad-id"),
+    ({"actor": None}, (), "bad-actor"),
+    ({"requested_at": 1763373600}, (), "bad-requested_at"),
+    ({"requested_at": "yesterday"}, (), "bad-requested_at"),
+    ({"id": "request-9999-abcdefghij"}, (), "id-not-file-name"),
+    ({"repo": "nope"}, (), "bad-repo"),
+    ({"repo": None}, (), "bad-repo"),
+    ({"ticket_id": "12"}, (), "bad-ticket_id"),
+    ({"ticket_id": "eng-7"}, (), "bad-ticket_id"),
+    ({"action": "dance"}, (), "bad-action"),
+    ({"action": ["answer"]}, (), "bad-action"),
+    ({"action": "ok"}, (), "bad-action"),
+    ({"action": "change-criterion"}, (), "bad-action"),
+    ({"expect_state": ""}, (), "bad-expect"),
+    ({"expect_state": None}, (), "bad-expect"),
+    ({"expect_why": "bored"}, (), "bad-expect"),
+    ({"expect_comment_id": "q-42"}, (), "bad-expect"),
+    ({"body": ""}, (), "bad-body"),
+    ({"body": None}, (), "bad-body"),
+    ({"body": ANSWER_BODY + "x" * linear_act.MAX_BODY}, (), "bad-body"),
+    ({"body": "no header here"}, (), "bad-header"),
+    ({"body": "<!-- orch:v1 kind=answers from=claude-bot role=builder -->\nx"}, (), "bad-header"),
+    ({"body": "<!-- orch:v1 kind=answers from=approver role=builder -->\nx"}, (), "bad-header"),
+    ({"body": "\n" + ANSWER_BODY}, (), "bad-header"),
+])
+def test_a_malformed_linear_act_request_is_refused_before_any_check(
+    tmp_path: Path, linear_spy: list[str], overrides: dict, omit: tuple[str, ...], error: str
+) -> None:
+    box = _linear_act_box(tmp_path, _linear_act_db(tmp_path))
+    rid = box.linear_act(omit=omit, **overrides)
+
+    (entry,) = box.run()
+
+    assert (entry.id, entry.result, entry.error, entry.target) == (rid, "refused", error, None)
+    assert len(box.audit()) == 1
+    assert linear_spy == []
+    box.unchanged()
+
+
+def test_a_well_formed_linear_act_request_parses(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    rid = box.linear_act(expect_comment_id=None)
+
+    request = settings_apply.parse_request((box.spool / f"{rid}.json").read_bytes(), rid)
+
+    assert request == linear_act.LinearActRequest(
+        id=rid, actor="maxharris1", requested_at="2026-11-17T10:00:00Z", repo="owner/repo",
+        ticket_id="ENG-7", action="answer", expect_state="waiting-max", expect_why="question",
+        expect_comment_id=None, body=ANSWER_BODY,
+    )
+
+
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"actor": "someone-else"}, "not-approver"),
+    ({"actor": "maxharris1[bot]"}, "not-approver"),
+    ({"ticket_id": "ENG-99"}, "not-tracked"),
+    ({"expect_state": "building"}, "changed"),
+    ({"expect_why": "stuck"}, "changed"),
+    ({"expect_comment_id": OTHER_UUID}, "already-answered"),
+    ({"expect_comment_id": None}, "already-answered"),
+    ({"action": "retry"}, "not-applicable"),
+])
+def test_a_linear_act_request_that_no_longer_fits_the_ticket_is_refused(
+    tmp_path: Path, linear_spy: list[str], overrides: dict, error: str
+) -> None:
+    box = _linear_act_box(tmp_path, _linear_act_db(tmp_path))
+    rid = box.linear_act(**overrides)
+    request = {"action": "answer", "expect_state": "waiting-max"} | overrides
+
+    (entry,) = box.run()
+
+    assert (entry.id, entry.result, entry.error, entry.target, entry.field, entry.previous, entry.new) == (
+        rid, "refused", error, "linear-act", request["action"], request["expect_state"], None)
+    assert linear_spy == []
+    box.unchanged()
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["no-db-configured", "db-path-missing"])
+def test_a_linear_act_request_without_an_orch_db_is_refused(
+    tmp_path: Path, linear_spy: list[str], missing: bool
+) -> None:
+    db = tmp_path / "missing.db" if missing else None
+    box = _linear_act_box(tmp_path, db)
+    box.linear_act()
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error, entry.target) == ("refused", "no-orch-db", "linear-act")
+    assert not (tmp_path / "missing.db").exists()
+    assert linear_spy == []
+
+
+def test_a_linear_act_request_against_a_corrupt_orch_db_fails(tmp_path: Path, linear_spy: list[str]) -> None:
+    db = tmp_path / "orch.db"
+    db.write_bytes(b"not a database" * 100)
+    box = _linear_act_box(tmp_path, db)
+    box.linear_act()
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error, entry.target) == ("failed", "orch-db", "linear-act")
+    assert linear_spy == []
+
+
+def test_a_linear_act_request_that_passes_every_check_fails_with_no_linear_key(
+    tmp_path: Path, linear_spy: list[str]
+) -> None:
+    db = _linear_act_db(tmp_path)
+    before = db.read_bytes()
+    box = _linear_act_box(tmp_path, db)
+    rid = box.linear_act()
+
+    (entry,) = box.run()
+
+    assert box.audit() == [{
+        "id": rid, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+        "applied_at": heal.stamp(NOW), "device": None, "field": "answer",
+        "previous": "waiting-max", "new": None, "result": "failed", "error": "no-linear-key",
+        "backup": None, "restarted": [], "pending": [], "version": None,
+        "target": "linear-act", "account": None,
+    }]
+    assert settings_apply.describe(entry) == (
+        f'settings: {rid} failed linear-act.answer "waiting-max" -> null (no-linear-key)')
+    assert db.read_bytes() == before
+    assert linear_spy == []
+    box.unchanged()
+
+
+def test_a_linear_act_close_also_reaches_no_linear_key(tmp_path: Path, linear_spy: list[str]) -> None:
+    box = _linear_act_box(tmp_path, _linear_act_db(tmp_path))
+    close = "<!-- orch:v1 kind=answers from=approver role=approver state=abandoned -->\nClosing."
+    box.linear_act(action="close", body=close)
+
+    (entry,) = box.run()
+
+    assert (entry.result, entry.error, entry.field) == ("failed", "no-linear-key", "close")
+    assert linear_spy == []
