@@ -1047,3 +1047,23 @@ def test_a_key_moment_on_a_shown_frame_keeps_that_frames_page(tmp_path):
     assert [(record["url"], record["title"], record["action"]) for record in _timeline(run.directory)] == [
         (home, "Home", "frame"), (home, "Home", "error")]
     assert run.calls[-1] == ("000001", home, "error", True)
+
+
+@pytest.mark.parametrize("before", [[], [(0.05, b"home changed")]])
+def test_a_key_moment_on_a_pending_duplicate_of_the_shown_frame_reuses_it_before_the_page_changes(tmp_path, before):
+    messages: list[str] = []
+    session = _session(tmp_path, messages)
+    frames = Frames()
+    home, nxt = "https://host.example/home", "https://host.example/next"
+    run = _record(tmp_path, [
+        (0.0, target_info(TARGET, home, "Home")), (0.0, frames(b"A")),
+        *[(ts, frames(data)) for ts, data in before], (0.1, frames(b"A")),
+        (0.2, event("Runtime.bindingCalled", name=CLICK_BINDING, payload="", executionContextId=1)),
+        (0.25, target_info(TARGET, nxt, "Next")), (0.3, frames(b"B")), (0.5, None),
+    ], on_frame=session.record_browser_frame)
+    browser, timeline = _streamed(tmp_path, run, session)
+    assert browser == timeline == [
+        ("000001", home, "frame", False), ("000001", home, "click", True), ("000002", nxt, "frame", False)]
+    assert [record["ts"] for record in _timeline(run.directory)] == [0.0, 0.2, 0.5]
+    assert list(_jpgs(run.directory).values()) == [b"A", b"B"]
+    assert messages == []

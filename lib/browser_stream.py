@@ -394,8 +394,10 @@ class BrowserStreamRecorder:
 
     def mark(self, action: str) -> None:
         self._marks.append(action)
-        if self._pending is None and self._shown is not None and self._latest is self._shown:
-            self._publish(self._shown, self.clock())
+        latest = self._latest
+        if latest is not None and self._shown is not None and latest.data == self._shown.data:
+            self._pending = None
+            self._publish(latest, self.clock())
         else:
             self._pending = self._pending or self._latest
             self._flush()
