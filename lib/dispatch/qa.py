@@ -1116,15 +1116,17 @@ class QaCoordinator:
         report_url = (report and report.url) or (
             f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}#issuecomment-{report_id}"
         )
-        kept = origin is not None and evidence_status(source["evidence_dir"], source["bucket_deleted_at"]) == "present"
+        kept = evidence_status(source["evidence_dir"], source["bucket_deleted_at"]) == "present"
+        linked = (report and _report_links(report)[1]) or (
+            f"{origin}/qa/runs/{source['run_id']}" if kept and origin is not None else None
+        )
         return {
             "report_id": report_id,
             "result": row["result"] or source["result"],
             "report_url": report_url,
-            "evidence_url": (report and _report_links(report)[1]) or (
-                f"{origin}/qa/runs/{source['run_id']}" if kept else None
-            ),
+            "evidence_url": linked,
             "tested_head": source["head"],
+            **({"unlinked_run": source["run_id"]} if kept and linked is None else {}),
         }
 
     def wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:

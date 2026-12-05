@@ -146,6 +146,11 @@ def _qa_evidence_section(qa: dict[str, object], head: str | None) -> str | None:
 def _qa_evidence_link(qa: dict[str, object]) -> str:
     if link := _url(qa.get("evidence_url")):
         return link
+    if qa.get("evidence_url") is None and isinstance(qa.get("unlinked_run"), str):
+        return (
+            "the factory keeps this run's evidence, but `qa_storage.evidence_url` is unset on its host, "
+            "so there is no link; judge from the report's scenario rows"
+        )
     if qa.get("evidence_url") is None:
         return "the report names no evidence link, and the factory serves none for its run"
     return "see the report's `Evidence:` line"

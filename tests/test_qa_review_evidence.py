@@ -175,6 +175,25 @@ def test_a_report_without_an_evidence_line_links_the_runs_kept_evidence_at_the_c
     assert f"- Evidence: {EVIDENCE_ORIGIN}/qa/runs/{run_id}\n" in _qa_section(_review_brief(lab.run))
 
 
+def test_a_host_whose_overlay_predates_evidence_url_still_reports_and_says_the_origin_is_unset(
+    tmp_path: Path,
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.evidence = {repo: replace(storage, evidence_url=None) for repo, storage in lab.evidence.items()}
+    lab.run.dispatcher.wake_routes = {
+        repo: replace(project, qa_storage=lab.evidence[repo]) for repo, project in lab.run.dispatcher.wake_routes.items()
+    }
+    lab.worker = lab.new_worker()
+    run_id = _lab_report(lab)
+    assert "Evidence:" not in lab.only_comment()
+
+    qa = _review_evidence(lab.run)[-1]["qa"]
+    assert (qa["evidence_url"], qa["unlinked_run"]) == (None, run_id)
+    section = _qa_section(_review_brief(lab.run))
+    assert "- Evidence: the factory keeps this run's evidence, but `qa_storage.evidence_url` is unset" in section
+    assert "serves none" not in section
+
+
 def test_a_review_names_no_qa_verify_skill_path_when_review_verify_is_none(tmp_path: Path) -> None:
     run = Harness(tmp_path, replace(qa_config(gate="report"), verify="verify-cleffy"))
     base = run.thread.base

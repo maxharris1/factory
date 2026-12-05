@@ -108,7 +108,7 @@ def test_placeholder_mode_accepts_an_unpaired_path_with_a_warning(
     assert "--factory owner/name=PATH" in out.err
 
 
-def test_a_storage_entry_without_an_evidence_url_is_refused(
+def test_a_storage_entry_without_an_evidence_url_passes_with_a_warning(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     orch = write_orch(tmp_path, NO_EVIDENCE_URL)
@@ -116,8 +116,8 @@ def test_a_storage_entry_without_an_evidence_url_is_refused(
 
     status = cli._check_config(["--orch", str(orch), "--factory", f"owner/repo={factory}"])
 
-    assert status == 1
-    assert "missing required field 'projects[0].qa_storage.evidence_url'" in capsys.readouterr().err
+    assert status == 0
+    assert "qa_storage.evidence_url is unset" in capsys.readouterr().err
 
 
 def test_qa_enabled_with_a_storage_entry_passes(
@@ -280,9 +280,13 @@ def test_a_bad_evidence_url_is_refused(tmp_path: Path, value: str) -> None:
     assert "qa_storage.evidence_url must be an https URL" in [finding.message for finding in findings]
 
 
-def test_the_runtime_loader_refuses_a_storage_entry_without_an_evidence_url(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="qa_storage.evidence_url"):
-        _runtime_config(write_orch(tmp_path, NO_EVIDENCE_URL))
+def test_the_runtime_loader_keeps_starting_on_an_overlay_written_before_evidence_url(tmp_path: Path) -> None:
+    config = _runtime_config(write_orch(tmp_path, NO_EVIDENCE_URL))
+
+    storage = config.projects[0].qa_storage
+    assert (storage.bucket, storage.evidence_root, storage.evidence_url) == (
+        "factory-qa-owner", Path("/srv/factory/qa-evidence"), None,
+    )
 
 
 @pytest.mark.parametrize(
