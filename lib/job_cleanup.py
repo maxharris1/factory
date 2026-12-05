@@ -77,6 +77,16 @@ symlink or no directory or a generation is not a single-link regular file,
 It reads an idle WAL orch.db without creating `-wal` or `-shm`. While another
 connection holds the database open, SQLite may update the read marks in the
 existing `-shm`; the database and `-wal` bytes stay unchanged.
+
+`orch cleanup run --bot` and `--backlog` run that sweep after the device
+lines, under the `--bot` flock. They run it even with no device targets.
+`--root` never runs it. The sweep keeps 14 days of replays unless
+`ORCH_REPLAY_RETENTION_DAYS` says otherwise. It accepts a replay home only
+at `<orch.db dir>/telemetry-<bot>/<id>`, at `<state>/jobs/<id>` for the
+waiter's default state dir (`~/.local/state/factory/waiter-<bot>`) and for
+each `--state-dir`, or at `$ORCH_REPLAY_ROOT/<bot>/<id>` when the producer
+accepts that root. The pass only reports what it would remove. It deletes
+no file and writes no row.
 """
 
 from __future__ import annotations
@@ -1023,14 +1033,17 @@ def summary(target: Target, outcome: Report | str) -> str:
     report = outcome
     failed = f"; failed: {report.failed}" if report.failed else ""
     verb = "would remove" if report.dry_run else "removed"
-    counts = Counter(reason.split(":", 1)[0] for reason in report.kept.values())
-    kept = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
     archives = f" and {len(report.pruned)} old archives" if report.pruned else ""
     return (
         f"{label}: {verb} {len(report.removed)} checkouts{archives} "
-        f"({_gib(report.bytes_freed)}), kept {len(report.kept)}" + (f" ({kept})" if kept else "")
-        + failed
+        f"({_gib(report.bytes_freed)}), {_kept_counts(report.kept)}" + failed
     )
+
+
+def _kept_counts(kept: Mapping[str, str]) -> str:
+    counts = Counter(reason.split(":", 1)[0] for reason in kept.values())
+    reasons = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
+    return f"kept {len(kept)}" + (f" ({reasons})" if reasons else "")
 
 
 def report_lines(target: Target, outcome: Report | str) -> list[str]:
@@ -1045,6 +1058,15 @@ def report_lines(target: Target, outcome: Report | str) -> list[str]:
               for job_id, size in sorted(outcome.pruned.items())),
             *(f"{label}: kept {job_id} {reason}"
               for job_id, reason in sorted(outcome.kept.items()))]
+
+
+def replay_lines(report: ReplayReport) -> list[str]:
+    if report.failed:
+        return [f"replay: failed: {report.failed}"]
+    return [f"replay: would remove {len(report.removed)} ({_gib(sum(report.removed.values()))}), "
+            f"{_kept_counts(report.kept)}",
+            *(f"replay: would remove {job_id} {size} bytes" for job_id, size in sorted(report.removed.items())),
+            *(f"replay: kept {job_id} {reason}" for job_id, reason in sorted(report.kept.items()))]
 
 
 def device_script(checkout: str, workdir_root: str, *, owner_guard: bool = False) -> str:
@@ -1197,7 +1219,7 @@ ALREADY_RUNNING = 75
 
 USAGE = """\
 orch cleanup run (--backlog [--root [LOGIN@]DEVICE:PATH] | --bot BOT) [--dry-run]
-                  [--grace-hours H] [--db PATH] [--machines PATH]
+                  [--grace-hours H] [--db PATH] [--machines PATH] [--state-dir PATH ...]
 orch cleanup device --root DIR [--owner-guard]  (reads the host's plan as JSON on stdin)
 """
 
@@ -1215,6 +1237,7 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
     host.add_argument("--db", type=Path)
     host.add_argument("--machines", type=Path)
     host.add_argument("--root", metavar="[LOGIN@]DEVICE:PATH")
+    host.add_argument("--state-dir", action="append", type=Path, default=[])
     device = commands.add_parser("device")
     device.add_argument("--root", type=Path, required=True)
     device.add_argument("--owner-guard", action="store_true")
@@ -1236,6 +1259,9 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         return 0
     if args.root is not None and not args.backlog:
         print("orch cleanup run: --root needs --backlog", file=sys.stderr)
+        return 2
+    if args.state_dir and args.root is not None:
+        print("orch cleanup run: --state-dir does not apply to --root", file=sys.stderr)
         return 2
     if args.grace_hours is None:
         args.grace_hours = BOT_GRACE_MINUTES / 60 if args.bot else DEFAULT_GRACE_HOURS
@@ -1266,13 +1292,23 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
                     return ALREADY_RUNNING
             if args.root is None:
                 machines = health.load_machines(args.machines)
+            now = clock()
             outcomes = run(db, machines,
                            transport if transport is not None else SshTransport(),
-                           now=clock(), grace_hours=args.grace_hours, dry_run=args.dry_run,
+                           now=now, grace_hours=args.grace_hours, dry_run=args.dry_run,
                            bot=args.bot, sweep=sweep)
-        for target, outcome in outcomes:
-            for line in report_lines(target, outcome):
-                print(line, flush=True)
+            for target, outcome in outcomes:
+                for line in report_lines(target, outcome):
+                    print(line, flush=True)
+            replay = None
+            if args.root is None:
+                from lib.waiter import default_state_dir
+                extra = [path.absolute() for path in args.state_dir]
+                scope = (args.bot,) if args.bot else tuple(OWNING_BOTS)
+                replay = expire_replays(db, now=now, environ=os.environ, bot=args.bot,
+                                        state_dirs={b: [default_state_dir(b), *extra] for b in scope})
+                for line in replay_lines(replay):
+                    print(line, flush=True)
     except Exception as exc:
         traceback.print_exc()
         print(f"orch cleanup run: failed: {type(exc).__name__}: {' '.join(str(exc).split())}",
@@ -1281,6 +1317,8 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
     failed = next((f"{_label(target)}: {outcome if isinstance(outcome, str) else outcome.failed}"
                    for target, outcome in outcomes
                    if isinstance(outcome, str) or outcome.failed), None)
+    if failed is None and replay is not None and replay.failed:
+        failed = f"replay: {replay.failed}"
     if failed is None:
         return 0
     print(f"orch cleanup run: failed: {failed}", flush=True)
