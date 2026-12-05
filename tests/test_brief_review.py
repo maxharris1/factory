@@ -711,3 +711,14 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
 
 
+
+
+REPO_FACTORY_MDS = sorted(Path(__file__).resolve().parents[1].glob("examples/*/factory.md"))
+
+
+@pytest.mark.parametrize("path", REPO_FACTORY_MDS, ids=lambda path: path.parent.name)
+@pytest.mark.parametrize("mode", list(QA_MODE_CASES))
+def test_no_review_brief_carries_the_repo_lane_prose(mode: str, path: Path) -> None:
+    text = case_brief(QA_MODE_CASES[mode], path.read_text())
+    for gone in ("lane.boot", "lane.base_url", "base_url", "verify skill", "doctor"):
+        assert gone not in text
