@@ -6,11 +6,13 @@ import signal
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from lib import orchestrator_pull
+from lib import orchestrator_pull, telemetry
+from lib.job_run import OUTPUT_GRACE_SECONDS
 from lib.orchestrator_pull import ClaimedWake
 from lib.pstack_pin import FACTORY_DIR, ROOT
 from lib.waiter import Stop
@@ -77,28 +79,41 @@ def _deliver(
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(wake.as_dict(), handle, sort_keys=True)
         env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if k != telemetry.STATE_DIR_ENV},
             "ORCH_DB": os.fspath(db),
             "ORCH_WAKE_JOB_ID": wake.job_id,
             "ORCH_WAKE_LEASE_TOKEN": token,
             "ORCH_WAKE_FILE": wake_file,
         }
+        session = _start_session(db, harness, wake, env, log)
+        argv = list(harness) if session is None else session.flags.argv
+        stdout = None if session is None else subprocess.PIPE
         try:
-            child = subprocess.Popen(list(harness), stdin=subprocess.PIPE, env=env, start_new_session=True)
+            child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout, env=env, start_new_session=True)
         except OSError as exc:
+            _end_session(session, None, 127, log)
             orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
             raise RunnerError(f"cannot start harness {harness[0]}: {exc}; released {wake.job_id}") from exc
+        reader = None
+        if session is not None:
+            reader = threading.Thread(
+                target=session.consume, args=(child.stdout,), name="orch-wake-output", daemon=True
+            )
+            reader.start()
+        _flush(session, log)
         try:
             child.stdin.write(PROMPT.encode("utf-8"))
             child.stdin.close()
         except BrokenPipeError:
             pass
-        code = _await(db, child, wake, lease_seconds=lease_seconds, stop=stop)
+        code = _await(db, child, wake, lease_seconds=lease_seconds, stop=stop, session=session, log=log)
         if code is None:
             _kill_harness_session(child)
+            _end_session(session, reader, 128 + signal.SIGTERM, log)
             orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
             log(f"{wake.job_id}: stopped, harness ended and wake released")
             return
+        _end_session(session, reader, code if code >= 0 else 128 - code, log)
         if code == 0:
             settled = orchestrator_pull.finish_wake(db, wake.job_id, lease_token=token, result="runner exited 0")
             outcome = "done" if settled else "finished by harness"
@@ -117,6 +132,8 @@ def _await(
     *,
     lease_seconds: float,
     stop: Stop,
+    session: telemetry.Session | None,
+    log: Callable[[str], None],
 ) -> int | None:
     interval = lease_seconds / 3
     next_beat = time.monotonic() + interval
@@ -124,12 +141,57 @@ def _await(
     while (code := child.poll()) is None:
         if stop.wait(CHILD_POLL_SECONDS):
             return None
-        if beating and time.monotonic() >= next_beat:
-            beating = orchestrator_pull.heartbeat_wake(
-                db, wake.job_id, lease_token=wake.lease_token, lease_seconds=lease_seconds
-            )
+        if time.monotonic() >= next_beat:
+            if beating:
+                beating = orchestrator_pull.heartbeat_wake(
+                    db, wake.job_id, lease_token=wake.lease_token, lease_seconds=lease_seconds
+                )
+            _flush(session, log)
             next_beat += interval
     return code
+
+
+def _start_session(
+    db: Path, harness: Sequence[str], wake: ClaimedWake, env: dict[str, str], log: Callable[[str], None]
+) -> telemetry.Session | None:
+    repo = wake.wake.get("repo")
+    try:
+        return telemetry.start_session(
+            connect=lambda: orchestrator_pull._connect_rw(db),
+            database=db,
+            job_id=wake.run_id,
+            parent_job_id=wake.job_id,
+            bot="orchestrator",
+            repo=repo if isinstance(repo, str) else "",
+            command=harness,
+            log=log,
+            environ=env,
+        )
+    except Exception as exc:
+        log(f"telemetry: off for this run ({type(exc).__name__})")
+        return None
+
+
+def _flush(session: telemetry.Session | None, log: Callable[[str], None]) -> None:
+    if session is None:
+        return
+    try:
+        session.flush()
+    except Exception as exc:
+        log(f"telemetry: flush skipped ({type(exc).__name__})")
+
+
+def _end_session(
+    session: telemetry.Session | None, reader: threading.Thread | None, code: int, log: Callable[[str], None]
+) -> None:
+    if session is None:
+        return
+    try:
+        if reader is not None:
+            reader.join(OUTPUT_GRACE_SECONDS)
+        session.finish(code)
+    except Exception as exc:
+        log(f"telemetry: finish skipped ({type(exc).__name__})")
 
 
 def _kill_harness_session(child: subprocess.Popen[bytes]) -> None:

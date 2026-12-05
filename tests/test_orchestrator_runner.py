@@ -4,8 +4,10 @@ import contextlib
 import io
 import json
 import shlex
+import signal
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -13,10 +15,10 @@ from unittest.mock import patch
 
 import pytest
 
-from lib import cli
+from lib import cli, orchestrator_pull, orchestrator_runner, telemetry
 from lib.commands import wait as wait_command
 from lib.orchestrator_pull import claim_next, enqueue_pull_wake
-from lib.orchestrator_runner import run_wakes
+from lib.orchestrator_runner import RunnerError, run_wakes
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.waiter import StopFlag, load_harness_command
 
@@ -195,3 +197,247 @@ def test_stopping_the_runner_ends_the_harness_and_requeues_its_wake(tmp_path):
     assert not record.exists()
     assert inbox_row(db)["pull_state"] == "queued"
     assert claim_next(db, claimer="next-runner") is not None
+
+
+STUB = """\
+import json, os, sqlite3, sys, threading, time
+from pathlib import Path
+config = json.loads(Path(__file__).with_name("stub.json").read_text(encoding="utf-8"))
+threading.Timer(config["timeout"], os._exit, (97,)).start()
+out = sys.stdout.buffer
+def emit(events):
+    for event in events:
+        out.write((json.dumps(event) + "\\n").encode())
+    out.flush()
+def expand(events):
+    text = json.dumps(events)
+    for name in ("ORCH_WAKE_LEASE_TOKEN", "FACTORY_TEST_API_KEY"):
+        text = text.replace("$" + name, os.environ.get(name, ""))
+    return json.loads(text)
+with open(os.environ["ORCH_WAKE_FILE"], encoding="utf-8") as f:
+    run_id = json.load(f)["run_id"]
+state = Path(os.environ["ORCH_DB"]).parent / "telemetry-orchestrator" / run_id
+def row():
+    with sqlite3.connect(os.environ["ORCH_DB"]) as c:
+        c.row_factory = sqlite3.Row
+        try:
+            found = c.execute("select * from job_telemetry where job_id = ?", (run_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return dict(found) if found is not None else None
+def replay_kinds():
+    try:
+        lines = (state / "stream.jsonl").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    return [json.loads(line)["kind"] for line in lines]
+def poll(ready):
+    deadline = time.monotonic() + config["timeout"] / 2
+    while time.monotonic() < deadline:
+        seen = ready()
+        if seen:
+            return seen
+        time.sleep(0.05)
+    return None
+emit(expand(config.get("before", [])))
+if config.get("big"):
+    filler = (json.dumps({"type": "system", "subtype": "filler", "pad": "x" * 1000}) + "\\n").encode()
+    for _ in range(1600):
+        out.write(filler)
+    out.write(b'{"type": "system", "pad": "' + b"y" * (1024 * 1024 + 10) + b'"}\\n')
+    out.flush()
+stdin = sys.stdin.read()
+seen = {}
+if config.get("watch_live"):
+    seen["live"] = poll(lambda: (r := row()) and r["finished_at"] is None and r["live_activity"] and r)
+    seen["replay"] = poll(lambda: "tool_start" in replay_kinds() and replay_kinds())
+if config.get("quiet"):
+    first = poll(row)
+    time.sleep(config["quiet"])
+    seen["updated_at"] = [first and first["updated_at"], (row() or {}).get("updated_at")]
+time.sleep(config.get("pause", 0))
+emit(expand(config.get("after", [])))
+env = {k: v for k, v in os.environ.items() if k.startswith(("ORCH_", "FACTORY_"))}
+Path(config["record"]).write_text(json.dumps({"argv": sys.argv[1:], "stdin": stdin, "env": env, "seen": seen}),
+                                  encoding="utf-8")
+out.flush()
+os._exit(config.get("exit", 0))
+"""
+
+USAGE = {"input_tokens": 100, "cache_read_input_tokens": 1000, "output_tokens": 200}
+INIT = {"type": "system", "subtype": "init", "model": "claude-opus-5-5", "session_id": "s"}
+TOOL = {"type": "assistant", "message": {"id": "m1", "content": [
+    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "orch status"}}]}}
+RESULT = {"type": "result", "subtype": "success", "result": "wake handled", "usage": USAGE}
+SECRET = "zq-synthetic-secret-8f3a1c7d"
+
+
+@pytest.fixture
+def telemetry_env(monkeypatch):
+    for name in ("ORCH_TELEMETRY", "ORCH_JOB_STATE_DIR", "ORCH_REPLAY_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def stub_config(tmp_path, *, missing=False, **stub):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    script = bin_dir / "claude"
+    script.write_text(f"#!{sys.executable}\n" + STUB, encoding="utf-8")
+    script.chmod(0o755)
+    record = tmp_path / "stub-record.json"
+    (bin_dir / "stub.json").write_text(json.dumps({"record": str(record), "timeout": 20, **stub}), encoding="utf-8")
+    command = [str(tmp_path / "missing" / "claude") if missing else str(script), "-p"]
+    config = tmp_path / "waiter-orchestrator.yml"
+    config.write_text(json.dumps({"bot": "orchestrator", "command": command}), encoding="utf-8")
+    config.chmod(0o600)
+    return load_harness_command(config, "orchestrator").command, record
+
+
+def deliver(db, command, *, lease_seconds=300.0, stop=None):
+    lines = []
+    run_wakes(db, command, claimer="orch", lease_seconds=lease_seconds, poll_seconds=0.1, once=True,
+              stop=stop or StopFlag(), log=lines.append)
+    return lines
+
+
+def telemetry_rows(db):
+    with sqlite3.connect(db) as c:
+        c.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in c.execute("select * from job_telemetry")]
+        except sqlite3.OperationalError:
+            return []
+
+
+def test_wake_session_streams_live_row_and_replay(tmp_path, telemetry_env):
+    db, job = paid_wake(tmp_path)
+    inherited = tmp_path / "enclosing-job-state"
+    inherited.mkdir()
+    telemetry_env.setenv("ORCH_JOB_STATE_DIR", str(inherited))
+    command, record = stub_config(tmp_path, before=[INIT, TOOL], watch_live=True, after=[RESULT])
+    deliver(db, command)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert "-p" in seen["argv"] and "stream-json" in seen["argv"]
+    assert "ORCH_JOB_STATE_DIR" not in seen["env"]
+    live = seen["seen"]["live"]
+    assert live is not None, "harness saw no live row before exit"
+    assert live["parent_job_id"] == job.id and live["exit_code"] is None
+    assert "tool_start" in (seen["seen"]["replay"] or [])
+    assert list(inherited.iterdir()) == []
+    assert (db.parent / "telemetry-orchestrator" / live["job_id"] / "stream.jsonl").exists()
+
+
+def test_wake_session_finished_row(tmp_path, telemetry_env):
+    db, job = paid_wake(tmp_path)
+    command, _ = stub_config(tmp_path, before=[INIT, TOOL], after=[RESULT])
+    deliver(db, command)
+    assert inbox_row(db)["pull_state"] == "done"
+    [row] = telemetry_rows(db)
+    assert (row["exit_code"], row["parent_job_id"], row["repo"], row["bot"], row["harness"]) == (
+        0, job.id, "example/repo", "orchestrator", "claude")
+    assert row["finished_at"] is not None
+    assert (row["tokens_in"], row["tokens_cached"], row["tokens_out"]) == (1100, 1000, 200)
+
+
+def test_wake_session_reads_large_output_before_stdin(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    prompt = orchestrator_runner.PROMPT + "#" * (256 * 1024) + "\n"
+    telemetry_env.setattr(orchestrator_runner, "PROMPT", prompt)
+    command, record = stub_config(tmp_path, big=True, after=[RESULT])
+    deliver(db, command)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["stdin"] == prompt
+    assert inbox_row(db)["pull_state"] == "done"
+    [row] = telemetry_rows(db)
+    assert row["exit_code"] == 0
+    assert (row["tokens_in"], row["tokens_out"]) == (1100, 200)
+
+
+def test_wake_session_scrubs_lease_token_and_secret(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    telemetry_env.setenv("FACTORY_TEST_API_KEY", SECRET)
+    leaky = {"type": "assistant", "message": {"id": "m2", "content": [
+        {"type": "text", "text": "token $ORCH_WAKE_LEASE_TOKEN key $FACTORY_TEST_API_KEY"},
+        {"type": "tool_use", "id": "t2", "name": "Bash",
+         "input": {"command": "curl -H $ORCH_WAKE_LEASE_TOKEN -u $FACTORY_TEST_API_KEY"}}]}}
+    command, record = stub_config(tmp_path, before=[INIT, leaky], after=[RESULT])
+    deliver(db, command)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    token = seen["env"]["ORCH_WAKE_LEASE_TOKEN"]
+    [row] = telemetry_rows(db)
+    replay = (db.parent / "telemetry-orchestrator" / row["job_id"] / "stream.jsonl").read_text(encoding="utf-8")
+    assert "tool_start" in replay
+    for text in [*(str(v) for v in row.values()), replay]:
+        assert token not in text and SECRET not in text
+
+
+@pytest.mark.parametrize("mode", ["counters", "off"])
+def test_wake_session_counters_and_off(tmp_path, telemetry_env, capfd, mode):
+    db, _ = paid_wake(tmp_path)
+    telemetry_env.setenv("ORCH_TELEMETRY", mode)
+    command, record = stub_config(tmp_path, before=[INIT, TOOL], after=[RESULT])
+    deliver(db, command)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert inbox_row(db)["pull_state"] == "done"
+    rows = telemetry_rows(db)
+    if mode == "off":
+        assert rows == []
+        assert seen["argv"] == ["-p"]
+        assert '"wake handled"' in capfd.readouterr().out
+        return
+    [row] = rows
+    assert (row["tokens_in"], row["tokens_out"]) == (1100, 200)
+    assert row["live_activity"] is None
+    assert not (db.parent / "telemetry-orchestrator" / row["job_id"] / "stream.jsonl").exists()
+
+
+def test_wake_session_flushes_after_failed_heartbeat(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    beats = []
+    def refused(*args, **kwargs):
+        beats.append(args)
+        return False
+    telemetry_env.setattr(orchestrator_pull, "heartbeat_wake", refused)
+    command, record = stub_config(tmp_path, quiet=4.0)
+    deliver(db, command, lease_seconds=5)
+    first, last = json.loads(record.read_text(encoding="utf-8"))["seen"]["updated_at"]
+    assert len(beats) == 1
+    assert first is not None and last - first > 5 / 3
+
+
+def test_stopping_the_runner_records_stop_row(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    command, record = stub_config(tmp_path, before=[INIT, TOOL], pause=30)
+    stop = StopFlag()
+    threading.Timer(1.0, stop.set).start()
+    deliver(db, command, stop=stop)
+    assert not record.exists()
+    assert inbox_row(db)["pull_state"] == "queued"
+    [row] = telemetry_rows(db)
+    assert row["exit_code"] == 128 + signal.SIGTERM
+    assert row["finished_at"] is not None
+
+
+def test_missing_binary_records_127_and_releases(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    command, _ = stub_config(tmp_path, missing=True)
+    with pytest.raises(RunnerError):
+        deliver(db, command)
+    assert inbox_row(db)["pull_state"] == "queued"
+    [row] = telemetry_rows(db)
+    assert (row["exit_code"], row["exit_reason"]) == (127, "could not start (exit 127)")
+
+
+def test_telemetry_start_failure_falls_back_to_passthrough(tmp_path, telemetry_env):
+    db, job = paid_wake(tmp_path)
+    def broken(*args, **kwargs):
+        raise RuntimeError("no session")
+    telemetry_env.setattr(telemetry.Session, "__init__", broken)
+    command, record = stub_config(tmp_path, before=[INIT], after=[RESULT])
+    lines = deliver(db, command)
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["argv"] == ["-p"]
+    assert inbox_row(db)["pull_state"] == "done"
+    assert any(line.startswith("telemetry: off for this run") for line in lines)
+    assert list(Path(tempfile.gettempdir()).glob(f"orch-wake-{job.id}-*")) == []
