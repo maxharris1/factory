@@ -11,6 +11,7 @@ import fcntl
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import sqlite3
@@ -26,7 +27,7 @@ from types import MappingProxyType
 
 import pytest
 
-from lib import job_cleanup, job_leftovers, remote, waiter, worktrees
+from lib import job_cleanup, job_leftovers, remote, telemetry, waiter, worktrees
 from lib.job_cleanup import UNREADABLE, JobRow, Plan, ReplayHome, ReplayReport, ReplayRow
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
@@ -3474,6 +3475,8 @@ REFUSED_HOMES = {
     "root-is-home": lambda t: (f"{t}/home/claude-bot/J1", {"ORCH_REPLAY_ROOT": f"{t}/home"}, []),
     "relative-root": lambda t: ("replay/claude-bot/J1", {"ORCH_REPLAY_ROOT": "replay"}, []),
     "root-holds-db-dir": lambda t: (f"{t}/claude-bot/J1", {"ORCH_REPLAY_ROOT": str(t)}, []),
+    "root-is-home-with-slash": lambda t: (f"{t}/home/claude-bot/J1",
+                                          {"ORCH_REPLAY_ROOT": f"{t}/home", "HOME": f"{t}/x/../home/"}, []),
     "unnormalized-state": lambda t: (f"{t}/a/../state/jobs/J1", {}, [Path(f"{t}/a/../state")]),
     "state-not-listed": lambda t: (f"{t}/state/jobs/J1", {}, []),
 }
@@ -3494,6 +3497,51 @@ def test_replay_homes_refuse_a_job_id_or_bot_that_is_not_plain(tmp_path: Path, j
     row = replay_row(job_id, bot=bot, replay_dir=f"{tmp_path}/telemetry-{bot}/{job_id}")
 
     assert job_cleanup.replay_homes(row, tmp_path / "orch.db", {"HOME": f"{tmp_path}/home"}, []) == ()
+
+
+def test_replay_homes_accept_homes_under_the_filesystem_root() -> None:
+    db_home = job_cleanup.replay_homes(replay_row(replay_dir="/telemetry-claude-bot/J1"), Path("/orch.db"), {}, [])
+    state_home = job_cleanup.replay_homes(replay_row(replay_dir="/jobs/J1"), Path("/orch.db"), {}, [Path("/")])
+
+    assert db_home == (ReplayHome(telemetry.state_dir("J1", "claude-bot", Path("/orch.db"), {}), False),)
+    assert state_home == (ReplayHome(Path("/jobs/J1"), False),)
+
+
+SYNTHETIC_HOMES = {
+    "db-dir": ("/srv/orch/telemetry-claude-bot/J1", False),
+    "state-dir": ("/srv/state/jobs/J1", False),
+    "replay-root": ("/srv/replay/claude-bot/J1", True),
+    "other-job": ("/srv/replay/claude-bot/J2", None),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SYNTHETIC_HOMES))
+def test_replay_homes_touch_no_filesystem(monkeypatch, case: str) -> None:
+    replay_dir, dedicated = SYNTHETIC_HOMES[case]
+    environ = {"HOME": "/home/claude-bot", "ORCH_REPLAY_ROOT": "/srv/replay"}
+    calls: list[str] = []
+
+    def record(name: str) -> Callable[..., object]:
+        real = getattr(pwd if name == "getpwuid" else os, name)
+        return lambda *args, **kwargs: calls.append(name) or real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        for name in ("lstat", "stat", "readlink", "getcwd", "listdir", "scandir"):
+            patched.setattr(os, name, record(name))
+        patched.setattr(pwd, "getpwuid", record("getpwuid"))
+        homes = job_cleanup.replay_homes(replay_row(replay_dir=replay_dir), Path("/srv/orch/orch.db"),
+                                         environ, [Path("/srv/state")])
+
+    assert calls == []
+    assert homes == (() if dedicated is None else (ReplayHome(Path(replay_dir), dedicated),))
+
+
+@pytest.mark.parametrize("home", [None, "", "home/claude-bot"])
+def test_replay_homes_refuse_the_root_without_an_absolute_home(home: str | None) -> None:
+    environ = {"ORCH_REPLAY_ROOT": "/srv/replay"} | ({} if home is None else {"HOME": home})
+
+    assert job_cleanup.replay_homes(replay_row(replay_dir="/srv/replay/claude-bot/J1"),
+                                    Path("/srv/orch/orch.db"), environ, []) == ()
 
 
 @pytest.mark.parametrize(("value", "name"), [

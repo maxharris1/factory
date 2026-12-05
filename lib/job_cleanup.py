@@ -252,16 +252,26 @@ def _normalized(path: str) -> bool:
             and path == posixpath.normpath(path))
 
 
+def _shared_replay_home(row: ReplayRow, private: Path, environ: Mapping[str, str]) -> str | None:
+    root = environ.get(telemetry.REPLAY_ROOT_ENV, "")
+    home = environ.get("HOME", "")
+    if not (root and home.startswith("/")):
+        return None
+    refused = telemetry.replay_root_refusal(root, Path(posixpath.normpath(home)),
+                                            Path(posixpath.normpath(private)))
+    target = telemetry.shared_replay_target(row.job_id, row.bot, root, refused)
+    return None if target.refused else str(target.directory)
+
+
 def replay_homes(row: ReplayRow, db: Path, environ: Mapping[str, str],
                  state_dirs: Sequence[Path]) -> tuple[ReplayHome, ...]:
     if not (_normalized(row.replay_dir) and _JOB_ID.fullmatch(row.job_id)
             and telemetry._REPLAY_NAME.fullmatch(row.bot)):
         return ()
-    private = f"{Path(db).absolute().parent}/telemetry-{row.bot}/{row.job_id}"
-    candidates = [(private, False), *((f"{state}/jobs/{row.job_id}", False) for state in state_dirs)]
-    target = telemetry.replay_target(row.job_id, row.bot, Path(private), environ)
-    if target.shared_root is not None and target.refused is None:
-        candidates.append((f"{target.shared_root}/{row.bot}/{row.job_id}", True))
+    private = telemetry.state_dir(row.job_id, row.bot, db, {})
+    candidates = [(str(private), False), *((str(state / "jobs" / row.job_id), False) for state in state_dirs)]
+    if (shared := _shared_replay_home(row, private, environ)) is not None:
+        candidates.append((shared, True))
     return tuple(ReplayHome(Path(path), dedicated) for path, dedicated in candidates
                  if _normalized(path) and path == row.replay_dir)
 
