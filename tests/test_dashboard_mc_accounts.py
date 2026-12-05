@@ -4115,6 +4115,61 @@ def test_build_add_lost_to_a_poll_keeps_no_share_edit(tmp_path, saved, other):
     assert post["body"]["value"]["claude"]["difficulty"] == "easy"
 
 
+CURSOR_BUILD_MORE = {"attr": {"aria-label": "5 more in 100 for cursor build"}}
+CURSOR_BUILD_LESS = {"attr": {"aria-label": "5 fewer in 100 for cursor build"}}
+DONOR_SHARES = {
+    "claude": {"difficulty": "hard", "build": 25, "review": 50},
+    "codex": {"difficulty": "any", "build": 75, "review": 50},
+    "cursor": {"difficulty": "easy", "review": 0},
+    "gemini": {"difficulty": "any", "build": 0, "review": 0},
+}
+
+
+@needs_node
+@pytest.mark.parametrize("edits", ["transfer", "net-zero", "lean-back", "other-transfer"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
+def test_build_add_lost_to_a_poll_returns_its_shares(tmp_path, saved, edits):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path, drop=(("cursor", "build"),))
+    later_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="later.yml")
+    if saved:
+        assert live_editor._save(db, yml, "req-1", {"shares": DONOR_SHARES}, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    unchanged = copy.deepcopy(snapshot)
+    unchanged["generated_at_epoch"] += 2
+    later = live_editor._snapshot(db, log, later_yml)
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    lean = "easy" if saved else "any"
+    steps = {
+        "transfer": [["click", CURSOR_BUILD_MORE]],
+        "net-zero": [["click", CURSOR_BUILD_MORE], ["click", CURSOR_BUILD_LESS]],
+        "lean-back": [live_editor._set(CURSOR_BUILD_LEAN, value="hard"), ["poll", unchanged],
+                      live_editor._set(CURSOR_BUILD_LEAN, value=lean)],
+        "other-transfer": [["click", CURSOR_BUILD_MORE], ["click", GEMINI_BUILD_MORE]],
+    }[edits]
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["grab", "routing"], ["click", _add_btn("build", "cursor")],
+        *steps, ["poll", later], ["grab", "routing"], ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    before, after = _grabs(out)
+    shares = {r["harness"]: r["value"] for r in _parse_routing_detail(before)["rows"]}
+    (save,) = live_editor._reads(out)
+    if edits != "other-transfer":
+        assert {r["harness"]: r["value"] for r in _parse_routing_detail(after)["rows"]} == shares
+        assert save["disabled"]
+        assert live_editor._posts(out) == []
+        return
+    clean = {"claude": 25, "codex": 75, "gemini": 0} if saved else {"claude": 75, "codex": 0, "gemini": 25}
+    donor = max(clean, key=clean.get)
+    shares = {h: f"{v + 5 if h == 'gemini' else v - 5 if h == donor else v}%" for h, v in clean.items()}
+    assert {r["harness"]: r["value"] for r in _parse_routing_detail(after)["rows"]} == shares
+    assert not save["disabled"]
+    (post,) = live_editor._posts(out)
+    assert "pools" not in post["body"] and "cursor" not in post["body"]["value"]
+    assert {h: f"{v['build']}%" for h, v in post["body"]["value"].items() if "build" in v} == shares
+    assert _apply(db, later_yml, post["body"]).result == "applied"
+
+
 @needs_node
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
