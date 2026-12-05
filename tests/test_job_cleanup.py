@@ -7,6 +7,7 @@ device` runs from this checkout's bin/orch against a fixture work root.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import json
@@ -21,7 +22,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import MappingProxyType
@@ -3701,11 +3702,21 @@ def _fifo_generation(home: Path) -> None:
     age(home, OLD_REPLAY)
 
 
-@pytest.mark.parametrize("make", [_symlinked_generation, _hard_linked_generation, _fifo_generation])
-def test_symlinked_hard_linked_or_fifo_generation_is_unsafe(tmp_path: Path, make) -> None:
-    make(one_replay(tmp_path))
+def test_fifo_generation_is_unsafe(tmp_path: Path) -> None:
+    _fifo_generation(one_replay(tmp_path))
 
     assert expire(tmp_path) == ReplayReport(kept={"J1": "unsafe-path"})
+
+
+@pytest.mark.parametrize(("make", "report"), [
+    (_symlinked_generation, ReplayReport(removed={"J1": 50})),
+    (_hard_linked_generation, ReplayReport(removed={"J1": 100})),
+])
+def test_old_generation_beside_a_symlinked_or_hard_linked_one_is_counted(tmp_path: Path, make,
+                                                                         report: ReplayReport) -> None:
+    make(one_replay(tmp_path))
+
+    assert expire(tmp_path) == report
 
 
 def test_foreign_euid_keeps_the_replay_not_owner(tmp_path: Path, monkeypatch) -> None:
@@ -3735,20 +3746,39 @@ def test_generation_reason_classifies_each_stat(info: os.stat_result, reason: st
     assert job_cleanup.generation_reason(info, 1000, REPLAY_CUTOFF) == reason
 
 
-@pytest.mark.parametrize("dry_run", [True, False])
-def test_unstatable_generation_cannot_be_scanned(tmp_path: Path, monkeypatch, dry_run: bool) -> None:
-    home = replay_files(one_replay(tmp_path))
+def refuse_stat(monkeypatch, *names: str) -> None:
     real = os.stat
 
     def refuse(path, *args, **kwargs):
-        if path == "stream.jsonl":
-            raise PermissionError(13, "denied", path)
+        if path in names:
+            raise OSError(errno.EIO, "io error", path)
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "stat", refuse)
 
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_unstatable_generations_cannot_be_scanned(tmp_path: Path, monkeypatch, dry_run: bool) -> None:
+    home = replay_files(one_replay(tmp_path))
+    refuse_stat(monkeypatch, *job_cleanup.GENERATIONS)
+
     assert expire(tmp_path, dry_run=dry_run) == ReplayReport(kept={"J1": "cannot-scan"})
     assert sorted(os.listdir(home)) == ["stream.jsonl", "stream.jsonl.1"]
+    assert replay_dirs(tmp_path / "orch.db") == {"J1": str(home)}
+
+
+@pytest.mark.parametrize(("unstatable", "left", "removed"), [
+    ("stream.jsonl.1", "stream.jsonl.1", 100),
+    ("stream.jsonl", "stream.jsonl", 50),
+])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_old_generation_expires_beside_an_unstatable_one(tmp_path: Path, monkeypatch, unstatable: str,
+                                                         left: str, removed: int, dry_run: bool) -> None:
+    home = replay_files(one_replay(tmp_path))
+    refuse_stat(monkeypatch, unstatable)
+
+    assert expire(tmp_path, dry_run=dry_run) == ReplayReport(removed={"J1": removed})
+    assert sorted(os.listdir(home)) == (["stream.jsonl", "stream.jsonl.1"] if dry_run else [left])
     assert replay_dirs(tmp_path / "orch.db") == {"J1": str(home)}
 
 
@@ -3911,10 +3941,9 @@ def test_replay_dry_run_changes_nothing(tmp_path: Path, monkeypatch) -> None:
         reports = [expire(tmp_path, bot=None, dry_run=True), expire(tmp_path, dry_run=True)]
         after_rest = tree_snapshot(tmp_path)
 
-    assert first.kept == {"J3": "live", "S1": "unsafe-path", "H1": "unsafe-path",
-                          "F1": "unsafe-path", "Y1": "young-generation"}
-    assert first.removed == {"J1": 150, "J2": 150}
-    assert reports == [first, ReplayReport(removed={"J1": 150}, kept=first.kept)]
+    assert first.kept == {"J3": "live", "F1": "unsafe-path", "Y1": "young-generation"}
+    assert first.removed == {"J1": 150, "J2": 150, "S1": 50, "H1": 100}
+    assert reports == [first, ReplayReport(removed={"J1": 150, "S1": 50, "H1": 100}, kept=first.kept)]
     assert after_first == files
     assert after_rest == files
     assert rows_snapshot(db) == rows
@@ -4048,15 +4077,29 @@ def test_replay_clear_matches_only_the_same_row(tmp_path: Path, monkeypatch) -> 
         [], ["stream.jsonl", "stream.jsonl.1"], ["stream.jsonl", "stream.jsonl.1"]]
 
 
-@pytest.mark.parametrize("make", [_symlinked_generation, _hard_linked_generation, _fifo_generation])
-def test_unsafe_generation_keeps_the_replay_on_a_real_pass(tmp_path: Path, make) -> None:
-    make(one_replay(tmp_path))
+def test_unsafe_generation_keeps_the_replay_on_a_real_pass(tmp_path: Path) -> None:
+    _fifo_generation(one_replay(tmp_path))
     rows = rows_snapshot(tmp_path / "orch.db")
     files = homes_snapshot(tmp_path)
 
     assert expire(tmp_path, dry_run=False) == ReplayReport(kept={"J1": "unsafe-path"})
     assert homes_snapshot(tmp_path) == files
     assert rows_snapshot(tmp_path / "orch.db") == rows
+
+
+@pytest.mark.parametrize(("make", "removed", "left"), [
+    (_symlinked_generation, 50, ["stream.jsonl"]),
+    (_hard_linked_generation, 100, ["other", "stream.jsonl.1"]),
+])
+def test_unsafe_generation_stays_while_its_old_sibling_goes(tmp_path: Path, make, removed: int,
+                                                            left: list[str]) -> None:
+    home = one_replay(tmp_path)
+    make(home)
+
+    assert expire(tmp_path, dry_run=False) == ReplayReport(removed={"J1": removed})
+    assert sorted(os.listdir(home)) == left
+    assert (home / "stream.jsonl").is_symlink() == (make is _symlinked_generation)
+    assert replay_dirs(tmp_path / "orch.db") == {"J1": str(home)}
 
 
 def test_replay_second_pass_is_a_no_op(tmp_path: Path) -> None:
@@ -4085,6 +4128,26 @@ def test_locked_db_keeps_the_replay_db_locked(tmp_path: Path, monkeypatch) -> No
         holder.close()
 
     assert report == ReplayReport(kept={"J1": "db-locked", "J3": "live"})
+    assert homes_snapshot(tmp_path) == files
+    assert rows_snapshot(db) == rows
+
+
+def test_reader_on_a_rollback_journal_db_keeps_the_replay_db_locked(tmp_path: Path, monkeypatch) -> None:
+    db = scoped_replays(tmp_path)
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    rows = rows_snapshot(db)
+    files = homes_snapshot(tmp_path)
+    monkeypatch.setattr(job_cleanup, "REPLAY_BUSY_SECONDS", 0)
+    holder = sqlite3.connect(db, isolation_level=None)
+    try:
+        holder.execute("BEGIN")
+        holder.execute("SELECT * FROM jobs").fetchall()
+        report = expire(tmp_path, bot=None, dry_run=False)
+    finally:
+        holder.close()
+
+    assert report == ReplayReport(kept={"J1": "db-locked", "J2": "db-locked", "J3": "live"})
     assert homes_snapshot(tmp_path) == files
     assert rows_snapshot(db) == rows
 

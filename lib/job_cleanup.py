@@ -376,7 +376,7 @@ def _open_home(path: Path, euid: int, fds: ExitStack) -> tuple[int, int] | str |
     return NOT_OWNER if os.fstat(fd).st_uid != euid else (parent, fd)
 
 
-def _generations(fd: int, euid: int, cutoff: float) -> list[tuple[str, int, bool]] | str:
+def _generations(fd: int, euid: int, cutoff: float) -> list[tuple[str, int, str | None]]:
     present = []
     for name in GENERATIONS:
         try:
@@ -384,14 +384,17 @@ def _generations(fd: int, euid: int, cutoff: float) -> list[tuple[str, int, bool
         except FileNotFoundError:
             continue
         except OSError:
-            return CANNOT_SCAN
-        reason = generation_reason(info, euid, cutoff)
-        if reason not in (None, YOUNG):
-            return reason
-        present.append((name, info.st_size, reason is None))
-    if present and not any(old for _, _, old in present):
-        return YOUNG_GENERATION
+            present.append((name, 0, CANNOT_SCAN))
+            continue
+        present.append((name, info.st_size, generation_reason(info, euid, cutoff)))
     return present
+
+
+def _nothing_old(found: list[tuple[str, int, str | None]]) -> str | None:
+    reasons = [reason for _, _, reason in found]
+    if not reasons or None in reasons:
+        return None
+    return next((reason for reason in reasons if reason != YOUNG), YOUNG_GENERATION)
 
 
 def _replay_outcome(home: Path, euid: int, cutoff: float) -> int | str:
@@ -402,7 +405,7 @@ def _replay_outcome(home: Path, euid: int, cutoff: float) -> int | str:
         if isinstance(opened, str):
             return opened
         found = _generations(opened[1], euid, cutoff)
-        return found if isinstance(found, str) else sum(size for _, size, old in found if old)
+        return _nothing_old(found) or sum(size for _, size, reason in found if reason is None)
 
 
 def _expire_locked(connection: sqlite3.Connection, row: ReplayRow, home: ReplayHome,
@@ -414,17 +417,18 @@ def _expire_locked(connection: sqlite3.Connection, row: ReplayRow, home: ReplayH
         if isinstance(opened, str):
             return opened
         found = [] if opened is None else _generations(opened[1], euid, cutoff)
-        if isinstance(found, str):
-            return found
+        kept = _nothing_old(found)
+        if kept is not None:
+            return kept
         removed = 0
-        for name, size, old in found:
-            if old:
+        for name, size, reason in found:
+            if reason is None:
                 try:
                     os.unlink(name, dir_fd=opened[1])
                 except FileNotFoundError:
                     continue
                 removed += size
-        if all(old for _, _, old in found):
+        if all(reason is None for _, _, reason in found):
             connection.execute("UPDATE job_telemetry SET replay_dir = NULL WHERE job_id = ? AND replay_dir = ?",
                                (row.job_id, row.replay_dir))
             if home.dedicated and opened is not None:
@@ -439,7 +443,7 @@ def _expire_locked(connection: sqlite3.Connection, row: ReplayRow, home: ReplayH
 def _expire_row(connection: sqlite3.Connection, row: ReplayRow, home: ReplayHome,
                 euid: int, cutoff: float) -> int | str:
     try:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("BEGIN EXCLUSIVE")
     except sqlite3.OperationalError as exc:
         if is_locked(exc):
             return DB_LOCKED
