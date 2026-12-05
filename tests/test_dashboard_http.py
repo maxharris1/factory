@@ -711,6 +711,12 @@ def test_actions_off_answers_api_like_any_other_path(get) -> None:
     assert get("/api/signin", method="POST")[0] == 501
 
 
+def test_actions_off_answers_the_steer_route_not_found(site: Path, get) -> None:
+    status, _, body = get("/api/jobs/0123456789abcdef0123456789abcdef/steer", method="POST")
+    assert (status, json.loads(body)) == (404, {"error": "not-found"})
+    assert get("/api/jobs/x/steer/more", method="POST")[0] == 501
+
+
 def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_github) -> None:
     assert max_client.session() == {"signed_in": True, "login": "maxharris1",
                                      "csrf": max_client.csrf, "account_signin": False}

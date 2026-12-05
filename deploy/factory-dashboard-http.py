@@ -3737,10 +3737,13 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self._renewal_cookies = []
         assert isinstance(self.server, SnapshotServer)
         actions = self.server.actions
+        path = urlsplit(self.path).path
+        if actions is None and STEER_PATH.fullmatch(path):
+            self._json(404, {"error": "not-found"})
+            return
         if actions is None:
             self.send_error(501, f"Unsupported method ({self.command!r})")
             return
-        path = urlsplit(self.path).path
         route = self.server.post_routes.get(path)
         if route is None and self.server.steer is not None and STEER_PATH.fullmatch(path):
             route = (SnapshotHandler._steer, True)
