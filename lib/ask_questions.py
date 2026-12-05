@@ -29,7 +29,9 @@ def asked_questions(stored: str) -> list[dict]:
     if parsed.get("kind") == "stop":
         return [{"text": parsed["opening"], "options": [option["name"] for option in parsed["options"]],
                  "default": None}]
+    questions = parsed.get("questions", [])
+    product = [question for question in questions if question["tag"] == "product"]
     return [
         {"text": question["text"], "options": list(question["options"]), "default": question["default"]}
-        for question in parsed.get("questions", [])
+        for question in product or questions
     ]

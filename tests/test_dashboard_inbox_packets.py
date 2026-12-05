@@ -18,10 +18,12 @@ import pytest
 from lib import feeder, telemetry
 from lib.max_actions import WHYS
 from lib.dispatch import ci_board
+from lib.dispatch.questions import extract_open_questions
 from lib.dispatch.types import CIResult, RunJob, TrackedTicket
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
 from lib.github_actions import _check_row
 from lib.handoff import HandoffError, parse_comment
+from lib.orchestrate import ClassifiedQuestion, TicketFlow
 from lib.dashboard import (
     CAPS,
     INBOX,
@@ -623,7 +625,8 @@ def parsed_by_the_server(posted: str) -> list[dict]:
     if parsed["kind"] == "stop":
         asked = [(parsed["opening"], [option["name"] for option in parsed["options"]], None)]
     else:
-        asked = [(q["text"], q["options"], q["default"]) for q in parsed["questions"]]
+        product = [q for q in parsed["questions"] if q["tag"] == "product"]
+        asked = [(q["text"], q["options"], q["default"]) for q in product or parsed["questions"]]
     return [
         {"text": _clean(text, CAPS["question"]),
          "options": [_clean(option, CAPS["option"]) for option in options[: LIST_CAPS["options"]]],
@@ -728,6 +731,31 @@ def test_every_accepted_ask_format_keeps_each_question_with_its_own_options_and_
     status = json.loads(snapshot_text(snapshot, "status.json"))
     row = next(item for item in status["tickets"] if item["record"] == key)
     assert row["questions"] == [{"text": entry["text"], "options": entry["options"]} for entry in expected]
+
+
+@pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "905"),
+                                                                 ("OPS-62", "linear", LINEAR_COMMENT)])
+def test_the_product_question_survives_the_cap_behind_other_classifications(
+        tmp_path: Path, ticket_id: str, tracker: str, comment_id: str) -> None:
+    asked = [ClassifiedQuestion(f"Does log {n} exist?", "observable") for n in range(LIST_CAPS["questions"])]
+    asked.append(ClassifiedQuestion("Retry backoff seconds?", "default-able", default="5s"))
+    asked.append(ClassifiedQuestion("May exports include names?", "product"))
+    posted = TicketFlow().post_questions("Prepare exports", asked)
+
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=stored_ask(posted))
+
+    db, log = substance_db(tmp_path, seed)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    key = f"{REPO}#{ticket_id}"
+    found = json.loads(snapshot_text(snapshot, "inbox.json"))["tickets"][key]
+    product = {"text": "May exports include names?", "options": [], "default": None}
+    assert found["substance"]["questions"] == [product]
+    assert [entry["text"] for entry in extract_open_questions(stored_ask(posted))] == [product["text"]]
+    status = json.loads(snapshot_text(snapshot, "status.json"))
+    row = next(item for item in status["tickets"] if item["record"] == key)
+    assert row["questions"] == [{"text": product["text"], "options": []}]
 
 
 def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:
