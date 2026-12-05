@@ -317,6 +317,12 @@ ALLOWED_METHODS = frozenset({
 })
 
 
+class Capture(NamedTuple):
+    data: bytes
+    url: str
+    title: str
+
+
 class BrowserStreamRecorder:
     def __init__(self, endpoint: str, store: FrameStore, on_frame: Callable[[str, str, str, bool], None],
                  clock: Callable[[], float] = time.time, *, connect: Callable[[str], CdpSocket] = CdpSocket) -> None:
@@ -329,9 +335,11 @@ class BrowserStreamRecorder:
         self.transport: CdpSocket | None = None
         self.url = ""
         self.title = ""
-        self._latest: bytes | None = None
-        self._pending: bytes | None = None
-        self._action: str | None = None
+        self._latest: Capture | None = None
+        self._pending: Capture | None = None
+        self._shown: Capture | None = None
+        self._marks: list[str] = []
+        self._last_frame_id: str | None = None
         self._last_write: float | None = None
         self._stopped = threading.Event()
         self._handlers: dict[str, Callable[[dict[str, Any]], None]] = {
@@ -385,14 +393,16 @@ class BrowserStreamRecorder:
         self._stopped.set()
 
     def mark(self, action: str) -> None:
-        self._action = action
-        if self._latest is not None:
-            self._pending = self._latest
-        self._flush()
+        self._marks.append(action)
+        if self._pending is None and self._shown is not None and self._latest is self._shown:
+            self._publish(self._shown, self.clock())
+        else:
+            self._pending = self._pending or self._latest
+            self._flush()
 
     def _on_frame(self, params: dict[str, Any]) -> None:
         self._send("Page.screencastFrameAck", {"sessionId": params.get("sessionId")})
-        self._latest = self._pending = base64.b64decode(params.get("data", ""))
+        self._latest = self._pending = Capture(base64.b64decode(params.get("data", "")), self.url, self.title)
 
     def _on_target(self, params: dict[str, Any]) -> None:
         info = params.get("targetInfo", {})
@@ -410,8 +420,16 @@ class BrowserStreamRecorder:
         now = self.clock()
         if self._pending is None or (self._last_write is not None and now - self._last_write < FRAME_INTERVAL):
             return
-        action, key = self._action or "frame", self._action is not None
-        frame_id = self.store.add(self._pending, now, self.url, self.title, action, key)
-        self._last_write, self._pending, self._action = now, None, None
-        if frame_id is not None:
-            self.on_frame(frame_id, self.url, action, key)
+        capture, self._pending = self._pending, None
+        self._publish(capture, now)
+
+    def _publish(self, capture: Capture, now: float) -> None:
+        marks, self._marks = self._marks, []
+        for action, key in [(mark, True) for mark in marks] or [("frame", False)]:
+            frame_id = self.store.add(capture.data, now, capture.url, capture.title, action, key)
+            if frame_id is None:
+                continue
+            if frame_id != self._last_frame_id:
+                self._last_frame_id, self._last_write = frame_id, now
+            self._shown = capture
+            self.on_frame(frame_id, capture.url, action, key)

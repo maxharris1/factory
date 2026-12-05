@@ -937,3 +937,113 @@ def test_a_malformed_frame_ends_the_recorder_quietly(tmp_path):
     run = _record(tmp_path, [(0.0, event("Page.screencastFrame", data="not base64!", sessionId=1)), (0.6, None)])
     assert run.cdp.sent[-1] == ("Page.stopScreencast", {}) and run.cdp.closed
     assert _jpgs(run.directory) == {}
+
+
+def test_an_unpublished_duplicate_does_not_delay_the_next_change(tmp_path):
+    frames = Frames()
+    run = _record(tmp_path, [(0.0, frames(b"A")), (0.5, frames(b"A")), (0.51, frames(b"B")), (1.0, None)])
+    assert [(record["frame_id"], record["ts"]) for record in _timeline(run.directory)] == [
+        ("000001", 0.0), ("000002", 0.51)]
+    assert list(_jpgs(run.directory).values()) == [b"A", b"B"]
+
+
+def test_a_key_moment_on_the_shown_frame_does_not_delay_the_next_change(tmp_path):
+    frames = Frames()
+    click = event("Runtime.bindingCalled", name=CLICK_BINDING, payload="", executionContextId=1)
+    run = _record(tmp_path, [(0.0, frames(b"A")), (0.6, click), (0.7, frames(b"B")), (1.0, None)])
+    assert [(record["frame_id"], record["ts"], record["action"]) for record in _timeline(run.directory)] == [
+        ("000001", 0.0, "frame"), ("000001", 0.6, "click"), ("000002", 0.7, "frame")]
+
+
+def _session(tmp_path: Path, messages: list[str]) -> telemetry.Session:
+    import sqlite3
+
+    ticks = iter(range(2000, 100000))
+    return telemetry.Session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), job_id=JOB, bot=BOT, repo="acme/widgets",
+        harness="claude", flags=telemetry.stream_flags(["claude"]),
+        raw_log=telemetry.EventLog(tmp_path / "state" / "events.jsonl", log=messages.append),
+        scrub=telemetry.Scrubber({}), log=messages.append, stdout=io.BytesIO(),
+        clock=lambda: float(next(ticks)), text=True,
+    )
+
+
+def _streamed(tmp_path: Path, run: Run, session: telemetry.Session) -> tuple[list[tuple], list[tuple]]:
+    session.finish(0)
+    fields = ("frame_id", "url", "action", "key_moment")
+    events = [json.loads(line) for line in (tmp_path / "state" / "stream.jsonl").read_text().splitlines()]
+    browser = [tuple(item[key] for key in fields) for item in events if item["kind"] == "browser"]
+    return browser, [tuple(record[key] for key in fields) for record in _timeline(run.directory)]
+
+
+def test_every_key_moment_in_one_throttle_interval_is_recorded(tmp_path):
+    messages: list[str] = []
+    session = _session(tmp_path, messages)
+    frames = Frames()
+    home, nxt = "https://host.example/home", "https://host.example/next"
+    run = _record(tmp_path, [
+        (0.0, target_info(TARGET, home, "Home")), (0.0, frames(b"home")),
+        (0.1, event("Runtime.bindingCalled", name=CLICK_BINDING, payload="", executionContextId=1)),
+        (0.15, event("Page.frameNavigated", frame={"id": "main", "url": nxt})),
+        (0.16, target_info(TARGET, nxt, "Next")),
+        (0.2, event("Runtime.exceptionThrown", timestamp=1, exceptionDetails={"text": "boom"})),
+        (0.3, frames(b"next")), (0.5, None),
+    ], on_frame=session.record_browser_frame)
+    browser, timeline = _streamed(tmp_path, run, session)
+    assert browser == timeline == [
+        ("000001", home, "frame", False), ("000001", home, "click", True),
+        ("000001", home, "navigation", True), ("000001", home, "error", True),
+        ("000002", nxt, "frame", False),
+    ]
+    assert list(_jpgs(run.directory)) == ["000001.jpg", "000002.jpg"]
+    assert messages == []
+
+
+def test_key_moments_queued_on_a_pending_frame_are_all_recorded_once_it_is_written(tmp_path):
+    frames = Frames()
+    run = _record(tmp_path, [
+        (0.0, frames(b"one")), (0.2, frames(b"two")),
+        (0.3, event("Runtime.bindingCalled", name=CLICK_BINDING, payload="", executionContextId=1)),
+        (0.4, event("Log.entryAdded", entry={"level": "error", "text": "boom", "source": "javascript"})),
+        (0.6, None),
+    ])
+    assert [(record["frame_id"], record["action"], record["key_moment"]) for record in _timeline(run.directory)] == [
+        ("000001", "frame", False), ("000002", "click", True), ("000002", "error", True)]
+    assert list(_jpgs(run.directory).values()) == [b"one", b"two"]
+
+
+def test_key_moments_before_the_first_frame_land_on_it(tmp_path):
+    frames = Frames()
+    run = _record(tmp_path, [
+        (0.0, event("Runtime.bindingCalled", name=CLICK_BINDING, payload="", executionContextId=1)),
+        (0.1, event("Page.frameNavigated", frame={"id": "main"})), (0.2, frames(b"one")),
+    ])
+    assert [(record["frame_id"], record["action"]) for record in _timeline(run.directory)] == [
+        ("000001", "click"), ("000001", "navigation")]
+
+
+def test_a_pending_frame_keeps_the_page_it_was_captured_on(tmp_path):
+    messages: list[str] = []
+    session = _session(tmp_path, messages)
+    frames = Frames()
+    home, nxt = "https://host.example/home", "https://host.example/next"
+    run = _record(tmp_path, [
+        (0.0, target_info(TARGET, home, "Home")), (0.0, frames(b"home 1")), (0.1, frames(b"home 2")),
+        (0.2, target_info(TARGET, nxt, "Next")), (0.5, None),
+    ], on_frame=session.record_browser_frame)
+    browser, timeline = _streamed(tmp_path, run, session)
+    assert browser == timeline == [("000001", home, "frame", False), ("000002", home, "frame", False)]
+    assert [record["title"] for record in _timeline(run.directory)] == ["Home", "Home"]
+
+
+def test_a_key_moment_on_a_shown_frame_keeps_that_frames_page(tmp_path):
+    frames = Frames()
+    home, nxt = "https://host.example/home", "https://host.example/next"
+    run = _record(tmp_path, [
+        (0.0, target_info(TARGET, home, "Home")), (0.0, frames(b"home")),
+        (1.0, target_info(TARGET, nxt, "Next")),
+        (1.1, event("Runtime.exceptionThrown", timestamp=1, exceptionDetails={"text": "boom"})),
+    ])
+    assert [(record["url"], record["title"], record["action"]) for record in _timeline(run.directory)] == [
+        (home, "Home", "frame"), (home, "Home", "error")]
+    assert run.calls[-1] == ("000001", home, "error", True)
