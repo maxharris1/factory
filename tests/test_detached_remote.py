@@ -7,17 +7,20 @@ follower's timing (backoff, grace) runs on an injected clock.
 
 from __future__ import annotations
 
+import dataclasses
 import io
+import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from lib import remote, skill_probe
+from lib import remote, skill_probe, steer_control
 from lib.remote_follow import (
     EXITED,
     GONE,
@@ -752,3 +755,144 @@ def test_a_late_launch_past_its_deadline_starts_nothing(box: Box) -> None:
     time.sleep(3)
     assert box.starts() == []
     assert not box.run_dir().exists()
+
+
+def steer_request(box: Box) -> tuple[steer_control.SteerRequest, bytes, str]:
+    request = steer_control.new_request(box.target.job_id, "nudge", "max", text="look at the failing test")
+    body = (json.dumps(dataclasses.asdict(request)) + "\n").encode()
+    return request, body, f"{time.time_ns():020d}-{request.id}.json"
+
+
+def steer_word(stdout: bytes) -> str | None:
+    return remote._marked(stdout.decode(), remote.STEER_MARK)
+
+
+def the_steer_file(box: Box, request: steer_control.SteerRequest) -> Path:
+    steer = box.run_dir() / "steer"
+    files = list(steer.glob(f"*-{request.id}.json"))
+    assert len(files) == 1, files
+    assert list(steer.glob(".*.tmp")) == []
+    assert steer_control.parse_request(json.loads(files[0].read_bytes())) == request
+    return files[0]
+
+
+def wait_for(done, seconds: float = 20.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_a_steer_lands_in_a_live_starts_dir_and_touches_nothing_else(box: Box, tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    launch = box.launch(command=[sys.executable, "-c", HARNESS, str(box.count), "3", "0", str(release)])
+    assert word(box.send(launch)) == "started"
+    harness = int(wait_file(box.count).split()[0])
+    before = sorted(path.name for path in box.run_dir().iterdir())
+    request, body, name = steer_request(box)
+
+    result = box.send(remote.steer_relay_script(box.target, request.id, name), brief=body)
+
+    assert result.code == 0 and steer_word(result.stdout) == "relayed"
+    steer = box.run_dir() / "steer"
+    assert steer.stat().st_mode & 0o777 == 0o700
+    landed = the_steer_file(box, request)
+    assert landed.name == name and landed.stat().st_mode & 0o777 == 0o640
+    assert not gone(harness) and len(box.starts()) == 1
+    assert sorted(path.name for path in box.run_dir().iterdir() if path.name != "steer") == before
+    release.touch()
+    assert box.wait_exit() == "0"
+
+
+def test_a_steer_for_a_missing_start_creates_nothing(box: Box) -> None:
+    request, body, name = steer_request(box)
+    script = remote.steer_relay_script(box.target, request.id, name)
+    runs = Path(remote.run_dir(box.target))
+
+    first = box.send(script, brief=body)
+    runs.mkdir(parents=True)
+    second = box.send(script, brief=body)
+
+    for result in (first, second):
+        assert result.code == 0 and steer_word(result.stdout) is None, result
+    assert list(runs.iterdir()) == []
+
+
+def test_a_truncated_steer_body_is_never_published(box: Box) -> None:
+    box.run_dir().mkdir(parents=True)
+    request, body, name = steer_request(box)
+
+    result = box.send(remote.steer_relay_script(box.target, request.id, name), brief=body[:-1])
+
+    assert steer_word(result.stdout) is None
+    assert list((box.run_dir() / "steer").iterdir()) == []
+
+
+def test_a_steer_relay_refuses_a_bad_id_name_or_tag(box: Box) -> None:
+    request, _, name = steer_request(box)
+    other = steer_control.new_request(box.target.job_id, "pause", "max")
+    cases = [
+        (box.target, "short", name),
+        (box.target, other.id, name),
+        (box.target, request.id, f"../{name}"),
+        (box.target, request.id, f"{request.id}.json"),
+        (dataclasses.replace(box.target, tag=None), request.id, name),
+    ]
+    for target, request_id, spool_name in cases:
+        with pytest.raises(remote.RemoteError):
+            remote.steer_relay_script(target, request_id, spool_name)
+
+
+def test_a_repeated_steer_lands_once(box: Box) -> None:
+    box.run_dir().mkdir(parents=True)
+    request, body, name = steer_request(box)
+    script = remote.steer_relay_script(box.target, request.id, name)
+
+    words = [steer_word(box.send(script, brief=body).stdout) for _ in range(2)]
+
+    assert words == ["relayed", "already"]
+    assert the_steer_file(box, request).name == name
+
+
+def test_two_overlapping_steers_land_once(box: Box) -> None:
+    box.run_dir().mkdir(parents=True)
+    request, body, name = steer_request(box)
+    argv = remote.ssh_argv(box.target, remote.steer_relay_script(box.target, request.id, name))
+    steer = box.run_dir() / "steer"
+    half = len(body) // 2
+    clients = [
+        subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        for _ in range(2)
+    ]
+    try:
+        for client in clients:
+            client.stdin.write(body[:half])
+            client.stdin.flush()
+        wait_for(lambda: len(list(steer.glob(f".{request.id}.*.tmp"))) == 2)
+        for client in clients:
+            client.stdin.write(body[half:])
+            client.stdin.close()
+        words = sorted(steer_word(client.stdout.read()) or "" for client in clients)
+        assert [client.wait(timeout=30) for client in clients] == [0, 0]
+    finally:
+        for client in clients:
+            client.kill()
+            client.wait()
+
+    assert words == ["already", "relayed"]
+    assert the_steer_file(box, request).name == name
+
+
+def test_a_steer_through_a_dropped_link_lands_once(box: Box) -> None:
+    box.run_dir().mkdir(parents=True)
+    request, body, name = steer_request(box)
+    script = remote.steer_relay_script(box.target, request.id, name)
+    steer = box.run_dir() / "steer"
+    drop = box.ssh.fault(ALIAS, "drop-after", 0)
+
+    assert box.send(script, brief=body).code == 255
+    wait_for(lambda: (steer / name).exists() and not list(steer.glob(".*.tmp")))
+    drop.unlink()
+
+    assert steer_word(box.send(script, brief=body).stdout) == "already"
+    assert the_steer_file(box, request).name == name
