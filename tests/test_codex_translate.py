@@ -9,7 +9,8 @@ from lib.harnesses.codex import DRIVER
 from lib.harnesses.codex_translate import ITEM_TYPES, NOTIFICATIONS, Usage, translate
 from lib.telemetry import Scrubber, Summary, final_message
 
-FIXTURE = Path(__file__).parent / "fixtures" / "telemetry" / "codex_exec.jsonl"
+FIXTURES = Path(__file__).parent / "fixtures" / "telemetry"
+FIXTURE = FIXTURES / "codex_exec.jsonl"
 THREAD = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 HANDOFF = "Done.\n\nORCH-HANDOFF: 7443778534"
 CWD = "/home/codex-bot/factory-work/acme"
@@ -103,8 +104,12 @@ def translated(messages: list[tuple[str, dict]]) -> list[dict]:
     return events
 
 
+def fixture(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
 def exec_stream() -> list[dict]:
-    events = [json.loads(line) for line in FIXTURE.read_text(encoding="utf-8").splitlines() if line.strip()]
+    events = fixture(FIXTURE)
     for event in events:
         if event.get("item", {}).get("type") == "agent_message":
             event["item"]["text"] = HANDOFF
@@ -126,9 +131,11 @@ def handoff(events: list[dict]) -> str | None:
 def test_tables_cover_the_notifications_and_items():
     assert set(NOTIFICATIONS) == {
         "thread/start", "turn/started", "item/started", "item/updated", "item/completed",
-        "thread/tokenUsage/updated", "turn/completed", "error",
+        "thread/tokenUsage/updated", "turn/plan/updated", "turn/completed", "error",
     }
-    assert {"agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "webSearch"} <= set(ITEM_TYPES)
+    assert {
+        "agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "webSearch", "collabAgentToolCall",
+    } <= set(ITEM_TYPES)
     assert "userMessage" not in ITEM_TYPES
 
 
@@ -217,3 +224,74 @@ def test_failures_become_exec_failure_events(message, want, reason):
 def test_unknown_methods_and_items_emit_nothing():
     assert translate("item/agentMessage/delta", {"threadId": THREAD, "delta": "Do"})[0] == []
     assert translate("item/completed", at("turn-1", {"type": "imageView", "id": "img-1", "path": "a.png"}))[0] == []
+
+
+TODO_THREAD = "0199a213-81c0-7800-8aa1-bbab2a035a54"
+TODO_TEXTS = ["Inspect the repo layout", "Write tests for @@API_KEY@@ rotation", "Run pytest"]
+
+
+def plan(done: int) -> tuple[str, dict]:
+    steps = [{"step": text, "status": "completed" if index < done else "inProgress" if index == done else "pending"}
+             for index, text in enumerate(TODO_TEXTS)]
+    return "turn/plan/updated", {"threadId": TODO_THREAD, "turnId": "turn-1", "explanation": None, "plan": steps}
+
+
+def spawn(method: str, status: str, child: str, message: str | None) -> tuple[str, dict]:
+    return method, {"threadId": "thread-a", "turnId": "turn-1", "item": {
+        "type": "collabAgentToolCall", "id": "item_3", "tool": "spawnAgent", "status": status,
+        "senderThreadId": "thread-a", "receiverThreadIds": ["thread-b"], "prompt": "PROMPT-SENTINEL write the tests",
+        "model": None, "reasoningEffort": None, "agentsStates": {"thread-b": {"status": child, "message": message}},
+    }}
+
+
+TODO_APP_SERVER_RUN = [
+    ("thread/start", {**THREAD_START_REPLY[1], "thread": {**THREAD_START_REPLY[1]["thread"], "id": TODO_THREAD}}),
+    turn_started("turn-1"),
+    plan(0),
+    ("item/started", at("turn-1", command("item_2", "bash -lc ls", "inProgress", None, None))),
+    ("item/completed", at("turn-1", command("item_2", "bash -lc ls", "completed", "README.md\n", 0))),
+    plan(1),
+    spawn("item/started", "inProgress", "running", None),
+    spawn("item/completed", "completed", "completed", "RESULT-SENTINEL done"),
+    plan(2),
+    ("item/completed", at("turn-1", {"type": "agentMessage", "id": "item_4", "text": "ASSISTANT-SENTINEL Done."})),
+    usage_update("turn-1", 1000, 900, 50),
+    turn_completed("turn-1", "completed"),
+]
+
+
+def live(summary: Summary) -> dict:
+    row = summary.row()
+    return {key: row[key] for key in ("plan", "current_task", "last_finished", "subagents")}
+
+
+def test_plan_and_subagent_state_track_the_equivalent_exec_stream_event_by_event():
+    theirs = fixture(FIXTURES / "codex_todo_exec.jsonl")
+    ours = translated(TODO_APP_SERVER_RUN)
+    assert [e.get("item", {}).get("type", e["type"]) for e in ours] == [
+        e.get("item", {}).get("type", e["type"]) for e in theirs
+    ]
+    want, got = Summary("codex", Scrubber({})), Summary("codex", Scrubber({}))
+    for index, (exec_event, event) in enumerate(zip(theirs, ours, strict=True)):
+        want.feed(exec_event, 1000.0 + index)
+        got.feed(event, 1000.0 + index)
+        assert live(got) == live(want), index
+    subagents = json.loads(got.row()["subagents"])
+    assert [(agent["status"], agent["finished_at"]) for agent in subagents] == [("finished", 1007.0)]
+    assert json.loads(got.row()["plan"])[-1] == {"text": "Run pytest", "status": "in_progress"}
+    assert (got.thread_id, got.commands, got.tokens_in, got.tool_calls) == (
+        want.thread_id, want.commands, want.tokens_in, want.tool_calls)
+
+
+def test_collab_calls_carry_tool_status_and_every_agent_state():
+    events, _ = translate("item/completed", {"threadId": "parent", "turnId": "turn", "item": {
+        "id": "call", "type": "collabAgentToolCall", "tool": "closeAgent", "status": "failed",
+        "senderThreadId": "parent", "receiverThreadIds": ["a", "b"], "prompt": None,
+        "agentsStates": {"a": {"status": "pendingInit", "message": None}, "b": {"status": "notFound", "message": "x"}},
+    }})
+    assert events == [{"type": "item.completed", "item": {
+        "id": "call", "type": "collab_tool_call", "tool": "close_agent", "sender_thread_id": "parent",
+        "receiver_thread_ids": ["a", "b"], "prompt": None,
+        "agents_states": {"a": {"status": "pending_init", "message": None}, "b": {"status": "not_found", "message": "x"}},
+        "status": "failed",
+    }}]

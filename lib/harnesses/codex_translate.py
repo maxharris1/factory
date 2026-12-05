@@ -26,7 +26,7 @@ def _int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def _status(value: object) -> object:
+def _snake(value: object) -> object:
     return re.sub(r"(?<=[a-z])(?=[A-Z])", "_", value).lower() if isinstance(value, str) else value
 
 
@@ -44,6 +44,13 @@ def _mcp_error(error: object) -> dict | None:
     return {"message": error.get("message")} if isinstance(error, Mapping) else None
 
 
+def _agents_states(states: object) -> dict:
+    return {
+        thread: {"status": _snake(state.get("status")), "message": state.get("message")}
+        for thread, state in _map(states).items() if isinstance(state, Mapping)
+    }
+
+
 ITEM_TYPES: Mapping[str, Callable[[Mapping], dict]] = {
     "agentMessage": lambda item: {"id": item.get("id"), "type": "agent_message", "text": item.get("text")},
     "reasoning": lambda item: {
@@ -53,7 +60,7 @@ ITEM_TYPES: Mapping[str, Callable[[Mapping], dict]] = {
     "commandExecution": lambda item: {
         "id": item.get("id"), "type": "command_execution", "command": item.get("command"),
         "aggregated_output": item.get("aggregatedOutput") or "", "exit_code": item.get("exitCode"),
-        "status": _status(item.get("status")),
+        "status": _snake(item.get("status")),
     },
     "fileChange": lambda item: {
         "id": item.get("id"), "type": "file_change",
@@ -61,14 +68,20 @@ ITEM_TYPES: Mapping[str, Callable[[Mapping], dict]] = {
             {"path": change.get("path"), "kind": _kind(change.get("kind"))}
             for change in item.get("changes") or [] if isinstance(change, Mapping)
         ],
-        "status": _status(item.get("status")),
+        "status": _snake(item.get("status")),
     },
     "mcpToolCall": lambda item: {
         "id": item.get("id"), "type": "mcp_tool_call", "server": item.get("server"), "tool": item.get("tool"),
         "arguments": item.get("arguments"), "result": _mcp_result(item.get("result")),
-        "error": _mcp_error(item.get("error")), "status": _status(item.get("status")),
+        "error": _mcp_error(item.get("error")), "status": _snake(item.get("status")),
     },
     "webSearch": lambda item: {"id": item.get("id"), "type": "web_search", "query": item.get("query")},
+    "collabAgentToolCall": lambda item: {
+        "id": item.get("id"), "type": "collab_tool_call", "tool": _snake(item.get("tool")),
+        "sender_thread_id": item.get("senderThreadId"), "receiver_thread_ids": item.get("receiverThreadIds"),
+        "prompt": item.get("prompt"), "agents_states": _agents_states(item.get("agentsStates")),
+        "status": _snake(item.get("status")),
+    },
 }
 
 
@@ -79,6 +92,15 @@ def _item(kind: str) -> Callable[[Mapping, Usage], Events]:
         return ([{"type": kind, "item": convert(item)}] if convert else []), usage
 
     return translate_item
+
+
+def _plan(params: Mapping, usage: Usage) -> Events:
+    items = [
+        {"text": step.get("step"), "completed": step.get("status") == "completed"}
+        for step in params.get("plan") or [] if isinstance(step, Mapping)
+    ]
+    item = {"id": f"plan-{params.get('turnId')}", "type": "todo_list", "items": items}
+    return [{"type": "item.updated", "item": item}], usage
 
 
 def _token_usage(params: Mapping, usage: Usage) -> Events:
@@ -107,6 +129,7 @@ NOTIFICATIONS: Mapping[str, Callable[[Mapping, Usage], Events]] = {
     "item/updated": _item("item.updated"),
     "item/completed": _item("item.completed"),
     "thread/tokenUsage/updated": _token_usage,
+    "turn/plan/updated": _plan,
     "turn/completed": _turn_completed,
     "error": lambda params, usage: ([{"type": "error", "message": _map(params.get("error")).get("message")}], usage),
 }
