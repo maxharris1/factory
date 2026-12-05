@@ -13,8 +13,15 @@
 #   DASHBOARD_ACTIONS_AUDIT=<absolute path of the JSONL audit file for /api/act>
 #   DASHBOARD_SETTINGS_SPOOL=<absolute path of the settings request spool>
 #   DASHBOARD_SIGNIN_RELAY=<absolute path of the account sign-in relay>
+#   DASHBOARD_STEER_SPOOL=<absolute directory shared with the waiter via ORCH_STEER_SPOOL>
 #   DASHBOARD_SESSION_STORE=<absolute 0700 dir owned by factory-dash for persistent per-device sessions>
 #   DASHBOARD_SESSION_DAYS=<optional 1-365; default 90 with DASHBOARD_SESSION_STORE, 12 hours without>
+#
+# The optional steer spool requires GitHub actions and DASHBOARD_ACTIONS_AUDIT.
+# The installed service imports lib.steer_control from the direct-mode checkout.
+# Provision the spool before install. Group access is allowed. The installer
+# binds it read-write without creating it or changing its mode. It exits 78 for
+# unsafe paths, missing directories, final symlinks, files, or any world permission.
 #
 # Optional direct mode (README "Dashboard"): the server builds the pages from
 # orch.db instead of reading pushed JSON. dashboard-http-service.sh install
@@ -39,9 +46,9 @@
 #
 # Never run it as cursor-bot or another bot account: a bot that shares the
 # process's user could read the in-memory GitHub token.
-# The spool, relay, audit and session store paths need BindPaths=, and the
-# direct mode paths BindReadOnlyPaths=, in the drop-in the install step
-# (#1503) writes.
+# The settings spool, steer spool, relay, audit and session store paths need
+# BindPaths=, and the direct mode paths BindReadOnlyPaths=, in the drop-in
+# the install step (#1503) writes.
 [Unit]
 Description=Factory dashboard server (tailnet only, read-only)
 Conflicts=factory-dashboard.service

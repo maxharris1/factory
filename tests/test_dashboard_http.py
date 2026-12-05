@@ -4656,6 +4656,161 @@ def test_load_config_refuses_an_unsafe_signin_relay(
         server_module.load_config(env, process_user="factory-dash")
 
 
+@pytest.fixture
+def steer_spool(tmp_path):
+    path = tmp_path / "steer"
+    path.mkdir()
+    path.chmod(0o770)
+    return path
+
+
+def _steer_env(site, steer_spool):
+    return _env(site, **ACTIONS_ENV, USER="factory-dash", DASHBOARD_STEER_SPOOL=str(steer_spool),
+                DASHBOARD_ACTIONS_AUDIT=str(site.parent / "audit.jsonl"))
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("relative", "absolute"), ("missing", "does not exist"), ("file", "directory"),
+    ("symlink", "symlink"), ("symlink-slash", "symlink"),
+    ("read", "world"), ("write", "world"), ("search", "world"),
+    ("no-actions", "GitHub actions"), ("no-audit", "DASHBOARD_ACTIONS_AUDIT"),
+])
+def test_steer_config_refuses_invalid_settings(site, steer_spool, case, reason):
+    env = _steer_env(site, steer_spool)
+    if case == "relative":
+        env["DASHBOARD_STEER_SPOOL"] = "relative"
+    elif case == "missing":
+        env["DASHBOARD_STEER_SPOOL"] = str(site.parent / "missing")
+    elif case == "file":
+        env["DASHBOARD_STEER_SPOOL"] = str(site / "status.json")
+    elif case.startswith("symlink"):
+        link = site.parent / "link"
+        link.symlink_to(steer_spool)
+        env["DASHBOARD_STEER_SPOOL"] = str(link) + ("/" if case == "symlink-slash" else "")
+    elif case == "no-actions":
+        del env["DASHBOARD_GITHUB_CLIENT_ID"]
+    elif case == "no-audit":
+        del env["DASHBOARD_ACTIONS_AUDIT"]
+    else:
+        steer_spool.chmod(0o770 | {"read": 4, "write": 2, "search": 1}[case])
+    with pytest.raises(server_module.ConfigError, match=f"DASHBOARD_STEER_SPOOL.*{reason}"):
+        server_module.load_config(env, process_user="factory-dash")
+
+
+def test_steer_config_valid_and_optional(site, steer_spool):
+    env = _steer_env(site, steer_spool)
+    *_, actions = server_module.load_config(env, process_user="factory-dash")
+    assert actions.steer_spool == steer_spool
+    del env["DASHBOARD_STEER_SPOOL"]
+    *_, actions = server_module.load_config(env, process_user="factory-dash")
+    assert actions.steer_spool is None
+    with server_module.make_server("127.0.0.1", 0, site, actions) as server:
+        assert server.steer is None
+
+
+def _steer_cli_as_factory_dash(env, *args, missing_library=False):
+    probe = (
+        "import runpy, sys\n"
+        f"if {missing_library}: sys.modules['lib.steer_control'] = None\n"
+        "main = runpy.run_path(sys.argv[1])['main']\n"
+        "main.__globals__['current_user'] = lambda: 'factory-dash'\n"
+        "sys.exit(main(sys.argv[2:]))"
+    )
+    return subprocess.run([sys.executable, "-I", "-c", probe, str(SERVER_PATH), *args],
+                          env={**env, "PATH": os.environ.get("PATH", "")},
+                          capture_output=True, text=True, timeout=120)
+
+
+def test_steer_config_check_and_startup(tmp_path, monkeypatch, steer_spool):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    env = {**_steer_env(site, steer_spool), **_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))}
+    result = _steer_cli_as_factory_dash(env, "--check")
+    assert result.returncode == 0, result.stderr
+    assert str(steer_spool) in result.stdout
+    assert list(steer_spool.iterdir()) == []
+    *_, direct, actions = server_module.load_config(env, process_user="factory-dash")
+    with server_module.make_server("127.0.0.1", 0, site, actions, direct) as server:
+        fd = server.steer.fd
+        assert os.path.samestat(os.fstat(fd), steer_spool.stat())
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    server.steer.close()
+
+    opened = []
+
+    def fail_bind(server):
+        opened.append(server.steer.fd)
+        raise OSError("bind failed")
+
+    monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
+    with pytest.raises(OSError, match="bind failed"):
+        server_module.make_server("127.0.0.1", 0, site, actions, direct)
+    fd, = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    assert list(steer_spool.iterdir()) == []
+
+
+def test_steer_config_refuses_permissions_changed_during_open(site, steer_spool, monkeypatch):
+    *_, actions = server_module.load_config(_steer_env(site, steer_spool), process_user="factory-dash")
+    open_root = server_module.open_root
+    opened = []
+
+    def change_mode(path):
+        fd = open_root(path)
+        if path == steer_spool:
+            opened.append(fd)
+            path.chmod(0o771)
+        return fd
+
+    monkeypatch.setattr(server_module, "open_root", change_mode)
+    with pytest.raises(server_module.ConfigError, match="DASHBOARD_STEER_SPOOL"):
+        server_module.make_server("127.0.0.1", 0, site, actions)
+    fd, = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("args", [[], ["--check"]], ids=["startup", "check"])
+def test_steer_config_import_failure(tmp_path, monkeypatch, steer_spool, args):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    env = {**_steer_env(site, steer_spool), **_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))}
+    result = _steer_cli_as_factory_dash(env, *args, missing_library=True)
+    assert result.returncode == 1
+    assert "DASHBOARD_STEER_SPOOL" in result.stderr and "lib.steer_control" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert list(steer_spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["replaced", "symlink", "missing", "world-access"])
+def test_steer_spool_refuses_changed_directory(site, steer_spool, change):
+    from lib import steer_control
+
+    *_, actions = server_module.load_config(_steer_env(site, steer_spool), process_user="factory-dash")
+    with server_module.make_server("127.0.0.1", 0, site, actions) as server:
+        request = steer_control.new_request("job-1", "pause", "approver")
+        queued = server.steer.enqueue(request)
+        assert steer_control.poll_requests(steer_spool, "job-1") == [request]
+        queued.unlink()
+        with pytest.raises(steer_control.SteerError):
+            server.steer.enqueue({"op": "bad"})
+        original = steer_spool
+        if change == "world-access":
+            steer_spool.chmod(0o771)
+        else:
+            original = steer_spool.rename(site.parent / "original")
+            if change == "replaced":
+                steer_spool.mkdir(mode=0o700)
+            elif change == "symlink":
+                steer_spool.symlink_to(original)
+        with pytest.raises(server_module.ApiError) as refused:
+            server.steer.enqueue(request)
+        assert (refused.value.status, refused.value.body) == (500, {"error": "spool"})
+        assert list(original.iterdir()) == []
+        if steer_spool.exists():
+            assert list(steer_spool.iterdir()) == []
+
+
 # --- Persistent once-per-device sessions (DASHBOARD_SESSION_STORE) -----------
 
 

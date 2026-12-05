@@ -353,7 +353,7 @@ def test_an_unknown_command_prints_usage_and_exits_2(units: Units, args: tuple[s
 
 REQUIRED_KEYS = ["TAILNET_IP", "DASHBOARD_DIR", "DASHBOARD_PORT"]
 PATH_KEYS = ["DASHBOARD_DIR", "DASHBOARD_SETTINGS_SPOOL", "DASHBOARD_SIGNIN_RELAY",
-             "DASHBOARD_ACTIONS_AUDIT"]
+             "DASHBOARD_ACTIONS_AUDIT", "DASHBOARD_STEER_SPOOL"]
 APP = ROOT / "deploy" / "factory-dashboard-http.py"
 UNIT = ROOT / "deploy" / HTTP_UNIT
 
@@ -645,17 +645,23 @@ def test_install_adds_factory_dash_only_when_missing(
 def test_install_drop_in_binds_only_the_paths_http_env_sets(
         tmp_path: Path, node: Node, app: HTTPServer) -> None:
     spool, relay, audit = tmp_path / "spool", tmp_path / "relay", tmp_path / "audit" / "acts.jsonl"
+    steer = tmp_path / "steer"
+    steer.mkdir()
+    steer.chmod(0o770)
+    steer_stat = steer.stat()
     sessions = tmp_path / "sessions"
     sessions.mkdir(mode=0o700)
     sessions.chmod(0o700)
     (node.bin / "factory-dash.exists").write_text(str(os.getuid()), encoding="utf-8")
     port = app.server_address[1]
     node.write_env(port, DASHBOARD_SETTINGS_SPOOL=str(spool), DASHBOARD_SIGNIN_RELAY=str(relay),
-                   DASHBOARD_ACTIONS_AUDIT=str(audit), DASHBOARD_SESSION_STORE=str(sessions))
+                   DASHBOARD_ACTIONS_AUDIT=str(audit), DASHBOARD_SESSION_STORE=str(sessions),
+                   DASHBOARD_STEER_SPOOL=str(steer))
     assert node.install().returncode == 0
     assert node.drop_in.read_text(encoding="utf-8").splitlines() == [
         "[Service]", f"BindReadOnlyPaths={node.dashboard}", f"BindPaths={spool}",
-        f"BindPaths={relay}", f"BindPaths={audit.parent}", f"BindPaths={sessions}"]
+        f"BindPaths={relay}", f"BindPaths={audit.parent}", f"BindPaths={sessions}", f"BindPaths={steer}"]
+    assert steer.stat() == steer_stat
 
     node.write_env(port, DASHBOARD_SETTINGS_SPOOL=str(spool), DASHBOARD_ACTIONS_AUDIT=str(audit))
     assert node.install().returncode == 0
@@ -668,6 +674,29 @@ def test_install_drop_in_binds_only_the_paths_http_env_sets(
     assert node.drop_in.read_text(encoding="utf-8").splitlines() == [
         "[Service]", f"BindReadOnlyPaths={node.dashboard}"]
     assert [p.name for p in node.drop_in.parent.iterdir()] == ["paths.conf"]
+    assert steer.stat() == steer_stat
+
+
+@pytest.mark.parametrize("case", ["missing", "symlink", "file", "read", "write", "search", "unsafe"])
+def test_install_refuses_invalid_steer_spool(tmp_path, node, app, case):
+    path = tmp_path / "steer"
+    if case == "symlink":
+        path.symlink_to(node.dashboard)
+    elif case == "file":
+        path.touch()
+    elif case == "unsafe":
+        path = tmp_path / "%h"
+        path.mkdir(mode=0o700)
+    elif case != "missing":
+        path.mkdir()
+        path.chmod(0o770 | {"read": 4, "write": 2, "search": 1}[case])
+    before = path.lstat().st_mode if case != "missing" else None
+    node.write_env(app.server_address[1], DASHBOARD_STEER_SPOOL=str(path))
+    result = node.install()
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "DASHBOARD_STEER_SPOOL" in result.stderr
+    assert (path.lstat().st_mode if path.exists() else None) == before
+    node.assert_untouched()
 
 
 @pytest.mark.parametrize("key,value", [
@@ -678,7 +707,9 @@ def test_install_drop_in_binds_only_the_paths_http_env_sets(
     ("DASHBOARD_ACTIONS_AUDIT", "/acts.jsonl"),
     ("DASHBOARD_SESSION_STORE", "/"),
     ("DASHBOARD_SESSION_STORE", "/var/lib/../etc"),
-], ids=["dir-root", "spool-root", "dotdot", "dot", "audit-in-root", "sessions-root", "sessions-dotdot"])
+    ("DASHBOARD_STEER_SPOOL", "/srv/../etc"),
+], ids=["dir-root", "spool-root", "dotdot", "dot", "audit-in-root", "sessions-root", "sessions-dotdot",
+        "steer-dotdot"])
 def test_install_refuses_a_bind_that_would_unprotect_the_system(
         node: Node, app: HTTPServer, key: str, value: str) -> None:
     node.write_env(app.server_address[1], **{key: value})
@@ -760,6 +791,8 @@ def test_install_without_the_database_ignores_the_poll_log_and_state_dir(
 
 def test_readme_sandbox_names_every_bind_the_installer_writes(
         tmp_path: Path, node: Node, app: HTTPServer, direct: Direct, replay_base: Path) -> None:
+    steer = tmp_path / "steer"
+    steer.mkdir(mode=0o700)
     sessions = tmp_path / "sessions"
     sessions.mkdir(mode=0o700)
     sessions.chmod(0o700)
@@ -771,6 +804,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         "DASHBOARD_SETTINGS_SPOOL": tmp_path / "spool",
         "DASHBOARD_SIGNIN_RELAY": tmp_path / "relay",
         "DASHBOARD_ACTIONS_AUDIT": tmp_path / "audit" / "acts.jsonl",
+        "DASHBOARD_STEER_SPOOL": steer,
         "DASHBOARD_SESSION_STORE": sessions,
         "ORCH_POLL_LOG": direct.logs / "poller.log",
         "ORCH_STATE_DIR": direct.evals,
@@ -791,12 +825,13 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         str(keys["DASHBOARD_SIGNIN_RELAY"]): "`DASHBOARD_SIGNIN_RELAY`",
         str(keys["DASHBOARD_ACTIONS_AUDIT"].parent): "`DASHBOARD_ACTIONS_AUDIT`",
         str(sessions): "`DASHBOARD_SESSION_STORE`",
+        str(steer): "`DASHBOARD_STEER_SPOOL`",
     }
     binds: dict[str, list[str]] = {"BindReadOnlyPaths": [], "BindPaths": []}
     for line in _drop_in(node)[1:]:
         kind, path = line.split("=", 1)
         binds[kind].append(source[path])
-    assert len(binds["BindReadOnlyPaths"]) == 7 and len(binds["BindPaths"]) == 4
+    assert len(binds["BindReadOnlyPaths"]) == 7 and len(binds["BindPaths"]) == 5
 
     readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
     start = readme.index("The unit is sandboxed:")

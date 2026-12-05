@@ -84,7 +84,7 @@ one check skip the middle file. The raw events.jsonl and host paths are
 never served. No session answers 401. An unlisted client or a non-approver
 gets 403. Every other case answers 404.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
-outside the standard library is imported.
+outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
@@ -139,6 +139,13 @@ An owner request passes a wait or flag to the driver or takes a batch back
 after checking each item's owner and expectation in status.json.
 Setting the spool without actions is a configuration error, and without it
 /api/settings is 404.
+
+DASHBOARD_STEER_SPOOL optionally names the waiter's ORCH_STEER_SPOOL.
+It requires GitHub actions and DASHBOARD_ACTIONS_AUDIT. Use an absolute path
+to an existing directory with no world access. Group access is allowed.
+The installed server imports lib.steer_control from the direct-mode checkout.
+Both startup and `--check` open the directory without following a final symlink.
+The installer binds it read-write and exits 78 for an unsafe spool path or mode.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
@@ -250,14 +257,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, Literal, NamedTuple
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple
 from unicodedata import category
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from lib.steer_control import SteerRequest
+
 
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 DEFAULT_PORT = 8787
@@ -521,6 +532,7 @@ class ActionsConfig(NamedTuple):
     own_address: str | None = None
     session_store: Path | None = None
     session_seconds: int = 12 * 3600
+    steer_spool: Path | None = None
 
 
 def check_spool(value: str) -> Path:
@@ -539,20 +551,21 @@ def check_spool(value: str) -> Path:
     return Path(value)
 
 
-def check_relay(value: str) -> Path:
-    if not os.path.isabs(value):
-        raise ConfigError("DASHBOARD_SIGNIN_RELAY must be an absolute path")
+def check_private_dir(key: str, value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        raise ConfigError(f"{key} must be an absolute path")
     try:
-        info = os.lstat(value)
+        info = os.lstat(path)
     except OSError:
-        raise ConfigError(f"DASHBOARD_SIGNIN_RELAY does not exist: {value}") from None
+        raise ConfigError(f"{key} does not exist: {value}") from None
     if stat.S_ISLNK(info.st_mode):
-        raise ConfigError("DASHBOARD_SIGNIN_RELAY must not be a symlink")
+        raise ConfigError(f"{key} must not be a symlink")
     if not stat.S_ISDIR(info.st_mode):
-        raise ConfigError(f"DASHBOARD_SIGNIN_RELAY is not a directory: {value}")
+        raise ConfigError(f"{key} is not a directory: {value}")
     if info.st_mode & 0o007:
-        raise ConfigError("DASHBOARD_SIGNIN_RELAY must give the world no access")
-    return Path(value)
+        raise ConfigError(f"{key} must give the world no access")
+    return path
 
 
 def check_audit(value: str) -> Path:
@@ -620,10 +633,12 @@ def check_actions(
     spool = environ.get("DASHBOARD_SETTINGS_SPOOL", "")
     audit = environ.get("DASHBOARD_ACTIONS_AUDIT", "")
     relay = environ.get("DASHBOARD_SIGNIN_RELAY", "")
+    steer = environ.get("DASHBOARD_STEER_SPOOL", "")
     session_store = environ.get("DASHBOARD_SESSION_STORE", "")
     session_days = environ.get("DASHBOARD_SESSION_DAYS", "").strip()
     if not client_id:
         for name, value in (("DASHBOARD_SETTINGS_SPOOL", spool),
+                            ("DASHBOARD_STEER_SPOOL", steer),
                             ("DASHBOARD_ACTIONS_AUDIT", audit),
                             ("DASHBOARD_SIGNIN_RELAY", relay),
                             ("DASHBOARD_SESSION_STORE", session_store),
@@ -658,6 +673,8 @@ def check_actions(
                 "DASHBOARD_ACTION_CLIENTS must not hold this node's own TAILNET_IP"
             )
         clients.add(ipaddress.IPv4Address(entry))
+    if steer and not audit:
+        raise ConfigError("DASHBOARD_STEER_SPOOL needs DASHBOARD_ACTIONS_AUDIT")
     if relay and not spool:
         raise ConfigError("DASHBOARD_SIGNIN_RELAY needs DASHBOARD_SETTINGS_SPOOL")
     https = environ.get("DASHBOARD_HTTPS", "").strip().lower() in ("1", "true", "yes")
@@ -672,7 +689,8 @@ def check_actions(
     return ActionsConfig(client_id, approver, frozenset(clients),
                          settings_spool=check_spool(spool) if spool else None,
                          audit=check_audit(audit) if audit else None,
-                         signin_relay=check_relay(relay) if relay else None,
+                         signin_relay=check_private_dir("DASHBOARD_SIGNIN_RELAY", relay) if relay else None,
+                         steer_spool=check_private_dir("DASHBOARD_STEER_SPOOL", steer) if steer else None,
                          https=https,
                          oauth_scope=oauth_scope,
                          require_auth_reads=require_auth_reads,
@@ -3327,6 +3345,40 @@ def spool_bytes(request: dict) -> bytes:
     return (json.dumps(request, sort_keys=True) + "\n").encode()
 
 
+class SteerSpool:
+    def __init__(self, path: Path):
+        try:
+            from lib import steer_control
+        except Exception as exc:
+            raise ConfigError(f"DASHBOARD_STEER_SPOOL needs lib.steer_control: {exc}") from None
+        self.lib = steer_control
+        self.path = path
+        try:
+            with contextlib.ExitStack() as cleanup:
+                self.fd = open_root(path)
+                cleanup.callback(self.close)
+                if os.fstat(self.fd).st_mode & stat.S_IRWXO:
+                    raise ConfigError("DASHBOARD_STEER_SPOOL must give the world no access")
+                cleanup.pop_all()
+        except OSError as exc:
+            raise ConfigError(f"DASHBOARD_STEER_SPOOL cannot be opened: {exc}") from None
+
+    def enqueue(self, request: SteerRequest | Mapping[str, object]) -> Path:
+        try:
+            current = self.path.lstat()
+            if (not stat.S_ISDIR(current.st_mode) or current.st_mode & stat.S_IRWXO
+                    or not os.path.samestat(current, os.fstat(self.fd))):
+                raise ApiError(500, "spool")
+            return self.lib.enqueue_request(self.path, request)
+        except OSError:
+            raise ApiError(500, "spool") from None
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
 class Spool:
     """The settings request directory, pinned like the served root. This
     process is its only writer, so the lock makes the pending cap exact, and
@@ -4513,6 +4565,7 @@ class SnapshotServer(ThreadingHTTPServer):
         self.spool: Spool | None = None
         self.audit: Audit | None = None
         self.relay: RelayDir | None = None
+        self.steer: SteerSpool | None = None
         self._replay_source: _ReplaySource | None = None
         self.signins = SignIns()
         self.sweep_stop = threading.Event()
@@ -4534,6 +4587,8 @@ class SnapshotServer(ThreadingHTTPServer):
                 self.audit = Audit(actions.audit)
             if actions is not None and actions.signin_relay is not None:
                 self.relay = RelayDir(actions.signin_relay)
+            if actions is not None and actions.steer_spool is not None:
+                self.steer = SteerSpool(actions.steer_spool)
             self.post_routes = {
                 **POST_ROUTES,
                 **(SETTINGS_ROUTES if self.spool else {}),
@@ -4622,7 +4677,7 @@ class SnapshotServer(ThreadingHTTPServer):
         if self.root_fd >= 0:
             os.close(self.root_fd)
             self.root_fd = -1
-        for held in (self.session_store, self.spool, self.audit, self.relay, self._replay_source):
+        for held in (self.session_store, self.spool, self.audit, self.relay, self.steer, self._replay_source):
             if held is not None:
                 held.close()
 
@@ -4647,6 +4702,8 @@ def main(argv: list[str]) -> int:
             DirectSource(direct, report=lambda line: None).read("status.json")
         if argv == ["--check"] and direct and direct.qa_evidence:
             DirectEvidence(direct).check_root()
+        if argv == ["--check"] and actions and actions.steer_spool:
+            SteerSpool(actions.steer_spool).close()
     except (ConfigError, SnapshotUnavailable) as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
@@ -4660,6 +4717,8 @@ def main(argv: list[str]) -> int:
             suffix += f" and settings requests to {actions.settings_spool}"
         if actions and actions.audit:
             suffix += f" and Max's actions audited to {actions.audit}"
+        if actions and actions.steer_spool:
+            suffix += f" and steer requests to {actions.steer_spool}"
         if actions and actions.signin_relay:
             suffix += f" and account sign-in relayed through {actions.signin_relay}"
         if actions and actions.session_store:
