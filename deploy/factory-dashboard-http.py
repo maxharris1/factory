@@ -73,11 +73,16 @@ DASHBOARD_REPLAY_ROOT optionally names an absolute, existing replay
 directory with no symlink components, separate from DASHBOARD_DIR and not
 / or $HOME or an ancestor of $HOME. The server pins it at startup. It reads
 the retained normalized stream files of exact job IDs in orch.db. With
-GitHub actions on, GET /api/jobs/<job_id>/stream replays a finished job's
-stream as server-sent events to the signed-in approver. Last-Event-ID
-resumes after that seq. The raw events.jsonl and host paths are never
-served. No session answers 401. An unlisted client or a non-approver gets
-403. Every other case answers 404, running jobs included.
+GitHub actions on, GET /api/jobs/<job_id>/stream replays a job's stream as
+server-sent events to the signed-in approver. Last-Event-ID resumes after
+that seq, across the writer's rotation too. A running job is followed live.
+The server checks for new records at least once a second, follows the
+rotation, and sends a keepalive comment after 15 idle seconds. It sends
+`event: end` only after the job finishes. It closes without one on server
+drain or when the job's replay row vanishes or moves. Two rotations inside
+one check skip the middle file. The raw events.jsonl and host paths are
+never served. No session answers 401. An unlisted client or a non-approver
+gets 403. Every other case answers 404.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported.
 
@@ -225,6 +230,7 @@ import os
 import pwd
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -235,7 +241,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -774,18 +780,40 @@ def open_under(root_fd: int, parts: tuple[str, ...]) -> int | None:
 
 
 REPLAY_LINE_LIMIT = 1024 * 1024
+REPLAY_POLL_SECONDS = 0.5
+REPLAY_KEEPALIVE_SECONDS = 15
 LAST_EVENT_ID = re.compile(r"0|[1-9][0-9]{0,17}")
 JOB_STREAM = re.compile(r"/api/jobs/([^/]+)/stream")
 
 
-def replay_frames(handles: tuple[BinaryIO, ...], after: int) -> Iterator[bytes]:
-    for handle in handles:
-        while line := handle.readline(REPLAY_LINE_LIMIT + 1):
+class _Tail:
+    def __init__(self, handle: BinaryIO, identity: tuple[int, int]):
+        self.handle = handle
+        self.identity = identity
+        self.skipping = False
+
+    @classmethod
+    def of(cls, handle: BinaryIO) -> _Tail:
+        info = os.fstat(handle.fileno())
+        return cls(handle, (info.st_dev, info.st_ino))
+
+
+def replay_frames(tails: Iterable[_Tail], after: int) -> Iterator[tuple[int, bytes]]:
+    for tail in tails:
+        handle = tail.handle
+        while True:
+            start = handle.tell()
+            line = handle.readline(REPLAY_LINE_LIMIT + 1)
+            if not line:
+                break
+            if tail.skipping:
+                tail.skipping = not line.endswith(b"\n")
+                continue
             if not line.endswith(b"\n"):
                 if len(line) <= REPLAY_LINE_LIMIT:
+                    handle.seek(start)
                     break
-                while (rest := handle.readline(REPLAY_LINE_LIMIT + 1)) and not rest.endswith(b"\n"):
-                    pass
+                tail.skipping = True
                 continue
             try:
                 record = json.loads(line)
@@ -799,12 +827,14 @@ def replay_frames(handles: tuple[BinaryIO, ...], after: int) -> Iterator[bytes]:
             except ValueError:
                 continue
             after = seq
-            yield f"id: {seq}\ndata: {data}\n\n".encode()
+            yield seq, f"id: {seq}\ndata: {data}\n\n".encode()
 
 
 class _Replay(NamedTuple):
     finished_at: int | float | None
-    handles: tuple[BinaryIO, ...]
+    parts: tuple[str, ...]
+    rotated: BinaryIO | None
+    current: BinaryIO | None
 
 
 class _ReplaySource:
@@ -818,7 +848,7 @@ class _ReplaySource:
             fd, self.root_fd = self.root_fd, -1
             os.close(fd)
 
-    def _lookup(self, job_id: str) -> tuple[tuple[str, ...], int | float | None] | None:
+    def lookup(self, job_id: str) -> tuple[tuple[str, ...], int | float | None] | None:
         metadata = self.source.replay_metadata(job_id)
         if metadata is None:
             return None
@@ -833,28 +863,85 @@ class _ReplaySource:
         if self.root_fd < 0 or not isinstance(job_id, str) or RUN_ID.fullmatch(job_id) is None:
             yield None
             return
-        metadata = self._lookup(job_id)
+        metadata = self.lookup(job_id)
         if metadata is None:
             yield None
             return
         parts, finished_at = metadata
         with contextlib.ExitStack() as stack:
-            handles = []
-            for name in ("stream.jsonl.1", "stream.jsonl"):
-                try:
-                    fd = open_under(self.root_fd, (*parts, name))
-                except (OSError, ValueError):
-                    continue
-                if fd is None:
-                    continue
-                try:
-                    handle = os.fdopen(fd, "rb")
-                except OSError:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-                    continue
-                handles.append(stack.enter_context(handle))
-            yield _Replay(finished_at, tuple(handles)) if handles else None
+            rotated, current = (self.open_file(parts, name) for name in ("stream.jsonl.1", "stream.jsonl"))
+            for handle in (rotated, current):
+                if handle is not None:
+                    stack.enter_context(handle)
+            yield _Replay(finished_at, parts, rotated, current) if rotated or current else None
+
+    def open_file(self, parts: tuple[str, ...], name: str) -> BinaryIO | None:
+        try:
+            fd = open_under(self.root_fd, (*parts, name))
+        except (OSError, ValueError):
+            return None
+        if fd is None:
+            return None
+        try:
+            return os.fdopen(fd, "rb")
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return None
+
+
+def follow_replay(
+    source: _ReplaySource,
+    job_id: str,
+    replay: _Replay,
+    after: int,
+    wfile: BinaryIO,
+    connection: socket.socket,
+    draining: threading.Event,
+) -> None:
+    def send(tails: list[_Tail]) -> bool:
+        nonlocal after
+        sent = False
+        for after, frame in replay_frames(tails, after):
+            wfile.write(frame)
+            sent = True
+        return sent
+
+    try:
+        with contextlib.ExitStack() as stack:
+            tail = _Tail.of(replay.current) if replay.current else None
+            send([t for t in (_Tail.of(replay.rotated) if replay.rotated else None, tail) if t])
+            finished = replay.finished_at is not None
+            quiet = time.monotonic()
+            hangup = select.poll()
+            hangup.register(connection, select.POLLIN)
+            while not finished:
+                if hangup.poll(REPLAY_POLL_SECONDS * 1000) or draining.is_set():
+                    return
+                metadata = source.lookup(job_id)
+                if metadata is None or metadata[0] != replay.parts:
+                    return
+                finished = metadata[1] is not None
+                probe = source.open_file(replay.parts, "stream.jsonl")
+                fresh = _Tail.of(probe) if probe else None
+                if fresh and tail and fresh.identity == tail.identity:
+                    probe.close()
+                    fresh = None
+                elif fresh:
+                    stack.enter_context(probe)
+                if send([t for t in (tail, fresh) if t]):
+                    quiet = time.monotonic()
+                elif time.monotonic() - quiet >= REPLAY_KEEPALIVE_SECONDS:
+                    wfile.write(b": keepalive\n\n")
+                    quiet = time.monotonic()
+                if fresh:
+                    if tail:
+                        tail.handle.close()
+                    tail = fresh
+            wfile.write(b"event: end\ndata: {}\n\n")
+            wfile.flush()
+    except OSError:
+        return
 
 
 def read_snapshot_file(root_fd: int, name: str) -> bytes | None:
@@ -3448,7 +3535,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         last = self.headers.get("Last-Event-ID", "")
         after = int(last) if LAST_EVENT_ID.fullmatch(last) else 0
         with self.server._replay_source.open(job_id) as replay:  # type: ignore[attr-defined]
-            if replay is None or replay.finished_at is None:
+            if replay is None:
                 self._json(404, {"error": "not-found"})
                 return
             self.send_response(200)
@@ -3459,13 +3546,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 self.send_header("Set-Cookie", value)
             self.send_header("Connection", "close")
             self.end_headers()
-            try:
-                for frame in replay_frames(replay.handles, after):
-                    self.wfile.write(frame)
-                self.wfile.write(b"event: end\ndata: {}\n\n")
-                self.wfile.flush()
-            except OSError:
-                return
+            follow_replay(self.server._replay_source, job_id, replay, after,  # type: ignore[attr-defined]
+                          self.wfile, self.connection, self.server.draining)  # type: ignore[attr-defined]
 
     def _ask(self, actions: Actions) -> None:
         query = urllib.parse.parse_qs(urlsplit(self.path).query)

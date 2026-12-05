@@ -5508,6 +5508,10 @@ def test_replay_config_refuses_unsafe_roots(tmp_path, site, replay_root, monkeyp
         assert "DASHBOARD_REPLAY_ROOT" in result.stderr and str(tmp_path) not in result.stderr
 
 
+def _handles(replay) -> list:
+    return [handle for handle in (replay.rotated, replay.current) if handle is not None]
+
+
 def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
     from tests.test_dashboard_telemetry import add_telemetry
 
@@ -5525,7 +5529,7 @@ def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
         directory.mkdir(parents=True)
         (directory / "stream.jsonl").write_bytes(b"replacement")
         with source.open("job") as replay:
-            assert [handle.read() for handle in replay.handles] == [b"original"]
+            assert [handle.read() for handle in _handles(replay)] == [b"original"]
     finally:
         server.server_close()
     with pytest.raises(OSError):
@@ -5562,7 +5566,7 @@ def test_replay_open_uses_direct_source(tmp_path, replay_root, monkeypatch):
         with server._replay_source.open("job") as replay:
             assert replay is not None
             assert replay.finished_at == 123.5
-            assert [handle.read() for handle in replay.handles] == [b"normalized"]
+            assert [handle.read() for handle in _handles(replay)] == [b"normalized"]
 
 
 def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch):
@@ -5605,8 +5609,8 @@ def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch)
         for job, _, finished in rows:
             with source.open(job) as replay:
                 assert replay.finished_at == finished
-                assert [handle.read() for handle in replay.handles] == [job.encode()]
-                handles = replay.handles
+                assert [handle.read() for handle in _handles(replay)] == [job.encode()]
+                handles = _handles(replay)
                 assert all(not handle.writable() for handle in handles)
             assert all(handle.closed for handle in handles)
         with source.open("job-prefix") as replay:
@@ -5615,7 +5619,7 @@ def test_replay_lookup_is_exact_and_readonly(tmp_path, replay_root, monkeypatch)
             with source.open(invalid) as replay:
                 assert replay is None
         with pytest.raises(RuntimeError), source.open("job-prefix-a") as replay:
-            handles = replay.handles
+            handles = _handles(replay)
             raise RuntimeError("consumer failed")
         assert all(handle.closed for handle in handles)
     finally:
@@ -5712,7 +5716,7 @@ def test_replay_confined_generations(tmp_path, replay_root, kind, expected):
     source = server_module._ReplaySource(direct, replay_root)
     try:
         with source.open("job") as replay:
-            assert (None if replay is None else [handle.read() for handle in replay.handles]) == (
+            assert (None if replay is None else [handle.read() for handle in _handles(replay)]) == (
                 expected or None)
     finally:
         source.close()
@@ -5773,8 +5777,23 @@ def job_stream(tmp_path, monkeypatch, replay_root, actions_site, serve_actions, 
             assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
         return client
 
-    return SimpleNamespace(start=start, db=where.db, dir=directory, root=replay_root,
-                           add=lambda job, **values: add_telemetry(where.db, job, **values))
+    def sql(statement: str, *args: object) -> None:
+        with contextlib.closing(sqlite3.connect(where.db)) as connection, connection:
+            connection.execute(statement, args)
+
+    return SimpleNamespace(start=start, db=where.db, dir=directory, root=replay_root, sql=sql,
+                           add=lambda job, **values: add_telemetry(where.db, job, **values),
+                           finish=lambda at=NOW: sql(
+                               "UPDATE job_telemetry SET finished_at = ? WHERE job_id = ?",
+                               at, STREAM_JOB))
+
+
+@pytest.fixture
+def live_stream(job_stream, monkeypatch):
+    monkeypatch.setattr(server_module, "REPLAY_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(server_module, "REPLAY_KEEPALIVE_SECONDS", 0.2)
+    job_stream.finish(None)
+    return job_stream
 
 
 @pytest.fixture
@@ -5814,7 +5833,61 @@ def _ids(body: bytes) -> list[int]:
     return [int(frame["id"]) for frame in frames[:-1]]
 
 
-def test_job_stream_gates_before_replay_io(job_stream, replay_reads) -> None:
+END = {"event": "end", "data": "{}"}
+
+
+def _record(seq: int) -> dict:
+    return {"seq": seq, "ts": NOW + seq, "kind": "message", "text": f"record {seq}"}
+
+
+def _sse(record: dict) -> dict[str, str]:
+    return {"id": str(record["seq"]), "data": json.dumps(record, separators=(",", ":"))}
+
+
+def _append(path: Path, data: bytes) -> None:
+    with path.open("ab") as handle:
+        handle.write(data)
+
+
+def _rotate(directory: Path, *records: dict) -> None:
+    os.replace(directory / "stream.jsonl", directory / "stream.jsonl.1")
+    (directory / "stream.jsonl").write_bytes(_jsonl(*records))
+
+
+class _Stream:
+    def __init__(self, response: http.client.HTTPResponse):
+        self.response = response
+
+    def block(self) -> list[str]:
+        lines = []
+        while (line := self.response.readline()) not in (b"\n", b""):
+            lines.append(line.decode().removesuffix("\n"))
+        return lines
+
+    def frame(self) -> dict[str, str] | None:
+        while (block := self.block()) == [": keepalive"]:
+            pass
+        return dict(line.split(": ", 1) for line in block) or None
+
+    def ids(self, count: int) -> list[int]:
+        return [int(self.frame()["id"]) for _ in range(count)]
+
+
+@contextlib.contextmanager
+def _open_stream(client: Client, job: str = STREAM_JOB, **headers: str):
+    connection = http.client.HTTPConnection("127.0.0.1", client.port, timeout=3)
+    try:
+        cookie = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+        connection.request("GET", f"/api/jobs/{job}/stream", headers={**headers, "Cookie": cookie})
+        with connection.getresponse() as response:
+            assert response.status == 200
+            assert response.getheader("Content-Type") == "text/event-stream; charset=utf-8"
+            yield _Stream(response)
+    finally:
+        connection.close()
+
+
+def _assert_gates_before_replay_io(job_stream, replay_reads: list[str]) -> None:
     anonymous = job_stream.start(sign_in=False)
     assert _get_stream(anonymous)[::2] == (401, b'{"error": "no-session"}')
     unlisted = job_stream.start(sign_in=False, clients=("100.64.0.9",))
@@ -5823,6 +5896,14 @@ def test_job_stream_gates_before_replay_io(job_stream, replay_reads) -> None:
     _forge(anonymous, "someone-else")
     assert _get_stream(anonymous)[::2] == (403, b'{"error": "not-approver"}')
     assert replay_reads == []
+
+
+def test_job_stream_gates_running_job_before_replay_io(live_stream, replay_reads) -> None:
+    _assert_gates_before_replay_io(live_stream, replay_reads)
+
+
+def test_job_stream_gates_before_replay_io(job_stream, replay_reads) -> None:
+    _assert_gates_before_replay_io(job_stream, replay_reads)
 
     approver = job_stream.start()
     assert _get_stream(approver)[0] == 200
@@ -5851,7 +5932,7 @@ def test_job_stream_headers(job_stream, session_store: Path, advance_clock) -> N
 
 
 @pytest.mark.parametrize("case", ["slash", "encoded-slash", "too-long", "encoded-dots", "dots",
-                                  "unknown", "null-dir", "outside", "missing-files", "running"])
+                                  "unknown", "null-dir", "outside", "missing-files"])
 def test_job_stream_generic_404(job_stream, tmp_path: Path, case: str) -> None:
     job = {"slash": "a/b", "encoded-slash": "a%2Fb", "too-long": "a" * 65,
            "encoded-dots": "%2e%2e", "dots": "..", "unknown": "never-ran"}.get(case, "job-x")
@@ -5863,8 +5944,7 @@ def test_job_stream_generic_404(job_stream, tmp_path: Path, case: str) -> None:
     if case != "missing-files":
         (inside / "stream.jsonl").write_bytes(_jsonl(STREAM_RECORDS[0]))
     replay_dir = {"null-dir": None, "outside": str(outside)}.get(case, str(inside))
-    job_stream.add("job-x", replay_dir=replay_dir,
-                   finished_at=None if case == "running" else NOW)
+    job_stream.add("job-x", replay_dir=replay_dir, finished_at=NOW)
     client = job_stream.start()
     status, _, body = _get_stream(client, job)
     assert (status, body) == (404, NOT_FOUND)
@@ -5911,11 +5991,120 @@ def test_job_stream_frames_skip_oversize_and_nan(monkeypatch) -> None:
     current = io.BytesIO(oversize + exact + b'{"seq": 3, "v": NaN}\n' + b'{"seq": 4}\n'
                          + b'{"seq": 5}')
     rotated = io.BytesIO(b"\xff\xfe\n" + b"[1]\n" + b'{"seq": "1"}\n')
-    frames = list(server_module.replay_frames((rotated, current), 1))
+    tails = [server_module._Tail(handle, (0, 0)) for handle in (rotated, current)]
+    frames = [frame for _, frame in server_module.replay_frames(tails, 1)]
     assert frames == [
         b'id: 2\ndata: {"seq":2,"pad":"' + b"y" * 11 + b'"}\n\n',
         b'id: 4\ndata: {"seq":4}\n\n',
     ]
+
+
+def test_job_stream_tail_partial_and_oversize_across_polls(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "REPLAY_LINE_LIMIT", 32)
+    path = tmp_path / "stream.jsonl"
+    path.write_bytes(b'{"seq": 1}\n{"seq": 2')
+    with path.open("rb") as handle:
+        tail = server_module._Tail.of(handle)
+
+        def poll(after: int) -> list[tuple[int, bytes]]:
+            return list(server_module.replay_frames([tail], after))
+
+        assert poll(0) == [(1, b'id: 1\ndata: {"seq":1}\n\n')]
+        _append(path, b'}\n{"seq": 3, "pad": "xx')
+        assert poll(1) == [(2, b'id: 2\ndata: {"seq":2}\n\n')]
+        _append(path, b"x" * 40)
+        assert poll(2) == []
+        _append(path, b'x"}\n{"seq": 4}\n')
+        assert poll(2) == [(4, b'id: 4\ndata: {"seq":4}\n\n')]
+
+
+def test_job_stream_live_timing_defaults() -> None:
+    assert server_module.REPLAY_POLL_SECONDS <= 1
+    assert server_module.REPLAY_KEEPALIVE_SECONDS == 15
+
+
+def test_job_stream_follows_live_append(live_stream) -> None:
+    live = live_stream.dir / "stream.jsonl"
+    with _open_stream(live_stream.start()) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+        six = _jsonl(_record(6))
+        _append(live, six[:12])
+        time.sleep(0.1)
+        _append(live, six[12:])
+        assert stream.frame() == _sse(_record(6))
+        _append(live, _jsonl(_record(7)))
+        live_stream.finish()
+        assert stream.frame() == _sse(_record(7))
+        assert stream.frame() == END
+        assert stream.frame() is None
+
+
+def test_job_stream_follows_rotation(live_stream) -> None:
+    with _open_stream(live_stream.start()) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+        _append(live_stream.dir / "stream.jsonl", _jsonl(_record(6)))
+        _rotate(live_stream.dir, _record(7), _record(8))
+        assert [stream.frame() for _ in range(3)] == [_sse(_record(n)) for n in (6, 7, 8)]
+        live_stream.finish()
+        assert stream.frame() == END
+        assert stream.frame() is None
+
+
+@pytest.mark.parametrize("last", [2, 4, 5])
+def test_job_stream_resumes_live_across_rotation(live_stream, last: int) -> None:
+    with _open_stream(live_stream.start(), **{"Last-Event-ID": str(last)}) as stream:
+        assert stream.ids(5 - last) == list(range(last + 1, 6))
+        _append(live_stream.dir / "stream.jsonl", _jsonl(_record(6)))
+        assert stream.frame() == _sse(_record(6))
+        _rotate(live_stream.dir, _record(last), _record(6), _record(7))
+        assert stream.frame() == _sse(_record(7))
+        live_stream.finish()
+        assert stream.frame() == END
+
+
+def test_job_stream_keepalive_when_idle(live_stream) -> None:
+    with _open_stream(live_stream.start()) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+        assert stream.block() == [": keepalive"]
+        _append(live_stream.dir / "stream.jsonl", _jsonl(_record(6)))
+        assert stream.frame() == _sse(_record(6))
+
+
+def test_job_stream_disconnect_releases_request(live_stream, monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "REPLAY_KEEPALIVE_SECONDS", 60)
+    client = live_stream.start()
+    with _open_stream(client) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+    _wait_until(lambda: not client.server._reads, timeout=2)
+    with _open_stream(client) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+
+
+def test_job_stream_server_drain_closes_without_end(live_stream) -> None:
+    client = live_stream.start()
+    with _open_stream(client) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+        started = time.monotonic()
+        client.server.server_close()
+        assert time.monotonic() - started < 2 < server_module.REQUEST_DRAIN_SECONDS
+        assert stream.frame() is None
+    _wait_until(lambda: not client.server._reads
+                and client.server._replay_source.root_fd == -1, timeout=2)
+
+
+@pytest.mark.parametrize("change", ["moved-outside", "deleted"])
+def test_job_stream_stops_when_replay_row_vanishes(live_stream, tmp_path: Path,
+                                                    change: str) -> None:
+    client = live_stream.start()
+    with _open_stream(client) as stream:
+        assert stream.ids(5) == [1, 2, 3, 4, 5]
+        if change == "deleted":
+            live_stream.sql("DELETE FROM job_telemetry WHERE job_id = ?", STREAM_JOB)
+        else:
+            live_stream.sql("UPDATE job_telemetry SET replay_dir = ? WHERE job_id = ?",
+                            str(tmp_path / "elsewhere" / STREAM_JOB), STREAM_JOB)
+        assert stream.frame() is None
+    assert _get_stream(client)[::2] == (404, NOT_FOUND)
 
 
 QA_SHOT = f"{QA_PAGE}/lane-1/login/shot.png"
