@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from scripts.select_tests import ALWAYS_INCLUDE, select_tests
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_isolated_lib_module_selects_small_targeted_set() -> None:
+    selected = select_tests(["lib/steer_control.py"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_steer_control.py" in selected
+    assert len(selected) < 40
+    for core in ALWAYS_INCLUDE:
+        assert core in selected
+
+
+def test_dashboard_static_change_includes_dashboard_and_golden_tests() -> None:
+    selected = select_tests(["lib/dashboard_static/css/accounts.css"], root=ROOT)
+    assert selected is not None
+    assert "tests/golden/test_shell_golden.py" in selected
+    assert "tests/test_dashboard_mc_accounts.py" in selected
+
+
+def test_harness_infra_change_promotes_to_full_suite() -> None:
+    assert select_tests(["tests/conftest.py"], root=ROOT) is None
+    assert select_tests(["pytest.ini"], root=ROOT) is None
+    assert select_tests(["requirements-dev.txt"], root=ROOT) is None
+    assert select_tests([".github/workflows/ci.yml"], root=ROOT) is None
+
+
+def test_docs_only_change_runs_only_core_fast_set() -> None:
+    selected = select_tests(["docs/notes.md"], root=ROOT)
+    assert selected == sorted(ALWAYS_INCLUDE)
+
+
+def test_high_fan_in_core_module_promotes_above_threshold() -> None:
+    assert select_tests(["lib/queue.py"], root=ROOT, max_files=180) is None
+
+
+def test_transitive_import_pulls_in_indirect_test(tmp_path: Path) -> None:
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "lib" / "leaf.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "lib" / "mid.py").write_text("from lib.leaf import X\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mid.py").write_text("import lib.mid\ndef test_ok(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_unrelated.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    selected = select_tests(["lib/leaf.py"], root=tmp_path)
+    assert selected == ["tests/test_mid.py"]
+
+
+def test_unknown_root_file_falls_back_to_all() -> None:
+    assert select_tests(["mystery_config.bin"], root=ROOT) is None

@@ -69,6 +69,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if item.path.name in FAST_TEST_FILES:
             item.add_marker(pytest.mark.fast)
+        if any(
+            "chrome" in str(m.kwargs.get("reason", "")).lower()
+            for m in item.iter_markers("skipif")
+        ):
+            item.add_marker(pytest.mark.browser)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -117,6 +122,21 @@ def _homed(home: Path) -> list[int]:
             if needle in environ.split(b"\0"):
                 found.append(int(entry.name))
     return found
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _shared_chrome(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory):
+    """Reuse one headless Chrome process per worker when browser tests are selected."""
+    if not any(item.get_closest_marker("browser") is not None for item in request.session.items):
+        yield
+        return
+    from tests import test_dashboard_system
+
+    if test_dashboard_system.CHROME is None:
+        yield
+        return
+    with test_dashboard_system.shared_chrome_host(tmp_path_factory.mktemp("shared-chrome")):
+        yield
 
 
 @pytest.fixture(autouse=True, scope="session")
