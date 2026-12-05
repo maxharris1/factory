@@ -164,8 +164,22 @@ def snapshot(
 
 
 def ready(dispatcher: Dispatcher, queue: SQLiteJobQueue, head: str = HEAD) -> None:
-    """Seed a build and a review job for head, so an APPROVE is current."""
+    """Seed a build, review job, and non-UI QA coverage for head, so an APPROVE is current."""
     seed_review_job(dispatcher, queue, head)
+    with queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO qa_runs (
+                run_id, repo, ticket_id, head, round, scope, runner, arm,
+                state, reason, started_at, finished_at
+            ) VALUES (
+                ?, 'owner/repo', '42', ?, 1, 'none', 'claude-cloud', 'primary',
+                'reported', 'qa-not-required', 1.0, 1.0
+            )
+            """,
+            (f"qa-ready-{head}", head),
+        )
+        connection.commit()
 
 
 def grok_jobs(queue: SQLiteJobQueue) -> list[sqlite3.Row]:
