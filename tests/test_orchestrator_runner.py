@@ -601,12 +601,15 @@ def test_wake_spend_reconciles_parsed_and_explicit_usage(
 
 SKILL_FILE = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 DOCUMENTED_FINISH = re.compile(r'orch orchestrator finish "\$ORCH_WAKE_JOB_ID"[^`\n]*')
-FILLED = {"<outcome>": "outcome", "<harness>": "claude", "<in>": "1100", "<out>": "200", "<usd>": "0.25"}
+FILLED = {"<outcome>": "outcome", "<harness>": "claude", "<in>": "1100", "<cached>": "1000", "<out>": "200",
+          "<usd>": "0.25"}
 
 
 def documented_finish(text):
     [line] = DOCUMENTED_FINISH.findall(text)
-    return [FILLED.get(arg, arg) for arg in shlex.split(line)[3:]]
+    args = shlex.split(line)[3:]
+    assert set(FILLED) <= set(args)
+    return [FILLED.get(arg, arg) for arg in args]
 
 
 @pytest.mark.parametrize("source", ["prompt", "skill"])
@@ -621,7 +624,7 @@ def test_documented_autostart_finish_records_spend_once(tmp_path, telemetry_env,
     assert inbox_row(db)["pull_state"] == "done"
     [row] = telemetry_rows(db)
     assert row["parent_job_id"] == job.id
-    assert (row["tokens_in"], row["tokens_out"], row["cost_usd"]) == (1100, 200, 0.25)
+    assert (row["tokens_in"], row["tokens_cached"], row["tokens_out"], row["cost_usd"]) == (1100, 1000, 200, 0.25)
     assert spend(db) == (0.25, 0.0)
 
 
