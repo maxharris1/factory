@@ -11,6 +11,7 @@ import time
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -19,6 +20,7 @@ from lib.brief import render_qa_brief
 from lib.commands import common as commands_common
 from lib.dashboard_pages import inbox
 from lib.dashboard_pages.backlog import backlog_model
+from lib.factory_md import load_factory_md
 from lib.journeys import load_feature_map, map_ids, match_pr_surface, parse_source_paths, skill_dir
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
@@ -78,7 +80,6 @@ def test_verify_factory_skill_enforces_scratch_db_and_lane_rules() -> None:
         "QA_LANE_DIR",
         "QA_LANE_PORT",
         "QA_LANE_PACK",
-        "QA_LANE_ORDER_PORT",
         "ORCH_DB",
         "ORCH_STATE_DIR",
         "bin/orch init-db",
@@ -129,6 +130,18 @@ def test_verify_factory_journeys_and_brief_discovery() -> None:
     brief = render_qa_brief(replace(QA_FACTS, verify="verify-factory"), "claude-cloud")
     assert "git ls-files '*/verify-factory/SKILL.md'" in brief
     assert '"method": "verify-factory"' in brief
+
+
+def test_every_journey_url_is_on_the_origin_the_qa_brief_permits() -> None:
+    config, _findings = load_factory_md(ROOT / "factory.md")
+    assert config is not None and config.qa is not None
+    brief = render_qa_brief(replace(QA_FACTS, verify="verify-factory", lane_config=config.qa.lane), "claude-cloud")
+    permitted = re.search(r"Give input only through the UI at `([^`]+)`", brief).group(1)
+    origin = urlsplit(permitted)._replace(path="", query="", fragment="")
+    for path in sorted(FEATURES_DIR.glob("*.md")):
+        text = re.sub(r"\$\{[A-Z_]+:-([^}]*)\}", r"\1", path.read_text(encoding="utf-8"))
+        for url in re.findall(r"https?://[^\s`)'\"]+", text):
+            assert urlsplit(url)._replace(path="", query="", fragment="") == origin, (path.name, url)
 
 
 def test_verify_factory_is_pinned_in_skills_lock() -> None:

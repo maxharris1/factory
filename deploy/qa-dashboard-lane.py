@@ -8,6 +8,7 @@ import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -38,6 +39,7 @@ WEEKS = (
 )
 ORDER_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order" / "status.json"
 ORDER_POLL_SECONDS = 20
+ORDER_PREFIX = "/inbox-order"
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
              ("fixing", "fix", "claude", None))
@@ -122,18 +124,34 @@ class OrderSite:
             self.timer.daemon = True
             self.timer.start()
 
-    def serve(self, http, host: str, port: int):
-        server = http.make_server(host, port, self.site)
+    def mount(self, http, server) -> None:
+        view = _Mounted(server, http.DirSource(http.open_root(self.site)))
         site = self
 
         class Handler(server.RequestHandlerClass):
-            def do_GET(self) -> None:
-                if self.path.partition("?")[0] == "/inbox.html":
+            def _serve(self, *, body: bool) -> None:
+                path = urlsplit(self.path).path
+                if not path.startswith(f"{ORDER_PREFIX}/"):
+                    super()._serve(body=body)
+                    return
+                if path == f"{ORDER_PREFIX}/inbox.html" and body:
                     site.load()
-                super().do_GET()
+                self.path, real = self.path.removeprefix(ORDER_PREFIX), self.server
+                self.server = view
+                try:
+                    super()._serve(body=body)
+                finally:
+                    self.server = real
 
         server.RequestHandlerClass = Handler
-        return server
+
+
+class _Mounted:
+    def __init__(self, server, source):
+        self.server, self.source = server, source
+
+    def __getattr__(self, name: str):
+        return getattr(self.server, name)
 
 
 def packed(db: Path, evals: Path, pack: Path) -> dict:
@@ -148,7 +166,6 @@ def packed(db: Path, evals: Path, pack: Path) -> dict:
 def main() -> int:
     run = Path(os.environ.get("QA_LANE_DIR", "/tmp/factory-qa-lane")) / "run"
     port = int(os.environ.get("QA_LANE_PORT", "8787"))
-    order_port = int(os.environ.get("QA_LANE_ORDER_PORT", str(port + 1)))
     shutil.rmtree(run, ignore_errors=True)
     db, site, evals = run / "orch.db", run / "site", run / "evals"
     evals.mkdir(parents=True)
@@ -175,10 +192,9 @@ def main() -> int:
     http = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(http)
     poll = float(os.environ.get("QA_LANE_POLL_SECONDS", ORDER_POLL_SECONDS))
-    order = OrderSite(run / "inbox-order", packed(db, evals, ORDER_PACK), poll).serve(http, "127.0.0.1", order_port)
-    threading.Thread(target=order.serve_forever, daemon=True).start()
-    print(f"inbox order: http://127.0.0.1:{order.server_address[1]}/inbox.html", flush=True)
     server = http.make_server("127.0.0.1", port, site)
+    OrderSite(run / "inbox-order", packed(db, evals, ORDER_PACK), poll).mount(http, server)
+    print(f"inbox order: http://127.0.0.1:{server.server_address[1]}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"ready: http://127.0.0.1:{server.server_address[1]}/", flush=True)
     server.serve_forever()
     return 0

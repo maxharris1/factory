@@ -34,8 +34,7 @@ def ready_url(process: subprocess.Popen[str], timeout: float = 30, before: list[
 
 
 def boot(tmp_path: Path, port: int, pack: Path | None = None, **extra: str) -> subprocess.Popen[str]:
-    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port),
-           "QA_LANE_ORDER_PORT": str(free_port()), **extra}
+    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port), **extra}
     env.pop("ORCH_DB", None)
     env.pop("QA_LANE_PACK", None)
     if pack is not None:
@@ -111,16 +110,18 @@ def _question_order(url: str) -> tuple[float, list[str]]:
     return status["generated_at_epoch"], order["A question for you"]
 
 
-def test_the_default_boot_serves_the_inbox_order_site_and_polls_it_after_each_load(tmp_path: Path) -> None:
+def test_the_default_boot_serves_the_inbox_order_site_on_the_dashboard_origin(tmp_path: Path) -> None:
     initial = ["acme/app#4", "acme/app#78", "acme/app#2", "acme/app#1", "acme/app#8", "acme/app#9"]
     polled = ["acme/app#78", "acme/app#1", "acme/app#2", "acme/app#8", "acme/app#4", "acme/app#9"]
-    order_port = free_port()
-    process = boot(tmp_path, free_port(), QA_LANE_ORDER_PORT=str(order_port), QA_LANE_POLL_SECONDS="1")
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
     try:
         before: list[str] = []
-        ready_url(process, before=before)
-        page = f"http://127.0.0.1:{order_port}/inbox.html"
+        url = ready_url(process, before=before)
+        page = f"{url}inbox-order/inbox.html"
         assert f"inbox order: {page}" in before
+        with urllib.request.urlopen(f"{url}status.json", timeout=5) as response:
+            seeded = json.load(response)
+        assert {row["repo"] for row in seeded["tickets"]} == {"maxharris1/factory"}
         status = page.replace("inbox.html", "status.json")
         for _load in range(2):
             with urllib.request.urlopen(page, timeout=5) as response:

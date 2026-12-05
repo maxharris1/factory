@@ -6,7 +6,7 @@ This folder lists the maintained verification journeys for the factory dashboard
 
 - Launch the dashboard or scratch database with `Launch` in `../SKILL.md` and pass `Doctor` before driving any journey.
 - Never open a live `orch.db` (`~/.local/state/factory/orch.db`, `/srv/orch/...`, or an inherited `$ORCH_DB`).
-- Use the default seeded boot from `deploy/qa-dashboard-lane.py` for Mission Control and scratch-DB CLI journeys. Set `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json` for backlog-gate journeys. The inbox-order journey uses the default boot's inbox-order site on `QA_LANE_ORDER_PORT`.
+- Use the default seeded boot from `deploy/qa-dashboard-lane.py` for Mission Control and scratch-DB CLI journeys. Set `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json` for backlog-gate journeys. The inbox-order journey uses the default boot's inbox-order site under `/inbox-order/`.
 - Adopt the lane booted by `factory.md`'s `qa.lane.boot` for this run or launched via `Launch` in `../SKILL.md` without starting another instance; never drive an unrelated instance.
 
 ## Journeys
