@@ -14,6 +14,8 @@
 # and enabled (default true).
 # A disabled device or one with a REPLACE_WITH_ value is never scheduled.
 # Slots are counted per device name: list each host (tailscale_name) once.
+# Optional min_available_gib (a positive number, default 8) is the free
+# memory in GiB below which the device is held memory-wait.
 # F2-02 starts a remote job over `ssh -l <login> <ssh_alias>`; nothing here
 # implies a device is reachable.
 # Each bare bot value uses the account <harness>-default (#772). Add an

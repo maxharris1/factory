@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-MIN_AVAILABLE_BYTES = 8 * 1024**3
+MIN_AVAILABLE_GIB = 8
 MAX_PSI_SOME_AVG10 = 10.0
 MEMORY_WAIT = "memory-wait"
 HOLD_SECONDS = 180.0
@@ -41,13 +41,13 @@ def darwin_reading(memsize: str | None, vm_stat: str | None) -> MemoryReading:
     )
 
 
-def over_limit(reading: MemoryReading) -> str | None:
+def over_limit(reading: MemoryReading, min_available_gib: float) -> str | None:
     available = reading.available
-    if available is not None and available < MIN_AVAILABLE_BYTES:
+    if available is not None and available < min_available_gib * _GIB:
         of = f" of {reading.total / _GIB:.1f} GiB" if reading.total else ""
         return (
             f"{MEMORY_WAIT}: available {available / _GIB:.1f} GiB{of}"
-            f" < {MIN_AVAILABLE_BYTES // _GIB} GiB"
+            f" < {min_available_gib:g} GiB"
         )
     avg10 = reading.psi_avg10
     if avg10 is not None and avg10 > MAX_PSI_SOME_AVG10:

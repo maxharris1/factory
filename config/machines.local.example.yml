@@ -6,6 +6,7 @@
 devices:
   - name: box
     slot_max: 2
+    # min_available_gib: 4
   - name: pc
     enabled: true
     slot_max: 2

@@ -36,6 +36,8 @@ machines.local.yml beside the file is merged in before validation
 (lib/config_overlay.py). A device's test_suite_max (default 1, a
 positive integer) is the most whole local test suites that host runs at
 once; only machines.local.yml may set it, so the tracked file refuses it.
+A device's min_available_gib (default 8, a positive number) is the free
+memory in GiB below which it is held `memory-wait`; either file may set it.
 
 The top-level orch_host names the device that runs orch. It must be a
 listed device, and a `local: true` device must be it. Without it, the one
@@ -65,6 +67,7 @@ always named as each device's own login this way. The device name
 
 from __future__ import annotations
 
+import math
 import posixpath
 import re
 import unicodedata
@@ -77,6 +80,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from lib.config_overlay import apply_overlay, overlay_path
+from lib.device_memory import MIN_AVAILABLE_GIB
 from lib.load import Finding, is_strict_int, load_yaml
 from lib.schema import HARNESSES
 
@@ -127,6 +131,7 @@ _DEVICE_KEYS = {
     "drain",
     "slot_max",
     "test_suite_max",
+    "min_available_gib",
     "harnesses",
     "workdir_root",
     "ssh_alias",
@@ -182,6 +187,7 @@ class Device:
     accounts: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     home: str | None = None
     test_suite_max: int = 1
+    min_available_gib: float = MIN_AVAILABLE_GIB
 
     @property
     def placeholder(self) -> bool:
@@ -766,6 +772,16 @@ def _orch_host(
     return host
 
 
+def _positive_gib(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        gib = float(raw)
+    except OverflowError:
+        return None
+    return gib if math.isfinite(gib) and gib > 0 else None
+
+
 def _device(
     item: object,
     prefix: str,
@@ -982,6 +998,12 @@ def _device(
             Finding("error", f"{prefix}.test_suite_max must be a positive integer")
         )
 
+    min_available_gib = _positive_gib(item.get("min_available_gib", MIN_AVAILABLE_GIB))
+    if min_available_gib is None:
+        findings.append(
+            Finding("error", f"{prefix}.min_available_gib must be a positive number (GiB)")
+        )
+
     harnesses: dict[str, str] = {}
     device_accounts: dict[str, str] = {}
     raw_harnesses = item.get("harnesses")
@@ -1065,6 +1087,7 @@ def _device(
         accounts=MappingProxyType(device_accounts),
         home=home,
         test_suite_max=test_suite_max,
+        min_available_gib=min_available_gib,
     )
 
 

@@ -173,6 +173,18 @@ def test_test_suite_max_is_set_per_host_and_the_tracked_file_refuses_it(
     assert "test_suite_max" not in {item.name for item in fields(live_settings.Switch)}
 
 
+def test_min_available_gib_set_only_in_the_overlay_lands_on_that_device(
+    overlay_on: None, shipped: tuple[Path, Path]
+) -> None:
+    _, machines = shipped
+    overlay_path(machines).write_text(
+        "devices:\n  - name: pc\n    min_available_gib: 4\n", encoding="utf-8")
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    assert config.device("pc").min_available_gib == 4
+    assert config.device("box").min_available_gib == 8
+
+
 @pytest.mark.parametrize("text, expected", [
     ("projects: [\n", "orch.local.yml: invalid YAML"),
     ("- a\n- b\n", "orch.local.yml: an overlay must be a mapping"),
