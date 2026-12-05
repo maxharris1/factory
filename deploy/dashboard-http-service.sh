@@ -35,6 +35,8 @@
 # readable and searchable by factory-dash at every level, is group- or
 # world-writable, overlaps DASHBOARD_DIR, or is a home directory or above one.
 # It adds a missing factory-dash before checking that owner.
+# DASHBOARD_STEER_SPOOL must name an existing directory with no world access.
+# install binds it read-write and exits 78 for a symlink, unsafe path or mode.
 # restart refuses (exit 3) unless the HTTP unit is enabled and
 # factory-dashboard.service is inactive or failed.
 # Overrides: DASHBOARD_SYSTEMCTL, DASHBOARD_ENV_FILE, DASHBOARD_PROBE_ADDR,
@@ -438,7 +440,7 @@ paths_conf() {
         return 78
     fi
     echo "[Service]"
-    for key in DASHBOARD_DIR DASHBOARD_SETTINGS_SPOOL DASHBOARD_SIGNIN_RELAY DASHBOARD_ACTIONS_AUDIT DASHBOARD_SESSION_STORE; do
+    for key in DASHBOARD_DIR DASHBOARD_SETTINGS_SPOOL DASHBOARD_SIGNIN_RELAY DASHBOARD_ACTIONS_AUDIT DASHBOARD_SESSION_STORE DASHBOARD_STEER_SPOOL; do
         value="$(env_value "$key")"
         [[ -n "$value" ]] || continue
         bind="$value"
@@ -454,6 +456,13 @@ paths_conf() {
                     return 78
                 fi
                 echo "BindReadOnlyPaths=${bind}"
+                ;;
+            DASHBOARD_STEER_SPOOL)
+                if [[ "$(LC_ALL=C stat -c '%F:%a' -- "$value" 2>/dev/null)" != directory:*0 ]]; then
+                    refuse "${key} in ${ENV_FILE} must be an existing non-symlink directory with no world access"
+                    return 78
+                fi
+                echo "BindPaths=${bind}"
                 ;;
             DASHBOARD_SESSION_STORE)
                 problem="$(session_store_problem "$value" "$(getent passwd factory-dash | cut -d: -f3 || true)")"
