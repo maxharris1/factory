@@ -8,7 +8,9 @@ import re
 import select
 import socket
 import struct
+import threading
 import time
+from collections.abc import Callable
 from types import TracebackType
 from typing import Any, NamedTuple, NoReturn
 from urllib.parse import SplitResult, urlsplit
@@ -299,3 +301,117 @@ class FrameStore:
         self.available = False
         self.close()
         self.log(f"browser: frame store off ({type(exc).__name__}: {exc.strerror or exc})")
+
+
+FRAME_INTERVAL = 0.5
+CLICK_BINDING = "__orchBrowserClick"
+CLICK_LISTENER = (
+    "(() => { if (window.__orchClickInstalled) return; window.__orchClickInstalled = true; "
+    f'addEventListener("click", () => {CLICK_BINDING}(""), {{capture: true, passive: true}}); }})()'
+)
+SCREENCAST = {"format": "jpeg", "quality": 65}
+ALLOWED_METHODS = frozenset({
+    "Page.enable", "Page.startScreencast", "Page.screencastFrameAck", "Page.stopScreencast", "Runtime.enable",
+    "Log.enable", "Target.setDiscoverTargets", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument",
+    "Runtime.evaluate",
+})
+
+
+class BrowserStreamRecorder:
+    def __init__(self, endpoint: str, store: FrameStore, on_frame: Callable[[str, str, str, bool], None],
+                 clock: Callable[[], float] = time.time, *, connect: Callable[[str], CdpSocket] = CdpSocket) -> None:
+        self.endpoint = endpoint
+        self.target_id = urlsplit(endpoint).path.rstrip("/").rsplit("/", 1)[-1]
+        self.store = store
+        self.on_frame = on_frame
+        self.clock = clock
+        self.connect = connect
+        self.transport: CdpSocket | None = None
+        self.url = ""
+        self.title = ""
+        self._latest: bytes | None = None
+        self._pending: bytes | None = None
+        self._action: str | None = None
+        self._last_write: float | None = None
+        self._stopped = threading.Event()
+        self._handlers: dict[str, Callable[[dict[str, Any]], None]] = {
+            "Page.screencastFrame": self._on_frame,
+            "Target.targetInfoChanged": self._on_target,
+            "Target.targetCreated": self._on_target,
+            "Page.frameNavigated":
+                lambda params: None if params.get("frame", {}).get("parentId") else self.mark("navigation"),
+            "Runtime.bindingCalled": lambda params: self.mark("click") if params.get("name") == CLICK_BINDING else None,
+            "Runtime.exceptionThrown": lambda params: self.mark("error"),
+            "Log.entryAdded":
+                lambda params: self.mark("error") if params.get("entry", {}).get("level") == "error" else None,
+        }
+
+    def _send(self, method: str, params: dict[str, Any] | None = None) -> int:
+        if method not in ALLOWED_METHODS:
+            raise ValueError(f"CDP method {method!r} is not on the watch-only allowlist")
+        assert self.transport is not None
+        return self.transport.call(method, params)
+
+    def start(self) -> None:
+        self.transport = self.connect(self.endpoint)
+        for method, params in (
+            ("Page.enable", None), ("Runtime.enable", None), ("Log.enable", None),
+            ("Target.setDiscoverTargets", {"discover": True}), ("Runtime.addBinding", {"name": CLICK_BINDING}),
+            ("Page.addScriptToEvaluateOnNewDocument", {"source": CLICK_LISTENER}),
+            ("Runtime.evaluate", {"expression": CLICK_LISTENER}), ("Page.startScreencast", SCREENCAST),
+        ):
+            self._send(method, params)
+
+    def run(self) -> None:
+        assert self.transport is not None
+        try:
+            while not self._stopped.is_set():
+                message = self.transport.recv(self._wait())
+                if message is not None and "id" not in message:
+                    handler = self._handlers.get(message.get("method", ""))
+                    if handler is not None:
+                        handler(message.get("params", {}))
+                self._flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            for finish in (lambda: self._send("Page.stopScreencast"), self.transport.close):
+                try:
+                    finish()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def mark(self, action: str) -> None:
+        self._action = action
+        if self._latest is not None:
+            self._pending = self._latest
+        self._flush()
+
+    def _on_frame(self, params: dict[str, Any]) -> None:
+        self._send("Page.screencastFrameAck", {"sessionId": params.get("sessionId")})
+        self._latest = self._pending = base64.b64decode(params.get("data", ""))
+
+    def _on_target(self, params: dict[str, Any]) -> None:
+        info = params.get("targetInfo", {})
+        if info.get("targetId") == self.target_id:
+            self.url, self.title = info.get("url", self.url), info.get("title", self.title)
+
+    def _wait(self) -> float:
+        if self._pending is None:
+            return FRAME_INTERVAL
+        if self._last_write is None:
+            return 0.0
+        return max(0.0, min(FRAME_INTERVAL, self._last_write + FRAME_INTERVAL - self.clock()))
+
+    def _flush(self) -> None:
+        now = self.clock()
+        if self._pending is None or (self._last_write is not None and now - self._last_write < FRAME_INTERVAL):
+            return
+        action, key = self._action or "frame", self._action is not None
+        frame_id = self.store.add(self._pending, now, self.url, self.title, action, key)
+        self._last_write, self._pending, self._action = now, None, None
+        if frame_id is not None:
+            self.on_frame(frame_id, self.url, action, key)
