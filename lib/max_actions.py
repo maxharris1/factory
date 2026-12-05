@@ -6,7 +6,6 @@ comment id or a Linear comment UUID. `ACTIONS` names, for every action,
 the reasons it applies to. `applicable` reads that table, and the
 snapshot writes its answer onto the ticket row as `actions`, so the
 Activity page and deploy/factory-dashboard-http.py read one list.
-`ticket_wait` reads the same state, wait and actions for one ticket.
 
 The server builds each action's comment body itself; it is one standard
 library file and cannot import this module, so tests/test_max_actions.py
@@ -140,8 +139,7 @@ COMMENT_ID = re.compile(r"[0-9]{1,20}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 
 class CommentId(str):
-    """A comment id `public_comment_id` checked. The dashboard's redactor keeps
-    it as written, since a Linear UUID otherwise reads as an opaque key."""
+    pass
 
 
 def public_comment_id(value: object) -> CommentId | None:
@@ -218,8 +216,6 @@ def ticket_wait_of(
 
 
 def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
-    """The state, wait and actions the snapshot shows for one tracked ticket,
-    or None when it is not tracked."""
     if not {"tracked_tickets", "ticket_state"} <= _tables(connection):
         return None
     row = connection.execute(

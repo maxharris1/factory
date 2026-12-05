@@ -146,9 +146,9 @@ present, none or pruned. `evidence_label` is None for present evidence,
 else "no evidence" or "evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
-report comment id (max_actions.public_comment_id), which the page links
-on GitHub when it is a GitHub id. The evidence folder, the prune time and
-the cloud agents' URLs are not carried. `cap` is orch.yml
+report comment id (max_actions.public_comment_id): a GitHub comment id
+or a Linear comment UUID. The evidence folder, the prune time and the
+cloud agents' URLs are not carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
 its lanes launching or running. `queued` is {repo, count} of queued qa
