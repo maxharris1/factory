@@ -2484,6 +2484,22 @@ def test_enabled_routing_controls_keep_keyboard_focus_across_seat_kind_redraws(
                       if r["harness"] == "gemini")
         assert (gemini["seat"], gemini["value"]) == ("share", "5%")
 
+    for field, value in (("effort", "max"), ("model", "cod-x")):
+        aria = f"codex build {field}"
+        out = _drive_mix(tmp_path / f"focus-build-{field}", catalog_snap, [
+            ["focus", ["aria-label", aria]], ["focused", "aria-label"], ["grab", "routing"],
+            ["click", MORE_CODEX], ["focused", "aria-label"],
+            live_editor._set(_ordered_ctl("build", "codex", **{"data-field": field}), value=value),
+            ["focused", "aria-label"], ["poll", newer], ["focused", "aria-label"], ["grab", "routing"],
+        ])
+        assert [step["focused"] for step in out["steps"] if "focused" in step] == [["select", aria]] * 4
+        before, after = [_parse_routing_detail(step["grab"]) for step in out["steps"] if "grab" in step]
+        codex_before = next(r for r in before["rows"] if r["harness"] == "codex")
+        codex_after = next(r for r in after["rows"] if r["harness"] == "codex")
+        assert (codex_before["seat"], codex_before[f"{field}_select"]["disabled"]) == ("fallback", False)
+        assert (codex_after["seat"], codex_after["value"], codex_after[f"{field}_select"]["value"]) == (
+            "share", "5%", value)
+
 
 MIX_STATUS = {"attr": {"role": "status"}, "within": {"id": "routing"}}
 MORE_CODEX = {"attr": {"aria-label": "5 more in 100 for codex build"}}
@@ -2571,7 +2587,7 @@ def test_ordered_pool_controls_and_reorder(tmp_path, base):
 
 
 @needs_node
-@pytest.mark.parametrize("role", ["plan", "review"])
+@pytest.mark.parametrize("role", ["plan", "review", "build"])
 @pytest.mark.parametrize("version", [None, 7], ids=["tracked-defaults", "saved-defaults"])
 def test_pool_only_edit_keeps_tracked_shares(tmp_path, version, role):
     snapshot = live_editor._defaults(tmp_path / "db")
@@ -2613,7 +2629,7 @@ def test_pool_only_edit_keeps_tracked_shares(tmp_path, version, role):
 
 
 @needs_node
-@pytest.mark.parametrize("role", ["plan", "review"])
+@pytest.mark.parametrize("role", ["plan", "review", "build"])
 @pytest.mark.parametrize("saved", [False, True], ids=["tracked-shares", "explicit-shares"])
 def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     db, log = live_editor.seeded(tmp_path / "db")
@@ -2626,7 +2642,8 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
         _ordered_role(role), live_editor._set(model, value="gemini-3.8-flash"), SAVE_MIX, SETTLE,
     ])
     (post,) = live_editor._posts(out)
-    assert post["body"]["value"] is None
+    sent = {**live_editor.OVERRIDE, "cursor": {"difficulty": "any"}} if saved and role == "build" else None
+    assert post["body"]["value"] == sent
     assert post["body"]["pools"] == {role: [
         {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in _pool_of(snapshot, role)
     ]}
@@ -2640,8 +2657,11 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     updated = live_editor._snapshot(db, log, yml)
     editor = updated["routing_editor"]
     rows = copy.deepcopy(snapshot["routing_editor"]["rows"])
-    if role == "review":
-        next(row for row in rows if row["harness"] == "gemini")["review"]["model"] = "gemini-3.8-flash"
+    if role in ("review", "build"):
+        next(row for row in rows if row["harness"] == "gemini")[role]["model"] = "gemini-3.8-flash"
+    if sent:
+        cursor = next(row for row in rows if row["harness"] == "cursor")
+        cursor["build"]["flag"] = cursor["review"]["flag"] = None
     assert editor["rows"] == rows
     assert editor.get("shares_defaults", False) is (not saved)
     assert editor["version"] == outcome.row
@@ -2875,6 +2895,161 @@ def _after_yml(tmp_path, mutate, *, drop=()):
     mutate(table["roles"])
     path.write_text(yaml.safe_dump(table), encoding="utf-8")
     return path
+
+
+BUILD_SAVED = {
+    "pools": {"qa": [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}]},
+    "name": "Monday mix",
+    "shares": {
+        "claude": {"difficulty": "hard", "build": 65, "review": 50},
+        "codex": {"difficulty": "any", "review": 50},
+        "cursor": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "build": 10, "review": 0},
+    },
+}
+
+
+def _subtype_cursor_no_gemini_build(roles):
+    for slot in [slot for slot in roles if slot.split(":")[0] == "build"]:
+        roles[slot] = [c for c in roles[slot] if c["harness"] not in ("gemini", "cursor")]
+    roles["build:feature"].append({"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"})
+
+
+def _build_fixture(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    assert live_editor._save(db, live_editor._yml(tmp_path), "req-1", BUILD_SAVED, expect=None).result == "applied"
+    yml = _after_yml(tmp_path, _subtype_cursor_no_gemini_build)
+    snapshot = live_editor._snapshot(db, log, yml)
+    seats = {row["harness"]: row["build"] for row in snapshot["routing_editor"]["rows"]}
+    assert (seats["codex"]["listed"], seats["codex"]["on"]) == (True, False)
+    assert (seats["gemini"]["listed"], seats["gemini"]["flag"]) == (False, "unlisted")
+    assert [c["harness"] for c in _pool_of(snapshot, "build")] == ["claude", "codex"]
+    assert [c["harness"] for c in _pool_of(snapshot, "build:feature")] == ["claude", "codex", "cursor"]
+    return db, log, yml, snapshot
+
+
+def _apply(db, yml, body, request_id="req-2"):
+    request = settings_apply.parse_request(json.dumps({
+        **body, "id": request_id, "actor": "max", "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), request_id)
+    assert isinstance(request, settings_apply.RoutingRequest)
+    return live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+
+
+BUILD_POOL = [
+    {"harness": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+    {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
+    {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "high"},
+]
+
+
+@needs_node
+def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
+    db, log, yml, snapshot = _build_fixture(tmp_path / "full")
+    model = _ordered_ctl("build", "claude", **{"data-field": "model"})
+    effort = _ordered_ctl("build", "claude", **{"data-field": "effort"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), ["read", model], ["read", effort],
+        ["read", _ordered_ctl("build", "codex", **{"data-field": "model"})],
+        ["read", _ordered_ctl("build", "cursor", **{"data-field": "model"})],
+        live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="low"),
+        live_editor._set(CLAUDE_LEAN, value="easy"),
+        ["click", {"attr": {"aria-label": "5 more in 100 for cursor build"}}], ["grab", "routing"],
+        SAVE_MIX, SETTLE,
+    ])
+    model_read, effort_read, codex_model, cursor_model = live_editor._reads(out)
+    assert (model_read["value"], model_read["text"]) == (
+        "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
+    assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
+    assert (codex_model["value"], codex_model["text"]) == ("gpt-6.2-astra", "gpt-6-lunagpt-6.2-astragpt-6.2-sol")
+    assert (cursor_model["value"], cursor_model["text"]) == ("grok-4.7-xhigh", "grok-4.7-xhigh")
+    drafted = _parse_routing_detail(next(step["grab"] for step in out["steps"] if "grab" in step))
+    assert [(r["harness"], r["seat"], r["value"]) for r in drafted["rows"]] == [
+        ("claude", "share", "70%"), ("codex", "omitted", "off"), ("cursor", "share", "30%"),
+        ("gemini", "unlisted", "10%")]
+    assert [bool(r["model_select"]) for r in drafted["rows"]] == [True, True, True, False]
+    assert drafted["rows"][0]["lean_select"]["value"] == "easy"
+    shares = {
+        "claude": {"difficulty": "easy", "build": 70, "review": 50},
+        "codex": {"difficulty": "any", "review": 50},
+        "cursor": {"difficulty": "any", "build": 30},
+        "gemini": {"difficulty": "easy", "review": 0},
+    }
+    build = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"}, *BUILD_POOL[1:]]
+    pools = {**BUILD_SAVED["pools"], "build": build}
+    assert live_editor._posts(out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "save", "expect": 1,
+                 "value": shares, "pools": pools, "name": BUILD_SAVED["name"]},
+    }]
+    assert _apply(db, yml, live_editor._posts(out)[0]["body"]).result == "applied"
+    updated = live_editor._snapshot(db, log, yml)
+    editor = updated["routing_editor"]
+    assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, BUILD_SAVED["name"])
+    for slot in ("build", "build:feature", "build:bug", "build:refactor", "build:perf"):
+        assert _pool_of(updated, slot) == build, slot
+    seats = {row["harness"]: row["build"] for row in editor["rows"]}
+    assert (seats["codex"]["listed"], seats["codex"]["on"]) == (True, False)
+    assert not seats["gemini"]["listed"] and seats["gemini"]["flag"] is None
+    reloaded = _drive_mix(tmp_path / "reload", updated, [
+        _ordered_role("build"), ["read", model], ["read", effort], ["grab", "routing"],
+    ])
+    assert [(r["value"], r["disabled"]) for r in live_editor._reads(reloaded)] == [
+        ("claude-sonnet-5-5", False), ("low", False)]
+    signed_in = _parse_routing_detail(next(step["grab"] for step in reloaded["steps"] if "grab" in step))
+    assert [(r["harness"], r["seat"], r["value"]) for r in signed_in["rows"]] == [
+        ("claude", "share", "70%"), ("codex", "omitted", "off"), ("cursor", "share", "30%")]
+    ssr = accounts.routing_panel(accounts.routing_model(updated), "build")
+    claude_ssr = re.search(r'mc-a-rt-seat-share" data-harness="claude">(.*?)</div>', ssr, re.S)
+    assert claude_ssr and ">claude-sonnet-5-5<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
+
+
+@needs_node
+def test_build_pool_only_save_sends_saved_shares_without_the_unlisted_row(tmp_path):
+    db, log, yml, snapshot = _build_fixture(tmp_path / "pool-only")
+    effort = _ordered_ctl("build", "codex", **{"data-field": "effort"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), live_editor._set(effort, value="max"), SAVE_MIX, SETTLE,
+    ])
+    shares = {
+        "claude": {"difficulty": "hard", "build": 75, "review": 50},
+        "codex": {"difficulty": "any", "review": 50},
+        "cursor": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "review": 0},
+    }
+    build = [BUILD_POOL[0], {**BUILD_POOL[1], "effort": "max"}, BUILD_POOL[2]]
+    (post,) = live_editor._posts(out)
+    assert post["body"] == {"target": "routing", "op": "save", "expect": 1, "value": shares,
+                            "pools": {**BUILD_SAVED["pools"], "build": build}, "name": BUILD_SAVED["name"]}
+    refused = _apply(db, yml, {**post["body"], "value": None}, "req-null")
+    assert (refused.result, refused.error) == ("refused", "unknown-harness")
+    assert _apply(db, yml, post["body"]).result == "applied"
+    assert _pool_of(live_editor._snapshot(db, log, yml), "build:perf") == build
+
+
+def _review_inherits(roles):
+    roles["review"] = "inherit"
+
+
+@needs_node
+@pytest.mark.parametrize("edit", ["pool", "shares"])
+def test_build_save_skips_the_total_of_a_role_with_no_seats(tmp_path, edit):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = _after_yml(tmp_path, _review_inherits)
+    shares = {h: {k: v for k, v in s.items() if k != "review"} for h, s in live_editor.OVERRIDE.items()}
+    assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    assert not any(row["review"]["listed"] for row in snapshot["routing_editor"]["rows"])
+    change = (live_editor._set(_ordered_ctl("build", "codex", **{"data-field": "effort"}), value="max")
+              if edit == "pool" else ["click", MORE_CODEX])
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("build"), change, ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+    ])
+    (save,) = live_editor._reads(out)
+    assert save["disabled"] is False
+    (post,) = live_editor._posts(out)
+    assert all("review" not in seat for seat in post["body"]["value"].values())
+    assert _apply(db, yml, post["body"]).result == "applied"
 
 
 def _swap_first_two(role):
@@ -3143,11 +3318,15 @@ def test_ordered_roles_incomplete_snapshot_stays_read_only(tmp_path, base, probl
 
 
 @needs_node
+@pytest.mark.parametrize(("role", "balanced"), [
+    ("review", [("claude", 65), ("codex", 35)]),
+    ("build", [("gemini", 40), ("claude", 55), ("codex", 5)]),
+])
 @pytest.mark.parametrize("problem", ["no-catalog", "legacy", "partial", "redacted", "null-effort"])
-def test_review_without_a_complete_catalog_keeps_spans_and_share_only_save(tmp_path, base, problem):
+def test_review_without_a_complete_catalog_keeps_spans_and_share_only_save(tmp_path, base, problem, role, balanced):
     snapshot = _ordered_catalog_snapshot(base, version=7)
     editor = snapshot["routing_editor"]
-    review = next(r for r in snapshot["routing"]["roles"] if r["role"] == "review")
+    entry = next(r for r in snapshot["routing"]["roles"] if r["role"] == role)
     if problem == "no-catalog":
         del editor["catalog"]
     elif problem == "legacy":
@@ -3156,21 +3335,21 @@ def test_review_without_a_complete_catalog_keeps_spans_and_share_only_save(tmp_p
     elif problem == "partial":
         del editor["catalog"]["codex"]
     elif problem == "redacted":
-        review["candidates"][0]["model"] = "[redacted]"
+        entry["candidates"][0]["model"] = "[redacted]"
     else:
-        review["candidates"][1]["effort"] = None
+        entry["candidates"][1]["effort"] = None
     out = _drive_mix(tmp_path, snapshot, [
-        _ordered_role("review"), ["grab", "routing"],
-        ["click", {"attr": {"aria-label": "5 more in 100 for codex review"}}], ["grab", "routing"],
+        _ordered_role(role), ["grab", "routing"],
+        ["click", {"attr": {"aria-label": f"5 more in 100 for codex {role}"}}], ["grab", "routing"],
         SAVE_MIX, SETTLE,
     ])
     before, after = [step["grab"] for step in out["steps"] if "grab" in step]
     for html in (before, after):
         assert 'data-field="model"' not in html and 'data-field="effort"' not in html
-    _assert_balanced_draft(after, "review", [("claude", 65), ("codex", 35)])
+    _assert_balanced_draft(after, role, balanced)
     (post,) = live_editor._posts(out)
     assert "pools" not in post["body"]
-    assert (post["body"]["expect"], post["body"]["value"]["codex"]["review"]) == (7, 35)
+    assert (post["body"]["expect"], post["body"]["value"]["codex"][role]) == (7, dict(balanced)["codex"])
 
 
 @needs_node

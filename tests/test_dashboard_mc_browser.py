@@ -2181,7 +2181,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
 
         chrome.run(
             "(() => {"
-            " const sel = document.querySelector('#routing select[data-harness=\"claude\"]');"
+            " const sel = document.querySelector('#routing select[data-field=\"lean\"][data-harness=\"claude\"]');"
             " sel.value = 'easy';"
             " sel.dispatchEvent(new Event('change', {bubbles: true}));"
             " return true;"
@@ -2194,11 +2194,38 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=\"discard\"]').click(); true")
         chrome.wait_for(
             "document.querySelector('#routing .mc-a-rt-actions button[data-op=\"save\"]').disabled && "
-            "document.querySelector('#routing select[data-harness=\"claude\"]').value === 'hard'",
+            "document.querySelector('#routing select[data-field=\"lean\"][data-harness=\"claude\"]').value === 'hard'",
             "discard restored saved mix",
         )
+        build_model = '#routing select[data-role=build][data-harness=claude][data-field=model]'
+        build_effort = '#routing select[data-role=build][data-harness=claude][data-field=effort]'
+        build_pool = [
+            {"harness": "gemini", "model": "gem-alpha", "effort": "medium"},
+            {"harness": "claude", "model": "cla-rev", "effort": "max"},
+            {"harness": "codex", "model": "cdx-bug", "effort": "low"},
+            {"harness": "cursor", "model": "cur-perf", "effort": "low"},
+        ]
+
+        def edit_build() -> None:
+            for selector, value in ((build_model, "cla-rev"), (build_effort, "max")):
+                chrome.run(
+                    f"(() => {{ const sel = document.querySelector('{selector}');"
+                    f" sel.value = '{value}'; sel.dispatchEvent(new Event('change', {{bubbles: true}}));"
+                    " return true; })()"
+                )
+            assert chrome.run(f"document.querySelector('{build_model}').value") == "cla-rev"
+            assert chrome.run(f"document.querySelector('{build_effort}').value") == "max"
+            assert chrome.run("!!document.querySelector('#routing select[data-field=lean][data-harness=claude]')")
+            assert chrome.run(f"!document.querySelector('{save}').disabled")
+
+        edit_build()
+        chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=discard]').click(); true")
+        assert chrome.run(f"document.querySelector('{build_model}').value") == "cla-alpha"
+        assert chrome.run(f"document.querySelector('{build_effort}').value") == "low"
+        assert chrome.run(f"document.querySelector('{save}').disabled")
 
         chrome.run("document.querySelector('#routing button[data-harness=\"codex\"][data-step=\"5\"]').click(); true")
+        edit_build()
         edit_review()
         _select_role(chrome, "plan")
         edit_plan()
@@ -2279,7 +2306,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert posted == [
         {"target": "routing", "op": "save", "expect": 7, "name": "browser-mix",
-         "pools": {"plan": plan_pool, "qa": qa_pool, "review": review_pool},
+         "pools": {"build": build_pool, "plan": plan_pool, "qa": qa_pool, "review": review_pool},
          "value": {
              "claude": {"difficulty": "hard", "build": 55, "review": 70},
              "gemini": {"difficulty": "easy", "build": 40},
