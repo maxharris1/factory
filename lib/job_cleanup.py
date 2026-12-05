@@ -347,8 +347,10 @@ def _open_home(path: Path, euid: int, fds: ExitStack) -> int | str | None:
 def _replay_outcome(home: Path, euid: int, cutoff: float) -> int | str:
     with ExitStack() as fds:
         fd = _open_home(home, euid, fds)
-        if fd is None or isinstance(fd, str):
-            return fd or 0
+        if fd is None:
+            return 0
+        if isinstance(fd, str):
+            return fd
         present, old = 0, []
         for name in GENERATIONS:
             try:
