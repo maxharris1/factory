@@ -922,6 +922,7 @@ def test_eval_report_imports_and_does_not_touch_network(
         "lib.pricing",
         "lib.rule_engine",
         "lib.schema",
+        "lib.telemetry",
     }
 
     def boom(*_args: object, **_kwargs: object) -> None:

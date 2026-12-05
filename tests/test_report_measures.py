@@ -391,6 +391,21 @@ def test_flow_zero_elapsed_telemetry_is_measured(db: sqlite3.Connection) -> None
     }
 
 
+@pytest.mark.parametrize(("legacy", "share"), [(False, 1.4), (True, 0.2)], ids=["parent", "legacy"])
+def test_flow_working_time_counts_attempts_under_their_owner(
+    db: sqlite3.Connection, legacy: bool, share: float,
+) -> None:
+    _moves(db, "1", ("building", NOW - DAY), ("merged", NOW - DAY + 1000))
+    _job_telemetry(db, "owner", "1", 200.0)
+    for attempt in ("attempt-1", "attempt-2"):
+        _job_telemetry(db, attempt, "1", 600.0)
+        db.execute("DELETE FROM jobs WHERE id = ?", (attempt,))
+    db.execute("UPDATE job_telemetry SET parent_job_id = 'owner' WHERE job_id != 'owner'")
+    if legacy:
+        db.execute("ALTER TABLE job_telemetry DROP COLUMN parent_job_id")
+    assert _flow(db)["last_7_days"]["working_share_p50"] == share
+
+
 def test_flow_tolerates_job_telemetry_missing_elapsed_seconds(db: sqlite3.Connection) -> None:
     db.execute("DROP TABLE IF EXISTS job_telemetry")
     db.execute("CREATE TABLE job_telemetry (job_id TEXT, updated_at REAL)")

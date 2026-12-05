@@ -177,6 +177,7 @@ from lib.orch_yml import load_orch_yml
 from lib.pricing import resolve_cost
 from lib.rule_engine import GRANT_RULES, RULE_NAMES
 from lib.schema import AUT0_REPO, EFFORTS, MODEL_TOKEN, routed_effort_applies, routed_slot
+from lib.telemetry import owner_job
 
 EventKind = Literal["enter", "comment", "wake", "end"]
 RiskName = Literal["low", "high"]
@@ -1513,12 +1514,13 @@ def _metric_values(
     values.extend(_tool_metrics(connection, tables, window))
     values.append(("preflight-failures", _preflight_failures(connection, tables, window)))
     lost_clause, lost_bounds = window.sql("j.created_at")
+    lost_owner = owner_job(_columns(connection, "job_telemetry"), "t")
     lost = _scalar(
         connection,
         tables,
         ("jobs", "job_telemetry"),
         "SELECT COALESCE(SUM(t.elapsed_seconds), 0) FROM job_telemetry t "
-        f"JOIN jobs j ON j.id = t.job_id WHERE j.state IN ('failed', 'cancelled') AND {lost_clause}",
+        f"JOIN jobs j ON j.id = {lost_owner} WHERE j.state IN ('failed', 'cancelled') AND {lost_clause}",
         lost_bounds,
     )
     values.append(("slot-hours-lost", lost if isinstance(lost, Unrecorded) else lost / 3600))
@@ -2502,7 +2504,7 @@ def _spend_split(
     readings = connection.execute(
         f"SELECT j.state, t.harness, t.cost_usd, {flag}, {unknown}, "
         "t.tokens_in, t.tokens_cached, t.tokens_out "
-        "FROM job_telemetry t JOIN jobs j ON j.id = t.job_id "
+        f"FROM job_telemetry t JOIN jobs j ON j.id = {owner_job(columns, 't')} "
         f"WHERE {clause}",
         bounds,
     )
