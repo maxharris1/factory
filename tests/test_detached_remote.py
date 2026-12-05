@@ -7,12 +7,15 @@ follower's timing (backoff, grace) runs on an injected clock.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import dataclasses
 import io
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -38,6 +41,7 @@ from tests.test_remote_darwin import Mac
 from tests.test_remote_start import Ssh, gone, kill_quietly, past_uncontained, use_fake_ssh, wait_file, wait_gone
 
 ALIAS = "fakepc-codex-bot"
+ACL_TYPE_DEFAULT = 0x4000
 
 # A harness: counts its start, saves its pid and its stdin, prints `lines`
 # lines `pause` seconds apart, then its handoff.
@@ -802,6 +806,41 @@ def test_a_steer_lands_in_a_live_starts_dir_and_touches_nothing_else(box: Box, t
     assert sorted(path.name for path in box.run_dir().iterdir() if path.name != "steer") == before
     release.touch()
     assert box.wait_exit() == "0"
+
+
+def set_default_acl(directory: Path, text: str) -> None:
+    library = ctypes.util.find_library("acl")
+    if library is None:
+        pytest.skip("libacl is not installed")
+    libacl = ctypes.CDLL(library, use_errno=True)
+    libacl.acl_from_text.restype = ctypes.c_void_p
+    libacl.acl_from_text.argtypes = [ctypes.c_char_p]
+    libacl.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_void_p]
+    libacl.acl_free.argtypes = [ctypes.c_void_p]
+    acl = libacl.acl_from_text(text.encode())
+    assert acl, text
+    try:
+        if libacl.acl_set_file(str(directory).encode(), ACL_TYPE_DEFAULT, acl) != 0:
+            pytest.skip(f"default ACLs are not supported here: {os.strerror(ctypes.get_errno())}")
+    finally:
+        libacl.acl_free(acl)
+
+
+@pytest.mark.parametrize("acl", ["u::rwx,g::---,o::---", "u::rwx,g::rwx,o::rwx"])
+@pytest.mark.parametrize("pre_made", [False, True])
+def test_a_steer_lands_with_exact_modes_under_a_default_acl(box: Box, acl: str, pre_made: bool) -> None:
+    start = box.run_dir()
+    start.mkdir(parents=True)
+    set_default_acl(start, acl)
+    if pre_made:
+        (start / "steer").mkdir()
+    request, body, name = steer_request(box)
+
+    result = box.send(remote.steer_relay_script(box.target, request.id, name), brief=body)
+
+    assert steer_word(result.stdout) == "relayed", result
+    assert stat.S_IMODE((start / "steer").stat().st_mode) == 0o700
+    assert stat.S_IMODE(the_steer_file(box, request).stat().st_mode) == 0o640
 
 
 def test_a_steer_for_a_missing_start_creates_nothing(box: Box) -> None:
