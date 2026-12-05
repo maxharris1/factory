@@ -13,6 +13,7 @@ from lib.brief.common import (
     ticket_ref,
     title_line,
 )
+from lib.factory_md import padding_text
 from lib.queue import Job
 
 # The most a plan handoff carries: GitHub caps a comment at 65,536 characters.
@@ -41,9 +42,9 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
             "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
             "`## Proposed split`. `orch job done` requires it.",
-            f"4. The size check multiplies the estimate by {facts['plan_padding_factor']:g} and rounds "
-            f"up, because estimates run low. When that padded number is over {facts['plan_max_lines']} "
-            f"lines, or the ticket has more than {facts['plan_max_criteria']} acceptance criteria, add a "
+            "4. The size check multiplies the estimate by "
+            f"{padding_text(facts['plan_padding_factor'])} and rounds up, because estimates run low. "
+            f"When that padded number is over {facts['plan_max_lines']} lines, or the ticket has more than {facts['plan_max_criteria']} acceptance criteria, add a "
             "`## Proposed split` section with one `### <title>` block per smaller ticket. Under each title put its "
             "criteria as `- ac-<n>: ...` lines, its expected lines as `Estimate: <n>`, and "
             "`Depends on: part <k>` naming the earlier parts it builds on, or `Depends on: none`. "

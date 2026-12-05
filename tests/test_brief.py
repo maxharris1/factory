@@ -225,7 +225,10 @@ def test_plan_brief_estimate_counts_all_changed_lines(plan_mode: str) -> None:
     assert "<!-- orch:v1 kind=plan from=claude-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->" in text
 
 
-@pytest.mark.parametrize(("plan", "padding"), [("", "1.6"), ("plan:\n  padding_factor: 1.25\n", "1.25")])
+@pytest.mark.parametrize(
+    ("plan", "padding"),
+    [("", "1.6"), ("plan:\n  padding_factor: 1.25\n", "1.25"), ("plan:\n  padding_factor: 1.250001\n", "1.250001")],
+)
 def test_plan_brief_names_the_configured_padding_factor(plan: str, padding: str) -> None:
     project, findings = parse_factory_context(FACTORY_MD.replace("---\n", f"---\n{plan}", 1))
     assert project is not None, findings

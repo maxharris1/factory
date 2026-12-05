@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from lib.factory_md import (
     DEFAULT_PLAN_MAX_LINES,
     DEFAULT_PLAN_PADDING_FACTOR,
     FactoryContext,
+    padded_estimate,
 )
 from lib.github_actions import TOKEN_VARIABLES
 from lib.journeys import QaPlan
@@ -210,7 +212,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "rebased": job.request.action == "review" and detail.get("source") == "rebase",
         "prior_findings": finding_items(detail) if job.request.action == "review" else (),
         "onto_from": _onto_from(detail) if job.request.action == "fix" else None,
-        "size_flag": _size_flag(detail) if job.request.action == "review" else None,
+        "size_flag": _size_flag(detail, context) if job.request.action == "review" else None,
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
@@ -268,14 +270,28 @@ def _rebase_scope(detail: dict[str, object]) -> dict | None:
     return scope
 
 
-def _size_flag(detail: dict[str, object]) -> dict[str, int] | None:
+def _size_flag(detail: dict[str, object], context: FactoryContext | None) -> dict[str, int | float] | None:
     flag = detail.get("size_flag")
     if not isinstance(flag, dict):
         return None
-    values = (flag.get("changed_lines"), flag.get("estimate"))
-    if not all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+    changed, estimate = flag.get("changed_lines"), flag.get("estimate")
+    if not all(_integer(value) for value in (changed, estimate)):
         return None
-    return {"changed_lines": values[0], "estimate": values[1]}
+    factor, max_lines = flag.get("padding_factor"), flag.get("max_lines")
+    if not (isinstance(factor, float) and math.isfinite(factor) and factor >= 1 and _integer(max_lines) and max_lines > 0):
+        factor, max_lines = (
+            (context.config.plan_padding_factor, context.config.plan_max_lines)
+            if context is not None
+            else (DEFAULT_PLAN_PADDING_FACTOR, DEFAULT_PLAN_MAX_LINES)
+        )
+    if changed <= max(max_lines, padded_estimate(estimate, factor)):
+        return None
+    return {"changed_lines": changed, "estimate": estimate, "padding_factor": factor, "max_lines": max_lines}
+
+
+def _integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
 
 
 def _update_scope(detail: dict[str, object]) -> dict | None:

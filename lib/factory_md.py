@@ -444,8 +444,12 @@ def _typed(value: object) -> object:
     return (type(value), value)
 
 
+def padding_text(factor: float) -> str:
+    return repr(float(factor))
+
+
 def padded_estimate(estimate: int, factor: float) -> int:
-    return math.ceil(estimate * Fraction(str(factor)))
+    return math.ceil(estimate * Fraction(padding_text(factor)))
 
 
 def default_finish_line(ship: str) -> str:

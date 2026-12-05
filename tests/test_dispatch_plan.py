@@ -91,8 +91,23 @@ def test_a_ready_far_over_its_estimate_carries_the_flag_into_the_review_brief(
 ) -> None:
     flow, job = planned_review(tmp_path, estimate, changed_lines, **settings)
 
-    assert size_flag(job) == {"changed_lines": changed_lines, "estimate": estimate}
+    assert size_flag(job) == {
+        "changed_lines": changed_lines,
+        "estimate": estimate,
+        "padding_factor": flow.factory.plan_padding_factor,
+        "max_lines": flow.factory.plan_max_lines,
+    }
     assert brief(flow, job).count(flag) == 1
+
+
+def test_the_review_advisory_keeps_the_padding_the_ready_was_judged_on(tmp_path: Path) -> None:
+    flow, job = planned_review(tmp_path, 80, 101, **CUSTOM)
+    flow.factory = replace(flow.factory, plan_padding_factor=1.6)
+
+    text = brief(flow, job)
+
+    assert text.count(FLAG.format(changed_lines=101, estimate=80, factor="1.25", padded=100, max_lines=100)) == 1
+    assert "x1.6" not in text
 
 
 @pytest.mark.parametrize(
@@ -108,7 +123,10 @@ def test_a_ready_within_the_line_or_of_unknown_size_has_no_flag(
     assert "Size flag:" not in brief(flow, job)
 
 
-@pytest.mark.parametrize(("changed_lines", "flag"), [(640, None), (641, {"changed_lines": 641, "estimate": 400})])
+@pytest.mark.parametrize(
+    ("changed_lines", "flag"),
+    [(640, None), (641, {"changed_lines": 641, "estimate": 400, "padding_factor": 1.6, "max_lines": 400})],
+)
 def test_a_plan_parked_for_size_and_resumed_is_judged_on_its_padded_estimate(
     tmp_path: Path, changed_lines: int, flag: dict | None
 ) -> None:

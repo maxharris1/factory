@@ -74,6 +74,7 @@ def yaml_plan(plan: str) -> dict:
 
 
 CUSTOM = yaml_plan("  padding_factor: 1.25\n  max_lines: 100\n")
+NEAR = yaml_plan("  padding_factor: 1.250001\n  max_lines: 100\n")
 
 
 def size_wakes(flow: SizeFlow) -> list[dict]:
@@ -95,6 +96,7 @@ def test_the_estimate_is_padded_exactly_and_rounded_up(estimate: int, factor: fl
         ({}, 251, "waiting-max-size", "estimate=251 x1.6=402 (line 400)"),
         (CUSTOM, 80, "queued-plan-build", ""),
         (CUSTOM, 81, "waiting-max-size", "estimate=81 x1.25=102 (line 100)"),
+        (NEAR, 80, "waiting-max-size", "estimate=80 x1.250001=101 (line 100)"),
     ],
 )
 def test_the_line_sits_between_the_padded_estimates(
