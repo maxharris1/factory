@@ -395,6 +395,7 @@ def render_comment(
     runner: str,
     attempt: int,
     lanes: Sequence[tuple[LaneRow, str]],
+    evidence: str | None = None,
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -414,6 +415,8 @@ def render_comment(
         parts.append("Findings:\n" + "\n".join(decision.findings))
     if decision.gaps:
         parts.append("Gaps:\n" + "\n".join(f"- {gap}" for gap in decision.gaps))
+    if evidence is not None:
+        parts.append(f"Evidence: {evidence}")
     if lanes:
         parts.append(
             "Lanes:\n"
@@ -905,6 +908,14 @@ class QaWorker:
             root=plan.evidence_root,
         )
 
+    def _evidence_link(self, repo: str, run_id: str) -> str | None:
+        entry = self.evidence.get(repo.lower())
+        if entry is None or entry.evidence_url is None:
+            return None
+        with self.queue.connect() as connection:
+            row = connection.execute("SELECT evidence_dir FROM qa_runs WHERE run_id = ?", (run_id,)).fetchone()
+        return None if row is None or row["evidence_dir"] is None else f"{entry.evidence_url}/qa/runs/{run_id}"
+
     def _drop(self, row: LaneRow, reason: str) -> None:
         self.runners[row.runner].stop(row.agent_id)
         if row.attempt == 2:
@@ -931,7 +942,10 @@ class QaWorker:
         for gap in () if verdict == "clean" else verdict:
             self.log(f"qa audit {detail.run_id}: {gap.detail}")
         runner = rows[0].runner if rows else detail.runner
-        body = render_comment(plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes)
+        body = render_comment(
+            plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes,
+            evidence=self._evidence_link(job.request.repo, detail.run_id),
+        )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":
             self._ledger(plan, rows)

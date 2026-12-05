@@ -205,6 +205,7 @@ QA_REPORT = {
     "result": "PASS",
     "report_url": "https://github.com/owner/repo/pull/42#issuecomment-7431000001",
     "evidence_url": "https://example.test/run/1",
+    "evidence_run": None,
 }
 QA_MODE_CASES = {"full": "review", "fix-check": "review-user-impact-round-2", "update-check": "review-update"}
 LANE_LINES = (
@@ -221,7 +222,7 @@ LANE_LINES = (
 
 def case_brief(case: str, factory_md: str, qa: dict[str, object] | None = None) -> str:
     action, recipient, attempt, head, extra = snapshots.CASES[case]
-    evidence = {**(extra.get("evidence") or {}), **({"qa": qa} if qa else {})}
+    evidence = {**(extra.get("evidence") or {}), **({"qa": {"tested_head": head, **qa}} if qa else {})}
     job = snapshots._job(action, recipient, attempt, head, {**extra, **({"evidence": evidence} if evidence else {})})
     context, findings = parse_factory_context(factory_md)
     assert context is not None, findings

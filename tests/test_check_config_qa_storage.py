@@ -246,3 +246,19 @@ def test_a_misspelled_lifecycle_days_is_refused(tmp_path: Path) -> None:
 
     assert config is None
     assert "unknown field 'projects[0].qa_storage.lifecycle_dayz'" in [finding.message for finding in findings]
+
+
+def test_evidence_url_parses_without_a_trailing_slash(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY + "      evidence_url: https://dash.example.ts.net/\n"))
+
+    assert findings == []
+    assert config.projects[0].qa_storage.evidence_url == "https://dash.example.ts.net"
+    assert load_orch_yml(write_orch(tmp_path, ENTRY))[0].projects[0].qa_storage.evidence_url is None
+
+
+@pytest.mark.parametrize("value", ["http://dash.example", "dash.example", "https://dash.example/?a=1", "7"])
+def test_a_bad_evidence_url_is_refused(tmp_path: Path, value: str) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, ENTRY + f"      evidence_url: {value}\n"))
+
+    assert config is None
+    assert "qa_storage.evidence_url must be an https URL" in [finding.message for finding in findings]

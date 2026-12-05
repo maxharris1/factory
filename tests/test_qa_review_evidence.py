@@ -7,8 +7,12 @@ from pathlib import Path
 import pytest
 
 from lib import job_detail
+from lib.brief import render_brief
+from lib.factory_md import parse_factory_context
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.regenerate_brief_snapshots import BOX_FACTORY_ROOT, with_qa
+from tests.test_qa_cloud import Lab, _ready_thread
 from tests.test_qa_scope_table import SRC, FakeDiff
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
@@ -61,6 +65,8 @@ def test_a_review_queued_after_the_lane_reports_carries_the_report(tmp_path: Pat
         "result": "PASS",
         "report_url": _report_url("q1"),
         "evidence_url": EVIDENCE,
+        "evidence_run": None,
+        "tested_head": HEAD_A,
     }
 
 
@@ -91,12 +97,12 @@ def test_a_report_at_another_head_is_not_review_evidence(tmp_path: Path) -> None
     assert [("qa" in evidence) for evidence in _review_evidence(run)] == [False, False]
 
 
-def test_a_carried_pass_resolves_to_the_source_report(tmp_path: Path) -> None:
+def test_a_carried_pass_resolves_to_the_source_report_and_its_tested_head(tmp_path: Path) -> None:
     diff = FakeDiff({(None, HEAD_A): HeadDiff("p1", SRC), (HEAD_A, HEAD_B): HeadDiff("p1", SRC)})
     run = Harness(tmp_path, replace(qa_config(paths=("src/",)), gate="block"), qa_diff=diff)
     _first_review(run)
-    run.post("q1", qa_report(HEAD_A, "PASS", body=REPORT_BODY))
-    run.finish("qa", "q1")
+    run.post("100", qa_report(HEAD_A, "PASS", body=REPORT_BODY))
+    run.finish("qa", "100")
     _revise_and_ready(run, "v1", "r2", HEAD_B, "2/3")
     run_a = run.rows("SELECT run_id FROM qa_runs WHERE head = ?", HEAD_A)[0][0]
     assert run.rows("SELECT comment_id, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
@@ -107,8 +113,80 @@ def test_a_carried_pass_resolves_to_the_source_report(tmp_path: Path) -> None:
     *earlier, last = _review_evidence(run)
     assert [("qa" in evidence) for evidence in earlier] == [False, False]
     assert last["qa"] == {
-        "report_id": "q1",
+        "report_id": "100",
         "result": "PASS",
-        "report_url": _report_url("q1"),
+        "report_url": _report_url("100"),
         "evidence_url": EVIDENCE,
+        "evidence_run": None,
+        "tested_head": HEAD_A,
     }
+    section = _qa_section(_review_brief(run))
+    assert "for this head" not in section
+    assert f"No QA lane ran at this head. Report 100 tested head `{HEAD_A}` and reported `PASS`." in section
+    assert "carried that result to this head without a new run" in section
+
+
+def _review_brief(run: Harness) -> str:
+    job = run.queue.claim("codex")
+    assert job is not None and job.request.action == "review"
+    context, findings = parse_factory_context(with_qa("report"))
+    assert context is not None, findings
+    return render_brief(job, bot="codex-bot", context=context, factory_root=BOX_FACTORY_ROOT)
+
+
+def _qa_section(text: str) -> str:
+    return text.split("## QA evidence\n", 1)[1].split("\n## ", 1)[0]
+
+
+def _lab_report(lab: Lab) -> str:
+    run_id = _ready_thread(lab)
+    lab.tick(6)
+    lab.run.post("101", lab.only_comment())
+    lab.run.poll()
+    assert lab.run.rows("SELECT state, result, comment_id FROM qa_runs") == [("reported", "PASS", "101")]
+    _revise_and_ready(lab.run, "201", "202", HEAD_A, "2/3")
+    return run_id
+
+
+def test_a_worker_report_without_an_evidence_line_links_the_runs_kept_evidence(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    run_id = _lab_report(lab)
+    assert "Evidence:" not in lab.only_comment()
+
+    qa = _review_evidence(lab.run)[-1]["qa"]
+    assert (qa["evidence_url"], qa["evidence_run"], qa["tested_head"]) == (None, run_id, HEAD_A)
+    section = _qa_section(_review_brief(lab.run))
+    assert "reported `PASS` for this head in report 101" in section
+    assert f"QA run `{run_id}` kept its screenshots and logs, on the factory dashboard at `/qa/runs/{run_id}`" in (
+        section
+    )
+    assert "names no evidence link" not in section
+
+
+def test_a_worker_with_an_evidence_url_writes_the_link_the_review_carries(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.evidence = {repo: replace(entry, evidence_url="https://dash.test") for repo, entry in lab.evidence.items()}
+    lab.worker = lab.new_worker()
+    run_id = _lab_report(lab)
+    link = f"https://dash.test/qa/runs/{run_id}"
+    assert f"\nEvidence: {link}\n" in lab.only_comment()
+
+    qa = _review_evidence(lab.run)[-1]["qa"]
+    assert (qa["evidence_url"], qa["evidence_run"]) == (link, None)
+    assert f"- Evidence: {link}\n" in _qa_section(_review_brief(lab.run))
+
+
+def test_a_review_names_no_qa_verify_skill_path_when_review_verify_is_none(tmp_path: Path) -> None:
+    run = Harness(tmp_path, replace(qa_config(gate="report"), verify="verify-cleffy"))
+    base = run.thread.base
+    run.thread.base = replace(base, factory=replace(base.factory, verify="none", skills=("verify-cleffy", "other")))
+    _first_review(run)
+    md = with_qa("report").replace("  verify: verify-cleffy\n", "  verify: none\n", 1)
+    md = md.replace("  gate: report\n", "  gate: report\n  verify: verify-cleffy\n", 1)
+    context, findings = parse_factory_context(md)
+    assert context is not None and context.config.qa.verify == "verify-cleffy", findings
+    job = run.queue.claim("codex")
+    assert job is not None
+    text = render_brief(job, bot="codex-bot", context=context, factory_root=BOX_FACTORY_ROOT)
+    assert "- repo skills: `.claude/skills/other/SKILL.md`" in text
+    assert ".claude/skills/verify-cleffy/SKILL.md" not in text

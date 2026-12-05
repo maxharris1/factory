@@ -122,7 +122,7 @@ _PROJECT_KEYS = {
 }
 _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",
-    "evidence_budget_gib", "min_free_gib", "lifecycle_days",
+    "evidence_budget_gib", "min_free_gib", "lifecycle_days", "evidence_url",
 }
 _QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", "evidence_root")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -199,6 +199,7 @@ class QaStorage:
     evidence_budget_gib: int | None = None
     min_free_gib: int | None = None
     lifecycle_days: int = 30
+    evidence_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1896,11 +1897,14 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
     days = value.get("lifecycle_days", 30)
     if type(days) is not int or days < 1:
         findings.append(Finding("error", "qa_storage.lifecycle_days must be a positive integer (days)"))
+    evidence_url = value.get("evidence_url")
+    if evidence_url is not None and not _https_url(evidence_url):
+        findings.append(Finding("error", "qa_storage.evidence_url must be an https URL"))
     if len(findings) > before or access is None or secret is None or root is None:
         return None
     return QaStorage(
         bucket, region, endpoint, access, secret, root, value.get("evidence_budget_gib"), value.get("min_free_gib"),
-        days,
+        days, evidence_url.rstrip("/") if evidence_url is not None else None,
     )
 
 

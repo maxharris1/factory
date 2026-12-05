@@ -25,7 +25,7 @@ from lib.dispatch.types import Comment, QaDiff, TrackedTicket
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, parse_comment
-from lib.qa_evidence import has_visual_evidence
+from lib.qa_evidence import evidence_status, has_visual_evidence
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
 from lib.update_check import HeadDiff
 
@@ -1091,43 +1091,40 @@ class QaCoordinator:
     def review_evidence(
         self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str
     ) -> dict[str, str | None] | None:
+        columns = "SELECT run_id, head, result, reason, comment_id, evidence_dir, bucket_deleted_at FROM qa_runs"
         row = connection.execute(
-            """
-            SELECT run_id, result, reason, comment_id FROM qa_runs
+            f"""
+            {columns}
             WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary' AND state = 'reported'
             ORDER BY rowid DESC LIMIT 1
             """,
             (ticket.repo.lower(), ticket.ticket_id, head),
         ).fetchone()
-        if row is None:
+        source, seen = row, set()
+        while source is not None and source["comment_id"] is None and source["run_id"] not in seen:
+            seen.add(source["run_id"])
+            reason = source["reason"] or ""
+            source = (
+                connection.execute(f"{columns} WHERE run_id = ?", (reason.removeprefix("carried:"),)).fetchone()
+                if reason.startswith("carried:")
+                else None
+            )
+        if source is None or source["comment_id"] is None:
             return None
-        result, report_id, reason = row["result"], row["comment_id"], row["reason"] or ""
-        seen = {row["run_id"]}
-        while report_id is None and reason.startswith("carried:"):
-            source_id = reason.removeprefix("carried:")
-            if source_id in seen:
-                break
-            seen.add(source_id)
-            source = connection.execute(
-                "SELECT result, reason, comment_id FROM qa_runs WHERE run_id = ?", (source_id,)
-            ).fetchone()
-            if source is None:
-                break
-            result = result or source["result"]
-            report_id, reason = source["comment_id"], source["reason"] or ""
-        if report_id is None:
-            return None
+        report_id = source["comment_id"]
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
-        report_url = f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}#issuecomment-{report_id}"
-        evidence_url = None
-        if report is not None:
-            report_url = report.url or report_url
-            evidence_url = _report_links(report)[1]
+        report_url = (report and report.url) or (
+            f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}#issuecomment-{report_id}"
+        )
+        evidence_url = None if report is None else _report_links(report)[1]
+        retained = evidence_status(source["evidence_dir"], source["bucket_deleted_at"]) == "present"
         return {
             "report_id": report_id,
-            "result": result,
+            "result": row["result"] or source["result"],
             "report_url": report_url,
             "evidence_url": evidence_url,
+            "evidence_run": source["run_id"] if evidence_url is None and retained else None,
+            "tested_head": source["head"],
         }
 
     def wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:
