@@ -836,9 +836,14 @@ class Node {
       toggle: (c, on) => { if (on === undefined) on = !self.className.split(' ').includes(c);
         if (on) self.classList.add(c); else self.classList.remove(c); return on; },
       contains: (c) => self.className.split(' ').includes(c)}; }
-  appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
+  appendChild(child) { if (child.parentNode) child.parentNode.removeChild(child);
+    this.children.push(child); child.parentNode = this; return child; }
   insertBefore(child, ref) { if (child.parentNode) child.parentNode.removeChild(child);
-    this.children.splice(this.children.indexOf(ref), 0, child); child.parentNode = this; return child; }
+    this.children.splice(ref ? this.children.indexOf(ref) : this.children.length, 0, child);
+    child.parentNode = this; return child; }
+  get nextSibling() { const kids = this.parentNode ? this.parentNode.children : [];
+    return kids[kids.indexOf(this) + 1] || null; }
+  contains(node) { while (node && node !== this) node = node.parentNode; return !!node; }
   removeChild(child) { this.children = this.children.filter(c => c !== child); child.parentNode = null; return child; }
   replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });
     this.children = kids; kids.forEach(c => { c.parentNode = this; }); this._text = ''; }
