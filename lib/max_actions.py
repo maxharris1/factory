@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, NOT_STARTED, TERMINAL_STATES
+from lib.handoff import STATES as WORKFLOW_STATES
 from lib.queue import SLOTS_TABLE
 
 Why = Literal[
@@ -207,7 +208,8 @@ def ticket_wait_of(
     )
     running = facts.get("running") is not None
     stopping = facts.get("stopping") is not None
-    return TicketWait(state, wait, applicable(
+    shown = state if state in WORKFLOW_STATES else "other"
+    return TicketWait(shown, wait, applicable(
         wait,
         hand_off=may_hand_off(state, stuck, paused_action, running or stopping),
         running=running,
@@ -216,6 +218,18 @@ def ticket_wait_of(
 
 
 def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+    if connection.in_transaction:
+        return _ticket_wait(connection, repo, ticket_id)
+    connection.execute("BEGIN")
+    try:
+        return _ticket_wait(connection, repo, ticket_id)
+    finally:
+        connection.rollback()
+
+
+def _ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+    from lib.dashboard import stuck_detail
+
     if not {"tracked_tickets", "ticket_state"} <= _tables(connection):
         return None
     row = connection.execute(
@@ -233,7 +247,7 @@ def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> Ti
         return None
     state, stuck, reason, paused_action = tuple(row)
     facts = wait_facts(connection).get((repo.casefold(), ticket_id), {})
-    return ticket_wait_of(str(state), bool(stuck), reason, paused_action, facts)
+    return ticket_wait_of(str(state), bool(stuck), stuck_detail(reason), paused_action, facts)
 
 
 def _tables(connection: sqlite3.Connection) -> set[str]:

@@ -771,6 +771,10 @@ def _clean(value: object, limit: int = LINE_LIMIT) -> str:
     return text
 
 
+def stuck_detail(reason: object) -> str | None:
+    return None if reason is None else _clean(reason, 200)
+
+
 def _enum(value: object, allowed: Iterable[str]) -> str:
     return str(value) if str(value) in tuple(allowed) else "other"
 
@@ -2533,7 +2537,6 @@ def _read_db(
             """
         ):
             ref = _ticket_ref(sources, row["repo"], row["ticket_id"])
-            state = _enum(row["workflow_state"], WORKFLOW_STATES)
             paused_action = (
                 _enum(row["paused_action"], ACTIONS)
                 if row["paused_action"] is not None
@@ -2556,12 +2559,11 @@ def _read_db(
                 waiting_on[key] = waiting["waiting_on"]
             ci_wait = ci_waits.get(key)
             no_ci = no_ci_bases.get(key)
-            reason = (
-                _clean(row["stuck_reason"], 200) if row["stuck_reason"] is not None else None
-            )
+            reason = stuck_detail(row["stuck_reason"])
             derived = max_actions.ticket_wait_of(
                 str(row["workflow_state"]), stuck, reason, row["paused_action"], facts
             )
+            state = derived.state
             wait = derived.wait
             acting = {
                 "job_stopping": facts.get("stopping") is not None,

@@ -948,3 +948,66 @@ def test_ticket_wait_reads_one_tracked_ticket(tmp_path: Path) -> None:
 
         connection.execute("DROP TABLE ticket_state")
         assert ticket_wait(connection, "owner/repo", "5") is None
+
+
+def test_ticket_wait_details_a_long_stuck_reason_as_the_snapshot_does(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    log = tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "95", state="stuck", stuck=1, stuck_reason="why\x07 " * 100)
+        add_ticket(connection, "owner/repo", "96", state="no-such-state")
+        connection.commit()
+
+    rows = {row["ticket_id"]: row for row in collect_snapshot(db, log, now=NOW)["tickets"]}
+    with queue.connect() as connection:
+        derived = {ticket_id: ticket_wait(connection, "owner/repo", ticket_id) for ticket_id in rows}
+
+    assert len(rows["95"]["wait"]["detail"]) == 200
+    for ticket_id, row in rows.items():
+        tw = derived[ticket_id]
+        assert tw is not None
+        assert (tw.state, tw.wait.as_dict() if tw.wait else None, tw.actions) == (
+            row["state"], row["wait"], row["actions"],
+        ), ticket_id
+
+
+def test_ticket_wait_reads_one_snapshot_across_a_concurrent_commit(tmp_path: Path) -> None:
+    from lib.dispatch.questions import _PAUSE_CLEARS
+    from lib.dispatch.transitions import write_workflow_state
+
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "3", state="waiting-max", paused_action="build")
+        connection.execute(
+            "UPDATE ticket_state SET paused_question_id = '9006' WHERE ticket_id = '3'"
+        )
+        connection.commit()
+        before = ticket_wait(connection, "owner/repo", "3")
+    assert before is not None and before.wait == Wait("question", "9006")
+
+    with queue.connect() as reader, queue.connect() as writer:
+        seen = []
+
+        def commit_between_reads(statement: str) -> None:
+            if "FROM sqlite_master" not in statement:
+                return
+            seen.append(statement)
+            if len(seen) == 2:
+                write_workflow_state(
+                    writer, "owner/repo", "3", "building",
+                    source="t5-answers", at=NOW, also=_PAUSE_CLEARS,
+                )
+                writer.commit()
+
+        reader.set_trace_callback(commit_between_reads)
+        found = ticket_wait(reader, "owner/repo", "3")
+        reader.set_trace_callback(None)
+        after = ticket_wait(reader, "owner/repo", "3")
+        assert not reader.in_transaction
+
+    assert len(seen) >= 2
+    assert found == before
+    assert after is not None and (after.state, after.wait, after.actions) == ("building", None, [])
