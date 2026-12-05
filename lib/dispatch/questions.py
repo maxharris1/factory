@@ -52,7 +52,7 @@ _REFUSED_VERDICT_OUTCOMES = (
 )
 _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
-_DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
+_DEFAULT = re.compile(r"^(\s*)(?:(?:[-*]|[0-9]+[.)])\s+)?Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
 
 _PAUSE_CLEARS = {
@@ -73,6 +73,7 @@ class _Offer:
     depth: int
     options: tuple[str, ...]
     tag: str | None = None
+    default: str | None = None
 
 
 def decisions_of(question: Comment | None, answer: Comment) -> list[Decision]:
@@ -111,7 +112,8 @@ def _offers(asked: str) -> list[_Offer]:
         text = classified.group(2) if classified else item.group(2) if item else line.strip()
         depth = len(item.group(1)) if item else -1
         tag = classified.group(1) if classified else None
-        offers.append(_Offer(text, classified is not None, depth, _options_after(lines[index + 1 :], depth), tag))
+        options, default = _options_after(lines[index + 1 :], depth)
+        offers.append(_Offer(text, classified is not None, depth, options, tag, default))
     return offers
 
 
@@ -136,22 +138,23 @@ def extract_open_questions(raw_body: str, *, limit: int = 8) -> list[dict[str, o
             chosen = top_bullets[:limit]
         elif prose:
             opts = tuple(offer.text for offer in top_bullets)
-            chosen = [_Offer(prose[0].text, False, -1, prose[0].options or opts)]
+            chosen = [_Offer(prose[0].text, False, -1, prose[0].options or opts, default=prose[0].default)]
         else:
             chosen = [offer for offer in offers if offer.tag is None][:limit]
     return [
-        {"text": offer.text, "options": list(offer.options)}
+        {"text": offer.text, "options": list(offer.options), "default": offer.default}
         for offer in chosen
         if offer.text.strip()
     ]
 
 
-def _options_after(lines: list[str], depth: int) -> tuple[str, ...]:
+def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
     options: list[str] = []
+    first_default: str | None = None
     for line in lines:
         item = _LIST_ITEM.match(line)
         default = _DEFAULT.match(line)
-        found = item or default
+        found = default or item
         if found is None:
             if line.strip():
                 break
@@ -159,7 +162,9 @@ def _options_after(lines: list[str], depth: int) -> tuple[str, ...]:
         if len(found.group(1)) <= depth or (item and _CLASSIFIED.fullmatch(item.group(2))):
             break
         options.append(found.group(2))
-    return tuple(options)
+        if default and first_default is None:
+            first_default = default.group(2)
+    return tuple(options), first_default
 
 
 def _options_for(offers: list[_Offer], question: str) -> tuple[str, ...]:

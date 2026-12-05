@@ -220,7 +220,7 @@ carried under INBOX, so the final scrub covers them, kept out of
 status.json and the pages, and written in tickets.json's format:
 
     {schema: 1, generated_at_epoch, tickets: {<tickets.json key>: packet}}
-    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history}
+    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history, substance}
     history:  {state, round, round_cap, hops, retries, ci, qa, spend, blocks, latest_job}
 
 `round_cap` is the cap of the newest job whose detail.round is `<n>/<cap>`.
@@ -232,6 +232,18 @@ present. `spend` is {jobs, tokens_in, tokens_out, cost_usd}. `blocks` lists
 the feeder items whose `blocked_by` names the ticket. `latest_job` is the
 newest job {job_id (8 characters), has_stream}. Each of round_cap, ci, qa
 and latest_job is null when its table or row is missing.
+
+`substance` is what the wait is about, one SUBSTANCE builder per why:
+
+    plan-size:        {estimate, padded, cap_lines, criteria, cap_criteria, parts: [{title, estimate}]}
+    question:         {questions: [{text, options, default}], asked_on: "github" | "linear"}
+    stuck:            {stuck_reason, stuck_since, failing_step: {action, recipient} | null}
+    waiting-external: {linear_state, external_at}
+
+Every other why has {}. padded, cap_lines, criteria and cap_criteria come
+from the over-size line of the clarify job that parked the plan, all null
+without it. asked_on is "linear" for a Linear ticket with no PR yet.
+failing_step is the stuck wake job's, else the paused action's.
 """
 
 from __future__ import annotations
@@ -301,6 +313,8 @@ from lib.feeder import (
     last_feeder_poll,
 )
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.handoff import plan_estimate
+from lib.followups import split_parts
 from lib import heal
 from lib.job_state import (
     DEAD,
@@ -400,8 +414,12 @@ CAPS = {
     "block": 160,
     "job_id": 8,
     "evidence": 16,
+    "part_title": 120,
+    "question": 240,
+    "option": 160,
+    "stuck_reason": 200,
 }
-LIST_CAPS = {"blocks": 20}
+LIST_CAPS = {"blocks": 20, "parts": 10, "questions": 8, "options": 8}
 NO_SPEND = {"jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None}
 QA_RUNS_PATH = "/qa/runs/"
 DEVICE_NAME_LIMIT = 64
@@ -1222,7 +1240,7 @@ def collect_snapshot(
         },
         "measures": measures,
         RECORDS: records,
-        INBOX: inbox_packets(db["tickets"], db["inbox_history"]),
+        INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"]),
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
     snapshot = cast(dict, _scrub(snapshot))
@@ -1857,7 +1875,7 @@ def wait_key(state: str | None, wait: dict) -> str:
     return "|".join(part or "" for part in (state, wait["why"], wait.get("comment_id"), wait.get("detail")))
 
 
-def inbox_packets(tickets: list[dict], histories: dict[str, dict]) -> dict[str, dict]:
+def inbox_packets(tickets: list[dict], histories: dict[str, dict], substances: dict[str, dict]) -> dict[str, dict]:
     return {
         row["record"]: {
             "wait_key": _capped("wait_key", wait_key(row["state"], row["wait"])),
@@ -1865,6 +1883,7 @@ def inbox_packets(tickets: list[dict], histories: dict[str, dict]) -> dict[str, 
             "tracker": row["tracker"],
             "why": row["wait"]["why"],
             "history": histories[row["record"]],
+            "substance": substances[row["record"]],
         }
         for row in tickets
         if row["wait"]
@@ -1873,6 +1892,94 @@ def inbox_packets(tickets: list[dict], histories: dict[str, dict]) -> dict[str, 
 
 def _capped(field: str, value: object) -> str:
     return _clean(value, CAPS[field])
+
+
+def _capped_or_none(field: str, value: object) -> str | None:
+    return None if value is None else _capped(field, value)
+
+
+class InboxFacts(NamedTuple):
+    ticket: dict
+    stuck_at: float | None
+    stored: dict
+
+
+_OVER_SIZE = re.compile(r"plan-over-size: estimate=\d+ x[\d.]+=(\d+) \(line (\d+)\), criteria=(\d+) \(line (\d+)\)")
+
+
+def _over_size(detail: object) -> dict:
+    found = _OVER_SIZE.match(detail) if isinstance(detail, str) else None
+    values = (int(value) for value in found.groups()) if found else (None,) * 4
+    return dict(zip(("padded", "cap_lines", "criteria", "cap_criteria"), values))
+
+
+def _plan_size_substance(facts: InboxFacts) -> dict:
+    plan = facts.stored.get("paused_plan_text") or ""
+    return {
+        "estimate": plan_estimate(plan),
+        **_over_size(facts.stored.get("over_size")),
+        "parts": [
+            {"title": _capped("part_title", part.title), "estimate": part.estimate}
+            for part in split_parts(plan)[: LIST_CAPS["parts"]]
+        ],
+    }
+
+
+def _question_substance(facts: InboxFacts) -> dict:
+    asked = extract_open_questions(facts.stored.get("paused_question_text") or "", limit=LIST_CAPS["questions"])
+    pre_pr_linear = facts.ticket["tracker"] == "linear" and not facts.ticket.get("pr")
+    return {
+        "questions": [
+            {
+                "text": _capped("question", entry["text"]),
+                "options": [_capped("option", option) for option in entry["options"][: LIST_CAPS["options"]]],
+                "default": _capped_or_none("option", entry["default"]),
+            }
+            for entry in asked
+        ],
+        "asked_on": "linear" if pre_pr_linear else "github",
+    }
+
+
+def _failing_step(facts: InboxFacts) -> dict | None:
+    stored = facts.stored
+    action, recipient = (
+        (stored["wake_action"], stored["wake_recipient"])
+        if stored.get("wake_action") is not None
+        else (facts.ticket["paused_action"], stored.get("paused_recipient"))
+    )
+    if action is None:
+        return None
+    return {"action": _enum(action, ACTIONS), "recipient": None if recipient is None else _enum(recipient, RECIPIENTS)}
+
+
+def _stuck_substance(facts: InboxFacts) -> dict:
+    return {
+        "stuck_reason": _capped_or_none("stuck_reason", facts.stored.get("stuck_reason")),
+        "stuck_since": facts.stuck_at,
+        "failing_step": _failing_step(facts),
+    }
+
+
+def _waiting_external_substance(facts: InboxFacts) -> dict:
+    return {"linear_state": facts.ticket.get("linear_state"), "external_at": facts.ticket.get("external_at")}
+
+
+def _no_substance(facts: InboxFacts) -> dict:
+    return {}
+
+
+SUBSTANCE: dict[max_actions.Why, Callable[[InboxFacts], dict]] = {
+    **dict.fromkeys(max_actions.WHYS, _no_substance),
+    "plan-size": _plan_size_substance,
+    "question": _question_substance,
+    "stuck": _stuck_substance,
+    "waiting-external": _waiting_external_substance,
+}
+_PAUSED_FACTS = (
+    "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient",
+    "wake_action", "wake_recipient", "over_size",
+)
 
 
 def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], dict]:
@@ -1915,6 +2022,42 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
                 "status": _enum(row["status"], CI_JOB_STATUSES),
                 "conclusion": _enum(row["conclusion"], CI_CONCLUSIONS) if row["conclusion"] is not None else None,
             }
+    if "ticket_state" in tables:
+        state_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
+
+        def column(name: str) -> str:
+            return f"state.{name}" if name in state_columns else "NULL"
+
+        jobs = "jobs" in tables
+        clarify = f"""
+            WITH clarify AS (
+                SELECT lower(repo) AS repo, ticket_id, source_comment_id,
+                       CASE WHEN json_valid(detail) THEN json_extract(detail, '$.detail') END AS over_size,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY lower(repo), ticket_id, source_comment_id
+                           ORDER BY {epoch.sql('created_at')} DESC, rowid DESC
+                       ) AS newest
+                FROM jobs WHERE action = 'clarify'
+            )""" if jobs else ""
+        joins = f"""
+            LEFT JOIN jobs AS wake ON wake.id = {column('stuck_wake_job_id')}
+            LEFT JOIN clarify ON clarify.repo = state.repo AND clarify.ticket_id = state.ticket_id
+              AND clarify.source_comment_id = {column('paused_question_id')} AND clarify.newest = 1
+            """ if jobs else ""
+        for row in connection.execute(
+            f"""{clarify}
+            SELECT state.repo, state.ticket_id,
+                   {column('paused_plan_text')} AS paused_plan_text,
+                   {column('paused_question_text')} AS paused_question_text,
+                   {column('stuck_reason')} AS stuck_reason, {column('paused_recipient')} AS paused_recipient,
+                   {'wake.action' if jobs else 'NULL'} AS wake_action,
+                   {'wake.recipient' if jobs else 'NULL'} AS wake_recipient,
+                   {'clarify.over_size' if jobs else 'NULL'} AS over_size
+            FROM ticket_state AS state
+            {joins}
+            """
+        ):
+            of(row).update({name: row[name] for name in _PAUSED_FACTS})
     return facts
 
 
@@ -2900,6 +3043,11 @@ def _read_db(
         for row, key in ticket_rows
         if row["wait"]
     }
+    inbox_substance = {
+        record_keys[key]: SUBSTANCE[row["wait"]["why"]](InboxFacts(row, ticket_info[key].stuck_at, facts.get(key, {})))
+        for row, key in ticket_rows
+        if row["wait"]
+    }
     attention_flags: list[dict] = []
     driver_inbox: list[dict] = []
     if "needs_attention" in tables:
@@ -3087,6 +3235,7 @@ def _read_db(
         "ci_pool": ci_pool,
         "qa": _qa(connection, tables, qa_runs),
         "inbox_history": inbox_history,
+        "inbox_substance": inbox_substance,
         "linear_budget": {
             "state": budget_state,
             "deferrals_last_hour": budget["deferrals"],
