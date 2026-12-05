@@ -295,11 +295,11 @@ from lib.dispatch.constants import (
     OK_OUTCOMES,
     OK_WITHOUT_APPROVE,
 )
+from lib.ask_questions import asked_questions
 from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, machine, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
-from lib.dispatch.questions import extract_open_questions
 from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
@@ -1824,7 +1824,7 @@ def _open_questions_for_tickets(
         raw = texts.get(key)
         if not raw:
             continue
-        parsed = extract_open_questions(raw)
+        parsed = asked_questions(raw)[:8]
         if not parsed:
             continue
         cleaned = [
@@ -1930,7 +1930,7 @@ def _plan_size_substance(facts: InboxFacts) -> dict:
 
 
 def _question_substance(facts: InboxFacts) -> dict:
-    asked = extract_open_questions(facts.stored.get("paused_question_text") or "", limit=LIST_CAPS["questions"])
+    asked = asked_questions(facts.stored.get("paused_question_text") or "")[: LIST_CAPS["questions"]]
     pre_pr_linear = facts.ticket["tracker"] == "linear" and not facts.ticket.get("pr")
     return {
         "questions": [

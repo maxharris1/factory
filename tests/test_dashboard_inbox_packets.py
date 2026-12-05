@@ -21,18 +21,21 @@ from lib.dispatch import ci_board
 from lib.dispatch.types import CIResult, RunJob, TrackedTicket
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
 from lib.github_actions import _check_row
+from lib.handoff import HandoffError, parse_comment
 from lib.dashboard import (
     CAPS,
     INBOX,
     LIST_CAPS,
     SNAPSHOT_FILES,
     SUBSTANCE,
+    _clean,
     collect_snapshot,
     snapshot_text,
     wait_key,
     write_snapshot_pages,
 )
 from tests.test_dashboard import NOW, _fail_replacing, add_job, add_ticket, seeded
+from tests import test_ask_parse as ask_parse
 from tests.test_ci_board import check
 from tests.test_dashboard_ci import add_ci
 from tests.test_dashboard_direct import direct, state
@@ -494,7 +497,7 @@ SUBSTANCES = {
     "question": (_question, {
         "questions": [
             {"text": "Which auth mode should the bridge use?",
-             "options": ["Google sign-in", "API key", "Default: API key"], "default": "API key"},
+             "options": ["Google sign-in", "API key"], "default": "API key"},
             {"text": "Ship behind a flag?", "options": [], "default": None},
         ],
         "asked_on": "github",
@@ -586,11 +589,91 @@ def test_pre_pr_linear_question_carries_parsed_questions(tmp_path: Path) -> None
     assert found["substance"] == {**SUBSTANCES["question"][1], "asked_on": "linear"}
 
 
+def _parametrized_bodies(test: object) -> list[str]:
+    bodies = []
+    for mark in getattr(test, "pytestmark", []):
+        if mark.name != "parametrize":
+            continue
+        names, rows = mark.args[0], mark.args[1]
+        names = [name.strip() for name in names.split(",")] if isinstance(names, str) else list(names)
+        if "body" not in names:
+            continue
+        at = names.index("body")
+        for row in rows:
+            values = row.values if hasattr(row, "values") else row if len(names) > 1 else (row,)
+            bodies.append(values[at])
+    return [body for body in bodies if isinstance(body, str)]
+
+
+def accepted_asks() -> list[str]:
+    found = [ask_parse.AGENT_BODY, ask_parse.WRITTEN, ask_parse.ORDINARY_QUESTION, ask_parse.STOP_BODY]
+    for test in vars(ask_parse).values():
+        if callable(test) and getattr(test, "__name__", "").startswith("test_"):
+            found += _parametrized_bodies(test)
+    asks = []
+    for body in dict.fromkeys(found):
+        posted = body if ask_parse.server.is_question_handoff(body.split("\n", 1)[0]) else ask_parse.HEADER + body
+        if ask_parse.server.parse_ask(posted).get("kind") in ("questions", "stop"):
+            asks.append(posted)
+    return asks
+
+
+def parsed_by_the_server(posted: str) -> list[dict]:
+    parsed = ask_parse.server.parse_ask(posted)
+    if parsed["kind"] == "stop":
+        asked = [(parsed["opening"], [option["name"] for option in parsed["options"]], None)]
+    else:
+        asked = [(q["text"], q["options"], q["default"]) for q in parsed["questions"]]
+    return [
+        {"text": _clean(text, CAPS["question"]),
+         "options": [_clean(option, CAPS["option"]) for option in options[: LIST_CAPS["options"]]],
+         "default": None if default is None else _clean(default, CAPS["option"])}
+        for text, options, default in asked[: LIST_CAPS["questions"]]
+    ]
+
+
+def stored_ask(posted: str) -> str:
+    try:
+        return parse_comment(posted).body.strip()
+    except HandoffError:
+        return posted
+
+
+def test_every_accepted_ask_fixture_is_collected() -> None:
+    asks = accepted_asks()
+    assert len(asks) > 60
+    assert ask_parse.ORDINARY_QUESTION in asks and ask_parse.HEADER + ask_parse.STOP_BODY in asks
+
+
+@pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "904"),
+                                                                 ("OPS-61", "linear", LINEAR_COMMENT)])
+def test_packet_and_cockpit_read_every_accepted_ask_as_the_server_parses_it(
+        tmp_path: Path, ticket_id: str, tracker: str, comment_id: str) -> None:
+    asks = accepted_asks()
+    ids = [f"{ticket_id}-{n}" for n in range(len(asks))]
+
+    def seed(connection: sqlite3.Connection) -> None:
+        for each, posted in zip(ids, asks):
+            add_ticket(connection, REPO, each, tracker=tracker, state="waiting-max", paused_action="build")
+            _ticket_state(connection, each, paused_question_id=comment_id, paused_question_text=stored_ask(posted))
+
+    db, log = substance_db(tmp_path, seed)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    inbox = json.loads(snapshot_text(snapshot, "inbox.json"))["tickets"]
+    rows = {row["record"]: row for row in json.loads(snapshot_text(snapshot, "status.json"))["tickets"]}
+    for each, posted in zip(ids, asks):
+        key = f"{REPO}#{each}"
+        expected = parsed_by_the_server(posted)
+        assert inbox[key]["substance"] == {"questions": expected, "asked_on": tracker}, posted
+        shown = [{"text": entry["text"], "options": entry["options"]} for entry in expected]
+        assert rows[key].get("questions", []) == shown, posted
+
+
 HEADER = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
 ASK_FORMATS = {
     "prose-owns-its-bullets": (
-        "Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support",
-        [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support", "Contact support"],
+        f"{HEADER}Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support",
+        [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support"],
           "default": "Contact support"}],
     ),
     "two-prose-questions": (
@@ -599,14 +682,29 @@ ASK_FORMATS = {
          {"text": "Which export format?", "options": ["CSV", "JSON"], "default": None}],
     ),
     "classified-default-able": (
-        f"{HEADER}- [default-able] Retry backoff seconds?\n - Default: 5s\n",
-        [{"text": "Retry backoff seconds?", "options": ["Default: 5s"], "default": "5s"}],
+        f"{HEADER}- [default-able] Retry backoff seconds?\n  - Default: 5s\n",
+        [{"text": "Retry backoff seconds?", "options": [], "default": "5s"}],
+    ),
+    "options-heading-under-a-prose-question": (
+        ask_parse.ORDINARY_QUESTION,
+        [{"text": "We still need an export format. Which option settles it?",
+          "options": ["CSV: Preserves rows.", "JSON: Preserves nesting."], "default": None}],
     ),
     "intro-over-numbered-questions": (
-        "Could you confirm these two decisions?\n1. Which region?\n - East\n - West\n - Default: East\n"
-        "2. Which export format?\n - CSV\n - JSON\n - Default: CSV",
-        [{"text": "Which region?", "options": ["East", "West", "Default: East"], "default": "East"},
-         {"text": "Which export format?", "options": ["CSV", "JSON", "Default: CSV"], "default": "CSV"}],
+        f"{HEADER}Could you confirm these two decisions?\n1. Which region?\n2. Which export format?",
+        [{"text": "Which region?", "options": [], "default": None},
+         {"text": "Which export format?", "options": [], "default": None}],
+    ),
+    "intro-over-numbered-questions-with-options": (
+        f"{HEADER}Could you confirm these two decisions?\n1. Which region?\n   - East\n   - West\n"
+        "   - Default: East\n2. Which export format?\n   - CSV\n   - JSON\n   - Default: CSV",
+        [{"text": "Which region?", "options": ["East", "West"], "default": "East"},
+         {"text": "Which export format?", "options": ["CSV", "JSON"], "default": "CSV"}],
+    ),
+    "stop-ask": (
+        ask_parse.STOP_BODY,
+        [{"text": "The reviewer blocked f-1 again in round 3. Which option settles it?",
+          "options": ["Another round", "Overrule the finding", "Split"], "default": None}],
     ),
 }
 
@@ -620,7 +718,7 @@ def test_every_accepted_ask_format_keeps_each_question_with_its_own_options_and_
 
     def seed(connection: sqlite3.Connection) -> None:
         add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
-        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=body)
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=stored_ask(body))
 
     db, log = substance_db(tmp_path, seed)
     snapshot = collect_snapshot(db, log, now=NOW)

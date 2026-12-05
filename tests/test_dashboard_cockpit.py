@@ -198,15 +198,6 @@ def test_extract_open_questions_names_the_default() -> None:
         {"text": "Should Cursor run as a build harness?", "options": ["No, review only"],
          "default": "No, review only"},
     ]
-    owned = (
-        "Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support\n\n"
-        "Which environment goes first?\n- Staging\n- Production\n"
-    )
-    assert extract_open_questions(owned) == [
-        {"text": "Which button label should we use?", "options": ["Need help?", "Contact support", "Contact support"],
-         "default": "Contact support"},
-        {"text": "Which environment goes first?", "options": ["Staging", "Production"], "default": None},
-    ]
 
 
 def test_visual_media_filters_traversals_and_returns_safe_qa_urls(tmp_path: Path) -> None:

@@ -2877,6 +2877,7 @@ SECTION_HEADING = re.compile(r"#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[^\W\d_][^:?]*:")
 SETEXT_UNDERLINE = re.compile(r"\s{0,3}(?:=+|-+)\s*")
 ASKS = re.compile(r"\?(?=[*_)\]\"'`]*(?:\s|$))")
 NO_QUESTIONS = frozenset({"none", "n/a", "no questions"})
+OPTIONS_LABEL = re.compile(r"\**options\**:\**", re.IGNORECASE)
 WRITER_TAIL = re.compile(r"|None\.|- \[(?:observable|default-able|product)\] \S.*|  Default: .*")
 BLOCKING_FINDING = re.compile(
     r"\[blocking\]\s+[*_`]*(f-[1-9][0-9]*)[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])\s*(?:[:,.\u2013\u2014-]\s*)?(.*)",
@@ -2925,13 +2926,20 @@ def choices(indent: int, following: list[str | None]) -> list[tuple[int, re.Matc
         item_match = None if default_match else LIST_ITEM.match(line)
         found = default_match or item_match
         if found is None:
-            if line.strip():
+            labelled = indent < 0 and not found_choices and OPTIONS_LABEL.fullmatch(line.strip())
+            if line.strip() and not labelled:
                 break
             continue
         if len(found.group(1)) <= indent or (item_match and TAGGED.fullmatch(item_match.group(2))):
             break
         found_choices.append((offset, found))
     return found_choices
+
+
+def introduces_questions(found: list[tuple[int, re.Match]]) -> bool:
+    items = [match for _, match in found if match.re is LIST_ITEM]
+    top = min((len(match.group(1)) for match in items), default=0)
+    return bool(items) and all(ASKS.search(match.group(2)) for match in items if len(match.group(1)) == top)
 
 
 def asked_question(item: str, indent: int, following: list[str | None]) -> AskedQuestion:
@@ -3019,7 +3027,7 @@ def section_questions(lines: list[str | None]) -> list[AskedQuestion]:
     owned: set[int] = set()
     for i in prose:
         found = choices(-1, lines[i + 1:]) if ASKS.search(lines[i]) else []
-        if found:
+        if found and not introduces_questions(found):
             owners.append(i)
             owned.update(i + 1 + offset for offset, _ in found)
     items = [(i, match) for i, line in enumerate(lines)
