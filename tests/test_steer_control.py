@@ -461,3 +461,48 @@ def test_poll_prunes_old_acked_records(spool):
     assert poll_requests(spool, JOB, now=lambda: 1000.0 + 24 * 3600 + 1) == []
     assert names(spool) == [fresh.name]
     assert not old.exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [os.fsdecode(b"report-\xff.txt"), "\U0001f600" * steer_control.MAX_TEXT_CHARS, "nul\x00 \udcff end"],
+    ids=["surrogateescape", "max-astral", "nul-and-lone-surrogate"],
+)
+def test_accepted_request_and_ack_detail_round_trip(spool, text):
+    request = new_request(JOB, "nudge", "alice", text=text)
+    enqueue_request(spool, request)
+    assert poll_requests(spool, JOB) == [request]
+    other = make(2)
+    path = enqueue_request(spool, other)
+    detail = text[: steer_control.MAX_DETAIL_CHARS]
+    assert ack_request(spool, other.id, "failed", detail, now=lambda: 5.0) is True
+    assert json.loads(path.read_text())["ack"] == {"status": "failed", "detail": detail, "acked_at": 5.0}
+    assert poll_requests(spool, JOB) == [request]
+    assert ack_request(spool, request.id, "applied", detail) is True
+    assert poll_requests(spool, JOB) == []
+    assert ack_request(spool, request.id, "applied", detail) is False
+
+
+def corrupt_ack(body):
+    yield "missing-detail", {**body, "ack": {k: v for k, v in body["ack"].items() if k != "detail"}}
+    yield "extra-ack-key", {**body, "ack": {**body["ack"], "extra": 1}}
+    yield "bad-status", {**body, "ack": {**body["ack"], "status": "done"}}
+    yield "long-detail", {**body, "ack": {**body["ack"], "detail": "d" * 501}}
+    yield "non-string-detail", {**body, "ack": {**body["ack"], "detail": 7}}
+    yield "ack-not-mapping", {**body, "ack": [body["ack"]]}
+    yield "bad-request", {**body, "job_id": ".."}
+    yield "missing-request-key", {k: v for k, v in body.items() if k != "actor"}
+
+
+def test_poll_leaves_incomplete_expired_ack_records(spool):
+    seed = enqueue_request(spool, make(1))
+    ack_request(spool, make(1).id, "applied", "done", now=lambda: 1000.0)
+    body = json.loads(seed.read_text())
+    seed.unlink()
+    planted = {}
+    for n, (label, corrupted) in enumerate(corrupt_ack(body), start=10):
+        path = spool / f"{n:020d}-{n:032d}.json"
+        path.write_text(json.dumps(corrupted))
+        planted[label] = path
+    assert poll_requests(spool, JOB, now=lambda: 1000.0 + 24 * 3600 + 1) == []
+    assert {label: path.exists() for label, path in planted.items()} == dict.fromkeys(planted, True)

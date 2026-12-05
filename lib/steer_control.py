@@ -142,7 +142,7 @@ def _write(spool: Path, name: str, body: Mapping[str, object]) -> Path:
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, MODE)
     try:
         with os.fdopen(fd, "wb") as out:
-            out.write(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+            out.write(json.dumps(body).encode("ascii"))
             out.flush()
             os.fchmod(out.fileno(), MODE)
             os.fsync(out.fileno())
@@ -178,6 +178,28 @@ def _entries(spool: Path, request_id: str | None = None) -> list[tuple[Path, obj
     return found
 
 
+ACK_VALIDATORS: Mapping[str, Callable[[object], bool]] = {
+    "status": lambda value: isinstance(value, str) and value in ACK_STATUSES,
+    "detail": lambda value: isinstance(value, str) and len(value) <= MAX_DETAIL_CHARS,
+    "acked_at": VALIDATORS["created_at"],
+}
+
+
+def _acked_at(body: object) -> float | None:
+    if not isinstance(body, dict):
+        return None
+    ack = body.get("ack")
+    if not isinstance(ack, dict) or set(ack) != set(ACK_VALIDATORS):
+        return None
+    if not all(valid(ack[name]) for name, valid in ACK_VALIDATORS.items()):
+        return None
+    try:
+        parse_request({key: value for key, value in body.items() if key != "ack"})
+    except SteerError:
+        return None
+    return ack["acked_at"]
+
+
 def _pending(body: object) -> SteerRequest | None:
     if isinstance(body, dict) and "ack" in body:
         return None
@@ -203,12 +225,10 @@ def poll_requests(spool_dir: Path, job_id: str, *, now: Callable[[], float] = ti
     cutoff = now() - ACK_RETENTION_SECONDS
     requests = []
     for path, body in _entries(spool_dir):
-        if isinstance(body, dict) and "ack" in body:
-            acked_at = body["ack"].get("acked_at") if isinstance(body["ack"], dict) else None
-            if VALIDATORS["created_at"](acked_at) and acked_at < cutoff:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-            continue
+        acked_at = _acked_at(body)
+        if acked_at is not None and acked_at < cutoff:
+            with contextlib.suppress(OSError):
+                path.unlink()
         request = _pending(body)
         if request is not None and request.job_id == job_id:
             requests.append(request)
