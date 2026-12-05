@@ -3637,6 +3637,35 @@ def test_an_over_limit_device_is_held_180s_renewed_each_poll_and_a_good_reading_
     assert read == ["box", "pc"] * 3
 
 
+def test_each_device_is_held_against_its_own_min_available_gib(tmp_path: Path) -> None:
+    base = config_of(machines_file(tmp_path))
+    box, pc = base.devices
+    config = dataclasses.replace(
+        base,
+        devices=(
+            dataclasses.replace(box, min_available_gib=4),
+            dataclasses.replace(pc, min_available_gib=16),
+            dataclasses.replace(pc, name="pc2", tailscale_name="pc2.example.ts.net"),
+        ),
+    )
+    readings = {"box": (LOW, CALM), "pc": (LOW, CALM), "pc2": (LOW, CALM)}
+    queue, _, monitor, read, _ = memory_setup(tmp_path, readings, config=config)
+    lines: list[str] = []
+
+    held = monitor.check_memory(lines.append)
+
+    assert read == ["box", "pc", "pc2"]
+    assert held == (
+        ("pc", "memory-wait: available 6.0 GiB of 32.0 GiB < 16 GiB"),
+        ("pc2", "memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB"),
+    )
+    assert set(memory_rows(queue)) == {"pc", "pc2"}
+    assert lines == [
+        "memory-wait on pc: memory-wait: available 6.0 GiB of 32.0 GiB < 16 GiB",
+        "memory-wait on pc2: memory-wait: available 6.0 GiB of 32.0 GiB < 8 GiB",
+    ]
+
+
 def test_a_memory_held_device_takes_no_placement_until_it_clears(tmp_path: Path) -> None:
     readings = {"box": (LOW, CALM), "pc": (LOW, CALM)}
     queue, pool, monitor, _, _ = memory_setup(tmp_path, readings)

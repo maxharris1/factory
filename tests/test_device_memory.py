@@ -3,7 +3,7 @@ import pytest
 from lib.device_memory import (
     MAX_PSI_SOME_AVG10,
     MEMORY_WAIT,
-    MIN_AVAILABLE_BYTES,
+    MIN_AVAILABLE_GIB,
     MemoryReading,
     darwin_reading,
     linux_reading,
@@ -38,7 +38,7 @@ STORMY = pressure("10.01")
 
 
 def test_the_limits_are_8_gib_available_and_psi_some_avg10_of_10() -> None:
-    assert MIN_AVAILABLE_BYTES == 8 * 1024**3
+    assert MIN_AVAILABLE_GIB == 8
     assert MAX_PSI_SOME_AVG10 == 10.0
 
 
@@ -55,14 +55,14 @@ def test_the_limits_are_8_gib_available_and_psi_some_avg10_of_10() -> None:
     ],
 )
 def test_each_limit_holds_only_past_its_boundary(memory: str, psi: str, held: bool) -> None:
-    assert (over_limit(linux_reading(memory, psi)) is not None) is held
+    assert (over_limit(linux_reading(memory, psi), MIN_AVAILABLE_GIB) is not None) is held
 
 
 @pytest.mark.parametrize("psi", [None, "", "some avg10=abc avg60=0.00", "full avg10=50.00\n", "garbage"])
 def test_a_missing_or_unparseable_pressure_file_never_cancels_low_memavailable(
     psi: str | None,
 ) -> None:
-    reason = over_limit(linux_reading(LOW, psi))
+    reason = over_limit(linux_reading(LOW, psi), MIN_AVAILABLE_GIB)
     assert reason is not None and "available" in reason
 
 
@@ -80,27 +80,27 @@ UNREADABLE_MEMINFO = [
 
 @pytest.mark.parametrize("memory", UNREADABLE_MEMINFO)
 def test_a_missing_or_unparseable_meminfo_passes_on_its_own(memory: str | None) -> None:
-    assert over_limit(linux_reading(memory, CALM)) is None
+    assert over_limit(linux_reading(memory, CALM), MIN_AVAILABLE_GIB) is None
 
 
 @pytest.mark.parametrize("memory", UNREADABLE_MEMINFO)
 def test_high_psi_holds_even_when_meminfo_is_unreadable(memory: str | None) -> None:
-    reason = over_limit(linux_reading(memory, STORMY))
+    reason = over_limit(linux_reading(memory, STORMY), MIN_AVAILABLE_GIB)
     assert reason is not None and "PSI" in reason
 
 
 def test_both_files_missing_passes() -> None:
-    assert over_limit(linux_reading(None, None)) is None
+    assert over_limit(linux_reading(None, None), MIN_AVAILABLE_GIB) is None
 
 
 def test_both_over_gives_the_memavailable_reason() -> None:
-    reason = over_limit(linux_reading(LOW, STORMY))
+    reason = over_limit(linux_reading(LOW, STORMY), MIN_AVAILABLE_GIB)
     assert reason is not None and "available" in reason and "PSI" not in reason
 
 
 @pytest.mark.parametrize(("memory", "psi"), [(LOW, CALM), (AMPLE, STORMY), (LOW, STORMY), (LOW, None)])
 def test_every_reason_starts_with_memory_wait(memory: str, psi: str | None) -> None:
-    reason = over_limit(linux_reading(memory, psi))
+    reason = over_limit(linux_reading(memory, psi), MIN_AVAILABLE_GIB)
     assert reason is not None and reason.startswith(MEMORY_WAIT)
     assert MEMORY_WAIT == "memory-wait"
 
@@ -135,8 +135,8 @@ def test_a_mac_reading_counts_free_inactive_and_speculative_pages_at_the_header_
 
 
 def test_a_mac_under_8_gib_available_is_held_with_its_total() -> None:
-    assert over_limit(darwin_reading(MEMSIZE_16G, VM_STAT_16K)) == "memory-wait: available 6.4 GiB of 16.0 GiB < 8 GiB"
-    assert over_limit(darwin_reading("34359738368", VM_STAT_4K)) is None
+    assert over_limit(darwin_reading(MEMSIZE_16G, VM_STAT_16K), MIN_AVAILABLE_GIB) == "memory-wait: available 6.4 GiB of 16.0 GiB < 8 GiB"
+    assert over_limit(darwin_reading("34359738368", VM_STAT_4K), MIN_AVAILABLE_GIB) is None
 
 
 UNREADABLE_VM_STAT = [
@@ -156,14 +156,14 @@ UNREADABLE_VM_STAT = [
 def test_an_unreadable_vm_stat_gives_no_available_and_fails_open(vm_stat: str | None) -> None:
     reading = darwin_reading(MEMSIZE_16G, vm_stat)
     assert reading.available is None and reading.total == 17179869184
-    assert over_limit(reading) is None
+    assert over_limit(reading, MIN_AVAILABLE_GIB) is None
 
 
 @pytest.mark.parametrize("memsize", [None, "", "16G", "-1", "²", "1" * 4301])
 def test_an_unreadable_memsize_drops_only_the_total(memsize: str | None) -> None:
     reading = darwin_reading(memsize, VM_STAT_16K)
     assert reading.total is None
-    assert over_limit(reading) == "memory-wait: available 6.4 GiB < 8 GiB"
+    assert over_limit(reading, MIN_AVAILABLE_GIB) == "memory-wait: available 6.4 GiB < 8 GiB"
 
 
 def test_a_mac_reading_names_each_failed_tool_and_never_asks_for_psi() -> None:
@@ -176,3 +176,17 @@ def test_a_linux_reading_names_each_missing_proc_file() -> None:
     assert linux_reading(AMPLE, CALM).missing == ()
     assert linux_reading(None, None).missing == ("/proc/meminfo", "/proc/pressure/memory")
     assert linux_reading(AMPLE, None).missing == ("/proc/pressure/memory",)
+
+
+BOX2 = linux_reading("MemTotal:       16357785 kB\nMemAvailable:    6081740 kB\n", CALM)
+
+
+def test_a_device_floor_below_its_free_memory_lets_box2_run_and_the_default_still_holds_it() -> None:
+    assert over_limit(BOX2, 4) is None
+    assert over_limit(BOX2, MIN_AVAILABLE_GIB) == "memory-wait: available 5.8 GiB of 15.6 GiB < 8 GiB"
+
+
+def test_the_reason_names_the_device_floor() -> None:
+    reading = linux_reading(meminfo(int(3.5 * GIB_KB)), CALM)
+    assert over_limit(reading, 4) == "memory-wait: available 3.5 GiB of 64.0 GiB < 4 GiB"
+    assert over_limit(reading, 4.5) == "memory-wait: available 3.5 GiB of 64.0 GiB < 4.5 GiB"

@@ -99,7 +99,8 @@ memory on each enabled device not draining (#1226): on the orch host
 directly, on any other device in one SSH call, all before it opens the
 database. Linux gives /proc/meminfo and /proc/pressure/memory; macOS gives
 `sysctl -n hw.memsize` and `vm_stat`, with no pressure reading (#2310). A
-device over lib/device_memory.py's limits is held `memory-wait` for
+device below its own `min_available_gib` or over lib/device_memory.py's PSI
+limit is held `memory-wait` for
 `HOLD_SECONDS` from when the reads finish, renewed each poll; any other
 reading clears the hold. A read that fails, or a missing source, fails open.
 """
@@ -382,7 +383,7 @@ class DeviceMonitor:
                 continue
             missing = " and ".join(reading.missing)
             self._memory_note(device.name, f"{missing} missing" if missing else None, log)
-            judged.append((device.name, over_limit(reading)))
+            judged.append((device.name, over_limit(reading, device.min_available_gib)))
         if not judged:
             return ()
         now = self.pool.queue.now()

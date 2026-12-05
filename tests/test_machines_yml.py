@@ -274,6 +274,26 @@ def test_test_suite_max_defaults_to_one(tmp_path: Path) -> None:
     assert pc.test_suite_max == 1
 
 
+def test_min_available_gib_defaults_to_8(tmp_path: Path) -> None:
+    config, findings = load_machines_yml(write(tmp_path, "orch_host: pc\ndevices:\n" + remote()))
+
+    assert findings == []
+    assert config is not None
+    (pc,) = config.devices
+    assert pc.min_available_gib == 8
+
+
+@pytest.mark.parametrize("value", [4, 4.5])
+def test_min_available_gib_takes_a_whole_or_fractional_gib(tmp_path: Path, value: float) -> None:
+    config, findings = load_machines_yml(
+        write(tmp_path, "orch_host: pc\ndevices:\n" + remote(min_available_gib=str(value)))
+    )
+
+    assert findings == []
+    assert config is not None
+    assert config.devices[0].min_available_gib == value
+
+
 def test_draining_device_stays_enabled_and_eligible_but_takes_no_new_jobs(
     tmp_path: Path,
 ) -> None:
@@ -340,6 +360,11 @@ def test_placeholder_device_loads_with_a_warning_and_is_never_eligible(
         ("devices:\n" + remote(test_suite_max="-1"), "devices[0].test_suite_max must be a positive"),
         ("devices:\n" + remote(test_suite_max="true"), "devices[0].test_suite_max must be a positive"),
         ("devices:\n" + remote(test_suite_max="many"), "devices[0].test_suite_max must be a positive"),
+        ("devices:\n" + remote(min_available_gib="0"), "devices[0].min_available_gib must be a positive"),
+        ("devices:\n" + remote(min_available_gib="-1"), "devices[0].min_available_gib must be a positive"),
+        ("devices:\n" + remote(min_available_gib="true"), "devices[0].min_available_gib must be a positive"),
+        ("devices:\n" + remote(min_available_gib="many"), "devices[0].min_available_gib must be a positive"),
+        ("devices:\n" + remote(min_available_gib=".inf"), "devices[0].min_available_gib must be a positive"),
         ("devices:\n" + remote(enabled="yes please"), "devices[0].enabled must be true or false"),
         ("devices:\n" + remote(drain='"yes"'), "devices[0].drain must be true or false"),
         (
