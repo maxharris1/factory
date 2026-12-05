@@ -4979,3 +4979,114 @@ def test_cursor_tool_calls_record_skill_reads_for_read_and_shell() -> None:
         "pstack/skills/unslop/SKILL.md",
     ]
 
+
+
+# --- the browser: scrubbed URLs, browser replay events and has_browser --------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://user:pw@example.com:8443/a/b?token=x#frag", "https://example.com:8443/a/b"),
+        ("http://Example.COM", "http://example.com"),
+        ("ws://127.0.0.1:9222/devtools/page/1?ws=2", "ws://127.0.0.1:9222/devtools/page/1"),
+        ("wss://[::1]:443/socket#x", "wss://[::1]:443/socket"),
+        ("https://example.com/users/" + ENV_SECRET + "/x", "https://example.com/users/[redacted-env]/x"),
+        ("https://" + ENV_SECRET + ".example.com/", "https://[redacted-env].example.com/"),
+        ("about:blank", "about:blank"),
+        ("about:blank#frag", "about:blank"),
+        ("file:///home/me/.ssh/id_rsa", "file:"),
+        ("data:text/html;base64,PHNjcmlwdD4=", "data:"),
+        ("javascript:alert(document.cookie)", "javascript:"),
+        ("chrome-extension://abc/page.html", "chrome-extension:"),
+        ("http://example.com:99999/", telemetry.HIDDEN),
+        ("http://[::1/", telemetry.HIDDEN),
+        ("example.com/path", telemetry.HIDDEN),
+    ],
+)
+def test_scrub_url_keeps_only_scheme_host_port_and_path(url: str, expected: str) -> None:
+    assert telemetry.scrub_url(Scrubber({"API_KEY": ENV_SECRET}), url) == expected
+
+
+def test_scrub_url_is_hidden_while_blind_and_clipped_to_the_task_limit() -> None:
+    assert telemetry.scrub_url(Scrubber({}, blind=True), "https://example.com/") == telemetry.HIDDEN
+    clipped = telemetry.scrub_url(Scrubber({}), "https://example.com/" + "a" * 500)
+    assert len(clipped) == telemetry.TASK_TEXT_LIMIT and clipped.startswith("https://example.com/a")
+    assert clipped.endswith("…")
+
+
+def test_a_browser_frame_is_a_scrubbed_replay_event_and_sets_has_browser(tmp_path: Path) -> None:
+    session, db, _, messages = _session(tmp_path, environ={"API_KEY": ENV_SECRET})
+    session.flush()
+    assert _row(db)["has_browser"] is None
+    session.record_browser_frame(7, f"https://u:{GH_TOKEN}@example.com/p?q={ENV_SECRET}#f", "click " + ENV_SECRET, True)
+    session.record_browser_frame("f-2", "about:blank", "load", 0)
+    session.flush()
+    assert _row(db)["has_browser"] == 1
+    session.flush()
+    assert _row(db)["has_browser"] == 1
+    session.finish(0)
+    assert _row(db)["has_browser"] == 1
+    assert messages == []
+    browser = [{key: event[key] for key in ("kind", "frame_id", "url", "action", "key_moment")}
+               for event in _replay(tmp_path) if event["kind"] == "browser"]
+    assert browser == [
+        {"kind": "browser", "frame_id": "7", "url": "https://example.com/p", "action": "click [redacted-env]",
+         "key_moment": True},
+        {"kind": "browser", "frame_id": "f-2", "url": "about:blank", "action": "load", "key_moment": False},
+    ]
+    no_secret(_replay(tmp_path))
+
+
+def test_a_browser_frame_without_replay_still_sets_has_browser(tmp_path: Path) -> None:
+    session, db, _, messages = _session(tmp_path, text=False)
+    session.record_browser_frame(1, "https://example.com/", "load", False)
+    session.finish(0)
+    assert _row(db)["has_browser"] == 1 and _row(db)["replay_dir"] is None
+    assert not (tmp_path / "state" / "stream.jsonl").exists() and messages == []
+
+
+def test_an_old_table_gains_a_nullable_has_browser_column(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute(OLD_DDL)
+        connection.execute(
+            "INSERT INTO job_telemetry VALUES ('old', 'b', 'claude', 'r', 1, 2, NULL, NULL, 1, 0, 0, '{}',"
+            " 0, 0, 0, NULL, NULL, 0, 0, 0, 1.25, NULL, NULL, '[]')"
+        )
+    session, _, _, messages = _session(tmp_path)
+    session.record_browser_frame(1, "https://example.com/", "load", True)
+    session.finish(0)
+    assert messages == []
+    with sqlite3.connect(db) as connection:
+        declarations = {row[1]: row[2:5] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+    assert declarations["has_browser"] == ("INTEGER", 0, None)
+    assert _row(db)["has_browser"] == 1 and _row(db, "old")["has_browser"] is None
+
+
+def test_read_telemetry_projects_has_browser_as_a_boolean(tmp_path: Path) -> None:
+    from lib import dashboard_telemetry
+
+    for job, frame in (("browsed", True), ("plain", False)):
+        session, db, _, _ = _session(tmp_path, job_id=job)
+        if frame:
+            session.record_browser_frame(1, "https://example.com/", "load", True)
+        session.finish(0)
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = dashboard_telemetry.read_telemetry(connection, 3000.0)["rows"]
+    projected = {job: dashboard_telemetry.summary(rows[job], 3000.0) for job in ("browsed", "plain")}
+    assert {job: item["has_browser"] for job, item in projected.items()} == {"browsed": True, "plain": False}
+    assert str(tmp_path) not in json.dumps(projected)
+
+    old = tmp_path / "old.db"
+    with sqlite3.connect(old) as connection:
+        connection.execute(OLD_DDL)
+        connection.execute(
+            "INSERT INTO job_telemetry VALUES ('oldjob', 'b', 'claude', 'r', ?, ?, NULL, NULL, 1, 0, 0, '{}',"
+            " 0, 0, 0, NULL, NULL, 0, 0, 0, 1.25, NULL, NULL, '[]')",
+            (time.time(), time.time()),
+        )
+        connection.row_factory = sqlite3.Row
+        rows = dashboard_telemetry.read_telemetry(connection, time.time())["rows"]
+        assert dashboard_telemetry.summary(rows["oldjob"], time.time())["has_browser"] is False
