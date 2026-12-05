@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import Enum
+
+from lib.steer_control import SteerRequest
 
 HARNESS = "harness"
 NOT_PRINT_MODE = "not print mode"
@@ -102,3 +105,156 @@ def resume_command(driver: str, argv: Sequence[str]) -> ResumeCommand | Unsuppor
         return ResumeCommand(spec.flag, cmd, (), "")
     index, prefix = slots[0]
     return ResumeCommand(spec.flag, cmd[:index], cmd[index + 1 :], prefix)
+
+
+NO_SESSION_ID = "no-session-id-yet"
+STEER_UNSUPPORTED = "steer-unsupported"
+STOPPING_DETAIL = "stopping"
+ALREADY = "already"
+RESUME_TEXT = "The operator resumed this job. Continue from where you stopped."
+
+
+class Phase(Enum):
+    RUNNING = "running"
+    PAUSED = "paused"
+    PAUSED_TURN = "paused_turn"
+    STOPPING = "stopping"
+
+
+@dataclass(frozen=True)
+class State:
+    phase: Phase
+    resume: ResumeCommand | Unsupported
+
+
+@dataclass(frozen=True)
+class Steer:
+    request: SteerRequest
+    session_id: str | None
+
+
+@dataclass(frozen=True)
+class ChildExited:
+    pass
+
+
+@dataclass(frozen=True)
+class Terminate:
+    pass
+
+
+@dataclass(frozen=True)
+class Cancel:
+    pass
+
+
+@dataclass(frozen=True)
+class PauseBudget:
+    pass
+
+
+@dataclass(frozen=True)
+class ResumeBudget:
+    pass
+
+
+@dataclass(frozen=True)
+class Launch:
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SetPaused:
+    paused: bool
+
+
+@dataclass(frozen=True)
+class Ack:
+    request_id: str
+    status: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Record:
+    actor: str
+    op: str
+    text: str | None
+    status: str
+    pinned_to_pr: bool
+
+
+Action = Terminate | Launch | PauseBudget | ResumeBudget | SetPaused | Ack | Record | Cancel
+_Effects = Callable[[ResumeCommand | Unsupported, str | None, str | None], tuple[Action, ...]]
+
+
+@dataclass(frozen=True)
+class _Row:
+    to: Phase | None
+    needs_id: bool
+    detail: str
+    effects: _Effects
+
+
+def _fixed(*actions: Action) -> _Effects:
+    return lambda cmd, session_id, text: actions
+
+
+_ROWS: dict[tuple[Phase, str], _Row] = {
+    (Phase.RUNNING, "nudge"): _Row(
+        None, True, "", lambda cmd, sid, text: (Terminate(), Launch(cmd.argv(sid, text)))
+    ),
+    (Phase.RUNNING, "pause"): _Row(
+        Phase.PAUSED, True, "", _fixed(Terminate(), PauseBudget(), SetPaused(True))
+    ),
+    (Phase.RUNNING, "resume"): _Row(None, False, ALREADY, _fixed()),
+    (Phase.RUNNING, "stop"): _Row(Phase.STOPPING, False, "", _fixed(Terminate(), Cancel())),
+    (Phase.PAUSED, "nudge"): _Row(
+        Phase.PAUSED_TURN, True, "", lambda cmd, sid, text: (ResumeBudget(), Launch(cmd.argv(sid, text)))
+    ),
+    (Phase.PAUSED, "pause"): _Row(None, False, ALREADY, _fixed()),
+    (Phase.PAUSED, "resume"): _Row(
+        Phase.RUNNING,
+        True,
+        "",
+        lambda cmd, sid, text: (ResumeBudget(), SetPaused(False), Launch(cmd.argv(sid, RESUME_TEXT))),
+    ),
+    (Phase.PAUSED, "stop"): _Row(Phase.STOPPING, False, "", _fixed(Cancel())),
+    (Phase.PAUSED_TURN, "nudge"): _Row(
+        None, True, "", lambda cmd, sid, text: (Terminate(), Launch(cmd.argv(sid, text)))
+    ),
+    (Phase.PAUSED_TURN, "pause"): _Row(None, False, ALREADY, _fixed()),
+    (Phase.PAUSED_TURN, "resume"): _Row(Phase.RUNNING, True, "", _fixed(SetPaused(False))),
+    (Phase.PAUSED_TURN, "stop"): _Row(Phase.STOPPING, False, "", _fixed(Terminate(), Cancel())),
+}
+
+_EXITS: dict[Phase, tuple[Phase, tuple[Action, ...]]] = {
+    Phase.RUNNING: (Phase.STOPPING, ()),
+    Phase.PAUSED: (Phase.PAUSED, ()),
+    Phase.PAUSED_TURN: (Phase.PAUSED, (PauseBudget(),)),
+    Phase.STOPPING: (Phase.STOPPING, ()),
+}
+
+
+def _outcome(request: SteerRequest, status: str, detail: str) -> tuple[Action, ...]:
+    return (
+        Ack(request.id, status, detail),
+        Record(request.actor, request.op, request.text, status, request.pin_to_pr),
+    )
+
+
+def step(state: State, event: Steer | ChildExited) -> tuple[State, tuple[Action, ...]]:
+    if isinstance(event, ChildExited):
+        phase, actions = _EXITS[state.phase]
+        return State(phase, state.resume), actions
+    request = event.request
+    if state.phase is Phase.STOPPING:
+        return state, _outcome(request, "rejected", STOPPING_DETAIL)
+    row = _ROWS[state.phase, request.op]
+    if request.op != "stop":
+        if isinstance(state.resume, Unsupported):
+            return state, _outcome(request, "rejected", STEER_UNSUPPORTED)
+        if row.needs_id and event.session_id is None:
+            return state, _outcome(request, "failed", NO_SESSION_ID)
+    effects = row.effects(state.resume, event.session_id, request.text)
+    return State(row.to or state.phase, state.resume), effects + _outcome(request, "applied", row.detail)
