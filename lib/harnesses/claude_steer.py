@@ -136,10 +136,12 @@ class ClaudeSteer:
     ledger: TurnLedger = field(default_factory=TurnLedger)
     poll_seconds: float = 0.5
     interrupt_wait: float = 2.0
+    ack_retry_seconds: float = 5.0
     _stdin: IO[bytes] | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_poll_error: str | None = field(default=None, init=False, repr=False)
     _unacked: dict[str, Outcome] = field(default_factory=dict, init=False, repr=False)
+    _ack_failing: set[str] = field(default_factory=set, init=False, repr=False)
 
     def feed(self, stdin: IO[bytes]) -> None:
         self._stdin = stdin
@@ -153,10 +155,17 @@ class ClaudeSteer:
             self._drain()
             time.sleep(self.poll_seconds)
         self._drain()
+        deadline = time.monotonic() + self.ack_retry_seconds
+        while (self._unacked or self._last_poll_error) and time.monotonic() < deadline:
+            time.sleep(self.poll_seconds)
+            for request_id in self._unacked.keys() - self._drain():
+                self._ack(request_id)
 
-    def _drain(self) -> None:
-        for request in self._poll():
+    def _drain(self) -> set[str]:
+        requests = self._poll()
+        for request in requests:
             self._apply(request)
+        return {request.id for request in requests}
 
     def observe(self, event: dict[str, Any]) -> None:
         if self.ledger.observe(event):
@@ -179,12 +188,24 @@ class ClaudeSteer:
             self._unacked[request.id] = self._run(request)
             self.record_steer(request.actor, request.op, request.text, self._unacked[request.id][0],
                               request.pin_to_pr)
+        self._ack(request.id)
+
+    def _ack(self, request_id: str) -> None:
         try:
-            steer_control.ack_request(self.spool, request.id, *self._unacked[request.id])
+            acked = steer_control.ack_request(self.spool, request_id, *self._unacked[request_id])
         except (SteerError, OSError) as exc:
-            self.log(f"steer: ack {request.id} failed: {exc}")
+            self._ack_failed(request_id, str(exc))
             return
-        del self._unacked[request.id]
+        if not acked:
+            self._ack_failed(request_id, "no pending request")
+            return
+        del self._unacked[request_id]
+        self._ack_failing.discard(request_id)
+
+    def _ack_failed(self, request_id: str, reason: str) -> None:
+        if request_id not in self._ack_failing:
+            self.log(f"steer: ack {request_id} failed: {reason}")
+        self._ack_failing.add(request_id)
 
     def _run(self, request: SteerRequest) -> Outcome:
         try:

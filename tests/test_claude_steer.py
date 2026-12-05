@@ -531,3 +531,92 @@ def test_a_nudge_accepted_against_the_last_result_keeps_stdin_open(tmp_path):
         closing.release.set()
         stdin.close()
         os.close(read_end)
+
+
+@dataclass
+class PipeRun:
+    spool: Path
+    on_record: dict = field(default_factory=dict)
+    on_log: list = field(default_factory=list)
+    records: list = field(default_factory=list)
+    logs: list = field(default_factory=list)
+
+    def enqueue(self, op: str, text: str | None = None) -> str:
+        request = steer_control.new_request(JOB, op, "ops", text=text)
+        steer_control.enqueue_request(self.spool, request)
+        return request.id
+
+    def record(self, actor, op, text, status, pin_to_pr) -> None:
+        self.records.append((op, status))
+        if hook := self.on_record.pop((op, len(self.records)), None):
+            hook()
+
+    def log(self, message: str) -> None:
+        self.logs.append(message)
+        if self.on_log:
+            self.on_log.pop(0)()
+
+    def feed(self, ack_retry_seconds: float = 5.0) -> list[str]:
+        read_end, write_end = os.pipe()
+        frames = []
+        reader = threading.Thread(target=lambda: frames.extend(os.fdopen(read_end, "rb")), daemon=True)
+        reader.start()
+        steer = ClaudeSteer(brief="brief", spool=self.spool, job_id=JOB, record_steer=self.record, log=self.log,
+                            poll_seconds=0.01, interrupt_wait=0.01, ack_retry_seconds=ack_retry_seconds)
+        feeder = threading.Thread(target=steer.feed, args=(os.fdopen(write_end, "wb"),), daemon=True)
+        feeder.start()
+        feeder.join(10)
+        assert not feeder.is_alive()
+        reader.join(10)
+        return [json.loads(frame)["message"]["content"] for frame in frames if json.loads(frame)["type"] == "user"]
+
+    def entries(self) -> dict[str, dict]:
+        bodies = (json.loads(path.read_text()) for path in sorted(self.spool.iterdir()))
+        return {body["id"]: body for body in bodies}
+
+
+@pytest.fixture
+def pipe_run(tmp_path):
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    run = PipeRun(spool)
+    yield run
+    spool.chmod(0o700)
+    for path in spool.iterdir():
+        path.chmod(0o640)
+
+
+def test_an_ack_that_cannot_read_the_request_keeps_its_outcome_and_never_replays_it(pipe_run):
+    nudge = pipe_run.enqueue("nudge", "send this once")
+    pipe_run.enqueue("pause")
+    [nudge_file] = [path for path in pipe_run.spool.iterdir() if nudge in path.name]
+    pipe_run.on_record[("nudge", 1)] = lambda: nudge_file.chmod(0)
+    pipe_run.on_record[("pause", 2)] = lambda: (nudge_file.chmod(0o640), pipe_run.enqueue("stop"))
+    assert pipe_run.feed() == ["brief", "send this once"]
+    assert pipe_run.records == [("nudge", "applied"), ("pause", "rejected"), ("stop", "applied")]
+    assert pipe_run.logs == [f"steer: ack {nudge} failed: no pending request"]
+    assert {body["op"]: body["ack"]["status"] for body in pipe_run.entries().values()} == {
+        "nudge": "applied", "pause": "rejected", "stop": "applied"}
+
+
+def test_an_ack_failure_on_the_final_drain_is_retried_before_feed_returns(pipe_run):
+    pipe_run.enqueue("stop")
+    pipe_run.on_record[("stop", 1)] = lambda: pipe_run.enqueue("nudge", "late")
+    pipe_run.on_record[("nudge", 2)] = lambda: pipe_run.spool.chmod(0o500)
+    pipe_run.on_log.append(lambda: pipe_run.spool.chmod(0o700))
+    assert pipe_run.feed() == ["brief"]
+    assert pipe_run.records == [("stop", "applied"), ("nudge", "rejected")]
+    assert len(pipe_run.logs) == 1, pipe_run.logs
+    assert {body["op"]: body.get("ack", {}).get("status") for body in pipe_run.entries().values()} == {
+        "stop": "applied", "nudge": "rejected"}
+
+
+def test_an_ack_that_never_succeeds_stops_retrying_after_the_retry_window(pipe_run):
+    stop = pipe_run.enqueue("stop")
+    pipe_run.on_record[("stop", 1)] = lambda: pipe_run.spool.chmod(0o500)
+    started = time.monotonic()
+    assert pipe_run.feed(ack_retry_seconds=0.2) == ["brief"]
+    assert 0.2 <= time.monotonic() - started < 5
+    assert pipe_run.records == [("stop", "applied")]
+    assert [log.split(": ", 2)[:2] for log in pipe_run.logs] == [["steer", f"ack {stop} failed"]]
+    assert "ack" not in pipe_run.entries()[stop]
