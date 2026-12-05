@@ -541,10 +541,10 @@ class JobsMixin:
         with self._connect() as connection:
             central = helpers.central_routing()
             off_build = off_review = frozenset()
-            table_version = None
+            share_override = False
             if central is not None:
                 central, table = routing_settings.live_routing(connection, central)
-                table_version = table.version
+                share_override = table.has_share_override
                 off_build, off_review = table.build_off, table.review_off
             named_builder, named_reviewer = (
                 self._named_go_roles(ticket) if ticket is not None else (False, False)
@@ -552,7 +552,7 @@ class JobsMixin:
             role_pinned = named_reviewer if request.action == "review" else named_builder
             live_off = (
                 frozenset()
-                if table_version is None or role_pinned
+                if not share_override or role_pinned
                 else (off_review if request.action == "review" else off_build)
             )
             disabled = request.recipient in live_off
@@ -575,14 +575,14 @@ class JobsMixin:
             placeable = self._harness_placeability(connection, placement, now)
             central = helpers.central_routing()
             off_build = off_review = frozenset()
-            table_version = None
+            share_override = False
             if central is not None:
                 central, table = routing_settings.live_routing(connection, central)
-                table_version = table.version
+                share_override = table.has_share_override
                 off_build, off_review = table.build_off, table.review_off
             live_off = (
                 frozenset()
-                if table_version is None or role_pinned
+                if not share_override or role_pinned
                 else (off_review if request.action == "review" else off_build)
             )
             disabled = request.recipient in live_off
@@ -689,7 +689,7 @@ class JobsMixin:
         now = self.queue.now()
         with self._connect() as connection:
             central, table = routing_settings.live_routing(connection, central)
-            if table.version is None:
+            if not table.has_share_override:
                 return request
             live_off = table.review_off if request.action == "review" else table.build_off
             if request.recipient not in live_off:

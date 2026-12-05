@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
@@ -9,7 +10,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import pytest
 
-from lib.dashboard_pages.qa_evidence import run_page
+from lib.dashboard_pages.qa_evidence import run_page, visual_media
 from lib.qa_evidence import collect
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
 from tests.test_qa_evidence import REPO, RUN, TICKET, FakeStorage, _bundle, _file
@@ -46,19 +47,31 @@ class Page(HTMLParser):
         self.tags: list[str] = []
         self.links: list[tuple[str, str]] = []
         self.chunks: list[str] = []
+        self.body: list[str] = []
+        self.in_body = False
         self.feed(markup)
         self.close()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.tags.append(tag)
+        self.in_body = self.in_body or tag == "body"
         self.links += [(tag, value or "") for name, value in attrs if name in ("src", "href")]
+
+    def handle_endtag(self, tag: str) -> None:
+        self.in_body = self.in_body and tag != "body"
 
     def handle_data(self, data: str) -> None:
         self.chunks.append(data)
+        if self.in_body:
+            self.body.append(data)
 
     @property
     def text(self) -> str:
         return " ".join(self.chunks)
+
+    @property
+    def body_text(self) -> str:
+        return " ".join(self.body)
 
 
 def linked_files(page: Page, run: Path) -> set[tuple[str, str]]:
@@ -154,6 +167,23 @@ def test_a_run_with_no_lanes_reads_as_recycled_once(tmp_path: Path, exists: bool
     assert page.links == []
 
 
+def test_run_page_from_open_folder_matches_path(run: Path) -> None:
+    fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        assert run_page(fd, RUN) == run_page(run, RUN)
+        assert run_page(fd, RUN) == run_page(run, RUN)
+        os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def test_run_page_with_no_folder_reads_as_recycled_once() -> None:
+    page = Page(run_page(None, RUN))
+
+    assert page.text.count(MISSING) == 1
+    assert page.links == []
+
+
 def test_lanes_are_in_numeric_order(tmp_path: Path) -> None:
     for name in ("lane-10", "lane-2", "lane-02", "notes"):
         (tmp_path / name).mkdir()
@@ -196,3 +226,62 @@ def test_a_scenario_that_is_not_utf8_reads_as_an_unreadable_lane(run: Path) -> N
 
     assert page.text.count(MISSING) == 1
     assert linked_files(page, run) == expected_links({1: LANES[1]})
+
+
+@pytest.mark.parametrize("name", [RESULT_NAME, "manifest.json"])
+@pytest.mark.parametrize("link", [Path.symlink_to, Path.hardlink_to])
+def test_linked_lane_metadata_is_unreadable(run: Path, name: str, link: Callable) -> None:
+    metadata = run / "lane-2" / name
+    fixture = metadata.rename(metadata.with_name("fixture.json"))
+    if name == RESULT_NAME:
+        fixture.write_text(json.dumps({"scenarios": [{"id": "fixture scenario", "result": "pass"}]}))
+    link(metadata, fixture)
+
+    page = Page(run_page(run, RUN))
+
+    assert page.text.count(MISSING) == 1
+    assert "fixture scenario" not in page.text
+    assert linked_files(page, run) == expected_links({1: LANES[1]})
+    assert {item["lane"] for item in visual_media(run, RUN)} == {1}
+
+
+def test_linked_run_reads_as_missing(run: Path) -> None:
+    alias = run.with_name("run-alias")
+    alias.symlink_to(run, target_is_directory=True)
+
+    page = Page(run_page(alias, RUN))
+
+    assert page.text.count(MISSING) == 1
+    assert page.links == []
+    assert visual_media(alias, RUN) == []
+
+
+@pytest.mark.parametrize("link", [Path.symlink_to, Path.hardlink_to])
+def test_linked_image_is_missing_and_siblings_render(run: Path, link: Callable) -> None:
+    shot = run / "lane-2" / "search" / "shot.png"
+    fixture = shot.rename(shot.with_name("fixture.png"))
+    link(shot, fixture)
+
+    page = Page(run_page(run, RUN))
+
+    assert f"search/shot.png: {MISSING}" in page.text
+    assert linked_files(page, run) == expected_links(LANES) - {("img", "lane-2/search/shot.png")}
+    urls = {item["url"] for item in visual_media(run, RUN)}
+    assert f"/qa/runs/{RUN}/lane-2/search/shot.png" not in urls
+    assert f"/qa/runs/{RUN}/lane-2/profile/shot.png" in urls
+
+
+def test_linked_intermediate_directory_hides_only_its_listed_file(run: Path) -> None:
+    lane = run / "lane-2"
+    (lane / "search" / "alias").symlink_to(lane / "profile", target_is_directory=True)
+    relative = "search/alias/shot.png"
+    manifest = json.loads((lane / "manifest.json").read_text())
+    _rewrite_manifest(lane, [entry["path"] for entry in manifest["files"]] + [relative])
+
+    page = Page(run_page(run, RUN))
+
+    assert f"{relative}: {MISSING}" in page.text
+    assert linked_files(page, run) == expected_links(LANES)
+    urls = {item["url"] for item in visual_media(run, RUN)}
+    assert f"/qa/runs/{RUN}/lane-2/{relative}" not in urls
+    assert f"/qa/runs/{RUN}/lane-2/search/shot.png" in urls

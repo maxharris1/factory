@@ -56,7 +56,7 @@
 .mc-rp-dsub{margin:14px 0 6px;font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .mc-rp-g6{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,.7fr) minmax(0,1.5fr) minmax(0,1.5fr) minmax(0,1.3fr) minmax(0,1.9fr);gap:0 12px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-g9{display:grid;grid-template-columns:minmax(0,.6fr) minmax(0,.7fr) minmax(0,1.8fr) minmax(0,.7fr) minmax(0,.5fr) minmax(0,.5fr) minmax(0,.8fr) minmax(0,.7fr) minmax(0,1.2fr);gap:0 12px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
-.mc-rp-g11{display:grid;grid-template-columns:minmax(0,.6fr) minmax(0,.7fr) minmax(0,1.6fr) minmax(0,.65fr) minmax(0,.5fr) minmax(0,.6fr) minmax(0,.8fr) minmax(0,.8fr) minmax(0,.75fr) minmax(0,.9fr) minmax(0,1.1fr);gap:0 10px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
+.mc-rp-g11{display:grid;grid-template-columns:minmax(0,.6fr) minmax(0,.7fr) minmax(0,1.6fr) minmax(0,.65fr) minmax(0,.5fr) minmax(0,.6fr) minmax(0,.8fr) minmax(0,.8fr) minmax(0,.75fr) minmax(0,.9fr) minmax(0,.85fr) minmax(0,.9fr) minmax(0,1.1fr);gap:0 10px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-th{border-top:0;color:var(--muted)}
 .mc-rp-td{min-width:0;overflow-wrap:anywhere}
 .mc-rp-l{text-align:left}

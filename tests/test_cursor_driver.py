@@ -18,6 +18,7 @@ from lib import (
     usage_readings,
 )
 from lib.brief import render_brief
+from lib.handoff_marker import handoff_marker, marker_line
 from lib.harnesses import HarnessDriver, StreamFlags
 from lib.harnesses.cursor import CursorDriver
 from lib.machines_yml import Account, load_machines_yml
@@ -168,6 +169,72 @@ def test_cursor_summary_parses_stream_events_and_handoff() -> None:
     assert summary.tokens_out == 40
     assert summary.cli_reason == "success"
     assert telemetry.final_message(result_event) == result_event["result"]
+
+
+CURSOR_HANDOFF_CASES = [
+    ("Done.\nORCH-HANDOFF: 7405171502The handoff is posted.", "ORCH-HANDOFF: 7405171502", "7405171502"),
+    ("ORCH-HANDOFF: 7412825786[comment-sicko](https://example.com/comment)", "ORCH-HANDOFF: 7412825786", "7412825786"),
+    ("ORCH-HANDOFF: 7402388422`npm run test` passed.", "ORCH-HANDOFF: 7402388422", "7402388422"),
+    ("ORCH-HANDOFF: 0b8f5c2e-1d2a-4c3b-9e8f-1234567890abDone.",
+     "ORCH-HANDOFF: 0b8f5c2e-1d2a-4c3b-9e8f-1234567890ab", "0b8f5c2e-1d2a-4c3b-9e8f-1234567890ab"),
+    ("`ORCH-HANDOFF: 42`Done.", "`ORCH-HANDOFF: 42`", "42"),
+    ("ORCH-HANDOFF: failedUnable to complete.", "ORCH-HANDOFF: failed", "failed"),
+    ("`ORCH-HANDOFF: failed`Unable to complete.", "`ORCH-HANDOFF: failed`", "failed"),
+    ("ORCH-HANDOFF: 12345678901234567890Done.", "ORCH-HANDOFF: 12345678901234567890", "12345678901234567890"),
+    ("ORCH-HANDOFF: 1\nORCH-HANDOFF: 42Done.", "ORCH-HANDOFF: 42", "42"),
+    ("ORCH-HANDOFF: 42`" + "long command " * 12 + "` worked.", "ORCH-HANDOFF: 42", "42"),
+    ("ORCH-HANDOFF: 42Done.\n" + "summary\n" * 19 + "\n```text\n```\norch job run: released slot\n",
+     "ORCH-HANDOFF: 42", "42"),
+    ("ORCH-HANDOFF: 42Done.\n" + "summary\n" * 20, None, None),
+    ("", None, None),
+    ("ORCH-HANDOFF: $(id)", "ORCH-HANDOFF: $(id)", None),
+    ("ORCH-HANDOFF: 12 34", "ORCH-HANDOFF: 12 34", None),
+    ("ORCH-HANDOFF:", "ORCH-HANDOFF:", None),
+    ("ORCH-HANDOFF: <comment-id>", "ORCH-HANDOFF: <comment-id>", None),
+    ("say ORCH-HANDOFF: 5", None, None),
+    ("ORCH-HANDOFF: 1\nORCH-HANDOFF: $(id)", "ORCH-HANDOFF: $(id)", None),
+    ("ORCH-HANDOFF: 42Done.\nORCH-HANDOFF: $(id)", "ORCH-HANDOFF: $(id)", None),
+    ("ORCH-HANDOFF: 123 Done.", "ORCH-HANDOFF: 123 Done.", None),
+    ("ORCH-HANDOFF: 123 $(id)", "ORCH-HANDOFF: 123 $(id)", None),
+    ("ORCH-HANDOFF: 123$(id)", "ORCH-HANDOFF: 123$(id)", None),
+    ("ORCH-HANDOFF: 123;echo done", "ORCH-HANDOFF: 123;echo done", None),
+    ("ORCH-HANDOFF: 123[not a link]", "ORCH-HANDOFF: 123[not a link]", None),
+    ("ORCH-HANDOFF: 123`unclosed", "ORCH-HANDOFF: 123`unclosed", None),
+    ("ORCH-HANDOFF: 123`", "ORCH-HANDOFF: 123`", None),
+    ("`ORCH-HANDOFF: 123", "`ORCH-HANDOFF: 123", None),
+    ("`ORCH-HANDOFF: 123Done.", "`ORCH-HANDOFF: 123Done.", None),
+    ("``ORCH-HANDOFF: 123`Done.", "``ORCH-HANDOFF: 123`Done.", None),
+    ("`ORCH-HANDOFF: 123` Done.", "`ORCH-HANDOFF: 123` Done.", None),
+    ("ORCH-HANDOFF: 123456789012345678901Done.", "ORCH-HANDOFF: 123456789012345678901Done.", None),
+    ("ORCH-HANDOFF: " + "9" * 200, "ORCH-HANDOFF: " + "9" * 106, None),
+    ("ORCH-HANDOFF: 0B8F5C2E-1D2A-4C3B-9E8F-1234567890ABDone.",
+     "ORCH-HANDOFF: 0B8F5C2E-1D2A-4C3B-9E8F-1234567890ABDone.", None),
+    ("ORCH-HANDOFF: 0b8f5c2e-1d2a-4c3b-9e8f-1234567890aDone.",
+     "ORCH-HANDOFF: 0b8f5c2e-1d2a-4c3b-9e8f-1234567890aDone.", None),
+]
+
+
+@pytest.mark.parametrize(("result", "line", "comment_id"), CURSOR_HANDOFF_CASES)
+def test_cursor_recovers_only_glued_handoff_prose(result: str, line: str | None, comment_id: str | None) -> None:
+    extracted = CursorDriver().handoff_marker({"type": "result", "result": result})
+    assert extracted == (line if comment_id is not None else result)
+    assert marker_line(extracted) == line
+    assert handoff_marker(extracted) == comment_id
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "assistant", "result": "ORCH-HANDOFF: 42Done."},
+    {"type": "result", "result": ["ORCH-HANDOFF: 42Done."]},
+    {"type": "result", "result": None},
+    {"type": "result"},
+])
+def test_cursor_handoff_extraction_requires_a_string_result_event(event: dict) -> None:
+    assert CursorDriver().handoff_marker(event) is None
+
+
+def test_cursor_preserves_ordinary_final_message() -> None:
+    result = "Done.\nORCH-HANDOFF: 42\nSummary."
+    assert CursorDriver().handoff_marker({"type": "result", "result": result}) == result
 
 
 def test_cursor_runtime_signout_and_limit_detection() -> None:

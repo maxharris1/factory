@@ -5,15 +5,20 @@ import json
 import os
 import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
 Kind = Literal["image", "video", "file", "missing"]
 
 MISSING = "evidence recycled or missing"
+NO_EVIDENCE = "No evidence captured for this run."
+PRUNED = "Evidence pruned for this run."
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _LANE = re.compile(r"lane-[1-9][0-9]*")
 _KINDS: dict[str, Kind] = {
     **dict.fromkeys((".png", ".jpg", ".jpeg", ".webp"), "image"),
@@ -51,13 +56,22 @@ class Lane:
     scenarios: tuple[Scenario, ...] | None
 
 
-def run_page(run_folder: Path, run_id: str) -> str:
+def run_page(run_folder: Path | int | None, run_id: str) -> str:
+    """An int is a run-folder fd the caller opened and still owns; None renders no folder."""
     title = html.escape(f"QA run {run_id}")
     lanes = "".join(_lane_html(lane, run_id) for lane in _lanes(run_folder))
     body = lanes or f'<p class="missing">{MISSING}</p>'
+    return _page(title, f"<h1>{title}</h1>{body}")
+
+
+def status_page(run_id: str, message: str) -> str:
+    return _page(html.escape(f"QA run {run_id}"), f"<p>{html.escape(message)}</p>")
+
+
+def _page(title: str, body: str) -> str:
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>'
-        f"<style>{_CSS}</style></head><body><h1>{title}</h1>{body}</body></html>\n"
+        f"<style>{_CSS}</style></head><body>{body}</body></html>\n"
     )
 
 
@@ -94,46 +108,77 @@ def visual_media(run_folder: Path, run_id: str, *, limit: int = 24) -> list[dict
     return media
 
 
-def _lanes(run_folder: Path) -> list[Lane]:
+@contextmanager
+def _directory(path: Path | str, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
     try:
-        with os.scandir(run_folder) as entries:
-            numbers = sorted(
-                int(entry.name[len("lane-"):])
-                for entry in entries
-                if _LANE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
-            )
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _regular_file(parent: int, parts: list[str]) -> Iterator[int]:
+    with ExitStack() as stack:
+        for part in parts[:-1]:
+            parent = stack.enter_context(_directory(part, parent))
+        fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=parent)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("expected a singly linked regular evidence file")
+        yield fd
+
+
+def _read_json(lane_fd: int, name: str) -> Any:
+    with _regular_file(lane_fd, [name]) as fd, open(fd, "rb", closefd=False) as stream:
+        return json.load(stream)
+
+
+def _lanes(run_folder: Path | int | None) -> list[Lane]:
+    if run_folder is None:
+        return []
+    try:
+        with nullcontext(run_folder) if isinstance(run_folder, int) else _directory(run_folder) as run_fd:
+            with os.scandir(run_fd) as entries:
+                numbers = sorted(
+                    int(entry.name[len("lane-"):])
+                    for entry in entries
+                    if _LANE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+                )
+            return [_read_lane(run_fd, n) for n in numbers]
     except OSError:
         return []
-    return [_read_lane(run_folder / f"lane-{n}", n) for n in numbers]
 
 
-def _read_lane(folder: Path, n: int) -> Lane:
+def _read_lane(run_fd: int, n: int) -> Lane:
     try:
-        result = json.loads((folder / "result.json").read_bytes())
-        manifest = json.loads((folder / "manifest.json").read_bytes())
-        scenarios = [(item["id"], item["result"]) for item in result["scenarios"]]
-        paths = [entry["path"] for entry in manifest["files"]]
+        with _directory(f"lane-{n}", run_fd) as lane_fd:
+            result = _read_json(lane_fd, "result.json")
+            manifest = _read_json(lane_fd, "manifest.json")
+            scenarios = [(item["id"], item["result"]) for item in result["scenarios"]]
+            paths = [entry["path"] for entry in manifest["files"]]
+            texts = [text for pair in scenarios for text in pair]
+            if not all(isinstance(text, str) for text in (*paths, *texts)) or not all(map(_utf8, texts)):
+                return Lane(n, None)
+            evidence = [_evidence(lane_fd, path) for path in paths]
     except (OSError, ValueError, RecursionError, TypeError, KeyError):
         return Lane(n, None)
-    texts = [text for pair in scenarios for text in pair]
-    if not all(isinstance(text, str) for text in (*paths, *texts)) or not all(map(_utf8, texts)):
-        return Lane(n, None)
-    evidence = [_evidence(folder, path) for path in paths]
     return Lane(n, tuple(
         Scenario(id, result, tuple(item for item in evidence if item.path.startswith(f"{id}/")))
         for id, result in scenarios
     ))
 
 
-def _evidence(lane_folder: Path, path: str) -> Evidence:
+def _evidence(lane_fd: int, path: str) -> Evidence:
     parts = path.split("/")
     if not _utf8(path) or "\x00" in path or any(not part or part.startswith(".") for part in parts):
         return Evidence(path.encode("utf-8", "backslashreplace").decode(), "missing")
     try:
-        on_disk = stat.S_ISREG(os.lstat(lane_folder.joinpath(*parts)).st_mode)
+        with _regular_file(lane_fd, parts):
+            return Evidence(path, _KINDS.get(os.path.splitext(path)[1].lower(), "file"))
     except OSError:
-        on_disk = False
-    return Evidence(path, _KINDS.get(os.path.splitext(path)[1].lower(), "file") if on_disk else "missing")
+        return Evidence(path, "missing")
 
 
 def _utf8(text: str) -> bool:

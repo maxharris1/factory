@@ -1470,10 +1470,10 @@ def test_model_scorecard_aggregates_roles_dimensions_and_verdicts(tmp_path: Path
 
     metrics = build_metrics(path, since="1970-01-01T00:01:40Z", until="1970-01-01T00:03:20Z")
     expected = (
-        ModelScorecardRow("plan", "claude", "claude-opus-4-6", "high", 1, 1, 100.0, 1.0, 0.0, 60.0, 1.25),
-        ModelScorecardRow("build", "claude", "claude-sonnet-4-6", "medium", 3, 2, 50.0, 1.5, 33.3333, 180.0, 3.0),
-        ModelScorecardRow("review", "codex", "gpt-5.4", "xhigh", 2, 2, 50.0, 1.5, 0.0, 60.0, 0.5),
-        ModelScorecardRow("review", "codex", "unknown", "unknown", 1, 1, None, None, 0.0, None, None),
+        ModelScorecardRow("plan", "claude", "claude-opus-4-6", "high", 1, 1, 100.0, 1.0, 0.0, 60.0, 1.25, 0.0, 0.0),
+        ModelScorecardRow("build", "claude", "claude-sonnet-4-6", "medium", 3, 2, 50.0, 1.5, 33.3333, 180.0, 3.0, 333333.3333, 0.0),
+        ModelScorecardRow("review", "codex", "gpt-5.4", "xhigh", 2, 2, 50.0, 1.5, 0.0, 60.0, 0.5, 0.0, 0.0),
+        ModelScorecardRow("review", "codex", "unknown", "unknown", 1, 1, None, None, 0.0, None, None, None, 0.0),
     )
     assert metrics.model_scorecard == expected
     assert json.loads(render_metrics_json(metrics))["model_scorecard"] == [
@@ -1481,7 +1481,8 @@ def test_model_scorecard_aggregates_roles_dimensions_and_verdicts(tmp_path: Path
             role=r.role, harness=r.harness, model=r.model, effort=r.effort, jobs=r.jobs,
             tickets=r.tickets, r1_approve_pct=r.r1_approve_pct, avg_review_rounds=r.avg_review_rounds,
             fail_pct=r.fail_pct, median_elapsed_seconds=r.median_elapsed_seconds,
-            shadow_usd_per_ticket=r.shadow_usd_per_ticket,
+            shadow_usd_per_ticket=r.shadow_usd_per_ticket, avg_total_tokens=r.avg_total_tokens,
+            exit0_fail_pct=r.exit0_fail_pct,
         )
         for r in expected
     ]
@@ -1502,7 +1503,7 @@ def test_model_scorecard_zero_division_and_legacy_schema_guards(tmp_path: Path) 
             [("j2", "unknown", -5.0, -2.0, 0, 1, 0, 0, 0), ("j3", "unknown", None, None, None, 0, 1000, 0, 0)],
         )
     assert build_metrics(zero_db).model_scorecard == (
-        ModelScorecardRow("build", "unknown", "unknown", "unknown", 3, 3, None, None, 0.0, None, None),
+        ModelScorecardRow("build", "unknown", "unknown", "unknown", 3, 3, None, None, 0.0, None, None, 1000.0, 0.0),
     )
 
     empty_db = tmp_path / "empty.db"
@@ -1527,7 +1528,7 @@ def test_model_scorecard_zero_division_and_legacy_schema_guards(tmp_path: Path) 
             """
         )
     assert build_metrics(legacy_db).model_scorecard == (
-        ModelScorecardRow("build", "unknown", "claude-opus-4-6", "unknown", 1, 1, 100.0, 1.0, 100.0, None, None),
+        ModelScorecardRow("build", "unknown", "claude-opus-4-6", "unknown", 1, 1, 100.0, 1.0, 100.0, None, None, None, 0.0),
     )
 
 
@@ -1591,6 +1592,7 @@ def test_model_scorecard_reads_sidecar_detail_strictly_read_only(tmp_path: Path)
                 role="build", harness="claude", model="claude-opus-4-6", effort="high",
                 jobs=1, tickets=1, r1_approve_pct=None, avg_review_rounds=None,
                 fail_pct=0.0, median_elapsed_seconds=42.0, shadow_usd_per_ticket=0.75,
+                avg_total_tokens=0.0, exit0_fail_pct=0.0,
             )
         ]
         assert hashlib.sha256(path.read_bytes()).hexdigest() == before_sha

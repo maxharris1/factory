@@ -437,6 +437,8 @@ class ModelScorecardRow:
     fail_pct: float | None
     median_elapsed_seconds: float | None
     shadow_usd_per_ticket: float | None
+    avg_total_tokens: float | None
+    exit0_fail_pct: float | None
 
 
 @dataclass(frozen=True)
@@ -2831,6 +2833,8 @@ class _ScorecardJob(NamedTuple):
     state: str
     elapsed: float | None
     shadow_usd: float | None
+    known_total: int | None
+    exit_code: int | None
 
 
 class _ScorecardVerdict(NamedTuple):
@@ -3005,7 +3009,7 @@ def _model_scorecard(
     tel_fields = ", ".join(
         f"t.{c}" if tel_join and c in tel_cols else "NULL"
         for c in ("harness", "elapsed_seconds", "cost_usd", "cost_estimated",
-                  "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out")
+                  "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out", "exit_code")
     )
 
     clause, bounds = window.sql(epoch.sql("j.created_at"))
@@ -3022,7 +3026,7 @@ def _model_scorecard(
         repo, ticket_id, action, state, recipient, raw_detail,
         has_exposure, exp_harness, exp_model, exp_effort,
         has_telemetry, tel_harness, elapsed_seconds, cost_usd, cost_estimated,
-        tokens_unknown, t_in, cached, t_out,
+        tokens_unknown, t_in, cached, t_out, exit_code,
     ) in connection.execute(query, (*actions, *bounds)):
         detail = _parse_detail(raw_detail)
         if detail.get("kind") == "merge-only":
@@ -3083,8 +3087,16 @@ def _model_scorecard(
                 tokens_unknown=tokens_unknown, tokens_in=c_in, tokens_cached=c_cached, tokens_out=c_out,
             ).cost_usd
 
+        known_total = (
+            max(0, _count(t_in)) + max(0, _count(t_out))
+            if type(tokens_unknown) is int and tokens_unknown == 0
+            else None
+        )
         groups[(_SCORECARD_ROLES[action_str], harness, model, effort)].append(
-            _ScorecardJob((str(repo).lower(), str(ticket_id)), str(state), _finite_elapsed(elapsed_seconds), shadow_usd)
+            _ScorecardJob(
+                (str(repo).lower(), str(ticket_id)), str(state), _finite_elapsed(elapsed_seconds), shadow_usd,
+                known_total, exit_code if type(exit_code) is int else None,
+            )
         )
 
     if not groups:
@@ -3103,6 +3115,11 @@ def _model_scorecard(
             if reviewed else None
         )
         fail_pct = round(100.0 * sum(job.state == "failed" for job in members) / len(members), 4)
+        known = [job.known_total for job in members if job.known_total is not None]
+        avg_total_tokens = round(sum(known) / len(known), 4) if known else None
+        exit0_fail_pct = round(
+            100.0 * sum(job.state == "failed" and job.exit_code == 0 for job in members) / len(members), 4,
+        )
         med = _median([job.elapsed for job in members if job.elapsed is not None])
         median_elapsed = None if isinstance(med, NoRatio) else round(med, 4)
         priced_usd = [job.shadow_usd for job in members if job.shadow_usd is not None]
@@ -3112,6 +3129,7 @@ def _model_scorecard(
             ModelScorecardRow(
                 role, harness, model, effort, len(members), len(tickets),
                 r1_approve_pct, avg_review_rounds, fail_pct, median_elapsed, shadow_usd_per_ticket,
+                avg_total_tokens, exit0_fail_pct,
             )
         )
     rows.sort(key=lambda row: (_SCORECARD_ROLE_ORDER.get(row.role, 99), row.harness, row.model, row.effort))

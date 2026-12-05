@@ -18,7 +18,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
-from lib.factory_md import padded_estimate
+from lib.factory_md import padded_estimate, padding_text
 from lib.followups import (
     SplitPart,
     proposed_split,
@@ -546,11 +546,12 @@ class PlanCoordinator:
         )
         max_lines = ticket.factory.plan_max_lines
         max_criteria = ticket.factory.plan_max_criteria
-        padded = padded_estimate(estimate)
+        factor = ticket.factory.plan_padding_factor
+        padded = padded_estimate(estimate, factor)
         if padded <= max_lines and criteria <= max_criteria:
             return None
         return (
-            f"estimate={estimate} x1.35={padded} (line {max_lines}), "
+            f"estimate={estimate} x{padding_text(factor)}={padded} (line {max_lines}), "
             f"criteria={criteria} (line {max_criteria})"
         )
 

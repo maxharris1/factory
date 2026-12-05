@@ -1124,6 +1124,27 @@ def test_a_save_routes_the_next_new_ticket_and_a_reset_restores_the_defaults(
     assert _build_routing(queue, "42") == saved
 
 
+@pytest.mark.parametrize("config", [ROUTED, factory()])
+def test_pool_only_save_keeps_default_sampling_and_new_pool_order(tmp_path: Path, config) -> None:
+    dispatcher, queue = setup(tmp_path)
+    baseline = _new_ticket(dispatcher, queue, "42")
+    pool = [
+        {"harness": "codex", "model": "gpt-custom", "effort": "medium"},
+        {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "gemini", "model": "gemini-4-neon", "effort": "high"},
+    ]
+    version = _change(tmp_path, "save", None, {"shares": None, "pools": {"build": pool}})
+    for ticket_id in ("43", "44", "45", "46"):
+        routed = _new_ticket(dispatcher, queue, ticket_id, config=config)
+        drawn = routed["sample"]["build"]
+        assert drawn["share"] == baseline["sample"]["build"]["share"] == 0.25
+        assert drawn["chance"] == baseline["sample"]["build"]["chance"]
+        assert drawn["shares_version"] == version
+        assert drawn["off"] == []
+        assert routed["builder"] == ("gemini" if drawn["picked"] else "codex")
+        assert "review" not in routed["sample"]
+
+
 def _central_without(role: str, harness: str):
     config = central_routing()
     roles = {

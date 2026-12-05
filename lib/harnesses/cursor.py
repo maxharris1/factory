@@ -4,6 +4,7 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from lib.handoff_marker import recover_glued_marker
 from lib.harnesses import AccountIsolation, StreamFlags, register
 
 CURSOR_BINARIES = frozenset({"cursor-agent", "agent"})
@@ -86,7 +87,7 @@ class CursorDriver:
         if event.get("type") != "result":
             return None
         text = event.get("result")
-        return text if isinstance(text, str) else None
+        return (recover_glued_marker(text) or text) if isinstance(text, str) else None
 
 
 DRIVER = CursorDriver()

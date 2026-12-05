@@ -586,6 +586,46 @@ def test_gallery_follows_the_held_heads_carried_source(tmp_path: Path) -> None:
     assert t42["visual_qa"]["run"] == [RUN_ID[:16], RUN_ID[16:]]
 
 
+def _prune(db: Path, run_id: str) -> None:
+    with SQLiteJobQueue(db, clock=lambda: NOW).connect() as conn:
+        conn.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 5, run_id))
+        conn.commit()
+
+
+def _assert_no_report(snap: dict, run_id: str) -> None:
+    [t42] = [row for row in snap["tickets"] if row["ticket_id"] == "42"]
+    assert t42["wait"]["why"] == "visual-qa-review"
+    assert t42["actions"] == ["ok", "request-changes", "rerun-qa", "close", "hand-off"]
+    assert "visual_qa" not in t42
+    index = render_pages(snap)["index.html"]
+    detail = ticket_view(snap, f"{REPO}#42")
+    assert 'id="needs-max"' in index and 'id="ticket-cockpit"' in detail
+    for page in (index, detail):
+        assert "full QA report" not in page
+        assert f"/qa/runs/{run_id}" not in page
+
+
+def test_a_pruned_held_run_keeps_the_hold_but_offers_no_report_or_gallery(tmp_path: Path) -> None:
+    evidence_dir = _make_lane_evidence(tmp_path / "qa-evidence")
+    db, log = _held_visual_db(tmp_path, HEAD_A, [(RUN_ID, HEAD_A, "full", None, evidence_dir, 1)])
+    _prune(db, RUN_ID)
+
+    assert (evidence_dir / "lane-1" / "qa-1" / "walkthrough.webm").is_file()
+    _assert_no_report(collect_snapshot(db, log, now=NOW), RUN_ID)
+
+
+def test_a_carried_hold_whose_source_run_is_pruned_offers_no_report(tmp_path: Path) -> None:
+    source = _make_lane_evidence(tmp_path / "qa-src", RUN_ID)
+    db, log = _held_visual_db(
+        tmp_path,
+        HEAD_B,
+        [(RUN_ID, HEAD_A, "full", None, source, 1), (RUN_B, HEAD_B, "none", f"carried:{RUN_ID}", None, 0)],
+    )
+    _prune(db, RUN_ID)
+
+    _assert_no_report(collect_snapshot(db, log, now=NOW), RUN_ID)
+
+
 def test_carried_gallery_survives_rerun_qa_while_replacement_runs(tmp_path: Path) -> None:
     from tests.test_visual_qa_hold import _same_patch_rebase_held
 

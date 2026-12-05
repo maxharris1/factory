@@ -33,7 +33,10 @@ empty. This server:
   Only .png .jpg .jpeg .webp .webm .mp4 .json get their own type; any other
   file is text/plain with Content-Disposition: attachment, so an uploaded
   page never renders. Evidence is streamed whole, past the snapshot size cap, and
-  those 200s alone add img-src and media-src 'self' to the policy;
+  those 200s alone add img-src and media-src 'self' to the policy. A direct
+  host with DASHBOARD_QA_EVIDENCE_DIR set serves the same URLs from that
+  evidence root through lib/qa_evidence.py's serve_qa instead (see
+  docs/architecture/qa.md);
 - opens the directory once at startup (O_NOFOLLOW) and keeps that
   descriptor, so swapping the directory or an ancestor for a symlink later
   changes nothing;
@@ -52,7 +55,10 @@ holding lib/dashboard_direct.py, is then required, and DASHBOARD_DB_TTL_SECONDS
 is that checkout put on sys.path and its lib imported (it needs PyYAML), and
 status.json, tickets.json, evals.json, the pages and the static assets are all
 built in process from the database opened read-only instead of read from
-DASHBOARD_DIR, which then holds QA evidence only. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
+DASHBOARD_DIR, which then holds QA evidence only. DASHBOARD_QA_EVIDENCE_DIR,
+an absolute normalized path and only valid in direct mode, makes the server
+read QA runs from orch.db and that evidence root instead of DASHBOARD_DIR/qa;
+`--check` refuses it when it is missing, not a directory, or reached through a symlink. ORCH_POLL_LOG and ORCH_STATE_DIR mean what they mean for `orch
 dashboard snapshot`, and poll health comes from the poll log's newest cycle-end
 line. The actions below check against that same build. With no good build yet
 those routes answer 503 {"error": "snapshot-unavailable"}. The server starts
@@ -63,8 +69,17 @@ Every 10 seconds it checks the checkout HEAD. A new commit that passes
 an isolated `--check` triggers a clean close and re-exec of the installed
 script. A failed check keeps the listener up and is retried after a minute.
 `--check` also does one build.
-Without DASHBOARD_DB_PATH the other two are ignored and nothing outside the
-standard library is imported.
+DASHBOARD_REPLAY_ROOT optionally names an absolute, existing replay
+directory with no symlink components, separate from DASHBOARD_DIR and not
+/ or $HOME or an ancestor of $HOME. The server pins it at startup. It reads
+the retained normalized stream files of exact job IDs in orch.db. With
+GitHub actions on, GET /api/jobs/<job_id>/stream replays a finished job's
+stream as server-sent events to the signed-in approver. Last-Event-ID
+resumes after that seq. The raw events.jsonl and host paths are never
+served. No session answers 401. An unlisted client or a non-approver gets
+403. Every other case answers 404, running jobs included.
+Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
+outside the standard library is imported.
 
 GitHub actions (comments and the hold OK as the approver) are off unless
 DASHBOARD_GITHUB_CLIENT_ID is set. Then DASHBOARD_APPROVER (a GitHub login)
@@ -220,11 +235,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import BinaryIO, Literal, NamedTuple
 from unicodedata import category
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -412,12 +427,43 @@ class DirectConfig(NamedTuple):
     db: Path
     factory: Path
     ttl: int
+    replay_root: Path | None = None
+    qa_evidence: Path | None = None
 
 
-def check_direct(environ: dict[str, str]) -> DirectConfig | None:
+def _absolute_path(value: str) -> Path | None:
+    if not value.startswith("/") or "\\" in value or "\0" in value:
+        return None
+    if any(part in ("", ".", "..") for part in value[1:].split("/")):
+        return None
+    return Path(value)
+
+
+def check_replay_root(value: str, home: str | None, evidence: Path) -> Path:
+    root = _absolute_path(value)
+    if root is None:
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must be an unambiguous absolute directory path")
+    try:
+        home_path = Path(home or pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+    except (OSError, RuntimeError, ValueError, KeyError):
+        raise ConfigError("Cannot validate DASHBOARD_REPLAY_ROOT against the home directory") from None
+    if root == home_path or root in home_path.parents:
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must not be $HOME or a directory above it")
+    if root.is_relative_to(evidence) or evidence.is_relative_to(root):
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must not overlap DASHBOARD_DIR")
+    os.close(open_replay_root(root))
+    return root
+
+
+def check_direct(environ: dict[str, str], *, evidence: Path | None = None) -> DirectConfig | None:
+    qa_evidence = environ.get("DASHBOARD_QA_EVIDENCE_DIR", "")
     db = environ.get("DASHBOARD_DB_PATH", "")
+    if qa_evidence and not db:
+        raise ConfigError("DASHBOARD_QA_EVIDENCE_DIR needs direct mode (DASHBOARD_DB_PATH)")
     if not db:
         return None
+    if qa_evidence and (not os.path.isabs(qa_evidence) or os.path.normpath(qa_evidence) != qa_evidence):
+        raise ConfigError("DASHBOARD_QA_EVIDENCE_DIR must be an absolute normalized path")
     if not os.path.isabs(db):
         raise ConfigError("DASHBOARD_DB_PATH must be an absolute path")
     if not os.path.isfile(db):
@@ -432,7 +478,15 @@ def check_direct(environ: dict[str, str]) -> DirectConfig | None:
     ttl = environ.get("DASHBOARD_DB_TTL_SECONDS", "").strip() or str(DEFAULT_DB_TTL)
     if re.fullmatch(r"[0-9]{1,2}", ttl) is None or not 1 <= int(ttl) <= 60:
         raise ConfigError("DASHBOARD_DB_TTL_SECONDS must be an integer from 1 to 60")
-    return DirectConfig(Path(db), Path(factory), int(ttl))
+    replay = environ.get("DASHBOARD_REPLAY_ROOT", "")
+    replay_root = None
+    if replay:
+        if evidence is None:
+            evidence = check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME"))
+        replay_root = check_replay_root(replay, environ.get("HOME"), evidence)
+    return DirectConfig(
+        Path(db), Path(factory), int(ttl), replay_root, Path(qa_evidence) if qa_evidence else None
+    )
 
 
 class ActionsConfig(NamedTuple):
@@ -618,11 +672,13 @@ def load_config(
     environ: dict[str, str], process_user: str | None = None
 ) -> tuple[str, int, Path, DirectConfig | None, ActionsConfig | None]:
     host = check_address(environ.get("TAILNET_IP"))
+    port = check_port(environ.get("DASHBOARD_PORT"))
+    root = check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME"))
     return (
         host,
-        check_port(environ.get("DASHBOARD_PORT")),
-        check_root(environ.get("DASHBOARD_DIR"), environ.get("HOME")),
-        check_direct(environ),
+        port,
+        root,
+        check_direct(environ, evidence=root),
         check_actions(environ, host, current_user() if process_user is None else process_user),
     )
 
@@ -645,10 +701,34 @@ def open_root(root: Path) -> int:
     return fd
 
 
+def open_replay_root(root: Path) -> int:
+    if _absolute_path(str(root)) is None:
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must be an unambiguous absolute directory path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW
+    try:
+        fd = os.open("/", flags)
+        try:
+            for part in root.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    except (OSError, ValueError):
+        raise ConfigError("DASHBOARD_REPLAY_ROOT must be an existing directory without symlink components") from None
+
+
 class QaRoute(NamedTuple):
-    parts: tuple[str, ...]
+    run_id: str
+    lane: tuple[str, ...]
     content_type: str
     headers: dict[str, str]
+
+    @property
+    def parts(self) -> tuple[str, ...]:
+        return ("qa", self.run_id, *(self.lane or ("index.html",)))
 
 
 def qa_route(path: str) -> QaRoute | None:
@@ -659,12 +739,12 @@ def qa_route(path: str) -> QaRoute | None:
     if RUN_ID.fullmatch(run_id) is None:
         return None
     if not rest:
-        return QaRoute(("qa", run_id, "index.html"), "text/html; charset=utf-8", QA_HEADERS)
+        return QaRoute(run_id, (), "text/html; charset=utf-8", QA_HEADERS)
     if len(rest) < 2 or LANE.fullmatch(rest[0]) is None:
         return None
     suffix = os.path.splitext(rest[-1])[1].lower()
     content_type, headers = (QA_TYPES[suffix], QA_HEADERS) if suffix in QA_TYPES else QA_DOWNLOAD
-    return QaRoute(("qa", run_id, *rest), content_type, headers)
+    return QaRoute(run_id, tuple(rest), content_type, headers)
 
 
 def open_under(root_fd: int, parts: tuple[str, ...]) -> int | None:
@@ -682,11 +762,99 @@ def open_under(root_fd: int, parts: tuple[str, ...]) -> int | None:
     finally:
         if fd != root_fd:
             os.close(fd)
-    info = os.fstat(leaf)
+    try:
+        info = os.fstat(leaf)
+    except OSError:
+        os.close(leaf)
+        return None
     if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
         return leaf
     os.close(leaf)
     return None
+
+
+REPLAY_LINE_LIMIT = 1024 * 1024
+LAST_EVENT_ID = re.compile(r"0|[1-9][0-9]{0,17}")
+JOB_STREAM = re.compile(r"/api/jobs/([^/]+)/stream")
+
+
+def replay_frames(handles: tuple[BinaryIO, ...], after: int) -> Iterator[bytes]:
+    for handle in handles:
+        while line := handle.readline(REPLAY_LINE_LIMIT + 1):
+            if not line.endswith(b"\n"):
+                if len(line) <= REPLAY_LINE_LIMIT:
+                    break
+                while (rest := handle.readline(REPLAY_LINE_LIMIT + 1)) and not rest.endswith(b"\n"):
+                    pass
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            seq = record.get("seq") if isinstance(record, dict) else None
+            if type(seq) is not int or seq <= after:
+                continue
+            try:
+                data = json.dumps(record, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+            except ValueError:
+                continue
+            after = seq
+            yield f"id: {seq}\ndata: {data}\n\n".encode()
+
+
+class _Replay(NamedTuple):
+    finished_at: int | float | None
+    handles: tuple[BinaryIO, ...]
+
+
+class _ReplaySource:
+    def __init__(self, source: DirectSource, replay_root: Path):
+        self.source = source
+        self.root = replay_root
+        self.root_fd = open_replay_root(replay_root)
+
+    def close(self) -> None:
+        if self.root_fd >= 0:
+            fd, self.root_fd = self.root_fd, -1
+            os.close(fd)
+
+    def _lookup(self, job_id: str) -> tuple[tuple[str, ...], int | float | None] | None:
+        metadata = self.source.replay_metadata(job_id)
+        if metadata is None:
+            return None
+        directory, finished_at = metadata
+        path = _absolute_path(directory)
+        if path is None or path == self.root or not path.is_relative_to(self.root):
+            return None
+        return path.relative_to(self.root).parts, finished_at
+
+    @contextlib.contextmanager
+    def open(self, job_id: str) -> Iterator[_Replay | None]:
+        if self.root_fd < 0 or not isinstance(job_id, str) or RUN_ID.fullmatch(job_id) is None:
+            yield None
+            return
+        metadata = self._lookup(job_id)
+        if metadata is None:
+            yield None
+            return
+        parts, finished_at = metadata
+        with contextlib.ExitStack() as stack:
+            handles = []
+            for name in ("stream.jsonl.1", "stream.jsonl"):
+                try:
+                    fd = open_under(self.root_fd, (*parts, name))
+                except (OSError, ValueError):
+                    continue
+                if fd is None:
+                    continue
+                try:
+                    handle = os.fdopen(fd, "rb")
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    continue
+                handles.append(stack.enter_context(handle))
+            yield _Replay(finished_at, tuple(handles)) if handles else None
 
 
 def read_snapshot_file(root_fd: int, name: str) -> bytes | None:
@@ -822,11 +990,39 @@ class DirectSource:
         except self._unavailable as exc:
             raise SnapshotUnavailable(str(exc)) from None
 
+    def replay_metadata(self, job_id: str) -> tuple[str, int | float | None] | None:
+        return self._snapshot.replay_metadata(job_id)
+
     def warm(self) -> None:
         self._snapshot.warm()
 
     def close(self) -> None:
         self._snapshot.close()
+
+
+class DirectEvidence:
+    def __init__(self, config: DirectConfig):
+        try:
+            from lib import qa_evidence
+        except Exception as exc:
+            raise ConfigError(
+                f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
+            ) from None
+        self.lib = qa_evidence
+        self.db = config.db
+        self.root = config.qa_evidence
+
+    def check_root(self) -> None:
+        try:
+            os.close(self.lib.open_evidence_root(self.root))
+        except OSError:
+            raise ConfigError(
+                "DASHBOARD_QA_EVIDENCE_DIR is missing, not a directory, or reached through a symlink: "
+                f"{self.root}"
+            ) from None
+
+    def serve(self, route: QaRoute) -> contextlib.AbstractContextManager[object]:
+        return self.lib.serve_qa(self.db, self.root, route.run_id, route.lane)
 
 
 SESSION_SECONDS = 12 * 3600
@@ -3214,7 +3410,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             return False
         relay: RelayDir | None = self.server.relay  # type: ignore[attr-defined]
         client_ip = self._action_client()
-        if not actions.allows(client_ip):
+        stream = JOB_STREAM.fullmatch(path) if self.server._replay_source else None  # type: ignore[attr-defined]
+        if stream is not None:
+            self._job_stream(actions, client_ip, stream[1])
+        elif not actions.allows(client_ip):
             self._json(404, {"error": "not-found"})
         elif path == "/api/session":
             session = self._current(actions)
@@ -3232,6 +3431,41 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         else:
             self._json(404, {"error": "not-found"})
         return True
+
+    def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
+        if not actions.allows(client_ip):
+            self._json(403, {"error": "forbidden-client"})
+            return
+        session = self._current(actions)
+        if session is None:
+            self._json(401, {"error": "no-session"})
+            return
+        try:
+            require_approver(actions, session)
+        except ApiError as exc:
+            self._json(exc.status, exc.body)
+            return
+        last = self.headers.get("Last-Event-ID", "")
+        after = int(last) if LAST_EVENT_ID.fullmatch(last) else 0
+        with self.server._replay_source.open(job_id) as replay:  # type: ignore[attr-defined]
+            if replay is None or replay.finished_at is None:
+                self._json(404, {"error": "not-found"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            for key, value in {**SECURITY_HEADERS, "X-Accel-Buffering": "no"}.items():
+                self.send_header(key, value)
+            for value in self._renewal_cookies:
+                self.send_header("Set-Cookie", value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for frame in replay_frames(replay.handles, after):
+                    self.wfile.write(frame)
+                self.wfile.write(b"event: end\ndata: {}\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
 
     def _ask(self, actions: Actions) -> None:
         query = urllib.parse.parse_qs(urlsplit(self.path).query)
@@ -3650,7 +3884,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         else:
             expect = payload["expect"]
             if not _is_routing_version(expect) or (
-                op == "save" and not _is_routing_shape(payload["value"])
+                op == "save" and not (
+                    _is_routing_shape(payload["value"])
+                    or (payload["value"] is None and isinstance(payload.get("pools"), dict) and payload["pools"])
+                )
             ):
                 raise ApiError(400, "bad-value")
             if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
@@ -3839,16 +4076,38 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def _serve_qa(self, path: str, *, body: bool) -> None:
         route = qa_route(path)
+        evidence: DirectEvidence | None = self.server.evidence  # type: ignore[attr-defined]
+        if route is not None and evidence is not None:
+            qa_evidence = evidence.lib
+            with evidence.serve(route) as result:
+                match result:
+                    case qa_evidence.QaPage(html=html):
+                        data = html.encode()
+                        self._send_head(200, "text/html; charset=utf-8", len(data), QA_HEADERS)
+                        if body:
+                            self.wfile.write(data)
+                    case qa_evidence.QaFile(handle=handle, size=size):
+                        self._stream(handle, size, route.content_type, route.headers, body=body)
+                    case qa_evidence.QaMissing():
+                        self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
+                    case qa_evidence.QaUnavailable():
+                        raise SnapshotUnavailable(result.what)
+            return
         fd = open_under(self.server.root_fd, route.parts) if route else None  # type: ignore[attr-defined]
         if route is None or fd is None:
             self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
             return
         with os.fdopen(fd, "rb") as handle:
-            remaining = os.fstat(handle.fileno()).st_size
-            self._send_head(200, route.content_type, remaining, route.headers)
-            while body and remaining > 0 and (chunk := handle.read(min(QA_CHUNK, remaining))):
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+            self._stream(handle, os.fstat(handle.fileno()).st_size, route.content_type, route.headers, body=body)
+
+    def _stream(
+        self, handle: BinaryIO, size: int, content_type: str, headers: dict[str, str], *, body: bool
+    ) -> None:
+        self._send_head(200, content_type, size, headers)
+        remaining = size
+        while body and remaining > 0 and (chunk := handle.read(min(QA_CHUNK, remaining))):
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
 
     def _send(self, code: int, data: bytes, content_type: str, *, body: bool) -> None:
         self._send_head(code, content_type, len(data), SECURITY_HEADERS)
@@ -3907,6 +4166,7 @@ class SnapshotServer(ThreadingHTTPServer):
         self.spool: Spool | None = None
         self.audit: Audit | None = None
         self.relay: RelayDir | None = None
+        self._replay_source: _ReplaySource | None = None
         self.signins = SignIns()
         self.sweep_stop = threading.Event()
         self.sweeper: threading.Thread | None = None
@@ -3914,6 +4174,9 @@ class SnapshotServer(ThreadingHTTPServer):
         try:
             self.checkout = DirectCheckout(direct.factory) if direct else None
             self.source = DirectSource(direct, checkout=self.checkout) if direct else DirSource(self.root_fd)
+            if direct is not None and direct.replay_root is not None:
+                self._replay_source = _ReplaySource(self.source, direct.replay_root)
+            self.evidence = DirectEvidence(direct) if direct and direct.qa_evidence else None
             if actions is not None and actions.session_store is not None:
                 self.session_store = SessionStore(actions.session_store)
             if actions is not None:
@@ -4009,7 +4272,7 @@ class SnapshotServer(ThreadingHTTPServer):
         if self.root_fd >= 0:
             os.close(self.root_fd)
             self.root_fd = -1
-        for held in (self.session_store, self.spool, self.audit, self.relay):
+        for held in (self.session_store, self.spool, self.audit, self.relay, self._replay_source):
             if held is not None:
                 held.close()
 
@@ -4032,6 +4295,8 @@ def main(argv: list[str]) -> int:
         host, port, root, direct, actions = load_config(dict(os.environ))
         if argv == ["--check"] and direct:
             DirectSource(direct, report=lambda line: None).read("status.json")
+        if argv == ["--check"] and direct and direct.qa_evidence:
+            DirectEvidence(direct).check_root()
     except (ConfigError, SnapshotUnavailable) as exc:
         print(f"factory-dashboard-http: {exc}", file=sys.stderr)
         return 1
@@ -4039,6 +4304,8 @@ def main(argv: list[str]) -> int:
         suffix = f" with GitHub actions for {actions.approver}" if actions else ""
         if direct:
             suffix += f" and the snapshot built from {direct.db} (TTL {direct.ttl}s)"
+        if direct and direct.qa_evidence:
+            suffix += f" and QA evidence from {direct.qa_evidence}"
         if actions and actions.settings_spool:
             suffix += f" and settings requests to {actions.settings_spool}"
         if actions and actions.audit:

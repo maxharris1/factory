@@ -37,7 +37,7 @@ Optional:
 
 ## Scoping
 
-- Stay `<400` lines (`<=296` raw before `1.35x` padding) and `<=5` criteria; split larger work.
+- Fit the target repo's factory.md `plan:` line (default `400` lines at `1.6` padding, so `<=250` raw) and `<=5` criteria; split larger work.
 - `plan:light` on 2-3 `Touches:` at `Risk: low` and `Plan first: no`; `plan:full` on `Plan first: yes`, `Risk: high`, or `>3` `Touches:`/named files; else `building`.
 
 ## Filing

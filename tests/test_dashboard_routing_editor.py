@@ -1328,6 +1328,22 @@ CASES = {
 
 
 @pytest.mark.parametrize("render", BOTH)
+def test_versioned_pools_keep_tracked_share_totals_and_list_order(tmp_path, render):
+    db, log = seeded(tmp_path / "db")
+    yml = _yml(tmp_path)
+    saved = _save(db, yml, "pool-only", {
+        "shares": None, "pools": {"plan": [{"harness": "codex", "model": "gpt-custom", "effort": "high"}]},
+    }, expect=None)
+    assert saved.result == "applied"
+    snapshot = _snapshot(db, log, yml)
+    html = _panel(tmp_path, snapshot, render)
+    assert html == _panel(tmp_path, snapshot, "server")
+    assert f'saved version {saved.row}' in html
+    assert _total("build", 25, rest=True) + _total("review", 0, rest=True) in html
+    assert LIST_ORDER in html
+
+
+@pytest.mark.parametrize("render", BOTH)
 @pytest.mark.parametrize("case", CASES)
 def test_server_and_script_draw_the_same_panel(tmp_path, case, render):
     snapshot = CASES[case](tmp_path / "db")

@@ -13,6 +13,7 @@ from lib.brief.common import (
     ticket_ref,
     title_line,
 )
+from lib.factory_md import padding_text
 from lib.queue import Job
 
 # The most a plan handoff carries: GitHub caps a comment at 65,536 characters.
@@ -38,13 +39,13 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             *_first_plan_lines(facts),
             f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo.",
             *(journey_lines("plan", facts["qa_plan"]) if facts["qa_plan"] else []),
-            "3. Estimate the changed lines the build will add and remove, tests and docs included. "
-            "Put the number on its own line in the plan body as `Estimate: <n>`, before any "
-            "`## Proposed split`. `orch job done` refuses a plan without it.",
-            "4. The size check multiplies the estimate by 1.35 and rounds up, because estimates run "
-            f"low. When that padded number is over {facts['plan_max_lines']} lines, or the ticket has "
-            f"more than {facts['plan_max_criteria']} acceptance criteria, add a `## Proposed split` "
-            "section with one `### <title>` block per smaller ticket. Under each title put its "
+            "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
+            "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
+            "`## Proposed split`. `orch job done` requires it.",
+            "4. The size check multiplies the estimate by "
+            f"{padding_text(facts['plan_padding_factor'])} and rounds up, because estimates run low. "
+            f"When that padded number is over {facts['plan_max_lines']} lines, or the ticket has more than {facts['plan_max_criteria']} acceptance criteria, add a "
+            "`## Proposed split` section with one `### <title>` block per smaller ticket. Under each title put its "
             "criteria as `- ac-<n>: ...` lines, its expected lines as `Estimate: <n>`, and "
             "`Depends on: part <k>` naming the earlier parts it builds on, or `Depends on: none`. "
             "A part with no `Depends on:` line depends on the part before it. "

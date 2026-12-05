@@ -4,7 +4,7 @@ import json
 import re
 
 from lib.dashboard_pages.common import (
-    _BOTS, _JOB_STATE, _chip, _e, github_links, github_refs, _panel, _span, _thread_key, _ticket, duration,
+    _BOTS, _JOB_STATE, _chip, _e, github_comment_href, github_links, _panel, _span, _thread_key, _ticket, duration,
     ticket_page_href,
 )
 from lib.max_actions import ACTIONS, Why
@@ -305,11 +305,7 @@ _WHY: dict[Why, str] = {
 
 def _comment_href(row: dict) -> str | None:
     """The comment that explains the wait (commentHref in the script)."""
-    refs = github_refs(row)
-    comment_id = str(row["wait"].get("comment_id"))
-    if refs is None or not re.fullmatch(r"[0-9]+", comment_id):
-        return None
-    return f"https://github.com/{refs['repo']}/issues/{refs['pr'] or refs['issue']}#issuecomment-{comment_id}"
+    return github_comment_href(row, row["wait"].get("comment_id"))
 
 
 def _wait(row: dict) -> str:

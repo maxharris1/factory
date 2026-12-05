@@ -15,6 +15,7 @@ from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
+from lib.schema import EFFORTS, HARNESSES, MODEL_TOKEN
 
 SELF_HEAL = (f"every {heal.PASS_SECONDS // 60} minutes; at most {heal.MAX_ATTEMPTS} restarts of a component "
              f"in {heal.WINDOW_SECONDS // 60} minutes; never overrides an operator's stop")
@@ -77,6 +78,9 @@ ROUTING_CONFIG = {
     "roles": ROLES,
     "drawnRoles": DRAWN_ROLES,
     "roleSlots": ROLE_SLOTS,
+    "harnesses": HARNESSES,
+    "efforts": EFFORTS,
+    "modelToken": MODEL_TOKEN.pattern,
     "harnessClasses": _HARNESS_CLASSES,
     "leanOrder": ("hard", "any", "easy"),
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
@@ -108,6 +112,7 @@ ROUTING_CONFIG = {
         "routingUnavailable": "routing unavailable",
         "sharesUnavailable": "routing shares unavailable",
         "orderUnavailable": "routing order unavailable",
+        "poolConflict": "routing changed before save; model and effort edits discarded",
         "unavailable": "unavailable",
         "harnessDefault": "harness default",
         "listOrder": "list order",
@@ -407,7 +412,7 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
     staged: list[dict] = []
     segments: list[BarSegment] = []
     remaining = 100
-    tracked_defaults = "version" in editor and editor["version"] is None
+    tracked_defaults = ("version" in editor and editor["version"] is None) or editor.get("shares_defaults") is True
     for harness in ordered_harnesses:
         row, seat = by_harness[harness]
         listed = bool(seat.get("listed"))
@@ -609,7 +614,7 @@ def _routing_row_html(row: RoutingRow) -> str:
     val_cls = "mc-a-rt-val mc-a-rt-live" if row.live else "mc-a-rt-val mc-a-rt-dim"
     return (
         f'<div class="mc-a-rt-row mc-a-rt-seat-{row.seat_kind}" '
-        f'data-harness="{_e(row.harness)}" data-seat="{row.seat_kind}">'
+        f'data-harness="{_e(row.harness)}">'
         f'<span class="mc-a-rt-chip mc-a-rt-h-{row.harness_cls}">{_e(row.harness)}</span>'
         f'<span class="mc-a-rt-field mc-a-rt-model">{_e(row.model)}</span>'
         f'<span class="mc-a-rt-field mc-a-rt-effort">{_e(row.effort)}</span>'

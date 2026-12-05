@@ -159,7 +159,7 @@ class DispatcherBase:
         self.feeder = feeder
         self.lock_ledger = LockLedger()
         self.ci_silence_pending: dict[tuple[str, str], tuple[str, float]] = {}
-        self._silent_approval_heads: dict[tuple[str, str], str] = {}
+        self._silent_ci_waits: dict[tuple[str, str], tuple[str, Comment]] = {}
         self.attention_outbox: dict[tuple[str, str, str], tuple[str, float] | None] = {}
         self.cycle_alarms = cycle_alarms()
         # #130: decides whether an update-from-main kept the approval. None,
@@ -579,12 +579,12 @@ class DispatcherBase:
             if not actual_executed and str(row["state"]) == "queued" and not named_builder:
                 ticket = self._with_live_routing(ticket)
                 live = None if ticket.routing_snapshot is None else ticket.routing_snapshot[1]
-                override_active = live is not None and live.version is not None
+                share_override = live is not None and live.has_share_override
                 build_off = _disabled_harnesses(live, "build")
                 old_builder = actual_built_by.harness
                 unavailable = old_builder in self.refused_harnesses or old_builder in build_off
                 guarded = False
-                if not unavailable and override_active:
+                if not unavailable and share_override:
                     guards = self._guards(ticket)
                     if guards is not None:
                         facts = guards(old_builder)
@@ -609,16 +609,17 @@ class DispatcherBase:
             ticket = self._with_live_routing(ticket)
         central = _routing_config(ticket)
         live = None if (named_builder and named_reviewer) or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
-        override_active = live is not None and live.version is not None
+        mix_active = live is not None and live.version is not None
+        share_override = live is not None and live.has_share_override
         build_off = frozenset() if named_builder else _disabled_harnesses(live, "build")
         review_off = frozenset() if named_reviewer else _disabled_harnesses(live, "review")
-        guards = self._guards(ticket) if override_active else None
+        guards = self._guards(ticket) if share_override else None
 
         builder_unavailable = (
             builder in self.refused_harnesses or (not named_builder and builder in build_off)
         )
         builder_guarded = False
-        if not named_builder and not builder_unavailable and override_active and guards is not None:
+        if not named_builder and not builder_unavailable and guards is not None:
             facts = guards(builder)
             builder_guarded = facts.refused or facts.signed_out or facts.usage_held
 
@@ -669,7 +670,7 @@ class DispatcherBase:
                             unavailable=same_family_builders | {builder},
                             zero_share=zero_build,
                             deprioritized=deprioritized_build,
-                            override_active=override_active,
+                            mix_active=mix_active,
                         )
                         if fresh_builder is not None and fresh_builder.harness in deprioritized_build and has_healthy_alt:
                             # Prefer a healthy builder even if it requires re-picking the reviewer.
@@ -683,7 +684,7 @@ class DispatcherBase:
                             unavailable={builder},
                             zero_share=zero_build,
                             deprioritized=deprioritized_build,
-                            override_active=override_active,
+                            mix_active=mix_active,
                         )
                     if fresh_builder is not None:
                         builder = fresh_builder.harness
@@ -753,7 +754,7 @@ class DispatcherBase:
             reviewer in self.refused_harnesses or reviewer_off_now or same_family_now
         )
         reviewer_guarded = False
-        if not named_reviewer and not reviewer_unavailable and override_active and guards is not None:
+        if not named_reviewer and not reviewer_unavailable and guards is not None:
             rfacts = guards(reviewer)
             reviewer_guarded = rfacts.refused or rfacts.signed_out or rfacts.usage_held
 
@@ -770,7 +771,7 @@ class DispatcherBase:
                         for c in review_pool
                         if family_for(c.harness, c.model)[0] == actual_family
                     }
-                if override_active and review_source == "routing.yml":
+                if share_override and review_source == "routing.yml":
                     builder_family = family_for(built_by.harness, built_by.model)[0]
                     deprioritized_review = _fallback_deprioritized(
                         "review",
@@ -809,7 +810,8 @@ class DispatcherBase:
                     unavailable=actual_family_reviewers,
                     zero_share=zero_review,
                     deprioritized=deprioritized_review,
-                    override_active=override_active,
+                    mix_active=mix_active,
+                    share_override=share_override,
                 )
                 if fresh is not None:
                     reviewer = fresh.harness
@@ -880,14 +882,14 @@ class DispatcherBase:
         if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
         live = None if (named_builder and named_reviewer) or ticket.routing_snapshot is None else ticket.routing_snapshot[1]
-        override_active = live is not None and live.version is not None
+        share_override = live is not None and live.has_share_override
         live_build_off = frozenset() if named_builder else _disabled_harnesses(live, "build")
         live_review_off = frozenset() if named_reviewer else _disabled_harnesses(live, "review")
         build_off = self.refused_harnesses | live_build_off
         review_off = self.refused_harnesses | live_review_off
-        if not override_active and not self.refused_harnesses:
+        if not share_override and not self.refused_harnesses:
             return
-        guards = self._guards(ticket) if override_active else None
+        guards = self._guards(ticket) if share_override else None
         guard_cache: dict[str, bool] = {}
 
         def _is_guarded(harness: str) -> bool:

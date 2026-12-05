@@ -1036,7 +1036,7 @@ class GitHubReviewActions:
         combined = _object(self._json(f"{commit}/status"))
         total = _count(combined.get("total_count"), "combined status")
         if counted != {len(runs)}:
-            return CIResult("pending")
+            return CIResult("pending", observation_complete=False)
         if not runs and not total:
             return CIResult("pending", reported=False)
         runs = _latest_attempts(runs)
@@ -1050,6 +1050,7 @@ class GitHubReviewActions:
                 return CIResult(
                     "pending",
                     checks=tuple(_check_row(run, gates=False) for run in runs),
+                    observation_complete=False,
                 )
             if isinstance(workflow_runs, dict) and workflow_runs:
                 keep = _filter_non_pr_runs(runs, workflow_runs, required_checks)

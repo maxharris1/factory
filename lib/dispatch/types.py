@@ -201,6 +201,7 @@ class CIResult:
     checks: tuple[CheckRow, ...] = field(default=(), compare=False)
     statuses: tuple[CheckRow, ...] = field(default=(), compare=False)
     stale: tuple[CIChange, ...] = field(default=(), compare=False)
+    observation_complete: bool = True
 
     def __post_init__(self) -> None:
         if self.status not in CI_STATUSES:
@@ -252,7 +253,10 @@ def _required_verdict(glob: str, checks: tuple[CheckRow, ...]) -> _RequiredVerdi
 
 
 def ci_required(result: CIResult, required: tuple[str, ...]) -> CIResult:
-    if not required or not result.reported or (result.status == "pending" and not result.gate_checks):
+    if (
+        not required or not result.reported or not result.observation_complete
+        or (result.status == "pending" and not result.gate_checks)
+    ):
         return result
     verdicts = [_required_verdict(glob, result.gate_checks) for glob in required]
     failed_names = tuple(dict.fromkeys(name for verdict in verdicts for name in verdict.failed))
