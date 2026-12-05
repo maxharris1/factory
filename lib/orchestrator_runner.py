@@ -100,7 +100,7 @@ def _deliver(
         try:
             reader = _start_reader(session, child, log)
         except RuntimeError as exc:
-            _kill_harness_session(child)
+            _kill_harness_session(child, lease, session, log)
             _end_session(session, None, lease, 128 + signal.SIGTERM, log)
             orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
             raise RunnerError(f"cannot read harness output: {exc}; released {wake.job_id}") from exc
@@ -112,7 +112,7 @@ def _deliver(
             pass
         code = _await(child, lease, stop=stop, session=session, log=log)
         if code is None:
-            _kill_harness_session(child)
+            _kill_harness_session(child, lease, session, log)
             _end_session(session, reader, lease, 128 + signal.SIGTERM, log)
             orchestrator_pull.release_wake(db, wake.job_id, lease_token=token)
             log(f"{wake.job_id}: stopped, harness ended and wake released")
@@ -241,14 +241,34 @@ def _end_session(
         log(f"telemetry: finish skipped ({type(exc).__name__})")
 
 
-def _kill_harness_session(child: subprocess.Popen[bytes]) -> None:
+def _kill_harness_session(
+    child: subprocess.Popen[bytes],
+    lease: _Lease,
+    session: telemetry.Session | None,
+    log: Callable[[str], None],
+) -> None:
     for signum, grace in ((signal.SIGTERM, END_GRACE_SECONDS), (signal.SIGKILL, None)):
         try:
             os.killpg(child.pid, signum)
         except ProcessLookupError:
             return
-        try:
-            child.wait(timeout=grace)
+        if _wait_ticking(child, grace, lease, session, log):
             return
-        except subprocess.TimeoutExpired:
-            continue
+
+
+def _wait_ticking(
+    child: subprocess.Popen[bytes],
+    grace: float | None,
+    lease: _Lease,
+    session: telemetry.Session | None,
+    log: Callable[[str], None],
+) -> bool:
+    deadline = None if grace is None else time.monotonic() + grace
+    while child.poll() is None:
+        left = CHILD_POLL_SECONDS if deadline is None else min(CHILD_POLL_SECONDS, deadline - time.monotonic())
+        if left <= 0:
+            return False
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=left)
+        _tick(lease, session, log)
+    return True

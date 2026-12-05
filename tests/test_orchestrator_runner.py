@@ -498,6 +498,30 @@ def test_stopping_the_runner_records_stop_row(tmp_path, telemetry_env):
     assert row["finished_at"] is not None
 
 
+def test_graceful_stop_flushes_on_lease_cadence(tmp_path, telemetry_env):
+    db, _ = paid_wake(tmp_path)
+    telemetry_env.setenv("ORCH_TELEMETRY", "counters")
+    events = []
+    flush, finish = telemetry.Session.flush, telemetry.Session.finish
+    def flushed(self):
+        events.append(("flush", time.monotonic()))
+        flush(self)
+    def finished(self, code):
+        events.append(("finish", time.monotonic()))
+        finish(self, code)
+    telemetry_env.setattr(telemetry.Session, "flush", flushed)
+    telemetry_env.setattr(telemetry.Session, "finish", finished)
+    slow = ("import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: (time.sleep(4), sys.exit(143)));"
+            " sys.stdin.read(); time.sleep(30)")
+    stop = StopFlag()
+    threading.Timer(0.5, stop.set).start()
+    deliver(db, [sys.executable, "-c", slow], lease_seconds=5, stop=stop)
+    assert inbox_row(db)["pull_state"] == "queued"
+    [(_, ended)] = [e for e in events if e[0] == "finish"]
+    stopping = [t for kind, t in events if kind == "flush" and t < ended][1:]
+    assert len(stopping) >= 2, f"no cadence flush while the harness ended: {events}"
+
+
 def test_missing_binary_records_127_and_releases(tmp_path, telemetry_env):
     db, _ = paid_wake(tmp_path)
     command, _ = stub_config(tmp_path, missing=True)
