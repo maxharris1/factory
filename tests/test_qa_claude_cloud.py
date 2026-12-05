@@ -50,6 +50,7 @@ from lib.qa_runners import (
     UsageLimit,
 )
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
+from lib.qa_runners._claude_cloud_exec import _looks_like_trust_prompt
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
     CONFIG_DIR_ENV,
@@ -68,7 +69,6 @@ from lib.qa_runners.claude_cloud import (
     _default_run,
     _default_run_pty,
     _helper_script,
-    _looks_like_trust_prompt,
     _RemoteHelper,
     parse_launch_output,
     remote_target_from_machines,
