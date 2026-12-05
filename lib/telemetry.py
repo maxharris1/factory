@@ -63,7 +63,8 @@ stdout on a pipe and hands the pipe to a `Session` here:
   that arrived during that window is written when the window ends even if
   the stream goes quiet. `Session.finish` writes once more when the harness
   exits, with the exit status and reason, and a delayed live write cannot
-  replace that final row.
+  replace that final row. Attention also carries `paused`, which
+  `set_paused` changes and writes through the same two-second window.
 * Subscription usage readings (lib/usage_readings.py, #151): the 5-hour
   and 7-day used fraction and reset time only. Claude's come from the
   `get_usage` probe at the job's start (lib/usage_probe.py, `add_usage`)
@@ -119,7 +120,7 @@ the scrubber is blind and every tool name and live run text is stored as
 `[redacted-env]`. Assistant text and tool output are never stored in the table. In full
 telemetry mode, a private, normalized stream.jsonl beside events.jsonl
 stores replay events (assistant, tool_start, tool_end, plan, subagent,
-error), with a sequence and timestamp. Text previews are scrubbed before
+error, steer), with a sequence and timestamp. Text previews are scrubbed before
 being clipped to 4096 UTF-8 bytes. Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
 20 MiB per generation with one backup; only its directory is stored in the
@@ -2619,8 +2620,27 @@ class Summary:
         self._last_total_by_thread: dict[str, dict] = {}
         self.thread_id: str | None = None
         self.model: str | None = None
+        self.paused = False
 
     # -- shared --
+
+    def set_paused(self, paused: bool) -> bool:
+        changed = self.paused != bool(paused)
+        self.paused = bool(paused)
+        return changed
+
+    def record_steer(
+        self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False,
+        *, now: float | None = None,
+    ) -> None:
+        if self.replay is None:
+            return
+        self.replay.emit(
+            time.time() if now is None else now, "steer",
+            actor=self.scrub(actor), op=self.scrub(op),
+            text=None if text is None else self.replay.preview(text),
+            status=self.scrub(status), pinned_to_pr=bool(pinned_to_pr),
+        )
 
     def feed(self, event: dict, now: float) -> None:
         self.events += 1
@@ -3254,6 +3274,7 @@ class Summary:
             "stuck": not finished and quiet is not None and quiet >= 90,
             "looping": self._failure_streak >= 3,
             "tests_failing": self._tests_failing,
+            "paused": self.paused,
         })
         return live, activity, attention
 
@@ -3508,6 +3529,20 @@ class Session:
                 return
             self._disarm_event_flush()
         self._write(None, finished=False)
+
+    def set_paused(self, paused: bool) -> None:
+        """Publish the pause flag through the two-second live window when it changes."""
+        with self._lock:
+            if self._finished:
+                return
+            changed = self.summary.set_paused(paused)
+        if changed:
+            self._coalesce_live_flush()
+
+    def record_steer(self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False) -> None:
+        """Add one steer record to the replay log; the table row is unchanged."""
+        with self._lock:
+            self.summary.record_steer(actor, op, text, status, pinned_to_pr, now=self.clock())
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""

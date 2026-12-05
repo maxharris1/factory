@@ -2486,7 +2486,7 @@ def test_attention_quiet_time_in_persisted_rows(tmp_path: Path, text: bool) -> N
         row = _row(db)
         assert row["updated_at"] == now
         assert json.loads(row["attention"]) == {
-            "quiet_seconds": seconds, "stuck": stuck, "looping": False, "tests_failing": False,
+            "quiet_seconds": seconds, "stuck": stuck, "looping": False, "tests_failing": False, "paused": False,
         }
     now = 1100.0
     session.consume(io.BytesIO(b'{"type":"system","subtype":"init"}\n'))
@@ -2499,8 +2499,23 @@ def test_attention_quiet_time_in_persisted_rows(tmp_path: Path, text: bool) -> N
     row = _row(db)
     assert row["finished_at"] == now
     assert json.loads(row["attention"]) == {
-        "quiet_seconds": 100, "stuck": False, "looping": False, "tests_failing": False,
+        "quiet_seconds": 100, "stuck": False, "looping": False, "tests_failing": False, "paused": False,
     }
+    assert messages == []
+
+
+@pytest.mark.parametrize("text", [True, False])
+def test_attention_paused_defaults_false_and_follows_set_paused(tmp_path: Path, text: bool) -> None:
+    summary = Summary("claude", Scrubber({}), text=text)
+    assert json.loads(summary.row()["attention"])["paused"] is False
+    summary.set_paused(True)
+    assert json.loads(summary.row()["attention"])["paused"] is True
+    session, db, _, messages, _, _ = _driven(tmp_path, text=text)
+    session.flush()
+    assert json.loads(_row(db)["attention"])["paused"] is False
+    session.set_paused(True)
+    session.flush()
+    assert json.loads(_row(db)["attention"])["paused"] is True
     assert messages == []
 
 
@@ -2529,7 +2544,7 @@ def _attention_events(harness: str, ident: int, command: str, *, failed: bool, o
 def test_attention_identical_failed_commands_and_duplicate_events(harness: str) -> None:
     summary = Summary(harness, Scrubber({}), text=False)
     assert json.loads(summary.row()["attention"]) == {
-        "quiet_seconds": None, "stuck": False, "looping": False, "tests_failing": False,
+        "quiet_seconds": None, "stuck": False, "looping": False, "tests_failing": False, "paused": False,
     }
     for ident, command, failed, expected in [
         (1, f"echo {ENV_SECRET}", True, False),
@@ -2652,7 +2667,7 @@ def test_an_old_table_gains_the_live_run_columns(tmp_path: Path) -> None:
     assert row["live_activity"] == "Parsing the stream"
     assert json.loads(row["attention"]) == {
         "quiet_seconds": int(row["updated_at"] - row["last_event_at"]),
-        "stuck": False, "looping": False, "tests_failing": False,
+        "stuck": False, "looping": False, "tests_failing": False, "paused": False,
     }
     assert row["replay_dir"] == str(tmp_path / "state")
     with sqlite3.connect(db) as connection:
@@ -3726,6 +3741,41 @@ def test_replay_hides_deltas_received_before_remote_environment_is_known(tmp_pat
     assert "ORCH-WORKER-ENV" not in json.dumps(events)
 
 
+def test_steer_records_reach_the_replay_scrubbed_and_clipped(tmp_path: Path) -> None:
+    session, db, _, messages = _session(tmp_path, environ={"API_KEY": ENV_SECRET}, clock=lambda: 5000.0)
+    session.record_steer(f"op {ENV_SECRET}", "message", f"please stop {ENV_SECRET}", "sent")
+    session.record_steer("operator", "pin", "x" * (telemetry.SCRUB_LIMIT + 1), "queued", pinned_to_pr=True)
+    session.record_steer("operator", "message", "é" * 5000, "sent")
+    session.record_steer("operator", "pause", None, "applied")
+    assert _stored(db) is None
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert events[0] == {
+        "seq": 1, "ts": 5000.0, "kind": "steer", "actor": "op [redacted-env]", "op": "message",
+        "text": "please stop [redacted-env]", "status": "sent", "pinned_to_pr": False,
+    }
+    assert (events[1]["text"], events[1]["pinned_to_pr"]) == (telemetry.HIDDEN, True)
+    assert events[2]["text"].startswith("é") and len(events[2]["text"].encode()) <= 4096
+    assert events[3]["text"] is None
+    assert ENV_SECRET not in (tmp_path / "state" / "stream.jsonl").read_text()
+    assert messages == []
+
+    (tmp_path / "blind").mkdir()
+    blind, _, _, _ = _session(tmp_path / "blind", worker_env=True)
+    blind.record_steer("operator", "message", "hello", "sent")
+    blind.finish(0)
+    assert [event["text"] for event in _replay(tmp_path / "blind")] == [telemetry.HIDDEN]
+
+
+def test_steer_records_are_dropped_without_a_replay_log(tmp_path: Path) -> None:
+    session, _, _, messages = _session(tmp_path, text=False)
+    session.record_steer("operator", "message", "hello", "sent")
+    session.finish(0)
+    assert not (tmp_path / "state" / "stream.jsonl").exists()
+    Summary("claude", Scrubber({})).record_steer("operator", "message", "hello", "sent")
+    assert messages == []
+
+
 def test_replay_rotation_caps_each_generation_and_keeps_sequence(tmp_path: Path) -> None:
     session, _, _, _ = _session(tmp_path, max_bytes=200)
     session.consume(io.BytesIO(_stream(*[_assistant("message " + str(n)) for n in range(20)])))
@@ -4310,6 +4360,33 @@ def test_heartbeat_publishes_stuck_and_a_change_still_inside_the_window(tmp_path
     assert armed[0]["live"] is False
     assert row["finished_at"] is None
     session.finish(0)
+
+
+def test_set_paused_writes_a_change_through_the_live_window(tmp_path: Path) -> None:
+    session, db, _, messages, state, armed = _driven(tmp_path)
+    session.set_paused(True)
+    assert json.loads(_stored(db)["attention"])["paused"] is True
+    assert armed == []
+
+    state["mono"] = 0.5
+    session.set_paused(False)
+    assert json.loads(_stored(db)["attention"])["paused"] is True
+    assert len(armed) == 1 and armed[0]["delay"] == pytest.approx(EVENT_GAP - 0.5)
+    state["mono"] = EVENT_GAP
+    armed[0]["fn"]()
+    assert json.loads(_stored(db)["attention"])["paused"] is False
+
+    state["mono"], state["wall"] = EVENT_GAP * 3, state["wall"] + 5
+    published = _stored(db)
+    session.set_paused(False)
+    assert _stored(db) == published and len(armed) == 1
+
+    session.finish(0)
+    final = _stored(db)
+    session.set_paused(True)
+    assert _stored(db) == final and len(armed) == 1
+    assert json.loads(final["attention"])["paused"] is False
+    assert messages == []
 
 
 _PARSED = dict(zip(telemetry.USAGE_COLUMNS, (500, 0, 50, 0, 0.3, 0)))
