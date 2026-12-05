@@ -2910,6 +2910,98 @@ def test_review_pool_edit_rebases_onto_reordered_tracked_pool(tmp_path):
     assert _pool_of(live_editor._snapshot(db, log, after_yml), "review") == rebased
 
 
+def _feed(db, yml, body, request_id):
+    request = settings_apply.parse_request(json.dumps({
+        **body, "id": request_id, "actor": "max", "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), request_id)
+    return live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+
+
+@needs_node
+def test_review_pool_edit_survives_newer_version_and_conflict_then_discard_loads_latest(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    newer = [{**c, "effort": "max"} if c["harness"] == "codex" else c for c in _pool_of(snapshot, "review")]
+    assert live_editor._save(db, yml, "req-2", {"shares": live_editor.OVERRIDE, "pools": {"review": newer}},
+                             expect=1).result == "applied"
+    later = live_editor._snapshot(db, log, yml)
+    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
+    assert (snapshot["routing_editor"]["version"], later["routing_editor"]["version"]) == (1, 2)
+    assert _pool_of(later, "review") == newer
+    claude = _ordered_ctl("review", "claude", **{"data-field": "effort"})
+    codex = _ordered_ctl("review", "codex", **{"data-field": "effort"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), live_editor._set(claude, value="low"), ["poll", later],
+        ["read", claude], ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+        READ_STATUS, ["read", claude], ["read", live_editor.SAVE], ["read", live_editor.DISCARD],
+        ["click", live_editor.DISCARD], ["read", claude], ["read", codex], ["read", live_editor.SAVE],
+        live_editor._set(claude, value="high"), SAVE_MIX, SETTLE,
+    ], replies=[{"status": 409, "body": {"error": "changed"}}, QUEUED_REPLY])
+    polled, polled_save, status, kept, kept_save, kept_discard, discarded, codex_read, clean_save = (
+        live_editor._reads(out))
+    assert polled["value"] == "low" and not polled_save["disabled"], "dirty edit survives the newer version"
+    assert status["text"] == "error: another change was saved first"
+    assert kept["value"] == "low" and not kept_save["disabled"] and not kept_discard["disabled"]
+    claude_later = next(c["effort"] for c in newer if c["harness"] == "claude")
+    assert (discarded["value"], codex_read["value"], clean_save["disabled"]) == (claude_later, "max", True)
+    first, second = [p["body"] for p in live_editor._posts(out)]
+    rebased = [{**c, "effort": "low"} if c["harness"] == "claude" else c for c in newer]
+    assert (first["expect"], first["value"], first["pools"]) == (1, None, {"review": rebased})
+    refusal = _feed(db, yml, first, "req-3")
+    assert (refusal.result, refusal.error) == ("refused", "changed")
+    latest = [{**c, "effort": "high"} if c["harness"] == "claude" else c for c in newer]
+    assert (second["expect"], second["value"], second["pools"]) == (2, None, {"review": latest})
+
+
+@needs_node
+def test_review_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    shares = {
+        "claude": {"difficulty": "hard", "build": 50},
+        "codex": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "build": 25},
+        "cursor": {"difficulty": "any", "review": 100},
+    }
+    assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
+    routing_settings.add_model(db, "cursor", "claude-opus-5-5")
+    snapshot = live_editor._snapshot(db, log, yml)
+    saved_model = next(c["model"] for c in _pool_of(snapshot, "review") if c["harness"] == "cursor")
+    edited = [{**c, "model": "claude-opus-5-5"} if c["harness"] == "cursor" else c
+              for c in _pool_of(snapshot, "review")]
+    expected = {"target": "routing", "op": "save", "expect": 1, "value": None, "pools": {"review": edited}}
+    refusal = _feed(db, yml, expected, "mix-request")
+    assert (refusal.result, refusal.error) == ("refused", "no-cross-family-reviewer")
+    refused = live_editor._with_results(snapshot, live_editor._result_row(
+        "mix-request", result="refused", new=None, error=refusal.error))
+    assert live_editor._reset(db, yml, "reset-request", expect=1).result == "applied"
+    defaults = live_editor._snapshot(db, log, yml)
+    defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
+    defaults = live_editor._with_results(defaults, live_editor._result_row(
+        "reset-request", op="reset", previous="v1", new="defaults"))
+    model = _ordered_ctl("review", "cursor", **{"data-field": "model"})
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), live_editor._set(model, value="claude-opus-5-5"), SAVE_MIX, SETTLE,
+        ["poll", refused], READ_STATUS, ["read", model], ["read", live_editor.SAVE], SAVE_MIX, SETTLE,
+        ["click", live_editor.DISCARD], ["read", model], live_editor._set(model, value="claude-opus-5-5"),
+        ["click", live_editor.RESET], ["click", live_editor.CONFIRM_RESET], SETTLE, ["read", model],
+        ["poll", defaults], READ_STATUS, ["read", model], ["read", live_editor.SAVE],
+    ], replies=[QUEUED_REPLY, {"status": 409, "body": {"error": "changed"}},
+                {"status": 202, "body": {"id": "reset-request"}}])
+    status, kept, kept_save, discarded, resetting, reset_status, reset_model, reset_save = live_editor._reads(out)
+    assert status["text"] == "refused: a builder would have no reviewer from another model family"
+    assert kept["value"] == "claude-opus-5-5" and not kept_save["disabled"], "refusal keeps the edit"
+    assert discarded["value"] == saved_model == "grok-4.7-xhigh"
+    assert resetting["value"] == "claude-opus-5-5" and resetting["disabled"], "edit stays locked while reset is pending"
+    assert reset_status["text"] == "applied: tracked defaults"
+    assert reset_model["value"] == "grok-4.7-xhigh" and not reset_model["disabled"] and reset_save["disabled"]
+    first, again, reset = [p["body"] for p in live_editor._posts(out)]
+    assert first == again == expected, "refusal keeps the edit and the expect"
+    assert reset == {"target": "routing", "op": "reset", "expect": 1}
+
+
 @needs_node
 @pytest.mark.parametrize(("role", "mutate", "drop", "move"), [
     ("review", _drop_gemini_review_effort, (("cursor", "review"),), None),
