@@ -492,7 +492,24 @@ def _reader_may(info: os.stat_result, gid: int, bits: int) -> bool:
     return granted & bits == bits
 
 
-def _shared_job_dir(root: str, directory: Path) -> int:
+def _check_job_dir(fd: int, gid: int, name: str) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750 or info.st_gid != gid:
+        raise OSError(f"replay {name} directory must be owned by this user with mode 0750 and the bot directory's group")
+
+
+def _make_subdir(name: str, dir_fd: int) -> bool:
+    old_umask = os.umask(0o027)
+    try:
+        os.mkdir(name, 0o750, dir_fd=dir_fd)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        os.umask(old_umask)
+
+
+def _shared_job_dir(root: str, directory: Path, subdirs: tuple[str, ...] = ()) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     euid = os.geteuid()
     fds = [os.open("/", flags)]
@@ -516,13 +533,29 @@ def _shared_job_dir(root: str, directory: Path) -> int:
         except FileExistsError:
             pass
         fds.append(os.open(directory.name, flags, dir_fd=fds[-1]))
-        info = os.fstat(fds[-1])
-        if info.st_uid != euid or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750 or info.st_gid != gid:
-            raise OSError("replay job directory must be owned by this user with mode 0750 and the bot directory's group")
+        _check_job_dir(fds[-1], gid, "job")
+        for sub in subdirs:
+            made = _make_subdir(sub, fds[-1])
+            fds.append(os.open(sub, flags, dir_fd=fds[-1]))
+            if made and os.fstat(fds[-1]).st_gid != gid:
+                os.fchown(fds[-1], -1, gid)
+            _check_job_dir(fds[-1], gid, sub)
         return gid
     finally:
         for fd in fds:
             os.close(fd)
+
+
+def _publish_fd(fd: int, gid: int, *, truncate: bool = False) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise OSError("replay file must be a single-link regular file owned by this user")
+    os.fchmod(fd, 0o600)
+    if info.st_gid != gid:
+        os.fchown(fd, -1, gid)
+    if truncate:
+        os.ftruncate(fd, 0)
+    os.fchmod(fd, 0o640)
 
 
 # --- scrubbing ------------------------------------------------------------------
@@ -811,24 +844,13 @@ class EventLog:
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             if shared:
-                self._publish(fd)
+                _publish_fd(fd, self._gid, truncate=self.records)
             else:
                 os.fchmod(fd, 0o600)
         except OSError:
             os.close(fd)
             raise
         return fd
-
-    def _publish(self, fd: int) -> None:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-            raise OSError("replay file must be a single-link regular file owned by this user")
-        os.fchmod(fd, 0o600)
-        if info.st_gid != self._gid:
-            os.fchown(fd, -1, self._gid)
-        if self.records:
-            os.ftruncate(fd, 0)
-        os.fchmod(fd, 0o640)
 
     def write(self, data: bytes) -> bool:
         if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
