@@ -862,6 +862,20 @@ def test_a_steer_dir_drops_inherited_special_bits(box: Box, steer_mode: int | No
     assert stat.S_IMODE(the_steer_file(box, request).stat().st_mode) == 0o640
 
 
+def test_a_steer_lands_under_a_chmod_that_stops_options_at_the_mode(box: Box) -> None:
+    chmod = box.ssh.bin / "chmod"
+    chmod.write_text(f'#!/bin/sh\nexec env POSIXLY_CORRECT=1 {shutil.which("chmod")} "$@"\n')
+    chmod.chmod(0o755)
+    box.run_dir().mkdir(parents=True)
+    request, body, name = steer_request(box)
+
+    result = box.send(remote.steer_relay_script(box.target, request.id, name), brief=body)
+
+    assert steer_word(result.stdout) == "relayed", result
+    assert stat.S_IMODE((box.run_dir() / "steer").stat().st_mode) == 0o700
+    assert stat.S_IMODE(the_steer_file(box, request).stat().st_mode) == 0o640
+
+
 def test_a_steer_for_a_missing_start_creates_nothing(box: Box) -> None:
     request, body, name = steer_request(box)
     script = remote.steer_relay_script(box.target, request.id, name)
