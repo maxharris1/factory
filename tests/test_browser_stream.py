@@ -206,6 +206,49 @@ def test_oversize_message_is_refused_with_1009(serve, oversize):
     assert peer.finish() == (CLOSE, 2, struct.pack("!H", 1009))
 
 
+def sized_call(size: int) -> tuple[str, dict[str, str]]:
+    overhead = len(json.dumps({"id": 1, "method": "Big", "params": {"data": ""}}).encode())
+    return "Big", {"data": "x" * (size - overhead)}
+
+
+def frame_header(conn: socket.socket) -> tuple[int, int]:
+    first, second = exact(conn, 2)
+    size = second & 0x7F
+    if size == 126:
+        (size,) = struct.unpack("!H", exact(conn, 2))
+    elif size == 127:
+        (size,) = struct.unpack("!Q", exact(conn, 8))
+    exact(conn, 4)
+    return first & 0x0F, size
+
+
+def test_outbound_message_at_the_cap_is_sent(serve):
+    def script(conn: socket.socket) -> tuple[int, int]:
+        header = frame_header(conn)
+        remaining = header[1]
+        while remaining:
+            chunk = conn.recv(min(remaining, 1 << 20))
+            assert chunk, "client hung up mid-frame"
+            remaining -= len(chunk)
+        read_frame(conn)
+        return header
+
+    peer = serve(script)
+    with CdpSocket(peer.url) as cdp:
+        assert cdp.call(*sized_call(MAX_MESSAGE)) == 1
+    assert peer.finish() == (TEXT, MAX_MESSAGE)
+
+
+def test_outbound_message_over_the_cap_closes_with_1009_before_framing(serve):
+    peer = serve(read_frame)
+    cdp = CdpSocket(peer.url)
+    with pytest.raises(ConnectionClosed, match="over"):
+        cdp.call(*sized_call(MAX_MESSAGE + 1))
+    assert peer.finish() == (CLOSE, 2, struct.pack("!H", 1009))
+    with pytest.raises(ConnectionClosed):
+        cdp.call("Page.enable")
+
+
 def test_recv_times_out_to_none_and_keeps_a_partial_frame(serve):
     message = frame(TEXT, b'{"method": "Late"}')
 

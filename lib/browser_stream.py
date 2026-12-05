@@ -155,6 +155,8 @@ class CdpSocket:
     def _send(self, opcode: int, payload: bytes) -> None:
         if self._closed:
             raise ConnectionClosed("CDP socket is closed")
+        if len(payload) > MAX_MESSAGE:
+            self._fail(1009, f"outbound message over {MAX_MESSAGE} bytes")
         self._sock.sendall(encode_frame(opcode, payload))
 
     def _fail(self, code: int, reason: str) -> NoReturn:
