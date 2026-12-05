@@ -21,7 +21,7 @@ Under `orch wait orchestrator --autostart` (`deploy/orch-orchestrator.service`),
      --tokens-in <in> --tokens-cached <cached> --tokens-out <out> --cost-usd <usd> \
      --result "<short outcome>" --db "$ORCH_DB"
    ```
-   Always pass the `--tokens-*`/`--cost-usd` flags. Under `--autostart` the runner records the spend it parses from your output, and that wins; the flags are the fallback whenever the runner cannot capture or parse usage (telemetry off, no telemetry Session, or no usage in the stream). In a manual pull loop they are the only record.
+   Always pass these flags: under `--autostart` they are the fallback to the runner's parsed spend; in a manual loop they are the only record.
    On transient outage, pass `--release` to return the wake to the inbox.
 
 ## Do not
