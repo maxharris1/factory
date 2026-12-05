@@ -47,7 +47,11 @@ jobs:
             sleep 0.5
           done
           echo "::warning::no systemd user manager for $user; the run scope tests skip"
-      - run: pytest -n 4 -m "not serial and not browser" --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: Run sharded tests
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(python scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }})
+          pytest -n 4 -m "not serial and not browser" "${files[@]}"
 
   checks:
     runs-on: ubuntu-latest
