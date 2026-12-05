@@ -207,6 +207,8 @@ def test_resume_argv(
         ("cursor", ("cursor-agent", "-p", "--continue", "-"), ALREADY_RESUMES),
         ("gemini", ("agy", "-p", "hi", "-r", "x"), ALREADY_RESUMES),
         ("gemini", ("agy", "--conversation=x", "-p", "hi"), ALREADY_RESUMES),
+        ("gemini", ("agy", "-c", "-p", "hi"), ALREADY_RESUMES),
+        ("gemini", ("agy", "-p", "hi", "--continue"), ALREADY_RESUMES),
         (
             "cursor",
             ("cursor-agent", "--output-format", "stream-json", "-p", "one", "two"),
@@ -256,3 +258,8 @@ def test_resume_argv_of_a_routed_stream_flagged_waiter(
     command = resume_command(flags.harness, flags.argv)
     assert isinstance(command, ResumeCommand)
     assert command.argv("S-1", "msg") == expected
+
+
+def test_stream_flagged_agy_continue_alias_is_already_resuming() -> None:
+    flags = stream_flags(["agy", "-c", "-p", "old"], "gemini")
+    assert resume_command(flags.harness, flags.argv) == Unsupported(ALREADY_RESUMES)

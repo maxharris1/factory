@@ -18,6 +18,7 @@ class ResumeSpec:
     print_flags: frozenset[str]
     prompt_prefixes: tuple[str, ...]
     value_options: frozenset[str]
+    resume_options: frozenset[str] = _RESUME_OPTIONS
 
 
 RESUME_SPECS: dict[str, ResumeSpec] = {
@@ -44,6 +45,7 @@ RESUME_SPECS: dict[str, ResumeSpec] = {
                 "--print-timeout",
             }
         ),
+        resume_options=_RESUME_OPTIONS | {"-c"},
     ),
 }
 
@@ -81,7 +83,7 @@ def resume_command(driver: str, argv: Sequence[str]) -> ResumeCommand | Unsuppor
         part in spec.print_flags or part.startswith(spec.prompt_prefixes) for part in rest
     ):
         return Unsupported(NOT_PRINT_MODE)
-    if any(part in _RESUME_OPTIONS or part.startswith(_RESUME_PREFIXES) for part in rest):
+    if any(part in spec.resume_options or part.startswith(_RESUME_PREFIXES) for part in rest):
         return Unsupported(ALREADY_RESUMES)
     slots: list[tuple[int, str]] = []
     skip_value = False
