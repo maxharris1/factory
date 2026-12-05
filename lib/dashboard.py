@@ -2022,9 +2022,16 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
                 "status": _enum(row["status"], CI_JOB_STATUSES),
                 "conclusion": _enum(row["conclusion"], CI_CONCLUSIONS) if row["conclusion"] is not None else None,
             }
-    if "ticket_state" in tables:
-        state_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
-
+    state_columns = (
+        {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
+        if "ticket_state" in tables else set()
+    )
+    held = [
+        f"state.{name} IS NOT NULL" for name in (
+            "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient", "stuck_wake_job_id",
+        ) if name in state_columns
+    ]
+    if held:
         def column(name: str) -> str:
             return f"state.{name}" if name in state_columns else "NULL"
 
@@ -2055,6 +2062,7 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
                    {'clarify.over_size' if jobs else 'NULL'} AS over_size
             FROM ticket_state AS state
             {joins}
+            WHERE {" OR ".join(held)}
             """
         ):
             of(row).update({name: row[name] for name in _PAUSED_FACTS})
