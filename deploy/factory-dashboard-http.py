@@ -899,49 +899,55 @@ def follow_replay(
     connection: socket.socket,
     draining: threading.Event,
 ) -> None:
-    def send(tails: list[_Tail]) -> bool:
-        nonlocal after
+    tail: _Tail | None = None
+
+    def advance(current: BinaryIO | None, rotated: Callable[[], BinaryIO | None]) -> bool:
+        nonlocal after, tail
+        tails = [tail] if tail else []
+        fresh = _Tail.of(current) if current else None
+        if fresh and tail and fresh.identity == tail.identity:
+            current.close()
+        else:
+            older = rotated()
+            tails += [_Tail.of(older)] if older else []
+            tails += [fresh] if fresh else []
+        unique = [t for i, t in enumerate(tails) if all(t.identity != k.identity for k in tails[:i])]
         sent = False
-        for after, frame in replay_frames(tails, after):
+        for after, frame in replay_frames(unique, after):
             wfile.write(frame)
             sent = True
+        for t in tails:
+            if t is not unique[-1]:
+                t.handle.close()
+        tail = unique[-1] if unique else None
         return sent
 
     try:
-        with contextlib.ExitStack() as stack:
-            tail = _Tail.of(replay.current) if replay.current else None
-            send([t for t in (_Tail.of(replay.rotated) if replay.rotated else None, tail) if t])
-            finished = replay.finished_at is not None
-            quiet = time.monotonic()
-            hangup = select.poll()
-            hangup.register(connection, select.POLLIN)
-            while not finished:
-                if hangup.poll(REPLAY_POLL_SECONDS * 1000) or draining.is_set():
-                    return
-                metadata = source.lookup(job_id)
-                if metadata is None or metadata[0] != replay.parts:
-                    return
-                finished = metadata[1] is not None
-                probe = source.open_file(replay.parts, "stream.jsonl")
-                fresh = _Tail.of(probe) if probe else None
-                if fresh and tail and fresh.identity == tail.identity:
-                    probe.close()
-                    fresh = None
-                elif fresh:
-                    stack.enter_context(probe)
-                if send([t for t in (tail, fresh) if t]):
-                    quiet = time.monotonic()
-                elif time.monotonic() - quiet >= REPLAY_KEEPALIVE_SECONDS:
-                    wfile.write(b": keepalive\n\n")
-                    quiet = time.monotonic()
-                if fresh:
-                    if tail:
-                        tail.handle.close()
-                    tail = fresh
-            wfile.write(b"event: end\ndata: {}\n\n")
-            wfile.flush()
+        advance(replay.current, lambda: replay.rotated)
+        finished = replay.finished_at is not None
+        quiet = time.monotonic()
+        hangup = select.poll()
+        hangup.register(connection, select.POLLIN)
+        while not finished:
+            if hangup.poll(REPLAY_POLL_SECONDS * 1000) or draining.is_set():
+                return
+            metadata = source.lookup(job_id)
+            if metadata is None or metadata[0] != replay.parts:
+                return
+            finished = metadata[1] is not None
+            current = source.open_file(replay.parts, "stream.jsonl")
+            if advance(current, lambda: source.open_file(replay.parts, "stream.jsonl.1")):
+                quiet = time.monotonic()
+            elif time.monotonic() - quiet >= REPLAY_KEEPALIVE_SECONDS:
+                wfile.write(b": keepalive\n\n")
+                quiet = time.monotonic()
+        wfile.write(b"event: end\ndata: {}\n\n")
+        wfile.flush()
     except OSError:
         return
+    finally:
+        if tail:
+            tail.handle.close()
 
 
 def read_snapshot_file(root_fd: int, name: str) -> bytes | None:

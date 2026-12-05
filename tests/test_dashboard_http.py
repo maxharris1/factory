@@ -6088,6 +6088,56 @@ def test_job_stream_rotation_between_initial_opens(live_stream, monkeypatch, rot
     assert _ids(body) == expected
 
 
+def _script_current_opens(live_stream, monkeypatch, *steps) -> threading.Event:
+    real_open_file = server_module._ReplaySource.open_file
+    armed = threading.Event()
+    pending = list(steps)
+
+    def open_file(source, parts, name):
+        step = pending.pop(0) if name == "stream.jsonl" and armed.is_set() and pending else None
+        if step == "rename-window":
+            os.replace(live_stream.dir / "stream.jsonl", live_stream.dir / "stream.jsonl.1")
+            try:
+                return real_open_file(source, parts, name)
+            finally:
+                (live_stream.dir / "stream.jsonl").write_bytes(_jsonl(_record(6)))
+        if step == "rename-only":
+            os.replace(live_stream.dir / "stream.jsonl", live_stream.dir / "stream.jsonl.1")
+        if step == "create-and-rotate":
+            (live_stream.dir / "stream.jsonl").write_bytes(_jsonl(_record(6)))
+        if step in ("rotate", "create-and-rotate"):
+            _rotate(live_stream.dir, _record(7))
+            live_stream.finish()
+        return real_open_file(source, parts, name)
+
+    monkeypatch.setattr(server_module._ReplaySource, "open_file", open_file)
+    return armed
+
+
+@pytest.mark.parametrize("last", [None, "3", "5"])
+def test_job_stream_reconciles_rotation_seen_as_missing_current(live_stream, monkeypatch,
+                                                                last: str | None) -> None:
+    armed = _script_current_opens(live_stream, monkeypatch, "rename-window", "rotate")
+    after = int(last or 0)
+    headers = {"Last-Event-ID": last} if last else {}
+    with _open_stream(live_stream.start(), **headers) as stream:
+        assert stream.ids(5 - after) == list(range(after + 1, 6))
+        armed.set()
+        assert [stream.frame() for _ in range(3)] == [_sse(_record(6)), _sse(_record(7)), END]
+        assert stream.frame() is None
+
+
+@pytest.mark.parametrize(("last", "expected"), [(None, [4, 5, 6, 7]), ("5", [6, 7])])
+def test_job_stream_entry_in_missing_current_window(live_stream, monkeypatch, last: str | None,
+                                                    expected: list[int]) -> None:
+    armed = _script_current_opens(live_stream, monkeypatch, "rename-only", "create-and-rotate")
+    armed.set()
+    headers = {"Last-Event-ID": last} if last else {}
+    status, _, body = _get_stream(live_stream.start(), **headers)
+    assert status == 200
+    assert _ids(body) == expected
+
+
 def test_job_stream_keepalive_when_idle(live_stream) -> None:
     with _open_stream(live_stream.start()) as stream:
         assert stream.ids(5) == [1, 2, 3, 4, 5]
