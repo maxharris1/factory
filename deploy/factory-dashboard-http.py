@@ -869,7 +869,7 @@ class _ReplaySource:
             return
         parts, finished_at = metadata
         with contextlib.ExitStack() as stack:
-            rotated, current = (self.open_file(parts, name) for name in ("stream.jsonl.1", "stream.jsonl"))
+            current, rotated = (self.open_file(parts, name) for name in ("stream.jsonl", "stream.jsonl.1"))
             for handle in (rotated, current):
                 if handle is not None:
                     stack.enter_context(handle)

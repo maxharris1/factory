@@ -6062,6 +6062,32 @@ def test_job_stream_resumes_live_across_rotation(live_stream, last: int) -> None
         assert stream.frame() == END
 
 
+@pytest.mark.parametrize(("rotated", "last", "expected"), [
+    (True, None, [4, 5, 6]), (True, "3", [4, 5, 6]), (True, "4", [5, 6]),
+    (False, None, [4, 5, 6]), (False, "4", [5, 6]),
+])
+def test_job_stream_rotation_between_initial_opens(live_stream, monkeypatch, rotated: bool,
+                                                   last: str | None, expected: list[int]) -> None:
+    if not rotated:
+        (live_stream.dir / "stream.jsonl.1").unlink()
+    real_open_file = server_module._ReplaySource.open_file
+    opened: list[str] = []
+
+    def open_file(source, parts, name):
+        handle = real_open_file(source, parts, name)
+        opened.append(name)
+        if len(opened) == 1:
+            _rotate(live_stream.dir, _record(6))
+            live_stream.finish()
+        return handle
+
+    monkeypatch.setattr(server_module._ReplaySource, "open_file", open_file)
+    headers = {"Last-Event-ID": last} if last else {}
+    status, _, body = _get_stream(live_stream.start(), **headers)
+    assert status == 200
+    assert _ids(body) == expected
+
+
 def test_job_stream_keepalive_when_idle(live_stream) -> None:
     with _open_stream(live_stream.start()) as stream:
         assert stream.ids(5) == [1, 2, 3, 4, 5]
