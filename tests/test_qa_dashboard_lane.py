@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from lib.dashboard_pages import backlog
+from lib.dashboard_pages import backlog, inbox
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
@@ -19,19 +20,22 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def ready_url(process: subprocess.Popen[str], timeout: float = 30) -> str:
+def ready_url(process: subprocess.Popen[str], timeout: float = 30, before: list[str] | None = None) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         line = process.stdout.readline()
         if line.startswith("ready: "):
             return line.removeprefix("ready: ").strip()
+        if before is not None:
+            before.append(line.strip())
         if not line and process.poll() is not None:
             raise AssertionError(f"lane exited {process.returncode}: {process.stderr.read()}")
     raise AssertionError("lane never printed ready:")
 
 
-def boot(tmp_path: Path, port: int, pack: Path | None = None) -> subprocess.Popen[str]:
-    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port)}
+def boot(tmp_path: Path, port: int, pack: Path | None = None, **extra: str) -> subprocess.Popen[str]:
+    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port),
+           "QA_LANE_ORDER_PORT": str(free_port()), **extra}
     env.pop("ORCH_DB", None)
     env.pop("QA_LANE_PACK", None)
     if pack is not None:
@@ -95,6 +99,42 @@ def test_the_lane_serves_a_pack_when_asked(tmp_path: Path) -> None:
             assert 'data-action="show-all"' in page
         with urllib.request.urlopen(url + "status.json", timeout=5) as response:
             assert json.load(response)["feeder"]["waiting_blocked"] == 14
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _question_order(url: str) -> tuple[float, list[str]]:
+    with urllib.request.urlopen(url, timeout=5) as response:
+        status = json.load(response)
+    order = {kind.heading: [inbox.row_key(row) for row in rows] for kind, rows in inbox.groups(status)}
+    return status["generated_at_epoch"], order["A question for you"]
+
+
+def test_the_default_boot_serves_the_inbox_order_site_and_polls_it_after_each_load(tmp_path: Path) -> None:
+    initial = ["acme/app#4", "acme/app#78", "acme/app#2", "acme/app#1", "acme/app#8", "acme/app#9"]
+    polled = ["acme/app#78", "acme/app#1", "acme/app#2", "acme/app#8", "acme/app#4", "acme/app#9"]
+    order_port = free_port()
+    process = boot(tmp_path, free_port(), QA_LANE_ORDER_PORT=str(order_port), QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        ready_url(process, before=before)
+        page = f"http://127.0.0.1:{order_port}/inbox.html"
+        assert f"inbox order: {page}" in before
+        status = page.replace("inbox.html", "status.json")
+        for _load in range(2):
+            with urllib.request.urlopen(page, timeout=5) as response:
+                html = response.read().decode()
+            question = html.split('aria-label="A question for you"', 1)[1].split("</section>", 1)[0]
+            assert re.findall(r'data-key="([^"]*)"', question) == initial
+            loaded_at, order = _question_order(status)
+            assert order == initial
+            deadline = time.monotonic() + 10
+            while order != polled and time.monotonic() < deadline:
+                time.sleep(0.2)
+                polled_at, order = _question_order(status)
+            assert order == polled
+            assert polled_at > loaded_at
     finally:
         process.kill()
         process.wait(timeout=10)

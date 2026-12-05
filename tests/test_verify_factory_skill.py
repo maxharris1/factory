@@ -78,6 +78,7 @@ def test_verify_factory_skill_enforces_scratch_db_and_lane_rules() -> None:
         "QA_LANE_DIR",
         "QA_LANE_PORT",
         "QA_LANE_PACK",
+        "QA_LANE_ORDER_PORT",
         "ORCH_DB",
         "ORCH_STATE_DIR",
         "bin/orch init-db",
@@ -173,11 +174,16 @@ def _orch_commands(text: str) -> list[str]:
     return commands
 
 
-def _seed_scratch_lane(lane_dir: Path) -> Path:
+def _lane():
     spec = importlib.util.spec_from_file_location("qa_dashboard_lane", ROOT / "deploy" / "qa-dashboard-lane.py")
     assert spec is not None and spec.loader is not None
     lane = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lane)
+    return lane
+
+
+def _seed_scratch_lane(lane_dir: Path) -> Path:
+    lane = _lane()
     run_dir = lane_dir / "run"
     db, evals = run_dir / "orch.db", run_dir / "evals"
     evals.mkdir(parents=True)
@@ -526,22 +532,14 @@ def test_verify_factory_inbox_order_journey_shows_the_rank_on_load_and_after_a_p
     for feature, order in INBOX_ORDER.items():
         bullet = next(line for line in _section(doc, "Sub-features").splitlines() if f"`{feature}`" in line)
         assert _quoted(order["A question for you"]) in bullet, feature
-    assert "QA_LANE_PACK=tests/fixtures/dashboard_inbox_order/status.json" in doc
+    driving = _section(doc, "Driving it with verify-factory")
+    assert "QA_LANE_PACK" not in doc
+    assert _bash_blocks(driving) == []
+    assert "Give no input and do not reload." in driving
 
     snapshot = _inbox_pack(tmp_path / "seed")
     assert _inbox_order(snapshot) == INBOX_ORDER["inbox-order-initial"]
-
-    site = tmp_path / "lane" / "run" / "site"
-    site.mkdir(parents=True)
-    (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
-    (poll_block,) = _bash_blocks(_section(doc, "Driving it with verify-factory"))
-    env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
-    result = subprocess.run(["bash", "-c", poll_block], cwd=ROOT, env={**env, "QA_LANE_DIR": str(tmp_path / "lane")},
-                            capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    polled = json.loads((site / "status.json").read_text(encoding="utf-8"))
-    assert polled["generated_at_epoch"] != snapshot["generated_at_epoch"]
-    assert _inbox_order(polled) == INBOX_ORDER["inbox-order-poll"]
+    assert _inbox_order(_lane().order_poll(snapshot)) == INBOX_ORDER["inbox-order-poll"]
 
     feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", {
         path.name: path.read_text(encoding="utf-8") for path in sorted(FEATURES_DIR.iterdir()) if path.is_file()})
