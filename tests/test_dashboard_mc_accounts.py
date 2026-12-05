@@ -3816,6 +3816,81 @@ def test_review_add_save_matches_request_and_reads_back(tmp_path, saved, bump):
     assert 'data-ctl="add"' not in ssr
 
 
+LONE_REVIEW_SHARES = {"codex": {"difficulty": "any", "build": 100}, "gemini": {"difficulty": "any", "review": 100}}
+
+
+def _lone_review_fixture(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    held = live_editor._yml(tmp_path, drop=(("claude", "review"), ("cursor", "review")), name="held.yml")
+    assert live_editor._save(db, held, "req-1", LONE_REVIEW_SHARES, expect=None).result == "applied"
+    orphaned = live_editor._yml(tmp_path, drop=(("claude", "review"), ("codex", "review"), ("gemini", "review")),
+                                name="orphaned.yml")
+    return db, log, held, orphaned
+
+
+@needs_node
+def test_review_add_never_takes_traffic_without_an_eligible_incumbent(tmp_path):
+    db, log, _, orphaned = _lone_review_fixture(tmp_path)
+    snapshot = live_editor._snapshot(db, log, orphaned)
+    seats = {row["harness"]: row["review"] for row in snapshot["routing_editor"]["rows"]}
+    assert (seats["cursor"]["listed"], seats["cursor"]["on"]) == (True, False)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["grab", "routing"], ["click", _add_btn("review", "claude")],
+        ["grab", "routing"], ["read", live_editor.SAVE], SAVE_MIX,
+    ])
+    before, after = _grabs(out)
+    group = _add_group(before)
+    assert group["note"] == "Turn on a review seat before adding a fallback."
+    assert group["buttons"] and all("disabled" in b for b in group["buttons"].values())
+    assert "claude" not in _review_shares(after)
+    assert _review_shares(after) == _review_shares(before)
+    (save,) = live_editor._reads(out)
+    assert save["disabled"]
+    assert live_editor._posts(out) == []
+
+
+@needs_node
+def test_review_add_stays_at_zero_when_a_poll_removes_every_incumbent(tmp_path):
+    db, log, held, orphaned = _lone_review_fixture(tmp_path)
+    snapshot = live_editor._snapshot(db, log, held)
+    later = live_editor._snapshot(db, log, orphaned, at=live_editor.POLLED_AT + 5)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["click", _add_btn("review", "claude")], ["grab", "routing"],
+        ["poll", later], ["grab", "routing"], ["read", live_editor.SAVE], SAVE_MIX,
+    ])
+    before, after = _grabs(out)
+    assert _review_shares(before)["claude"] == "0%"
+    claude = next(r for r in _parse_routing_detail(after)["rows"] if r["harness"] == "claude")
+    assert (claude["seat"], claude["value"], claude["note"]) == ("fallback", "0%", "fallback only")
+    (save,) = live_editor._reads(out)
+    assert save["disabled"]
+    assert live_editor._posts(out) == []
+
+
+@needs_node
+def test_review_add_preview_keeps_the_rebased_pool_order(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    narrow = live_editor._yml(tmp_path, drop=(("cursor", "review"), ("gemini", "review")), name="narrow.yml")
+    wider = live_editor._yml(tmp_path, drop=(("cursor", "review"),), name="wider.yml")
+    snapshot = live_editor._snapshot(db, log, narrow)
+    later = live_editor._snapshot(db, log, wider, at=live_editor.POLLED_AT + 5)
+    assert [c["harness"] for c in _pool_of(later, "review")] == ["codex", "claude", "gemini"]
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("review"), ["click", _add_btn("review", "cursor")], ["poll", later],
+        ["grab", "routing"], SAVE_MIX, SETTLE,
+    ])
+    (dirty,) = _grabs(out)
+    shown = [r["harness"] for r in _parse_routing_detail(dirty)["rows"]]
+    (post,) = live_editor._posts(out)
+    sent = [c["harness"] for c in post["body"]["pools"]["review"]]
+    assert shown == sent == ["codex", "claude", "cursor", "gemini"]
+    assert _apply(db, wider, post["body"]).result == "applied"
+    updated = live_editor._snapshot(db, log, wider)
+    reloaded = _drive_mix(tmp_path / "reload", updated, [_ordered_role("review"), ["grab", "routing"]])
+    (html,) = _grabs(reloaded)
+    assert [r["harness"] for r in _parse_routing_detail(html)["rows"]] == sent
+
+
 @needs_node
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
