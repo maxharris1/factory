@@ -586,26 +586,50 @@ def test_pre_pr_linear_question_carries_parsed_questions(tmp_path: Path) -> None
     assert found["substance"] == {**SUBSTANCES["question"][1], "asked_on": "linear"}
 
 
-PROSE_QUESTION = "Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support"
+HEADER = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+ASK_FORMATS = {
+    "prose-owns-its-bullets": (
+        "Which button label should we use?\n- Need help?\n- Contact support\nDefault: Contact support",
+        [{"text": "Which button label should we use?", "options": ["Need help?", "Contact support", "Contact support"],
+          "default": "Contact support"}],
+    ),
+    "two-prose-questions": (
+        f"{HEADER}Which region should we use?\n\nWhich export format?\n- CSV\n- JSON",
+        [{"text": "Which region should we use?", "options": [], "default": None},
+         {"text": "Which export format?", "options": ["CSV", "JSON"], "default": None}],
+    ),
+    "classified-default-able": (
+        f"{HEADER}- [default-able] Retry backoff seconds?\n - Default: 5s\n",
+        [{"text": "Retry backoff seconds?", "options": ["Default: 5s"], "default": "5s"}],
+    ),
+    "intro-over-numbered-questions": (
+        "Could you confirm these two decisions?\n1. Which region?\n - East\n - West\n - Default: East\n"
+        "2. Which export format?\n - CSV\n - JSON\n - Default: CSV",
+        [{"text": "Which region?", "options": ["East", "West", "Default: East"], "default": "East"},
+         {"text": "Which export format?", "options": ["CSV", "JSON", "Default: CSV"], "default": "CSV"}],
+    ),
+}
 
 
+@pytest.mark.parametrize("ask", list(ASK_FORMATS))
 @pytest.mark.parametrize(("ticket_id", "tracker", "comment_id"), [(WAITING, "github", "904"),
                                                                  ("OPS-61", "linear", LINEAR_COMMENT)])
-def test_a_prose_question_keeps_its_own_options_and_default(
-        tmp_path: Path, ticket_id: str, tracker: str, comment_id: str) -> None:
+def test_every_accepted_ask_format_keeps_each_question_with_its_own_options_and_default(
+        tmp_path: Path, ask: str, ticket_id: str, tracker: str, comment_id: str) -> None:
+    body, expected = ASK_FORMATS[ask]
+
     def seed(connection: sqlite3.Connection) -> None:
         add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
-        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=PROSE_QUESTION)
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=body)
 
     db, log = substance_db(tmp_path, seed)
-    inbox = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"]
-    found = inbox[f"{REPO}#{ticket_id}"]
-    assert found["substance"] == {
-        "questions": [{"text": "Which button label should we use?",
-                       "options": ["Need help?", "Contact support", "Contact support"],
-                       "default": "Contact support"}],
-        "asked_on": tracker,
-    }
+    snapshot = collect_snapshot(db, log, now=NOW)
+    key = f"{REPO}#{ticket_id}"
+    found = json.loads(snapshot_text(snapshot, "inbox.json"))["tickets"][key]
+    assert found["substance"] == {"questions": expected, "asked_on": tracker}
+    status = json.loads(snapshot_text(snapshot, "status.json"))
+    row = next(item for item in status["tickets"] if item["record"] == key)
+    assert row["questions"] == [{"text": entry["text"], "options": entry["options"]} for entry in expected]
 
 
 def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:

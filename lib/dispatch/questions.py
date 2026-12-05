@@ -128,31 +128,37 @@ def extract_open_questions(raw_body: str, *, limit: int = 8) -> list[dict[str, o
     offers = _offers(body)
     if not offers:
         return []
-    product = [offer for offer in offers if offer.tag == "product"]
-    if product:
-        chosen = product[:limit]
-    else:
-        owners = [
-            index for index, offer in enumerate(offers) if offer.depth < 0 and "?" in offer.text and offer.options
-        ]
-        owned = {index + 1 + step for index in owners for step in range(len(offers[index].options))}
-        loose = [(index, offer) for index, offer in enumerate(offers) if index not in owned]
-        top_bullets = [offer for _, offer in loose if offer.depth == 0 and offer.tag is None]
-        prose = [offer for _, offer in loose if offer.depth < 0]
-        if top_bullets and any("?" in offer.text or offer.options for offer in top_bullets):
-            chosen = [offer for index, offer in loose if index in owners or offer in top_bullets][:limit]
-        elif owners:
-            chosen = [offers[index] for index in owners][:limit]
-        elif prose:
-            opts = tuple(offer.text for offer in top_bullets)
-            chosen = [_Offer(prose[0].text, False, -1, prose[0].options or opts, default=prose[0].default)]
-        else:
-            chosen = [offer for offer in offers if offer.tag is None][:limit]
+    chosen = [offer for offer in offers if offer.tag == "product"] or _asked(offers) or _unasked(offers)
     return [
         {"text": offer.text, "options": list(offer.options), "default": offer.default}
-        for offer in chosen
+        for offer in chosen[:limit]
         if offer.text.strip()
     ]
+
+
+def _asked(offers: list[_Offer]) -> list[_Offer]:
+    asked: list[_Offer] = []
+    index = 0
+    while index < len(offers):
+        offer = offers[index]
+        span = offers[index + 1 : index + 1 + len(offer.options)]
+        nested = offer.depth >= 0 and bool(offer.options)
+        intro = any(item.depth >= 0 and item.options for item in span)
+        if nested or ("?" in offer.text and not intro):
+            asked.append(offer)
+            index += 1 + len(span)
+        else:
+            index += 1
+    return asked
+
+
+def _unasked(offers: list[_Offer]) -> list[_Offer]:
+    prose = [offer for offer in offers if offer.depth < 0]
+    if not prose:
+        return [offer for offer in offers if offer.tag is None]
+    top_bullets = tuple(offer.text for offer in offers if offer.depth == 0 and offer.tag is None)
+    first = prose[0]
+    return [_Offer(first.text, False, -1, first.options or top_bullets, default=first.default)]
 
 
 def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
