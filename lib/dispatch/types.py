@@ -162,6 +162,7 @@ class CheckRow:
     log_url: str | None = None
     run_id: str | None = None
     job_id: str | None = None
+    check_id: str | None = None
     workflow: str = ""
     run_created_at: float | None = None
     gates: bool = True

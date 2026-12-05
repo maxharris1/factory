@@ -25,16 +25,16 @@ FORBIDDEN_BACKOFF_MAX_SECONDS = 60 * 60.0
 _FAILED = "conclusion IN ({})".format(", ".join(f"'{conclusion}'" for conclusion in CHECK_FAILED))
 _NOT_FAILED = f"NOT COALESCE({_FAILED}, 0)"
 _NOT_SEEN_THIS_CYCLE = "seen_at < ?"
-# A rerun at the same head is a new check run (a new job id) under the same
-# name: the lookups made for the old attempt no longer hold.
-_SAME_JOB = "ci_jobs.job_id IS excluded.job_id"
+_SAME_JOB_ID = "ci_jobs.job_id IS excluded.job_id"
+_CHECK_ID_UNKNOWN_OR_SAME = "COALESCE(ci_jobs.check_id = excluded.check_id, 1)"
+_SAME_ATTEMPT = f"{_SAME_JOB_ID} AND {_CHECK_ID_UNKNOWN_OR_SAME}"
 _READ = "INSERT OR REPLACE INTO ci_pool_reads VALUES (?, ?, ?, ?)"
 _BACKOFF = "INSERT OR REPLACE INTO ci_pool_backoff VALUES (?, ?, ?)"
 _UPSERT = f"""
     INSERT INTO ci_jobs (
         repo, ticket_id, head, workflow, check_name, pr, run_id, job_id, log_url,
-        status, conclusion, started_at, completed_at, seen_at, first_seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        status, conclusion, started_at, completed_at, seen_at, first_seen_at, check_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (repo, ticket_id, head, workflow, check_name) DO UPDATE SET
         pr = excluded.pr,
         run_id = excluded.run_id,
@@ -42,18 +42,19 @@ _UPSERT = f"""
         log_url = excluded.log_url,
         status = excluded.status,
         conclusion = excluded.conclusion,
+        check_id = excluded.check_id,
         seen_at = excluded.seen_at,
-        started_at = CASE WHEN {_SAME_JOB}
+        started_at = CASE WHEN {_SAME_ATTEMPT}
             THEN COALESCE(excluded.started_at, ci_jobs.started_at)
             ELSE excluded.started_at END,
-        completed_at = CASE WHEN {_SAME_JOB} AND excluded.completed_at IS NOT NULL
+        completed_at = CASE WHEN {_SAME_ATTEMPT} AND excluded.completed_at IS NOT NULL
             THEN COALESCE(ci_jobs.completed_at, excluded.completed_at)
             ELSE excluded.completed_at END,
-        created_at = CASE WHEN {_SAME_JOB} THEN ci_jobs.created_at END,
-        runner_name = CASE WHEN {_SAME_JOB} THEN ci_jobs.runner_name END,
-        runner_kind = CASE WHEN {_SAME_JOB} THEN ci_jobs.runner_kind END,
-        failing_tests = CASE WHEN {_SAME_JOB} THEN ci_jobs.failing_tests END,
-        first_seen_at = CASE WHEN {_SAME_JOB}
+        created_at = CASE WHEN {_SAME_ATTEMPT} THEN ci_jobs.created_at END,
+        runner_name = CASE WHEN {_SAME_ATTEMPT} THEN ci_jobs.runner_name END,
+        runner_kind = CASE WHEN {_SAME_ATTEMPT} THEN ci_jobs.runner_kind END,
+        failing_tests = CASE WHEN {_SAME_ATTEMPT} THEN ci_jobs.failing_tests END,
+        first_seen_at = CASE WHEN {_SAME_ATTEMPT}
             THEN COALESCE(ci_jobs.first_seen_at, ci_jobs.seen_at)
             ELSE excluded.first_seen_at END
 """
@@ -119,6 +120,7 @@ def _rows(ticket: TrackedTicket, now: float) -> list[tuple[object, ...]]:
             _completed_at(check, now),
             now,
             now,
+            check.check_id,
         )
         for check in _checks(ticket)
     ]

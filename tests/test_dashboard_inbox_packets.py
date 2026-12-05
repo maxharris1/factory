@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,8 @@ import pytest
 from lib import feeder, telemetry
 from lib.dispatch import ci_board
 from lib.dispatch.types import CIResult, RunJob, TrackedTicket
+from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
+from lib.github_actions import _check_row
 from lib.dashboard import (
     CAPS,
     INBOX,
@@ -260,7 +263,7 @@ def test_ci_is_the_check_that_ran_newest_not_the_one_polled_last(tmp_path: Path,
     with sqlite3.connect(db) as connection:
         connection.execute("DELETE FROM ci_jobs")
         add_ci(connection, WAITING, "a" * 40, "old-lint", "completed", "failure",
-               created_at=None, seen_at=NOW - 60, **old_times)
+               created_at=None, seen_at=NOW - 60, first_seen_at=NOW - 60, **old_times)
         add_ci(connection, WAITING, "a" * 40, "new-tests", "in_progress",
                created_at=NOW - 120, started_at=NOW - 110, seen_at=NOW - 60)
     assert packet(db, log)["history"]["ci"] == {"check": "new-tests", "status": "in_progress", "conclusion": None}
@@ -285,6 +288,49 @@ def test_ci_is_the_newest_check_when_an_older_queued_check_is_still_polled(tmp_p
     assert packet(db, log)["history"]["ci"] == {"check": "new-tests", "status": "in_progress", "conclusion": None}
 
 
+def _external(check_id: int, name: str, status: str, conclusion: str | None = None, *,
+              suite: int = 1, started: float | None = None, completed: float | None = None):
+    def iso(moment: float | None) -> str | None:
+        return None if moment is None else datetime.fromtimestamp(moment, timezone.utc).isoformat()
+
+    return _check_row({"id": check_id, "name": name, "status": status, "conclusion": conclusion,
+                       "started_at": iso(started), "completed_at": iso(completed),
+                       "details_url": f"https://ci.example.org/checks/{check_id}", "check_suite": {"id": suite}})
+
+
+def _poll(db: Path, now: float, *checks) -> None:
+    ticket = TrackedTicket(repo=REPO, ticket_id=WAITING, factory=factory(), comments=(), current_head="a" * 40,
+                           ci={"a" * 40: CIResult("pending", checks=checks)}, risk="low", pr_number=WAITING)
+    ci_board.record(lambda: sqlite3.connect(db), [ticket], now, run_jobs=None, job_log=None, log=None)
+
+
+def test_ci_ranks_a_completed_check_by_its_completion_not_its_later_first_observation(tmp_path: Path) -> None:
+    db, log = strip_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ci_jobs")
+    _poll(db, NOW - 120, _external(1, "old-cancelled", "completed", "cancelled", completed=NOW - 700),
+          _external(2, "new-running", "in_progress", suite=2, started=NOW - 180))
+    assert packet(db, log)["history"]["ci"] == {"check": "new-running", "status": "in_progress", "conclusion": None}
+
+
+def test_ci_first_observation_belongs_to_the_check_attempt_not_an_earlier_attempt_of_its_name(
+    tmp_path: Path,
+) -> None:
+    db, log = strip_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ci_jobs")
+    first = _external(3, "external-test", "completed", "failure", suite=7, completed=NOW - 600)
+    running = _external(2, "new-running", "in_progress", suite=2, started=NOW - 180)
+    _poll(db, NOW - 580, first)
+    _poll(db, NOW - 170, first, running)
+    _poll(db, NOW - 30, running, _external(4, "external-test", "queued", suite=7))
+    with sqlite3.connect(db) as connection:
+        assert connection.execute(
+            "SELECT first_seen_at FROM ci_jobs WHERE check_name = 'external-test'"
+        ).fetchone() == (NOW - 30,)
+    assert packet(db, log)["history"]["ci"] == {"check": "external-test", "status": "queued", "conclusion": None}
+
+
 @pytest.mark.parametrize("blocker", ["39", "40"])
 def test_blocks_match_a_feeder_blocker_naming_the_source_issue_or_the_pr(tmp_path: Path, blocker: str) -> None:
     db, log = strip_db(tmp_path, blocked=())
@@ -295,6 +341,20 @@ def test_blocks_match_a_feeder_blocker_naming_the_source_issue_or_the_pr(tmp_pat
     found = packet(db, log)
     assert (found["source"], found["pr"]) == ("#39", "40")
     assert found["history"]["blocks"] == [f"{REPO}#41"]
+
+
+def test_blocks_match_a_feeder_blocker_naming_a_linear_tickets_pr(tmp_path: Path) -> None:
+    db, log = strip_db(tmp_path, blocked=())
+    child, pr = Ref("github", REPO, "45"), Ref("github", REPO, "49")
+    wait = blocker_waits({child: GateLines(blocked_by=frozenset({pr}))}, {pr: RefStatus(Progress.OPEN, is_pull=True)})
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, REPO, "OPS-55", tracker="linear", state="waiting-max", paused_action="clarify")
+        connection.execute("INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, 'OPS-55', "
+                           "'OPS-55', '49')", (REPO,))
+        _feeder_item(connection, "45", wait[child].reason)
+    found = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"][f"{REPO}#OPS-55"]
+    assert found["pr"] == "49"
+    assert found["history"]["blocks"] == [f"{REPO}#45"]
 
 
 def test_history_strip_degrades_on_a_db_missing_tables(tmp_path: Path) -> None:

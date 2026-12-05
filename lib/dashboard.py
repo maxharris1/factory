@@ -1902,11 +1902,14 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
                 item["round_cap"] = int(found.split("/")[1])
     if "ci_jobs" in tables:
         ci_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ci_jobs)")}
-        first_seen = "first_seen_at, " if "first_seen_at" in ci_columns else ""
-        ran_at = epoch.sql(f"COALESCE(created_at, started_at, {first_seen}completed_at, seen_at)")
-        for row in connection.execute(
-            f"SELECT repo, ticket_id, check_name, status, conclusion FROM ci_jobs ORDER BY {ran_at}, check_name"
-        ):
+        own = [column for column in ("created_at", "started_at", "completed_at", "first_seen_at") if column in ci_columns]
+        columns = ", ".join(["repo", "ticket_id", "check_name", "status", "conclusion", "seen_at", *own])
+
+        def ran_at(row: sqlite3.Row) -> tuple[float, str]:
+            moments = [moment for column in own if (moment := epoch.cell(row[column])) is not None]
+            return min(moments, default=epoch.cell(row["seen_at"]) or 0.0), str(row["check_name"])
+
+        for row in sorted(connection.execute(f"SELECT {columns} FROM ci_jobs"), key=ran_at):
             of(row)["ci"] = {
                 "check": _capped("check", row["check_name"]),
                 "status": _enum(row["status"], CI_JOB_STATUSES),
@@ -2707,11 +2710,11 @@ def _read_db(
             )
             owner = owners.get((*key, item_owner.WAIT_SUBJECT)) if wait is not None else None
             issue = ref["source"].removeprefix("#") if ref.get("source") else str(row["ticket_id"])
-            if row["tracker"] == "github":
-                for number in {issue, ref.get("pr") or issue}:
-                    labels[f"{row['repo']}#{number}".casefold()] = key
-            else:
-                labels[str(row["ticket_id"]).casefold()] = key
+            aliases = {f"{row['repo']}#{issue}" if row["tracker"] == "github" else str(row["ticket_id"])}
+            if ref.get("pr"):
+                aliases.add(f"{row['repo']}#{ref['pr']}")
+            for alias in aliases:
+                labels[alias.casefold()] = key
             tickets.append(
                 {
                     **ref,

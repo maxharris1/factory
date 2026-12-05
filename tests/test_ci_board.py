@@ -302,6 +302,23 @@ def test_a_check_keeps_its_first_seen_time_until_a_rerun_replaces_it(tmp_path: P
     assert board.row("1", "pytest")["first_seen_at"] == 1200.0
 
 
+def test_a_check_without_a_job_id_keeps_its_first_seen_time_only_for_its_own_check_run(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.track("1")
+
+    def external(check_id: str, status: str) -> CheckRow:
+        return replace(check("external", status), log_url=None, run_id=None, job_id=None, check_id=check_id)
+
+    board.cycle(pr("1", HEAD, external("3", "completed")))
+    board.now[0] = 1100.0
+    board.cycle(pr("1", HEAD, external("3", "completed")))
+    assert board.row("1", "external")["first_seen_at"] == 1000.0
+
+    board.now[0] = 1200.0
+    board.cycle(pr("1", HEAD, external("4", "queued")))
+    assert board.row("1", "external")["first_seen_at"] == 1200.0
+
+
 def test_a_job_that_ran_without_a_runner_is_read_once(tmp_path: Path) -> None:
     board = Board(tmp_path)
     board.track("1")
