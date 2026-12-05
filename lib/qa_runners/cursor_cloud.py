@@ -428,12 +428,14 @@ class CursorCloudRunner:
         timeout: float | None = None,
         tolerated: frozenset[tuple[int, str]] = frozenset(),
         absent: frozenset[int] = frozenset(),
+        key: str | None = None,
     ) -> dict[str, object]:
         if not path.startswith("/") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in path):
             raise LaunchFailed("request path must start with '/' and contain no control characters")
         template = path if path_template is None else path_template
         effective_timeout = self.config.timeout_seconds if timeout is None else _validate_timeout(timeout, "timeout")
-        key = self._read_api_key()
+        if key is None:
+            key = self._read_api_key()
         url = f"{self.config.api_base}{path}"
         data = json.dumps(dict(payload)).encode("utf-8") if payload is not None else None
 
@@ -583,16 +585,18 @@ class CursorCloudRunner:
 
     def activity(self, agent_id: str) -> list[ActivityEntry]:
         checked = _checked_id(agent_id, _AGENT_ID_PATTERN, "agent id")
+        key = self._read_api_key()
         try:
             reply = self._request(
                 "GET",
                 f"/v0/agents/{checked}/conversation",
                 path_template="/v0/agents/{id}/conversation",
                 absent=_ABSENT_STATUSES,
+                key=key,
             )
         except _BadPayload:
             return []
-        return _activity_entries(reply, self._read_api_key())
+        return _activity_entries(reply, key)
 
 
 register(RUNNER_NAME, CursorCloudRunner)

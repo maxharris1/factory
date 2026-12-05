@@ -767,3 +767,43 @@ def test_activity_returns_empty_on_unrecognized_payload(tmp_path: Path, body: An
         runner = _make_runner(fake.base_url, work_root=tmp_path)
         fake.queue_response(200, body)
         assert runner.activity("bc-1") == []
+
+
+class _EnvChangingOpener:
+    def __init__(self, inner: Any, environ: dict[str, str], replacement: dict[str, str]) -> None:
+        self._inner = inner
+        self._environ = environ
+        self._replacement = replacement
+
+    def open(self, req: Any, timeout: float | None = None) -> Any:
+        self._environ.clear()
+        self._environ.update(self._replacement)
+        return self._inner.open(req, timeout=timeout)
+
+
+@pytest.mark.parametrize("replacement", [{}, {DEFAULT_KEY_ENV: "crsr-rotated-key"}], ids=["cleared", "rotated"])
+@pytest.mark.parametrize("status", [404, 405, 501])
+def test_activity_absent_ignores_key_changes_during_the_call(
+    tmp_path: Path, status: int, replacement: dict[str, str]
+) -> None:
+    environ = {DEFAULT_KEY_ENV: "crsr-request-key"}
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, env=environ, work_root=tmp_path)
+        runner._opener = _EnvChangingOpener(runner._opener, environ, replacement)
+        fake.queue_response(status, {"error": {"code": "x", "message": "no"}})
+        assert runner.activity("bc-1") == []
+        assert [r.header("Authorization") for r in fake.requests] == ["Bearer crsr-request-key"]
+
+
+@pytest.mark.parametrize("replacement", [{}, {DEFAULT_KEY_ENV: "crsr-rotated-key"}], ids=["cleared", "rotated"])
+def test_activity_redacts_the_key_it_sent_when_the_key_changes_during_the_call(
+    tmp_path: Path, replacement: dict[str, str]
+) -> None:
+    sent = "crsr-request-key"
+    environ = {DEFAULT_KEY_ENV: sent}
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        fake.set_conversation(agent_id, [_assistant("m-1", f"The key is {sent} here.")])
+        runner = _make_runner(fake.base_url, env=environ, work_root=tmp_path)
+        runner._opener = _EnvChangingOpener(runner._opener, environ, replacement)
+        assert runner.activity(agent_id) == [ActivityEntry("m-1", "assistant", "The key is <redacted> here.")]
