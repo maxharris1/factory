@@ -3497,7 +3497,8 @@ def test_ordered_add_offers_only_usable_absent_harnesses_and_exhausts(tmp_path, 
                               "aria-label": "Add a harness to plan"}
     assert group["label"] == "+ Add a harness" and group["note"] is None
     assert group["buttons"] == {"codex": {"class": "mc-a-rt-btn", "type": "button", "data-role": "plan",
-                                          "data-add": "codex", "aria-label": "Add codex to plan", "text": "codex"}}
+                                          "data-ctl": "add", "data-add": "codex", "aria-label": "Add codex to plan",
+                                          "text": "codex"}}
     clean_save, new_model, new_effort = live_editor._reads(out)
     assert clean_save["disabled"]
     rows = _parse_routing_detail(added)["rows"]
@@ -3561,6 +3562,62 @@ def test_ordered_add_survives_dirty_poll_and_rebases(tmp_path, base, poll):
         assert shown == pool and not save["disabled"]
         (post,) = live_editor._posts(out)
         assert (post["body"]["value"], post["body"]["pools"]) == (None, {"plan": pool})
+
+
+@needs_node
+@pytest.mark.parametrize(("role", "harness"), [("plan", "cursor"), ("orchestrate", "claude"), ("qa", "codex")])
+def test_ordered_add_buttons_carry_stable_attributes_and_keep_focus_across_polls(tmp_path, base, role, harness):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 5
+    out = _drive_mix(tmp_path, snapshot, [
+        _ordered_role(role), ["focus", ["data-add", harness]], ["poll", later],
+        ["focused", "data-ctl"], ["focused", "data-role"], ["focused", "data-add"], ["grab", "routing"],
+    ])
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [
+        ["button", "add"], ["button", role], ["button", harness]]
+    html = next(step["grab"] for step in out["steps"] if "grab" in step)
+    assert _add_group(html)["buttons"][harness]["data-ctl"] == "add"
+
+
+@needs_node
+@pytest.mark.parametrize("path", ["added-only", "with-edit", "after-reset-cancel"])
+def test_ordered_add_the_catalog_drops_before_save_is_removed_not_saved(tmp_path, path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    qa = [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}]
+    saved = {"pools": {"qa": qa}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
+    assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
+    first = live_editor._snapshot(db, log, yml)
+    after_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="after.yml")
+    later = live_editor._snapshot(db, log, after_yml)
+    later["generated_at_epoch"] = first["generated_at_epoch"] + 5
+    assert later["routing_editor"]["state"] == "ok" and not later["routing_editor"]["catalog"].get("cursor")
+    assert _pool_of(later, "plan") == _pool_of(first, "plan")
+    effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
+    edit = [] if path == "added-only" else [live_editor._set(effort, value="low")]
+    reset = [["click", live_editor.RESET]] if path == "after-reset-cancel" else []
+    cancel = [["click", live_editor.CANCEL_RESET]] if reset else []
+    out = _drive_mix(tmp_path / "node", first, [
+        _ordered_role("plan"), ["click", _add_btn("plan", "cursor")], *edit, *reset, ["poll", later], *cancel,
+        ["grab", "routing"], READ_STATUS, ["read", live_editor.SAVE], ["read", live_editor.DISCARD],
+        _ordered_role("review"), SAVE_MIX, SETTLE,
+    ])
+    html = next(step["grab"] for step in out["steps"] if "grab" in step)
+    rows = _parse_routing_detail(html)["rows"]
+    pool = [{**c, "effort": "low"} if c["harness"] == "claude" and edit else c for c in _pool_of(later, "plan")]
+    assert [(r["harness"], r["model_select"]["value"], r["effort_select"]["value"]) for r in rows] == [
+        (c["harness"], c["model"], c["effort"]) for c in pool]
+    assert "cursor" not in _add_group(html)["buttons"]
+    status, save, discard = live_editor._reads(out)
+    assert status["text"] == accounts.ROUTING_CONFIG["text"]["addLost"]
+    if path == "added-only":
+        assert save["disabled"] and discard["disabled"]
+        assert not live_editor._posts(out)
+    else:
+        assert not save["disabled"] and not discard["disabled"]
+        (post,) = live_editor._posts(out)
+        assert post["body"]["pools"] == {"qa": qa, "plan": pool}
 
 
 @needs_node
