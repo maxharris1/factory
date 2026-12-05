@@ -400,6 +400,13 @@ T2ReadyPending ==
   /\ QaFollowsHead
   /\ ci' = "pending"
 
+GreenResetsGateOrPending(c) ==
+  \/ /\ counts' = [c EXCEPT !.gate = 0]
+     /\ CiFollowsHead
+  \/ /\ flags.startBeforeCi
+     /\ counts' = c
+     /\ ci' = "pending"
+
 CiSettles ==
   /\ state = "review"
   /\ ci = "pending"
@@ -944,9 +951,8 @@ ReenterAfterHandoff ==
   /\ state' = "review"
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE]
-  /\ counts' = Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0, !.gate = 0])
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ GreenResetsGateOrPending(Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0]))
 
 \* #1197. Max's go under the effective cap reopens a handed-off ticket.
 ReopenAfterHandoff ==
@@ -984,9 +990,8 @@ RebaseReady ==
   /\ state' = "review"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "review"]
-  /\ counts' = RebaseCounts([counts EXCEPT !.gate = 0, !.deaths = 0, !.round = RebaseRound])
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ GreenResetsGateOrPending(RebaseCounts([counts EXCEPT !.deaths = 0, !.round = RebaseRound]))
 
 StackWaits == state = "ship" /\ flags.covered /\ flags.stack = "parent"
 
@@ -1100,9 +1105,8 @@ UpdateNonTrivial ==
   /\ state' = "review"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE]
-  /\ counts' = [counts EXCEPT !.updates = 0, !.deaths = 0, !.gate = 0]
   /\ QaFollowsHead
-  /\ CiFollowsHead
+  /\ GreenResetsGateOrPending([counts EXCEPT !.updates = 0, !.deaths = 0])
 
 \* #130. An update fails (the job fails, its ready is still dirty, or no ready
 \* arrives). Once: one more update. Twice: stuck, update-failed-2.
@@ -1535,8 +1539,8 @@ CiAtReviewedHead ==
   /\ ~flags.startBeforeCi => ci \in {"none", "green"}
 
 ReadyRecordsGreen ==
-  [][T2ReadyGreen \/ T2ReadyCovered \/ RebaseReady \/ ReenterAfterHandoff \/ UpdateNonTrivial
-       => ci' = "green"]_vars
+  [][(T2ReadyGreen \/ T2ReadyCovered \/ RebaseReady \/ ReenterAfterHandoff \/ UpdateNonTrivial)
+       /\ ci' # "pending" => ci' = "green"]_vars
 
 ParkKeepsCi ==
   [][/\ HoldsHead(state, paused) /\ state' = "waiting-max" => ci' = ci
@@ -1553,6 +1557,13 @@ PendingReviewNeedsKey ==
 StartBeforeCiDecided ==
   /\ flags.startBeforeCi /\ state \in {"building", "fixing"} /\ flags.rebase = "none"
        => ENABLED T2ReadyPending
+  /\ flags.startBeforeCi =>
+       /\ ENABLED ReenterAfterHandoff =>
+            ENABLED (ReenterAfterHandoff /\ ci' = "pending" /\ counts'.gate = counts.gate)
+       /\ ENABLED RebaseReady =>
+            ENABLED (RebaseReady /\ ci' = "pending" /\ counts'.gate = counts.gate)
+       /\ ENABLED UpdateNonTrivial =>
+            ENABLED (UpdateNonTrivial /\ ci' = "pending" /\ counts'.gate = counts.gate)
   /\ state = "review" /\ ci = "pending" =>
        /\ ENABLED (CiSettles /\ ci' = "green") /\ ENABLED (CiSettles /\ ci' = "red")
        /\ ENABLED T3Unsat /\ ENABLED T7Blocked
