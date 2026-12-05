@@ -1083,12 +1083,52 @@ class QaCoordinator:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
         if report is None:
             return QaFix(f"comment:{report_id}", None, ())
-        evidence = _EVIDENCE.search(report.body)
         return QaFix(
-            _comment_link(report),
-            evidence.group(1) if evidence else None,
+            *_report_links(report),
             tuple(qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"),
         )
+
+    def review_evidence(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+    ) -> dict[str, str | None] | None:
+        row = connection.execute(
+            """
+            SELECT run_id, result, reason, comment_id FROM qa_runs
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary' AND state = 'reported'
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, head),
+        ).fetchone()
+        if row is None:
+            return None
+        result, report_id, reason = row["result"], row["comment_id"], row["reason"] or ""
+        seen = {row["run_id"]}
+        while report_id is None and reason.startswith("carried:"):
+            source_id = reason.removeprefix("carried:")
+            if source_id in seen:
+                break
+            seen.add(source_id)
+            source = connection.execute(
+                "SELECT result, reason, comment_id FROM qa_runs WHERE run_id = ?", (source_id,)
+            ).fetchone()
+            if source is None:
+                break
+            result = result or source["result"]
+            report_id, reason = source["comment_id"], source["reason"] or ""
+        if report_id is None:
+            return None
+        report = next((comment for comment in ticket.comments if comment.id == report_id), None)
+        report_url = f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}#issuecomment-{report_id}"
+        evidence_url = None
+        if report is not None:
+            report_url = report.url or report_url
+            evidence_url = _report_links(report)[1]
+        return {
+            "report_id": report_id,
+            "result": result,
+            "report_url": report_url,
+            "evidence_url": evidence_url,
+        }
 
     def wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
@@ -1333,6 +1373,11 @@ class QaCoordinator:
             connection.commit()
         self.port._record_job_event_once(job, "qa-no-retry", "a qa job is never retried")
         self.queue.mark_failure_handled(job.id)
+
+
+def _report_links(report: Comment) -> tuple[str, str | None]:
+    evidence = _EVIDENCE.search(report.body)
+    return _comment_link(report), evidence.group(1) if evidence else None
 
 
 def _followed(row: sqlite3.Row, current_head: str | None) -> tuple[str, str | None]:

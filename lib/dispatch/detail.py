@@ -737,6 +737,10 @@ class DetailMixin:
             ),
             "ci": asdict(ci) if ci is not None else None,
         }
+        if request.action == "review" and ticket.factory.qa is not None and request.head:
+            qa = self.qa.review_evidence(connection, ticket, request.head)
+            if qa is not None:
+                detail["evidence"]["qa"] = qa
         return replace(
             request, detail=json.dumps(detail, separators=(",", ":"), sort_keys=True)
         )
