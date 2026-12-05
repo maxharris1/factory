@@ -1,11 +1,17 @@
+import io
+import json
+import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
 
+from lib import job_run, telemetry
 from lib.harnesses.codex_steer import (
     APP_SERVER,
     OPTION_RULES,
     AppServerLaunch,
+    CodexSteer,
     Refusal,
     launch,
 )
@@ -248,3 +254,161 @@ def test_launch_refuses_an_exec_subcommand(subcommand: str) -> None:
 
 def test_launch_uses_the_last_cd() -> None:
     assert _launched("exec", "-C", "a", "--cd", "b", "-").thread["cwd"] == "/jobs/job-1/b"
+
+
+FAKE_SERVER = r'''
+import json
+import os
+import signal
+import sys
+
+signal.alarm(10)
+assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
+thread = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+turn = {"id": "turn-1", "status": "inProgress"}
+
+
+def receive():
+    line = input()
+    with open("requests.jsonl", "a") as log:
+        log.write(line + "\n")
+    return json.loads(line)
+
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+def notify(method, **params):
+    send(method=method, params={"threadId": thread, **params})
+
+
+first = receive()
+assert first["method"] == "initialize"
+assert all(first["params"]["clientInfo"][k] for k in ("name", "version"))
+send(id=999, result={})
+send(id=first["id"], method="item/commandExecution/requestApproval", params={})
+answer = receive()
+assert answer["id"] == first["id"] and answer["error"]["code"] == -32601
+send(id=first["id"], result={})
+ready = receive()
+assert ready["method"] == "initialized" and "id" not in ready
+start = receive()
+assert start["method"] == "thread/start"
+assert start["params"] == {
+    "cwd": os.getcwd(), "sandbox": "workspace-write", "ephemeral": False, "approvalPolicy": "never",
+}
+send(id=first["id"], result={})
+send(id=start["id"], result={"thread": {"id": thread}})
+request = receive()
+assert request["method"] == "turn/start"
+assert request["params"] == {
+    "threadId": thread, "input": [{"type": "text", "text": os.environ["EXPECTED_PROMPT"], "text_elements": []}],
+}
+
+late = os.environ["LATE_REPLY"] == "1"
+if not late:
+    send(id=request["id"], result={"turn": turn})
+notify("turn/started", turn=turn)
+notify("turn/completed", turn={})
+notify("turn/completed", turn={"id": "other-turn", "status": "completed"})
+notify("turn/completed", threadId="other-thread", turn={**turn, "status": "completed"})
+total = {"inputTokens": 100, "cachedInputTokens": 40, "outputTokens": 8}
+notify("thread/tokenUsage/updated", turnId=turn["id"], tokenUsage={"total": total})
+message = {"id": "msg", "type": "agentMessage", "text": "Complete.\nORCH-HANDOFF: 123456"}
+notify("item/completed", turnId=turn["id"], item=message)
+notify("turn/completed", turn={**turn, "status": "completed"})
+if late:
+    send(id="check", method="unknown", params={})
+    assert receive()["id"] == "check"
+    send(id=request["id"], result={"turn": turn})
+assert sys.stdin.read() == ""
+trailer = {"id": "trailer", "type": "reasoning", "summary": ["drained after EOF"]}
+notify("item/completed", turnId=turn["id"], item=trailer)
+'''
+
+
+@pytest.fixture
+def codex_session(tmp_path: Path):
+    out = io.BytesIO()
+    session = telemetry.Session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), job_id="steer", bot="codex-bot",
+        repo="acme/widgets", harness="codex", flags=telemetry.stream_flags(["codex", "exec", "--json", "-"]),
+        raw_log=telemetry.EventLog(tmp_path / "events.jsonl", log=print), scrub=telemetry.Scrubber({}),
+        log=print, stdout=out,
+    )
+    yield session, out
+    session.finish(0)
+
+
+@pytest.mark.parametrize("prompt,late_reply", [(None, False), ("argv prompt", True)])
+def test_app_server_turn_reaches_telemetry_and_exits(tmp_path: Path, codex_session, prompt, late_reply) -> None:
+    fake = tmp_path / "codex"
+    fake.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    fake.chmod(0o755)
+    brief = "First line\nsecond line"
+    plan = launch(["codex", "exec", "--sandbox", "workspace-write", prompt or "-"], tmp_path)
+    assert isinstance(plan, AppServerLaunch)
+    session, out = codex_session
+    adapter = CodexSteer(plan, brief, session)
+    code = job_run.run(
+        plan.argv, beat=lambda: None, interval=1, log=print, cwd=tmp_path,
+        env={"PATH": str(tmp_path), "EXPECTED_PROMPT": prompt or brief, "LATE_REPLY": str(int(late_reply))},
+        duplex=adapter.run,
+    )
+    assert code == 0
+    assert adapter.thread_id == session.summary.thread_id == "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    requests = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    assert [request["method"] for request in requests if "method" in request] == [
+        "initialize", "initialized", "thread/start", "turn/start",
+    ]
+    assert len({request["id"] for request in requests if "method" in request and "id" in request}) == 3
+    assert adapter.active_turn is None
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [e["type"] for e in events] == [
+        "thread.started", "turn.started", "item.completed", "turn.completed", "item.completed",
+    ]
+    assert events[-1]["item"]["text"] == "drained after EOF"
+    assert (session.summary.tokens_in, session.summary.tokens_cached, session.summary.tokens_out) == (100, 40, 8)
+    replay = [json.loads(line) for line in (tmp_path / "stream.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "assistant" and "Complete." in e["text"] for e in replay)
+    assert out.getvalue() == b"ORCH-HANDOFF: 123456\n"
+
+
+def test_eof_during_initialize_closes_stdin(codex_session) -> None:
+    session, _ = codex_session
+    stdin = io.BytesIO()
+    adapter = CodexSteer(_launched("exec", "-"), "brief", session)
+    adapter.run(stdin, io.BytesIO())
+    assert stdin.closed
+    assert session.summary.events == 0
+
+
+def test_initialize_error_reaches_the_exec_stream(codex_session, tmp_path: Path) -> None:
+    session, _ = codex_session
+    stdin = io.BytesIO()
+    server = io.BytesIO(b'{"id":1,"error":{"code":-32000,"message":"cannot initialize"}}\n')
+    CodexSteer(_launched("exec", "-"), "brief", session).run(stdin, server)
+    assert stdin.closed
+    assert json.loads((tmp_path / "events.jsonl").read_text()) == {"type": "error", "message": "cannot initialize"}
+
+
+def test_stdout_eof_with_an_active_turn_drains_telemetry(codex_session, tmp_path: Path) -> None:
+    session, out = codex_session
+    stdin = io.BytesIO()
+    thread_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    frames = [
+        {"id": 1, "result": {}},
+        {"id": 2, "result": {"thread": {"id": thread_id}}},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {"method": "item/completed", "params": {"threadId": thread_id, "turnId": "turn-1", "item": {
+            "id": "message", "type": "agentMessage", "text": "ORCH-HANDOFF: 123456",
+        }}},
+    ]
+    stdout = io.BytesIO(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+    adapter = CodexSteer(_launched("exec", "-"), "brief", session)
+    adapter.run(stdin, stdout)
+    assert stdin.closed
+    assert adapter.active_turn is not None and adapter.active_turn.id == "turn-1"
+    assert out.getvalue() == b"ORCH-HANDOFF: 123456\n"
+    assert (tmp_path / "stream.jsonl").is_file()
