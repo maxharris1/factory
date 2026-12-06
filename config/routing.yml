@@ -168,7 +168,7 @@ roles:
       model: claude-haiku-5-5
       effort: low
     - harness: gemini
-      model: gemini-3.8-flash
+      model: gemini-4-neon
       effort: low
     - harness: codex
       model: gpt-6-luna
@@ -210,7 +210,7 @@ budget_overrides:
         model: claude-sonnet-5-5
         effort: medium
       - harness: gemini
-        model: gemini-3.8-flash
+        model: gemini-4-neon
         effort: medium
       - harness: codex
         model: gpt-6-luna
@@ -223,5 +223,5 @@ budget_overrides:
         model: claude-sonnet-5-5
         effort: medium
       - harness: gemini
-        model: gemini-3.8-flash
+        model: gemini-4-neon
         effort: medium
