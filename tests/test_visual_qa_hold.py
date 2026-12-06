@@ -925,3 +925,98 @@ def test_a_failed_check_never_takes_an_unregistered_verdict_a_handled_failed_che
     ) == []
     assert run.rows("SELECT handoff_comment_id FROM jobs WHERE id = ?", newer.id) == [(None,)]
     assert run.actions.merges == []
+
+
+@pytest.mark.job_bound
+def test_a_failed_check_settles_its_own_verdict_past_an_older_check_its_retry_superseded(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    superseded = run.queue.claim("codex")
+    assert superseded is not None
+    assert json.loads(superseded.request.detail)["evidence"]["qa"]["report_id"] == "q2"
+    run.queue.finish(superseded.id, owner="codex", handoff_comment_id=None)
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    assert run.rows("SELECT comment_id FROM qa_evidence_approvals ORDER BY comment_id") == [
+        ("e1",),
+        ("e2",),
+    ]
+    assert run.rows(
+        "SELECT state, failure_handled, handoff_comment_id FROM jobs WHERE id = ?", superseded.id
+    ) == [("failed", 1, None)]
+
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(3)
+
+    assert run.rows("SELECT job_id FROM qa_evidence_approvals WHERE comment_id = 'e3'") == [
+        (check.id,)
+    ]
+    assert run.actions.merges == [(True, HEAD_B)]
+
+
+@pytest.mark.job_bound
+def test_a_failed_check_settles_its_own_verdict_past_a_released_check_a_question_cancelled(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_check import ANSWER, QUESTION
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    released = run.queue.claim("codex")
+    assert released is not None
+    assert json.loads(released.request.detail)["evidence"]["qa"]["report_id"] == "q2"
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    assert json.loads(asking.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.queue.release(released.id, owner="codex")
+    run.post("question", QUESTION)
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.poll(2)
+    assert run.rows(
+        "SELECT state, handoff_comment_id FROM jobs WHERE id = ?", released.id
+    ) == [("cancelled", None)]
+    run.post("answers", ANSWER)
+    run.poll(2)
+
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+
+    assert run.rows("SELECT job_id FROM qa_evidence_approvals WHERE comment_id = 'e3'") == [
+        (check.id,)
+    ]
+    assert run.rows("SELECT state, handoff_comment_id FROM jobs WHERE id = ?", check.id) == [
+        ("done", "e3")
+    ]

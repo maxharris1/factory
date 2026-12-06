@@ -480,9 +480,8 @@ class SQLiteJobQueue:
                 """,
                 (job_id, owner),
             ).rowcount
-            if changed == 1 and _has_table(connection, SLOTS_TABLE):
-                release_unstarted_claim(connection, job_id)
             if changed == 1:
+                release_unstarted_claim(connection, job_id)
                 retire_requeued(connection, job_id, "released", now=self.now())
             updated = connection.execute(
                 "SELECT * FROM jobs WHERE id = ?",
@@ -1234,8 +1233,15 @@ def claim_order(
 
 
 def release_unstarted_claim(connection: sqlite3.Connection, job_id: str) -> None:
-    if "placed_account" in _columns(connection, "jobs"):
+    """Undo a claim that never started. Its claim token goes too, so T6 never
+    counts the released claim as a check that ran (_may_settle_evidence_check)."""
+    columns = _columns(connection, "jobs")
+    if "claim_token_hash" in columns:
+        connection.execute("UPDATE jobs SET claim_token_hash = NULL WHERE id = ?", (job_id,))
+    if "placed_account" in columns:
         connection.execute("UPDATE jobs SET placed_account = NULL WHERE id = ?", (job_id,))
+    if not _has_table(connection, SLOTS_TABLE):
+        return
     if _has_table(connection, PLACEMENTS_TABLE):
         connection.execute(
             f"""
