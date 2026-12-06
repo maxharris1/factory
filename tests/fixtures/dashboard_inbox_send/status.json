@@ -1,0 +1,148 @@
+{
+ "tickets": [
+  {
+   "actions": [
+    "retry",
+    "close",
+    "hand-off"
+   ],
+   "gate_count": 0,
+   "job_stopping": false,
+   "paused_action": null,
+   "pr": "6",
+   "record": "maxharris1/factory#6",
+   "repo": "maxharris1/factory",
+   "round": 0,
+   "shipped_at": null,
+   "shipped_how": null,
+   "source": null,
+   "state": "stuck",
+   "state_age_seconds": 50,
+   "stuck": true,
+   "ticket_id": "6",
+   "title": null,
+   "tracker": "github",
+   "wait": {
+    "comment_id": null,
+    "detail": "the build never went green",
+    "why": "stuck"
+   }
+  },
+  {
+   "actions": [
+    "ok",
+    "close",
+    "hand-off"
+   ],
+   "gate_count": 0,
+   "job_stopping": false,
+   "paused_action": null,
+   "pr": "7",
+   "record": "maxharris1/factory#7",
+   "repo": "maxharris1/factory",
+   "round": 0,
+   "shipped_at": null,
+   "shipped_how": null,
+   "source": null,
+   "state": "awaiting-ok",
+   "state_age_seconds": 50,
+   "stuck": false,
+   "ticket_id": "7",
+   "title": "Merge OK sends the default wording",
+   "tracker": "github",
+   "wait": {
+    "why": "awaiting-ok",
+    "comment_id": null,
+    "detail": null
+   }
+  },
+  {
+   "actions": [
+    "answer",
+    "close",
+    "hand-off"
+   ],
+   "gate_count": 0,
+   "job_stopping": false,
+   "paused_action": null,
+   "pr": "8",
+   "record": "maxharris1/factory#8",
+   "repo": "maxharris1/factory",
+   "round": 0,
+   "shipped_at": null,
+   "shipped_how": null,
+   "source": null,
+   "state": "waiting-max",
+   "state_age_seconds": 50,
+   "stuck": false,
+   "ticket_id": "8",
+   "title": "Answer needs words",
+   "tracker": "github",
+   "wait": {
+    "why": "question",
+    "comment_id": null,
+    "detail": null
+   }
+  },
+  {
+   "actions": [
+    "ok",
+    "request-changes",
+    "rerun-qa",
+    "close",
+    "hand-off"
+   ],
+   "gate_count": 0,
+   "job_stopping": false,
+   "paused_action": null,
+   "pr": "9",
+   "record": "maxharris1/factory#9",
+   "repo": "maxharris1/factory",
+   "round": 0,
+   "shipped_at": null,
+   "shipped_how": null,
+   "source": null,
+   "state": "waiting-max",
+   "state_age_seconds": 50,
+   "stuck": false,
+   "ticket_id": "9",
+   "title": "Request changes needs words",
+   "tracker": "github",
+   "wait": {
+    "why": "visual-qa-review",
+    "comment_id": null,
+    "detail": null
+   }
+  },
+  {
+   "actions": [
+    "change-criterion",
+    "another-round",
+    "split-stop",
+    "close",
+    "hand-off"
+   ],
+   "gate_count": 0,
+   "job_stopping": false,
+   "paused_action": null,
+   "pr": "10",
+   "record": "maxharris1/factory#10",
+   "repo": "maxharris1/factory",
+   "round": 0,
+   "shipped_at": null,
+   "shipped_how": null,
+   "source": null,
+   "state": "waiting-max-unsat",
+   "state_age_seconds": 50,
+   "stuck": false,
+   "ticket_id": "10",
+   "title": "Change the criterion needs words",
+   "tracker": "github",
+   "wait": {
+    "why": "unsat",
+    "comment_id": null,
+    "detail": null
+   }
+  }
+ ]
+}
