@@ -10,25 +10,35 @@ or refuses it; an option with no row is refused too, and the Refusal names it.
 
 Nobody is there to answer an approval request during a job, so an approval
 policy other than `never` is refused rather than carried.
+
+Given a steer spool (#3287), CodexSteer polls it between reads. A nudge steers
+the active turn, or starts a new turn when none is active or the steer fails;
+stop interrupts the active turn and closes stdin.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import select
 import threading
+import time
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import partial
 from itertools import count
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, IO
 
+from lib import steer_control
 from lib.codex_sandbox import WORKSPACE_WRITE, exec_index
+from lib.harnesses.claude_steer import SESSION_ENDED, Outcome
 from lib.harnesses.codex_translate import Usage, translate
+from lib.steer_control import SpoolReadError, SteerError, SteerRequest
 
 if TYPE_CHECKING:
     from lib.telemetry import Session
@@ -251,16 +261,34 @@ def _result_id(result: dict, key: str) -> str:
 class CodexSteer:
     """One app-server conversation. Only the duplex thread updates protocol state."""
 
-    def __init__(self, launch: AppServerLaunch, brief: str, session: Session) -> None:
+    def __init__(
+        self, launch: AppServerLaunch, brief: str, session: Session, *, spool: Path | None = None,
+        job_id: str = "", log: Callable[[str], None] = print, poll_seconds: float = 1.0, retry_seconds: float = 5.0,
+    ) -> None:
         self.launch = launch
         self.prompt = launch.prompt if launch.prompt is not None else brief
         self.session = session
+        self.spool = spool
+        self.job_id = job_id
+        self.log = log
+        self.poll_seconds = poll_seconds
+        self.retry_seconds = retry_seconds
         self.thread_id: str | None = None
         self.active_turn: ActiveTurn | None = None
         self._usage = Usage()
         self._ids = count(1)
-        self._pending: dict[int, Callable[[dict], None]] = {}
-        self._completions: dict[str, dict] = {}
+        self._pending: dict[int, tuple[Callable[[dict], None], Callable[[str], None]]] = {}
+        self._starting = False
+        self._early: dict[str, dict | None] = {}
+        self._turn_done = False
+        self._next_poll = 0.0
+        self._last_poll_error: str | None = None
+        self._failing_since: float | None = None
+        self._handled: set[str] = set()
+        self._awaiting: dict[str, SteerRequest] = {}
+        self._deferred: list[Callable[[], None]] = []
+        self._unacked: dict[str, Outcome] = {}
+        self._ack_failing: set[str] = set()
         self._stdin: IO[bytes]
         self._events: IO[bytes]
 
@@ -278,16 +306,44 @@ class CodexSteer:
             with os.fdopen(write_fd, "wb") as self._events:
                 client = {"name": "factory-steer", "version": "1"}
                 self._request("initialize", {"clientInfo": client}, self._initialized)
-                for line in stdout:
+                for line in self._lines(stdout):
                     try:
-                        frame = json.loads(line)
+                        frame = None if line is None else json.loads(line)
                     except (ValueError, RecursionError):
-                        continue
+                        frame = None
                     if isinstance(frame, dict):
                         self._receive(frame)
+                    self._step()
+                for request in list(self._awaiting.values()):
+                    self._finish(request, "failed", "app-server exited before replying")
         finally:
             self._close_stdin()
             reader.join()
+        self._drain()
+
+    def _drain(self) -> None:
+        deadline = time.monotonic() + self.retry_seconds
+        while not self._poll(force=True) or self._unacked:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(self.poll_seconds)
+
+    def _lines(self, stdout: IO[bytes]) -> Iterator[bytes | None]:
+        if self.spool is None:
+            yield from stdout
+            return
+        fd, buffer = stdout.fileno(), b""
+        while True:
+            if not select.select([fd], [], [], self.poll_seconds)[0]:
+                yield None
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            *lines, buffer = (buffer + chunk).split(b"\n")
+            yield from lines or [None]
+        if buffer:
+            yield buffer
 
     def _close_stdin(self) -> None:
         with suppress(BrokenPipeError):
@@ -300,10 +356,16 @@ class CodexSteer:
             except BrokenPipeError:
                 self._close_stdin()
 
-    def _request(self, method: str, params: dict, reply: Callable[[dict], None]) -> None:
+    def _request(
+        self, method: str, params: dict, reply: Callable[[dict], None], failed: Callable[[str], None] | None = None,
+    ) -> None:
         ident = next(self._ids)
-        self._pending[ident] = reply
+        self._pending[ident] = (reply, failed or self._abort)
         self._send({"id": ident, "method": method, "params": params})
+
+    def _abort(self, message: str) -> None:
+        self._emit("error", {"error": {"message": message}})
+        self._close_stdin()
 
     def _initialized(self, _result: dict) -> None:
         self._send({"method": "initialized"})
@@ -312,12 +374,41 @@ class CodexSteer:
     def _thread_started(self, result: dict) -> None:
         self.thread_id = _result_id(result, "thread")
         self._emit("thread/start", result)
-        self._request("turn/start", {
-            "threadId": self.thread_id, "input": [{"type": "text", "text": self.prompt, "text_elements": []}],
-        }, self._turn_started)
+        self._start_turn(self.prompt)
 
-    def _turn_started(self, result: dict) -> None:
-        self.active_turn = ActiveTurn(_result_id(result, "turn"), autonomous=True)
+    def _start_turn(self, text: str, request: SteerRequest | None = None) -> None:
+        self._starting = True
+        self._request(
+            "turn/start", {"threadId": self.thread_id, "input": _text_input(text)},
+            partial(self._turn_started, request), partial(self._turn_refused, request),
+        )
+
+    def _turn_started(self, request: SteerRequest | None, result: dict) -> None:
+        ident = _result_id(result, "turn")
+        self._starting = False
+        early, self._early = self._early, {}
+        if ident not in early:
+            self.active_turn = ActiveTurn(ident, autonomous=True)
+        if request is not None:
+            self._finish(request, "applied")
+        if (params := early.get(ident)) is not None:
+            self._turn_completed(ActiveTurn(ident, autonomous=True), params)
+        self._undefer()
+
+    def _turn_refused(self, request: SteerRequest | None, message: str) -> None:
+        self._starting = False
+        self._early.clear()
+        if request is None:
+            self._abort(message)
+        else:
+            self._finish(request, "failed", message)
+        self._undefer()
+
+    def _turn_completed(self, turn: ActiveTurn, params: dict) -> None:
+        self._emit("turn/completed", params)
+        self._turn_done = turn.autonomous
+        if self.active_turn == turn:
+            self.active_turn = None
 
     def _emit(self, method: str, params: dict) -> None:
         events, self._usage = translate(method, params, self._usage)
@@ -327,16 +418,22 @@ class CodexSteer:
     def _notification(self, method: str, params: dict) -> None:
         if params.get("threadId", self.thread_id) != self.thread_id:
             return
-        if method == "turn/completed":
-            try:
-                ident = _result_id(params, "turn")
-            except ValueError:
-                return
-            # A fast turn can finish before turn/start returns its id.
-            if self._pending or (self.active_turn and self.active_turn.id == ident):
-                self._completions[ident] = params
-        else:
+        if method != "turn/completed":
             self._emit(method, params)
+        if method not in ("turn/started", "turn/completed"):
+            return
+        try:
+            ident = _result_id(params, "turn")
+        except ValueError:
+            return
+        if method == "turn/started":
+            self.active_turn = self.active_turn or ActiveTurn(ident, autonomous=True)
+        elif self.active_turn and self.active_turn.id == ident:
+            self._turn_completed(self.active_turn, params)
+            if self._starting:
+                self._early[ident] = None
+        elif self._starting:
+            self._early[ident] = params
 
     def _receive(self, frame: dict) -> None:
         method = frame.get("method")
@@ -345,23 +442,149 @@ class CodexSteer:
                 self._send({"id": frame["id"], "error": {"code": -32601, "message": "Method not found"}})
             elif isinstance(params := frame.get("params", {}), dict):
                 self._notification(method, params)
-        elif type(frame.get("id")) is int:
-            reply = self._pending.pop(frame["id"], None)
-            if reply is None:
-                return
+        elif type(frame.get("id")) is int and (handlers := self._pending.pop(frame["id"], None)):
+            reply, failed = handlers
             try:
                 if not isinstance(frame.get("result"), dict):
                     error = frame.get("error")
                     raise ValueError(error.get("message") if isinstance(error, dict) else "invalid app-server reply")
                 reply(frame["result"])
             except ValueError as exc:
-                self._emit("error", {"error": {"message": str(exc)}})
-                self._close_stdin()
+                failed(str(exc))
 
+    def _step(self) -> None:
+        idle = self._idle()
+        scanned = self._poll(force=idle)
+        if idle and self._idle() and (scanned or time.monotonic() - self._failing_since >= self.retry_seconds):
+            self._close_stdin()
+
+    def _idle(self) -> bool:
+        return self._turn_done and self.active_turn is None and not self._pending and not self._stdin.closed
+
+    def _ready(self) -> bool:
+        return self.thread_id is not None and (self.active_turn is not None or not self._starting)
+
+    def _poll(self, *, force: bool = False) -> bool:
+        if self.spool is None:
+            return True
+        self._undefer()
+        now = time.monotonic()
+        if not force and now < self._next_poll:
+            return True
+        self._next_poll = now + self.poll_seconds
+        requests, scanned = self._read_spool()
+        for request in requests:
+            if request.id not in self._handled:
+                self._handled.add(request.id)
+                self._act(request)
+        for request_id in list(self._unacked):
+            self._ack(request_id)
+        return scanned
+
+    def _read_spool(self) -> tuple[list[SteerRequest], bool]:
+        try:
+            requests = steer_control.poll_requests(self.spool, self.job_id)
+        except SpoolReadError as exc:
+            self._poll_failed(exc)
+            return list(exc.requests), False
+        except (SteerError, OSError) as exc:
+            self._poll_failed(exc)
+            return [], False
+        self._last_poll_error = None
+        self._failing_since = None
+        return requests, True
+
+    def _poll_failed(self, exc: Exception) -> None:
+        message = f"steer: spool poll failed: {exc}"
+        if message != self._last_poll_error:
+            self.log(message)
+        self._last_poll_error = message
+        if self._failing_since is None:
+            self._failing_since = time.monotonic()
+
+    def _act(self, request: SteerRequest) -> None:
+        if self._stdin.closed:
+            self._finish(request, *SESSION_ENDED)
+        elif request.op == "nudge" and not self._ready():
+            self._deferred.append(partial(self._act, request))
+        else:
+            self._awaiting[request.id] = request
+            outcome = OPS[request.op](self, request)
+            if outcome is not None:
+                self._finish(request, *outcome)
+
+    def _undefer(self) -> None:
+        deferred, self._deferred = self._deferred, []
+        for action in deferred:
+            action()
+
+    def _finish(self, request: SteerRequest, status: str, detail: str = "") -> None:
+        self._awaiting.pop(request.id, None)
+        self.session.record_steer(request.actor, request.op, request.text, status, request.pin_to_pr)
+        self._unacked[request.id] = (status, detail)
+        self._ack(request.id)
+
+    def _ack(self, request_id: str) -> None:
+        try:
+            acked = steer_control.ack_request(self.spool, request_id, *self._unacked[request_id])
+        except (SteerError, OSError) as exc:
+            self._ack_failed(request_id, str(exc))
+            return
+        if not acked:
+            self._ack_failed(request_id, "no pending request")
+            return
+        del self._unacked[request_id]
+        self._ack_failing.discard(request_id)
+
+    def _ack_failed(self, request_id: str, reason: str) -> None:
+        if request_id not in self._ack_failing:
+            self.log(f"steer: ack {request_id} failed: {reason}")
+        self._ack_failing.add(request_id)
+
+    def _nudge(self, request: SteerRequest) -> Outcome | None:
         turn = self.active_turn
-        if turn and turn.id in self._completions and not self._pending:
-            self._emit("turn/completed", self._completions.pop(turn.id))
-            self._completions.clear()
-            self.active_turn = None
-            if turn.autonomous:
-                self._close_stdin()
+        if turn is None:
+            self._start_nudge(request)
+        else:
+            self._request(
+                "turn/steer",
+                {"threadId": self.thread_id, "expectedTurnId": turn.id, "input": _text_input(request.text or "")},
+                lambda _result: self._finish(request, "applied"), lambda _message: self._start_nudge(request),
+            )
+        return None
+
+    def _start_nudge(self, request: SteerRequest) -> None:
+        if self._stdin.closed:
+            self._finish(request, *SESSION_ENDED)
+        elif self._starting:
+            self._awaiting.pop(request.id, None)
+            self._deferred.append(partial(self._start_nudge, request))
+        else:
+            self._awaiting[request.id] = request
+            self._start_turn(request.text or "", request)
+
+    def _stop(self, _request: SteerRequest) -> Outcome:
+        if self.active_turn is not None:
+            params = {"threadId": self.thread_id, "turnId": self.active_turn.id}
+            self._request("turn/interrupt", params, _ignore, _ignore)
+        self._close_stdin()
+        return ("applied", "")
+
+    def _unsupported(self, request: SteerRequest) -> Outcome:
+        return ("rejected", f"Codex steering does not support {request.op} yet")
+
+
+def _text_input(text: str) -> list[dict]:
+    return [{"type": "text", "text": text, "text_elements": []}]
+
+
+def _ignore(_value: object) -> None:
+    pass
+
+
+OPS: Mapping[str, Callable[[CodexSteer, SteerRequest], Outcome | None]] = MappingProxyType({
+    "nudge": CodexSteer._nudge,
+    "stop": CodexSteer._stop,
+    "pause": CodexSteer._unsupported,
+    "resume": CodexSteer._unsupported,
+})
