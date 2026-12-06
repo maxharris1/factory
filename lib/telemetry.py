@@ -864,6 +864,28 @@ def _tool_call_total(raw: object) -> int:
     return sum(v for v in parsed.values() if isinstance(v, int)) if isinstance(parsed, dict) else 0
 
 
+def _activity_reached(
+    data: Mapping[str, Any],
+    stored: Sequence[Any],
+    *,
+    totals_authoritative: bool,
+    peaks: tuple[int, int, int, int],
+) -> bool:
+    if int(data["events"] or 0) < int(stored[7] or 0):
+        return False
+    if _tool_call_total(data["tool_calls"]) < _tool_call_total(stored[9]):
+        return False
+    if totals_authoritative:
+        return True
+    peak_turns, peak_in, peak_cached, peak_out = peaks
+    return (
+        max(int(data["turns"] or 0), peak_turns) >= int(stored[8] or 0)
+        and max(int(data["tokens_in"] or 0), peak_in) >= int(stored[10] or 0)
+        and max(int(data["tokens_cached"] or 0), peak_cached) >= int(stored[11] or 0)
+        and max(int(data["tokens_out"] or 0), peak_out) >= int(stored[12] or 0)
+    )
+
+
 # --- the raw log -------------------------------------------------------------------
 
 
@@ -875,18 +897,21 @@ class _PriorReplay(NamedTuple):
     last_seq: int
     contiguous: bool
     digest: bytes
-    last_digest: bytes
+    last_token: bytes
 
 
-def _replay_record_key(record: dict[str, Any]) -> dict[str, Any]:
-    key = {name: value for name, value in record.items() if name != "ts"}
-    if key.get("kind") == "subagent" and isinstance(key.get("subagents"), list):
-        key["subagents"] = [
-            {k: v for k, v in item.items() if k not in ("started_at", "finished_at")}
-            if isinstance(item, dict) else item
-            for item in key["subagents"]
-        ]
-    return key
+class _WriteSnapshot(NamedTuple):
+    at: float
+    data: dict[str, Any]
+    last_event_at: float | None
+    replay_pending: bool
+    cutover: bool
+    totals_authoritative: bool
+    peaks: tuple[int, int, int, int]
+    state_version: int
+    snap_seq: int
+    buckets: list[tuple[str, bool, list[Reading]]]
+    model: str | None
 
 
 def _parse_replay_record(raw: bytes) -> tuple[int, bytes] | None:
@@ -899,14 +924,29 @@ def _parse_replay_record(raw: bytes) -> tuple[int, bytes] | None:
     seq = parsed.get("seq")
     if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
         return None
-    canonical = json.dumps(_replay_record_key(parsed), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return seq, hashlib.sha256(canonical.encode("utf-8", errors="replace")).digest()
+    kind = parsed.get("kind")
+    kind_str = kind if isinstance(kind, str) else ""
+    status = parsed.get("status") if kind_str in ("tool_start", "tool_end", "error") else ""
+    status_str = status if isinstance(status, str) else ""
+    return seq, f"{seq}\0{kind_str}\0{status_str}\n".encode("utf-8", errors="replace")
 
 
-def _scan_fd_into(fd: int, state: dict[str, Any]) -> None:
+def _prior_replay_nonempty(rotated: Path, size: int) -> bool:
+    if size > 0:
+        return True
+    try:
+        info = os.lstat(rotated)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_size > 0
+
+
+def _scan_fd_into(fd: int, state: dict[str, Any], *, cancel: threading.Event | None = None) -> bool:
     os.lseek(fd, 0, os.SEEK_SET)
     buf = b""
     while True:
+        if cancel is not None and cancel.is_set():
+            return False
         chunk = os.read(fd, 65536)
         if not chunk:
             break
@@ -920,27 +960,35 @@ def _scan_fd_into(fd: int, state: dict[str, Any]) -> None:
             buf = buf[idx + 1 :]
             state["lines"] += 1
             _record_prior_line(line, state)
+    if cancel is not None and cancel.is_set():
+        return False
     if buf:
         state["lines"] += 1
         _record_prior_line(buf, state)
+    return True
 
 
 def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
     parsed = _parse_replay_record(line)
     if parsed is None:
         return
-    seq, digest = parsed
+    seq, token = parsed
     if state["records"] == 0:
         state["first_seq"] = seq
     elif seq != state["last_seq"] + 1:
         state["contiguous"] = False
     state["last_seq"] = seq
-    state["last_digest"] = digest
+    state["last_token"] = token
     state["records"] += 1
-    state["hash"].update(digest)
+    state["hash"].update(token)
 
 
-def _scan_prior_replay(rotated: Path, fd: int) -> _PriorReplay:
+def _scan_prior_replay(
+    rotated: Path,
+    fd: int,
+    *,
+    cancel: threading.Event | None = None,
+) -> _PriorReplay | None:
     state: dict[str, Any] = {
         "lines": 0,
         "total_bytes": 0,
@@ -949,7 +997,7 @@ def _scan_prior_replay(rotated: Path, fd: int) -> _PriorReplay:
         "last_seq": 0,
         "contiguous": True,
         "hash": hashlib.sha256(),
-        "last_digest": b"",
+        "last_token": b"",
     }
     try:
         rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -959,12 +1007,14 @@ def _scan_prior_replay(rotated: Path, fd: int) -> _PriorReplay:
         try:
             info = os.fstat(rot_fd)
             if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
-                _scan_fd_into(rot_fd, state)
+                if not _scan_fd_into(rot_fd, state, cancel=cancel):
+                    return None
         except OSError:
             pass
         finally:
             os.close(rot_fd)
-    _scan_fd_into(fd, state)
+    if not _scan_fd_into(fd, state, cancel=cancel):
+        return None
     return _PriorReplay(
         lines=state["lines"],
         total_bytes=state["total_bytes"],
@@ -973,7 +1023,7 @@ def _scan_prior_replay(rotated: Path, fd: int) -> _PriorReplay:
         last_seq=state["last_seq"],
         contiguous=state["contiguous"],
         digest=state["hash"].digest(),
-        last_digest=state["last_digest"],
+        last_token=state["last_token"],
     )
 
 
@@ -983,16 +1033,18 @@ class EventLog:
     def __init__(
         self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False,
         shared_root: str | None = None, whole_lines: bool = False, defer_truncate: bool = False,
+        cancel_scan: threading.Event | None = None,
     ):
         self.path = path
         self.records = records
         self.shared_root = shared_root
         self._pending_reset = records and defer_truncate
+        self._prior_scanned = not self._pending_reset
+        self._cancel_scan = cancel_scan or threading.Event()
         self._staged_prev: list[bytes] = []
         self._staged_curr: list[bytes] = []
         self._staged_curr_bytes = 0
         self._staged_count = 0
-        self._staged_total_bytes = 0
         self._prior: _PriorReplay | None = None
         self._match_next_seq = 0
         self._staged_hash = hashlib.sha256()
@@ -1014,16 +1066,15 @@ class EventLog:
             self._size = os.fstat(self._fd).st_size
             if whole_lines and self._size:
                 self._drop_torn_tail()
-            if self._pending_reset:
-                prior = _scan_prior_replay(self.rotated, self._fd)
-                if prior.lines == 0 and prior.total_bytes == 0:
-                    self._pending_reset = False
-                else:
-                    self._prior = prior
-                    self._match_next_seq = prior.first_seq
+            if self._pending_reset and not _prior_replay_nonempty(self.rotated, self._size):
+                self._pending_reset = False
+                self._prior_scanned = True
             self.available = True
         except OSError as exc:
             self._fail(exc)
+
+    def cancel_scan(self) -> None:
+        self._cancel_scan.set()
 
     @property
     def pending_reset(self) -> bool:
@@ -1076,6 +1127,20 @@ class EventLog:
             view = view[written:]
         self._size += len(data)
 
+    def _ensure_prior_scanned(self) -> bool:
+        if self._prior_scanned:
+            return True
+        prior = _scan_prior_replay(self.rotated, self._fd, cancel=self._cancel_scan)
+        if prior is None:
+            return False
+        self._prior_scanned = True
+        if prior.lines == 0 and prior.total_bytes == 0:
+            self._pending_reset = False
+        else:
+            self._prior = prior
+            self._match_next_seq = prior.first_seq
+        return True
+
     def _stage_and_check_caught_up(self, data: bytes) -> bool:
         if self._staged_curr_bytes and self._staged_curr_bytes + len(data) > self.max_bytes:
             self._staged_prev = self._staged_curr
@@ -1085,7 +1150,6 @@ class EventLog:
             self._staged_curr.append(data)
             self._staged_curr_bytes += len(data)
         self._staged_count += 1
-        self._staged_total_bytes += len(data)
         prior = self._prior
         if prior is None:
             return True
@@ -1093,15 +1157,18 @@ class EventLog:
             parsed = _parse_replay_record(data)
             if parsed is None:
                 return False
-            seq, digest = parsed
+            seq, token = parsed
             if prior.contiguous:
-                if seq == self._match_next_seq:
-                    self._staged_hash.update(digest)
+                if seq == self._match_next_seq and seq <= prior.last_seq:
+                    self._staged_hash.update(token)
                     self._match_next_seq += 1
-                    return self._match_next_seq > prior.last_seq and self._staged_hash.digest() == prior.digest
-                return False
-            return seq == prior.last_seq and digest == prior.last_digest and self._staged_count >= prior.records
-        return self._staged_count >= prior.lines and self._staged_total_bytes >= prior.total_bytes
+                    if self._match_next_seq > prior.last_seq and self._staged_hash.digest() == prior.digest:
+                        return True
+                return seq > prior.last_seq and self._staged_count > prior.records
+            if seq == prior.last_seq and token == prior.last_token and self._staged_count >= prior.records:
+                return True
+            return seq > prior.last_seq and self._staged_count > prior.records
+        return self._staged_count >= prior.lines
 
     def _commit_staged(self) -> None:
         prev = self._staged_prev
@@ -1110,7 +1177,6 @@ class EventLog:
         self._staged_curr = []
         self._staged_curr_bytes = 0
         self._staged_count = 0
-        self._staged_total_bytes = 0
         self._prior = None
         self.rotated.unlink(missing_ok=True)
         os.ftruncate(self._fd, 0)
@@ -1127,9 +1193,12 @@ class EventLog:
             return False
         try:
             if self._pending_reset:
-                if self._stage_and_check_caught_up(data):
-                    self._commit_staged()
-                return True
+                if not self._ensure_prior_scanned():
+                    return False
+                if self._pending_reset:
+                    if self._stage_and_check_caught_up(data):
+                        self._commit_staged()
+                    return True
             self._write_raw(data)
             return True
         except OSError as exc:
@@ -1225,6 +1294,7 @@ class Replay:
                 self._io_lock.release()
 
     def close(self) -> None:
+        self.log.cancel_scan()
         if not self._defer_io:
             self.log.close()
             return
@@ -3000,12 +3070,29 @@ class Summary:
         self.harness_session_id: str | None = None
         self.model: str | None = None
         self.paused = False
+        self._version = 0
+        self._peak_turns = 0
+        self._peak_tokens_in = 0
+        self._peak_tokens_cached = 0
+        self._peak_tokens_out = 0
 
     # -- shared --
+
+    def _update_peaks(self) -> None:
+        if self.turns > self._peak_turns:
+            self._peak_turns = self.turns
+        if self.tokens_in > self._peak_tokens_in:
+            self._peak_tokens_in = self.tokens_in
+        if self.tokens_cached > self._peak_tokens_cached:
+            self._peak_tokens_cached = self.tokens_cached
+        if self.tokens_out > self._peak_tokens_out:
+            self._peak_tokens_out = self.tokens_out
 
     def set_paused(self, paused: bool) -> bool:
         changed = self.paused != bool(paused)
         self.paused = bool(paused)
+        if changed:
+            self._version += 1
         return changed
 
     def record_steer(
@@ -3025,6 +3112,7 @@ class Summary:
         if event.get("type") == STEER_EVENT:
             return
         self.events += 1
+        self._version += 1
         self.last_event_at = now
         if (session_id := harness_session_id(self.harness, event)) is not None:
             self.harness_session_id = session_id
@@ -3033,6 +3121,7 @@ class Summary:
             kind = driver.event_kind(event)
             if isinstance(kind, str) and driver.handles_event(kind):
                 driver.parse_event(self, kind, event, now)
+                self._update_peaks()
                 if self.replay is not None and self.live is not None:
                     live = self.live.row(self.scrub)
                     for column, replay_kind in (("plan", "plan"), ("subagents", "subagent")):
@@ -3528,6 +3617,8 @@ class Summary:
         self.tokens_in = sum(_int(total.get("input_tokens")) for total in kept)
         self.tokens_cached = sum(_int(total.get("cached_input_tokens")) for total in kept)
         self.tokens_out = sum(_int(total.get("output_tokens")) for total in kept)
+        self._version += 1
+        self._update_peaks()
 
     def _codex_item(self, item: dict, now: float, *, done: bool) -> None:
         item_type = item.get("type")
@@ -3737,6 +3828,7 @@ class Session:
         parent_job_id: str | None = None,
         observe_only: bool = False,
         defer_replay_truncate: bool = False,
+        cancel_replay_scan: threading.Event | None = None,
     ):
         self.connect = connect
         self.parent_job_id = parent_job_id
@@ -3746,6 +3838,11 @@ class Session:
         self._read_error = False
         self._finish_requested = False
         self._final_written = False
+        self._state_version = 0
+        self._next_snap_seq = 0
+        self._publish_lock = threading.Lock()
+        self._published_snap_seq = 0
+        self._published_version = -1
         self.guard = guard
         self.device = device
         self.account = None if observe_only else (account or default_account(harness))
@@ -3777,7 +3874,7 @@ class Session:
             else:
                 replay_log = EventLog(target.directory / REPLAY_LOG_NAME, log=log, records=True,
                                       max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), shared_root=target.shared_root,
-                                      defer_truncate=defer_replay_truncate)
+                                      defer_truncate=defer_replay_truncate, cancel_scan=cancel_replay_scan)
                 if replay_log.available:
                     self.replay = Replay(replay_log, scrub, defer_io=True)
         self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
@@ -3833,11 +3930,15 @@ class Session:
 
     def _flush_replay(self, *, drain_timeout: float | None = None) -> None:
         try:
+            self._drain_replay(timeout=drain_timeout)
+            flushed = False
             with self._lock:
                 if self.replay is not None and self.replay.pending:
-                    if not (self._read_error and self._preserve_prior and self.replay.log.pending_reset):
+                    if not (self._preserve_prior and (self._read_error or self.replay.log.pending_reset)):
                         self.replay.flush(self.clock())
-            self._drain_replay(timeout=drain_timeout)
+                        flushed = True
+            if flushed:
+                self._drain_replay(timeout=drain_timeout)
         except Exception as exc:
             self._warn("replay", f"telemetry: replay flush skipped ({type(exc).__name__})")
 
@@ -3894,6 +3995,8 @@ class Session:
                         self.harness, chunk.decode("utf-8", errors="replace"), self.clock()
                     )
                     if self._limit is not None:
+                        with self._lock:
+                            self._state_version += 1
                         self.flush()
                 self._passthrough(chunk)
                 continue
@@ -3917,6 +4020,9 @@ class Session:
                 if not self._signout and account_doctor.detect_signout(self.harness, event):
                     self._signout = True
                     immediate = True
+                if immediate:
+                    with self._lock:
+                        self._state_version += 1
             if not self._finish_requested:
                 if immediate:
                     self.flush()
@@ -3983,7 +4089,9 @@ class Session:
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""
-        self._slot_hours_lost = max(0.0, seconds) / 3600
+        with self._lock:
+            self._slot_hours_lost = max(0.0, seconds) / 3600
+            self._state_version += 1
 
     def finish(self, code: int | None) -> None:
         """Write the final summary with the exit status. Never raises."""
@@ -4049,7 +4157,7 @@ class Session:
         finished: bool,
         event: bool,
         published: float | None = None,
-    ) -> tuple[float, dict[str, Any], float | None, bool, bool, list[tuple[str, bool, list[Reading]]], str | None] | None:
+    ) -> _WriteSnapshot | None:
         if self._final_row_stands(finished=finished):
             return None
         if event and self._event_publish_delay() is not None:
@@ -4061,6 +4169,16 @@ class Session:
         last_event_at = self.summary.last_event_at
         replay_pending = self.replay is not None and self.replay.log.pending_reset
         cutover = self._adopted_cutover
+        totals_authoritative = self.summary._totals
+        peaks = (
+            self.summary._peak_turns,
+            self.summary._peak_tokens_in,
+            self.summary._peak_tokens_cached,
+            self.summary._peak_tokens_out,
+        )
+        state_version = self._state_version + self.summary._version
+        self._next_snap_seq += 1
+        snap_seq = self._next_snap_seq
         buckets = [
             (account, self._own_login[account], list(windows.values()))
             for account, windows in self.usage.items()
@@ -4068,7 +4186,47 @@ class Session:
         model = self.summary.model
         if event:
             self._event_dirty = False
-        return (at, data, last_event_at, replay_pending, cutover, buckets, model)
+        return _WriteSnapshot(
+            at=at,
+            data=data,
+            last_event_at=last_event_at,
+            replay_pending=replay_pending,
+            cutover=cutover,
+            totals_authoritative=totals_authoritative,
+            peaks=peaks,
+            state_version=state_version,
+            snap_seq=snap_seq,
+            buckets=buckets,
+            model=model,
+        )
+
+    def _finalize_stored_row(
+        self,
+        connection: sqlite3.Connection,
+        stored: Sequence[Any],
+        *,
+        at: float,
+        code: int | None,
+    ) -> None:
+        if stored[5] is not None:
+            return
+        final_at = max(float(at), float(stored[4]))
+        elapsed = max(0.0, final_at - float(stored[3]))
+        connection.execute(
+            f"UPDATE {TABLE}"
+            " SET updated_at = ?, finished_at = ?, elapsed_seconds = ?,"
+            " exit_code = ?, exit_reason = ?, attention = ?"
+            " WHERE job_id = ? AND finished_at IS NULL",
+            (
+                final_at,
+                final_at,
+                elapsed,
+                code,
+                exit_reason(code, None),
+                clear_stuck_attention(stored[6]),
+                self.job_id,
+            ),
+        )
 
     def _write_tx(
         self,
@@ -4077,9 +4235,19 @@ class Session:
         *,
         finished: bool,
         event: bool,
-        snap: tuple[float, dict[str, Any], float | None, bool, bool, list[tuple[str, bool, list[Reading]]], str | None],
-    ) -> tuple[str, str | None, bool, bool, float | None, bool, str | None, str | None]:
-        at, data, last_event_at, replay_pending, cutover, buckets, model = snap
+        snap: _WriteSnapshot,
+    ) -> tuple[str, str | None, bool, bool, float | None, bool, str | None, str | None, tuple[tuple[int, int], tuple[int, int]] | None]:
+        at = snap.at
+        data = snap.data
+        last_event_at = snap.last_event_at
+        replay_pending = snap.replay_pending
+        cutover = snap.cutover
+        totals_authoritative = snap.totals_authoritative
+        peaks = snap.peaks
+        state_version = snap.state_version
+        snap_seq = snap.snap_seq
+        buckets = snap.buckets
+        model = snap.model
         marks = ", ".join("?" for _ in COLUMNS)
         connection.execute("BEGIN IMMEDIATE")
         if self.guard is not None:
@@ -4093,14 +4261,14 @@ class Session:
             (self.job_id,),
         ).fetchone()
         if stored is not None and stored[0] != self.parent_job_id:
-            return ("refused", stored[0] or "a worker", False, False, None, False, None, model)
+            return ("refused", stored[0] or "a worker", False, False, None, False, None, model, None)
         if (
             (stored is not None and self.observe_only and stored[5] is not None and not finished)
             or self._final_row_stands(finished=finished)
         ):
-            return ("skipped", None, False, False, None, False, None, model)
+            return ("skipped", None, False, False, None, False, None, model, None)
         if event and self._event_publish_delay() is not None:
-            return ("skipped", None, True, False, None, False, None, model)
+            return ("skipped", None, True, False, None, False, None, model, None)
         explicit = None if stored is None else stored[1]
         published = last_seen(connection, self.job_id)
         refreshed = False
@@ -4112,9 +4280,42 @@ class Session:
                 self._lock.release()
             if fresh is None:
                 restore_dirty = event and not self._final_row_stands(finished=finished)
-                return ("skipped", None, restore_dirty, False, None, False, None, model)
-            at, data, last_event_at, replay_pending, cutover, buckets, model = fresh
+                return ("skipped", None, restore_dirty, False, None, False, None, model, None)
+            at = fresh.at
+            data = fresh.data
+            last_event_at = fresh.last_event_at
+            replay_pending = fresh.replay_pending
+            cutover = fresh.cutover
+            totals_authoritative = fresh.totals_authoritative
+            peaks = fresh.peaks
+            state_version = fresh.state_version
+            snap_seq = fresh.snap_seq
+            buckets = fresh.buckets
+            model = fresh.model
             refreshed = True
+        data = reconcile_usage(data, explicit)
+        if stored is not None and self.parent_job_id is not None and self.harness == "other":
+            data["harness"] = stored[2]
+        data["explicit_usage"] = explicit
+        with self._publish_lock:
+            superseded_in_session = (
+                self._published_snap_seq > snap_seq or self._published_version > state_version
+            )
+        regresses_stored = stored is not None and not _activity_reached(
+            data, stored, totals_authoritative=totals_authoritative, peaks=peaks
+        )
+        stale_same_activity = (
+            not refreshed
+            and stored is not None
+            and published is not None
+            and published > at
+            and int(data["events"] or 0) <= int(stored[7] or 0)
+            and _tool_call_total(data["tool_calls"]) <= _tool_call_total(stored[9])
+            and not totals_authoritative
+        )
+        superseded = not refreshed and (superseded_in_session or regresses_stored or stale_same_activity)
+        if superseded and not finished:
+            return ("skipped", None, False, False, None, False, None, model, None)
         at_changed = False
         if not refreshed and published is not None and published > at:
             at = published
@@ -4124,21 +4325,18 @@ class Session:
                 data["finished_at"] = at
             if stored is not None and stored[13] is not None:
                 data["elapsed_seconds"] = max(float(data["elapsed_seconds"]), float(stored[13]))
-        data = reconcile_usage(data, explicit)
-        if stored is not None and self.parent_job_id is not None and self.harness == "other":
-            data["harness"] = stored[2]
-        data["explicit_usage"] = explicit
         adopted_started_at: float | None = None
         start_changed = False
         if stored is not None and self._preserve_prior and stored[3] is not None:
             prior_start = float(stored[3])
-            adopted_started_at = prior_start
             if prior_start < float(data["started_at"]):
                 data["started_at"] = prior_start
                 data["elapsed_seconds"] = max(float(data["elapsed_seconds"]), max(0.0, float(at) - prior_start))
+                adopted_started_at = prior_start
                 start_changed = True
             elif prior_start > float(data["started_at"]):
                 data["started_at"] = prior_start
+                adopted_started_at = prior_start
                 start_changed = True
         if at_changed or start_changed:
             data["attention"] = _recompute_attention(
@@ -4150,40 +4348,20 @@ class Session:
             )
         became_cutover = False
         if stored is not None and self._preserve_prior and not cutover:
-            caught_up = (
-                not replay_pending
-                and int(data["events"] or 0) >= int(stored[7] or 0)
-                and int(data["turns"] or 0) >= int(stored[8] or 0)
-                and _tool_call_total(data["tool_calls"]) >= _tool_call_total(stored[9])
-                and int(data["tokens_in"] or 0) >= int(stored[10] or 0)
-                and int(data["tokens_cached"] or 0) >= int(stored[11] or 0)
-                and int(data["tokens_out"] or 0) >= int(stored[12] or 0)
+            caught_up = not replay_pending and _activity_reached(
+                data, stored, totals_authoritative=totals_authoritative, peaks=peaks
             )
             if not caught_up:
                 if not finished:
-                    return ("skipped", None, False, False, adopted_started_at, False, None, model)
-                if stored[5] is None:
-                    final_at = max(float(at), float(stored[4]))
-                    elapsed = max(0.0, final_at - float(stored[3]))
-                    connection.execute(
-                        f"UPDATE {TABLE}"
-                        " SET updated_at = ?, finished_at = ?, elapsed_seconds = ?,"
-                        " exit_code = ?, exit_reason = ?, attention = ?"
-                        " WHERE job_id = ? AND finished_at IS NULL",
-                        (
-                            final_at,
-                            final_at,
-                            elapsed,
-                            code,
-                            exit_reason(code, None),
-                            clear_stuck_attention(stored[6]),
-                            self.job_id,
-                        ),
-                    )
-                return ("published", None, False, False, adopted_started_at, False, None, model)
+                    return ("skipped", None, False, False, adopted_started_at, False, None, model, None)
+                self._finalize_stored_row(connection, stored, at=at, code=code)
+                return ("published", None, False, False, adopted_started_at, False, None, model, None)
             became_cutover = True
         elif stored is None and self._preserve_prior and not replay_pending:
             became_cutover = True
+        if superseded and finished and stored is not None:
+            self._finalize_stored_row(connection, stored, at=at, code=code)
+            return ("published", None, False, False, adopted_started_at, False, None, model, None)
         if stored is not None and self.observe_only and finished and stored[5] is not None:
             data["finished_at"] = float(stored[5])
             data["elapsed_seconds"] = max(0.0, data["finished_at"] - float(data["started_at"]))
@@ -4207,10 +4385,19 @@ class Session:
             self._record_limit(connection)
             self._record_signout(connection)
             was = None if model is None else exposure.replace_model(connection, self.job_id, model)
-        return ("published", None, False, became_cutover, adopted_started_at, event, was, model)
+        with self._publish_lock:
+            prev_pub = (self._published_snap_seq, self._published_version)
+            if snap_seq > self._published_snap_seq:
+                self._published_snap_seq = snap_seq
+            if state_version > self._published_version:
+                self._published_version = state_version
+            new_pub = (self._published_snap_seq, self._published_version)
+        return ("published", None, False, became_cutover, adopted_started_at, event, was, model, (prev_pub, new_pub))
 
     def _write(self, code: int | None, *, finished: bool, event: bool = False) -> str:
         cleared = False
+        pub_prev: tuple[int, int] | None = None
+        pub_new: tuple[int, int] | None = None
         try:
             self._read_rollout()
             with closing(self.connect()) as connection:
@@ -4221,9 +4408,13 @@ class Session:
                     if event:
                         cleared = True
                 with connection:
-                    status, refused_owner, restore_dirty, became_cutover, adopted_started_at, published_event, was, model = (
-                        self._write_tx(connection, code, finished=finished, event=event, snap=snap)
-                    )
+                    (
+                        status, refused_owner, restore_dirty, became_cutover,
+                        adopted_started_at, published_event, was, model, pub_transition,
+                    ) = self._write_tx(connection, code, finished=finished, event=event, snap=snap)
+                    if pub_transition is not None:
+                        pub_prev, pub_new = pub_transition
+                pub_prev = None
             if status == "refused":
                 self._warn("parent", f"telemetry: run {self.job_id} belongs to {refused_owner}, not written")
                 if event:
@@ -4249,6 +4440,10 @@ class Session:
                 self._warn("model", f"exposure: model {model} from the harness's report (was {was})")
             return "published"
         except Exception as exc:  # telemetry never stops the heartbeat or the job's cleanup
+            if pub_prev is not None and pub_new is not None:
+                with self._publish_lock:
+                    if (self._published_snap_seq, self._published_version) == pub_new:
+                        self._published_snap_seq, self._published_version = pub_prev
             if cleared:
                 with self._lock:
                     self._event_dirty = True
@@ -4389,6 +4584,8 @@ class Session:
                     return
                 first = not self._has_browser
                 self._has_browser = True
+                if first:
+                    self._state_version += 1
                 if self.replay is not None:
                     self.replay.emit(
                         self.clock(), "browser", frame_id=self.scrub(frame_id), url=scrub_url(self.scrub, url),
@@ -4412,6 +4609,7 @@ class Session:
                 kept = windows.get(reading.window)
                 if kept is None or reading.observed_at >= kept.observed_at:
                     windows[reading.window] = reading
+                    self._state_version += 1
 
     def add_rollout(self, found: object, account: str | None = None, own_login: bool = False) -> None:
         """One Codex rollout read (lib/codex_rollout.py `latest` or `newest`):
@@ -4478,6 +4676,7 @@ def start_session(
     parent_job_id: str | None = None,
     observe_only: bool = False,
     defer_replay_truncate: bool = False,
+    cancel_replay_scan: threading.Event | None = None,
 ) -> Session | None:
     """A session for one `orch job run`, or None when ORCH_TELEMETRY is off.
 
@@ -4531,4 +4730,5 @@ def start_session(
         parent_job_id=parent_job_id,
         observe_only=observe_only,
         defer_replay_truncate=defer_replay_truncate,
+        cancel_replay_scan=cancel_replay_scan,
     )

@@ -245,11 +245,15 @@ class _LocalLaneTelemetry:
         self.lane_no = lane_no
         self.run_id = run_id
         self._log = log
+        self._state_lock = threading.Lock()
+        self._ready = threading.Event()
+        self._cancel_scan = threading.Event()
         self._session: telemetry.Session | None = None
         self._proc: _LogProc | None = None
         self._thread: threading.Thread | None = None
         self._poll_thread: threading.Thread | None = None
         self._started = False
+        self._startup_failed = False
         self._finished = False
         self._finish_pending = False
         self._stopping = False
@@ -260,6 +264,11 @@ class _LocalLaneTelemetry:
     @property
     def finish_pending(self) -> bool:
         return self._finish_pending
+
+    @property
+    def startup_failed(self) -> bool:
+        with self._state_lock:
+            return self._startup_failed
 
     def _warn(self, key: str, detail: str, *, ignore_if_stopping: bool = False) -> None:
         with self._warn_lock:
@@ -290,86 +299,129 @@ class _LocalLaneTelemetry:
         agent_id: str,
         environ: Mapping[str, str],
     ) -> bool:
-        if self._started or self._finished:
-            return self._session is not None
-        self._started = True
+        with self._state_lock:
+            if self._started or self._finished:
+                return not self._startup_failed and not self._finished
+            self._started = True
         session_env = {key: value for key, value in environ.items() if key != telemetry.STATE_DIR_ENV}
         if not telemetry.enabled(session_env):
+            with self._state_lock:
+                self._startup_failed = True
+            self._ready.set()
             return False
-        try:
-            proc = open_log_stream(agent_id)
-        except Exception as exc:
-            self._warn("stream", f"log stream failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
-            return False
-        stream = getattr(proc, "stdout", None)
-        if stream is None:
-            self._warn("stream", "log stream failed: missing stdout")
-            _cleanup_proc(proc)
-            return False
-        try:
-            session = telemetry.start_session(
-                connect=self._bounded_connect(queue),
-                database=queue.path,
-                job_id=self.lane_id,
-                parent_job_id=self.parent_job_id,
-                bot="qa",
-                repo=repo,
-                command=_LOCAL_DOCKER_TELEMETRY_COMMAND,
-                log=self._log,
-                environ=session_env,
-                observe_only=True,
-                defer_replay_truncate=True,
-            )
-        except Exception as exc:
-            self._warn("start", f"start failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
-            _cleanup_proc(proc, stream)
-            return False
-        if session is None:
-            _cleanup_proc(proc, stream)
-            return False
-        session.stdout = None
-        observed = _ObservedStream(
-            stream,
-            lambda exc: self._warn(
-                "consume",
-                f"stream read failed: {type(exc).__name__}: {_safe_log_detail(exc)}",
-                ignore_if_stopping=True,
-            ),
-        )
 
-        def _consume() -> None:
+        def _run() -> None:
             try:
-                session.consume(observed)
-            except Exception as exc:
-                self._warn(
-                    "consume",
-                    f"stream read failed: {type(exc).__name__}: {_safe_log_detail(exc)}",
-                    ignore_if_stopping=True,
+                with self._state_lock:
+                    if self._finished:
+                        return
+                try:
+                    proc = open_log_stream(agent_id)
+                except Exception as exc:
+                    self._warn("stream", f"log stream failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+                    with self._state_lock:
+                        self._startup_failed = True
+                    return
+                stream = getattr(proc, "stdout", None)
+                if stream is None:
+                    self._warn("stream", "log stream failed: missing stdout")
+                    _cleanup_proc(proc)
+                    with self._state_lock:
+                        self._startup_failed = True
+                    return
+                with self._state_lock:
+                    if self._finished:
+                        aborted = True
+                    else:
+                        self._proc = proc
+                        aborted = False
+                if aborted:
+                    _cleanup_proc(proc, stream)
+                    return
+                try:
+                    session = telemetry.start_session(
+                        connect=self._bounded_connect(queue),
+                        database=queue.path,
+                        job_id=self.lane_id,
+                        parent_job_id=self.parent_job_id,
+                        bot="qa",
+                        repo=repo,
+                        command=_LOCAL_DOCKER_TELEMETRY_COMMAND,
+                        log=self._log,
+                        environ=session_env,
+                        observe_only=True,
+                        defer_replay_truncate=True,
+                        cancel_replay_scan=self._cancel_scan,
+                    )
+                except Exception as exc:
+                    self._warn("start", f"start failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+                    with self._state_lock:
+                        self._proc = None
+                        self._startup_failed = True
+                    _cleanup_proc(proc, stream)
+                    return
+                if session is None:
+                    with self._state_lock:
+                        self._proc = None
+                        self._startup_failed = True
+                    _cleanup_proc(proc, stream)
+                    return
+                session.stdout = None
+                with self._state_lock:
+                    if self._finished:
+                        self._proc = None
+                        aborted = True
+                    else:
+                        self._session = session
+                        aborted = False
+                if aborted:
+                    _cleanup_proc(proc, stream)
+                    _close_session_logs(session)
+                    return
+                self._ready.set()
+                observed = _ObservedStream(
+                    stream,
+                    lambda exc: self._warn(
+                        "consume",
+                        f"stream read failed: {type(exc).__name__}: {_safe_log_detail(exc)}",
+                        ignore_if_stopping=True,
+                    ),
                 )
+                try:
+                    session.consume(observed)
+                except Exception as exc:
+                    self._warn(
+                        "consume",
+                        f"stream read failed: {type(exc).__name__}: {_safe_log_detail(exc)}",
+                        ignore_if_stopping=True,
+                    )
+                finally:
+                    _close_stream(stream)
+                    if not self._stopping:
+                        self._report_proc_exit(proc, wait_timeout=0.05)
             finally:
-                _close_stream(stream)
-                if not self._stopping:
-                    self._report_proc_exit(proc, wait_timeout=0.05)
+                self._ready.set()
 
         try:
-            thread = threading.Thread(target=_consume, name=f"qa-telemetry-{self.lane_id[:12]}", daemon=True)
-            self._session = session
-            self._proc = proc
-            self._thread = thread
+            thread = threading.Thread(target=_run, name=f"qa-telemetry-{self.lane_id[:12]}", daemon=True)
+            with self._state_lock:
+                self._thread = thread
             thread.start()
         except Exception as exc:
-            self._session = None
-            self._proc = None
-            self._thread = None
+            with self._state_lock:
+                self._thread = None
+                self._startup_failed = True
+            self._ready.set()
             self._warn("thread", f"reader start failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
-            _cleanup_proc(proc, stream)
-            _close_session_logs(session)
             return False
         return True
 
     def poll(self) -> None:
-        session, proc = self._session, self._proc
-        if self._finished or session is None:
+        with self._state_lock:
+            if self._finished:
+                return
+            session, proc = self._session, self._proc
+        if session is None:
             return
         if proc is not None:
             self._report_proc_exit(proc)
@@ -400,18 +452,43 @@ class _LocalLaneTelemetry:
             self._poll_thread = None
 
     def finish(self, exit_code: int | None = None, *, deadline: float | None = None) -> bool:
-        if self._finished:
+        with self._state_lock:
+            if self._finished:
+                return False
+            has_started = self._started
+        if not has_started:
+            with self._state_lock:
+                self._finished = True
             return False
-        self._finished = True
-        session, proc, thread = self._session, self._proc, self._thread
-        self._session = None
-        self._proc = None
-        self._thread = None
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT if deadline is None else deadline
+        reader_deadline = deadline - _TELEMETRY_FINISH_DB_RESERVE
+        if not self._ready.is_set():
+            wait_budget = min(0.05, max(0.0, reader_deadline - time.monotonic()))
+            if wait_budget > 0:
+                self._ready.wait(timeout=wait_budget)
+        with self._state_lock:
+            if self._finished:
+                return False
+            self._finished = True
+            session, proc, thread = self._session, self._proc, self._thread
+            self._session = None
+            self._proc = None
+            self._thread = None
+            startup_pending = not self._ready.is_set()
+        if startup_pending:
+            self._cancel_scan.set()
+            with self._warn_lock:
+                self._stopping = True
+            if proc is not None and _proc_running(proc):
+                _terminate_proc(proc, deadline=reader_deadline)
+            self._warn(
+                "start-timeout",
+                f"startup still active after {TELEMETRY_FINISH_TIMEOUT:.1f}s; finishing anyway",
+            )
+            return False
         if session is None:
             return False
         session.request_finish()
-        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT if deadline is None else deadline
-        reader_deadline = deadline - _TELEMETRY_FINISH_DB_RESERVE
         if thread is not None and thread.is_alive():
             remaining = max(0.0, reader_deadline - time.monotonic())
             if proc is not None and _proc_running(proc):
@@ -435,6 +512,7 @@ class _LocalLaneTelemetry:
         if proc is not None and _proc_running(proc):
             _terminate_proc(proc, deadline=reader_deadline)
         if thread is not None and thread.is_alive():
+            self._cancel_scan.set()
             thread.join(timeout=max(0.0, reader_deadline - time.monotonic()))
             if thread.is_alive():
                 self._warn(
@@ -1855,6 +1933,10 @@ class QaWorker:
     def _start_telemetry(self, plan: RunPlan, row: LaneRow) -> _LocalLaneTelemetry | None:
         existing = self._telemetry.get(row.lane_id)
         if existing is not None:
+            if existing.startup_failed:
+                self._telemetry.pop(row.lane_id, None)
+                self._telemetry_failed.add(row.lane_id)
+                return None
             return existing
         if row.lane_id in self._telemetry_failed:
             return None
