@@ -47,6 +47,16 @@ ORDER_PREFIX = "/inbox-order"
 REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos" / "status.json"
 REPOS_PREFIX = "/inbox-repos"
 REPOS_EMPTY_PREFIX = "/inbox-repos-empty"
+TICKET_QA_PREFIX = "/ticket-qa"
+TICKET_QA_TICKETS = (
+    ("101", "review", 1, None, ("intake", "building", "review")),
+    ("102", "fixing", 1, None, ("intake", "building", "review", "fixing")),
+    ("103", "review", 1, None, ("intake", "building", "review")),
+    ("104", "stuck", 1, "qa failed twice", ("intake", "building", "stuck")),
+    ("105", "merged", 1, None, ("intake", "building", "review", "ship", "merged")),
+    ("106", "review", 0, None, ("intake", "review")),
+    ("107", "review", 0, None, ("intake", "review")),
+)
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
              ("fixing", "fix", "claude", None))
@@ -362,9 +372,18 @@ def repos_empty_poll(snapshot: dict) -> dict:
 
 
 class MountedSite:
-    def __init__(self, site: Path, snapshot: dict, prefix: str, poll_seconds: float | None = None, poll_fn=None):
+    def __init__(
+        self,
+        site: Path,
+        snapshot: dict,
+        prefix: str,
+        poll_seconds: float | None = None,
+        poll_fn=None,
+        refresh_paths: tuple[str, ...] = ("inbox.html",),
+    ):
         self.site, self.snapshot, self.prefix = site, snapshot, prefix
         self.poll_seconds, self.poll_fn = poll_seconds, poll_fn
+        self.refresh_paths = {f"{prefix}/{name}" for name in refresh_paths}
         self.lock = threading.Lock()
         self.timer: threading.Timer | None = None
         self.publish(snapshot)
@@ -399,7 +418,7 @@ class MountedSite:
                 if not path.startswith(f"{prefix}/"):
                     super()._serve(body=body)
                     return
-                if path == f"{prefix}/inbox.html" and body:
+                if path in site.refresh_paths and body:
                     site.load()
                 self.path, real = self.path.removeprefix(prefix), self.server
                 self.server = view
@@ -409,6 +428,109 @@ class MountedSite:
                     self.server = real
 
         server.RequestHandlerClass = Handler
+
+
+def seed_ticket_qa(db: Path, evals: Path, now: float) -> dict:
+    clock = [now]
+    queue = SQLiteJobQueue(db, clock=lambda: clock[0])
+    StateSchema(state_path=db, connect=queue.connect).initialize()
+    with queue.connect() as connection:
+        for ticket, state, review_round, stuck_reason, states in TICKET_QA_TICKETS:
+            at = walked(states, now)
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+                (REPO, ticket, at["intake"]),
+            )
+            connection.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round, "
+                "stuck_reason) VALUES (?, ?, 0, ?, ?, ?, ?)",
+                (REPO, ticket, int(stuck_reason is not None), state, review_round, stuck_reason),
+            )
+            connection.executemany(
+                "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                "VALUES (?, ?, ?, ?, ?, 'poller')",
+                [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
+            )
+    clock[0] = now - 80
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id="101", action="review", recipient="codex",
+        source_comment_id="qa-101-review", timeout_seconds=600,
+    ), dedupe_key="qa-ticket-101-review")
+    queue.claim("codex")
+    clock[0] = now - 40
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id="102", action="fix", recipient="claude",
+        source_comment_id="qa-102-fix", timeout_seconds=600,
+    ), dedupe_key="qa-ticket-102-fix")
+    ship_at = walked(TICKET_QA_TICKETS[4][4], now)["ship"]
+    clock[0] = ship_at + 5
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id="105", action="qa", recipient="qa",
+        source_comment_id="qa-105-qa", timeout_seconds=600,
+    ), dedupe_key="qa-ticket-105-qa")
+    qa_job = queue.claim("qa")
+    clock[0] = ship_at + 80
+    queue.finish(qa_job.id, owner="qa", handoff_comment_id="9100000105")
+    clock[0] = now
+    ev = QA_RUN["evidence_dir"]
+    runs = (
+        ("1010101010101010" * 2, "101", "qa-101-h1", "full", "cursor-cloud", "qa-job-101-1", "reported", "FAIL", None,
+         "9100000101", now - 400, now - 275, ev),
+        ("1011101110111011" * 2, "101", "qa-101-h2", "full", "claude-cloud", "qa-job-101-2", "running", None, None,
+         None, now - 95, None, None),
+        ("1020102010201020" * 2, "102", "qa-102-h1", "full", "cursor-cloud", "qa-job-102-1", "reported", "PASS", None,
+         "9100000102", now - 300, now - 180, ev),
+        ("1030103010301030" * 2, "103", "qa-103-h1", "targeted", "claude-cloud", "qa-job-103-1", "reported", "PASS", None,
+         "9100000103", now - 250, now - 160, ev),
+        ("1040104010401040" * 2, "104", "qa-104-h1", "full", "cursor-cloud", "qa-job-104-1", "reported", "FAIL", None,
+         "9100000104", now - 500, now - 410, ev),
+        ("1050105010501050" * 2, "105", "qa-105-h1", "full", "cursor-cloud", qa_job.id, "reported", "PASS", None,
+         "9100000105", now - 400, now - 100, ev),
+        ("1051105110511051" * 2, "105", "qa-105-h2", "none", "cursor-cloud", None, "reported", "PASS",
+         "qa-not-required", None, now - 50, now - 40, None),
+        ("1060106010601060" * 2, "106", "qa-106-h1", "none", "cursor-cloud", None, "reported", "PASS",
+         "qa-not-required", None, now - 300, now - 290, None),
+        ("1061106110611061" * 2, "106", "qa-106-h2", "none", "claude-cloud", None, "reported", "PASS",
+         "qa-no-scenarios", None, now - 200, now - 190, None),
+        ("1062106210621062" * 2, "106", "qa-106-h3", "full", "cursor-cloud", "qa-job-106-3", "cancelled", None,
+         "superseded", None, now - 150, None, None),
+        ("1063106310631063" * 2, "106", "qa-106-h4", "full", "claude-cloud", "qa-job-106-4", "stale", None,
+         "timeout", None, now - 120, None, None),
+    )
+    lanes = (
+        ("1010101010101010" * 2, "cursor-cloud", "reported", ["qa-1", "qa-2"],
+         {"scenarios": [{"id": "s-1", "result": "verified"}, {"id": "s-2", "result": "failed"}]}),
+        ("1011101110111011" * 2, "claude-cloud", "running", ["qa-1"], None),
+        ("1020102010201020" * 2, "cursor-cloud", "reported", ["qa-1", "qa-2"],
+         {"scenarios": [{"id": "s-1", "result": "verified"}, {"id": "s-2", "result": "verified"}]}),
+        ("1030103010301030" * 2, "claude-cloud", "reported", ["qa-1"],
+         {"scenarios": [{"id": "s-1", "result": "verified"}]}),
+        ("1040104010401040" * 2, "cursor-cloud", "reported", ["qa-1"],
+         {"scenarios": [{"id": "s-1", "result": "failed"}]}),
+        ("1050105010501050" * 2, "cursor-cloud", "reported", ["qa-1", "qa-2"],
+         {"scenarios": [{"id": "s-1", "result": "verified"}, {"id": "s-2", "result": "verified"}]}),
+    )
+    with queue.connect() as connection:
+        connection.executemany(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+            "reason, comment_id, started_at, finished_at, evidence_dir) "
+            "VALUES (?, ?, ?, ?, 1, ?, ?, 'primary', ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(rid, REPO, tid, head, scope, runner, jid, state, result, reason, cid, started, finished, edir)
+             for rid, tid, head, scope, runner, jid, state, result, reason, cid, started, finished, edir in runs],
+        )
+        connection.executemany(
+            "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+            "runner, state, attempt, result, started_at, finished_at) "
+            "VALUES (?, ?, 'j', 0, 'head', 1, ?, 'c', 'b', ?, ?, 1, ?, ?, ?)",
+            [(f"{rid}-0-1", rid, json.dumps(asked), runner, state, None if res is None else json.dumps(res),
+              now - 300, None if res is None else now - 100)
+             for rid, runner, state, asked, res in lanes],
+        )
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    return dashboard_cli.collect(
+        db, now=now, evals_dir=evals, refresh_seconds=config.refresh_seconds,
+        job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+    )
 
 
 class _Mounted:
@@ -471,12 +593,17 @@ def main() -> int:
     MountedSite(run / "inbox-repos-empty", repos, REPOS_EMPTY_PREFIX, poll, repos_empty_poll).mount(http, server)
     drawer = SessionDrawer(http, run / "session-drawer", now)
     drawer.mount(server)
+    ticket_qa = seed_ticket_qa(run / "ticket-qa.db", evals, now)
+    MountedSite(
+        run / "ticket-qa", ticket_qa, TICKET_QA_PREFIX, refresh_paths=("ticket.html", "job.html")
+    ).mount(http, server)
     actual_port = server.server_address[1]
     print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos: http://127.0.0.1:{actual_port}{REPOS_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos empty: http://127.0.0.1:{actual_port}{REPOS_EMPTY_PREFIX}/inbox.html", flush=True)
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
+    print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
     print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
     server.serve_forever()
     return 0

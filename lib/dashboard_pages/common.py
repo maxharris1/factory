@@ -133,6 +133,29 @@ def qa_tone(run: dict) -> str:
     return QA_TONES.get(run["result"] or run["state"], "muted")
 
 
+def qa_run_line(row: dict, run: dict) -> str:
+    facts = [run["state"], run["scope"]]
+    if run["lanes"]:
+        facts.append(f"{run['lanes']} lane" + ("" if run["lanes"] == 1 else "s"))
+    if run["passed"] is not None:
+        facts.append(f"{run['passed']}/{run['total']} scenarios")
+    chip_label = f"QA {run['result']}" if run["result"] else "QA"
+    shootout = _span("tk-tag", "shootout") if run["arm"] == "shootout" else ""
+    href = qa_href(run["run"])
+    evidence = (
+        f'<a href="{href}">evidence</a>' if run["evidence"] == "present" and href
+        else _span(None, run["evidence_label"] or "")
+    )
+    comment_href = qa_comment_href(row, run)
+    if comment_href:
+        evidence += f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>'
+    return (
+        f'<div class="tk-run">{_chip(chip_label, qa_tone(run))}'
+        f'{_span("tk-dev", run["runner"])}{shootout}{_span("tk-out", " · ".join(facts))}{evidence}'
+        f'{_span("tk-t", duration(run["elapsed_seconds"]))}</div>'
+    )
+
+
 def github_links(row: dict) -> str:
     """The issue and PR links on github.com (ghLinks in the script)."""
     refs = github_refs(row)

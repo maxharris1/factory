@@ -1761,6 +1761,44 @@ def _qa_run_view(row: sqlite3.Row, lanes: list[sqlite3.Row], now: float) -> dict
     }
 
 
+def _fnv32(text: str, seed: int, prime: int) -> str:
+    value = seed & 0xFFFFFFFF
+    encoded = text.encode("utf-16-le")
+    for index in range(0, len(encoded), 2):
+        value ^= encoded[index] | (encoded[index + 1] << 8)
+        value = (value * prime) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def _qa_history_rev(runs: list[dict]) -> str | None:
+    if not runs:
+        return None
+    payload = json.dumps(
+        [
+            [
+                run.get("run"),
+                run.get("runner"),
+                run.get("arm"),
+                run.get("state"),
+                run.get("scope"),
+                run.get("result"),
+                run.get("lanes"),
+                run.get("passed"),
+                run.get("total"),
+                run.get("evidence"),
+                run.get("evidence_label"),
+                run.get("comment"),
+                run.get("pr"),
+                run.get("elapsed_seconds") if run.get("state") == "reported" else None,
+            ]
+            for run in runs
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return _fnv32(payload, 0x811C9DC5, 0x01000193) + _fnv32(payload, 0x9E3779B1, 0x85EBCA6B)
+
+
 def _job_pr(tables: set[str]) -> str:
     if "jobs" not in tables:
         return "NULL"
@@ -3298,6 +3336,9 @@ def _read_db(
     record_keys = _record_keys(ticket_info)
     for item, key in ticket_rows:
         item["record"] = record_keys[key]
+        qa_rev = _qa_history_rev(qa_runs.history.get(key, []))
+        if qa_rev is not None:
+            item["qa_rev"] = qa_rev
     ci_runs = (
         _ci_runs(connection, now, sources, {key: info.tracker for key, info in ticket_info.items()})
         if "ci_jobs" in tables else {"runs": [], "failures": []}

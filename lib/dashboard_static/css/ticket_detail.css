@@ -177,4 +177,6 @@
 .jd-ended .how{font:600 13px/1.5 var(--mono);color:var(--ok)}
 .jd-ended .at{font-size:13px;color:var(--text)}
 .jd-ended .ago{margin-left:auto;font:12px/1.5 var(--mono);color:var(--muted)}
+.jd-qa-list{display:flex;flex-direction:column;gap:8px;font-family:var(--mono)}
+.jd-qa-list a{color:var(--accent)}
 @media (scripting:none){.jd-box canvas,.journey button,.jd-ctl .axis,.jd-ctl [data-replay],.jd-chart .jd-box{display:none}.journey{position:static;width:auto;padding:8px 12px 8px 36px;list-style:decimal;font:12px/1.6 var(--mono);color:var(--text-2)}.journey li{display:list-item}.journey .step{display:inline}}
