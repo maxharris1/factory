@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from lib.health import CODE_COMPONENTS
 from lib.pr_title import label
+from lib.dashboard_pages.accounts import _project_line
 from lib.dashboard_pages.common import (
     _b, _chip, duration, _e, _feed, _num, _panel, _span, _td, _ticket, _when,
 )
@@ -44,17 +45,6 @@ def _log(snapshot: dict) -> str:
         f'<div class="sys-log">{lines}</div>'
     )
     return _panel("log", "poller.log", inner, count=count)
-
-
-def _project_line(project: dict) -> str:
-    rounds = project.get("rounds")
-    if project.get("status") != "ok" or not rounds:
-        return f"ship mode and round cap: unknown ({project.get('reason') or 'not read'})"
-    approver = f" (approver {project['approver']})" if project.get("approver") else ""
-    return (
-        f"ship mode {project['ship']}{approver} · "
-        f"round cap {rounds['low']} low, {rounds['high']} high"
-    )
 
 
 def _rules(snapshot: dict) -> str:
