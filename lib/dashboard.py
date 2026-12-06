@@ -1077,6 +1077,7 @@ def collect_snapshot(
     uptime: component_health.Uptime | None = None,
     waiters: Mapping[str, Sequence[str] | None] | None = None,
     routing_path: Path = ROOT / ROUTING_PATH,
+    inbox_waits: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -1094,7 +1095,10 @@ def collect_snapshot(
     `uptime` is the boot and monotonic clock at `now`, so a heartbeat's age
     leaves out time the box was suspended (lib/health.py). `waiters` is
     each bot's waiter argv by bot name (`waiter_argv`), from which the Role
-    routing panel shows what a new job runs; None looks at no waiter."""
+    routing panel shows what a new job runs; None looks at no waiter.
+    `inbox_waits`, when given, is filled with each waiting ticket's stored
+    (casefolded repo, ticket id) mapped to its raw wait key and its INBOX
+    record."""
     from lib import fault_wake, self_deploy
 
     if (
@@ -1158,6 +1162,8 @@ def collect_snapshot(
     finally:
         connection.close()
 
+    if inbox_waits is not None:
+        inbox_waits.update({key: (wait, db["record_keys"][key]) for key, (wait, _) in db["waiting_keys"].items()})
     log_present = log_path.is_file()
     log_mtime = log_path.stat().st_mtime if log_present else None
     tail = (
@@ -3575,6 +3581,7 @@ def _read_db(
         "queued": queued,
         "ticket_records": ticket_records,
         "record_keys": record_keys,
+        "waiting_keys": waiting_keys,
         "ticket_jobs": ticket_jobs,
         "unplaced_running": unplaced_running,
         "running_on": running_on,
