@@ -21,6 +21,14 @@ def parse_shard(spec: str) -> tuple[int, int]:
     return k, n
 
 
+def parse_file_shard(spec: str) -> tuple[str, int, int]:
+    rel, sep, shard_spec = spec.rpartition(":")
+    if not sep or not rel:
+        raise argparse.ArgumentTypeError(f"expected FILE:K/N, got {spec!r}")
+    k, n = parse_shard(shard_spec)
+    return rel.replace("\\", "/").lstrip("./"), k, n
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--shard",
@@ -29,16 +37,38 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="K/N",
         help="run only slice K of N of the collected tests",
     )
+    parser.addoption(
+        "--file-shard",
+        action="append",
+        type=parse_file_shard,
+        default=[],
+        metavar="FILE:K/N",
+        help="run only slice K of N of tests collected from FILE (repeatable)",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     shard = config.getoption("shard")
-    if shard is None:
+    file_shards: dict[str, tuple[int, int]] = {
+        rel: (k, n) for rel, k, n in config.getoption("file_shard")
+    }
+    if shard is None and not file_shards:
         return
-    k, n = shard
     kept, dropped = [], []
     for item in items:
-        (kept if zlib.crc32(item.nodeid.encode()) % n == k - 1 else dropped).append(item)
+        keep = True
+        if shard is not None:
+            k, n = shard
+            if zlib.crc32(item.nodeid.encode()) % n != k - 1:
+                keep = False
+        if keep and file_shards:
+            rel = item.nodeid.split("::", 1)[0].replace("\\", "/").lstrip("./")
+            spec = file_shards.get(rel)
+            if spec is not None:
+                fk, fn = spec
+                if zlib.crc32(item.nodeid.encode()) % fn != fk - 1:
+                    keep = False
+        (kept if keep else dropped).append(item)
     if dropped:
         config.hook.pytest_deselected(items=dropped)
     items[:] = kept
