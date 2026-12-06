@@ -15,6 +15,7 @@ from scripts.shard_files import (
     parse_shard,
     plan_shard_count,
     shard_files,
+    shard_plan,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,3 +147,100 @@ def test_cli_files_from_and_plan_shards(tmp_path: Path, capsys: pytest.CaptureFi
 def test_parse_shard_rejects_invalid_specs(bad: str) -> None:
     with pytest.raises(Exception):
         parse_shard(bad)
+
+
+def test_shard_plan_splits_mega_file_and_balances_shard1_overhead(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    files = ["tests/test_mega.py", "tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    for rel in files:
+        (tmp_path / rel).write_text("x" * 100, encoding="utf-8")
+    timings = {
+        "tests/test_mega.py": 240.0,
+        "tests/test_a.py": 40.0,
+        "tests/test_b.py": 40.0,
+        "tests/test_c.py": 40.0,
+    }
+
+    plans = [
+        shard_plan(files, k, 3, root=tmp_path, timings=timings, shard1_overhead=60.0)
+        for k in (1, 2, 3)
+    ]
+    all_specs = [spec for _, specs in plans for spec in specs]
+    assert sorted(all_specs) == [
+        "tests/test_mega.py:1/3",
+        "tests/test_mega.py:2/3",
+        "tests/test_mega.py:3/3",
+    ]
+    # Every non-mega file is covered exactly once across shards.
+    normal_seen = [rel for rels, _ in plans for rel in rels if rel != "tests/test_mega.py"]
+    assert sorted(normal_seen) == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    # Shard 1 carries 60s overhead so it gets fewer normal files than shards 2 and 3.
+    loads = []
+    for idx, (rels, specs) in enumerate(plans):
+        load = 60.0 if idx == 0 else 0.0
+        for rel in rels:
+            load += 80.0 if rel == "tests/test_mega.py" else timings[rel]
+        loads.append(load)
+    assert max(loads) - min(loads) <= 40.0, loads
+
+
+def test_plan_shard_count_with_allow_split_shards_single_mega_file(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    rel = "tests/test_mega.py"
+    (tmp_path / rel).write_text("x" * 100, encoding="utf-8")
+    assert plan_shard_count([rel], root=tmp_path, timings={rel: 300.0}, target_seconds=150.0, max_shards=6, allow_split=True) == 2
+    assert plan_shard_count([rel], root=tmp_path, timings={rel: 300.0}, target_seconds=150.0, max_shards=6, allow_split=False) == 1
+
+
+def test_emit_timings_scales_split_file_shard_duration(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_mega.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuite tests="1">'
+        '<testcase classname="tests.test_mega" file="tests/test_mega.py" name="test_1" time="40.0"/>'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    extracted = extract_timings_from_junit(
+        [junit], root=tmp_path, workers=4, file_shards={"tests/test_mega.py": (1, 3)}
+    )
+    assert extracted == {"tests/test_mega.py": 30.0}
+
+
+def test_pytest_file_shard_option_partitions_single_file_disjointly(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    case = tmp_path / "tests"
+    case.mkdir()
+    (case / "test_big.py").write_text(
+        "\n".join(f"def test_item_{i}(): pass" for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    (case / "test_small.py").write_text("def test_always(): pass\n", encoding="utf-8")
+
+    collected_big: list[str] = []
+    for k in (1, 2, 3):
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "--collect-only", "-q",
+                "-p", "no:cacheprovider", "-p", "tests.shard",
+                f"--file-shard=tests/test_big.py:{k}/3",
+                "tests/test_big.py", "tests/test_small.py",
+            ],
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(ROOT)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = [line.strip() for line in proc.stdout.splitlines() if "::test_" in line]
+        assert "tests/test_small.py::test_always" in lines
+        collected_big.extend(line for line in lines if line.startswith("tests/test_big.py::"))
+
+    assert len(collected_big) == 12
+    assert len(set(collected_big)) == 12
