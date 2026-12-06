@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
+import contextlib
 import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import time
 from datetime import date, timedelta
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli, usage_readings  # noqa: E402
+from lib import dashboard_cli, telemetry, usage_readings  # noqa: E402
 from lib.dashboard import write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
@@ -51,6 +55,14 @@ QA_RUN = {"run_id": "0123456789abcdef" * 2, "runner": "cursor-cloud", "comment_i
 STALE_CURSOR_USED = 0.64
 STALE_CURSOR_AGE_SECONDS = usage_readings.STALE_SECONDS + 3600
 STALE_CURSOR_RESET_SECONDS = 4 * 86400
+AUTH_LOGIN = "qa-approver"
+AUTH_TOKEN = "gho_QaLaneApproverToken"
+AUTH_USER_CODE = "QALN-0001"
+DRAWER_JOBS = ("live", "missing", "none")
+DRAWER_PREFIX = "/session-drawer"
+DRAWER_COOKIE = "qa_lane_drawer"
+DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+DRAWER_KINDS = ("assistant", "tool_start", "tool_end", "plan", "subagent")
 
 
 def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
@@ -127,6 +139,195 @@ def seed_usage(queue: SQLiteJobQueue, now: float) -> None:
             account="cursor-default",
             source=usage_readings.SOURCES["cursor"],
         )
+
+
+def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, str]:
+    replay = run / "replay"
+    jobs = {name: queue.claim(recipient).id for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS)}
+    with sqlite3.connect(queue.path) as connection:
+        telemetry.ensure_table(connection)
+        for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS):
+            directory = replay / jobs[name]
+            if name != "none":
+                directory.mkdir(parents=True)
+            row = {
+                "job_id": jobs[name], "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
+                "started_at": now - 60, "updated_at": now, "elapsed_seconds": 60.0, "events": 0, "turns": 0,
+                "tool_calls": "{}", "files_touched": 0, "commands": 0, "test_runs": 0, "tokens_in": 0,
+                "tokens_cached": 0, "tokens_out": 0, "steps": "[]",
+                "replay_dir": None if name == "none" else str(directory),
+            }
+            connection.execute(
+                f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                tuple(row.values()),
+            )
+    (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
+    for _ in range(3):
+        emit(run)
+    return jobs
+
+
+def emit(run: Path) -> int:
+    job = json.loads((run / "drawer.json").read_text())["live"]
+    stream = run / "replay" / job / "stream.jsonl"
+    seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
+    record = {"seq": seq, "ts": time.time(), "kind": DRAWER_KINDS[(seq - 1) % len(DRAWER_KINDS)],
+              "text": f"frame {seq}"}
+    with stream.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+    return seq
+
+
+def end(run: Path) -> None:
+    job = json.loads((run / "drawer.json").read_text())["live"]
+    with sqlite3.connect(run / "orch.db") as connection:
+        connection.execute("UPDATE job_telemetry SET finished_at = ? WHERE job_id = ?", (time.time(), job))
+
+
+class FakeGitHub(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+
+class FakeGitHubHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def _reply(self, payload: dict, code: int = 200) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == "/login/device/code":
+            self._reply({"device_code": "qa-lane-device", "user_code": AUTH_USER_CODE,
+                         "verification_uri": "https://github.com/login/device", "interval": 1,
+                         "expires_in": 900})
+        elif self.path == "/login/oauth/access_token":
+            self._reply({"access_token": AUTH_TOKEN, "token_type": "bearer"})
+        else:
+            self._reply({"message": "Not Found"}, 404)
+
+    def do_GET(self) -> None:
+        if self.path == "/user" and self.headers.get("Authorization") == f"Bearer {AUTH_TOKEN}":
+            self._reply({"login": AUTH_LOGIN, "type": "User"})
+        else:
+            self._reply({"message": "Bad credentials"}, 401)
+
+
+def auth_server(http, run: Path):
+    github = FakeGitHub()
+    threading.Thread(target=github.serve_forever, daemon=True).start()
+    actions = http.ActionsConfig(
+        client_id="Ov23liQALANE", approver=AUTH_LOGIN,
+        clients=frozenset({http.ipaddress.IPv4Address("127.0.0.1")}),
+        api_base=github.base, web_base=github.base,
+    )
+    direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay")
+    (run / "site").mkdir(exist_ok=True)
+    return http.make_server("127.0.0.1", 0, run / "site", actions, direct)
+
+
+class SessionDrawer:
+    def __init__(self, http, run: Path, now: float):
+        self.run = run = run.resolve()
+        self.jobs = seed_drawer_jobs(seed(run, now), run, now)
+        self.server = auth_server(http, run)
+
+    def page(self, result: str = "") -> bytes:
+        jobs = " ".join(f"{name}: {job}" for name, job in self.jobs.items())
+        return (
+            "<!doctype html><meta charset=utf-8><title>Session Drawer fixture</title>"
+            "<h1>Session Drawer fixture</h1>"
+            "<p>This browser now sees the sign-in lane. "
+            f'<a href="/floor.html">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
+            f'<p id="drawer-jobs">{escape(jobs)}</p>'
+            f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
+            f'<output id="drawer-result">{escape(result)}</output>'
+        ).encode()
+
+    def control(self, handler: BaseHTTPRequestHandler, path: str) -> None:
+        handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+        cookie = f"{DRAWER_COOKIE}=1; Path=/; HttpOnly; SameSite=Strict"
+        if handler.command == "POST" and path == f"{DRAWER_PREFIX}/emit":
+            body = self.page(f"emitted seq {emit(self.run)}")
+        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/end":
+            end(self.run)
+            body = self.page("ended")
+        elif handler.command == "GET" and path == f"{DRAWER_PREFIX}/leave":
+            handler.send_response(303)
+            handler.send_header("Location", "/floor.html")
+            handler.send_header("Set-Cookie", f"{DRAWER_COOKIE}=; Path=/; Max-Age=0")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        elif handler.command == "GET" and path in (DRAWER_PREFIX, f"{DRAWER_PREFIX}/"):
+            body = self.page()
+        else:
+            handler.send_error(404)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Content-Security-Policy", DRAWER_CSP)
+        handler.send_header("Set-Cookie", cookie)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    @contextlib.contextmanager
+    def tracked(self, request):
+        server = self.server
+        with server._request_condition:
+            server._reads.add(request)
+        try:
+            yield
+        finally:
+            with server._request_condition:
+                server._reads.discard(request)
+                server._mutations.discard(request)
+                server._request_condition.notify_all()
+
+    def mount(self, server) -> None:
+        drawer = self
+
+        class Handler(server.RequestHandlerClass):
+            def _route(self, method: str) -> None:
+                path = urlsplit(self.path).path
+                if path == DRAWER_PREFIX or path.startswith(f"{DRAWER_PREFIX}/"):
+                    drawer.control(self, path)
+                    return
+                if self._cookie(DRAWER_COOKIE) != "1":
+                    getattr(super(), method)()
+                    return
+                real, self.server = self.server, drawer.server
+                try:
+                    with drawer.tracked(self.connection):
+                        getattr(super(), method)()
+                finally:
+                    self.server = real
+
+            def do_GET(self) -> None:
+                self._route("do_GET")
+
+            def do_HEAD(self) -> None:
+                self._route("do_HEAD")
+
+            def do_POST(self) -> None:
+                self._route("do_POST")
+
+        server.RequestHandlerClass = Handler
 
 
 def write_weeks(evals: Path, today: date) -> None:
@@ -227,16 +428,12 @@ def packed(db: Path, evals: Path, pack: Path) -> dict:
     return {**snapshot, **json.loads(pack.read_text())}
 
 
-def main() -> int:
-    run = Path(os.environ.get("QA_LANE_DIR", "/tmp/factory-qa-lane")) / "run"
-    port = int(os.environ.get("QA_LANE_PORT", "8787"))
-    shutil.rmtree(run, ignore_errors=True)
-    db, site, evals = run / "orch.db", run / "site", run / "evals"
+def seed(run: Path, now: float) -> SQLiteJobQueue:
+    evals = run / "evals"
     evals.mkdir(parents=True)
     write_weeks(evals, date.today())
-    now = time.time()
     clock = [now]
-    queue = SQLiteJobQueue(db, clock=lambda: clock[0])
+    queue = SQLiteJobQueue(run / "orch.db", clock=lambda: clock[0])
     seed_tickets(queue, clock, now)
     seed_usage(queue, now)
     for ticket, action, recipient in JOBS:
@@ -245,27 +442,41 @@ def main() -> int:
             recipient=recipient, source_comment_id=f"qa-{ticket}", timeout_seconds=600,
         )
         queue.enqueue(request, dedupe_key=f"qa-lane-{ticket}")
+    return queue
+
+
+def main() -> int:
+    run = Path(os.environ.get("QA_LANE_DIR", "/tmp/factory-qa-lane")) / "run"
+    port = int(os.environ.get("QA_LANE_PORT", "8787"))
+    shutil.rmtree(run, ignore_errors=True)
+    db, site, evals = run / "orch.db", run / "site", run / "evals"
+    now = time.time()
+    seed(run, now)
+    spec = importlib.util.spec_from_file_location(
+        "factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py"
+    )
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
     argv = ["snapshot", "--db", str(db), "--out", str(site), "--evals-dir", str(evals)]
     pack = os.environ.get("QA_LANE_PACK")
     if pack:
         write_snapshot_pages(site, packed(db, evals, Path(pack)))
     elif dashboard_cli.main(argv) != 0:
         return 1
-    spec = importlib.util.spec_from_file_location(
-        "factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py"
-    )
-    http = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(http)
     poll = float(os.environ.get("QA_LANE_POLL_SECONDS", ORDER_POLL_SECONDS))
     server = http.make_server("127.0.0.1", port, site)
     MountedSite(run / "inbox-order", packed(db, evals, ORDER_PACK), ORDER_PREFIX, poll, order_poll).mount(http, server)
     repos = packed(db, evals, REPOS_PACK)
     MountedSite(run / "inbox-repos", repos, REPOS_PREFIX).mount(http, server)
     MountedSite(run / "inbox-repos-empty", repos, REPOS_EMPTY_PREFIX, poll, repos_empty_poll).mount(http, server)
+    drawer = SessionDrawer(http, run / "session-drawer", now)
+    drawer.mount(server)
     actual_port = server.server_address[1]
     print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos: http://127.0.0.1:{actual_port}{REPOS_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos empty: http://127.0.0.1:{actual_port}{REPOS_EMPTY_PREFIX}/inbox.html", flush=True)
+    print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
+    print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
     print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
     server.serve_forever()
     return 0

@@ -9,5 +9,10 @@ animation:sd-in .18s ease-out}
 .sd-close{position:absolute;top:12px;right:16px;min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);
 background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
 .sd-body{flex:1;min-height:0;overflow:auto}
+.sd-badge{padding:1px 6px;font:600 11px/1.4 var(--mono);letter-spacing:.06em;border:1px solid var(--line-hi);color:var(--muted)}
+.sd-badge-live{color:var(--ok);border-color:var(--ok)}
+.sd-notice{margin:0 0 10px;color:var(--text-2);font:13px/1.5 var(--mono)}
+.sd-auth{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sd-frames{margin:0;padding:0;list-style:none;font:12px/1.5 var(--mono)}
 @keyframes sd-in{from{transform:translateX(100%)}}
 @media (prefers-reduced-motion:reduce){.sd-panel{animation:none}}
