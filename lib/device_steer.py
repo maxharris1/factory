@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -138,7 +139,8 @@ class _Output:
             try:
                 view = memoryview(data)
                 while view:
-                    view = view[os.write(self._fd, view) :]
+                    select.select([], [self._fd], [])
+                    view = view[os.write(self._fd, view[: select.PIPE_BUF]) :]
                     self._wrote_at = time.monotonic()
             except OSError as error:
                 with self._ready:

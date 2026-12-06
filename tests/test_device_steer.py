@@ -614,7 +614,7 @@ import os, signal, sys, time
 
 def shut_down(*_):
     time.sleep({delay})
-    sys.stdout.buffer.write((b"T" * 1023 + b"\\n") * 2048 + b"TAIL-END\\n")
+    sys.stdout.buffer.write({payload!r})
     sys.stdout.buffer.flush()
     os._exit(0)
 
@@ -627,13 +627,21 @@ while True:
 """
 
 
-@pytest.mark.parametrize(("delay", "pause"), [(0.6, 0.005), (0.0, 0.02)], ids=["slow-shutdown", "slow-reader"])
+SHUTDOWN_OUTPUT = {
+    "slow-shutdown": (0.6, (b"T" * 1023 + b"\n") * 2048 + b"TAIL-END\n", 65536, 0.005),
+    "slow-reader": (0.0, (b"T" * 1023 + b"\n") * 2048 + b"TAIL-END\n", 65536, 0.02),
+    "one-long-line": (0.6, b"T" * (4 << 20) + b"TAIL-END", 16384, 0.004),
+    "long-line-slow-reader": (0.0, b"Y" * (1 << 20) + b"\nTAIL-END\n", 8192, 0.01),
+}
+
+
+@pytest.mark.parametrize(("delay", "payload", "size", "pause"), SHUTDOWN_OUTPUT.values(), ids=SHUTDOWN_OUTPUT.keys())
 def test_steer_run_keeps_a_stopped_childs_shutdown_output_while_its_reader_reads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: float, pause: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: float, payload: bytes, size: int, pause: float
 ) -> None:
     ready = tmp_path / "ready"
     script = tmp_path / "cursor-agent"
-    script.write_text(SLOW_EXIT.format(python=sys.executable, delay=delay, ready=str(ready)))
+    script.write_text(SLOW_EXIT.format(python=sys.executable, delay=delay, payload=payload, ready=str(ready)))
     script.chmod(0o755)
     spool = tmp_path / "spool"
     monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.3)
@@ -641,7 +649,7 @@ def test_steer_run_keeps_a_stopped_childs_shutdown_output_while_its_reader_reads
     received = bytearray()
 
     def read() -> None:
-        while chunk := os.read(read_end, 65536):
+        while chunk := os.read(read_end, size):
             received.extend(chunk)
             time.sleep(pause)
 
@@ -652,7 +660,7 @@ def test_steer_run_keeps_a_stopped_childs_shutdown_output_while_its_reader_reads
         worker, result = _run_in_thread([str(spool), str(script), "-p", "hello"])
         _wait(ready.exists, "the child's SIGTERM handler")
         stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
-        worker.join(20)
+        worker.join(30)
         monkeypatch.undo()
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, write_end)
@@ -661,5 +669,4 @@ def test_steer_run_keeps_a_stopped_childs_shutdown_output_while_its_reader_reads
     os.close(read_end)
     assert result == [143]
     assert _outcomes(spool, [stop]) == [("applied", "")]
-    assert bytes(received).count(b"T" * 1023 + b"\n") == 2048
-    assert b"TAIL-END\n" in received
+    assert payload in received
