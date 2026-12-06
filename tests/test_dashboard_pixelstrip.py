@@ -696,7 +696,7 @@ def test_csp_header_is_strict() -> None:
 
 _COMMON_PX_SYMBOLS = (
     "PX_SCRIPT", "px_script", "PX_EFFECTS", "PX_ONESHOTS", "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN",
-    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table",
+    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table", "_fixed3", "px_strip",
 )
 
 
@@ -726,12 +726,21 @@ def _imported_from(tree: ast.Module, module: str) -> set[str]:
 
 
 def test_common_owns_the_pixelstrip_tables_and_shell_and_page_reexport_them() -> None:
-    assert set(_COMMON_PX_SYMBOLS) <= _defined(_module_tree(common))
-    assert common.px_script.__module__ == common.px_table.__module__ == "lib.dashboard_pages.common"
+    common_tree = _module_tree(common)
+    assert set(_COMMON_PX_SYMBOLS) <= _defined(common_tree)
+    assert (
+        common.px_script.__module__
+        == common.px_table.__module__
+        == common._fixed3.__module__
+        == common.px_strip.__module__
+        == "lib.dashboard_pages.common"
+    )
+    assert {"Decimal", "ROUND_HALF_UP"} <= _imported_from(common_tree, "decimal")
     shell_tree = _module_tree(shell)
     assert not set(_COMMON_PX_SYMBOLS) & _defined(shell_tree)
+    assert not _imported_from(shell_tree, "decimal")
     plain_imports = {alias.name for node in shell_tree.body if isinstance(node, ast.Import) for alias in node.names}
-    assert not {"json", "re"} & plain_imports
+    assert not {"json", "re", "decimal"} & plain_imports
     page_tree = _module_tree(page)
     assert set(_COMMON_PX_SYMBOLS) <= _imported_from(page_tree, "lib.dashboard_pages.common")
     assert not set(_COMMON_PX_SYMBOLS) & _imported_from(page_tree, "lib.dashboard_pages.shell")
