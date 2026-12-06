@@ -1815,6 +1815,56 @@ def test_pass_group_waits_when_busy_and_sends_after_the_next_poll(tmp_path: Path
     assert BUSY not in out["text"]["in-card"]
 
 
+def _handed(snapshot: dict, step: int, owners: tuple[str, ...], results: list[dict]) -> dict:
+    fresh = _polled(snapshot, step, [], results)
+    for row, who in zip(fresh["tickets"], owners):
+        row["owner"] = {"who": who, "note": ""}
+    return fresh
+
+
+UNLOGGED = "unknown: its result left the settings log"
+
+
+@needs_node
+def test_pass_group_shows_a_result_when_the_passes_left_the_audit_tail(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _with_flags(_with_rows(seeded, _questions(seeded["tickets"][0], (3000, 2000, 1000))), [])
+    before = _asked([_owner_pass("before", "applied", None)], "2026-12-04T09:59:00Z")
+    later = _asked([{"id": f"other-{n}", "target": "intake", "field": "paused", "result": "applied", "error": None}
+                    for n in range(dashboard.SETTINGS_RESULTS)], LOGGED_AT)
+    owners = ("driver", "driver", "approver")
+    out = _bulk(tmp_path, snapshot, SESSION | {PASS_URL: _queued_at("p1", "p2", "p3")},
+                [OPEN_PASS, ["settle", None], ["button", "Send to all 3"], ["settle", None],
+                 ["poll", _handed(snapshot, 1, owners, before)], ["settle", None], ["snap", ["in-card"]],
+                 ["poll", _handed(snapshot, 2, owners, later)], ["settle", None],
+                 ["poll", _handed(snapshot, 3, owners, later)], ["settle", None]])
+    (unlogged,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["Q-1", "Q-2", "Q-3"]
+    assert _results(unlogged["in-card"]) == [QUEUED] * 3
+    assert _results(out["html"]["in-card"]) == ["applied", "applied", UNLOGGED]
+
+
+@needs_node
+@pytest.mark.parametrize(("owner", "line"), [
+    ("driver", 'class="in-pass-out ok" role="status">applied</p>'),
+    ("approver", f'class="in-pass-out muted" role="status">{UNLOGGED}</p>'),
+])
+def test_a_single_pass_shows_a_result_when_it_left_the_audit_tail(tmp_path: Path, seeded: dict, owner: str,
+                                                                  line: str) -> None:
+    question = _waiting(seeded["tickets"][0], "question", comment_id="C1", actions=("answer", "close"))
+    snapshot = _with_flags(_with_rows(seeded, [question]), [])
+    later = _asked([{"id": f"other-{n}", "target": "intake", "field": "paused", "result": "applied", "error": None}
+                    for n in range(dashboard.SETTINGS_RESULTS)], LOGGED_AT)
+    out = run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+        ["in-owners", "in-list", "in-card", "in-driver"],
+        [["settle", None], PICK, ["settle", None], ["button", LET_DRIVER], ["settle", None],
+         ["poll", _handed(snapshot, 1, (owner,), later)], ["settle", None],
+         *([DRIVER_TAB, ["settle", None]] if owner == "driver" else [])],
+        evals=SESSION | _ask(QUESTION) | {PASS_URL: _queued_at("pass-q")})
+    shown = out["html"]["in-driver"] if owner == "driver" else out["html"]["in-card"]
+    assert line in shown and QUEUED not in shown
+
+
 @needs_node
 @pytest.mark.parametrize("session", [SESSION, SIGNED_OUT])
 def test_another_round_sits_beside_pass_group(tmp_path: Path, seeded: dict, session: dict) -> None:
