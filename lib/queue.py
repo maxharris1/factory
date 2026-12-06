@@ -1051,6 +1051,9 @@ def ensure_verify_upkeep_tables(connection: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_verify_upkeep_pending "
         "ON verify_upkeep_events(settled) WHERE settled = 0"
     )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS verify_upkeep_cadence (repo TEXT PRIMARY KEY, last_at REAL NOT NULL)"
+    )
 
 
 def ensure_priority_table(connection: sqlite3.Connection) -> None:
