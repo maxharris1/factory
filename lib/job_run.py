@@ -460,16 +460,14 @@ def run(
     sent: list[int] = []
     late: list[int] = []
 
-    def _signal_live(signum: int) -> bool:
-        """Whether signum reached a live command: sent to it, or SIGINT probed."""
+    def send_live(signum: int) -> bool:
         if child is None or at_gate or waited:
             return False
-        # A reaped command can still poll None here: the signal may land inside
-        # Popen's own exit-status handling, or (macOS) the anchor outlives it.
         if status is not None and _readable(status, 0):
             return False
         if child.poll() is not None:
             return False
+        # Popen.poll returns None while this thread's interrupted wait holds _waitpid_lock.
         try:
             os.kill(child.pid, 0 if signum == signal.SIGINT else signum)
         except ProcessLookupError:
@@ -489,7 +487,7 @@ def run(
         elif steer is None:
             if signum != signal.SIGINT and child.poll() is None:
                 child.send_signal(signum)
-        elif _signal_live(signum):
+        elif send_live(signum):
             sent.append(signum)
         else:
             late.append(signum)

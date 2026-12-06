@@ -459,7 +459,6 @@ def test_stops_do_not_call_after(
         if handler in handlers.values():
             return real_signal(signum, handler)
 
-        # The child waits for "go" until run has handled the signal it got.
         def handled(n, frame) -> None:
             handler(n, frame)
             go.touch()
