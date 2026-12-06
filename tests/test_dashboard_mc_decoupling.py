@@ -13,10 +13,12 @@ PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
 
 LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail"})
-DECOUPLED_MODULES = ("machine", "story")
+DECOUPLED_MODULES = ("machine", "story", "report")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
-    "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail", "lib.dashboard_page",
+    "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
+    "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
+    "lib.dashboard_pages.efficiency", "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
     "_LOG_KINDS", "_log_kinds", "_ANCHOR", "_matrix_key",
@@ -59,7 +61,10 @@ def test_no_legacy_imports(mod: str) -> None:
 
 @pytest.mark.parametrize("module", TOUCHED_MODULES)
 def test_fresh_import(module: str) -> None:
-    proc = subprocess.run([sys.executable, "-c", f"import {module}"], cwd=REPO_ROOT, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
+    )
     assert proc.returncode == 0, f"import {module} failed:\n{proc.stderr}"
 
 
