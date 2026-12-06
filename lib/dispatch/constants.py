@@ -153,8 +153,8 @@ APPROVE_REJECTION_NOTES = {
         " so the reviewer can post verdict=REVISE or close the item"
     ),
     "rejected-evidence-check-job": (
-        "check=qa-evidence APPROVE must come from a qa-evidence review job at"
-        " that job's head and round"
+        "qa-evidence review jobs and check=qa-evidence verdicts must match at"
+        " the job's head and round"
     ),
 }
 SETTLE_FAILURES_TO_WAKE = 3

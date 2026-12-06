@@ -96,6 +96,7 @@ class Expected:
     head: str | None
     round: str | None
     proof: tuple[Required, ...] | None = None
+    check: str | None = None
 
 
 def expected_for(job: Job, bot: str) -> Expected:
@@ -124,6 +125,7 @@ def expected_for(job: Job, bot: str) -> Expected:
         head=facts["head"] if handoff in ("verdict", "qa") else None,
         round=round_text,
         proof=from_detail(detail.get("proof")) if handoff == "ready" else None,
+        check="qa-evidence" if facts.get("qa_evidence_check") else None,
     )
 
 
@@ -276,6 +278,11 @@ def _slim_job_request(
         if not isinstance(proof, list):
             raise ExpectedError("brief ## Job data 'proof' must be a list or null")
         detail_map["proof"] = proof
+    source = payload.get("source")
+    if source is not None:
+        if not isinstance(source, str):
+            raise ExpectedError("brief ## Job data 'source' must be a string or null")
+        detail_map["source"] = source
     if detail_map:
         try:
             detail: str | None = json.dumps(detail_map)
@@ -590,6 +597,14 @@ def _check_body(
             found.append(f"no head; the reviewed head is {expected.head}")
         elif not _same_head(reported, expected.head):
             found.append(f"head={reported} is not the reviewed head {expected.head}")
+    if kind == "verdict":
+        if expected.check is not None:
+            if fields.get("check") is None:
+                found.append(f"no check; expected check={expected.check}")
+            elif fields.get("check") != expected.check:
+                found.append(f"check={fields.get('check')} is not {expected.check}")
+        elif fields.get("check") is not None:
+            found.append(f"unexpected check={fields.get('check')} on a full review")
     if kind == "qa" and fields["head"] != expected.head:
         found.append(f"head={fields['head']} is not the job's head {expected.head}")
     if kind == "plan" and plan_estimate(handoff.body) is None:

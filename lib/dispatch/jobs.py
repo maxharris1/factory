@@ -1846,6 +1846,8 @@ class JobsMixin:
                         ).fetchone()
                     if owner is not None and owner["id"] != job.id:
                         continue
+                elif self._is_evidence_job_handoff(ticket, item.id):
+                    continue
             elif kind == "plan":
                 reported = _round_number(fields.get("round"))
                 if reported != plan_round(job.request.detail) or not self.plan.accepted_or_accepts(

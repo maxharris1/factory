@@ -704,6 +704,10 @@ class QuestionsMixin:
                     or _round_number(fields.get("round")) != round_number
                     or fields.get("verdict") not in ("REVISE", "APPROVE")
                     or (source == "qa-evidence") != (fields.get("check") == "qa-evidence")
+                    or (
+                        source != "qa-evidence"
+                        and self._is_evidence_job_handoff(ticket, item.id)
+                    )
                 ):
                     # #71: T3 and T4 act on no other verdict (BLOCKED), so
                     # it answers no review (Codex PR #112 r5 F1).
@@ -730,15 +734,17 @@ class QuestionsMixin:
             ):
                 continue
             if kind in _REGISTERING_ACTIONS:
-                registration, reg_job = self._registering_job(ticket, item, kind)
-                if registration is Registration.UNREGISTERED:
-                    continue
-                if (
-                    source == "qa-evidence"
-                    and job_id is not None
-                    and reg_job is not None
-                    and reg_job["id"] != job_id
-                ):
+                if source == "qa-evidence":
+                    registration, reg_job = self._registering_job(ticket, item, kind)
+                    if registration is Registration.UNREGISTERED:
+                        continue
+                    if (
+                        job_id is not None
+                        and reg_job is not None
+                        and reg_job["id"] != job_id
+                    ):
+                        continue
+                elif self._registration(ticket, item, kind) is Registration.UNREGISTERED:
                     continue
             return item
         return None

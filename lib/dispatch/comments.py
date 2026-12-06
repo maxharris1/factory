@@ -291,6 +291,11 @@ class CommentsMixin:
                     verdict = fields["verdict"]
                     if _is_evidence_check_approve(fields):
                         handled, outcome = self._t4_evidence(ticket, comment, fields)
+                    elif (
+                        fields.get("check") != "qa-evidence"
+                        and self._is_evidence_job_handoff(ticket, comment.id)
+                    ):
+                        handled, outcome = True, "rejected-evidence-check-job"
                     elif verdict in ("REVISE", "APPROVE") and self._duplicate_verdict(
                         ticket, comment, fields, comments
                     ):
@@ -602,8 +607,11 @@ class CommentsMixin:
                 fields = parse_comment(comment.body).as_dict()
             except HandoffError:
                 continue
-            if fields.get("kind") == "verdict" and self._trusted_reviewer(
-                ticket, comment, fields
+            if (
+                fields.get("kind") == "verdict"
+                and not _is_evidence_check_approve(fields)
+                and not self._is_evidence_job_handoff(ticket, comment.id)
+                and self._trusted_reviewer(ticket, comment, fields)
             ):
                 head = fields.get("head") or ""
                 rows.append(

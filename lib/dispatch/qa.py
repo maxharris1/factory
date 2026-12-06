@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_ch
 from lib import job_detail
 from lib.approver_commands import SlashQa
 from lib.dispatch.constants import ORCHESTRATOR, REJECTED_QA_NO_SCENARIOS
-from lib.dispatch.helpers import _comment_link, _scope, action_pull_number
+from lib.dispatch.helpers import (
+    _comment_link,
+    _evidence_job_owns_handoff,
+    _is_evidence_check_approve,
+    _scope,
+    action_pull_number,
+)
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, QaDiff, TrackedTicket
 from lib.factory_md import QaConfig
@@ -1205,8 +1211,14 @@ class QaCoordinator:
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "APPROVE"
                 and fields.get("head") == head
+                and not _is_evidence_check_approve(fields)
                 and self.port._trusted_reviewer(ticket, comment, fields)
             ):
+                with self.connect() as connection:
+                    if _evidence_job_owns_handoff(
+                        connection, ticket.repo, ticket.ticket_id, comment.id
+                    ):
+                        continue
                 return True
         return False
 

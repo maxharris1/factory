@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
+from lib import handoff_check
 from lib.brief import render_brief
 from lib.dispatch.types import Comment
 from lib.factory_md import parse_factory_context
+from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -265,3 +267,113 @@ def test_evidence_check_approve_from_other_job_or_wrong_head_round_rejected(tmp_
     pending.queue.finish(running_job.id, owner="codex", handoff_comment_id="e-pending")
     pending.poll()
     assert _outcome(pending, "e-pending") == "evidence-check-approved"
+
+
+def test_ordinary_review_replay_answered_while_second_evidence_job_stays_claimable(
+    tmp_path: Path,
+) -> None:
+    ordinary = Harness(tmp_path / "ordinary", replace(qa_config(), gate="block"))
+    ordinary.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    ordinary.post("v1", verdict(HEAD_A, "REVISE"))
+    ordinary.poll()
+    assert _outcome(ordinary, "r1") == "answered-review"
+    assert ordinary.queue.claim("codex") is None
+
+    evidence, approve = _waiting_approve(tmp_path / "evidence")
+    job1 = _queue_and_claim(evidence, approve, "9001")
+    evidence.post("e1", _evidence_approve(HEAD_A, "1/3"))
+    evidence.queue.finish(job1.id, owner="codex", handoff_comment_id="e1")
+    evidence.poll()
+    assert _outcome(evidence, "e1") == "evidence-check-approved"
+    evidence.post(
+        "9002",
+        qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9002\n"),
+    )
+    assert evidence.dispatcher._queue_evidence_check(
+        evidence.thread.snapshot(), approve, head=HEAD_A, review_round=1, report_id="9002"
+    ) == (True, None)
+    job2 = evidence.queue.claim("codex")
+    assert job2 is not None and job2.id != job1.id
+
+
+def test_evidence_job_unmarked_verdict_rejected_by_handoff_check_and_dispatcher(
+    tmp_path: Path,
+) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
+    run.finish("qa", "9001")
+    assert run.dispatcher._queue_evidence_check(
+        run.thread.snapshot(), approve, head=HEAD_A, review_round=1, report_id="9001"
+    ) == (True, None)
+    job = run.queue.claim("codex")
+    assert job is not None
+    unmarked_body = verdict(HEAD_A, "APPROVE")
+    run.post("9002", unmarked_body)
+
+    expected = expected_for(job, "codex-bot")
+    assert expected.check == "qa-evidence"
+    assert expected_from_brief(_review_brief(job), job.id) == expected
+
+    def fake_read(endpoint: str) -> dict[str, object]:
+        assert endpoint == f"repos/{REPO}/issues/comments/9002"
+        return {
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/812",
+            "user": {"login": "codex-login"},
+            "body": unmarked_body,
+        }
+
+    found = handoff_check.problems(expected, "9002", fake_read, {"codex-login": ("codex-bot",)})
+    assert any("check" in problem and "qa-evidence" in problem for problem in found), found
+    assert body_problems(expected, _evidence_approve(HEAD_A, "1/3")) == []
+
+    normal_id = run.rows(
+        "SELECT id FROM jobs WHERE dedupe_key = ?",
+        f"review:{REPO.lower()}\x1f{TICKET}:{HEAD_A}:r1",
+    )[0][0]
+    normal_expected = expected_from_db(run.queue.path, str(normal_id))
+    assert normal_expected.check is None
+    normal_problems = body_problems(normal_expected, _evidence_approve(HEAD_A, "1/3"))
+    assert any("check" in problem and "qa-evidence" in problem for problem in normal_problems), normal_problems
+
+    run.queue.finish(job.id, owner="codex", handoff_comment_id="9002")
+    run.poll()
+
+    assert _outcome(run, "9002") == "rejected-evidence-check-job"
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == []
+    assert _state(run) == ("review", 0)
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
+    assert run.rows("SELECT comment_id FROM verdict_heads WHERE comment_id = '9002'") == []
+
+    run.poll()
+    assert _outcome(run, "v1") == "handed-off"
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+
+
+def test_evidence_job_unmarked_revise_rejected_without_spending_round(tmp_path: Path) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    job = _queue_and_claim(run, approve, "9001")
+    run.post("9002", verdict(HEAD_A, "REVISE"))
+    run.queue.finish(job.id, owner="codex", handoff_comment_id="9002")
+    run.poll()
+
+    assert _outcome(run, "9002") == "rejected-evidence-check-job"
+    assert _state(run) == ("review", 0)
+    assert run.rows("SELECT * FROM jobs WHERE action = 'fix'") == []
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
+
+
+@pytest.mark.job_bound
+def test_running_evidence_job_does_not_hold_unmarked_verdict_pending(tmp_path: Path) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    job = _queue_and_claim(run, approve, "9001")
+    run.post("9002", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+
+    assert _outcome(run, "9002") == "rejected-unregistered-verdict"
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == []
+    assert _state(run) == ("review", 0)
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", job.id) == [("running",)]
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
