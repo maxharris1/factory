@@ -49,7 +49,7 @@ def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     workflow = _workflow("ci.yml")
     assert set(workflow[True]) == {"pull_request"}
     assert workflow["concurrency"]["cancel-in-progress"] is True
-    assert set(workflow["jobs"]) == {"plan", "checks", "ci"}
+    assert set(workflow["jobs"]) == {"plan", "ci"}
     plan = workflow["jobs"]["plan"]
     assert plan["runs-on"] == "ubuntu-latest"
     assert PR_FORK_GUARD in plan.get("if", "")
@@ -57,13 +57,6 @@ def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     assert "scripts/select_tests.py" in plan_runs
     assert "scripts/shard_files.py --plan-shards" in plan_runs
     assert "uv" not in plan_runs
-    checks = workflow["jobs"]["checks"]
-    assert checks["runs-on"] == "ubuntu-latest"
-    assert checks["needs"] == "plan"
-    assert PR_FORK_GUARD in checks.get("if", "")
-    checks_runs = "\n".join(step.get("run", "") for step in checks["steps"])
-    assert "scripts/check_invariants.py --check-prose" in checks_runs
-    assert "pytest -m serial -p no:xdist tests/test_wait.py" in checks_runs
     job = workflow["jobs"]["ci"]
     assert job["runs-on"] == "ubuntu-latest"
     assert job["needs"] == "plan"
@@ -74,6 +67,9 @@ def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     assert "--files-from -" in runs
     assert "--dist worksteal" in runs
     assert '-m "not serial and not browser"' in runs
+    assert "scripts/check_invariants.py --check-prose" in runs
+    assert "pytest -m serial -p no:xdist tests/test_wait.py" in runs
+    assert "scripts/shard_files.py --emit-timings" in runs
 
 
 def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
