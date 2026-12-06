@@ -1,0 +1,53 @@
+name: browser
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "lib/dashboard*.py"
+      - "lib/dashboard_pages/**"
+      - "lib/dashboard_static/**"
+      - "deploy/*dashboard*"
+      - "tests/test_dashboard*.py"
+      - "tests/conftest.py"
+      - ".github/workflows/browser.yml"
+  pull_request:
+    paths:
+      - "lib/dashboard*.py"
+      - "lib/dashboard_pages/**"
+      - "lib/dashboard_static/**"
+      - "deploy/*dashboard*"
+      - "tests/test_dashboard*.py"
+      - "tests/conftest.py"
+      - ".github/workflows/browser.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+          activate-environment: true
+      - run: uv pip install -r requirements-dev.txt
+      - name: Run headless Chrome browser tests
+        run: >-
+          pytest -n 4 -m browser
+          tests/test_dashboard_mc_browser.py
+          tests/test_dashboard_attention_actions.py
+          tests/test_dashboard_lanes.py
+          tests/test_dashboard_system.py
+          tests/test_dashboard_tickets_board.py
+          tests/test_dashboard_ticket_detail.py
+          tests/test_dashboard_ticket_links.py
