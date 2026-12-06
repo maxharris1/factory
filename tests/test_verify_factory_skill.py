@@ -37,6 +37,7 @@ EXPECTED_JOURNEYS = frozenset({
     "dashboard-backlog-gates",
     "dashboard-inbox-order",
     "dashboard-inbox-repos",
+    "dashboard-session-drawer",
     "cli-scratch-db",
 })
 EXPECTED_PINNED = frozenset({
@@ -47,6 +48,7 @@ EXPECTED_PINNED = frozenset({
     "verify-factory/features/dashboard-inbox-order.md",
     "verify-factory/features/dashboard-inbox-repos.md",
     "verify-factory/features/dashboard-mission-control.md",
+    "verify-factory/features/dashboard-session-drawer.md",
 })
 
 
@@ -647,3 +649,106 @@ def test_verify_factory_inbox_repos_journey_covers_chips_filtering_and_empty_pol
         path.name: path.read_text(encoding="utf-8") for path in sorted(FEATURES_DIR.iterdir()) if path.is_file()})
     for path in ("lib/dashboard_pages/inbox.py", "lib/dashboard_static/js/inbox.js", "lib/dashboard_static/css/inbox.css"):
         assert "dashboard-inbox-repos" in match_pr_surface([path], feature_map=feature_map).source_path_journeys, path
+
+
+def _drawer_lane(tmp_path: Path, monkeypatch):
+    lane = _lane()
+    db = _seed_scratch_lane(tmp_path)
+    run = db.parent
+    jobs = lane.seed_drawer_jobs(SQLiteJobQueue(db, clock=time.time), run, time.time())
+    spec = importlib.util.spec_from_file_location("drawer_lane_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
+    monkeypatch.setattr(http, "REPLAY_POLL_SECONDS", 0.05)
+    monkeypatch.setenv("QA_LANE_DIR", str(tmp_path))
+    return lane, jobs, lane.auth_server(http, run, 0)
+
+
+class _Browser:
+    def __init__(self, port: int):
+        self.port, self.cookies = port, {}
+
+    def request(self, method: str, path: str, body: bytes | None = None, timeout: float = 5):
+        import http.client
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items())}
+        if body is not None:
+            headers.update({"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"})
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        for value in response.headers.get_all("Set-Cookie") or []:
+            name, _, rest = value.partition("=")
+            self.cookies[name] = rest.split(";", 1)[0]
+        return connection, response
+
+    def json(self, method: str, path: str, body: bytes | None = None) -> tuple[int, dict]:
+        connection, response = self.request(method, path, body)
+        try:
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def sign_in(self) -> str:
+        assert self.json("POST", "/api/signin", b"{}")[0] == 200
+        deadline = time.monotonic() + 10
+        while (state := self.json("POST", "/api/signin/poll", b"{}")[1]["state"]) == "pending":
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        return state
+
+
+def _sse_block(response) -> dict[str, str]:
+    lines = []
+    while (line := response.readline()) not in (b"\n", b""):
+        if not line.startswith(b":"):
+            lines.append(line.decode().removesuffix("\n"))
+    return dict(line.split(": ", 1) for line in lines) if lines else _sse_block(response)
+
+
+def test_session_drawer_lane_gates_signs_in_streams_and_ends_its_fixture_jobs(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    lane, jobs, server = _drawer_lane(tmp_path, monkeypatch)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        browser = _Browser(server.server_address[1])
+        assert browser.json("GET", "/api/session")[1]["signed_in"] is False
+        assert browser.json("GET", f"/api/jobs/{jobs['live']}/stream")[0] == 401
+        status, snapshot = browser.json("GET", "/status.json")
+        streams = {"".join(row["job_parts"]): (row.get("telemetry") or {}).get("has_stream")
+                   for row in snapshot["running"]}
+        assert {name: streams[job] for name, job in jobs.items()} == {"live": True, "missing": True, "none": False}
+
+        assert browser.sign_in() == "signed-in"
+        assert browser.json("GET", "/api/session")[1]["login"] == lane.AUTH_LOGIN
+        assert browser.json("GET", f"/api/jobs/{jobs['missing']}/stream")[0] == 404
+        assert browser.json("GET", f"/api/jobs/{jobs['none']}/stream")[0] == 404
+        connection, response = browser.request("GET", f"/api/jobs/{jobs['live']}/stream")
+        try:
+            assert response.status == 200
+            assert [int(_sse_block(response)["id"]) for _ in range(3)] == [1, 2, 3]
+            assert lane.main(["stream", "emit"]) == 0
+            assert json.loads(_sse_block(response)["data"])["seq"] == 4
+            assert lane.main(["stream", "end"]) == 0
+            assert _sse_block(response) == {"event": "end", "data": "{}"}
+        finally:
+            connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_session_drawer_journey_drives_every_drawer_state_on_the_auth_lane() -> None:
+    lane = _lane()
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    for token in (
+        "QA_LANE_AUTH=1", "Sign in with GitHub", lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`",
+        "stream emit", "emitted seq 4", "stream end", "`ended`", "No live transcript recorded for this run",
+        "window.__sources", "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "dispatchEvent",
+        "GET /api/jobs/<missing>/stream -> 404", "live: <job> missing: <job> none: <job>",
+    ):
+        assert token in drive, token
+    assert lane.DRAWER_JOBS == ("live", "missing", "none")
