@@ -45,8 +45,39 @@ def _cell(model, share, *, listed=True, on=True, flag=None):
     return {"model": model, "listed": listed, "on": on, "share": share, "flag": flag}
 
 
-def _row(harness, difficulty, build, review):
-    return {"harness": harness, "difficulty": difficulty, "build": build, "review": review}
+def _row(harness, difficulty, build, review, plan=None, orchestrate=None, qa=None):
+    defaults = {
+        "claude": (
+            _cell("claude-opus-5-5", 100),
+            _cell("claude-opus-5-5", 100),
+            _cell("claude-opus-5-5", 100),
+        ),
+        "codex": (
+            _cell("gpt-6.2-astra", 0),
+            _cell("gpt-6.2-astra", 0),
+            _cell("gpt-6.2-astra", 0),
+        ),
+        "cursor": (
+            _cell(None, None, listed=False, on=False),
+            _cell(None, None, listed=False, on=False),
+            _cell(None, None, listed=False, on=False),
+        ),
+        "gemini": (
+            _cell("gemini-4-neon", 0),
+            _cell("gemini-4-neon", 0),
+            _cell("gemini-4-neon", 0),
+        ),
+    }
+    d_plan, d_orch, d_qa = defaults[harness]
+    return {
+        "harness": harness,
+        "difficulty": difficulty,
+        "build": build,
+        "review": review,
+        "plan": d_plan if plan is None else plan,
+        "orchestrate": d_orch if orchestrate is None else orchestrate,
+        "qa": d_qa if qa is None else qa,
+    }
 
 
 def _yml(tmp_path: Path, *, drop: tuple[tuple[str, str], ...] = (), name: str = "routing.yml") -> Path:
@@ -809,7 +840,7 @@ def test_the_golden_fixture_has_the_keys_of_a_real_value(tmp_path):
     assert fixture.keys() == real.keys()
     for row in fixture["rows"]:
         assert row.keys() == real["rows"][0].keys()
-        for role in ("build", "review"):
+        for role in ("build", "review", "plan", "orchestrate", "qa"):
             assert row[role].keys() == real["rows"][0][role].keys()
     assert len(fixture["audit"]) == 4
     for change_row in fixture["audit"]:

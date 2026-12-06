@@ -2674,7 +2674,7 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     updated = live_editor._snapshot(db, log, yml)
     editor = updated["routing_editor"]
     rows = copy.deepcopy(snapshot["routing_editor"]["rows"])
-    if role in ("review", "build"):
+    if role in ("review", "build", "plan"):
         next(row for row in rows if row["harness"] == "gemini")[role]["model"] = "gemini-3.8-flash"
     if sent:
         cursor = next(row for row in rows if row["harness"] == "cursor")

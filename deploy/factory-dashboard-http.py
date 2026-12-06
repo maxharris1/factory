@@ -2243,13 +2243,14 @@ OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
 OWNER_WAIT_EXPECT_KEYS = frozenset({"state", "why", "comment_id"})
 OWNER_NOTE_LIMIT = 500
 
-ROUTING_OPS = ("save", "reset", "add-model")
-ROUTING_ROLES = ("build", "review")
+ROUTING_OPS = ("save", "reset", "add-model", "remove-model")
+ROUTING_ROLES = ("build", "review", "plan", "orchestrate", "qa")
 ROUTING_DIFFICULTIES = ("hard", "any", "easy")
 ROUTING_OP_KEYS = {
     "save": frozenset({"target", "op", "expect", "value"}),
     "reset": frozenset({"target", "op", "expect"}),
     "add-model": frozenset({"target", "op", "harness", "model"}),
+    "remove-model": frozenset({"target", "op", "harness", "model"}),
 }
 ROUTING_MIX_KEYS = frozenset({"pools", "name"})
 ROUTING_POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
@@ -4310,7 +4311,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         allowed = required | ROUTING_MIX_KEYS if op == "save" else required
         if not required <= set(payload) <= allowed:
             raise ApiError(400, "bad-keys")
-        if op == "add-model":
+        if op in ("add-model", "remove-model"):
             model = payload["model"]
             if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
                 raise ApiError(400, "bad-model")
@@ -4328,7 +4329,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
                 raise ApiError(400, fault)
         status = read_status(self.server.source)  # type: ignore[attr-defined]
-        if op != "add-model":
+        if op not in ("add-model", "remove-model"):
             editor = status.get("routing_editor")
             if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
                 editor["version"]
