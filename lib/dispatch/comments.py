@@ -13,6 +13,7 @@ from lib.dispatch.helpers import (
     _base_mismatch,
     _comment_order,
     _holds,
+    _is_evidence_check_approve,
     _matching_head,
     _redrive_eligible,
     _round_number,
@@ -288,14 +289,16 @@ class CommentsMixin:
                     handled, outcome = self._t2(ticket, comment, fields)
                 elif kind == "verdict":
                     verdict = fields["verdict"]
-                    if verdict in ("REVISE", "APPROVE") and self._duplicate_verdict(
+                    if _is_evidence_check_approve(fields):
+                        handled, outcome = self._t4_evidence(ticket, comment, fields)
+                    elif verdict in ("REVISE", "APPROVE") and self._duplicate_verdict(
                         ticket, comment, fields, comments
                     ):
                         # One verdict per review job (#80): a repeat of a
                         # handled verdict starts no job, ship or wake.
                         self._mark_handled(ticket, comment.id, "duplicate-verdict")
                         continue
-                    if (
+                    elif (
                         self._review_context(ticket)[0]
                         in ("handed-off", *WATCHED_STATES)
                         and self.ship.intent(ticket, comment.id) is None
@@ -303,7 +306,7 @@ class CommentsMixin:
                         # #108: a verdict with no re-entry behind it wakes nobody.
                         self._mark_handled(ticket, comment.id, "after-handoff")
                         continue
-                    if self._blocked_by_another(ticket, comment):
+                    elif self._blocked_by_another(ticket, comment):
                         handled, outcome = True, "verdict-while-blocked"
                     elif verdict == "REVISE":
                         handled, outcome = self._t3(ticket, comment, fields)

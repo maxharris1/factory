@@ -152,6 +152,10 @@ APPROVE_REJECTION_NOTES = {
         "verdict=APPROVE lists an open [blocking] item; the review is given back"
         " so the reviewer can post verdict=REVISE or close the item"
     ),
+    "rejected-evidence-check-job": (
+        "check=qa-evidence APPROVE must come from a qa-evidence review job at"
+        " that job's head and round"
+    ),
 }
 SETTLE_FAILURES_TO_WAKE = 3
 STUCK_WAKE_FAILURE_LIMIT = 2

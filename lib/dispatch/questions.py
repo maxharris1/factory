@@ -24,6 +24,7 @@ from lib.dispatch.helpers import (
     _asks_questions,
     _comment_link,
     _comment_order,
+    _detail_field,
     _detail_round_number,
     _matching_head,
     _retry_of,
@@ -669,6 +670,8 @@ class QuestionsMixin:
         round_number: int | None = None,
         plan_round: int | None = None,
         unhandled_plan_by_round: bool = False,
+        source: str | None = None,
+        job_id: str | None = None,
     ) -> Comment | None:
         """The first later trusted orch:v1 comment that already answered the
         action job comment queues for recipient, or None (#108, #66).
@@ -700,6 +703,7 @@ class QuestionsMixin:
                     _matching_head(reported, head) is None
                     or _round_number(fields.get("round")) != round_number
                     or fields.get("verdict") not in ("REVISE", "APPROVE")
+                    or (source == "qa-evidence") != (fields.get("check") == "qa-evidence")
                 ):
                     # #71: T3 and T4 act on no other verdict (BLOCKED), so
                     # it answers no review (Codex PR #112 r5 F1).
@@ -725,11 +729,17 @@ class QuestionsMixin:
                 )
             ):
                 continue
-            if (
-                kind in _REGISTERING_ACTIONS
-                and self._registration(ticket, item, kind) is Registration.UNREGISTERED
-            ):
-                continue
+            if kind in _REGISTERING_ACTIONS:
+                registration, reg_job = self._registering_job(ticket, item, kind)
+                if registration is Registration.UNREGISTERED:
+                    continue
+                if (
+                    source == "qa-evidence"
+                    and job_id is not None
+                    and reg_job is not None
+                    and reg_job["id"] != job_id
+                ):
+                    continue
             return item
         return None
 
@@ -787,6 +797,8 @@ class QuestionsMixin:
                 head=job.request.head,
                 round_number=_detail_round_number(job.request.detail),
                 plan_round=_plan_round(job.request.detail),
+                source=_detail_field(job.request.detail, "source"),
+                job_id=job.id,
             )
             if answer is not None:
                 answered.append((job, answer))
@@ -866,6 +878,8 @@ class QuestionsMixin:
                 head=job.request.head,
                 round_number=_detail_round_number(job.request.detail),
                 plan_round=_plan_round(job.request.detail),
+                source=_detail_field(job.request.detail, "source"),
+                job_id=job.id,
             ) is None:
                 unanswered.append((job, requeue_reason))
         if not unanswered:
@@ -933,6 +947,8 @@ class QuestionsMixin:
                     queued_at=self._first_queued_at(job),
                     head=job.request.head,
                     round_number=review_round + 1,
+                    source=_detail_field(job.request.detail, "source"),
+                    job_id=job.id,
                 )
                 is not None
             ):

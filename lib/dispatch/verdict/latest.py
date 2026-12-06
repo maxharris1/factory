@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from lib.dispatch.helpers import _comment_order
+from lib.dispatch.helpers import _comment_order, _is_evidence_check_approve
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 
@@ -17,6 +17,8 @@ class LatestVerdictMixin:
             except HandoffError:
                 continue
             if fields["kind"] != "verdict":
+                continue
+            if _is_evidence_check_approve(fields):
                 continue
             if not self._counted_verdict(ticket, item, fields):
                 continue
