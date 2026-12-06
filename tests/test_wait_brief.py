@@ -1,5 +1,3 @@
-"""lib/wait_brief.py: typed shape, JSON and key gate, value types, string limits, controls, and redaction."""
-
 import copy
 import dataclasses
 import json
@@ -169,8 +167,10 @@ def test_six_valid_action_context_keys_are_accepted():
     assert brief.as_dict() == doc
 
 
-@pytest.mark.parametrize(("name", "path", "cap", "_required"), FIELDS, ids=[row[0] for row in FIELDS])
-def test_strings_at_their_cap_are_kept_whole(name, path, cap, _required):
+@pytest.mark.parametrize(
+    ("path", "cap"), [(path, cap) for _, path, cap, _ in FIELDS], ids=[row[0] for row in FIELDS]
+)
+def test_strings_at_their_cap_are_kept_whole(path, cap):
     at_cap = "a" * cap
 
     brief = parse_brief(edited(path, at_cap), WHY)
