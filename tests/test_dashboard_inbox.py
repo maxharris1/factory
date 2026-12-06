@@ -85,6 +85,19 @@ def github(seeded: dict) -> dict:
 
 
 @pytest.fixture(scope="module")
+def repos(seeded: dict) -> dict:
+    template = seeded["tickets"][0]
+    return _with_rows(seeded, [
+        _row(template, "1", "question", repo="acme/app", age=30, title="acme question"),
+        _row(template, "2", "stuck", repo="acme/app", age=20, title="acme stuck"),
+        _row(template, "3", "question", repo="Other/APP", age=15, title="other question"),
+        _row(template, "4", "plan-size", repo="maxharris1/coo", age=10, title="coo plan"),
+        dict(_row(template, "5", "question", repo="maxharris1/driver-only", age=5, title="driver row"),
+             owner={"who": "driver", "note": "hold"}),
+    ])
+
+
+@pytest.fixture(scope="module")
 def empty(seeded: dict) -> dict:
     return _with_rows(seeded, [])
 
@@ -98,6 +111,16 @@ def _groups(html: str) -> list[tuple[str, str, list[str]]]:
     found = re.findall(r'<section class="in-group" aria-label="([^"]*)">.*?<span class="in-n">([^<]*)</span>'
                        r"(.*?)</section>", _list(html), flags=re.S)
     return [(htmllib.unescape(label), count, re.findall(r'data-key="([^"]*)"', rows)) for label, count, rows in found]
+
+
+def _chips(list_html: str) -> list[tuple[str, str, str]]:
+    return [
+        (htmllib.unescape(repo), htmllib.unescape(label), pressed)
+        for repo, pressed, label in re.findall(
+            r'<button class="in-filter" type="button" data-repo="([^"]*)" aria-pressed="([^"]*)">([^<]*)</button>',
+            list_html,
+        )
+    ]
 
 
 def test_each_waiting_row_appears_once_under_its_kind(every_why: dict) -> None:
@@ -203,7 +226,7 @@ def _script(tmp_path: Path, snapshot: dict, ids: list[str], actions: list | None
 
 
 @needs_node
-@pytest.mark.parametrize("case", ["seeded", "empty", "hostile", "every_why", "github"])
+@pytest.mark.parametrize("case", ["seeded", "empty", "hostile", "every_why", "github", "repos"])
 def test_the_script_list_is_the_server_list(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     assert _script(tmp_path, snapshot, ["in-list"])["html"]["in-list"] == _list(render_pages(snapshot)["inbox.html"])
@@ -3093,3 +3116,126 @@ def test_a_poll_keeps_the_yours_pick_when_a_driver_pick_comes_back_to_yours(tmp_
     card = out["html"]["in-card"]
     assert "title stuck" in card and "title question" not in card
     assert 'data-key="acme/app#W-1" tabindex="0" aria-current="true"' in out["html"]["in-list"]
+
+
+def test_repo_chips_name_the_repos_on_the_list(repos: dict) -> None:
+    listed = _list(render_pages(repos)["inbox.html"])
+    assert '<div class="in-filters" role="group" aria-label="Filter by repo">' in listed
+    assert _chips(listed) == [
+        ("acme/app", "acme/app", "false"),
+        ("Other/APP", "Other/APP", "false"),
+        ("maxharris1/coo", "coo", "false"),
+    ]
+    assert "driver-only" not in listed
+
+
+@needs_node
+def test_a_repo_chip_keeps_that_repo(tmp_path: Path, repos: dict) -> None:
+    assert [(kind.heading, [inbox.row_key(row) for row in rows]) for kind, rows in inbox.groups(repos, "OTHER/app")] == [
+        ("A question for you", ["other/app#3"]),
+    ]
+    filtered = inbox.inbox_main(repos, repo="Other/APP")
+    assert _groups(filtered) == [("A question for you", "1", ["other/app#3"])]
+    assert "Stopped, needs a call" not in filtered and "A plan to approve" not in filtered
+    assert _chips(_list(filtered)) == [
+        ("acme/app", "acme/app", "false"),
+        ("Other/APP", "Other/APP", "true"),
+        ("maxharris1/coo", "coo", "false"),
+    ]
+
+    out = _script(tmp_path, repos, ["in-owners", "in-list"], [
+        ["snap", ["in-owners", "in-list"]],
+        ["press", ["data-repo", "Other/APP"]],
+        ["focused", "data-repo"],
+    ])
+    (before,) = _card_snaps(out)
+    yours = str(inbox.yours_waiting(repos))
+    assert {key: count for key, count, _, _ in _cells(before["in-owners"])}["yours"] == yours
+    assert {key: count for key, count, _, _ in _cells(out["html"]["in-owners"])}["yours"] == yours
+    assert out["html"]["in-list"] == _list(filtered)
+    assert {"focused": ["button", "Other/APP"]} in out["steps"]
+
+
+@needs_node
+def test_a_poll_that_empties_the_pressed_repo_says_nothing_matches(tmp_path: Path, repos: dict) -> None:
+    polled = _bumped(repos)
+    for row in polled["tickets"]:
+        if row["repo"] == "acme/app":
+            row["wait"] = None
+    out = _script(tmp_path, repos, ["in-list"], [
+        ["press", ["data-repo", "acme/app"]],
+        ["poll", polled],
+        ["snap", ["in-list"]],
+        ["press", ["data-repo", "acme/app"]],
+    ])
+    (emptied,) = _card_snaps(out)
+    assert emptied["in-list"] == _list(inbox.inbox_main(polled, repo="acme/app"))
+    assert '<p class="empty">Nothing matches these chips.</p>' in emptied["in-list"]
+    assert _chips(emptied["in-list"]) == [
+        ("Other/APP", "Other/APP", "false"),
+        ("maxharris1/coo", "coo", "false"),
+        ("acme/app", "acme/app", "true"),
+    ]
+    assert out["html"]["in-list"] == _list(inbox.inbox_main(polled))
+    assert _chips(out["html"]["in-list"]) == [
+        ("Other/APP", "APP", "false"),
+        ("maxharris1/coo", "coo", "false"),
+    ]
+    assert "Nothing matches these chips." not in out["html"]["in-list"]
+
+
+@needs_node
+def test_a_repo_chip_clears_and_keeps_the_pick(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    a1 = _waiting(template, "question", comment_id=None, detail="detail A1", ticket_id="A1")
+    a1.update(repo="acme/app", title="title A1", state_age_seconds=300)
+    a2 = _waiting(template, "stuck", comment_id=None, detail="detail A2", ticket_id="A2")
+    a2.update(repo="acme/app", title="title A2", state_age_seconds=200)
+    b1 = _waiting(template, "question", comment_id=None, detail="detail B1", ticket_id="B1")
+    b1.update(repo="Other/APP", title="title B1", state_age_seconds=100)
+    snapshot = _with_rows(seeded, [a1, a2, b1])
+
+    out = run_harness(
+        tmp_path,
+        INBOX_HARNESS,
+        render_static_assets(snapshot)["app.js"],
+        snapshot,
+        "inbox",
+        ["in-list", "in-card"],
+        [
+            ["settle", None],
+            ["click", {"attr": {"data-key": "other/app#B1"}}],
+            ["settle", None],
+            ["press", ["data-repo", "acme/app"]],
+            ["settle", None],
+            ["snap", ["in-list", "in-card"]],
+            ["click", {"attr": {"data-key": "acme/app#A1"}}],
+            ["click", {"attr": {"data-key": "acme/app#A2"}}],
+            ["settle", None],
+            ["snap", ["in-list", "in-card"]],
+            ["click", {"attr": {"data-key": "acme/app#A2"}}],
+            ["click", {"attr": {"data-key": "acme/app#A1"}}],
+            ["settle", None],
+            ["snap", ["in-list", "in-card"]],
+            ["press", ["data-repo", "acme/app"]],
+            ["settle", None],
+        ],
+        evals=SESSION,
+    )
+    cleared, on_a2, on_a1 = _card_snaps(out)
+    assert cleared["in-card"] == EMPTY_CARD
+    assert "aria-current" not in cleared["in-list"]
+
+    assert "title A2" in on_a2["in-card"] and "detail A2" in on_a2["in-card"] and "title A1" not in on_a2["in-card"]
+    assert re.findall(r'data-key="([^"]*)" tabindex="0" aria-current="true"', on_a2["in-list"]) == ["acme/app#A2"]
+
+    assert "title A1" in on_a1["in-card"] and "detail A1" in on_a1["in-card"] and "title A2" not in on_a1["in-card"]
+    assert re.findall(r'data-key="([^"]*)" tabindex="0" aria-current="true"', on_a1["in-list"]) == ["acme/app#A1"]
+
+    expected = _list(inbox.inbox_main(snapshot)).replace(
+        'data-key="acme/app#A1" tabindex="0"',
+        'data-key="acme/app#A1" tabindex="0" aria-current="true"',
+    )
+    assert out["html"]["in-list"] == expected
+    assert 'data-key="other/app#B1"' in out["html"]["in-list"]
+    assert "title A1" in out["html"]["in-card"]

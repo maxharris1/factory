@@ -40,6 +40,9 @@ WEEKS = (
 ORDER_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order" / "status.json"
 ORDER_POLL_SECONDS = 20
 ORDER_PREFIX = "/inbox-order"
+REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos" / "status.json"
+REPOS_PREFIX = "/inbox-repos"
+REPOS_EMPTY_PREFIX = "/inbox-repos-empty"
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
              ("fixing", "fix", "claude", None))
@@ -128,9 +131,18 @@ def order_poll(snapshot: dict) -> dict:
     }
 
 
-class OrderSite:
-    def __init__(self, site: Path, snapshot: dict, poll_seconds: float):
-        self.site, self.snapshot, self.poll_seconds = site, snapshot, poll_seconds
+def repos_empty_poll(snapshot: dict) -> dict:
+    tickets = [
+        {**row, "wait": None} if str(row.get("repo") or "").casefold() == "acme/app" else row
+        for row in snapshot["tickets"]
+    ]
+    return {**snapshot, "tickets": tickets}
+
+
+class MountedSite:
+    def __init__(self, site: Path, snapshot: dict, prefix: str, poll_seconds: float | None = None, poll_fn=None):
+        self.site, self.snapshot, self.prefix = site, snapshot, prefix
+        self.poll_seconds, self.poll_fn = poll_seconds, poll_fn
         self.lock = threading.Lock()
         self.timer: threading.Timer | None = None
         self.publish(snapshot)
@@ -138,28 +150,36 @@ class OrderSite:
     def publish(self, snapshot: dict) -> None:
         write_snapshot_pages(self.site, {**snapshot, "generated_at_epoch": time.time()})
 
+    def _poll(self) -> None:
+        with self.lock:
+            if self.timer is not threading.current_thread():
+                return
+            self.publish(self.poll_fn(self.snapshot))
+
     def load(self) -> None:
         with self.lock:
             if self.timer is not None:
                 self.timer.cancel()
+                self.timer = None
             self.publish(self.snapshot)
-            self.timer = threading.Timer(self.poll_seconds, self.publish, (order_poll(self.snapshot),))
-            self.timer.daemon = True
-            self.timer.start()
+            if self.poll_fn is not None and self.poll_seconds is not None:
+                self.timer = threading.Timer(self.poll_seconds, self._poll)
+                self.timer.daemon = True
+                self.timer.start()
 
     def mount(self, http, server) -> None:
         view = _Mounted(server, http.DirSource(http.open_root(self.site)))
-        site = self
+        site, prefix = self, self.prefix
 
         class Handler(server.RequestHandlerClass):
             def _serve(self, *, body: bool) -> None:
                 path = urlsplit(self.path).path
-                if not path.startswith(f"{ORDER_PREFIX}/"):
+                if not path.startswith(f"{prefix}/"):
                     super()._serve(body=body)
                     return
-                if path == f"{ORDER_PREFIX}/inbox.html" and body:
+                if path == f"{prefix}/inbox.html" and body:
                     site.load()
-                self.path, real = self.path.removeprefix(ORDER_PREFIX), self.server
+                self.path, real = self.path.removeprefix(prefix), self.server
                 self.server = view
                 try:
                     super()._serve(body=body)
@@ -217,9 +237,15 @@ def main() -> int:
     spec.loader.exec_module(http)
     poll = float(os.environ.get("QA_LANE_POLL_SECONDS", ORDER_POLL_SECONDS))
     server = http.make_server("127.0.0.1", port, site)
-    OrderSite(run / "inbox-order", packed(db, evals, ORDER_PACK), poll).mount(http, server)
-    print(f"inbox order: http://127.0.0.1:{server.server_address[1]}{ORDER_PREFIX}/inbox.html", flush=True)
-    print(f"ready: http://127.0.0.1:{server.server_address[1]}/", flush=True)
+    MountedSite(run / "inbox-order", packed(db, evals, ORDER_PACK), ORDER_PREFIX, poll, order_poll).mount(http, server)
+    repos = packed(db, evals, REPOS_PACK)
+    MountedSite(run / "inbox-repos", repos, REPOS_PREFIX).mount(http, server)
+    MountedSite(run / "inbox-repos-empty", repos, REPOS_EMPTY_PREFIX, poll, repos_empty_poll).mount(http, server)
+    actual_port = server.server_address[1]
+    print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
+    print(f"inbox repos: http://127.0.0.1:{actual_port}{REPOS_PREFIX}/inbox.html", flush=True)
+    print(f"inbox repos empty: http://127.0.0.1:{actual_port}{REPOS_EMPTY_PREFIX}/inbox.html", flush=True)
+    print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
     server.serve_forever()
     return 0
 
