@@ -9,6 +9,7 @@ An operator opens Mission Control on the default seeded lane and checks Floor, I
 - `mission-control-tickets` filters tickets through `#mc-tk-search` and switches between `board` and `table` views.
 - `mission-control-report` loads weekly evals, switches time windows (`week`, `last 4 weeks`, `all time`), and keeps the chosen window in the URL hash.
 - `mission-control-ticket-runlog` opens a ticket page and shows each `qa` job's runner, QA chip, evidence link and QA comment link in its Run log.
+- `mission-control-session-drawer` opens and closes the Session Drawer from Floor's `Live` button and from the ticket page's `Open live transcript` button in the `Live run` panel. In read-only mode it shows the read-only notice and opens no stream.
 - `mission-control-machine` renders the Machine heading in read-only mode when no `/api/session` auth is configured.
 
 ## How to get to it (user POV)
@@ -28,6 +29,8 @@ Preconditions:
 - **Tickets screen.** Click the navigation link `Tickets` (`getByRole('link', { name: 'Tickets' })`). Fill `factory#4` into `Find any ticket` (`#mc-tk-search`), verify only matching rows remain, then clear `#mc-tk-search`. Click `table` (`[data-tk-view="table"]`) and confirm `#mc-tk-body[data-view="table"]` renders table rows for `factory#4` and `factory#6`. Click `board` (`[data-tk-view="board"]`) to switch back. The view buttons are labeled `board` and `table`.
 - **Report screen.** Click the navigation link `Report` (`getByRole('link', { name: 'Report' })`). Confirm `No weekly report yet.` is absent. Click `last 4 weeks` (`[data-window="four_weeks"]`) and confirm that button has `aria-pressed="true"`, `#mc-rp-week` updates, and the URL hash is `#window=four_weeks`. Reload `/report.html#window=four_weeks` and wait until `[data-window="four_weeks"]` has `aria-pressed="true"` (the server HTML shows `week` until `evals.json` redraws). Save `report-window-four-weeks.png` in the evidence directory on that screen. Click `all time` (`[data-window="all"]`) and confirm `aria-pressed="true"`, `#mc-rp-week` updates, and the URL hash is `#window=all`. Click `week` (`[data-window="week"]`) and confirm `aria-pressed="true"`, `#mc-rp-week` updates, and the URL has no `window` hash.
 - **Ticket Run log.** Open `/ticket.html#t=maxharris1%2Ffactory%235` and wait as on the Floor screen. Click the `Run log` summary (`[data-sec="runlog"] > summary`) and confirm `details[data-sec="runlog"]` is open. In the `ship` visit, the `.exp-job` row whose `.act` is `qa` shows `.model` `cursor-cloud` (never `unknown`), and the `.exp-qa` span after it holds `QA PASS` with class `chip ok`, an `evidence` link with `href` `/qa/runs/0123456789abcdef0123456789abcdef`, and a `QA comment` link whose `href` is on host `github.com` with path `/maxharris1/factory/issues/5` and fragment `#issuecomment-9000000005`, `target="_blank"` and `rel="noopener noreferrer"`. Save `ticket-runlog-qa.png`. Wait for two `/status.json` responses (the script redraws the page), then confirm the Run log is still open and the same runner, chip and both `href`s are present. Do not follow the links: the lane serves no `/qa/runs/` page.
+- **Floor drawer.** Open `/floor.html` and wait as on the Floor screen. In the `pc` row (`.fl-dev[data-device="pc"]`), click `Live` (`button.tile-live[data-drawer-job]`). Confirm `#session-drawer` is visible and shows `Read-only view. The live transcript needs a signed-in session.`, and that no `/api/jobs/*/stream` request was made. Save `floor-drawer.png`. Press Escape. Confirm `#session-drawer` is hidden and focus is back on the `Live` button.
+- **Ticket drawer.** Open `/ticket.html#t=maxharris1%2Ffactory%234` and wait as on the Floor screen. Confirm `#session-drawer` is absent. In the `Live run` panel (`[data-sec="liverun"]`), click `Open live transcript` (`button.lr-open[data-drawer-job]`). Confirm the drawer shows the same read-only notice and its head reads `job <first 8 hex of data-drawer-job>`. Save `ticket-drawer.png`. Wait for two `/status.json` responses, then confirm the drawer is still visible. Click `Close` and confirm `#session-drawer` is hidden.
 - **Machine screen.** Click the top-bar `Machine` link (`#mc-nav` `getByRole('link', { name: 'Machine', exact: true })`). Confirm the `Machine` heading (`h1.mc-m-title`) is visible and no write action controls are enabled without `/api/session`.
 - **Proof.** Collect browser events from before the first navigation, with the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`, and judge them after the journey with `python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only "$EVIDENCE/browser-events.json"`. It must exit `0`. Save `after-screenshot.png`, `browser-events.json`, and `pass-test-output.txt` in the evidence directory.
 
@@ -53,6 +56,7 @@ Preconditions:
 - `lib/dashboard_pages/tickets2.py`
 - `lib/dashboard_pages/ticket_detail.py`
 - `lib/dashboard_pages/report.py`
+- `lib/dashboard_pages/session_drawer.py`
 - `lib/dashboard_pages/machine.py`
 - `lib/dashboard_pages/mc_shell.py`
 - `lib/dashboard_pages/shell.py`
@@ -62,6 +66,8 @@ Preconditions:
 - `lib/dashboard_static/js/tickets2.js`
 - `lib/dashboard_static/js/ticket_detail.js`
 - `lib/dashboard_static/js/report.js`
+- `lib/dashboard_static/js/session_drawer.js`
+- `lib/dashboard_static/js/story.js`
 - `lib/dashboard_static/js/machine.js`
 - `lib/dashboard_static/js/mc_shell.js`
 - `lib/dashboard_static/js/common_tail.js`
