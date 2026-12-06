@@ -1575,9 +1575,7 @@ class GitHubClient:
                 body = json.loads(raw)
         except urllib.error.HTTPError as exc:
             raise GitHubError(exc.code) from None
-        except (OSError, http.client.HTTPException):
-            raise GitHubError(0) from None
-        except ValueError:
+        except (OSError, http.client.HTTPException, ValueError):
             raise GitHubError(status) from None
         if not isinstance(body, shape) or not valid(body):
             raise GitHubError(status)

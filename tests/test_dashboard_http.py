@@ -2332,6 +2332,14 @@ def test_a_github_failure_reading_a_comment_shows_its_status_and_never_its_body(
     assert ask_client.session()["signed_in"] is True
 
 
+def test_a_github_answer_cut_after_its_status_reading_a_comment_shows_that_status(
+    ask_client: Client, fake_github
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?")
+    fake_github.cut = r"GET /repos/[^/]+/[^/]+/issues/comments/\d+"
+    assert ask(ask_client) == (502, {"error": "github", "github_status": 200})
+
+
 @pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])
 def test_github_401_reading_a_comment_ends_the_session_and_clears_the_cookie(
     serve_actions, fake_github, actions_site: Path, require_auth_reads: bool, expected_path: str
@@ -5092,14 +5100,16 @@ def test_steer_pin_without_a_github_http_status_reports_none(
     assert (line["pinned"], line["pin_result"]) == (False, "github") and "github_status" not in line
 
 
-@pytest.mark.parametrize("case,code", [("bad-json", 200), ("no-url", 201)])
+@pytest.mark.parametrize("case,code", [("bad-json", 200), ("no-url", 201), ("cut-body", 201)])
 def test_steer_pin_keeps_the_http_status_of_an_unreadable_github_answer(
     steer_client: Client, fake_github, steer_spool: Path, audit: Path, case: str, code: int
 ) -> None:
     if case == "bad-json":
         fake_github.fail = 0
-    else:
+    elif case == "no-url":
         fake_github.comment_fields = {"html_url": None}
+    else:
+        fake_github.cut = r"POST /repos/[^/]+/[^/]+/issues/\d+/comments"
     status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
     assert status == 202
     assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
