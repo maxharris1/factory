@@ -1,9 +1,4 @@
 {
-<<<<<<< HEAD
   "mc_page:accounts.html:css": "766356905db78bf90b882ddb6d760f5385b536f370fb5bf080341237ea6586b6",
-  "mc_page:accounts.html:script": "66e8522a446b938b042fcac2d4ea2898452ea952710d82a4a2d21e6ab767c502"
-=======
-  "mc_page:accounts.html:css": "719f1c21e8f9119819cd66246485ae3b8aeaa14f09afca4303dae4111c73932d",
-  "mc_page:accounts.html:script": "4502137e1931238d2199263da9155411cccae6fefed3320c541af5927b68116b"
->>>>>>> f4cb84de (fix(dashboard): keep the slug caret across polls)
+  "mc_page:accounts.html:script": "cc690cb0aeb1c516e27c7524af96571d522628e8a35d12db3402af1f2b329f22"
 }
