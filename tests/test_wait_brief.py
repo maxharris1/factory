@@ -73,6 +73,21 @@ def test_as_dict_round_trips_to_an_equal_brief(brief):
     assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
 
 
+def test_editing_the_export_leaves_the_brief_and_its_round_trip_unchanged():
+    brief = parse_brief(json.dumps(BASE), WHY)
+
+    doc = brief.as_dict()
+    doc["tldr"] = "after"
+    doc["recommended"]["reason"] = "after"
+    del doc["choices"][0]["label"]
+    doc["choices"].append(doc["choices"][1])
+    doc["action_context"]["question_id"] = "after"
+
+    assert brief == EXPECTED
+    assert brief.as_dict() == BASE
+    assert parse_brief(json.dumps(brief.as_dict()), WHY) == EXPECTED
+
+
 def test_brief_is_frozen():
     brief = parse_brief(json.dumps(BASE), WHY)
 
@@ -115,6 +130,13 @@ CHOICE = json.dumps(BASE["choices"][0])
         pytest.param("```json\n" + DOC, "not-json", id="unclosed-fence"),
         pytest.param("~~~json\n" + DOC + "\n~~~", "not-json", id="tilde-fence"),
         pytest.param("[" * 100_000, "not-json", id="deep-nesting"),
+        *(
+            pytest.param(DOC.replace('"medium"', literal), "not-json", id=f"literal-{literal}")
+            for literal in ("NaN", "Infinity", "-Infinity")
+        ),
+        pytest.param(
+            DOC.replace('"q1"', "[1, NaN]"), "not-json", id="nested-nan"
+        ),
         pytest.param('{"tldr": "a", ' + DOC[1:], "duplicate-key", id="duplicate-top-level"),
         pytest.param(
             DOC.replace(RECOMMENDED, '{"kind": "choice", "kind": "action", "id": "shared", "reason": "warm"}'),

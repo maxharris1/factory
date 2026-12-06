@@ -8,6 +8,7 @@ fence, whose keys are exactly the fields of `Brief`, `Recommendation` and
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import re
@@ -55,12 +56,14 @@ class Brief:
     confidence: Confidence
 
     def as_dict(self) -> dict[str, object]:
-        return {
-            **vars(self),
-            "recommended": None if self.recommended is None else vars(self.recommended),
-            "choices": [vars(choice) for choice in self.choices],
-            "action_context": dict(self.action_context),
-        }
+        return copy.deepcopy(
+            {
+                **vars(self),
+                "recommended": None if self.recommended is None else vars(self.recommended),
+                "choices": [vars(choice) for choice in self.choices],
+                "action_context": dict(self.action_context),
+            }
+        )
 
 
 class _Reject(Exception):
@@ -82,12 +85,16 @@ def _load(text: str) -> dict[str, object]:
     stripped = text.strip()
     fenced = FENCED_JSON.fullmatch(stripped)
     try:
-        raw = json.loads(fenced.group(1) if fenced else stripped, object_pairs_hook=_unique)
+        raw = json.loads(fenced.group(1) if fenced else stripped, object_pairs_hook=_unique, parse_constant=_not_json)
     except (ValueError, RecursionError) as error:
         raise _Reject("not-json") from error
     if not isinstance(raw, dict):
         raise _Reject("not-json")
     return raw
+
+
+def _not_json(literal: str) -> object:
+    raise _Reject("not-json")
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
