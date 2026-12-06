@@ -28,8 +28,11 @@ from pathlib import Path
 import pytest
 
 from lib import job_run, pricing, steer_control, telemetry, waiter
+from lib.device_steer import transition_line
+from lib.harnesses.resume_steer import Phase, State, Steer, resume_command, step
 from lib.pstack_pin import load_pin
 from lib.queue import BUSY_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue
+from lib.steer_control import new_request
 from lib.telemetry import (
     EventLog,
     Scrubber,
@@ -5299,3 +5302,27 @@ def test_read_telemetry_projects_has_browser_as_a_boolean(tmp_path: Path) -> Non
         connection.row_factory = sqlite3.Row
         rows = dashboard_telemetry.read_telemetry(connection, time.time())["rows"]
         assert dashboard_telemetry.summary(rows["oldjob"], time.time())["has_browser"] is False
+
+
+def _steer_line() -> dict:
+    prior = State(Phase.RUNNING, resume_command("cursor", ("cursor-agent", "--output-format", "stream-json", "-p")))
+    event = Steer(new_request("job1", "nudge", "max", text="rebase"), "S-1")
+    state, actions = step(prior, event)
+    return json.loads(transition_line(state, event, actions))
+
+
+def _fed_cursor() -> Summary:
+    summary = Summary("cursor", Scrubber({}))
+    summary.feed({"type": "system", "subtype": "init", "model": "gpt-5", "session_id": "S-1"}, 1000.0)
+    summary.feed(_assistant("working"), 1001.0)
+    return summary
+
+
+@pytest.mark.parametrize("fed", [_fed_cursor, lambda: parse("agy_stream.jsonl", "gemini")], ids=["cursor", "gemini"])
+def test_steer_transition_lines_leave_the_summary_untouched(fed) -> None:
+    summary = fed()
+    before = summary.row(now=2000.0)
+    summary.feed(_steer_line(), 1500.0)
+    assert summary.row(now=2000.0) == before
+    summary.feed({"type": "mystery"}, 1500.0)
+    assert summary.row(now=2000.0)["events"] == before["events"] + 1

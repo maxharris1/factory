@@ -460,6 +460,18 @@ class ReplayTarget(NamedTuple):
 
 _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 HARNESS_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+STEER_EVENT = "orch_steer"
+
+
+def harness_session_id(harness: str, event: Mapping[str, object]) -> str | None:
+    match harness:
+        case "cursor" if event.get("type") == "system" and event.get("subtype") == "init":
+            value = event.get("session_id")
+        case "gemini" if event.get("event") == "init" and isinstance(event.get("init"), dict):
+            value = event.get("conversation_id")
+        case _:
+            return None
+    return value if isinstance(value, str) and HARNESS_SESSION_ID.fullmatch(value) else None
 
 
 def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
@@ -2701,8 +2713,12 @@ class Summary:
         )
 
     def feed(self, event: dict, now: float) -> None:
+        if event.get("type") == STEER_EVENT:
+            return
         self.events += 1
         self.last_event_at = now
+        if (session_id := harness_session_id(self.harness, event)) is not None:
+            self.harness_session_id = session_id
         own = harnesses.find(self.harness)
         for driver in sorted(harnesses.all_drivers(), key=lambda driver: driver is not own):
             kind = driver.event_kind(event)
@@ -2810,10 +2826,6 @@ class Summary:
 
     # -- Claude Code: --output-format stream-json --
 
-    def _harness_session(self, value: object) -> None:
-        if isinstance(value, str) and HARNESS_SESSION_ID.fullmatch(value):
-            self.harness_session_id = value
-
     def _claude(self, kind: str, event: dict, now: float) -> None:
         message = event.get("message")
         if self.replay is not None and kind in ("user", "result"):
@@ -2825,8 +2837,6 @@ class Summary:
             subtype = event.get("subtype")
             if subtype == "init" and self.model is None:
                 self.model = exposure.reported_model(event.get("model"))
-            if subtype == "init" and self.harness == "cursor":
-                self._harness_session(event.get("session_id"))
             if self.live is not None and isinstance(subtype, str) and subtype in _TASK_EVENTS:
                 self.live.task_event(subtype, event, now)
             return
@@ -3072,7 +3082,6 @@ class Summary:
         if kind == "init":
             if self.model is None:
                 self.model = exposure.reported_model(payload.get("model"))
-            self._harness_session(event.get("conversation_id"))
         elif kind == "step_update":
             self._agy_step(payload, now)
         elif kind == "result":

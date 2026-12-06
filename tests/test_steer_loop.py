@@ -8,6 +8,7 @@ import pytest
 
 from lib import steer_loop
 from lib.harnesses.resume_steer import NO_SESSION_ID, RESUME_TEXT, Unsupported, resume_command
+from lib.harnesses.resume_steer import ChildExited, Phase, State, Steer, step
 from lib.job_run import Budget
 from lib.steer_control import SteerError, SteerRequest, ack_request, enqueue_request, new_request, poll_requests
 from lib.steer_loop import SteerLoop
@@ -351,3 +352,62 @@ def test_poll_error_logs_once_per_message_and_recovers(rig, monkeypatch):
     assert rig.ack(resume) == ("applied", "already")
     assert len(rig.calls("record")) == 1
     assert len(rig.messages) == 2
+
+
+def hooked(rig, on_step=None) -> Rig:
+    def logged(state, event, actions):
+        rig.log.append(("step", state.phase, type(event).__name__, actions))
+
+    rig.loop = SteerLoop(
+        rig.spool, JOB, rig.resume, rig.session, rig.budget, rig.messages.append, on_step=on_step or logged
+    )
+    return rig
+
+
+def test_on_step_fires_once_per_pause_before_its_hooks_run(rig):
+    hooked(rig).send("pause")
+    assert rig.loop.tick() == "stop"
+    assert rig.loop.after(False) == "paused"
+    names = [entry[0] for entry in rig.log]
+    assert names.count("step") == 1
+    assert names.index("step") < names.index("budget.pause") < names.index("set_paused")
+    assert rig.log[0][1:3] == (Phase.PAUSED, "Steer")
+
+
+def test_on_step_reports_the_reducer_transition(rig):
+    seen = []
+    hooked(rig, lambda state, event, actions: seen.append((state, event, actions)))
+    rig.send("nudge", "look")
+    rig.loop.tick()
+    rig.loop.after(True)
+    prior = State(Phase.RUNNING, rig.resume)
+    for state, event, actions in seen:
+        assert step(prior, event) == (state, actions)
+        prior = state
+    assert [type(event) for _, event, _ in seen] == [Steer, ChildExited]
+
+
+def test_on_step_fires_once_per_stepping_call(rig, monkeypatch):
+    failing_ack(monkeypatch, OSError("disk gone"))
+    hooked(rig)
+
+    def steps() -> list[tuple]:
+        return [entry[1:3] for entry in rig.calls("step")]
+
+    rig.send("nudge", "rebase")
+    assert rig.loop.tick() == "stop"
+    assert steps() == [(Phase.RUNNING, "Steer")]
+    assert rig.loop.after(False) == argv("S-1", "rebase")
+    assert len(steps()) == 1
+    rig.send("pause")
+    assert rig.loop.tick() == "stop"
+    assert steps()[1:] == [(Phase.PAUSED, "Steer")]
+    assert rig.loop.after(False) == "paused"
+    assert len(steps()) == 2
+    rig.send("nudge", "look")
+    assert rig.loop.idle() == argv("S-1", "look")
+    assert steps()[2:] == [(Phase.PAUSED_TURN, "Steer")]
+    names = [entry[0] for entry in rig.log]
+    assert len(names) - names[::-1].index("step") - 1 < names.index("budget.resume")
+    assert rig.loop.after(True) == "paused"
+    assert steps()[3:] == [(Phase.PAUSED, "ChildExited")]

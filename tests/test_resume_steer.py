@@ -32,6 +32,7 @@ from lib.harnesses.resume_steer import (
 from lib.role_router import routing_argv_for_detail
 from lib.steer_control import OPS, SteerRequest
 from lib.telemetry import stream_flags
+from lib.telemetry import harness_session_id
 
 from tests.test_telemetry import _assistant, _row, _session, _stream, fixture_lines
 
@@ -86,6 +87,42 @@ def test_session_id_nested_inside_the_agy_init_payload_is_ignored(tmp_path: Path
     session, _, _, _ = _session(tmp_path, harness="gemini")
     session.consume(io.BytesIO(_stream({"event": "init", "init": {"conversation_id": "nested", "model": "m"}})))
     assert session.harness_session_id is None
+    session.finish(0)
+
+
+_BAD_IDS = ["", " ", "has space", "a/b", "x" * 129, 7, None, ["S-1"]]
+
+
+@pytest.mark.parametrize(
+    ("harness", "event", "expected"),
+    [
+        ("cursor", _cursor_init("S-1"), "S-1"),
+        ("gemini", json.loads(fixture_lines("agy_stream.jsonl")[0]), "c3b6"),
+        *[("cursor", _cursor_init(bad), None) for bad in _BAD_IDS],
+        *[("gemini", _agy_init(bad), None) for bad in _BAD_IDS],
+        ("claude", {"type": "system", "subtype": "init", "model": "opus", "session_id": "S-1"}, None),
+        ("gemini", _cursor_init("S-1"), None),
+        ("cursor", _agy_init("S-1"), None),
+        ("cursor", _assistant("x"), None),
+        ("gemini", json.loads(fixture_lines("agy_stream.jsonl")[1]), None),
+        ("gemini", {"event": "init", "init": {"conversation_id": "nested", "model": "m"}}, None),
+    ],
+)
+def test_harness_session_id_reads_only_the_harness_init_line(harness: str, event: dict, expected: str | None) -> None:
+    assert harness_session_id(harness, event) == expected
+
+
+@pytest.mark.parametrize(
+    ("harness", "lines"),
+    [
+        ("cursor", [json.dumps(_cursor_init("S-1")), json.dumps(_assistant("working"))]),
+        ("gemini", fixture_lines("agy_stream.jsonl")),
+    ],
+)
+def test_harness_session_id_agrees_with_the_session_feed(tmp_path: Path, harness: str, lines: list[str]) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness)
+    session.consume(io.BytesIO(("\n".join(lines) + "\n").encode()))
+    assert session.harness_session_id == harness_session_id(harness, json.loads(lines[0])) is not None
     session.finish(0)
 
 

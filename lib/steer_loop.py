@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -48,6 +48,8 @@ class SteerLoop:
         session: SteerSession,
         budget: Budget,
         log: Log,
+        *,
+        on_step: Callable[[State, Steer | ChildExited, tuple[Action, ...]], None] | None = None,
     ) -> None:
         self._spool = spool
         self._job_id = job_id
@@ -59,6 +61,7 @@ class SteerLoop:
         self._log = log
         self._unacked: dict[str, Ack] = {}
         self._poll_errors: set[str] = set()
+        self._on_step = on_step
 
     def tick(self) -> Literal["keep", "stop", "cancel"]:
         for actions in self._steps():
@@ -80,7 +83,7 @@ class SteerLoop:
 
     def after(self, by_itself: bool) -> tuple[str, ...] | Literal["paused", "end"]:
         if by_itself:
-            self._state, actions = step(self._state, ChildExited())
+            actions = self._step(ChildExited())
         else:
             actions, self._kept = self._kept, ()
         if (argv := self._run(actions)) is not None:
@@ -102,10 +105,13 @@ class SteerLoop:
         for request in requests:
             if request.id not in self._stepped:
                 self._stepped.add(request.id)
-                self._state, actions = step(
-                    self._state, Steer(request, self._session.harness_session_id)
-                )
-                yield actions
+                yield self._step(Steer(request, self._session.harness_session_id))
+
+    def _step(self, event: Steer | ChildExited) -> tuple[Action, ...]:
+        self._state, actions = step(self._state, event)
+        if self._on_step is not None:
+            self._on_step(self._state, event, actions)
+        return actions
 
     def _run(self, actions: tuple[Action, ...]) -> tuple[str, ...] | None:
         argv = None
