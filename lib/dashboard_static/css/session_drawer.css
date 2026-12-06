@@ -1,0 +1,13 @@
+.sd{position:fixed;inset:0;z-index:60}
+.sd[hidden]{display:none}
+.sd-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.5)}
+.sd-panel{position:absolute;top:0;right:0;bottom:0;width:min(560px,100vw);display:flex;flex-direction:column;gap:12px;
+padding:14px 16px;border-left:1px solid var(--line-hi);background:var(--panel);color:var(--text);box-shadow:var(--elev);
+animation:sd-in .18s ease-out}
+.sd-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding-right:72px}
+.sd-head h2{margin:0;font:600 14px/1.25 var(--mono)}
+.sd-close{position:absolute;top:12px;right:16px;min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);
+background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
+.sd-body{flex:1;min-height:0;overflow:auto}
+@keyframes sd-in{from{transform:translateX(100%)}}
+@media (prefers-reduced-motion:reduce){.sd-panel{animation:none}}

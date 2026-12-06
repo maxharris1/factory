@@ -579,16 +579,17 @@ files:
 factory:
   factory-builder/SKILL.md: 025ad86365a9b101165b922bf998fd1f9085a15a695ece8b1e05eefbee749fa1
   factory-qa/SKILL.md: bc70be0c88525f7bc55585c13479b7322f07aca1a860341d3f41d3a9fcb3572c
-  factory-reviewer/SKILL.md: e66f6061addf0104a3af8da98448dd49dfc2459327e39081d454c24e3a18d903
+  factory-reviewer/SKILL.md: 21a185aed0d3dfd670e160a407d7f32d8da4c55301b607da776714e36a1c8f89
   feed-ticket/SKILL.md: 87c8d7fdc517be192d20740006302034ae28dd427c23ce00f488e6d15ed0dfb4
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: 92edac44fbe41cf3b71679c0b14b001e46f9b0c65284dc154e8dde47700da320
   orchestrator/SKILL.md: c44df72b65bced995e2189a12a573edf46caf2608e53bc50eba39250fc85ce25
-  verify-factory/SKILL.md: b6ebe0c44d7b5607cc26ab9e9ae3f0f0bc34070919647157b38b432db54f24c2
-  verify-factory/features/README.md: a132c125813401934f92faca755a3db68533fb6f2ca6c76c4468ded40785347b
+  verify-factory/SKILL.md: 9da88e7ff2cb73011ba56d17f35c2dbfdb01f9168839b598839f574f46e3589b
+  verify-factory/features/README.md: 11c99f7024e8a5cca6f83c0f1172855dd246119a2e626be717ebfa01e1081889
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
   verify-factory/features/dashboard-backlog-gates.md: 87c546e5b443d041bae89d4d820966022d7b63d44cd9053666805fdccf3235b1
+  verify-factory/features/dashboard-inbox-order.md: cb1688a36a1f67577b77a8701e5e1805a0ab9e96bf95d305b64a2ca9ecc5eb3b
   verify-factory/features/dashboard-mission-control.md: 790c7b44e30abf1618b5dbb3250f48f5c27d13e06796ffcc393fa68623022572
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0

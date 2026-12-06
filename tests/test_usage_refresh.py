@@ -15,6 +15,7 @@ from lib import (
     account_doctor,
     cli,
     codex_app_server,
+    cursor_usage as cursor_usage_lib,
     dashboard_usage,
     health,
     lane_limit,
@@ -95,6 +96,10 @@ def agy_usage(remaining: float) -> bytes:
         "name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": buckets}]}}}).encode()
 
 
+def cursor_usage(used: float = 0.25, *, via: str = "cli") -> bytes:
+    return json.dumps({"weekly": {"used": used, "resetsAt": int(NOW) + 7200}, "via": via}).encode() + b"\n"
+
+
 class Transport:
     def __init__(self) -> None:
         self.status: dict[str, bytes | Exchanged] = {
@@ -107,6 +112,7 @@ class Transport:
             ("far-claude-bot", None): get_usage(20),
             ("far-claude-bot", "claude-b"): get_usage(40),
             ("far-codex-bot", None): live(30) + rollout(50),
+            ("far-cursor-bot", None): cursor_usage(0.25),
             ("far-gemini-bot", None): agy_usage(0.9),
         }
         self.reads: list[tuple[str, str, str | None, bytes]] = []
@@ -460,7 +466,7 @@ REFRESHED = [
     "claude-default@far ok 5h 20% 7d 20% read now",
     "claude-b@far signed-out 5h 40% 7d 40% 2h old (get_usage); signed-out: not logged in",
     "codex-default@far ok 5h 30% 7d 30% read now",
-    "cursor-default@far ok 5h - 7d - not tracked: " + usage_readings.NOT_TRACKED["cursor"],
+    f"cursor-default@far ok 5h - 7d - not tracked: {usage_readings.NOT_TRACKED.get('cursor')}",
     "gemini-default@far ok 5h - 7d - probe failed: ssh exit 1",
     "6 pairs: 2 read, 1 signed-out, 1 unreachable, 1 not tracked, 1 probe failed",
 ]
@@ -1969,3 +1975,132 @@ def test_stale_accounts_uses_consistent_snapshot_across_concurrent_writes(
         assert reader.in_transaction is True
         reader.execute("ROLLBACK")
         assert reader.in_transaction is False
+
+
+def _stored_row(
+    account: str,
+    device: str,
+    harness: str,
+    window: str,
+    used: float | None,
+    observed_at: float,
+    *,
+    source: str | None = None,
+    resets_at: int | None = None,
+) -> usage_readings.StoredRow:
+    reset = None if used is None else (int(NOW) + 7200 if resets_at is None else resets_at)
+    return usage_readings.StoredRow(
+        account, device, harness, f"{harness}-bot", window, used, reset, observed_at, 0, observed_at,
+        source, observed_at if source is not None else None,
+    )
+
+
+def test_report_merges_external_records_for_recordable_harnesses_only() -> None:
+    cursor_result = usage_refresh.Result("cursor-default", "far", "cursor", "read", source=usage_readings.LIVE)
+    claude_result = usage_refresh.Result("claude-default", "far", "claude", "read", source="get_usage")
+
+    newer_manual_rows = [
+        _stored_row("cursor-default", "far", "cursor", "seven_day", 0.2, NOW - 600, source=usage_readings.LIVE),
+        _stored_row("cursor-default", usage_readings.EXTERNAL_DEVICE, "cursor", "seven_day", 0.45, NOW - 60),
+    ]
+    [newer_manual] = usage_refresh.report([cursor_result], newer_manual_rows, NOW)
+    assert (newer_manual.seven_day, newer_manual.reading_age, newer_manual.source) == (0.45, 60, "usage record")
+
+    newer_device_rows = [
+        _stored_row("cursor-default", "far", "cursor", "seven_day", 0.5, NOW - 30, source=usage_readings.LIVE),
+        _stored_row("cursor-default", usage_readings.EXTERNAL_DEVICE, "cursor", "seven_day", 0.45, NOW - 60),
+    ]
+    [newer_device] = usage_refresh.report([cursor_result], newer_device_rows, NOW)
+    assert (newer_device.seven_day, newer_device.reading_age, newer_device.source) == (0.5, 30, usage_readings.LIVE)
+
+    tied_rows = [
+        _stored_row("cursor-default", "far", "cursor", "seven_day", 0.5, NOW - 60, source=usage_readings.LIVE),
+        _stored_row("cursor-default", usage_readings.EXTERNAL_DEVICE, "cursor", "seven_day", 0.45, NOW - 60),
+    ]
+    [tied] = usage_refresh.report([cursor_result], tied_rows, NOW)
+    assert (tied.seven_day, tied.reading_age, tied.source) == (0.5, 60, usage_readings.LIVE)
+
+    non_recordable_rows = [
+        _stored_row("claude-default", "far", "claude", "seven_day", 0.2, NOW - 600, source="get_usage"),
+        _stored_row("claude-default", usage_readings.EXTERNAL_DEVICE, "claude", "seven_day", 0.9, NOW - 30),
+    ]
+    [claude] = usage_refresh.report([claude_result], non_recordable_rows, NOW)
+    assert (claude.seven_day, claude.reading_age, claude.source) == (0.2, 600, "get_usage")
+
+
+@pytest.mark.parametrize(("via", "expected_source"), [
+    ("cli", usage_readings.LIVE),
+    ("unofficial", usage_readings.CURSOR_UNOFFICIAL),
+])
+def test_parse_cursor_maps_cli_and_unofficial_replies(via: str, expected_source: str) -> None:
+    parsed = usage_refresh._parse_cursor(cursor_usage(0.35, via=via), NOW)
+    assert parsed == usage_refresh.Parsed(
+        [usage_readings.Reading("seven_day", 0.35, int(NOW) + 7200, NOW, 0, NOW)],
+        expected_source,
+        "",
+    )
+
+
+@pytest.mark.parametrize("why", cursor_usage_lib.WHY)
+def test_parse_cursor_maps_why_words(why: str) -> None:
+    payload = json.dumps({"weekly": None, "why": why}).encode() + b"\n"
+    assert usage_refresh._parse_cursor(payload, NOW) == usage_refresh.Parsed([], "", why)
+
+
+def test_parse_cursor_rejects_extra_key_or_canary_reply() -> None:
+    payload = json.dumps({
+        "weekly": {"used": 0.35, "resetsAt": int(NOW) + 7200},
+        "via": "cli",
+        "canary": "CANARY-SECRET",
+    }).encode() + b"\n"
+    assert usage_refresh._parse_cursor(payload, NOW) == usage_refresh.Parsed([], "", "unexpected reply")
+
+
+def test_parser_exception_fails_only_its_own_pair(world, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_parse(stdout: bytes, now: float) -> usage_refresh.Parsed:
+        raise ValueError("boom")
+
+    gemini = usage_refresh.READERS["gemini"]
+    monkeypatch.setitem(
+        usage_refresh.READERS,
+        "gemini",
+        usage_refresh.Reader(gemini.script, gemini.stdin, broken_parse),
+    )
+
+    results = refresh(world, Transport())
+
+    assert (results["gemini-default", "far"].outcome, results["gemini-default", "far"].detail) == (
+        "probe failed", "ValueError"
+    )
+    assert {key: results[key].outcome for key in (("claude-default", "far"), ("claude-b", "far"), ("codex-default", "far"))} == {
+        ("claude-default", "far"): "read",
+        ("claude-b", "far"): "read",
+        ("codex-default", "far"): "read",
+    }
+    _, connection, _ = world
+    assert {account for account, _, _ in stored(connection)} == {"claude-default", "claude-b", "codex-default"}
+
+
+def test_no_reading_failure_detail_is_sanitized_in_result_and_status(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gemini = usage_refresh.READERS["gemini"]
+    monkeypatch.setitem(
+        usage_refresh.READERS,
+        "gemini",
+        usage_refresh.Reader(
+            gemini.script,
+            gemini.stdin,
+            lambda _stdout, _now: usage_refresh.Parsed([], usage_readings.LIVE, "Bearer abc123 secret"),
+        ),
+    )
+
+    results = refresh(world, Transport())
+    result = results["gemini-default", "far"]
+    _, connection, _ = world
+    status = status_map(connection)["gemini-default", "far"]
+
+    assert result.outcome == "probe failed"
+    assert "(redacted)" in result.detail
+    assert "abc123" not in result.detail
+    assert status.failure_reason == result.detail

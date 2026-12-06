@@ -786,7 +786,7 @@ class Waiter:
             return
         self._cleanup_started_at = now
         argv = [*self.orch, "cleanup", "run", "--bot", self.bot,
-                "--db", str(self.db), "--machines", str(self.machines)]
+                "--db", str(self.db), "--machines", str(self.machines), "--state-dir", str(self.state_dir)]
         names = self._cleanup_logs()
         started = datetime.fromtimestamp(self.queue.now(), timezone.utc).isoformat(timespec="seconds")
         try:

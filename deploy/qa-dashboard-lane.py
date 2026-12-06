@@ -4,14 +4,16 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli  # noqa: E402
+from lib import dashboard_cli, usage_readings  # noqa: E402
 from lib.dashboard import write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
@@ -35,11 +37,17 @@ WEEKS = (
     {"max-interventions": 17, "first-pass-approve-rate": 0.51, "cycle-time-p50-hours": 2.6,
      "cycle-time-p90-hours": 8.2, "productive-cost-usd": 120.0, "wasted-cost-usd": 22.335},
 )
+ORDER_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order" / "status.json"
+ORDER_POLL_SECONDS = 20
+ORDER_PREFIX = "/inbox-order"
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
              ("fixing", "fix", "claude", None))
 QA_RUN = {"run_id": "0123456789abcdef" * 2, "runner": "cursor-cloud", "comment_id": "9000000005",
           "evidence_dir": "/srv/qa-evidence-private/qa-lane"}
+STALE_CURSOR_USED = 0.64
+STALE_CURSOR_AGE_SECONDS = usage_readings.STALE_SECONDS + 3600
+STALE_CURSOR_RESET_SECONDS = 4 * 86400
 
 
 def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
@@ -98,11 +106,105 @@ def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float) -> None:
         )
 
 
+def seed_usage(queue: SQLiteJobQueue, now: float) -> None:
+    reading = usage_readings.Reading(
+        "seven_day",
+        STALE_CURSOR_USED,
+        int(now + STALE_CURSOR_RESET_SECONDS),
+        now - STALE_CURSOR_AGE_SECONDS,
+    )
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection,
+            harness="cursor",
+            bot="cursor-bot",
+            device=usage_readings.EXTERNAL_DEVICE,
+            job_id="qa-lane-usage",
+            readings=[reading],
+            account="cursor-default",
+            source=usage_readings.SOURCES["cursor"],
+        )
+
+
 def write_weeks(evals: Path, today: date) -> None:
     monday = today - timedelta(days=today.weekday())
     for i, metrics in enumerate(WEEKS):
         week = (monday - timedelta(days=7 * i)).isoformat()
         (evals / f"weekly-{week}.json").write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+
+
+def order_poll(snapshot: dict) -> dict:
+    tickets = [
+        {**row, "urgent": True} if (row["repo"], row["ticket_id"]) == ("acme/app", "1") else row
+        for row in snapshot["tickets"]
+    ]
+    feeder = snapshot["feeder"]
+    items = [item for item in feeder["items"] if item["issue"] != "50"]
+    fed = len(feeder["items"]) - len(items)
+    return {
+        **snapshot,
+        "tickets": tickets,
+        "feeder": {**feeder, "items": items, "eligible": feeder["eligible"] - fed,
+                   "waiting_blocked": feeder["waiting_blocked"] - fed},
+    }
+
+
+class OrderSite:
+    def __init__(self, site: Path, snapshot: dict, poll_seconds: float):
+        self.site, self.snapshot, self.poll_seconds = site, snapshot, poll_seconds
+        self.lock = threading.Lock()
+        self.timer: threading.Timer | None = None
+        self.publish(snapshot)
+
+    def publish(self, snapshot: dict) -> None:
+        write_snapshot_pages(self.site, {**snapshot, "generated_at_epoch": time.time()})
+
+    def load(self) -> None:
+        with self.lock:
+            if self.timer is not None:
+                self.timer.cancel()
+            self.publish(self.snapshot)
+            self.timer = threading.Timer(self.poll_seconds, self.publish, (order_poll(self.snapshot),))
+            self.timer.daemon = True
+            self.timer.start()
+
+    def mount(self, http, server) -> None:
+        view = _Mounted(server, http.DirSource(http.open_root(self.site)))
+        site = self
+
+        class Handler(server.RequestHandlerClass):
+            def _serve(self, *, body: bool) -> None:
+                path = urlsplit(self.path).path
+                if not path.startswith(f"{ORDER_PREFIX}/"):
+                    super()._serve(body=body)
+                    return
+                if path == f"{ORDER_PREFIX}/inbox.html" and body:
+                    site.load()
+                self.path, real = self.path.removeprefix(ORDER_PREFIX), self.server
+                self.server = view
+                try:
+                    super()._serve(body=body)
+                finally:
+                    self.server = real
+
+        server.RequestHandlerClass = Handler
+
+
+class _Mounted:
+    def __init__(self, server, source):
+        self.server, self.source = server, source
+
+    def __getattr__(self, name: str):
+        return getattr(self.server, name)
+
+
+def packed(db: Path, evals: Path, pack: Path) -> dict:
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    snapshot = dashboard_cli.collect(
+        db, now=time.time(), evals_dir=evals, refresh_seconds=config.refresh_seconds,
+        job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+    )
+    return {**snapshot, **json.loads(pack.read_text())}
 
 
 def main() -> int:
@@ -116,6 +218,7 @@ def main() -> int:
     clock = [now]
     queue = SQLiteJobQueue(db, clock=lambda: clock[0])
     seed_tickets(queue, clock, now)
+    seed_usage(queue, now)
     for ticket, action, recipient in JOBS:
         request = JobRequest(
             repo=REPO, ticket_id=ticket, action=action,
@@ -125,12 +228,7 @@ def main() -> int:
     argv = ["snapshot", "--db", str(db), "--out", str(site), "--evals-dir", str(evals)]
     pack = os.environ.get("QA_LANE_PACK")
     if pack:
-        config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
-        snapshot = dashboard_cli.collect(
-            db, now=time.time(), evals_dir=evals, refresh_seconds=config.refresh_seconds,
-            job_states=job_states, poll_seconds=poll_seconds, orch=orch,
-        )
-        write_snapshot_pages(site, {**snapshot, **json.loads(Path(pack).read_text())})
+        write_snapshot_pages(site, packed(db, evals, Path(pack)))
     elif dashboard_cli.main(argv) != 0:
         return 1
     spec = importlib.util.spec_from_file_location(
@@ -138,7 +236,10 @@ def main() -> int:
     )
     http = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(http)
+    poll = float(os.environ.get("QA_LANE_POLL_SECONDS", ORDER_POLL_SECONDS))
     server = http.make_server("127.0.0.1", port, site)
+    OrderSite(run / "inbox-order", packed(db, evals, ORDER_PACK), poll).mount(http, server)
+    print(f"inbox order: http://127.0.0.1:{server.server_address[1]}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"ready: http://127.0.0.1:{server.server_address[1]}/", flush=True)
     server.serve_forever()
     return 0

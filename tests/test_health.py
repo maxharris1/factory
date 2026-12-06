@@ -3231,7 +3231,7 @@ def test_load_report_and_cli_surface_stale_usage_without_failing_exit_or_false_p
             ("claude-missing", "far", "claude", None, "signed-out", None, None, "not logged in"),
             ("claude-paused", "far", "claude", NOW - 9000, "probe failed", None, None, "paused error"),
             ("codex-default", "far", "codex", NOW - 7200, "read", 60.0, int(NOW) + 7200, ""),
-            ("cursor-default", "far", "cursor", NOW - 9000, "not tracked", None, None, "not tracked"),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 85.0, int(NOW) + 7200, ""),
             ("gemini-default", "far", "gemini", NOW - 5000, "read", 70.0, int(NOW) + 7200, ""),
         ],
     )
@@ -3324,6 +3324,7 @@ def test_stale_usage_without_heartbeats_fabricates_no_slots_or_no_waiter_flags(t
             ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("claude-stale", "far", "claude", NOW - 4000, "read", 50.0, None, ""),
             ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 90.0, None, ""),
             ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
         ],
     )
@@ -3380,6 +3381,7 @@ def test_stale_usage_report_never_exposes_credential_canaries(tmp_path: Path) ->
             ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("claude-stale", "far", "claude", NOW - 5000, "probe failed", None, None, dirty_reason),
             ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 90.0, None, ""),
             ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
         ],
     )
@@ -3412,6 +3414,7 @@ def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices
             ("claude-stale", "far", "claude", NOW - 5000, "probe failed", None, None, "ssh exit 255"),
             ("claude-missing", "far", "claude", None, "signed-out", None, None, "not logged in"),
             ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 90.0, None, ""),
             ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
         ],
     )
@@ -3693,6 +3696,7 @@ def test_load_report_avoids_torn_live_settings_pause_commit_on_idle_db(
             ("claude-stale", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 90.0, None, ""),
             ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
         ],
     )
@@ -3817,6 +3821,7 @@ def test_read_usage_staleness_retries_mid_read_database_error_but_fails_fast_on_
             ("claude-stale", "far", "claude", NOW - 5000, "probe failed", None, None, "ssh exit 255"),
             ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 90.0, None, ""),
             ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
         ],
     )
@@ -3886,6 +3891,7 @@ def test_read_usage_staleness_sees_uncheckpointed_wal_through_symlinked_db(tmp_p
             ("claude-stale", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("claude-missing", "far", "claude", NOW - 10, "read", 90.0, None, ""),
             ("codex-default", "far", "codex", NOW - 10, "read", 90.0, None, ""),
+            ("cursor-default", "far", "cursor", NOW - 10, "read", 90.0, None, ""),
             ("gemini-default", "far", "gemini", NOW - 10, "read", 90.0, None, ""),
         ],
     )

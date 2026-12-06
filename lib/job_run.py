@@ -176,7 +176,7 @@ try:
         disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[3:]])
     os.set_inheritable(report, False)
     os.execvp(sys.argv[3], sys.argv[3:])
-except (OSError, AttributeError) as exc:
+except Exception as exc:
     os.write(report, b"x")
     print(f"orch job run: cannot start {sys.argv[3]}: {exc}", file=sys.stderr)
     sys.exit(127)
@@ -211,7 +211,7 @@ for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, forward)
 try:
     child = subprocess.Popen(sys.argv[2:])
-except OSError as exc:
+except Exception as exc:
     say(b"x")
     print(f"orch job run: cannot start {sys.argv[2]}: {exc}", file=sys.stderr)
     sys.exit(127)
@@ -421,7 +421,12 @@ def run(
     `steer.after(True)`, which returns the next argv or "end". The next argv
     runs with its own run tag, scope, session keeper, gate and reader, in
     the same working directory and with the same `output` or `duplex`; run
-    returns the last command's status.
+    returns the last command's status. Every signal run catches is also
+    queued: `after` still runs for an own exit, but the argv it returns
+    never starts and run returns 128 + the first signal. A return that is
+    neither "end" nor a non-empty sequence of strings raises TypeError once
+    the command is reaped. A next argv that cannot start returns 127
+    without another call to `after`.
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -440,8 +445,11 @@ def run(
     previous: dict[int, object] = {}
     at_gate = False
     own = False
+    caught: list[int] = []
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
+        if steer is not None:
+            caught.append(signum)
         if child is None or at_gate:
             pending.append(signum)
         elif signum != signal.SIGINT and child.poll() is None:
@@ -489,7 +497,7 @@ def run(
                 stdin=subprocess.PIPE if feed is not None or duplex is not None else None,
                 stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log(f"cannot start {argv[0]}: {_one_line(exc)}")
             return 127
         finally:
@@ -577,7 +585,7 @@ def run(
                 os.close(report_read)
                 raise
             os.close(write_end)
-            if pending or stopped_before_go:
+            if stopped_before_go or (at_gate and pending):
                 os.close(report_read)
                 if pending:
                     log(f"not starting {argv[0]}: got signal {pending[0]}")
@@ -616,9 +624,11 @@ def run(
             tree.end(log)
             child.wait()
         own = (
-            steer is not None and code >= 0 and not cancelled.is_set()
+            steer is not None and launched and code >= 0 and not cancelled.is_set()
             and not (budget is not None and budget.expired)
         )
+        if not launched:
+            return 127
         return code if code >= 0 else 128 - code
 
     def reap() -> None:
@@ -665,6 +675,15 @@ def run(
             assert steer is not None
             decision = steer.after(True)
             if decision == "end":
+                break
+            if (
+                isinstance(decision, str) or not isinstance(decision, Sequence) or not decision
+                or not all(isinstance(arg, str) for arg in decision)
+            ):
+                raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
+            if caught:
+                log(f"not starting {decision[0]}: got signal {caught[0]}")
+                code = 128 + caught[0]
                 break
             code = launch(list(decision))
         code = _past_budget(code, budget)

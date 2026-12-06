@@ -45,6 +45,9 @@ ROUTING_EDITOR = {
     "routing_editor": {
         "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0,
         "name": None, "pools": {},
+        "shares": {"claude": {"difficulty": "hard", "build": 50, "review": 50},
+                   "codex": {"difficulty": "any", "build": 25, "review": 50},
+                   "gemini": {"difficulty": "easy", "build": 25, "review": 0}},
         "catalog": {
             "claude": [{"model": "claude-opus-5-5", "efforts": list(EFFORTS)}],
             "codex": [{"model": "gpt-6.2-astra", "efforts": list(EFFORTS)},

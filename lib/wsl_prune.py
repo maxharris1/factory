@@ -11,7 +11,19 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   not reported. Finished jobs past a 6 h grace lose their checkout; their
   logs and handoffs move to `jobs-kept/<id>/`, and `jobs-kept/` keeps each
   bot's newest 15 archives, none older than 1 d; the pruned archives count in
-  the class. Live, retry-held and recent jobs stay.
+  the class. Live, retry-held and recent jobs stay. Then
+  `job_cleanup.expire_replays` expires every bot's replay and each finished
+  orchestrator wake attempt past `ORCH_REPLAY_RETENTION_DAYS` (default 14),
+  reported as `replay: <id>`. A wake still queued, claimed or acked keeps
+  every attempt `wake-active`. A failed sweep is a class error. Run this
+  daily as the account that runs `orch wait orchestrator --autostart`, with
+  the same `ORCH_REPLAY_ROOT`. Each bot account's waiter expires its own
+  replays every 15 minutes (`orch cleanup run --bot`). The daily pass knows
+  only its own account's waiter state dirs, so another bot account's replay
+  is kept `unsafe-path` at that account's own waiter home, `cannot-scan`
+  behind a directory this account cannot traverse, and `not-owner` only at a
+  home it recognizes and reaches that another account owns; each waits for
+  its own account's `--bot` pass.
 - db-copies: unlabelled orch.db copies (`orch.db.bak-*`, `orch.db.pre-*`,
   `pre-*`) beside orch.db and beside the rolling backup
   (lib/state_backup.py `prune_unlabelled`). The newest 5 per directory and
@@ -255,6 +267,12 @@ def _job_checkouts(ctx: HostContext) -> ClassResult:
                         for job_id, size in outcome.pruned.items()})
         kept.update({f"{label}: {job_id}": reason for job_id, reason in outcome.kept.items()
                      if reason != job_cleanup.NOT_OWNER or job_id not in others})
+    replay = job_cleanup.expire_replays(ctx.db, now=ctx.now, environ=os.environ, bot=None,
+                                        state_dirs=job_cleanup.replay_state_dirs(None), dry_run=ctx.dry_run)
+    removed.update({f"replay: {job_id}": size for job_id, size in replay.removed.items()})
+    kept.update({f"replay: {job_id}": reason for job_id, reason in replay.kept.items()})
+    if replay.failed:
+        errors.append(f"replay: {replay.failed}")
     return ClassResult.of(removed, kept, ctx.dry_run, errors)
 
 
