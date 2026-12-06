@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Callable, NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
-from lib.dashboard_pages.system import _log_kinds, _matrix_key, broken_items
 from lib.health import DASHBOARD, DASHBOARD_PUSH, LISTENER, OWNING_BOTS, POLLER, SIGNIN_BROKER, TUNNEL
 from lib.dashboard_static import read_asset
 
@@ -94,6 +94,76 @@ def _plural(n: int, noun: str) -> str:
 
 def _lock(device: dict, field: str) -> str | None:
     return f"{field} is set in {LOCAL_FILE}" if field in (device.get("local_overrides") or ()) else None
+
+
+_LOG_KINDS = (
+    (re.compile(r"exit rc=(?!0\b)\d+"), "bad"),
+    (re.compile(r"Traceback"), "bad"),
+    (re.compile(r"\b\w*(?:Error|Exception):"), "bad"),
+    (re.compile(r"\b(?:ERROR|CRITICAL)\b"), "bad"),
+    (re.compile(r"\b(?:WARNING|WARN)\b"), "warn"),
+    (re.compile(r"another orch poll owns"), "warn"),
+    (re.compile(r"poller start"), "start"),
+)
+
+
+def _log_kinds(lines: list[str]) -> list[str | None]:
+    kinds: list[str | None] = []
+    traceback = False
+    for line in lines:
+        if traceback and line[:1].isspace():
+            kinds.append("bad")
+            continue
+        traceback = "Traceback" in line
+        kinds.append(next((kind for pattern, kind in _LOG_KINDS if pattern.search(line)), None))
+    return kinds
+
+
+_ANCHOR = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _matrix_key(row: dict) -> str:
+    return f"{row['component']} · {row['bot']}" if row.get("bot") else row["component"]
+
+
+def _valid_anchor(value: object) -> str | None:
+    return value if isinstance(value, str) and _ANCHOR.fullmatch(value) else None
+
+
+_BROKEN_STATES = (("down", "bad"), ("stale", "warn"))
+
+
+def _no_waiter_text(row: dict) -> str:
+    return (
+        f"no waiter for {row['harness']}: {row['count']} queued job"
+        + ("" if row["count"] == 1 else "s")
+        + f" ({', '.join(row['jobs'])})"
+    )
+
+
+def broken_items(health: dict) -> list[dict]:
+    rows = [row for row in health.get("components") or [] if row.get("configured") is not False]
+    items = []
+    for state, tone in _BROKEN_STATES:
+        for row in rows:
+            if row["state"] != state:
+                continue
+            age = row.get("last_seen_age_seconds")
+            anchor = _valid_anchor(row.get("anchor"))
+            items.append({
+                "kind": state, "what": _matrix_key(row), "device": row["device"], "tone": tone,
+                "for_seconds": age, "last_seen_et": row.get("last_seen_et"),
+                "reason": row.get("reason") or ("never seen" if age is None else ""),
+                "anchor": f"broken-{anchor}" if anchor else None,
+            })
+    for row in health.get("no_waiter") or []:
+        anchor = _valid_anchor(row.get("anchor"))
+        items.append({
+            "kind": "no-waiter", "what": f"queued job · {row['harness']}", "device": None,
+            "tone": "bad", "for_seconds": None, "last_seen_et": None, "reason": _no_waiter_text(row),
+            "anchor": f"broken-{anchor}" if anchor else None,
+        })
+    return items
 
 
 def _out_of_reach(snapshot: dict) -> list[dict]:
