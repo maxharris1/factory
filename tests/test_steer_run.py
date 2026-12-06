@@ -152,7 +152,7 @@ def test_two_children_share_one_shell(
     assert [r["prev_dead"] for r in reports] == [None, True], "the first child was reaped"
     assert shell == ["setup", "teardown"]
     assert heartbeats == ["made", "started"], "one heartbeat covered both launches"
-    assert Counter(installs) == {s: 2 for s in GUARDED}, "one install and one restore"
+    assert Counter(installs) == {s: 2 for s in (*GUARDED, signal.SIGCHLD)}, "one install and one restore"
     assert subreaper == [True, False], "the subreaper flag stayed set between launches"
     assert {Path(r["cwd"]).resolve() for r in reports} == {workdir.resolve()}
     assert len(set(tags)) == 2 and [r["tag"] for r in reports] == tags
@@ -456,7 +456,7 @@ def test_stops_do_not_call_after(
     real_signal = signal.signal
 
     def spy_signal(signum, handler):
-        if handler in handlers.values():
+        if signum not in GUARDED or handler in handlers.values():
             return real_signal(signum, handler)
 
         def handled(n, frame) -> None:
@@ -1546,4 +1546,73 @@ def test_a_signal_to_the_runner_while_the_anchored_command_lives_keeps_its_code(
 
     assert code == 7, "the command's own status stands"
     assert calls == [], "after was not called after a signal the live command was alive for"
+    assert not marker.exists(), "the next argv never started"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("anchored", [False, True], ids=["direct", "anchored"])
+def test_a_signal_caught_while_the_command_lives_keeps_its_code_once_it_exits_before_the_handler(
+    anchored: bool, signum: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "marker"
+    calls: list[bool] = []
+    held: list[str] = []
+
+    def wait_for(check, what: str) -> None:
+        end = time.monotonic() + 10
+        while not check():
+            assert time.monotonic() < end, what
+            time.sleep(0.01)
+
+    def open_gate(pid: int, go) -> None:
+        go()
+        wait_for((tmp_path / "ready").exists, "the command started")
+        command = int((tmp_path / "ready").read_text())
+        if anchored:
+            os.kill(pid, signal.SIGSTOP)
+            wait_for(lambda: anchor_state(pid) == "T", "the anchor stopped")
+        assert anchor_state(command) not in ("Z", "X"), "the command is alive"
+
+        def hold(frame, event: str, _arg) -> None:
+            if event == "call" and frame.f_code.co_name == "on_signal":
+                sys.setprofile(None)
+                (tmp_path / "go").touch()
+                wait_for(lambda: anchor_state(command) == "Z", "the command exited")
+                held.append(anchor_state(command))
+
+        sys.setprofile(hold)
+        try:
+            os.kill(os.getpid(), signum)
+        finally:
+            sys.setprofile(None)
+        if anchored:
+            os.kill(pid, signal.SIGCONT)
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", WRITES, str(marker)]
+
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    if anchored:
+        monkeypatch.setattr(job_run, "_GATE", ANCHORED_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+
+    code = job_run.run(
+        [sys.executable, "-c", WAITS_7, str(tmp_path)],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=lambda _pid: None,
+        open_gate=open_gate,
+        steer=Steer(),
+    )
+
+    assert held == ["Z"], "the command exited after the signal was caught, before its handler ran"
+    assert (code, calls) == (7, []), "the command's own status stands and after was not called"
     assert not marker.exists(), "the next argv never started"

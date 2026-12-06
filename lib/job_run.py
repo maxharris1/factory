@@ -68,10 +68,13 @@ import math
 import os
 import secrets
 import select
+import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -122,7 +125,8 @@ class Steer(Protocol):
 # a runner that dies, or cannot record it, closes the pipe first and the
 # command never runs. Before the exec it puts back the signal dispositions
 # Python changed at its own start-up, as Popen does for a direct command.
-# argv[2] is a close-on-exec report pipe. The gate writes "g" on it first,
+# argv[2] is a close-on-exec report pipe, argv[3] the run's order socket
+# for the anchor (-1 for none). The gate writes "g" on the report first,
 # or "a" when it will exec the anchor below, so EOF before that byte means
 # the gate never ran (#1140 r1 f-1: a systemd-run that failed). After it,
 # EOF with no byte means the exec happened (#99 A2), a byte "x" means the
@@ -137,7 +141,7 @@ _GATE = """\
 import os, signal, sys
 if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-fd, report = int(sys.argv[1]), int(sys.argv[2])
+fd, report, order = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 anchor = sys.platform == "darwin"
 try:
     os.write(report, b"a" if anchor else b"g")
@@ -178,14 +182,18 @@ def disclaimed_exec(argv):
     err = libc.posix_spawnp(None, args[0], None, ctypes.byref(attr), args, envp)
     raise OSError(err, f"posix_spawnp: {os.strerror(err)}")
 
+if anchor:
+    os.environ["ORCH_RUN_ORDER_FD"] = str(order)
 try:
     if anchor:
-        disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[3:]])
+        disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[4:]])
     os.set_inheritable(report, False)
-    os.execvp(sys.argv[3], sys.argv[3:])
+    if order >= 0:
+        os.set_inheritable(order, False)
+    os.execvp(sys.argv[4], sys.argv[4:])
 except Exception as exc:
     os.write(report, b"x")
-    print(f"orch job run: cannot start {sys.argv[3]}: {exc}", file=sys.stderr)
+    print(f"orch job run: cannot start {sys.argv[4]}: {exc}", file=sys.stderr)
     sys.exit(127)
 """
 
@@ -197,12 +205,20 @@ except Exception as exc:
 # before the status, so run can tell a signal the live command got from a
 # late one; one it got before "s" is written only if the command was not
 # killed by a signal, whose status already says so.
+# Given an order socket (fd ORCH_RUN_ORDER_FD) it catches SIGCHLD, so the
+# command's exit lands there in the order the kernel delivered it against
+# the signals run catches (#3428).
 # It reaps the command with waitpid, as macOS Python before 3.13 has no
 # waitid. It never exits on its own: only the run's kill round ends it.
 _ANCHOR = """\
 import os, signal, subprocess, sys, time
 report = int(sys.argv[1])
+order = int(os.environ.pop("ORCH_RUN_ORDER_FD", "-1"))
 os.set_inheritable(report, False)
+if order >= 0:
+    os.set_inheritable(order, False)
+    signal.signal(signal.SIGCHLD, lambda signum, frame: None)
+    signal.set_wakeup_fd(order)
 child = None
 status = None
 ready = False
@@ -478,12 +494,12 @@ def run(
     own), a budget that ran out (even after the command exited, which
     leaves budget.expired unset), a signal sent to the live command (SIGINT
     counts while the command is alive, though it reaches the command only
-    through the process group; liveness is judged when the signal is
-    caught), or a command killed by a signal. A cancel
+    through the process group), or a command killed by a signal. A cancel
     seen before run returns gives 128 + SIGTERM; otherwise run returns the
     last command's status. A signal caught once the command has exited is
-    queued instead: its pid already waits to be reaped, or the macOS anchor
-    did not report forwarding it to a live command. `after` still runs, but
+    queued instead: the kernel delivered the command's SIGCHLD (to run, or
+    to the macOS anchor) before it, however late its handler runs (_Order).
+    `after` still runs, but
     the argv it returns never starts and run returns 128 + the first such
     signal (#3428).
     """
@@ -520,7 +536,8 @@ def run(
     waited = False
     exited: _Exit | None = None
     anchored: bool | None = None
-    spawning: list[tuple[int, bool]] = []
+    spawning: list[int] = []
+    order: _Order | None = None
     asked: list[int] = []
     sent: list[int] = []
     late: list[int] = []
@@ -532,11 +549,9 @@ def run(
         except ProcessLookupError:
             pass
 
-    def live() -> bool:
-        assert child is not None
-        if anchored:
-            return _has_live_child(child.pid)
-        return anchored is False and _running(child.pid)
+    def alive(signum: int) -> bool:
+        assert order is not None
+        return order.caught_before_exit(signum, bool(anchored))
 
     def settle(signum: int, running: bool) -> None:
         if anchored:
@@ -577,14 +592,14 @@ def run(
             if steer is not None and child is None:
                 late.append(signum)
             elif steer is not None:
-                spawning.append((signum, live()))
+                spawning.append(signum)
         elif steer is None:
             if signum != signal.SIGINT and child.poll() is None:
                 child.send_signal(signum)
         elif waited:
             late.append(signum)
         else:
-            settle(signum, live())
+            settle(signum, alive(signum))
 
     def shut() -> None:
         nonlocal status
@@ -600,6 +615,8 @@ def run(
         exited = None
         anchored = None
         spawning.clear()
+        if order is not None:
+            order.forget()
         asked.clear()
         tag = secrets.token_hex(16)
         try:
@@ -631,7 +648,7 @@ def run(
             report_read, report_write = os.pipe()
             spawn = [
                 *prefix, sys.executable, "-I", "-S", "-c", _GATE, str(read_end),
-                str(report_write), *spawn,
+                str(report_write), str(-1 if order is None else order.anchor.fileno()), *spawn,
             ]
         at_gate = gated
         try:
@@ -639,7 +656,10 @@ def run(
                 spawn,
                 cwd=cwd,
                 env=tagged,
-                pass_fds=(read_end, report_write) if gated else (),
+                pass_fds=(
+                    (read_end, report_write, *([] if order is None else [order.anchor.fileno()]))
+                    if gated else ()
+                ),
                 stdin=subprocess.PIPE if feed is not None or duplex is not None else None,
                 stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
@@ -715,6 +735,8 @@ def run(
                         stopped_before_go = True
                         return
                     assert gate is not None
+                    if order is not None:
+                        order.forget_exits()
                     try:
                         os.write(gate, b"go\n")
                     except BrokenPipeError:
@@ -771,8 +793,8 @@ def run(
             launched = True
             anchored = False
         if launched:
-            for entry in spawning:
-                settle(*entry)
+            for signum in spawning:
+                settle(signum, alive(signum))
         if launched and execed is not None:
             execed()
         if launched and not at_gate and feed is not None:
@@ -845,7 +867,13 @@ def run(
 
     heartbeat.start()
     prepared = False
+    wakeup: int | None = None
     try:
+        if steer is not None:
+            order = _Order()
+            wakeup = signal.set_wakeup_fd(order.mine.fileno())
+            if signal.getsignal(signal.SIGCHLD) is not signal.SIG_IGN:
+                previous[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, _ignore)
         for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
             if signal.getsignal(signum) is not signal.SIG_IGN:
                 previous[signum] = signal.signal(signum, on_signal)
@@ -879,6 +907,10 @@ def run(
         heartbeat.stop()
         for signum, handler in previous.items():
             signal.signal(signum, handler)  # type: ignore[arg-type]
+        if wakeup is not None:
+            signal.set_wakeup_fd(wakeup)
+        if order is not None:
+            order.close()
         if prepared and teardown is not None:
             teardown()
     if steer is not None and cancelled.is_set():
@@ -1053,57 +1085,67 @@ def _readable(fd: int, timeout: float) -> bool:
     return bool(poller.poll(math.ceil(timeout * 1000)))
 
 
-def _running(pid: int) -> bool:
-    """Popen.poll says None while an interrupted wait holds its lock."""
-    try:
-        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
-    except ChildProcessError:
-        return False
+def _ignore(_signum: int, _frame: FrameType | None) -> None:
+    pass
 
 
-PROC_PPID_ONLY = 6
-PROC_PIDT_SHORTBSDINFO = 13
-SZOMB = 5
+class _Order:
+    """The signals run catches and the command's exit, in the order the kernel
+    delivered them (#3428). Run's wakeup fd and, on macOS, the anchor's both
+    write to one datagram socket, each from its own address: run catches
+    SIGCHLD for a command it spawned directly, the anchor for the command it
+    started. The order holds however late a signal's Python handler runs."""
 
+    def __init__(self) -> None:
+        linux = sys.platform.startswith("linux")
+        self.folder = None if linux else tempfile.mkdtemp(prefix="orch-run-", dir="/tmp")
+        token = secrets.token_hex(8)
+        self.seen: list[tuple[object, int]] = []
+        self.inbox = self._bound(f"\0orch-run-{token}-inbox" if linux else "inbox")
+        self.mine = self._bound(f"\0orch-run-{token}-run" if linux else "run")
+        self.anchor = self._bound(f"\0orch-run-{token}-anchor" if linux else "anchor")
+        for sock in (self.mine, self.anchor):
+            sock.connect(self.inbox.getsockname())
 
-def _has_live_child(parent: int) -> bool:
-    """Whether parent has a child that is neither gone nor a zombie."""
-    if sys.platform == "darwin":
-        return _darwin_has_live_child(parent)
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return False
-    for name in names:
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                fields = handle.read().rpartition(b")")[2].split()
-        except OSError:
-            continue
-        if fields[1:2] == [str(parent).encode()] and fields[0] not in (b"Z", b"X"):
-            return True
-    return False
+    def _bound(self, name: str) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(name if self.folder is None else os.path.join(self.folder, name))
+        sock.setblocking(False)
+        return sock
 
+    def _drain(self) -> None:
+        while True:
+            try:
+                data, sender = self.inbox.recvfrom(64)
+            except BlockingIOError:
+                return
+            self.seen.extend((sender, signum) for signum in data)
 
-def _darwin_has_live_child(parent: int) -> bool:
-    try:
-        libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-    except OSError:
-        return False
-    pids = (ctypes.c_int * 256)()
-    if libproc.proc_listpids(PROC_PPID_ONLY, parent, pids, ctypes.sizeof(pids)) <= 0:
-        return False
-    info = (ctypes.c_uint32 * 16)()
-    for pid in pids:
-        if pid <= 0:
-            continue
-        size = libproc.proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 1, info, ctypes.sizeof(info))
-        _, ppid, _, status = info[:4]
-        if size == ctypes.sizeof(info) and ppid == parent and status != SZOMB:
-            return True
-    return False
+    def forget(self) -> None:
+        self._drain()
+        self.seen.clear()
+
+    def forget_exits(self) -> None:
+        """Before the command can run, a SIGCHLD is some other child's."""
+        self._drain()
+        self.seen = [event for event in self.seen if event[1] != signal.SIGCHLD]
+
+    def caught_before_exit(self, signum: int, anchored: bool) -> bool:
+        """Whether run caught signum before the command exited. Each call
+        takes every catch of signum seen so far and judges by the first."""
+        self._drain()
+        me = self.mine.getsockname()
+        exits = (self.anchor if anchored else self.mine).getsockname(), signal.SIGCHLD
+        catches = [i for i, event in enumerate(self.seen) if event == (me, signum)]
+        exited = exits in self.seen[:catches[0] if catches else len(self.seen)]
+        self.seen = [event for event in self.seen if event != (me, signum)]
+        return not exited
+
+    def close(self) -> None:
+        for sock in (self.inbox, self.mine, self.anchor):
+            sock.close()
+        if self.folder is not None:
+            shutil.rmtree(self.folder, ignore_errors=True)
 
 
 class _Exit:
