@@ -212,15 +212,39 @@ def test_tick_steps_one_terminating_request_per_poll(rig):
     ("ops", "expected", "left"),
     [
         (("resume", "stop"), argv("S-1", RESUME_TEXT), ["stop"]),
-        (("stop", "nudge"), "cancel", ["nudge"]),
+        (("stop", "nudge"), "cancel", []),
     ],
 )
-def test_idle_stops_at_the_first_launch_or_cancel(rig, ops, expected, left):
+def test_idle_stops_at_the_first_launch_and_settles_requests_behind_a_cancel(rig, ops, expected, left):
     rig.pause()
     for op in ops:
         rig.send(op, "hi" if op == "nudge" else None)
     assert rig.loop.idle() == expected
     assert rig.pending() == left
+
+
+def test_stop_while_paused_rejects_the_requests_queued_behind_it(rig):
+    rig.pause()
+    rig.send("stop")
+    nudge = rig.send("nudge", "late")
+    assert rig.loop.idle() == "cancel"
+    assert rig.ack(nudge) == ("rejected", "stopping")
+
+
+def test_stop_while_running_rejects_the_requests_queued_behind_it(rig):
+    stop = rig.send("stop")
+    nudge = rig.send("nudge", "late")
+    assert rig.loop.tick() == "cancel"
+    assert rig.loop.after(False) == "end"
+    assert (rig.ack(stop), rig.ack(nudge)) == (("applied", ""), ("rejected", "stopping"))
+    assert rig.pending() == []
+
+
+def test_child_exit_while_running_rejects_the_requests_still_queued(rig):
+    nudge = rig.send("nudge", "late")
+    assert rig.loop.after(True) == "end"
+    assert rig.ack(nudge) == ("rejected", "stopping")
+    assert rig.pending() == []
 
 
 def test_child_exit_while_running_ends_quietly(rig):
@@ -411,3 +435,13 @@ def test_on_step_fires_once_per_stepping_call(rig, monkeypatch):
     assert len(names) - names[::-1].index("step") - 1 < names.index("budget.resume")
     assert rig.loop.after(True) == "paused"
     assert steps()[3:] == [(Phase.PAUSED, "ChildExited")]
+
+
+def test_finish_rejects_the_requests_still_queued_in_a_paused_turn(rig):
+    rig.pause()
+    rig.send("nudge", "look")
+    assert rig.loop.idle() == argv("S-1", "look")
+    late = rig.send("resume")
+    rig.loop.finish()
+    assert rig.ack(late) == ("rejected", "stopping")
+    assert rig.pending() == []

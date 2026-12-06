@@ -6,15 +6,15 @@ Tape, the newest finished handoffs."""
 from __future__ import annotations
 
 import json
-import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, slots, tickets
+from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip, ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
+from lib.dashboard_pages.session_drawer import drawer_button
 from lib.dashboard_static import read_asset
 
 
@@ -56,7 +56,7 @@ def _column(key: str, label: str, phase: str) -> Stage:
 
 
 STAGES = (
-    Stage("backlog", "Backlog", None, "backlog.html", "conveyor", lanes.QUEUE_TINT),
+    Stage("backlog", "Backlog", None, "backlog.html", "conveyor", slots.QUEUE_TINT),
     _column("queue", "Queue", "Ask"),
     _column("plan", "Plan", "Plan"),
     _column("build", "Build", "Build"),
@@ -83,7 +83,7 @@ SCRIPT = read_asset("js/floor.js").replace("__FLOOR__", json.dumps(
 def _backlog(feeder: dict | None) -> tuple[int | None, str]:
     if not feeder:
         return None, ""
-    groups = lanes.intake_groups(feeder["items"])
+    groups = slots.intake_groups(feeder["items"])
     start = len(groups.next)
     return start + len(groups.blocked), f"{start} can start" if start else ""
 
@@ -145,19 +145,12 @@ def _free(device: dict) -> int:
 
 
 def _out_of_reach(snapshot: dict, name: str) -> bool:
-    return lanes.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
+    return slots.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
 
 
 def _slot_cell(row: dict, seed: int) -> str:
-    tile, parts = slots._slot(row, seed), row.get("job_parts")
-    if not (isinstance(parts, list) and len(parts) == 2
-            and all(isinstance(p, str) and re.fullmatch(r"[a-f0-9]{16}", p) for p in parts)):
-        return tile
-    job = "".join(parts)
-    return (
-        f'<span class="tile-wrap">{tile}<button type="button" class="tile-live" data-drawer-job="{_e(job)}" '
-        f'aria-haspopup="dialog" aria-label="{_e(f"Open the live session of job {job[:8]}")}">Live</button></span>'
-    )
+    tile, live = slots._slot(row, seed), drawer_button(row, "tile-live", "Live")
+    return f'<span class="tile-wrap">{tile}{live}</span>' if live else tile
 
 
 def _device_row(snapshot: dict, device: dict, index: int) -> str:
@@ -268,7 +261,7 @@ def ci_row(snapshot: dict) -> str:
 
 
 def working_now(snapshot: dict) -> str:
-    devices, wakes = lanes.lane_devices(snapshot)
+    devices, wakes = slots.lane_devices(snapshot)
     rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
     if wakes:
         rows.append(

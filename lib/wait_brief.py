@@ -44,6 +44,7 @@ does not parse becomes `failed` with `bad-input`. Otherwise the drain commits
 `attempts = 1` before calling `generate` with the ticket's inbox packet, then
 writes `ready`, or `rejected` / `failed` with the short reason as detail. A
 repeat drain converges without a second call.
+`orch wait-brief drain` is the CLI that runs `drain`.
 """
 
 from __future__ import annotations

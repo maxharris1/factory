@@ -14,8 +14,10 @@ PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
 JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
-LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas"})
-DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci")
+LEGACY_MODULES = frozenset({
+    "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes", "cockpit",
+})
+DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
@@ -26,6 +28,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.shell", "lib.dashboard_pages.usage_chip",
     "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_pages.ci",
+    "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
     "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
@@ -46,6 +49,8 @@ SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
 LANES_REEXPORTS = (
     "TILE_STATE", "GLYPH_ORDER", "verb_at", "_letters", "_tone",
     "ATTENTION_CHIPS", "_device_chip", "_slot", "_held_tile", "_idle_tile",
+    "QUEUE_TINT", "INTAKE_GROUP", "FED_TODAY_SECONDS",
+    "lane_devices", "probe_down", "IntakeGroups", "intake_groups",
 )
 
 
@@ -174,3 +179,36 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
+
+
+def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
+    backlog = importlib.import_module("lib.dashboard_pages.backlog")
+    cockpit = importlib.import_module("lib.dashboard_pages.cockpit")
+
+    matching = [
+        {"repo": "org/app", "ticket_id": "1", "state": "waiting-max"},
+        {"repo": "org/app", "ticket_id": "2", "state": "awaiting-ok", "pr": 20},
+        {"repo": "org/app", "ticket_id": "3", "state": "merge-queue", "wait": {"why": "awaiting-ok"}},
+        {"repo": "org/app", "ticket_id": "4", "state": "merge-queue", "wait": {"why": "visual-qa-review"}, "source": "#40"},
+    ]
+    non_matching = [
+        {"repo": "org/app", "ticket_id": "5", "state": "building"},
+        {"repo": "org/app", "ticket_id": "6", "state": "review"},
+        {"repo": "org/app", "ticket_id": "7", "state": "merge-queue", "wait": {"why": "ci"}},
+        {"repo": "org/app", "ticket_id": "8", "state": "merge-queue", "wait": "not-a-dict"},
+        {"repo": "org/app", "ticket_id": "9", "state": "merge-queue", "wait": None},
+    ]
+
+    valid_snap = {"tickets": [*matching, *non_matching]}
+    assert {id(r) for r in backlog._waits_on_you_rows(valid_snap)} == {id(r) for r in cockpit.inbox_tickets(valid_snap)}
+    assert {r["ticket_id"] for r in backlog._waits_on_you_rows(valid_snap)} == {"1", "2", "3", "4"}
+    assert backlog._context(valid_snap, []).you == {
+        k for r in cockpit.inbox_tickets(valid_snap) for k in backlog._row_keys(r)
+    }
+
+    mixed_snap = {"tickets": [None, "bad", *matching, *non_matching]}
+    assert {id(r) for r in backlog._waits_on_you_rows(mixed_snap)} == {id(r) for r in cockpit.inbox_tickets(mixed_snap)}
+
+    for empty_snap in ({}, {"tickets": []}, {"tickets": None}):
+        assert backlog._waits_on_you_rows(empty_snap) == []
+        assert cockpit.inbox_tickets(empty_snap) == []
