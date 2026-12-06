@@ -21,6 +21,7 @@ from lib.dispatch.constants import (
 from lib.dispatch.helpers import (
     _ANSWERS,
     _comment_link,
+    _detail_field,
     _detail_round_number,
     _grok_logical_key,
     _post_to,
@@ -51,7 +52,7 @@ from lib.ticket_type import ticket_type_of
 from lib.update_check import RebaseScope, UpdateScope
 
 if TYPE_CHECKING:
-    from lib.dispatch.qa import QaFix
+    from lib.dispatch.qa import QaEvidence, QaFix
     from lib.dispatch.rebase import RebaseStep
     from lib.evidence.ci import CIEvidence
     from lib.factory_md import FactoryConfig
@@ -524,6 +525,7 @@ class DetailMixin:
         *,
         dedupe_key: str,
         ci: CIEvidence | None = None,
+        qa: QaEvidence | None = None,
         accepted_ready: bool = False,
     ) -> tuple[Job, Comment | None]:
         """Enqueue comment's step; when dedupe drops the job, flag the ticket
@@ -541,7 +543,7 @@ class DetailMixin:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             job, answered = self._enqueue_step(
-                connection, ticket, comment, request, dedupe_key=dedupe_key, ci=ci
+                connection, ticket, comment, request, dedupe_key=dedupe_key, ci=ci, qa=qa
             )
             if accepted_ready:
                 self._capture_upkeep(connection, ticket, request.head, merged=False)
@@ -593,6 +595,7 @@ class DetailMixin:
         *,
         dedupe_key: str,
         ci: CIEvidence | None = None,
+        qa: QaEvidence | None = None,
     ) -> tuple[Job, Comment | None]:
         """Enqueue the step comment asks for in the caller's open transaction,
         and cancel it in that transaction when a later trusted comment in the
@@ -603,7 +606,7 @@ class DetailMixin:
         if request.recipient == "grok":
             request = self._grok_request(request)
         request = self._effective_review_request(ticket, request)
-        request = self._with_evidence(connection, ticket, comment, request, ci=ci)
+        request = self._with_evidence(connection, ticket, comment, request, ci=ci, qa=qa)
         job = self.queue.enqueue_in_transaction(connection, request, dedupe_key=dedupe_key)
         self._record_handled_time(connection, ticket, comment.id, self.queue.now())
         if request.action not in _ANSWERS:
@@ -618,6 +621,8 @@ class DetailMixin:
             round_number=_detail_round_number(request.detail),
             plan_round=_plan_round(request.detail),
             unhandled_plan_by_round=True,
+            source=_detail_field(request.detail, "source"),
+            job_id=job.id,
         )
         if answered is not None:
             self._cancel_answered(connection, job, request, answered)
@@ -658,6 +663,7 @@ class DetailMixin:
         request: JobRequest,
         *,
         ci: CIEvidence | None = None,
+        qa: QaEvidence | None = None,
     ) -> JobRequest:
         detail = json.loads(request.detail or "{}")
         resume = detail.get("resume") is True
@@ -703,7 +709,29 @@ class DetailMixin:
         result = ticket.ci.get(request.head or "")
         if ci is None and result is not None and result.status == "failure":
             ci = ci_evidence(failed=failed_checks(result), logs={})
-        detail["evidence"] = {
+        prior_detail = (
+            self._resumed_step_detail(
+                connection,
+                ticket,
+                comment,
+                request.action,
+                state["paused_question_id"] if state is not None else None,
+            )
+            if resume
+            else None
+        )
+        existing_evidence = detail.get("evidence")
+        prior_evidence = prior_detail.get("evidence") if isinstance(prior_detail, dict) else None
+        qa_payload: dict[str, object] | None = (
+            asdict(qa)
+            if qa is not None
+            else existing_evidence["qa"]
+            if isinstance(existing_evidence, dict) and isinstance(existing_evidence.get("qa"), dict)
+            else prior_evidence["qa"]
+            if isinstance(prior_evidence, dict) and isinstance(prior_evidence.get("qa"), dict)
+            else None
+        )
+        evidence: dict[str, object] = {
             "criteria": asdict(
                 criteria_evidence(
                     issue_key=ticket.source_issue or ticket.ticket_id,
@@ -723,17 +751,7 @@ class DetailMixin:
                     source_comment_id=comment.id,
                     action=request.action,
                     detail=detail,
-                    prior_detail=(
-                        self._resumed_step_detail(
-                            connection,
-                            ticket,
-                            comment,
-                            request.action,
-                            state["paused_question_id"] if state is not None else None,
-                        )
-                        if resume
-                        else None
-                    ),
+                    prior_detail=prior_detail,
                     plan_gaps=int(state["plan_gap_count"]) if state is not None else 0,
                     findings=findings.findings,
                     approvers=self.approvals.logins,
@@ -741,6 +759,9 @@ class DetailMixin:
             ),
             "ci": asdict(ci) if ci is not None else None,
         }
+        if qa_payload is not None:
+            evidence["qa"] = qa_payload
+        detail["evidence"] = evidence
         return replace(
             request, detail=json.dumps(detail, separators=(",", ":"), sort_keys=True)
         )
@@ -785,7 +806,12 @@ class DetailMixin:
     ) -> tuple[UpdateScope | None, RebaseScope | None, str | None]:
         if not prior or head is None or prior.get("head") != head:
             return None, None, None
-        source = "rebase" if keep_source and prior.get("source") == "rebase" else None
+        prior_source = prior.get("source")
+        source = (
+            prior_source
+            if keep_source and isinstance(prior_source, str) and prior_source in ("rebase", "qa-evidence")
+            else None
+        )
         return UpdateScope.from_detail(prior, head), RebaseScope.from_detail(prior, head), source
 
     def _job_detail(

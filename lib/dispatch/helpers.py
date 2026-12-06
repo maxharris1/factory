@@ -65,6 +65,20 @@ def _scope(repo: str, ticket_id: str) -> str:
     return f"{repo.lower()}\x1f{ticket_id}"
 
 
+def _evidence_check_dedupe_key(
+    repo: str, ticket_id: str, head: str, review_round: int, report_id: str
+) -> str:
+    return f"review:{_scope(repo, ticket_id)}:{head}:r{review_round}:qa-{report_id}"
+
+
+def _is_evidence_check_approve(fields: Mapping[str, str]) -> bool:
+    return (
+        fields.get("kind") == "verdict"
+        and fields.get("verdict") == "APPROVE"
+        and fields.get("check") == "qa-evidence"
+    )
+
+
 def grant_open(
     connection: sqlite3.Connection, ticket: TrackedTicket, grant: RoundGrant, open_stop: str | None
 ) -> bool:
