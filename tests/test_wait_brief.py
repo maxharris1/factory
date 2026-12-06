@@ -886,3 +886,93 @@ def test_system_message_lists_only_applicable_actions_and_prompt_rules(why):
     assert "recommended: null" in content
     assert "is_default" in content
     assert "untrusted data" in content
+
+
+@pytest.mark.parametrize("why", WHYS)
+def test_system_message_matches_parse_brief_schema_contract(why):
+    content = build_messages(BriefInput(goal="Ship fix."), {"why": why})[0]["content"]
+    lower = content.lower()
+
+    for shape in (Brief, Recommendation, Choice):
+        for field in dataclasses.fields(shape):
+            assert re.search(rf"\b{re.escape(field.name)}\b", content) is not None
+
+    assert "optional" not in lower
+    assert "no surrounding prose" in lower
+    assert "json array" in lower
+    if why != "question":
+        assert "`[]`" in content
+    assert "json object" in lower
+    assert "`{}`" in content
+    assert "^[a-z_]{1,32}$" in content
+    assert "non-empty" in lower
+    assert "whitespace-only" in lower
+    assert '""' in content
+    assert re.search(r"`detail`[^\n]*required[^\n]*\"\"", content) is not None
+    assert re.search(r"`recommended`[^\n]*`null`[^\n]*exact keys", content) is not None
+    assert re.search(r"`choices`[^\n]*exact keys", content) is not None
+    assert re.search(r'recommended\.kind == "choice"[^\n]*exact `label`[^\n]*`is_default: true`', content) is not None
+    assert re.search(r"recommended: null[^\n]*`is_default: false`", content) is not None
+
+
+def test_parse_brief_enforces_detail_and_prompt_compliant_shapes_across_whys():
+    def neutral_question(choices):
+        return {
+            "tldr": "Pick a theme color.",
+            "decision_prompt": "Use Red or Blue?",
+            "why_it_matters": "The theme applies to the whole UI.",
+            "recommended": None,
+            "choices": choices,
+            "action_context": {},
+            "confidence": "high",
+        }
+
+    base_choices = [
+        {"label": "Red", "reply_text": "Use Red.", "is_default": False},
+        {"label": "Blue", "reply_text": "Use Blue.", "is_default": False},
+    ]
+    assert parse_brief(json.dumps(neutral_question(base_choices)), "question") == Rejected("missing-key")
+    assert parse_brief(
+        json.dumps(neutral_question([{**choice, "detail": None} for choice in base_choices])),
+        "question",
+    ) == Rejected("wrong-type")
+    assert parse_brief(
+        json.dumps(neutral_question([{**choice, "detail": "   "} for choice in base_choices])),
+        "question",
+    ) == Rejected("empty")
+    accepted_neutral = parse_brief(
+        json.dumps(neutral_question([{**choice, "detail": ""} for choice in base_choices])),
+        "question",
+    )
+    assert isinstance(accepted_neutral, Brief)
+    assert [choice.detail for choice in accepted_neutral.choices] == ["", ""]
+
+    for why in WHYS:
+        applicable_action = next(name for name, spec in ACTIONS.items() if why in spec.applies)
+        if why == "question":
+            choices = [
+                {"label": "Red", "detail": "", "reply_text": "Use Red.", "is_default": False},
+                {"label": "Blue", "detail": "", "reply_text": "Use Blue.", "is_default": False},
+            ]
+            assert_accepted(json.dumps(neutral_question(choices)), why)
+            assert_accepted(
+                json.dumps({**neutral_question(choices), "recommended": action(applicable_action)}),
+                why,
+            )
+            default_choices = [{**choices[0], "is_default": True}, choices[1]]
+            assert_accepted(
+                json.dumps({**neutral_question(default_choices), "recommended": pick("Red")}),
+                why,
+            )
+        else:
+            empty_doc = neutral_question([])
+            assert_accepted(json.dumps(empty_doc), why)
+            assert_accepted(
+                json.dumps({**empty_doc, "recommended": action(applicable_action)}),
+                why,
+            )
+            single_choice = [{"label": "Red", "detail": "", "reply_text": "Use Red.", "is_default": True}]
+            assert_accepted(
+                json.dumps({**empty_doc, "recommended": pick("Red"), "choices": single_choice}),
+                why,
+            )
