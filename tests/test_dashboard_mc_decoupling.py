@@ -166,7 +166,7 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     core = _js_top_level_names(JS_DIR / "story_core.js")
     detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
     assert not core & detail, sorted(core & detail)
-    assert {"DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize"} <= core
-    assert {"chartScroll", "whoTint"} <= detail
+    assert {"DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill"} <= core
+    assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
