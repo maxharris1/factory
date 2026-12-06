@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import json
 import math
 import re
@@ -90,6 +91,7 @@ INPUT_CRITERION_CAP = 400
 INPUT_AUTHOR_CAP = 80
 INPUT_COMMENT_CAP = 6000
 MAX_COMPLETION_TOKENS = 1200
+MAX_RUNNING_REQUESTS = 2
 CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
 FAILURE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 POLL_SOURCE_FAILURE = re.compile(r"Linear request failed: ([A-Za-z][A-Za-z0-9_]{0,63})")
@@ -526,10 +528,16 @@ def generate(
     return parse_brief(content, cast(Why, packet["why"]))
 
 
+@functools.cache
 def _default_transport() -> Transport:
-    from lib.poll_source import post_json
+    from lib.poll_source import Abandoning, post_json
 
-    return post_json
+    calls = Abandoning(MAX_RUNNING_REQUESTS)
+
+    def send(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> ResponseLike:
+        return calls.run(timeout, lambda: post_json(url, headers, body, timeout))
+
+    return send
 
 
 def _failure_reason(exc: Exception) -> str:

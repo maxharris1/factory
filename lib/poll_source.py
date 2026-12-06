@@ -806,36 +806,11 @@ def post_json(
     body: bytes,
     timeout: float,
 ) -> HTTPResult:
-    """POST with timeout as the whole request's deadline, not per socket read.
-    The caller waits only until the deadline because name resolution blocks
-    before any socket exists for the cutoff to shut."""
+    """POST with timeout as the whole request's deadline, not per socket read."""
     cutoff = _Cutoff(timeout)
-    outcome: queue.SimpleQueue[tuple[HTTPResult | None, BaseException | None]] = queue.SimpleQueue()
-
-    def attempt() -> None:
-        try:
-            outcome.put((_post_json(url, headers, body, timeout, cutoff), None))
-        except BaseException as exc:
-            outcome.put((None, exc))
-
-    threading.Thread(target=attempt, daemon=True).start()
-    try:
-        result, error = outcome.get(timeout=timeout)
-    except queue.Empty:
-        cutoff.fire()
-        raise TimeoutError from None
-    if error is not None:
-        raise error
-    return cast(HTTPResult, result)
-
-
-def _post_json(
-    url: str,
-    headers: Mapping[str, str],
-    body: bytes,
-    timeout: float,
-    cutoff: _Cutoff,
-) -> HTTPResult:
+    timer = threading.Timer(timeout, cutoff.fire)
+    timer.daemon = True
+    timer.start()
     opener = build_opener(_NoRedirect, _CutoffHTTP(cutoff), _CutoffHTTPS(cutoff))
     try:
         request = Request(url, data=body, method="POST", headers=dict(headers))
@@ -861,6 +836,10 @@ def _post_json(
         raise PollSourceError(
             f"Linear request failed: {type(exc).__name__}"
         ) from None
+    finally:
+        timer.cancel()
+    if cutoff.fired:
+        raise TimeoutError
     return result
 
 
@@ -1288,7 +1267,7 @@ class LivePollSource:
         self.read_deadline_seconds = read_deadline_seconds
         self.tracked_read_budget_seconds = tracked_read_budget_seconds
         self._hangs: dict[str, int] = {}
-        self._linear_calls = _Abandoning(HANG_STRIKES)
+        self._linear_calls = Abandoning(HANG_STRIKES)
         self._trusted = {
             "github": config.trusted_logins,
             "linear": config.trusted_linear_users,
@@ -4539,7 +4518,7 @@ class LivePollSource:
         self._apply(record)
 
 
-class _Abandoning:
+class Abandoning:
     def __init__(self, max_running: int) -> None:
         self.max_running = max_running
         self._running = 0
@@ -4549,7 +4528,7 @@ class _Abandoning:
         with self._lock:
             if self._running >= self.max_running:
                 raise RetryablePollSourceError(
-                    f"{self._running} timed-out Linear requests are still running"
+                    f"{self._running} timed-out requests are still running"
                 )
             self._running += 1
         done: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()

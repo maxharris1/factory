@@ -26,6 +26,7 @@ from lib.wait_brief import (
     INPUT_GOAL_CAP,
     INPUT_MAX_CRITERIA,
     MAX_COMPLETION_TOKENS,
+    MAX_RUNNING_REQUESTS,
     STATUSES,
     Brief,
     BriefInput,
@@ -1127,6 +1128,30 @@ def test_generate_timeout_bounds_a_slow_name_resolution(trickling_server):
 
     assert result == Failed("timeout")
     assert elapsed < 1.5
+
+
+def test_generate_cannot_pile_up_stalled_name_resolutions():
+    config = WaitBriefConfig("http://slow-dns.invalid/v1/chat/completions", "WAIT_BRIEF_KEY", "gpt-5", timeout_seconds=0.3)
+    released = threading.Event()
+    lookups: list[threading.Thread] = []
+
+    def stalled_resolver(host, requested_port, *args, **kwargs):
+        lookups.append(threading.current_thread())
+        released.wait()
+        raise socket.gaierror("released")
+
+    try:
+        with patch("urllib.request.getproxies", return_value={}), patch("socket.getaddrinfo", side_effect=stalled_resolver):
+            results = [generate(config, ENV, INPUT, QUESTION) for _ in range(MAX_RUNNING_REQUESTS + 3)]
+            live = sum(thread.is_alive() for thread in lookups)
+    finally:
+        released.set()
+        for thread in lookups:
+            thread.join(2)
+
+    assert live == MAX_RUNNING_REQUESTS
+    assert results[:MAX_RUNNING_REQUESTS] == [Failed("timeout")] * MAX_RUNNING_REQUESTS
+    assert all(isinstance(result, Failed) for result in results)
 
 
 class LeakyError(Exception):
