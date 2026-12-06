@@ -2,8 +2,11 @@
 
 `parse_brief` accepts one JSON object, optionally inside one backtick code
 fence, whose keys are exactly the fields of `Brief`, `Recommendation` and
-`Choice`. Anything else is `Rejected(reason)`. A `why` outside
-`max_actions.WHYS` comes from our code, not the model, so it raises.
+`Choice`. Text fields must be strings, `is_default` a bool, and `kind` and
+`confidence` one of their literals. `action_context` holds at most
+`MAX_CONTEXT_KEYS` string values under `CONTEXT_KEY` names. Anything else is
+`Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
+not the model, so it raises.
 """
 
 from __future__ import annotations
@@ -15,13 +18,21 @@ import math
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, TypeVar, cast, get_args
 
 from lib.max_actions import WHYS, Why
 
-RejectReason = Literal["not-json", "duplicate-key", "unknown-key", "missing-key", "wrong-type"]
+RejectReason = Literal[
+    "not-json", "duplicate-key", "unknown-key", "missing-key", "context-size", "context-key", "wrong-type"
+]
 Kind = Literal["action", "choice"]
 Confidence = Literal["low", "medium", "high"]
+
+KINDS: frozenset[Kind] = frozenset(get_args(Kind))
+CONFIDENCES: frozenset[Confidence] = frozenset(get_args(Confidence))
+MAX_CONTEXT_KEYS = 6
+CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
+T = TypeVar("T", bound=str)
 
 FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
 
@@ -130,16 +141,62 @@ def _keys(raw: object, shape: type) -> dict[str, object]:
 
 def _brief(raw: dict[str, object]) -> Brief:
     top = _keys(raw, Brief)
-    recommended = top["recommended"]
     choices = top["choices"]
-    action_context = top["action_context"]
-    if not isinstance(choices, list) or not isinstance(action_context, dict):
+    if not isinstance(choices, list):
         raise _Reject("wrong-type")
     return Brief(
-        **{
-            **top,
-            "recommended": None if recommended is None else Recommendation(**_keys(recommended, Recommendation)),
-            "choices": tuple(Choice(**_keys(choice, Choice)) for choice in choices),
-            "action_context": MappingProxyType(action_context),
-        }
+        tldr=_text(top["tldr"]),
+        decision_prompt=_text(top["decision_prompt"]),
+        why_it_matters=_text(top["why_it_matters"]),
+        recommended=_recommendation(top["recommended"]),
+        choices=tuple(_choice(choice) for choice in choices),
+        action_context=_context(top["action_context"]),
+        confidence=_literal(top["confidence"], CONFIDENCES),
     )
+
+
+def _recommendation(raw: object) -> Recommendation | None:
+    if raw is None:
+        return None
+    fields = _keys(raw, Recommendation)
+    return Recommendation(
+        kind=_literal(fields["kind"], KINDS), id=_text(fields["id"]), reason=_text(fields["reason"])
+    )
+
+
+def _choice(raw: object) -> Choice:
+    fields = _keys(raw, Choice)
+    return Choice(
+        label=_text(fields["label"]),
+        detail=_text(fields["detail"]),
+        reply_text=_text(fields["reply_text"]),
+        is_default=_bool(fields["is_default"]),
+    )
+
+
+def _context(raw: object) -> MappingProxyType[str, str]:
+    if not isinstance(raw, dict):
+        raise _Reject("wrong-type")
+    if len(raw) > MAX_CONTEXT_KEYS:
+        raise _Reject("context-size")
+    if not all(CONTEXT_KEY.fullmatch(key) for key in raw):
+        raise _Reject("context-key")
+    return MappingProxyType({key: _text(value) for key, value in raw.items()})
+
+
+def _literal(value: object, allowed: frozenset[T]) -> T:
+    if not isinstance(value, str) or value not in allowed:
+        raise _Reject("wrong-type")
+    return cast(T, value)
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise _Reject("wrong-type")
+    return value
+
+
+def _bool(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise _Reject("wrong-type")
+    return value

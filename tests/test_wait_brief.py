@@ -1,4 +1,4 @@
-"""lib/wait_brief.py: the brief's typed shape and its JSON and key gate (#3429)."""
+"""lib/wait_brief.py: the brief's typed shape, its JSON and key gate (#3429), and its value types."""
 
 import copy
 import dataclasses
@@ -121,11 +121,30 @@ CHOICE = json.dumps(BASE["choices"][0])
 
 
 @pytest.mark.parametrize("number", ["1.7976931348623157e308", "-0.0", "5e-324", "1e-400", "9" * 400])
-def test_accepted_numbers_round_trip_to_an_equal_brief(number):
-    brief = parse_brief(DOC.replace('"q1"', number), WHY)
+def test_finite_numbers_pass_the_json_gate_but_are_not_strings(number):
+    assert parse_brief(DOC.replace('"q1"', number), WHY) == Rejected("wrong-type")
 
-    assert isinstance(brief, Brief)
-    assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+
+SIX_KEYS = {"_": "a", "a" * 32: "b", "question_id": "q1", "job_id": "j1", "pr": "3450", "why_": ""}
+
+
+def test_six_valid_action_context_keys_are_accepted():
+    doc = {
+        **BASE,
+        "recommended": {"kind": "action", "id": "requeue", "reason": "The fix landed."},
+        "action_context": SIX_KEYS,
+        "confidence": "high",
+    }
+
+    brief = parse_brief(json.dumps(doc), WHY)
+
+    assert brief == dataclasses.replace(
+        EXPECTED,
+        recommended=Recommendation(kind="action", id="requeue", reason="The fix landed."),
+        action_context=MappingProxyType(SIX_KEYS),
+        confidence="high",
+    )
+    assert brief.as_dict() == doc
 
 
 @pytest.mark.parametrize(
@@ -175,6 +194,57 @@ def test_accepted_numbers_round_trip_to_an_equal_brief(number):
         pytest.param(edited(["choices"], {"label": "Shared"}), "wrong-type", id="choices-not-array"),
         pytest.param(edited(["choices", 0], "Shared"), "wrong-type", id="choice-not-object"),
         pytest.param(edited(["action_context"], ["q1"]), "wrong-type", id="action-context-not-object"),
+        pytest.param(edited(["recommended"], []), "wrong-type", id="recommended-array"),
+        pytest.param(edited(["choices", 0], None), "wrong-type", id="choice-null"),
+        pytest.param(edited(["choices"], None), "wrong-type", id="choices-null"),
+        pytest.param(edited(["action_context"], None), "wrong-type", id="action-context-null"),
+        pytest.param(
+            edited(["action_context"], [f"k{i}" for i in range(7)]), "wrong-type", id="action-context-long-array"
+        ),
+        pytest.param(
+            edited(["action_context"], {**SIX_KEYS, "seventh": "x"}), "context-size", id="action-context-seven-keys"
+        ),
+        *(
+            pytest.param(edited(["action_context"], {key: "q1"}), "context-key", id=f"context-key-{name}")
+            for name, key in [
+                ("empty", ""),
+                ("uppercase", "Question_id"),
+                ("digit", "key1"),
+                ("hyphen", "key-1"),
+                ("33-chars", "a" * 33),
+                ("trailing-newline", "question_id\n"),
+                ("non-ascii", "café"),
+            ]
+        ),
+        *(
+            pytest.param(edited(path, 1), "wrong-type", id="text-not-string-" + "-".join(map(str, path)))
+            for path in [
+                ["tldr"],
+                ["decision_prompt"],
+                ["why_it_matters"],
+                ["recommended", "id"],
+                ["recommended", "reason"],
+                ["choices", 0, "label"],
+                ["choices", 0, "detail"],
+                ["choices", 0, "reply_text"],
+            ]
+        ),
+        *(
+            pytest.param(edited(["action_context", "question_id"], value), "wrong-type", id=f"context-value-{name}")
+            for name, value in [("int", 1), ("bool", True), ("null", None), ("array", ["q1"]), ("object", {"nested": "q1"})]
+        ),
+        *(
+            pytest.param(edited(["choices", 0, "is_default"], value), "wrong-type", id=f"is-default-{name}")
+            for name, value in [("one", 1), ("zero", 0), ("string", "true"), ("null", None)]
+        ),
+        *(
+            pytest.param(edited(["recommended", "kind"], value), "wrong-type", id=f"kind-{name}")
+            for name, value in [("other", "other"), ("int", 1), ("null", None), ("array", ["action"])]
+        ),
+        *(
+            pytest.param(edited(["confidence"], value), "wrong-type", id=f"confidence-{name}")
+            for name, value in [("other", "very-high"), ("int", 1), ("null", None), ("object", {"level": "high"})]
+        ),
     ],
 )
 def test_rejects(text, reason):
