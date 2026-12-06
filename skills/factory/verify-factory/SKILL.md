@@ -36,7 +36,7 @@ env -u ORCH_DB -u ORCH_STATE_DIR -u ORCH_DASHBOARD_DIR -u ORCH_POLL_LOG -u ORCH_
 LANE_PID=$!
 ```
 
-Set `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json` when running backlog-gate journeys. Wait for stdout line `ready: http://127.0.0.1:${QA_LANE_PORT}/` and a passing Doctor check.
+Set `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json` when running backlog-gate journeys. The default boot also serves the inbox-order site under `/inbox-order/` on the same port and prints `inbox order: <url>` before `ready:`. Wait for stdout line `ready: http://127.0.0.1:${QA_LANE_PORT}/` and a passing Doctor check.
 
 For standalone CLI checks without the HTTP server, reuse `${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/orch.db` seeded by `deploy/qa-dashboard-lane.py` or initialize an empty scratch database with a non-placeholder `--orch` file:
 
