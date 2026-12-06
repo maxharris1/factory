@@ -22,6 +22,7 @@ from lib import (
     live_settings,
     schema,
     self_deploy,
+    usage_probe,
     usage_readings,
     usage_refresh,
 )
@@ -2161,3 +2162,345 @@ def test_no_reading_failure_detail_is_sanitized_in_result_and_status(
     assert "(redacted)" in result.detail
     assert "abc123" not in result.detail
     assert status.failure_reason == result.detail
+
+
+def _db_bytes(db_path: Path) -> bytes:
+    return b"".join(
+        candidate.read_bytes()
+        for candidate in (db_path, db_path.with_name(f"{db_path.name}-wal"), db_path.with_name(f"{db_path.name}-shm"))
+        if candidate.exists()
+    )
+
+
+def test_cursor_unofficial_read_flows_through_run_report_and_dashboard(world) -> None:
+    _, connection, path = world
+    transport = Transport()
+    transport.usage["far-cursor-bot", None] = cursor_usage(0.42, via="unofficial")
+
+    results = refresh(world, transport, NOW)
+    result = results["cursor-default", "far"]
+
+    assert usage_readings.CURSOR_UNOFFICIAL == "cursor dashboard (unofficial)"
+    assert (result.outcome, result.source) == ("read", usage_readings.CURSOR_UNOFFICIAL)
+
+    rows = usage_readings.stored(connection) or []
+    row = next(r for r in rows if (r.account, r.device, r.window) == ("cursor-default", "far", "seven_day"))
+    assert row.used == 0.42
+    assert row.source == "cursor dashboard (unofficial)"
+    assert row.source_name() == "cursor dashboard (unofficial)"
+    assert tuple(connection.execute(
+        f"SELECT job_id, used, source FROM {usage_readings.ACCOUNT_READINGS}"
+        " WHERE account = 'cursor-default' AND device = 'far' AND window = 'seven_day'"
+    ).fetchone()) == (usage_refresh.JOB_ID, 0.42, "cursor dashboard (unofficial)")
+    assert tuple(connection.execute(
+        f"SELECT job_id, used, source FROM {usage_readings.TABLE}"
+        " WHERE harness = 'cursor' AND bot = 'cursor-bot' AND device = 'far' AND window = 'seven_day'"
+    ).fetchone()) == (usage_refresh.JOB_ID, 0.42, "cursor dashboard (unofficial)")
+
+    pairs = {(pair.account, pair.device): pair for pair in usage_refresh.report(list(results.values()), rows, NOW)}
+    pair = pairs["cursor-default", "far"]
+    assert (pair.seven_day, pair.reading_age, pair.source) == (0.42, 0, "cursor dashboard (unofficial)")
+
+    usage = dashboard_usage.read_usage(connection, NOW, config_of(path))
+    entry = next(item for item in usage["accounts"] if item["account"] == "cursor-default")
+    assert entry["seven_day"]["used"] == 0.42
+    assert entry["source"] == "cursor dashboard (unofficial)"
+
+
+def test_cursor_side_account_passes_isolated_home_to_remote_script(tmp_path: Path) -> None:
+    path = tmp_path / "machines.yml"
+    path.write_text(
+        """\
+orch_host: far
+accounts:
+  - {id: cursor-b, harness: cursor, signed_in_on: [far]}
+devices:
+  - name: far
+    tailscale_name: far.example.ts.net
+    slot_max: 4
+    harnesses: {cursor: cursor-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: far-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "state").mkdir()
+    queue = SQLiteJobQueue(tmp_path / "state" / "d.db", clock=lambda: NOW)
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+    config = config_of(path)
+    cursor_b_signed_in = json.dumps(
+        {"status": "authenticated", "isAuthenticated": True, "userInfo": {"userId": 99}}
+    ).encode()
+
+    class RecordingTransport(Transport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scripts: dict[tuple[str, str | None], str] = {}
+
+        def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+            alias, script = argv[-2], argv[-1]
+            if "ORCH-ACCOUNTS-BEGIN" not in script:
+                found = re.search(r"\.factory-accounts/([\w-]+)", script)
+                self.scripts[alias, found[1] if found else None] = script
+            return super().exchange(argv, timeout=timeout, input=input)
+
+    transport = RecordingTransport()
+    transport.status["far-cursor-bot"] = framed((0, 0, CURSOR_SIGNED_IN), (1, 0, cursor_b_signed_in))
+    transport.usage["far-cursor-bot", None] = cursor_usage(0.25, via="cli")
+    transport.usage["far-cursor-bot", "cursor-b"] = cursor_usage(0.65, via="unofficial")
+
+    with contextlib.closing(queue.connect()) as connection:
+        results = usage_refresh.run(connection, config, transport, NOW, None)
+
+        side_home = "/home/cursor-bot/.factory-accounts/cursor-b"
+        side_script = transport.scripts["far-cursor-bot", "cursor-b"]
+        assert side_script == usage_probe.cursor_usage_remote_script(side_home)
+        assert transport.scripts["far-cursor-bot", None] == usage_probe.cursor_usage_remote_script(None)
+        assert f"HOME={side_home}" in side_script
+        assert f"CURSOR_CONFIG_DIR={side_home}/.cursor" in side_script
+        assert f"XDG_CONFIG_HOME={side_home}/.config" in side_script
+        assert "-u CURSOR_API_KEY" in side_script
+        assert "-u CURSOR_AUTH_TOKEN" in side_script
+
+        rows = usage_readings.stored(connection) or []
+        by_account = {(str(r.account), str(r.device), str(r.window)): (r.used, r.source_name()) for r in rows}
+        assert by_account["cursor-default", "far", "seven_day"] == (0.25, "live")
+        assert by_account["cursor-b", "far", "seven_day"] == (0.65, "cursor dashboard (unofficial)")
+
+        pairs = {(pair.account, pair.device): pair for pair in usage_refresh.report(results, rows, NOW)}
+        assert (pairs["cursor-default", "far"].seven_day, pairs["cursor-default", "far"].source) == (0.25, "live")
+        assert (pairs["cursor-b", "far"].seven_day, pairs["cursor-b", "far"].source) == (
+            0.65, "cursor dashboard (unofficial)"
+        )
+
+        usage = dashboard_usage.read_usage(connection, NOW, config)
+        entries = {entry["account"]: entry for entry in usage["accounts"]}
+        assert (entries["cursor-default"]["seven_day"]["used"], entries["cursor-default"]["source"]) == (0.25, "live")
+        assert (entries["cursor-b"]["seven_day"]["used"], entries["cursor-b"]["source"]) == (
+            0.65, "cursor dashboard (unofficial)"
+        )
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected_detail"),
+    [
+        *((json.dumps({"weekly": None, "why": why}).encode() + b"\n", why) for why in cursor_usage_lib.WHY),
+        (b"", "unexpected reply"),
+        (
+            json.dumps({
+                "weekly": {"used": 0.91, "resetsAt": int(NOW) + 7200},
+                "via": "cli",
+                "extra": "CANARY-CURSOR-SECRET",
+            }).encode() + b"\n",
+            "unexpected reply",
+        ),
+        (
+            json.dumps({"weekly": None, "why": "Bearer CANARY-CURSOR-SECRET"}).encode() + b"\n",
+            "no number",
+        ),
+        (Exchanged(1, b"", "Bearer CANARY-CURSOR-SECRET"), "ssh exit 1"),
+        (
+            Exchanged(SSH_UNREACHABLE, b"", "CANARY-CURSOR-SECRET", timed_out=True),
+            f"timed out after {usage_refresh.DEADLINE_SECONDS:g}s",
+        ),
+    ],
+)
+def test_cursor_failed_or_empty_read_preserves_prior_reading_and_completes_pass(
+    world, reply: bytes | Exchanged, expected_detail: str
+) -> None:
+    queue, connection, _ = world
+    refresh(world, Transport(), NOW - 300)
+
+    fail_transport = Transport()
+    fail_transport.usage["far-cursor-bot", None] = reply
+    results = refresh(world, fail_transport, NOW)
+
+    result = results["cursor-default", "far"]
+    assert (result.outcome, result.detail) == ("probe failed", expected_detail)
+    assert tuple(connection.execute(
+        f"SELECT used, resets_at, observed_at FROM {usage_readings.TABLE}"
+        " WHERE harness = 'cursor' AND device = 'far' AND window = 'seven_day'"
+    ).fetchone()) == (0.25, int(NOW) + 7200, NOW - 300)
+    assert stored(connection)["cursor-default", "far", "seven_day"] == ("cursor", "cursor-bot", 0.25, NOW - 300)
+    assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+        account="cursor-default",
+        device="far",
+        harness="cursor",
+        refreshed_at=NOW - 300,
+        outcome="probe failed",
+        headroom_pct=75.0,
+        resets_at=int(NOW) + 7200,
+        failure_reason=result.detail,
+    )
+    assert {
+        key: r.outcome for key, r in results.items() if r.device == "far" and key != ("cursor-default", "far")
+    } == {
+        ("claude-default", "far"): "read",
+        ("claude-b", "far"): "read",
+        ("codex-default", "far"): "read",
+        ("gemini-default", "far"): "read",
+    }
+    canary = "CANARY-CURSOR-SECRET"
+    assert all(canary not in repr(r) for r in results.values())
+    assert all(canary not in repr(s) for s in usage_refresh.read_statuses(connection))
+    assert canary.encode() not in _db_bytes(queue.path)
+
+
+def test_cursor_failure_sanitizes_reason_and_surfaces_unread_pair_in_stale_accounts(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue, connection, path = world
+    cursor = usage_refresh.READERS["cursor"]
+    monkeypatch.setitem(
+        usage_refresh.READERS,
+        "cursor",
+        usage_refresh.Reader(
+            cursor.script,
+            cursor.stdin,
+            lambda _stdout, _now: usage_refresh.Parsed(
+                [], "", "Bearer CANARY-BEARER token=CANARY-TOKEN https://user:CANARY-PASS@api.cursor.sh/usage"
+            ),
+        ),
+    )
+
+    results = refresh(world, Transport(), NOW)
+    result = results["cursor-default", "far"]
+    status = status_map(connection)["cursor-default", "far"]
+
+    assert result.outcome == "probe failed"
+    assert "(redacted)" in result.detail
+    assert status.failure_reason == result.detail
+    db_raw = _db_bytes(queue.path)
+    for canary in ("CANARY-BEARER", "CANARY-TOKEN", "CANARY-PASS"):
+        assert canary not in result.detail
+        assert canary not in status.failure_reason
+        assert canary.encode() not in db_raw
+    assert usage_refresh.StaleAccount(
+        account="cursor-default",
+        device="far",
+        harness="cursor",
+        refreshed_at=None,
+        age_seconds=None,
+        outcome="probe failed",
+        failure_reason=result.detail,
+    ) in usage_refresh.stale_accounts(connection, config_of(path), NOW)
+
+
+def test_cursor_manual_record_fallback_and_live_takeover_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "machines.yml"
+    path.write_text(
+        """\
+orch_host: far
+accounts:
+  - {id: cursor-default, harness: cursor}
+devices:
+  - name: far
+    tailscale_name: far.example.ts.net
+    slot_max: 4
+    harnesses: {cursor: cursor-bot}
+    workdir_root: /home/{bot}/work
+    ssh_alias: far-{bot}
+    factory_root: /srv/factory
+    home: /home/{bot}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "state").mkdir()
+    clock = [NOW]
+    queue = SQLiteJobQueue(tmp_path / "state" / "d.db", clock=lambda: clock[0])
+    usage_readings.migrate(queue.path, queue.connect, directory=tmp_path / "backups")
+
+    transport = Transport()
+    monkeypatch.setattr(ops_command, "SshTransport", lambda: transport)
+    monkeypatch.setattr(self_deploy, "own_repo", lambda _root: "owner/factory")
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    manual_reset = int(NOW) + 86400
+    assert cli.main([
+        "usage", "record",
+        "--db", str(queue.path),
+        "--machines", str(path),
+        "--account", "cursor-default",
+        "--window", "weekly",
+        "--used", "0.35",
+        "--resets-at", str(manual_reset),
+        "--observed-at", str(int(NOW)),
+    ]) == 0
+    capsys.readouterr()
+
+    clock[0] = NOW + 120
+    transport.usage["far-cursor-bot", None] = b'{"weekly": null, "why": "timed out"}\n'
+    refresh_argv = ["usage", "refresh", "--db", str(queue.path), "--machines", str(path)]
+
+    assert cli.main(refresh_argv) == 0
+    assert "cursor-default@far ok 5h - 7d 35% 2m old (usage record); probe failed: timed out" in capsys.readouterr().out
+
+    assert cli.main([*refresh_argv, "--json"]) == 0
+    fallback_pairs = {(p["account"], p["device"]): p for p in json.loads(capsys.readouterr().out)}
+    assert fallback_pairs["cursor-default", "far"] == {
+        "account": "cursor-default",
+        "device": "far",
+        "harness": "cursor",
+        "status": "ok",
+        "outcome": "probe failed",
+        "detail": "timed out",
+        "five_hour": None,
+        "seven_day": 0.35,
+        "reading_age": 120,
+        "source": "usage record",
+    }
+    with contextlib.closing(queue.connect()) as connection:
+        assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+            account="cursor-default",
+            device="far",
+            harness="cursor",
+            refreshed_at=NOW,
+            outcome="probe failed",
+            headroom_pct=65.0,
+            resets_at=manual_reset,
+            failure_reason="timed out",
+        )
+        fallback_usage = dashboard_usage.read_usage(connection, NOW + 120, config_of(path))
+        fallback_entry = next(item for item in fallback_usage["accounts"] if item["account"] == "cursor-default")
+        assert fallback_entry["source"] == "usage record"
+        assert fallback_entry["seven_day"]["used"] == 0.35
+
+    clock[0] = NOW + 240
+    transport.usage["far-cursor-bot", None] = cursor_usage(0.62, via="cli")
+
+    assert cli.main(refresh_argv) == 0
+    assert "cursor-default@far ok 5h - 7d 62% read now" in capsys.readouterr().out
+
+    assert cli.main([*refresh_argv, "--json"]) == 0
+    live_pairs = {(p["account"], p["device"]): p for p in json.loads(capsys.readouterr().out)}
+    assert live_pairs["cursor-default", "far"] == {
+        "account": "cursor-default",
+        "device": "far",
+        "harness": "cursor",
+        "status": "ok",
+        "outcome": "read",
+        "detail": "",
+        "five_hour": None,
+        "seven_day": 0.62,
+        "reading_age": 0,
+        "source": "live",
+    }
+    with contextlib.closing(queue.connect()) as connection:
+        assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
+            account="cursor-default",
+            device="far",
+            harness="cursor",
+            refreshed_at=NOW + 240,
+            outcome="read",
+            headroom_pct=38.0,
+            resets_at=int(NOW) + 7200,
+            failure_reason="",
+        )
+        live_usage = dashboard_usage.read_usage(connection, NOW + 240, config_of(path))
+        live_entry = next(item for item in live_usage["accounts"] if item["account"] == "cursor-default")
+        assert live_entry["source"] == "live"
+        assert live_entry["seven_day"]["used"] == 0.62
