@@ -586,11 +586,11 @@ factory:
   harness/gemini.md: 92edac44fbe41cf3b71679c0b14b001e46f9b0c65284dc154e8dde47700da320
   orchestrator/SKILL.md: c44df72b65bced995e2189a12a573edf46caf2608e53bc50eba39250fc85ce25
   verify-factory/SKILL.md: f97821146a59746aeda68d3337e9b68a608797deb72ff8c618a869bb59e55f2c
-  verify-factory/features/README.md: dcc9ea2e3e1f467eece56baa4c1576b6ccef975a70885b803196518ba15c906c
+  verify-factory/features/README.md: 0e9081c69b96be6213b2ad1cd6f0110b60888ab3b2b57c6a401a2dfc7401cb55
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
   verify-factory/features/dashboard-backlog-gates.md: 7a1ca2faee099397700fbb060bfe85a916c38142acb869390c21f179501b458d
   verify-factory/features/dashboard-inbox-order.md: 5ec9ac5e92aac712217ce26fd923370c0b8fd7b884b5743c8f26116b6b53e353
-  verify-factory/features/dashboard-inbox-repos.md: cc368b8904df4ff0da1b924706352550b9dc7c2914f0280b7ab9e0c5c881b77d
+  verify-factory/features/dashboard-inbox-repos.md: 5def6a8453ab22a1812e623b8b3ae5d50734afe750efbb1f809bf497dffe9916
   verify-factory/features/dashboard-mission-control.md: 0a87ccfa8e2a8da2459f06be888f8e71ab133ded766cdb96f3fd918945a6c5b8
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
