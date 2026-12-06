@@ -590,7 +590,7 @@ factory:
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
   verify-factory/features/dashboard-backlog-gates.md: 7a1ca2faee099397700fbb060bfe85a916c38142acb869390c21f179501b458d
   verify-factory/features/dashboard-inbox-order.md: 5ec9ac5e92aac712217ce26fd923370c0b8fd7b884b5743c8f26116b6b53e353
-  verify-factory/features/dashboard-inbox-repos.md: cc368b8904df4ff0da1b924706352550b9dc7c2914f0280b7ab9e0c5c881b77d
+  verify-factory/features/dashboard-inbox-repos.md: dfb9bbe02be19611864a830204ccf3beda430f090a3a380898568c04bdc8aace
   verify-factory/features/dashboard-mission-control.md: 5d63d7c9e9b3be9247f9bd5651e09841b9b24f2bd79a6380d09c71869a4d8931
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
