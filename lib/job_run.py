@@ -77,7 +77,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import IO
+from typing import IO, Literal, Protocol
 
 from lib import oom
 from lib.harness_env import cpu_window
@@ -110,6 +110,11 @@ PR_GET_CHILD_SUBREAPER = 37
 
 Beat = Callable[[], object]
 Log = Callable[[str], None]
+
+
+class Steer(Protocol):
+    def after(self, by_itself: bool) -> Sequence[str] | Literal["end"]: ...
+
 
 # With `started`, the command is spawned behind this gate: it waits for
 # "go" on the pipe whose read end is fd argv[1], then execs the command
@@ -359,7 +364,7 @@ def run(
     execed: Callable[[], None] | None = None,
     budget: Budget | None = None,
     cpu_cap: int | None = None,
-    steer: object | None = None,
+    steer: Steer | None = None,
 ) -> int:
     """Beat once, run argv with a heartbeat, and return its exit status.
 
@@ -657,7 +662,8 @@ def run(
         code = launch(argv)
         while own:
             reap()
-            decision = steer.after(True)  # type: ignore[attr-defined]
+            assert steer is not None
+            decision = steer.after(True)
             if decision == "end":
                 break
             code = launch(list(decision))
