@@ -11,9 +11,8 @@ import re
 from datetime import datetime
 from typing import Callable, NamedTuple
 
-from lib.dashboard_pages.cockpit import inbox_tickets
 from lib.dashboard_pages.common import _e, _num, _panel, duration, px_strip, ticket_page_href
-from lib.dashboard_pages.lanes import lane_devices
+from lib.dashboard_pages.slots import lane_devices
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/backlog.css")
@@ -112,11 +111,23 @@ def _blocker_key(entry: dict) -> str:
     return ticket_key(repo, number)
 
 
+def _waits_on_you_rows(snapshot: dict) -> list[dict]:
+    rows: list[dict] = []
+    for row in snapshot.get("tickets") or ():
+        if not isinstance(row, dict):
+            continue
+        wait = row.get("wait")
+        why = wait.get("why") if isinstance(wait, dict) else None
+        if row.get("state") in ("waiting-max", "awaiting-ok") or why in ("awaiting-ok", "visual-qa-review"):
+            rows.append(row)
+    return rows
+
+
 def _context(snapshot: dict, items: list[dict]) -> _Context:
     tickets = snapshot.get("tickets") or []
     flags = [row for row in (snapshot.get("attention") or {}).get("items") or [] if row["kind"] == "needs-attention"]
     return _Context(
-        you=frozenset(key for row in inbox_tickets(snapshot) for key in _row_keys(row)),
+        you=frozenset(key for row in _waits_on_you_rows(snapshot) for key in _row_keys(row)),
         driver=frozenset(key for row in flags for key in _row_keys(row)),
         running={key: row.get("recipient") for row in snapshot.get("running") or [] for key in _row_keys(row)},
         tickets={key: row.get("state") for row in tickets for key in _row_keys(row)},

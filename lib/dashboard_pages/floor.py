@@ -10,7 +10,7 @@ import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, slots, tickets
+from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip, ticket_page_href,
 )
@@ -56,7 +56,7 @@ def _column(key: str, label: str, phase: str) -> Stage:
 
 
 STAGES = (
-    Stage("backlog", "Backlog", None, "backlog.html", "conveyor", lanes.QUEUE_TINT),
+    Stage("backlog", "Backlog", None, "backlog.html", "conveyor", slots.QUEUE_TINT),
     _column("queue", "Queue", "Ask"),
     _column("plan", "Plan", "Plan"),
     _column("build", "Build", "Build"),
@@ -83,7 +83,7 @@ SCRIPT = read_asset("js/floor.js").replace("__FLOOR__", json.dumps(
 def _backlog(feeder: dict | None) -> tuple[int | None, str]:
     if not feeder:
         return None, ""
-    groups = lanes.intake_groups(feeder["items"])
+    groups = slots.intake_groups(feeder["items"])
     start = len(groups.next)
     return start + len(groups.blocked), f"{start} can start" if start else ""
 
@@ -145,7 +145,7 @@ def _free(device: dict) -> int:
 
 
 def _out_of_reach(snapshot: dict, name: str) -> bool:
-    return lanes.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
+    return slots.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
 
 
 def _slot_cell(row: dict, seed: int) -> str:
@@ -268,7 +268,7 @@ def ci_row(snapshot: dict) -> str:
 
 
 def working_now(snapshot: dict) -> str:
-    devices, wakes = lanes.lane_devices(snapshot)
+    devices, wakes = slots.lane_devices(snapshot)
     rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
     if wakes:
         rows.append(
