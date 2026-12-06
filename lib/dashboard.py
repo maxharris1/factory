@@ -244,7 +244,7 @@ carried under INBOX, so the final scrub covers them, kept out of
 status.json and the pages, and written in tickets.json's format:
 
     {schema: 1, generated_at_epoch, tickets: {<tickets.json key>: packet}}
-    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history, substance}
+    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history, substance, brief}
     history:  {state, round, round_cap, hops, retries, ci, qa, spend, blocks, latest_job}
 
 `round_cap` is the cap of the newest job whose detail.round is `<n>/<cap>`.
@@ -256,6 +256,10 @@ present. `spend` is {jobs, tokens_in, tokens_out, cost_usd}. `blocks` lists
 the feeder items whose `blocked_by` names the ticket. `latest_job` is the
 newest job {job_id (8 characters), has_stream}. Each of round_cap, ci, qa
 and latest_job is null when its table or row is missing.
+
+`brief` is the newest `ready` wait_briefs row whose wait_key equals the raw,
+uncapped wait_key, re-checked by `wait_brief.parse_brief`, plus its `status`
+and `updated_at`; it is null when no row matches or the stored brief fails.
 
 `substance` is what the wait is about, one SUBSTANCE builder per why:
 
@@ -306,7 +310,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly
+from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
@@ -1290,7 +1294,7 @@ def collect_snapshot(
         },
         "measures": measures,
         RECORDS: records,
-        INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"]),
+        INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"], db["inbox_briefs"]),
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
     snapshot = cast(dict, _scrub(snapshot))
@@ -2024,7 +2028,12 @@ def wait_key(state: str | None, wait: dict) -> str:
     return "|".join(part or "" for part in (state, wait["why"], wait.get("comment_id"), wait.get("detail")))
 
 
-def inbox_packets(tickets: list[dict], histories: dict[str, dict], substances: dict[str, dict]) -> dict[str, dict]:
+def inbox_packets(
+    tickets: list[dict],
+    histories: dict[str, dict],
+    substances: dict[str, dict],
+    briefs: Mapping[str, dict[str, object]],
+) -> dict[str, dict]:
     return {
         row["record"]: {
             "wait_key": _capped("wait_key", wait_key(row["state"], row["wait"])),
@@ -2033,6 +2042,7 @@ def inbox_packets(tickets: list[dict], histories: dict[str, dict], substances: d
             "why": row["wait"]["why"],
             "history": histories[row["record"]],
             "substance": substances[row["record"]],
+            "brief": briefs.get(row["record"]),
         }
         for row in tickets
         if row["wait"]
@@ -3355,6 +3365,11 @@ def _read_db(
         for row, key in ticket_rows
         if row["wait"]
     }
+    waiting_keys = {
+        key: (wait_key(row["state"], row["wait"]), row["wait"]["why"]) for row, key in ticket_rows if row["wait"]
+    }
+    ready_briefs = wait_brief.read_ready_briefs(connection, waiting_keys, tables=tables)
+    inbox_briefs = {record_keys[key]: ready_briefs[key] for key in waiting_keys if key in ready_briefs}
     attention_flags: list[dict] = []
     driver_inbox: list[dict] = []
     if "needs_attention" in tables:
@@ -3543,6 +3558,7 @@ def _read_db(
         "qa": _qa(connection, tables, qa_runs, now),
         "inbox_history": inbox_history,
         "inbox_substance": inbox_substance,
+        "inbox_briefs": inbox_briefs,
         "linear_budget": {
             "state": budget_state,
             "deferrals_last_hour": budget["deferrals"],

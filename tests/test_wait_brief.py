@@ -1,6 +1,8 @@
 import copy
 import dataclasses
 import json
+import math
+import sqlite3
 import subprocess
 import sys
 from collections import Counter
@@ -9,7 +11,18 @@ from types import MappingProxyType
 
 import pytest
 
-from lib.wait_brief import Brief, Choice, Recommendation, Rejected, parse_brief
+from lib.dispatch.schema import StateSchema
+from lib.queue import SQLiteJobQueue
+from lib.wait_brief import (
+    STATUSES,
+    Brief,
+    Choice,
+    Recommendation,
+    Rejected,
+    parse_brief,
+    read_ready_briefs,
+    stored_brief,
+)
 
 WHY = "question"
 
@@ -588,3 +601,104 @@ def test_opinionated_brief_recommends_its_single_default_choice(choices):
 )
 def test_neutral_brief_allows_zero_two_and_four_choices(choices, why):
     assert_accepted(brief_text(None, choices), why)
+
+
+def _schema_db(tmp_path):
+    db = tmp_path / "orch.db"
+    SQLiteJobQueue(db, clock=lambda: 100.0)
+
+    def connect():
+        connection = sqlite3.connect(db)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    schema = StateSchema(state_path=db, connect=connect)
+    schema.initialize()
+    schema.initialize()
+    return sqlite3.connect(db)
+
+
+def _insert(connection, *, repo="o/r", ticket_id="1", wait_key="waiting-max|question|902|", status="ready",
+            brief_json=None, updated_at=100.0, verb="INSERT"):
+    connection.execute(
+        f"{verb} INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, brief_json, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, '{}', ?, ?, ?)",
+        (repo, ticket_id, wait_key, status, brief_json, updated_at, updated_at),
+    )
+
+
+def test_state_schema_initialize_creates_wait_briefs_table_idempotently(tmp_path):
+    connection = _schema_db(tmp_path)
+
+    columns = {row[1]: row[5] for row in connection.execute("PRAGMA table_info(wait_briefs)")}
+    assert set(columns) == {
+        "repo", "ticket_id", "wait_key", "status", "input_json", "brief_json",
+        "attempts", "detail", "created_at", "updated_at",
+    }
+    assert sorted((pk, name) for name, pk in columns.items() if pk) == [
+        (1, "repo"), (2, "ticket_id"), (3, "wait_key")
+    ]
+    for number, status in enumerate(sorted(STATUSES)):
+        _insert(connection, ticket_id=str(number), status=status)
+    assert STATUSES == {"pending", "ready", "rejected", "failed", "stale"}
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert(connection, ticket_id="bad", status="done")
+    assert {row[0] for row in connection.execute("SELECT attempts FROM wait_briefs")} == {0}
+
+
+def test_wait_briefs_dedupes_by_repo_ticket_and_wait_key(tmp_path):
+    connection = _schema_db(tmp_path)
+
+    _insert(connection, verb="INSERT OR IGNORE")
+    _insert(connection, verb="INSERT OR IGNORE", status="pending")
+    assert connection.execute("SELECT COUNT(*), status FROM wait_briefs").fetchone() == (1, "ready")
+
+    _insert(connection, verb="INSERT OR IGNORE", wait_key="waiting-max|question|903|")
+    assert connection.execute("SELECT COUNT(*) FROM wait_briefs").fetchone() == (2,)
+
+
+def test_stored_brief_round_trips_valid_brief_and_drops_tampered_rows():
+    assert stored_brief(DOC, WHY, 1700000000) == {**BASE, "status": "ready", "updated_at": 1700000000.0}
+
+
+@pytest.mark.parametrize(
+    ("brief_json", "why", "updated_at"),
+    [
+        pytest.param(None, WHY, 1.0, id="null"),
+        pytest.param(b"{}", WHY, 1.0, id="bytes"),
+        pytest.param("{not json", WHY, 1.0, id="invalid-json"),
+        pytest.param(edited(["tldr"], "x" * 201), WHY, 1.0, id="oversize-tldr"),
+        pytest.param(brief_text(action("retry"), TWO), WHY, 1.0, id="inapplicable-action"),
+        pytest.param(DOC, WHY, math.nan, id="nan"),
+        pytest.param(DOC, WHY, math.inf, id="inf"),
+        pytest.param(DOC, WHY, "1.0", id="str-time"),
+        pytest.param(DOC, WHY, True, id="bool-time"),
+        pytest.param(DOC, WHY, None, id="null-time"),
+    ],
+)
+def test_stored_brief_drops_tampered_rows(brief_json, why, updated_at):
+    assert stored_brief(brief_json, why, updated_at) is None
+
+
+def test_read_ready_briefs_is_empty_without_the_table():
+    connection = sqlite3.connect(":memory:")
+
+    assert read_ready_briefs(connection, {("o/r", "1"): ("k", WHY)}) == {}
+    assert read_ready_briefs(connection, {("o/r", "1"): ("k", WHY)}, tables=set()) == {}
+
+
+def test_read_ready_briefs_keeps_the_newest_valid_ready_row_per_ticket(tmp_path):
+    connection = _schema_db(tmp_path)
+    key = "waiting-max|question|902|"
+    newer = json.dumps({**BASE, "tldr": "Newer brief."})
+    _insert(connection, repo="O/R", wait_key=key, brief_json="{tampered", updated_at=300.0)
+    _insert(connection, repo="o/r", wait_key=key, brief_json=newer, updated_at=200.0)
+    _insert(connection, repo="o/R", wait_key=key, brief_json=DOC, updated_at=100.0)
+    _insert(connection, repo="o/r", ticket_id="2", wait_key="old", brief_json=DOC)
+    _insert(connection, repo="o/r", ticket_id="3", wait_key=key, brief_json=DOC, status="pending")
+
+    found = read_ready_briefs(
+        connection, {("o/r", "1"): (key, WHY), ("o/r", "2"): (key, WHY), ("o/r", "3"): (key, WHY)}
+    )
+
+    assert found == {("o/r", "1"): {**BASE, "tldr": "Newer brief.", "status": "ready", "updated_at": 200.0}}

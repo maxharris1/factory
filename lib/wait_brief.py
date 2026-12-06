@@ -16,6 +16,11 @@ A recommended choice names the label of the only default choice, and a brief
 that recommends an action or nothing has no default. Anything else is
 `Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
 not the model, so it raises.
+
+The `wait_briefs` table in orch.db stores one brief per (repo, ticket_id,
+wait_key) with its `Status`. `read_ready_briefs` only SELECTs: it matches
+ready rows on the raw wait_key, re-runs `parse_brief` on each stored brief,
+and drops any row that fails it.
 """
 
 from __future__ import annotations
@@ -25,7 +30,9 @@ import dataclasses
 import json
 import math
 import re
+import sqlite3
 import unicodedata
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, TypeVar, cast, get_args
@@ -49,9 +56,12 @@ RejectReason = Literal[
     "duplicate-label",
     "defaults",
 ]
+Status = Literal["pending", "ready", "rejected", "failed", "stale"]
 Kind = Literal["action", "choice"]
 Confidence = Literal["low", "medium", "high"]
 
+STATUSES: frozenset[Status] = frozenset(get_args(Status))
+WAIT_BRIEFS_TABLE = "wait_briefs"
 KINDS: frozenset[Kind] = frozenset(get_args(Kind))
 CONFIDENCES: frozenset[Confidence] = frozenset(get_args(Confidence))
 MAX_CONTEXT_KEYS = 6
@@ -280,3 +290,73 @@ def _bool(value: object) -> bool:
     if not isinstance(value, bool):
         raise _Reject("wrong-type")
     return value
+
+
+def ensure_table(connection: sqlite3.Connection) -> None:
+    statuses = ", ".join(f"'{status}'" for status in sorted(STATUSES))
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {WAIT_BRIEFS_TABLE} (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            wait_key TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ({statuses})),
+            input_json TEXT NOT NULL,
+            brief_json TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            detail TEXT,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (repo, ticket_id, wait_key)
+        )
+        """
+    )
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS wait_briefs_status ON {WAIT_BRIEFS_TABLE} (status, updated_at)"
+    )
+
+
+def stored_brief(brief_json: object, why: Why, updated_at: object) -> dict[str, object] | None:
+    if not isinstance(brief_json, str):
+        return None
+    if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)) or not math.isfinite(updated_at):
+        return None
+    parsed = parse_brief(brief_json, why)
+    if isinstance(parsed, Rejected):
+        return None
+    return {**parsed.as_dict(), "status": "ready", "updated_at": float(updated_at)}
+
+
+def read_ready_briefs(
+    connection: sqlite3.Connection,
+    waits: Mapping[tuple[str, str], tuple[str, Why]],
+    *,
+    tables: Collection[str] | None = None,
+) -> dict[tuple[str, str], dict[str, object]]:
+    if not waits:
+        return {}
+    if tables is None:
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", (WAIT_BRIEFS_TABLE,)
+            )
+        }
+    if WAIT_BRIEFS_TABLE not in tables:
+        return {}
+    found: dict[tuple[str, str], dict[str, object]] = {}
+    rows = connection.execute(
+        f"SELECT repo, ticket_id, wait_key, brief_json, updated_at FROM {WAIT_BRIEFS_TABLE} "
+        "WHERE status = 'ready' ORDER BY updated_at DESC, repo ASC"
+    )
+    for repo, ticket_id, key, brief_json, updated_at in rows:
+        ticket = (str(repo).casefold(), str(ticket_id))
+        if ticket in found or ticket not in waits:
+            continue
+        wanted, why = waits[ticket]
+        if not isinstance(key, str) or key != wanted:
+            continue
+        brief = stored_brief(brief_json, why, updated_at)
+        if brief is not None:
+            found[ticket] = brief
+    return found
