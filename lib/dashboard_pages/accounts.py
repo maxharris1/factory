@@ -129,6 +129,11 @@ ROUTING_CONFIG = {
         "mixPrefix": "mix version ",
         "mixSaved": " · saved ",
         "mixSaveTimeUnavailable": " · save time unavailable",
+        "mixNameOpen": " · \u201c",
+        "mixNameClose": "\u201d",
+        "nameLabel": "name this mix",
+        "nameAria": "Mix name",
+        "nameNeedsChange": "Change a share or pool to save a named mix",
         "trackedDefaults": "tracked defaults",
         "notSavedYet": " · not saved yet",
         "routingMissing": "config/routing.yml not found",
@@ -334,9 +339,11 @@ def _mix_text(mix: object) -> str:
         version = None
     saved = _utc(mix.get("saved_at"))
     if version is not None:
-        if saved is not None:
-            return f"{t['mixPrefix']}{version}{t['mixSaved']}{saved}"
-        return f"{t['mixPrefix']}{version}{t['mixSaveTimeUnavailable']}"
+        name = mix.get("name")
+        named = f"{t['mixPrefix']}{version}"
+        if isinstance(name, str) and name:
+            named += f"{t['mixNameOpen']}{name}{t['mixNameClose']}"
+        return named + (t["mixSaved"] + saved if saved is not None else t["mixSaveTimeUnavailable"])
     if saved is not None:
         return f"{t['trackedDefaults']}{t['mixSaved']}{saved}"
     return f"{t['trackedDefaults']}{t['notSavedYet']}"

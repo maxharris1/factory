@@ -654,6 +654,7 @@ def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) ->
         "state": state,
         "version": _version(live),
         **({"shares_defaults": True} if live is not None and live[1].settings is None else {}),
+        **({"shares": _shares(live[1].settings)} if live is not None and live[1].settings is not None else {}),
         "name": None if live is None else live[1].name,
         "pools": {} if live is None else {
             role: [asdict(candidate) for candidate in pool] for role, pool in live[1].pools.items()
@@ -776,12 +777,16 @@ def _version(live: Live) -> Version:
     return None if live is None else live[0]
 
 
-def _canonical(saved: SavedMix) -> str:
-    shares = None if saved.settings is None else {
+def _shares(settings: Mapping[str, HarnessSetting]) -> dict:
+    return {
         harness: {"difficulty": s.difficulty, **{r: getattr(s, r) for r in ROLES if getattr(s, r) is not None}}
-        for harness, s in saved.settings.items()
+        for harness, s in settings.items()
         if harness in KNOWN_HARNESSES
     }
+
+
+def _canonical(saved: SavedMix) -> str:
+    shares = None if saved.settings is None else _shares(saved.settings)
     value = shares
     if saved.pools or saved.name is not None:
         pools = {role: [asdict(c) for c in pool] for role, pool in saved.pools.items()}
