@@ -23,6 +23,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import FrameType
+from typing import IO
 
 from lib import (
     account_vault,
@@ -59,7 +60,7 @@ from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
-from lib.harnesses import all_drivers, claude_steer
+from lib.harnesses import all_drivers, claude_steer, codex_steer
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
@@ -1815,7 +1816,8 @@ def _job_run_command(argv: list[str]) -> int:
             )
         else:
             output = session.consume if session is not None else None
-            feed = None
+            feed = duplex = None
+            run_argv = command
             if claude_steer.requested(owner, environment):
                 try:
                     if session is None:
@@ -1836,10 +1838,35 @@ def _job_run_command(argv: list[str]) -> int:
                         spool=spool, job_id=args.job_id, record_steer=session.record_steer,
                         log=log, budget=budget, session=session,
                     )
-                    command = claude_steer.steer_argv(command)
+                    command = run_argv = claude_steer.steer_argv(command)
                     output, feed = steer.consume, steer.feed
+            elif codex_steer.requested(owner, environment):
+                try:
+                    if session is None:
+                        raise steer_control.SteerError("telemetry off")
+                    spool = steer_control.spool_dir(environment)
+                    assert spool is not None
+                    plan = codex_steer.launch(command, Path.cwd())
+                    if isinstance(plan, codex_steer.Refusal):
+                        raise steer_control.SteerError(f"{plan.option} {plan.reason}")
+                    data = _read_brief(box_brief)
+                    if data is None and plan.prompt is None:
+                        data = _stdin_brief(allow_pipe=True)
+                except (steer_control.SteerError, placed_run.CheckoutError) as exc:
+                    log(f"steer: off ({exc})")
+                else:
+                    brief_text = (data or b"").decode("utf-8", errors="replace")
+
+                    def codex_duplex(stdin: IO[bytes], stdout: IO[bytes]) -> None:
+                        steer = codex_steer.launch(command, checkout[0].path if checkout else Path.cwd())
+                        assert isinstance(steer, codex_steer.AppServerLaunch)
+                        codex_steer.CodexSteer(
+                            steer, brief_text, session, spool=spool, job_id=args.job_id, log=log, budget=budget,
+                        ).run(stdin, stdout)
+
+                    run_argv, output, duplex = plan.argv, None, codex_duplex
             code = job_run.run(
-                command,
+                run_argv,
                 beat=beat,
                 interval=interval,
                 log=log,
@@ -1850,6 +1877,7 @@ def _job_run_command(argv: list[str]) -> int:
                 open_gate=placed.open_gate,
                 output=output,
                 feed=feed,
+                duplex=duplex,
                 execed=placed.execed,
                 budget=budget,
                 cpu_cap=CPU_CAP,
