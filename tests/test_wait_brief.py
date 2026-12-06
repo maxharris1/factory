@@ -1110,6 +1110,25 @@ def test_generate_timeout_is_total_deadline_against_trickling_server(trickling_s
     assert eventually(lambda: trickling_server.open == 0), trickling_server.open
 
 
+def test_generate_timeout_bounds_a_slow_name_resolution(trickling_server):
+    config = WaitBriefConfig("http://slow-dns.invalid/v1/chat/completions", "WAIT_BRIEF_KEY", "gpt-5", timeout_seconds=1)
+    port = int(trickling_server.url.split(":")[2].split("/")[0])
+    resolved = threading.Event()
+
+    def slow_resolver(host, requested_port, *args, **kwargs):
+        resolved.wait(2.1)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    started = time.monotonic()
+    with patch("urllib.request.getproxies", return_value={}), patch("socket.getaddrinfo", side_effect=slow_resolver):
+        result = generate(config, ENV, INPUT, QUESTION)
+        elapsed = time.monotonic() - started
+        resolved.set()
+
+    assert result == Failed("timeout")
+    assert elapsed < 1.5
+
+
 class LeakyError(Exception):
     pass
 

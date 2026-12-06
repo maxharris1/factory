@@ -616,6 +616,25 @@ def test_an_address_whose_socket_cannot_be_made_falls_through_to_the_next(
     assert result.status == 200
 
 
+def test_a_slow_name_resolution_times_out_at_the_deadline() -> None:
+    resolved = threading.Event()
+
+    def slow_resolver(host, requested_port, *args, **kwargs):
+        resolved.wait(5)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", requested_port))]
+
+    started = time.monotonic()
+    with patch("urllib.request.getproxies", return_value={}), patch(
+        "socket.getaddrinfo", side_effect=slow_resolver
+    ):
+        with pytest.raises(TimeoutError):
+            post_json("http://slow-dns.invalid/graphql", {}, b"{}", DEADLINE)
+        elapsed = time.monotonic() - started
+        resolved.set()
+
+    assert elapsed < DEADLINE + 0.5
+
+
 def test_a_linear_hang_trip_records_its_timeouts_and_one_trip_row_and_defers_the_rest(
     tmp_path: Path,
 ) -> None:

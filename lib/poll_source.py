@@ -806,11 +806,36 @@ def post_json(
     body: bytes,
     timeout: float,
 ) -> HTTPResult:
-    """POST with timeout as the whole request's deadline, not per socket read."""
+    """POST with timeout as the whole request's deadline, not per socket read.
+    The caller waits only until the deadline because name resolution blocks
+    before any socket exists for the cutoff to shut."""
     cutoff = _Cutoff(timeout)
-    timer = threading.Timer(timeout, cutoff.fire)
-    timer.daemon = True
-    timer.start()
+    outcome: queue.SimpleQueue[tuple[HTTPResult | None, BaseException | None]] = queue.SimpleQueue()
+
+    def attempt() -> None:
+        try:
+            outcome.put((_post_json(url, headers, body, timeout, cutoff), None))
+        except BaseException as exc:
+            outcome.put((None, exc))
+
+    threading.Thread(target=attempt, daemon=True).start()
+    try:
+        result, error = outcome.get(timeout=timeout)
+    except queue.Empty:
+        cutoff.fire()
+        raise TimeoutError from None
+    if error is not None:
+        raise error
+    return cast(HTTPResult, result)
+
+
+def _post_json(
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    timeout: float,
+    cutoff: _Cutoff,
+) -> HTTPResult:
     opener = build_opener(_NoRedirect, _CutoffHTTP(cutoff), _CutoffHTTPS(cutoff))
     try:
         request = Request(url, data=body, method="POST", headers=dict(headers))
@@ -836,10 +861,6 @@ def post_json(
         raise PollSourceError(
             f"Linear request failed: {type(exc).__name__}"
         ) from None
-    finally:
-        timer.cancel()
-    if cutoff.fired:
-        raise TimeoutError
     return result
 
 
