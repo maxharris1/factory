@@ -288,7 +288,7 @@ def test_a_queued_signal_and_the_last_code(
 
         monkeypatch.setattr(subprocess.Popen, "_handle_exitstatus", exit_status)
     if case.direct:
-        direct = job_run._GATE.replace('if sys.platform == "darwin":', "if False:")
+        direct = job_run._GATE.replace('anchor = sys.platform == "darwin"', "anchor = False")
         assert direct != job_run._GATE
         monkeypatch.setattr(job_run, "_GATE", direct)
 
@@ -644,8 +644,10 @@ def test_a_cancel_seen_while_the_heartbeat_stops_returns_sigterm(
 
 
 ANCHORED_GATE = job_run._GATE.replace(
-    'if sys.platform == "darwin":\n        disclaimed_exec(',
-    'if True:\n        os.execv(sys.executable, ',
+    'anchor = sys.platform == "darwin"', "anchor = True",
+).replace(
+    "if anchor:\n        disclaimed_exec(",
+    "if anchor:\n        os.execv(sys.executable, ",
 )
 EXITS_7 = (
     "import os, sys\n"
@@ -1302,6 +1304,61 @@ def test_a_sigint_to_the_runner_while_the_command_starts_keeps_its_code(
     assert code == 7, "the command's own status stands"
     assert calls == [], "after was not called after a SIGINT the live command got"
     assert not marker.exists()
+
+
+def test_a_sigint_to_the_runner_while_the_anchored_command_runs_keeps_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "marker"
+    calls: list[bool] = []
+
+    def gone(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def open_gate(_anchor: int, go) -> None:
+        go()
+        end = time.monotonic() + 10
+        while not (tmp_path / "ready").exists():
+            assert time.monotonic() < end, "the command started"
+            time.sleep(0.01)
+        command = int((tmp_path / "ready").read_text())
+        assert not gone(command), "the command was alive for the signal"
+        os.kill(os.getpid(), signal.SIGINT)
+        (tmp_path / "go").touch()
+        while not gone(command):
+            assert time.monotonic() < end, "the command exited"
+            time.sleep(0.01)
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", EXITS_9, str(marker)]
+
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    monkeypatch.setattr(job_run, "_GATE", ANCHORED_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+
+    code = job_run.run(
+        [sys.executable, "-c", WAITS_7, str(tmp_path)],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=lambda _pid: None,
+        open_gate=open_gate,
+        steer=Steer(),
+    )
+
+    assert code == 7, "the command's own status stands"
+    assert calls == [], "after was not called after a SIGINT the live command got"
+    assert not marker.exists(), "nothing was relaunched"
 
 
 def held_anchor_gate(anchor: str, out: Path) -> str:

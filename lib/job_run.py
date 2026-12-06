@@ -123,10 +123,11 @@ class Steer(Protocol):
 # command never runs. Before the exec it puts back the signal dispositions
 # Python changed at its own start-up, as Popen does for a direct command.
 # argv[2] is a close-on-exec report pipe. The gate writes "g" on it first,
-# so EOF before that byte means the gate never ran (#1140 r1 f-1: a
-# systemd-run that failed). After it, EOF with no byte means the exec
-# happened (#99 A2), a byte "x" means the command could not be exec'd,
-# and a byte "n" means the gate read no "go" and exited 125.
+# or "a" when it will exec the anchor below, so EOF before that byte means
+# the gate never ran (#1140 r1 f-1: a systemd-run that failed). After it,
+# EOF with no byte means the exec happened (#99 A2), a byte "x" means the
+# command could not be exec'd, and a byte "n" means the gate read no "go"
+# and exited 125.
 # On macOS (#846) the gate instead execs _ANCHOR disclaimed (#329), same
 # pid: the anchor is its own responsible process and starts the command as
 # its child, so the command and every descendant name the anchor, an
@@ -137,8 +138,9 @@ import os, signal, sys
 if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 fd, report = int(sys.argv[1]), int(sys.argv[2])
+anchor = sys.platform == "darwin"
 try:
-    os.write(report, b"g")
+    os.write(report, b"a" if anchor else b"g")
 except OSError:
     pass
 go = os.read(fd, 3) == b"go\\n"
@@ -177,7 +179,7 @@ def disclaimed_exec(argv):
     raise OSError(err, f"posix_spawnp: {os.strerror(err)}")
 
 try:
-    if sys.platform == "darwin":
+    if anchor:
         disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[3:]])
     os.set_inheritable(report, False)
     os.execvp(sys.argv[3], sys.argv[3:])
@@ -518,7 +520,7 @@ def run(
     waited = False
     exited: _Exit | None = None
     anchored: bool | None = None
-    spawning: list[tuple[int, bool, bool]] = []
+    spawning: list[tuple[int, bool]] = []
     asked: list[int] = []
     sent: list[int] = []
     late: list[int] = []
@@ -530,26 +532,18 @@ def run(
         except ProcessLookupError:
             pass
 
-    def deliver(signum: int) -> None:
+    def live() -> bool:
         assert child is not None
-        live = bool(anchored) or _running(child.pid)
-        killed = live and (bool(anchored) or signum != signal.SIGINT)
-        if killed:
-            kill(signum)
-        if anchored is None:
-            spawning.append((signum, live, killed))
-        else:
-            settle(signum, live, killed)
+        return anchored is False and _running(child.pid)
 
-    def settle(signum: int, live: bool, killed: bool) -> None:
+    def settle(signum: int, running: bool) -> None:
         if anchored:
-            if not killed:
-                kill(signum)
+            kill(signum)
             asked.append(signum)
             return
-        if live and not killed and signum != signal.SIGINT:
+        if running and signum != signal.SIGINT:
             kill(signum)
-        (sent if live else late).append(signum)
+        (sent if running else late).append(signum)
 
     def bar() -> None:
         if gate is not None:
@@ -581,14 +575,14 @@ def run(
             if steer is not None and child is None:
                 late.append(signum)
             elif steer is not None:
-                spawning.append((signum, _running(child.pid), False))
+                spawning.append((signum, live()))
         elif steer is None:
             if signum != signal.SIGINT and child.poll() is None:
                 child.send_signal(signum)
         elif waited:
             late.append(signum)
         else:
-            deliver(signum)
+            settle(signum, live())
 
     def shut() -> None:
         nonlocal status
@@ -685,19 +679,21 @@ def run(
                 child.wait()
 
             try:
-                unstarted = _await_gate(
+                opened = _await_gate(
                     child, report_read, budget, pending, cancelled,
                     lambda: last is not None and stopped(),
                 )
             except BaseException:
                 unstart()
                 raise
-            if unstarted is not None:
+            if isinstance(opened, bool):
+                anchored = opened
+            else:
                 unstart()
-                log(f"not starting {argv[0]}: {unstarted}")
+                log(f"not starting {argv[0]}: {opened}")
                 if pending:
                     return 128 + pending[0]
-                if unstarted == "the job was cancelled":
+                if opened == "the job was cancelled":
                     return 128 + signal.SIGTERM
                 if last is not None and stopped():
                     return last
@@ -769,7 +765,6 @@ def run(
             if said != b"s":
                 shut()
             launched = said != b"x"
-            anchored = said == b"s"
         else:
             launched = True
             anchored = False
@@ -957,9 +952,10 @@ def _await_gate(
     pending: list[int],
     cancelled: threading.Event,
     stopped: Callable[[], bool],
-) -> str | None:
-    """None once the gate says "g", else why it never ran: systemd-run can exit
-    long after spawn without exec'ing the gate (#1140 r1 f-1)."""
+) -> bool | str:
+    """Whether the gate will exec the anchor once it says "g" or "a", else why it
+    never ran: systemd-run can exit long after spawn without exec'ing the gate
+    (#1140 r1 f-1)."""
     while not pending and not cancelled.is_set():
         left = None if budget is None else budget.remaining()
         if stopped():
@@ -970,8 +966,9 @@ def _await_gate(
             budget.signum = signal.SIGKILL
             return f"the gate did not start within the {budget.describe()}"
         if _readable(report, 0.1 if left is None else min(0.1, left)):
-            if os.read(report, 1) == b"g":
-                return None
+            said = os.read(report, 1)
+            if said in (b"g", b"a"):
+                return said == b"a"
             return f"the gate never started: its launcher exited {child.wait()}"
     if pending:
         return f"got signal {pending[0]}"
