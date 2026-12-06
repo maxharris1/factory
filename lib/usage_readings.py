@@ -106,8 +106,7 @@ CURSOR_UNOFFICIAL = "cursor dashboard (unofficial)"
 CURSOR_VIA = {"cli": LIVE, "unofficial": CURSOR_UNOFFICIAL}
 SOURCE_NAMES = frozenset({*SOURCES.values(), LIVE, CURSOR_UNOFFICIAL})
 # A harness no probe reads, mapped to the reason its accounts are `not
-# tracked`. Empty since Cursor gained a live probe; rows stored under the
-# `not tracked` outcome before then still render with it.
+# tracked`.
 NOT_TRACKED: Mapping[str, str] = MappingProxyType({})
 RECORDABLE: frozenset[str] = frozenset({"cursor"})
 CODEX_WINDOW_MINUTES = {300: "five_hour", 10080: "seven_day"}

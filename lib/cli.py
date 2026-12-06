@@ -745,8 +745,10 @@ usage refresh [--db PATH] [--machines PATH] [--json]
   then "read now", the reading's age and source, or why it was not read,
   and a count line per outcome; --json prints the pairs as a JSON list.
   Cursor is read live on its device; when that read gives no number the
-  account keeps its orch usage record readings. It reads no credential
-  file and signs nothing in. Run orch usage migrate first.
+  account keeps its orch usage record readings. The orch process reads no
+  credential file and signs nothing in; the Cursor reader reads the
+  account's own login on its device and the token never leaves it. Run
+  orch usage migrate first.
   --db defaults to $ORCH_DB, --machines to the checkout's machines.yml.
   Exits 0 after a pass whatever the statuses, 2 on a refused argument or
   a missing machines file, 1 when the database cannot be written.
