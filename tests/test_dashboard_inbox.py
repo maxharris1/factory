@@ -407,6 +407,8 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      steps.push({value: document.activeElement ? document.activeElement.value : null});\n"
     "    } else if (kind === 'fetches') {\n"
     "      steps.push({fetches});\n"
+    "    } else if (kind === 'polls') {\n"
+    "      steps.push({polls: pollTimers.size, pollSchedules});\n"
     "    } else if (kind === 'timers') {\n"
     "      for (const [id, timer] of [...timers.entries()]) {\n"
     "        if (!timers.has(id)) continue;\n"
@@ -442,16 +444,27 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      ensureUsable(node, 'control', JSON.stringify(arg));\n"
     "      fire(node, 'click');",
 ).replace(
+    "      polls.splice(0).forEach(fn => fn());\n",
+    "      const due = [...pollTimers.values()];\n"
+    "      pollTimers.clear();\n"
+    "      due.forEach(fn => fn());\n",
+).replace(
     "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
     "const timers = new Map();\n"
+    "const pollTimers = new Map();\n"
     "let timerId = 0;\n"
+    "let pollSchedules = 0;\n"
     "global.setTimeout = (fn, ms) => {\n"
     "  timerId += 1;\n"
-    "  if (ms === 1500) polls.push(fn); else timers.set(timerId, {fn, ms, at: nowMs + (Number(ms) || 0)});\n"
+    "  if (ms === 1500) { pollSchedules += 1; pollTimers.set(timerId, fn); }\n"
+    "  else timers.set(timerId, {fn, ms, at: nowMs + (Number(ms) || 0)});\n"
     "  return timerId;\n"
     "};\n"
-    "global.clearTimeout = (id) => { timers.delete(id); };",
-).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches,").replace(
+    "global.clearTimeout = (id) => { timers.delete(id); pollTimers.delete(id); };",
+).replace(
+    "process.stdout.write(JSON.stringify({fetches,",
+    "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches, polls: pollTimers.size, pollSchedules, timers: timers.size, intervals: intervals.length,",
+).replace(
     "getElementById: (id) => ids[id] || null,",
     "getElementById: (id) => ids[id] && ids[id].isConnected ? ids[id] : null,",
 )
@@ -1341,13 +1354,19 @@ def test_the_harness_rejects_disabled_and_hidden_controls_on_ordinary_actions(tm
 def test_the_harness_timers_drains_delayed_polls_without_firing_regular_polls(tmp_path: Path, seeded: dict) -> None:
     script = (
         "setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1500);\n"
+        "const cancelled = setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1500);\n"
+        "clearTimeout(cancelled);\n"
+        "setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1500);\n"
         "setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1000);\n"
     )
     out = run_harness(tmp_path, INBOX_HARNESS, script, seeded, "inbox", ["in-list"], [
-        ["fetches", None], ["timers", None], ["fetches", None], ["timers", None], ["fetches", None],
-        ["poll", _bumped(seeded)], ["fetches", None],
+        ["fetches", None], ["polls", None], ["timers", None], ["fetches", None], ["polls", None], ["timers", None],
+        ["fetches", None], ["poll", _bumped(seeded)], ["fetches", None], ["polls", None],
     ])
-    assert [step["fetches"] for step in out["steps"] if "fetches" in step] == [0, 1, 1, 2]
+    assert [step["fetches"] for step in out["steps"] if "fetches" in step] == [0, 1, 1, 3]
+    assert [(step["polls"], step["pollSchedules"]) for step in out["steps"] if "polls" in step] == [
+        (2, 3), (2, 3), (0, 3)]
+    assert (out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (0, 3, 0, 0)
 
 
 REFUSALS = [
@@ -1380,8 +1399,10 @@ def test_each_refusal_reads_in_words(tmp_path: Path, seeded: dict, status: int |
     api = (SESSION | _ask(_stop(("Requeue", "Requeued.")))
            | ({ACT_URL: {"status": status, "body": body}} if status else {}))
     out = _card(tmp_path, snapshot, api, [
-        ["status", _bumped(snapshot)], *CLOSE_HELD, ["button", "Send now"], ["settle", None], ["timers", None]])
-    assert out["fetches"] == 1
+        ["status", _bumped(snapshot)], ["polls", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None],
+        ["timers", None], ["polls", None]])
+    assert [(step["polls"], step["pollSchedules"]) for step in out["steps"] if "polls" in step] == [(1, 1), (1, 1)]
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     assert out["api"].count(ASK_URL) == 1
     card = _toast(out)
     assert sentence in card
@@ -1400,7 +1421,7 @@ def test_a_moved_head_reads_in_words_and_sends_the_new_head(tmp_path: Path, seed
                      ACT_URL: {"status": 409, "body": {"error": "head-changed", "head": moved}}}
     out = _now(tmp_path, snapshot, api, "ok", [["timers", None], ["press", ["data-act", "ok"]], ["settle", None],
                                                ["button", "Send now"], ["settle", None], ["timers", None]])
-    assert out["fetches"] == 1
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     card = _toast(out)
     assert "The PR head moved to bbbbbbb. Check it, then send again to act on the new head." in card
     assert "head-changed" not in card
@@ -1502,7 +1523,7 @@ def test_changed_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     assert _unacted(out["html"]["in-list"]) == _list(render_pages(moved)["inbox.html"]).replace(
         'tabindex="0">', 'tabindex="0" aria-current="true">', 1)
     assert out["api"].count(ASK_URL) == 2
-    assert out["fetches"] == 2
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (2, 2, 2, 0, 2)
 
 
 @needs_node
@@ -1520,7 +1541,7 @@ def test_already_answered_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     assert "Someone already answered this ask. The row is reloaded with what it waits on now." in card
     assert "A new question." in card and "codex-bot asks" in card
     assert out["api"].count(second) == 1
-    assert out["fetches"] == 2
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (2, 2, 2, 0, 2)
 
 
 @needs_node
@@ -1535,14 +1556,15 @@ def test_a_reload_keeps_its_words_in_the_toast_across_the_reload_poll(tmp_path: 
     moved["tickets"][0]["wait"]["detail"] = "Requeue the review."
     api = SESSION | _ask(_stop(("Requeue", "Requeued."))) | {ACT_URL: {"status": 409, "body": {"error": error}}}
     out = _card(tmp_path, snapshot, api, [
-        ["status", moved], ["fetches", None], ["press", ["data-act", "close"]], ["settle", None],
-        ["button", "Send now"], ["settle", None], ["timers", None], ["fetches", None], ["snap", ["in-toast"]],
-        ["poll", _bumped(moved)], ["settle", None], ["timers", None]])
+        ["status", moved], ["fetches", None], ["polls", None], ["press", ["data-act", "close"]], ["settle", None],
+        ["button", "Send now"], ["settle", None], ["timers", None], ["fetches", None], ["polls", None],
+        ["snap", ["in-toast"]], ["poll", _bumped(moved)], ["settle", None], ["timers", None]])
     assert [step["fetches"] for step in out["steps"] if "fetches" in step] == [1, 2]
+    assert [(step["polls"], step["pollSchedules"]) for step in out["steps"] if "polls" in step] == [(1, 1), (2, 2)]
     (reloaded,) = [step for step in out["steps"] if "snap" in step]
     assert sentence in reloaded["snap"]["in-toast"] and reloaded["hidden"]["in-toast"] is False
     assert sentence in _toast(out) and "Nothing was posted." not in out["text"]["in-toast"]
-    assert out["fetches"] == 3
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (3, 1, 3, 0, 2)
     assert out["api"].count(ASK_URL) == 2
 
 
@@ -1551,7 +1573,7 @@ def test_other_refusals_do_not_reload(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
     api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 409, "body": {"error": "not-applicable"}}}
     out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", _bumped(snapshot)]])
-    assert out["fetches"] == 1
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     assert out["api"].count(ASK_URL) == 1
 
 
@@ -1594,11 +1616,12 @@ def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded
     api["/api/signin"] = {"status": 200, "body": {"user_code": "AB-12", "verification_uri": "https://github.com/login/device",
                                                   "interval": 5}}
     api["/api/signin/poll"] = {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}
-    out = _now(tmp_path, snapshot, api, "ok", [["timers", None], ["fetches", None], ["snap", ["in-toast"]],
+    out = _now(tmp_path, snapshot, api, "ok", [["timers", None], ["polls", None], ["fetches", None], ["snap", ["in-toast"]],
                                                ["button", "Sign in with GitHub"], ["snap", ["in-toast"]],
                                                ["timers", None], ["settle", None]])
     assert {"fetches": 1} in out["steps"]
-    assert out["fetches"] == 1
+    assert {"polls": 1, "pollSchedules": 1} in out["steps"]
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     ended, flow = _snaps(out)
     assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in ended["in-toast"]
     assert SIGN_IN_BUTTON in ended["in-toast"]
@@ -2088,25 +2111,39 @@ def test_bulk_confirm_counts_every_ticket_unsent_once_the_page_signed_out(tmp_pa
 def test_bulk_ended_after_a_changed_ticket_still_polls_once(tmp_path: Path, repeats: dict) -> None:
     answers = [{"status": 409, "body": {"error": "changed"}}, {"status": 401, "body": {"error": "no-session"}}]
     out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
-                [OPEN_BULK, ["settle", None], ["fetches", None], ["button", "Send to all 3"], ["settle", None],
-                 ["timers", None], ["fetches", None]])
+                [OPEN_BULK, ["settle", None], ["fetches", None], ["polls", None], ["button", "Send to all 3"],
+                 ["settle", None], ["timers", None], ["fetches", None], ["polls", None]])
     before, after = [step["fetches"] for step in out["steps"] if "fetches" in step]
+    before_polls, after_polls = [step for step in out["steps"] if "polls" in step]
     assert after - before == 1
+    assert after_polls["polls"] - before_polls["polls"] == 1
+    assert after_polls["pollSchedules"] - before_polls["pollSchedules"] == 1
+    assert out["timers"] == 0
+    assert out["intervals"] == 2
     assert len(out["posts"]) == 2
     assert _results(out["html"]["in-card"]) == ["changed", ENDED_RESULT, "not sent"]
 
 
 @needs_node
-@pytest.mark.parametrize(("errors", "polls"), [(("changed", "already-answered", None), 1), ((None, None, None), 0)])
+@pytest.mark.parametrize(("errors", "polls"), [
+    (("changed", "already-answered", None), 1),
+    ((None, None, None), 0),
+    (("not-applicable", "not-approver", None), 0),
+])
 def test_bulk_polls_once_on_changed_or_already_answered(tmp_path: Path, repeats: dict,
                                                         errors: tuple[str | None, ...], polls: int) -> None:
     answers = [{"status": 409, "body": {"error": error}} if error else {"status": 201, "body": {"url": COMMENT_URL}}
                for error in errors]
     out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
-                [OPEN_BULK, ["settle", None], ["fetches", None], ["button", "Send to all 3"], ["settle", None],
-                 ["timers", None], ["fetches", None]])
+                [OPEN_BULK, ["settle", None], ["fetches", None], ["polls", None], ["button", "Send to all 3"],
+                 ["settle", None], ["timers", None], ["fetches", None], ["polls", None]])
     before, after = [step["fetches"] for step in out["steps"] if "fetches" in step]
+    before_polls, after_polls = [step for step in out["steps"] if "polls" in step]
     assert after - before == polls
+    assert after_polls["polls"] - before_polls["polls"] == polls
+    assert after_polls["pollSchedules"] - before_polls["pollSchedules"] == polls
+    assert out["timers"] == 0
+    assert out["intervals"] == 2
     assert len(out["posts"]) == 3
 
 
