@@ -1264,6 +1264,7 @@ def _qa_lanes_table(name: str) -> str:
             finished_at REAL,
             launch_called_at REAL,
             pack_keys TEXT,
+            activity_polls INTEGER,
             UNIQUE (run_id, slice, attempt)
         )
         """
@@ -1287,7 +1288,7 @@ def ensure_qa_lanes(connection: sqlite3.Connection) -> None:
             connection.execute("DROP TABLE qa_lanes")
             connection.execute("ALTER TABLE qa_lanes_next RENAME TO qa_lanes")
         connection.commit()
-    _add_missing_columns(connection, "qa_lanes", {"pack_keys": "TEXT"})
+    _add_missing_columns(connection, "qa_lanes", {"pack_keys": "TEXT", "activity_polls": "INTEGER"})
     connection.execute(
         """
         CREATE INDEX IF NOT EXISTS qa_lanes_open ON qa_lanes (runner)

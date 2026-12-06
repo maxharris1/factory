@@ -824,7 +824,7 @@ class EventLog:
 
     def __init__(
         self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False,
-        shared_root: str | None = None,
+        shared_root: str | None = None, whole_lines: bool = False,
     ):
         self.path = path
         self.records = records
@@ -845,6 +845,8 @@ class EventLog:
                 self.rotated.unlink(missing_ok=True)
             self._fd = self._open()
             self._size = os.fstat(self._fd).st_size
+            if whole_lines and self._size:
+                self._drop_torn_tail()
             self.available = True
         except OSError as exc:
             self._fail(exc)
@@ -867,6 +869,17 @@ class EventLog:
             raise
         return fd
 
+    def _drop_torn_tail(self) -> None:
+        fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            data = os.pread(fd, self._size, 0)
+        finally:
+            os.close(fd)
+        whole = data.rfind(b"\n") + 1
+        if whole < self._size:
+            os.ftruncate(self._fd, whole)
+            self._size = whole
+
     def write(self, data: bytes) -> bool:
         if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
             return False
@@ -886,7 +899,7 @@ class EventLog:
             self._size += len(data)
             return True
         except OSError as exc:
-            if self.records and self._fd >= 0:
+            if self._fd >= 0:
                 try:
                     os.ftruncate(self._fd, self._size)
                 except OSError:
@@ -905,7 +918,7 @@ class EventLog:
     def _fail(self, exc: OSError) -> None:
         self.available = False
         self.close()
-        name = "replay" if self.records else "raw event"
+        name = "replay" if self.records or self.shared_root is not None else "raw event"
         self.log(f"telemetry: {name} log off ({type(exc).__name__}: {exc.strerror or exc})")
 
 

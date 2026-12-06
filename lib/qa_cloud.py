@@ -10,7 +10,9 @@ worker carries on where the last one stopped. docs/SPEC.md section 4.2.2.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -19,9 +21,10 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from queue import Empty, SimpleQueue
 from typing import Literal, get_args
 
-from lib import device_pool, job_detail, lane_limit, live_settings
+from lib import device_pool, job_detail, lane_limit, live_settings, telemetry
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
@@ -38,7 +41,7 @@ from lib.qa_evidence import (
     run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_runners import (
-    AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pools,
+    AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
@@ -49,6 +52,7 @@ Result = Literal["PASS", "FAIL", "BLOCKED"]
 Cause = Literal["product", "drift"]
 
 OPEN = ("launching", "running")
+REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
@@ -521,6 +525,13 @@ def serving_accounts_for(runners: Mapping[str, Runner]) -> dict[str, dict[str, f
 
 
 @dataclass
+class LaneStream:
+    replay: telemetry.Replay
+    written: set[str]
+    recorded: bool = False
+
+
+@dataclass
 class QaWorker:
     queue: SQLiteJobQueue
     runners: Mapping[str, Runner]
@@ -544,6 +555,11 @@ class QaWorker:
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
+    _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
+    _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
+    _replay_notes: dict[str, str] = field(default_factory=dict)
+    _telemetry_ready: bool = False
 
     def __post_init__(self) -> None:
         with self.queue.connect() as connection:
@@ -757,6 +773,7 @@ class QaWorker:
         self._grant(job, plan, waiting)
         for row in self._lanes(detail.run_id):
             if row.state == "running":
+                self._owe_activity(row)
                 self._watch(plan, row)
         rows = self._lanes(detail.run_id)
         if any(row.state in OPEN for row in rows):
@@ -830,10 +847,14 @@ class QaWorker:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
-                UPDATE qa_lanes SET agent_id = ?, agent_url = ?, state = 'running', started_at = ?, pack_keys = ?
+                UPDATE qa_lanes SET agent_id = ?, agent_url = ?, state = 'running', started_at = ?, pack_keys = ?,
+                    activity_polls = ?
                 WHERE lane_id = ? AND state = 'launching'
                 """,
-                (launched.agent_id, launched.url, self.queue.now(), _keys(links), row.lane_id),
+                (
+                    launched.agent_id, launched.url, self.queue.now(), _keys(links),
+                    0 if self._streams_activity(runner) else None, row.lane_id,
+                ),
             )
             connection.commit()
         return "launched"
@@ -910,6 +931,159 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
+    def _streams_activity(self, runner: str) -> bool:
+        return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and hasattr(self.runners.get(runner), "activity")
+
+    def _owe_activity(self, row: LaneRow) -> None:
+        if self._streams_activity(row.runner):
+            self._owed_polls.put(row.lane_id)
+
+    def _record_owed(self, connection: sqlite3.Connection) -> None:
+        owed: Counter[str] = Counter()
+        while True:
+            try:
+                owed[self._owed_polls.get_nowait()] += 1
+            except Empty:
+                break
+        try:
+            connection.executemany(
+                """
+                UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
+                WHERE lane_id = ? AND COALESCE(activity_polls, 0) >= 0
+                """,
+                [(count, lane) for lane, count in owed.items()],
+            )
+            connection.commit()
+        except Exception:
+            for lane in owed.elements():
+                self._owed_polls.put(lane)
+            raise
+
+    def stream_activity(self) -> None:
+        if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
+            return
+        open_lanes = ", ".join(f"'{state}'" for state in OPEN)
+        try:
+            if not self._telemetry_ready:
+                with self.queue.connect() as connection:
+                    telemetry.ensure_table(connection)
+                self._telemetry_ready = True
+            with self.queue.connect() as connection:
+                self._record_owed(connection)
+                owed = connection.execute(
+                    f"""
+                    SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+                    WHERE l.activity_polls > 0 OR (l.activity_polls = 0 AND l.state NOT IN ({open_lanes}))
+                    ORDER BY l.started_at, l.lane_id
+                    """
+                ).fetchall()
+        except Exception as exc:
+            self.log(f"qa activity streams: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return
+        for item in owed:
+            self._drain(LaneRow.of(item), item["repo"], item["activity_polls"])
+
+    def _drain(self, row: LaneRow, repo: str, owed: int) -> None:
+        closed = row.state not in OPEN
+        activity: Callable[[str], list[ActivityEntry]] | None = getattr(
+            self.runners.get(row.runner), "activity", None
+        )
+        target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
+        times = max(owed, 1) if closed else owed
+        try:
+            if target.refused is not None:
+                self._note(row, f"replay log off ({target.refused})")
+                polled, whole = times, True
+            elif activity is None:
+                polled, whole = times, True
+            else:
+                polled, whole = self._poll(row, repo, target, activity, times)
+            finish = closed and polled > 0 and whole
+            if finish:
+                self._end_stream(row)
+            with self.queue.connect() as connection:
+                if finish:
+                    connection.execute(
+                        f"""
+                        UPDATE {telemetry.TABLE} SET
+                            finished_at = COALESCE((SELECT finished_at FROM qa_lanes WHERE lane_id = ?), ?),
+                            updated_at = ?
+                        WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL
+                        """,
+                        (row.lane_id, self.queue.now(), self.queue.now(), row.lane_id, row.job_id),
+                    )
+                    connection.execute(
+                        "UPDATE qa_lanes SET activity_polls = ? WHERE lane_id = ?", (REPLAY_FINISHED, row.lane_id)
+                    )
+                elif polled:
+                    connection.execute(
+                        "UPDATE qa_lanes SET activity_polls = MAX(activity_polls - ?, 0) WHERE lane_id = ?",
+                        (polled, row.lane_id),
+                    )
+        except Exception as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
+                f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+            )
+
+    def _poll(
+        self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
+        activity: Callable[[str], list[ActivityEntry]], times: int,
+    ) -> tuple[int, bool]:
+        stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
+        if stream is None:
+            return 0, False
+        self._streams[row.lane_id] = stream
+        replay = stream.replay
+        if not stream.recorded:
+            with self.queue.connect() as connection:
+                _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
+            stream.recorded = True
+        for polled in range(1, times + 1):
+            try:
+                entries = activity(row.agent_id)
+            except Exception as exc:
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
+                    f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                )
+                continue
+            for entry in entries:
+                key = _entry_key(row.lane_id, entry.id)
+                if key in stream.written:
+                    continue
+                replay.emit(self.queue.now(), entry.kind, text=replay.preview(entry.text), id=key)
+                if not replay.log.available:
+                    del self._streams[row.lane_id]
+                    return polled, False
+                stream.written.add(key)
+        with self.queue.connect() as connection:
+            _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
+        return times, True
+
+    def _note(self, row: LaneRow, line: str) -> None:
+        if self._replay_notes.get(row.lane_id) != line:
+            self._replay_notes[row.lane_id] = line
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: {line}")
+
+    def _open_stream(self, row: LaneRow, target: telemetry.ReplayTarget) -> LaneStream | None:
+        path = target.directory / telemetry.REPLAY_LOG_NAME
+        log = telemetry.EventLog(
+            path, log=lambda line: self._note(row, line), shared_root=target.shared_root, whole_lines=True
+        )
+        if not log.available:
+            return None
+        self._replay_notes.pop(row.lane_id, None)
+        replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
+        replay.seq, written = _written(path)
+        return LaneStream(replay, written)
+
+    def _end_stream(self, row: LaneRow) -> None:
+        self._replay_notes.pop(row.lane_id, None)
+        stream = self._streams.pop(row.lane_id, None)
+        if stream is not None:
+            stream.replay.log.close()
+
     def _mark_final_intake(self, row: LaneRow, trigger: str) -> None:
         with self.queue.connect() as connection:
             connection.execute(
@@ -961,7 +1135,9 @@ class QaWorker:
             return
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            _set_state(connection, row.lane_id, "dropped", reason, self.queue.now())
+            _set_state(
+                connection, row.lane_id, "dropped", reason, self.queue.now(), streams=self._streams_activity(row.runner)
+            )
             _relaunch(connection, row, self.queue.now())
             connection.commit()
 
@@ -1248,7 +1424,10 @@ class QaWorker:
 
     def _close(self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None) -> None:
         with self.queue.connect() as connection:
-            _set_state(connection, row.lane_id, state, reason, self.queue.now(), result=result)
+            _set_state(
+                connection, row.lane_id, state, reason, self.queue.now(), result=result,
+                streams=self._streams_activity(row.runner),
+            )
 
     def _lanes(self, run_id: str) -> list[LaneRow]:
         with self.queue.connect() as connection:
@@ -1298,6 +1477,53 @@ class QaWorker:
         if taken:
             self.log(f"qa job {job.id}: qa-detail-old")
             self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=None)
+
+
+def _entry_key(lane_id: str, entry_id: str) -> str:
+    return hashlib.sha256(f"{lane_id}\0{entry_id}".encode("utf-8", errors="replace")).hexdigest()[:32]
+
+
+def _written(path: Path) -> tuple[int, set[str]]:
+    seq, written = 0, set()
+    for generation in (path.with_name(path.name + ".1"), path):
+        try:
+            fd = os.open(generation, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if type(record.get("seq")) is int:
+                    seq = max(seq, record["seq"])
+                if isinstance(record.get("id"), str):
+                    written.add(record["id"])
+    return seq, written
+
+
+def _upsert_lane_telemetry(
+    connection: sqlite3.Connection, row: LaneRow, repo: str, replay: telemetry.Replay, now: float
+) -> None:
+    connection.execute(
+        f"""
+        INSERT INTO {telemetry.TABLE} (
+            job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, events, turns, tool_calls,
+            files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, steps, replay_dir, parent_job_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '{{}}', 0, 0, 0, 0, 0, 0, '[]', ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+            updated_at = excluded.updated_at, elapsed_seconds = excluded.elapsed_seconds,
+            events = excluded.events, replay_dir = excluded.replay_dir
+        WHERE {telemetry.TABLE}.parent_job_id = excluded.parent_job_id
+        """,
+        (
+            row.lane_id, QA_RECIPIENT, row.runner, repo, row.started_at, now,
+            max(0.0, now - row.started_at), replay.seq, str(replay.log.path.parent.absolute()), row.job_id,
+        ),
+    )
 
 
 def _scenario(item: Mapping) -> Scenario:
@@ -1402,11 +1628,14 @@ def _set_state(
     now: float,
     *,
     result: dict | None = None,
+    streams: bool = False,
 ) -> None:
     connection.execute(
         """
-        UPDATE qa_lanes SET state = ?, reason = ?, result = ?, finished_at = ?
+        UPDATE qa_lanes SET state = ?, reason = ?, result = ?, finished_at = ?,
+            activity_polls = CASE WHEN ? AND state = 'running' THEN COALESCE(activity_polls, 0)
+                ELSE activity_polls END
         WHERE lane_id = ? AND state IN ('launching', 'running')
         """,
-        (state, reason, None if result is None else json.dumps(result, sort_keys=True), now, lane_id),
+        (state, reason, None if result is None else json.dumps(result, sort_keys=True), now, streams, lane_id),
     )

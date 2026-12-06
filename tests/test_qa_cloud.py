@@ -6,9 +6,11 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tarfile
+import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +20,7 @@ import pytest
 
 from lib import cli
 from lib import lane_limit
+from lib import telemetry
 from lib.commands import qa as qa_command
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.handoff import parse_comment
@@ -29,7 +32,7 @@ from lib.qa_cloud import (
     _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
-from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_runners.fake import FakeRunner
@@ -2920,3 +2923,622 @@ def test_qa_retry_preserves_persisted_base_commit(tmp_path: Path) -> None:
     run.dispatcher.qa.retry(run.thread.snapshot(), approve, HEAD_A)
 
     assert [job["base_commit"] for job in run.qa_jobs()] == [BASE, BASE]
+
+
+STREAM_SECRET = "walrus-harbor-7731"
+
+
+@pytest.fixture
+def replay_root() -> Iterator[Path]:
+    base = Path(tempfile.mkdtemp(prefix="qa-replay-", dir="/tmp")).resolve()
+    base.chmod(0o755)
+    root = base / "replay"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    (root / "qa").mkdir()
+    (root / "qa").chmod(0o750)
+    yield root
+    shutil.rmtree(base)
+
+
+class Activity:
+    def __init__(self) -> None:
+        self.entries: list[ActivityEntry] = []
+        self.calls = 0
+        self.error: Exception | None = None
+
+    def say(self, *texts: str) -> None:
+        for text in texts:
+            self.entries.append(ActivityEntry(f"msg-{len(self.entries) + 1}", "assistant", text))
+
+    def __call__(self, agent_id: str) -> list[ActivityEntry]:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return list(self.entries)
+
+
+def streaming_lab(tmp_path: Path, root: object | None, activity: Activity) -> Lab:
+    lab = Lab(tmp_path, lanes=1)
+    lab.fakes["claude-cloud"].activity = activity
+    environ = {"HOME": str(tmp_path / "home"), "CURSOR_API_KEY": STREAM_SECRET}
+    if root is not None:
+        environ[telemetry.REPLAY_ROOT_ENV] = str(root)
+    make = lab.new_worker
+
+    def new_worker() -> QaWorker:
+        worker = make()
+        worker.environ = environ
+        return worker
+
+    def tick(count: int = 1) -> None:
+        for _ in range(count):
+            lab.worker.tick()
+            lab.worker.stream_activity()
+            lab.run.now[0] += 30
+
+    lab.new_worker = new_worker
+    lab.worker = new_worker()
+    lab.tick = tick
+    return lab
+
+
+def lane_id(lab: Lab) -> str:
+    return lab.run.rows("SELECT lane_id FROM qa_lanes")[0][0]
+
+
+def stream_records(root: Path, lab: Lab) -> list[dict]:
+    path = root / "qa" / lane_id(lab) / telemetry.REPLAY_LOG_NAME
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def lane_telemetry(lab: Lab) -> list[tuple]:
+    if not lab.run.rows("SELECT name FROM sqlite_master WHERE name = ?", telemetry.TABLE):
+        return []
+    return lab.run.rows(f"SELECT job_id, bot, replay_dir, parent_job_id, finished_at FROM {telemetry.TABLE}")
+
+
+def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page", "the title shows")
+    lab.tick()
+    activity.say("saving the screenshot")
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    activity.say("uploading the bundle")
+    lab.tick(2)
+
+    records = stream_records(replay_root, lab)
+    assert [(r["seq"], r["kind"], r["text"]) for r in records] == [
+        (1, "assistant", "opening the page"),
+        (2, "assistant", "the title shows"),
+        (3, "assistant", "saving the screenshot"),
+        (4, "assistant", "uploading the bundle"),
+    ]
+    assert activity.calls == 5
+
+
+def test_lane_activity_is_scrubbed_before_it_is_written(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say(f"logged in with {STREAM_SECRET} on the page")
+    lab.tick()
+
+    path = replay_root / "qa" / lane_id(lab) / telemetry.REPLAY_LOG_NAME
+    assert STREAM_SECRET not in path.read_text(encoding="utf-8")
+    assert stream_records(replay_root, lab)[0]["text"] == "logged in with [redacted-env] on the page"
+
+
+def test_a_streaming_worker_repr_holds_no_environment_value(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick()
+
+    assert lab.worker._streams
+    assert STREAM_SECRET not in repr(lab.worker)
+
+
+def test_no_stream_or_row_without_a_replay_root(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, None, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick(2)
+
+    assert activity.calls == 0
+    assert list((replay_root / "qa").iterdir()) == []
+    assert lane_telemetry(lab) == []
+
+
+def test_lane_row_carries_the_replay_dir_and_finishes_with_the_lane(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick()
+    lane = lane_id(lab)
+
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, None)]
+
+    lab.silent.clear()
+    lab.tick()
+
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert lab.lanes()[0][3] == "reported"
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+@pytest.mark.parametrize("refusal", ["relative", "missing bot dir"])
+def test_a_refused_replay_root_is_one_log_line_and_no_stream(
+    tmp_path: Path, replay_root: Path, refusal: str
+) -> None:
+    activity = Activity()
+    if refusal == "missing bot dir":
+        (replay_root / "qa").rmdir()
+        root: object = replay_root
+    else:
+        root = "relative/replay"
+    lab = streaming_lab(tmp_path, root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick(3)
+
+    off = [line for line in lab.logs if "replay log off" in line]
+    assert len(off) == 1, lab.logs
+    assert not (replay_root / "qa" / lane_id(lab)).exists()
+    assert lane_telemetry(lab) == []
+    assert lab.lanes()[0][3] == "running"
+
+
+def test_an_activity_error_leaves_the_lane_outcome_and_heartbeat_unchanged(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    plain = Lab(tmp_path / "plain", lanes=1)
+    plain_job = plain.enqueue(ids=1)
+    plain.silent.add((0, 1))
+    plain.tick(2)
+
+    activity = Activity()
+    activity.error = RuntimeError("conversation fetch broke")
+    broken = streaming_lab(tmp_path / "broken", replay_root, activity)
+    broken_job = broken.enqueue(ids=1)
+    broken.silent.add((0, 1))
+    broken.tick(2)
+
+    heartbeat = "SELECT state, last_activity_at FROM jobs WHERE id = ?"
+    assert broken.run.rows(heartbeat, broken_job) == plain.run.rows(heartbeat, plain_job)
+    assert [line for line in broken.logs if "activity stream" in line] == [
+        "qa lane 1 of run-784-claude-cloud: activity stream: RuntimeError: conversation fetch broke"
+    ] * 2
+
+    plain.silent.clear()
+    broken.silent.clear()
+    plain.tick(2)
+    broken.tick(2)
+
+    assert broken.lanes() == plain.lanes()
+    assert broken.only_comment() == plain.only_comment()
+
+
+def test_distinct_entry_ids_that_scrub_alike_are_both_written(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    first, second = "36d6f6b4-d169-49ab-a245-659c4e3d689e", "9a675890-c7e5-4dc8-ad07-237351597b70"
+    activity.entries = [ActivityEntry(first, "assistant", "first"), ActivityEntry(second, "assistant", "second")]
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    lab.tick()
+
+    records = stream_records(replay_root, lab)
+    assert [(r["seq"], r["text"]) for r in records] == [(1, "first"), (2, "second")]
+    raw = (replay_root / "qa" / lane_id(lab) / telemetry.REPLAY_LOG_NAME).read_text(encoding="utf-8")
+    assert first not in raw and second not in raw
+
+
+def fail_writes(monkeypatch: pytest.MonkeyPatch, *, short: int | None = None) -> Callable[[], None]:
+    real = os.write
+    state = {"on": True, "short": short}
+
+    def write(fd: int, data: bytes) -> int:
+        if not state["on"]:
+            return real(fd, data)
+        if state["short"] is not None:
+            count, state["short"] = state["short"], None
+            return real(fd, bytes(data)[:count])
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(telemetry.os, "write", write)
+    return lambda: state.update(on=False)
+
+
+def test_a_failed_write_does_not_stop_later_ticks_from_appending(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+    activity.say("second")
+    recover = fail_writes(monkeypatch)
+    lab.tick()
+    recover()
+    activity.say("third")
+    lab.tick(2)
+
+    assert [(r["seq"], r["text"]) for r in stream_records(replay_root, lab)] == [
+        (1, "first"), (2, "second"), (3, "third"),
+    ]
+    assert activity.calls == 4
+
+
+def test_a_torn_write_is_repaired_before_a_restarted_worker_appends(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+    activity.say("second")
+    recover = fail_writes(monkeypatch, short=16)
+    lab.tick()
+    recover()
+    lab.worker = lab.new_worker()
+    activity.say("third")
+    lab.tick(2)
+
+    assert [(r["seq"], r["text"]) for r in stream_records(replay_root, lab)] == [
+        (1, "first"), (2, "second"), (3, "third"),
+    ]
+
+
+def test_lane_telemetry_finishes_after_the_qa_job_is_done(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick()
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        connection.execute(
+            f"CREATE TRIGGER block BEFORE UPDATE OF finished_at ON {telemetry.TABLE} "
+            "BEGIN SELECT RAISE(FAIL, 'blocked'); END"
+        )
+    lab.silent.clear()
+    lab.tick(2)
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert lab.lanes()[0][3] == "reported"
+    assert not lab.worker._streams
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        connection.execute("DROP TRIGGER block")
+    lab.tick()
+
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+def test_a_written_replay_stays_discoverable_when_its_first_row_write_fails(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    activity.say("final evidence")
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        telemetry.ensure_table(connection)
+        connection.execute(
+            f"CREATE TRIGGER transient BEFORE INSERT ON {telemetry.TABLE} BEGIN SELECT RAISE(FAIL, 'busy'); END"
+        )
+    lab.tick()
+    assert lab.lanes()[0][3] == "reported"
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        connection.execute("DROP TRIGGER transient")
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["final evidence"]
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_failing_telemetry_table_does_not_stop_qa_startup(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
+) -> None:
+    def full(connection: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(telemetry, "ensure_table", full)
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root if replay else None, activity)
+    job = lab.enqueue(ids=1)
+    lab.tick(2)
+
+    assert lab.lanes()[0][3] == "reported"
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert all("database or disk is full" in line for line in lab.logs if "qa activity" in line)
+
+
+def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch_or_heartbeat(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    plain = Lab(tmp_path / "plain", lanes=1)
+    slow = streaming_lab(tmp_path / "slow", replay_root, Activity())
+    calls: list[float] = []
+
+    def slow_fetch(agent_id: str) -> list[ActivityEntry]:
+        calls.append(slow.run.now[0])
+        slow.run.now[0] += 10
+        raise TimeoutError("conversation fetch timed out")
+
+    slow.fakes["claude-cloud"].activity = slow_fetch
+    heartbeat = "SELECT state, last_activity_at FROM jobs WHERE id = ?"
+    jobs, seen = {}, {}
+    for name, lab in (("plain", plain), ("slow", slow)):
+        jobs[name] = lab.enqueue(ids=1)
+        lab.silent.add((0, 1))
+        lab.worker.tick()
+        started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+        lab.run.now[0] = started + 280
+        seen[name] = []
+        while lab.run.rows("SELECT state FROM jobs WHERE id = ?", jobs[name]) == [("running",)]:
+            if lab.run.now[0] >= started + 309:
+                lab.silent.clear()
+            lab.worker.tick()
+            seen[name].append((lab.run.now[0] - started, lab.lanes()[0][3], lab.run.rows(heartbeat, jobs[name])))
+            lab.run.now[0] += 15
+
+    assert seen["slow"] == seen["plain"]
+    assert [(at, state) for at, state, _ in seen["slow"]] == [(280, "running"), (295, "running"), (310, "reported")]
+    assert calls == []
+    assert slow.header()["result"] == plain.header()["result"] == "PASS"
+
+    slow.worker.stream_activity()
+    assert len(calls) == len(seen["slow"]) + 1
+    assert [line for line in slow.logs if "activity stream" in line] == [
+        "qa lane 1 of run-784-claude-cloud: activity stream: TimeoutError: conversation fetch timed out"
+    ] * len(calls)
+
+
+def test_every_running_tick_polls_even_while_an_earlier_poll_is_running(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    calls: list[float] = []
+
+    def held(agent_id: str) -> list[ActivityEntry]:
+        calls.append(lab.run.now[0])
+        if len(calls) == 1:
+            for _ in range(3):
+                lab.run.now[0] += 15
+                lab.worker.tick()
+        return activity(agent_id)
+
+    lab.fakes["claude-cloud"].activity = held
+    lab.worker.tick()
+    lab.worker.stream_activity()
+    lab.worker.stream_activity()
+
+    assert len(calls) == 4
+    assert lab.lanes()[0][3] == "running"
+
+
+@pytest.mark.parametrize("silent_first", [True, False])
+def test_a_pending_poll_survives_a_worker_restart(
+    tmp_path: Path, replay_root: Path, silent_first: bool
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    expected = ["final message"]
+    if silent_first:
+        lab.silent.add((0, 1))
+        activity.say("start")
+        lab.tick()
+        lab.silent.clear()
+        expected = ["start", "final message"]
+    activity.say("final message")
+    lab.worker.tick()
+    assert lab.lanes()[0][3] == "reported"
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == expected
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+def test_a_locked_telemetry_table_keeps_the_pending_poll(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = telemetry.ensure_table
+    locked = [True]
+
+    def ensure_table(connection: sqlite3.Connection) -> None:
+        if locked[0]:
+            raise sqlite3.OperationalError("database is locked")
+        real(connection)
+
+    monkeypatch.setattr(telemetry, "ensure_table", ensure_table)
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    activity.say("final evidence")
+    lab.tick()
+    assert lab.lanes()[0][3] == "reported"
+    locked[0] = False
+    lab.tick(2)
+
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["final evidence"]
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+    assert [line for line in lab.logs if "qa activity" in line] == [
+        "qa activity streams: OperationalError: database is locked"
+    ]
+
+
+def test_a_replay_finishes_only_after_a_poll_that_started_after_the_lane_closed(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+
+    def closes_during_poll(agent_id: str) -> list[ActivityEntry]:
+        seen = activity(agent_id)
+        lab.fakes["claude-cloud"].activity = activity
+        activity.say("final")
+        lab.silent.clear()
+        lab.worker.tick()
+        return seen
+
+    lab.fakes["claude-cloud"].activity = closes_during_poll
+    lab.worker.tick()
+    lab.worker.stream_activity()
+    assert lab.lanes()[0][3] == "reported"
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["first"]
+    assert [row[4] for row in lane_telemetry(lab)] == [None]
+
+    lab.worker.stream_activity()
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["first", "final"]
+    assert [row[4] for row in lane_telemetry(lab)] == [finished]
+
+
+def test_owing_a_poll_does_not_wait_on_the_database_before_the_lane_watch(tmp_path: Path, replay_root: Path) -> None:
+    plain = Lab(tmp_path / "plain", lanes=1)
+    activity = Activity()
+    owed = streaming_lab(tmp_path / "owed", replay_root, activity)
+    activity.say("the title shows")
+    seen = {}
+    for name, lab in (("plain", plain), ("owed", owed)):
+        job = lab.enqueue(ids=1)
+        lab.silent.add((0, 1))
+        lab.worker.tick()
+        started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+        connect = lab.run.queue._connect
+
+        def contended(connect: Callable[[], sqlite3.Connection] = connect, lab: Lab = lab) -> sqlite3.Connection:
+            connection = connect()
+
+            def wait_for_the_lock(statement: str) -> None:
+                if statement.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN IMMEDIATE")):
+                    lab.run.now[0] += 2
+
+            connection.set_trace_callback(wait_for_the_lock)
+            return connection
+
+        lab.run.queue._connect = contended
+        lab.run.now[0] = started + 299
+        seen[name] = []
+        for _ in range(3):
+            lab.worker.tick()
+            seen[name].append((lab.lanes()[0][3], lab.run.rows("SELECT state FROM jobs WHERE id = ?", job)))
+            lab.silent.clear()
+
+    assert seen["owed"] == seen["plain"]
+    assert seen["owed"][0] == ("running", [("running",)])
+    assert owed.header()["result"] == plain.header()["result"] == "PASS"
+    assert activity.calls == 0
+
+    owed.worker.stream_activity()
+    assert activity.calls == 3
+    assert [r["text"] for r in stream_records(replay_root, owed)] == ["the title shows"]
+    assert [row[4] for row in lane_telemetry(owed)] == [owed.run.rows("SELECT finished_at FROM qa_lanes")[0][0]]
+
+
+def test_a_lane_running_before_streaming_was_enabled_is_polled_and_finished_when_it_closes_on_its_first_tick(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, None, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    assert lab.run.rows("SELECT state, activity_polls FROM qa_lanes") == [("running", None)]
+
+    lab.worker.environ[telemetry.REPLAY_ROOT_ENV] = str(replay_root)
+    lab.worker = lab.new_worker()
+    activity.say("last evidence")
+    lab.silent.clear()
+    lab.tick(3)
+
+    assert lab.lanes()[0][3] == "reported"
+    assert activity.calls == 1
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["last evidence"]
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [(row[0], row[4]) for row in lane_telemetry(lab)] == [(lane_id(lab), finished)]
+
+
+def test_a_lane_running_before_streaming_was_enabled_keeps_its_poll_when_the_worker_restarts_after_it_closes(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, None, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    assert lab.run.rows("SELECT state, activity_polls FROM qa_lanes") == [("running", None)]
+
+    lab.worker.environ[telemetry.REPLAY_ROOT_ENV] = str(replay_root)
+    lab.worker = lab.new_worker()
+    activity.say("last evidence")
+    lab.silent.clear()
+    lab.worker.tick()
+    assert lab.lanes()[0][3] == "reported"
+    lab.worker = lab.new_worker()
+    lab.tick(3)
+
+    assert activity.calls == 1
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["last evidence"]
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [(row[0], row[4]) for row in lane_telemetry(lab)] == [(lane_id(lab), finished)]
+
+
+def test_a_poll_owed_after_a_replay_finished_does_not_reopen_it(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+    row = lab.worker._lanes(lab.run.rows("SELECT run_id FROM qa_lanes")[0][0])[0]
+    lab.silent.clear()
+    lab.tick(2)
+    assert lab.lanes()[0][3] == "reported"
+    calls = activity.calls
+    finished = lane_telemetry(lab)
+
+    lab.worker._owe_activity(row)
+    activity.say("after the end")
+    lab.tick(2)
+
+    assert activity.calls == calls
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["first"]
+    assert lane_telemetry(lab) == finished

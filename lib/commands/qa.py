@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,9 +48,11 @@ def _qa_worker(argv: list[str]) -> int:
             worker = _qa_runtime(path, config, args.orch)
             if args.once:
                 worker.tick()
+                worker.stream_activity()
                 worker.sweep_bucket()
                 return 0
-            threading.Thread(target=_sweep_bucket_forever, args=(worker, args.tick_seconds), daemon=True).start()
+            for task in (worker.sweep_bucket, worker.stream_activity):
+                threading.Thread(target=_forever, args=(task, args.tick_seconds), daemon=True).start()
             while True:
                 worker.tick()
                 time.sleep(args.tick_seconds)
@@ -60,9 +63,9 @@ def _qa_worker(argv: list[str]) -> int:
         return 130
 
 
-def _sweep_bucket_forever(worker: QaWorker, seconds: int) -> None:
+def _forever(task: Callable[[], None], seconds: int) -> None:
     while True:
-        worker.sweep_bucket()
+        task()
         time.sleep(seconds)
 
 

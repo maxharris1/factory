@@ -8,9 +8,10 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import threading
 import tempfile
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -1119,6 +1120,9 @@ class SweepingWorker:
     def tick(self) -> None:
         self.calls.append("tick")
 
+    def stream_activity(self) -> None:
+        self.calls.append("stream")
+
     def sweep_bucket(self) -> None:
         self.calls.append("sweep")
         self.swept.set()
@@ -1134,7 +1138,7 @@ def test_qa_worker_once_ticks_then_sweeps_the_bucket(tmp_path: Path, monkeypatch
     qa_worker_with(monkeypatch, worker)
 
     assert cli._qa_worker(["--db", str(tmp_path / "orch.db"), "--once"]) == 0
-    assert worker.calls == ["tick", "sweep"]
+    assert worker.calls == ["tick", "stream", "sweep"]
 
 
 def test_qa_worker_sweeps_the_bucket_while_a_tick_is_still_running(
@@ -1151,6 +1155,39 @@ def test_qa_worker_sweeps_the_bucket_while_a_tick_is_still_running(
 
     assert cli._qa_worker(["--db", str(tmp_path / "orch.db")]) == 130
     assert worker.calls[0] == "sweep"
+
+
+def test_qa_worker_keeps_ticking_while_an_activity_poll_hangs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = SweepingWorker()
+    polling, release = threading.Event(), threading.Event()
+    ticks: list[str] = []
+
+    def hung_stream() -> None:
+        polling.set()
+        release.wait(timeout=10)
+
+    def tick() -> None:
+        assert polling.wait(timeout=10), "the activity poll never started"
+        ticks.append("tick")
+        if len(ticks) == 3:
+            release.set()
+            raise KeyboardInterrupt
+
+    worker.stream_activity = hung_stream
+    worker.tick = tick
+    parked = threading.Event()
+
+    def sleep(seconds: float) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            parked.wait()
+
+    monkeypatch.setattr(qa_command, "time", SimpleNamespace(sleep=sleep))
+    qa_worker_with(monkeypatch, worker)
+
+    assert cli._qa_worker(["--db", str(tmp_path / "orch.db")]) == 130
+    assert ticks == ["tick"] * 3
 
 
 def test_db_spill_detail_docs_name_the_sequence_and_the_restore() -> None:
