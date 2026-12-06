@@ -40,6 +40,7 @@ from lib import (
     placed_run,
     skill_preflight,
     skill_probe,
+    steer_control,
     suite_slot,
     telemetry,
     trace,
@@ -58,7 +59,7 @@ from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
-from lib.harnesses import all_drivers
+from lib.harnesses import all_drivers, claude_steer
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
@@ -1809,8 +1810,34 @@ def _job_run_command(argv: list[str]) -> int:
                 budget=budget,
             )
         else:
+            output = session.consume if session is not None else None
+            feed = None
+            if owner == "claude" and steer_control.SPOOL_ENV in environment:
+                try:
+                    if session is None:
+                        raise steer_control.SteerError("telemetry off")
+                    if not claude_steer.streams_results(command):
+                        raise steer_control.SteerError("Claude print mode needs stream-json output")
+                    spool = steer_control.spool_dir(environment)
+                    assert spool is not None
+                    if not os.access(spool, os.R_OK | os.W_OK | os.X_OK):
+                        raise steer_control.SteerError("the spool requires read, write and search access")
+                    data = _read_brief(box_brief)
+                except (steer_control.SteerError, placed_run.CheckoutError) as exc:
+                    log(f"steer: off ({exc})")
+                else:
+                    def stdin_text() -> str:
+                        return _stdin_brief(allow_pipe=True).decode("utf-8", errors="replace")
+
+                    steer = claude_steer.ClaudeSteer(
+                        brief=stdin_text if data is None else data.decode("utf-8", errors="replace"),
+                        spool=spool, job_id=args.job_id, record_steer=session.record_steer,
+                        log=log, budget=budget, session=session,
+                    )
+                    command = claude_steer.steer_argv(command)
+                    output, feed = steer.consume, steer.feed
             code = job_run.run(
-                harness,
+                command,
                 beat=beat,
                 interval=interval,
                 log=log,
@@ -1819,7 +1846,8 @@ def _job_run_command(argv: list[str]) -> int:
                 teardown=teardown,
                 started=placed.started,
                 open_gate=placed.open_gate,
-                output=session.consume if session is not None else None,
+                output=output,
+                feed=feed,
                 execed=placed.execed,
                 budget=budget,
                 cpu_cap=CPU_CAP,

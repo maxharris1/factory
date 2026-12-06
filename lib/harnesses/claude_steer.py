@@ -39,20 +39,28 @@ def continuation(text: str | None) -> str:
     return f"{resumed}\n\n{text}" if text and text.strip() else resumed
 
 
+def _claude_print(argv: Sequence[str]) -> bool:
+    return bool(argv and os.path.basename(argv[0]) in ("claude", "claude-harness")
+                and ("-p" in argv[1:] or "--print" in argv[1:]))
+
+
+def streams_results(argv: Sequence[str]) -> bool:
+    return _claude_print(argv) and (
+        "--output-format=stream-json" in argv
+        or ("--output-format", "stream-json") in zip(argv, argv[1:])
+    )
+
+
 def steer_argv(argv: Sequence[str]) -> list[str]:
-    cmd = list(argv)
-    if not cmd or os.path.basename(cmd[0]) not in ("claude", "claude-harness"):
-        return cmd
-    rest = cmd[1:]
-    if "-p" not in rest and "--print" not in rest:
-        return cmd
-    kept, parts = [], iter(rest)
+    if not _claude_print(argv):
+        return list(argv)
+    kept, parts = [], iter(argv[1:])
     for part in parts:
         if part == "--input-format":
             next(parts, None)
         elif not part.startswith("--input-format="):
             kept.append(part)
-    return [cmd[0], "--input-format", "stream-json", *kept]
+    return [argv[0], "--input-format", "stream-json", *kept]
 
 
 @dataclass
@@ -148,7 +156,7 @@ SESSION_ENDED: Outcome = ("rejected", "session ended")
 
 @dataclass
 class ClaudeSteer:
-    brief: str
+    brief: str | Callable[[], str]
     spool: Path
     job_id: str
     record_steer: Callable[[str, str, str | None, str, bool], None]
@@ -169,7 +177,8 @@ class ClaudeSteer:
         self._stdin = stdin
         self.ledger.wrote_user()
         try:
-            self._write(user_frame(self.brief))
+            brief = self.brief() if callable(self.brief) else self.brief
+            self._write(user_frame(brief))
         except (OSError, ValueError) as exc:
             self.log(f"steer: brief write failed: {exc}")
             self._close()
@@ -188,6 +197,12 @@ class ClaudeSteer:
         for request in requests:
             self._apply(request)
         return {request.id for request in requests}
+
+    def consume(self, stdout: IO[bytes]) -> None:
+        try:
+            tee_output(self.session.consume, self.observe)(stdout)
+        finally:
+            self._close()  # Claude can exit without a result frame.
 
     def observe(self, event: dict[str, Any]) -> None:
         if self.ledger.observe(event):
