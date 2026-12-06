@@ -3034,6 +3034,18 @@ def test_lane_activity_is_scrubbed_before_it_is_written(tmp_path: Path, replay_r
     assert stream_records(replay_root, lab)[0]["text"] == "logged in with [redacted-env] on the page"
 
 
+def test_a_streaming_worker_repr_holds_no_environment_value(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick()
+
+    assert lab.worker._streams
+    assert STREAM_SECRET not in repr(lab.worker)
+
+
 def test_no_stream_or_row_without_a_replay_root(tmp_path: Path, replay_root: Path) -> None:
     activity = Activity()
     lab = streaming_lab(tmp_path, None, activity)
