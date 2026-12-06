@@ -56,7 +56,7 @@ from lib.followups import (
     OpenTicketRef,
 )
 from lib.handoff import HandoffError, parse_comment
-from lib.orch_yml import POLL_SECONDS
+from lib.orch_yml import DEFAULT_JOB_TIMEOUT_MINUTES, POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
 from lib.queue import Job, _job
 from lib.wait import is_locked
 
@@ -176,8 +176,11 @@ class PollMixin:
             self._advance_merge_queues()
         with self._phase("verify-handoffs"):
             self._verify_handoffs(source, read_from)
+        reads: tuple[project_rules.FactoryRead, ...] = ()
+        with self._phase("factory-reads"):
+            reads = self._record_factory_reads(source)
         with self._phase("verify-upkeep"):
-            self._request_upkeep(source)
+            self._request_upkeep(source, reads)
         with self._phase("reconcile-jobs"):
             try:
                 self.reconcile_jobs()
@@ -204,8 +207,6 @@ class PollMixin:
                 )
             except Exception as exc:
                 self.record_poll_exception("ci-board", "-", exc)
-        with self._phase("factory-reads"):
-            reads = self._record_factory_reads(source)
         with self._phase("ci-pool"):
             self._read_ci_pool(reads)
         with self._phase("followup-sweep"):
@@ -227,11 +228,9 @@ class PollMixin:
         if self._cycle_failures:
             raise PollCycleFailed(failed)
 
-    def _request_upkeep(self, source: PollSource) -> None:
+    def _request_upkeep(self, source: PollSource, reads: tuple[project_rules.FactoryRead, ...]) -> None:
         read_surface = getattr(source, "upkeep_surface", None)
-        if read_surface is None:
-            return
-        for event in verify_upkeep.pending_events(self.queue):
+        for event in verify_upkeep.pending_events(self.queue) if read_surface is not None else ():
             project = self.wake_routes.get(event.repo)
             if project is None or not project.factory_ref:
                 continue
@@ -246,6 +245,27 @@ class PollMixin:
                 verify_upkeep.settle_event(self.queue, event)
             except Exception as exc:
                 self.record_poll_exception(event.repo, str(event.pr_number), exc, prefix="verify-upkeep:")
+        read_scope = getattr(source, "upkeep_scope", None)
+        config = getattr(source, "config", None)
+        for read in reads if read_scope is not None else ():
+            project = self.wake_routes.get(read.repo.lower())
+            if project is None or not project.factory_ref or read.config is None:
+                continue
+            if read.config.qa is None or read.config.qa.verify is None:
+                continue
+            minutes = (
+                resolve_job_timeout(config, project.repo) if isinstance(config, OrchConfig)
+                else project.job_timeout or DEFAULT_JOB_TIMEOUT_MINUTES
+            )
+
+            def resolve(project: Project = project) -> tuple[str, str] | None:
+                scope = read_scope(project)
+                return None if scope is None else (scope.revision, scope.skill_dir)
+
+            try:
+                verify_upkeep.request_cadence_pass(self.queue, project, resolve, timeout_seconds=minutes * 60)
+            except Exception as exc:
+                self.record_poll_exception(project.repo, "weekly", exc, prefix="verify-upkeep:")
 
     def _closed_probe(
         self, source: PollSource
