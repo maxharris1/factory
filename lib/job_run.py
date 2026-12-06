@@ -627,6 +627,8 @@ def run(
             steer is not None and launched and code >= 0 and not cancelled.is_set()
             and not (budget is not None and budget.expired)
         )
+        if not launched:
+            return 127
         return code if code >= 0 else 128 - code
 
     def reap() -> None:

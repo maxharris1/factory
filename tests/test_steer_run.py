@@ -183,6 +183,7 @@ class Case(NamedTuple):
     after_calls: int
     keepers: int
     budgets: list[int]
+    broken_stderr: bool = False
 
 
 CASES = {
@@ -201,6 +202,9 @@ CASES = {
     "127-empty-gated": Case(0, "empty", None, True, False, 127, 1, 2, [127]),
     "127-empty-direct": Case(0, "empty", None, True, True, 127, 1, 2, [127]),
     "127-empty-ungated": Case(0, "empty", None, False, False, 127, 1, 2, [127]),
+    "127-broken-stderr-gated": Case(0, "missing", None, True, False, 127, 1, 2, [127], True),
+    "127-broken-stderr-direct": Case(0, "missing", None, True, True, 127, 1, 2, [127], True),
+    "127-broken-stderr-ungated": Case(0, "missing", None, False, False, 127, 1, 2, [127], True),
 }
 
 
@@ -299,11 +303,23 @@ def test_a_queued_signal_and_the_last_code(
             steer=Steer(),
         )
 
-    if case.code is TypeError:
-        with pytest.raises(TypeError):
-            run()
-    else:
-        assert run() == case.code, "run returned the expected status"
+    saved = None
+    if case.broken_stderr:
+        read, write = os.pipe()
+        os.close(read)
+        saved = os.dup(2)
+        os.dup2(write, 2)
+        os.close(write)
+    try:
+        if case.code is TypeError:
+            with pytest.raises(TypeError):
+                run()
+        else:
+            assert run() == case.code, "run returned the expected status"
+    finally:
+        if saved is not None:
+            os.dup2(saved, 2)
+            os.close(saved)
     assert calls == [True] * case.after_calls, "after ran once per own exit, never after a 127"
     assert budgets == case.budgets, "_past_budget ran once on the final status"
     assert not marker.exists(), "the argv returned after a queued signal never started"
