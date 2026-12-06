@@ -22,7 +22,18 @@ from lib.dashboard import REPO_LIMIT, _clean, collect_snapshot, redact, write_sn
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages.ticket_detail import _detail_model, record_row
 from lib.dashboard_push import SshTransport
-from tests.test_dashboard import MC_PAGES, NOW, TRACKED_AT, _fail_replacing, add_job, add_ticket, make_db, seeded
+from tests.test_dashboard import (
+    MC_PAGES,
+    NOW,
+    TRACKED_AT,
+    _fail_replacing,
+    add_job,
+    add_ticket,
+    make_db,
+    seeded,
+    spy_on_sqlite,
+)
+from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _legacy_run, _run
 from tests.test_dashboard_telemetry import add_telemetry
 from tests.test_dispatcher import setup
 
@@ -32,7 +43,7 @@ CLEFFY = "maxharris1/cleffy"
 
 RECORD_KEYS = {
     "repo", "ticket_id", "state", "state_age_seconds", "round", "hops", "off_chart_count",
-    "terminal", "hops_to_shipped", "all_durations_known", "visits", "shipped", "stopped", "jobs",
+    "terminal", "hops_to_shipped", "all_durations_known", "visits", "shipped", "stopped", "jobs", "qa",
 }
 VISIT_KEYS = {
     "state", "who", "started_at", "duration_seconds", "time_known", "off_chart", "reason", "current",
@@ -641,6 +652,7 @@ def test_a_database_with_only_ticket_tables_still_has_records(tmp_path: Path) ->
             f"INSERT INTO ticket_state VALUES ('{CLEFFY}', '1', 'done', 0, 0, 0, NULL, NULL)"
         )
     record = records(db, tmp_path / "poller.log", tmp_path)["maxharris1/cleffy#1"]
+    assert record["qa"] == []
     assert record["shipped"] == {
         "at": None, "how": "merged", "intake_to_ship_seconds": None, "revise_rounds": 0,
         "jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None,
@@ -711,3 +723,126 @@ def test_tickets_json_size_is_bounded(tmp_path: Path, count: int) -> None:
     print(f"\n{count} tickets: tickets.json {size} bytes, status.json {status} bytes, {seconds:.2f} s")
     assert len(json.loads((out / "tickets.json").read_text())["tickets"]) == count
     assert size < 8 * 1024 * 1024
+
+
+QA_TICKET = f"{REPO}#501"
+RUN_KEYS = {
+    "repo", "ticket_id", "runner", "arm", "state", "scope", "result", "lanes", "passed", "total",
+    "elapsed_seconds", "run", "evidence", "evidence_label", "comment", "pr",
+}
+
+
+def _qa_db(tmp_path: Path, build) -> tuple[Path, Path]:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, REPO, "501", state="merged")
+        add_ticket(connection, REPO, "502", state="review")
+        build(connection)
+    log = tmp_path / "poller.log"
+    log.write_text("cycle\n", encoding="utf-8")
+    return db, log
+
+
+def _run_ids(runs: list[dict]) -> list[str]:
+    return ["".join(run["run"]) for run in runs]
+
+
+def test_a_tickets_qa_lists_its_real_runs_across_every_head_newest_first(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _run(connection, "a" * 32, "501", head="h1", result="PASS", finished_at=NOW - 2000)
+        _run(connection, "b" * 32, "501", head="h1", arm="shootout", result="FAIL", finished_at=NOW - 1900)
+        _run(connection, "c" * 32, "501", head="h2", state="cancelled")
+        _run(connection, "d" * 32, "501", head="h3", result="PASS", finished_at=NOW - 500)
+        _run(connection, "e" * 32, "501", head="h4", state="stale")
+        _run(connection, "f" * 32, "501", head="h4", scope="none", result="PASS", finished_at=NOW - 10)
+
+    db, log = _qa_db(tmp_path, build)
+    status, published, _ = publish(db, log, tmp_path / "out")
+    tickets = published["tickets"]
+    assert _run_ids(tickets[QA_TICKET]["qa"]) == ["d" * 32, "b" * 32, "a" * 32]
+    assert tickets[f"{REPO}#502"]["qa"] == []
+    assert status["qa"]["runs"] == []
+
+
+def test_a_tickets_qa_keeps_only_its_newest_twenty_runs(tmp_path: Path) -> None:
+    run_ids = [f"{n:032x}" for n in range(25)]
+
+    def build(connection) -> None:
+        for n, run_id in enumerate(run_ids):
+            _run(connection, run_id, "501", head=f"h{n}", result="PASS", finished_at=NOW - 100)
+
+    db, log = _qa_db(tmp_path, build)
+    assert _run_ids(records(db, log, tmp_path)[QA_TICKET]["qa"]) == run_ids[::-1][:20]
+
+
+def test_a_tickets_qa_entries_have_the_shape_of_the_snapshots_runs(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _run(connection, "a" * 32, "501", head="h1", result="PASS", finished_at=NOW - 2000)
+        _run(connection, "b" * 32, "501", result="PASS", finished_at=NOW - 300,
+             evidence_dir=f"{EVIDENCE_ROOT}/{'b' * 32}", comment_id="9001")
+        _lane(connection, "b" * 32, 0, ["qa-1", "qa-2"], results={"qa-1": "verified", "qa-2": "failed"})
+        _lane(connection, "b" * 32, 1, ["qa-2"], kind="base-check", results={"qa-2": "verified"})
+        _run(connection, "c" * 32, "501", runner="cursor-cloud", arm="shootout", result="FAIL",
+             finished_at=NOW - 400, bucket_deleted_at=NOW - 100)
+        _lane(connection, "c" * 32, 0, ["qa-1"], runner="cursor-cloud", results={"qa-1": "failed"})
+
+    db, log = _qa_db(tmp_path, build)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    runs = snapshot["qa"]["runs"]
+    qa = snapshot["ticket_records"][QA_TICKET]["qa"]
+    assert _run_ids(runs) == ["b" * 32, "c" * 32]
+    assert qa[:2] == runs[::-1]
+    assert all(set(run) == RUN_KEYS for run in qa)
+    assert not {id(run) for run in qa} & {id(run) for run in runs}
+    assert _run_ids(qa) == ["c" * 32, "b" * 32, "a" * 32]
+
+
+def test_the_qa_lanes_of_every_run_are_read_in_one_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def build(connection) -> None:
+        for n, (ticket, head) in enumerate((("501", "h1"), ("501", "h2"), ("502", "h2"))):
+            run_id = str(n) * 32
+            _run(connection, run_id, ticket, head=head, result="PASS", finished_at=NOW - 300)
+            _lane(connection, run_id, 0, ["qa-1"], results={"qa-1": "verified"})
+
+    db, log = _qa_db(tmp_path, build)
+    spy = spy_on_sqlite(monkeypatch)
+    snapshot = collect_snapshot(db, log, now=NOW)
+    assert len(snapshot["qa"]["runs"]) == 2
+    assert [run["passed"] for run in snapshot["ticket_records"][QA_TICKET]["qa"]] == [1, 1]
+    assert len(spy.reading("qa_lanes", "scenarios")) == 1
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "ALTER TABLE qa_runs DROP COLUMN evidence_dir",
+        "ALTER TABLE qa_runs DROP COLUMN bucket_deleted_at",
+        "DROP TABLE qa_lanes",
+    ],
+)
+def test_a_tickets_qa_is_empty_on_an_incomplete_qa_schema(tmp_path: Path, ddl: str) -> None:
+    def build(connection) -> None:
+        connection.execute(ddl)
+        _legacy_run(connection, "e" * 32, "501")
+
+    db, log = _qa_db(tmp_path, build)
+    status, published, _ = publish(db, log, tmp_path / "out")
+    assert _run_ids(status["qa"]["runs"]) == ["e" * 32]
+    assert published["tickets"][QA_TICKET]["qa"] == []
+
+
+def test_a_tickets_qa_never_publishes_a_whole_run_id_or_evidence_path(tmp_path: Path) -> None:
+    run_id = "0123456789abcdef" * 2
+
+    def build(connection) -> None:
+        _run(connection, run_id, "501", head="h1", result="PASS", finished_at=NOW - 300,
+             evidence_dir=f"{EVIDENCE_ROOT}/{run_id}", bucket_deleted_at=NOW - 100)
+        _run(connection, "f" * 32, "501", head="h2", scope="none", result="PASS", finished_at=NOW - 10)
+
+    db, log = _qa_db(tmp_path, build)
+    _, published, raw = publish(db, log, tmp_path / "out")
+    [run] = published["tickets"][QA_TICKET]["qa"]
+    assert run["run"] == [run_id[:16], run_id[16:]]
+    for private in (run_id, EVIDENCE_ROOT, "evidence_dir", "bucket_deleted_at"):
+        assert private not in raw

@@ -209,7 +209,7 @@ every <, > and & is written as a JSON escape:
     {schema: 1, generated_at_epoch, tickets: {"<repo>#<ticket_id>": record}}
     record:   {repo, ticket_id, state, state_age_seconds, round, hops,
                off_chart_count, terminal, hops_to_shipped, all_durations_known,
-               visits, shipped, stopped, jobs}
+               visits, shipped, stopped, jobs, qa}
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
@@ -224,6 +224,9 @@ every <, > and & is written as a JSON escape:
     stopped:  null | {state, at, stopped_in, reason, ways_out: [{to, label}]}
     jobs:     the ticket's status.json running rows, newest first, then its
                queued rows, each without `flow`
+    qa:       the ticket's QA runs across every head, newest first, at most
+               QA_RECORD_RUNS, each shaped as a qa.runs entry; runs of scope
+               none and cancelled or stale runs are left out
 
 A key is the stored repo and ticket id, redacted but not cut short, so it
 can be longer than the record's shown `repo` and `ticket_id`. Tickets that
@@ -1671,47 +1674,78 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
 QA_EVIDENCE_LABELS = {"present": None, "none": "no evidence", "pruned": "evidence pruned"}
 
 
+QA_RECORD_RUNS = 20
+QA_RECORD_COLUMNS = {"evidence_dir", "bucket_deleted_at"}
+
+
+class QaRuns(NamedTuple):
+    current: dict[tuple[str, str], list[dict]]
+    history: dict[tuple[str, str], list[dict]]
+
+
 def _qa_runs(
     connection: sqlite3.Connection, now: float, tables: set[str], tracked: dict[tuple[str, str], TicketInfo]
-) -> dict[tuple[str, str], list[dict]]:
+) -> QaRuns:
     newest: dict[tuple[str, str], object] = {}
     heads: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    history: dict[tuple[str, str], list[sqlite3.Row]] = {}
     if "qa_runs" in tables:
+        columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qa_runs)")}
+        record_runs = QA_RECORD_RUNS if "qa_lanes" in tables and QA_RECORD_COLUMNS <= columns else 0
         for row in connection.execute(
             f"SELECT q.rowid AS rowid, q.*, {_job_pr(tables)} AS job_pr FROM qa_runs q ORDER BY q.rowid DESC"
         ):
             key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
-            if key not in tracked or newest.setdefault(key, row["head"]) != row["head"]:
+            if key not in tracked:
                 continue
-            if row["scope"] != "none" and row["state"] not in ("cancelled", "stale"):
+            is_newest = newest.setdefault(key, row["head"]) == row["head"]
+            if row["scope"] == "none" or row["state"] in ("cancelled", "stale"):
+                continue
+            if is_newest:
                 heads.setdefault(key, []).append(row)
-    lanes = "qa_lanes" in tables
-    runs: dict[tuple[str, str], list[dict]] = {}
-    for key in sorted(heads):
-        for row in sorted(heads[key], key=lambda row: (row["arm"] != "primary", row["rowid"])):
-            found = connection.execute(
-                "SELECT slice, kind, attempt, scenarios, state, result FROM qa_lanes "
-                "WHERE run_id = ? AND kind != 'base-check'", (row["run_id"],)
-            ).fetchall() if lanes else []
-            facts = _qa_run_facts(row)
-            state = facts["state"]
-            passed, total = (
-                _qa_scenarios([lane for lane in found if lane["kind"] == "head"]) if state == "reported" else (None, None)
-            )
-            reported = state == "reported" and row["finished_at"] is not None
-            runs.setdefault(key, []).append({
-                **facts,
-                "repo": _clean(row["repo"], REPO_LIMIT),
-                "ticket_id": _clean(row["ticket_id"], 64),
-                "arm": _enum(row["arm"], QA_ARMS),
-                "scope": _enum(row["scope"], QA_SCOPES),
-                "lanes": len({lane["slice"] for lane in found}),
-                "passed": passed,
-                "total": total,
-                "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
-                "evidence_label": QA_EVIDENCE_LABELS[facts["evidence"]],
-            })
-    return runs
+            if len(history.setdefault(key, [])) < record_runs:
+                history[key].append(row)
+    rows = {row["rowid"]: row for runs in (*heads.values(), *history.values()) for row in runs}
+    lanes: dict[str, list[sqlite3.Row]] = {}
+    if "qa_lanes" in tables and rows:
+        for lane in connection.execute(
+            "SELECT run_id, slice, kind, attempt, scenarios, state, result FROM qa_lanes "
+            "WHERE kind != 'base-check' AND run_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted({str(row["run_id"]) for row in rows.values()})),),
+        ):
+            lanes.setdefault(lane["run_id"], []).append(lane)
+    views = {rowid: _qa_run_view(row, lanes.get(str(row["run_id"]), []), now) for rowid, row in rows.items()}
+    return QaRuns(
+        current={
+            key: [
+                dict(views[row["rowid"]])
+                for row in sorted(heads[key], key=lambda row: (row["arm"] != "primary", row["rowid"]))
+            ]
+            for key in sorted(heads)
+        },
+        history={key: [dict(views[row["rowid"]]) for row in runs] for key, runs in history.items()},
+    )
+
+
+def _qa_run_view(row: sqlite3.Row, lanes: list[sqlite3.Row], now: float) -> dict:
+    facts = _qa_run_facts(row)
+    state = facts["state"]
+    passed, total = (
+        _qa_scenarios([lane for lane in lanes if lane["kind"] == "head"]) if state == "reported" else (None, None)
+    )
+    reported = state == "reported" and row["finished_at"] is not None
+    return {
+        **facts,
+        "repo": _clean(row["repo"], REPO_LIMIT),
+        "ticket_id": _clean(row["ticket_id"], 64),
+        "arm": _enum(row["arm"], QA_ARMS),
+        "scope": _enum(row["scope"], QA_SCOPES),
+        "lanes": len({lane["slice"] for lane in lanes}),
+        "passed": passed,
+        "total": total,
+        "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
+        "evidence_label": QA_EVIDENCE_LABELS[facts["evidence"]],
+    }
 
 
 def _job_pr(tables: set[str]) -> str:
@@ -3243,8 +3277,9 @@ def _read_db(
         if ci_cause := ci_waits.get(key, {}).get("cause"):
             item["ci_cause"] = ci_cause
     spent = ticket_totals(connection)
+    qa_runs = _qa_runs(connection, now, tables, ticket_info)
     ticket_records = {
-        key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart)
+        key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart, qa_runs.history.get(key, []))
         for key, info in ticket_info.items()
     }
     record_keys = _record_keys(ticket_info)
@@ -3341,7 +3376,6 @@ def _read_db(
                 for item in items
             ],
         }
-    qa_runs = _qa_runs(connection, now, tables, ticket_info)
     facts = _inbox_facts(connection, tables)
     blocks = _blocked_feeder_refs(feeder, labels)
     inbox_history = {
@@ -3352,7 +3386,7 @@ def _read_db(
             "hops": max(0, len(flows[key]["visits"]) - 1),
             "retries": retries.get(key, 0),
             "ci": facts.get(key, {}).get("ci"),
-            "qa": _primary_qa(qa_runs.get(key, [])),
+            "qa": _primary_qa(qa_runs.current.get(key, [])),
             "spend": spent.get(key, NO_SPEND),
             "blocks": blocks.get(key, []),
             "latest_job": facts.get(key, {}).get("latest_job"),
@@ -3555,7 +3589,7 @@ def _read_db(
         "relay": _relay(connection, tables, sources, handled, ticket_records, waiting_on, len(tickets), now),
         "ci_runs": ci_runs,
         "ci_pool": ci_pool,
-        "qa": _qa(connection, tables, qa_runs, now),
+        "qa": _qa(connection, tables, qa_runs.current, now),
         "inbox_history": inbox_history,
         "inbox_substance": inbox_substance,
         "inbox_briefs": inbox_briefs,
@@ -3620,6 +3654,7 @@ def _ticket_record(
     tracked_at: float | None,
     totals: dict | None,
     chart: dict | None,
+    qa: list[dict],
 ) -> dict:
     """A tracked ticket's tickets.json record, less its live jobs. Shaped so
     the ticket page's `_detail_model({"flow": record}, chart)` reads it as it
@@ -3657,6 +3692,7 @@ def _ticket_record(
         "visits": visits,
         "shipped": shipped,
         "stopped": stopped,
+        "qa": qa,
     }
 
 
