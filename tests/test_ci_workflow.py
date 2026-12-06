@@ -72,7 +72,8 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     test = jobs["test"]
     assert test["strategy"]["matrix"]["shard"] == [1, 2, 3]
     assert any(
-        step.get("run") == 'pytest -n 4 -m "not serial and not browser" --shard ${{ matrix.shard }}/${{ strategy.job-total }}'
+        "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")
+        and 'pytest -n 4 -m "not serial and not browser"' in step.get("run", "")
         for step in test["steps"]
     )
 
