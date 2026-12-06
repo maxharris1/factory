@@ -639,9 +639,9 @@ def test_job_run_execs_exactly_the_bots_command_and_only_git_besides(
     def ungated(argv: list[str]) -> list[str]:
         if argv[0] == "systemd-run":
             argv = argv[argv.index("--") + 1:]
-        gate = [sys.executable, "-I", "-S", "-c", job_run._GATE]
-        assert argv[:5] == gate and argv[5].isdigit() and argv[6].isdigit(), argv
-        return argv[7:]
+        head = len(job_run.gate_argv(0, 0, 0, []))
+        assert argv[:head] == job_run.gate_argv(*map(int, argv[head - 3:head]), []), argv
+        return argv[head:]
 
     scope = ("systemd-run", "--user", "--scope", "--quiet", "--collect")
     containment = {
