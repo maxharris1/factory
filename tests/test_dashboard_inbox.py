@@ -941,6 +941,29 @@ def test_a_head_bound_tile_follows_the_linked_pr_within_one_wait(tmp_path: Path,
         {"repo": "acme/app", "pr": 7}, {"repo": "acme/app", "pr": 8}]
 
 
+@needs_node
+def test_an_open_head_bound_editor_closes_when_its_row_returns_to_a_cached_pr(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    relinked = _bumped(snapshot)
+    relinked["tickets"][0]["pr"] = "8"
+    back = _bumped(relinked)
+    back["tickets"][0]["pr"] = "7"
+    other = "b" * 40
+    api = SESSION | {HEAD_URL: [HEAD_OK[HEAD_URL], {"status": 200, "body": {"head": other}}],
+                     ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    ok = ["press", ["data-act", "ok"]]
+    returned = [["settle", None], ["poll", relinked], ["settle", None], ok, ["settle", None], ["poll", back],
+                ["settle", None]]
+    out = _card(tmp_path, snapshot, api, [*returned, ["tiles", None], ["snap", ["in-card"]]])
+    (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert "<textarea" not in snap and ">Send</button>" not in snap
+    assert {"tiles": [{"act": "ok", "disabled": False}, {"act": "close", "disabled": False}]} in out["steps"]
+    assert [post["body"]["pr"] for post in out["posts"] if post["url"] == HEAD_URL] == [7, 8]
+    out = _card(tmp_path / "send", snapshot, api, [*returned, ok, ["settle", None], ["button", "Send"],
+                                                   ["settle", None]])
+    assert [post["body"]["head"] for post in out["posts"] if post["url"] == ACT_URL] == [HEAD]
+
+
 HEAD_BOUND = ("ok", "request-changes", "rerun-qa")
 HEAD_CASES = {
     "reading": {HEAD_URL: {**HEAD_OK[HEAD_URL], "hold": True}},
