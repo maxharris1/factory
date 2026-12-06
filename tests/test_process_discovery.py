@@ -532,7 +532,7 @@ def _start_probe_worker(script: Path, here: Path, mode: str, gated: bool) -> sub
     read_end, write_end = os.pipe()
     report_read, report_write = os.pipe()
     worker = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-c", job_run._GATE, str(read_end), str(report_write), *command],
+        job_run.gate_argv(read_end, report_write, -1, command),
         stdin=subprocess.PIPE, pass_fds=(read_end, report_write),
     )
     os.close(read_end)

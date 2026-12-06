@@ -68,10 +68,13 @@ import math
 import os
 import secrets
 import select
+import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -122,10 +125,13 @@ class Steer(Protocol):
 # a runner that dies, or cannot record it, closes the pipe first and the
 # command never runs. Before the exec it puts back the signal dispositions
 # Python changed at its own start-up, as Popen does for a direct command.
-# argv[2] is a close-on-exec report pipe. The gate writes "g" on it first,
-# so EOF before that byte means the gate never ran (#1140 r1 f-1: a
-# systemd-run that failed). After it, EOF with no byte means the exec
-# happened (#99 A2), a byte "x" means the command could not be exec'd.
+# argv[2] is a close-on-exec report pipe, argv[3] the run's order socket
+# for the anchor (-1 for none). The gate writes "g" on the report first,
+# or "a" when it will exec the anchor below, so EOF before that byte means
+# the gate never ran (#1140 r1 f-1: a systemd-run that failed). After it,
+# EOF with no byte means the exec happened (#99 A2), a byte "x" means the
+# command could not be exec'd, and a byte "n" means the gate read no "go"
+# and exited 125.
 # On macOS (#846) the gate instead execs _ANCHOR disclaimed (#329), same
 # pid: the anchor is its own responsible process and starts the command as
 # its child, so the command and every descendant name the anchor, an
@@ -135,14 +141,19 @@ _GATE = """\
 import os, signal, sys
 if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-fd, report = int(sys.argv[1]), int(sys.argv[2])
+fd, report, order = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+anchor = sys.platform == "darwin"
 try:
-    os.write(report, b"g")
+    os.write(report, b"a" if anchor else b"g")
 except OSError:
     pass
 go = os.read(fd, 3) == b"go\\n"
 os.close(fd)
 if not go:
+    try:
+        os.write(report, b"n")
+    except OSError:
+        pass
     sys.exit(125)
 for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
     if hasattr(signal, name):
@@ -171,40 +182,82 @@ def disclaimed_exec(argv):
     err = libc.posix_spawnp(None, args[0], None, ctypes.byref(attr), args, envp)
     raise OSError(err, f"posix_spawnp: {os.strerror(err)}")
 
+if anchor:
+    os.environ["ORCH_RUN_ORDER_FD"] = str(order)
 try:
-    if sys.platform == "darwin":
-        disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[3:]])
+    if anchor:
+        disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[4:]])
     os.set_inheritable(report, False)
-    os.execvp(sys.argv[3], sys.argv[3:])
+    if order >= 0:
+        os.set_inheritable(order, False)
+    os.execvp(sys.argv[4], sys.argv[4:])
 except Exception as exc:
     os.write(report, b"x")
-    print(f"orch job run: cannot start {sys.argv[3]}: {exc}", file=sys.stderr)
+    print(f"orch job run: cannot start {sys.argv[4]}: {exc}", file=sys.stderr)
     sys.exit(127)
 """
 
 # The macOS anchor (#846). It writes "s" on the report pipe (argv[1]) once
 # the command started, or "x" if it could not, then the command's exit
 # status and a newline once it exits. It forwards SIGTERM and SIGHUP; SIGINT
-# reaches the command through their shared process group. It never exits
-# on its own: only the run's kill round ends it.
+# reaches the command through their shared process group. For each signal
+# it gets while the command has not exited it writes "f" after "s" and
+# before the status, so run can tell a signal the live command got from a
+# late one; one it got before "s" is written only if the command was not
+# killed by a signal, whose status already says so.
+# Given an order socket (fd ORCH_RUN_ORDER_FD) it catches SIGCHLD, so the
+# command's exit lands there in the order the kernel delivered it against
+# the signals run catches (#3428).
+# It reaps the command with waitpid, as macOS Python before 3.13 has no
+# waitid. It never exits on its own: only the run's kill round ends it.
 _ANCHOR = """\
 import os, signal, subprocess, sys, time
 report = int(sys.argv[1])
+order = int(os.environ.pop("ORCH_RUN_ORDER_FD", "-1"))
 os.set_inheritable(report, False)
+if order >= 0:
+    os.set_inheritable(order, False)
+    signal.signal(signal.SIGCHLD, lambda signum, frame: None)
+    signal.set_wakeup_fd(order)
 child = None
-pending = []
-
-def forward(signum, frame):
-    if child is None:
-        pending.append(signum)
-    elif signum != signal.SIGINT:
-        child.send_signal(signum)
+status = None
+ready = False
+before_child = []
+owed = 0
 
 def say(message):
     try:
         os.write(report, message)
     except OSError:
         pass
+
+def gone():
+    global status
+    if status is None:
+        try:
+            pid, wait_status = os.waitpid(child.pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if pid:
+            status = os.waitstatus_to_exitcode(wait_status)
+    return status is not None
+
+def deliver(signum):
+    global owed
+    if gone():
+        return
+    if signum != signal.SIGINT:
+        os.kill(child.pid, signum)
+    if ready:
+        say(b"f")
+    else:
+        owed += 1
+
+def forward(signum, frame):
+    if child is None:
+        before_child.append(signum)
+    else:
+        deliver(signum)
 
 for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     if signal.getsignal(signum) is not signal.SIG_IGN:
@@ -215,14 +268,29 @@ except Exception as exc:
     say(b"x")
     print(f"orch job run: cannot start {sys.argv[2]}: {exc}", file=sys.stderr)
     sys.exit(127)
+for signum in before_child:
+    if not gone():
+        os.kill(child.pid, signum)
+        owed += 1
 say(b"s")
-for signum in pending:
-    child.send_signal(signum)
-say(b"%d\\n" % child.wait())
+ready = True
+while status is None:
+    try:
+        pid, wait_status = os.waitpid(child.pid, 0)
+    except ChildProcessError:
+        continue
+    status = os.waitstatus_to_exitcode(wait_status)
+if status >= 0:
+    say(b"f" * owed)
+say(b"%d\\n" % status)
 while True:
     time.sleep(3600)
 """
 _GATE = _GATE.replace("ANCHOR", repr(_ANCHOR)).replace("WORKER_ADJ", str(oom.WORKER_ADJ))
+
+
+def gate_argv(read_end: int, report: int, order: int, argv: list[str]) -> list[str]:
+    return [sys.executable, "-I", "-S", "-c", _GATE, str(read_end), str(report), str(order), *argv]
 
 
 def heartbeat_interval(timeout_seconds: float, override: float | None) -> float:
@@ -333,14 +401,14 @@ class Heartbeat:
             except JobCancelledError as exc:
                 if self._on_cancel is not None:
                     self._on_cancel()
-                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 if self._on_end is not None:
                     self._on_end()
+                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 return
             except QueueError as exc:
-                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 if self._on_end is not None:
                     self._on_end()
+                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 return
             except TRANSIENT_ERRORS as exc:
                 self._log(f"heartbeat failed, retrying: {_one_line(exc)}")
@@ -416,17 +484,26 @@ def run(
     `cpu_cap` (#1221): a gated command is pinned to that many of the CPUs it
     may use before its gate opens, so every descendant inherits the pin.
 
-    `steer` (#3426): once a command exits on its own (status >= 0, not
-    cancelled, inside its budget) and is reaped, run calls
-    `steer.after(True)`, which returns the next argv or "end". The next argv
-    runs with its own run tag, scope, session keeper, gate and reader, in
-    the same working directory and with the same `output` or `duplex`; run
-    returns the last command's status. Every signal run catches is also
-    queued: `after` still runs for an own exit, but the argv it returns
-    never starts and run returns 128 + the first signal. A return that is
+    `steer` (#3426): every command waits at a gate, even without `started`.
+    Once a command exits on its own and is reaped, run
+    calls `steer.after(True)`, which returns the next argv or "end". The
+    next argv runs with its own run tag, scope, session keeper, gate and
+    reader, in the same working directory and with the same `output` or
+    `duplex`; run returns the last command's status. A return that is
     neither "end" nor a non-empty sequence of strings raises TypeError once
     the command is reaped. A next argv that cannot start returns 127
-    without another call to `after`.
+    without another call to `after`. The run stops without calling `after`,
+    or before the gate of the argv it returned opens, on a cancel, a heartbeat
+    stopped by any other queue error (the command is left to exit on its
+    own), a budget that ran out (even after the command exited, which
+    leaves budget.expired unset), a signal sent to the live command (SIGINT
+    counts while the command is alive, though it reaches the command only
+    through the process group), or a command killed by a signal. A cancel
+    seen before run returns gives 128 + SIGTERM; otherwise run returns the
+    last command's status. A signal caught once the command has exited is
+    queued instead, judged by when the signal was delivered, not when its
+    handler runs. `after` still runs, but the argv it returns never starts
+    and run returns 128 + the first such signal (#3428).
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -434,30 +511,115 @@ def run(
         raise ValueError("run takes feed or duplex, not both")
     beat()
     cancelled = threading.Event()
-    heartbeat = Heartbeat(beat, interval, log, on_cancel=cancelled.set)
+    ended = threading.Event()
+    opening = threading.Lock()
+
+    def under_gate(event: threading.Event) -> Callable[[], None]:
+        def set_event() -> None:
+            with opening:
+                event.set()
+        return set_event
+
+    heartbeat = Heartbeat(
+        beat, interval, log, on_cancel=under_gate(cancelled),
+        on_end=under_gate(ended) if steer is not None else None,
+    )
     child: subprocess.Popen[bytes] | None = None
     keeper: subprocess.Popen[bytes] | None = None
     reader: threading.Thread | None = None
     writer: threading.Thread | None = None
     reaper: bool | None = None
     status: int | None = None
+    gate: int | None = None
     pending: list[int] = []
     previous: dict[int, object] = {}
     at_gate = False
     own = False
-    caught: list[int] = []
+    waited = False
+    exited: _Exit | None = None
+    anchored: bool | None = None
+    spawning: list[int] = []
+    order: _DeliveryOrder | None = None
+    asked: list[int] = []
+    sent: list[int] = []
+    late: list[int] = []
+
+    def kill(signum: int) -> None:
+        assert child is not None
+        try:
+            os.kill(child.pid, signum)
+        except ProcessLookupError:
+            pass
+
+    def caught_alive(signum: int) -> bool:
+        assert order is not None
+        return order.pop_caught_before_exit(signum, bool(anchored))
+
+    def settle(signum: int, running: bool) -> None:
+        if anchored:
+            kill(signum)
+            (sent if running else asked).append(signum)
+            return
+        if running and signum != signal.SIGINT:
+            kill(signum)
+        (sent if running else late).append(signum)
+
+    def bar() -> None:
+        if gate is not None:
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(null, gate, inheritable=False)
+            finally:
+                os.close(null)
+
+    def close_gate() -> None:
+        nonlocal gate
+        if gate is not None:
+            fd, gate = gate, None
+            os.close(fd)
+
+    def spent() -> bool:
+        return budget is not None and (budget.expired or budget.remaining() <= 0)
+
+    def halted() -> bool:
+        return cancelled.is_set() or ended.is_set() or bool(sent)
+
+    def stopped() -> bool:
+        return spent() or halted()
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
-        if steer is not None:
-            caught.append(signum)
         if child is None or at_gate:
             pending.append(signum)
-        elif signum != signal.SIGINT and child.poll() is None:
-            child.send_signal(signum)
+            bar()
+            if steer is not None and child is None:
+                late.append(signum)
+            elif steer is not None:
+                spawning.append(signum)
+        elif steer is None:
+            if signum != signal.SIGINT and child.poll() is None:
+                child.send_signal(signum)
+        elif waited:
+            late.append(signum)
+        else:
+            settle(signum, caught_alive(signum))
 
-    def launch(argv: Sequence[str]) -> int:
-        nonlocal child, keeper, reader, writer, status, at_gate, own
+    def shut() -> None:
+        nonlocal status
+        if status is not None:
+            fd, status = status, None
+            os.close(fd)
+
+    def launch(argv: Sequence[str], last: int | None = None) -> int:
+        nonlocal child, keeper, reader, writer, status, gate, at_gate, own, waited, exited
+        nonlocal anchored
         own = False
+        waited = False
+        exited = None
+        anchored = None
+        spawning.clear()
+        if order is not None:
+            order.forget()
+        asked.clear()
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -476,24 +638,27 @@ def run(
         if cancelled.is_set():
             log(f"not starting {argv[0]}: the job was cancelled")
             return 128 + signal.SIGTERM
+        if last is not None and stopped():
+            log(f"not starting {argv[0]}: the run was stopped")
+            return last
         spawn = list(argv)
-        read_end = write_end = report_read = report_write = -1
-        gated = started is not None or sys.platform == "darwin"
+        read_end = report_read = report_write = -1
+        gated = started is not None or sys.platform == "darwin" or steer is not None
         prefix = scope_prefix(tag, tagged, log) if started is not None else []
         if gated:
-            read_end, write_end = os.pipe()
+            read_end, gate = os.pipe()
             report_read, report_write = os.pipe()
-            spawn = [
-                *prefix, sys.executable, "-I", "-S", "-c", _GATE, str(read_end),
-                str(report_write), *spawn,
-            ]
+            spawn = [*prefix, *gate_argv(read_end, report_write, -1 if order is None else order.anchor.fileno(), spawn)]
         at_gate = gated
         try:
             child = subprocess.Popen(
                 spawn,
                 cwd=cwd,
                 env=tagged,
-                pass_fds=(read_end, report_write) if gated else (),
+                pass_fds=(
+                    (read_end, report_write, *([] if order is None else [order.anchor.fileno()]))
+                    if gated else ()
+                ),
                 stdin=subprocess.PIPE if feed is not None or duplex is not None else None,
                 stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
@@ -505,7 +670,7 @@ def run(
                 os.close(read_end)
                 os.close(report_write)
                 if child is None:
-                    os.close(write_end)
+                    close_gate()
                     os.close(report_read)
         if duplex is not None:
             reader = threading.Thread(
@@ -529,41 +694,53 @@ def run(
         if gated:
 
             def unstart() -> None:
-                os.close(write_end)
+                close_gate()
                 os.close(report_read)
                 tree_of(None).end(log)
                 child.wait()
 
             try:
-                unstarted = _await_gate(child, report_read, budget, pending, cancelled)
+                opened = _await_gate(
+                    child, report_read, budget, pending, cancelled,
+                    lambda: last is not None and stopped(),
+                )
             except BaseException:
                 unstart()
                 raise
-            if unstarted is not None:
+            if isinstance(opened, bool):
+                anchored = opened
+            else:
                 unstart()
-                log(f"not starting {argv[0]}: {unstarted}")
+                log(f"not starting {argv[0]}: {opened}")
                 if pending:
                     return 128 + pending[0]
-                if unstarted == "the job was cancelled":
+                if opened == "the job was cancelled":
                     return 128 + signal.SIGTERM
+                if last is not None and stopped():
+                    return last
                 return 127
         scope = entered_scope(child.pid, tag, log) if prefix else None
         if gated and cpu_cap is not None:
             _cap_cpus(child.pid, tag, cpu_cap, log)
         if gated:
-            gate = write_end
+            status = report_read
             stopped_before_go = False
 
             def go() -> None:
                 nonlocal at_gate, stopped_before_go
-                at_gate = False
-                if pending or cancelled.is_set():
-                    stopped_before_go = True
-                    return
-                try:
-                    os.write(gate, b"go\n")
-                except BrokenPipeError:
-                    pass  # the gate already died (a forwarded signal); its status says so
+                over = last is not None and spent()
+                with opening:
+                    if pending or cancelled.is_set() or over or (last is not None and halted()):
+                        stopped_before_go = True
+                        return
+                    assert gate is not None
+                    if order is not None:
+                        order.drop_exits_before_go()
+                    try:
+                        os.write(gate, b"go\n")
+                    except BrokenPipeError:
+                        pass  # the gate already died (a forwarded signal); its status says so
+                    at_gate = False
 
             step = "could not record worker pid"
             try:
@@ -575,37 +752,48 @@ def run(
                 else:
                     go()
             except Exception as exc:
-                os.close(write_end)  # the gate reads EOF: the command never runs
-                os.close(report_read)
+                close_gate()  # the gate reads EOF: the command never runs
+                shut()
                 log(f"not starting {argv[0]}: {step} {child.pid}: {_one_line(exc)}")
                 child.wait()
                 return 127
             except BaseException:
-                os.close(write_end)
-                os.close(report_read)
+                close_gate()
+                shut()
                 raise
-            os.close(write_end)
-            if stopped_before_go or (at_gate and pending):
-                os.close(report_read)
+            close_gate()
+            said = b""
+            if not stopped_before_go:
+                try:
+                    said = os.read(report_read, 1)
+                except BaseException:
+                    shut()
+                    raise
+            if stopped_before_go or said == b"n":
+                shut()
+                child.wait()
                 if pending:
                     log(f"not starting {argv[0]}: got signal {pending[0]}")
-                    child.wait()
                     return 128 + pending[0]
-                log(f"not starting {argv[0]}: the job was cancelled")
-                child.wait()
-                return 128 + signal.SIGTERM
-            try:
-                said = os.read(report_read, 1)
-            except BaseException:
-                os.close(report_read)
-                raise
-            if said == b"s":
-                status = report_read
-            else:
-                os.close(report_read)
+                if not stopped_before_go:
+                    log(f"not starting {argv[0]}: {step} {child.pid}")
+                    return 127
+                if cancelled.is_set() or last is None:
+                    log(f"not starting {argv[0]}: the job was cancelled")
+                    return 128 + signal.SIGTERM
+                log(f"not starting {argv[0]}: the run was stopped")
+                return last
+            if steer is not None:
+                pending.clear()
+            if said != b"s":
+                shut()
             launched = said != b"x"
         else:
             launched = True
+            anchored = False
+        if launched:
+            for signum in spawning:
+                settle(signum, caught_alive(signum))
         if launched and execed is not None:
             execed()
         if launched and not at_gate and feed is not None:
@@ -618,24 +806,25 @@ def run(
             if child.poll() is None:
                 child.send_signal(signum)
         tree = tree_of(scope)
+        exited = _Exit(child, status)
         try:
-            code = _wait(child, budget, argv[0], log, tree, cancelled, status)
+            code = _wait(child, budget, argv[0], log, tree, cancelled, exited)
+            waited = True
+            (sent if exited.forwarded else late).extend(asked)
         finally:
             tree.end(log)
             child.wait()
         own = (
-            steer is not None and launched and code >= 0 and not cancelled.is_set()
-            and not (budget is not None and budget.expired)
+            steer is not None and launched and code >= 0
+            and not exited.forwarded and not stopped()
         )
         if not launched:
             return 127
         return code if code >= 0 else 128 - code
 
     def reap() -> None:
-        nonlocal child, keeper, reader, writer, status, at_gate
-        if status is not None:
-            os.close(status)
-            status = None
+        nonlocal child, keeper, reader, writer, at_gate
+        shut()
         if keeper is not None:
             keeper.kill()
             keeper.wait()
@@ -651,9 +840,39 @@ def run(
         child = None
         at_gate = False
 
+    def steered(argv: Sequence[str]) -> int:
+        code = launch(argv)
+        while own:
+            reap()
+            if stopped():
+                break
+            assert steer is not None
+            decision = steer.after(True)
+            if decision == "end":
+                break
+            if (
+                isinstance(decision, str) or not isinstance(decision, Sequence) or not decision
+                or not all(isinstance(arg, str) for arg in decision)
+            ):
+                raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
+            if late:
+                log(f"not starting {decision[0]}: got signal {late[0]}")
+                code = 128 + late[0]
+                break
+            if stopped():
+                break
+            code = launch(list(decision), code)
+        return _past_budget(code, budget)
+
     heartbeat.start()
     prepared = False
+    wakeup: int | None = None
     try:
+        if steer is not None:
+            order = _DeliveryOrder()
+            wakeup = signal.set_wakeup_fd(order.mine.fileno())
+            if signal.getsignal(signal.SIGCHLD) is not signal.SIG_IGN:
+                previous[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, _ignore)
         for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
             if signal.getsignal(signum) is not signal.SIG_IGN:
                 previous[signum] = signal.signal(signum, on_signal)
@@ -664,32 +883,15 @@ def run(
         prepared = True
         if pending:
             log(f"not starting {argv[0]}: got signal {pending[0]}")
-            return 128 + pending[0]
-        if cancelled.is_set():
+            code = 128 + pending[0]
+        elif cancelled.is_set():
             log(f"not starting {argv[0]}: the job was cancelled")
-            return 128 + signal.SIGTERM
-        reaper = _subreaper(True)
-        code = launch(argv)
-        while own:
-            reap()
-            assert steer is not None
-            decision = steer.after(True)
-            if decision == "end":
-                break
-            if (
-                isinstance(decision, str) or not isinstance(decision, Sequence) or not decision
-                or not all(isinstance(arg, str) for arg in decision)
-            ):
-                raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
-            if caught:
-                log(f"not starting {decision[0]}: got signal {caught[0]}")
-                code = 128 + caught[0]
-                break
-            code = launch(list(decision))
-        code = _past_budget(code, budget)
+            code = 128 + signal.SIGTERM
+        else:
+            reaper = _subreaper(True)
+            code = steered(argv)
     finally:
-        if status is not None:
-            os.close(status)
+        shut()
         if keeper is not None:
             keeper.kill()
             keeper.wait()
@@ -704,8 +906,14 @@ def run(
         heartbeat.stop()
         for signum, handler in previous.items():
             signal.signal(signum, handler)  # type: ignore[arg-type]
+        if wakeup is not None:
+            signal.set_wakeup_fd(wakeup)
+        if order is not None:
+            order.close()
         if prepared and teardown is not None:
             teardown()
+    if steer is not None and cancelled.is_set():
+        return 128 + signal.SIGTERM
     return code
 
 
@@ -776,19 +984,24 @@ def _await_gate(
     budget: Budget | None,
     pending: list[int],
     cancelled: threading.Event,
-) -> str | None:
-    """None once the gate says "g", else why it never ran: systemd-run can exit
-    long after spawn without exec'ing the gate (#1140 r1 f-1)."""
+    stopped: Callable[[], bool],
+) -> bool | str:
+    """Whether the gate will exec the anchor once it says "g" or "a", else why it
+    never ran: systemd-run can exit long after spawn without exec'ing the gate
+    (#1140 r1 f-1)."""
     while not pending and not cancelled.is_set():
         left = None if budget is None else budget.remaining()
+        if stopped():
+            return "the run was stopped"
         if left == 0:
             assert budget is not None
             budget.expired = True
             budget.signum = signal.SIGKILL
             return f"the gate did not start within the {budget.describe()}"
         if _readable(report, 0.1 if left is None else min(0.1, left)):
-            if os.read(report, 1) == b"g":
-                return None
+            said = os.read(report, 1)
+            if said in (b"g", b"a"):
+                return said == b"a"
             return f"the gate never started: its launcher exited {child.wait()}"
     if pending:
         return f"got signal {pending[0]}"
@@ -809,9 +1022,8 @@ def _wait(
     log: Log,
     tree: Tree,
     cancelled: threading.Event,
-    status: int | None = None,
+    exited: _Exit,
 ) -> int:
-    exited = _Exit(child, status)
     was_cancelled = False
     next_track = 0.0
     while True:
@@ -830,6 +1042,9 @@ def _wait(
             was_cancelled = True
             break
         if budget is not None and budget.remaining() <= 0:
+            code = exited.wait(0)
+            if code is not None:
+                return code
             break
     if was_cancelled:
         log(f"job cancelled; stopping {name} (pid {child.pid}) (SIGTERM)")
@@ -855,7 +1070,7 @@ def _wait(
         assert budget is not None
         budget.signum = signal.SIGKILL
     tree.track_if_listable()
-    if status is None:
+    if exited.status is None:
         child.kill()
         return child.wait()
     tree.end(log)
@@ -869,11 +1084,68 @@ def _readable(fd: int, timeout: float) -> bool:
     return bool(poller.poll(math.ceil(timeout * 1000)))
 
 
+def _ignore(_signum: int, _frame: FrameType | None) -> None:
+    pass
+
+
+class _DeliveryOrder:
+    """#3428: Python runs a signal's handler late; its wakeup byte is written at delivery."""
+
+    def __init__(self) -> None:
+        linux = sys.platform.startswith("linux")
+        self.folder = None if linux else tempfile.mkdtemp(prefix="orch-run-", dir="/tmp")
+        token = secrets.token_hex(8)
+        self.seen: list[tuple[object, int]] = []
+        self.inbox = self._bound(f"\0orch-run-{token}-inbox" if linux else "inbox")
+        self.mine = self._bound(f"\0orch-run-{token}-run" if linux else "run")
+        self.anchor = self._bound(f"\0orch-run-{token}-anchor" if linux else "anchor")
+        for sock in (self.mine, self.anchor):
+            sock.connect(self.inbox.getsockname())
+
+    def _bound(self, name: str) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(name if self.folder is None else os.path.join(self.folder, name))
+        sock.setblocking(False)
+        return sock
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                data, sender = self.inbox.recvfrom(64)
+            except BlockingIOError:
+                return
+            self.seen.extend((sender, signum) for signum in data)
+
+    def forget(self) -> None:
+        self._drain()
+        self.seen.clear()
+
+    def drop_exits_before_go(self) -> None:
+        self._drain()
+        self.seen = [event for event in self.seen if event[1] != signal.SIGCHLD]
+
+    def pop_caught_before_exit(self, signum: int, anchored: bool) -> bool:
+        self._drain()
+        me = self.mine.getsockname()
+        exits = (self.anchor if anchored else self.mine).getsockname(), signal.SIGCHLD
+        catches = [i for i, event in enumerate(self.seen) if event == (me, signum)]
+        exited = exits in self.seen[:catches[0] if catches else len(self.seen)]
+        self.seen = [event for event in self.seen if event != (me, signum)]
+        return not exited
+
+    def close(self) -> None:
+        for sock in (self.inbox, self.mine, self.anchor):
+            sock.close()
+        if self.folder is not None:
+            shutil.rmtree(self.folder, ignore_errors=True)
+
+
 class _Exit:
     def __init__(self, child: subprocess.Popen[bytes], status: int | None):
         self.child = child
         self.status = status
         self.said = b""
+        self.forwarded = False
 
     def wait(self, timeout: float) -> int | None:
         if self.status is None:
@@ -887,9 +1159,11 @@ class _Exit:
         if not chunk:
             return self.child.wait()
         self.said += chunk
-        if not self.said.endswith(b"\n"):
+        line, newline, _ = self.said.partition(b"\n")
+        if not newline:
             return None
-        return int(self.said)
+        self.forwarded = b"f" in line
+        return int(line.replace(b"f", b""))
 
 
 class Control:

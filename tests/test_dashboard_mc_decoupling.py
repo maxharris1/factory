@@ -179,7 +179,7 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     core = _js_top_level_names(JS_DIR / "story_core.js")
     detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
     assert not core & detail, sorted(core & detail)
-    assert {"DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill"} <= core
+    assert {"DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill", "TILES", "ageTile", "troubleChips", "trackerText", "trackerSpan"} <= core
     assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
@@ -200,6 +200,29 @@ def test_shared_headroom_and_format_helpers_live_in_mc_scripts() -> None:
     assert {"WINDOWS", "WINDOW_NAMES", "METER_CELLS", "usageTone", "accountName", "accountView"} <= (
         _js_top_level_names(JS_DIR / "accounts.js")
     )
+
+
+def test_slots_and_lanes_js_bindings_are_disjoint() -> None:
+    import lib.dashboard_page as dashboard_page
+    from lib.dashboard_pages import lanes, slots
+
+    slots_names = _js_top_level_names(JS_DIR / "slots.js")
+    lanes_names = _js_top_level_names(JS_DIR / "lanes.js")
+    assert not slots_names & lanes_names, sorted(slots_names & lanes_names)
+    assert {
+        "LANES", "LANES_MQ", "lanesStill", "probeDown", "deviceChip", "verbAt", "letters",
+        "tileAnims", "tileTick", "tileFrame", "intakeGroups",
+    } <= slots_names
+    assert {"queueSpeed", "queueLane", "renderLanes", "renderIntake"} <= lanes_names
+    assert not re.search(r"__[A-Z]+__", slots.SCRIPT)
+    table = slots.slots_table()
+    assert set(table) == {"tiles", "attention", "glyph", "intake_group", "fed_today"}
+    assert all(table[k] == lanes.lanes_table()[k] for k in table)
+    assert slots.SCRIPT + lanes.SCRIPT in dashboard_page.SCRIPT
+    lanes_js = (JS_DIR / "lanes.js").read_text(encoding="utf-8")
+    assert "Object.assign(LANES, __LANES__);" in lanes_js
+    assert "var LANES" not in lanes_js
+
 
 def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
     backlog = importlib.import_module("lib.dashboard_pages.backlog")
