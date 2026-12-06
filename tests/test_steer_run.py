@@ -1,8 +1,10 @@
 import json
+import os
 import signal
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -153,4 +155,121 @@ def test_two_children_share_one_shell(
     assert started == gated and len(set(started)) == 2, "one started and one open_gate per child"
     assert events == ["start 1", "kill 1", "after", "start 2", "kill 2", "after"], (
         "each keeper was killed before after ran and before the next keeper started"
+    )
+
+
+EXITS = "import sys; sys.exit(int(sys.argv[1]))"
+WRITES = "import sys; open(sys.argv[1], 'w').close()"
+
+
+class Case(NamedTuple):
+    exit: int
+    reply: object
+    signal_in: str | None
+    gated: bool
+    code: int | type[TypeError]
+    after_calls: int
+    keepers: int
+    budgets: list[int]
+
+
+CASES = {
+    "signal-in-tree-end": Case(0, "marker", "tree-end", True, 143, 1, 1, [143]),
+    "signal-in-setup": Case(0, "marker", "setup", True, 143, 0, 0, []),
+    "end": Case(5, "end", None, True, 5, 1, 1, [5]),
+    "type-error-str": Case(0, "stop", None, True, TypeError, 1, 1, []),
+    "type-error-empty": Case(0, [], None, True, TypeError, 1, 1, []),
+    "type-error-ints": Case(0, [1, 2], None, True, TypeError, 1, 1, []),
+    "127-gated": Case(0, "missing", None, True, 127, 1, 2, [127]),
+    "127-ungated": Case(0, "missing", None, False, 127, 1, 2, [127]),
+}
+
+
+@pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
+def test_a_queued_signal_and_the_last_code(
+    case: Case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    budgets: list[int] = []
+    started: list[int] = []
+    shell: list[str] = []
+    calls: list[bool] = []
+    marker = tmp_path / "marker"
+    replies = {
+        "marker": [sys.executable, "-c", WRITES, str(marker)],
+        "missing": [str(tmp_path / "missing")],
+    }
+
+    def session_keeper(_env) -> Keeper:
+        keeper = Keeper(1 + sum(e.startswith("start") for e in events), events)
+        events.append(f"start {keeper.number}")
+        return keeper
+
+    real_past_budget = job_run._past_budget
+
+    def past_budget(code, budget):
+        budgets.append(code)
+        return real_past_budget(code, budget)
+
+    class SignalledTree(job_run.Tree):
+        ends = 0
+
+        def end(self, log) -> None:
+            super().end(log)
+            SignalledTree.ends += 1
+            if case.signal_in == "tree-end" and SignalledTree.ends == 1:
+                signal.raise_signal(signal.SIGTERM)
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            if len(calls) > 1:
+                return "end"
+            if isinstance(case.reply, str):
+                return replies.get(case.reply, case.reply)
+            return case.reply
+
+    def setup() -> None:
+        shell.append("setup")
+        if case.signal_in == "setup":
+            signal.raise_signal(signal.SIGTERM)
+
+    for signum in GUARDED:
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            signal.signal(signum, signal.SIG_DFL)
+    handlers = {signum: signal.getsignal(signum) for signum in GUARDED}
+    monkeypatch.setattr(job_run, "_session_keeper", session_keeper)
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "_past_budget", past_budget)
+    monkeypatch.setattr(job_run, "Tree", SignalledTree)
+
+    def run() -> int:
+        return job_run.run(
+            [sys.executable, "-c", EXITS, str(case.exit)],
+            beat=lambda: None,
+            interval=60,
+            log=lambda _m: None,
+            setup=setup,
+            teardown=lambda: shell.append("teardown"),
+            started=started.append if case.gated else None,
+            steer=Steer(),
+        )
+
+    if case.code is TypeError:
+        with pytest.raises(TypeError):
+            run()
+    else:
+        assert run() == case.code, "run returned the expected status"
+    assert calls == [True] * case.after_calls, "after ran once per own exit, never after a 127"
+    assert budgets == case.budgets, "_past_budget ran once on the final status"
+    assert not marker.exists(), "the argv returned after a queued signal never started"
+    assert events == [
+        f"{step} {n}" for n in range(1, case.keepers + 1) for step in ("start", "kill")
+    ], "one keeper per launch, each killed"
+    for pid in started:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    assert shell == ["setup", "teardown"]
+    assert {signum: signal.getsignal(signum) for signum in GUARDED} == handlers, (
+        "the handlers were restored"
     )

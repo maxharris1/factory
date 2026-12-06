@@ -56,7 +56,9 @@ same process that runs the command:
   says so, and the env cap the caller passed still applies;
 * with a `steer` (#3426), a command that ran to its own exit, inside its
   budget and not cancelled, can be followed by another argv under the same
-  heartbeat, handlers, subreaper, setup and teardown.
+  heartbeat, handlers, subreaper, setup and teardown; a signal after the
+  command exited stops the next argv, a bad return from `steer.after`
+  raises TypeError, and a next argv that cannot start ends the run with 127.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
@@ -421,7 +423,12 @@ def run(
     `steer.after(True)`, which returns the next argv or "end". The next argv
     runs with its own run tag, scope, session keeper, gate and reader, in
     the same working directory and with the same `output` or `duplex`; run
-    returns the last command's status.
+    returns the last command's status. A signal that arrives once the
+    command has exited is queued: `after` still runs, but the argv it
+    returns never starts and run returns 128 + the signal. A return that is
+    neither "end" nor a non-empty sequence of strings raises TypeError once
+    the command is reaped. A next argv that cannot start returns 127
+    without another call to `after`.
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -440,16 +447,21 @@ def run(
     previous: dict[int, object] = {}
     at_gate = False
     own = False
+    exited = False
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
-        if child is None or at_gate:
+        if (
+            child is None or at_gate or exited
+            or (steer is not None and child.poll() is not None)
+        ):
             pending.append(signum)
         elif signum != signal.SIGINT and child.poll() is None:
             child.send_signal(signum)
 
     def launch(argv: Sequence[str]) -> int:
-        nonlocal child, keeper, reader, writer, status, at_gate, own
+        nonlocal child, keeper, reader, writer, status, at_gate, own, exited
         own = False
+        exited = False
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -612,11 +624,12 @@ def run(
         tree = tree_of(scope)
         try:
             code = _wait(child, budget, argv[0], log, tree, cancelled, status)
+            exited = steer is not None
         finally:
             tree.end(log)
             child.wait()
         own = (
-            steer is not None and code >= 0 and not cancelled.is_set()
+            steer is not None and launched and code >= 0 and not cancelled.is_set()
             and not (budget is not None and budget.expired)
         )
         return code if code >= 0 else 128 - code
@@ -665,6 +678,15 @@ def run(
             assert steer is not None
             decision = steer.after(True)
             if decision == "end":
+                break
+            if (
+                isinstance(decision, str) or not isinstance(decision, Sequence) or not decision
+                or not all(isinstance(arg, str) for arg in decision)
+            ):
+                raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
+            if pending:
+                log(f"not starting {decision[0]}: got signal {pending[0]}")
+                code = 128 + pending[0]
                 break
             code = launch(list(decision))
         code = _past_budget(code, budget)
