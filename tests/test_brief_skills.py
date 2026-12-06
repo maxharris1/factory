@@ -467,6 +467,14 @@ def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_ful
         assert POTETO_MODE not in scoped.paths
         assert INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
 
+    evidence_check = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="evidence-check")
+    assert not isinstance(evidence_check, str)
+    assert evidence_check.paths == (
+        f"{FACTORY_ROOT}/skills/factory/factory-reviewer/SKILL.md",
+        f"{FACTORY_ROOT}/skills/factory/harness/codex.md",
+    )
+    assert evidence_check.models is None
+
     unknown_mode = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="unknown-mode")
     assert isinstance(unknown_mode, str) and "unknown skill scope" in unknown_mode
     empty_mode = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="")

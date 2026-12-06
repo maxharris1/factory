@@ -157,6 +157,89 @@ def task(brief: str) -> str:
     return brief.split("## Method\n", 1)[1].split("\n## ", 1)[0]
 
 
+QA_REPORT = {
+    "report_id": "7452",
+    "result": "FAIL",
+    "report_url": "https://github.com/owner/repo/pull/42#issuecomment-7452",
+    "evidence_url": "https://evidence.example.com/runs/7452/",
+}
+EVIDENCE_CHECK_JOB = ("review", "codex", 1, snapshots.HEAD, {"round": "2/3", "source": "qa-evidence"})
+
+
+def evidence_check_brief(qa: object = QA_REPORT, factory_md: str = snapshots.FACTORY_MD) -> str:
+    action, recipient, attempt, head, extra = EVIDENCE_CHECK_JOB
+    evidence = {} if qa is None else {"evidence": {"qa": qa}}
+    job = snapshots._job(action, recipient, attempt, head, {**extra, **evidence})
+    context, findings = parse_factory_context(factory_md)
+    assert context is not None, findings
+    return render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+
+
+def skills_section(brief: str) -> str:
+    return brief.split("## Skills\n", 1)[1].split("\n## ", 1)[0]
+
+
+def test_a_qa_evidence_review_reads_the_report_and_judges_each_qa_criterion() -> None:
+    method = task(evidence_check_brief())
+    assert "Mode: `evidence-check`." in method
+    for named in (QA_REPORT["report_url"], QA_REPORT["evidence_url"], "`FAIL`", "each `qa` criterion"):
+        assert named in method
+
+
+def test_an_evidence_check_skips_the_diff_the_gates_interrogate_and_blast_radius() -> None:
+    brief = evidence_check_brief()
+    method = task(brief)
+    for gone in (
+        "Read the whole diff",
+        "Read the fix delta",
+        "range-diff",
+        "CI result",
+        "Close the earlier rounds",
+        "Earlier rounds",
+        "Could delete",
+        "[closed]",
+    ):
+        assert gone not in brief.split("## Review rules", 1)[0], gone
+    skills = skills_section(brief)
+    assert "factory-reviewer/SKILL.md" in skills
+    for gone in ("interrogate", "blast-radius", "principle-prove-it-works", "Helper models"):
+        assert gone not in skills
+    assert "Do not boot or drive the app" in method
+
+
+def test_an_evidence_check_with_no_evidence_link_says_the_report_links_none() -> None:
+    method = task(evidence_check_brief({**QA_REPORT, "evidence_url": None}))
+    assert QA_REPORT["report_url"] in method
+    assert "The report links no evidence." in method
+
+
+@pytest.mark.parametrize(
+    "qa",
+    [None, {**QA_REPORT, "report_url": "http://github.com/owner/repo/pull/42#issuecomment-7452"}],
+    ids=["missing", "http-report"],
+)
+def test_an_evidence_check_without_a_usable_report_posts_blocked(qa: object) -> None:
+    method = task(evidence_check_brief(qa))
+    assert "Mode: `evidence-check`." in method
+    assert "The job data carries no QA report" in method
+    assert "`verdict=BLOCKED`" in method and "`evidence.qa`" in method
+    assert "github.com/owner/repo/pull/42#issuecomment-7452" not in method
+
+
+def test_an_evidence_check_verdict_header_carries_check_and_parses() -> None:
+    template = header(evidence_check_brief())
+    filled = (
+        template.replace("ac=<met|unmet>", "ac=unmet")
+        .replace("verdict=<APPROVE|REVISE|BLOCKED>", "verdict=REVISE")
+        .replace(" repeat=<id>", "")
+        .replace(" unsat=<id>", "")
+    )
+    assert parse_header_line(filled)["check"] == "qa-evidence"
+    assert "check=" not in header(review_brief("2/3"))
+
+
 def merge_update_task(verify: str, block_on: str = "user-impact") -> str:
     facts = {
         "base": "dev",
@@ -189,6 +272,7 @@ REVIEW_TASKS = {
         "later-round": lambda md=md: task(brief_from(md, "3/3")),
         "user-impact-fix-round": lambda md=md: task(brief_from(md.replace("review:\n", USER_IMPACT), "2/3")),
         "user-impact-merge-update": lambda verify=verify: merge_update_task(verify),
+        "evidence-check": lambda md=md: task(evidence_check_brief(factory_md=md)),
     }.items()
 }
 
@@ -200,7 +284,13 @@ def test_the_reviewer_never_boots_the_app_and_runs_no_verify_skill(case: str) ->
         assert gone not in text
 
 
-QA_MODE_CASES = {"full": "review", "fix-check": "review-user-impact-round-2", "update-check": "review-update"}
+QA_MODE_CASES = {
+    "full": "review",
+    "fix-check": "review-user-impact-round-2",
+    "update-check": "review-update",
+    "evidence-check": "review-evidence-check",
+}
+REVIEW_JOBS = {**snapshots.CASES, "review-evidence-check": EVIDENCE_CHECK_JOB}
 LANE_LINES = (
     "- verify skill:",
     ".claude/skills/verify-cleffy/SKILL.md",
@@ -214,7 +304,7 @@ LANE_LINES = (
 
 
 def case_brief(case: str, factory_md: str) -> str:
-    job = snapshots._job(*snapshots.CASES[case])
+    job = snapshots._job(*REVIEW_JOBS[case])
     context, findings = parse_factory_context(factory_md)
     assert context is not None, findings
     return render_brief(
@@ -462,6 +552,7 @@ MODE_CASES = {
     "user-impact-fix-round": ("fix-check", REVIEW_TASKS["user-impact-fix-round-none"]),
     "user-impact-merge-update": ("update-check", REVIEW_TASKS["user-impact-merge-update-none"]),
     "any-failure-merge-update": ("update-check", lambda: merge_update_task("none", block_on="any-failure")),
+    "qa-evidence": ("evidence-check", lambda: task(evidence_check_brief())),
 }
 FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run."
 
@@ -470,7 +561,7 @@ FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run.
 def test_the_brief_names_one_mode_and_its_reason(case: str) -> None:
     mode, make = MODE_CASES[case]
     text = make()
-    named = re.findall(r"^Mode: `(update-check|fix-check|full)`\. (\S.*)$", text, re.MULTILINE)
+    named = re.findall(r"^Mode: `(update-check|fix-check|evidence-check|full)`\. (\S.*)$", text, re.MULTILINE)
     assert [found for found, _ in named] == [mode]
     assert len(named[0][1]) > len("Mode reason.")
     assert "verify-fix" not in text
@@ -540,6 +631,7 @@ _OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "
         ({"round_number": 2, "block_on": "user-impact", "prior_findings": ()}, "fix-check"),
         ({"round_number": 2, "block_on": "any-failure", "prior_findings": _OPEN_FINDINGS}, "fix-check"),
         ({"round_number": 2, "block_on": "any-failure", "prior_findings": ()}, "full"),
+        ({"round_number": 2, "qa_evidence_check": True, "update": _UPDATE_FACT}, "evidence-check"),
     ],
     ids=[
         "round-1-update",
@@ -555,6 +647,7 @@ _OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "
         "round-2-user-impact",
         "round-2-any-failure-with-prior-findings",
         "round-2-any-failure-without-prior-findings",
+        "qa-evidence-beats-update",
     ],
 )
 def test_review_mode_precedence(overrides: dict[str, object], expected_mode: str) -> None:
@@ -565,6 +658,7 @@ def test_review_mode_precedence(overrides: dict[str, object], expected_mode: str
         "rebase": None,
         "rebased": False,
         "prior_findings": (),
+        "qa_evidence_check": False,
         **overrides,
     }
     mode, reason = review_mode(facts)
@@ -709,6 +803,7 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     assert "on every review" not in text
     assert "verify-fix" not in text
     assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
+    assert "`evidence-check`" in text and "check=qa-evidence" in text
 
 
 
