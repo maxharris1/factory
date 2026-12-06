@@ -1,0 +1,165 @@
+{
+  "tickets": [
+    {
+      "repo": "acme/app",
+      "ticket_id": "1",
+      "title": "acme question",
+      "urgent": false,
+      "tracker": "github",
+      "state": "waiting-max",
+      "round": 1,
+      "gate_count": 0,
+      "stuck": false,
+      "paused_action": null,
+      "job_stopping": false,
+      "wait": {
+        "why": "question",
+        "comment_id": null,
+        "detail": "Which endpoint should acme/app#1 call?"
+      },
+      "actions": [
+        "close",
+        "hand-off"
+      ],
+      "state_age_seconds": 300,
+      "shipped_at": null,
+      "shipped_how": null,
+      "record": "acme/app#1",
+      "pr": null,
+      "source": null
+    },
+    {
+      "repo": "acme/app",
+      "ticket_id": "2",
+      "title": "acme stuck",
+      "urgent": false,
+      "tracker": "github",
+      "state": "waiting-max",
+      "round": 1,
+      "gate_count": 0,
+      "stuck": true,
+      "paused_action": null,
+      "job_stopping": false,
+      "wait": {
+        "why": "stuck",
+        "comment_id": null,
+        "detail": "Build stalled on acme/app#2."
+      },
+      "actions": [
+        "retry",
+        "close",
+        "hand-off"
+      ],
+      "state_age_seconds": 200,
+      "shipped_at": null,
+      "shipped_how": null,
+      "record": "acme/app#2",
+      "pr": null,
+      "source": null
+    },
+    {
+      "repo": "Other/APP",
+      "ticket_id": "3",
+      "title": "other question",
+      "urgent": false,
+      "tracker": "github",
+      "state": "waiting-max",
+      "round": 1,
+      "gate_count": 0,
+      "stuck": false,
+      "paused_action": null,
+      "job_stopping": false,
+      "wait": {
+        "why": "question",
+        "comment_id": null,
+        "detail": "Approve the schema change on Other/APP#3?"
+      },
+      "actions": [
+        "close",
+        "hand-off"
+      ],
+      "state_age_seconds": 150,
+      "shipped_at": null,
+      "shipped_how": null,
+      "record": "Other/APP#3",
+      "pr": null,
+      "source": null
+    },
+    {
+      "repo": "maxharris1/coo",
+      "ticket_id": "4",
+      "title": "coo plan",
+      "urgent": false,
+      "tracker": "github",
+      "state": "waiting-max",
+      "round": 1,
+      "gate_count": 0,
+      "stuck": false,
+      "paused_action": null,
+      "job_stopping": false,
+      "wait": {
+        "why": "plan-size",
+        "comment_id": null,
+        "detail": "Plan estimate exceeds 400 lines on maxharris1/coo#4."
+      },
+      "actions": [
+        "close",
+        "hand-off"
+      ],
+      "state_age_seconds": 100,
+      "shipped_at": null,
+      "shipped_how": null,
+      "record": "maxharris1/coo#4",
+      "pr": null,
+      "source": null
+    },
+    {
+      "repo": "maxharris1/driver-only",
+      "ticket_id": "5",
+      "title": "driver row",
+      "urgent": false,
+      "tracker": "github",
+      "state": "waiting-max",
+      "round": 1,
+      "gate_count": 0,
+      "stuck": false,
+      "paused_action": null,
+      "job_stopping": false,
+      "wait": {
+        "why": "question",
+        "comment_id": null,
+        "detail": "Driver is handling maxharris1/driver-only#5."
+      },
+      "actions": [
+        "close",
+        "hand-off"
+      ],
+      "state_age_seconds": 50,
+      "shipped_at": null,
+      "shipped_how": null,
+      "record": "maxharris1/driver-only#5",
+      "pr": null,
+      "source": null,
+      "owner": {
+        "who": "driver",
+        "note": "hold"
+      }
+    }
+  ],
+  "feeder": {
+    "eligible": 0,
+    "fed": 0,
+    "waiting_capacity": 0,
+    "waiting_blocked": 0,
+    "items": []
+  },
+  "driver_inbox": [],
+  "attention": {
+    "count": 0,
+    "items": [],
+    "driver": {
+      "count": 0,
+      "more": 0
+    }
+  }
+}

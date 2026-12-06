@@ -139,3 +139,53 @@ def test_the_default_boot_serves_the_inbox_order_site_on_the_dashboard_origin(tm
     finally:
         process.kill()
         process.wait(timeout=10)
+
+
+def _chips(html: str) -> list[tuple[str, str]]:
+    return [
+        (repo, label)
+        for repo, label in re.findall(
+            r'<button class="in-filter" type="button" data-repo="([^"]*)" aria-pressed="[^"]*">([^<]*)</button>',
+            html,
+        )
+    ]
+
+
+def test_the_default_boot_serves_the_inbox_repos_sites_on_the_dashboard_origin(tmp_path: Path) -> None:
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        static_page = f"{url}inbox-repos/inbox.html"
+        empty_page = f"{url}inbox-repos-empty/inbox.html"
+        assert f"inbox repos: {static_page}" in before
+        assert f"inbox repos empty: {empty_page}" in before
+
+        with urllib.request.urlopen(static_page, timeout=5) as response:
+            html = response.read().decode()
+        assert _chips(html) == [("acme/app", "acme/app"), ("Other/APP", "Other/APP"), ("maxharris1/coo", "coo")]
+        assert "driver-only" not in html
+
+        empty_status = empty_page.replace("inbox.html", "status.json")
+        for _load in range(2):
+            with urllib.request.urlopen(empty_page, timeout=5) as response:
+                empty_html = response.read().decode()
+            assert _chips(empty_html) == [("acme/app", "acme/app"), ("Other/APP", "Other/APP"), ("maxharris1/coo", "coo")]
+            with urllib.request.urlopen(empty_status, timeout=5) as response:
+                loaded = json.load(response)
+            assert [opt.repo for opt in inbox.repo_chips(loaded)] == ["acme/app", "Other/APP", "maxharris1/coo"]
+            deadline = time.monotonic() + 10
+            current = loaded
+            while inbox.groups(current, "acme/app") and time.monotonic() < deadline:
+                time.sleep(0.2)
+                with urllib.request.urlopen(empty_status, timeout=5) as response:
+                    current = json.load(response)
+            assert inbox.groups(current, "acme/app") == []
+            assert [(opt.repo, opt.label) for opt in inbox.repo_chips(current)] == [
+                ("Other/APP", "APP"),
+                ("maxharris1/coo", "coo"),
+            ]
+            assert current["generated_at_epoch"] > loaded["generated_at_epoch"]
+    finally:
+        process.kill()
+        process.wait(timeout=10)

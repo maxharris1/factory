@@ -36,6 +36,7 @@ EXPECTED_JOURNEYS = frozenset({
     "dashboard-mission-control",
     "dashboard-backlog-gates",
     "dashboard-inbox-order",
+    "dashboard-inbox-repos",
     "cli-scratch-db",
 })
 EXPECTED_PINNED = frozenset({
@@ -44,6 +45,7 @@ EXPECTED_PINNED = frozenset({
     "verify-factory/features/cli-scratch-db.md",
     "verify-factory/features/dashboard-backlog-gates.md",
     "verify-factory/features/dashboard-inbox-order.md",
+    "verify-factory/features/dashboard-inbox-repos.md",
     "verify-factory/features/dashboard-mission-control.md",
 })
 
@@ -586,3 +588,62 @@ def test_verify_factory_inbox_order_pack_keeps_passed_and_bulk_lists_longest_fir
     doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
     assert "`acme/app#21`, `acme/app#20`" in doc
     assert "`app#R-1`, `app#R-2`, `app#R-3`" in doc
+
+
+INBOX_REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos"
+
+
+def test_verify_factory_inbox_repos_journey_covers_chips_filtering_and_empty_poll(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
+    assert "QA_LANE_PACK" not in doc
+    driving = _section(doc, "Driving it with verify-factory")
+    assert _bash_blocks(driving) == []
+    for token in (
+        "/inbox-repos/inbox.html",
+        "/inbox-repos-empty/inbox.html",
+        "`acme/app`",
+        "`Other/APP`",
+        "`coo`",
+        "`maxharris1/driver-only`",
+        "Nothing matches these chips.",
+        "Pick a row to see exactly what is asked.",
+    ):
+        assert token in doc, token
+
+    snapshot = {**_snapshot(tmp_path / "seed"), **json.loads((INBOX_REPOS_PACK / "status.json").read_text(encoding="utf-8"))}
+    assert [(opt.repo, opt.label) for opt in inbox.repo_chips(snapshot)] == [
+        ("acme/app", "acme/app"),
+        ("Other/APP", "Other/APP"),
+        ("maxharris1/coo", "coo"),
+    ]
+    assert _inbox_order(snapshot) == {
+        "A question for you": ["acme/app#1", "other/app#3"],
+        "A plan to approve": ["maxharris1/coo#4"],
+        "Stopped, needs a call": ["acme/app#2"],
+    }
+    assert inbox.yours_waiting(snapshot) == 4
+    assert {kind.heading: [inbox.row_key(row) for row in rows] for kind, rows in inbox.groups(snapshot, "acme/app")} == {
+        "A question for you": ["acme/app#1"],
+        "Stopped, needs a call": ["acme/app#2"],
+    }
+    assert {kind.heading: [inbox.row_key(row) for row in rows] for kind, rows in inbox.groups(snapshot, "Other/APP")} == {
+        "A question for you": ["other/app#3"],
+    }
+
+    polled = _lane().repos_empty_poll(snapshot)
+    assert inbox.groups(polled, "acme/app") == []
+    assert [(opt.repo, opt.label) for opt in inbox.repo_chips(polled, "acme/app")] == [
+        ("Other/APP", "Other/APP"),
+        ("maxharris1/coo", "coo"),
+        ("acme/app", "acme/app"),
+    ]
+    assert "Nothing matches these chips." in inbox.inbox_main(polled, repo="acme/app")
+    assert [(opt.repo, opt.label) for opt in inbox.repo_chips(polled)] == [
+        ("Other/APP", "APP"),
+        ("maxharris1/coo", "coo"),
+    ]
+
+    feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", {
+        path.name: path.read_text(encoding="utf-8") for path in sorted(FEATURES_DIR.iterdir()) if path.is_file()})
+    for path in ("lib/dashboard_pages/inbox.py", "lib/dashboard_static/js/inbox.js", "lib/dashboard_static/css/inbox.css"):
+        assert "dashboard-inbox-repos" in match_pr_surface([path], feature_map=feature_map).source_path_journeys, path
