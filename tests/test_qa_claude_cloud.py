@@ -2091,6 +2091,66 @@ def test_helper_script_answers_a_version_request_end_to_end(tmp_path: Path) -> N
     assert reply["version"] == "2.1.323"
 
 
+def _write_path_recording_claude(bin_dir: Path, path_log: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    exe = bin_dir / "claude"
+    exe.write_text(f'#!/bin/sh\nprintf "%s" "$PATH" > {shlex.quote(str(path_log))}\necho "2.1.400 (Claude Code)"\n')
+    exe.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [{"op": "version"}, {"op": "stop", "agent_id": "session_01abc"}],
+    ids=["version", "stop"],
+)
+def test_bare_claude_resolves_from_home_local_bin_under_a_non_login_path(
+    tmp_path: Path, request_fields: dict[str, str]
+) -> None:
+    home = tmp_path / "home"
+    user_bin = home / ".local" / "bin"
+    path_log = tmp_path / "child-path"
+    _write_path_recording_claude(user_bin, path_log)
+    reply = _claude_cloud_exec.dispatch(
+        {**request_fields, "claude_binary": "claude"},
+        environ={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        home=home,
+    )
+    assert reply["ok"] is True, reply
+    assert path_log.read_text().split(os.pathsep) == ["/usr/bin", "/bin", str(user_bin)]
+
+
+def test_bare_claude_missing_from_path_and_home_local_bin_is_not_found(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    reply = _claude_cloud_exec.dispatch(
+        {"op": "version", "claude_binary": "claude"},
+        environ={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        home=home,
+    )
+    assert reply["kind"] == "not_found", reply
+
+
+def test_explicit_claude_path_runs_as_given_and_is_not_found_when_missing(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    explicit_bin = tmp_path / "opt" / "bin"
+    path_log = tmp_path / "child-path"
+    _write_path_recording_claude(explicit_bin, path_log)
+    _write_path_recording_claude(home / ".local" / "bin", tmp_path / "unused")
+    environ = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    found = _claude_cloud_exec.dispatch(
+        {"op": "version", "claude_binary": str(explicit_bin / "claude")}, environ=environ, home=home
+    )
+    assert found["version"] == "2.1.400", found
+    assert path_log.read_text() == "/usr/bin:/bin"
+
+    missing = _claude_cloud_exec.dispatch(
+        {"op": "version", "claude_binary": str(tmp_path / "missing" / "claude")}, environ=environ, home=home
+    )
+    assert missing["kind"] == "not_found", missing
+    assert not (tmp_path / "unused").exists()
+
+
 class _LoginShellTransport:
     def __init__(self, env: Mapping[str, str]) -> None:
         self.env = dict(env)
