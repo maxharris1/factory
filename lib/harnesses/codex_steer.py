@@ -299,6 +299,8 @@ class CodexSteer:
         self._reinterrupt: str | None = None
         self._interrupting = False
         self._pausing: list[SteerRequest] = []
+        self._command: SteerRequest | None = None
+        self._ended = False
         self._briefed = False
         self._early: dict[str, dict | None] = {}
         self._turn_done = False
@@ -335,8 +337,8 @@ class CodexSteer:
                     if isinstance(frame, dict):
                         self._receive(frame)
                     self._step()
-                if not self._stdin.closed:
-                    self.failure = "app-server exited mid-run"
+                if not self._ended:
+                    self.failure = self.failure or "app-server exited mid-run"
                 for request in list(self._awaiting.values()):
                     self._finish(request, "failed", "app-server exited before replying")
         finally:
@@ -367,6 +369,10 @@ class CodexSteer:
             yield from lines or [None]
         if buffer:
             yield buffer
+
+    def _end(self) -> None:
+        self._ended = True
+        self._close_stdin()
 
     def _close_stdin(self) -> None:
         with suppress(BrokenPipeError):
@@ -480,7 +486,7 @@ class CodexSteer:
     def _turn_completed(self, turn: ActiveTurn, params: dict) -> None:
         self._emit("turn/completed", params)
         self.failure = _turn_failure(params)
-        self._turn_done = turn.autonomous
+        self._turn_done = self._turn_done or turn.autonomous
         if self.active_turn == turn:
             self.active_turn = None
 
@@ -542,7 +548,7 @@ class CodexSteer:
         ):
             self._settle_pause("applied")
         if idle and self._idle() and (scanned or time.monotonic() - self._failing_since >= self.retry_seconds):
-            self._close_stdin()
+            self._end()
 
     def _idle(self) -> bool:
         return (
@@ -567,7 +573,7 @@ class CodexSteer:
         for request in requests:
             if request.id not in self._handled:
                 self._handled.add(request.id)
-                self._act(request)
+                self._admit(request)
         for request_id in list(self._unacked):
             self._ack(request_id)
         return scanned
@@ -593,6 +599,12 @@ class CodexSteer:
         if self._failing_since is None:
             self._failing_since = time.monotonic()
 
+    def _admit(self, request: SteerRequest) -> None:
+        if request.op != "stop" and self._command is not None:
+            self._deferred.append(partial(self._admit, request))
+        else:
+            self._act(request)
+
     def _act(self, request: SteerRequest, paused: bool | None = None) -> None:
         paused = self.paused if paused is None else paused
         if self._stdin.closed:
@@ -604,6 +616,8 @@ class CodexSteer:
             self._nudge(request, paused)
         else:
             self._awaiting[request.id] = request
+            if request.op != "stop":
+                self._command = request
             outcome = OPS[request.op](self, request)
             if outcome is not None:
                 self._finish(request, *outcome)
@@ -615,6 +629,8 @@ class CodexSteer:
 
     def _finish(self, request: SteerRequest, status: str, detail: str = "") -> None:
         self._awaiting.pop(request.id, None)
+        if self._command is request:
+            self._command = None
         self.session.record_steer(request.actor, request.op, request.text, status, request.pin_to_pr)
         self._unacked[request.id] = (status, detail)
         self._ack(request.id)
@@ -661,7 +677,7 @@ class CodexSteer:
         if self.active_turn is not None:
             params = {"threadId": self.thread_id, "turnId": self.active_turn.id}
             self._request("turn/interrupt", params, _ignore, _ignore)
-        self._close_stdin()
+        self._end()
         return ("applied", "")
 
     def _pause(self, request: SteerRequest) -> None:
