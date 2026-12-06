@@ -1403,7 +1403,18 @@ def test_every_new_css_rule_is_scoped_to_the_accounts_page() -> None:
 
 def test_accounts_stylesheet_gives_the_accounts_and_scorecard_panels_full_width() -> None:
     full_width = _full_width_selectors(read_asset("css/accounts.css"))
-    assert {"#mc-accounts", f"#{SCORECARD}"} <= full_width
+    assert {"#mc-accounts", "#routing", f"#{SCORECARD}", "#rules"} <= full_width
+
+
+def test_accounts_stylesheet_owns_rules_and_routing_editor_styles() -> None:
+    css = read_asset("css/accounts.css")
+    assert "#mc-accounts ~ #rules .sys-sub{" in css
+    assert "#mc-accounts ~ #rules .feed .sys-proj{" in css
+    assert ".mc-a-rt-actions{display:flex;flex-wrap:wrap;align-items:center;" in css
+    assert ".mc-a-rt-actions .re-confirm{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;" in css
+    assert ".mc-a-rt-actions .re-out,.mc-a-rt-slug .re-out{" in css
+    assert ".mc-a-rt-actions .re-out.ok,.mc-a-rt-slug .re-out.ok{color:var(--ok)}" in css
+    assert ".mc-a-rt-actions .re-out.bad,.mc-a-rt-slug .re-out.bad{color:var(--bad)}" in css
 
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
