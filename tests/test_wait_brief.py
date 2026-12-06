@@ -17,7 +17,7 @@ BASE = {
     "tldr": "The builder asks which cache to keep.",
     "decision_prompt": "Keep the shared cache or the per-job cache?",
     "why_it_matters": "The per-job cache downloads 300 MB on every run.",
-    "recommended": {"kind": "choice", "id": "shared", "reason": "It is already warm."},
+    "recommended": {"kind": "choice", "id": "Shared", "reason": "It is already warm."},
     "choices": [
         {"label": "Shared", "detail": "Keep the shared cache.", "reply_text": "Keep the shared cache.", "is_default": True},
         {"label": "Per job", "detail": "Use a fresh cache.", "reply_text": "Use a per-job cache.", "is_default": False},
@@ -30,7 +30,7 @@ EXPECTED = Brief(
     tldr="The builder asks which cache to keep.",
     decision_prompt="Keep the shared cache or the per-job cache?",
     why_it_matters="The per-job cache downloads 300 MB on every run.",
-    recommended=Recommendation(kind="choice", id="shared", reason="It is already warm."),
+    recommended=Recommendation(kind="choice", id="Shared", reason="It is already warm."),
     choices=(
         Choice(label="Shared", detail="Keep the shared cache.", reply_text="Keep the shared cache.", is_default=True),
         Choice(label="Per job", detail="Use a fresh cache.", reply_text="Use a per-job cache.", is_default=False),
@@ -89,9 +89,11 @@ def test_valid_brief_parses_to_its_typed_shape():
     assert brief.as_dict() == BASE
 
 
-@pytest.mark.parametrize("brief", [EXPECTED, NEUTRAL], ids=["full", "neutral"])
-def test_as_dict_round_trips_to_an_equal_brief(brief):
-    assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+@pytest.mark.parametrize(
+    ("brief", "why"), [(EXPECTED, WHY), (NEUTRAL, "waiting-external")], ids=["full", "neutral"]
+)
+def test_as_dict_round_trips_to_an_equal_brief(brief, why):
+    assert parse_brief(json.dumps(brief.as_dict()), why) == brief
 
 
 def test_editing_the_export_leaves_the_brief_and_its_round_trip_unchanged():
@@ -152,7 +154,8 @@ SIX_KEYS = {"_": "a", "a" * 32: "b", "question_id": "q1", "job_id": "j1", "pr": 
 def test_six_valid_action_context_keys_are_accepted():
     doc = {
         **BASE,
-        "recommended": {"kind": "action", "id": "requeue", "reason": "The fix landed."},
+        "recommended": {"kind": "action", "id": "answer", "reason": "The fix landed."},
+        "choices": [{**choice, "is_default": False} for choice in BASE["choices"]],
         "action_context": SIX_KEYS,
         "confidence": "high",
     }
@@ -161,7 +164,8 @@ def test_six_valid_action_context_keys_are_accepted():
 
     assert brief == dataclasses.replace(
         EXPECTED,
-        recommended=Recommendation(kind="action", id="requeue", reason="The fix landed."),
+        recommended=Recommendation(kind="action", id="answer", reason="The fix landed."),
+        choices=tuple(dataclasses.replace(choice, is_default=False) for choice in EXPECTED.choices),
         action_context=MappingProxyType(SIX_KEYS),
         confidence="high",
     )
@@ -173,8 +177,11 @@ def test_six_valid_action_context_keys_are_accepted():
 )
 def test_strings_at_their_cap_are_kept_whole(path, cap):
     at_cap = "a" * cap
+    doc = json.loads(edited(path, at_cap))
+    if path in (["recommended", "id"], ["choices", 0, "label"]):
+        doc["recommended"]["id"] = doc["choices"][0]["label"] = at_cap
 
-    brief = parse_brief(edited(path, at_cap), WHY)
+    brief = parse_brief(json.dumps(doc), WHY)
 
     assert isinstance(brief, Brief)
     assert read_field(brief, path) == at_cap
@@ -226,6 +233,9 @@ def test_every_accepted_string_passes_through_redact(monkeypatch):
         seen.clear()
         doc = copy.deepcopy(BASE)
         doc["recommended"]["kind"] = kind
+        if kind == "action":
+            doc["recommended"]["id"] = "answer"
+            doc["choices"][0]["is_default"] = False
         doc["confidence"] = confidence
         doc["choices"][1]["detail"] = ""
         doc["action_context"]["empty_note"] = ""
@@ -262,7 +272,7 @@ def test_every_string_is_redacted():
         "tldr": f"Rotate {token} now.",
         "decision_prompt": f"Send to {email}?",
         "why_it_matters": f"Leaked at {url}.",
-        "recommended": {"kind": "choice", "id": f"rotate {token}", "reason": f"Matches {email}."},
+        "recommended": {"kind": "choice", "id": f"Keep {url}", "reason": f"Matches {email}."},
         "choices": [
             {
                 "label": f"Keep {url}",
@@ -474,3 +484,107 @@ def test_importing_the_module_does_not_load_the_dashboard():
 )
 def test_rejects(text, reason):
     assert parse_brief(text, WHY) == Rejected(reason)
+
+
+def option(label, is_default=False):
+    return {"label": label, "detail": f"Pick {label}.", "reply_text": f"Go with {label}.", "is_default": is_default}
+
+
+def action(name):
+    return {"kind": "action", "id": name, "reason": "It fits this wait."}
+
+
+def pick(label):
+    return {"kind": "choice", "id": label, "reason": "It is the safe default."}
+
+
+def brief_text(recommended, choices):
+    return json.dumps({**BASE, "recommended": recommended, "choices": choices})
+
+
+TWO = [option("Shared"), option("Per job")]
+FOUR = [option("Shared"), option("Per job"), option("None"), option("Both")]
+FIVE = [*FOUR, option("Later")]
+URL_LABELS = [option("See https://a.example/one"), option("See https://b.example/two")]
+TOKEN_LABELS = [option("Use ghp_" + "A1b2" * 9), option("Use ghp_" + "C3d4" * 9)]
+
+
+@pytest.mark.parametrize(
+    ("recommended", "choices", "why", "reason"),
+    [
+        pytest.param(action("merge-now"), TWO, "question", "unknown-action", id="unknown-action"),
+        pytest.param(action("Answer"), TWO, "question", "unknown-action", id="action-label-not-name"),
+        pytest.param(action("requeue"), TWO, "question", "unknown-action", id="lowercased-label-not-name"),
+        pytest.param(action("retry"), TWO, "question", "action-not-applicable", id="retry-on-question"),
+        pytest.param(action("split"), [], "stuck", "action-not-applicable", id="split-on-stuck"),
+        pytest.param(action("answer"), [], "waiting-external", "action-not-applicable", id="answer-on-waiting"),
+        pytest.param(action("ok"), [], "plan-size", "action-not-applicable", id="ok-on-plan-size"),
+        pytest.param(None, [], "question", "choice-count", id="question-zero-choices"),
+        pytest.param(None, [option("Shared")], "question", "choice-count", id="question-one-choice"),
+        pytest.param(None, FIVE, "question", "choice-count", id="question-five-choices"),
+        pytest.param(None, FIVE, "stuck", "choice-count", id="stuck-five-choices"),
+        pytest.param(None, [option("Shared"), option("Shared")], "question", "duplicate-label", id="same-label"),
+        pytest.param(None, URL_LABELS, "question", "duplicate-label", id="urls-redact-to-one-label"),
+        pytest.param(None, TOKEN_LABELS, "question", "duplicate-label", id="tokens-redact-to-one-label"),
+        pytest.param(None, [option("Shared", True), option("Per job")], "question", "defaults", id="neutral-default"),
+        pytest.param(
+            action("answer"), [option("Shared", True), option("Per job")], "question", "defaults", id="action-default"
+        ),
+        pytest.param(pick("Shared"), [], "stuck", "defaults", id="choice-without-choices"),
+        pytest.param(pick("Shared"), TWO, "question", "defaults", id="choice-without-default"),
+        pytest.param(
+            pick("Shared"), [option("Shared", True), option("Per job", True)], "question", "defaults", id="two-defaults"
+        ),
+        pytest.param(
+            pick("Per job"), [option("Shared", True), option("Per job")], "question", "defaults", id="names-non-default"
+        ),
+        pytest.param(
+            pick("Nowhere"), [option("Shared", True), option("Per job")], "question", "defaults", id="names-missing"
+        ),
+        pytest.param(
+            pick("shared"), [option("Shared", True), option("Per job")], "question", "defaults", id="case-mismatch"
+        ),
+    ],
+)
+def test_rejects_cross_field_rules(recommended, choices, why, reason):
+    assert parse_brief(brief_text(recommended, choices), why) == Rejected(reason)
+
+
+def assert_accepted(text, why):
+    brief = parse_brief(text, why)
+
+    assert isinstance(brief, Brief)
+    assert brief.as_dict() == json.loads(text)
+    assert parse_brief(json.dumps(brief.as_dict()), why) == brief
+
+
+@pytest.mark.parametrize(
+    ("name", "choices", "why"),
+    [("retry", [], "stuck"), ("answer", TWO, "question"), ("close", [], "waiting-external")],
+    ids=["retry-on-stuck", "answer-on-question", "close-on-waiting-external"],
+)
+def test_opinionated_brief_recommends_an_applicable_action(name, choices, why):
+    assert_accepted(brief_text(action(name), choices), why)
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        [option("Shared", True), option("Per job")],
+        [option("Shared"), option("Per job"), option("None", True), option("Both")],
+    ],
+    ids=["two", "four"],
+)
+def test_opinionated_brief_recommends_its_single_default_choice(choices):
+    default = next(choice["label"] for choice in choices if choice["is_default"])
+
+    assert_accepted(brief_text(pick(default), choices), "question")
+
+
+@pytest.mark.parametrize(
+    ("choices", "why"),
+    [([], "waiting-external"), (TWO, "question"), (FOUR, "question")],
+    ids=["zero", "two", "four"],
+)
+def test_neutral_brief_allows_zero_two_and_four_choices(choices, why):
+    assert_accepted(brief_text(None, choices), why)
