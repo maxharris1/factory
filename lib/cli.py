@@ -1824,8 +1824,6 @@ def _job_run_command(argv: list[str]) -> int:
                         raise steer_control.SteerError("Claude print mode needs stream-json output")
                     spool = steer_control.spool_dir(environment)
                     assert spool is not None
-                    if not os.access(spool, os.R_OK | os.W_OK | os.X_OK):
-                        raise steer_control.SteerError("the spool requires read, write and search access")
                     data = _read_brief(box_brief)
                 except (steer_control.SteerError, placed_run.CheckoutError) as exc:
                     log(f"steer: off ({exc})")

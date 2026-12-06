@@ -13,6 +13,7 @@ import dataclasses
 import io
 import json
 import os
+import secrets
 import shutil
 import signal
 import stat
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import remote, skill_probe, steer_control
+from lib import remote, remote_follow, skill_probe, steer_control
 from lib.remote_follow import (
     EXITED,
     GONE,
@@ -440,13 +441,15 @@ def polled(size: int, state: str, data: bytes = b"") -> remote.Exchanged:
 DROP = remote.Exchanged(255, b"", "")
 
 
-def follower(transport, clock: Clock, sink, grace: float = 600.0) -> Follower:
+def follower(
+    transport, clock: Clock, sink, grace: float = 600.0, *, steer_spool: Path | None = None, log=None
+) -> Follower:
     target = remote.RemoteTarget(
         device="pc", alias=ALIAS, user="codex-bot", workdir_root="/w", job_id="job1",
         tag="0" * 32,
     )
-    return Follower(transport, target, sink, log=lambda _: None, grace=grace,
-                    clock=clock, sleep=clock.sleep)
+    return Follower(transport, target, sink, log=log or (lambda _: None), grace=grace,
+                    clock=clock, sleep=clock.sleep, steer_spool=steer_spool)
 
 
 def test_backoff_doubles_from_two_seconds_to_a_minute() -> None:
@@ -968,3 +971,362 @@ def test_a_steer_through_a_dropped_link_lands_once(box: Box) -> None:
 
     assert steer_word(box.send(script, brief=body).stdout) == "already"
     assert the_steer_file(box, request).name == name
+
+
+# --- the follower relays the box's steer requests ----------------------------
+
+
+def relay_answer(word_: str) -> remote.Exchanged:
+    return remote.Exchanged(0, f"{remote.STEER_MARK} {word_}\n".encode(), "")
+
+
+class Relays(Script):
+    """Script for polls; steer relay calls answer from their own list."""
+
+    def __init__(self, answers: list[remote.Exchanged], relays: list[remote.Exchanged],
+                 spool: Path | None = None):
+        super().__init__(answers)
+        self.relays = relays
+        self.spool = spool
+        self.steers: list[str] = []
+        self.pending: list[list[str]] = []
+
+    def exchange(self, argv, *, timeout, input=b""):
+        if remote.STEER_MARK not in argv[-1]:
+            return super().exchange(argv, timeout=timeout, input=input)
+        self.calls.append(argv[-1])
+        self.steers.append(argv[-1])
+        if self.spool is not None:
+            self.pending.append([r.id for r in steer_control.poll_requests(self.spool, "job1")])
+        return self.relays.pop(0) if len(self.relays) > 1 else self.relays[0]
+
+
+def make_spool(tmp_path: Path) -> Path:
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    return spool
+
+
+def enqueue(spool: Path, job_id: str = "job1") -> steer_control.SteerRequest:
+    request = steer_control.new_request(job_id, "nudge", "max", text="look at the failing test")
+    steer_control.enqueue_request(spool, request)
+    return request
+
+
+def relay_script(run: Follower, request: steer_control.SteerRequest) -> str:
+    name = f"{round(request.created_at * 1e9):020d}-{request.id}.json"
+    return remote.steer_relay_script(run.target, request.id, name)
+
+
+def acks(spool: Path) -> dict[str, dict]:
+    bodies = [json.loads(path.read_bytes()) for path in spool.glob("*.json")]
+    return {body["id"]: body.get("ack") for body in bodies}
+
+
+def stops(calls: list[str]) -> list[str]:
+    return [call for call in calls if "kill -" in call and "kill -0" not in call]
+
+
+def test_pending_steers_are_relayed_in_enqueue_order_and_acked(tmp_path: Path) -> None:
+    spool = make_spool(tmp_path)
+    first, second = enqueue(spool), enqueue(spool)
+    clock = Clock()
+    transport = Relays(
+        [launched(), polled(0, "running"), polled(0, "running"), polled(0, "exited 0")],
+        [relay_answer("relayed"), relay_answer("already")],
+    )
+    run = follower(transport, clock, io.BytesIO(), steer_spool=spool)
+    end = run.run("LAUNCH", b"", Stop())
+
+    assert (end.kind, end.code) == (EXITED, 0)
+    assert transport.steers == [relay_script(run, first), relay_script(run, second)]
+    assert {k: (v["status"], v["detail"]) for k, v in acks(spool).items()} == {
+        first.id: ("applied", "relayed to pc"),
+        second.id: ("applied", "relayed to pc"),
+    }
+    assert steer_control.poll_requests(spool, "job1") == []
+    assert stops(transport.calls) == []
+
+
+def stopping() -> Stop:
+    control = Stop()
+    control.signum = signal.SIGTERM
+    return control
+
+
+@pytest.mark.parametrize("polls, control", [
+    ([polled(0, "unsure"), polled(0, "exited 0")], Stop),
+    ([polled(0, "exited 0")], Stop),
+    ([polled(0, "gone")], Stop),
+    ([polled(0, "none")], Stop),
+    ([DROP, polled(0, "exited 0")], Stop),
+    ([polled(0, "running"), polled(0, "running"), polled(0, "exited 143")], stopping),
+], ids=["unsure", "exited", "gone", "none", "dropped", "stopping"])
+def test_only_a_running_poll_of_a_live_follow_relays(tmp_path: Path, polls, control) -> None:
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    transport = Relays([launched(), *polls], [relay_answer("relayed")])
+    follower(transport, Clock(), io.BytesIO(), steer_spool=spool).run("LAUNCH", b"", control())
+    assert transport.steers == []
+    assert steer_control.poll_requests(spool, "job1") == [request]
+
+
+def test_a_failed_relay_stays_pending_and_holds_back_later_requests(tmp_path: Path) -> None:
+    spool = make_spool(tmp_path)
+    first, second = enqueue(spool), enqueue(spool)
+    transport = Relays(
+        [launched(), *[polled(0, "running")] * 3, polled(0, "exited 0")],
+        [DROP, remote.Exchanged(0, b"", ""), relay_answer("relayed")],
+        spool,
+    )
+    run = follower(transport, Clock(), io.BytesIO(), steer_spool=spool)
+    end = run.run("LAUNCH", b"", Stop())
+
+    assert (end.kind, end.code) == (EXITED, 0)
+    assert transport.steers == [relay_script(run, first)] * 3 + [relay_script(run, second)]
+    assert transport.pending == [[first.id, second.id]] * 3 + [[second.id]]
+    assert steer_control.poll_requests(spool, "job1") == []
+    assert stops(transport.calls) == []
+
+
+def test_dropped_relays_never_count_toward_the_grace_or_the_end(tmp_path: Path) -> None:
+    polls = [launched(), *[polled(0, "running")] * 15, polled(0, "exited 0")]
+
+    def follow(spool: Path | None) -> tuple[Relays, Clock, list[str], object]:
+        clock, logs = Clock(), []
+        transport = Relays(list(polls), [DROP])
+        end = follower(transport, clock, io.BytesIO(), grace=10, steer_spool=spool,
+                       log=logs.append).run("LAUNCH", b"", Stop())
+        return transport, clock, logs, end
+
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    transport, clock, logs, end = follow(spool)
+    _, bare_clock, _, bare_end = follow(None)
+
+    assert (end.kind, end.code) == (EXITED, 0) == (bare_end.kind, bare_end.code)
+    assert sum(clock.slept) > 10
+    assert clock.slept == bare_clock.slept
+    assert len(transport.steers) == 15
+    assert not any("lost the link" in line for line in logs), logs
+    assert steer_control.poll_requests(spool, "job1") == [request]
+    assert stops(transport.calls) == []
+
+
+def test_the_dashboards_direct_modules_import_without_steer_control() -> None:
+    probe = (
+        "import sys\n"
+        "sys.modules['lib.steer_control'] = None\n"
+        "import lib.health, lib.dashboard_direct, lib.qa_evidence, lib.remote_follow\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(root)!r})\n{probe}"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def unreadable_entry(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads a mode 000 file")
+    other = steer_control.enqueue_request(spool, steer_control.new_request("job2", "stop", "max"))
+    other.chmod(0)
+
+
+def failing_poll(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def poll(*_args, **_kwargs):
+        raise steer_control.SteerError("steer spool is not readable: boom")
+    monkeypatch.setattr(steer_control, "poll_requests", poll)
+
+
+def failing_ack(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def ack(*_args, **_kwargs):
+        raise OSError(28, "No space left on device", str(spool / f".{secrets.token_hex(6)}.tmp"))
+    monkeypatch.setattr(steer_control, "ack_request", ack)
+
+
+def unwritable_spool(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root writes a mode 0500 directory")
+    spool.chmod(0o500)
+
+
+@pytest.mark.parametrize("fault", [unreadable_entry, failing_poll, failing_ack, unwritable_spool])
+def test_a_box_spool_error_is_logged_once_and_the_follow_carries_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault
+) -> None:
+    spool = make_spool(tmp_path)
+    enqueue(spool)
+    fault(spool, monkeypatch)
+    logs: list[str] = []
+    transport = Relays(
+        [launched(), *[polled(0, "running")] * 4, polled(0, "exited 0")], [relay_answer("already")]
+    )
+    end = follower(transport, Clock(), io.BytesIO(), steer_spool=spool, log=logs.append).run(
+        "LAUNCH", b"", Stop()
+    )
+    assert (end.kind, end.code) == (EXITED, 0)
+    assert len([line for line in logs if line.startswith("steer relay:")]) == 1, logs
+    assert stops(transport.calls) == []
+
+
+def test_a_spool_poll_error_and_an_ack_error_are_each_logged_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    unreadable_entry(spool, monkeypatch)
+    failing_ack(spool, monkeypatch)
+    logs: list[str] = []
+    transport = Relays(
+        [launched(), *[polled(0, "running")] * 4, polled(0, "exited 0")], [relay_answer("already")]
+    )
+    end = follower(transport, Clock(), io.BytesIO(), steer_spool=spool, log=logs.append).run(
+        "LAUNCH", b"", Stop()
+    )
+    assert (end.kind, end.code) == (EXITED, 0)
+    steer_logs = [line for line in logs if line.startswith("steer relay:")]
+    assert len(steer_logs) == 2, logs
+    assert sum(request.id in line for line in steer_logs) == 1, logs
+
+
+class SlowRelays(Relays):
+    def __init__(self, answers, relays, clock: Clock, seconds: float):
+        super().__init__(answers, relays)
+        self.clock, self.seconds = clock, seconds
+
+    def exchange(self, argv, *, timeout, input=b""):
+        if remote.STEER_MARK in argv[-1]:
+            self.clock.now += self.seconds
+        return super().exchange(argv, timeout=timeout, input=input)
+
+
+TIMED_OUT = remote.Exchanged(255, b"", "timed out after 60 seconds", timed_out=True)
+
+
+@pytest.mark.parametrize("polls", [
+    [polled(0, "running"), polled(0, "exited 0")],
+    [polled(0, "running"), DROP, polled(0, "exited 0")],
+    [polled(0, "running"), polled(0, "unsure"), polled(0, "exited 0")],
+], ids=["running", "then-dropped", "then-unsure"])
+def test_a_relay_that_times_out_never_spends_the_grace(tmp_path: Path, polls) -> None:
+    spool = make_spool(tmp_path)
+    enqueue(spool)
+    clock = Clock()
+    transport = SlowRelays([launched(), *polls], [TIMED_OUT], clock, 60.0)
+    end = follower(transport, clock, io.BytesIO(), grace=60.0, steer_spool=spool).run(
+        "LAUNCH", b"", Stop()
+    )
+    assert (end.kind, end.code) == (EXITED, 0), end
+    assert len(transport.steers) == 1
+
+
+class SlowEnvClear(Relays):
+    def __init__(self, answers, relays, clock: Clock):
+        super().__init__(answers, relays)
+        self.clock = clock
+
+    def run(self, argv, *, timeout):
+        self.calls.append(argv[-1])
+        self.clock.now += timeout
+        return 255
+
+
+ENV_POLL = remote.Exchanged(
+    0, b"", f"{remote.WORKER_ENV_MARK} 41423d310000\n{remote.FOLLOW_MARK} 0 running\n"
+)
+
+
+@pytest.mark.parametrize("spool_kind", ["unset", "empty", "other-job", "pending"])
+def test_an_env_clear_that_times_out_still_spends_the_grace(tmp_path: Path, spool_kind) -> None:
+    spool = None if spool_kind == "unset" else make_spool(tmp_path)
+    if spool_kind == "other-job":
+        enqueue(spool, "job2")
+    if spool_kind == "pending":
+        enqueue(spool)
+    clock = Clock()
+    transport = SlowEnvClear([launched(), ENV_POLL, polled(0, "exited 0")],
+                             [relay_answer("relayed")], clock)
+    run = follower(transport, clock, io.BytesIO(), grace=60, steer_spool=spool)
+    end = run.run("LAUNCH", b"", Stop())
+    calls = ["launch" if c == "LAUNCH" else "env-clear"
+             if c == remote.env_clear_script(run.target) else "poll"
+             for c in transport.calls if c not in transport.steers]
+    assert (end.kind, end.code) == (LOST, None), end
+    assert calls == ["launch", "poll", "env-clear"]
+    assert len(transport.steers) == (spool_kind == "pending")
+
+
+def test_a_spool_with_no_request_for_the_job_makes_no_extra_call(tmp_path: Path) -> None:
+    spool = make_spool(tmp_path)
+    enqueue(spool, "job2")
+    polls = [launched(), polled(4, "running", b"one\n"), polled(4, "running"),
+             polled(4, "unsure"), DROP, polled(9, "exited 0", b"done\n")]
+
+    def calls(steer_spool: Path | None) -> list[str]:
+        transport = Relays(list(polls), [relay_answer("relayed")])
+        follower(transport, Clock(), io.BytesIO(), steer_spool=steer_spool).run(
+            "LAUNCH", b"", Stop()
+        )
+        return transport.calls
+
+    assert calls(spool) == calls(None)
+
+
+def test_a_steer_relayed_through_a_dropped_link_lands_once_and_is_acked(
+    box: Box, tmp_path: Path
+) -> None:
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    release = tmp_path / "release"
+    script = box.launch(command=[
+        sys.executable, "-c", HARNESS, str(box.count), "3", "0", str(release),
+    ])
+    steer = box.run_dir() / "steer"
+    relays: list[int] = []
+
+    class DropsTheFirstRelay(remote.SshTransport):
+        def exchange(self, argv, *, timeout, input=b""):
+            if remote.STEER_MARK not in argv[-1]:
+                return super().exchange(argv, timeout=timeout, input=input)
+            relays.append(1)
+            if len(relays) > 1:
+                return super().exchange(argv, timeout=timeout, input=input)
+            drop = box.ssh.fault(ALIAS, "drop-after", 0)
+            result = super().exchange(argv, timeout=timeout, input=input)
+            wait_for(lambda: list(steer.glob(f"*-{request.id}.json"))
+                     and not list(steer.glob(".*.tmp")))
+            drop.unlink()
+            assert result.code == 255
+            return result
+
+    class ReleasesOnceAcked(Stop):
+        def wait(self, seconds: float) -> None:
+            if relays and not release.exists():
+                assert len(list(steer.glob(f"*-{request.id}.json"))) == 1
+                assert gone(int(wait_file(box.count).split()[0])) is False
+                pending = steer_control.poll_requests(spool, "job1")
+                if len(relays) == 1:
+                    assert pending == [request]
+                elif not pending:
+                    release.touch()
+            super().wait(seconds)
+
+    with (tmp_path / "relayed").open("wb") as sink:
+        end = Follower(DropsTheFirstRelay(), box.target, sink, log=lambda _: None, grace=120,
+                       steer_spool=spool).run(script, b"the brief", ReleasesOnceAcked())
+
+    assert (end.kind, end.code) == (EXITED, 0)
+    assert len(relays) == 2
+    assert release.exists()
+    the_steer_file(box, request)
+    assert acks(spool)[request.id]["detail"] == "relayed to pc"
+    assert len(box.starts()) == 1
+    calls = box.ssh.calls()
+    relayed = [c for c in calls if remote.STEER_MARK in c["script"]]
+    polls = [c for c in calls if remote.FOLLOW_MARK in c["script"]]
+    assert len(relayed) == 2 and polls
+    assert {(c["alias"], c["user"], tuple(c["options"])) for c in relayed + polls} == {
+        (ALIAS, "codex-bot", tuple(polls[0]["options"]))
+    }
