@@ -14,7 +14,7 @@ from lib.queue import SQLiteJobQueue
 from lib.remote import Exchanged
 from tests.test_account_doctor import CURSOR_SIGNED_IN, SIGNED_OUT_CLAUDE, claude_reply, framed
 from tests.test_remote_start import config_of
-from tests.test_usage_refresh import NOW, Transport, agy_usage, get_usage, rollout
+from tests.test_usage_refresh import NOW, Transport, agy_usage, cursor_usage, get_usage, rollout
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "Owner/Factory"
@@ -62,6 +62,7 @@ class Recording(Transport):
             ("far-claude-bot", None): planted(get_usage(20)),
             ("far-claude-bot", "claude-b"): planted(get_usage(40)),
             ("far-codex-bot", None): planted(rollout(30)),
+            ("far-cursor-bot", None): CANARY.encode() + b"\n" + cursor_usage(0.25),
             ("far-gemini-bot", None): planted(agy_usage(0.9)),
         }
         self.exchanges: list[tuple[tuple[str, ...], bytes]] = []

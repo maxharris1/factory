@@ -7,7 +7,11 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from types import MappingProxyType
 
+import pytest
+
+from lib import dashboard_usage, usage_readings
 from lib.dashboard_pages import backlog, inbox
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -136,6 +140,52 @@ def test_the_default_boot_serves_the_inbox_order_site_on_the_dashboard_origin(tm
                 polled_at, order = _question_order(status)
             assert order == polled
             assert polled_at > loaded_at
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_the_lane_seeds_stale_cursor_weekly_usage_for_efficiency_and_chip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = boot(tmp_path, free_port())
+    try:
+        url = ready_url(process)
+        with urllib.request.urlopen(url + "status.json", timeout=5) as response:
+            assert response.status == 200
+            status = json.load(response)
+        [cursor] = [entry for entry in status["usage"]["accounts"] if entry["account"] == "cursor-default"]
+        assert cursor["harness"] == "cursor"
+        assert cursor["state"] == "stale"
+        assert cursor["source"] == "usage record"
+        assert cursor["seven_day"]["state"] == "stale"
+        assert cursor["seven_day"]["used"] == 0.64
+        assert cursor["seven_day"]["resets_at"] > status["generated_at_epoch"]
+        assert cursor["age_seconds"] > usage_readings.STALE_SECONDS
+
+        with urllib.request.urlopen(url + "efficiency.html", timeout=5) as response:
+            assert response.status == 200
+            page = response.read().decode()
+        desktop = page.split('<table class="ef-usage">', 1)[1].split("</table>", 1)[0]
+        phone = page.split('<div class="ef-accts">', 1)[1].split('<p class="ef-hnote-ph">', 1)[0]
+        assert "64% used · stale, read 1d 1h ago" in desktop
+        assert "64% used · stale, read 1d 1h ago" in phone
+
+        chip = re.search(r'<a class="uchip" id="usage-chip"[^>]*>.*?</a>', page, flags=re.DOTALL)
+        assert chip is not None
+        assert " hidden>" not in chip.group(0)
+        assert '<span class="uc-name cursor">cursor</span><span class="uc-stale">64% used · stale 1d 1h</span>' in chip.group(0)
+
+        monkeypatch.setattr(dashboard_usage, "NOT_TRACKED", MappingProxyType({}))
+        reading = usage_readings.Reading(
+            "seven_day",
+            cursor["seven_day"]["used"],
+            cursor["seven_day"]["resets_at"],
+            cursor["seven_day"]["observed_at"],
+        )
+        window = dashboard_usage._window(reading, status["generated_at_epoch"], "cursor")
+        assert window["state"] == "stale"
+        assert window["used"] == 0.64
     finally:
         process.kill()
         process.wait(timeout=10)
