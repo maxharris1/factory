@@ -15,7 +15,7 @@ import pytest
 from lib import steer_control
 from lib.harnesses.claude import ClaudeDriver
 from lib.harnesses.claude_steer import (
-    ClaudeSteer, Tee, TurnLedger, continuation, interrupt_frame, steer_argv, tee_output, user_frame,
+    ClaudeSteer, Tee, TurnLedger, continuation, interrupt_frame, requested, steer_argv, tee_output, user_frame,
 )
 from lib.telemetry import MAX_LINE_BYTES, Scrubber, Session, stream_flags
 
@@ -55,6 +55,17 @@ def test_frames_match_the_measured_stdin_writes():
         interrupt_frame("interrupt-2967"),
         user_frame("Reply only FOLLOWUP-2967."),
     ]
+
+
+@pytest.mark.parametrize(("owner", "environment", "expected"), [
+    ("claude", {steer_control.SPOOL_ENV: "/spool"}, True),
+    ("claude", {steer_control.SPOOL_ENV: ""}, True),
+    ("claude", {}, False),
+    ("codex", {steer_control.SPOOL_ENV: "/spool"}, False),
+    ("codex", {}, False),
+])
+def test_steering_requested_only_for_claude_owner_with_spool_set(owner, environment, expected):
+    assert requested(owner, environment) is expected
 
 
 @pytest.mark.parametrize(("argv", "expected"), [

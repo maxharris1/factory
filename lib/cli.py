@@ -1812,7 +1812,7 @@ def _job_run_command(argv: list[str]) -> int:
         else:
             output = session.consume if session is not None else None
             feed = None
-            if owner == "claude" and steer_control.SPOOL_ENV in environment:
+            if claude_steer.requested(owner, environment):
                 try:
                     if session is None:
                         raise steer_control.SteerError("telemetry off")

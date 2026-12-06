@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
 from lib import steer_control
+from lib.harnesses.claude import DRIVER
 from lib.steer_control import SpoolReadError, SteerError, SteerRequest
 
 if TYPE_CHECKING:
@@ -37,6 +38,10 @@ def interrupt_frame(request_id: str) -> bytes:
 def continuation(text: str | None) -> str:
     resumed = "The operator resumed the job. Continue where you left off."
     return f"{resumed}\n\n{text}" if text and text.strip() else resumed
+
+
+def requested(owner: str, environment: Mapping[str, str]) -> bool:
+    return owner == DRIVER.name and steer_control.SPOOL_ENV in environment
 
 
 def _claude_print(argv: Sequence[str]) -> bool:
