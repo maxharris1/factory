@@ -18,8 +18,12 @@ Each class in `CLASSES` sweeps one kind of leftover under its own caps:
   every attempt `wake-active`. A failed sweep is a class error. Run this
   daily as the account that runs `orch wait orchestrator --autostart`, with
   the same `ORCH_REPLAY_ROOT`. Each bot account's waiter expires its own
-  replays every 15 minutes (`orch cleanup run --bot`), and a home another
-  account owns is kept `not-owner`.
+  replays every 15 minutes (`orch cleanup run --bot`). The daily pass knows
+  only its own account's waiter state dirs, so another bot account's replay
+  is kept `unsafe-path` at that account's own waiter home, `cannot-scan`
+  behind a directory this account cannot traverse, and `not-owner` only at a
+  home it recognizes and reaches that another account owns; each waits for
+  its own account's `--bot` pass.
 - db-copies: unlabelled orch.db copies (`orch.db.bak-*`, `orch.db.pre-*`,
   `pre-*`) beside orch.db and beside the rolling backup
   (lib/state_backup.py `prune_unlabelled`). The newest 5 per directory and

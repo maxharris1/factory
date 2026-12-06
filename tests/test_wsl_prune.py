@@ -32,6 +32,7 @@ from tests.test_job_cleanup import (
     HOUR,
     NOW,
     OLD,
+    OLD_REPLAY,
     OTHER_RUN,
     WAKE_RUN,
     InProcessTransport,
@@ -42,6 +43,8 @@ from tests.test_job_cleanup import (
     job_folder,
     machines,
     replay_dirs,
+    replay_files,
+    replay_telemetry,
     wake_inbox,
     wake_replay,
     work_root,
@@ -199,6 +202,40 @@ def test_job_checkouts_expire_old_finished_wake_replay(tmp_path: Path, capsys) -
     assert os.listdir(finished) == []
     assert sorted(os.listdir(active)) == ["stream.jsonl", "stream.jsonl.1"]
     assert replay_dirs(db) == {WAKE_RUN: None, OTHER_RUN: str(active)}
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads a mode-000 directory")
+def test_daily_sweep_reports_unrecognized_and_unreachable_bot_replay_homes_and_keeps_them(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    shared = tmp_path / "replay"
+    monkeypatch.setenv("ORCH_REPLAY_ROOT", str(shared))
+    db = database(tmp_path, [("A1", "t1", "done", OLD_REPLAY), ("B1", "t2", "done", OLD_REPLAY)])
+    elsewhere = replay_files(tmp_path / "bot-home" / ".local" / "state" / "factory"
+                             / "waiter-claude-bot" / "jobs" / "A1")
+    behind = replay_files(shared / "claude-bot" / "B1")
+    replay_telemetry(db, "A1", "claude-bot", elsewhere)
+    replay_telemetry(db, "B1", "claude-bot", behind)
+    behind.parent.chmod(0)
+    try:
+        code, out = prune(tmp_path, capsys, "--dry-run", "--only", "job-checkouts", "-v")
+    finally:
+        behind.parent.chmod(0o755)
+
+    assert code == 0, out
+    assert "wsl-prune: job-checkouts kept replay: A1 unsafe-path" in out
+    assert "wsl-prune: job-checkouts kept replay: B1 cannot-scan" in out
+    assert replay_dirs(db) == {"A1": str(elsewhere), "B1": str(behind)}
+
+
+@pytest.mark.parametrize("doc", [
+    wsl_prune.__doc__, job_cleanup.__doc__, (FACTORY_ROOT / "deploy" / "wsl-prune.sh").read_text(),
+], ids=["wsl_prune", "job_cleanup", "wsl-prune.sh"])
+def test_owner_context_docs_name_every_reason_another_accounts_replay_stays(doc: str) -> None:
+    flat = " ".join(re.sub(r"^\s*#", "", line) for line in doc.splitlines())
+    sentence = next(chunk for chunk in re.split(r"(?<=\.)\s", flat)
+                    if "unsafe-path" in chunk and "cannot-scan" in chunk and "not-owner" in chunk)
+    assert "waiter" in sentence and "--bot" in sentence
 
 
 def test_bad_replay_retention_fails_job_checkouts_and_the_others_still_run(

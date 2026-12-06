@@ -89,8 +89,12 @@ attempts are swept only by `--backlog` and `orch prune run`
 `$ORCH_REPLAY_ROOT/orchestrator/<run-id>`. Each bot account's waiter runs a
 `--bot` pass every 15 minutes with `--state-dir` naming its state dir. The
 account that runs `orch wait orchestrator --autostart` runs `orch prune run`
-daily with the same `ORCH_REPLAY_ROOT`, so the wake homes are its own. A
-home another account owns is kept `not-owner`. The sweep keeps 14 days of
+daily with the same `ORCH_REPLAY_ROOT`, so the wake homes are its own. That
+daily pass knows only its own account's waiter state dirs, so another bot
+account's replay is `unsafe-path` at that account's own waiter home,
+`cannot-scan` behind a directory this account cannot traverse, and
+`not-owner` only at a home it recognizes and reaches that another account
+owns; each stays for its own account's 15-minute `--bot` pass. The sweep keeps 14 days of
 replays unless `ORCH_REPLAY_RETENTION_DAYS` says otherwise. It accepts a replay home only
 at `<orch.db dir>/telemetry-<bot>/<id>`, at `<state>/jobs/<id>` for the
 waiter's default state dir (`~/.local/state/factory/waiter-<bot>`) and for

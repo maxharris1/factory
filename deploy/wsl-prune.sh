@@ -41,7 +41,11 @@
 # Install the timer as the account that runs `orch wait orchestrator
 # --autostart`, with the same ORCH_REPLAY_ROOT, so the wake replay homes are
 # its own. Each bot account's waiter expires its own replays every 15 minutes
-# (`orch cleanup run --bot`); a home another account owns stays not-owner.
+# (`orch cleanup run --bot`). The daily pass knows only its own account's
+# waiter state dirs, so another bot account's replay stays unsafe-path at that
+# account's own waiter home, cannot-scan behind a directory this account
+# cannot traverse, and not-owner only at a home it recognizes and reaches
+# that another account owns; each waits for that account's --bot pass.
 #
 # A pass holds wsl-prune.lock beside orch.db; one that finds it held prints
 # so and ends with exit 75, which the service counts as success. Exit 1 when a
