@@ -178,6 +178,7 @@ class Case(NamedTuple):
     reply: object
     signal_in: str | None
     gated: bool
+    direct: bool
     code: int | type[TypeError]
     after_calls: int
     keepers: int
@@ -185,17 +186,21 @@ class Case(NamedTuple):
 
 
 CASES = {
-    "signal-in-tree-end": Case(0, "marker", "tree-end", True, 143, 1, 1, [143]),
-    "signal-after-go": Case(0, "marker", "after-go", True, 143, 1, 1, [143]),
-    "signal-in-setup": Case(0, "marker", "setup", True, 143, 0, 0, []),
-    "end": Case(5, "end", None, True, 5, 1, 1, [5]),
-    "type-error-str": Case(0, "stop", None, True, TypeError, 1, 1, []),
-    "type-error-empty": Case(0, [], None, True, TypeError, 1, 1, []),
-    "type-error-ints": Case(0, [1, 2], None, True, TypeError, 1, 1, []),
-    "127-gated": Case(0, "missing", None, True, 127, 1, 2, [127]),
-    "127-ungated": Case(0, "missing", None, False, 127, 1, 2, [127]),
-    "127-unspawnable-gated": Case(0, "null", None, True, 127, 1, 2, [127]),
-    "127-unspawnable-ungated": Case(0, "null", None, False, 127, 1, 2, [127]),
+    "signal-in-tree-end": Case(0, "marker", "tree-end", True, False, 143, 1, 1, [143]),
+    "signal-after-go": Case(0, "marker", "after-go", True, True, 143, 1, 1, [143]),
+    "signal-in-exit-status": Case(0, "marker", "exit-status", True, True, 143, 1, 1, [143]),
+    "signal-in-setup": Case(0, "marker", "setup", True, False, 143, 0, 0, []),
+    "end": Case(5, "end", None, True, False, 5, 1, 1, [5]),
+    "type-error-str": Case(0, "stop", None, True, False, TypeError, 1, 1, []),
+    "type-error-empty": Case(0, [], None, True, False, TypeError, 1, 1, []),
+    "type-error-ints": Case(0, [1, 2], None, True, False, TypeError, 1, 1, []),
+    "127-gated": Case(0, "missing", None, True, False, 127, 1, 2, [127]),
+    "127-ungated": Case(0, "missing", None, False, False, 127, 1, 2, [127]),
+    "127-unspawnable-gated": Case(0, "null", None, True, False, 127, 1, 2, [127]),
+    "127-unspawnable-ungated": Case(0, "null", None, False, False, 127, 1, 2, [127]),
+    "127-empty-gated": Case(0, "empty", None, True, False, 127, 1, 2, [127]),
+    "127-empty-direct": Case(0, "empty", None, True, True, 127, 1, 2, [127]),
+    "127-empty-ungated": Case(0, "empty", None, False, False, 127, 1, 2, [127]),
 }
 
 
@@ -213,6 +218,7 @@ def test_a_queued_signal_and_the_last_code(
         "marker": [sys.executable, "-c", WRITES, str(marker)],
         "missing": [str(tmp_path / "missing")],
         "null": [sys.executable, "-c", "a\x00b"],
+        "empty": [""],
     }
 
     def session_keeper(_env) -> Keeper:
@@ -263,7 +269,19 @@ def test_a_queued_signal_and_the_last_code(
     monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
     monkeypatch.setattr(job_run, "_past_budget", past_budget)
     monkeypatch.setattr(job_run, "Tree", SignalledTree)
-    if case.signal_in == "after-go":
+    if case.signal_in == "exit-status":
+        real_exit_status = subprocess.Popen._handle_exitstatus
+        raised: list[int] = []
+
+        def exit_status(self, status, *args, **kwargs):
+            if started and self.pid == started[0] and not raised:
+                assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+                raised.append(self.pid)
+                signal.raise_signal(signal.SIGTERM)
+            return real_exit_status(self, status, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess.Popen, "_handle_exitstatus", exit_status)
+    if case.direct:
         direct = job_run._GATE.replace('if sys.platform == "darwin":', "if False:")
         assert direct != job_run._GATE
         monkeypatch.setattr(job_run, "_GATE", direct)

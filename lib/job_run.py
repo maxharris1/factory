@@ -56,8 +56,8 @@ same process that runs the command:
   says so, and the env cap the caller passed still applies;
 * with a `steer` (#3426), a command that ran to its own exit, inside its
   budget and not cancelled, can be followed by another argv under the same
-  heartbeat, handlers, subreaper, setup and teardown; a signal after the
-  command exited stops the next argv, a bad return from `steer.after`
+  heartbeat, handlers, subreaper, setup and teardown; a signal run catches
+  stops the next argv, a bad return from `steer.after`
   raises TypeError, and a next argv that cannot start ends the run with 127.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
@@ -178,7 +178,7 @@ try:
         disclaimed_exec([sys.executable, "-I", "-S", "-c", ANCHOR, str(report), *sys.argv[3:]])
     os.set_inheritable(report, False)
     os.execvp(sys.argv[3], sys.argv[3:])
-except (OSError, AttributeError) as exc:
+except Exception as exc:
     os.write(report, b"x")
     print(f"orch job run: cannot start {sys.argv[3]}: {exc}", file=sys.stderr)
     sys.exit(127)
@@ -213,7 +213,7 @@ for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, forward)
 try:
     child = subprocess.Popen(sys.argv[2:])
-except OSError as exc:
+except Exception as exc:
     say(b"x")
     print(f"orch job run: cannot start {sys.argv[2]}: {exc}", file=sys.stderr)
     sys.exit(127)
@@ -423,9 +423,9 @@ def run(
     `steer.after(True)`, which returns the next argv or "end". The next argv
     runs with its own run tag, scope, session keeper, gate and reader, in
     the same working directory and with the same `output` or `duplex`; run
-    returns the last command's status. A signal that arrives once the
-    command has exited is queued: `after` still runs, but the argv it
-    returns never starts and run returns 128 + the signal. A return that is
+    returns the last command's status. Every signal run catches is also
+    queued: `after` still runs for an own exit, but the argv it returns
+    never starts and run returns 128 + the first signal. A return that is
     neither "end" nor a non-empty sequence of strings raises TypeError once
     the command is reaped. A next argv that cannot start returns 127
     without another call to `after`.
@@ -447,21 +447,19 @@ def run(
     previous: dict[int, object] = {}
     at_gate = False
     own = False
-    exited = False
+    caught: list[int] = []
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
-        if (
-            child is None or at_gate or exited
-            or (steer is not None and child.poll() is not None)
-        ):
+        if steer is not None:
+            caught.append(signum)
+        if child is None or at_gate:
             pending.append(signum)
         elif signum != signal.SIGINT and child.poll() is None:
             child.send_signal(signum)
 
     def launch(argv: Sequence[str]) -> int:
-        nonlocal child, keeper, reader, writer, status, at_gate, own, exited
+        nonlocal child, keeper, reader, writer, status, at_gate, own
         own = False
-        exited = False
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -624,7 +622,6 @@ def run(
         tree = tree_of(scope)
         try:
             code = _wait(child, budget, argv[0], log, tree, cancelled, status)
-            exited = steer is not None
         finally:
             tree.end(log)
             child.wait()
@@ -684,9 +681,9 @@ def run(
                 or not all(isinstance(arg, str) for arg in decision)
             ):
                 raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
-            if pending:
-                log(f"not starting {decision[0]}: got signal {pending[0]}")
-                code = 128 + pending[0]
+            if caught:
+                log(f"not starting {decision[0]}: got signal {caught[0]}")
+                code = 128 + caught[0]
                 break
             code = launch(list(decision))
         code = _past_budget(code, budget)
