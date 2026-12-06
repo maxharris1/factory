@@ -1113,6 +1113,20 @@ def test_dropped_relays_never_count_toward_the_grace_or_the_end(tmp_path: Path) 
     assert stops(transport.calls) == []
 
 
+def test_the_dashboards_direct_modules_import_without_steer_control() -> None:
+    probe = (
+        "import sys\n"
+        "sys.modules['lib.steer_control'] = None\n"
+        "import lib.health, lib.dashboard_direct, lib.qa_evidence, lib.remote_follow\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(root)!r})\n{probe}"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def unreadable_entry(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if os.geteuid() == 0:
         pytest.skip("root reads a mode 000 file")
@@ -1123,13 +1137,13 @@ def unreadable_entry(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def failing_poll(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def poll(*_args, **_kwargs):
         raise steer_control.SteerError("steer spool is not readable: boom")
-    monkeypatch.setattr(remote_follow, "poll_requests", poll)
+    monkeypatch.setattr(steer_control, "poll_requests", poll)
 
 
 def failing_ack(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def ack(*_args, **_kwargs):
         raise OSError(28, "No space left on device", str(spool / f".{secrets.token_hex(6)}.tmp"))
-    monkeypatch.setattr(remote_follow, "ack_request", ack)
+    monkeypatch.setattr(steer_control, "ack_request", ack)
 
 
 def unwritable_spool(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:

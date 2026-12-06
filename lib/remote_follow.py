@@ -58,7 +58,6 @@ from lib.remote import (
     steer_relay_script,
     stop_script,
 )
-from lib.steer_control import SpoolReadError, SteerError, ack_request, poll_requests
 
 FOLLOW_GRACE_SECONDS = 30 * 60.0
 KILL_AFTER_SECONDS = 60.0
@@ -259,6 +258,8 @@ class Follower:
         )
 
     def _relay_steer(self, spool: Path) -> None:
+        from lib.steer_control import SpoolReadError, SteerError, ack_request, poll_requests
+
         failure = None
         try:
             requests = poll_requests(spool, self.target.job_id)
