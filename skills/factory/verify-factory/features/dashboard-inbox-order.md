@@ -28,14 +28,14 @@ The site's rows are in `acme/app`. Read each group's order from the `data-key` a
 - **Poll.** Give no input and do not reload. The lane publishes the next snapshot 20 s after each load of `/inbox-order/inbox.html` (`QA_LANE_POLL_SECONDS`), and the page picks it up on its next poll. Wait up to 40 s after the load for `A question for you` to list the `inbox-order-poll` order. The other two groups keep their order. Save `after-poll.png` in the evidence directory.
 - **Driver passed list.** Click `The driver's` (`[data-owner="driver"]`). Confirm `#in-driver` shows `Passed to the driver by you`, listing `acme/app#21` (wait 8m 20s) before `acme/app#20` (wait 10s). Click `Yours` (`[data-owner="yours"]`) to return.
 - **Bulk another-round card.** Signed out, confirm `Review stopped on a repeat` has no `Another round for all 3 repeats` button (`.in-bulk-btn`). Opening the card needs the approver's GitHub session, so mark that step `needs-human`. Signed in, click `Another round for all 3 repeats` and confirm the card lists `app#R-1`, `app#R-2`, `app#R-3`, then click `Cancel` without sending.
-- **Proof.** Verify zero console errors, zero pageerrors, and zero HTTP `>=400` responses other than `GET /api/session -> 404` and the console error from Chromium's automatic `GET /favicon.ico -> 404` (the lane serves no favicon; Playwright often does not emit a response event for it). Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
+- **Proof.** Verify zero console errors, zero pageerrors, and zero HTTP `>=400` responses other than `GET /api/session -> 404` and the console error from Chromium's automatic `GET /favicon.ico -> 404` (the lane serves no favicon; Playwright often does not emit a response event for it). Both lines are `Failed to load resource: the server responded with a status of 404 (Not Found)` and omit the URL; allow a console error only when Playwright's `location.url` ends with `/api/session` or `/favicon.ico`. Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
 
 ## Gotchas
 
 - Each load of `/inbox-order/inbox.html`, a reload included, shows the initial order again and restarts the 20 s timer. To repeat the poll check, reload and wait again.
 - The inbox-order site serves `tests/fixtures/dashboard_inbox_order/status.json` over the seeded snapshot, so `maxharris1/factory#6` does not appear there. The seeded dashboard's `/inbox.html` is unchanged.
 - `acme/app#20` and `acme/app#21` belong to the driver, so they are on the driver tab, not under `Yours`.
-- Allow `GET /api/session -> 404` on read-only lane runs. Allow the console error from Chromium's automatic `GET /favicon.ico -> 404`; the dashboard does not serve a favicon.
+- Allow `GET /api/session -> 404` on read-only lane runs. Allow the console error from Chromium's automatic `GET /favicon.ico -> 404`; the dashboard does not serve a favicon. Chromium logs that same console error for `/api/session`. The text omits the URL, so allow it only when Playwright's `location.url` ends with `/api/session` or `/favicon.ico`.
 - Never wait for Playwright `networkidle`, because `common_tail.js` polls `/status.json` every 1500 ms.
 
 ## Source paths

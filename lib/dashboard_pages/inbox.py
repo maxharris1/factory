@@ -13,7 +13,7 @@ import json
 from typing import NamedTuple
 
 from lib.account_requests import BROKER_OPS
-from lib.dashboard_pages.backlog import _blocker_key, _row_keys
+from lib.dashboard_pages.backlog import ProjectOption, _blocker_key, _projects, _row_keys, _short_repo
 from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_pages.machine import QUEUED
 from lib.dashboard_static import read_asset
@@ -179,8 +179,31 @@ def yours_waiting(snapshot: dict) -> int:
             + sum(flag_owner(row) == "approver" for row in flags))
 
 
-def groups(snapshot: dict) -> list[tuple[Kind, list[dict]]]:
-    rows = [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
+def _approver_waits(snapshot: dict) -> list[dict]:
+    return [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
+
+
+def repo_chips(snapshot: dict, repo: str = "") -> list[ProjectOption]:
+    chips = _projects(_approver_waits(snapshot))
+    wanted = repo.casefold()
+    if not wanted or any(opt.repo.casefold() == wanted for opt in chips):
+        return chips
+    names = [opt.repo for opt in chips] + [repo]
+    short_counts: dict[str, int] = {}
+    for name in names:
+        skey = _short_repo(name).casefold()
+        short_counts[skey] = short_counts.get(skey, 0) + 1
+    return [
+        ProjectOption(name, name if short_counts[_short_repo(name).casefold()] > 1 else _short_repo(name))
+        for name in names
+    ]
+
+
+def groups(snapshot: dict, repo: str = "") -> list[tuple[Kind, list[dict]]]:
+    rows = _approver_waits(snapshot)
+    if repo:
+        wanted = repo.casefold()
+        rows = [row for row in rows if str(row.get("repo") or "").casefold() == wanted]
 
     flags = snapshot.get("driver_inbox")
     critical_keys = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
@@ -274,15 +297,34 @@ def _owner(owner: Owner) -> str:
     )
 
 
-def inbox_main(snapshot: dict) -> str:
-    found = groups(snapshot)
-    flags = snapshot.get("driver_inbox")
-    empty = (
-        "No decision is waiting on you."
-        if isinstance(flags, list) and any(flag_owner(row) == "approver" for row in flags)
-        else "Nothing is waiting on you."
+def _filters(chips: list[ProjectOption], repo: str) -> str:
+    if not chips:
+        return ""
+    wanted = repo.casefold()
+    buttons = "".join(
+        f'<button class="in-filter" type="button" data-repo="{_e(opt.repo)}" '
+        f'aria-pressed="{"true" if wanted and opt.repo.casefold() == wanted else "false"}">{_e(opt.label)}</button>'
+        for opt in chips
     )
-    body = "".join(_group(kind, rows) for kind, rows in found) or f'<p class="empty">{empty}</p>'
+    return f'<div class="in-filters" role="group" aria-label="Filter by repo">{buttons}</div>'
+
+
+def inbox_main(snapshot: dict, *, repo: str = "") -> str:
+    chips = repo_chips(snapshot, repo)
+    found = groups(snapshot, repo)
+    if found:
+        content = "".join(_group(kind, rows) for kind, rows in found)
+    elif repo:
+        content = '<p class="empty">Nothing matches these chips.</p>'
+    else:
+        flags = snapshot.get("driver_inbox")
+        empty = (
+            "No decision is waiting on you."
+            if isinstance(flags, list) and any(flag_owner(row) == "approver" for row in flags)
+            else "Nothing is waiting on you."
+        )
+        content = f'<p class="empty">{empty}</p>'
+    body = _filters(chips, repo) + content
     return (
         '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
         'by who has to act. Pick one to see exactly what is asked.</span></div>'
