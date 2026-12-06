@@ -29,6 +29,7 @@ from tests.qa_support import (
     REPO,
     TICKET,
     Harness,
+    approve_evidence_check,
     qa_config,
     qa_report,
     ready,
@@ -239,6 +240,8 @@ def test_visual_evidence_auto_holds_pr_without_explicit_hold_block(tmp_path: Pat
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.actions.merges == []
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
@@ -264,6 +267,8 @@ def test_non_visual_qa_evidence_ships_without_hold(tmp_path: Path) -> None:
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("merged",)]
     assert run.actions.merges == [(True, HEAD_A)]
@@ -276,6 +281,8 @@ def test_visual_hold_false_opts_out_of_auto_hold(tmp_path: Path) -> None:
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("merged",)]
     assert run.actions.merges == [(True, HEAD_A)]
@@ -288,6 +295,8 @@ def test_slash_ok_releases_visual_qa_hold_and_ships(tmp_path: Path) -> None:
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     # Untrusted author cannot clear the visual hold.
@@ -365,6 +374,8 @@ def test_ok_carries_across_rebase_with_same_stable_patch_id_and_blocks_new_patch
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     # Rebase to HEAD_B with same patch_id BEFORE /ok -> carried QA PASS still holds!
@@ -401,6 +412,8 @@ def test_new_patch_does_not_inherit_prior_ok_for_visual_qa_hold(tmp_path: Path) 
     _record_primary_evidence(run, HEAD_A, folder_a)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     # Prior /ok for HEAD_A does not carry to HEAD_B with a different patch_id.
@@ -414,6 +427,8 @@ def test_new_patch_does_not_inherit_prior_ok_for_visual_qa_hold(tmp_path: Path) 
     _record_primary_evidence(run, HEAD_B, folder_b)
     run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run, "e2")
+    run.poll(2)
 
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     assert run.rows("SELECT head, reasons FROM ship_holds") == [(HEAD_B, VISUAL_QA_REASON)]
@@ -431,6 +446,8 @@ def test_aut0_handoff_repo_holds_on_visual_qa_and_hands_off_never_merges(tmp_pat
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.actions.merges == []
     assert run.actions.handoffs == []
@@ -472,6 +489,8 @@ def _same_patch_rebase_held(
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(3)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     _set_qa_gate(run, gate)
     run.thread.head = HEAD_B
@@ -516,6 +535,8 @@ def test_visual_hold_wake_links_the_visual_run_over_a_later_non_visual_pass(
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_a", "lane-1/qa-1/screen.png"))
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     _set_qa_gate(run, gate)
     run.thread.head = HEAD_B
     run.poll(2)
@@ -525,6 +546,9 @@ def test_visual_hold_wake_links_the_visual_run_over_a_later_non_visual_pass(
     _record_primary_evidence(run, HEAD_B, _make_evidence(tmp_path / "ev_b", "lane-1/qa-1/log.txt"))
     run.post("q2", qa_report(HEAD_B, "PASS", body=TABLE + "Evidence: https://qa.example/runs/logs-2\n"))
     run.poll(4)
+    if gate == "block":
+        approve_evidence_check(run, "e2")
+        run.poll(2)
 
     assert run.rows("SELECT head, reasons FROM ship_holds") == [(HEAD_B, VISUAL_QA_REASON)]
     [wake] = [w for w in _wakes(run) if w["head"] == HEAD_B]
@@ -620,6 +644,8 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
     _record_primary_evidence(run, approved, _make_evidence(tmp_path / "ev_a", "lane-1/shot.png"))
     run.post("q1", qa_report(approved, "PASS", body=TABLE))
     run.poll(3)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     run.post("ok-a", f"/ok {approved}", author="maxharris1")
@@ -631,6 +657,8 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
     _record_primary_evidence(run, head, _make_evidence(tmp_path / "ev_b", "lane-1/shot.png"))
     run.post("q2", qa_report(head, "PASS", body=TABLE))
     run.poll(3)
+    approve_evidence_check(run, "e2")
+    run.poll(2)
 
     assert run.actions.merges == []
     assert run.actions.handoffs == []
@@ -645,6 +673,8 @@ def test_rerun_qa_keeps_visual_hold_and_never_merges_without_ok(tmp_path: Path) 
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     _set_qa_gate(run, "report")
 

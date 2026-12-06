@@ -16,7 +16,7 @@ from lib.dispatch.helpers import (
     _scope,
     _stack_wait,
 )
-from lib.dispatch.qa import EnsureQa, FixFromQa, MaintainSkill, ParkQa, RetryQa, Wait
+from lib.dispatch.qa import CheckEvidence, EnsureQa, FixFromQa, MaintainSkill, ParkQa, RetryQa, Wait
 from lib.dispatch.types import (
     AlreadyMergedShip,
     CIResult,
@@ -24,6 +24,7 @@ from lib.dispatch.types import (
     Registration,
     RetryableShipError,
     RetryableStateError,
+    RouteError,
     TrackedTicket,
 )
 from lib.dispatch.verdict.convergence import Repeated
@@ -195,9 +196,19 @@ class T4Mixin:
         self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None,
         *, accepted_ready: bool = False,
     ) -> tuple[bool, str] | None:
-        match self.qa.gate(ticket, "APPROVE", head):
+        match self.qa.gate(ticket, "APPROVE", head, approve_id=comment.id):
             case Wait(outcome):
                 return False, outcome
+            case CheckEvidence(report_id):
+                review_round = reported_round or self._review_context(ticket)[1] + 1
+                try:
+                    self._queue_evidence_check(
+                        ticket, comment, head=head, review_round=review_round, report_id=report_id
+                    )
+                except RouteError as error:
+                    self._reject_route(ticket, error)
+                    return False, "approve-evidence-check-route-rejected"
+                return False, "approve-evidence-check"
             case EnsureQa():
                 self.qa.enqueue(
                     ticket, comment, head=head, review_round=reported_round or 0, trigger="approve"

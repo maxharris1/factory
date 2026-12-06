@@ -116,7 +116,7 @@ def decide_scope(facts: ScopeInput) -> Run | NoRun:
 
 @dataclass(frozen=True)
 class Covered:
-    pass
+    report_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,7 +193,14 @@ class CancelQa:
     pass
 
 
-GateAction = Proceed | Wait | FixFromQa | ReviewFix | EnsureQa | RetryQa | ParkQa | MaintainSkill | CancelQa
+@dataclass(frozen=True)
+class CheckEvidence:
+    report_id: str
+
+
+GateAction = (
+    Proceed | Wait | FixFromQa | ReviewFix | EnsureQa | RetryQa | ParkQa | MaintainSkill | CancelQa | CheckEvidence
+)
 
 ENV_RETRIES = 1
 
@@ -217,8 +224,12 @@ def failed_column(qa: QaFix | None) -> str | None:
     return json.dumps(sorted(qa.failed)) if qa is not None and qa.failed else None
 
 
-def decide_gate(verdict: str, status: QaStatus, *, waited_out: bool = False) -> GateAction:
+def decide_gate(
+    verdict: str, status: QaStatus, *, waited_out: bool = False, checked: bool = False
+) -> GateAction:
     match verdict, status:
+        case "APPROVE", Covered(report_id) if report_id and not checked:
+            return CheckEvidence(report_id)
         case "APPROVE", Covered():
             return Proceed()
         case "APPROVE", Failed(report_id):
@@ -712,13 +723,56 @@ class QaCoordinator:
             self._wake_on_fail(ticket, failed)
 
     def gate(
-        self, ticket: TrackedTicket, verdict: str, head: str, *, since: float | None = None
+        self,
+        ticket: TrackedTicket,
+        verdict: str,
+        head: str,
+        *,
+        since: float | None = None,
+        approve_id: str | None = None,
     ) -> GateAction:
         qa = ticket.factory.qa
         if qa is None or qa.gate != "block":
             return Proceed()
         waited_out = since is not None and self.queue.now() - since >= qa.timeout_minutes * 60
-        return decide_gate(verdict, self.status(ticket, head), waited_out=waited_out)
+        status = self.status(ticket, head)
+        checked = (
+            isinstance(status, Covered)
+            and status.report_id is not None
+            and approve_id is not None
+            and self._evidence_checked(ticket, approve_id, head, status.report_id)
+        )
+        return decide_gate(verdict, status, waited_out=waited_out, checked=checked)
+
+    def _evidence_checked(
+        self, ticket: TrackedTicket, approve_id: str, head: str, report_id: str
+    ) -> bool:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT jobs.id, jobs.detail, jobs.handoff_comment_id = ? AS approving,
+                       handled_comments.outcome
+                FROM jobs LEFT JOIN handled_comments
+                  ON handled_comments.repo = lower(jobs.repo)
+                 AND handled_comments.ticket_id = jobs.ticket_id
+                 AND handled_comments.comment_id = jobs.handoff_comment_id
+                WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.action = 'review'
+                  AND (jobs.handoff_comment_id = ? OR jobs.head = ?)
+                """,
+                (approve_id, ticket.repo.lower(), ticket.ticket_id, approve_id, head),
+            ).fetchall()
+            for row in rows:
+                detail = json.loads(job_detail.load_row(connection, row["id"], row["detail"]) or "{}")
+                evidence = detail.get("evidence")
+                qa = evidence.get("qa") if isinstance(evidence, dict) else None
+                if not isinstance(qa, dict) or qa.get("report_id") != report_id:
+                    continue
+                if detail.get("source") == "qa-evidence":
+                    if row["outcome"] == "evidence-check-approved":
+                        return True
+                elif row["approving"]:
+                    return True
+        return False
 
     def status(self, ticket: TrackedTicket, head: str) -> QaStatus:
         with self.connect() as connection:
@@ -746,7 +800,7 @@ class QaCoordinator:
             case ("queued" | "running", _):
                 return Running()
             case ("reported", "PASS"):
-                return Covered()
+                return Covered(row["comment_id"])
             case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
                 return Covered()
             case ("reported", "FAIL") if cause == "drift":

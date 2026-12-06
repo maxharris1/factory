@@ -133,6 +133,13 @@ def verdict(head: str, verdict_: str, round_: str = "1/3") -> str:
     )
 
 
+def evidence_verdict(head: str, round_: str = "1/3") -> str:
+    return (
+        f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round={round_} head={head}"
+        " ac=met verdict=APPROVE risk=high check=qa-evidence -->\n"
+    )
+
+
 def qa_report(
     head: str, result: str, *, arm: str = "primary", runner: str = "claude-cloud", body: str = "",
     cause: str | None = None,
@@ -262,3 +269,14 @@ class Harness:
         job = self.queue.claim(recipient)
         assert job is not None, recipient
         self.queue.finish(job.id, owner=recipient, handoff_comment_id=handoff)
+
+
+def approve_evidence_check(run: Harness, comment_id: str = "e1") -> None:
+    job = run.queue.claim("codex")
+    assert job is not None
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["source"] == "qa-evidence", detail.get("source")
+    assert job.request.head is not None
+    run.post(comment_id, evidence_verdict(job.request.head, detail["round"]))
+    run.queue.finish(job.id, owner="codex", handoff_comment_id=comment_id)
+    run.poll()
