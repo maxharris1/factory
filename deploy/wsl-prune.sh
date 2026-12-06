@@ -13,7 +13,10 @@
 #   job-checkouts  `orch cleanup run --backlog` (#928): finished jobs past a
 #                  6 h grace lose their checkout; logs and handoffs move to
 #                  jobs-kept/<id>/, and jobs-kept/ keeps each bot's
-#                  newest 15 archives, none older than 1 d.
+#                  newest 15 archives, none older than 1 d. Replay streams
+#                  of finished jobs and orchestrator wakes past 14 d
+#                  (ORCH_REPLAY_RETENTION_DAYS) go too, as `replay: <id>`;
+#                  a queued, claimed or acked wake stays wake-active.
 #   db-copies      unlabelled orch.db copies beside orch.db and the rolling
 #                  backup: the newest 5 per directory and anything under 48 h
 #                  stay, and nothing goes while the rolling backup is stale.
@@ -34,6 +37,11 @@
 #                  repo left, each under the QA lock; never launches/; and
 #                  the bot's npm, playwright and deno caches as above. A
 #                  failed login fails the class; the other logins still run.
+#
+# Install the timer as the account that runs `orch wait orchestrator
+# --autostart`, with the same ORCH_REPLAY_ROOT, so the wake replay homes are
+# its own. Each bot account's waiter expires its own replays every 15 minutes
+# (`orch cleanup run --bot`); a home another account owns stays not-owner.
 #
 # A pass holds wsl-prune.lock beside orch.db; one that finds it held prints
 # so and ends with exit 75, which the service counts as success. Exit 1 when a
