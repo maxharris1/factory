@@ -2011,7 +2011,7 @@ def inbox_packets(
     tickets: list[dict],
     histories: dict[str, dict],
     substances: dict[str, dict],
-    briefs: Mapping[str, dict[str, object]] | None = None,
+    briefs: Mapping[str, dict[str, object]],
 ) -> dict[str, dict]:
     return {
         row["record"]: {
@@ -2021,7 +2021,7 @@ def inbox_packets(
             "why": row["wait"]["why"],
             "history": histories[row["record"]],
             "substance": substances[row["record"]],
-            "brief": (briefs or {}).get(row["record"]),
+            "brief": briefs.get(row["record"]),
         }
         for row in tickets
         if row["wait"]
