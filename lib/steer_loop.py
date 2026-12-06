@@ -25,7 +25,13 @@ from lib.harnesses.resume_steer import (
 from lib.steer_control import SteerError, ack_request, poll_requests
 
 if TYPE_CHECKING:
-    from lib.job_run import Budget, Log
+    from lib.job_run import Log
+
+
+class Budget(Protocol):
+    def pause(self) -> None: ...
+
+    def resume(self) -> None: ...
 
 
 class SteerSession(Protocol):
