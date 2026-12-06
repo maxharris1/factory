@@ -5,6 +5,7 @@ import math
 from lib import device_pool
 from lib.dashboard_pages.common import _b, _e, _num, _panel, _span, duration
 from lib.dashboard_pages.evals import _evals
+from lib.dashboard_pages.report import ROUND_BUCKETS, SHIPPED, _tenths
 from lib.dashboard_telemetry import rollup_panel
 from lib.dashboard_static import read_asset
 
@@ -14,8 +15,6 @@ CSS = read_asset("css/efficiency.css")
 SCRIPT = read_asset("js/efficiency.js")
 
 HEADROOM_NOTE = "Headroom is what is left in the fullest window."
-SHIPPED = ("merged", "done", "handed-off")
-ROUND_BUCKETS = ("0 rounds", "1 round", "2 rounds", "3 rounds", "4 or more")
 METER_CELLS = 20
 WINDOWS = ("five_hour", "seven_day")
 WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "7-day"}
@@ -34,10 +33,6 @@ BALANCE_NOTE = (
 
 def _half_up(value: float) -> int:
     return math.floor(value + 0.5)
-
-
-def _tenths(value: int) -> str:
-    return f"{value // 10}.{value % 10}"
 
 
 def _row(*panels: str) -> str:
