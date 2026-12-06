@@ -7,8 +7,7 @@ from collections import Counter
 
 from lib.dashboard_flow import NOT_FACTORY_STEPS, PHASE_OVERRIDES, PHASES, PIPELINE, ticket_phase, ticket_phases
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY
-from lib.dashboard_pages.activity import _VERDICT
-from lib.dashboard_pages.lanes import TILE_STATE
+from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_pages.common import (
     _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_links, _panel, qa_run_line, _short,
     _span, _td, _ticket, ticket_page_href,
@@ -294,6 +293,8 @@ def _card(card: dict) -> str:
                 )
             verdict = card["verdict"]
             if verdict and not (wait_line and verdict["kind"] == "waiting"):
+                from lib.dashboard_pages.tickets2 import _VERDICT
+
                 lines += (
                     f'<div class="tk-run">{_chip(verdict["kind"], _VERDICT.get(verdict["kind"], "muted"))}'
                     f'{_span("tk-out", verdict["outcome"])}</div>'

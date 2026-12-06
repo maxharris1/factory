@@ -29,6 +29,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
+    "lib.dashboard_pages.activity", "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
     "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
@@ -52,6 +53,7 @@ LANES_REEXPORTS = (
     "QUEUE_TINT", "INTAKE_GROUP", "FED_TODAY_SECONDS",
     "lane_devices", "probe_down", "IntakeGroups", "intake_groups",
 )
+ACTIVITY_REEXPORTS = ("_VERDICT", "RELAY_WINDOW", "_NEEDS_ME")
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -103,6 +105,7 @@ def test_fresh_import(module: str) -> None:
     pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
     pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
+    pytest.param("activity", "tickets2", ACTIVITY_REEXPORTS, id="activity-tickets2"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
@@ -212,3 +215,91 @@ def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
     for empty_snap in ({}, {"tickets": []}, {"tickets": None}):
         assert backlog._waits_on_you_rows(empty_snap) == []
         assert cockpit.inbox_tickets(empty_snap) == []
+
+
+def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> None:
+    activity = importlib.import_module("lib.dashboard_pages.activity")
+    tickets2 = importlib.import_module("lib.dashboard_pages.tickets2")
+
+    snapshot = {
+        "running": [
+            {"repo": "org/app", "ticket_id": "1", "job_state": "running", "elapsed_seconds": 45},
+            {"repo": "org/app", "ticket_id": "2", "job_state": "stale", "elapsed_seconds": 900},
+        ],
+        "queued": [
+            {"repo": "org/app", "ticket_id": "3", "age_seconds": 30, "recipient": "codex-bot", "action": "review"},
+        ],
+        "relay": {
+            "threads": [
+                {
+                    "repo": "org/app", "ticket_id": "1",
+                    "handoffs": [{"kind": "bot_to_bot", "age_seconds": 120, "recipient": "grok-bot", "action": "review"}],
+                    "verdicts": [], "now": None,
+                },
+                {
+                    "repo": "org/app", "ticket_id": "2",
+                    "handoffs": [{"kind": "handoff", "age_seconds": 950, "recipient": "claude-bot", "action": "build"}],
+                    "verdicts": [], "now": None,
+                },
+                {
+                    "repo": "org/app", "ticket_id": "3",
+                    "handoffs": [],
+                    "verdicts": [{"seq": 1, "kind": "routed", "age_seconds": 35, "outcome": "queued-review"}],
+                    "now": None,
+                },
+                {
+                    "repo": "org/app", "ticket_id": "4",
+                    "handoffs": [{"kind": "failed", "age_seconds": 200, "recipient": "claude-bot", "action": "build"}],
+                    "verdicts": [{"seq": 2, "kind": "stuck", "age_seconds": 150, "outcome": "stuck"}],
+                    "now": {"kind": "stopped", "state": "stuck", "stopped_in": "build", "age_seconds": 150},
+                },
+                {
+                    "repo": "org/app", "ticket_id": "5",
+                    "handoffs": [{"kind": "handoff", "age_seconds": 300, "recipient": "codex-bot", "action": "review"}],
+                    "verdicts": [],
+                    "now": {"kind": "shipped", "how": "merged", "age_seconds": 60},
+                },
+                {
+                    "repo": "org/app", "ticket_id": "6",
+                    "handoffs": [],
+                    "verdicts": [{"seq": 3, "kind": "waiting", "age_seconds": 80, "outcome": "waiting-max"}],
+                    "now": {"kind": "idle", "state": "waiting-max", "waiting_on": "max", "age_seconds": 80},
+                },
+                {
+                    "repo": "org/app", "ticket_id": "7",
+                    "handoffs": [],
+                    "verdicts": [
+                        {"seq": 4, "kind": "routed", "age_seconds": 110, "outcome": "queued-plan"},
+                        {"seq": 5, "kind": "unstuck", "age_seconds": None, "outcome": "authorized-unstick"},
+                    ],
+                    "now": {"kind": "idle", "state": "plan", "waiting_on": None, "age_seconds": 90},
+                },
+                {
+                    "repo": "org/app", "ticket_id": "8",
+                    "handoffs": [{"kind": "handoff", "age_seconds": 250, "recipient": "codex-bot", "action": "review"}],
+                    "verdicts": [{"seq": 6, "kind": "shipped", "age_seconds": 20, "outcome": "merged"}],
+                    "now": {"kind": "shipped", "how": "merged", "age_seconds": 20},
+                },
+            ],
+        },
+    }
+
+    pure = tickets2.relay_threads(snapshot)
+    wrapped = activity.relay_threads(snapshot)
+    assert len(wrapped) == len(pure) == 8
+
+    kinds = [tickets2._ending_kind(t["at"]) for t in pure]
+    assert set(kinds) == {"running", "stale", "queued", "stopped", "shipped", "waiting", "idle", None}
+    assert {t["key"] for t in pure if t["needs"]} == {"org/app#2", "org/app#4", "org/app#6"}
+    assert {t["key"] for t in pure if t["wakes"]} == {"org/app#1"}
+    assert {t["key"] for t in pure if t["shipped"]} == {"org/app#5", "org/app#8"}
+    assert [s["row"]["seq"] for s in pure[6]["steps"]] == [4, 5]
+
+    for p, w, kind in zip(pure, wrapped, kinds):
+        assert "ending" not in p
+        assert {k: v for k, v in w.items() if k != "ending"} == p
+        assert w["ending"] is (activity._DRAW[kind] if kind is not None else None)
+
+    assert not hasattr(activity, "_ENDINGS")
+    assert not hasattr(activity, "_live_state")
+    assert not hasattr(activity, "_rests")
