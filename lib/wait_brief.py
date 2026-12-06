@@ -9,8 +9,13 @@ and contain non-whitespace text unless the field is optional and empty.
 `is_default` must be a bool, and `kind` and `confidence` must be one of their
 literals both before and after redaction. `action_context` holds at most
 `MAX_CONTEXT_KEYS` string values under `CONTEXT_KEY` names that redaction
-leaves unchanged. Anything else is `Rejected(reason)`. A `why` outside
-`max_actions.WHYS` comes from our code, not the model, so it raises.
+leaves unchanged. A recommended action must exist in `max_actions.ACTIONS` and
+apply to the wait's `why`. A brief has at most `MAX_CHOICES` choices with
+distinct labels, and a question wait needs at least `QUESTION_MIN_CHOICES`.
+A recommended choice names the label of the only default choice, and a brief
+that recommends an action or nothing has no default. Anything else is
+`Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
+not the model, so it raises.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, TypeVar, cast, get_args
 
-from lib.max_actions import WHYS, Why
+from lib.max_actions import ACTIONS, WHYS, ActionName, Why
 
 RejectReason = Literal[
     "not-json",
@@ -38,6 +43,11 @@ RejectReason = Literal[
     "control",
     "empty",
     "oversize",
+    "unknown-action",
+    "action-not-applicable",
+    "choice-count",
+    "duplicate-label",
+    "defaults",
 ]
 Kind = Literal["action", "choice"]
 Confidence = Literal["low", "medium", "high"]
@@ -45,6 +55,8 @@ Confidence = Literal["low", "medium", "high"]
 KINDS: frozenset[Kind] = frozenset(get_args(Kind))
 CONFIDENCES: frozenset[Confidence] = frozenset(get_args(Confidence))
 MAX_CONTEXT_KEYS = 6
+MAX_CHOICES = 4
+QUESTION_MIN_CHOICES = 2
 CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
 T = TypeVar("T", bound=str)
 
@@ -120,9 +132,27 @@ def parse_brief(text: str, why: Why) -> Brief | Rejected:
     if why not in WHYS:
         raise ValueError(f"unknown wait reason: {why!r}")
     try:
-        return _brief(_load(text))
+        return _checked(_brief(_load(text)), why)
     except _Reject as rejected:
         return Rejected(rejected.reason)
+
+
+def _checked(brief: Brief, why: Why) -> Brief:
+    recommended = brief.recommended
+    if recommended is not None and recommended.kind == "action":
+        if recommended.id not in ACTIONS:
+            raise _Reject("unknown-action")
+        if why not in ACTIONS[cast(ActionName, recommended.id)].applies:
+            raise _Reject("action-not-applicable")
+    labels = [choice.label for choice in brief.choices]
+    if len(labels) > MAX_CHOICES or (why == "question" and len(labels) < QUESTION_MIN_CHOICES):
+        raise _Reject("choice-count")
+    if len(set(labels)) != len(labels):
+        raise _Reject("duplicate-label")
+    chosen = [recommended.id] if recommended is not None and recommended.kind == "choice" else []
+    if [choice.label for choice in brief.choices if choice.is_default] != chosen:
+        raise _Reject("defaults")
+    return brief
 
 
 def _load(text: str) -> dict[str, object]:
