@@ -64,7 +64,6 @@ same process that runs the command:
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import math
 import os
 import secrets
@@ -73,7 +72,6 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import termios
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -187,8 +185,10 @@ except Exception as exc:
 # The macOS anchor (#846). It writes "s" on the report pipe (argv[1]) once
 # the command started, or "x" if it could not, then the command's exit
 # status and a newline once it exits. It forwards SIGTERM and SIGHUP; SIGINT
-# reaches the command through their shared process group. It never exits
-# on its own: only the run's kill round ends it.
+# reaches the command through their shared process group. For each signal
+# it gets after "s" while the command has not exited it writes "f" before
+# the status, so run can tell a signal the live command got from a late one.
+# It never exits on its own: only the run's kill round ends it.
 _ANCHOR = """\
 import os, signal, subprocess, sys, time
 report = int(sys.argv[1])
@@ -196,17 +196,27 @@ os.set_inheritable(report, False)
 child = None
 pending = []
 
-def forward(signum, frame):
-    if child is None:
-        pending.append(signum)
-    elif signum != signal.SIGINT:
-        child.send_signal(signum)
-
 def say(message):
     try:
         os.write(report, message)
     except OSError:
         pass
+
+def deliver(signum):
+    try:
+        if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            return
+    except ChildProcessError:
+        return
+    if signum != signal.SIGINT:
+        os.kill(child.pid, signum)
+    say(b"f")
+
+def forward(signum, frame):
+    if child is None:
+        pending.append(signum)
+    else:
+        deliver(signum)
 
 for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     if signal.getsignal(signum) is not signal.SIG_IGN:
@@ -418,7 +428,8 @@ def run(
     `cpu_cap` (#1221): a gated command is pinned to that many of the CPUs it
     may use before its gate opens, so every descendant inherits the pin.
 
-    `steer` (#3426): once a command exits on its own and is reaped, run
+    `steer` (#3426): every command waits at a gate, even without `started`.
+    Once a command exits on its own and is reaped, run
     calls `steer.after(True)`, which returns the next argv or "end". The
     next argv runs with its own run tag, scope, session keeper, gate and
     reader, in the same working directory and with the same `output` or
@@ -433,10 +444,11 @@ def run(
     counts while the command is alive, though it reaches the command only
     through the process group), or a command killed by a signal. A cancel
     seen before run returns gives 128 + SIGTERM; otherwise run returns the
-    last command's status. A signal caught once the command has exited, by
-    its own pid or by the macOS anchor's exit report, is queued instead: `after`
-    still runs, but the argv it returns never starts and run returns 128 +
-    the first such signal (#3428).
+    last command's status. A signal caught once the command has exited is
+    queued instead: its pid already waits to be reaped, or the macOS anchor
+    did not report forwarding it to a live command. `after` still runs, but
+    the argv it returns never starts and run returns 128 + the first such
+    signal (#3428).
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -461,24 +473,26 @@ def run(
     own = False
     waited = False
     exited: _Exit | None = None
+    anchored: bool | None = None
+    spawning: list[int] = []
+    asked: list[int] = []
     sent: list[int] = []
     late: list[int] = []
 
-    def send_live(signum: int) -> bool:
-        if child is None or at_gate or waited:
-            return False
-        if exited is not None and exited.reported:
-            return False
-        if status is not None and _unread(status) >= len(b"0\n"):
-            return False
-        if child.poll() is not None:
-            return False
-        # Popen.poll returns None while this thread's interrupted wait holds _waitpid_lock.
-        try:
-            os.kill(child.pid, 0 if signum == signal.SIGINT else signum)
-        except ProcessLookupError:
-            return False
-        return True
+    def deliver(signum: int) -> None:
+        assert child is not None
+        if anchored:
+            asked.append(signum)
+            try:
+                os.kill(child.pid, signum)
+            except ProcessLookupError:
+                pass
+        elif _running(child.pid):
+            sent.append(signum)
+            if signum != signal.SIGINT:
+                os.kill(child.pid, signum)
+        else:
+            late.append(signum)
 
     def stopped() -> bool:
         if cancelled.is_set() or ended.is_set() or sent:
@@ -493,10 +507,12 @@ def run(
         elif steer is None:
             if signum != signal.SIGINT and child.poll() is None:
                 child.send_signal(signum)
-        elif send_live(signum):
-            sent.append(signum)
-        else:
+        elif waited:
             late.append(signum)
+        elif anchored is None:
+            spawning.append(signum)
+        else:
+            deliver(signum)
 
     def shut() -> None:
         nonlocal status
@@ -505,10 +521,13 @@ def run(
             os.close(fd)
 
     def launch(argv: Sequence[str], last: int | None = None) -> int:
-        nonlocal child, keeper, reader, writer, status, at_gate, own, waited, exited
+        nonlocal child, keeper, reader, writer, status, at_gate, own, waited, exited, anchored
         own = False
         waited = False
         exited = None
+        anchored = None
+        spawning.clear()
+        asked.clear()
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -532,7 +551,7 @@ def run(
             return last
         spawn = list(argv)
         read_end = write_end = report_read = report_write = -1
-        gated = started is not None or sys.platform == "darwin"
+        gated = started is not None or sys.platform == "darwin" or steer is not None
         prefix = scope_prefix(tag, tagged, log) if started is not None else []
         if gated:
             read_end, write_end = os.pipe()
@@ -664,8 +683,13 @@ def run(
             if said != b"s":
                 shut()
             launched = said != b"x"
+            anchored = said == b"s"
         else:
             launched = True
+            anchored = False
+        if launched:
+            for signum in spawning:
+                deliver(signum)
         if launched and execed is not None:
             execed()
         if launched and not at_gate and feed is not None:
@@ -677,13 +701,12 @@ def run(
         for signum in pending:  # arrived while the command was being spawned
             if child.poll() is None:
                 child.send_signal(signum)
-                if steer is not None:
-                    sent.append(signum)
         tree = tree_of(scope)
         exited = _Exit(child, status)
         try:
             code = _wait(child, budget, argv[0], log, tree, cancelled, exited)
             waited = True
+            (sent if exited.forwarded else late).extend(asked)
         finally:
             tree.end(log)
             child.wait()
@@ -849,9 +872,9 @@ def _await_gate(
     """None once the gate says "g", else why it never ran: systemd-run can exit
     long after spawn without exec'ing the gate (#1140 r1 f-1)."""
     while not pending and not cancelled.is_set():
+        left = None if budget is None else budget.remaining()
         if stopped():
             return "the run was stopped"
-        left = None if budget is None else budget.remaining()
         if left == 0:
             assert budget is not None
             budget.expired = True
@@ -939,8 +962,13 @@ def _readable(fd: int, timeout: float) -> bool:
     return bool(poller.poll(math.ceil(timeout * 1000)))
 
 
-def _unread(fd: int) -> int:
-    return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+def _running(pid: int) -> bool:
+    """Whether a child of this process has not exited, without reaping it:
+    Popen.poll says None while an interrupted wait holds its lock."""
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+    except ChildProcessError:
+        return False
 
 
 class _Exit:
@@ -948,7 +976,7 @@ class _Exit:
         self.child = child
         self.status = status
         self.said = b""
-        self.reported = False
+        self.forwarded = False
 
     def wait(self, timeout: float) -> int | None:
         if self.status is None:
@@ -958,14 +986,15 @@ class _Exit:
                 return None
         if not _readable(self.status, timeout):
             return None
-        self.reported = True
         chunk = os.read(self.status, 64)
         if not chunk:
             return self.child.wait()
         self.said += chunk
-        if not self.said.endswith(b"\n"):
+        line, newline, _ = self.said.partition(b"\n")
+        if not newline:
             return None
-        return int(self.said)
+        self.forwarded = b"f" in line
+        return int(line.replace(b"f", b""))
 
 
 class Control:
