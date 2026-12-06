@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from lib import steer_loop
+from lib.harnesses.resume_steer import NO_SESSION_ID, RESUME_TEXT, Unsupported, resume_command
+from lib.job_run import Budget
+from lib.steer_control import SteerRequest, enqueue_request, new_request, poll_requests
+from lib.steer_loop import SteerLoop
+
+JOB = "job1"
+CMD = ("cursor-agent", "--output-format", "stream-json", "-p", "--force")
+
+
+def argv(session_id: str, text: str) -> tuple[str, ...]:
+    return ("cursor-agent", "--resume", session_id, "--output-format", "stream-json", "-p", "--force", text)
+
+
+@dataclass
+class FakeSession:
+    log: list[tuple]
+    harness_session_id: str | None = "S-1"
+
+    def record_steer(self, actor, op, text, status, pinned_to_pr=False):
+        self.log.append(("record", actor, op, text, status, pinned_to_pr))
+
+    def set_paused(self, paused):
+        self.log.append(("set_paused", paused))
+
+
+class LoggedBudget(Budget):
+    def __init__(self, log: list[tuple], clock):
+        super().__init__(600, clock=clock)
+        self.log = log
+
+    def pause(self):
+        self.log.append(("budget.pause",))
+        super().pause()
+
+    def resume(self):
+        self.log.append(("budget.resume",))
+        super().resume()
+
+
+@dataclass
+class Rig:
+    spool: Path
+    resume: object
+    now: list[float] = field(default_factory=lambda: [0.0])
+    log: list[tuple] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.session = FakeSession(self.log)
+        self.budget = LoggedBudget(self.log, lambda: self.now[0])
+        self.loop = SteerLoop(self.spool, JOB, self.resume, self.session, self.budget)
+
+    def send(self, op: str, text: str | None = None) -> SteerRequest:
+        request = new_request(JOB, op, "alice", text=text)
+        enqueue_request(self.spool, request)
+        return request
+
+    def ack(self, request: SteerRequest) -> tuple[str, str] | None:
+        [path] = self.spool.glob(f"*-{request.id}.json")
+        ack = json.loads(path.read_text()).get("ack")
+        return None if ack is None else (ack["status"], ack["detail"])
+
+    def pending(self) -> list[str]:
+        return [r.op for r in poll_requests(self.spool, JOB)]
+
+    def calls(self, name: str) -> list[tuple]:
+        return [entry for entry in self.log if entry[0] == name]
+
+    def pause(self) -> None:
+        self.send("pause")
+        assert self.loop.tick() == "stop"
+        assert self.loop.after(False) == "paused"
+        self.log.clear()
+
+
+@pytest.fixture
+def rig(tmp_path):
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    return Rig(spool, resume_command("cursor", CMD))
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_each_call_polls_once(rig, monkeypatch, count):
+    polls = []
+
+    def spy(*args, **kwargs):
+        polls.append(1)
+        return poll_requests(*args, **kwargs)
+
+    monkeypatch.setattr(steer_loop, "poll_requests", spy)
+    for _ in range(count):
+        rig.send("resume")
+    rig.loop.tick()
+    assert len(polls) == 1
+    for _ in range(count):
+        rig.send("resume")
+    rig.loop.idle()
+    assert len(polls) == 2
+
+
+def test_nudge_relaunches_after_the_child_stops(rig):
+    nudge = rig.send("nudge", "rebase")
+    assert rig.loop.tick() == "stop"
+    assert rig.ack(nudge) is None
+    assert rig.loop.after(False) == argv("S-1", "rebase")
+    assert rig.loop.after(False) == "end"
+    assert rig.ack(nudge) == ("applied", "")
+    assert rig.calls("record") == [("record", "alice", "nudge", "rebase", "applied", False)]
+    assert not rig.budget.paused
+
+
+def test_pause_runs_its_hooks_only_after_the_child_stops(rig):
+    pause = rig.send("pause")
+    assert rig.loop.tick() == "stop"
+    assert (rig.ack(pause), rig.budget.paused, rig.log) == (None, False, [])
+    assert rig.loop.after(False) == "paused"
+    assert rig.log == [
+        ("budget.pause",),
+        ("set_paused", True),
+        ("record", "alice", "pause", None, "applied", False),
+    ]
+    assert rig.ack(pause) == ("applied", "")
+
+
+def test_nudge_while_paused_credits_only_paused_time(rig):
+    rig.now[0] = 10
+    rig.pause()
+    rig.now[0] = 20
+    rig.send("nudge", "look")
+    assert rig.loop.idle() == argv("S-1", "look")
+    assert not rig.budget.paused
+    assert rig.calls("set_paused") == []
+    rig.now[0] = 50
+    assert rig.loop.after(True) == "paused"
+    assert rig.budget.paused
+    rig.now[0] = 70
+    assert rig.budget.remaining() == 600 + 10 + 20 - 70
+
+
+def test_resume_relaunches_with_resume_text(rig):
+    rig.send("pause")
+    rig.loop.tick()
+    rig.loop.after(False)
+    rig.send("resume")
+    assert rig.loop.idle() == argv("S-1", RESUME_TEXT)
+    assert rig.calls("set_paused") == [("set_paused", True), ("set_paused", False)]
+    assert not rig.budget.paused
+
+
+def test_stop_while_running_cancels_then_acks(rig):
+    stop = rig.send("stop")
+    assert rig.loop.tick() == "cancel"
+    assert rig.ack(stop) is None
+    assert rig.loop.after(False) == "end"
+    assert rig.ack(stop) == ("applied", "")
+    assert len(rig.calls("record")) == 1
+
+
+def test_stop_while_paused_cancels_with_ack_written(rig):
+    rig.pause()
+    stop = rig.send("stop")
+    assert rig.loop.idle() == "cancel"
+    assert rig.ack(stop) == ("applied", "")
+    assert rig.calls("record") == [("record", "alice", "stop", None, "applied", False)]
+
+
+def test_nudge_without_session_id_fails_and_keeps_running(rig):
+    rig.session.harness_session_id = None
+    nudge = rig.send("nudge", "hi")
+    assert rig.loop.tick() == "keep"
+    assert rig.ack(nudge) == ("failed", NO_SESSION_ID)
+    assert rig.log == [("record", "alice", "nudge", "hi", "failed", False)]
+
+
+@pytest.mark.parametrize("op", ["nudge", "pause"])
+def test_unsupported_resume_rejects_all_but_stop(tmp_path, op):
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    rig = Rig(spool, Unsupported("harness"))
+    request = rig.send(op, "hi" if op == "nudge" else None)
+    assert rig.loop.tick() == "keep"
+    assert rig.ack(request) == ("rejected", "steer-unsupported")
+    rig.send("stop")
+    assert rig.loop.tick() == "cancel"
+
+
+def test_tick_steps_one_terminating_request_per_poll(rig):
+    rig.send("nudge", "first")
+    rig.send("pause")
+    assert rig.loop.tick() == "stop"
+    assert rig.pending() == ["nudge", "pause"]
+    assert rig.loop.after(False) == argv("S-1", "first")
+    assert rig.pending() == ["pause"]
+    assert rig.loop.tick() == "stop"
+    assert rig.loop.after(False) == "paused"
+
+
+@pytest.mark.parametrize(
+    ("ops", "expected", "left"),
+    [
+        (("resume", "stop"), argv("S-1", RESUME_TEXT), ["stop"]),
+        (("stop", "nudge"), "cancel", ["nudge"]),
+    ],
+)
+def test_idle_stops_at_the_first_launch_or_cancel(rig, ops, expected, left):
+    rig.pause()
+    for op in ops:
+        rig.send(op, "hi" if op == "nudge" else None)
+    assert rig.loop.idle() == expected
+    assert rig.pending() == left
+
+
+def test_child_exit_while_running_ends_quietly(rig):
+    assert rig.loop.after(True) == "end"
+    assert rig.log == []
+
+
+def test_idle_without_a_launch_stays_paused(rig):
+    rig.pause()
+    assert rig.loop.idle() == "paused"
+    pause = rig.send("pause")
+    assert rig.loop.idle() == "paused"
+    assert rig.ack(pause) == ("applied", "already")
+    assert rig.loop.after(False) == "paused"
+
+
+def test_session_id_is_read_when_each_request_steps(rig):
+    rig.send("nudge", "one")
+    rig.loop.tick()
+    assert rig.loop.after(False) == argv("S-1", "one")
+    rig.session.harness_session_id = "S-2"
+    rig.send("nudge", "two")
+    rig.loop.tick()
+    assert rig.loop.after(False) == argv("S-2", "two")

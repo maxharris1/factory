@@ -923,7 +923,7 @@ class GuardFacts:
 
 SkipReason = Literal["refused", "signed-out", "usage-held", "low-headroom", "builds-in-flight", "same-family"]
 _GUARD_REASONS = frozenset(get_args(SkipReason)) - {"same-family"}
-DrawRole = Literal["build", "review"]
+DrawRole = Literal["build", "review", "plan", "orchestrate", "qa"]
 _HARD_SKIP_REASONS: frozenset[SkipReason] = frozenset({"refused", "signed-out", "usage-held"})
 
 
@@ -989,18 +989,22 @@ def draw(
     build_pool: Collection[Candidate] = (),
     builder_family: str | None = None,
 ) -> Draw | None:
-    entries = table.build if role == "build" else table.review
-    review_family = _pool_families(pool)
-    same_family = builder_family is not None and all(review_family(e.harness) == builder_family for e in entries)
+    entries = table.entries_for(role)
+    off = table.off_for(role)
+    same_family = False
     if role == "build":
         chances = build_chances(table, ticket, [c.harness for c in pool])
-    else:
+    elif role == "review":
+        review_family = _pool_families(pool)
+        same_family = builder_family is not None and all(review_family(e.harness) == builder_family for e in entries)
         made = build is not None and build.skipped_reason is None
         taken = build_chances(table, ticket, [c.harness for c in build_pool]) if made else {}
         chances = review_chances(table, taken, None if same_family else builder_family, build_pool, pool)
+    else:
+        chances = role_chances(table, role, [c.harness for c in pool])
     entries = tuple(e for e in entries if e.harness in chances)
     if not entries:
-        toggled = sorted({c.harness for c in pool} & (table.build_off if role == "build" else table.review_off))
+        toggled = sorted({c.harness for c in pool} & off)
         if toggled:
             raise RoutingError(f"no eligible candidate for role {role!r} (toggled off: {', '.join(toggled)})")
         return None
@@ -1032,7 +1036,7 @@ def draw(
         ),
         model=next((c.model for c in pool if c.harness == entry.harness), None),
         shares_version="defaults" if table.version is None else table.version,
-        off=table.build_off if role == "build" else table.review_off,
+        off=off,
         shares_defaults=table.shares_defaults,
     )
 
@@ -1053,6 +1057,9 @@ class ReviewShare:
     share: float
 
 
+RoleShare = ReviewShare
+
+
 @dataclass(frozen=True)
 class ShareTable:
     build: tuple[BuildShare, ...] = ()
@@ -1061,10 +1068,25 @@ class ShareTable:
     review_off: frozenset[str] = frozenset()
     version: int | None = None
     shares_defaults: bool = False
+    plan: tuple[RoleShare, ...] = ()
+    orchestrate: tuple[RoleShare, ...] = ()
+    qa: tuple[RoleShare, ...] = ()
+    plan_off: frozenset[str] = frozenset()
+    orchestrate_off: frozenset[str] = frozenset()
+    qa_off: frozenset[str] = frozenset()
 
     @property
     def has_share_override(self) -> bool:
         return self.version is not None and not self.shares_defaults
+
+    def entries_for(self, role: DrawRole) -> tuple[BuildShare | RoleShare, ...]:
+        return getattr(self, role)
+
+    def off_for(self, role: DrawRole) -> frozenset[str]:
+        return getattr(self, f"{role}_off")
+
+    def has_role_shares(self, role: DrawRole) -> bool:
+        return self.has_share_override and (bool(self.entries_for(role)) or bool(self.off_for(role)))
 
 
 def defaults_table(config: RoutingConfig) -> ShareTable:
@@ -1131,6 +1153,17 @@ def review_chances(
             chances[entry.harness] = min(1.0, entry.share / (1 - taken))
     total = sum(chances.values())
     return {h: c / total for h, c in chances.items()} if total > 1 else chances
+
+
+def role_chances(table: ShareTable, role: DrawRole, pool: Collection[str]) -> dict[str, float]:
+    entries = table.entries_for(role)
+    if table.has_share_override:
+        entries = tuple(e for e in entries if e.harness in pool)
+        total = sum(e.share for e in entries)
+        if total > 0:
+            return {e.harness: e.share / total for e in entries}
+        return {e.harness: 0.0 for e in entries}
+    return {e.harness: e.share for e in entries}
 
 
 @dataclass(frozen=True)

@@ -32,6 +32,7 @@ from lib.dispatch.helpers import (
     _matching_head,
     _normalize_trusted_logins,
     _plan_pick,
+    _planner_harness,
     _route,
     _route_go,
     _route_picks,
@@ -873,7 +874,7 @@ class DispatcherBase:
             != (
                 ticket.factory.reviewer_harness
                 if str(row["action"]) == "review"
-                else ticket.factory.builder_harness
+                else (_planner_harness(ticket) if str(row["action"]) == "plan" else ticket.factory.builder_harness)
             )
         ]
         if not mismatched:
@@ -921,7 +922,7 @@ class DispatcherBase:
                 target = (
                     ticket.factory.reviewer_harness
                     if action == "review"
-                    else ticket.factory.builder_harness
+                    else (_planner_harness(ticket) if action == "plan" else ticket.factory.builder_harness)
                 )
                 if old == target:
                     continue

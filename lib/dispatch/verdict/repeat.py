@@ -413,6 +413,7 @@ class RepeatBlockMixin:
         *,
         qa: QaFix | None,
         states: tuple[str, ...] = REVISE_ROUND_STATES,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         from lib.dispatch.review import prior_grants
         from lib.evidence.findings import blocking_ids
@@ -446,6 +447,8 @@ class RepeatBlockMixin:
                 (*key, comment.id),
             ).fetchone()
             if prior is not None:
+                if accepted_ready:
+                    self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
                 granted = _released_by(connection, ticket, comment.id, "repeat") == "engine"
                 connection.commit()
                 if granted:
@@ -468,6 +471,8 @@ class RepeatBlockMixin:
                 connection.commit()
                 self._wake_comment_problem(ticket, comment, "stale", "stale-revise")
                 return True, "stale-revise"
+            if accepted_ready:
+                self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
             generation = int(state["generation"])
             write_workflow_state(
                 connection,

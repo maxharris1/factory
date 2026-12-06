@@ -127,6 +127,7 @@ RECORDED_RUN_NOT_CANCELLABLE_RESPONSE: dict[str, dict[str, str]] = {
 ALIVE_RUN_STATUSES = frozenset({"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"})
 _NOT_FOUND: dict[str, dict[str, str]] = {"error": {"code": "not_found", "message": "Not found"}}
 _AGENT_PATH = re.compile(r"\A/v1/agents/(?P<agent>[^/]+)\Z")
+_CONVERSATION_PATH = re.compile(r"\A/v0/agents/(?P<agent>[^/]+)/conversation\Z")
 _RUN_PATH = re.compile(r"\A/v1/agents/(?P<agent>[^/]+)/runs/(?P<run>[^/]+)(?P<cancel>/cancel)?\Z")
 
 
@@ -136,6 +137,7 @@ class _FakeAgent:
     repos: list[dict[str, str]]
     run_id: str | None
     run_status: str = "RUNNING"
+    messages: list[Any] = field(default_factory=list)
 
     def url(self) -> str:
         return f"https://cursor.com/agents/{self.id}"
@@ -261,6 +263,10 @@ class CursorApiFake:
         with self._lock:
             self._agents[agent_id].run_status = status
 
+    def set_conversation(self, agent_id: str, messages: list[Any]) -> None:
+        with self._lock:
+            self._agents[agent_id].messages = list(messages)
+
     def delete_agent(self, agent_id: str) -> None:
         with self._lock:
             del self._agents[agent_id]
@@ -356,6 +362,11 @@ class CursorApiFake:
             agent = self._agents.get(agent_match["agent"])
             if agent is not None:
                 return ScriptedResponse(status=200, body=agent.agent_body())
+        conversation_match = _CONVERSATION_PATH.match(recorded.path)
+        if recorded.method == "GET" and conversation_match:
+            agent = self._agents.get(conversation_match["agent"])
+            if agent is not None:
+                return ScriptedResponse(status=200, body={"id": agent.id, "messages": list(agent.messages)})
         run_match = _RUN_PATH.match(recorded.path)
         if run_match:
             agent = self._agents.get(run_match["agent"])

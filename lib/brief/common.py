@@ -183,6 +183,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "local_gate": _local_gate(detail.get("local_gate"), context) if no_ci_base is not None else None,
         "local_gate_head": gate_head if isinstance(gate_head, str) and _HEAD.fullmatch(gate_head) else None,
         "verify": verify,
+        "verify_skills": _known_verify_skill_paths(detail.get("verify_skills"), verify, context),
         "verify_unavailable": (
             context is not None
             and context.config.verify_unavailable
@@ -210,12 +211,26 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "update": _update_scope(detail) if job.request.action == "review" else None,
         "rebase": _rebase_scope(detail) if job.request.action == "review" else None,
         "rebased": job.request.action == "review" and detail.get("source") == "rebase",
+        "qa_evidence_check": job.request.action == "review" and detail.get("source") == "qa-evidence",
+        "qa_report": _qa_report(evidence_part(detail, "qa")) if job.request.action == "review" else None,
         "prior_findings": finding_items(detail) if job.request.action == "review" else (),
         "onto_from": _onto_from(detail) if job.request.action == "fix" else None,
         "size_flag": _size_flag(detail, context) if job.request.action == "review" else None,
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
+
+
+def _known_verify_skill_paths(recorded: object, verify: str | None, context: FactoryContext | None) -> set[str] | None:
+    if not isinstance(recorded, list) and context is None:
+        return None
+    names = [
+        *(recorded if isinstance(recorded, list) else ()),
+        verify,
+        context and context.config.verify,
+        context and context.config.qa and context.config.qa.verify,
+    ]
+    return {f".claude/skills/{name}/SKILL.md" for name in names if isinstance(name, str) and _SKILL.fullmatch(name)}
 
 
 def _stack(stack: object) -> dict | None:
@@ -244,6 +259,24 @@ def _qa_criteria(detail: dict[str, object]) -> tuple[str, ...] | None:
     if not isinstance(ids, (list, tuple)) or not all(isinstance(i, str) and _AC.fullmatch(i) for i in ids):
         return None
     return tuple(ids)
+
+
+def _qa_report(part: dict[str, object]) -> dict[str, str | None] | None:
+    report_id, result, report_url, evidence_url = (
+        part.get(key) for key in ("report_id", "result", "report_url", "evidence_url")
+    )
+    if type(report_id) is int and report_id >= 0:
+        report_id = str(report_id)
+    if not (isinstance(report_id, str) and report_id.isascii() and report_id.isdigit()):
+        return None
+    if result not in ("PASS", "FAIL", "BLOCKED") or not (isinstance(report_url, str) and _URL.fullmatch(report_url)):
+        return None
+    return {
+        "report_id": report_id,
+        "result": result,
+        "report_url": report_url,
+        "evidence_url": evidence_url if isinstance(evidence_url, str) and _URL.fullmatch(evidence_url) else None,
+    }
 
 
 def _onto_from(detail: dict[str, object]) -> str | None:
@@ -413,10 +446,7 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         ),
         f"- round cap: {facts['cap']}" if facts["cap"] else "- round cap: unknown",
         *(
-            [
-                f"- reviewer harness: {facts['reviewer']}" if facts["reviewer"] else "- reviewer harness: see factory.md",
-                f"- verify skill: {facts['verify']}" if facts["verify"] else "- verify skill: see factory.md",
-            ]
+            [f"- reviewer harness: {facts['reviewer']}" if facts["reviewer"] else "- reviewer harness: see factory.md"]
             if kind == "review"
             else []
         ),
@@ -431,8 +461,11 @@ def job_section(job: Job, bot: str, kind: str, facts: dict, remote_device: str |
         )
         + "Past it, `orch job run` stops you and the job fails `wall-clock`.",
     ]
-    if facts["skills"]:
-        lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in facts["skills"]))
+    skills, known = facts["skills"], facts["verify_skills"]
+    if kind == "review":
+        skills = [] if known is None else [item for item in skills if item not in known]
+    if skills:
+        lines.append("- repo skills: " + ", ".join(f"`{item}`" for item in skills))
     if remote_device is None:
         lines.append(
             "- working directory: this job's git worktree (`$ORCH_JOB_WORKTREE`); "

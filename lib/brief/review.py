@@ -65,6 +65,12 @@ REVIEW_MODES: dict[str, ReviewMode] = {
         "In the verdict, say which checks did not run.",
         None,
     ),
+    "evidence-check": ReviewMode(
+        "evidence-check",
+        "Do not reread the diff, rerun the gates, or run interrogate or blast-radius. "
+        "Do not boot or drive the app, and do not rerun QA.",
+        None,
+    ),
 }
 _QA_GATE_COVERAGE = {
     False: ("Live QA scenarios", "has no live QA scenario in the plan", " and the scenario it lacks"),
@@ -108,6 +114,8 @@ def _tags(facts: dict) -> str:
 
 
 def evidence_sections(detail: dict[str, object], facts: dict) -> list[str]:
+    if facts.get("qa_evidence_check"):
+        return []
     if (
         (facts["round_number"] or 1) > 1
         or facts.get("rebased")
@@ -213,6 +221,8 @@ def _delta_line(rebase: dict | None, head: str) -> str:
 
 def review_mode(facts: dict) -> tuple[str, str]:
     round_number = facts.get("round_number") or 1
+    if facts.get("qa_evidence_check"):
+        return "evidence-check", "QA reported on a head the review already approved."
     if facts.get("update"):
         return "update-check", "This head merges the base branch into an already-reviewed head."
     if (facts.get("rebase") or {}).get("retarget"):
@@ -237,6 +247,8 @@ def review_mode(facts: dict) -> tuple[str, str]:
 def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     head = facts["head"] or "the PR head"
+    if facts.get("qa_evidence_check"):
+        return _evidence_check_lead(facts, base, head)
     later_round = (facts["round_number"] or 1) > 1
     stacked = () if later_round else stack_lines(facts)
     tip = facts["head"] or "<pr-head>"
@@ -335,6 +347,47 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
             f"Mode: `{mode}`. {reason} {gate}",
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
             *(review_resume_lines(detail, facts) if detail is not None else ()),
+        ),
+        ("The verdict names each `ac-<n>` with an owner, a state and evidence, and each finding in the Handoff form.",),
+    )
+
+
+def _evidence_check_lead(facts: dict, base: str, head: str) -> Lead:
+    mode, reason = review_mode(facts)
+    report = facts["qa_report"]
+    if report is None:
+        judge = (
+            "The job data carries no QA report: `evidence.qa` is missing or malformed. "
+            "Post `verdict=BLOCKED` and name the missing `evidence.qa`."
+        )
+    else:
+        evidence = (
+            f"Its evidence is at {report['evidence_url']}."
+            if report["evidence_url"]
+            else "The report links no evidence."
+        )
+        judge = (
+            f"QA report `{report['report_id']}` reported `{report['result']}` at {report['report_url']}. "
+            f"{evidence} Read both. Mark each `qa` criterion `met` when the evidence shows the behavior and "
+            "`unmet` when it shows a failure. Mark it `unverified`, with the reason, when the evidence does not "
+            "show it or a link does not open."
+        )
+    steps = [
+        "Tag each `ac-<n>` in the Ticket section below with one owner, `review` or `qa`."
+        + _qa_owner(facts["qa_criteria"])
+        + " A `review` criterion keeps its state from the approving review. Judge only the `qa` criteria.",
+        judge,
+        "Each `[blocking]` finding cites the report or the evidence that shows the failure, gets an id `f-<n>`, "
+        "and names the rule it breaks.",
+        "Post the verdict handoff below, with `check=qa-evidence` in the header, on the head named. Leave "
+        "`repeat=` and `unsat=` out of the header when they do not apply. Do not push to the PR.",
+    ]
+    return Lead(
+        f"Check the QA evidence for {pr_ref(facts)} at {head} against each `qa` criterion and post one verdict.",
+        (
+            f"Review against `{base}`. Follow the router in Skills below.",
+            f"Mode: `{mode}`. {reason} {REVIEW_MODES[mode].gate}",
+            *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
         ),
         ("The verdict names each `ac-<n>` with an owner, a state and evidence, and each finding in the Handoff form.",),
     )
@@ -446,12 +499,14 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
         f"<!-- orch:v1 kind=verdict from={bot} role=reviewer "
         + (f"round={facts['round']} " if facts["round"] else "")
         + f"head={head} ac=<met|unmet> verdict=<APPROVE|REVISE|BLOCKED> risk={risk} "
-        "repeat=<id> unsat=<id> -->"
+        "repeat=<id> unsat=<id>"
+        + (" check=qa-evidence" if facts.get("qa_evidence_check") else "")
+        + " -->"
     )
     tags = _tags(facts)
     closed = (
         " Close an earlier finding with an item in this form: `1. [closed] f-<n>. <what shows it closed>.`"
-        if (facts["round_number"] or 1) > 1
+        if (facts["round_number"] or 1) > 1 and not facts.get("qa_evidence_check")
         else ""
     )
     example = (
@@ -460,9 +515,13 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
         "then the findings as a numbered list, one item each, in exactly this form: "
         f"`1. [blocking] f-<n>. Rule: <the rule it breaks>. <file:line>. <repro>.` The tag is one of {tags} "
         "and comes first, before the id. The dispatcher reads the tag, the id and the `Rule:` sentence from "
-        f"that form to carry the finding into later rounds.{closed} End with one line in exactly this form: "
-        "`Could delete: <code this PR could have deleted or left out, or nothing>. "
-        "Size: <lines changed> vs the plan's estimate of <estimate>.` Leave out ` vs the plan's estimate of "
-        "<estimate>` when the plan gives no estimate. This line never blocks."
+        f"that form to carry the finding into later rounds.{closed}"
     )
+    if not facts.get("qa_evidence_check"):
+        example += (
+            " End with one line in exactly this form: "
+            "`Could delete: <code this PR could have deleted or left out, or nothing>. "
+            "Size: <lines changed> vs the plan's estimate of <estimate>.` Leave out ` vs the plan's estimate of "
+            "<estimate>` when the plan gives no estimate. This line never blocks."
+        )
     return header, example

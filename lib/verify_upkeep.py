@@ -7,8 +7,73 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from lib import followups
+from lib.brief_comment import before_factory_md
+from lib.dispatch.types import TrackedTicket
+from lib.handoff import parse_comment
 from lib.orch_yml import Project
 from lib.queue import JobRequest, SQLiteJobQueue
+
+
+@dataclass(frozen=True)
+class PullEvent:
+    repo: str
+    pr_number: int
+    head: str
+    base_sha: str | None
+    merged: bool
+    changed_files_count: int | None
+    brief_text: str | None
+    brief_unread: bool
+    timeout_seconds: int
+
+    @property
+    def occurrence(self) -> str:
+        return f"pr:{self.pr_number}:{self.head}"
+
+
+def capture_event(
+    db: sqlite3.Connection, ticket: TrackedTicket, head: str, *, merged: bool,
+) -> None:
+    if ticket.pr_number is None:
+        return
+    brief = ticket.brief_comment
+    at_head = ticket.current_head == head
+    db.execute(
+        """INSERT INTO verify_upkeep_events (
+            repo, pr_number, head, base_sha, merged, changed_files_count,
+            brief_text, brief_unread, timeout_seconds
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repo, pr_number, head, merged) DO NOTHING""",
+        (
+            ticket.repo.lower(), int(ticket.pr_number), head, ticket.pr_base_sha if at_head else None,
+            merged, ticket.changed_files_count if at_head else None,
+            before_factory_md(parse_comment(brief.body).body) if brief is not None else None,
+            ticket.brief_unread, ticket.job_timeout_minutes * 60,
+        ),
+    )
+
+
+def pending_events(queue: SQLiteJobQueue) -> list[PullEvent]:
+    with queue.connect() as db:
+        return [
+            PullEvent(**(dict(row) | {
+                "merged": bool(row["merged"]), "brief_unread": bool(row["brief_unread"]),
+            }))
+            for row in db.execute(
+                """SELECT repo, pr_number, head, base_sha, merged, changed_files_count,
+                          brief_text, brief_unread, timeout_seconds
+                   FROM verify_upkeep_events WHERE settled = 0 ORDER BY rowid"""
+            )
+        ]
+
+
+def settle_event(queue: SQLiteJobQueue, event: PullEvent) -> None:
+    with queue.connect() as db:
+        db.execute(
+            """UPDATE verify_upkeep_events SET settled = 1, brief_text = NULL
+               WHERE repo = ? AND pr_number = ? AND head = ? AND merged = ?""",
+            (event.repo, event.pr_number, event.head, event.merged),
+        )
 
 
 @dataclass(frozen=True)
@@ -49,11 +114,27 @@ def _associate(db: sqlite3.Connection, occurrence: str, item: MaintenancePass) -
     return item
 
 
-def _find_or_join_pass(db: sqlite3.Connection, repo: str, occurrence: str) -> MaintenancePass | None:
-    replay = db.execute(
-        "SELECT pass_id FROM verify_upkeep_occurrences WHERE repo = ? AND occurrence = ?",
-        (repo, occurrence),
+def _prior_pass(
+    db: sqlite3.Connection, repo: str, occurrence: str, pr_number: int | None,
+) -> sqlite3.Row | None:
+    return db.execute(
+        """SELECT pass_id FROM verify_upkeep_occurrences WHERE repo = ? AND occurrence = ?
+           UNION ALL
+           SELECT id FROM verify_upkeep WHERE repo = ? AND correction_pr = ?
+           LIMIT 1""",
+        (repo, occurrence, repo, pr_number),
     ).fetchone()
+
+
+def already_requested(queue: SQLiteJobQueue, event: PullEvent) -> bool:
+    with queue.connect() as db:
+        return _prior_pass(db, event.repo, event.occurrence, event.pr_number) is not None
+
+
+def _find_or_join_pass(
+    db: sqlite3.Connection, repo: str, occurrence: str, pr_number: int | None,
+) -> MaintenancePass | None:
+    replay = _prior_pass(db, repo, occurrence, pr_number)
     if replay is not None:
         return _by_id(db, replay["pass_id"])
     row = db.execute("SELECT * FROM verify_upkeep WHERE repo = ? AND closed = 0", (repo,)).fetchone()
@@ -62,14 +143,14 @@ def _find_or_join_pass(db: sqlite3.Connection, repo: str, occurrence: str) -> Ma
 
 def request_pass(
     queue: SQLiteJobQueue, project: Project, occurrence: str,
-    resolve_scope: Callable[[], tuple[str, str]], *, timeout_seconds: int,
+    resolve_scope: Callable[[], tuple[str, str]], *, timeout_seconds: int, pr_number: int | None = None,
 ) -> MaintenancePass:
     if not occurrence.strip():
         raise ValueError("maintenance occurrence must not be empty")
     repo = project.repo.lower()
     with queue.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        if item := _find_or_join_pass(db, repo, occurrence):
+        if item := _find_or_join_pass(db, repo, occurrence, pr_number):
             return item
 
     if not project.factory_ref:
@@ -77,7 +158,7 @@ def request_pass(
     revision, skill_dir = resolve_scope()
     with queue.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        if item := _find_or_join_pass(db, repo, occurrence):
+        if item := _find_or_join_pass(db, repo, occurrence, pr_number):
             return item
         pass_id = uuid.uuid4().hex
         brief = followups.maintenance_brief(pass_id, repo, project.factory_ref, revision, skill_dir)

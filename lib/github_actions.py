@@ -908,25 +908,42 @@ class GitHubReviewActions:
         """Every path the PR's diff against base touches, all pages, with a
         rename's old path too (issue #86 hold paths). GitHub lists at most
         3000 files; a PR at that limit is refused rather than read short."""
+        return self._pull_file_paths(repo, number, expected_count=None)
+
+    def merged_pull_files(
+        self, repo: str, number: str, head: str, observed_count: int | None
+    ) -> tuple[str, ...]:
+        pull = _object(self._json(f"{_repo_path(repo)}/pulls/{_number(number)}", use_cache=False))
+        if pull.get("merged") is not True or _object(pull.get("head")).get("sha") != head:
+            raise GitHubAdapterError("merged pull request at the recorded head was not confirmed")
+        count = pull.get("changed_files")
+        if type(count) is not int or count < 0 or (observed_count is not None and count != observed_count):
+            raise GitHubAdapterError("merged pull request file count was not confirmed")
+        return self._pull_file_paths(repo, number, expected_count=count)
+
+    def _pull_file_paths(self, repo: str, number: str, expected_count: int | None) -> tuple[str, ...]:
         endpoint = f"{_repo_path(repo)}/pulls/{_number(number)}/files?per_page=100"
         paths: set[str] = set()
-        count = 0
-        for page in self._pages(endpoint):
+        previous_paths: set[str] = set()
+        for page in self._pages(endpoint, use_cache=expected_count is None):
             if not isinstance(page, list):
                 raise GitHubAdapterError("pull request files page is not a list")
             for item in page:
                 raw = _object(item)
-                count += 1
-                for key in ("filename", "previous_filename"):
-                    value = raw.get(key)
-                    if value is None and key == "previous_filename":
-                        continue
-                    if not isinstance(value, str) or not value:
-                        raise GitHubAdapterError(f"pull request file has no {key}")
-                    paths.add(value)
-        if count >= PULL_FILES_LIMIT:
+                name = raw.get("filename")
+                if not isinstance(name, str) or not name or name in paths:
+                    raise GitHubAdapterError("pull request file has a missing or repeated filename")
+                paths.add(name)
+                previous = raw.get("previous_filename")
+                if previous is not None or raw.get("status") == "renamed":
+                    if not isinstance(previous, str) or not previous:
+                        raise GitHubAdapterError("pull request file has no previous_filename")
+                    previous_paths.add(previous)
+        if expected_count is None and len(paths) >= PULL_FILES_LIMIT:
             raise GitHubAdapterError("pull request lists 3000 or more files")
-        return tuple(sorted(paths))
+        if expected_count is not None and len(paths) != expected_count:
+            raise GitHubAdapterError("merged pull request file list is incomplete")
+        return tuple(sorted(paths | previous_paths))
 
     def label_events(self, repo: str, number: str) -> tuple[LabelEvent, ...]:
         """The PR's labeled and unlabeled events, all pages (issue #86)."""
@@ -1251,7 +1268,7 @@ class GitHubReviewActions:
 
     def base_checks(self, repo: str, branch: str) -> dict[str, BaseCheck]:
         path = _repo_path(repo)
-        latest: dict[object, tuple[int, str]] = {}
+        runs_by_workflow: dict[object, list[tuple[int, str, bool]]] = {}
         for number in range(1, BASE_RUN_PAGES + 1):
             page = _object(
                 self._json(
@@ -1269,16 +1286,30 @@ class GitHubReviewActions:
                 head = run.get("head_sha")
                 if not isinstance(head, str):
                     raise GitHubAdapterError("workflow run has no head sha")
-                workflow = run.get("workflow_id")
-                latest[workflow] = max(latest.get(workflow, (run_id, head)), (run_id, head))
+                cancelled = run.get("conclusion") == "cancelled"
+                runs_by_workflow.setdefault(run.get("workflow_id"), []).append(
+                    (run_id, head, cancelled)
+                )
             if len(runs) < 100:
                 break
+        read: list[tuple[int, str, bool, object]] = []
+        for workflow, workflow_runs in runs_by_workflow.items():
+            for run_id, head, cancelled in sorted(workflow_runs, reverse=True):
+                read.append((run_id, head, cancelled, workflow))
+                if not cancelled:
+                    break
         checks: dict[str, BaseCheck] = {}
-        for run_id, head in sorted(latest.values(), reverse=True):
-            for job in map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")):
+        inventories: dict[object, set[str]] = {}
+        for run_id, head, cancelled, workflow in sorted(read, key=lambda run: run[0], reverse=True):
+            jobs = list(map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")))
+            inventory = inventories.get(workflow) or {str(job.get("name")) for job in jobs}
+            inventories[workflow] = inventory
+            for job in jobs:
                 job_id, name, conclusion = job.get("id"), str(job.get("name")), job.get("conclusion")
                 if isinstance(job_id, bool) or not isinstance(job_id, int):
                     raise GitHubAdapterError("run job has no numeric id")
+                if cancelled and conclusion == "cancelled" or inventory and name not in inventory:
+                    continue
                 checks.setdefault(
                     name,
                     BaseCheck(
