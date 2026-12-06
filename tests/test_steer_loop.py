@@ -435,3 +435,13 @@ def test_on_step_fires_once_per_stepping_call(rig, monkeypatch):
     assert len(names) - names[::-1].index("step") - 1 < names.index("budget.resume")
     assert rig.loop.after(True) == "paused"
     assert steps()[3:] == [(Phase.PAUSED, "ChildExited")]
+
+
+def test_finish_rejects_the_requests_still_queued_in_a_paused_turn(rig):
+    rig.pause()
+    rig.send("nudge", "look")
+    assert rig.loop.idle() == argv("S-1", "look")
+    late = rig.send("resume")
+    rig.loop.finish()
+    assert rig.ack(late) == ("rejected", "stopping")
+    assert rig.pending() == []

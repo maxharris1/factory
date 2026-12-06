@@ -100,6 +100,11 @@ class SteerLoop:
             self._run(actions)
         return "end"
 
+    def finish(self) -> None:
+        self._state = State(Phase.STOPPING, self._state.resume)
+        for actions in self._steps():
+            self._run(actions)
+
     def _steps(self) -> Iterator[tuple[Action, ...]]:
         try:
             requests = poll_requests(self._spool, self._job_id)

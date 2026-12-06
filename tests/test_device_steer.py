@@ -418,33 +418,29 @@ def test_steer_run_settles_requests_after_its_reader_goes_away(tmp_path: Path, c
     assert _outcomes(spool, queued) == [("rejected", "stopping")]
 
 
-class _SlowReader:
-    def __init__(self, delay: float) -> None:
-        self.buffer = self
-        self.data = bytearray()
-        self._delay = delay
-
-    def write(self, chunk: bytes) -> int:
-        if not self.data:
-            time.sleep(self._delay)
-        self.data += chunk
-        return len(chunk)
-
-    def flush(self) -> None:
-        pass
-
-
 def test_steer_run_waits_for_a_slow_reader_to_take_all_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     printed = tmp_path / "printed"
     printed.write_bytes(b"x" * 262144 + b"\n" + b"hello\n" * 2000)
-    reader = _SlowReader(delay=2.0)
+    read_end, write_end = os.pipe()
     monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.2)
-    monkeypatch.setattr(sys, "stdout", reader)
-
-    assert device_steer.run(tmp_path / "spool", JOB, "cursor", ["cat", str(printed)]) == 0
-    out = bytes(reader.data)
+    with open(write_end, "w") as stdout, open(read_end, "rb") as pipe:
+        monkeypatch.setattr(sys, "stdout", stdout)
+        result: list[int] = []
+        worker = threading.Thread(
+            target=lambda: result.append(device_steer.run(tmp_path / "spool", JOB, "cursor", ["cat", str(printed)])),
+            daemon=True,
+        )
+        worker.start()
+        time.sleep(1.0)
+        assert worker.is_alive(), "steer-run returned before its reader took the output"
+        reader = _Reader(pipe)
+        worker.join(10)
+        monkeypatch.undo()
+        stdout.close()
+        out = reader.join()
+    assert result == [0]
     assert out.startswith(printed.read_bytes())
     assert json.loads(out[len(printed.read_bytes()) :])["type"] == "orch_steer"
 
@@ -472,3 +468,142 @@ def test_steer_run_returns_while_an_escaped_process_holds_the_output_open(
     out, err = capfdbinary.readouterr()
     assert out.startswith(b"hi\n")
     assert b"output is still open" in err
+
+
+STALLED = """#!{python}
+import os, signal, sys, time
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+signal.signal(signal.SIGTERM, lambda *_: ((state / "term").touch(), os._exit(0)))
+(state / "pids").write_text(f"{{os.getpid()}}\\n")
+sys.stdout.buffer.write(b'{{"type":"system","subtype":"init","session_id":"S-1"}}\\n' + b"x" * 262144 + b"\\n")
+sys.stdout.buffer.flush()
+(state / "printed").touch()
+while True:
+    time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("ending", ["stop", "pause"])
+def test_steer_run_ends_the_harness_while_its_reader_is_stalled(tmp_path: Path, ending: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "cursor-agent").write_text(STALLED.format(python=sys.executable))
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "cursor", HARNESSES["cursor"][0])
+    try:
+        _wait(lambda: (state / "printed").exists(), "the child to finish printing")
+        [pid] = [int(pid) for pid in _lines(state / "pids")]
+        if ending == "pause":
+            _steer(spool, "pause")
+            assert _gone(pid), "no child runs once the pause is acked"
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        assert proc.wait(20) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+    assert (state / "term").exists()
+    assert _outcomes(spool, [stop]) == [("applied", "")]
+
+
+CHATTY = """#!{python}
+import subprocess, sys, time
+
+helper = subprocess.Popen(
+    [sys.executable, "-c", "import time\\nwhile True:\\n    print('helper', flush=True)\\n    time.sleep(0.2)"],
+    start_new_session=True,
+)
+sys.stdout.write('{{"type":"system","subtype":"init","session_id":"S-1"}}\\n')
+sys.stdout.flush()
+open({pidfile!r}, "w").write(str(helper.pid))
+time.sleep(60)
+"""
+
+
+def _run_in_thread(argv: list[str]) -> tuple[threading.Thread, list[int]]:
+    result: list[int] = []
+    worker = threading.Thread(target=lambda: result.append(cli.main(
+        ["steer-run", "--spool", str(argv[0]), "--job-id", JOB, "--harness", "cursor", "--", *argv[1:]]
+    )), daemon=True)
+    worker.start()
+    return worker, result
+
+
+def test_steer_run_stops_while_an_escaped_process_keeps_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfdbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    pidfile = tmp_path / "helper"
+    script = tmp_path / "cursor-agent"
+    script.write_text(CHATTY.format(python=sys.executable, pidfile=str(pidfile)))
+    script.chmod(0o755)
+    spool = tmp_path / "spool"
+    monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.5)
+    try:
+        worker, result = _run_in_thread([str(spool), str(script), "-p", "hello"])
+        _wait(pidfile.exists, "the helper's pid")
+        stopped_at = time.monotonic()
+        enqueue_request(spool, new_request(JOB, "stop", "max"))
+        worker.join(10)
+        assert result == [143]
+        assert time.monotonic() - stopped_at < 5
+        assert not _gone(int(pidfile.read_text()))
+    finally:
+        if pidfile.exists() and not _gone(int(pidfile.read_text())):
+            os.kill(int(pidfile.read_text()), 9)
+    assert b'"op":"stop"' in capfdbinary.readouterr().out
+
+
+RELAUNCHED = """#!{python}
+import subprocess, sys, time
+
+if "--resume" in sys.argv:
+    sys.stdout.write("SECOND-LAUNCH\\n")
+    sys.exit(0)
+sleeper = subprocess.Popen(["sleep", "25"], start_new_session=True)
+sys.stdout.write('{{"type":"system","subtype":"init","session_id":"S-1"}}\\n')
+sys.stdout.flush()
+open({pidfile!r}, "w").write(str(sleeper.pid))
+time.sleep(60)
+"""
+
+
+def test_steer_run_copies_a_relaunch_after_an_escaped_process_held_the_last_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfdbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    pidfile = tmp_path / "escaped"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "cursor-agent").write_text(RELAUNCHED.format(python=sys.executable, pidfile=str(pidfile)))
+    (bin_dir / "cursor-agent").chmod(0o755)
+    spool = tmp_path / "spool"
+    monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.2)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    try:
+        worker, result = _run_in_thread([str(spool), *HARNESSES["cursor"][0]])
+        _wait(pidfile.exists, "the escaped pid")
+        _steer(spool, "nudge", "again")
+        worker.join(10)
+        assert result == [0]
+    finally:
+        if pidfile.exists() and not _gone(int(pidfile.read_text())):
+            os.kill(int(pidfile.read_text()), 9)
+    out, err = capfdbinary.readouterr()
+    assert b"\nSECOND-LAUNCH\n" in out
+    assert b"output is still open" in err
+
+
+@pytest.mark.parametrize("op", ["nudge", "stop"])
+def test_steer_run_settles_queued_requests_when_its_output_breaks(tmp_path: Path, op: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    queued = enqueue_request(spool, new_request(JOB, op, "max", text="early" if op == "nudge" else None))
+    proc = _steer_run(bin_dir, state, spool, "cursor", ["printf", "done\\n"])
+    proc.stdout.close()
+    proc.wait(10)
+    assert _ack(queued) is not None
+    assert poll_requests(spool, JOB) == []
