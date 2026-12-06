@@ -487,7 +487,7 @@ def _post(link: UploadLink, path: str) -> str:
 
 def _handover(facts: LaneFacts) -> str:
     bundle = _bundle(facts)
-    commands = "\n".join((
+    commands = " &&\n".join((
         _post(facts.links.result, f"{_folder(facts)}/{RESULT}"),
         f"tar -czf {bundle} -C {_folder(facts)} .",
         _post(facts.links.bundle, bundle),
@@ -495,11 +495,12 @@ def _handover(facts: LaneFacts) -> str:
     return (
         "## Hand-over\n"
         f"Post `{RESULT}` first, as soon as it is written. Then pack the worker folder into one bundle outside "
-        "it and post the bundle. Each goes through its own signed form. Run these commands in this order:\n\n"
+        "it and post the bundle. Each goes through its own signed form. Run this chain as one command. It stops "
+        "at the first failure and exits non-zero. If it fails, rerun it, and do no optional work until it succeeds:\n\n"
         + fenced(commands)
         + "\n\nThe bundle holds every artifact under its scenario folder. Leave a file the lane did not "
         "produce, such as one for a scenario that needs a human check, out of `artifacts`. The lane may do "
-        "optional work only after both posts, such as a final health check, which never changes the posted "
+        "optional work only after both posts succeed, such as a final health check, which never changes the posted "
         "result, or removing the scratch folder."
     )
 

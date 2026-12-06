@@ -233,15 +233,15 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-2/result.json` i
 `status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` otherwise.
 
 ## Hand-over
-Post `result.json` first, as soon as it is written. Then pack the worker folder into one bundle outside it and post the bundle. Each goes through its own signed form. Run these commands in this order:
+Post `result.json` first, as soon as it is written. Then pack the worker folder into one bundle outside it and post the bundle. Each goes through its own signed form. Run this chain as one command. It stops at the first failure and exits non-zero. If it fails, rerun it, and do no optional work until it succeeds:
 
 ````
-curl --fail --form-string key=qa/app/qa-run-7/lane-2/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-2/result.json https://uploads.example.com/factory-qa
-tar -czf /tmp/swarm-42/bundle-2.tar.gz -C /tmp/swarm-42/worker-2 .
+curl --fail --form-string key=qa/app/qa-run-7/lane-2/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-2/result.json https://uploads.example.com/factory-qa &&
+tar -czf /tmp/swarm-42/bundle-2.tar.gz -C /tmp/swarm-42/worker-2 . &&
 curl --fail --form-string key=qa/app/qa-run-7/lane-2/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-2.tar.gz https://uploads.example.com/factory-qa
 ````
 
-The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`. The lane may do optional work only after both posts, such as a final health check, which never changes the posted result, or removing the scratch folder.
+The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`. The lane may do optional work only after both posts succeed, such as a final health check, which never changes the posted result, or removing the scratch folder.
 
 ## What a lane never does
 Never edit, commit or push, in either checkout. Never fix what you find. Report it. Never post an `orch:v1` comment. You may post an ordinary comment on pull request #42 as information for people, with `gh pr comment 42 --body-file <file>` from inside the clone.

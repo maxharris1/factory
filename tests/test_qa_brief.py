@@ -133,13 +133,14 @@ def _git(*args: object, cwd: Path) -> str:
 
 
 def run_brief_block(
-    brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20
+    brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
+    errexit: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     block = re.search(r"\n(`{4,})\n(.*?)\n\1", sections(brief)[section], re.S).group(2)
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
-        ["bash", "-e", "-c", block],
+        ["bash", *(["-e"] if errexit else []), "-c", block],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
 
@@ -271,7 +272,12 @@ def test_brief_carries_every_point() -> None:
 
 def _commands(section: str) -> list[list[str]]:
     block = re.search(r"\n(`{4,})\n(.*?)\n\1", section, re.S).group(2)
-    return [shlex.split(line) for line in block.splitlines()]
+    return [_command(line) for line in block.splitlines()]
+
+
+def _command(line: str) -> list[str]:
+    words = shlex.split(line)
+    return words[:-1] if words[-1:] == ["&&"] else words
 
 
 def _form_post(link: object, path: str) -> list[str]:
@@ -324,7 +330,7 @@ def test_brief_posts_the_result_right_after_the_verdict_and_before_the_bundle(ca
     facts = QA_CASES[case]
     brief = render_qa_brief(facts, "claude-cloud")
     lines = [
-        shlex.split(line)
+        _command(line)
         for match in re.finditer(r"\n(`{4,})\n(.*?)\n\1", brief, re.S)
         for line in match.group(2).splitlines()
     ]
@@ -366,6 +372,42 @@ def test_hand_over_runs_the_result_post_before_the_bundle(case: str, tmp_path: P
         "tar",
         f"curl {swarm}/bundle-{facts.lane}.tar.gz",
     ]
+
+
+@pytest.mark.parametrize("failing", ["result.json", "tar", "bundle-"])
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_hand_over_stops_and_fails_at_the_first_failed_step(case: str, failing: str, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "log"
+    (bin_dir / "curl").write_text(
+        '#!/bin/bash\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == file=@* ]]; then\n'
+        '    echo "curl ${arg#file=@}" >> "$LOG"\n'
+        '    [[ "$arg" == *"$FAILING"* ]] && exit 22\n'
+        '    exit 0\n'
+        '  fi\n'
+        'done\n'
+        'exit 1\n'
+    )
+    (bin_dir / "tar").write_text('#!/bin/bash\necho tar >> "$LOG"\n[[ "$FAILING" == tar ]] && exit 2\nexit 0\n')
+    for shim in bin_dir.iterdir():
+        shim.chmod(0o755)
+    swarm = tmp_path / "swarm"
+    proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
+                           {f"/tmp/swarm-{facts.pr}": swarm}, errexit=False,
+                           env={**GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(log),
+                                "FAILING": failing})
+    steps = [
+        f"curl {swarm}/worker-{facts.lane}/result.json",
+        "tar",
+        f"curl {swarm}/bundle-{facts.lane}.tar.gz",
+    ]
+    stop = next(index for index, step in enumerate(steps) if failing in step)
+    assert proc.returncode != 0
+    assert log.read_text().splitlines() == steps[:stop + 1]
 
 
 def test_optional_work_waits_until_the_result_is_posted() -> None:
