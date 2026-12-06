@@ -948,6 +948,77 @@ def test_the_script_draws_the_server_s_ticket(tmp_path: Path, kind: str) -> None
     assert views["script"] == views["server"]
 
 
+DRAWER_JOB = "d4" * 16
+OPEN_TRANSCRIPT = re.compile(r'<button class="lr-open"[^>]*\bdata-drawer-job="([0-9a-f]{32})"[^>]*>Open live transcript</button>')
+BAD_PARTS = {"null": None, "one": [DRAWER_JOB[:16]], "short": [DRAWER_JOB[:16], DRAWER_JOB[16:30]],
+             "upper": [DRAWER_JOB[:16].upper(), DRAWER_JOB[16:]], "numbers": [1, 2]}
+
+
+def _with_parts(snapshot: dict, job: str = "h-review", parts: object = (DRAWER_JOB[:16], DRAWER_JOB[16:])) -> dict:
+    _row(snapshot, job)["job_parts"] = list(parts) if isinstance(parts, tuple) else parts
+    return snapshot
+
+
+def _liverun_panel(markup: str, job: str) -> str:
+    found = re.findall(rf'<section class="jd-panel" id="liverun-job-{job}" data-sec="liverun">.*?</section>', markup, re.S)
+    assert len(found) == 1, markup
+    return found[0]
+
+
+def _story_view(tmp_path: Path, snapshot: dict, address: str) -> str:
+    from tests.test_dashboard_story import _query, _story
+    return _story(tmp_path, snapshot, _query(address))
+
+
+@needs_node
+def test_a_started_job_s_live_run_panel_opens_its_live_transcript(tmp_path: Path) -> None:
+    snapshot = _with_parts(_snapshot(tmp_path))
+    views = _both(tmp_path, snapshot, LIVE["running"][0])
+    assert views["script"] == views["server"]
+    views["story"] = _story_view(tmp_path, snapshot, LIVE["running"][0])
+    for render, markup in views.items():
+        assert OPEN_TRANSCRIPT.findall(_liverun_panel(markup, "h-review")) == [DRAWER_JOB], render
+        assert markup.count("data-drawer-job") == 1, render
+
+
+@needs_node
+@pytest.mark.parametrize(("kind", "parts"), [("queued", (DRAWER_JOB[:16], DRAWER_JOB[16:]))] +
+                         [("running", parts) for parts in BAD_PARTS.values()], ids=["queued", *BAD_PARTS])
+def test_a_live_run_panel_without_a_started_full_job_id_offers_no_transcript(tmp_path: Path, kind: str,
+                                                                           parts: object) -> None:
+    address, job = LIVE[kind]
+    snapshot = _with_parts(_snapshot(tmp_path), job, parts)
+    views = _both(tmp_path, snapshot, address) | {"story": _story_view(tmp_path, snapshot, address)}
+    for render, markup in views.items():
+        assert "data-drawer-job" not in _liverun_panel(markup, job), render
+
+
+DRAWER_PAGES = {"ticket": ("ticketview", "#t=" + _quote(LIVE["running"][0])),
+                "story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["running"][0], safe="/"))}
+
+
+@needs_node
+@pytest.mark.parametrize("page", DRAWER_PAGES)
+def test_the_live_run_button_opens_the_drawer_and_it_follows_each_poll(tmp_path: Path, page: str) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    snapshot = _with_parts(_snapshot(tmp_path))
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    _review(later)["telemetry"] = {"attention": {"looping": True}}
+    root, hash_ = DRAWER_PAGES[page]
+    snap = _run_drawer(tmp_path, snapshot, [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["snap", "open"],
+                                            ["poll", later], ["snap", "polled"], ["key", "Escape"], ["snap", "closed"]],
+                       page=page, root=root, hash_=hash_)
+    opened, polled, closed = snap["open"], snap["polled"], snap["closed"]
+    assert snap["start"]["mounted"] == 0
+    assert opened["hidden"] is False and opened["mounted"] == 1 and f"job {DRAWER_JOB[:8]}" in opened["head"]
+    assert opened["focus"] == {"cls": "sd-close", "job": None, "connected": True}
+    assert "looping" not in opened["head"]
+    assert polled["hidden"] is False and polled["mounted"] == 1 and "looping" in polled["head"], polled["head"]
+    assert closed["hidden"] is True
+    assert closed["focus"] == {"cls": "lr-open", "job": DRAWER_JOB, "connected": True}
+
+
 @needs_node
 @pytest.mark.parametrize("kind", LIVE)
 def test_a_live_ticket_has_the_job_page_s_sections_and_one_h1(tmp_path: Path, kind: str) -> None:
