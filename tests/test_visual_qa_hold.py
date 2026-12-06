@@ -837,3 +837,52 @@ def test_a_newer_pass_keeps_a_runnable_check_when_its_failed_check_retry_pauses_
     run.poll(3)
 
     assert run.actions.merges == [(True, HEAD_B)]
+
+
+def test_a_failed_check_never_takes_an_unregistered_verdict_a_running_check_could_have_posted(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    older = run.queue.claim("codex")
+    assert older is not None
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    dropped = run.queue.claim("codex")
+    assert dropped is not None
+    assert json.loads(dropped.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    older_round = json.loads(older.request.detail)["round"]
+    assert json.loads(dropped.request.detail)["round"] == older_round
+    run.queue.finish(dropped.id, owner="codex", handoff_comment_id=None)
+    run.post("only-q2-approved", evidence_verdict(HEAD_B, older_round))
+    run.poll(3)
+
+    assert run.rows(
+        "SELECT job_id FROM qa_evidence_approvals WHERE comment_id = ?", "only-q2-approved"
+    ) == []
+    assert run.rows("SELECT state, handoff_comment_id FROM jobs WHERE id = ?", dropped.id) == [
+        ("failed", None)
+    ]
+
+    run.queue.finish(older.id, owner="codex", handoff_comment_id="only-q2-approved")
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(5)
+
+    assert run.actions.merges == []
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e3")
+    run.poll(3)
+
+    assert run.actions.merges == [(True, HEAD_B)]

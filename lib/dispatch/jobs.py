@@ -1838,13 +1838,7 @@ class JobsMixin:
                 if (fields.get("check") == "qa-evidence") != is_evidence:
                     continue
                 if is_evidence:
-                    with self._connect() as connection:
-                        owner = connection.execute(
-                            "SELECT id FROM jobs WHERE lower(repo) = ? AND ticket_id = ? "
-                            "AND action = 'review' AND handoff_comment_id = ? LIMIT 1",
-                            (ticket.repo.lower(), ticket.ticket_id, item.id),
-                        ).fetchone()
-                    if owner is not None and owner["id"] != job.id:
+                    if not self._may_settle_evidence_check(ticket, job, item):
                         continue
                 elif self._is_evidence_job_handoff(ticket, item.id):
                     continue
@@ -1878,6 +1872,28 @@ class JobsMixin:
                 continue
             return HandoffCandidate(item, unread)
         return None
+
+    def _may_settle_evidence_check(self, ticket: TrackedTicket, job: Job, verdict: Comment) -> bool:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, handoff_comment_id, recipient, head, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
+                  AND (handoff_comment_id = ? OR (
+                    id != ? AND handoff_comment_id IS NULL
+                    AND (state = 'running' OR (state = 'failed' AND failure_handled = 0))
+                  ))
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, verdict.id, job.id),
+            ).fetchall()
+            jobs = [
+                {**dict(row), "detail": job_detail.load_row(connection, row["id"], row["detail"])}
+                for row in rows
+            ]
+        owner = next((row for row in jobs if row["handoff_comment_id"] == verdict.id), None)
+        if owner is not None:
+            return owner["id"] == job.id
+        return not any(self._can_register(row, verdict, "verdict") for row in jobs)
 
     def _head_checks_unmet(self, ticket: TrackedTicket, comment_id: str) -> bool:
         """A ready settles no job (#503, #1463) once any of its head checks
