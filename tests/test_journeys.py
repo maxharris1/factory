@@ -463,6 +463,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
         "dashboard-inbox-order",
         "dashboard-inbox-repos",
         "dashboard-mission-control",
+        "dashboard-session-drawer",
     )
     assert shared_match.journeys == (
         "cli-scratch-db",
@@ -470,6 +471,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
         "dashboard-inbox-order",
         "dashboard-inbox-repos",
         "dashboard-mission-control",
+        "dashboard-session-drawer",
     )
 
 
@@ -503,10 +505,12 @@ def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runt
         hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map)
         assert hit.matched is True, path
         assert hit.source_path_journeys == (
-            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control"
+            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control",
+            "dashboard-session-drawer",
         ), path
         assert hit.journeys == (
-            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control"
+            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control",
+            "dashboard-session-drawer",
         ), path
 
 

@@ -1070,18 +1070,40 @@ FIRE = ("function fire(target, type, extra) {\n"
         "}\n")
 
 
+EVENT_SOURCE = (
+    "const sources = [];\n"
+    "global.EventSource = class {\n"
+    "  constructor(url) { this.url = url; this.readyState = 0; this.listeners = {}; sources.push(this);\n"
+    "    steps.push({stream: 'open', url}); }\n"
+    "  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }\n"
+    "  close() { this.readyState = 2; steps.push({stream: 'close', url: this.url}); }\n"
+    "  emit(type, ev) { ev = Object.assign({type, target: this}, ev);\n"
+    "    if (this['on' + type]) this['on' + type](ev); (this.listeners[type] || []).forEach(fn => fn(ev)); }\n"
+    "};\n"
+    "Object.assign(global.EventSource, {CONNECTING: 0, OPEN: 1, CLOSED: 2});\n"
+    "const source = at => { const src = sources[at < 0 ? sources.length + at : at];\n"
+    "  if (!src) throw new Error('no EventSource at ' + at); return src; };"
+)
+
+
 def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
     snap = "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n"
     drawer = ("      const sd = ids['session-drawer'], head = sd && find(sd, n => n.className === 'sd-head');\n"
               "      const panel = sd && find(sd, n => n.className === 'sd-panel');\n"
+              "      const sdBody = sd && find(sd, n => n.className === 'sd-body');\n"
+              "      const badge = sd && find(sd, n => n.classList.contains('sd-badge') && !n.hidden);\n"
               "      steps.push({drawer: arg, hidden: sd ? !!sd.hidden : null, head: head ? head.textContent : null,\n"
+              "        body: sdBody ? sdBody.textContent : null, badge: badge ? badge.textContent : null,\n"
+              "        frames: sdBody ? all(sdBody, 'li').map(n => Number(n.attrs['data-seq'])) : [],\n"
+              "        signin: !!(sdBody && find(sdBody, n => n.tagName === 'button' && n.textContent === 'Sign in with GitHub')),\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
               "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
               "        focus: focusedNode && {cls: focusedNode.className, job: focusedNode.attrs['data-drawer-job'] || null,\n"
               "          connected: focusedNode.isConnected}});\n")
     query = ("global.document.querySelector = (sel) => { const m = /^\\[([\\w-]+)=\"([^\"]*)\"\\]$/.exec(sel);\n"
              "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];\n"
-             "const heldStatus = [];\nconst holdStatus = JSON.parse(actionsText).some(([kind]) => kind === 'release');")
+             "const heldStatus = [];\nconst holdStatus = JSON.parse(actionsText).some(([kind]) => kind === 'release');\n"
+             + EVENT_SOURCE)
     events = ("const winCapture = {};\n"
               "global.addEventListener = (type, fn, capture) => {\n"
               "  if (capture) (winCapture[type] = winCapture[type] || []).push(fn); };\n"
@@ -1101,6 +1123,13 @@ def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
                "    } else if (kind === 'seed') {\n"
                "      const b = ids['fl-work'].appendChild(new Node('button'));\n"
                "      Object.entries(arg).forEach(([k, v]) => b.setAttribute(k, v));\n"
+               "    } else if (kind === 'frame') {\n"
+               "      const src = source(arg[0]); src.readyState = 1;\n"
+               "      src.emit('message', {data: JSON.stringify(arg[1]), lastEventId: String(arg[1].seq)});\n"
+               "    } else if (kind === 'end') {\n"
+               "      source(arg).emit('end', {data: ''});\n"
+               "    } else if (kind === 'error') {\n"
+               "      const src = source(arg[0]); src.readyState = arg[1]; src.emit('error', {});\n"
                "    } else if (kind === 'release') {\n"
                "      heldStatus.splice(0).forEach(fn => fn());\n"
                "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
@@ -1117,17 +1146,19 @@ def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
                         "  closest(sel) { let n = this; while (n && !matches(n, sel)) n = n.parentNode; return n || null; }\n"
                         "  querySelectorAll(sel) { return all(this, sel); }", 1))
     for needle in ("drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
-                   "closest(sel)", "winCapture[type] || []", "stopped = true"):
+                   "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
+                   "kind === 'frame'"):
         assert needle in harness, needle
     return harness
 
 
-def _run_drawer(tmp_path: Path, snapshot: dict, actions: list) -> dict:
-    out = run_harness(tmp_path, _drawer_harness(SIGNED_IN, []), render_static_assets(snapshot)["app.js"],
+def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | None = SIGNED_IN) -> dict:
+    out = run_harness(tmp_path, _drawer_harness(session, []), render_static_assets(snapshot)["app.js"],
                       snapshot, "floor", ["fl-work", "mc-find"], [["snap", "start"], *actions])
     return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
         "tabs": [step["prevented"] for step in out["steps"] if "tab" in step],
-        "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step]}
+        "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step],
+        "streams": [(step["stream"], step["url"]) for step in out["steps"] if "stream" in step]}
 
 
 OPEN_A = ["click", {"attr": {"data-drawer-job": JOB_A}}]
@@ -1208,3 +1239,101 @@ def test_the_drawer_ships_in_the_bundle_without_html_sinks(seeded: dict) -> None
     assert script in assets["app.js"] and css in assets["app.css"]
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert sink not in script, sink
+
+
+NO_STREAM = "No live transcript recorded for this run"
+OPEN_B = ["click", {"attr": {"data-drawer-job": JOB_B}}]
+STREAM_A, STREAM_B = f"/api/jobs/{JOB_A}/stream", f"/api/jobs/{JOB_B}/stream"
+END = ["end", -1]
+
+
+def _frame(seq: int, kind: str = "text", at: int = -1) -> list:
+    return ["frame", [at, {"seq": seq, "ts": 1800000000.0 + seq, "kind": kind}]]
+
+
+@pytest.fixture
+def streaming(live: dict) -> dict:
+    for row in live["running"][:2]:
+        row["telemetry"] = dict(row.get("telemetry") or {}, has_stream=True)
+    return live
+
+
+@needs_node
+@pytest.mark.parametrize("session", [None, {"signed_in": False}], ids=["auth-off", "signed-out"])
+def test_a_viewer_who_is_not_signed_in_sees_a_read_only_notice_and_no_stream_opens(
+        tmp_path: Path, streaming: dict, session: dict | None) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, ["snap", "open"]], session=session)
+    opened = snap["open"]
+    assert opened["hidden"] is False and "read-only" in opened["body"].lower(), opened["body"]
+    assert opened["badge"] is None and opened["frames"] == []
+    assert opened["signin"] is (session is not None)
+    assert snap["streams"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("telemetry", [{"attention": {}}, {"has_stream": False}, None],
+                         ids=["absent", "false", "no-telemetry"])
+def test_a_run_without_a_stream_says_so_and_opens_no_stream(tmp_path: Path, live: dict,
+                                                            telemetry: dict | None) -> None:
+    live["running"][0]["telemetry"] = telemetry
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "open"]])
+    assert snap["open"]["body"] == NO_STREAM and snap["open"]["badge"] is None
+    assert snap["streams"] == []
+
+
+@needs_node
+def test_a_streaming_run_opens_its_stream_with_a_live_badge_that_survives_a_poll(tmp_path: Path,
+                                                                                 streaming: dict) -> None:
+    later = copy.deepcopy(streaming)
+    later["generated_at_epoch"] += 2
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1, "assistant"), ["snap", "open"], ["poll", later],
+                                             ["snap", "polled"]])
+    assert snap["streams"] == [("open", STREAM_A)]
+    for name in ("open", "polled"):
+        assert snap[name]["badge"] == "LIVE" and snap[name]["frames"] == [1], name
+    assert "LIVE" in snap["polled"]["head"] and "tests failing" in snap["polled"]["head"]
+
+
+@needs_node
+@pytest.mark.parametrize("close", [["key", "Escape"], ["click", {"cls": "sd-close"}]], ids=["escape", "close-button"])
+def test_closing_the_drawer_closes_its_stream(tmp_path: Path, streaming: dict, close: list) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, close, _frame(1), ["snap", "closed"], OPEN_A])
+    assert snap["streams"] == [("open", STREAM_A), ("close", STREAM_A), ("open", STREAM_A)]
+    assert snap["closed"]["hidden"] is True
+
+
+@needs_node
+def test_switching_jobs_closes_the_old_stream_and_opens_the_new_one(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1), OPEN_B, _frame(5, at=0), _frame(2),
+                                             ["snap", "switched"], ["key", "Escape"], ["snap", "closed"]])
+    assert snap["streams"] == [("open", STREAM_A), ("close", STREAM_A), ("open", STREAM_B), ("close", STREAM_B)]
+    switched = snap["switched"]
+    assert switched["hidden"] is False and f"job {JOB_B[:8]}" in switched["head"]
+    assert switched["badge"] == "LIVE" and switched["frames"] == [2]
+    assert snap["closed"]["hidden"] is True and snap["closed"]["outside"] == snap["start"]["outside"]
+
+
+@needs_node
+def test_the_end_event_closes_the_stream_and_turns_live_into_replay(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1), ["snap", "live"], END, _frame(2, at=0),
+                                             ["snap", "ended"], ["key", "Escape"]])
+    assert snap["live"]["badge"] == "LIVE"
+    assert snap["ended"]["badge"] == "REPLAY" and snap["ended"]["frames"] == [1]
+    assert snap["streams"] == [("open", STREAM_A), ("close", STREAM_A)]
+
+
+@needs_node
+def test_a_stream_that_fails_before_its_first_frame_shows_no_transcript(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, ["error", [-1, 2]], ["snap", "failed"]])
+    assert snap["failed"]["body"] == NO_STREAM and snap["failed"]["badge"] is None
+    assert [url for kind, url in snap["streams"] if kind == "open"] == [STREAM_A]
+
+
+@needs_node
+def test_a_reconnect_keeps_the_stream_and_renders_each_seq_once(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1), _frame(2), ["error", [-1, 0]], _frame(2), _frame(1),
+                                             _frame(3), ["snap", "resumed"], ["error", [-1, 2]], ["snap", "dropped"]])
+    assert snap["resumed"]["badge"] == "LIVE" and snap["resumed"]["frames"] == [1, 2, 3]
+    assert snap["streams"][0] == ("open", STREAM_A) and ("open", STREAM_A) not in snap["streams"][1:]
+    assert snap["dropped"]["frames"] == [1, 2, 3] and NO_STREAM not in snap["dropped"]["body"]
+
