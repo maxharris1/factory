@@ -191,7 +191,7 @@ def render_brief(
             factory_root=factory_root,
         ),
         data_section(job, detail, facts),
-        context_section(facts, context, context_ref, context_note),
+        context_section(facts, context, context_ref, context_note, reviewer=kind == "review"),
     ]
     return "\n\n".join(part.rstrip() for part in parts) + "\n"
 

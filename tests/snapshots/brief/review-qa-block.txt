@@ -31,10 +31,8 @@ The verdict names each `ac-<n>` with an owner, a state and evidence, and each fi
 - round: 1/3
 - round cap: 3
 - reviewer harness: codex
-- verify skill: verify-cleffy
 - attempt: 1
 - wall-clock budget: 60 minutes from the start of this run. Near it, post the verdict you can support, or a `questions` handoff. Past it, `orch job run` stops you and the job fails `wall-clock`.
-- repo skills: `.claude/skills/verify-cleffy/SKILL.md`
 - working directory: this job's git worktree (`$ORCH_JOB_WORKTREE`); this brief is also at `$ORCH_JOB_BRIEF`
 
 ## Skills
@@ -184,10 +182,8 @@ The verdict names each `ac-<n>` with an owner, a state and evidence, and each fi
 - round: 1/3
 - round cap: 3
 - reviewer harness: codex
-- verify skill: verify-cleffy
 - attempt: 1
 - wall-clock budget: 60 minutes from the start of this run. Near it, post the verdict you can support, or a `questions` handoff. Past it, `orch job run` stops you and the job fails `wall-clock`.
-- repo skills: `.claude/skills/verify-cleffy/SKILL.md`
 - working directory: this job's checkout on device mac (`$ORCH_JOB_WORKTREE`). `orch job run` makes a fresh one at the job's head: on the job's branch when that branch's tip is the head, else detached. One this job already has there is reused as it is, so after a requeue it may hold other commits or uncommitted work; never reset or discard it. Before you run any test, confirm `git rev-parse HEAD` is the head above; if not, check that head out. Its `.orch-worker*` records are git-excluded. Check out the branch the task names there; never clone. This brief is also at `$ORCH_JOB_BRIEF`.
 
 ## Skills

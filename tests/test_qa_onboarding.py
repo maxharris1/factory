@@ -78,6 +78,7 @@ SMOKE_STORAGE = """\
       access_key_env: QA_S3_KEY_ID
       secret_key_env: QA_S3_SECRET
       evidence_root: {root}
+      evidence_url: https://dash.test
 """
 
 

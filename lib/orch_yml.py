@@ -128,9 +128,10 @@ _PROJECT_KEYS = {
 }
 _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",
-    "evidence_budget_gib", "min_free_gib", "lifecycle_days",
+    "evidence_budget_gib", "min_free_gib", "lifecycle_days", "evidence_url",
 }
 _QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", "evidence_root")
+_LINKABLE_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _REGION = re.compile(r"^[a-z0-9-]{1,32}$")
 _INTAKE_KEYS = {
@@ -205,6 +206,7 @@ class QaStorage:
     evidence_budget_gib: int | None = None
     min_free_gib: int | None = None
     lifecycle_days: int = 30
+    evidence_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1949,12 +1951,31 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
     days = value.get("lifecycle_days", 30)
     if type(days) is not int or days < 1:
         findings.append(Finding("error", "qa_storage.lifecycle_days must be a positive integer (days)"))
-    if len(findings) > before or access is None or secret is None or root is None:
+    evidence_url = None
+    if "evidence_url" not in value:
+        findings.append(
+            Finding(
+                "warning",
+                f"{where}.evidence_url is unset: set it to the https origin that serves /qa/runs/<run_id> "
+                "before QA evidence links ship",
+            )
+        )
+    elif (evidence_url := _evidence_base(value["evidence_url"])) is None:
+        findings.append(Finding("error", "qa_storage.evidence_url must be an https URL"))
+    if any(item.severity == "error" for item in findings[before:]) or access is None or secret is None or root is None:
         return None
     return QaStorage(
         bucket, region, endpoint, access, secret, root, value.get("evidence_budget_gib"), value.get("min_free_gib"),
-        days,
+        days, evidence_url,
     )
+
+
+def _evidence_base(value: object) -> str | None:
+    if not _https_url(value):
+        return None
+    parts = urlsplit(str(value))
+    origin = f"https://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+    return origin if _LINKABLE_URL.fullmatch(origin) else None
 
 
 def _https_url(value: object) -> bool:
