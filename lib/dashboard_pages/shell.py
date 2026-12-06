@@ -6,7 +6,6 @@ strip on the page under one animation loop."""
 from __future__ import annotations
 
 import math
-from decimal import Decimal, ROUND_HALF_UP
 from typing import NamedTuple
 
 from lib.dashboard_telemetry import TELEMETRY_CSS
@@ -16,7 +15,7 @@ from lib.dashboard_pages.activity import _ATTENTION, _attention, _attention_key,
 from lib.dashboard_pages.cockpit import _needs_max
 from lib.dashboard_pages.common import (  # noqa: F401
     _PX_BAD, _PX_HEX, _PX_LINK, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS, PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT,
-    PX_STATE, _chip, duration, _e, _span, _ticket, px_script, px_table, ticket_page_href,
+    PX_STATE, _chip, _e, _fixed3, _span, _ticket, duration, px_script, px_strip, px_table, ticket_page_href,
 )
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.efficiency import _jobs_lifetime, balance_row, headroom_row, middle_row, top_row
@@ -105,78 +104,6 @@ def px_frame(state: str) -> str:
     """The class for the box around a strip in this state ("px-held": the
     marching dashed border), or ""."""
     return PX_STATE.get(state, {}).get("frame", "")
-
-
-def _fixed3(value: float) -> str:
-    """0..1 to three places, rounded half up like the script's toFixed(3)."""
-    return str(Decimal(max(0.0, min(1.0, float(value)))).quantize(Decimal("0.001"), ROUND_HALF_UP))
-
-
-def px_strip(
-    key: object,
-    *,
-    state: str = "unknown",
-    effect: str | None = None,
-    tint: str | None = None,
-    bot: object = None,
-    progress: float | None = None,
-    heartbeat: float | None = None,
-    load: float | None = None,
-    rate: float | None = None,
-    seed: float | None = None,
-    speed: float | None = None,
-    used: int | None = None,
-    slots: int | None = None,
-    burst: int | None = None,
-    still: bool = False,
-    cell: int | None = None,
-    done: bool = False,
-    height: int = 16,
-) -> str:
-    """A PixelStrip canvas (the script draws it; without script its CSS
-    gradients are the still frame). `state` picks the effect, tint, rate and
-    seed from PX_STATE; the keywords override them. Same markup as PX.strip."""
-    entry = PX_STATE.get(state, PX_STATE["unknown"])
-    effect = str(effect or entry["effect"])
-    tint = tint or entry["tint"]
-    rate = entry.get("rate") if rate is None else rate
-    seed = entry.get("seed") if seed is None else seed
-    if tint == "bot":
-        tint = str(bot) if bot in PX_BOT_TINTS else PX_FALLBACK
-    if tint not in PX_BOT_TINTS and not _PX_HEX.fullmatch(str(tint)):
-        tint = PX_FALLBACK
-    height = max(2, min(96, round(height)))
-    attrs = [
-        ("class", "px"),
-        ("data-px", effect if effect in PX_EFFECTS else "off"),
-        ("data-tint", tint),
-    ]
-    style = f"--px:{f'var(--{tint})' if tint in PX_BOT_TINTS else tint};"
-    if progress is not None:
-        value = _fixed3(progress)
-        attrs.append(("data-progress", value))
-        style += f"--p:{value};"
-    if heartbeat is not None:
-        attrs.append(("data-hb", str(max(0, int(heartbeat)))))
-    if load is not None:
-        value = _fixed3(load)
-        attrs.append(("data-load", value))
-        style += f"--l:{value};"
-    if rate is not None:
-        attrs.append(("data-rate", f"{float(rate):g}"))
-    if seed is not None:
-        attrs.append(("data-seed", f"{float(seed):g}"))
-    for name, value in (("speed", speed), ("used", used), ("slots", slots), ("burst", burst)):
-        if value is not None:
-            attrs.append((f"data-{name}", f"{float(value):g}"))
-    if still:
-        attrs.append(("data-still", "true"))
-    if cell is not None:
-        attrs.append(("data-cell", str(max(2, min(16, int(cell))))))
-    if done:
-        attrs.append(("data-done", "true"))
-    attrs += [("data-px-key", str(key)), ("aria-hidden", "true"), ("style", f"{style}height:{height}px")]
-    return "<canvas " + " ".join(f'{name}="{_e(value)}"' for name, value in attrs) + "></canvas>"
 
 
 def px_job_strip(row: dict, height: int = 16) -> str:
