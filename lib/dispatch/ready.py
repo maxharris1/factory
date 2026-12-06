@@ -2054,14 +2054,14 @@ class ReadyMixin:
         with self._connect() as connection:
             checks = connection.execute(
                 """
-                SELECT id, state, detail FROM jobs
+                SELECT id, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review' AND head = ?
+                  AND state != 'cancelled' AND NOT (state = 'failed' AND failure_handled = 1)
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, head),
             ).fetchall()
             if any(
-                check["state"] != "cancelled"
-                and _detail_field(job_detail.load_row(connection, check["id"], check["detail"]), "source")
+                _detail_field(job_detail.load_row(connection, check["id"], check["detail"]), "source")
                 == "qa-evidence"
                 and _carried_report(connection, check) == report_id
                 for check in checks

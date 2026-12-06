@@ -785,3 +785,55 @@ def test_a_newer_pass_keeps_a_runnable_check_when_an_older_check_pauses_for_ques
     run.poll(3)
 
     assert run.actions.merges == [(True, HEAD_B)]
+
+
+def test_a_newer_pass_keeps_a_runnable_check_when_its_failed_check_retry_pauses_for_questions(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_check import ANSWER, QUESTION
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    dropped = run.queue.claim("codex")
+    assert dropped is not None
+    assert json.loads(dropped.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.queue.finish(dropped.id, owner="codex", handoff_comment_id=None)
+    run.poll(2)
+    assert run.rows(
+        "SELECT attempt, state FROM jobs WHERE action = 'review' AND id != ? AND head = ?"
+        " AND created_at >= (SELECT created_at FROM jobs WHERE id = ?) ORDER BY created_at",
+        asking.id,
+        HEAD_B,
+        dropped.id,
+    ) == [(1, "failed"), (2, "queued")]
+
+    run.post("question", QUESTION)
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.poll(2)
+    run.post("answers", ANSWER)
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(8)
+
+    assert run.actions.merges == []
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e3")
+    run.poll(3)
+
+    assert run.actions.merges == [(True, HEAD_B)]
