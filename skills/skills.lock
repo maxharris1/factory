@@ -585,11 +585,11 @@ factory:
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: 92edac44fbe41cf3b71679c0b14b001e46f9b0c65284dc154e8dde47700da320
   orchestrator/SKILL.md: c44df72b65bced995e2189a12a573edf46caf2608e53bc50eba39250fc85ce25
-  verify-factory/SKILL.md: 28c552ec7475257930a33207dce6ce79f9841256cf7801c3b1aca3e6ce4d9ff1
+  verify-factory/SKILL.md: b6ebe0c44d7b5607cc26ab9e9ae3f0f0bc34070919647157b38b432db54f24c2
   verify-factory/features/README.md: a132c125813401934f92faca755a3db68533fb6f2ca6c76c4468ded40785347b
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
-  verify-factory/features/dashboard-backlog-gates.md: 60c41ff967b6c55992b2249af7626fc14e083dc5f0585d2677180db71c95166d
-  verify-factory/features/dashboard-mission-control.md: d195c0f7dda75ccafd30b5ed1e1eaba0a906f024a37f62e6fdaaf3d230512b2e
+  verify-factory/features/dashboard-backlog-gates.md: 87c546e5b443d041bae89d4d820966022d7b63d44cd9053666805fdccf3235b1
+  verify-factory/features/dashboard-mission-control.md: fb34a837cdfdc78d9d1836b41e055473dac218f3926e7526a6784eb88d011d31
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810

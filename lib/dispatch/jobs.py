@@ -540,12 +540,13 @@ class JobsMixin:
             return False
         with self._connect() as connection:
             central = helpers.central_routing()
-            off_build = off_review = frozenset()
+            off_build = off_review = off_plan = frozenset()
             share_override = False
             if central is not None:
                 central, table = routing_settings.live_routing(connection, central)
                 share_override = table.has_share_override
                 off_build, off_review = table.build_off, table.review_off
+                off_plan = table.plan_off if table.has_role_shares("plan") else frozenset()
             named_builder, named_reviewer = (
                 self._named_go_roles(ticket) if ticket is not None else (False, False)
             )
@@ -553,7 +554,11 @@ class JobsMixin:
             live_off = (
                 frozenset()
                 if not share_override or role_pinned
-                else (off_review if request.action == "review" else off_build)
+                else (
+                    off_review
+                    if request.action == "review"
+                    else (off_plan if request.action == "plan" and off_plan else off_build)
+                )
             )
             disabled = request.recipient in live_off
             if not disabled and factory is not None and factory.routing is None:
@@ -574,16 +579,21 @@ class JobsMixin:
                 return False
             placeable = self._harness_placeability(connection, placement, now)
             central = helpers.central_routing()
-            off_build = off_review = frozenset()
+            off_build = off_review = off_plan = frozenset()
             share_override = False
             if central is not None:
                 central, table = routing_settings.live_routing(connection, central)
                 share_override = table.has_share_override
                 off_build, off_review = table.build_off, table.review_off
+                off_plan = table.plan_off if table.has_role_shares("plan") else frozenset()
             live_off = (
                 frozenset()
                 if not share_override or role_pinned
-                else (off_review if request.action == "review" else off_build)
+                else (
+                    off_review
+                    if request.action == "review"
+                    else (off_plan if request.action == "plan" and off_plan else off_build)
+                )
             )
             disabled = request.recipient in live_off
             if disabled:
@@ -617,6 +627,7 @@ class JobsMixin:
                 used=used,
                 off_build=off_build,
                 off_review=off_review,
+                off_plan=off_plan,
                 placeable=placeable,
                 factory=factory,
                 central=central,
@@ -637,6 +648,7 @@ class JobsMixin:
                     used=used,
                     off_build=off_build,
                     off_review=off_review,
+                    off_plan=off_plan,
                     placeable=lambda _h: True,
                     factory=factory,
                     central=central,
@@ -691,7 +703,12 @@ class JobsMixin:
             central, table = routing_settings.live_routing(connection, central)
             if not table.has_share_override:
                 return request
-            live_off = table.review_off if request.action == "review" else table.build_off
+            off_plan = table.plan_off if table.has_role_shares("plan") else frozenset()
+            live_off = (
+                table.review_off
+                if request.action == "review"
+                else (off_plan if request.action == "plan" and off_plan else table.build_off)
+            )
             if request.recipient not in live_off:
                 return request
             placeable = self._harness_placeability(connection, placement, now)
@@ -708,6 +725,7 @@ class JobsMixin:
                 refused=self.refused_harnesses,
                 used=frozenset({request.recipient}),
                 off_build=table.build_off,
+                off_plan=off_plan,
                 off_review=table.review_off,
                 factory=factory,
                 central=central,

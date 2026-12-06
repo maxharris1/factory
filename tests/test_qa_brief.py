@@ -37,6 +37,7 @@ HEADINGS = [
     "What cannot be driven",
     "Evidence",
     "Caches and scratch",
+    "Verdict checkpoint",
     "Result file",
     "Hand-over",
     "What a lane never does",
@@ -63,7 +64,7 @@ def test_one_qa_snapshot_per_case_and_no_strays() -> None:
     assert {path.stem for path in QA_SNAPSHOTS.glob("*.txt")} == set(QA_CASES)
 
 
-def test_brief_has_the_fifteen_sections_in_order() -> None:
+def test_brief_has_the_sections_in_order() -> None:
     assert list(sections(render_qa_brief(QA_FACTS, "claude-cloud"))) == HEADINGS
 
 
@@ -261,7 +262,7 @@ def test_brief_carries_every_point() -> None:
         and set(result["scenarios"][0]["artifacts"][0]) == {"path", "sha256", "size"}
         and set(result["scenarios"][0]["findings"][0]) >= {"steps", "expected", "observed"}
     )
-    assert "then post `result.json`" in handover and "did not finish" in handover
+    assert "then post `result.json`" in handover and "did not finish" not in handover
     assert all(phrase in brief["What a lane never does"] for phrase in (
         "Never edit, commit or push", "Never fix what you find", "Never post an `orch:v1` comment",
         "ordinary comment on pull request #42", "gh pr comment 42",
@@ -276,6 +277,37 @@ def _commands(section: str) -> list[list[str]]:
 def _form_post(link: object, path: str) -> list[str]:
     fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
     return ["curl", "--fail", *fields, "-F", f"file=@{path}", link.url]
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    brief = render_qa_brief(facts, "claude-cloud")
+    section = sections(brief)["Verdict checkpoint"]
+    assert "as soon as" in section.lower()
+    assert "before" in section.lower() and "result" in section.lower()
+    assert "BLOCKED" in section and "skip" in section.lower()
+    path = f"/tmp/swarm-{facts.pr}/verdict-{facts.lane}.json"
+    assert _commands(section)[-1] == _form_post(facts.links.verdict, path)
+
+    uploaded = tmp_path / "posted.json"
+    curl = tmp_path / "curl"
+    curl.write_text(
+        '#!/bin/bash\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == file=@* ]]; then cp "${arg#file=@}" "$POSTED"; exit; fi\n'
+        'done\n'
+        'exit 1\n'
+    )
+    curl.chmod(0o755)
+    swarm = tmp_path / "swarm"
+    proc = run_brief_block(brief, "Verdict checkpoint", tmp_path, {f"/tmp/swarm-{facts.pr}": swarm},
+                           env={**GIT_ENV, "PATH": f"{tmp_path}:{os.environ['PATH']}", "POSTED": str(uploaded)})
+    assert proc.returncode == 0, proc.stderr
+    tested = facts.commit if facts.kind == "head" else facts.base_commit
+    assert json.loads(uploaded.read_bytes()) == {"run_id": facts.run_id, "lane": facts.lane, "commit": tested}
+    assert (swarm / f"verdict-{facts.lane}.json").read_bytes() == uploaded.read_bytes()
+    assert not (swarm / f"worker-{facts.lane}").exists()
 
 
 def test_hand_over_packs_the_bundle_then_posts_it_then_the_result() -> None:
@@ -352,6 +384,9 @@ BAD_FACTS = {
     "uppercase base commit": facts_with_fitted_links(base_commit=BASE_COMMIT.upper()),
     "http result link": replace(QA_FACTS, links=replace(
         QA_FACTS.links, result=replace(QA_FACTS.links.result, url="http://uploads.example.com/a")
+    )),
+    "http verdict link": replace(QA_FACTS, links=replace(
+        QA_FACTS.links, verdict=replace(QA_FACTS.links.verdict, url="http://uploads.example.com/a")
     )),
     "missing pack link": _with_packs(download_link("pricing-visitor")),
     "extra pack link": _with_packs(*QA_FACTS.links.packs, download_link("other")),

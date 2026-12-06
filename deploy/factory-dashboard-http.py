@@ -147,6 +147,20 @@ The installed server imports lib.steer_control from the direct-mode checkout.
 Both startup and `--check` open the directory without following a final symlink.
 The installer binds it read-write and exits 78 for an unsafe spool path or mode.
 
+With the steer spool set, POST /api/jobs/<job_id>/steer steers a running
+harness job. It needs the signed-in approver and the CSRF header. The job
+must be a running, stoppable row in the served status.json whose job_parts
+join to job_id. The body is {op, text?, pin_to_pr?}. The op is nudge, pause,
+resume or stop, and a nudge needs non-blank text. The server writes the
+request into the spool through lib.steer_control and answers 202 with
+{id, job_id, op, status: "queued", pinned: false}. Refusals are not-approver,
+bad-job-id, bad-keys, bad-op, bad-text, reserved-body, bad-pin, bad-request,
+not-in-snapshot (404), job-not-running (409) and spool (500). Each request
+that reaches the handler appends one audit line with at, login, route,
+job_id, op, pin_to_pr, result and, once queued, request_id. The line never
+holds the text, token, cookie or CSRF. A refusal before the handler (no
+session, bad CSRF, unlisted client) writes none.
+
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
 with actions on and DASHBOARD_ACTIONS_AUDIT set: an absolute path to an
@@ -813,6 +827,7 @@ REPLAY_POLL_SECONDS = 0.5
 REPLAY_KEEPALIVE_SECONDS = 15
 LAST_EVENT_ID = re.compile(r"0|[1-9][0-9]{0,17}")
 JOB_STREAM = re.compile(r"/api/jobs/([^/]+)/stream")
+STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
 
 
 class _Tail:
@@ -2228,13 +2243,14 @@ OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
 OWNER_WAIT_EXPECT_KEYS = frozenset({"state", "why", "comment_id"})
 OWNER_NOTE_LIMIT = 500
 
-ROUTING_OPS = ("save", "reset", "add-model")
-ROUTING_ROLES = ("build", "review")
+ROUTING_OPS = ("save", "reset", "add-model", "remove-model")
+ROUTING_ROLES = ("build", "review", "plan", "orchestrate", "qa")
 ROUTING_DIFFICULTIES = ("hard", "any", "easy")
 ROUTING_OP_KEYS = {
     "save": frozenset({"target", "op", "expect", "value"}),
     "reset": frozenset({"target", "op", "expect"}),
     "add-model": frozenset({"target", "op", "harness", "model"}),
+    "remove-model": frozenset({"target", "op", "harness", "model"}),
 }
 ROUTING_MIX_KEYS = frozenset({"pools", "name"})
 ROUTING_POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
@@ -3239,6 +3255,17 @@ def _listed(container: dict, key: str) -> list:
     return value if isinstance(value, list) else []
 
 
+def running_job(status: dict, job_id: str) -> dict:
+    parts = [job_id[:16], job_id[16:]]
+    for state in ("running", "queued"):
+        for row in _listed(status, state):
+            if isinstance(row, dict) and row.get("job_parts") == parts:
+                if state != "running" or row.get("stoppable") is not True:
+                    raise ApiError(409, "job-not-running")
+                return row
+    raise ApiError(404, "not-in-snapshot")
+
+
 def records_name_verdict(records: dict, repo: str, comment_id: str) -> bool:
     return any(
         isinstance(record, dict)
@@ -3709,11 +3736,18 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._renewal_cookies = []
-        actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
+        assert isinstance(self.server, SnapshotServer)
+        actions = self.server.actions
+        path = urlsplit(self.path).path
+        if actions is None and STEER_PATH.fullmatch(path):
+            self._json(404, {"error": "not-found"})
+            return
         if actions is None:
             self.send_error(501, f"Unsupported method ({self.command!r})")
             return
-        route = self.server.post_routes.get(urlsplit(self.path).path)  # type: ignore[attr-defined]
+        route = self.server.post_routes.get(path)
+        if route is None and self.server.steer is not None and STEER_PATH.fullmatch(path):
+            route = (SnapshotHandler._steer, True)
         if route is None or not actions.allows(self._action_client()):
             self._json(404, {"error": "not-found"})
             return
@@ -3963,6 +3997,59 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         else:
             audit.append({**entry, "result": "posted", "url": outcome.body["url"]})
         return outcome.status, outcome.body, []
+
+    def _steer(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None and isinstance(self.server, SnapshotServer) and self.server.steer
+        steer = self.server.steer
+        job_id = STEER_PATH.fullmatch(urlsplit(self.path).path)[1]
+        op, pin = payload.get("op"), payload.get("pin_to_pr")
+        at = clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {"at": at, "login": session.login, "route": "steer",
+                 "job_id": job_id if steer.lib.VALIDATORS["job_id"](job_id) else None,
+                 "op": op if isinstance(op, str) and op in steer.lib.OPS else None,
+                 "pin_to_pr": pin if type(pin) is bool else None}
+        audit = self.server.audit
+        assert audit is not None
+        try:
+            body = self._steer_request(actions, steer, session, job_id, payload)
+        except ApiError as exc:
+            audit.append({**entry, "result": exc.body["error"]})
+            raise
+        except Exception:
+            audit.append({**entry, "result": "internal"})
+            raise
+        audit.append({**entry, "result": "queued", "request_id": body["id"]})
+        return 202, body, []
+
+    def _steer_request(self, actions: Actions, steer: SteerSpool, session: Session, job_id: str,
+                       payload: dict) -> dict:
+        require_approver(actions, session)
+        if not steer.lib.VALIDATORS["job_id"](job_id):
+            raise ApiError(400, "bad-job-id")
+        if not set(payload) <= {"op", "text", "pin_to_pr"}:
+            raise ApiError(400, "bad-keys")
+        op = payload.get("op")
+        if not isinstance(op, str) or op not in steer.lib.OPS:
+            raise ApiError(400, "bad-op")
+        text = payload.get("text")
+        if text is not None and not (isinstance(text, str) and len(text) <= steer.lib.MAX_TEXT_CHARS):
+            raise ApiError(400, "bad-text")
+        blank = text is None or not text.strip()
+        if op == "nudge" and blank:
+            raise ApiError(400, "bad-text")
+        if not blank and REFUSED_FIRST_LINE.match(text.lstrip().splitlines()[0]):
+            raise ApiError(400, "reserved-body")
+        pin = payload.get("pin_to_pr", False)
+        if type(pin) is not bool:
+            raise ApiError(400, "bad-pin")
+        assert isinstance(self.server, SnapshotServer)
+        running_job(read_status(self.server.source), job_id)
+        try:
+            request = steer.lib.new_request(job_id, op, session.login, text=text, pin_to_pr=pin)
+        except steer.lib.SteerError:
+            raise ApiError(400, "bad-request") from None
+        steer.enqueue(request)
+        return {"id": request.id, "job_id": job_id, "op": op, "status": "queued", "pinned": False}
 
     def _post_act(self, actions: Actions, session: Session, payload: dict) -> ActOutcome:
         require_approver(actions, session)
@@ -4224,7 +4311,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         allowed = required | ROUTING_MIX_KEYS if op == "save" else required
         if not required <= set(payload) <= allowed:
             raise ApiError(400, "bad-keys")
-        if op == "add-model":
+        if op in ("add-model", "remove-model"):
             model = payload["model"]
             if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
                 raise ApiError(400, "bad-model")
@@ -4242,7 +4329,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
                 raise ApiError(400, fault)
         status = read_status(self.server.source)  # type: ignore[attr-defined]
-        if op != "add-model":
+        if op not in ("add-model", "remove-model"):
             editor = status.get("routing_editor")
             if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
                 editor["version"]
