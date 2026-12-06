@@ -6,11 +6,20 @@ lanes, grant extra lanes while the cap has room, read results, apply the swarm
 rules, and post one `kind=qa` comment when the run is decided. Every fact a
 restarted worker needs is in the jobs, qa_runs and qa_lanes rows, so a fresh
 worker carries on where the last one stopped. docs/SPEC.md section 4.2.2.
+
+With ORCH_REPLAY_ROOT set, each tick also polls a running lane's runner
+`activity` (when it has one) and appends the entries it has not written yet,
+scrubbed, to `<root>/qa/<lane_id>/stream.jsonl` (#3347). The lane's
+job_telemetry row, keyed by lane_id under the QA job, holds that replay_dir
+and takes finished_at when the lane closes. A restarted worker reads the
+written ids and the last seq back from the stream. A polling, write or
+database error is one log line and never changes the lane or the heartbeat.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -21,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
-from lib import device_pool, job_detail, lane_limit, live_settings
+from lib import device_pool, job_detail, lane_limit, live_settings, telemetry
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
@@ -38,7 +47,7 @@ from lib.qa_evidence import (
     run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_runners import (
-    AccountState, AccountStateReader, Lane, Runner, RunnerOutage, UsageLimit, pools,
+    AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
@@ -521,6 +530,12 @@ def serving_accounts_for(runners: Mapping[str, Runner]) -> dict[str, dict[str, f
 
 
 @dataclass
+class LaneStream:
+    replay: telemetry.Replay
+    written: set[str]
+
+
+@dataclass
 class QaWorker:
     queue: SQLiteJobQueue
     runners: Mapping[str, Runner]
@@ -544,6 +559,8 @@ class QaWorker:
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
+    _streams: dict[str, LaneStream | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         with self.queue.connect() as connection:
@@ -569,6 +586,7 @@ class QaWorker:
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
             except Exception as exc:
                 self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+            self._end_streams(job)
 
     def _recycle(self) -> None:
         for repo, entry in self.evidence.items():
@@ -757,6 +775,7 @@ class QaWorker:
         self._grant(job, plan, waiting)
         for row in self._lanes(detail.run_id):
             if row.state == "running":
+                self._stream(job, row)
                 self._watch(plan, row)
         rows = self._lanes(detail.run_id)
         if any(row.state in OPEN for row in rows):
@@ -909,6 +928,85 @@ class QaWorker:
         except EvidenceRefused as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
+
+    def _stream(self, job: Job, row: LaneRow) -> None:
+        activity: Callable[[str], list[ActivityEntry]] | None = getattr(
+            self.runners[row.runner], "activity", None
+        )
+        if activity is None or not self.environ.get(telemetry.REPLAY_ROOT_ENV):
+            return
+        try:
+            if row.lane_id not in self._streams:
+                self._streams[row.lane_id] = self._open_stream(row)
+            stream = self._streams[row.lane_id]
+            if stream is None:
+                return
+            replay = stream.replay
+            for entry in activity(row.agent_id):
+                key = replay.scrub(entry.id, telemetry.TASK_TEXT_LIMIT)
+                if key in stream.written:
+                    continue
+                before = replay.seq
+                replay.emit(self.queue.now(), entry.kind, text=replay.preview(entry.text), id=key)
+                if replay.seq == before:
+                    self._streams[row.lane_id] = None
+                    return
+                stream.written.add(key)
+            with self.queue.connect() as connection:
+                _upsert_lane_telemetry(connection, job, row, replay, self.queue.now())
+        except Exception as exc:
+            self.log(
+                f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
+                f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+            )
+
+    def _open_stream(self, row: LaneRow) -> LaneStream | None:
+        prefix = f"qa lane {row.lane_no} of {row.run_id}: "
+        target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
+        if target.refused is not None:
+            self.log(f"{prefix}replay log off ({target.refused})")
+            return None
+        path = target.directory / telemetry.REPLAY_LOG_NAME
+        log = telemetry.EventLog(path, log=lambda line: self.log(prefix + line), shared_root=target.shared_root)
+        if not log.available:
+            return None
+        replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
+        replay.seq, written = _written(path)
+        return LaneStream(replay, written)
+
+    def _end_streams(self, job: Job) -> None:
+        if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
+            return
+        try:
+            with self.queue.connect() as connection:
+                open_lanes = ", ".join(f"'{state}'" for state in OPEN)
+                closed = [
+                    lane_id for (lane_id,) in connection.execute(
+                        f"SELECT lane_id FROM qa_lanes WHERE job_id = ? AND state NOT IN ({open_lanes})", (job.id,)
+                    )
+                ]
+                if not closed:
+                    return
+                telemetry.ensure_table(connection)
+                connection.execute(
+                    f"""
+                    UPDATE {telemetry.TABLE} SET
+                        finished_at = COALESCE(
+                            (SELECT l.finished_at FROM qa_lanes l WHERE l.lane_id = {telemetry.TABLE}.job_id), ?
+                        ),
+                        updated_at = ?
+                    WHERE parent_job_id = ? AND finished_at IS NULL
+                        AND job_id IN (SELECT lane_id FROM qa_lanes WHERE job_id = ? AND state NOT IN ({open_lanes}))
+                    """,
+                    (self.queue.now(), self.queue.now(), job.id, job.id),
+                )
+        except Exception as exc:
+            self.log(f"qa run {job.id}: activity stream: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return
+        for lane_id in closed:
+            stream = self._streams.pop(lane_id, None)
+            if stream is not None:
+                stream.replay.log.close()
 
     def _mark_final_intake(self, row: LaneRow, trigger: str) -> None:
         with self.queue.connect() as connection:
@@ -1298,6 +1396,50 @@ class QaWorker:
         if taken:
             self.log(f"qa job {job.id}: qa-detail-old")
             self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=None)
+
+
+def _written(path: Path) -> tuple[int, set[str]]:
+    seq, written = 0, set()
+    for generation in (path.with_name(path.name + ".1"), path):
+        try:
+            fd = os.open(generation, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if type(record.get("seq")) is int:
+                    seq = max(seq, record["seq"])
+                if isinstance(record.get("id"), str):
+                    written.add(record["id"])
+    return seq, written
+
+
+def _upsert_lane_telemetry(
+    connection: sqlite3.Connection, job: Job, row: LaneRow, replay: telemetry.Replay, now: float
+) -> None:
+    telemetry.ensure_table(connection)
+    connection.execute(
+        f"""
+        INSERT INTO {telemetry.TABLE} (
+            job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, events, turns, tool_calls,
+            files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, steps, replay_dir, parent_job_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '{{}}', 0, 0, 0, 0, 0, 0, '[]', ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+            updated_at = excluded.updated_at, elapsed_seconds = excluded.elapsed_seconds,
+            events = excluded.events, replay_dir = excluded.replay_dir
+        WHERE {telemetry.TABLE}.parent_job_id = excluded.parent_job_id
+        """,
+        (
+            row.lane_id, QA_RECIPIENT, row.runner, job.request.repo, row.started_at, now,
+            max(0.0, now - row.started_at), replay.seq, str(replay.log.path.parent.absolute()), job.id,
+        ),
+    )
 
 
 def _scenario(item: Mapping) -> Scenario:

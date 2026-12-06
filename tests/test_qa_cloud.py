@@ -6,9 +6,11 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tarfile
+import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +20,7 @@ import pytest
 
 from lib import cli
 from lib import lane_limit
+from lib import telemetry
 from lib.commands import qa as qa_command
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.handoff import parse_comment
@@ -29,7 +32,7 @@ from lib.qa_cloud import (
     _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
-from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_runners.fake import FakeRunner
@@ -2920,3 +2923,190 @@ def test_qa_retry_preserves_persisted_base_commit(tmp_path: Path) -> None:
     run.dispatcher.qa.retry(run.thread.snapshot(), approve, HEAD_A)
 
     assert [job["base_commit"] for job in run.qa_jobs()] == [BASE, BASE]
+
+
+STREAM_SECRET = "walrus-harbor-7731"
+
+
+@pytest.fixture
+def replay_root() -> Iterator[Path]:
+    base = Path(tempfile.mkdtemp(prefix="qa-replay-", dir="/tmp")).resolve()
+    base.chmod(0o755)
+    root = base / "replay"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    (root / "qa").mkdir()
+    (root / "qa").chmod(0o750)
+    yield root
+    shutil.rmtree(base)
+
+
+class Activity:
+    def __init__(self) -> None:
+        self.entries: list[ActivityEntry] = []
+        self.calls = 0
+        self.error: Exception | None = None
+
+    def say(self, *texts: str) -> None:
+        for text in texts:
+            self.entries.append(ActivityEntry(f"msg-{len(self.entries) + 1}", "assistant", text))
+
+    def __call__(self, agent_id: str) -> list[ActivityEntry]:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return list(self.entries)
+
+
+def streaming_lab(tmp_path: Path, root: object | None, activity: Activity) -> Lab:
+    lab = Lab(tmp_path, lanes=1)
+    lab.fakes["claude-cloud"].activity = activity
+    environ = {"HOME": str(tmp_path / "home"), "CURSOR_API_KEY": STREAM_SECRET}
+    if root is not None:
+        environ[telemetry.REPLAY_ROOT_ENV] = str(root)
+    make = lab.new_worker
+
+    def new_worker() -> QaWorker:
+        worker = make()
+        worker.environ = environ
+        return worker
+
+    lab.new_worker = new_worker
+    lab.worker = new_worker()
+    return lab
+
+
+def lane_id(lab: Lab) -> str:
+    return lab.run.rows("SELECT lane_id FROM qa_lanes")[0][0]
+
+
+def stream_records(root: Path, lab: Lab) -> list[dict]:
+    path = root / "qa" / lane_id(lab) / telemetry.REPLAY_LOG_NAME
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def lane_telemetry(lab: Lab) -> list[tuple]:
+    if not lab.run.rows("SELECT name FROM sqlite_master WHERE name = ?", telemetry.TABLE):
+        return []
+    return lab.run.rows(f"SELECT job_id, bot, replay_dir, parent_job_id, finished_at FROM {telemetry.TABLE}")
+
+
+def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page", "the title shows")
+    lab.tick()
+    activity.say("saving the screenshot")
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    activity.say("uploading the bundle")
+    lab.tick(2)
+
+    records = stream_records(replay_root, lab)
+    assert [(r["seq"], r["kind"], r["id"], r["text"]) for r in records] == [
+        (1, "assistant", "msg-1", "opening the page"),
+        (2, "assistant", "msg-2", "the title shows"),
+        (3, "assistant", "msg-3", "saving the screenshot"),
+        (4, "assistant", "msg-4", "uploading the bundle"),
+    ]
+    assert activity.calls == 5
+
+
+def test_lane_activity_is_scrubbed_before_it_is_written(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say(f"logged in with {STREAM_SECRET} on the page")
+    lab.tick()
+
+    path = replay_root / "qa" / lane_id(lab) / telemetry.REPLAY_LOG_NAME
+    assert STREAM_SECRET not in path.read_text(encoding="utf-8")
+    assert stream_records(replay_root, lab)[0]["text"] == "logged in with [redacted-env] on the page"
+
+
+def test_no_stream_or_row_without_a_replay_root(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, None, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick(2)
+
+    assert activity.calls == 0
+    assert list((replay_root / "qa").iterdir()) == []
+    assert lane_telemetry(lab) == []
+
+
+def test_lane_row_carries_the_replay_dir_and_finishes_with_the_lane(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick()
+    lane = lane_id(lab)
+
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, None)]
+
+    lab.silent.clear()
+    lab.tick()
+
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert lab.lanes()[0][3] == "reported"
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+@pytest.mark.parametrize("refusal", ["relative", "missing bot dir"])
+def test_a_refused_replay_root_is_one_log_line_and_no_stream(
+    tmp_path: Path, replay_root: Path, refusal: str
+) -> None:
+    activity = Activity()
+    if refusal == "missing bot dir":
+        (replay_root / "qa").rmdir()
+        root: object = replay_root
+    else:
+        root = "relative/replay"
+    lab = streaming_lab(tmp_path, root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick(3)
+
+    off = [line for line in lab.logs if "replay log off" in line]
+    assert len(off) == 1, lab.logs
+    assert not (replay_root / "qa" / lane_id(lab)).exists()
+    assert lane_telemetry(lab) == []
+    assert lab.lanes()[0][3] == "running"
+
+
+def test_an_activity_error_leaves_the_lane_outcome_and_heartbeat_unchanged(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    plain = Lab(tmp_path / "plain", lanes=1)
+    plain_job = plain.enqueue(ids=1)
+    plain.silent.add((0, 1))
+    plain.tick(2)
+
+    activity = Activity()
+    activity.error = RuntimeError("conversation fetch broke")
+    broken = streaming_lab(tmp_path / "broken", replay_root, activity)
+    broken_job = broken.enqueue(ids=1)
+    broken.silent.add((0, 1))
+    broken.tick(2)
+
+    heartbeat = "SELECT state, last_activity_at FROM jobs WHERE id = ?"
+    assert broken.run.rows(heartbeat, broken_job) == plain.run.rows(heartbeat, plain_job)
+    assert [line for line in broken.logs if "activity stream" in line] == [
+        "qa lane 1 of run-784-claude-cloud: activity stream: RuntimeError: conversation fetch broke"
+    ] * 2
+
+    plain.silent.clear()
+    broken.silent.clear()
+    plain.tick(2)
+    broken.tick(2)
+
+    assert broken.lanes() == plain.lanes()
+    assert broken.only_comment() == plain.only_comment()
