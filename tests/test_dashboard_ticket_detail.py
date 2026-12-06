@@ -25,7 +25,7 @@ import pytest
 
 from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, tickets_json
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_flow, load_chart
-from lib.dashboard_pages import ticket_detail
+from lib.dashboard_pages import story, ticket_detail
 from lib.exposure import Exposure
 from lib.dashboard_pages.common import duration, ticket_page_href
 from lib.dashboard_pages.shell import PX_ACTIONS, PX_STATE
@@ -363,7 +363,7 @@ def _beats(tmp_path: Path, rows: list[dict]) -> list:
     """beatStart after each poll's row goes through the page's own selection()."""
     import subprocess
     from tests.test_dashboard_layout import NODE
-    (tmp_path / "page.js").write_text(ticket_detail.SCRIPT, encoding="utf-8")
+    (tmp_path / "page.js").write_text(story.SCRIPT_CORE + ticket_detail.SCRIPT, encoding="utf-8")
     (tmp_path / "beats.js").write_text(BEATS, encoding="utf-8")
     result = subprocess.run([NODE, str(tmp_path / "beats.js"), str(tmp_path / "page.js"), json.dumps(rows)],
                             capture_output=True, text=True, timeout=30, check=True)
