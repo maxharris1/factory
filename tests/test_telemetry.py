@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import job_run, pricing, telemetry, waiter
+from lib import job_run, pricing, steer_control, telemetry, waiter
 from lib.pstack_pin import load_pin
 from lib.queue import BUSY_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue
 from lib.telemetry import (
@@ -1355,6 +1355,138 @@ def test_cli_job_run_streams_claude_telemetry_into_the_table(tmp_path: Path) -> 
         ).fetchone()[0]
         # the summary moved with the heartbeats: the last flush came at or after the last beat
         assert last_seen(connection, job.id) >= heartbeat
+
+
+@pytest.fixture
+def steering_cli(tmp_path: Path, monkeypatch):
+    _, job = _running_job(tmp_path)
+    state = tmp_path / "state"
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
+    fake.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+from pathlib import Path
+
+if "ORCH_RUN_TAG" not in os.environ:
+    sys.exit(0)
+state = Path(os.environ["ORCH_JOB_STATE_DIR"])
+(state / "argv").write_text(json.dumps(sys.argv[1:]))
+if "--input-format" not in sys.argv:
+    (state / "stdin").write_bytes(sys.stdin.buffer.read())
+    sys.exit(0)
+
+def emit(event):
+    line = (event if isinstance(event, str) else json.dumps(event, separators=(", ", " : "))).encode() + b"\n"
+    with (state / "sent").open("ab") as sent:
+        sent.write(line)
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+
+emit("starting fake Claude")
+for raw in sys.stdin.buffer:
+    with (state / "stdin").open("ab") as received:
+        received.write(raw)
+    frame = json.loads(raw)
+    if frame["type"] == "control_request":
+        emit({"type": "control_response", "response": {"request_id": frame["request_id"]}})
+        emit({"type": "result", "terminal_reason": "aborted_streaming", "result": "ORCH-HANDOFF: 1111"})
+    elif frame["message"]["content"] == "please continue":
+        emit({"type": "result", "terminal_reason": "completed", "result": "Done.\nORCH-HANDOFF: 4242"})
+''')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake.parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("ORCH_JOB_STATE_DIR", str(state))
+
+    def run(brief: str, *flags: str, wait_for_start: bool = False):
+        with subprocess.Popen(
+            [sys.executable, str(ORCH), "job", "run", "claude-bot", job.id,
+             "--machines", str(LOCAL_BOX_MACHINES), "--db", str(tmp_path / "orch.db"),
+             "--", "claude", "-p", *flags],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as child:
+            try:
+                if wait_for_start:
+                    deadline = time.monotonic() + 5
+                    while not (state / "argv").exists():
+                        assert time.monotonic() < deadline, "child did not start with its input pipe open"
+                        time.sleep(0.02)
+                stdout, stderr = child.communicate(brief, timeout=20)
+            finally:
+                child.kill()
+            return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
+
+    return job.id, state, run
+
+
+@pytest.mark.parametrize("brief_file", [False, True])
+def test_cli_job_run_steers_local_claude_and_preserves_telemetry(
+    tmp_path: Path, monkeypatch, steering_cli, brief_file: bool,
+) -> None:
+    job_id, state, run = steering_cli
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    monkeypatch.setenv(steer_control.SPOOL_ENV, str(spool))
+    request = steer_control.new_request(job_id, "nudge", "operator", text="please continue")
+    queued = steer_control.enqueue_request(spool, request)
+    brief = "the brief\nwith two lines\n"
+    if brief_file:
+        path = tmp_path / "brief"
+        path.write_text(brief)
+        monkeypatch.setenv("ORCH_JOB_BRIEF", str(path))
+    done = run("ignored stdin" if brief_file else brief, wait_for_start=not brief_file)
+    assert done.returncode == 0, done.stderr
+    assert json.loads((state / "argv").read_text()) == [
+        "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "-p",
+    ]
+    first, interrupt, nudge = map(json.loads, (state / "stdin").read_bytes().splitlines())
+    assert [first["message"]["content"], nudge["message"]["content"]] == [brief, request.text]
+    assert interrupt["request"] == {"subtype": "interrupt"}
+    assert json.loads(queued.read_text())["ack"]["status"] == "applied"
+    assert (state / "events.jsonl").read_bytes() == (state / "sent").read_bytes()
+    replay = map(json.loads, (state / "stream.jsonl").read_bytes().splitlines())
+    [record] = [row for row in replay if row["kind"] == "steer"]
+    assert (record["op"], record["actor"], record["text"], record["status"]) == (
+        "nudge", "operator", request.text, "applied",
+    )
+    assert done.stdout.splitlines() == ["starting fake Claude", "ORCH-HANDOFF: 4242"]
+
+
+@pytest.mark.parametrize("spool_setting", ["unset", "missing", "read-only", "missing-brief"])
+def test_cli_job_run_keeps_one_shot_input_without_a_usable_spool(
+    tmp_path: Path, monkeypatch, steering_cli, spool_setting: str,
+) -> None:
+    _, state, run = steering_cli
+    if spool_setting != "unset":
+        spool = tmp_path / "spool"
+        if spool_setting == "read-only":
+            spool.mkdir(mode=0o500)
+        if spool_setting == "missing-brief":
+            spool.mkdir(mode=0o700)
+            monkeypatch.setenv("ORCH_JOB_BRIEF", str(tmp_path / "absent"))
+        monkeypatch.setenv(steer_control.SPOOL_ENV, str(spool))
+    done = run("plain stdin\n")
+    assert done.returncode == 0, done.stderr
+    assert json.loads((state / "argv").read_text()) == ["--output-format", "stream-json", "--verbose", "-p"]
+    assert (state / "stdin").read_bytes() == b"plain stdin\n"
+    assert ("steer: off (" in done.stderr) == (spool_setting != "unset")
+
+
+@pytest.mark.parametrize("telemetry_off", [True, False])
+def test_cli_job_run_keeps_one_shot_when_claude_output_is_not_streamed(
+    tmp_path: Path, monkeypatch, steering_cli, telemetry_off: bool,
+) -> None:
+    _, state, run = steering_cli
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    monkeypatch.setenv(steer_control.SPOOL_ENV, str(spool))
+    if telemetry_off:
+        monkeypatch.setenv("ORCH_TELEMETRY", "off")
+    flags = [] if telemetry_off else ["--output-format", "text"]
+    done = run("plain stdin\n", *flags)
+    assert done.returncode == 0, done.stderr
+    assert "steer: off (" in done.stderr
+    assert json.loads((state / "argv").read_text()) == ["-p", *flags]
+    assert (state / "stdin").read_bytes() == b"plain stdin\n"
 
 
 def test_cli_job_run_with_telemetry_off_runs_the_command_as_given(tmp_path: Path) -> None:
