@@ -1723,14 +1723,14 @@ PASSED_CARD = r"""
 })()
 """
 PASSED_ROW = "document.querySelector('#in-driver li[data-key=\"acme/app#105\"]')"
-CLOSE_TILE = "document.querySelector('#in-card button.in-opt[data-act=\"close\"]')"
+ANSWER_TILE = "document.querySelector('#in-card button.in-opt[data-act=\"answer\"]')"
 
 
 def _passed_row(snapshot: dict) -> dict:
     template = snapshot["tickets"][0]
     snapshot["tickets"] = snapshot["tickets"] + [dict(
-        template, repo="acme/app", ticket_id="105", state="stuck", title="ticket 105", state_age_seconds=3000,
-        wait={"why": "stuck", "comment_id": None, "detail": None}, actions=["retry", "close"],
+        template, repo="acme/app", ticket_id="105", state="waiting-max", title="ticket 105", state_age_seconds=3000,
+        wait={"why": "question", "comment_id": None, "detail": None}, actions=["answer", "close"],
         owner={"who": "driver", "note": "hold the merge"})]
     return snapshot
 
@@ -1742,9 +1742,9 @@ def test_a_passed_row_keeps_its_card_and_draft_on_the_driver_tab_across_a_poll(t
         _open(chrome, site, "inbox.html")
         _open_driver(chrome)
         chrome.run(f"{PASSED_ROW}.click(); true")
-        chrome.wait_for(f"!!{CLOSE_TILE}", "the passed row's options drew once signed in")
-        chrome.run(f"{CLOSE_TILE}.click(); true")
-        chrome.wait_for("!!document.querySelector('#in-card textarea')", "the close form opened")
+        chrome.wait_for(f"!!{ANSWER_TILE}", "the passed row's options drew once signed in")
+        chrome.run(f"{ANSWER_TILE}.click(); true")
+        chrome.wait_for("!!document.querySelector('#in-card textarea')", "the answer form opened")
         chrome.run("const t = document.querySelector('#in-card textarea'); t.focus(); t.value = 'Not needed.';"
                    "t.dispatchEvent(new Event('input')); window.__row = " + PASSED_ROW + "; true")
         before = chrome.run(PASSED_CARD)
@@ -1756,7 +1756,7 @@ def test_a_passed_row_keeps_its_card_and_draft_on_the_driver_tab_across_a_poll(t
     assert scroll == {"page": 0, "wider": []}
     for page in (before, after):
         assert page["home"] and page["card"], page
-        assert page["tiles"] == ["retry", "close"]
+        assert page["tiles"] == ["answer", "close"]
         assert page["focused"] and page["words"] == "Not needed."
     if width == 390:
         assert after["card"][3] <= after["passed"][1], (after["card"], after["passed"])
