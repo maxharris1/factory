@@ -920,6 +920,27 @@ def test_a_row_with_no_pr_names_that_and_does_not_post(tmp_path: Path, seeded: d
     assert out["posts"] == []
 
 
+@needs_node
+def test_a_head_bound_tile_follows_the_linked_pr_within_one_wait(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    unlinked = _bumped(snapshot)
+    unlinked["tickets"][0]["pr"] = None
+    relinked = _bumped(unlinked)
+    relinked["tickets"][0]["pr"] = "8"
+    sentence = "This ticket has no PR, so there is no head to act on."
+    out = _card(tmp_path, snapshot, SESSION | HEAD_OK, [
+        ["press", ["data-act", "ok"]], ["settle", None], ["poll", unlinked], ["settle", None], ["tiles", None],
+        ["snap", ["in-card"]], ["poll", relinked], ["settle", None], ["tiles", None], ["snap", ["in-card"]]])
+    unlinked_tiles, relinked_tiles = [step["tiles"] for step in out["steps"] if "tiles" in step]
+    unlinked_card, relinked_card = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert unlinked_tiles == [{"act": "ok", "disabled": True}, {"act": "close", "disabled": False}]
+    assert "<textarea" not in unlinked_card and sentence in unlinked_card
+    assert relinked_tiles == [{"act": "ok", "disabled": False}, {"act": "close", "disabled": False}]
+    assert sentence not in relinked_card
+    assert [post["body"] for post in out["posts"] if post["url"] == HEAD_URL] == [
+        {"repo": "acme/app", "pr": 7}, {"repo": "acme/app", "pr": 8}]
+
+
 HEAD_BOUND = ("ok", "request-changes", "rerun-qa")
 HEAD_CASES = {
     "reading": {HEAD_URL: {**HEAD_OK[HEAD_URL], "hold": True}},
