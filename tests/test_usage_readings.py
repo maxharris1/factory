@@ -30,7 +30,7 @@ from types import MappingProxyType
 import pytest
 
 from conftest import unguarded_env
-from lib import codex_app_server, codex_rollout, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
+from lib import codex_app_server, codex_rollout, cursor_usage, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
 from lib.device_pool import DevicePool
@@ -285,6 +285,55 @@ def test_parse_codex_live_reads_the_fixture_at_the_time_asked() -> None:
             Reading("seven_day", None, None, LIVE_NOW, 0, LIVE_NOW)]
     for nothing in ({"rateLimits": None, "why": "timed out"}, {}, None, []):
         assert usage_readings.parse_codex_live(nothing, LIVE_NOW) == []
+
+
+CURSOR_RESET = int(LIVE_NOW) + 3 * 24 * 3600
+CURSOR_WEEKLY = {"used": 0.42, "resetsAt": CURSOR_RESET}
+CURSOR_READ = [Reading("seven_day", 0.42, CURSOR_RESET, LIVE_NOW, 0, LIVE_NOW)]
+
+
+def _cursor_line(reply: object) -> bytes:
+    return json.dumps(reply).encode() + b"\n"
+
+
+def _cursor_cases() -> list[tuple[bytes, tuple]]:
+    read, unexpected, no_number = (CURSOR_READ, "live", None), ([], None, "unexpected reply"), ([], None, "no number")
+    reply = {"weekly": CURSOR_WEEKLY, "via": "cli"}
+    return [
+        (_cursor_line(reply), read),
+        (_cursor_line({**reply, "via": "unofficial"}), (CURSOR_READ, "cursor dashboard (unofficial)", None)),
+        (_cursor_line({**reply, "weekly": {"used": 0.42, "resetsAt": CURSOR_RESET + 0.5}}), read),
+        (b"profile says hi\n" + _cursor_line(reply) + b"\n", read),
+        *[(_cursor_line({"weekly": None, "why": why}), ([], None, why)) for why in cursor_usage.WHY],
+        *[(_cursor_line({"weekly": None, "why": why}), no_number)
+          for why in ("Bearer sk_SYNTHETIC free text", 42, "No Login", ["failed"])],
+        *[(_cursor_line({**reply, "weekly": weekly}), no_number) for weekly in (
+            {"used": 1.5, "resetsAt": CURSOR_RESET}, {"used": True, "resetsAt": CURSOR_RESET},
+            {"used": "0.4", "resetsAt": CURSOR_RESET}, {"used": 0.42}, {"resetsAt": CURSOR_RESET},
+            {"used": 0.42, "resetsAt": CURSOR_RESET + usage_readings.RESET_HORIZON_SECONDS})],
+        *[(_cursor_line(other), unexpected) for other in (
+            {**reply, "extra": 1}, {**reply, "weekly": {**CURSOR_WEEKLY, "extra": 1}}, {**reply, "via": "dashboard"},
+            {**reply, "via": ["cli"]}, {**reply, "weekly": [0.42]}, {"weekly": None, "why": "failed", "via": "cli"},
+            {"weekly": CURSOR_WEEKLY}, [reply])],
+        (b"Bearer sk_SYNTHETIC not json\n", unexpected),
+        (b"", unexpected),
+    ]
+
+
+@pytest.mark.parametrize(("stdout", "expected"), _cursor_cases())
+def test_parse_cursor_usage_keeps_only_the_reader_line(stdout: bytes, expected: tuple) -> None:
+    result = usage_readings.parse_cursor_usage(stdout, LIVE_NOW)
+    assert result == usage_readings.CursorReply(*expected)
+    assert "SYNTHETIC" not in repr(result) and "No Login" not in repr(result)
+
+
+def test_a_cursor_unofficial_row_keeps_its_source_name() -> None:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        usage_readings.store(
+            connection, harness="cursor", bot="cursor-bot", device="pc", job_id="refresh",
+            readings=CURSOR_READ, source=usage_readings.CURSOR_UNOFFICIAL,
+        )
+        assert [row.source_name() for row in usage_readings.stored(connection)] == ["cursor dashboard (unofficial)"]
 
 
 TOKEN_COUNT_NULL = (b'{"timestamp":"2026-11-14T16:26:00.000Z","type":"event_msg","payload":'
