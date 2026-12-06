@@ -807,29 +807,36 @@ def qa_route(path: str) -> QaRoute | None:
     return QaRoute(run_id, tuple(rest), content_type, headers)
 
 
+OPEN_UNDER_RETRIES = 4
+
+
 def open_under(root_fd: int, parts: tuple[str, ...]) -> int | None:
-    fd = root_fd
-    try:
-        for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=fd)
+    for _ in range(OPEN_UNDER_RETRIES + 1):
+        fd = root_fd
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=fd)
+                if fd != root_fd:
+                    os.close(fd)
+                fd = child
+            # O_NONBLOCK so a FIFO planted under the name cannot hang the open.
+            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=fd)
+        except OSError:
+            return None
+        finally:
             if fd != root_fd:
                 os.close(fd)
-            fd = child
-        # O_NONBLOCK so a FIFO planted under the name cannot hang the open.
-        leaf = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=fd)
-    except OSError:
-        return None
-    finally:
-        if fd != root_fd:
-            os.close(fd)
-    try:
-        info = os.fstat(leaf)
-    except OSError:
+        try:
+            info = os.fstat(leaf)
+        except OSError:
+            os.close(leaf)
+            return None
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            return leaf
         os.close(leaf)
-        return None
-    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-        return leaf
-    os.close(leaf)
+        # Concurrent atomic replace drops the opened inode's link count to 0.
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 0):
+            return None
     return None
 
 
@@ -3579,25 +3586,32 @@ class RelayDir:
 
     def read_view(self, rid: str) -> dict | None:
         name = f"{rid}.relay"
-        try:
-            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=self.fd)
-        except PermissionError:
-            print(
-                f"factory-dashboard-http: permission denied reading sign-in relay {name} "
-                "(check group/setgid 2770 on DASHBOARD_SIGNIN_RELAY)",
-                file=sys.stderr,
-                flush=True,
-            )
-            return {"result": "failed", "error": "relay-unreadable"}
-        except OSError:
-            return None
-        try:
-            info = os.fstat(fd)
-        except OSError:
-            os.close(fd)
-            return None
-        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
-            os.close(fd)
+        fd: int | None = None
+        for _ in range(OPEN_UNDER_RETRIES + 1):
+            try:
+                candidate = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=self.fd)
+            except PermissionError:
+                print(
+                    f"factory-dashboard-http: permission denied reading sign-in relay {name} "
+                    "(check group/setgid 2770 on DASHBOARD_SIGNIN_RELAY)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return {"result": "failed", "error": "relay-unreadable"}
+            except OSError:
+                return None
+            try:
+                info = os.fstat(candidate)
+            except OSError:
+                os.close(candidate)
+                return None
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                fd = candidate
+                break
+            os.close(candidate)
+            if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 0):
+                return None
+        if fd is None:
             return None
         with os.fdopen(fd, "rb") as handle:
             data = handle.read(MAX_VIEW + 1)
