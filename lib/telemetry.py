@@ -126,7 +126,8 @@ scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
 20 MiB per generation with one backup; only its directory is stored in the
 table. lib/job_cleanup.py expires stream.jsonl and stream.jsonl.1 once the
-run has been finished 14 days (ORCH_REPLAY_RETENTION_DAYS). The dashboard
+run has been finished 14 days (ORCH_REPLAY_RETENTION_DAYS), except while
+its job or wake is still active. The dashboard
 (lib/dashboard_telemetry.py) shows only summaries and step labels.
 
 ORCH_REPLAY_ROOT is an opt-in publication root for the normalized stream
