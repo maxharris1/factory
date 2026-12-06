@@ -80,12 +80,12 @@ class SteerLoop:
         return "keep"
 
     def idle(self) -> tuple[str, ...] | Literal["paused", "cancel"]:
+        cancel = False
         for actions in self._steps():
             if (argv := self._run(actions)) is not None:
                 return argv
-            if any(isinstance(action, Cancel) for action in actions):
-                return "cancel"
-        return "paused"
+            cancel = cancel or any(isinstance(action, Cancel) for action in actions)
+        return "cancel" if cancel else "paused"
 
     def after(self, by_itself: bool) -> tuple[str, ...] | Literal["paused", "end"]:
         if by_itself:
@@ -94,7 +94,11 @@ class SteerLoop:
             actions, self._kept = self._kept, ()
         if (argv := self._run(actions)) is not None:
             return argv
-        return "paused" if self._state.phase is Phase.PAUSED else "end"
+        if self._state.phase is Phase.PAUSED:
+            return "paused"
+        for actions in self._steps():
+            self._run(actions)
+        return "end"
 
     def _steps(self) -> Iterator[tuple[Action, ...]]:
         try:

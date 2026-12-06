@@ -83,7 +83,7 @@ def test_transition_line_keeps_multi_line_unicode_text_on_one_line() -> None:
 
 
 FAKE_HARNESS = """#!{python}
-import json, os, signal, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
@@ -95,12 +95,20 @@ with (state / "argv.log").open("a") as log:
 n = len((state / "argv.log").read_text().splitlines())
 with (state / "pids").open("a") as pids:
     pids.write(f"{{os.getpid()}}\\n")
+helper = os.environ.get("FAKE_HELPER")
+if helper:
+    out = None if helper == "inherit" else subprocess.DEVNULL
+    sleeper = subprocess.Popen(["sleep", "90"], stdout=out)
+    with (state / "helpers").open("a") as helpers:
+        helpers.write(f"{{sleeper.pid}}\\n")
 init = ({{"type": "system", "subtype": "init", "session_id": "S-1"}} if name == "cursor-agent"
         else {{"event": "init", "init": {{}}, "conversation_id": "c3b6"}})
 printed = json.dumps(init).encode() + b"\\n" + {marker!r} + f"tail-{{n}}".encode()
 (state / f"out-{{n}}").write_bytes(printed)
 sys.stdout.buffer.write(printed)
 sys.stdout.buffer.flush()
+if os.environ.get("FAKE_EXIT"):
+    sys.exit(0)
 while True:
     time.sleep(60)
 """
@@ -163,13 +171,28 @@ class _Reader:
         return self.data
 
 
+def _ack(path: Path) -> dict | None:
+    return json.loads(path.read_bytes()).get("ack")
+
+
 def _steer(spool: Path, op: str, text: str | None = None) -> Path:
     path = enqueue_request(spool, new_request(JOB, op, "max", text=text))
-    _wait(lambda: "ack" in json.loads(path.read_bytes()), f"{op} ack")
+    _wait(lambda: _ack(path), f"{op} ack")
     body = json.loads(path.read_bytes())
     assert body["ack"]["status"] == "applied"
     assert body["id"] not in {request.id for request in poll_requests(spool, JOB)}
     return path
+
+
+def _steer_run(bin_dir: Path, state: Path, spool: Path, harness: str, argv: list[str], **env: str):
+    return subprocess.Popen(
+        [sys.executable, str(REPO / "bin" / "orch"), "steer-run", "--spool", str(spool), "--job-id", JOB,
+         "--harness", harness, "--", *argv],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_STATE": str(state), **env},
+    )
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -177,13 +200,7 @@ def test_steer_run_relaunches_pauses_resumes_and_stops_the_harness(tmp_path: Pat
     argv, resumed, session_id = HARNESSES[harness]
     bin_dir, state = _install_fakes(tmp_path)
     spool = tmp_path / "spool"
-    proc = subprocess.Popen(
-        [sys.executable, str(REPO / "bin" / "orch"), "steer-run", "--spool", str(spool), "--job-id", JOB,
-         "--harness", harness, "--", *argv],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_STATE": str(state)},
-    )
+    proc = _steer_run(bin_dir, state, spool, harness, argv)
     reader = _Reader(proc.stdout)
     try:
         def launched(n: int) -> None:
@@ -254,3 +271,104 @@ def test_steer_run_kills_a_child_that_ignores_sigterm_after_the_grace(
     assert (state / "term").read_text() == "SIGTERM"
     assert _gone(pid)
     assert b'"op":"stop"' in capfdbinary.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("ending", "helper"), [("stop", "inherit"), ("pause", "devnull"), ("exit", "inherit")]
+)
+def test_steer_run_leaves_none_of_the_harness_running(tmp_path: Path, ending: str, helper: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    env = {"FAKE_HELPER": helper} | ({"FAKE_EXIT": "1"} if ending == "exit" else {})
+    proc = _steer_run(bin_dir, state, spool, "cursor", HARNESSES["cursor"][0], **env)
+    reader = _Reader(proc.stdout)
+    try:
+        _wait(lambda: _lines(state / "helpers"), "the helper's pid")
+        [helper_pid] = [int(pid) for pid in _lines(state / "helpers")]
+        if ending == "exit":
+            assert proc.wait(10) == 0
+        else:
+            _steer(spool, ending)
+            assert _gone(helper_pid), f"the helper still runs once the {ending} is acked"
+            if ending == "pause":
+                _steer(spool, "stop")
+            assert proc.wait(10) == 143
+        _wait(lambda: _gone(helper_pid), "the helper to be reaped", timeout=2)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "helpers"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+    assert MARKER in reader.join()
+
+
+DEEP = b'{"nested":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}\n"
+UNPARSED = DEEP + b'{"type":"system","subtype":"init","session_id":"S-1"}\n' + b"then\xff\n"
+
+
+def test_steer_run_copies_lines_its_session_parser_cannot_read(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "cursor-agent").write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({UNPARSED!r})\n"
+    )
+    proc = _steer_run(bin_dir, state, tmp_path / "spool", "cursor", HARNESSES["cursor"][0])
+    stdout, stderr = proc.communicate(timeout=10)
+    assert (proc.returncode, stdout[: len(UNPARSED)]) == (0, UNPARSED)
+    assert json.loads(stdout[len(UNPARSED) :])["type"] == "orch_steer"
+    assert b"Traceback" not in stderr
+
+
+def _outcomes(spool: Path, paths: list[Path]) -> list[tuple[str, str] | None]:
+    acks = [_ack(path) for path in paths]
+    assert poll_requests(spool, JOB) == []
+    return [ack and (ack["status"], ack["detail"]) for ack in acks]
+
+
+@pytest.mark.parametrize("phase", ["running", "paused"])
+def test_steer_run_rejects_requests_queued_behind_a_stop(tmp_path: Path, phase: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "cursor", HARNESSES["cursor"][0])
+    reader = _Reader(proc.stdout)
+    try:
+        _wait(lambda: MARKER in reader.data, "launch output")
+        if phase == "paused":
+            _steer(spool, "pause")
+        queued = [enqueue_request(spool, new_request(JOB, "stop", "max")),
+                  enqueue_request(spool, new_request(JOB, "nudge", "max", text="late"))]
+        assert proc.wait(10) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert _outcomes(spool, queued) == [("applied", ""), ("rejected", "stopping")]
+    steer = [json.loads(line) for line in reader.join().split(b"\n") if line.startswith(b'{"type":"orch_steer"')]
+    assert [(line["op"], line["status"]) for line in steer][-2:] == [("stop", "applied"), ("nudge", "rejected")]
+
+
+def test_steer_run_rejects_queued_requests_when_the_harness_cannot_start(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    queued = [enqueue_request(spool, new_request(JOB, "nudge", "max", text="early"))]
+    proc = _steer_run(bin_dir, state, spool, "cursor", ["no-such-harness"])
+    proc.communicate(timeout=10)
+    assert proc.returncode == 127
+    assert _outcomes(spool, queued) == [("rejected", "stopping")]
+
+
+def test_steer_run_ends_the_harness_when_its_output_breaks(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    proc = _steer_run(bin_dir, state, tmp_path / "spool", "cursor", HARNESSES["cursor"][0])
+    proc.stdout.close()
+    try:
+        _wait(lambda: _lines(state / "pids"), "the child's pid")
+        assert proc.wait(10) != 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    _wait(lambda: _gone(int(_lines(state / "pids")[0])), "the child to be reaped", timeout=2)
+    assert b"steer-run: copying cursor-agent output failed" in proc.stderr.read()

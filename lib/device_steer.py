@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -29,6 +31,8 @@ from lib.steer_loop import SteerLoop
 from lib.telemetry import STEER_EVENT, harness_session_id
 
 POLL_SECONDS = 0.5
+REAP_SECONDS = 0.05
+OUTPUT_GRACE_SECONDS = 5.0
 STOPPED_EXIT = 143
 
 _FIELDS = ("request_id", "op", "actor", "status", "detail", "text", "budget", "paused")
@@ -97,38 +101,61 @@ def _log(message: str) -> None:
 def _session_id(harness: str, line: bytes) -> str | None:
     try:
         event = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return harness_session_id(harness, event) if isinstance(event, dict) else None
 
 
-def _copy(pipe: BinaryIO, out: _Output, session: _Session, harness: str) -> None:
-    for chunk in iter(pipe.readline, b""):
-        out.child(chunk)
-        if session.harness_session_id is None:
-            session.harness_session_id = _session_id(harness, chunk)
+class _Copier(threading.Thread):
+    def __init__(self, pipe: BinaryIO, out: _Output, session: _Session, harness: str) -> None:
+        super().__init__(daemon=True)
+        self._pipe = pipe
+        self._out = out
+        self._session = session
+        self._harness = harness
+        self.error: Exception | None = None
+
+    def run(self) -> None:
+        try:
+            for chunk in iter(self._pipe.readline, b""):
+                self._out.child(chunk)
+                if self._session.harness_session_id is None:
+                    self._session.harness_session_id = _session_id(self._harness, chunk)
+        except Exception as error:
+            self.error = error
 
 
-def _terminate(child: subprocess.Popen[bytes]) -> None:
-    child.terminate()
+def _signal_group(child: subprocess.Popen[bytes], signum: int) -> bool:
+    child.poll()
     try:
-        child.wait(KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.wait()
+        os.killpg(child.pid, signum)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
 
 
-def _supervise(child: subprocess.Popen[bytes], loop: SteerLoop) -> Literal["exited", "stop", "cancel"]:
-    while True:
+def _end_group(child: subprocess.Popen[bytes]) -> None:
+    for signum, grace in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, float("inf"))):
+        deadline = time.monotonic() + grace
+        if not _signal_group(child, signum):
+            break
+        while _signal_group(child, 0) and time.monotonic() < deadline:
+            time.sleep(REAP_SECONDS)
+    child.wait()
+
+
+def _supervise(
+    child: subprocess.Popen[bytes], copier: _Copier, loop: SteerLoop
+) -> Literal["exited", "stop", "cancel", "broken"]:
+    verdict: Literal["exited", "stop", "cancel", "broken", "keep"] = "keep"
+    while verdict == "keep":
         try:
             child.wait(POLL_SECONDS)
-            return "exited"
+            verdict = "exited"
         except subprocess.TimeoutExpired:
-            pass
-        verdict = loop.tick()
-        if verdict != "keep":
-            _terminate(child)
-            return verdict
+            verdict = "broken" if copier.error is not None else loop.tick()
+    _end_group(child)
+    return verdict
 
 
 def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
@@ -162,17 +189,25 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
         if launch == "end":
             return STOPPED_EXIT if stopped else status
         try:
-            child = subprocess.Popen(launch, stdin=stdin, stdout=subprocess.PIPE)
+            child = subprocess.Popen(launch, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True)
         except OSError as error:
             _log(f"cannot start {launch[0]}: {error}")
-            return 127
+            status = 127
+            launch = loop.after(True)
+            continue
         stdin = subprocess.DEVNULL
         assert child.stdout is not None
-        copier = threading.Thread(target=_copy, args=(child.stdout, out, session, harness), daemon=True)
+        copier = _Copier(child.stdout, out, session, harness)
         copier.start()
-        verdict = _supervise(child, loop)
-        copier.join()
-        child.stdout.close()
+        verdict = _supervise(child, copier, loop)
+        copier.join(OUTPUT_GRACE_SECONDS)
+        if copier.is_alive():
+            _log(f"{launch[0]} output is still open after its process group ended")
+        else:
+            child.stdout.close()
+        if copier.error is not None:
+            _log(f"copying {launch[0]} output failed: {copier.error}")
+            return 1
         status = 128 - child.returncode if child.returncode < 0 else child.returncode
         stopped = stopped or verdict == "cancel"
         launch = loop.after(verdict == "exited")
