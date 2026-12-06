@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import FrameType
 from typing import BinaryIO, Literal, TextIO
 
 from lib.harnesses.resume_steer import (
@@ -37,6 +38,7 @@ REAP_SECONDS = 0.05
 OUTPUT_GRACE_SECONDS = 5.0
 OUTPUT_BACKLOG_BYTES = 1 << 20
 STOPPED_EXIT = 143
+FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 _FIELDS = ("request_id", "op", "actor", "status", "detail", "text", "budget", "paused")
 
@@ -192,6 +194,27 @@ class _Copier(threading.Thread):
             self.error = error
 
 
+class _Signals:
+    def __init__(self) -> None:
+        self.received: int | None = None
+        self._previous: dict[int, Callable[[int, FrameType | None], object] | int | None] = {}
+
+    def _handle(self, signum: int, _frame: object) -> None:
+        if self.received is None:
+            self.received = signum
+
+    def __enter__(self) -> _Signals:
+        if threading.current_thread() is threading.main_thread():
+            for signum in FORWARDED_SIGNALS:
+                self._previous[signum] = signal.signal(signum, self._handle)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for signum, handler in self._previous.items():
+            if handler is not None:
+                signal.signal(signum, handler)
+
+
 def _signal_group(child: subprocess.Popen[bytes], signum: int) -> bool:
     child.poll()
     try:
@@ -201,8 +224,8 @@ def _signal_group(child: subprocess.Popen[bytes], signum: int) -> bool:
     return True
 
 
-def _end_group(child: subprocess.Popen[bytes]) -> None:
-    for signum, grace in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, float("inf"))):
+def _end_group(child: subprocess.Popen[bytes], first: int = signal.SIGTERM) -> None:
+    for signum, grace in ((first, KILL_GRACE_SECONDS), (signal.SIGKILL, float("inf"))):
         deadline = time.monotonic() + grace
         if not _signal_group(child, signum):
             break
@@ -212,14 +235,18 @@ def _end_group(child: subprocess.Popen[bytes]) -> None:
 
 
 def _supervise(
-    child: subprocess.Popen[bytes], copier: _Copier, out: _Output, loop: SteerLoop
-) -> Literal["exited", "stop", "cancel", "broken"]:
-    verdict: Literal["exited", "stop", "cancel", "broken", "keep"] = "keep"
+    child: subprocess.Popen[bytes], copier: _Copier, out: _Output, loop: SteerLoop, signals: _Signals
+) -> Literal["exited", "stop", "cancel", "broken", "signal"]:
+    verdict: Literal["exited", "stop", "cancel", "broken", "signal", "keep"] = "keep"
     while verdict == "keep":
+        if signals.received is not None:
+            return "signal"
         try:
             child.wait(POLL_SECONDS)
             verdict = "exited"
         except subprocess.TimeoutExpired:
+            if signals.received is not None:
+                return "signal"
             verdict = loop.tick()
             if verdict == "keep" and (copier.error is not None or out.lost):
                 verdict = "broken"
@@ -233,63 +260,74 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
     except (SteerError, OSError) as error:
         _log(f"steer spool {spool}: {error}")
         return 2
-    out = _Output(sys.stdout.fileno())
-    session = _Session()
-    loop = SteerLoop(
-        spool,
-        job_id,
-        resume_command(harness, argv),
-        session,
-        _NullBudget(),
-        _log,
-        on_step=lambda *transition: out.steer(transition_line(*transition)),
-    )
-    stdin = None
-    status = 0
-    stopped = False
-    copy_error: Exception | None = None
-    launch: tuple[str, ...] | Literal["paused", "end", "cancel"] = tuple(argv)
-    while True:
-        while launch == "paused":
-            time.sleep(POLL_SECONDS)
-            launch = loop.idle()
-        if launch == "cancel" or (launch == "end" and stopped):
-            out.flush(OUTPUT_GRACE_SECONDS)
-            return STOPPED_EXIT
-        if launch == "end":
-            out.flush(None)
-            if copy_error is not None or out.lost:
-                _log(f"copying {argv[0]} output failed: {copy_error or out.error}")
+    with _Signals() as signals:
+        out = _Output(sys.stdout.fileno())
+        session = _Session()
+        loop = SteerLoop(
+            spool,
+            job_id,
+            resume_command(harness, argv),
+            session,
+            _NullBudget(),
+            _log,
+            on_step=lambda *transition: out.steer(transition_line(*transition)),
+        )
+        stdin = None
+        status = 0
+        stopped = False
+        copy_error: Exception | None = None
+        launch: tuple[str, ...] | Literal["paused", "end", "cancel"] = tuple(argv)
+        while True:
+            while launch == "paused" and signals.received is None:
+                time.sleep(POLL_SECONDS)
+                if signals.received is not None:
+                    break
+                launch = loop.idle()
+            if signals.received is not None:
+                loop.finish()
+                out.flush(OUTPUT_GRACE_SECONDS)
+                return 128 + signals.received
+            if launch == "cancel" or (launch == "end" and stopped):
+                out.flush(OUTPUT_GRACE_SECONDS)
+                return STOPPED_EXIT
+            if launch == "end":
+                out.flush(None)
+                if copy_error is not None or out.lost:
+                    _log(f"copying {argv[0]} output failed: {copy_error or out.error}")
+                    return 1
+                return status
+            try:
+                child = subprocess.Popen(launch, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True)
+            except OSError as error:
+                _log(f"cannot start {launch[0]}: {error}")
+                status = 127
+                launch = loop.after(True)
+                continue
+            stdin = subprocess.DEVNULL
+            assert child.stdout is not None
+            copier = _Copier(child.stdout, out, session, harness)
+            copier.start()
+            verdict = _supervise(child, copier, out, loop, signals)
+            stopped = stopped or verdict == "cancel"
+            out.release(copier)
+            first = signals.received if verdict == "signal" else signal.SIGTERM
+            assert first is not None
+            _end_group(child, first)
+            copier.join(OUTPUT_GRACE_SECONDS)
+            if copier.is_alive():
+                out.release(copier, abandon=True)
+                _log(f"{launch[0]} output is still open after its process group ended")
+            else:
+                child.stdout.close()
+            copy_error = copier.error or copy_error
+            if verdict == "broken":
+                _log(f"copying {launch[0]} output failed: {copier.error or out.error}")
+                loop.finish()
                 return 1
-            return status
-        try:
-            child = subprocess.Popen(launch, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True)
-        except OSError as error:
-            _log(f"cannot start {launch[0]}: {error}")
-            status = 127
-            launch = loop.after(True)
-            continue
-        stdin = subprocess.DEVNULL
-        assert child.stdout is not None
-        copier = _Copier(child.stdout, out, session, harness)
-        copier.start()
-        verdict = _supervise(child, copier, out, loop)
-        stopped = stopped or verdict == "cancel"
-        out.release(copier)
-        _end_group(child)
-        copier.join(OUTPUT_GRACE_SECONDS)
-        if copier.is_alive():
-            out.release(copier, abandon=True)
-            _log(f"{launch[0]} output is still open after its process group ended")
-        else:
-            child.stdout.close()
-        copy_error = copier.error or copy_error
-        if verdict == "broken":
-            _log(f"copying {launch[0]} output failed: {copier.error or out.error}")
-            loop.finish()
-            return 1
-        status = 128 - child.returncode if child.returncode < 0 else child.returncode
-        launch = loop.after(verdict == "exited")
+            if verdict == "signal":
+                continue
+            status = 128 - child.returncode if child.returncode < 0 else child.returncode
+            launch = loop.after(verdict == "exited")
 
 
 def main(argv: list[str]) -> int:
