@@ -17,7 +17,6 @@ from lib.dashboard_pages.common import (
     anchor, _bot, _chip, duration, _e, model_effort, qa_comment_href, qa_href, qa_tone, _span, _state_chip,
     _thread_key, ticket_address, _tile_label,
 )
-from lib.dashboard_pages import journey_canvas
 from lib.dashboard_pages.journey_canvas import TINT
 from lib.dashboard_pages.story import (  # noqa: F401
     _ENDED, END_PHASES, END_TINT, EXPOSURE_FIELDS, HB_TONE, HEARTBEAT_TONE, HOW, JOURNEY_SUB, JOURNEY_TAP, LIVE_KINDS,
@@ -984,11 +983,6 @@ def _ticketview(snapshot: dict) -> str:
 
 
 _SCRIPT = read_asset("js/ticket_detail.js")
-_DETAIL = {"VERBS": VERBS, "HB": HEARTBEAT_TONE, "CHARTSUB": CHART_SUB, "TRACKERS": TRACKER_NAMES,
-           "KINDS": TICKET_KINDS, "LIVEKINDS": LIVE_KINDS,
-           "RECORDFLAGS": RECORD_FLAGS, "ROWFROMTICKET": ROW_FROM_TICKET, "PANELS": PANELS,
-           "CHARTKEYS": CHART_KEYS, "ENDTINT": END_TINT, "HOW": HOW, "ENDPHASES": END_PHASES, "READONLY": READ_ONLY,
-           "PHONE": PHONE, "JOURNEYSUB": JOURNEY_SUB, "JOURNEYTAP": JOURNEY_TAP,
-           "EXPOSURE": EXPOSURE_FIELDS, "EXPOSURESUB": EXPOSURE_SUB}
+_DETAIL = {"CHARTSUB": CHART_SUB, "CHARTKEYS": CHART_KEYS, "READONLY": READ_ONLY, "EXPOSURESUB": EXPOSURE_SUB}
 _SCRIPT = re.sub(r"__([A-Z]+)__", lambda m: json.dumps(_DETAIL[m.group(1)]), _SCRIPT)
-SCRIPT = journey_canvas.SCRIPT + FLOWMAP_SCRIPT + _SCRIPT
+SCRIPT = FLOWMAP_SCRIPT + _SCRIPT

@@ -72,9 +72,9 @@ CSS = "".join((
 SCRIPT = "".join((
     common.SCRIPT_HEAD, shell.SCRIPT, lanes.SCRIPT, ci.SCRIPT, activity.SCRIPT, tickets.SCRIPT_TICKETS, counts.SCRIPT,
     system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT, usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT,
-    routing_editor.SCRIPT, common.SCRIPT_GITHUB, cockpit.SCRIPT, ticket_detail.SCRIPT, settings.SCRIPT,
-    common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, inbox.SCRIPT, mc_shell.SCRIPT, machine.SCRIPT, story.SCRIPT,
-    session_drawer.SCRIPT, floor.SCRIPT,
+    routing_editor.SCRIPT, common.SCRIPT_GITHUB, cockpit.SCRIPT, story.SCRIPT_CORE, ticket_detail.SCRIPT,
+    settings.SCRIPT, common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, inbox.SCRIPT, mc_shell.SCRIPT, machine.SCRIPT,
+    story.SCRIPT, session_drawer.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
 ))
 

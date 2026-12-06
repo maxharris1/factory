@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED
 from lib.dashboard_pages.common import _e
@@ -145,6 +146,13 @@ STORY_HOLD = {
         "fallback": "The hold could not be changed." + _UNCHANGED,
     },
 }
+
+_CORE_DETAIL = {"VERBS": VERBS, "HB": HEARTBEAT_TONE, "TRACKERS": TRACKER_NAMES, "KINDS": TICKET_KINDS,
+                "LIVEKINDS": LIVE_KINDS, "RECORDFLAGS": RECORD_FLAGS, "ROWFROMTICKET": ROW_FROM_TICKET,
+                "PANELS": PANELS, "ENDTINT": END_TINT, "HOW": HOW, "ENDPHASES": END_PHASES, "PHONE": PHONE,
+                "JOURNEYSUB": JOURNEY_SUB, "JOURNEYTAP": JOURNEY_TAP, "EXPOSURE": EXPOSURE_FIELDS}
+_CORE_SCRIPT = re.sub(r"__([A-Z]+)__", lambda m: json.dumps(_CORE_DETAIL[m.group(1)]), read_asset("js/story_core.js"))
+SCRIPT_CORE = JOURNEY_SCRIPT + _CORE_SCRIPT
 
 CSS = read_asset("css/story.css")
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({

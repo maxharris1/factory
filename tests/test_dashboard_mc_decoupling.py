@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
+JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas"})
 DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor")
@@ -128,3 +130,40 @@ def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch
 
     monkeypatch.setattr(accounts, "_tone", lambda _room: "bad")
     assert accounts._view(entry, now)["tone"] == "bad"
+
+
+_JS_TOKEN = re.compile(
+    r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`|\bfunction\s+\w+|\w+|\S", re.S
+)
+
+
+def _js_top_level_names(path: Path) -> set[str]:
+    names: set[str] = set()
+    depth, in_var, expect = 0, False, False
+    for tok in _JS_TOKEN.findall(path.read_text(encoding="utf-8")):
+        if tok in ("{", "(", "["):
+            depth += 1
+        elif tok in ("}", ")", "]"):
+            depth -= 1
+        elif depth == 0 and tok.startswith("function") and tok[8:9].isspace():
+            names.add(tok.split()[1])
+        elif depth == 0 and tok == "var":
+            in_var = expect = True
+        elif depth == 0 and in_var and tok in (",", ";"):
+            in_var = expect = tok == ","
+        elif expect and re.fullmatch(r"[A-Za-z_$][\w$]*", tok):
+            names.add(tok)
+            expect = False
+    return names
+
+
+def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
+    from lib.dashboard_pages import story
+
+    core = _js_top_level_names(JS_DIR / "story_core.js")
+    detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
+    assert not core & detail, sorted(core & detail)
+    assert {"DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize"} <= core
+    assert {"chartScroll", "whoTint"} <= detail
+    assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
+    assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
