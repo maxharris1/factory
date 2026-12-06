@@ -31,20 +31,30 @@ The `wait_briefs` table in orch.db stores one brief per (repo, ticket_id,
 wait_key) with its `Status`. `read_ready_briefs` only SELECTs: it matches
 ready rows on the raw wait_key, re-runs `parse_brief` on each stored brief,
 and drops any row that fails it.
+
+`drain` does nothing unless `enabled`. It takes a non-blocking `flock` on a
+lock file beside orch.db and returns `busy` if another drain holds it. Under
+the lock, in one transaction, it fails each pending row already claimed by an
+earlier drain as `interrupted` and deletes terminal rows not updated in the
+last 30 days. It never creates orch.db.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
+import fcntl
 import functools
 import json
 import math
 import re
 import sqlite3
+import time
 import unicodedata
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast, get_args
 from urllib.error import URLError
@@ -78,6 +88,9 @@ Tracker = Literal["github", "linear"]
 
 STATUSES: frozenset[Status] = frozenset(get_args(Status))
 WAIT_BRIEFS_TABLE = "wait_briefs"
+TERMINAL: frozenset[Status] = STATUSES - {"pending"}
+RETENTION_SECONDS = 30 * 86400
+DRAIN_LOCK_SUFFIX = ".wait-brief.lock"
 KINDS: frozenset[Kind] = frozenset(get_args(Kind))
 CONFIDENCES: frozenset[Confidence] = frozenset(get_args(Confidence))
 TRACKERS: frozenset[Tracker] = frozenset(get_args(Tracker))
@@ -586,6 +599,65 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(
         f"CREATE INDEX IF NOT EXISTS wait_briefs_status ON {WAIT_BRIEFS_TABLE} (status, updated_at)"
     )
+
+
+@dataclass(frozen=True)
+class DrainSummary:
+    interrupted: int = 0
+    deleted: int = 0
+    busy: bool = False
+
+
+@contextlib.contextmanager
+def _drain_lock(db_path: Path) -> Iterator[bool]:
+    with open(Path(f"{db_path.resolve()}{DRAIN_LOCK_SUFFIX}"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def drain(
+    db_path: Path,
+    config: WaitBriefConfig | None,
+    environ: Mapping[str, str],
+    *,
+    transport: Transport | None = None,
+    clock: Callable[[], float] = time.time,
+) -> DrainSummary:
+    if not enabled(config, environ):
+        return DrainSummary()
+    with _drain_lock(db_path) as taken:
+        if not taken:
+            return DrainSummary(busy=True)
+        connection = sqlite3.connect(f"file:{db_path}?mode=rw", uri=True, isolation_level=None, timeout=30)
+        with contextlib.closing(connection):
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (WAIT_BRIEFS_TABLE,)
+            ).fetchone()
+            if exists is None:
+                return DrainSummary()
+            now = clock()
+            terminal = sorted(TERMINAL)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                interrupted = connection.execute(
+                    f"UPDATE {WAIT_BRIEFS_TABLE} SET status = 'failed', detail = 'interrupted', updated_at = ? "
+                    "WHERE status = 'pending' AND attempts >= 1",
+                    (now,),
+                ).rowcount
+                deleted = connection.execute(
+                    f"DELETE FROM {WAIT_BRIEFS_TABLE} WHERE status IN ({', '.join('?' * len(terminal))}) "
+                    "AND updated_at < ?",
+                    (*terminal, now - RETENTION_SECONDS),
+                ).rowcount
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+    return DrainSummary(interrupted=interrupted, deleted=deleted)
 
 
 def stored_brief(brief_json: object, why: Why, updated_at: object) -> dict[str, object] | None:
