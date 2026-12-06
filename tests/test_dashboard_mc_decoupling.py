@@ -13,7 +13,7 @@ PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
 
 LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas"})
-DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor")
+DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
@@ -22,6 +22,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
     "lib.dashboard_pages.shell", "lib.dashboard_pages.usage_chip",
+    "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
@@ -39,6 +40,7 @@ EFFICIENCY_REEXPORTS = (
 )
 SETTINGS_REEXPORTS = ("SIGNIN_HARNESSES", "SIGNIN_REMIND")
 SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
+LANES_REEXPORTS = ("TILE_STATE", "GLYPH_ORDER", "verb_at", "_letters", "_tone")
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -89,6 +91,7 @@ def test_fresh_import(module: str) -> None:
     pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
     pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
+    pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
