@@ -274,7 +274,7 @@ class ReadyMixin:
         if state == "awaiting-ok" and ticket.current_head is not None:
             held = self._red_ci_approval_covering(ticket, reported_head)
             if held is not None:
-                handled, shipped = self._ship_covered(ticket, *held, ticket.current_head)
+                handled, shipped = self._ship_covered(ticket, *held, reported_head)
                 return handled, f"approval-covers:{shipped}"
         head = _matching_head(reported_head, ticket.current_head)
         if head is None:
@@ -403,6 +403,7 @@ class ReadyMixin:
                 source=None if rebase is None else "rebase",
                 retarget=retarget,
                 delta=delta,
+                accepted_ready=True,
             )
             if not queued:
                 return True, "capped-ready"
@@ -411,7 +412,7 @@ class ReadyMixin:
             self._set_workflow_state(ticket, "review")
             return True, "answered-review" if answered else "queued-review"
         assert result is not None
-        if self._mark_stuck_on_third_red(ticket, comment, head, count):
+        if self._mark_stuck_on_third_red(ticket, comment, head, count, accepted_ready=True):
             return True, "stuck-ci-red-3"
         carried = ticket.factory.start_before_ci and self._ci_failure_carried(ticket, head)
         if carried is _HANDOFF_UNREAD:
@@ -436,6 +437,7 @@ class ReadyMixin:
             generation,
             dedupe_key=dedupe_key,
             workflow_state=fix_state,
+            accepted_ready=True,
         )
         if rereview:
             self._leave_merge_queue(ticket, "update-ci-red")
@@ -528,6 +530,8 @@ class ReadyMixin:
         ticket = self._polled.get(key, ticket)
         current = _matching_head(reported_head, ticket.current_head)
         with self._connect() as connection:
+            if outcome in ("ci-red-in-flight", "held-ci-fix-ready"):
+                self._capture_upkeep(connection, ticket, current, merged=False)
             if outcome not in CI_WAIT_REASONS:
                 connection.execute(
                     "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
@@ -1502,7 +1506,8 @@ class ReadyMixin:
         return any(_matching_head(str(row["head"] or ""), head) is not None for row in rows)
 
     def _mark_stuck_on_third_red(
-        self, ticket: TrackedTicket, comment: Comment, head: str, count: int
+        self, ticket: TrackedTicket, comment: Comment, head: str, count: int,
+        *, accepted_ready: bool = False,
     ) -> bool:
         if count < 3:
             return False
@@ -1512,6 +1517,7 @@ class ReadyMixin:
             source_comment_id=comment.id,
             timeout_seconds=ticket.job_timeout_minutes * 60,
             reason="ci-red-3",
+            accepted_ready=ticket if accepted_ready else None,
             detail=self._project_wake_detail(
                 ticket,
                 f"CI failed three times in a row; latest head {head}",
@@ -1530,6 +1536,7 @@ class ReadyMixin:
         *,
         dedupe_key: str,
         workflow_state: str = "fixing",
+        accepted_ready: bool = False,
     ) -> None:
         self._enqueue_or_flag(
             ticket,
@@ -1554,6 +1561,7 @@ class ReadyMixin:
             ),
             dedupe_key=dedupe_key,
             ci=self._ci_fix_evidence(ticket.repo, result, dedupe_key),
+            accepted_ready=accepted_ready,
         )
 
     def _ci_fix_evidence(
@@ -1712,6 +1720,7 @@ class ReadyMixin:
                 at=self.queue.now(),
                 also=rebase.approval(),
             )
+            self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
             if (
                 rebase.from_state == "handed-off"
                 and rebase.handoff_approve_comment_id is not None
@@ -1971,6 +1980,7 @@ class ReadyMixin:
         source: str | None = None,
         retarget: RebaseStep | None = None,
         delta: RetargetDelta | None = None,
+        accepted_ready: bool = False,
     ) -> tuple[bool, Comment | None]:
         """Queue the next review round for comment, with the later trusted
         verdict that already answered it (_enqueue_step); (False, None), with
@@ -2016,6 +2026,7 @@ class ReadyMixin:
                 ),
             ),
             dedupe_key=self._review_dedupe_key(ticket, head, review_round),
+            accepted_ready=accepted_ready,
         )
         self.qa.enqueue(ticket, comment, head=head, review_round=review_round)
         return True, answered
@@ -2191,6 +2202,8 @@ class ReadyMixin:
         ticket: TrackedTicket,
         comment: Comment,
         current_head: str,
+        *,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         try:
             queued, _answered = self._queue_review(
@@ -2199,6 +2212,7 @@ class ReadyMixin:
                 head=current_head,
                 generation=self._generation(ticket.repo, ticket.ticket_id),
                 detail=f"Approval does not cover current head {current_head}",
+                accepted_ready=accepted_ready,
             )
         except RouteError as error:
             self._reject_route(ticket, error)

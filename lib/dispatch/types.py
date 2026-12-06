@@ -533,6 +533,9 @@ class TrackedTicket:
     stacked_on: StackedOn | None = None
     routing_snapshot: tuple[RoutingConfig, ShareTable] | None = field(default=None, compare=False, repr=False)
 
+    changed_files_count: int | None = None
+    brief_unread: bool = False
+
     @property
     def no_ci_base(self) -> str | None:
         return no_ci_base(self.factory, self.pr_base)

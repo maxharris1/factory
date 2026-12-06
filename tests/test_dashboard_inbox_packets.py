@@ -40,6 +40,7 @@ from tests.test_dashboard import NOW, _fail_replacing, add_job, add_ticket, seed
 from tests import test_ask_parse as ask_parse
 from tests.test_ci_board import check
 from tests.test_dashboard_ci import add_ci
+from tests.test_dashboard_cockpit import _make_lane_evidence
 from tests.test_dashboard_direct import direct, state
 from tests.test_dashboard_qa import _lane, _run
 from tests.test_dispatcher import factory
@@ -487,7 +488,123 @@ def _waiting_external(connection: sqlite3.Connection) -> None:
     )
 
 
+FINDINGS = '["F-2", "F-5"]'
+QA_FAILED = '["qa-3", "qa-7"]'
+STOP_QUESTION = "F-2 came back after round 2: the retry loop still swallows the timeout. Which way?"
+HOLD_REASONS = "high-risk, touches lib/dispatch,"
+
+
+def _review_event(connection: sqlite3.Connection, comment_id: str, outcome: str, *, ticket_id: str = WAITING,
+                  finding_ids: str | None = FINDINGS, qa_failed: str | None = QA_FAILED) -> None:
+    connection.execute(
+        "INSERT INTO review_events (repo, ticket_id, comment_id, outcome, qa_failed, finding_ids) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (REPO, ticket_id, comment_id, outcome, qa_failed, finding_ids),
+    )
+
+
+def _stop_clarify(connection: sqlite3.Connection, comment_id: str, question: str, *, ticket_id: str = WAITING) -> None:
+    job_id = f"c{comment_id}-clarify"
+    add_job(connection, job_id, action="clarify", recipient="grok", ticket_id=ticket_id, state="done",
+            created_at=NOW - 400,
+            detail=json.dumps({"project_bot": "grok-bot", "detail": "review-repeat", "question": question}))
+    connection.execute("UPDATE jobs SET source_comment_id = ? WHERE id = ?", (comment_id, job_id))
+
+
+def _parked_stop(connection: sqlite3.Connection, outcome: str, comment_id: str, *, ticket_id: str = WAITING,
+                 question: str = STOP_QUESTION, finding_ids: str = FINDINGS) -> None:
+    add_ticket(connection, REPO, ticket_id, state="waiting-max", paused_action="fix")
+    _ticket_state(connection, ticket_id, paused_question_id=comment_id)
+    _review_event(connection, comment_id, outcome, ticket_id=ticket_id, finding_ids=finding_ids)
+    _stop_clarify(connection, comment_id, question, ticket_id=ticket_id)
+
+
+def _repeat_stop(connection: sqlite3.Connection) -> None:
+    _parked_stop(connection, "waiting-max-repeat", "904")
+
+
+def _unsat(connection: sqlite3.Connection) -> None:
+    _parked_stop(connection, "waiting-max-unsat", "905")
+
+
+def _engine_decision(connection: sqlite3.Connection, subject: str, outcome: str, *, ticket_id: str = WAITING) -> None:
+    connection.execute(
+        "INSERT INTO engine_decisions (repo, ticket_id, site, subject, rule, outcome, checks, finding_ids, "
+        "decided_at) VALUES (?, ?, 'cap', ?, 'cap-extension', ?, '[]', '[]', ?)",
+        (REPO, ticket_id, subject, outcome, NOW - 300),
+    )
+
+
+def _capped_stop(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="capped", review_round=3)
+    _review_event(connection, "906", "capped-review", finding_ids='["F-1"]', qa_failed=None)
+    _review_event(connection, "907", "capped-review")
+    _engine_decision(connection, "906", "escalated")
+    _engine_decision(connection, "907", "granted")
+
+
+def _blocked_stop(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="blocked")
+    _review_event(connection, "908", "blocked-review", finding_ids='["F-9"]', qa_failed=None)
+
+
+def _ship_hold(connection: sqlite3.Connection, reasons: str, *, ticket_id: str = WAITING, head: str = "h2",
+               approver: str = "maxharris1") -> None:
+    connection.execute(
+        "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+        "VALUES (?, ?, ?, ?, ?, '55', ?)",
+        (REPO, ticket_id, head, approver, reasons, NOW - 50),
+    )
+
+
+def _awaiting_ok(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="awaiting-ok")
+    _ship_hold(connection, HOLD_REASONS)
+    _run(connection, QA_RUN, WAITING, repo=REPO, result="PASS", finished_at=NOW - 400)
+    _lane(connection, QA_RUN, 0, ["qa-1", "qa-2"], results={"qa-1": "verified", "qa-2": "failed"})
+
+
+def _db_dir(connection: sqlite3.Connection) -> Path:
+    return Path(connection.execute("PRAGMA database_list").fetchone()[2]).parent
+
+
+def _visual_qa_review(connection: sqlite3.Connection, *, ticket_id: str = WAITING, run_id: str = QA_RUN,
+                      reasons: str = "visual-qa-review", approver: str = "maxharris1") -> None:
+    add_ticket(connection, REPO, ticket_id, state="awaiting-ok")
+    _ship_hold(connection, reasons, ticket_id=ticket_id, approver=approver)
+    evidence = _make_lane_evidence(_db_dir(connection) / "qa-evidence", run_id)
+    _run(connection, run_id, ticket_id, repo=REPO, result="PASS", finished_at=NOW - 400, evidence_dir=str(evidence))
+    _lane(connection, run_id, 0, ["qa-1"], results={"qa-1": "verified"})
+
+
 SUBSTANCES = {
+    "repeat-stop": (_repeat_stop, {
+        "stop": "repeat",
+        "finding_ids": ["F-2", "F-5"],
+        "qa_failed": ["qa-3", "qa-7"],
+        "context": STOP_QUESTION,
+        "options": ["Another round", "Overrule the finding", "Split"],
+    }),
+    "unsat": (_unsat, {
+        "stop": "unsat",
+        "finding_ids": ["F-2", "F-5"],
+        "qa_failed": ["qa-3", "qa-7"],
+        "context": STOP_QUESTION,
+        "options": ["Change the criterion", "Fix round", "Split"],
+    }),
+    "capped": (_capped_stop, {"finding_ids": ["F-2", "F-5"], "qa_failed": ["qa-3", "qa-7"], "engine_outcome": "granted"}),
+    "blocked": (_blocked_stop, {"finding_ids": ["F-9"], "qa_failed": [], "engine_outcome": None}),
+    "awaiting-ok": (_awaiting_ok, {
+        "hold_reasons": ["high-risk", "touches lib/dispatch"],
+        "approver": "maxharris1",
+        "qa": {"result": "PASS", "passed": 1, "total": 2},
+    }),
+    "visual-qa-review": (_visual_qa_review, {
+        "hold_reasons": ["visual-qa-review"],
+        "approver": "maxharris1",
+        "qa": {"result": "PASS", "passed": 1, "total": 1},
+        "media_count": 2,
+    }),
     "plan-size": (_plan_size, {
         "estimate": 900,
         "padded": 1350,
@@ -522,6 +639,7 @@ def substance_db(tmp_path: Path, seed) -> tuple[Path, Path]:
 
 def test_substance_registry_covers_every_why() -> None:
     assert set(SUBSTANCE) == set(WHYS)
+    assert set(SUBSTANCES) == set(WHYS)
 
 
 @pytest.mark.parametrize("why", list(SUBSTANCES))
@@ -565,6 +683,78 @@ def test_plan_size_keeps_every_number_the_clarify_detail_holds(tmp_path: Path, d
 
     substance = packet(*substance_db(tmp_path, seed))["substance"]
     assert {field: substance[field] for field in expected} == expected
+
+
+def test_capped_engine_outcome_is_null_without_a_decision_on_the_stop(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _capped_stop(connection)
+        connection.execute("DELETE FROM engine_decisions WHERE subject = '907'")
+
+    assert packet(*substance_db(tmp_path, seed))["substance"] == {
+        "finding_ids": ["F-2", "F-5"], "qa_failed": ["qa-3", "qa-7"], "engine_outcome": None,
+    }
+
+
+def test_stop_lists_are_empty_when_the_event_json_is_missing_or_invalid(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _repeat_stop(connection)
+        connection.execute("UPDATE review_events SET finding_ids = 'not json', qa_failed = NULL")
+
+    substance = packet(*substance_db(tmp_path, seed))["substance"]
+    assert (substance["finding_ids"], substance["qa_failed"]) == ([], [])
+
+
+def test_a_merge_queue_hold_without_a_ship_hold_row_has_empty_hold_substance(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, WAITING, state="merge-queue")
+        _ticket_state(connection, WAITING, queue_hold_head="h2")
+        _run(connection, QA_RUN, WAITING, repo=REPO, result="PASS", finished_at=NOW - 400)
+
+    found = packet(*substance_db(tmp_path, seed))
+    assert found["why"] == "awaiting-ok"
+    assert found["substance"] == {"hold_reasons": [], "approver": None, "qa": None}
+
+
+def test_hold_qa_is_the_held_heads_run_not_a_newer_heads(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _awaiting_ok(connection)
+        _run(connection, "fedcba9876543210" * 2, WAITING, repo=REPO, head="h3", result="FAIL", finished_at=NOW - 100)
+
+    found = packet(*substance_db(tmp_path, seed))
+    assert found["history"]["qa"]["result"] == "FAIL"
+    assert found["substance"]["qa"] == {"result": "PASS", "passed": 1, "total": 2}
+
+
+def test_hold_qa_is_the_current_attempt_while_a_rerun_is_queued(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _visual_qa_review(connection)
+        connection.execute("UPDATE qa_runs SET state = 'cancelled', reason = 'rerun-qa' WHERE run_id = ?", (QA_RUN,))
+        _run(connection, "fedcba9876543210" * 2, WAITING, repo=REPO, state="queued")
+
+    found = packet(*substance_db(tmp_path, seed))
+    assert found["substance"]["qa"] == {"result": None, "passed": None, "total": None}
+    assert found["substance"]["media_count"] == 2
+
+
+def test_hold_qa_of_a_carried_run_counts_its_source_runs_scenarios(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        add_ticket(connection, REPO, WAITING, state="awaiting-ok")
+        _ship_hold(connection, HOLD_REASONS)
+        _run(connection, QA_RUN, WAITING, repo=REPO, head="h1", result="PASS", finished_at=NOW - 400)
+        _lane(connection, QA_RUN, 0, ["qa-1", "qa-2"], results={"qa-1": "verified", "qa-2": "failed"})
+        _run(connection, "fedcba9876543210" * 2, WAITING, repo=REPO, scope="none", result="PASS",
+             reason=f"carried:{QA_RUN}", finished_at=NOW - 100)
+
+    assert packet(*substance_db(tmp_path, seed))["substance"]["qa"] == {"result": "PASS", "passed": 1, "total": 2}
+
+
+def test_hold_qa_reads_a_qa_runs_table_without_evidence_columns(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _awaiting_ok(connection)
+        connection.execute("ALTER TABLE qa_runs DROP COLUMN evidence_dir")
+        connection.execute("ALTER TABLE qa_runs DROP COLUMN bucket_deleted_at")
+
+    assert packet(*substance_db(tmp_path, seed))["substance"]["qa"] == {"result": "PASS", "passed": 1, "total": 2}
 
 
 def test_stuck_failing_step_falls_back_to_the_paused_action(tmp_path: Path) -> None:
@@ -772,6 +962,10 @@ def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:
         add_ticket(connection, REPO, "41", state="waiting-max", paused_action="build")
         _ticket_state(connection, "41", paused_question_id="903", paused_question_text=questions)
         add_ticket(connection, REPO, "42", state="review", stuck=1, stuck_reason=secret_line)
+        _parked_stop(connection, "waiting-max-unsat", "910", ticket_id="43", question=secret_line,
+                     finding_ids=json.dumps([secret_line]))
+        add_ticket(connection, REPO, "44", state="awaiting-ok")
+        _ship_hold(connection, f"{secret_line}, other", ticket_id="44", approver=secret_line)
 
     db, log = substance_db(tmp_path, plan_seed)
     raw = snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json")
@@ -786,6 +980,15 @@ def test_substance_text_is_redacted_and_capped(tmp_path: Path) -> None:
     assert all("[redacted-token]" in option and len(option) == CAPS["option"] for option in asked["options"])
     assert asked["default"].startswith("[redacted-token]") and len(asked["default"]) == CAPS["option"]
     assert reason.startswith("[redacted-token]") and len(reason) == CAPS["stuck_reason"]
+    stop = inbox[f"{REPO}#43"]["substance"]
+    assert stop["context"].startswith("[redacted-token]") and len(stop["context"]) == CAPS["stop_context"]
+    assert stop["finding_ids"][0].startswith("[redacted-token]")
+    assert len(stop["finding_ids"][0]) == CAPS["finding_id"]
+    hold = inbox[f"{REPO}#44"]["substance"]
+    assert hold["hold_reasons"][0].startswith("[redacted-token]")
+    assert len(hold["hold_reasons"][0]) == CAPS["hold_reason"]
+    assert hold["hold_reasons"][1] == "other"
+    assert hold["approver"].startswith("[redacted-token]") and len(hold["approver"]) == CAPS["approver"]
 
 
 def test_substance_lists_are_capped(tmp_path: Path) -> None:
@@ -799,10 +1002,121 @@ def test_substance_lists_are_capped(tmp_path: Path) -> None:
         _ticket_state(connection, WAITING, paused_plan_text=f"Estimate: 900\n\n## Proposed split\n{parts}")
         add_ticket(connection, REPO, "41", state="waiting-max", paused_action="build")
         _ticket_state(connection, "41", paused_question_id="903", paused_question_text=questions)
+        _parked_stop(connection, "waiting-max-repeat", "911", ticket_id="42",
+                     finding_ids=json.dumps([f"F-{n}" for n in range(15)]))
+        add_ticket(connection, REPO, "43", state="awaiting-ok")
+        _ship_hold(connection, ",".join(f"reason-{n}" for n in range(12)), ticket_id="43")
 
     db, log = substance_db(tmp_path, seed)
     inbox = json.loads(snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json"))["tickets"]
+    assert inbox[f"{REPO}#42"]["substance"]["finding_ids"] == [f"F-{n}" for n in range(LIST_CAPS["finding_ids"])]
+    assert inbox[f"{REPO}#43"]["substance"]["hold_reasons"] == [f"reason-{n}" for n in range(LIST_CAPS["hold_reasons"])]
     assert len(inbox[f"{REPO}#{WAITING}"]["substance"]["parts"]) == LIST_CAPS["parts"]
     asked = inbox[f"{REPO}#41"]["substance"]["questions"]
     assert len(asked) == LIST_CAPS["questions"]
     assert all(len(entry["options"]) == LIST_CAPS["options"] for entry in asked)
+
+
+INBOX_BYTE_BUDGET = 700_000
+LONG = "w" * 5000
+SHORT_FIELDS = {
+    "why", "state", "tracker", "status", "conclusion", "result", "asked_on", "stop", "engine_outcome", "action",
+    "recipient",
+}
+FIELD_CAPS = {
+    **{field: field for field in ("wait_key", "repo", "ticket_id", "source", "pr", "check", "job_id", "evidence",
+                                  "stuck_reason", "approver")},
+    "blocks": "block",
+    "title": "part_title",
+    "text": "question",
+    "options": "option",
+    "default": "option",
+    "finding_ids": "finding_id",
+    "qa_failed": "finding_id",
+    "hold_reasons": "hold_reason",
+    "context": "stop_context",
+}
+LINEAR_STATE_CAP = 64
+
+
+def _longest(connection: sqlite3.Connection, ticket_id: str, why: str, index: int) -> None:
+    comment_id = str(9000 + index)
+    findings = json.dumps([f"F-{n}-{LONG}" for n in range(15)])
+    reasons = ",".join(f"reason-{n}-{LONG}" for n in range(12))
+    if why in ("repeat-stop", "unsat"):
+        outcome = "waiting-max-repeat" if why == "repeat-stop" else "waiting-max-unsat"
+        _parked_stop(connection, outcome, comment_id, ticket_id=ticket_id, question=LONG, finding_ids=findings)
+        connection.execute("UPDATE review_events SET qa_failed = ? WHERE ticket_id = ?", (findings, ticket_id))
+    elif why in ("capped", "blocked"):
+        add_ticket(connection, REPO, ticket_id, state=why)
+        _review_event(connection, comment_id, f"{why}-review", ticket_id=ticket_id, finding_ids=findings,
+                      qa_failed=findings)
+        _engine_decision(connection, comment_id, "escalated", ticket_id=ticket_id)
+    elif why == "awaiting-ok":
+        add_ticket(connection, REPO, ticket_id, state="awaiting-ok")
+        _ship_hold(connection, reasons, ticket_id=ticket_id, approver=LONG)
+        run_id = f"{index:032x}"
+        _run(connection, run_id, ticket_id, repo=REPO, result="FAIL", finished_at=NOW - 400)
+        _lane(connection, run_id, 0, ["qa-1", "qa-2"], results={"qa-1": "verified"})
+    elif why == "visual-qa-review":
+        _visual_qa_review(connection, ticket_id=ticket_id, run_id=f"{index:032x}",
+                          reasons=f"visual-qa-review,{reasons}", approver=LONG)
+    elif why == "plan-size":
+        parts = "".join(f"\n### {LONG} {n}\n- ac-1: works.\nEstimate: 10\n" for n in range(15))
+        add_ticket(connection, REPO, ticket_id, state="waiting-max", paused_action="build")
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id,
+                      paused_plan_text=f"Estimate: 900\n\n## Proposed split\n{parts}")
+        connection.execute("INSERT INTO plan_events VALUES (?, ?, ?, 'waiting-max-size')", (REPO, ticket_id, comment_id))
+    elif why == "question":
+        questions = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n" + "".join(
+            f"- [product] {LONG} {n}?\n" + "".join(f"  - {LONG} {m}\n" for m in range(12)) + f"  - Default: {LONG}\n"
+            for n in range(12)
+        )
+        add_ticket(connection, REPO, ticket_id, state="waiting-max", paused_action="build")
+        _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=questions)
+    elif why == "stuck":
+        add_ticket(connection, REPO, ticket_id, state="review", stuck=1, stuck_reason=LONG, paused_action="review")
+        _ticket_state(connection, ticket_id, stuck_since=NOW - 700)
+    else:
+        add_ticket(connection, REPO, ticket_id, state="waiting-external")
+        _ticket_state(connection, ticket_id, external_at=NOW - 3600)
+        connection.execute(
+            "INSERT INTO linear_states (repo, ticket_id, state_name, state_type, read_at) VALUES (?, ?, ?, ?, ?)",
+            (REPO, ticket_id, LONG, "started", NOW - 60),
+        )
+
+
+def _strings(value: object, field: str | None) -> list[tuple[str | None, str]]:
+    if isinstance(value, str):
+        return [(field, value)]
+    if isinstance(value, dict):
+        return [found for key, item in value.items() for found in _strings(item, key)]
+    if isinstance(value, list):
+        return [found for item in value for found in _strings(item, field)]
+    return []
+
+
+def test_inbox_json_stays_under_its_byte_budget_at_120_tickets(tmp_path: Path) -> None:
+    whys = {f"{9100 + index}": WHYS[index % len(WHYS)] for index in range(120)}
+
+    def seed(connection: sqlite3.Connection) -> None:
+        for index, (ticket_id, why) in enumerate(whys.items()):
+            _longest(connection, ticket_id, why, index)
+
+    db, log = substance_db(tmp_path, seed)
+    raw = snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json")
+    tickets = json.loads(raw)["tickets"]
+    packets = {key: tickets[f"{REPO}#{key}"] for key in whys if f"{REPO}#{key}" in tickets}
+    assert {key: found["why"] for key, found in packets.items()} == whys
+    assert set(whys.values()) == set(WHYS)
+    print(f"inbox.json at 120 tickets: {len(raw.encode())} bytes")
+    assert len(raw.encode()) < INBOX_BYTE_BUDGET
+    for key, found in packets.items():
+        for field, text in _strings(found, None):
+            if field in SHORT_FIELDS:
+                assert len(text) <= 32, (key, field, text)
+            elif field == "linear_state":
+                assert len(text) <= LINEAR_STATE_CAP, key
+            else:
+                assert field in FIELD_CAPS, (key, field)
+                assert len(text) <= CAPS[FIELD_CAPS[field]], (key, field)
