@@ -239,8 +239,6 @@ def auth_server(http, run: Path):
 
 
 class SessionDrawer:
-    """A second scratch lane with GitHub sign-in, reached on the same port by a browser holding DRAWER_COOKIE."""
-
     def __init__(self, http, run: Path, now: float):
         self.run = run = run.resolve()
         self.jobs = seed_drawer_jobs(seed(run, now), run, now)
@@ -447,10 +445,7 @@ def seed(run: Path, now: float) -> SQLiteJobQueue:
     return queue
 
 
-def main(argv: list[str]) -> int:
-    if argv:
-        print("usage: qa-dashboard-lane.py", file=sys.stderr)
-        return 2
+def main() -> int:
     run = Path(os.environ.get("QA_LANE_DIR", "/tmp/factory-qa-lane")) / "run"
     port = int(os.environ.get("QA_LANE_PORT", "8787"))
     shutil.rmtree(run, ignore_errors=True)
@@ -488,4 +483,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())
