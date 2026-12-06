@@ -233,7 +233,7 @@ def auth_server(http, run: Path):
         clients=frozenset({http.ipaddress.IPv4Address("127.0.0.1")}),
         api_base=github.base, web_base=github.base,
     )
-    direct = http.DirectConfig(run / "orch.db", ROOT, 1, (run / "replay").resolve())
+    direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay")
     (run / "site").mkdir(exist_ok=True)
     return http.make_server("127.0.0.1", 0, run / "site", actions, direct)
 
@@ -242,7 +242,7 @@ class SessionDrawer:
     """A second scratch lane with GitHub sign-in, reached on the same port by a browser holding DRAWER_COOKIE."""
 
     def __init__(self, http, run: Path, now: float):
-        self.run = run
+        self.run = run = run.resolve()
         self.jobs = seed_drawer_jobs(seed(run, now), run, now)
         self.server = auth_server(http, run)
 
