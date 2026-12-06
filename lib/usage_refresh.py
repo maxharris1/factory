@@ -10,8 +10,9 @@ live read gave none. A job's own Codex reads stay on the rollout. Cursor is
 read by lib/cursor_usage.py on the account's device; when it gives no number
 the account keeps its `orch usage record` readings. The reads run in
 parallel under one DEADLINE_SECONDS deadline, and nothing here reads a
-credential file: the CLI or the readers run as the account and only their
-stdout comes back. Every reading is stored through `usage_readings.store` in one
+credential file: the CLI or the readers run as the account on its device
+and only their stdout comes back. lib/cursor_usage.py reads Cursor's login
+there, and the token never leaves that process. Every reading is stored through `usage_readings.store` in one
 transaction, under its own account and device, with JOB_ID and the
 harness's bot user.
 
