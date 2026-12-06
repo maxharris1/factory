@@ -105,14 +105,9 @@ LIVE = "live"
 CURSOR_UNOFFICIAL = "cursor dashboard (unofficial)"
 CURSOR_VIA = {"cli": LIVE, "unofficial": CURSOR_UNOFFICIAL}
 SOURCE_NAMES = frozenset({*SOURCES.values(), LIVE, CURSOR_UNOFFICIAL})
-# Checked on Cursor CLI 2026.11.22. The factory never reads a credential
-# (docs/ACCOUNTS.md), so no probe reads a harness listed here. Its accounts
-# take manual readings from `orch usage record` (lib/usage_record.py), and
-# an account with none is `not tracked` for this reason.
-NOT_TRACKED: Mapping[str, str] = MappingProxyType({
-    "cursor": "the Cursor CLI reports no usage without reading its login token; "
-              "record its weekly usage with orch usage record",
-})
+# A harness no probe reads, mapped to the reason its accounts are `not
+# tracked`.
+NOT_TRACKED: Mapping[str, str] = MappingProxyType({})
 RECORDABLE: frozenset[str] = frozenset({"cursor"})
 CODEX_WINDOW_MINUTES = {300: "five_hour", 10080: "seven_day"}
 AGY_GROUP = "Gemini Models"

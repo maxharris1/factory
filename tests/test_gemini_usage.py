@@ -181,11 +181,11 @@ def test_a_reply_larger_than_the_reply_cap_is_not_read() -> None:
 # --- tracking flags --------------------------------------------------------------------
 
 
-def test_gemini_is_tracked_from_agy_usage_and_cursor_still_is_not() -> None:
+def test_gemini_and_cursor_are_tracked() -> None:
     assert "gemini" not in usage_readings.NOT_TRACKED
     assert usage_readings.SOURCES["gemini"] == "agy /usage"
     assert "gemini" in dashboard_usage.HARNESSES
-    assert usage_readings.NOT_TRACKED["cursor"]
+    assert "cursor" not in usage_readings.NOT_TRACKED
 
 
 def test_a_device_declared_gemini_account_gets_its_bot_devices_and_readings(tmp_path: Path) -> None:

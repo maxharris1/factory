@@ -1479,8 +1479,8 @@ def test_snapshot_usage_has_one_entry_per_account(tmp_path: Path) -> None:
     }
     assert accounts["codex"]["state"] == "no reading"
     assert accounts["codex"]["headroom"] is None
-    assert accounts["cursor"]["state"] == "not tracked"
-    assert accounts["cursor"]["not_tracked"] == usage_readings.NOT_TRACKED["cursor"]
+    assert accounts["cursor"]["state"] == "no reading"
+    assert accounts["cursor"]["not_tracked"] is None
     json.dumps(snapshot, allow_nan=False)
 
 
@@ -1608,7 +1608,7 @@ def test_a_database_without_the_table_reads_as_no_telemetry(tmp_path: Path) -> N
     usage = read_usage(connection, CAPTURED, BOX)
     assert usage["state"] == "no telemetry"
     assert {e["harness"]: e["state"] for e in usage["accounts"]} == {
-        "claude": "no telemetry", "codex": "no telemetry", "cursor": "not tracked"}
+        "claude": "no telemetry", "codex": "no telemetry", "cursor": "no telemetry"}
 
 
 def test_a_reset_or_old_reading_is_stale_with_no_used_value(tmp_path: Path) -> None:
@@ -2369,9 +2369,8 @@ def test_live_get_usage_probe_parses() -> None:
     parse_get_usage(out, __import__("time").time())
 
 
-def test_not_tracked_maps_each_harness_to_a_reason() -> None:
-    assert set(usage_readings.NOT_TRACKED) == {"cursor"}
-    assert all(isinstance(reason, str) and reason.strip() for reason in usage_readings.NOT_TRACKED.values())
+def test_every_harness_is_tracked() -> None:
+    assert usage_readings.NOT_TRACKED == {}
     assert isinstance(usage_readings.NOT_TRACKED, MappingProxyType)
 
 

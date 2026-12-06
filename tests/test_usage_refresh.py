@@ -158,7 +158,7 @@ def stored(connection: sqlite3.Connection) -> dict[tuple[str, str, str], tuple[o
     }
 
 
-def test_one_pass_reads_claude_codex_and_gemini_for_the_signed_in_pairs(world) -> None:
+def test_one_pass_reads_every_harness_for_the_signed_in_pairs(world) -> None:
     transport = Transport()
     results = refresh(world, transport)
 
@@ -166,12 +166,14 @@ def test_one_pass_reads_claude_codex_and_gemini_for_the_signed_in_pairs(world) -
         ("claude-default", "far"): ("read", "get_usage"),
         ("claude-b", "far"): ("read", "get_usage"),
         ("codex-default", "far"): ("read", "live"),
+        ("cursor-default", "far"): ("read", "live"),
         ("gemini-default", "far"): ("read", "agy /usage"),
     }
     assert sorted(transport.reads, key=str) == sorted([
         ("claude-bot", "far-claude-bot", None, REQUEST),
         ("claude-bot", "far-claude-bot", "claude-b", REQUEST),
         ("codex-bot", "far-codex-bot", None, b""),
+        ("cursor-bot", "far-cursor-bot", None, b""),
         ("gemini-bot", "far-gemini-bot", None, b""),
     ], key=str)
     _, connection, _ = world
@@ -187,7 +189,9 @@ def test_readings_land_under_their_account_and_device(world) -> None:
     assert rows[("claude-b", "far", "five_hour")][:3] == ("claude", "claude-bot", 0.4)
     assert rows[("codex-default", "far", "seven_day")][:3] == ("codex", "codex-bot", 0.3)
     assert rows[("gemini-default", "far", "five_hour")][:3] == ("gemini", "gemini-bot", pytest.approx(0.1))
-    assert {account for account, _, _ in rows} == {"claude-default", "claude-b", "codex-default", "gemini-default"}
+    assert rows[("cursor-default", "far", "seven_day")][:3] == ("cursor", "cursor-bot", 0.25)
+    assert {account for account, _, _ in rows} == {
+        "claude-default", "claude-b", "codex-default", "cursor-default", "gemini-default"}
     jobs = {job for (job,) in connection.execute(f"SELECT job_id FROM {usage_readings.ACCOUNT_READINGS}")}
     assert jobs == {"orch-usage-refresh"}
 
@@ -228,16 +232,15 @@ def test_a_signed_out_or_unreachable_pair_is_not_probed(world) -> None:
     assert [(alias, home) for _, alias, home, _ in transport.reads] == [("far-claude-bot", None)]
 
 
-def test_a_mismatched_pair_is_not_probed_and_a_cursor_pair_is_not_tracked(world) -> None:
+def test_a_mismatched_pair_is_not_probed(world) -> None:
     transport = Transport()
     transport.status["far-claude-bot"] = framed((0, 0, claude_reply()), (1, 0, claude_reply()))
     results = refresh(world, transport)
 
     assert results["claude-b", "far"].outcome == "mismatch"
     assert results["claude-default", "far"].outcome == "mismatch"
-    assert (results["cursor-default", "far"].outcome, "orch usage record" in results["cursor-default", "far"].detail) \
-        == ("not tracked", True)
-    assert {alias for _, alias, _, _ in transport.reads} == {"far-codex-bot", "far-gemini-bot"}
+    assert results["cursor-default", "far"].outcome == "read"
+    assert {alias for _, alias, _, _ in transport.reads} == {"far-codex-bot", "far-cursor-bot", "far-gemini-bot"}
 
 
 def test_a_failed_probe_fails_only_its_own_pair(world) -> None:
@@ -251,11 +254,11 @@ def test_a_failed_probe_fails_only_its_own_pair(world) -> None:
         ("claude-default", "far"): ("read", "get_usage"),
         ("claude-b", "far"): ("probe failed", "ssh exit 1"),
         ("codex-default", "far"): ("probe failed", "timed out after 30s"),
-        ("cursor-default", "far"): ("not tracked", usage_readings.NOT_TRACKED["cursor"]),
+        ("cursor-default", "far"): ("read", "live"),
         ("gemini-default", "far"): ("probe failed", usage_refresh.NO_READING),
     }
     _, connection, _ = world
-    assert {account for account, _, _ in stored(connection)} == {"claude-default"}
+    assert {account for account, _, _ in stored(connection)} == {"claude-default", "cursor-default"}
 
 
 def codex_reads(transport: Transport) -> int:
@@ -466,9 +469,9 @@ REFRESHED = [
     "claude-default@far ok 5h 20% 7d 20% read now",
     "claude-b@far signed-out 5h 40% 7d 40% 2h old (get_usage); signed-out: not logged in",
     "codex-default@far ok 5h 30% 7d 30% read now",
-    f"cursor-default@far ok 5h - 7d - not tracked: {usage_readings.NOT_TRACKED.get('cursor')}",
+    "cursor-default@far ok 5h - 7d 25% read now",
     "gemini-default@far ok 5h - 7d - probe failed: ssh exit 1",
-    "6 pairs: 2 read, 1 signed-out, 1 unreachable, 1 not tracked, 1 probe failed",
+    "6 pairs: 3 read, 1 signed-out, 1 unreachable, 1 probe failed",
 ]
 
 
@@ -498,7 +501,8 @@ def test_orch_usage_refresh_prints_the_pairs_and_creates_no_job_row(world, monke
                           "five_hour", "seven_day", "reading_age", "source"} for p in pairs.values())
     assert {key: pairs["claude-b", "far"][key] for key in ("status", "five_hour", "reading_age", "source")} == {
         "status": "signed-out", "five_hour": 0.4, "reading_age": 7200, "source": "get_usage"}
-    assert (pairs["cursor-default", "far"]["status"], pairs["cursor-default", "far"]["five_hour"]) == ("ok", None)
+    assert {key: pairs["cursor-default", "far"][key] for key in ("status", "five_hour", "seven_day", "source")} == {
+        "status": "ok", "five_hour": None, "seven_day": 0.25, "source": "live"}
     assert (pairs["codex-default", "far"]["source"], pairs["codex-default", "far"]["reading_age"]) == ("live", 0)
 
 
@@ -539,7 +543,7 @@ def test_a_pass_is_due_once_per_half_hour_slot(world) -> None:
 
     transport = SeesTheStamp(queue)
     refresh(world, transport, NOW + 60)
-    assert len(transport.seen) == 8 and all(rows == [(NOW + 60,)] for rows in transport.seen), \
+    assert len(transport.seen) == 9 and all(rows == [(NOW + 60,)] for rows in transport.seen), \
         "the stamp is committed before the first ssh call"
     assert not usage_refresh.due(connection, NOW + SLOT - 1)
     assert usage_refresh.due(connection, NOW + SLOT)
@@ -660,11 +664,11 @@ def test_refresh_records_standardized_status_across_all_four_harnesses(world) ->
         account="cursor-default",
         device="far",
         harness="cursor",
-        refreshed_at=None,
-        outcome="not tracked",
-        headroom_pct=None,
-        resets_at=None,
-        failure_reason=usage_readings.NOT_TRACKED["cursor"],
+        refreshed_at=NOW,
+        outcome="read",
+        headroom_pct=75.0,
+        resets_at=int(NOW) + 7200,
+        failure_reason="",
     )
     assert by_pair["claude-default", "pc"] == usage_refresh.RefreshStatus(
         account="claude-default",
@@ -681,16 +685,17 @@ def test_refresh_records_standardized_status_across_all_four_harnesses(world) ->
 def test_cursor_status_evaluates_stored_usage_record_without_reading_credentials(world) -> None:
     _, connection, _ = world
     transport = Transport()
+    transport.usage["far-cursor-bot", None] = b'{"weekly": null, "why": "no login"}\n'
     refresh(world, transport, NOW)
     assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
         account="cursor-default",
         device="far",
         harness="cursor",
         refreshed_at=None,
-        outcome="not tracked",
+        outcome="probe failed",
         headroom_pct=None,
         resets_at=None,
-        failure_reason=usage_readings.NOT_TRACKED["cursor"],
+        failure_reason="no login",
     )
 
     recorded_at = NOW + 120
@@ -710,17 +715,51 @@ def test_cursor_status_evaluates_stored_usage_record_without_reading_credentials
 
     transport.reads.clear()
     refresh(world, transport, NOW + 180)
-    assert all(alias != "far-cursor-bot" for _, alias, _, _ in transport.reads)
+    assert ("cursor-bot", "far-cursor-bot", None, b"") in transport.reads
     assert status_map(connection)["cursor-default", "far"] == usage_refresh.RefreshStatus(
         account="cursor-default",
         device="far",
         harness="cursor",
         refreshed_at=recorded_at,
-        outcome="not tracked",
+        outcome="probe failed",
         headroom_pct=65.0,
         resets_at=resets_at,
-        failure_reason="",
+        failure_reason="no login",
     )
+
+
+def test_manual_cursor_record_between_refreshes_clears_staleness(world) -> None:
+    _, connection, path = world
+    transport = Transport()
+    transport.usage["far-cursor-bot", None] = b'{"weekly": null, "why": "no login"}\n'
+    refresh(world, transport, NOW)
+
+    def cursor_stale(now: float) -> list[tuple[str, str, float | None]]:
+        return [
+            (item.account, item.device, item.refreshed_at)
+            for item in usage_refresh.stale_accounts(connection, config_of(path), now)
+            if item.harness == "cursor"
+        ]
+
+    assert cursor_stale(NOW) == [("cursor-default", "far", None)]
+
+    usage_readings.store(
+        connection,
+        harness="cursor",
+        bot=usage_readings.EXTERNAL,
+        device=usage_readings.EXTERNAL_DEVICE,
+        job_id=usage_readings.EXTERNAL_JOB,
+        readings=[usage_readings.Reading("seven_day", 0.35, int(NOW) + 86400, NOW + 1)],
+        account="cursor-default",
+        own_login=False,
+        source=usage_readings.SOURCES["cursor"],
+    )
+    connection.commit()
+
+    assert cursor_stale(NOW + 2) == []
+    assert cursor_stale(NOW + 1 + usage_refresh.STALE_SECONDS + 1) == [
+        ("cursor-default", "far", NOW + 1)
+    ]
 
 
 def test_status_preserves_monotonic_refreshed_at_across_failures_and_older_codex_rollout(world) -> None:
@@ -877,6 +916,7 @@ def test_stale_accounts_enforces_exact_age_boundary_filters_and_live_readings(tm
         ("claude-b", "far", "claude", None, None, None),
         ("claude-default", "far", "claude", None, None, None),
         ("codex-default", "far", "codex", None, None, None),
+        ("cursor-default", "far", "cursor", None, None, None),
         ("gemini-default", "far", "gemini", None, None, None),
     ]
 
@@ -933,6 +973,15 @@ def test_stale_accounts_enforces_exact_age_boundary_filters_and_live_readings(tm
                 failure_reason="ssh exit 1",
             ),
             usage_refresh.StaleAccount(
+                account="cursor-default",
+                device="far",
+                harness="cursor",
+                refreshed_at=None,
+                age_seconds=None,
+                outcome=None,
+                failure_reason="",
+            ),
+            usage_refresh.StaleAccount(
                 account="gemini-default",
                 device="far",
                 harness="gemini",
@@ -943,7 +992,7 @@ def test_stale_accounts_enforces_exact_age_boundary_filters_and_live_readings(tm
             ),
         ]
         refused = usage_refresh.stale_accounts(reader, config, NOW, refused_harnesses={"gemini"})
-        assert [item.account for item in refused] == ["claude-b"]
+        assert [item.account for item in refused] == ["claude-b", "cursor-default"]
 
 
 def test_failure_reason_sanitizes_secrets_and_never_stores_canary_bytes(
@@ -983,7 +1032,8 @@ def test_failure_reason_sanitizes_secrets_and_never_stores_canary_bytes(
     preserved_diagnostics = [
         "gh auth missing or expired",
         "live: timed out; rollout: no reading in the reply",
-        usage_readings.NOT_TRACKED["cursor"],
+        "the Cursor CLI reports no usage without reading its login token; "
+        "record its weekly usage with orch usage record",
     ]
 
     refresh(world, Transport(), NOW)
@@ -1269,6 +1319,7 @@ def test_stale_accounts_respects_live_settings_effective_switches(tmp_path: Path
             "claude-b",
             "claude-default",
             "codex-default",
+            "cursor-default",
             "gemini-default",
         ]
 
@@ -1290,6 +1341,7 @@ def test_stale_accounts_respects_live_settings_effective_switches(tmp_path: Path
         assert [item.account for item in usage_refresh.stale_accounts(reader, dashboard_config, NOW)] == [
             "claude-default",
             "codex-default",
+            "cursor-default",
             "gemini-default",
         ]
 
@@ -1311,6 +1363,7 @@ def test_stale_accounts_respects_live_settings_effective_switches(tmp_path: Path
         assert [item.account for item in usage_refresh.stale_accounts(reader, dashboard_config, NOW)] == [
             "claude-b",
             "codex-default",
+            "cursor-default",
             "gemini-default",
         ]
 
@@ -1812,16 +1865,18 @@ def test_refresh_status_summarizes_tightest_window_across_concurrent_partial_upd
             source="usage record",
         )
         cursor_conn.commit()
-        refresh(cursor_world, Transport(), NOW)
+        cursor_transport = Transport()
+        cursor_transport.usage["far-cursor-bot", None] = b'{"weekly": null, "why": "no login"}\n'
+        refresh(cursor_world, cursor_transport, NOW)
         assert status_map(cursor_conn)["cursor-default", "far"] == usage_refresh.RefreshStatus(
             account="cursor-default",
             device="far",
             harness="cursor",
             refreshed_at=NOW,
-            outcome="not tracked",
+            outcome="probe failed",
             headroom_pct=15.0,
             resets_at=seven_reset_epoch,
-            failure_reason="",
+            failure_reason="no login",
         )
 
     unavail_queue, unavail_conn, _ = _fresh_world(tmp_path, "concurrent-unavailable", path)
@@ -2072,13 +2127,15 @@ def test_parser_exception_fails_only_its_own_pair(world, monkeypatch: pytest.Mon
     assert (results["gemini-default", "far"].outcome, results["gemini-default", "far"].detail) == (
         "probe failed", "ValueError"
     )
-    assert {key: results[key].outcome for key in (("claude-default", "far"), ("claude-b", "far"), ("codex-default", "far"))} == {
+    assert {key: r.outcome for key, r in results.items() if r.device == "far" and r.harness != "gemini"} == {
         ("claude-default", "far"): "read",
         ("claude-b", "far"): "read",
         ("codex-default", "far"): "read",
+        ("cursor-default", "far"): "read",
     }
     _, connection, _ = world
-    assert {account for account, _, _ in stored(connection)} == {"claude-default", "claude-b", "codex-default"}
+    assert {account for account, _, _ in stored(connection)} == {
+        "claude-default", "claude-b", "codex-default", "cursor-default"}
 
 
 def test_no_reading_failure_detail_is_sanitized_in_result_and_status(
