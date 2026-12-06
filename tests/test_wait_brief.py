@@ -21,6 +21,7 @@ from urllib.error import URLError
 import pytest
 
 import lib.dashboard as dashboard
+from lib import cli
 from lib.device_pool import DevicePool
 from lib.dispatch.schema import StateSchema
 from lib.machines_yml import MachinesConfig
@@ -1676,14 +1677,13 @@ def _jobs(db):
 
 
 def test_cli_drain_writes_a_ready_brief_into_inbox_json(tmp_path, monkeypatch, capsys):
-    from lib import cli
-
     db, log = _asked_db(tmp_path, "40")
     orch = _orch_yml(tmp_path / "config")
     monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
     monkeypatch.setenv("ORCH_POLL_LOG", str(log))
     send = _cli_transport(monkeypatch)
     jobs, rest = _jobs(db), _everything_but_briefs(db)
+    assert jobs
     drain_argv = ["wait-brief", "drain", "--db", str(db), "--orch", str(orch)]
 
     assert cli.main(drain_argv) == 0
@@ -1716,8 +1716,6 @@ def test_cli_drain_writes_a_ready_brief_into_inbox_json(tmp_path, monkeypatch, c
     ],
 )
 def test_cli_drain_exits_0_when_disabled(tmp_path, monkeypatch, capsys, wait_brief, environ):
-    from lib import cli
-
     monkeypatch.delenv("WAIT_BRIEF_KEY", raising=False)
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
@@ -1737,8 +1735,6 @@ SENTINEL = "max@example.com"
 
 @pytest.mark.parametrize("case", ["invalid-orch", "missing-db"])
 def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path, monkeypatch, capsys, case):
-    from lib import cli
-
     monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
     send = _cli_transport(monkeypatch)
     if case == "invalid-orch":
@@ -1767,8 +1763,6 @@ def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path, monkeypatch, cap
     ],
 )
 def test_cli_drain_usage_errors_exit_2(tmp_path, monkeypatch, argv):
-    from lib import cli
-
     monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
     monkeypatch.delenv("ORCH_DB", raising=False)
     send = _cli_transport(monkeypatch)
@@ -1780,6 +1774,4 @@ def test_cli_drain_usage_errors_exit_2(tmp_path, monkeypatch, argv):
 
 
 def test_cli_usage_documents_wait_brief_drain():
-    from lib import cli
-
     assert "wait-brief drain [--db PATH] [--orch PATH]" in " ".join(cli.USAGE.split())
