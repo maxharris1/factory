@@ -588,9 +588,16 @@ def stale_accounts(
     for account_id, device_name in sorted(candidates):
         harness = candidates[account_id, device_name]
         status = status_by_pair.get((account_id, device_name))
+        external = (
+            live_by_pair.get((account_id, usage_readings.EXTERNAL_DEVICE)) if harness in RECORDABLE else None
+        )
         timestamps = [
             ts
-            for ts in (None if status is None else status.refreshed_at, live_by_pair.get((account_id, device_name)))
+            for ts in (
+                None if status is None else status.refreshed_at,
+                live_by_pair.get((account_id, device_name)),
+                external,
+            )
             if ts is not None
         ]
         refreshed_at = max(timestamps) if timestamps else None

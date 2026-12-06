@@ -728,6 +728,40 @@ def test_cursor_status_evaluates_stored_usage_record_without_reading_credentials
     )
 
 
+def test_manual_cursor_record_between_refreshes_clears_staleness(world) -> None:
+    _, connection, path = world
+    transport = Transport()
+    transport.usage["far-cursor-bot", None] = b'{"weekly": null, "why": "no login"}\n'
+    refresh(world, transport, NOW)
+
+    def cursor_stale(now: float) -> list[tuple[str, str, float | None]]:
+        return [
+            (item.account, item.device, item.refreshed_at)
+            for item in usage_refresh.stale_accounts(connection, config_of(path), now)
+            if item.harness == "cursor"
+        ]
+
+    assert cursor_stale(NOW) == [("cursor-default", "far", None)]
+
+    usage_readings.store(
+        connection,
+        harness="cursor",
+        bot=usage_readings.EXTERNAL,
+        device=usage_readings.EXTERNAL_DEVICE,
+        job_id=usage_readings.EXTERNAL_JOB,
+        readings=[usage_readings.Reading("seven_day", 0.35, int(NOW) + 86400, NOW + 1)],
+        account="cursor-default",
+        own_login=False,
+        source=usage_readings.SOURCES["cursor"],
+    )
+    connection.commit()
+
+    assert cursor_stale(NOW + 2) == []
+    assert cursor_stale(NOW + 1 + usage_refresh.STALE_SECONDS + 1) == [
+        ("cursor-default", "far", NOW + 1)
+    ]
+
+
 def test_status_preserves_monotonic_refreshed_at_across_failures_and_older_codex_rollout(world) -> None:
     _, connection, _ = world
     transport = Transport()
