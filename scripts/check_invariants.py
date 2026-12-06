@@ -42,7 +42,7 @@ SECRET_LITERAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 FROZEN_ROUTE_REQUEST_REQUIRED = ("config", "risk", "urgent", "summary", "likely_files")
 FROZEN_HANDOFF_BASE_KEYS = (
     "kind", "from", "role", "round", "head", "ac", "verdict", "risk",
-    "state", "builder", "reviewer", "repeat", "unsat",
+    "state", "builder", "reviewer", "repeat", "unsat", "check",
 )
 FROZEN_HANDOFF_QA_KEYS = (
     "result", "cause", "scope", "lanes", "env", "runner", "arm", "attempt",
