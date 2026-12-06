@@ -42,6 +42,7 @@ a.in-own:hover{box-shadow:inset 0 0 0 1px #7dcfff}
 .in-filter[aria-pressed="true"]{background:#292e42;box-shadow:inset 0 0 0 1px #7dcfff;color:var(--text)}
 .in-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;padding:12px 14px 6px}
 .in-head-acts{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:8px}
+.in-head-acts .in-bulk-btn{flex:1 1 0;justify-content:center}
 .in-head .lab{margin:0;font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .in-n{font:12px var(--mono);color:var(--muted)}
 .in-rows{margin:0;padding:0;list-style:none}
@@ -137,7 +138,6 @@ button.in-opt[aria-expanded="true"]{background:#292e42;box-shadow:inset 0 0 0 1p
 .in-list{flex-basis:100%;max-width:none;display:flex;flex-direction:column}
 .in-dr-split>.in-passed{flex-basis:100%;max-width:none}
 .in-row{min-height:44px;box-sizing:border-box}
-.in-head-acts .in-bulk-btn{flex:1 1 0;justify-content:center}
 .in-title{white-space:normal}
 .in-card-id{font-size:16px}
 .in-card-title{margin:0;font-size:15px;color:var(--text)}
