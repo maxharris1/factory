@@ -21,6 +21,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from queue import Empty, SimpleQueue
 from typing import Literal, get_args
 
 from lib import device_pool, job_detail, lane_limit, live_settings, telemetry
@@ -555,6 +556,7 @@ class QaWorker:
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
+    _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
 
@@ -844,10 +846,14 @@ class QaWorker:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
-                UPDATE qa_lanes SET agent_id = ?, agent_url = ?, state = 'running', started_at = ?, pack_keys = ?
+                UPDATE qa_lanes SET agent_id = ?, agent_url = ?, state = 'running', started_at = ?, pack_keys = ?,
+                    activity_polls = ?
                 WHERE lane_id = ? AND state = 'launching'
                 """,
-                (launched.agent_id, launched.url, self.queue.now(), _keys(links), row.lane_id),
+                (
+                    launched.agent_id, launched.url, self.queue.now(), _keys(links),
+                    0 if self._streams_activity(runner) else None, row.lane_id,
+                ),
             )
             connection.commit()
         return "launched"
@@ -924,20 +930,33 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
+    def _streams_activity(self, runner: str) -> bool:
+        return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and hasattr(self.runners[runner], "activity")
+
     def _owe_activity(self, row: LaneRow) -> None:
-        if not self.environ.get(telemetry.REPLAY_ROOT_ENV) or not hasattr(self.runners[row.runner], "activity"):
-            return
+        if self._streams_activity(row.runner):
+            self._owed_polls.put(row.lane_id)
+
+    def _record_owed(self, connection: sqlite3.Connection, open_lanes: str) -> None:
+        owed: Counter[str] = Counter()
+        while True:
+            try:
+                owed[self._owed_polls.get_nowait()] += 1
+            except Empty:
+                break
         try:
-            with self.queue.connect() as connection:
-                connection.execute(
-                    "UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + 1 WHERE lane_id = ?",
-                    (row.lane_id,),
-                )
-        except Exception as exc:
-            self.log(
-                f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
-                f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+            connection.executemany(
+                f"""
+                UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
+                WHERE lane_id = ? AND (activity_polls IS NOT NULL OR state IN ({open_lanes}))
+                """,
+                [(count, lane) for lane, count in owed.items()],
             )
+            connection.commit()
+        except Exception:
+            for lane in owed.elements():
+                self._owed_polls.put(lane)
+            raise
 
     def stream_activity(self) -> None:
         if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
@@ -949,6 +968,7 @@ class QaWorker:
                     telemetry.ensure_table(connection)
                 self._telemetry_ready = True
             with self.queue.connect() as connection:
+                self._record_owed(connection, open_lanes)
                 owed = connection.execute(
                     f"""
                     SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id

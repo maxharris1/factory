@@ -3429,3 +3429,45 @@ def test_a_replay_finishes_only_after_a_poll_that_started_after_the_lane_closed(
     finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
     assert [r["text"] for r in stream_records(replay_root, lab)] == ["first", "final"]
     assert [row[4] for row in lane_telemetry(lab)] == [finished]
+
+
+def test_owing_a_poll_does_not_wait_on_the_database_before_the_lane_watch(tmp_path: Path, replay_root: Path) -> None:
+    plain = Lab(tmp_path / "plain", lanes=1)
+    activity = Activity()
+    owed = streaming_lab(tmp_path / "owed", replay_root, activity)
+    activity.say("the title shows")
+    seen = {}
+    for name, lab in (("plain", plain), ("owed", owed)):
+        job = lab.enqueue(ids=1)
+        lab.silent.add((0, 1))
+        lab.worker.tick()
+        started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+        connect = lab.run.queue._connect
+
+        def contended(connect: Callable[[], sqlite3.Connection] = connect, lab: Lab = lab) -> sqlite3.Connection:
+            connection = connect()
+
+            def wait_for_the_lock(statement: str) -> None:
+                if statement.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN IMMEDIATE")):
+                    lab.run.now[0] += 2
+
+            connection.set_trace_callback(wait_for_the_lock)
+            return connection
+
+        lab.run.queue._connect = contended
+        lab.run.now[0] = started + 299
+        seen[name] = []
+        for _ in range(3):
+            lab.worker.tick()
+            seen[name].append((lab.lanes()[0][3], lab.run.rows("SELECT state FROM jobs WHERE id = ?", job)))
+            lab.silent.clear()
+
+    assert seen["owed"] == seen["plain"]
+    assert seen["owed"][0] == ("running", [("running",)])
+    assert owed.header()["result"] == plain.header()["result"] == "PASS"
+    assert activity.calls == 0
+
+    owed.worker.stream_activity()
+    assert activity.calls == 3
+    assert [r["text"] for r in stream_records(replay_root, owed)] == ["the title shows"]
+    assert [row[4] for row in lane_telemetry(owed)] == [owed.run.rows("SELECT finished_at FROM qa_lanes")[0][0]]
