@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import math
 
-from lib.dashboard_pages.common import _e
+from lib.dashboard_pages.common import (
+    _JOB_STATE, _bot, _chip, _e, _span, _ticket, _tile_label, duration, model_effort,
+    px_job_strip, px_state, px_strip, ticket_page_href,
+)
 
 
 TILE_STATE: dict[str, dict] = {
@@ -25,6 +28,12 @@ TILE_STATE: dict[str, dict] = {
 
 GLYPH_ORDER = [2, 0, 1, 3]
 
+ATTENTION_CHIPS = [
+    ("looping", "looping", "warn"),
+    ("tests_failing", "tests failing", "bad"),
+    ("stuck", "quiet", "warn"),
+]
+
 
 def verb_at(state: str, secs: int, seed: int) -> str:
     verbs = TILE_STATE[state]["verbs"]
@@ -37,3 +46,97 @@ def _letters(text: str) -> str:
 
 def _tone(cls: str) -> str:
     return f" {cls}" if cls else ""
+
+
+def _device_chip(device: dict, down: bool) -> str:
+    if not device["enabled"]:
+        return _chip("DISABLED", "muted")
+    if device["placeholder"]:
+        return _chip("PLACEHOLDER", "warn")
+    if not device["listed"]:
+        return _chip("UNLISTED", "warn")
+    if down:
+        return _chip("PROBE DOWN", "bad")
+    return ""
+
+
+def _slot(row: dict, seed: int = 1) -> str:
+    name = px_state(row)
+    spec = TILE_STATE.get(name, TILE_STATE["unknown"])
+    who = row["recipient"] if row["recipient"] in ("claude", "codex", "cursor", "grok") else "other"
+    model = model_effort(row.get("exposure"))
+    title = (
+        f"{_ticket(row, full=True)} · {row['action']}"
+        + (f" · round {row['round']}" if row.get("round") else "")
+        + (f" · {model}" if model else "")
+        + f" (job {row['job']})"
+    )
+    badge = _JOB_STATE.get(str(row.get("stale_cause"))) or (
+        TILE_STATE.get(str(row.get("job_state")), {}).get("chip") if name == "overdue" else spec.get("chip")
+    )
+    telemetry = (row.get("telemetry") or {}) if row.get("job_state") == "running" and not badge and spec["hb"] == "live" else {}
+    activity = telemetry.get("live_activity")
+    attention = telemetry.get("attention") or {}
+    chips = [(label, tone) for flag, label, tone in ATTENTION_CHIPS if attention.get(flag) is True]
+    highlight = " attention-bad" if any(tone == "bad" for _, tone in chips) else " attention-warn" if chips else ""
+    line1 = (
+        _bot(row["recipient"]) + _span("ticket", _tile_label(row)) + (_chip(badge[0], badge[1]) if badge else "")
+        + "".join(_chip(label, tone) for label, tone in chips)
+    )
+    line2 = ""
+    if spec.get("verbs"):
+        cells = "".join(f'<i class="on"></i>' if q == GLYPH_ORDER[0] else "<i></i>" for q in range(4))
+        line2 = f'<span class="glyph" aria-hidden="true">{cells}</span>'
+    if isinstance(activity, str) and activity:
+        line2 += f'<span class="verb live activity" title="{_e(activity)}">{_e(activity)}</span>'
+    else:
+        text = verb_at(name, 0, seed) if spec.get("verbs") else (row["action"] if spec["text"] is None else spec["text"])
+        line2 += f'<span class="verb{_tone(spec["tone"])}" role="img" aria-label="{_e(text)}">{_letters(str(text))}</span>'
+    rnd = str(row.get("round") or "")
+    pips = ""
+    parts = rnd.split("/")
+    if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+        cur, cap = int(parts[0]), min(6, int(parts[1]))
+        cells = "".join(
+            f'<i class="{"done" if k < cur else "cur"}"></i>' if k <= cur else "<i></i>"
+            for k in range(1, cap + 1)
+        )
+        pips = (
+            f'<span class="round" title="round {_e(rnd)}"><span class="pips" aria-hidden="true">{cells}</span>'
+            f"{_span(None, rnd)}</span>"
+        )
+    line3 = (
+        ("" if name == "unknown" else _span("action", row["action"])) + pips
+        + (_span("model", model) if model else "")
+        + f'<span class="t">T+ <b>{duration(row["elapsed_seconds"])}</b></span>'
+    )
+    hb = spec["hb"]
+    level = _tone(hb if hb in ("warn", "bad") else "")
+    age = row.get("heartbeat_age_seconds")
+    if hb == "none":
+        width, hb_text = 0, "hb —"
+    elif hb == "live":
+        safe = max(0, int(age or 0))
+        width, hb_text = max(8, 100 - safe * 6), f"hb {duration(safe)}"
+    else:
+        width, hb_text = 100, f"hb {duration(age)}"
+    line4 = (
+        f'<div class="hbar{level}" aria-hidden="true"><i style="width:{width}%"></i></div>'
+        f'<span class="hbt{level}">{_e(hb_text)}</span>'
+    )
+    return (
+        f'<a class="tile {who}{" bad" if spec.get("bad") else ""}{highlight}" href="{_e(ticket_page_href(row))}" '
+        f'title="{_e(title)}">{px_job_strip(row, 16)}<div class="tile-body">'
+        f'<div class="tile-l1">{line1}</div><div class="tile-l2">{line2}</div>'
+        f'<div class="tile-l3">{line3}</div><div class="tile-l4">{line4}</div></div></a>'
+    )
+
+
+def _held_tile(key: str, seed: int) -> str:
+    strip = px_strip(key, state="held", seed=seed, height=16)
+    return f'<div class="tile empty px-held">{strip}<div class="lbl">held</div></div>'
+
+
+def _idle_tile(key: str, off: bool, seed: int, height: int = 16) -> str:
+    strip = px_strip(key, state="held" if off else "idle", seed=seed, height=height)
+    return f'<div class="tile empty free">{strip}<div class="lbl">{"off" if off else "idle"}</div></div>'
