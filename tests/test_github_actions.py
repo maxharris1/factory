@@ -2949,12 +2949,24 @@ def test_base_checks_reads_each_workflows_latest_completed_run_by_job_name() -> 
     assert gh.count(base_jobs(501)) == 0
 
 
-def test_base_checks_skips_a_run_a_newer_push_cancelled_for_the_last_decided_run() -> None:
+def test_base_checks_reads_no_run_older_than_the_last_decided_run() -> None:
     actions, gh = adapter()
     cancelled = {**base_run(503), "conclusion": "cancelled"}
     gh.route(
         BASE_RUNS,
-        json_result({"workflow_runs": [cancelled, {**base_run(502), "conclusion": "success"}]}),
+        json_result(
+            {
+                "workflow_runs": [
+                    cancelled,
+                    {**base_run(502), "conclusion": "success"},
+                    {**base_run(501), "conclusion": "failure"},
+                ]
+            }
+        ),
+    )
+    gh.route(
+        base_jobs(503),
+        json_result({"jobs": [{"id": 9003, "name": "test (1/3)", "conclusion": "cancelled"}]}),
     )
     gh.route(
         base_jobs(502),
@@ -2965,7 +2977,61 @@ def test_base_checks_skips_a_run_a_newer_push_cancelled_for_the_last_decided_run
 
     assert checks == {"test (1/3)": BaseCheck("test (1/3)", "success", "502", "9002", "sha502")}
     assert main_red(checks, ["test (*)"]) is None
-    assert gh.count(base_jobs(503)) == 0
+    assert gh.count(base_jobs(501)) == 0
+
+
+def shards(run_id: int, first: str, rest: str = "success") -> GhResult:
+    jobs = [
+        {"id": run_id * 10 + n, "name": f"test ({n}/3)", "conclusion": first if n == 1 else rest}
+        for n in (1, 2, 3)
+    ]
+    return json_result({"jobs": jobs})
+
+
+def route_cancelled_run_over_decided_run(gh: RecordedGh, newer: GhResult, older: GhResult) -> None:
+    cancelled = {**base_run(503), "conclusion": "cancelled"}
+    gh.route(
+        BASE_RUNS,
+        json_result({"workflow_runs": [cancelled, {**base_run(502), "conclusion": "failure"}]}),
+    )
+    gh.route(base_jobs(503), newer)
+    gh.route(base_jobs(502), older)
+
+
+def test_base_checks_keeps_required_jobs_a_cancelled_run_finished_over_an_older_red_run() -> None:
+    actions, gh = adapter()
+    newer = json.loads(shards(503, "success").stdout)
+    newer["jobs"].append({"id": 5039, "name": "checks", "conclusion": "cancelled"})
+    route_cancelled_run_over_decided_run(gh, json_result(newer), shards(502, "failure"))
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks["test (1/3)"] == BaseCheck("test (1/3)", "success", "503", "5031", "sha503")
+    assert main_red(checks, ["test (*)"]) is None
+
+
+def test_base_checks_reads_a_required_job_a_cancelled_run_failed_as_red() -> None:
+    actions, gh = adapter()
+    route_cancelled_run_over_decided_run(gh, shards(503, "failure"), shards(502, "success"))
+
+    red = main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"])
+
+    assert red is not None
+    assert red.head == "sha503"
+    assert [check.name for check in red.checks] == ["test (1/3)"]
+
+
+def test_base_checks_reads_past_a_job_a_newer_push_cancelled_to_the_last_decided_run() -> None:
+    actions, gh = adapter()
+    route_cancelled_run_over_decided_run(
+        gh, shards(503, "success", "cancelled"), shards(502, "success", "failure")
+    )
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks["test (1/3)"].run_id == "503"
+    assert checks["test (2/3)"] == BaseCheck("test (2/3)", "failure", "502", "5022", "sha502")
+    assert main_red(checks, ["test (*)"]) is not None
 
 
 def test_base_checks_never_reads_a_run_still_going_on_the_base_tip() -> None:

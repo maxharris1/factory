@@ -1251,7 +1251,7 @@ class GitHubReviewActions:
 
     def base_checks(self, repo: str, branch: str) -> dict[str, BaseCheck]:
         path = _repo_path(repo)
-        latest: dict[object, tuple[int, str]] = {}
+        runs_by_workflow: dict[object, list[tuple[int, str, bool]]] = {}
         for number in range(1, BASE_RUN_PAGES + 1):
             page = _object(
                 self._json(
@@ -1263,24 +1263,32 @@ class GitHubReviewActions:
             if not isinstance(runs, list):
                 raise GitHubAdapterError("workflow runs page has no workflow_runs list")
             for run in map(_object, runs):
-                if run.get("conclusion") == "cancelled":
-                    continue
                 run_id = run.get("id")
                 if isinstance(run_id, bool) or not isinstance(run_id, int):
                     raise GitHubAdapterError("workflow run has no numeric id")
                 head = run.get("head_sha")
                 if not isinstance(head, str):
                     raise GitHubAdapterError("workflow run has no head sha")
-                workflow = run.get("workflow_id")
-                latest[workflow] = max(latest.get(workflow, (run_id, head)), (run_id, head))
+                cancelled = run.get("conclusion") == "cancelled"
+                runs_by_workflow.setdefault(run.get("workflow_id"), []).append(
+                    (run_id, head, cancelled)
+                )
             if len(runs) < 100:
                 break
+        read: list[tuple[int, str, bool]] = []
+        for workflow_runs in runs_by_workflow.values():
+            for run in sorted(workflow_runs, reverse=True):
+                read.append(run)
+                if not run[2]:
+                    break
         checks: dict[str, BaseCheck] = {}
-        for run_id, head in sorted(latest.values(), reverse=True):
+        for run_id, head, cancelled in sorted(read, reverse=True):
             for job in map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")):
                 job_id, name, conclusion = job.get("id"), str(job.get("name")), job.get("conclusion")
                 if isinstance(job_id, bool) or not isinstance(job_id, int):
                     raise GitHubAdapterError("run job has no numeric id")
+                if cancelled and conclusion == "cancelled":
+                    continue
                 checks.setdefault(
                     name,
                     BaseCheck(
