@@ -10,7 +10,7 @@ import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import ci, efficiency, lanes, machine, mc_shell, shell, tickets
+from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, shell, tickets
 from lib.dashboard_pages.common import (
     _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, ticket_page_href,
 )
@@ -293,11 +293,11 @@ def working_now(snapshot: dict) -> str:
 
 def _room(entry: dict, now: float) -> Room:
     harness, age = entry["harness"], entry["age_seconds"]
-    known = (efficiency._name(entry), f"head-{harness}-{entry['account']}")
+    known = (accounts._name(entry), f"head-{harness}-{entry['account']}")
     read = "never read" if age is None else f"read {duration(age)} ago"
     if entry["state"] == "not tracked":
         return Room(harness, *known, "unknown", "muted", 0, f"not tracked: {entry['not_tracked']} · {read}")
-    view = efficiency._view(entry, now)
+    view = accounts._view(entry, now)
     if not view["limit"] and view["pct"] is None:
         return Room(harness, *known, "unknown", "muted", 0,
                     f"{'no telemetry' if entry['state'] == 'no telemetry' else 'no reading'} · {read}")
@@ -315,7 +315,7 @@ def headroom_model(snapshot: dict) -> list[Room]:
 
 def _room_row(room: Room, index: int) -> str:
     meter = shell.px_strip(room.key, effect="meter", tint=TONE_TINT[room.tone], used=room.lit,
-                           slots=efficiency.METER_CELLS, seed=index, still=True, cell=2, height=8)
+                           slots=accounts.METER_CELLS, seed=index, still=True, cell=2, height=8)
     return (
         f'<div class="fl-room">{_span("bot " + room.harness, room.harness)}{_span("fl-hname", room.name)}'
         f'<span class="fl-hmeter" aria-hidden="true">{meter}</span>'
