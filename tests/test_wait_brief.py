@@ -302,6 +302,35 @@ def test_optional_strings_may_be_empty():
             pytest.param(edited(path, " \u00a0 "), "empty", id=f"whitespace-{name}")
             for name, path, _cap, _required in FIELDS
         ),
+        *(
+            pytest.param(edited(["choices", 0, "reply_text"], f"Keep{ch}cache"), "control", id=f"control-{name}")
+            for name, ch in [
+                ("newline", "\n"),
+                ("tab", "\t"),
+                ("cr", "\r"),
+                ("nul", "\x00"),
+                ("bel", "\x07"),
+                ("esc", "\x1b"),
+                ("del", "\x7f"),
+                ("c1-nel", "\x85"),
+                ("alm", "\u061c"),
+                ("lrm", "\u200e"),
+                ("rlm", "\u200f"),
+                ("lre", "\u202a"),
+                ("rle", "\u202b"),
+                ("pdf", "\u202c"),
+                ("lro", "\u202d"),
+                ("rlo", "\u202e"),
+                ("lri", "\u2066"),
+                ("rli", "\u2067"),
+                ("fsi", "\u2068"),
+                ("pdi", "\u2069"),
+            ]
+        ),
+        *(
+            pytest.param(edited(path, "line one\nline two"), "control", id=f"control-in-{name}")
+            for name, path, _cap, _required in FIELDS
+        ),
     ],
 )
 def test_rejects(text, reason):

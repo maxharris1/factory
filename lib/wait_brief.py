@@ -16,6 +16,7 @@ import dataclasses
 import json
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, TypeVar, cast, get_args
@@ -30,6 +31,7 @@ RejectReason = Literal[
     "context-size",
     "context-key",
     "wrong-type",
+    "control",
     "empty",
     "oversize",
 ]
@@ -43,6 +45,7 @@ CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
 T = TypeVar("T", bound=str)
 
 FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
+BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
 @dataclass(frozen=True)
@@ -220,6 +223,8 @@ def _literal(value: object, allowed: frozenset[T]) -> T:
 def _text(value: object, limit: Limit) -> str:
     if not isinstance(value, str):
         raise _Reject("wrong-type")
+    if any(unicodedata.category(ch) == "Cc" or ch in BIDI_CONTROLS for ch in value):
+        raise _Reject("control")
     if (limit.required or value) and not value.strip():
         raise _Reject("empty")
     if len(value) > limit.cap:
