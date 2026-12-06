@@ -10,8 +10,8 @@ from lib.dispatch.constants import HANDED_OFF_EXTERNALLY
 from lib.dashboard_pages.activity import _VERDICT
 from lib.dashboard_pages.lanes import TILE_STATE
 from lib.dashboard_pages.common import (
-    _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_links, _panel, qa_comment_href,
-    qa_href, qa_tone, _short, _span, _td, _ticket, ticket_page_href,
+    _JOB_STATE, _bot, checks_link, checks_named, _chip, duration, _e, github_links, _panel, qa_run_line, _short,
+    _span, _td, _ticket, ticket_page_href,
 )
 from lib.dashboard_static import read_asset
 
@@ -228,29 +228,6 @@ def _in_state(ticket: dict) -> str:
     return _span("tk-in", f"in {ticket['state']}" + ("" if age is None else f" {duration(age)}"))
 
 
-def _qa_line(ticket: dict, run: dict) -> str:
-    facts = [run["state"], run["scope"]]
-    if run["lanes"]:
-        facts.append(f"{run['lanes']} lane" + ("" if run["lanes"] == 1 else "s"))
-    if run["passed"] is not None:
-        facts.append(f"{run['passed']}/{run['total']} scenarios")
-    label = f"QA {run['result']}" if run["result"] else "QA"
-    shootout = _span("tk-tag", "shootout") if run["arm"] == "shootout" else ""
-    href = qa_href(run["run"])
-    evidence = (
-        f'<a href="{href}">evidence</a>' if run["evidence"] == "present" and href
-        else _span(None, run["evidence_label"] or "")
-    )
-    comment_href = qa_comment_href(ticket, run)
-    if comment_href:
-        evidence += f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>'
-    return (
-        f'<div class="tk-run">{_chip(label, qa_tone(run))}'
-        f'{_span("tk-dev", run["runner"])}{shootout}{_span("tk-out", " · ".join(facts))}{evidence}'
-        f'{_span("tk-t", duration(run["elapsed_seconds"]))}</div>'
-    )
-
-
 def _ci_line(ticket: dict, ci: dict) -> str:
     head = _span("tk-dev", ci["head_short"]) if ci.get("head_short") else ""
     return (
@@ -323,7 +300,7 @@ def _card(card: dict) -> str:
                 )
     if stale:
         lines += _ci_line(ticket, stale)
-    lines += "".join(_qa_line(ticket, run) for run in card["qa"])
+    lines += "".join(qa_run_line(ticket, run) for run in card["qa"])
     cls = "tk-card tk-stop" if stop else "tk-card tk-stale" if kind == "stale" else "tk-card"
     return (
         f'<div class="{cls}" data-ticket="{_e(_key(ticket))}"'
