@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from lib.dispatch.qa import QaFix
     from lib.dispatch.rebase import RebaseStep
     from lib.evidence.ci import CIEvidence
+    from lib.factory_md import FactoryConfig
 
 DriverWakeStep = Literal["wait", "rewake", "flag"]
 
@@ -523,6 +524,7 @@ class DetailMixin:
         *,
         dedupe_key: str,
         ci: CIEvidence | None = None,
+        accepted_ready: bool = False,
     ) -> tuple[Job, Comment | None]:
         """Enqueue comment's step; when dedupe drops the job, flag the ticket
         (issue #84). Returns the job holding the key and the later trusted
@@ -541,6 +543,8 @@ class DetailMixin:
             job, answered = self._enqueue_step(
                 connection, ticket, comment, request, dedupe_key=dedupe_key, ci=ci
             )
+            if accepted_ready:
+                self._capture_upkeep(connection, ticket, request.head, merged=False)
             if answered is None:
                 self._flag_dropped(connection, ticket, request, job)
             connection.commit()
@@ -826,7 +830,9 @@ class DetailMixin:
             "repo_skill_paths": [
                 f".claude/skills/{skill}/SKILL.md"
                 for skill in ticket.factory.skills
+                if action != "review" or skill not in _verify_skills(ticket.factory)
             ],
+            **({"verify_skills": sorted(_verify_skills(ticket.factory))} if action == "review" else {}),
             "post_to": _post_to(ticket.pr_number),
             "action": action,
             "head": head,
@@ -1135,3 +1141,7 @@ def _review_bases(details: list[str]) -> dict[int, str]:
         bases[number - 1] = str(rebase["reviewed_base"])
         bases[number] = str(rebase["base"])
     return bases
+
+
+def _verify_skills(factory: FactoryConfig) -> set[str]:
+    return {name for name in (factory.verify, factory.qa and factory.qa.verify) if name}

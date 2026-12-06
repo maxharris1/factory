@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import logging
 from pathlib import Path
 import socket
@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from lib import qa_runners
-from lib.qa_runners import AgentInfo, Lane, LaunchError, LaunchFailed, Launched, RunnerOutage, UsageLimit
+from lib.qa_runners import ActivityEntry, AgentInfo, Lane, LaunchError, LaunchFailed, Launched, RunnerOutage, UsageLimit
 from lib.qa_runners.cursor_cloud import (
     API_VERSION,
     DEFAULT_API_BASE,
@@ -241,12 +241,12 @@ def test_ping_rejects_malformed_or_non_object_json_response(body: str) -> None:
         assert isinstance(exc_info.value, LaunchError)
 
 
-def _capture_ping_error(runner: CursorCloudRunner) -> LaunchError:
+def _capture_error(call: Callable[[], object]) -> LaunchError:
     try:
-        runner.ping()
+        call()
     except LaunchError as exc:
         return exc
-    pytest.fail("expected ping() to raise LaunchError")
+    pytest.fail("expected the call to raise LaunchError")
 
 
 def test_failed_call_leaks_no_key_or_authorization_header(
@@ -273,18 +273,26 @@ def test_failed_call_leaks_no_key_or_authorization_header(
         runner = _make_runner(primary.base_url, env={DEFAULT_KEY_ENV: sentinel})
         closed_runner = _make_runner(_closed_local_base_url(), env={DEFAULT_KEY_ENV: sentinel})
 
-        scenarios: list[tuple[CursorCloudRunner, type[LaunchError]]] = [
-            (runner, LaunchFailed),
-            (runner, LaunchFailed),
-            (runner, RunnerOutage),
-            (runner, UsageLimit),
-            (runner, LaunchFailed),
-            (runner, LaunchFailed),
-            (closed_runner, RunnerOutage),
+        primary.queue_response(
+            401,
+            {"code": "unauthorized", "message": f"Rejected Authorization: Bearer {sentinel}"},
+        )
+        primary.queue_redirect(302, f"{redirect_target.base_url}/steal-activity")
+
+        scenarios: list[tuple[Callable[[], object], type[LaunchError]]] = [
+            (runner.ping, LaunchFailed),
+            (runner.ping, LaunchFailed),
+            (runner.ping, RunnerOutage),
+            (runner.ping, UsageLimit),
+            (runner.ping, LaunchFailed),
+            (runner.ping, LaunchFailed),
+            (closed_runner.ping, RunnerOutage),
+            (lambda: runner.activity("bc-1"), LaunchFailed),
+            (lambda: runner.activity("bc-1"), LaunchFailed),
         ]
 
-        for target_runner, expected_exc in scenarios:
-            exc = _capture_ping_error(target_runner)
+        for call, expected_exc in scenarios:
+            exc = _capture_error(call)
             assert isinstance(exc, expected_exc)
             captured = capsys.readouterr()
             surfaces = (
@@ -299,7 +307,7 @@ def test_failed_call_leaks_no_key_or_authorization_header(
                 assert sentinel not in surface
                 assert "authorization" not in surface.lower()
 
-        assert len(primary.requests) == 6
+        assert len(primary.requests) == 8
         for recorded in primary.requests:
             assert recorded.header("Authorization") == f"Bearer {sentinel}"
         assert redirect_target.requests == []
@@ -563,7 +571,7 @@ def test_status_maps_every_run_state(tmp_path: Path, run_status: str, expected: 
         assert runner.status(agent_id) == expected
 
 
-@pytest.mark.parametrize("method", ["status", "stop", "describe"])
+@pytest.mark.parametrize("method", ["status", "stop", "describe", "activity"])
 @pytest.mark.parametrize("bad_id", ["../v1/environments", "bc-1/runs", "agent-1", ""])
 def test_unsafe_agent_ids_never_reach_a_url(tmp_path: Path, method: str, bad_id: str) -> None:
     with CursorApiFake() as fake:
@@ -604,7 +612,7 @@ def test_describe_swallows_errors_to_unknown(tmp_path: Path) -> None:
     ("status", "expected"),
     [(429, UsageLimit), (503, RunnerOutage), (400, LaunchFailed)],
 )
-@pytest.mark.parametrize("method", ["launch", "status", "stop"])
+@pytest.mark.parametrize("method", ["launch", "status", "stop", "activity"])
 def test_calls_classify_http_errors(tmp_path: Path, method: str, status: int, expected: type[LaunchError]) -> None:
     with CursorApiFake() as fake:
         agent_id = fake.create_agent()
@@ -615,3 +623,187 @@ def test_calls_classify_http_errors(tmp_path: Path, method: str, status: int, ex
                 runner.launch(_lane())
             else:
                 getattr(runner, method)(agent_id)
+
+
+def _assistant(message_id: str, text: str) -> dict[str, str]:
+    return {"id": message_id, "type": "assistant_message", "text": text}
+
+
+def _user(message_id: str, text: str) -> dict[str, str]:
+    return {"id": message_id, "type": "user_message", "text": text}
+
+
+def test_activity_returns_assistant_entries_in_order(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        fake.set_conversation(
+            agent_id,
+            [
+                _user("m-1", BRIEF),
+                _assistant("m-2", "Opening the dashboard."),
+                _assistant("m-3", "The lane list renders."),
+                _user("m-4", "Also check the replay."),
+                _assistant("m-5", "Replay plays to the end."),
+            ],
+        )
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+
+        entries = runner.activity(agent_id)
+
+        assert entries == [
+            ActivityEntry("m-2", "assistant", "Opening the dashboard."),
+            ActivityEntry("m-3", "assistant", "The lane list renders."),
+            ActivityEntry("m-5", "assistant", "Replay plays to the end."),
+        ]
+        assert not {"m-1", "m-4"} & {entry.id for entry in entries}
+        [req] = fake.requests
+        assert (req.method, req.path) == ("GET", f"/v0/agents/{agent_id}/conversation")
+
+
+def test_activity_entry_repr_hides_text() -> None:
+    assert "agent output" not in repr(ActivityEntry("m-1", "assistant", "agent output"))
+
+
+def test_activity_skips_unusable_items(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        fake.set_conversation(
+            agent_id,
+            [
+                {"type": "assistant_message", "text": "no id"},
+                {"id": "", "type": "assistant_message", "text": "empty id"},
+                {"id": 7, "type": "assistant_message", "text": "number id"},
+                {"id": "m-text", "type": "assistant_message", "text": None},
+                {"id": "m-tool", "type": "tool_call", "text": "ran a tool"},
+                {"id": "m-untyped", "text": "no type"},
+                "not a message",
+                None,
+                _assistant("m-ok", "kept"),
+            ],
+        )
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        assert runner.activity(agent_id) == [ActivityEntry("m-ok", "assistant", "kept")]
+
+
+def test_activity_sends_unredirected_bearer_key(tmp_path: Path) -> None:
+    with CursorApiFake(expected_key="k-activity") as fake:
+        agent_id = fake.create_agent()
+        runner = _make_runner(fake.base_url, env={DEFAULT_KEY_ENV: "k-activity"}, work_root=tmp_path)
+        assert runner.activity(agent_id) == []
+        [req] = fake.requests
+        assert req.header("Authorization") == "Bearer k-activity"
+        assert req.header("Accept") == "application/json"
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_activity_refuses_redirects_without_following(tmp_path: Path, status: int) -> None:
+    sentinel = "crsr-activity-redirect-key"
+    with CursorApiFake() as first, CursorApiFake() as second:
+        agent_id = second.create_agent()
+        first.queue_redirect(status, f"{second.base_url}/v0/agents/{agent_id}/conversation")
+        runner = _make_runner(first.base_url, env={DEFAULT_KEY_ENV: sentinel}, work_root=tmp_path)
+        with pytest.raises(LaunchFailed) as exc_info:
+            runner.activity(agent_id)
+        assert sentinel not in str(exc_info.value)
+        assert len(first.requests) == 1
+        assert second.requests == []
+
+
+def test_activity_redacts_key_and_tokens_in_text(tmp_path: Path) -> None:
+    sentinel = "crsr-activity-secret-5e4d3c"
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        fake.set_conversation(
+            agent_id,
+            [
+                _assistant("m-1", f"The key is {sentinel} here."),
+                _assistant("m-2", "Sent Bearer abc.def to the API."),
+                _assistant("m-3", "Header was Basic Zm9v today."),
+            ],
+        )
+        runner = _make_runner(fake.base_url, env={DEFAULT_KEY_ENV: sentinel}, work_root=tmp_path)
+
+        entries = runner.activity(agent_id)
+
+        assert [entry.text for entry in entries] == [
+            "The key is <redacted> here.",
+            "Sent <redacted> to the API.",
+            "Header was <redacted> today.",
+        ]
+        assert sentinel not in repr([(entry.id, entry.kind, entry.text) for entry in entries])
+
+
+@pytest.mark.parametrize("status", [404, 405, 501])
+def test_activity_returns_empty_when_conversation_is_absent(tmp_path: Path, status: int) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.queue_response(status, {"error": {"code": "x", "message": "no"}})
+        assert runner.activity("bc-1") == []
+        assert len(fake.requests) == 1
+
+
+def test_activity_of_an_unknown_agent_is_empty(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        assert runner.activity("bc-missing") == []
+        assert [r.path for r in fake.requests] == ["/v0/agents/bc-missing/conversation"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html>bad gateway</html>",
+        "[]",
+        {},
+        {"messages": "nope"},
+        {"messages": None},
+        {"messages": {"m-1": _assistant("m-1", "dict, not list")}},
+        b"{" + b" " * (1024 * 1024) + b"}",
+    ],
+    ids=["html", "array", "empty", "string", "null", "dict", "oversize"],
+)
+def test_activity_returns_empty_on_unrecognized_payload(tmp_path: Path, body: Any) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        fake.queue_response(200, body)
+        assert runner.activity("bc-1") == []
+
+
+class _EnvChangingOpener:
+    def __init__(self, inner: Any, environ: dict[str, str], replacement: dict[str, str]) -> None:
+        self._inner = inner
+        self._environ = environ
+        self._replacement = replacement
+
+    def open(self, req: Any, timeout: float | None = None) -> Any:
+        self._environ.clear()
+        self._environ.update(self._replacement)
+        return self._inner.open(req, timeout=timeout)
+
+
+@pytest.mark.parametrize("replacement", [{}, {DEFAULT_KEY_ENV: "crsr-rotated-key"}], ids=["cleared", "rotated"])
+@pytest.mark.parametrize("status", [404, 405, 501])
+def test_activity_absent_ignores_key_changes_during_the_call(
+    tmp_path: Path, status: int, replacement: dict[str, str]
+) -> None:
+    environ = {DEFAULT_KEY_ENV: "crsr-request-key"}
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, env=environ, work_root=tmp_path)
+        runner._opener = _EnvChangingOpener(runner._opener, environ, replacement)
+        fake.queue_response(status, {"error": {"code": "x", "message": "no"}})
+        assert runner.activity("bc-1") == []
+        assert [r.header("Authorization") for r in fake.requests] == ["Bearer crsr-request-key"]
+
+
+@pytest.mark.parametrize("replacement", [{}, {DEFAULT_KEY_ENV: "crsr-rotated-key"}], ids=["cleared", "rotated"])
+def test_activity_redacts_the_key_it_sent_when_the_key_changes_during_the_call(
+    tmp_path: Path, replacement: dict[str, str]
+) -> None:
+    sent = "crsr-request-key"
+    environ = {DEFAULT_KEY_ENV: sent}
+    with CursorApiFake() as fake:
+        agent_id = fake.create_agent()
+        fake.set_conversation(agent_id, [_assistant("m-1", f"The key is {sent} here.")])
+        runner = _make_runner(fake.base_url, env=environ, work_root=tmp_path)
+        runner._opener = _EnvChangingOpener(runner._opener, environ, replacement)
+        assert runner.activity(agent_id) == [ActivityEntry("m-1", "assistant", "The key is <redacted> here.")]

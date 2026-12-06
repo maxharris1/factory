@@ -115,6 +115,9 @@ SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
     ("review", "full"): SkillScope(REVIEWER_FULL_FILES, with_playbook=False, after_playbook=()),
     ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
     ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
+    ("review", "evidence-check"): SkillScope(
+        (REVIEWER_ROUTER,), with_playbook=False, after_playbook=(), with_helpers=False
+    ),
 }
 ADAPTERS = {
     "claude-bot": _pstack("docs/harness/claude-code.md"),
@@ -225,7 +228,7 @@ def _root_problem(factory_root: str) -> str | None:
 
 def section(router: Router) -> str:
     reading = (
-        "Read the builder router and your harness adapter"
+        f"Read the {router.role} router and your harness adapter"
         if router.models is None
         else "Read the router (the first path) and the pstack files it names"
     )

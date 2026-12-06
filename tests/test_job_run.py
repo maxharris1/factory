@@ -2234,3 +2234,66 @@ def test_without_duplex_the_command_inherits_stdin(tmp_path: Path) -> None:
             os.close(saved)
     assert code == 0
     assert seen.read_text() == "the brief\n"
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_feed_writes_the_commands_stdin_and_closes_it_on_return(gated: bool) -> None:
+    seen = []
+    threads = []
+
+    def feed(stdin):
+        threads.append(threading.current_thread().daemon)
+        stdin.write(b"the brief\n")
+
+    code = job_run.run(
+        [sys.executable, "-c", ECHO_UPPER], beat=lambda: None, interval=1, log=print,
+        started=(lambda _pid: None) if gated else None,
+        feed=feed, output=lambda stdout: seen.append(stdout.read()), budget=job_run.Budget(5),
+    )
+    assert code == 5
+    assert seen == [b"THE BRIEF\n"]
+    assert threads == [True]
+
+
+def test_feed_never_runs_if_the_gate_refuses_the_worker() -> None:
+    calls = []
+
+    def refuse(_pid):
+        raise RuntimeError("no slot")
+
+    code = job_run.run(
+        [sys.executable, "-c", "pass"], beat=lambda: None, interval=1, log=print,
+        started=refuse, feed=calls.append,
+    )
+    assert code == 127
+    assert calls == []
+
+
+def test_feed_and_duplex_cannot_both_own_stdin() -> None:
+    with pytest.raises(ValueError, match="feed"):
+        job_run.run(
+            [sys.executable, "-c", "pass"], beat=lambda: pytest.fail("run started"),
+            interval=1, log=print, feed=lambda _stdin: None, duplex=lambda _stdin, _stdout: None,
+        )
+
+
+def test_feed_without_output_cannot_hold_up_an_exited_child(monkeypatch, capfd) -> None:
+    monkeypatch.setattr(job_run, "OUTPUT_GRACE_SECONDS", 0.1)
+    release = threading.Event()
+
+    def feed(stdin):
+        stdin.write(b"the brief\n")
+        stdin.flush()
+        release.wait(10)
+
+    try:
+        started = time.monotonic()
+        code = job_run.run(
+            [sys.executable, "-c", "import sys; print(sys.stdin.readline().strip())"],
+            beat=lambda: None, interval=1, log=print, feed=feed,
+        )
+        assert time.monotonic() - started < 5
+        assert code == 0
+        assert capfd.readouterr().out == "the brief\n"
+    finally:
+        release.set()

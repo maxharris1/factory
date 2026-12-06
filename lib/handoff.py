@@ -5,7 +5,8 @@ the example keys plus state and builder, which GitHub-issue repos also
 show as labels and which Aut0 carries in the header instead, and reviewer.
 A go's builder and reviewer route that ticket (issue #206). A verdict may
 name repeat=<ac-n|f-n> and unsat=<ac-n>. A plan may name unsat=<ac-n>, the
-criterion it left unmapped. A plan states its expected changed lines in the
+criterion it left unmapped. A verdict from an evidence-check review names
+check=qa-evidence. A plan states its expected changed lines in the
 body as an Estimate: <n> line, which plan_estimate reads.
 A qa reports a QA run at a full 40-character head (issue #758). It alone
 carries the QA_KEYS: result, cause, scope, lanes, env, runner, arm and attempt.
@@ -71,6 +72,7 @@ KEYS = (
     "reviewer",
     "repeat",
     "unsat",
+    "check",
     *QA_KEYS,
 )
 
@@ -104,6 +106,7 @@ STATES = (
 VERDICTS = ("REVISE", "APPROVE", "BLOCKED")
 AC_VALUES = ("met", "unmet")
 RISKS = ("low", "high")
+CHECKS = ("qa-evidence",)
 
 REQUIRED_BY_KIND = {
     "brief": frozenset(),
@@ -179,6 +182,8 @@ def parse_header_line(line: str) -> dict[str, str]:
         raise HandoffError("verdict is only valid on kind=verdict")
     if kind != "verdict" and "repeat" in found:
         raise HandoffError("repeat is only valid on kind=verdict")
+    if kind != "verdict" and "check" in found:
+        raise HandoffError("check is only valid on kind=verdict")
     if kind not in ("plan", "verdict") and "unsat" in found:
         raise HandoffError("unsat is only valid on kind=plan or kind=verdict")
     qa_only = [key for key in QA_KEYS if key in found]
@@ -364,6 +369,10 @@ def _check_value(key: str, value: str) -> None:
     if key == "unsat":
         if _UNSAT.fullmatch(value) is None:
             raise HandoffError(f"bad unsat {value!r}")
+        return
+    if key == "check":
+        if value not in CHECKS:
+            raise HandoffError(f"bad check {value!r}")
         return
     if key in QA_KEYS:
         if QA_KEYS[key].fullmatch(value) is None:

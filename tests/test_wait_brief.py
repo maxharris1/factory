@@ -1,0 +1,251 @@
+"""lib/wait_brief.py: the brief's typed shape, its JSON and key gate (#3429), and its value types."""
+
+import copy
+import dataclasses
+import json
+from types import MappingProxyType
+
+import pytest
+
+from lib.wait_brief import Brief, Choice, Recommendation, Rejected, parse_brief
+
+WHY = "question"
+
+BASE = {
+    "tldr": "The builder asks which cache to keep.",
+    "decision_prompt": "Keep the shared cache or the per-job cache?",
+    "why_it_matters": "The per-job cache downloads 300 MB on every run.",
+    "recommended": {"kind": "choice", "id": "shared", "reason": "It is already warm."},
+    "choices": [
+        {"label": "Shared", "detail": "Keep the shared cache.", "reply_text": "Keep the shared cache.", "is_default": True},
+        {"label": "Per job", "detail": "Use a fresh cache.", "reply_text": "Use a per-job cache.", "is_default": False},
+    ],
+    "action_context": {"question_id": "q1"},
+    "confidence": "medium",
+}
+
+EXPECTED = Brief(
+    tldr="The builder asks which cache to keep.",
+    decision_prompt="Keep the shared cache or the per-job cache?",
+    why_it_matters="The per-job cache downloads 300 MB on every run.",
+    recommended=Recommendation(kind="choice", id="shared", reason="It is already warm."),
+    choices=(
+        Choice(label="Shared", detail="Keep the shared cache.", reply_text="Keep the shared cache.", is_default=True),
+        Choice(label="Per job", detail="Use a fresh cache.", reply_text="Use a per-job cache.", is_default=False),
+    ),
+    action_context=MappingProxyType({"question_id": "q1"}),
+    confidence="medium",
+)
+
+NEUTRAL = Brief(
+    tldr="The ticket waits on an outside fix.",
+    decision_prompt="Nothing to decide yet.",
+    why_it_matters="The ticket resumes when the fix lands.",
+    recommended=None,
+    choices=(),
+    action_context=MappingProxyType({}),
+    confidence="low",
+)
+
+
+def edited(path, value=None, drop=False):
+    doc = copy.deepcopy(BASE)
+    *parents, last = path
+    target = doc
+    for key in parents:
+        target = target[key]
+    if drop:
+        del target[last]
+    else:
+        target[last] = value
+    return json.dumps(doc)
+
+
+def test_valid_brief_parses_to_its_typed_shape():
+    brief = parse_brief(json.dumps(BASE), WHY)
+
+    assert brief == EXPECTED
+    assert brief.as_dict() == BASE
+
+
+@pytest.mark.parametrize("brief", [EXPECTED, NEUTRAL], ids=["full", "neutral"])
+def test_as_dict_round_trips_to_an_equal_brief(brief):
+    assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+
+
+def test_editing_the_export_leaves_the_brief_and_its_round_trip_unchanged():
+    brief = parse_brief(json.dumps(BASE), WHY)
+
+    doc = brief.as_dict()
+    doc["tldr"] = "after"
+    doc["recommended"]["reason"] = "after"
+    del doc["choices"][0]["label"]
+    doc["choices"].append(doc["choices"][1])
+    doc["action_context"]["question_id"] = "after"
+
+    assert brief == EXPECTED
+    assert brief.as_dict() == BASE
+    assert parse_brief(json.dumps(brief.as_dict()), WHY) == EXPECTED
+
+
+def test_brief_is_frozen():
+    brief = parse_brief(json.dumps(BASE), WHY)
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        brief.tldr = "changed"
+    with pytest.raises(TypeError):
+        brief.action_context["question_id"] = "q2"
+
+
+def test_unknown_wait_reason_is_a_caller_error():
+    with pytest.raises(ValueError):
+        parse_brief(json.dumps(BASE), "not-a-reason")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```json\n" + json.dumps(BASE) + "\n```",
+        "```\n" + json.dumps(BASE, indent=2) + "\n```",
+        "\n\n```json\n" + json.dumps(BASE) + "\n```\n\n",
+    ],
+    ids=["json-fence", "bare-fence-indented", "blank-lines-around"],
+)
+def test_one_fence_around_the_json_is_allowed(text):
+    assert parse_brief(text, WHY) == EXPECTED
+
+
+DOC = json.dumps(BASE)
+RECOMMENDED = json.dumps(BASE["recommended"])
+CHOICE = json.dumps(BASE["choices"][0])
+
+
+@pytest.mark.parametrize("number", ["1.7976931348623157e308", "-0.0", "5e-324", "1e-400", "9" * 400])
+def test_finite_numbers_pass_the_json_gate_but_are_not_strings(number):
+    assert parse_brief(DOC.replace('"q1"', number), WHY) == Rejected("wrong-type")
+
+
+SIX_KEYS = {"_": "a", "a" * 32: "b", "question_id": "q1", "job_id": "j1", "pr": "3450", "why_": ""}
+
+
+def test_six_valid_action_context_keys_are_accepted():
+    doc = {
+        **BASE,
+        "recommended": {"kind": "action", "id": "requeue", "reason": "The fix landed."},
+        "action_context": SIX_KEYS,
+        "confidence": "high",
+    }
+
+    brief = parse_brief(json.dumps(doc), WHY)
+
+    assert brief == dataclasses.replace(
+        EXPECTED,
+        recommended=Recommendation(kind="action", id="requeue", reason="The fix landed."),
+        action_context=MappingProxyType(SIX_KEYS),
+        confidence="high",
+    )
+    assert brief.as_dict() == doc
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        pytest.param("Keep the shared cache.", "not-json", id="prose"),
+        pytest.param("[" + DOC + "]", "not-json", id="array"),
+        pytest.param(DOC + DOC, "not-json", id="two-objects"),
+        pytest.param("```json\n```json\n" + DOC + "\n```\n```", "not-json", id="two-nested-fences"),
+        pytest.param("```json\n" + DOC, "not-json", id="unclosed-fence"),
+        pytest.param("~~~json\n" + DOC + "\n~~~", "not-json", id="tilde-fence"),
+        pytest.param("[" * 100_000, "not-json", id="deep-nesting"),
+        *(
+            pytest.param(DOC.replace('"medium"', literal), "not-json", id=f"literal-{literal}")
+            for literal in ("NaN", "Infinity", "-Infinity")
+        ),
+        pytest.param(
+            DOC.replace('"q1"', "[1, NaN]"), "not-json", id="nested-nan"
+        ),
+        *(
+            pytest.param(DOC.replace('"q1"', literal), "not-json", id=f"overflow-{literal}")
+            for literal in ("1e400", "-1e400", "[1, 1E+999]")
+        ),
+        pytest.param('{"tldr": "a", ' + DOC[1:], "duplicate-key", id="duplicate-top-level"),
+        pytest.param(
+            DOC.replace(RECOMMENDED, '{"kind": "choice", "kind": "action", "id": "shared", "reason": "warm"}'),
+            "duplicate-key",
+            id="duplicate-in-recommended",
+        ),
+        pytest.param(
+            DOC.replace(CHOICE, '{"label": "A", "label": "B", "detail": "d", "reply_text": "r", "is_default": true}'),
+            "duplicate-key",
+            id="duplicate-in-choice",
+        ),
+        pytest.param(
+            DOC.replace('{"question_id": "q1"}', '{"question_id": "q1", "question_id": "q2"}'),
+            "duplicate-key",
+            id="duplicate-in-action-context",
+        ),
+        pytest.param(edited(["extra"], "x"), "unknown-key", id="unknown-top-level"),
+        pytest.param(edited(["recommended", "extra"], "x"), "unknown-key", id="unknown-in-recommended"),
+        pytest.param(edited(["choices", 0, "extra"], "x"), "unknown-key", id="unknown-in-choice"),
+        pytest.param(edited(["confidence"], drop=True), "missing-key", id="missing-top-level"),
+        pytest.param(edited(["recommended", "reason"], drop=True), "missing-key", id="missing-in-recommended"),
+        pytest.param(edited(["choices", 1, "is_default"], drop=True), "missing-key", id="missing-in-choice"),
+        pytest.param(edited(["recommended"], "shared"), "wrong-type", id="recommended-not-object"),
+        pytest.param(edited(["choices"], {"label": "Shared"}), "wrong-type", id="choices-not-array"),
+        pytest.param(edited(["choices", 0], "Shared"), "wrong-type", id="choice-not-object"),
+        pytest.param(edited(["action_context"], ["q1"]), "wrong-type", id="action-context-not-object"),
+        pytest.param(edited(["recommended"], []), "wrong-type", id="recommended-array"),
+        pytest.param(edited(["choices", 0], None), "wrong-type", id="choice-null"),
+        pytest.param(edited(["choices"], None), "wrong-type", id="choices-null"),
+        pytest.param(edited(["action_context"], None), "wrong-type", id="action-context-null"),
+        pytest.param(
+            edited(["action_context"], [f"k{i}" for i in range(7)]), "wrong-type", id="action-context-long-array"
+        ),
+        pytest.param(
+            edited(["action_context"], {**SIX_KEYS, "seventh": "x"}), "context-size", id="action-context-seven-keys"
+        ),
+        *(
+            pytest.param(edited(["action_context"], {key: "q1"}), "context-key", id=f"context-key-{name}")
+            for name, key in [
+                ("empty", ""),
+                ("uppercase", "Question_id"),
+                ("digit", "key1"),
+                ("hyphen", "key-1"),
+                ("33-chars", "a" * 33),
+                ("trailing-newline", "question_id\n"),
+                ("non-ascii", "café"),
+            ]
+        ),
+        *(
+            pytest.param(edited(path, 1), "wrong-type", id="text-not-string-" + "-".join(map(str, path)))
+            for path in [
+                ["tldr"],
+                ["decision_prompt"],
+                ["why_it_matters"],
+                ["recommended", "id"],
+                ["recommended", "reason"],
+                ["choices", 0, "label"],
+                ["choices", 0, "detail"],
+                ["choices", 0, "reply_text"],
+            ]
+        ),
+        *(
+            pytest.param(edited(["action_context", "question_id"], value), "wrong-type", id=f"context-value-{name}")
+            for name, value in [("int", 1), ("bool", True), ("null", None), ("array", ["q1"]), ("object", {"nested": "q1"})]
+        ),
+        *(
+            pytest.param(edited(["choices", 0, "is_default"], value), "wrong-type", id=f"is-default-{name}")
+            for name, value in [("one", 1), ("zero", 0), ("string", "true"), ("null", None)]
+        ),
+        *(
+            pytest.param(edited(["recommended", "kind"], value), "wrong-type", id=f"kind-{name}")
+            for name, value in [("other", "other"), ("int", 1), ("null", None), ("array", ["action"])]
+        ),
+        *(
+            pytest.param(edited(["confidence"], value), "wrong-type", id=f"confidence-{name}")
+            for name, value in [("other", "very-high"), ("int", 1), ("null", None), ("object", {"level": "high"})]
+        ),
+    ],
+)
+def test_rejects(text, reason):
+    assert parse_brief(text, WHY) == Rejected(reason)

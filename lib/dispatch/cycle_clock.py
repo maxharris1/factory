@@ -22,6 +22,7 @@ PHASES = (
     "linear-moves",
     "merge-queue",
     "verify-handoffs",
+    "verify-upkeep",
     "reconcile-jobs",
     "ci-board",
     "factory-reads",

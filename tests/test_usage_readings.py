@@ -22,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,15 +31,15 @@ from types import MappingProxyType
 import pytest
 
 from conftest import unguarded_env
-from lib import codex_app_server, codex_rollout, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
+from lib import codex_app_server, codex_rollout, cursor_usage, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
 from lib.device_pool import DevicePool
 from lib.job_token import PROOF_ENV
-from lib.harness_env import account_environ
+from lib.harness_env import account_environ, account_home_env
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.queue import JobRequest, SQLiteJobQueue
-from lib.remote import TAG_ENV, Exchanged, RemoteTarget, SshTransport, ssh_argv
+from lib.remote import LOGIN_SHELL, TAG_ENV, Exchanged, RemoteTarget, SshTransport, ssh_argv
 from lib.telemetry import Scrubber, Session, harness_argv, stream_flags
 from lib.usage_readings import (
     Reading,
@@ -285,6 +286,55 @@ def test_parse_codex_live_reads_the_fixture_at_the_time_asked() -> None:
             Reading("seven_day", None, None, LIVE_NOW, 0, LIVE_NOW)]
     for nothing in ({"rateLimits": None, "why": "timed out"}, {}, None, []):
         assert usage_readings.parse_codex_live(nothing, LIVE_NOW) == []
+
+
+CURSOR_RESET = int(LIVE_NOW) + 3 * 24 * 3600
+CURSOR_WEEKLY = {"used": 0.42, "resetsAt": CURSOR_RESET}
+CURSOR_READ = [Reading("seven_day", 0.42, CURSOR_RESET, LIVE_NOW, 0, LIVE_NOW)]
+
+
+def _cursor_line(reply: object) -> bytes:
+    return json.dumps(reply).encode() + b"\n"
+
+
+def _cursor_cases() -> list[tuple[bytes, tuple]]:
+    read, unexpected, no_number = (CURSOR_READ, "live", None), ([], None, "unexpected reply"), ([], None, "no number")
+    reply = {"weekly": CURSOR_WEEKLY, "via": "cli"}
+    return [
+        (_cursor_line(reply), read),
+        (_cursor_line({**reply, "via": "unofficial"}), (CURSOR_READ, "cursor dashboard (unofficial)", None)),
+        (_cursor_line({**reply, "weekly": {"used": 0.42, "resetsAt": CURSOR_RESET + 0.5}}), read),
+        (b"profile says hi\n" + _cursor_line(reply) + b"\n", read),
+        *[(_cursor_line({"weekly": None, "why": why}), ([], None, why)) for why in cursor_usage.WHY],
+        *[(_cursor_line({"weekly": None, "why": why}), no_number)
+          for why in ("Bearer sk_SYNTHETIC free text", 42, "No Login", ["failed"])],
+        *[(_cursor_line({**reply, "weekly": weekly}), no_number) for weekly in (
+            {"used": 1.5, "resetsAt": CURSOR_RESET}, {"used": True, "resetsAt": CURSOR_RESET},
+            {"used": "0.4", "resetsAt": CURSOR_RESET}, {"used": 0.42}, {"resetsAt": CURSOR_RESET},
+            {"used": 0.42, "resetsAt": CURSOR_RESET + usage_readings.RESET_HORIZON_SECONDS})],
+        *[(_cursor_line(other), unexpected) for other in (
+            {**reply, "extra": 1}, {**reply, "weekly": {**CURSOR_WEEKLY, "extra": 1}}, {**reply, "via": "dashboard"},
+            {**reply, "via": ["cli"]}, {**reply, "weekly": [0.42]}, {"weekly": None, "why": "failed", "via": "cli"},
+            {"weekly": CURSOR_WEEKLY}, [reply])],
+        (b"Bearer sk_SYNTHETIC not json\n", unexpected),
+        (b"", unexpected),
+    ]
+
+
+@pytest.mark.parametrize(("stdout", "expected"), _cursor_cases())
+def test_parse_cursor_usage_keeps_only_the_reader_line(stdout: bytes, expected: tuple) -> None:
+    result = usage_readings.parse_cursor_usage(stdout, LIVE_NOW)
+    assert result == usage_readings.CursorReply(*expected)
+    assert "SYNTHETIC" not in repr(result) and "No Login" not in repr(result)
+
+
+def test_a_cursor_unofficial_row_keeps_its_source_name() -> None:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        usage_readings.store(
+            connection, harness="cursor", bot="cursor-bot", device="pc", job_id="refresh",
+            readings=CURSOR_READ, source=usage_readings.CURSOR_UNOFFICIAL,
+        )
+        assert [row.source_name() for row in usage_readings.stored(connection)] == ["cursor dashboard (unofficial)"]
 
 
 TOKEN_COUNT_NULL = (b'{"timestamp":"2026-11-14T16:26:00.000Z","type":"event_msg","payload":'
@@ -712,6 +762,7 @@ def test_a_remote_probe_timeout_logs_a_timeout(tmp_path: Path, monkeypatch: pyte
 ACCOUNT_TOKENS = {
     "claude": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+    "cursor": ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"),
 }
 TOKEN_VALUE = "sk_SYNTHETIC_account_token"
 ENV_DUMP = f"""#!{sys.executable}
@@ -839,6 +890,49 @@ def test_the_codex_usage_script_runs_the_driver_then_the_rollout_reader_as_the_a
     else:
         assert "CODEX_HOME" not in seen["env"]
         assert {seen["env"][name] for name in ACCOUNT_TOKENS["codex"]} == {TOKEN_VALUE}
+
+
+def _fake_cursor_agent(cycle_end_ms: int) -> str:
+    return f"""#!{sys.executable}
+import json, os, sys
+json.dump(dict(os.environ), open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json"), "w"))
+if sys.argv[1:] == ["--help"]:
+    print("Commands:\\n  usage  Show plan usage")
+elif sys.argv[1:] == ["usage", "--output-format", "json"]:
+    print(json.dumps({{"planUsage": {{"totalPercentUsed": 42}}, "billingCycleEnd": "{cycle_end_ms}"}}))
+"""
+
+
+@pytest.mark.parametrize("account", ["side", "login"])
+def test_the_cursor_usage_script_runs_the_reader_as_the_account(tmp_path: Path, account: str) -> None:
+    now = time.time()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "cursor-agent").write_text(_fake_cursor_agent((int(now) + 3 * 24 * 3600) * 1000), encoding="utf-8")
+    (bin_dir / "cursor-agent").chmod(0o755)
+    home = _login_home(tmp_path, "cursor", bin_dir)
+    account_home = f"{tmp_path}/it's $HOME/.factory-accounts/cursor-2"
+
+    script = usage_probe.cursor_usage_remote_script(account_home if account == "side" else None)
+    out = _on_the_device(script, home)
+
+    assert out.returncode == 0, out.stderr
+    assert len(out.stdout.splitlines()) == 1
+    parsed = usage_readings.parse_cursor_usage(out.stdout, now)
+    assert [(r.window, r.used) for r in parsed.readings] == [("seven_day", 0.42)] and parsed.source == "live"
+    login_shape = usage_probe.codex_usage_remote_script()
+    assert script.startswith(f"exec {LOGIN_SHELL} -lc ") and login_shape.startswith(f"exec {LOGIN_SHELL} -lc ")
+    assert " orch-usage " in script and " orch-usage " in login_shape
+    env = json.loads((bin_dir / "seen.json").read_text(encoding="utf-8"))
+    if account == "side":
+        bound = account_home_env("cursor", account_home)
+        assert set(bound) >= {"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                              "CURSOR_CONFIG_DIR"}
+        assert {name: env.get(name) for name in bound} == bound
+    else:
+        assert env["HOME"] == str(home) and "CURSOR_CONFIG_DIR" not in env
+    assert not set(ACCOUNT_TOKENS["cursor"]) & set(env)
+    assert TOKEN_VALUE.encode() not in out.stdout and TOKEN_VALUE not in script
 
 
 def test_the_driver_gets_at_most_half_the_refresh_deadline() -> None:

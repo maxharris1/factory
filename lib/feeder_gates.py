@@ -83,6 +83,13 @@ _REF = re.compile(
 _PATH_LEAD = "`'\"([<*"
 _PATH_TRAIL = "`'\")]>,;:.!?*"
 _PATH_WORDS = frozenset({"and", "or", "&"})
+_PARENS = re.compile(r"\([^)]*\)")
+_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
+_EXTENSIONLESS_FILES = frozenset({
+    "makefile", "dockerfile", "procfile", "justfile", "vagrantfile",
+    "gemfile", "rakefile", "brewfile", "caddyfile",
+    "license", "readme", "changelog", "codeowners",
+})
 _LINEAR_DONE = "completed"
 _LINEAR_UNFINISHED = "canceled"
 MAIN_FIX_LABEL = "factory:main-fix"
@@ -309,13 +316,27 @@ def _refs(text: str, repo: str) -> set[Ref]:
     return found
 
 
+def _is_path_token(token: str) -> bool:
+    if not token or token.lower() in _PATH_WORDS:
+        return False
+    if "/" in token:
+        return any(ch != "/" for ch in token)
+    if "*" in token:
+        return True
+    if "." in token:
+        return any(ch.isalnum() for ch in token)
+    return token.lower() in _EXTENSIONLESS_FILES
+
+
 def _paths(text: str) -> set[str]:
     found: set[str] = set()
-    for token in re.split(r"[,\s]+", text):
+    cleaned = _PARENS.sub(" ", text)
+    for token in re.split(r"[,\s]+", cleaned):
         path = token.lstrip(_PATH_LEAD).rstrip(_PATH_TRAIL)
+        path = _LINE_SUFFIX.sub("", path)
         while path.startswith("./"):
             path = path[2:]
-        if path and path.lower() not in _PATH_WORDS:
+        if _is_path_token(path):
             found.add(path)
     return found
 
