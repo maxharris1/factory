@@ -1,7 +1,5 @@
 """The shell every page shares (#139): TopBar, header band, attention strip, status line,
-the panels per page and the page frame; and PixelStrip (#138, docs/design/mission-control/SPEC.md
-section 6): px_strip renders a strip canvas from the PX_STATE table and PX_SCRIPT draws every
-strip on the page under one animation loop."""
+the panels per page and the page frame."""
 
 from __future__ import annotations
 
@@ -15,7 +13,8 @@ from lib.dashboard_pages.activity import _ATTENTION, _attention, _attention_key,
 from lib.dashboard_pages.cockpit import _needs_max
 from lib.dashboard_pages.common import (  # noqa: F401
     _PX_BAD, _PX_HEX, _PX_LINK, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS, PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT,
-    PX_STATE, _chip, _e, _fixed3, _span, _ticket, duration, px_script, px_strip, px_table, ticket_page_href,
+    PX_STATE, _chip, _e, _fixed3, _px_progress, _span, _ticket, duration, px_frame, px_job_strip, px_script, px_state,
+    px_strip, px_table, ticket_page_href,
 )
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.efficiency import _jobs_lifetime, balance_row, headroom_row, middle_row, top_row
@@ -72,51 +71,6 @@ _PAGE_NAMES = {
     "settings.html": ("settings", "Settings"),
     "ticket.html": ("ticket", "Ticket"),
 }
-
-
-def px_state(row: dict) -> str:
-    """The PX_STATE key for a running job row of the snapshot. Broken rows win
-    over the action, and anything the table does not know is "unknown" (still)."""
-    job_state = row.get("job_state")
-    if job_state == "dead":
-        return "dead"
-    if row.get("overdue"):
-        return "overdue"
-    if row.get("stuck"):
-        return "stuck"
-    if job_state in ("stale", "claimed"):
-        return str(job_state)
-    if job_state == "running" and row.get("action") in PX_ACTIONS:
-        return PX_ACTIONS[row["action"]]
-    return "unknown"
-
-
-def _px_progress(state: str, row: dict) -> float | None:
-    timeout = row.get("timeout_seconds") or 1
-    if state == "build":
-        return (row.get("elapsed_seconds") or 0) / timeout
-    if state == "stale":
-        return (row.get("heartbeat_age_seconds") or 0) / timeout
-    return None
-
-
-def px_frame(state: str) -> str:
-    """The class for the box around a strip in this state ("px-held": the
-    marching dashed border), or ""."""
-    return PX_STATE.get(state, {}).get("frame", "")
-
-
-def px_job_strip(row: dict, height: int = 16) -> str:
-    """The strip of a running job row, keyed by its job id (PX.jobStrip)."""
-    state = px_state(row)
-    return px_strip(
-        f"job-{row.get('job')}",
-        state=state,
-        bot=row.get("recipient"),
-        progress=_px_progress(state, row),
-        heartbeat=None if state == "claimed" else row.get("heartbeat_age_seconds"),
-        height=height,
-    )
 
 
 # --- the shell on every page (#139) -----------------------------------------------------

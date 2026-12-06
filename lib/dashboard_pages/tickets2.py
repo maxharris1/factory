@@ -7,9 +7,9 @@ from typing import NamedTuple
 from lib.dashboard_pages.activity import _VERDICT, RELAY_WINDOW, relay_threads
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
-    _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, checks_named, duration, ticket_page_href,
+    _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, checks_named, duration, px_job_strip, px_strip,
+    ticket_page_href,
 )
-from lib.dashboard_pages.shell import px_job_strip, px_strip
 from lib.dashboard_pages.tickets import _EMPTY, _WAIT_TINT, JOB_CHIPS, WAITING, _key, board
 from lib.dashboard_static import read_asset
 
