@@ -7,12 +7,8 @@ from typing import NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages import report
-from lib.dashboard_pages.common import _chip, _e, _panel, _span
-from lib.dashboard_pages.efficiency import METER_CELLS
+from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
 from lib.dashboard_pages.machine import _plural, _reach, head
-from lib.dashboard_pages.settings import SIGNIN_HARNESSES, SIGNIN_REMIND
-from lib.dashboard_pages.shell import px_strip
-from lib.dashboard_pages.system import _project_line
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
 from lib.schema import EFFORTS, HARNESSES, MODEL_TOKEN
@@ -58,6 +54,11 @@ ROLE_SLOTS = {
 }
 _HARNESS_CLASSES = ("claude", "codex", "cursor", "gemini", "grok")
 _MAX_EPOCH = 253402300799
+METER_CELLS = 20
+WINDOWS = ("five_hour", "seven_day")
+WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "7-day"}
+SIGNIN_HARNESSES = ("claude", "codex", "cursor", "gemini")
+SIGNIN_REMIND = "Paste a code only from a sign-in you just started here. Never paste a code someone sent you."
 
 ACCOUNTS_CONFIG = {
     "selfHeal": SELF_HEAL,
@@ -758,6 +759,65 @@ def scorecard_panel(view: report.Scorecard) -> str:
     return _panel("mc-a-scorecard", SCORECARD_TITLE, inner, count=view.sub)
 
 
+def _half_up(value: float) -> int:
+    return math.floor(value + 0.5)
+
+
+def _tone(room: float) -> str:
+    return "ok" if room >= 0.5 else "warn" if room >= 0.2 else "bad"
+
+
+def _window_cell(window: dict, fresh: bool, now: float) -> tuple[str, str | None]:
+    if fresh:
+        return f"{_half_up(window['used'] * 100)}% used", None
+    if window["state"] == "stale" and window["used"] is not None:
+        return f"{_half_up(window['used'] * 100)}% used · stale, read {duration(now - window['observed_at'])} ago", "muted"
+    return "not on this plan" if window["state"] == "not on plan" else window["state"], "muted"
+
+
+def _name(entry: dict) -> str:
+    return entry["label"] or entry["account"]
+
+
+def _view(entry: dict, now: float, *, tone_fn=None) -> dict:
+    tone = _tone if tone_fn is None else tone_fn
+    state = entry["state"]
+    fresh = [w for w in WINDOWS if entry[w]["state"] == "ok"]
+    planned = [w for w in WINDOWS if entry[w]["state"] != "not on plan"]
+    if state == "no telemetry":
+        windows = [(state, "muted")] * len(WINDOWS)
+        resets = (state, "muted")
+    else:
+        windows = [_window_cell(entry[w], w in fresh, now) for w in WINDOWS]
+        ends = [entry[w]["resets_at"] for w in fresh if entry[w]["resets_at"] is not None]
+        resets = (f"in {duration(min(ends) - now)}", None) if ends else ("no reading", "muted")
+    view = {"entry": entry, "windows": windows, "resets": resets, "limit": entry["limit_label"],
+            "pct": None, "tone": None, "tag": None, "lit": 0}
+    if entry["limit_label"] or not fresh:
+        reason = entry["limit_label"] or ("no telemetry" if state == "no telemetry" else "no reading")
+        return {**view, "label": f"{_name(entry)} headroom: {reason}"}
+    only = WINDOW_NAMES[fresh[0]] if len(fresh) == 1 and len(planned) > 1 else None
+    pct = _half_up(entry["headroom"] * 100)
+    lit = (2 * pct + 5) // 10
+    window = "" if only is None else f", from the {only} window only"
+    return {
+        **view, "pct": pct, "lit": lit, "tone": "neutral" if only else tone(entry["headroom"]),
+        "tag": None if only is None else f"({only} only)",
+        "label": f"{_name(entry)} headroom {pct} percent{window}: {lit} of {METER_CELLS} cells lit",
+    }
+
+
+def _project_line(project: dict) -> str:
+    rounds = project.get("rounds")
+    if project.get("status") != "ok" or not rounds:
+        return f"ship mode and round cap: unknown ({project.get('reason') or 'not read'})"
+    approver = f" (approver {project['approver']})" if project.get("approver") else ""
+    return (
+        f"ship mode {project['ship']}{approver} · "
+        f"round cap {rounds['low']} low, {rounds['high']} high"
+    )
+
+
 def rules_model(snapshot: dict) -> Rules:
     rules = snapshot.get("rules") or []
     return Rules(
@@ -875,6 +935,8 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
 
 
 def _account_row_html(row: AccountRow) -> str:
+    from lib.dashboard_pages.shell import px_strip
+
     tints = _floor().TONE_TINT
     meter = px_strip(
         row.strip_key,

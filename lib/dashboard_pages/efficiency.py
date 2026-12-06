@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import math
-
 from lib import device_pool
+from lib.dashboard_pages.accounts import (  # noqa: F401
+    METER_CELLS, WINDOWS, WINDOW_NAMES, _half_up, _name, _tone, _view as _accounts_view, _window_cell,
+)
 from lib.dashboard_pages.common import _b, _e, _num, _panel, _span, duration
 from lib.dashboard_pages.evals import _evals
 from lib.dashboard_pages.report import ROUND_BUCKETS, SHIPPED, _tenths
@@ -15,9 +16,6 @@ CSS = read_asset("css/efficiency.css")
 SCRIPT = read_asset("js/efficiency.js")
 
 HEADROOM_NOTE = "Headroom is what is left in the fullest window."
-METER_CELLS = 20
-WINDOWS = ("five_hour", "seven_day")
-WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "7-day"}
 SKEW = {
     "high": ("chip warn", "skew high"),
     "low": ("chip warn", "skew low"),
@@ -29,10 +27,6 @@ BALANCE_NOTE = (
     f"{round(device_pool.SKEW_THRESHOLD * 100)} points off an even split once the pool has "
     f"{device_pool.SKEW_MIN_PLACEMENTS} or more placements."
 )
-
-
-def _half_up(value: float) -> int:
-    return math.floor(value + 0.5)
 
 
 def _row(*panels: str) -> str:
@@ -118,51 +112,12 @@ def _rounds(snapshot: dict) -> str:
     )
 
 
-def _tone(room: float) -> str:
-    return "ok" if room >= 0.5 else "warn" if room >= 0.2 else "bad"
-
-
-def _window_cell(window: dict, fresh: bool, now: float) -> tuple[str, str | None]:
-    if fresh:
-        return f"{_half_up(window['used'] * 100)}% used", None
-    if window["state"] == "stale" and window["used"] is not None:
-        return f"{_half_up(window['used'] * 100)}% used · stale, read {duration(now - window['observed_at'])} ago", "muted"
-    return "not on this plan" if window["state"] == "not on plan" else window["state"], "muted"
-
-
 def _view(entry: dict, now: float) -> dict:
-    state = entry["state"]
-    fresh = [w for w in WINDOWS if entry[w]["state"] == "ok"]
-    planned = [w for w in WINDOWS if entry[w]["state"] != "not on plan"]
-    if state == "no telemetry":
-        windows = [(state, "muted")] * len(WINDOWS)
-        resets = (state, "muted")
-    else:
-        windows = [_window_cell(entry[w], w in fresh, now) for w in WINDOWS]
-        ends = [entry[w]["resets_at"] for w in fresh if entry[w]["resets_at"] is not None]
-        resets = (f"in {duration(min(ends) - now)}", None) if ends else ("no reading", "muted")
-    view = {"entry": entry, "windows": windows, "resets": resets, "limit": entry["limit_label"],
-            "pct": None, "tone": None, "tag": None, "lit": 0}
-    if entry["limit_label"] or not fresh:
-        reason = entry["limit_label"] or ("no telemetry" if state == "no telemetry" else "no reading")
-        return {**view, "label": f"{_name(entry)} headroom: {reason}"}
-    only = WINDOW_NAMES[fresh[0]] if len(fresh) == 1 and len(planned) > 1 else None
-    pct = _half_up(entry["headroom"] * 100)
-    lit = (2 * pct + 5) // 10
-    window = "" if only is None else f", from the {only} window only"
-    return {
-        **view, "pct": pct, "lit": lit, "tone": "neutral" if only else _tone(entry["headroom"]),
-        "tag": None if only is None else f"({only} only)",
-        "label": f"{_name(entry)} headroom {pct} percent{window}: {lit} of {METER_CELLS} cells lit",
-    }
+    return _accounts_view(entry, now, tone_fn=_tone)
 
 
 def _cell(text: str, cls: str | None, tag: str = "td") -> str:
     return f'<{tag} class="{f"ef-v {cls}" if cls else "ef-v"}">{_e(text)}</{tag}>'
-
-
-def _name(entry: dict) -> str:
-    return entry["label"] or entry["account"]
 
 
 def _about(entry: dict) -> str:

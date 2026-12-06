@@ -174,6 +174,48 @@ def test_snapshot_name_that_is_a_hard_link_is_refused(site: Path, get) -> None:
     assert PRIVATE.encode() not in body
 
 
+def test_snapshot_read_retries_when_file_is_atomically_replaced_mid_open(
+    site: Path, get, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    updated = '{"schema": "factory-dashboard/v1", "rev": 2}\n'
+    staged = site / ".status.json.next"
+    staged.write_text(updated, encoding="utf-8")
+    real_open = os.open
+    replaced = False
+
+    def replace_once(path, flags, *args, **kwargs):
+        nonlocal replaced
+        fd = real_open(path, flags, *args, **kwargs)
+        if not replaced and path == "status.json":
+            replaced = True
+            os.replace(staged, site / "status.json")
+        return fd
+
+    monkeypatch.setattr(server_module.os, "open", replace_once)
+    status, _, body = get("/status.json")
+    assert status == 200
+    assert body.decode() == updated
+
+
+def test_snapshot_read_returns_404_when_file_is_unlinked_mid_open(
+    site: Path, get, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+    unlinked = False
+
+    def unlink_once(path, flags, *args, **kwargs):
+        nonlocal unlinked
+        fd = real_open(path, flags, *args, **kwargs)
+        if not unlinked and path == "status.json":
+            unlinked = True
+            (site / "status.json").unlink()
+        return fd
+
+    monkeypatch.setattr(server_module.os, "open", unlink_once)
+    status, _, _ = get("/status.json")
+    assert status == 404
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -4508,6 +4550,29 @@ def test_account_signin_poll_surfaces_relay_permission_error(
         200,
         {**EMPTY_VIEW, "result": "failed", "error": "relay-unreadable"},
     )
+
+
+def test_account_signin_poll_retries_when_relay_is_atomically_replaced_mid_open(
+    signin_client: Client, relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = started(signin_client)
+    publish(relay, rid, {"state": "preparing"})
+    updated = {"state": "awaiting-url", "url": CLAUDE_URL}
+    staged = relay / f".{rid}.relay.next"
+    staged.write_text(json.dumps(updated), encoding="utf-8")
+    real_open = os.open
+    replaced = False
+
+    def replace_once(path, flags, *args, **kwargs):
+        nonlocal replaced
+        fd = real_open(path, flags, *args, **kwargs)
+        if not replaced and path == f"{rid}.relay":
+            replaced = True
+            os.replace(staged, relay / f"{rid}.relay")
+        return fd
+
+    monkeypatch.setattr(server_module.os, "open", replace_once)
+    assert poll_signin(signin_client, rid) == (200, {**EMPTY_VIEW, **updated})
 
 
 def test_checkout_watcher_defers_reload_while_signin_is_active(

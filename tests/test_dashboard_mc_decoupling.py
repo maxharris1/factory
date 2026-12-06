@@ -13,18 +13,26 @@ PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
 
 LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail"})
-DECOUPLED_MODULES = ("machine", "story", "report")
+DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
-    "lib.dashboard_pages.efficiency", "lib.dashboard_page",
+    "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
+    "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
+    "lib.dashboard_pages.shell", "lib.dashboard_pages.usage_chip",
+    "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
     "_LOG_KINDS", "_log_kinds", "_ANCHOR", "_matrix_key",
     "_valid_anchor", "_BROKEN_STATES", "broken_items", "_no_waiter_text",
 )
 TICKET_DETAIL_REEXPORTS = ("PANELS", "_no_ticket")
+EFFICIENCY_REEXPORTS = (
+    "METER_CELLS", "WINDOWS", "WINDOW_NAMES", "_half_up", "_tone", "_window_cell", "_name",
+)
+SETTINGS_REEXPORTS = ("SIGNIN_HARNESSES", "SIGNIN_REMIND")
+SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -71,6 +79,9 @@ def test_fresh_import(module: str) -> None:
 @pytest.mark.parametrize(("legacy_name", "owner_name", "symbols"), [
     pytest.param("system", "machine", SYSTEM_REEXPORTS, id="system-machine"),
     pytest.param("ticket_detail", "story", TICKET_DETAIL_REEXPORTS, id="ticket_detail-story"),
+    pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
+    pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
+    pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
@@ -78,3 +89,29 @@ def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str
     for name in symbols:
         assert hasattr(owner, name), f"{owner_name} missing {name}"
         assert getattr(legacy, name) is getattr(owner, name), f"{legacy_name}.{name} is not {owner_name}.{name}"
+
+
+def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+    accounts = importlib.import_module("lib.dashboard_pages.accounts")
+    efficiency = importlib.import_module("lib.dashboard_pages.efficiency")
+    entry = {
+        "account": "acct-1",
+        "label": None,
+        "state": "ok",
+        "limit_label": None,
+        "headroom": 0.8,
+        "five_hour": {"state": "ok", "used": 0.2, "resets_at": 1600.0},
+        "seven_day": {"state": "ok", "used": 0.1, "resets_at": 5000.0},
+    }
+    now = 1000.0
+
+    baseline = efficiency._view(entry, now)
+    assert baseline == accounts._view(entry, now)
+    assert baseline["tone"] == "ok"
+
+    monkeypatch.setattr(efficiency, "_tone", lambda _room: "warn")
+    assert efficiency._view(entry, now)["tone"] == "warn"
+    assert accounts._view(entry, now)["tone"] == "ok"
+
+    monkeypatch.setattr(accounts, "_tone", lambda _room: "bad")
+    assert accounts._view(entry, now)["tone"] == "bad"

@@ -12,6 +12,7 @@ import math
 import time
 
 from lib.account_requests import ADD_REFUSED
+from lib.dashboard_pages.accounts import SIGNIN_HARNESSES, SIGNIN_REMIND
 from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
 from lib.dashboard_static import read_asset
 
@@ -31,8 +32,6 @@ ACCOUNT_READ_ONLY = {"default": "read-only: default account", "external": "read-
 NOT_SIGNED_IN = "not signed in on any device"
 NO_ACCOUNTS = "no accounts: machines.yml lists none"
 ADD_HARNESSES = ("claude", "codex", "cursor", "gemini")
-SIGNIN_HARNESSES = ("claude", "codex", "cursor", "gemini")
-SIGNIN_REMIND = "Paste a code only from a sign-in you just started here. Never paste a code someone sent you."
 
 
 def drain_state(row: dict) -> tuple[str, str]:
