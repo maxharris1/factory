@@ -890,6 +890,54 @@ def test_queuing_another_act_sends_the_held_one_first_and_holds_the_new_one(tmp_
     assert POSTED in _toast(out)
 
 
+HELD_POSTED = {"status": 201, "body": {"url": COMMENT_URL}, "hold": True}
+RETRY_HELD = [["press", ["data-act", "retry"]], ["settle", None]]
+
+
+@needs_node
+@pytest.mark.parametrize("path", ["send-now", "flushed"])
+def test_a_repeat_click_while_its_act_is_in_flight_posts_once(tmp_path: Path, seeded: dict, path: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    api = SESSION | {ACT_URL: [HELD_POSTED, {"status": 201, "body": {"url": COMMENT_URL}}]}
+    sent = [["button", "Send now"], ["settle", None]] if path == "send-now" else [*RETRY_HELD]
+    out = _card(tmp_path, snapshot, api, [
+        *CLOSE_HELD, *sent, ["tiles", None], *CLOSE_HELD, ["timers", None], ["release", None], ["timers", None],
+        ["settle", None]])
+    acts = [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL]
+    assert acts.count("close") == 1
+    assert out["maxInflight"] == (1 if path == "send-now" else 2)
+    (tiles,) = [step["tiles"] for step in out["steps"] if "tiles" in step]
+    assert {"act": "close", "disabled": True} in tiles
+
+
+@needs_node
+@pytest.mark.parametrize("undo", [True, False])
+def test_an_earlier_acts_refusal_shows_after_a_later_hold(tmp_path: Path, seeded: dict, undo: bool) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    api = SESSION | {ACT_URL: {"status": 403, "body": {"error": "not-approver"}, "hold": True}}
+    out = _card(tmp_path, snapshot, api, [
+        *RETRY_HELD, *CLOSE_HELD, *([["button", "Undo"]] if undo else []), ["release", None], ["settle", None]])
+    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == ["retry"]
+    toast = _toast(out)
+    assert "Requeue on app#W-1 (PR #7). Only the factory's approver can act from the dashboard. Nothing was posted." in toast
+    assert (">Undo</button>" in out["html"]["in-toast"]) is not undo
+
+
+@needs_node
+def test_an_earlier_acts_moved_head_shows_after_a_later_hold_is_undone(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    moved = "b" * 40
+    api = SESSION | HEAD_OK | {ACT_URL: [{"status": 409, "body": {"error": "head-changed", "head": moved}, "hold": True},
+                                         {"status": 201, "body": {"url": COMMENT_URL}}]}
+    out = _card(tmp_path, snapshot, api, [
+        ["press", ["data-act", "ok"]], ["settle", None], *CLOSE_HELD, ["button", "Undo"], ["release", None],
+        ["settle", None], ["snap", ["in-toast"]], ["press", ["data-act", "ok"]], ["settle", None],
+        ["button", "Send now"], ["settle", None]])
+    (shown,) = _snaps(out)
+    assert "The PR head moved to bbbbbbb. Check it, then send again to act on the new head." in shown["in-toast"]
+    assert [post["body"].get("head") for post in out["posts"] if post["url"] == ACT_URL] == [HEAD, moved]
+
+
 @needs_node
 @pytest.mark.parametrize(("why", "comment_id", "action", "sent_id"), [
     ("question", "3f1c2a9e-8b7d-4c6e-9a51-0d2e4f6b8c13", "answer", True),
