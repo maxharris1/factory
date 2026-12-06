@@ -230,8 +230,9 @@ class Follower:
                 self.sink.flush()
                 self.offset += len(poll.data)
             if poll.state == "running" and not stopping and self.steer_spool is not None:
+                relay_started = self.clock()
                 self._relay_steer(self.steer_spool)
-                contact = self.clock()
+                contact += self.clock() - relay_started
             if self.offset < poll.size:
                 continue
             if poll.state in (EXITED, GONE, "none") and stopping:
@@ -240,7 +241,7 @@ class Follower:
                 return FollowEnd(EXITED, poll.code)
             if poll.state in (GONE, "none"):
                 return FollowEnd(GONE, None, "worker gone without an exit status")
-            if poll.state != "running" and self.clock() - contact >= self.grace:
+            if self.clock() - contact >= self.grace:
                 return FollowEnd(LOST, None, f"no certain answer for {self.grace:g} seconds")
             if stopping and poll.state == "running":
                 assert stopped_at is not None

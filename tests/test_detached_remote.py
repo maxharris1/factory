@@ -1222,6 +1222,42 @@ def test_a_relay_that_times_out_never_spends_the_grace(tmp_path: Path, polls) ->
     assert len(transport.steers) == 1
 
 
+class SlowEnvClear(Relays):
+    def __init__(self, answers, relays, clock: Clock):
+        super().__init__(answers, relays)
+        self.clock = clock
+
+    def run(self, argv, *, timeout):
+        self.calls.append(argv[-1])
+        self.clock.now += timeout
+        return 255
+
+
+ENV_POLL = remote.Exchanged(
+    0, b"", f"{remote.WORKER_ENV_MARK} 41423d310000\n{remote.FOLLOW_MARK} 0 running\n"
+)
+
+
+@pytest.mark.parametrize("spool_kind", ["unset", "empty", "other-job", "pending"])
+def test_an_env_clear_that_times_out_still_spends_the_grace(tmp_path: Path, spool_kind) -> None:
+    spool = None if spool_kind == "unset" else make_spool(tmp_path)
+    if spool_kind == "other-job":
+        enqueue(spool, "job2")
+    if spool_kind == "pending":
+        enqueue(spool)
+    clock = Clock()
+    transport = SlowEnvClear([launched(), ENV_POLL, polled(0, "exited 0")],
+                             [relay_answer("relayed")], clock)
+    run = follower(transport, clock, io.BytesIO(), grace=60, steer_spool=spool)
+    end = run.run("LAUNCH", b"", Stop())
+    calls = ["launch" if c == "LAUNCH" else "env-clear"
+             if c == remote.env_clear_script(run.target) else "poll"
+             for c in transport.calls if c not in transport.steers]
+    assert (end.kind, end.code) == (LOST, None), end
+    assert calls == ["launch", "poll", "env-clear"]
+    assert len(transport.steers) == (spool_kind == "pending")
+
+
 def test_a_spool_with_no_request_for_the_job_makes_no_extra_call(tmp_path: Path) -> None:
     spool = make_spool(tmp_path)
     enqueue(spool, "job2")
