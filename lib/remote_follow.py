@@ -21,15 +21,22 @@ harness detached on the device, and a `Follower` on the box:
   and follows it until it is gone, for at most `STOP_GRACE_SECONDS`. A
   cancelled run ends with 128 plus the cancel's signal, whatever status
   the device recorded for the worker it killed.
+* with a box steer spool (lib/steer_control.py), on each running poll of a
+  live follow, relays the job's pending requests in enqueue order
+  (lib/remote.py steer_relay_script) and acks each one the device took. A
+  dropped relay stays pending for the next poll and never ends the follow.
 
 It never touches the job's state: lib/placed_run.py maps the `FollowEnd`.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import BinaryIO, Protocol
 
 from lib.remote import (
@@ -39,6 +46,7 @@ from lib.remote import (
     LAUNCH_SHORT,
     LAUNCH_STARTED,
     START_REFUSED,
+    STEER_MARK,
     WORKER_ENV_MARK,
     ByteTransport,
     Exchanged,
@@ -47,8 +55,10 @@ from lib.remote import (
     env_clear_script,
     poll_script,
     ssh_argv,
+    steer_relay_script,
     stop_script,
 )
+from lib.steer_control import SpoolReadError, SteerError, ack_request, poll_requests
 
 FOLLOW_GRACE_SECONDS = 30 * 60.0
 KILL_AFTER_SECONDS = 60.0
@@ -119,6 +129,7 @@ class Follower:
         call_timeout: float = CALL_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] | None = None,
+        steer_spool: Path | None = None,
     ):
         self.transport = transport
         self.target = target
@@ -131,6 +142,8 @@ class Follower:
         self.offset = 0
         self._env_relayed = False
         self._logged: set[bool] = set()
+        self.steer_spool = steer_spool
+        self._last_steer_error: str | None = None
 
     def run(self, launch: str, brief: bytes, control: Control) -> FollowEnd:
         """Launch (lib/remote.py launch_script) and follow until the run ends."""
@@ -216,6 +229,8 @@ class Follower:
                 self.sink.write(poll.data)
                 self.sink.flush()
                 self.offset += len(poll.data)
+            if poll.state == "running" and not stopping and self.steer_spool is not None:
+                self._relay_steer(self.steer_spool)
             if self.offset < poll.size:
                 continue
             if poll.state in (EXITED, GONE, "none") and stopping:
@@ -240,6 +255,30 @@ class Follower:
         self.transport.run(
             ssh_argv(self.target, env_clear_script(self.target)), timeout=self.call_timeout
         )
+
+    def _relay_steer(self, spool: Path) -> None:
+        failure = None
+        try:
+            requests = poll_requests(spool, self.target.job_id)
+        except SpoolReadError as exc:
+            failure, requests = f"spool poll failed: {exc}", list(exc.requests)
+        except (SteerError, OSError) as exc:
+            failure, requests = f"spool poll failed: {exc}", []
+        for request in requests:
+            name = f"{min(round(request.created_at * 1e9), 10**20 - 1):020d}-{request.id}.json"
+            body = (json.dumps(dataclasses.asdict(request)) + "\n").encode()
+            result = self._call(steer_relay_script(self.target, request.id, name), body)
+            word = _marked(result.stdout.decode("utf-8", "replace"), STEER_MARK)
+            if result.code != 0 or word not in ("relayed", "already"):
+                break
+            try:
+                ack_request(spool, request.id, "applied", f"relayed to {self.target.device}")
+            except (SteerError, OSError) as exc:
+                failure = f"ack failed: {exc}"
+                break
+        if failure is not None and failure != self._last_steer_error:
+            self.log(f"steer relay: {failure}")
+        self._last_steer_error = failure
 
     def _stop(self, *, kill: bool) -> None:
         if kill not in self._logged:

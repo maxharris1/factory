@@ -9,6 +9,7 @@ shows.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sqlite3
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import placed_run, remote
+from lib import placed_run, remote, steer_control
 from lib.device_pool import DevicePool
 from lib.machines_yml import load_machines_yml
 from lib.queue import SQLiteJobQueue
@@ -494,6 +495,58 @@ def test_the_brief_file_is_the_harness_stdin_on_the_device(tmp_path: Path) -> No
         _, err = proc.communicate(timeout=60)
     assert proc.returncode == 0, err
     assert Path(f"{count}.brief").read_bytes() == brief.read_bytes()
+
+
+def steer_spool(tmp_path: Path, job_id: str) -> tuple[Path, steer_control.SteerRequest]:
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    request = steer_control.new_request(job_id, "nudge", "max", text="look at the failing test")
+    steer_control.enqueue_request(spool, request)
+    return spool, request
+
+
+def steer_calls(ssh: Ssh) -> list[dict]:
+    return [call for call in ssh.calls() if remote.STEER_MARK in call["script"]]
+
+
+def test_a_pending_steer_is_relayed_to_the_device_and_acked(tmp_path: Path) -> None:
+    poller, db, job_id, ssh = setup(tmp_path)
+    spool, request = steer_spool(tmp_path, job_id)
+    proc = run(poller, job_id, ssh, "--", *harness(tmp_path / "count", 20, 0.1),
+               env={steer_control.SPOOL_ENV: str(spool)})
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    [rundir] = run_dirs(tmp_path, "codex-bot", job_id)
+    assert len(list((rundir / "steer").glob(f"*-{request.id}.json"))) == 1
+    assert steer_control.poll_requests(spool, job_id) == []
+    [entry] = spool.glob("*.json")
+    assert json.loads(entry.read_bytes())["ack"]["detail"] == "relayed to pc"
+
+
+def test_a_run_without_a_steer_spool_makes_no_relay_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(steer_control.SPOOL_ENV, raising=False)
+    poller, db, job_id, ssh = setup(tmp_path)
+    proc = run(poller, job_id, ssh, "--", *harness(tmp_path / "count", 5, 0.1))
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert steer_calls(ssh) == []
+    [rundir] = run_dirs(tmp_path, "codex-bot", job_id)
+    assert not (rundir / "steer").exists()
+    assert "steer relay" not in err
+
+
+def test_an_invalid_steer_spool_is_logged_once_and_ignored(tmp_path: Path) -> None:
+    poller, db, job_id, ssh = setup(tmp_path)
+    proc = run(poller, job_id, ssh, "--", *harness(tmp_path / "count", 5, 0.1),
+               env={steer_control.SPOOL_ENV: "relative/path"})
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert [line for line in err.splitlines() if "steer relay" in line] == [
+        "orch job run: steer relay: off (ORCH_STEER_SPOOL must be an absolute path)"
+    ]
+    assert steer_calls(ssh) == []
 
 
 def test_a_remote_runs_teardown_removes_its_labelled_containers_on_the_device(tmp_path: Path) -> None:
