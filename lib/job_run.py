@@ -963,8 +963,7 @@ def _readable(fd: int, timeout: float) -> bool:
 
 
 def _running(pid: int) -> bool:
-    """Whether a child of this process has not exited, without reaping it:
-    Popen.poll says None while an interrupted wait holds its lock."""
+    """Popen.poll says None while an interrupted wait holds its lock."""
     try:
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
     except ChildProcessError:
