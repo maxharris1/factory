@@ -61,6 +61,7 @@ from lib.dispatch.helpers import (
     fallback_candidate,
     routing_after_failover,
 )
+from lib.dispatch.qa import _carried_report
 from lib.dispatch.retry import _cancelled_slot_held
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
@@ -1881,14 +1882,17 @@ class JobsMixin:
                 WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
                   AND (handoff_comment_id = ? OR (
                     id != ? AND handoff_comment_id IS NULL
-                    AND (state = 'running' OR (state = 'failed' AND failure_handled = 0))
+                    AND (state IN ('running', 'failed') OR claim_token_hash IS NOT NULL)
                   ))
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, verdict.id, job.id),
             ).fetchall()
+            report = _carried_report(connection, {"id": job.id, "detail": job.request.detail})
             jobs = [
                 {**dict(row), "detail": job_detail.load_row(connection, row["id"], row["detail"])}
                 for row in rows
+                if row["handoff_comment_id"] == verdict.id
+                or _carried_report(connection, row) != report
             ]
         owner = next((row for row in jobs if row["handoff_comment_id"] == verdict.id), None)
         if owner is not None:

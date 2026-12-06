@@ -886,3 +886,42 @@ def test_a_failed_check_never_takes_an_unregistered_verdict_a_running_check_coul
     run.poll(3)
 
     assert run.actions.merges == [(True, HEAD_B)]
+
+
+@pytest.mark.job_bound
+def test_a_failed_check_never_takes_an_unregistered_verdict_a_handled_failed_check_could_have_posted(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    checks = []
+    for rerun, report in (("rr-1", "q2"), ("rr-2", "q3")):
+        run.post(rerun, _rerun_qa())
+        run.poll()
+        run.post(report, qa_report(HEAD_B, "PASS", body=EVIDENCED))
+        run.finish("qa", None)
+        run.poll(3)
+        check = run.queue.claim("codex")
+        assert check is not None
+        assert json.loads(check.request.detail)["round"] == "1/3"
+        assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == report
+        checks.append(check)
+    older, newer = checks
+
+    run.post("only-q2", evidence_verdict(HEAD_B))
+    run.queue.finish(older.id, owner="codex", handoff_comment_id=None)
+    run.poll()
+    assert run.rows(
+        "SELECT state, failure_handled FROM jobs WHERE id = ?", older.id
+    ) == [("failed", 1)]
+    run.queue.finish(newer.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(6)
+
+    assert run.rows(
+        "SELECT job_id FROM qa_evidence_approvals WHERE comment_id = 'only-q2'"
+    ) == []
+    assert run.rows("SELECT handoff_comment_id FROM jobs WHERE id = ?", newer.id) == [(None,)]
+    assert run.actions.merges == []
