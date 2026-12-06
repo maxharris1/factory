@@ -153,13 +153,20 @@ must be a running, stoppable row in the served status.json whose job_parts
 join to job_id. The body is {op, text?, pin_to_pr?}. The op is nudge, pause,
 resume or stop, and a nudge needs non-blank text. The server writes the
 request into the spool through lib.steer_control and answers 202 with
-{id, job_id, op, status: "queued", pinned: false}. Refusals are not-approver,
-bad-job-id, bad-keys, bad-op, bad-text, reserved-body, bad-pin, bad-request,
-not-in-snapshot (404), job-not-running (409) and spool (500). Each request
+{id, job_id, op, status: "queued", pinned}. After queueing, pin_to_pr posts
+the text as the approver's own comment on the job's PR, else its GitHub
+issue. pinned is true only when that comment posted, and the answer then adds
+pin_url. A pin that fails adds pin_error (no-text, no-target or the GitHub
+error) and github_status when GitHub gave one. A failed pin never undoes the
+queued request. Refusals are not-approver, bad-job-id, bad-keys, bad-op,
+bad-text, reserved-body, bad-pin, bad-request, not-in-snapshot (404),
+job-not-running (409) and spool (500). Each request
 that reaches the handler appends one audit line with at, login, route,
-job_id, op, pin_to_pr, result and, once queued, request_id. The line never
-holds the text, token, cookie or CSRF. A refusal before the handler (no
-session, bad CSRF, unlisted client) writes none.
+job_id, op, pin_to_pr, result and, once queued, request_id, pinned,
+pin_result and any github_status. The line never holds the text, comment
+URL, token, cookie or CSRF. A refusal before the handler (no session, bad
+CSRF, unlisted client) writes none. GET /api/session tells a signed-in
+browser steer: true when the spool is set and the session is the approver.
 
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
@@ -2344,10 +2351,14 @@ def is_bot_login(login: str) -> bool:
     return login.endswith("[bot]") or BOT_USER.fullmatch(login.casefold()) is not None
 
 
-def require_approver(actions: Actions, session: Session) -> None:
-    if session.login.casefold() != actions.config.approver.casefold() or is_bot_login(
+def is_approver(actions: Actions, session: Session) -> bool:
+    return session.login.casefold() == actions.config.approver.casefold() and not is_bot_login(
         session.login
-    ):
+    )
+
+
+def require_approver(actions: Actions, session: Session) -> None:
+    if not is_approver(actions, session):
         raise ApiError(403, "not-approver")
 
 
@@ -2845,6 +2856,28 @@ def comment_target(row: dict) -> Target | None:
     if isinstance(source, str) and source.startswith("#") and ISSUE_NUMBER.fullmatch(source[1:]):
         return Target(repo, int(source[1:]), "issue")
     return None
+
+
+class Pin(NamedTuple):
+    pinned: bool
+    url: str | None = None
+    error: str | None = None
+    github_status: int | None = None
+
+
+def format_steer_note(op: str, job_id: str, login: str, text: str) -> str:
+    quoted = "\n".join(f"> {line}" if line.strip() else ">" for line in text.strip().splitlines())
+    return f"**Steering note** ({op}) for job `{job_id[:8]}` from {login} via Mission Control\n\n{quoted}"
+
+
+def pin_fields(pin: Pin | None) -> tuple[dict, dict]:
+    if pin is None:
+        return {"pinned": False}, {"pinned": False, "pin_result": None}
+    if pin.pinned:
+        return {"pinned": True, "pin_url": pin.url}, {"pinned": True, "pin_result": "posted"}
+    status = {} if pin.github_status is None else {"github_status": pin.github_status}
+    return ({"pinned": False, "pin_error": pin.error, **status},
+            {"pinned": False, "pin_result": pin.error, **status})
 
 
 MAX_ASK_TEXT = 8000
@@ -3788,9 +3821,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             if session is None:
                 self._json(200, {"signed_in": False, **signin})
             else:
-                self._json(
-                    200, {"signed_in": True, "login": session.login, "csrf": session.csrf, **signin}
-                )
+                steer = actions.config.steer_spool is not None and is_approver(actions, session)
+                self._json(200, {"signed_in": True, "login": session.login, "csrf": session.csrf,
+                                 **signin, "steer": steer})
         elif path == "/api/ask":
             self._ask(actions)
         elif path == "/api/accounts/signin" and relay is not None:
@@ -4010,18 +4043,35 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         audit = self.server.audit
         assert audit is not None
         try:
-            body = self._steer_request(actions, steer, session, job_id, payload)
+            request, row = self._steer_request(actions, steer, session, job_id, payload)
+            pin, cookies = self._pin(actions, session, request, row) if request.pin_to_pr else (None, [])
         except ApiError as exc:
             audit.append({**entry, "result": exc.body["error"]})
             raise
         except Exception:
             audit.append({**entry, "result": "internal"})
             raise
-        audit.append({**entry, "result": "queued", "request_id": body["id"]})
-        return 202, body, []
+        answer, audited = pin_fields(pin)
+        audit.append({**entry, "result": "queued", "request_id": request.id, **audited})
+        body = {"id": request.id, "job_id": job_id, "op": request.op, "status": "queued", **answer}
+        return 202, body, cookies
+
+    def _pin(self, actions: Actions, session: Session, request: SteerRequest,
+             row: dict) -> tuple[Pin, list[str]]:
+        if request.text is None or not request.text.strip():
+            return Pin(False, error="no-text"), []
+        target = comment_target(row)
+        if target is None:
+            return Pin(False, error="no-target"), []
+        note = format_steer_note(request.op, request.job_id, session.login, request.text)
+        try:
+            return Pin(True, url=actions.post_as_approver(session, target, note)), []
+        except ApiError as exc:
+            pin = Pin(False, error=exc.body["error"], github_status=exc.body.get("github_status"))
+            return pin, self._ended_session_cookies(actions, exc)
 
     def _steer_request(self, actions: Actions, steer: SteerSpool, session: Session, job_id: str,
-                       payload: dict) -> dict:
+                       payload: dict) -> tuple[SteerRequest, dict]:
         require_approver(actions, session)
         if not steer.lib.VALIDATORS["job_id"](job_id):
             raise ApiError(400, "bad-job-id")
@@ -4042,13 +4092,13 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if type(pin) is not bool:
             raise ApiError(400, "bad-pin")
         assert isinstance(self.server, SnapshotServer)
-        running_job(read_status(self.server.source), job_id)
+        row = running_job(read_status(self.server.source), job_id)
         try:
             request = steer.lib.new_request(job_id, op, session.login, text=text, pin_to_pr=pin)
         except steer.lib.SteerError:
             raise ApiError(400, "bad-request") from None
         steer.enqueue(request)
-        return {"id": request.id, "job_id": job_id, "op": op, "status": "queued", "pinned": False}
+        return request, row
 
     def _post_act(self, actions: Actions, session: Session, payload: dict) -> ActOutcome:
         require_approver(actions, session)

@@ -719,7 +719,7 @@ def test_actions_off_answers_the_steer_route_not_found(site: Path, get) -> None:
 
 def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_github) -> None:
     assert max_client.session() == {"signed_in": True, "login": "maxharris1",
-                                     "csrf": max_client.csrf, "account_signin": False}
+                                     "csrf": max_client.csrf, "account_signin": False, "steer": False}
     status, answer = comment(max_client)
     assert status == 201
     assert answer["url"].startswith(f"https://github.com/{REPO}/issues/12#issuecomment-")
@@ -4823,20 +4823,30 @@ STEER_RUNNING_JOB = "0123456789abcdef" * 2
 STEER_QUEUED_JOB = "fedcba9876543210" * 2
 STEER_QA_JOB = "00112233445566778899aabbccddeeff"
 STEER_UNKNOWN_JOB = "abcdef0123456789" * 2
+STEER_ISSUE_JOB = "1111222233334444" * 2
+STEER_LINEAR_JOB = "5555666677778888" * 2
 
 
-def _job_row(job_id: str, action: str, stoppable: bool) -> dict:
+def _job_row(job_id: str, action: str, stoppable: bool, **ticket) -> dict:
     return {"job": f"{REPO}#12", "recipient": "claude-bot", "action": action,
-            "job_parts": [job_id[:16], job_id[16:]], "stoppable": stoppable}
+            "job_parts": [job_id[:16], job_id[16:]], "stoppable": stoppable, **ticket}
 
 
 STEER_SNAPSHOT = {
     **SNAPSHOT,
-    "running": [_job_row(STEER_RUNNING_JOB, "build", True), _job_row(STEER_QA_JOB, "qa", False)],
+    "running": [
+        _job_row(STEER_RUNNING_JOB, "build", True, repo=REPO, ticket_id="12", source="#12", pr="34"),
+        _job_row(STEER_QA_JOB, "qa", False),
+        _job_row(STEER_ISSUE_JOB, "build", True, repo=REPO, ticket_id="12", source="#12", pr=None),
+        _job_row(STEER_LINEAR_JOB, "build", True, repo=REPO, ticket_id="ENG-7", source=None, pr=None),
+    ],
     "queued": [_job_row(STEER_QUEUED_JOB, "review", True)],
 }
 NUDGE = {"op": "nudge", "text": "Rerun the flaky test before you push."}
+NUDGE_NOTE = (f"**Steering note** (nudge) for job `{STEER_RUNNING_JOB[:8]}` from maxharris1 via Mission Control"
+              f"\n\n> {NUDGE['text']}")
 STEER_AUDIT_KEYS = {"at", "login", "route", "job_id", "op", "pin_to_pr", "result"}
+STEER_QUEUED_KEYS = STEER_AUDIT_KEYS | {"request_id", "pinned", "pin_result"}
 
 
 def steer(client: Client, job_id: str = STEER_RUNNING_JOB, payload: dict | None = None, **overrides):
@@ -4956,8 +4966,10 @@ def test_steer_route_writes_one_atomic_request(
 
     status, answer = steer(steer_client, payload=payload)
     assert status == 202
+    pinned = payload.get("pin_to_pr", False)
+    pin = {"pin_url": f"https://github.com/{REPO}/issues/34#issuecomment-1"} if pinned else {}
     assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": payload["op"],
-                      "status": "queued", "pinned": False}
+                      "status": "queued", "pinned": pinned, **pin}
     (name,) = os.listdir(steer_spool)
     assert re.fullmatch(rf"\d{{20}}-{answer['id']}\.json", name)
     assert stat.S_IMODE((steer_spool / name).stat().st_mode) == 0o640
@@ -4969,7 +4981,8 @@ def test_steer_route_writes_one_atomic_request(
     assert audit_lines(audit) == [{"at": "2026-01-15T20:04:00Z", "login": "maxharris1", "route": "steer",
                                    "job_id": STEER_RUNNING_JOB, "op": payload["op"],
                                    "pin_to_pr": payload.get("pin_to_pr"), "result": "queued",
-                                   "request_id": answer["id"]}]
+                                   "request_id": answer["id"], "pinned": pinned,
+                                   "pin_result": "posted" if pinned else None}]
 
 
 def test_steer_audit_scrubs_secrets(
@@ -4989,10 +5002,127 @@ def test_steer_audit_scrubs_secrets(
     raw = audit.read_text(encoding="utf-8")
     for marker in ("TEXT-MARKER-3b7e", "SESSION-MARKER-5f2c", "CSRF-MARKER-9d1a", MAX_TOKEN, "LEAKCANARY"):
         assert marker not in raw
+    assert answer["pinned"] is True and "issuecomment-" not in raw
     queued, refused = audit_lines(audit)
-    assert set(queued) == STEER_AUDIT_KEYS | {"request_id"} and queued["request_id"] == answer["id"]
+    assert set(queued) == STEER_QUEUED_KEYS and queued["request_id"] == answer["id"]
     assert set(refused) == STEER_AUDIT_KEYS and refused["result"] == "job-not-running"
     assert refused["job_id"] == STEER_QUEUED_JOB and refused["pin_to_pr"] is None
+
+
+def _queued_line(audit: Path) -> dict:
+    (line,) = audit_lines(audit)
+    assert set(line) <= STEER_QUEUED_KEYS | {"github_status"} and line["result"] == "queued"
+    return line
+
+
+def _spooled(steer_spool: Path, job_id: str) -> list:
+    from lib import steer_control
+
+    return steer_control.poll_requests(steer_spool, job_id)
+
+
+def test_steer_pin_posts_the_note_on_the_pr(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path
+) -> None:
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert fake_github.posts == [(REPO, 34, NUDGE_NOTE, "maxharris1")]
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": True, "pin_url": f"https://github.com/{REPO}/issues/34#issuecomment-1"}
+    (request,) = _spooled(steer_spool, STEER_RUNNING_JOB)
+    assert (request.id, request.text, request.pin_to_pr) == (answer["id"], NUDGE["text"], True)
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (True, "posted") and "github_status" not in line
+
+
+def test_steer_pin_falls_back_to_the_issue(steer_client: Client, fake_github, audit: Path) -> None:
+    status, answer = steer(steer_client, STEER_ISSUE_JOB, {**NUDGE, "pin_to_pr": True})
+    assert status == 202 and answer["pinned"] is True
+    assert answer["pin_url"] == f"https://github.com/{REPO}/issues/12#issuecomment-1"
+    assert [(repo, number) for repo, number, _, _ in fake_github.posts] == [(REPO, 12)]
+    assert _queued_line(audit)["pin_result"] == "posted"
+
+
+def test_steer_pin_has_no_target_for_a_linear_ticket(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path
+) -> None:
+    status, answer = steer(steer_client, STEER_LINEAR_JOB, {**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_LINEAR_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "no-target"}
+    assert fake_github.posts == []
+    assert len(_spooled(steer_spool, STEER_LINEAR_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (False, "no-target")
+
+
+@pytest.mark.parametrize("code", [500, 401])
+def test_steer_pin_reports_a_github_failure_after_queueing(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path, code: int
+) -> None:
+    fake_github.fail = code
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "github", "github_status": code}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"], line["github_status"]) == (False, "github", code)
+    set_cookies = [value for key, value in steer_client.seen[-1][1] if key.lower() == "set-cookie"]
+    cleared = any(c.startswith("factory_session=;") and "Max-Age=0" in c for c in set_cookies)
+    assert cleared is (code == 401), set_cookies
+    fake_github.fail = None
+    assert steer_client.session()["signed_in"] is (code != 401)
+
+
+@pytest.mark.parametrize("payload", [
+    {"op": "pause", "pin_to_pr": True},
+    {"op": "stop", "text": "  ", "pin_to_pr": True},
+])
+def test_steer_pin_needs_text(steer_client: Client, fake_github, steer_spool: Path, audit: Path,
+                              payload) -> None:
+    status, answer = steer(steer_client, payload=payload)
+    assert status == 202
+    assert (answer["status"], answer["pinned"], answer["pin_error"]) == ("queued", False, "no-text")
+    assert fake_github.posts == [] and not any(call.startswith("POST /repos") for call in fake_github.calls)
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    assert _queued_line(audit)["pin_result"] == "no-text"
+
+
+def test_steer_pin_not_asked_posts_nothing(steer_client: Client, fake_github, audit: Path) -> None:
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": False})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False}
+    assert fake_github.posts == []
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (False, None) and "github_status" not in line
+
+
+def test_steer_pin_quotes_every_line_of_the_text() -> None:
+    note = server_module.format_steer_note("stop", STEER_RUNNING_JOB, "maxharris1", "First.\n\n/ok then")
+    assert note == (f"**Steering note** (stop) for job `{STEER_RUNNING_JOB[:8]}` from maxharris1 via Mission Control"
+                    "\n\n> First.\n>\n> /ok then")
+    assert server_module.REFUSED_FIRST_LINE.match(note.splitlines()[0]) is None
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("approver", {"steer": True}),
+    ("no-spool", {"steer": False}),
+    ("non-approver", {"steer": False}),
+    ("signed-out", {}),
+])
+def test_session_steer_flag(serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path,
+                            case, expected) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(audit=audit, steer=None if case == "no-spool" else steer_spool)
+    if case == "non-approver":
+        _forge(client, "someone-else")
+    elif case != "signed-out":
+        assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    body = client.session()
+    assert {key: body[key] for key in ("steer",) if key in body} == expected
+    assert body["signed_in"] is (case != "signed-out")
 
 
 # --- Persistent once-per-device sessions (DASHBOARD_SESSION_STORE) -----------
@@ -5068,10 +5198,10 @@ def test_persistent_sessions_survive_server_restart_for_multiple_devices(
         assert phone.raw("GET", "/")[0] == 200
         assert laptop.raw("GET", "/")[0] == 200
         assert phone.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False,
+            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False, "steer": False,
         }
         assert laptop.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False,
+            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False, "steer": False,
         }
         assert comment(phone, "from phone after reboot")[0] == 201
         assert comment(laptop, "from laptop after reboot")[0] == 201
