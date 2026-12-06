@@ -4197,3 +4197,107 @@ def test_reassigned_record_key_one_for_one_redacted_swap_never_attaches_stale_qa
         assert '<span class="chip ok">QA PASS</span>' in _qa_section(out["html"]["ticketview"])
     else:
         assert 'data-sec="qa"' not in out["html"]["ticketview"]
+
+
+RECORD_JOB_KEYS = {"action", "device", "elapsed_from", "elapsed_seconds", "exposure", "heartbeat_age_seconds",
+                   "heartbeat_at", "job", "job_parts", "job_state", "overdue", "pr", "recipient", "repo", "round",
+                   "source", "stale_cause", "stoppable", "stuck", "telemetry", "ticket_id", "timeout_seconds", "tracker"}
+
+
+def test_each_visit_job_carries_its_id_halves_whether_it_streamed_and_whether_it_finished(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from tests.test_dashboard import add_job, add_ticket, seeded
+    from tests.test_dashboard_telemetry import add_telemetry
+    done, failed, running = "a1" * 16, "b2" * 16, "c3" * 16
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "60", state="review")
+        for job_id, action, state, at in ((done, "build", "done", NOW - 4000), (failed, "fix", "failed", NOW - 3000),
+                                          ("short-id", "fix", "done", NOW - 2500),
+                                          (running, "review", "running", NOW - 2000)):
+            add_job(connection, job_id, action=action, state=state, ticket_id="60", created_at=at)
+    add_telemetry(db, done, replay_dir="/srv/replay/done")
+    add_telemetry(db, running, replay_dir="/srv/replay/running")
+    snapshot = collect_snapshot(db, log, now=NOW)
+    (record,) = [r for r in json.loads(tickets_json(snapshot))["tickets"].values() if r["ticket_id"] == "60"]
+    (row,) = [r for r in snapshot["running"] if r["ticket_id"] == "60"]
+    want = {done[:8]: ([done[:16], done[16:]], True, True), failed[:8]: ([failed[:16], failed[16:]], False, True),
+            "short-id": (None, False, True), running[:8]: ([running[:16], running[16:]], True, False)}
+    for name, flow in (("tickets.json", record), ("status.json", row["flow"])):
+        got = {j["job"]: (j["job_parts"], j["has_stream"], j["finished"]) for v in flow["visits"] for j in v["jobs"]}
+        assert got == want, name
+    assert set(record["jobs"][0]) == RECORD_JOB_KEYS
+    assert set(row) - {"flow", "record"} == RECORD_JOB_KEYS
+
+
+REPLAY_BUTTON = re.compile(r'<button class="replay"[^>]*\bdata-drawer-job="([0-9a-f]{32})"[^>]*>Replay</button>')
+
+
+def _replayable(snapshot: dict, finished: object = True, has_stream: object = True,
+                parts: object = (DRAWER_JOB[:16], DRAWER_JOB[16:])) -> dict:
+    snapshot = _with_shipped(snapshot)
+    job = copy.deepcopy(_review(snapshot)["flow"]["visits"][1]["jobs"][0])
+    job |= {"job_parts": list(parts) if isinstance(parts, tuple) else parts, "has_stream": has_stream,
+            "finished": finished}
+    snapshot[RECORDS][SHIPPED]["visits"][1]["jobs"] = [job]
+    return snapshot
+
+
+def _replay_views(tmp_path: Path, snapshot: dict) -> dict[str, str]:
+    return _both(tmp_path, snapshot, SHIPPED) | {"story": _story_view(tmp_path, snapshot, SHIPPED)}
+
+
+@needs_node
+def test_a_finished_job_with_a_stream_offers_replay(tmp_path: Path) -> None:
+    views = _replay_views(tmp_path, _replayable(_snapshot(tmp_path)))
+    assert views["script"] == views["server"]
+    for render, markup in views.items():
+        assert REPLAY_BUTTON.findall(markup) == [DRAWER_JOB], render
+        assert markup.count("data-drawer-job") == 1, render
+        assert f'aria-label="Replay the session of job {DRAWER_JOB[:8]}"' in markup, render
+
+
+HIDDEN = {"no-stream": {"has_stream": False}, "unfinished": {"finished": False},
+          **{f"parts-{name}": {"parts": parts} for name, parts in BAD_PARTS.items()}}
+
+
+@needs_node
+@pytest.mark.parametrize("case", HIDDEN)
+def test_replay_is_hidden_without_a_stream_before_the_job_finishes_or_without_job_parts(tmp_path: Path,
+                                                                                         case: str) -> None:
+    views = _replay_views(tmp_path, _replayable(_snapshot(tmp_path), **HIDDEN[case]))
+    assert views["script"] == views["server"]
+    for render, markup in views.items():
+        assert "data-drawer-job" not in markup and ">Replay<" not in markup, render
+
+
+REPLAY_PAGES = {"ticket": ("ticketview", "#t=" + _quote(SHIPPED)),
+                "story": ("storyview", "?ticket=" + urllib.parse.quote(SHIPPED, safe="/"))}
+
+
+@needs_node
+@pytest.mark.parametrize("page", REPLAY_PAGES)
+def test_replay_opens_the_drawer_on_the_finished_job_s_stream(tmp_path: Path, page: str) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    root, hash_ = REPLAY_PAGES[page]
+    stream = f"/api/jobs/{DRAWER_JOB}/stream"
+    snap = _run_drawer(tmp_path, _replayable(_snapshot(tmp_path)),
+                       [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["snap", "open"], ["end", -1],
+                        ["snap", "ended"], ["key", "Escape"], ["snap", "closed"]], page=page, root=root, hash_=hash_)
+    assert snap["open"]["hidden"] is False and f"job {DRAWER_JOB[:8]}" in snap["open"]["head"]
+    assert snap["streams"] == [("open", stream), ("close", stream)]
+    assert snap["ended"]["badge"] == "REPLAY"
+    assert snap["closed"]["hidden"] is True
+    assert snap["closed"]["focus"] == {"cls": "replay", "job": DRAWER_JOB, "connected": True}
+
+
+@needs_node
+@pytest.mark.parametrize("page", REPLAY_PAGES)
+def test_a_signed_out_viewer_s_replay_shows_the_read_only_notice(tmp_path: Path, page: str) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    root, hash_ = REPLAY_PAGES[page]
+    snap = _run_drawer(tmp_path, _replayable(_snapshot(tmp_path)),
+                       [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["snap", "open"]],
+                       session={"signed_in": False}, page=page, root=root, hash_=hash_)
+    assert snap["open"]["hidden"] is False and "read-only" in snap["open"]["body"].lower(), snap["open"]["body"]
+    assert snap["streams"] == []

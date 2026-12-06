@@ -213,12 +213,17 @@ every <, > and & is written as a JSON escape:
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
-               verdict, qa}]}], every job of the ticket in exactly one visit;
+               verdict, qa, job_parts, has_stream, finished}]}], every job
+               of the ticket in exactly one visit;
                `verdict` is a review job's handoff comment id when it is
                all digits, else null; `qa` is null for a job with no
                qa_runs row, else {runner, state, result, run, evidence,
                comment, pr} of its row (the primary arm's newest), each
-               valued as in a QA run's entry
+               valued as in a QA run's entry; `job_parts` is the job id's
+               two 16-hex halves, null unless it is 32 hex; `has_stream`
+               is true when its job_telemetry row has a non-empty text
+               replay_dir; `finished` is true when the job is done or
+               failed
     shipped:  null | {at, how: "merged" | "handed-off", intake_to_ship_seconds,
                revise_rounds, jobs, tokens_in, tokens_out, cost_usd}
     stopped:  null | {state, at, stopped_in, reason, ways_out: [{to, label}]}
@@ -3783,10 +3788,15 @@ def _ticket_flows(
             f"t.{name} AS {name}" if joined and name in columns else f"NULL AS {name}"
             for name in ("started_at", "finished_at", "suite_wait_seconds")
         )
+        stream = (
+            "EXISTS (SELECT 1 FROM job_telemetry AS s WHERE s.job_id = jobs.id "
+            "AND typeof(s.replay_dir) = 'text' AND s.replay_dir <> '')"
+            if {"job_id", "replay_dir"} <= columns else "0"
+        )
         kept = []
         for row in connection.execute(
             "SELECT jobs.id, jobs.repo, jobs.ticket_id, jobs.action, jobs.recipient, jobs.created_at, "
-            f"jobs.attempt, jobs.handoff_comment_id, {times} "
+            f"jobs.attempt, jobs.handoff_comment_id, jobs.state, {stream} AS has_stream, {times} "
             "FROM jobs "
             + ("LEFT JOIN job_telemetry t ON t.job_id = jobs.id " if joined else "")
             + f"ORDER BY {epoch.sql('jobs.created_at')}, jobs.rowid"
@@ -3812,6 +3822,9 @@ def _ticket_flows(
                 _maybe_count(row["suite_wait_seconds"]),
                 _verdict(row["action"], row["handoff_comment_id"]),
                 None if qa is None else qa.run,
+                _id_parts(str(row["id"])),
+                bool(row["has_stream"]),
+                row["state"] in ("done", "failed"),
             ))
     recorded: dict[tuple[str, str], list[Transition]] = {key: [] for key in keys}
     if "ticket_transitions" in tables:
