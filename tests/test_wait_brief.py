@@ -3,6 +3,7 @@ import dataclasses
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from types import MappingProxyType
 
@@ -192,6 +193,57 @@ def test_optional_strings_may_be_empty():
     assert brief.action_context["question_id"] == ""
     assert brief.as_dict() == doc
     assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif dataclasses.is_dataclass(value):
+        for field in dataclasses.fields(value):
+            yield from _strings(getattr(value, field.name))
+    elif isinstance(value, MappingProxyType):
+        for key, item in value.items():
+            yield key
+            yield from _strings(item)
+    elif isinstance(value, tuple):
+        for item in value:
+            yield from _strings(item)
+
+
+def test_every_accepted_string_passes_through_redact(monkeypatch):
+    import lib.dashboard
+
+    real_redact = lib.dashboard.redact
+    seen: list[str] = []
+
+    def spy(text):
+        seen.append(text)
+        return real_redact(text)
+
+    monkeypatch.setattr("lib.dashboard.redact", spy)
+
+    for kind, confidence in [("choice", "low"), ("action", "medium"), ("action", "high")]:
+        seen.clear()
+        doc = copy.deepcopy(BASE)
+        doc["recommended"]["kind"] = kind
+        doc["confidence"] = confidence
+        doc["choices"][1]["detail"] = ""
+        doc["action_context"]["empty_note"] = ""
+
+        brief = parse_brief(json.dumps(doc), WHY)
+
+        assert isinstance(brief, Brief)
+        assert brief.recommended is not None
+        assert brief.recommended.kind == kind
+        assert brief.confidence == confidence
+        assert Counter(seen) == Counter(_strings(brief))
+
+
+@pytest.mark.parametrize("target", ["choice", "medium"], ids=["kind", "confidence"])
+def test_a_literal_redact_changes_outside_its_allowed_set_is_rejected(monkeypatch, target):
+    monkeypatch.setattr("lib.dashboard.redact", lambda text: "[redacted]" if text == target else text)
+
+    assert parse_brief(json.dumps(BASE), WHY) == Rejected("wrong-type")
 
 
 def test_a_context_key_redact_would_change_is_rejected(monkeypatch):
