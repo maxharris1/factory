@@ -430,30 +430,14 @@ def run(
         elif signum != signal.SIGINT and child.poll() is None:
             child.send_signal(signum)
 
-    heartbeat.start()
-    prepared = False
-    try:
-        for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
-            if signal.getsignal(signum) is not signal.SIG_IGN:
-                previous[signum] = signal.signal(signum, on_signal)
-        if setup is not None:
-            workdir = setup()
-            if workdir is not None:
-                cwd = workdir
-        prepared = True
-        if pending:
-            log(f"not starting {argv[0]}: got signal {pending[0]}")
-            return 128 + pending[0]
-        if cancelled.is_set():
-            log(f"not starting {argv[0]}: the job was cancelled")
-            return 128 + signal.SIGTERM
+    def launch(argv: Sequence[str]) -> int:
+        nonlocal child, keeper, reader, writer, status, at_gate
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
         except ProcessesUnknown as exc:
             log(f"not starting {argv[0]}: {exc}")
             return 127
-        reaper = _subreaper(True)
         tagged = {**(dict(env) if env is not None else os.environ), RUN_TAG_ENV: tag}
         try:
             keeper = _session_keeper(tagged)
@@ -613,7 +597,27 @@ def run(
         finally:
             tree.end(log)
             child.wait()
-        code = _past_budget(code if code >= 0 else 128 - code, budget)
+        return code if code >= 0 else 128 - code
+
+    heartbeat.start()
+    prepared = False
+    try:
+        for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
+            if signal.getsignal(signum) is not signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, on_signal)
+        if setup is not None:
+            workdir = setup()
+            if workdir is not None:
+                cwd = workdir
+        prepared = True
+        if pending:
+            log(f"not starting {argv[0]}: got signal {pending[0]}")
+            return 128 + pending[0]
+        if cancelled.is_set():
+            log(f"not starting {argv[0]}: the job was cancelled")
+            return 128 + signal.SIGTERM
+        reaper = _subreaper(True)
+        code = _past_budget(launch(argv), budget)
     finally:
         if status is not None:
             os.close(status)
