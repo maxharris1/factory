@@ -208,12 +208,8 @@ def request_cadence_pass(
     now = queue.now()
     occurrence = f"weekly:{int(now)}"
     with queue.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
         if not _cadence_due(db, repo, now):
             return None
-        if item := _find_or_join_pass(db, repo, occurrence, None):
-            _restart_week_at(db, repo, now)
-            return item
 
     if not project.factory_ref:
         raise ValueError("maintenance requires a trusted project factory_ref")

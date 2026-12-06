@@ -726,7 +726,7 @@ def test_cadence_after_an_event_joins_the_open_pass_and_restarts_the_week(cadenc
     run.poll()
     assert passes(run)[WIDGETS] == [(first, False)]
     assert wakes(run)[0] == 1
-    assert run.scope_reads.count(WIDGETS) == 1
+    assert run.scope_reads.count(WIDGETS) == 2
     assert checkpoints(run)[WIDGETS] == 200
 
     verify_upkeep.complete_pass(run.queue, first, "clean", "Journeys still match.")
@@ -770,6 +770,10 @@ def test_cadence_failed_factory_read_retries_without_a_checkpoint(cadence_poll):
     assert counts(run) == [1, 0, 0]
     assert checkpoints(run) == {WIDGETS: 100}
     assert run.scope_reads == [WIDGETS]
+    with run.queue.connect() as db:
+        reason, = db.execute("SELECT reason FROM project_rules WHERE repo = ?", (IDLE,)).fetchone()
+        errors = db.execute("SELECT error FROM poll_errors WHERE repo = ?", (IDLE,)).fetchall()
+    assert "HTTP 404" in reason and errors == []
 
     run.factory_down.clear()
     run.now = 160
@@ -796,3 +800,31 @@ def test_cadence_failed_scope_read_is_recorded_and_retried_without_blocking_othe
     assert counts(run) == [1, 1, 0]
     assert wakes(run) == [1, 1, 0]
     assert checkpoints(run) == {WIDGETS: 100, IDLE: 160}
+
+
+@pytest.mark.parametrize("broken", ["verify-missing", "malformed"])
+def test_cadence_ineligible_while_a_pass_is_open_keeps_the_week_due(cadence_poll, broken):
+    run = cadence_poll
+    run.poll()
+    healthy = run.factories[IDLE]
+    run.factories[IDLE] = (
+        healthy.replace("verify: verify-app", "verify: verify-missing") if broken == "verify-missing"
+        else "# factory\n\n```yaml\nnot: [valid\n```\n"
+    )
+    run.now = 100 + WEEK
+    run.poll()
+    assert counts(run) == [1, 1, 0]
+    assert checkpoints(run) == {WIDGETS: 100 + WEEK, IDLE: 100}
+    assert run.scope_reads.count(IDLE) == 2
+    with run.queue.connect() as db:
+        errors = db.execute("SELECT error FROM poll_errors WHERE repo = ? AND ticket_id = 'weekly'",
+                            (IDLE,)).fetchall()
+    assert [row[0].startswith("verify-upkeep:") for row in errors] == [True]
+
+    close_open(run)
+    run.factories[IDLE] = healthy
+    run.now = 100 + WEEK + 60
+    run.poll()
+    assert [sum(not closed for _, closed in items) for items in passes(run).values()] == [0, 1, 0]
+    assert counts(run) == [1, 2, 0]
+    assert checkpoints(run) == {WIDGETS: 100 + WEEK, IDLE: 100 + WEEK + 60}
