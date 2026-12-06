@@ -1,4 +1,4 @@
-"""orch eval-report, log-message, linear-webhook, usage, accounts and maint-weekly handlers."""
+"""orch eval-report, log-message, linear-webhook, usage, accounts, maint-weekly and wait-brief handlers."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from lib import (
     usage_readings,
     usage_record,
     usage_refresh,
+    wait_brief,
 )
 from lib.eval_report import (
     EvalError,
@@ -38,7 +39,7 @@ from lib.eval_report import (
     render_metrics_json,
     render_qa,
 )
-from lib.orch_yml import parse_bind
+from lib.orch_yml import load_orch_yml, parse_bind
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
 from lib.wait import WaitError
@@ -423,4 +424,47 @@ def _maint_weekly(argv: list[str]) -> int:
     if run.outcome == "failed" and repo is None:
         print(f"{prog}: no wake queued: this checkout's origin names no GitHub repo", file=sys.stderr)
         return 1
+    return 0
+
+
+def _wait_brief(argv: list[str]) -> int:
+    from lib.dashboard import DashboardError, redact
+
+    parser = _Parser(prog="orch wait-brief", add_help=True, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    drain = commands.add_parser("drain", allow_abbrev=False)
+    drain.add_argument("--db", type=Path)
+    drain.add_argument("--orch", type=Path)
+    args = parser.parse_args(argv)
+    prog = "orch wait-brief drain"
+    orch_path = args.orch or ROOT / "orch.yml"
+    config, findings = load_orch_yml(orch_path, allow_placeholders=True)
+    errors = [item for item in findings if item.severity == "error"]
+    if config is None or errors:
+        for item in errors or findings:
+            print(f"{prog}: {redact(item.format(str(orch_path)))}", file=sys.stderr)
+        return 1
+    if not wait_brief.enabled(config.wait_brief, os.environ):
+        print("wait-brief disabled")
+        return 0
+    try:
+        db = _db_path(args.db)
+    except WaitError as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 2
+    if not db.is_file():
+        print(f"{prog}: no database at {redact(str(db))}", file=sys.stderr)
+        return 1
+    try:
+        summary = wait_brief.drain(db, config.wait_brief, os.environ, orch=config)
+    except (DashboardError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"{prog}: {redact(' '.join(str(exc).split()) or type(exc).__name__)}", file=sys.stderr)
+        return 1
+    if summary.busy:
+        print("busy")
+        return 0
+    print(
+        f"ready={summary.ready} rejected={summary.rejected} failed={summary.failed} stale={summary.stale} "
+        f"interrupted={summary.interrupted} deleted={summary.deleted}"
+    )
     return 0
