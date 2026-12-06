@@ -5,9 +5,6 @@ import math
 from lib.dashboard_pages.common import _e
 
 
-# A job tile per PX state (common.PX_STATE carries the strip). `verbs` rotate while the job
-# works; `text` is the fixed line 2 otherwise; `tone` colours it; `chip` is the state chip
-# (none on healthy work); `hb` is the heartbeat bar's rule; `bad` gives the red border.
 TILE_STATE: dict[str, dict] = {
     "plan": {"verbs": ["Pondering", "Sketching", "Scheming"], "tone": "live", "hb": "live"},
     "build": {"verbs": ["Assembling", "Stacking", "Forging"], "tone": "live", "hb": "live"},
