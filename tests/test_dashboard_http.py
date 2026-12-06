@@ -3247,6 +3247,23 @@ def test_add_model_bad_token(settings_client: Client, spool: Path, model: object
     assert (spool / f"{answer['id']}.json").is_file()
 
 
+def test_remove_model_queues_without_version_and_validates_token(
+    settings_client: Client, spool: Path, actions_site: Path,
+) -> None:
+    body = {"target": "routing", "op": "remove-model", "harness": "codex", "model": "gpt-custom"}
+    status_data = json.loads((actions_site / "status.json").read_text(encoding="utf-8"))
+    status_data.pop("routing_editor", None)
+    (actions_site / "status.json").write_text(json.dumps(status_data), encoding="utf-8")
+    assert settings_client.post("/api/settings", {**body, "model": "bad/slug"}) == (400, {"error": "bad-model"})
+    assert settings_client.post("/api/settings", {**body, "model": "claude-opus-5-5"}) == (
+        400, {"error": "model-family-mismatch"},
+    )
+    status, answer = settings_client.post("/api/settings", body)
+    assert status == 202 and set(answer) == {"id"}
+    queued = json.loads((spool / f"{answer['id']}.json").read_bytes())
+    assert {key: queued[key] for key in body} == body
+
+
 @pytest.mark.parametrize("harness", role_router.KNOWN_HARNESSES)
 @pytest.mark.parametrize("model", [
     "claude-custom", "sonnet", "opus.4", "haiku:3", "fable5", "FABLE-CUSTOM",
@@ -3307,7 +3324,7 @@ def test_http_add_model_family_faults(
 
 
 def test_the_server_routing_rules_match_lib() -> None:
-    assert server_module.ROUTING_OPS == routing_settings.ACTIONS + ("add-model",)
+    assert server_module.ROUTING_OPS == routing_settings.ACTIONS + ("add-model", "remove-model")
     assert server_module.ROUTING_ROLES == routing_settings.ROLES
     assert server_module.ROUTING_DIFFICULTIES == routing_settings.DIFFICULTIES
     assert server_module.ROUTING_POOL_ROLES == routing_settings._POOL_ROLES
@@ -3315,6 +3332,7 @@ def test_the_server_routing_rules_match_lib() -> None:
     assert server_module.ROUTING_MODEL_TOKEN.pattern == schema.MODEL_TOKEN.pattern
     assert server_module.ROUTING_MIX_KEYS == frozenset(settings_apply._ROUTING_MIX_KEYS)
     assert server_module.ROUTING_OP_KEYS["add-model"] | {"id", "actor", "requested_at"} == settings_apply.ADD_MODEL_KEYS
+    assert server_module.ROUTING_OP_KEYS["remove-model"] | {"id", "actor", "requested_at"} == settings_apply.REMOVE_MODEL_KEYS
     assert set(server_module.ROUTING_OP_KEYS) == set(settings_apply.ROUTING_OP_KEYS)
     for op, keys in server_module.ROUTING_OP_KEYS.items():
         assert keys | {"id", "actor", "requested_at"} == settings_apply.ROUTING_OP_KEYS[op]
@@ -3485,7 +3503,17 @@ def test_pool_only_posts_preserve_inherited_then_explicit_shares(
             assert editor["pools"] == expected["pools"]
             if expected_shares is None:
                 assert editor["shares_defaults"] is True
-                assert editor["rows"] == defaults["rows"]
+                assert [
+                    {k: row[k] for k in ("harness", "difficulty", "build", "review", "orchestrate", "qa")}
+                    for row in editor["rows"]
+                ] == [
+                    {k: row[k] for k in ("harness", "difficulty", "build", "review", "orchestrate", "qa")}
+                    for row in defaults["rows"]
+                ]
+                plan_by_harness = {row["harness"]: row["plan"] for row in editor["rows"]}
+                assert plan_by_harness["codex"]["share"] == 100
+                assert plan_by_harness["codex"]["model"] == expected["pools"]["plan"][0]["model"]
+                assert plan_by_harness["claude"]["listed"] is False
                 assert editor["audit"][0]["new"] == "defaults"
                 table = routing_settings.live_table(conn, config)
                 assert (table.build, table.review, table.build_off, table.review_off) == (

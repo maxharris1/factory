@@ -110,9 +110,15 @@ def test_other_sections_and_lead_prose_reach_every_role() -> None:
         text = section(action, recipient, context(prose=prose))
         assert "Lead note." in text
         assert "### Context\n- Never apply migrations" in text
-        assert "### QA\nRun the smoke journey." in text
         assert "### Glossary\nA PR is a pull request." in text
         assert sum(line.startswith("Ship: ") for line in text.splitlines()) == 1
+
+
+@pytest.mark.parametrize(("action", "recipient"), ROLES)
+def test_only_the_lane_owners_get_the_qa_section(action: str, recipient: str) -> None:
+    text = section(action, recipient, context(prose=PROSE + "\n## QA\nRun `lane.boot`, then check `lane.base_url`.\n"))
+    assert ("lane.base_url" in text) is (recipient != "codex")
+    assert "Never apply migrations" in text
 
 
 @pytest.mark.parametrize(("action", "recipient"), ROLES)

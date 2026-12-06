@@ -350,16 +350,21 @@ def _routing_rows(html: str) -> list[dict[str, object]]:
         effort = re.search(r'<span class="mc-a-rt-field mc-a-rt-effort">([^<]*)</span>', body)
         lean = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
         val = re.search(r'<b class="(mc-a-rt-val[^"]*)">([^<]*)</b>', body)
+        inp = re.search(r'<input[^>]*data-field="share"[^>]*value="([^"]*)"', body)
         note = re.search(r'<span class="mc-a-rt-note">([^<]*)</span>', body)
+        value_text = (
+            unescape(val.group(2)) if val
+            else (f"{unescape(inp.group(1))}%" if inp and inp.group(1) != "" else "")
+        )
         rows.append({
             "harness": unescape(harness),
             "seat": unescape(seat_kind),
             "model": unescape(model.group(1)) if model else "",
             "effort": unescape(effort.group(1)) if effort else "",
             "lean": unescape(lean.group(1)) if lean else "",
-            "value": unescape(val.group(2)) if val else "",
+            "value": value_text,
             "note": unescape(note.group(1)) if note else "",
-            "live": val is not None and "mc-a-rt-live" in val.group(1).split(),
+            "live": (val is not None and "mc-a-rt-live" in val.group(1).split()) or (seat_kind == "share"),
         })
     return rows
 
@@ -425,10 +430,9 @@ def test_routing_distinguishes_all_drawn_seat_states(tmp_path: Path, base: dict)
         ("claude", "share", "60%", "60 of every 100 jobs", "hard tickets"),
         ("gemini", "list_order", "list order", "by list order", "easy tickets"),
         ("codex", "fallback", "0%", "fallback only", "any ticket"),
-        ("cursor", "omitted", "off", "off · omitted from saved mix", "any ticket"),
         ("grok", "unlisted", "15%", "no longer in routing.yml", "any ticket"),
     ]
-    assert rows[4]["model"] == "unavailable" and rows[4]["effort"] == "unavailable"
+    assert rows[3]["model"] == "unavailable" and rows[3]["effort"] == "unavailable"
     detail_bar = re.search(r'<div class="mc-a-rt-bar mc-a-rt-bar-lg"[^>]*>(.*?)</div>', routing, flags=re.S).group(1)
     assert re.findall(r'class="mc-a-rt-seg ([^"]+)" data-t="(\d+)" data-o="(\d+)">([^<]*)</span>', detail_bar) == [
         ("mc-a-rt-h-claude", "6", "0", "cla-m · 60"),
@@ -439,9 +443,7 @@ def test_routing_distinguishes_all_drawn_seat_states(tmp_path: Path, base: dict)
         [["press", ["data-role", "review"]]],
     )
     review_rows = _routing_rows(out["html"]["routing"])
-    assert [(r["harness"], r["seat"], r["value"], r["note"], r["lean"]) for r in review_rows] == [
-        ("claude", "omitted", "off", "off · not in the saved override", ""),
-    ]
+    assert review_rows == []
     assert "A reviewer never comes from the builder\u2019s model family" in _text(out["html"]["routing"])
 
 
@@ -507,7 +509,7 @@ def test_routing_joins_models_and_budget_adjusted_effort_across_roles_and_build_
     ]
     plan_rows = _routing_rows(snaps[1])
     assert [(r["harness"], r["model"], r["effort"], r["value"]) for r in plan_rows] == [
-        ("claude", "cla-plan-m", "high", "1st"),
+        ("claude", "cla-plan-m", "high", "100%"),
     ]
 
 
@@ -567,40 +569,39 @@ def test_ordered_roles_use_base_row_file_order_not_subtypes_and_update_on_poll(
 
     plan_before = snaps[0]
     assert [(r["harness"], r["model"], r["effort"], r["value"], r["note"]) for r in _routing_rows(plan_before)] == [
-        ("gemini", "gem-plan", "medium", "1st", "first in configured order"),
-        ("claude", "cla-plan", "low", "2nd", "later in configured order"),
-        ("codex", "cdx-plan", "medium", "3rd", "later in configured order"),
+        ("gemini", "gem-plan", "medium", "100%", "100 of every 100 jobs"),
+        ("claude", "cla-plan", "low", "0%", "fallback only"),
+        ("codex", "cdx-plan", "medium", "0%", "fallback only"),
     ]
-    assert "gem-plan · first" in plan_before
+    assert "gem-plan · 100" in plan_before
     assert "light-only-model" not in plan_before
-    assert "No ratio is drawn for this role" in _text(plan_before)
-    assert "reorder" not in _text(plan_before).lower()
+    assert "A share of 0 is a fallback" in _text(plan_before)
     assert "<input" not in plan_before and "<select" not in plan_before
     assert len(re.findall(r"<button\b", plan_before)) == 5
 
     plan_after = snaps[1]
     assert re.findall(r'data-role="([^"]+)" aria-pressed="true"', plan_after) == ["plan"]
     assert [(r["harness"], r["model"], r["effort"], r["value"]) for r in _routing_rows(plan_after)] == [
-        ("codex", "cdx-plan-v2", "high", "1st"),
-        ("cursor", "cur-plan-v2", "low", "2nd"),
+        ("codex", "cdx-plan-v2", "high", "100%"),
+        ("cursor", "cur-plan-v2", "low", "0%"),
     ]
-    assert "cdx-plan-v2 · first" in plan_after
+    assert "cdx-plan-v2 · 100" in plan_after
     assert "light-v2-ignored" not in plan_after
     assert "mix version 5 · saved 2025-12-07 05:50 UTC" in _text(plan_after)
 
     orch_after = snaps[2]
     assert [(r["harness"], r["model"], r["value"]) for r in _routing_rows(orch_after)] == [
-        ("cursor", "cur-orch-v2", "1st"),
-        ("claude", "cla-orch-v2", "2nd"),
+        ("cursor", "cur-orch-v2", "100%"),
+        ("claude", "cla-orch-v2", "0%"),
     ]
-    assert "cur-orch-v2 · first" in orch_after
+    assert "cur-orch-v2 · 100" in orch_after
 
     qa_after = snaps[3]
     assert [(r["harness"], r["model"], r["value"]) for r in _routing_rows(qa_after)] == [
-        ("gemini", "gem-qa-v2", "1st"),
-        ("codex", "cdx-qa-v2", "2nd"),
+        ("gemini", "gem-qa-v2", "100%"),
+        ("codex", "cdx-qa-v2", "0%"),
     ]
-    assert "gem-qa-v2 · first" in qa_after
+    assert "gem-qa-v2 · 100" in qa_after
 
 
 @needs_node
@@ -747,12 +748,12 @@ def test_saved_ordered_pool_ssr(tmp_path: Path) -> None:
         panel = accounts.routing_panel(view, selected=role)
         rows = _routing_rows(panel)
         assert [{key: row[key] for key in ("harness", "model", "effort")} for row in rows] == pool
-        assert [row["value"] for row in rows] == ["1st", "2nd"][:len(pool)]
+        assert [row["value"] for row in rows] == ["100%", "0%"][:len(pool)]
         first = pool[0]
         assert _parse_routing_detail(panel)["segments"] == [
-            ("mc-a-rt-h-" + first["harness"], 100, first["model"] + " · first"),
+            ("mc-a-rt-h-" + first["harness"], 100, first["model"] + " · 100"),
         ]
-        assert _parse_role_buttons(panel)[role]["summary"] == " › ".join(row["harness"] for row in pool)
+        assert _parse_role_buttons(panel)[role]["summary"] == f"{first['harness']} 100"
         assert "<select" not in panel and "data-op=" not in panel and "data-move=" not in panel
     assert live_editor._reset(db, yml, "reset-ordered", expect=saved.row).result == "applied"
     reset = accounts.routing_model(live_editor._snapshot(db, log, yml))
@@ -771,6 +772,7 @@ def test_ordered_roles_describe_configured_preference_without_headroom_assignmen
     snap = _with(
         base,
         routing=role_router.role_matrix(ROOT / "config/routing.yml"),
+        routing_editor={"state": "ok", "version": None, "rows": [], "pools": {}, "catalog": {}},
         mix={"version": None, "saved_at": None},
     )
     model = accounts.routing_model(snap)
@@ -781,12 +783,13 @@ def test_ordered_roles_describe_configured_preference_without_headroom_assignmen
         "only when those above have no headroom",
         "no headroom",
     )
-    ordered_views = [rv for rv in model.roles if not rv.drawn]
-    assert [rv.role for rv in ordered_views] == ["plan", "orchestrate", "qa"]
-    for rv in ordered_views:
-        assert "No ratio is drawn for this role" in rv.rule
-        assert rv.segments[0].label.endswith(" · first")
-        assert rv.rows[0].value == "1st"
+    extra_views = [rv for rv in model.roles if rv.role in ("plan", "orchestrate", "qa")]
+    assert [rv.role for rv in extra_views] == ["plan", "orchestrate", "qa"]
+    for rv in extra_views:
+        assert rv.drawn is True
+        assert "A share of 0 is a fallback" in rv.rule
+        assert rv.segments[0].label.endswith(" · 100")
+        assert rv.rows[0].value == "100%"
         surfaces = [rv.lead, rv.rule, *(row.note for row in rv.rows)]
         for text in surfaces:
             low = text.lower()
@@ -807,12 +810,12 @@ def test_ordered_roles_describe_configured_preference_without_headroom_assignmen
     snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
     for role, html in zip(("plan", "orchestrate", "qa"), snaps):
         low = _text(html).lower()
-        assert "no ratio is drawn for this role" in low, role
+        assert "a share of 0 is a fallback" in low, role
         for phrase in forbidden:
             assert phrase not in low, (role, phrase)
         rows = _routing_rows(html)
-        assert rows and rows[0]["value"] == "1st"
-        assert " · first" in html
+        assert rows and rows[0]["value"] == "100%"
+        assert " · 100" in html
 
 
 @needs_node
@@ -1513,6 +1516,7 @@ def _parse_routing_detail(html: str) -> dict[str, object]:
     )
     for seat_kind, harness, body in row_pattern.findall(html):
         val = re.search(r'<b class="(mc-a-rt-val[^"]*)">([^<]*)</b>', body)
+        inp = re.search(r'<input[^>]*data-field="share"[^>]*value="([^"]*)"', body)
         note = re.search(r'<span class="mc-a-rt-note">([^<]*)</span>', body)
         lean_span = re.search(r'<span class="mc-a-rt-field mc-a-rt-lean">([^<]*)</span>', body)
         btns = {}
@@ -1525,12 +1529,16 @@ def _parse_routing_detail(html: str) -> dict[str, object]:
                     "disabled": 'disabled="' in btn_attrs or " disabled" in btn_attrs,
                     "aria": unescape(aria_m.group(1)) if aria_m else "",
                 }
+        value_text = (
+            unescape(val.group(2)) if val
+            else (f"{unescape(inp.group(1))}%" if inp and inp.group(1) != "" else "")
+        )
         rows.append({
             "harness": unescape(harness),
             "seat": unescape(seat_kind),
-            "value": unescape(val.group(2)) if val else "",
+            "value": value_text,
             "note": unescape(note.group(1)) if note else "",
-            "live": val is not None and "mc-a-rt-live" in val.group(1).split(),
+            "live": (val is not None and "mc-a-rt-live" in val.group(1).split()) or (seat_kind == "share"),
             "lean_span": unescape(lean_span.group(1)) if lean_span else None,
             "lean_select": _parse_select(body, "lean"),
             "model_select": _parse_select(body, "model"),
@@ -1674,7 +1682,7 @@ def test_signed_in_build_lean_select_edits_only_build(
     ]
     assert by_h["gemini"]["lean_select"]["value"] == "easy"
     assert by_h["codex"]["lean_select"]["value"] == "any"
-    assert by_h["cursor"]["lean_select"]["disabled"] is True
+    assert "cursor" not in by_h
 
     build_after = _assert_balanced_draft(
         snaps[1], "build", [("gemini", 40), ("claude", 60), ("codex", 0)],
@@ -1683,7 +1691,7 @@ def test_signed_in_build_lean_select_edits_only_build(
     assert {r["harness"]: r["lean_select"]["value"] for r in build_after["rows"]}["claude"] == "easy"
 
     review_detail = _assert_balanced_draft(snaps[2], "review", [("claude", 70), ("codex", 30)])
-    assert 'data-move=' not in snaps[2]
+    assert 'data-move="up"' in snaps[2] and 'data-move="down"' in snaps[2]
     assert all(r["lean_span"] is None and r["lean_select"] is None for r in review_detail["rows"])
     assert [(r["harness"], r["model_select"]["value"], r["effort_select"]["value"])
             for r in review_detail["rows"] if r["model_select"]] == [("claude", "cla-rev", "high"), ("codex", "cdx-rev", "medium")]
@@ -1692,7 +1700,7 @@ def test_signed_in_build_lean_select_edits_only_build(
     for role, html in zip(("plan", "orchestrate", "qa"), snaps[3:]):
         assert 'data-field="model"' in html and 'data-field="effort"' in html, role
         assert 'data-move="up"' in html and 'data-move="down"' in html, role
-        assert 'data-step=' not in html and 'data-field="lean"' not in html, role
+        assert 'data-step=' in html and 'data-field="lean"' not in html, role
 
     missing_diff = _three_way_snapshot(base, (60, 40, 0), build_difficulties=(None, "easy", "any"))
     miss_out = _run_routing(
@@ -1800,12 +1808,13 @@ def test_five_point_transfers_keep_total_100_resolve_ties_and_isolate_other_role
     )
     e96_snaps = [step["snap"]["routing"] for step in e96_out["steps"] if "snap" in step]
     rows_96 = {r["harness"]: r for r in _parse_routing_detail(e96_snaps[0])["rows"]}
-    assert rows_96["claude"]["more"]["disabled"] is True and rows_96["claude"]["less"]["disabled"] is False
-    assert rows_96["gemini"]["less"]["disabled"] is True and rows_96["gemini"]["more"]["disabled"] is False
+    # Clamping steppers allow bumping 96 -> 100 and 4 -> 0 smoothly without getting stuck
+    assert rows_96["claude"]["more"]["disabled"] is False and rows_96["claude"]["less"]["disabled"] is False
+    assert rows_96["gemini"]["less"]["disabled"] is False and rows_96["gemini"]["more"]["disabled"] is False
     assert rows_96["codex"]["less"]["disabled"] is True and rows_96["codex"]["more"]["disabled"] is False
-    _assert_balanced_draft(e96_snaps[1], "build", [("claude", 96), ("gemini", 4), ("codex", 0)])
-    _assert_balanced_draft(e96_snaps[2], "build", [("claude", 96), ("gemini", 4), ("codex", 0)])
-    _assert_balanced_draft(e96_snaps[3], "build", [("claude", 91), ("gemini", 9), ("codex", 0)])
+    _assert_balanced_draft(e96_snaps[1], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
+    _assert_balanced_draft(e96_snaps[2], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
+    _assert_balanced_draft(e96_snaps[3], "build", [("claude", 95), ("gemini", 5), ("codex", 0)])
 
     edge_94 = _three_way_snapshot(base, (94, 3, 3))
     e94_out = _run_routing(
@@ -1821,9 +1830,9 @@ def test_five_point_transfers_keep_total_100_resolve_ties_and_isolate_other_role
     )
     e94_snaps = [step["snap"]["routing"] for step in e94_out["steps"] if "snap" in step]
     rows_94 = {r["harness"]: r for r in _parse_routing_detail(e94_snaps[0])["rows"]}
-    assert rows_94["claude"]["more"]["disabled"] is True and rows_94["claude"]["less"]["disabled"] is False
-    _assert_balanced_draft(e94_snaps[1], "build", [("claude", 94), ("gemini", 3), ("codex", 3)])
-    _assert_balanced_draft(e94_snaps[2], "build", [("claude", 89), ("gemini", 8), ("codex", 3)])
+    assert rows_94["claude"]["more"]["disabled"] is False and rows_94["claude"]["less"]["disabled"] is False
+    _assert_balanced_draft(e94_snaps[1], "build", [("claude", 99), ("gemini", 0), ("codex", 1)])
+    _assert_balanced_draft(e94_snaps[2], "build", [("claude", 94), ("gemini", 0), ("codex", 6)])
 
 
 @needs_node
@@ -1889,7 +1898,6 @@ def test_zero_100_boundaries_and_immovable_rows(tmp_path: Path, base: dict) -> N
             ["snap", ["routing"]],
             ["bump", {"role": "build", "harness": "claude", "step": -5}],
             ["bump", {"role": "build", "harness": "claude", "step": 5}],
-            ["bump", {"role": "build", "harness": "cursor", "step": 5}],
             ["bump", {"role": "build", "harness": "grok", "step": -5}],
             ["snap", ["routing"]],
             ["press", ["data-role", "review"]],
@@ -1901,10 +1909,10 @@ def test_zero_100_boundaries_and_immovable_rows(tmp_path: Path, base: dict) -> N
     b_rows = {r["harness"]: r for r in _parse_routing_detail(imm_snaps[0])["rows"]}
     assert b_rows["claude"]["less"]["disabled"] is True and b_rows["claude"]["more"]["disabled"] is True
     assert b_rows["claude"]["lean_select"]["disabled"] is False
-    for imm_h in ("cursor", "grok"):
-        assert b_rows[imm_h]["less"]["disabled"] is True
-        assert b_rows[imm_h]["more"]["disabled"] is True
-        assert b_rows[imm_h]["lean_select"]["disabled"] is True
+    assert "cursor" not in b_rows
+    assert b_rows["grok"]["less"]["disabled"] is True
+    assert b_rows["grok"]["more"]["disabled"] is True
+    assert b_rows["grok"]["lean_select"]["disabled"] is True
     _assert_balanced_draft(imm_snaps[1], "build", [("claude", 100)])
 
     r_detail = _assert_balanced_draft(imm_snaps[2], "review", [("claude", 55), ("codex", 45)])
@@ -2013,7 +2021,7 @@ def test_tracked_defaults_materialize_complete_draft_and_first_edit_after_reset(
     )
     sp_snaps = [step["snap"]["routing"] for step in sp_out["steps"] if "snap" in step]
     sp_clean_rows = {r["harness"]: r for r in _parse_routing_detail(sp_snaps[0])["rows"]}
-    assert sp_clean_rows["gemini"]["value"] == "<1%" and sp_clean_rows["gemini"]["seat"] == "share"
+    assert sp_clean_rows["gemini"]["note"] == "fewer than 1 of every 100 jobs" and sp_clean_rows["gemini"]["seat"] == "share"
     _assert_balanced_draft(sp_snaps[1], "build", [("claude", 95), ("gemini", 5), ("codex", 0)])
     _assert_balanced_draft(sp_snaps[2], "build", [("claude", 100), ("gemini", 0), ("codex", 0)])
     assert "<1%" not in _text(sp_snaps[2])
@@ -2587,11 +2595,11 @@ def test_ordered_pool_controls_and_reorder(tmp_path, base):
     html = next(step["grab"] for step in out["steps"] if "grab" in step)
     detail = _parse_routing_detail(html)
     assert [r["harness"] for r in detail["rows"]] == ["claude", "gemini", "codex"]
-    assert [r["value"] for r in detail["rows"]] == ["1st", "2nd", "3rd"]
-    assert detail["buttons"]["plan"]["summary"] == "claude › gemini › codex"
-    assert detail["buttons"]["orchestrate"]["summary"] == "codex › gemini"
-    assert detail["buttons"]["qa"]["summary"] == "cursor › claude"
-    assert detail["segments"] == [("mc-a-rt-h-claude", 100, "cla-rev · first")]
+    assert [r["value"] for r in detail["rows"]] == ["0%", "100%", "0%"]
+    assert detail["buttons"]["plan"]["summary"] == "gemini 100"
+    assert detail["buttons"]["orchestrate"]["summary"] == "codex 100"
+    assert detail["buttons"]["qa"]["summary"] == "cursor 100"
+    assert detail["segments"] == [("mc-a-rt-h-gemini", 100, "gem-plan · 100")]
     (post,) = live_editor._posts(out)
     body = post["body"]
     assert body["expect"] is None
@@ -2659,10 +2667,21 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
         _ordered_role(role), live_editor._set(model, value="gemini-3.8-flash"), SAVE_MIX, SETTLE,
     ])
     (post,) = live_editor._posts(out)
-    sent = {**live_editor.OVERRIDE, "cursor": {"difficulty": "any"}} if saved and role == "build" else None
+    active_pool = [
+        c for c in _pool_of(snapshot, role)
+        if not (saved and role in ("build", "review") and c["harness"] == "cursor")
+    ]
+    if saved and role == "build":
+        sent = {
+            "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+            "codex": {"difficulty": "any", "build": 25, "review": 50, "plan": 0, "orchestrate": 0, "qa": 0},
+            "gemini": {"difficulty": "easy", "build": 25, "review": 0, "plan": 0, "orchestrate": 0, "qa": 0},
+        }
+    else:
+        sent = None
     assert post["body"]["value"] == sent
     assert post["body"]["pools"] == {role: [
-        {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in _pool_of(snapshot, role)
+        {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in active_pool
     ]}
     request = settings_apply.parse_request(json.dumps({
         **post["body"], "id": "req-2", "actor": "max",
@@ -2674,12 +2693,16 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     updated = live_editor._snapshot(db, log, yml)
     editor = updated["routing_editor"]
     rows = copy.deepcopy(snapshot["routing_editor"]["rows"])
-    if role in ("review", "build"):
+    if role in ("review", "build", "plan"):
         next(row for row in rows if row["harness"] == "gemini")[role]["model"] = "gemini-3.8-flash"
-    if sent:
-        cursor = next(row for row in rows if row["harness"] == "cursor")
-        cursor["build"]["flag"] = cursor["review"]["flag"] = None
-    assert editor["rows"] == rows
+    if saved and role == "build":
+        assert [r["harness"] for r in editor["rows"] if r["build"]["listed"]] == ["claude", "codex", "gemini"]
+        assert next(r for r in editor["rows"] if r["harness"] == "gemini")["build"]["model"] == "gemini-3.8-flash"
+    else:
+        if saved and role == "review":
+            cursor = next(row for row in rows if row["harness"] == "cursor")
+            cursor["review"] = {"model": None, "listed": False, "on": False, "share": None, "flag": None}
+        assert editor["rows"] == rows
     assert editor.get("shares_defaults", False) is (not saved)
     assert editor["version"] == outcome.row
     reloaded = _drive_mix(tmp_path / "reload", updated, [
@@ -2781,10 +2804,9 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
     ])
     assert live_editor._reads(out)[0]["value"] == "xhigh"
     shares = {
-        "claude": {"difficulty": "hard", "build": 45, "review": 50},
-        "codex": {"difficulty": "any", "build": 30, "review": 50},
-        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
-        "cursor": {"difficulty": "any"},
+        "claude": {"difficulty": "hard", "build": 45, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 30, "review": 50, "plan": 0, "orchestrate": 0},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0, "orchestrate": 0},
     }
     pools = {**saved["pools"], "plan": [
         saved["pools"]["plan"][1], {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "max"},
@@ -2862,13 +2884,12 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
         "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
     assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
     shares = {
-        "claude": {"difficulty": "hard", "build": 50, "review": 45},
-        "codex": {"difficulty": "any", "build": 25, "review": 55},
-        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
-        "cursor": {"difficulty": "any"},
+        "claude": {"difficulty": "hard", "build": 50, "review": 45, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 25, "review": 55, "plan": 0, "orchestrate": 0},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0, "orchestrate": 0},
     }
     review = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"} if c["harness"] == "claude"
-              else c for c in _pool_of(snapshot, "review")]
+              else c for c in _pool_of(snapshot, "review") if c["harness"] != "cursor"]
     pools = {**saved["pools"], "review": review}
     assert live_editor._posts(out) == [{
         "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
@@ -2967,32 +2988,30 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
     effort = _ordered_ctl("build", "claude", **{"data-field": "effort"})
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("build"), ["read", model], ["read", effort],
-        ["read", _ordered_ctl("build", "codex", **{"data-field": "model"})],
         ["read", _ordered_ctl("build", "cursor", **{"data-field": "model"})],
         live_editor._set(model, value="claude-sonnet-5-5"), live_editor._set(effort, value="low"),
         live_editor._set(CLAUDE_LEAN, value="easy"),
         ["click", {"attr": {"aria-label": "5 more in 100 for cursor build"}}], ["grab", "routing"],
         SAVE_MIX, SETTLE,
     ])
-    model_read, effort_read, codex_model, cursor_model = live_editor._reads(out)
+    model_read, effort_read, cursor_model = live_editor._reads(out)
     assert (model_read["value"], model_read["text"]) == (
         "claude-opus-5-5", "claude-haiku-5-5claude-opus-5-5claude-sonnet-5-5")
     assert (effort_read["value"], effort_read["text"]) == ("medium", "maxxhighhighmediumlow")
-    assert (codex_model["value"], codex_model["text"]) == ("gpt-6.2-astra", "gpt-6-lunagpt-6.2-astragpt-6.2-sol")
     assert (cursor_model["value"], cursor_model["text"]) == ("grok-4.7-xhigh", "grok-4.7-xhigh")
     drafted = _parse_routing_detail(next(step["grab"] for step in out["steps"] if "grab" in step))
     assert [(r["harness"], r["seat"], r["value"]) for r in drafted["rows"]] == [
-        ("claude", "share", "70%"), ("codex", "omitted", "off"), ("cursor", "share", "30%"),
+        ("claude", "share", "70%"), ("cursor", "share", "30%"),
         ("gemini", "unlisted", "10%")]
-    assert [bool(r["model_select"]) for r in drafted["rows"]] == [True, True, True, False]
+    assert [bool(r["model_select"]) for r in drafted["rows"]] == [True, True, False]
     assert drafted["rows"][0]["lean_select"]["value"] == "easy"
     shares = {
-        "claude": {"difficulty": "easy", "build": 70, "review": 50},
-        "codex": {"difficulty": "any", "review": 50},
+        "claude": {"difficulty": "easy", "build": 70, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "review": 50, "plan": 0, "orchestrate": 0},
         "cursor": {"difficulty": "any", "build": 30},
-        "gemini": {"difficulty": "easy", "review": 0},
+        "gemini": {"difficulty": "easy", "review": 0, "plan": 0, "orchestrate": 0},
     }
-    build = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"}, *BUILD_POOL[1:]]
+    build = [{"harness": "claude", "model": "claude-sonnet-5-5", "effort": "low"}, BUILD_POOL[2]]
     pools = {**BUILD_SAVED["pools"], "build": build}
     assert live_editor._posts(out) == [{
         "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
@@ -3006,7 +3025,7 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
     for slot in ("build", "build:feature", "build:bug", "build:refactor", "build:perf"):
         assert _pool_of(updated, slot) == build, slot
     seats = {row["harness"]: row["build"] for row in editor["rows"]}
-    assert (seats["codex"]["listed"], seats["codex"]["on"]) == (True, False)
+    assert not seats["codex"]["listed"]
     assert not seats["gemini"]["listed"] and seats["gemini"]["flag"] is None
     reloaded = _drive_mix(tmp_path / "reload", updated, [
         _ordered_role("build"), ["read", model], ["read", effort], ["grab", "routing"],
@@ -3015,7 +3034,7 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
         ("claude-sonnet-5-5", False), ("low", False)]
     signed_in = _parse_routing_detail(next(step["grab"] for step in reloaded["steps"] if "grab" in step))
     assert [(r["harness"], r["seat"], r["value"]) for r in signed_in["rows"]] == [
-        ("claude", "share", "70%"), ("codex", "omitted", "off"), ("cursor", "share", "30%")]
+        ("claude", "share", "70%"), ("cursor", "share", "30%")]
     ssr = accounts.routing_panel(accounts.routing_model(updated), "build")
     claude_ssr = re.search(r'mc-a-rt-seat-share" data-harness="claude">(.*?)</div>', ssr, re.S)
     assert claude_ssr and ">claude-sonnet-5-5<" in claude_ssr.group(1) and ">low<" in claude_ssr.group(1)
@@ -3024,17 +3043,17 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
 @needs_node
 def test_build_pool_only_save_sends_saved_shares_without_the_unlisted_row(tmp_path):
     db, log, yml, snapshot = _build_fixture(tmp_path / "pool-only")
-    effort = _ordered_ctl("build", "codex", **{"data-field": "effort"})
+    effort = _ordered_ctl("build", "cursor", **{"data-field": "effort"})
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("build"), live_editor._set(effort, value="max"), SAVE_MIX, SETTLE,
     ])
     shares = {
-        "claude": {"difficulty": "hard", "build": 75, "review": 50},
-        "codex": {"difficulty": "any", "review": 50},
+        "claude": {"difficulty": "hard", "build": 75, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "review": 50, "plan": 0, "orchestrate": 0},
         "cursor": {"difficulty": "any", "build": 25},
-        "gemini": {"difficulty": "easy", "review": 0},
+        "gemini": {"difficulty": "easy", "review": 0, "plan": 0, "orchestrate": 0},
     }
-    build = [BUILD_POOL[0], {**BUILD_POOL[1], "effort": "max"}, BUILD_POOL[2]]
+    build = [BUILD_POOL[0], {**BUILD_POOL[2], "effort": "max"}]
     (post,) = live_editor._posts(out)
     assert post["body"] == {"target": "routing", "op": "save", "expect": 1, "value": shares,
                             "pools": {**BUILD_SAVED["pools"], "build": build}, "name": BUILD_SAVED["name"]}
@@ -3142,11 +3161,12 @@ def test_review_pool_edit_survives_newer_version_and_conflict_then_discard_loads
     claude_later = next(c["effort"] for c in newer if c["harness"] == "claude")
     assert (discarded["value"], codex_read["value"], clean_save["disabled"]) == (claude_later, "max", True)
     first, second = [p["body"] for p in live_editor._posts(out)]
-    rebased = [{**c, "effort": "low"} if c["harness"] == "claude" else c for c in newer]
+    active_newer = [c for c in newer if c["harness"] != "cursor"]
+    rebased = [{**c, "effort": "low"} if c["harness"] == "claude" else c for c in active_newer]
     assert (first["expect"], first["value"], first["pools"]) == (1, None, {"review": rebased})
     refusal = _feed(db, yml, first, "req-3")
     assert (refusal.result, refusal.error) == ("refused", "changed")
-    latest = [{**c, "effort": "high"} if c["harness"] == "claude" else c for c in newer]
+    latest = [{**c, "effort": "high"} if c["harness"] == "claude" else c for c in active_newer]
     assert (second["expect"], second["value"], second["pools"]) == (2, None, {"review": latest})
 
 
@@ -3164,8 +3184,7 @@ def test_review_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp
     routing_settings.add_model(db, "cursor", "claude-opus-5-5")
     snapshot = live_editor._snapshot(db, log, yml)
     saved_model = next(c["model"] for c in _pool_of(snapshot, "review") if c["harness"] == "cursor")
-    edited = [{**c, "model": "claude-opus-5-5"} if c["harness"] == "cursor" else c
-              for c in _pool_of(snapshot, "review")]
+    edited = [{**c, "model": "claude-opus-5-5"} for c in _pool_of(snapshot, "review") if c["harness"] == "cursor"]
     expected = {"target": "routing", "op": "save", "expect": 1, "value": None, "pools": {"review": edited}}
     refusal = _feed(db, yml, expected, "mix-request")
     assert (refusal.result, refusal.error) == ("refused", "no-cross-family-reviewer")
@@ -3212,8 +3231,14 @@ def test_build_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp_
     snapshot = live_editor._snapshot(db, log, yml)
     saved_model = next(c["model"] for c in _pool_of(snapshot, "build") if c["harness"] == "cursor")
     edited = [{**c, "model": "gpt-6.2-astra"} if c["harness"] == "cursor" else c
-              for c in _pool_of(snapshot, "build")]
-    expected = {"target": "routing", "op": "save", "expect": 1, "value": shares, "pools": {"build": edited}}
+              for c in _pool_of(snapshot, "build") if c["harness"] != "codex"]
+    expected_shares = {
+        "claude": {"difficulty": "hard", "build": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "review": 100, "plan": 0, "orchestrate": 0, "qa": 0},
+        "cursor": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "build": 25, "plan": 0, "orchestrate": 0, "qa": 0},
+    }
+    expected = {"target": "routing", "op": "save", "expect": 1, "value": expected_shares, "pools": {"build": edited}}
     refusal = _feed(db, yml, expected, "mix-request")
     assert (refusal.result, refusal.error) == ("refused", "no-cross-family-reviewer")
     refused = live_editor._with_results(snapshot, live_editor._result_row(
@@ -3327,9 +3352,9 @@ def test_ordered_roles_keep_dirty_pool_and_pinned_overlay_on_poll_and_refusal(tm
         ["read", effort], ["grab", "routing"],
     ], replies=[QUEUED_REPLY if receipt else {"status": 409, "body": {"error": "changed"}}])
     earlier, discarded = [step["grab"] for step in out["steps"] if "grab" in step]
-    assert _parse_role_buttons(earlier)["plan"]["summary"] == "codex › claude › gemini"
-    assert _parse_role_buttons(earlier)["qa"]["summary"] == "claude"
-    assert _parse_role_buttons(discarded)["plan"]["summary"] == "codex › claude › gemini"
+    assert _parse_role_buttons(earlier)["plan"]["summary"] == "codex 100"
+    assert _parse_role_buttons(earlier)["qa"]["summary"] == "claude 100"
+    assert _parse_role_buttons(discarded)["plan"]["summary"] == "codex 100"
     body = live_editor._posts(out)[0]["body"]
     assert (body["expect"], body["name"], body["pools"]["qa"]) == (7, "", pool)
     assert body["value"] is None
@@ -3510,23 +3535,24 @@ def test_ordered_add_offers_only_usable_absent_harnesses_and_exhausts(tmp_path, 
     assert clean_save["disabled"]
     rows = _parse_routing_detail(added)["rows"]
     assert [(r["harness"], r["value"], r["note"]) for r in rows] == [
-        ("gemini", "1st", "first in configured order"), ("claude", "2nd", "later in configured order"),
-        ("codex", "3rd", "later in configured order")]
+        ("gemini", "100%", "100 of every 100 jobs"), ("claude", "0%", "fallback only"),
+        ("codex", "0%", "fallback only")]
     assert (new_model["value"], new_model["text"], new_effort["value"]) == ("cdx-new", "cdx-newcdx-plan", "low")
     assert _add_group(added) == {**group, "buttons": {}, "note": "No more harnesses to add."}
     assert [(r["harness"], r["value"]) for r in _parse_routing_detail(edited)["rows"]] == [
-        ("gemini", "1st"), ("codex", "2nd"), ("claude", "3rd")]
+        ("gemini", "100%"), ("codex", "0%"), ("claude", "0%")]
     assert _add_group(orchestrate)["attrs"]["aria-label"] == "Add a harness to orchestrate"
     assert {h: b["aria-label"] for h, b in _add_group(orchestrate)["buttons"].items()} == {
         "claude": "Add claude to orchestrate"}
     assert list(_add_group(qa)["buttons"]) == ["codex", "gemini"]
-    assert 'data-ctl="add"' not in build and list(_add_group(review)["buttons"]) == ["gemini"]
+    assert list(_add_group(review)["buttons"]) == ["gemini"]
     for html in grabs:
         shown = _add_group(html)
         if shown:
             assert not set(shown["buttons"]) & {r["harness"] for r in _parse_routing_detail(html)["rows"]}
     (post,) = live_editor._posts(out)
-    assert post["body"]["value"] is None
+    assert post["body"]["value"]["codex"]["plan"] == 0
+    assert post["body"]["value"]["gemini"]["plan"] == 100
     assert post["body"]["pools"] == {"plan": [
         {"harness": "gemini", "model": "gem-plan", "effort": "medium"},
         {"harness": "codex", "model": "cdx-plan", "effort": "max"},
@@ -3568,7 +3594,9 @@ def test_ordered_add_survives_dirty_poll_and_rebases(tmp_path, base, poll):
         pool = [gemini, {"harness": "cursor", "model": "cur-perf", "effort": "max"}, claude, codex]
         assert shown == pool and not save["disabled"]
         (post,) = live_editor._posts(out)
-        assert (post["body"]["value"], post["body"]["pools"]) == (None, {"plan": pool})
+        assert post["body"]["pools"] == {"plan": pool}
+        assert post["body"]["value"]["cursor"]["plan"] == 0
+        assert post["body"]["value"]["gemini"]["plan"] == 100
 
 
 @needs_node
@@ -3647,9 +3675,15 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
         {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": "low"},
         {"harness": "gemini", "model": "gemini-4-neon", "effort": "high"},
     ]
+    expected_shares = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 25, "review": 50, "plan": 0, "orchestrate": 0},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0, "plan": 0, "orchestrate": 0},
+        "cursor": {"difficulty": "any", "plan": 0},
+    }
     assert live_editor._posts(out) == [{
         "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
-        "body": {"target": "routing", "op": "save", "expect": 1, "value": None,
+        "body": {"target": "routing", "op": "save", "expect": 1, "value": expected_shares,
                  "pools": {"qa": qa, "plan": plan}, "name": "Monday mix"},
     }]
     request = settings_apply.parse_request(json.dumps({
@@ -3671,7 +3705,7 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
     assert _add_group(html)["note"] == "No more harnesses to add."
     ssr = accounts.routing_panel(accounts.routing_model(updated), "plan")
     assert [(r["harness"], r["value"]) for r in _parse_routing_detail(ssr)["rows"]] == [
-        ("claude", "1st"), ("codex", "2nd"), ("cursor", "3rd"), ("gemini", "4th")]
+        ("claude", "100%"), ("codex", "0%"), ("cursor", "0%"), ("gemini", "0%")]
     assert 'data-ctl="add"' not in ssr
 
 
@@ -3729,7 +3763,10 @@ def test_review_add_projects_a_zero_share_seat(tmp_path, saved):
     assert after == {**before, "cursor": "5%", "codex": f"{int(before['codex'][:-1]) - 5}%"}
     summary = _parse_routing_detail(bumped)["buttons"]["review"]["summary"]
     assert "cursor 5" in summary.split(" · ")
-    assert (_add_group(build)["buttons"], _add_group(build)["note"]) == ({}, "No more harnesses to add.")
+    if saved:
+        assert list(_add_group(build)["buttons"]) == ["cursor"]
+    else:
+        assert (_add_group(build)["buttons"], _add_group(build)["note"]) == ({}, "No more harnesses to add.")
     signed_out = _drive_mix(tmp_path / "out", snapshot, [
         _ordered_role("review"), ["grab", "routing"], _ordered_role("build"), ["grab", "routing"],
     ], session={"signed_in": False})
@@ -3769,16 +3806,16 @@ def test_review_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
 
 REVIEW_ADD_VALUES = {
     "saved": {
-        "claude": {"difficulty": "hard", "build": 50, "review": 50},
-        "codex": {"difficulty": "any", "build": 25, "review": 50},
-        "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+        "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 25, "review": 50, "plan": 0, "orchestrate": 0},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0, "plan": 0, "orchestrate": 0},
         "cursor": {"difficulty": "any", "review": 0},
     },
     "defaults": {
-        "claude": {"difficulty": "any", "build": 75, "review": 0},
-        "codex": {"difficulty": "any", "build": 0, "review": 100},
+        "claude": {"difficulty": "any", "build": 75, "review": 0, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 0, "review": 100, "plan": 0, "orchestrate": 0, "qa": 0},
         "cursor": {"difficulty": "any", "build": 0, "review": 0},
-        "gemini": {"difficulty": "hard", "build": 25, "review": 0},
+        "gemini": {"difficulty": "hard", "build": 25, "review": 0, "plan": 0, "orchestrate": 0, "qa": 0},
     },
 }
 
@@ -4029,12 +4066,17 @@ def test_build_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
 
 GEMINI_BUILD = {"harness": "gemini", "model": "gemini-3.8-flash", "effort": "high"}
 BUILD_ADD_VALUES = {
-    "saved": {**BUILD_ADD_SHARES, "gemini": {"difficulty": "easy", "build": 0, "review": 0}},
+    "saved": {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 25, "review": 50, "plan": 0, "orchestrate": 0},
+        "cursor": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "build": 0, "review": 0, "plan": 0, "orchestrate": 0},
+    },
     "defaults": {
-        "claude": {"difficulty": "any", "build": 100, "review": 0},
-        "codex": {"difficulty": "any", "build": 0, "review": 100},
+        "claude": {"difficulty": "any", "build": 100, "review": 0, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 0, "review": 100, "plan": 0, "orchestrate": 0, "qa": 0},
         "cursor": {"difficulty": "any", "build": 0, "review": 0},
-        "gemini": {"difficulty": "hard", "build": 0, "review": 0},
+        "gemini": {"difficulty": "hard", "build": 0, "review": 0, "plan": 0, "orchestrate": 0, "qa": 0},
     },
 }
 
@@ -4285,8 +4327,12 @@ def test_build_add_cross_family_refusal_keeps_addition_then_discard_and_reset(tm
     snapshot = live_editor._snapshot(db, log, yml)
     build = _pool_of(snapshot, "build")
     assert "codex" not in [c["harness"] for c in build]
-    value = copy.deepcopy(ADD_REFUSAL_SHARES)
-    value["codex"]["build"], value["claude"]["build"] = 5, 45
+    value = {
+        "claude": {"difficulty": "hard", "build": 45, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 5, "review": 100, "plan": 0, "orchestrate": 0, "qa": 0},
+        "cursor": {"difficulty": "any", "build": 25},
+        "gemini": {"difficulty": "easy", "build": 25, "plan": 0, "orchestrate": 0, "qa": 0},
+    }
     added = {"harness": "codex", "model": "gpt-6-luna", "effort": build[-1]["effort"]}
     expected = {"target": "routing", "op": "save", "expect": 1, "value": value,
                 "pools": {"build": [*build, added]}}
@@ -4332,7 +4378,13 @@ def test_plan_add_changed_refusal_keeps_addition_then_discard_and_reset(tmp_path
     plan = _pool_of(snapshot, "plan")
     assert [c["harness"] for c in plan] == ["claude", "codex", "gemini"]
     added = {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": plan[-1]["effort"]}
-    expected = {"target": "routing", "op": "save", "expect": 1, "value": None,
+    expected_shares = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 25, "review": 50, "plan": 0, "orchestrate": 0},
+        "gemini": {"difficulty": "easy", "build": 25, "review": 0, "plan": 0, "orchestrate": 0},
+        "cursor": {"difficulty": "any", "plan": 0},
+    }
+    expected = {"target": "routing", "op": "save", "expect": 1, "value": expected_shares,
                 "pools": {"qa": REVIEW_ADD_QA, "plan": [*plan, added]}, "name": "Monday mix"}
     assert live_editor._save(db, yml, "req-2", {**mix, "name": "Tuesday mix"}, expect=1).result == "applied"
     refusal = _feed(db, yml, expected, "mix-request")
@@ -4355,7 +4407,7 @@ def test_plan_add_changed_refusal_keeps_addition_then_discard_and_reset(tmp_path
      reset_status, reset_add, reset_save) = live_editor._reads(out)
     kept_html, discarded_html, reset_html = _grabs(out)
     assert status["text"] == "refused: another change was saved first"
-    assert _row_of(kept_html, "cursor")["value"] == "4th"
+    assert _row_of(kept_html, "cursor")["value"] == "0%"
     assert kept["value"] == "grok-4.7-xhigh" and not kept["disabled"] and not kept_save["disabled"]
     first, again, reset = [p["body"] for p in live_editor._posts(out)]
     assert first == again == expected, "refusal keeps the addition, the expect and the name"
@@ -4395,9 +4447,22 @@ def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
         ["click", {"attr": {"aria-label": "5 more in 100 for claude review"}}], SAVE_MIX,
         READ_STATUS, SAVE_MIX, SETTLE, READ_STATUS, ["read", live_editor.DISCARD],
     ])
-    assert live_editor._posts(accounts_out) == live_editor._posts(health) == [{
+    accounts_expected = {
+        "claude": {"difficulty": "easy", "build": 45 if saved else 70, "review": 55 if saved else 5,
+                   "plan": 100, "orchestrate": 100, "qa": 100},
+        "codex": {"difficulty": "any", "build": 30 if saved else 5, "review": 45 if saved else 95,
+                  "plan": 0, "orchestrate": 0, "qa": 0},
+        **({} if saved else {"cursor": {"difficulty": "any", "build": 0, "review": 0}}),
+        "gemini": {"difficulty": "easy" if saved else "hard", "build": 25, "review": 0,
+                   "plan": 0, "orchestrate": 0, "qa": 0},
+    }
+    assert live_editor._posts(health) == [{
         "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
         "body": {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": expected},
+    }]
+    assert live_editor._posts(accounts_out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": accounts_expected},
     }]
     clean, sending, queued, discard = live_editor._reads(accounts_out)
     assert clean["disabled"] and discard["disabled"]
@@ -6286,3 +6351,117 @@ def test_add_signin_without_selected_devices_creates_no_walk(tmp_path, base, has
         panel = legacy._snap(out, stage)
         assert 'data-op="add" disabled=""' not in panel
         assert ">applied</" in panel
+
+
+@needs_node
+def test_legacy_omitted_gemini_appears_in_add_and_clamping_steppers_work(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    live_v22 = {
+        "claude": {"difficulty": "any", "build": 95, "review": 10},
+        "codex": {"difficulty": "any", "build": 3, "review": 90},
+        "cursor": {"difficulty": "any", "build": 2},
+        "gemini": {"difficulty": "hard"},
+    }
+    assert live_editor._save(db, yml, "req-v22", live_v22, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        ["grab", "routing"],
+        ["click", {"attr": {"aria-label": "5 fewer in 100 for cursor build"}}],
+        ["grab", "routing"],
+        ["click", _add_btn("build", "gemini")],
+        ["click", {"attr": {"aria-label": "5 more in 100 for gemini build"}}],
+        ["grab", "routing"],
+        SAVE_MIX, SETTLE,
+    ])
+    initial, clamped, with_gemini = _grabs(out)
+    init_rows = _parse_routing_detail(initial)["rows"]
+    assert [r["harness"] for r in init_rows] == ["claude", "codex", "cursor"]
+    assert list(_add_group(initial)["buttons"]) == ["gemini"]
+    _assert_balanced_draft(clamped, "build", [("claude", 97), ("codex", 3), ("cursor", 0)])
+    _assert_balanced_draft(with_gemini, "build", [("claude", 92), ("codex", 3), ("cursor", 0), ("gemini", 5)])
+    (post,) = live_editor._posts(out)
+    assert post["body"]["value"]["gemini"]["build"] == 5
+    assert [c["harness"] for c in post["body"]["pools"]["build"]] == ["claude", "codex", "cursor", "gemini"]
+    assert _apply(db, yml, post["body"]).result == "applied"
+
+
+@needs_node
+def test_remove_harness_auto_rebalances_and_disables_last_row(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    remove_gemini = {"attr": {"data-ctl": "remove", "data-role": "build", "data-harness": "gemini"}}
+    remove_codex = {"attr": {"data-ctl": "remove", "data-role": "build", "data-harness": "codex"}}
+    remove_claude = {"attr": {"data-ctl": "remove", "data-role": "build", "data-harness": "claude"}}
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        ["click", remove_gemini], ["grab", "routing"],
+        ["click", remove_codex], ["read", remove_claude], ["grab", "routing"],
+        SAVE_MIX, SETTLE,
+    ])
+    after_one, after_two = _grabs(out)
+    _assert_balanced_draft(after_one, "build", [("claude", 75), ("codex", 25)])
+    assert "gemini" in _add_group(after_one)["buttons"]
+    _assert_balanced_draft(after_two, "build", [("claude", 100)])
+    (claude_remove_btn,) = live_editor._reads(out)
+    assert claude_remove_btn["disabled"] is True
+    (post,) = live_editor._posts(out)
+    assert [c["harness"] for c in post["body"]["pools"]["build"]] == ["claude"]
+    assert post["body"]["value"]["claude"]["build"] == 100
+    assert "gemini" not in post["body"]["value"] or "build" not in post["body"]["value"]["gemini"]
+    assert _apply(db, yml, post["body"]).result == "applied"
+
+
+@needs_node
+def test_direct_share_input_validates_total_100_and_saves_plan_split(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    claude_plan = {"attr": {"data-field": "share", "data-role": "plan", "data-harness": "claude"}}
+    codex_plan = {"attr": {"data-field": "share", "data-role": "plan", "data-harness": "codex"}}
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _ordered_role("plan"),
+        ["type", {"pick": claude_plan, "value": "80"}],
+        ["read", live_editor.SAVE], ["grab", "routing"],
+        ["type", {"pick": codex_plan, "value": "20"}],
+        ["read", live_editor.SAVE], ["grab", "routing"],
+        SAVE_MIX, SETTLE,
+    ])
+    bad_save, ok_save = live_editor._reads(out)
+    bad_html, ok_html = _grabs(out)
+    assert bad_save["disabled"] is True
+    assert 'data-rt-total="invalid"' in bad_html and "Total: 80% — must equal 100% to save" in _text(bad_html)
+    assert ok_save["disabled"] is False
+    assert 'data-rt-total="invalid"' not in ok_html
+    _assert_balanced_draft(ok_html, "plan", [("claude", 80), ("codex", 20), ("gemini", 0)])
+    (post,) = live_editor._posts(out)
+    assert post["body"]["value"]["claude"]["plan"] == 80
+    assert post["body"]["value"]["codex"]["plan"] == 20
+    assert _apply(db, yml, post["body"]).result == "applied"
+
+
+@needs_node
+def test_catalog_model_removal_blocks_in_use_and_removes_unused(tmp_path):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    routing_settings.add_model(db, "claude", "claude-unused-test")
+    snapshot = live_editor._snapshot(db, log, yml)
+    in_use_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-opus-5-5"}}
+    unused_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-unused-test"}}
+    applied = live_editor._with_results(snapshot, live_editor._result_row(
+        "remove-req", op="remove-model", previous="defaults", new="defaults"))
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        ["read", in_use_btn], ["read", unused_btn],
+        ["click", unused_btn], SETTLE,
+        ["poll", applied], READ_SLUG,
+    ], replies=[{"status": 202, "body": {"id": "remove-req"}}])
+    in_use_read, unused_read, slug_status = live_editor._reads(out)
+    assert in_use_read["disabled"] is True
+    assert unused_read["disabled"] is False
+    assert live_editor._posts(out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "remove-model", "harness": "claude", "model": "claude-unused-test"},
+    }]
+    assert slug_status["text"] == "applied: claude-unused-test removed from claude"
