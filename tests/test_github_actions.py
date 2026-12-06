@@ -35,7 +35,8 @@ from lib.github_actions import (
     NotFastForwardError,
     rate_limited,
 )
-from lib.evidence.ci import base_red, ci_evidence
+from lib.evidence.ci import base_red, ci_evidence, main_red
+from lib import main_fix
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.queue import Job, SQLiteJobQueue
@@ -2826,11 +2827,9 @@ WATCHDOG_ANNOTATIONS = (
 
 
 def _watchdog_pickup_message() -> str:
-    workflow = (Path(__file__).parent.parent / ".github" / "workflows" / "ci.yml").read_text()
-    line = next(line for line in workflow.splitlines() if "title=macos runner pickup::" in line)
-    message = line.split("title=macos runner pickup::", 1)[1].rstrip().removesuffix('"')
-    return message.replace("$((PICKUP_SECONDS / 60))", "10").replace(
-        "$created_at", "2026-11-16T15:49:22Z"
+    return (
+        "No factory-mac runner picked up the macos job within 10 minutes "
+        "(queued since 2026-11-16T15:49:22Z). The Mac runner is offline, asleep or busy, not a test failure."
     )
 
 
@@ -2949,6 +2948,137 @@ def test_base_checks_reads_each_workflows_latest_completed_run_by_job_name() -> 
         "statechart": BaseCheck("statechart", "timed_out", "502", "9003", "sha502"),
     }
     assert gh.count(base_jobs(501)) == 0
+
+
+def test_base_checks_reads_no_run_older_than_the_last_decided_run() -> None:
+    actions, gh = adapter()
+    cancelled = {**base_run(503), "conclusion": "cancelled"}
+    gh.route(
+        BASE_RUNS,
+        json_result(
+            {
+                "workflow_runs": [
+                    cancelled,
+                    {**base_run(502), "conclusion": "success"},
+                    {**base_run(501), "conclusion": "failure"},
+                ]
+            }
+        ),
+    )
+    gh.route(
+        base_jobs(503),
+        json_result({"jobs": [{"id": 9003, "name": "test (1/3)", "conclusion": "cancelled"}]}),
+    )
+    gh.route(
+        base_jobs(502),
+        json_result({"jobs": [{"id": 9002, "name": "test (1/3)", "conclusion": "success"}]}),
+    )
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks == {"test (1/3)": BaseCheck("test (1/3)", "success", "502", "9002", "sha502")}
+    assert main_red(checks, ["test (*)"]) is None
+    assert gh.count(base_jobs(501)) == 0
+
+
+def shards(run_id: int, first: str, rest: str = "success") -> GhResult:
+    jobs = [
+        {"id": run_id * 10 + n, "name": f"test ({n}/3)", "conclusion": first if n == 1 else rest}
+        for n in (1, 2, 3)
+    ]
+    return json_result({"jobs": jobs})
+
+
+def route_cancelled_run_over_decided_run(gh: RecordedGh, newer: GhResult, older: GhResult) -> None:
+    cancelled = {**base_run(503), "conclusion": "cancelled"}
+    gh.route(
+        BASE_RUNS,
+        json_result({"workflow_runs": [cancelled, {**base_run(502), "conclusion": "failure"}]}),
+    )
+    gh.route(base_jobs(503), newer)
+    gh.route(base_jobs(502), older)
+
+
+def test_base_checks_keeps_required_jobs_a_cancelled_run_finished_over_an_older_red_run() -> None:
+    actions, gh = adapter()
+    newer = json.loads(shards(503, "success").stdout)
+    newer["jobs"].append({"id": 5039, "name": "checks", "conclusion": "cancelled"})
+    route_cancelled_run_over_decided_run(gh, json_result(newer), shards(502, "failure"))
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks["test (1/3)"] == BaseCheck("test (1/3)", "success", "503", "5031", "sha503")
+    assert main_red(checks, ["test (*)"]) is None
+
+
+def test_base_checks_reads_a_required_job_a_cancelled_run_failed_as_red() -> None:
+    actions, gh = adapter()
+    route_cancelled_run_over_decided_run(gh, shards(503, "failure"), shards(502, "success"))
+
+    red = main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"])
+
+    assert red is not None
+    assert red.head == "sha503"
+    assert [check.name for check in red.checks] == ["test (1/3)"]
+
+
+def test_base_checks_reads_past_a_job_a_newer_push_cancelled_to_the_last_decided_run() -> None:
+    actions, gh = adapter()
+    route_cancelled_run_over_decided_run(
+        gh, shards(503, "success", "cancelled"), shards(502, "success", "failure")
+    )
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert checks["test (1/3)"].run_id == "503"
+    assert checks["test (2/3)"] == BaseCheck("test (2/3)", "failure", "502", "5022", "sha502")
+    assert main_red(checks, ["test (*)"]) is not None
+
+
+def test_base_checks_reads_no_job_a_cancelled_run_dropped_from_its_inventory() -> None:
+    actions, gh = adapter()
+    newer = [
+        {"id": 5030 + n, "name": f"test ({n}/4)", "conclusion": "success"} for n in (1, 2, 3, 4)
+    ]
+    newer.append({"id": 5039, "name": "checks", "conclusion": "cancelled"})
+    route_cancelled_run_over_decided_run(
+        gh, json_result({"jobs": newer}), shards(502, "failure")
+    )
+
+    red = main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"])
+
+    assert red is None
+    read = main_fix.MainRead(red, False)
+    assert main_fix.decide(None, read, issue_open=None, feed_begun=False) == ()
+
+
+def test_base_checks_reads_every_job_of_the_last_decided_run_past_a_run_with_no_jobs() -> None:
+    actions, gh = adapter()
+    route_cancelled_run_over_decided_run(gh, json_result({"jobs": []}), shards(502, "failure"))
+
+    red = main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"])
+
+    assert red is not None
+    assert red.head == "sha502"
+    assert [check.name for check in red.checks] == ["test (1/3)"]
+
+
+def test_base_checks_takes_the_inventory_of_the_newest_run_that_has_jobs() -> None:
+    actions, gh = adapter()
+    runs = [{**base_run(run_id), "conclusion": "cancelled"} for run_id in (504, 503)]
+    runs.append({**base_run(502), "conclusion": "failure"})
+    gh.route(BASE_RUNS, json_result({"workflow_runs": runs}))
+    gh.route(base_jobs(504), json_result({"jobs": []}))
+    gh.route(
+        base_jobs(503),
+        json_result({"jobs": [{"id": 5031, "name": "test (1/1)", "conclusion": "success"}]}),
+    )
+    gh.route(base_jobs(502), shards(502, "failure"))
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert sorted(checks) == ["test (1/1)"]
+    assert main_red(checks, ["test (*)"]) is None
 
 
 def test_base_checks_never_reads_a_run_still_going_on_the_base_tip() -> None:

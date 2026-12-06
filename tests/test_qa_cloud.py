@@ -34,7 +34,7 @@ from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_runners.fake import FakeRunner
 from lib.poll_source import HTTPResult
-from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, StorageError
 from lib.queue import JobRequest, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
@@ -400,7 +400,7 @@ class LabStorage(FakeStorage):
             item["artifacts"] = [entry for entry in artifacts if entry["path"].startswith(f"{item['id']}/")]
         self.objects[f"{folder}/{RESULT_NAME}"] = json.dumps(result).encode()
         if key not in self.lab.unbundled:
-            self.objects[f"{folder}/{BUNDLE_NAME}"] = data
+            self.objects[f"{folder}/{BUNDLE_NAME}"] = b"not a tar.gz" if key in self.lab.malformed_bundle else data
 
 
 class Lab:
@@ -428,6 +428,7 @@ class Lab:
         self.broken: dict[tuple[int, int], Callable[[dict], None]] = {}
         self.silent: set[tuple[int, int]] = set()
         self.unbundled: set[tuple[int, int]] = set()
+        self.malformed_bundle: set[tuple[int, int]] = set()
         self.omitted: dict[tuple[int, int], set[str]] = {}
         self.corrupt: dict[tuple[int, int], set[str]] = {}
         self.current_head = HEAD_A
@@ -649,8 +650,9 @@ def test_lane_brief_carries_signed_links(tmp_path: Path) -> None:
         prefix = f"{STORE}/qa/factory/run-784-claude-cloud/lane-{n}/"
         assert f"{prefix}result.json?up={SIGNATURE}" in lane.brief
         assert f"{prefix}bundle.tar.gz?up={SIGNATURE}" in lane.brief
+        assert f"{prefix}{VERDICT_NAME}?up={SIGNATURE}" in lane.brief
         uploads = set(re.findall(rf"{re.escape(STORE)}/qa/[^?]+\?up=", lane.brief))
-        assert uploads == {f"{prefix}result.json?up=", f"{prefix}bundle.tar.gz?up="}
+        assert uploads == {f"{prefix}{name}?up=" for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME)}
         downloads = re.findall(rf"{re.escape(STORE)}/packs/([^?]+)\?down={SIGNATURE}", lane.brief)
         assert sorted(downloads) == sorted(packs[n])
         assert SIGNATURE not in repr(lane)
@@ -716,6 +718,196 @@ def test_lane_past_timeout_is_stopped_and_blocked(tmp_path: Path) -> None:
 
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert lab.header()["result"] == "BLOCKED"
+
+
+def test_result_waits_for_a_later_bundle_without_relaunching(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.unbundled.add((0, 1))
+    lab.tick(3)
+
+    assert [row[3:5] for row in lab.lanes()] == [("running", None)]
+    assert len(lab.launched()) == 1
+    assert not lab.fakes["claude-cloud"].stopped
+    assert lab.posted == {}
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.storage.objects[prefix + BUNDLE_NAME], _ = receipts_bundle(["s-1"])
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_result_alone_closes_as_incomplete_handover(tmp_path: Path, ended: bool) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.unbundled.add((0, 1))
+    lab.tick()
+    if ended:
+        lab.fakes["claude-cloud"].end(lab.agent_id(1))
+    else:
+        lab.run.now[0] += 300
+    lab.tick(2)
+
+    state, reason = ("gap", "handover-ended") if ended else ("timed-out", "handover-timeout")
+    assert [row[3:5] for row in lab.lanes()] == [(state, reason)]
+    result = json.loads(lab.run.rows("SELECT result FROM qa_lanes")[0][0])
+    assert result["status"] == "PASS"
+    assert result["scenarios"][0]["result"] == "verified"
+    assert len(lab.launched()) == 1
+    assert lab.header()["result"] == "BLOCKED"
+    assert "| Unverified |" in lab.only_comment()
+    assert "result uploaded, evidence bundle missing" in lab.only_comment()
+    assert reason in lab.only_comment()
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_final_intake_collects_uploads_that_arrive_during_stop(tmp_path: Path, ended: bool) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    fake = lab.fakes["claude-cloud"]
+    stop = fake.stop
+
+    def upload_on_stop(agent_id: str) -> None:
+        lab.silent.clear()
+        stop(agent_id)
+
+    fake.stop = upload_on_stop
+    if ended:
+        fake.end(lab.agent_id(1))
+    else:
+        lab.run.now[0] += 300
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+    assert len(lab.launched()) == 1
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_verdict_checkpoint_alone_closes_as_incomplete_handover(tmp_path: Path, ended: bool) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+        {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+    ).encode()
+    lab.worker = lab.new_worker()
+    if ended:
+        lab.fakes["claude-cloud"].end(lab.agent_id(1))
+    else:
+        lab.run.now[0] += 300
+    lab.tick(2)
+
+    state, reason = ("gap", "handover-ended") if ended else ("timed-out", "handover-timeout")
+    assert [row[3:5] for row in lab.lanes()] == [(state, reason)]
+    assert lab.run.rows("SELECT result FROM qa_lanes") == [(None,)]
+    assert len(lab.launched()) == 1
+    assert lab.header()["result"] == "BLOCKED"
+    assert "| Unverified |" in lab.only_comment()
+    assert "verdict checkpoint uploaded, result missing" in lab.only_comment()
+    assert reason in lab.only_comment()
+
+
+def test_wrong_checkpoint_is_refused_not_counted_as_a_verdict(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+        {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_B}
+    ).encode()
+    lab.run.now[0] += 300
+    lab.tick(3)
+
+    assert [row[3:5] for row in lab.lanes()] == [("dropped", "evidence-refused"), ("reported", None)]
+    assert lab.header()["result"] == "PASS"
+
+
+def test_unbundled_invalid_result_is_not_accepted(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.unbundled.add((0, 1))
+    lab.broken[(0, 1)] = lambda result: result.update(method="by-hand")
+    lab.tick(4)
+
+    assert [row[3:5] for row in lab.lanes()] == [("dropped", "wrong-method"), ("reported", None)]
+    assert lab.run.rows("SELECT result FROM qa_lanes WHERE attempt = 1") == [(None,)]
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_final_intake_storage_error_retries_after_restart(tmp_path: Path, ended: bool) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    fake = lab.fakes["claude-cloud"]
+    fetch = lab.storage.fetch
+    stop = fake.stop
+    stopped = []
+
+    def record_stop(agent_id: str) -> None:
+        stopped.append(agent_id)
+        stop(agent_id)
+
+    def unavailable_marker(key: str, dest: Path, max_bytes: int) -> bool:
+        if key.endswith(VERDICT_NAME):
+            raise StorageError("checkpoint fetch: HTTP 503")
+        return fetch(key, dest, max_bytes)
+
+    fake.stop = record_stop
+    lab.storage.fetch = unavailable_marker
+    if ended:
+        fake.end(lab.agent_id(1))
+    else:
+        lab.run.now[0] += 300
+    lab.tick()
+
+    assert [row[3] for row in lab.lanes()] == ["running"]
+    assert stopped == [lab.agent_id(1)]
+    assert not lab.posted
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+        {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+    ).encode()
+    lab.storage.fetch = fetch
+    lab.worker = lab.new_worker()
+    lab.run.now[0] += 300
+    lab.tick()
+
+    state, reason = ("gap", "handover-ended") if ended else ("timed-out", "handover-timeout")
+    assert [row[3:5] for row in lab.lanes()] == [(state, reason)]
+    assert stopped == [lab.agent_id(1)]
+    assert lab.header()["result"] == "BLOCKED"
+
+
+def test_ended_lane_with_failed_initial_fetch_keeps_ended_reason(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lab.fakes["claude-cloud"].end(lab.agent_id(1))
+    lab.storage.fail.append(StorageError("result fetch: HTTP 503"))
+    lab.tick()
+
+    assert [row[3] for row in lab.lanes()] == ["running"]
+    assert not lab.posted
+    lab.worker = lab.new_worker()
+    lab.run.now[0] += 300
+    lab.tick()
+
+    assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
     assert lab.header()["result"] == "BLOCKED"
 
 
@@ -1269,6 +1461,20 @@ def test_a_runner_backoff_never_reads_factory_md(tmp_path: Path) -> None:
 def _cancel_by_new_head(lab: Lab) -> None:
     lab.run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
     lab.run.poll()
+
+
+def test_cancel_pending_bundle_does_not_report_or_relaunch(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    _ready_thread(lab)
+    lab.unbundled.add((0, 1))
+    lab.tick(2)
+    assert [row[3] for row in lab.lanes()] == ["running"]
+    _cancel_by_new_head(lab)
+    lab.tick()
+
+    assert [row[3] for row in lab.lanes()] == ["cancelled"]
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert not lab.posted
 
 
 def test_cancel_keeps_a_lane_open_until_its_stop_succeeds(tmp_path: Path) -> None:
@@ -2044,6 +2250,7 @@ def test_qa_worker_gets_each_project_storage(tmp_path: Path, monkeypatch: pytest
         "      bucket: factory-qa-owner\n      region: us-east-1\n"
         "      access_key_env: QA_S3_KEY_ID\n      secret_key_env: QA_S3_SECRET\n"
         "      evidence_root: /srv/factory/qa-evidence\n"
+        "      evidence_url: https://dash.test\n"
         "      evidence_budget_gib: 40\n      min_free_gib: 5\n"
         "  - repo: owner/other\n",
         encoding="utf-8",
@@ -2111,7 +2318,7 @@ def test_reported_lane_evidence_is_stored(tmp_path: Path) -> None:
 def test_refused_evidence_drops_and_relaunches_once(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=2)
-    lab.unbundled.add((0, 1))
+    lab.malformed_bundle.add((0, 1))
     lab.tick(4)
 
     assert lab.lanes() == [
@@ -2119,7 +2326,7 @@ def test_refused_evidence_drops_and_relaunches_once(tmp_path: Path) -> None:
         (0, "head", 2, "reported", None, "claude-cloud"),
     ]
     assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1), lab.agent_id(2)]
-    assert "qa lane 1 of run-784-claude-cloud: evidence refused: bundle.tar.gz is missing" in lab.logs
+    assert "qa lane 1 of run-784-claude-cloud: evidence refused: bundle.tar.gz is not a readable tar.gz (ReadError)" in lab.logs
     assert lab.header()["result"] == "PASS"
     assert_no_signed_link(lab)
 
@@ -2127,7 +2334,7 @@ def test_refused_evidence_drops_and_relaunches_once(tmp_path: Path) -> None:
 def test_evidence_refused_twice_is_a_gap(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=2)
-    lab.unbundled.update({(0, 1), (0, 2)})
+    lab.malformed_bundle.update({(0, 1), (0, 2)})
     lab.tick(4)
 
     assert [row[3:5] for row in lab.lanes()] == [

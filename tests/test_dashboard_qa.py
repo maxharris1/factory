@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import collect_snapshot, render_pages
+from lib import telemetry
+from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_pages
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import test_dashboard_layout as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
@@ -39,17 +40,22 @@ def _run(connection, run_id: str, ticket_id: str, *, repo: str = REPO, head: str
     )
 
 
+AGENT_URL = "https://agent.example.invalid/a"
+
+
 def _lane(connection, run_id: str, slice_: int, asked: list[str], *, kind: str = "head", attempt: int = 1,
-          state: str = "reported", runner: str = "claude-cloud", results: dict[str, str] | None = None) -> None:
+          state: str = "reported", runner: str = "claude-cloud", results: dict[str, str] | None = None,
+          lane_id: str | None = None, agent_url: str | None = AGENT_URL, started_at: float = NOW - 600,
+          finished_at: float | None = None) -> None:
     result = None if results is None else json.dumps(
         {"scenarios": [{"id": "s-" + item.removeprefix("qa-"), "result": word} for item, word in results.items()]}
     )
     connection.execute(
         "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
-        "runner, agent_url, state, attempt, result, started_at) "
-        "VALUES (?, ?, 'j', ?, ?, 1, ?, 'c', 'b', ?, 'https://agent.example.invalid/a', ?, ?, ?, ?)",
-        (f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, json.dumps(asked), runner, state, attempt, result,
-         NOW - 600),
+        "runner, agent_url, state, attempt, result, started_at, finished_at) "
+        "VALUES (?, ?, 'j', ?, ?, 1, ?, 'c', 'b', ?, ?, ?, ?, ?, ?, ?)",
+        (lane_id or f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, json.dumps(asked), runner, agent_url,
+         state, attempt, result, started_at, finished_at),
     )
 
 
@@ -116,8 +122,10 @@ def test_the_snapshot_carries_each_tracked_tickets_runs_at_its_newest_head(snaps
         {"runner": "local-docker", "open": 0},
     ]
     assert snapshot["qa"]["queued"] == [{"repo": "maxharris1/cleffy", "count": 2}, {"repo": REPO, "count": 1}]
+    assert [(lane["state"], lane["agent_url"]) for lane in snapshot["qa"]["lanes"]] == [
+        ("running", AGENT_URL), ("launching", AGENT_URL),
+    ]
     shown = json.dumps(snapshot)
-    assert "agent.example" not in shown
     for private in (REPORTED[1], SHOOTOUT[1], EVIDENCE_ROOT, "evidence_dir", "bucket_deleted_at"):
         assert private not in shown
 
@@ -155,6 +163,7 @@ def test_a_database_without_qa_tables_reads_as_no_qa(tmp_path: Path) -> None:
             {"runner": "local-docker", "open": 0},
         ],
         "queued": [],
+        "lanes": [],
     }
 
 
@@ -363,6 +372,19 @@ def test_ac1_scenarios_count_only_the_head_slices_and_lanes_count_every_launched
     assert _marks(card) == [[("span", "no evidence", None)]]
 
 
+@pytest.mark.parametrize("state", ["gap", "timed-out"])
+def test_incomplete_handover_does_not_count_unverified_receipts_as_passed(tmp_path: Path, state: str) -> None:
+    run_id = "e" * 32
+
+    def build(connection) -> None:
+        _run(connection, run_id, RUNNING[0], result="BLOCKED", finished_at=NOW - 300)
+        _lane(connection, run_id, 0, ["qa-1"], results={"qa-1": "verified"})
+        _lane(connection, run_id, 1, ["qa-2"], state=state, results={"qa-2": "verified"})
+
+    [run] = _one_ticket(tmp_path, build)["qa"]["runs"]
+    assert (run["result"], run["passed"], run["total"]) == ("BLOCKED", 1, 2)
+
+
 @pytest.mark.parametrize("newer", [
     {"scope": "targeted", "state": "cancelled"},
     {"scope": "targeted", "state": "stale"},
@@ -443,3 +465,164 @@ def test_the_qa_comment_link_uses_the_qa_runs_comment_not_the_wait_comment(tmp_p
     assert (ticket["wait"]["comment_id"], run["comment"]) == ("55", REPORT_COMMENT)
     card = _card(_server(snapshot)["pipeline"], f"{REPO}#{held}")
     assert _marks(card) == [[("span", "evidence pruned", None), ("a", "QA comment", _comment_href(held, REPORT_COMMENT))]]
+
+
+CLAUDE_URL = "https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0"
+CURSOR_URL = "https://cursor.com/agents/bc-3f2a9c1e-7b4d-4e2a-9c1f-0a1b2c3d4e5f"
+
+
+@pytest.mark.parametrize("url", [
+    CLAUDE_URL,
+    CURSOR_URL,
+    "https://cursor.com/agents?id=bc-1",
+    AGENT_URL,
+    "https://192.168.1.10/session",
+    "https://cursor.com./agents/bc-1",
+])
+def test_an_https_agent_url_with_nothing_secret_in_it_is_kept(url: str) -> None:
+    assert _qa_agent_url(url) == url
+
+
+@pytest.mark.parametrize("value", [
+    None,
+    42,
+    "",
+    "http://cursor.com/agents/bc-1",
+    "javascript:alert(1)",
+    "HTTPS://cursor.com/agents/bc-1",
+    "https://",
+    "https:///agents/bc-1",
+    "https://user:pw@cursor.com/agents/bc-1",
+    "https://cursor.com@evil.example/agents",
+    "https://cursor.com/agents/bc 1",
+    "https://cursor.com/agents/bc-1\nInjected: header",
+    'https://cursor.com/agents/bc-1"onmouseover="x',
+    "https://cursor.com/agents/<script>",
+    "https://cursor.com/agents/%2e%2e/admin",
+    "https://cursor.com/agents?token=abcdef0123",
+    "https://cursor.com/agents?access_token=x",
+    "https://cursor.com/agents/ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    "https://cursor.com/agents/eyJhbGciOiJIUzI1NiJ9.e30",
+    "https://cursor.com/" + "a" * 600,
+    "https://example.invalid:abc/session",
+    "https://cursor.com:99999/agents/bc-1",
+    "https://cursor.com:1:2/agents/bc-1",
+    "https://192.168.1.256/session",
+    "https://1.2.3.4.5/session",
+    "https://cursor.256/agents/bc-1",
+    "https://cursor.0x/agents/bc-1",
+    "https://cursor..com/agents/bc-1",
+    "https://.cursor.com/agents/bc-1",
+])
+def test_an_agent_url_that_is_not_plain_https_or_carries_a_secret_is_null(value: object) -> None:
+    assert _qa_agent_url(value) is None
+
+
+def _telemetry(connection, job_id: str, replay_dir: str | None) -> None:
+    telemetry.ensure_table(connection)
+    connection.execute(
+        "INSERT INTO job_telemetry (job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, events, "
+        "turns, tool_calls, files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, cost_usd, "
+        "steps, replay_dir) VALUES (?, 'qa', 'cursor-cloud', ?, ?, ?, 0, 0, 0, '{}', 0, 0, 0, 0, 0, 0, 0, '[]', ?)",
+        (job_id, REPO, NOW - 600, NOW - 60, replay_dir),
+    )
+
+
+LANE_RUN = "e" * 32
+ACTIVE_CLAUDE, ACTIVE_CURSOR, CLOSED_CURSOR, CLOSED_CLAUDE, OLD = (str(n) * 32 for n in range(1, 6))
+
+
+def _lanes_db(connection) -> None:
+    _run(connection, LANE_RUN, RUNNING[0], state="running", started_at=NOW - 700)
+    _lane(connection, LANE_RUN, 0, ["qa-1"], lane_id=ACTIVE_CLAUDE, state="running", agent_url=CLAUDE_URL,
+          started_at=NOW - 600)
+    _lane(connection, LANE_RUN, 1, ["qa-2"], lane_id=ACTIVE_CURSOR, runner="cursor-cloud", state="launching",
+          agent_url=CURSOR_URL, started_at=NOW - 300)
+    _lane(connection, LANE_RUN, 2, ["qa-3"], lane_id=CLOSED_CURSOR, runner="cursor-cloud",
+          agent_url="https://cursor.com/agents?token=abcdef0123", finished_at=NOW - 60)
+    _lane(connection, LANE_RUN, 3, ["qa-4"], lane_id=CLOSED_CLAUDE, state="dropped", agent_url=None,
+          finished_at=NOW - 30)
+    _lane(connection, LANE_RUN, 4, ["qa-5"], lane_id=OLD, state="timed-out", agent_url=CLAUDE_URL,
+          finished_at=NOW - QA_LANE_WINDOW - 1)
+
+
+def _lane_entry(lane_id: str, lane_no: int, runner: str, state: str, agent_url: str | None,
+                has_stream: bool) -> dict:
+    return {"repo": REPO, "ticket_id": RUNNING[0], "run": [LANE_RUN[:16], LANE_RUN[16:]],
+            "lane": [lane_id[:16], lane_id[16:]], "lane_no": lane_no, "runner": runner, "state": state,
+            "agent_url": agent_url, "has_stream": has_stream}
+
+
+def test_lanes_list_active_lanes_then_recently_closed_ones_with_links_for_both_runners(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        _telemetry(connection, ACTIVE_CURSOR, "/srv/replay/qa/" + ACTIVE_CURSOR)
+        _telemetry(connection, ACTIVE_CLAUDE, "")
+        _telemetry(connection, CLOSED_CURSOR, None)
+        _telemetry(connection, "j-" + CLOSED_CLAUDE, "/srv/replay/claude-bot/other-job")
+
+    snapshot = _one_ticket(tmp_path, build)
+    assert snapshot["qa"]["lanes"] == [
+        _lane_entry(ACTIVE_CURSOR, 1, "cursor-cloud", "launching", CURSOR_URL, True),
+        _lane_entry(ACTIVE_CLAUDE, 1, "claude-cloud", "running", CLAUDE_URL, False),
+        _lane_entry(CLOSED_CLAUDE, 1, "claude-cloud", "dropped", None, False),
+        _lane_entry(CLOSED_CURSOR, 1, "cursor-cloud", "reported", None, False),
+    ]
+    shown = json.dumps(snapshot)
+    assert "abcdef0123" not in shown and "/srv/replay" not in shown
+
+
+def test_a_lane_whose_agent_url_has_a_malformed_host_gets_no_link(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        connection.execute(
+            "UPDATE qa_lanes SET agent_url = 'https://192.168.1.256/session' WHERE lane_id = ?", (ACTIVE_CURSOR,)
+        )
+
+    [lane, *_] = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert (lane["lane"][0], lane["agent_url"]) == (ACTIVE_CURSOR[:16], None)
+
+
+def test_only_the_newest_recently_closed_lanes_are_listed(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _run(connection, LANE_RUN, RUNNING[0], result="PASS", finished_at=NOW - 10)
+        for n in range(RECENT_QA_LANES + 5):
+            _lane(connection, LANE_RUN, n, ["qa-1"], lane_id=f"{n:032x}", finished_at=NOW - 100 - n)
+
+    lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert [lane["lane"] for lane in lanes] == [
+        [f"{n:032x}"[:16], f"{n:032x}"[16:]] for n in range(RECENT_QA_LANES)
+    ]
+
+
+def test_lanes_order_and_cut_off_sqlite_datetime_stamps_like_numeric_ones(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        connection.execute(
+            "UPDATE qa_lanes SET started_at = datetime(started_at, 'unixepoch') WHERE lane_id = ?", (ACTIVE_CLAUDE,)
+        )
+        connection.execute(
+            "UPDATE qa_lanes SET finished_at = datetime(finished_at, 'unixepoch') WHERE lane_id = ?", (OLD,)
+        )
+
+    lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert [lane["lane"][0] for lane in lanes] == [
+        lane_id[:16] for lane_id in (ACTIVE_CURSOR, ACTIVE_CLAUDE, CLOSED_CLAUDE, CLOSED_CURSOR)
+    ]
+
+
+@pytest.mark.parametrize("telemetry_table", [None, "CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY)"])
+def test_without_the_telemetry_table_or_its_replay_dir_column_no_lane_has_a_stream(
+    tmp_path: Path, telemetry_table: str | None
+) -> None:
+    def build(connection) -> None:
+        connection.execute("DROP TABLE IF EXISTS job_telemetry")
+        if telemetry_table is not None:
+            connection.execute(telemetry_table)
+            connection.execute("INSERT INTO job_telemetry (job_id) VALUES (?)", (ACTIVE_CURSOR,))
+        _lanes_db(connection)
+
+    lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert [(lane["state"], lane["has_stream"]) for lane in lanes] == [
+        ("launching", False), ("running", False), ("dropped", False), ("reported", False),
+    ]

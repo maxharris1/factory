@@ -40,12 +40,16 @@ REASONS = {
     "empty-pool": "a routing pool would have no harness on",
     "build-total": "the build shares do not total 100",
     "review-total": "the review shares do not total 100",
+    "plan-total": "the plan shares do not total 100",
+    "orchestrate-total": "the orchestrate shares do not total 100",
+    "qa-total": "the qa shares do not total 100",
     "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
     "bad-model": "a model name is invalid",
     "model-family-mismatch": "a model family cannot be resolved for its harness or conflicts with it",
     "bad-effort": "an effort must be low, medium, high, xhigh or max",
     "bad-name": "a mix name must be text of at most 120 characters without control characters",
     "duplicate-harness": "a role pool lists a harness more than once",
+    "model-in-use": "that model is currently selected in an active routing role",
     "changed": "another change was saved first",
 }
 ERRORS = {

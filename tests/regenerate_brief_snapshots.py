@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.brief import render_brief  # noqa: E402
-from lib.brief.qa import LaneFacts, Scenario, render_qa_brief  # noqa: E402
+from lib.brief.qa import LaneFacts, LaneKind, Scenario, render_qa_brief  # noqa: E402
 from lib.brief_comment import before_factory_md  # noqa: E402
 from lib.dispatcher import Comment  # noqa: E402
 from lib.evidence import criteria_evidence  # noqa: E402
@@ -389,11 +389,10 @@ FACTORY_MDS = {
 
 BASE_COMMIT = "9b8a7c6d5e4f3021fedcba9876543210abcdef01"
 UPLOADS = "https://uploads.example.com/factory-qa"
-LANE_KEY = "qa/app/qa-run-7/lane-1"
 
 
-def upload_link(name: str) -> UploadLink:
-    key = f"{LANE_KEY}/{name}"
+def upload_link(name: str, lane: int = 1) -> UploadLink:
+    key = f"qa/app/qa-run-7/lane-{lane}/{name}"
     return UploadLink(key, 1024, 300, url=UPLOADS,
                       fields={"key": key, "policy": "eyJmYWtlIjp0cnVlfQ==", "x-amz-signature": "4f2a"})
 
@@ -439,17 +438,25 @@ QA_FACTS = LaneFacts(
     links=LaneLinks(
         result=upload_link("result.json"),
         bundle=upload_link("bundle.tar.gz"),
+        verdict=upload_link("verdict.json"),
         packs=(download_link("pricing-visitor"), download_link("new-visitor")),
     ),
 )
 
+
+def qa_case(kind: LaneKind, lane: int, verify: str | None = QA_FACTS.verify) -> LaneFacts:
+    links = replace(QA_FACTS.links, result=upload_link("result.json", lane),
+                    bundle=upload_link("bundle.tar.gz", lane), verdict=upload_link("verdict.json", lane))
+    return replace(QA_FACTS, kind=kind, lane=lane, verify=verify, links=links)
+
+
 QA_CASES: dict[str, LaneFacts] = {
     "head": QA_FACTS,
     "head-fallback": replace(QA_FACTS, verify=None),
-    "regression": replace(QA_FACTS, kind="regression", lane=2),
-    "regression-fallback": replace(QA_FACTS, kind="regression", lane=2, verify=None),
-    "base-check": replace(QA_FACTS, kind="base-check", lane=3),
-    "base-check-fallback": replace(QA_FACTS, kind="base-check", lane=3, verify=None),
+    "regression": qa_case("regression", 2),
+    "regression-fallback": qa_case("regression", 2, None),
+    "base-check": qa_case("base-check", 3),
+    "base-check-fallback": qa_case("base-check", 3, None),
 }
 
 

@@ -191,6 +191,9 @@ class Box:
     def add_model(self, harness: object = "codex", model: object = "gpt-custom", **extra) -> str:
         return self.routing("add-model", omit=("expect",), harness=harness, model=model, **extra)
 
+    def remove_model(self, harness: object = "codex", model: object = "gpt-custom", **extra) -> str:
+        return self.routing("remove-model", omit=("expect",), harness=harness, model=model, **extra)
+
     def intake(self, expect: object, value: object, *, actor: str = "maxharris1",
                **extra) -> str:
         self.count += 1
@@ -1371,6 +1374,27 @@ def test_reset_after_add_model_keeps_the_row(tmp_path: Path) -> None:
     assert _routing_models(db) == [("codex", "gpt-custom")]
 
 
+def test_remove_model_applies_and_refuses_in_use_or_non_approver(tmp_path: Path) -> None:
+    db = _orch_db(tmp_path)
+    box = Box(tmp_path, db=db)
+    box.add_model("codex", "gpt-custom")
+    (added,) = box.run()
+    assert added.result == "applied"
+
+    rid = box.remove_model("codex", "gpt-custom")
+    (removed,) = box.run()
+    assert (removed.id, removed.result, removed.error) == (rid, "applied", None)
+    assert _routing_models(db) == []
+
+    rid_in_use = box.remove_model("codex", "gpt-6.2-sol")
+    (in_use,) = box.run()
+    assert (in_use.id, in_use.result, in_use.error) == (rid_in_use, "refused", "model-in-use")
+
+    rid_other = box.remove_model("codex", "gpt-6-luna", actor="someoneelse")
+    (other,) = box.run()
+    assert (other.id, other.result, other.error, other.actor) == (rid_other, "refused", "not-approver", "(other)")
+
+
 def test_routing_save_and_reset_apply_without_machines_lock_or_restart(tmp_path: Path) -> None:
     db = _orch_db(tmp_path)
     box = Box(tmp_path, db=db)
@@ -1508,7 +1532,7 @@ def test_routing_refuses_non_approver_and_bot_logins(tmp_path: Path, op: str, ac
     [
         ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 40, "review": 50}}, "build-total"),
         ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 60, "review": 50}}, "build-total"),
-        ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 50, "review": 50, "qa": 10}}, "unknown-role"),
+        ({**ROUTING_SPLIT, "claude": {"difficulty": "hard", "build": 50, "review": 50, "helper": 10}}, "unknown-role"),
         ({**ROUTING_SPLIT, "grok": {"difficulty": "any", "build": 0}}, "unknown-harness"),
         ({**ROUTING_SPLIT, "unknown-harness": {"difficulty": "any"}}, "unknown-harness"),
     ],

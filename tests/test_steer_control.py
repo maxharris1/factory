@@ -12,6 +12,7 @@ import pytest
 from lib import steer_control
 from lib.steer_control import (
     SPOOL_ENV,
+    SpoolReadError,
     SteerError,
     SteerRequest,
     ack_request,
@@ -389,6 +390,27 @@ def test_poll_skips_unsafe_entries_and_leaves_them(spool, tmp_path):
     (spool / "stray.json").write_text(json.dumps(dataclasses.asdict(make(8))))
     assert poll_requests(spool, JOB) == [make(1)]
     assert names(spool) == sorted([good.name, "stray.json", *planted.values()])
+
+
+def test_poll_reports_an_unreadable_entry_with_the_readable_requests_and_leaves_it(spool):
+    blocked = enqueue_request(spool, make(1))
+    enqueue_request(spool, make(2))
+    blocked.chmod(0)
+    with pytest.raises(SpoolReadError) as caught:
+        poll_requests(spool, JOB)
+    assert caught.value.requests == [make(2)]
+    assert blocked.name in str(caught.value)
+    blocked.chmod(0o640)
+    assert poll_requests(spool, JOB) == [make(1), make(2)]
+
+
+def test_ack_of_an_unreadable_entry_raises_and_leaves_it_pending(spool):
+    blocked = enqueue_request(spool, make(1))
+    blocked.chmod(0)
+    with pytest.raises(SpoolReadError):
+        ack_request(spool, make(1).id, "applied")
+    blocked.chmod(0o640)
+    assert poll_requests(spool, JOB) == [make(1)]
 
 
 def test_ack_marks_request_in_place(spool):

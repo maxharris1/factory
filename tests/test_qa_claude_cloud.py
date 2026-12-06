@@ -50,6 +50,7 @@ from lib.qa_runners import (
     UsageLimit,
 )
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
+from lib.qa_runners._claude_cloud_exec import _looks_like_trust_prompt
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
     CONFIG_DIR_ENV,
@@ -68,7 +69,6 @@ from lib.qa_runners.claude_cloud import (
     _default_run,
     _default_run_pty,
     _helper_script,
-    _looks_like_trust_prompt,
     _RemoteHelper,
     parse_launch_output,
     remote_target_from_machines,
@@ -1062,7 +1062,8 @@ def _smoke_orch(tmp_path: Path) -> Path:
         "    qa_storage:\n"
         "      bucket: factory-qa\n      region: us-east-1\n"
         "      access_key_env: QA_KEY\n      secret_key_env: QA_SECRET\n"
-        f"      evidence_root: {evidence_root}\n",
+        f"      evidence_root: {evidence_root}\n"
+        "      evidence_url: https://dash.test\n",
         encoding="utf-8",
     )
     return orch

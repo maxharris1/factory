@@ -795,3 +795,41 @@ def test_light_plan_downgrades_to_full_when_light_slot_unavailable(
         assert detail["routing"]["plan_effort"] == "high"
     rendered = render_brief(plan_job, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
     assert "Write the light plan yourself in one pass." not in rendered
+
+
+def test_explicit_plan_shares_route_plan_independently_of_builder(tmp_path):
+    from lib import routing_settings
+    from lib.role_router import central_routing, draw, GuardFacts, TicketFacts
+
+    central = central_routing()
+    assert central is not None
+    mix = routing_settings.parse_override(
+        {
+            "claude": {"difficulty": "any", "build": 100, "review": 0, "plan": 0, "orchestrate": 100, "qa": 100},
+            "codex": {"difficulty": "any", "build": 0, "review": 100, "plan": 100, "orchestrate": 0, "qa": 0},
+        },
+        central,
+    )
+    table = mix.table(version=1)
+    assert table.has_role_shares("plan")
+    d = draw(
+        "plan", TicketFacts("owner/repo", 42, risk="low", plan_first=False),
+        table, central.roles["plan"], {}, shares=central.shares,
+    )
+    assert d is not None and d.picked and d.harness == "codex"
+    d_qa = draw(
+        "qa", TicketFacts("owner/repo", 42, risk="low", plan_first=False),
+        table, central.roles["qa"], {}, shares=central.shares,
+    )
+    assert d_qa is not None and d_qa.picked and d_qa.harness == "claude"
+
+    config, _ = load_factory_md(Path(__file__).resolve().parents[1] / "factory.md")
+    config = replace(config, routing=replace(config.routing, budget="medium")) if config.routing else config
+    dispatcher, queue = setup(tmp_path)
+    brief_comment = comment("brief-1", _brief_comment("full"), author="grok-login", created_at=1)
+    go = comment("go-1", GO.format(state="planning"), author="grok-login", created_at=2)
+    t = replace(ticket(brief_comment, go, factory_config=config), routing_snapshot=(central, table))
+    dispatcher.process(t)
+
+    plan_job = queue.claim("codex")
+    assert plan_job is not None and plan_job.request.action == "plan"

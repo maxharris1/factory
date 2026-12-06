@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import json
 import math
 import os
@@ -9,7 +10,7 @@ import re
 import secrets
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -26,10 +27,17 @@ MODE = 0o640
 MAX_BODY_BYTES = 64 * 1024
 MAX_DETAIL_CHARS = 500
 ACK_RETENTION_SECONDS = 24 * 3600
+SKIPPED_OPEN_ERRNOS = frozenset({errno.ENOENT, errno.ELOOP, errno.ENXIO})
 
 
 class SteerError(ValueError):
     pass
+
+
+class SpoolReadError(SteerError):
+    def __init__(self, message: str, requests: Sequence[SteerRequest] = ()) -> None:
+        super().__init__(message)
+        self.requests = list(requests)
 
 
 def _matches(pattern: re.Pattern[str]) -> Callable[[object], bool]:
@@ -157,26 +165,44 @@ def _write(spool: Path, name: str, body: Mapping[str, object]) -> Path:
 def _read(path: Path) -> object | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BODY_BYTES:
-                return None
-            raw = handle.read(MAX_BODY_BYTES + 1)
+    except OSError as exc:
+        if exc.errno in SKIPPED_OPEN_ERRNOS:
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BODY_BYTES:
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(MAX_BODY_BYTES + 1)
+    try:
         return json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BODY_BYTES else None
-    except (OSError, ValueError):
+    except ValueError:
         return None
 
 
-def _entries(spool: Path, request_id: str | None = None) -> list[tuple[Path, object]]:
-    found = []
+def _entries(spool: Path, request_id: str | None = None) -> tuple[list[tuple[Path, object]], list[str]]:
+    found, unreadable = [], []
     for name in sorted(os.listdir(spool)):
         match = SPOOL_NAME_PATTERN.fullmatch(name)
         if match is None or request_id not in (None, match.group(1)):
             continue
-        body = _read(spool / name)
+        try:
+            body = _read(spool / name)
+        except OSError as exc:
+            unreadable.append(f"{name}: {exc.strerror}")
+            continue
         if body is not None:
             found.append((spool / name, body))
-    return found
+    return found, unreadable
+
+
+def _unreadable_error(unreadable: list[str], requests: Sequence[SteerRequest] = ()) -> SpoolReadError:
+    return SpoolReadError(f"steer spool entries unreadable: {'; '.join(unreadable)}", requests)
 
 
 ACK_VALIDATORS: Mapping[str, Callable[[object], bool]] = {
@@ -225,7 +251,8 @@ def poll_requests(spool_dir: Path, job_id: str, *, now: Callable[[], float] = ti
         raise SteerError("invalid job id")
     cutoff = now() - ACK_RETENTION_SECONDS
     requests = []
-    for path, body in _entries(spool_dir):
+    entries, unreadable = _entries(spool_dir)
+    for path, body in entries:
         acked_at = _acked_at(body)
         if acked_at is not None and acked_at < cutoff:
             with contextlib.suppress(OSError):
@@ -233,6 +260,8 @@ def poll_requests(spool_dir: Path, job_id: str, *, now: Callable[[], float] = ti
         request = _pending(body)
         if request is not None and request.job_id == job_id:
             requests.append(request)
+    if unreadable:
+        raise _unreadable_error(unreadable, requests)
     return requests
 
 
@@ -253,8 +282,11 @@ def ack_request(
     for name, valid in ACK_VALIDATORS.items():
         if not valid(ack[name]):
             raise SteerError(f"invalid ack field: {name}")
+    entries, unreadable = _entries(spool_dir, request_id)
+    if unreadable:
+        raise _unreadable_error(unreadable)
     acked = False
-    for path, body in _entries(spool_dir, request_id):
+    for path, body in entries:
         request = _pending(body)
         if request is not None and request.id == request_id:
             _write(spool_dir, path.name, {**dataclasses.asdict(request), "ack": ack})

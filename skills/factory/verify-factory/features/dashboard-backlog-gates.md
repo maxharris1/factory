@@ -28,13 +28,13 @@ Preconditions:
 - **Desktop and phone.** At 1440 px and 390 px wide, scroll each disabled button into view. Check that the button and sign-in note fit inside their row. Save screenshots of both rows at each width.
 - **Project filters.** Click `[data-project="maxharris1/cleffy"]` in `#bl-filters` and confirm `aria-pressed="true"` and only `cleffy` gate rows appear. Click `[data-project="aut0-code/aut0"]` and confirm `aria-pressed="true"` and only `AUT-*` gate rows appear. Click `[data-project=""]` (`all`) and confirm `aria-pressed="true"` and the unfiltered list returns.
 - **Start now and fed today.** Always confirm `#bl-start` (`Can start now`) renders fixture ticket `cleffy#120`. For `#bl-fed` (`Fed today`), compute `since_midnight` as seconds elapsed since local midnight for `/status.json`'s `generated_at_epoch` and expect every fed fixture ticket with `fed_age_seconds <= since_midnight`: `cleffy#130` and `cleffy#50` when `since_midnight >= 7200`, `cleffy#130` only when `3600 <= since_midnight < 7200`, and the empty state `Nothing fed today.` when `since_midnight < 3600`.
-- **Proof.** Verify zero console errors, zero pageerrors, and zero HTTP `>=400` responses other than `GET /api/session -> 404`. Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
+- **Proof.** Verify zero console errors, zero pageerrors, and zero HTTP `>=400` responses other than `GET /api/session -> 404` and the console error from Chromium's automatic `GET /favicon.ico -> 404` (the lane serves no favicon; Playwright often does not emit a response event for it). Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
 
 ## Gotchas
 
 - The default `deploy/qa-dashboard-lane.py` seed sets `feeder: null`, so running without `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json` leaves `/backlog.html` with no gates.
 - `#bl-fed` filters fed fixture rows (`cleffy#130` at `fed_age_seconds: 3600` and `cleffy#50` at `fed_age_seconds: 7200`) by `since_midnight` computed from `/status.json`'s live `generated_at_epoch` in the local timezone, whereas `[data-counter="fed"]` always stays `2` because counters count all `fed`/`done` items regardless of local midnight.
-- Allow `GET /api/session -> 404` on read-only lane runs.
+- Allow `GET /api/session -> 404` on read-only lane runs. Allow the console error from Chromium's automatic `GET /favicon.ico -> 404`; the dashboard does not serve a favicon.
 - Never wait for Playwright `networkidle`, because `common_tail.js` polls `/status.json` every 1500 ms.
 
 ## Source paths

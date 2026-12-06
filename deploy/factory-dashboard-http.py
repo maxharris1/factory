@@ -147,6 +147,28 @@ The installed server imports lib.steer_control from the direct-mode checkout.
 Both startup and `--check` open the directory without following a final symlink.
 The installer binds it read-write and exits 78 for an unsafe spool path or mode.
 
+With the steer spool set, POST /api/jobs/<job_id>/steer steers a running
+harness job. It needs the signed-in approver and the CSRF header. The job
+must be a running, stoppable row in the served status.json whose job_parts
+join to job_id. The body is {op, text?, pin_to_pr?}. The op is nudge, pause,
+resume or stop, and a nudge needs non-blank text. The server writes the
+request into the spool through lib.steer_control and answers 202 with
+{id, job_id, op, status: "queued", pinned}. After queueing, pin_to_pr posts
+the text as the approver's own comment on the job's PR, else its GitHub
+issue. pinned is true only when that comment posted, and the answer then adds
+pin_url. A pin that fails adds pin_error (no-text, no-target, the GitHub
+error, or session-store when a GitHub 401 could not end the session) and
+github_status when GitHub sent an HTTP status. A failed pin never undoes the
+queued request. Refusals are not-approver, bad-job-id, bad-keys, bad-op,
+bad-text, reserved-body, bad-pin, bad-request, not-in-snapshot (404),
+job-not-running (409) and spool (500). Each request
+that reaches the handler appends one audit line with at, login, route,
+job_id, op, pin_to_pr, result and, once queued, request_id, pinned,
+pin_result and any github_status. The line never holds the text, comment
+URL, token, cookie or CSRF. A refusal before the handler (no session, bad
+CSRF, unlisted client) writes none. GET /api/session tells a signed-in
+browser steer: true when the spool is set and the session is the approver.
+
 Max's actions on a ticket that waits on him (merge OK, approve or split an
 oversize plan, another round, answer, requeue, resume, close) are on only
 with actions on and DASHBOARD_ACTIONS_AUDIT set: an absolute path to an
@@ -813,6 +835,7 @@ REPLAY_POLL_SECONDS = 0.5
 REPLAY_KEEPALIVE_SECONDS = 15
 LAST_EVENT_ID = re.compile(r"0|[1-9][0-9]{0,17}")
 JOB_STREAM = re.compile(r"/api/jobs/([^/]+)/stream")
+STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
 
 
 class _Tail:
@@ -1186,10 +1209,11 @@ DEVICE_ERRORS = {
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, **extra: str | int):
+    def __init__(self, status: int, code: str, *, upstream: int | None = None, **extra: str | int):
         super().__init__(code)
         self.status = status
         self.body = {"error": code, **extra}
+        self.github_status = extra.get("github_status", upstream)
 
 
 class GitHubError(Exception):
@@ -1205,6 +1229,12 @@ HINTED_STATUSES = frozenset({403, 404})
 def github_failure(exc: GitHubError) -> ApiError:
     hint = {"hint": GITHUB_HINT} if exc.status in HINTED_STATUSES else {}
     return ApiError(502, "github", github_status=exc.status, **hint)
+
+
+def pull_sha(pull: dict) -> str | None:
+    head = pull.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    return sha if isinstance(sha, str) and SHA.fullmatch(sha) else None
 
 
 class Target(NamedTuple):
@@ -1522,7 +1552,7 @@ class GitHubClient:
 
     def _call(self, method: str, url: str, *, token: str | None = None,
               form: dict[str, str] | None = None, payload: dict | None = None,
-              shape: type = dict, allow_empty: bool = False):
+              shape: type = dict, allow_empty: bool = False, valid=lambda body: True):
         headers = {"Accept": "application/json", "User-Agent": "factory-dashboard"}
         data = None
         if form is not None:
@@ -1535,18 +1565,20 @@ class GitHubClient:
             headers["Authorization"] = f"Bearer {token}"
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        status = 0
         try:
             with urllib.request.urlopen(request, timeout=GITHUB_TIMEOUT) as response:
+                status = response.status
                 raw = response.read(MAX_BYTES)
-                if allow_empty and response.status == 204 and not raw:
+                if allow_empty and status == 204 and not raw:
                     return None
                 body = json.loads(raw)
         except urllib.error.HTTPError as exc:
             raise GitHubError(exc.code) from None
-        except (OSError, ValueError, http.client.HTTPException):
-            raise GitHubError(0) from None
-        if not isinstance(body, shape):
-            raise GitHubError(0)
+        except (OSError, http.client.HTTPException, ValueError):
+            raise GitHubError(status) from None
+        if not isinstance(body, shape) or not valid(body):
+            raise GitHubError(status)
         return body
 
     def device_code(self) -> dict:
@@ -1564,16 +1596,14 @@ class GitHubClient:
         return self._call("GET", f"{self.config.api_base}/user", token=token)
 
     def pull_head(self, token: str, repo: str, number: int) -> str:
-        pull = self._call("GET", f"{self.config.api_base}/repos/{repo}/pulls/{number}", token=token)
-        head = pull.get("head")
-        sha = head.get("sha") if isinstance(head, dict) else None
-        if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
-            raise GitHubError(0)
-        return sha
+        pull = self._call("GET", f"{self.config.api_base}/repos/{repo}/pulls/{number}", token=token,
+                          valid=lambda pull: pull_sha(pull) is not None)
+        return pull_sha(pull)
 
     def post_comment(self, token: str, repo: str, number: int, body: str) -> dict:
         return self._call("POST", f"{self.config.api_base}/repos/{repo}/issues/{number}/comments",
-                          token=token, payload={"body": body})
+                          token=token, payload={"body": body},
+                          valid=lambda comment: isinstance(comment.get("html_url"), str))
 
     def issue_comment(self, token: str, repo: str, comment_id: str) -> dict:
         return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/comments/{comment_id}",
@@ -1932,13 +1962,19 @@ class Actions:
             except OSError:
                 raise ApiError(500, "session-store") from None
 
+    def _github_failure(self, session: Session, exc: GitHubError) -> ApiError:
+        if exc.status == 401:
+            try:
+                self.sign_out(session.session_id)
+            except ApiError as cleanup:
+                return ApiError(cleanup.status, cleanup.body["error"], upstream=401)
+        return github_failure(exc)
+
     def post_as_approver(self, session: Session, target: Target, body: str) -> str:
         try:
             comment = self.github.post_comment(session.token, target.repo, target.number, body)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
         author = comment.get("user")
         login = author.get("login") if isinstance(author, dict) else None
         url = comment.get("html_url")
@@ -1949,25 +1985,19 @@ class Actions:
         ):
             self.sign_out(session.session_id)
             raise ApiError(502, "wrong-author")
-        if not isinstance(url, str):
-            raise ApiError(502, "github")
         return url
 
     def head(self, session: Session, target: Target) -> str:
         try:
             return self.github.pull_head(session.token, target.repo, target.number)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
 
     def comment(self, session: Session, repo: str, comment_id: str) -> dict:
         try:
             return self.github.issue_comment(session.token, repo, comment_id)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
 
     def _checked_issue(self, session: Session, plan: LabelPlan) -> dict:
         issue = self.github.issue(session.token, plan.repo, plan.number)
@@ -2004,17 +2034,13 @@ class Actions:
                 raise ApiError(502, "github")
             return "removed"
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
 
     def label_state(self, session: Session, plan: LabelPlan) -> bool:
         try:
             issue = self._checked_issue(session, plan)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
         return label_named(label_names(issue.get("labels")), plan.digest, exact=plan.exact) is not None
 
     def _repo_label(self, session: Session, repo: str, digest: str, *, exact: bool = True) -> str:
@@ -2228,13 +2254,14 @@ OWNER_ITEM_KEYS = frozenset({"repo", "ticket_id", "subject", "expect"})
 OWNER_WAIT_EXPECT_KEYS = frozenset({"state", "why", "comment_id"})
 OWNER_NOTE_LIMIT = 500
 
-ROUTING_OPS = ("save", "reset", "add-model")
-ROUTING_ROLES = ("build", "review")
+ROUTING_OPS = ("save", "reset", "add-model", "remove-model")
+ROUTING_ROLES = ("build", "review", "plan", "orchestrate", "qa")
 ROUTING_DIFFICULTIES = ("hard", "any", "easy")
 ROUTING_OP_KEYS = {
     "save": frozenset({"target", "op", "expect", "value"}),
     "reset": frozenset({"target", "op", "expect"}),
     "add-model": frozenset({"target", "op", "harness", "model"}),
+    "remove-model": frozenset({"target", "op", "harness", "model"}),
 }
 ROUTING_MIX_KEYS = frozenset({"pools", "name"})
 ROUTING_POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
@@ -2329,10 +2356,14 @@ def is_bot_login(login: str) -> bool:
     return login.endswith("[bot]") or BOT_USER.fullmatch(login.casefold()) is not None
 
 
-def require_approver(actions: Actions, session: Session) -> None:
-    if session.login.casefold() != actions.config.approver.casefold() or is_bot_login(
+def is_approver(actions: Actions, session: Session) -> bool:
+    return session.login.casefold() == actions.config.approver.casefold() and not is_bot_login(
         session.login
-    ):
+    )
+
+
+def require_approver(actions: Actions, session: Session) -> None:
+    if not is_approver(actions, session):
         raise ApiError(403, "not-approver")
 
 
@@ -2832,6 +2863,28 @@ def comment_target(row: dict) -> Target | None:
     return None
 
 
+class Pin(NamedTuple):
+    pinned: bool
+    url: str | None = None
+    error: str | None = None
+    github_status: int | None = None
+
+
+def format_steer_note(op: str, job_id: str, login: str, text: str) -> str:
+    quoted = "\n".join(f"> {line}" if line.strip() else ">" for line in text.strip().splitlines())
+    return f"**Steering note** ({op}) for job `{job_id[:8]}` from {login} via Mission Control\n\n{quoted}"
+
+
+def pin_fields(pin: Pin | None) -> tuple[dict, dict]:
+    if pin is None:
+        return {"pinned": False}, {"pinned": False, "pin_result": None}
+    if pin.pinned:
+        return {"pinned": True, "pin_url": pin.url}, {"pinned": True, "pin_result": "posted"}
+    status = {} if pin.github_status is None else {"github_status": pin.github_status}
+    return ({"pinned": False, "pin_error": pin.error, **status},
+            {"pinned": False, "pin_result": pin.error, **status})
+
+
 MAX_ASK_TEXT = 8000
 ASK_CACHE_SECONDS = 60
 ASK_READS_PER_MINUTE = 30
@@ -3237,6 +3290,17 @@ def snapshot_names_comment(status: dict, repo: str, comment_id: str) -> bool:
 def _listed(container: dict, key: str) -> list:
     value = container.get(key)
     return value if isinstance(value, list) else []
+
+
+def running_job(status: dict, job_id: str) -> dict:
+    parts = [job_id[:16], job_id[16:]]
+    for state in ("running", "queued"):
+        for row in _listed(status, state):
+            if isinstance(row, dict) and row.get("job_parts") == parts:
+                if state != "running" or row.get("stoppable") is not True:
+                    raise ApiError(409, "job-not-running")
+                return row
+    raise ApiError(404, "not-in-snapshot")
 
 
 def records_name_verdict(records: dict, repo: str, comment_id: str) -> bool:
@@ -3709,11 +3773,18 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._renewal_cookies = []
-        actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
+        assert isinstance(self.server, SnapshotServer)
+        actions = self.server.actions
+        path = urlsplit(self.path).path
+        if actions is None and STEER_PATH.fullmatch(path):
+            self._json(404, {"error": "not-found"})
+            return
         if actions is None:
             self.send_error(501, f"Unsupported method ({self.command!r})")
             return
-        route = self.server.post_routes.get(urlsplit(self.path).path)  # type: ignore[attr-defined]
+        route = self.server.post_routes.get(path)
+        if route is None and self.server.steer is not None and STEER_PATH.fullmatch(path):
+            route = (SnapshotHandler._steer, True)
         if route is None or not actions.allows(self._action_client()):
             self._json(404, {"error": "not-found"})
             return
@@ -3731,7 +3802,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self._json(status, body, cookies)
 
     def _ended_session_cookies(self, actions: Actions, exc: ApiError) -> list[str]:
-        if exc.body.get("github_status") != 401 and exc.body.get("error") != "wrong-author":
+        revoked = exc.body.get("error") == "github" and exc.body.get("github_status") == 401
+        if not revoked and exc.body.get("error") != "wrong-author":
             return []
         self._renewal_cookies = []
         session_path = "/" if actions.config.require_auth_reads else "/api"
@@ -3755,9 +3827,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             if session is None:
                 self._json(200, {"signed_in": False, **signin})
             else:
-                self._json(
-                    200, {"signed_in": True, "login": session.login, "csrf": session.csrf, **signin}
-                )
+                steer = actions.config.steer_spool is not None and is_approver(actions, session)
+                self._json(200, {"signed_in": True, "login": session.login, "csrf": session.csrf,
+                                 **signin, "steer": steer})
         elif path == "/api/ask":
             self._ask(actions)
         elif path == "/api/accounts/signin" and relay is not None:
@@ -3963,6 +4035,76 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         else:
             audit.append({**entry, "result": "posted", "url": outcome.body["url"]})
         return outcome.status, outcome.body, []
+
+    def _steer(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None and isinstance(self.server, SnapshotServer) and self.server.steer
+        steer = self.server.steer
+        job_id = STEER_PATH.fullmatch(urlsplit(self.path).path)[1]
+        op, pin = payload.get("op"), payload.get("pin_to_pr")
+        at = clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = {"at": at, "login": session.login, "route": "steer",
+                 "job_id": job_id if steer.lib.VALIDATORS["job_id"](job_id) else None,
+                 "op": op if isinstance(op, str) and op in steer.lib.OPS else None,
+                 "pin_to_pr": pin if type(pin) is bool else None}
+        audit = self.server.audit
+        assert audit is not None
+        try:
+            request, row = self._steer_request(actions, steer, session, job_id, payload)
+            pin, cookies = self._pin(actions, session, request, row) if request.pin_to_pr else (None, [])
+        except ApiError as exc:
+            audit.append({**entry, "result": exc.body["error"]})
+            raise
+        except Exception:
+            audit.append({**entry, "result": "internal"})
+            raise
+        answer, audited = pin_fields(pin)
+        audit.append({**entry, "result": "queued", "request_id": request.id, **audited})
+        body = {"id": request.id, "job_id": job_id, "op": request.op, "status": "queued", **answer}
+        return 202, body, cookies
+
+    def _pin(self, actions: Actions, session: Session, request: SteerRequest,
+             row: dict) -> tuple[Pin, list[str]]:
+        if request.text is None or not request.text.strip():
+            return Pin(False, error="no-text"), []
+        target = comment_target(row)
+        if target is None:
+            return Pin(False, error="no-target"), []
+        note = format_steer_note(request.op, request.job_id, session.login, request.text)
+        try:
+            return Pin(True, url=actions.post_as_approver(session, target, note)), []
+        except ApiError as exc:
+            pin = Pin(False, error=exc.body["error"], github_status=exc.github_status or None)
+            return pin, self._ended_session_cookies(actions, exc)
+
+    def _steer_request(self, actions: Actions, steer: SteerSpool, session: Session, job_id: str,
+                       payload: dict) -> tuple[SteerRequest, dict]:
+        require_approver(actions, session)
+        if not steer.lib.VALIDATORS["job_id"](job_id):
+            raise ApiError(400, "bad-job-id")
+        if not set(payload) <= {"op", "text", "pin_to_pr"}:
+            raise ApiError(400, "bad-keys")
+        op = payload.get("op")
+        if not isinstance(op, str) or op not in steer.lib.OPS:
+            raise ApiError(400, "bad-op")
+        text = payload.get("text")
+        if text is not None and not (isinstance(text, str) and len(text) <= steer.lib.MAX_TEXT_CHARS):
+            raise ApiError(400, "bad-text")
+        blank = text is None or not text.strip()
+        if op == "nudge" and blank:
+            raise ApiError(400, "bad-text")
+        if not blank and REFUSED_FIRST_LINE.match(text.lstrip().splitlines()[0]):
+            raise ApiError(400, "reserved-body")
+        pin = payload.get("pin_to_pr", False)
+        if type(pin) is not bool:
+            raise ApiError(400, "bad-pin")
+        assert isinstance(self.server, SnapshotServer)
+        row = running_job(read_status(self.server.source), job_id)
+        try:
+            request = steer.lib.new_request(job_id, op, session.login, text=text, pin_to_pr=pin)
+        except steer.lib.SteerError:
+            raise ApiError(400, "bad-request") from None
+        steer.enqueue(request)
+        return request, row
 
     def _post_act(self, actions: Actions, session: Session, payload: dict) -> ActOutcome:
         require_approver(actions, session)
@@ -4224,7 +4366,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         allowed = required | ROUTING_MIX_KEYS if op == "save" else required
         if not required <= set(payload) <= allowed:
             raise ApiError(400, "bad-keys")
-        if op == "add-model":
+        if op in ("add-model", "remove-model"):
             model = payload["model"]
             if not isinstance(model, str) or ROUTING_MODEL_TOKEN.fullmatch(model) is None:
                 raise ApiError(400, "bad-model")
@@ -4242,7 +4384,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             if op == "save" and (fault := _routing_mix_fault(payload)) is not None:
                 raise ApiError(400, fault)
         status = read_status(self.server.source)  # type: ignore[attr-defined]
-        if op != "add-model":
+        if op not in ("add-model", "remove-model"):
             editor = status.get("routing_editor")
             if not isinstance(editor, dict) or "version" not in editor or not _is_routing_version(
                 editor["version"]
