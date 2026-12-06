@@ -261,3 +261,95 @@ def _state_chip(row: dict) -> str:
 def _td(value: object, cls: str | None = None) -> str:
     attr = f' class="{cls}"' if cls else ""
     return f"<td{attr}>{_e(value)}</td>"
+
+
+# The PixelStrip engine (#138, docs/design/mission-control/SPEC.md section 6):
+# the drawing methods of reference/artboards/PixelStrip.dc.html, copied onto
+# Strip.prototype, under one shared requestAnimationFrame loop. These lines
+# differ from the artboard: decay's amount follows the strip's progress
+# (heartbeat age / timeout) instead of a timer, and decay is therefore still;
+# a caret with rate 0 is still too (#139: the lost link is static), and a
+# still caret is always lit, so a 0.4 Hz caret never freezes dark.
+PX_SCRIPT = read_asset("js/pixelstrip.js")
+
+
+def px_script() -> str:
+    return PX_SCRIPT.strip().replace("__PX__", json.dumps(px_table(), separators=(",", ":")))
+
+
+# --- PixelStrip (#138, SPEC section 6) ----------------------------------------------
+#
+# One table maps a state to its strip effect and tint; the page script gets
+# the same table (px_table) so the server and the script cannot drift. An
+# effect is animated when it changes from frame to frame.
+PX_EFFECTS = {
+    "field": True,
+    "fill": True,
+    "scan": True,
+    "patch": True,
+    "spin3": True,
+    "decay": False,
+    "static": False,
+    "twinkle": True,
+    "conveyor": True,
+    "meter": True,
+    "caret": True,
+    "off": False,
+}
+
+
+PX_ONESHOTS = {"beat": 600, "burst": 450, "done": 600}
+
+
+PX_BOT_TINTS = {"claude": "#e0af68", "codex": "#7aa2f7", "cursor": "#bb9af7", "grok": "#73daca"}
+
+
+PX_FALLBACK = "#9ece6a"
+
+
+_PX_BAD = "#f7768e"
+
+
+PX_BROKEN = ("dead", "overdue", "stuck", "blocked", "capped", "refused", "no_waiter", "down")
+
+
+_PX_LINK = {"live": ("#9ece6a", 1), "stale": ("#ff9e64", 0.4), "lost": (_PX_BAD, 0), "boot": ("#8b93b8", 0),
+            "paused": ("#8b93b8", 0)}
+
+
+PX_STATE: dict[str, dict[str, str | float]] = {
+    "plan": {"effect": "field", "tint": "bot"},
+    "build": {"effect": "fill", "tint": "bot"},
+    "review": {"effect": "scan", "tint": "bot"},
+    "fix": {"effect": "patch", "tint": "bot"},
+    "clarify": {"effect": "field", "tint": "bot"},
+    "update-from-main": {"effect": "patch", "tint": "bot"},
+    "claimed": {"effect": "spin3", "tint": "bot"},
+    "stale": {"effect": "decay", "tint": "bot"},
+    **{name: {"effect": "static", "tint": _PX_BAD} for name in PX_BROKEN},
+    "idle": {"effect": "twinkle", "tint": PX_FALLBACK},
+    "held": {"effect": "off", "tint": PX_FALLBACK, "frame": "px-held"},
+    "waiting": {"effect": "static", "tint": "#ff9e64"},
+    "unknown": {"effect": "off", "tint": PX_FALLBACK},
+    # #139: the brand caret per link state (rate 1 blinks at 1 Hz, 0 is solid).
+    **{f"link-{name}": {"effect": "caret", "tint": tint, "rate": rate} for name, (tint, rate) in _PX_LINK.items()},
+    "band": {"effect": "field", "tint": PX_FALLBACK, "seed": 21},
+    "attention": {"effect": "static", "tint": _PX_BAD, "seed": 5},
+}
+
+
+PX_ACTIONS = {name: name for name in ("plan", "build", "review", "fix", "clarify", "update-from-main")}
+
+
+_PX_HEX = re.compile(r"#[0-9a-f]{6}")
+
+
+def px_table() -> dict:
+    return {
+        "effects": PX_EFFECTS,
+        "oneshots": PX_ONESHOTS,
+        "states": PX_STATE,
+        "actions": PX_ACTIONS,
+        "bots": PX_BOT_TINTS,
+        "fallback": PX_FALLBACK,
+    }

@@ -21,8 +21,9 @@ from lib.dashboard_pages.activity import (  # noqa: F401
     _ATTENTION, _HEALTH_LINK, _VERDICT, _attention, _health_link, _relay, relay_threads,
 )
 from lib.dashboard_pages.common import (  # noqa: F401
-    _BOTS, _JOB_STATE, LIST_MAX, _b, _bot, _chip, _e, _feed, _job_label, _num, _panel,
-    _short, _span, _state_chip, _td, _ticket, _when, anchor, duration,
+    _BOTS, _JOB_STATE, _PX_BAD, _PX_HEX, _PX_LINK, LIST_MAX, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS,
+    PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT, PX_STATE, _b, _bot, _chip, _e, _feed, _job_label, _num, _panel,
+    _short, _span, _state_chip, _td, _ticket, _when, anchor, duration, px_script, px_table,
 )
 from lib.dashboard_pages.efficiency import _savings  # noqa: F401
 from lib.dashboard_pages.lanes import (  # noqa: F401
@@ -31,11 +32,9 @@ from lib.dashboard_pages.lanes import (  # noqa: F401
 )
 from lib.dashboard_pages.mc_shell import MC_NAV, MC_PAGES, McPage, mc_page  # noqa: F401
 from lib.dashboard_pages.shell import (  # noqa: F401
-    _PAGE_NAMES, _PANELS, _PX_BAD, _PX_HEX, _PX_LINK, LIVE_PAGES, NAV_PAGES, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN,
-    PX_EFFECTS, PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT, PX_STATE, STATUS_ABSENT_LINK, STATUS_LINKS,
-    _attention_strip, _band, _count, _fixed3, _page, _px_progress, _segment, _statusline,
-    _topbar, header_load, px_frame, px_job_strip, px_script, px_state, px_strip, px_table,
-    shell_table, status_segments, strip_model,
+    _PAGE_NAMES, _PANELS, LIVE_PAGES, NAV_PAGES, STATUS_ABSENT_LINK, STATUS_LINKS, _attention_strip, _band, _count,
+    _fixed3, _page, _px_progress, _segment, _statusline, _topbar, header_load, px_frame, px_job_strip, px_state,
+    px_strip, shell_table, status_segments, strip_model,
 )
 from lib.dashboard_pages.system import (  # noqa: F401
     _ANCHOR, _BUDGET_STATE, _HEALTH_STATE, _LOG_KINDS, _POLL_STATE, _anchor_attr, _components,
