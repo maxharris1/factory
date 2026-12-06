@@ -31,7 +31,7 @@ from types import MappingProxyType
 import pytest
 
 from conftest import unguarded_env
-from lib import codex_app_server, codex_rollout, cursor_usage, lane_limit, telemetry, usage_probe, usage_readings, usage_refresh
+from lib import codex_app_server, codex_rollout, cursor_usage, lane_limit, schema, telemetry, usage_probe, usage_readings, usage_refresh
 from lib.dashboard import collect_snapshot
 from lib.dashboard_usage import read_usage
 from lib.device_pool import DevicePool
@@ -2373,3 +2373,9 @@ def test_not_tracked_maps_each_harness_to_a_reason() -> None:
     assert set(usage_readings.NOT_TRACKED) == {"cursor"}
     assert all(isinstance(reason, str) and reason.strip() for reason in usage_readings.NOT_TRACKED.values())
     assert isinstance(usage_readings.NOT_TRACKED, MappingProxyType)
+
+
+def test_recordable_harnesses_cover_not_tracked_and_stay_within_schema() -> None:
+    assert usage_readings.RECORDABLE == frozenset({"cursor"})
+    assert usage_readings.NOT_TRACKED.keys() <= usage_readings.RECORDABLE
+    assert usage_readings.RECORDABLE <= set(schema.HARNESSES)

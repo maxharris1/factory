@@ -2,8 +2,8 @@
 
 No factory process can read Grok's or Cursor's usage, so an operator or a
 Grok Bot routine reports it by hand. Only accounts machines.yml declares
-with `harness: external`, or with a harness that has no automatic source
-(NOT_TRACKED: cursor), are accepted; an implicit `<harness>-default` account
+with `harness: external`, or with a harness that accepts manual fallback
+(RECORDABLE: cursor), are accepted; an implicit `<harness>-default` account
 that machines.yml does not list is refused; Claude, Codex and Gemini are read at
 each job's start and are refused. The reading is stored in usage_readings
 under the account's own harness (`external` or `cursor`), bot the account
@@ -13,7 +13,7 @@ replaces a reading with a newer source time.
 Only the account id, the window and numbers are written.
 
 `remind` is the poller's nudge for those records. An account whose harness
-is NOT_TRACKED has its newest record `due` on an America/New_York calendar
+is RECORDABLE has its newest record `due` on an America/New_York calendar
 day, weekends included, when it is over STALE_SECONDS old or from an earlier
 day, and no pass stamped that day in `usage_record_reminder`. Each stale
 record queues one Grok wake asking Max to run `orch usage record`; the
@@ -43,7 +43,7 @@ from lib.usage_readings import (
     CLOCK_SKEW_SECONDS,
     EXTERNAL_DEVICE,
     EXTERNAL_JOB,
-    NOT_TRACKED,
+    RECORDABLE,
     RESET_HORIZON_SECONDS,
     STALE_SECONDS,
     TABLE,
@@ -103,10 +103,10 @@ def parse(
     declared = next((item for item in machines.accounts if item.id == account), None)
     if declared is None:
         raise Refused("the account is not declared in machines.yml")
-    if declared.harness != EXTERNAL_HARNESS and declared.harness not in NOT_TRACKED:
+    if declared.harness != EXTERNAL_HARNESS and declared.harness not in RECORDABLE:
         raise Refused(
             f"account {declared.id} is harness {declared.harness}, whose usage is read automatically;"
-            f" only harness: external or {', '.join(sorted(NOT_TRACKED))} accounts are recorded"
+            f" only harness: external or {', '.join(sorted(RECORDABLE))} accounts are recorded"
         )
     stored_window = WINDOW_NAMES.get(window)
     if stored_window is None:
@@ -211,7 +211,7 @@ def remind(queue: SQLiteJobQueue, config: MachinesConfig, repo: str | None, now:
 
 
 def _newest(connection: sqlite3.Connection, config: MachinesConfig) -> list[Record]:
-    manual = {account.id: account.harness for account in config.accounts if account.harness in NOT_TRACKED}
+    manual = {account.id: account.harness for account in config.accounts if account.harness in RECORDABLE}
     found: dict[str, list[Reading]] = {}
     for row in stored(connection) or []:
         reading = row.reading()
