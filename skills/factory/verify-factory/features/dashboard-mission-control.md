@@ -4,7 +4,7 @@ An operator opens Mission Control on the default seeded lane and checks Floor, I
 
 ## Sub-features
 
-- `mission-control-floor` renders `#fl-line` stage cells and top navigation links on `/floor.html`.
+- `mission-control-floor` renders `#fl-line` stage cells and top navigation links on `/floor.html`, and opens the live session drawer from a running job's `Live` button.
 - `mission-control-inbox` lists waiting items under `Yours` and `The driver's` and displays the selected ticket decision card in `#in-card`.
 - `mission-control-tickets` filters tickets through `#mc-tk-search` and switches between `board` and `table` views.
 - `mission-control-report` loads weekly evals, switches time windows (`week`, `last 4 weeks`, `all time`), and keeps the chosen window in the URL hash.
@@ -22,7 +22,7 @@ Preconditions:
 - `deploy/qa-dashboard-lane.py` is running with the default seed (no `QA_LANE_PACK` set).
 - `Doctor` in `../SKILL.md` passes.
 
-- **Floor screen.** Open `/floor.html`. Wait for `document.readyState === 'complete' && document.getElementById('link-text')?.textContent === 'LIVE'` and `document.fonts.ready`. Confirm `#fl-line` shows `[data-stage="build"]` and `[data-stage="shipped"]`, and the top navigation displays `Floor`, `Inbox`, `Tickets`, `Report`, and `Machine`.
+- **Floor screen.** Open `/floor.html`. Wait for `document.readyState === 'complete' && document.getElementById('link-text')?.textContent === 'LIVE'` and `document.fonts.ready`. Confirm `#fl-line` shows `[data-stage="build"]` and `[data-stage="shipped"]`, and the top navigation displays `Floor`, `Inbox`, `Tickets`, `Report`, and `Machine`. Confirm one `Live` button (`button.tile-live`) whose accessible name starts with `Open the live session of job`. Click it. `#session-drawer` is a visible dialog whose heading starts with `job`. Click `Close` and confirm the drawer is hidden.
 - **Inbox screen.** Click the navigation link `Inbox` (`getByRole('link', { name: /Inbox/ })`). Confirm the `Yours` button (`[data-owner="yours"]`) has `aria-pressed="true"`, displays count `1`, and lists `factory#6` under `Stopped, needs a call`. Click `[data-key="maxharris1/factory#6"]` and confirm `#in-card` (`The decision`) shows `the build never went green`. Click `The driver's` (`[data-owner="driver"]`), then click `Yours` (`[data-owner="yours"]`) to return.
 - **Tickets screen.** Click the navigation link `Tickets` (`getByRole('link', { name: 'Tickets' })`). Fill `factory#4` into `Find any ticket` (`#mc-tk-search`), verify only matching rows remain, then clear `#mc-tk-search`. Click `table` (`[data-tk-view="table"]`) and confirm `#mc-tk-body[data-view="table"]` renders table rows for `factory#4` and `factory#6`. Click `board` (`[data-tk-view="board"]`) to switch back. The view buttons are labeled `board` and `table`.
 - **Report screen.** Click the navigation link `Report` (`getByRole('link', { name: 'Report' })`). Confirm `No weekly report yet.` is absent. Click `last 4 weeks` (`[data-window="four_weeks"]`) and confirm that button has `aria-pressed="true"`, `#mc-rp-week` updates, and the URL hash is `#window=four_weeks`. Reload `/report.html#window=four_weeks` and wait until `[data-window="four_weeks"]` has `aria-pressed="true"` (the server HTML shows `week` until `evals.json` redraws). Save `report-window-four-weeks.png` in the evidence directory on that screen. Click `all time` (`[data-window="all"]`) and confirm `aria-pressed="true"`, `#mc-rp-week` updates, and the URL hash is `#window=all`. Click `week` (`[data-window="week"]`) and confirm `aria-pressed="true"`, `#mc-rp-week` updates, and the URL has no `window` hash.
@@ -46,6 +46,7 @@ Preconditions:
 - `lib/dashboard_evals.py`
 - `lib/dashboard_page.py`
 - `lib/dashboard_pages/floor.py`
+- `lib/dashboard_pages/session_drawer.py`
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_pages/tickets.py`
 - `lib/dashboard_pages/tickets2.py`
@@ -54,6 +55,7 @@ Preconditions:
 - `lib/dashboard_pages/mc_shell.py`
 - `lib/dashboard_pages/shell.py`
 - `lib/dashboard_static/js/floor.js`
+- `lib/dashboard_static/js/session_drawer.js`
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/tickets.js`
 - `lib/dashboard_static/js/tickets2.js`
@@ -62,6 +64,7 @@ Preconditions:
 - `lib/dashboard_static/js/mc_shell.js`
 - `lib/dashboard_static/js/common_tail.js`
 - `lib/dashboard_static/css/floor.css`
+- `lib/dashboard_static/css/session_drawer.css`
 - `lib/dashboard_static/css/inbox.css`
 - `lib/dashboard_static/css/tickets.css`
 - `lib/dashboard_static/css/tickets2.css`
