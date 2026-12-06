@@ -813,15 +813,23 @@ def test_the_qa_lanes_of_every_run_are_read_in_one_query(tmp_path: Path, monkeyp
     assert len(spy.reading("qa_lanes", "scenarios")) == 1
 
 
-def test_a_tickets_qa_reads_runs_without_the_evidence_columns(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "ALTER TABLE qa_runs DROP COLUMN evidence_dir",
+        "ALTER TABLE qa_runs DROP COLUMN bucket_deleted_at",
+        "DROP TABLE qa_lanes",
+    ],
+)
+def test_a_tickets_qa_is_empty_on_an_incomplete_qa_schema(tmp_path: Path, ddl: str) -> None:
     def build(connection) -> None:
-        connection.execute("ALTER TABLE qa_runs DROP COLUMN evidence_dir")
-        connection.execute("ALTER TABLE qa_runs DROP COLUMN bucket_deleted_at")
+        connection.execute(ddl)
         _legacy_run(connection, "e" * 32, "501")
 
     db, log = _qa_db(tmp_path, build)
-    [run] = records(db, log, tmp_path)[QA_TICKET]["qa"]
-    assert (run["evidence"], run["evidence_label"], run["comment"]) == ("none", "no evidence", "77")
+    status, published, _ = publish(db, log, tmp_path / "out")
+    assert _run_ids(status["qa"]["runs"]) == ["e" * 32]
+    assert published["tickets"][QA_TICKET]["qa"] == []
 
 
 def test_a_tickets_qa_never_publishes_a_whole_run_id_or_evidence_path(tmp_path: Path) -> None:

@@ -1675,6 +1675,7 @@ QA_EVIDENCE_LABELS = {"present": None, "none": "no evidence", "pruned": "evidenc
 
 
 QA_RECORD_RUNS = 20
+QA_RECORD_COLUMNS = {"evidence_dir", "bucket_deleted_at"}
 
 
 class QaRuns(NamedTuple):
@@ -1689,6 +1690,8 @@ def _qa_runs(
     heads: dict[tuple[str, str], list[sqlite3.Row]] = {}
     history: dict[tuple[str, str], list[sqlite3.Row]] = {}
     if "qa_runs" in tables:
+        columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qa_runs)")}
+        record_runs = QA_RECORD_RUNS if "qa_lanes" in tables and QA_RECORD_COLUMNS <= columns else 0
         for row in connection.execute(
             f"SELECT q.rowid AS rowid, q.*, {_job_pr(tables)} AS job_pr FROM qa_runs q ORDER BY q.rowid DESC"
         ):
@@ -1700,7 +1703,7 @@ def _qa_runs(
                 continue
             if is_newest:
                 heads.setdefault(key, []).append(row)
-            if len(history.setdefault(key, [])) < QA_RECORD_RUNS:
+            if len(history.setdefault(key, [])) < record_runs:
                 history[key].append(row)
     rows = {row["rowid"]: row for runs in (*heads.values(), *history.values()) for row in runs}
     lanes: dict[str, list[sqlite3.Row]] = {}
