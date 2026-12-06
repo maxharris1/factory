@@ -10,32 +10,70 @@ Of the CLI's or the endpoint's reply only finite numbers are kept, as
 outcome is `{"weekly": None, "why": <word>}`, the word one of WHY. No reply
 text, header or error message is kept.
 
+`run` prints one JSON line and returns 0 on every outcome: an internal
+error, an oversized reply, the deadline, SIGTERM, SIGHUP or SIGINT included.
+The launcher starts it with those three signals blocked: the reader unblocks
+them once its handler is in place, so a signal sent from launch on is held
+until then, not lost. A reader launched with them unblocked has no such cover
+before its first statement runs, and a signal there ends it with the signal's
+default action.
+
 The file is stdlib only and has no repo imports: it runs as
-`python3 -I -S -c <source>`, and `main` prints one JSON line, always, and
-takes its URL from ENDPOINT alone.
+`python3 -I -S -c <source>`, and `main` takes its URL from ENDPOINT alone.
 """
 
-from __future__ import annotations
+if __name__ == "__main__":
+    import _signal
+    import posix
+
+    def _failed_before_run(signum: int, frame: object) -> None:
+        posix.write(1, b'{"weekly": null, "why": "failed"}\n')
+        posix._exit(0)
+
+    for _signum in (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGINT):
+        _signal.signal(_signum, _failed_before_run)
+    _signal.pthread_sigmask(_signal.SIG_UNBLOCK, (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGINT))
 
 import json
 import math
 import os
+import signal
+import socket
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 
 ENDPOINT = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
-TIMEOUT_SECONDS = 10.0
-WHY = ("no login", "refused", "no number", "failed")
+DEADLINE_SECONDS = 20.0
+TIMEOUT_SECONDS = 5.0
+MAX_BYTES = 256 * 1024
+WHY = ("no login", "refused", "timed out", "too much output", "unexpected reply", "no number", "failed")
 TOKEN_KEYS = ("accessToken", "access_token")
+SIGNALS = (signal.SIGALRM, signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+TIMEOUTS = (TimeoutError, socket.timeout)
+
+
+class _Stopped(BaseException):
+    pass
+
+
+def _ignore_signals() -> None:
+    for signum in SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+
+
+def _stop(signum: int, frame: object) -> None:
+    _ignore_signals()
+    raise _Stopped(signum)
 
 
 def _no(why: str) -> dict:
     return {"weekly": None, "why": WHY[WHY.index(why)]}
 
 
-def _finite(value: object, text: bool = False) -> float | None:
+def _finite(value: object, text: bool = False) -> "float | None":
     if isinstance(value, bool) or not isinstance(value, (int, float, str) if text else (int, float)):
         return None
     try:
@@ -45,7 +83,7 @@ def _finite(value: object, text: bool = False) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _weekly(reply: object) -> dict | None:
+def _weekly(reply: object) -> "dict | None":
     if not isinstance(reply, dict):
         return None
     plan = reply.get("planUsage") if isinstance(reply.get("planUsage"), dict) else {}
@@ -64,12 +102,33 @@ def _weekly(reply: object) -> dict | None:
     return weekly
 
 
+def _kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def _cursor_agent(*args: str) -> bytes:
-    return subprocess.run(["cursor-agent", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, timeout=TIMEOUT_SECONDS, check=True).stdout
+    child = subprocess.Popen(["cursor-agent", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    timer = threading.Timer(TIMEOUT_SECONDS, _kill_group, (child.pid,))
+    timer.start()
+    try:
+        out = child.stdout.read(MAX_BYTES + 1)
+        if len(out) <= MAX_BYTES:
+            child.wait()
+    finally:
+        timer.cancel()
+        _kill_group(child.pid)
+        child.wait()
+        child.stdout.close()
+    if len(out) > MAX_BYTES or child.returncode:
+        raise subprocess.SubprocessError
+    return out
 
 
-def _cli() -> dict | None:
+def _cli() -> "dict | None":
     try:
         lines = _cursor_agent("--help").decode(errors="replace").splitlines()
         if not any(line.split()[:1] == ["usage"] for line in lines):
@@ -79,7 +138,7 @@ def _cli() -> dict | None:
         return None
 
 
-def _token() -> str | None:
+def _token() -> "str | None":
     home = os.environ.get("HOME", "")
     folders = [os.path.join(home, ".config", "cursor"), os.path.join(home, ".cursor")]
     if os.environ.get("XDG_CONFIG_HOME"):
@@ -87,8 +146,11 @@ def _token() -> str | None:
     for folder in folders:
         path = os.path.join(folder, "auth.json")
         if os.path.isfile(path):
-            with open(path, encoding="utf-8") as file:
-                auth = json.load(file)
+            with open(path, "rb") as file:
+                data = file.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise ValueError
+            auth = json.loads(data)
             auth = auth if isinstance(auth, dict) else {}
             return next((auth[key] for key in TOKEN_KEYS if isinstance(auth.get(key), str) and auth[key]), None)
     return None
@@ -105,12 +167,20 @@ def _endpoint(token: str, url: str) -> dict:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
-            reply = json.load(response)
+            body = response.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as error:
         error.close()
-        if 300 <= error.code < 400:
-            return _no("refused")
-        return _no("failed")
+        return _no("refused" if 300 <= error.code < 400 else "failed")
+    except TIMEOUTS:
+        return _no("timed out")
+    except urllib.error.URLError as error:
+        return _no("timed out" if isinstance(error.reason, TIMEOUTS) else "failed")
+    if len(body) > MAX_BYTES:
+        return _no("too much output")
+    try:
+        reply = json.loads(body)
+    except (ValueError, RecursionError):
+        return _no("unexpected reply")
     weekly = _weekly(reply)
     return {"weekly": weekly} if weekly else _no("no number")
 
@@ -128,8 +198,17 @@ def read_usage(url: str) -> dict:
 
 def run(url: str) -> int:
     try:
-        outcome = read_usage(url)
-    except Exception:
+        try:
+            for signum in SIGNALS:
+                signal.signal(signum, _stop)
+            signal.setitimer(signal.ITIMER_REAL, DEADLINE_SECONDS)
+            outcome = read_usage(url)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            _ignore_signals()
+    except _Stopped as stopped:
+        outcome = _no("timed out" if stopped.args[0] == signal.SIGALRM else "failed")
+    except BaseException:
         outcome = _no("failed")
     sys.stdout.write(json.dumps(outcome, allow_nan=False) + "\n")
     return 0

@@ -135,11 +135,11 @@ As soon as all scenario verdicts are final, post this checkpoint before formatti
 ````
 mkdir -p /tmp/swarm-42
 printf '%s\n' '{"run_id": "qa-run-7", "lane": 1, "commit": "3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6"}' > /tmp/swarm-42/verdict-1.json
-curl --fail --form-string key=qa/app/qa-run-7/lane-1/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-1.json https://uploads.example.com/factory-qa
+curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-1.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
 ````
 
 ## Result file
-When every scenario is done, write `/tmp/swarm-42/worker-1/result.json` in this shape. Replace each `<...>` with its value. Give a scenario with no failure an empty `findings` list.
+Right after the verdict checkpoint, write `/tmp/swarm-42/worker-1/result.json` in this shape. Replace each `<...>` with its value. Give a scenario with no failure an empty `findings` list. Set `doctor` to the last required health check result, never to a later optional check. Hash each artifact as it was saved when the verdicts became final, and change no artifact afterward.
 
 ````
 {
@@ -233,15 +233,15 @@ When every scenario is done, write `/tmp/swarm-42/worker-1/result.json` in this 
 `status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` otherwise.
 
 ## Hand-over
-Pack the worker folder into one bundle outside it. Post the bundle, then post `result.json`. Each goes through its own signed form. Run these commands in this order:
+Post `result.json` first, as soon as it is written. Then pack the worker folder into one bundle outside it and post the bundle. Each goes through its own signed form. Run this chain as one command. It stops at the first failure, including a post without a 2xx response, and exits non-zero. If it fails, rerun it, and do no optional work until it succeeds:
 
 ````
-tar -czf /tmp/swarm-42/bundle-1.tar.gz -C /tmp/swarm-42/worker-1 .
-curl --fail --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa
-curl --fail --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa
+curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]' &&
+tar -czf /tmp/swarm-42/bundle-1.tar.gz -C /tmp/swarm-42/worker-1 . &&
+curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
 ````
 
-The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`.
+The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`. The lane may do optional work only after both posts succeed, such as a final health check, which never changes the posted result, or removing the scratch folder.
 
 ## What a lane never does
 Never edit, commit or push, in either checkout. Never fix what you find. Report it. Never post an `orch:v1` comment. You may post an ordinary comment on pull request #42 as information for people, with `gh pr comment 42 --body-file <file>` from inside the clone.

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from lib.qa_runners.pool import AccountStateReader
 
 AgentStatus = Literal["running", "ended"]
+ActivityKind = Literal["assistant"]
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,13 @@ class Launched:
 class AgentInfo:
     machine: str
     version: str
+
+
+@dataclass(frozen=True)
+class ActivityEntry:
+    id: str
+    kind: ActivityKind
+    text: str = field(repr=False)
 
 
 class LaunchError(Exception):

@@ -29,6 +29,10 @@ Sources, chosen by Max (PR #234, 2026-11-14):
   `1 - remaining_fraction`, and `reset_time` is kept only within
   RESET_HORIZON_SECONDS of now (the unused third-party pool reports
   `1970-01-01T00:00:00Z`).
+* Cursor: the one line lib/cursor_usage.py prints. `parse_cursor_usage`
+  keeps its weekly `used` and `resetsAt` as `seven_day`, observed now,
+  named `live` when the CLI answered (`via` cli) and `cursor dashboard
+  (unofficial)` when the dashboard endpoint did.
 
 Only the window, the used fraction and the reset time are kept, as numbers.
 A missing or invalid used value stays None, never 0. A source that answers
@@ -98,7 +102,9 @@ SOURCES = {
     "external": "external",
 }
 LIVE = "live"
-SOURCE_NAMES = frozenset({*SOURCES.values(), LIVE})
+CURSOR_UNOFFICIAL = "cursor dashboard (unofficial)"
+CURSOR_VIA = {"cli": LIVE, "unofficial": CURSOR_UNOFFICIAL}
+SOURCE_NAMES = frozenset({*SOURCES.values(), LIVE, CURSOR_UNOFFICIAL})
 # Checked on Cursor CLI 2026.11.22. The factory never reads a credential
 # (docs/ACCOUNTS.md), so no probe reads a harness listed here. Its accounts
 # take manual readings from `orch usage record` (lib/usage_record.py), and
@@ -310,6 +316,12 @@ class Reading:
     observed_at: float
     absent: int = 0
     source_at: float | None = None
+
+
+class CursorReply(NamedTuple):
+    readings: list[Reading]
+    source: str | None
+    why: str | None
 
 
 def missing(window: str, observed_at: float, absent: int = 0, source_at: float | None = None) -> Reading:
@@ -612,6 +624,38 @@ def parse_agy_usage(payload: object, now: float) -> list[Reading]:
         used = None if remaining is None else round(1.0 - remaining, 6)
         readings[window] = Reading(window, used, resets_at, now, 0, now)
     return [readings.get(window) or missing(window, now, 0, now) for window in WINDOWS]
+
+
+def parse_cursor_usage(stdout: bytes, now: float) -> CursorReply:
+    """lib/cursor_usage.py's last line as one `seven_day` reading and its
+    source name, or no reading and why: a WHY word, `no number` or
+    `unexpected reply`. No other reply text is kept."""
+    from lib import cursor_usage
+
+    lines = [line for line in stdout[:MAX_REPLY_BYTES].splitlines() if line.strip()]
+    try:
+        reply = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        reply = None
+    if not isinstance(reply, dict):
+        return CursorReply([], None, "unexpected reply")
+    weekly, via = reply.get("weekly"), reply.get("via")
+    if reply.keys() == {"weekly", "why"} and weekly is None:
+        why = reply["why"]
+        return CursorReply([], None, why if isinstance(why, str) and why in cursor_usage.WHY else "no number")
+    if (
+        reply.keys() != {"weekly", "via"}
+        or not isinstance(via, str)
+        or via not in CURSOR_VIA
+        or not isinstance(weekly, dict)
+        or not weekly.keys() <= {"used", "resetsAt"}
+    ):
+        return CursorReply([], None, "unexpected reply")
+    used, resets = used_fraction(weekly.get("used")), _number(weekly.get("resetsAt"))
+    resets_at = reset_time(int(resets), now) if resets is not None else None
+    if used is None or resets_at is None:
+        return CursorReply([], None, "no number")
+    return CursorReply([Reading("seven_day", used, resets_at, now, 0, now)], CURSOR_VIA[via], None)
 
 
 def _agy_reply(payload: object) -> object:

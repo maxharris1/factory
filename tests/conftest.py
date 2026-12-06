@@ -69,6 +69,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if item.path.name in FAST_TEST_FILES:
             item.add_marker(pytest.mark.fast)
+        if any(
+            "chrome" in str(m.kwargs.get("reason", "")).lower()
+            for m in item.iter_markers("skipif")
+        ):
+            item.add_marker(pytest.mark.browser)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -117,6 +122,21 @@ def _homed(home: Path) -> list[int]:
             if needle in environ.split(b"\0"):
                 found.append(int(entry.name))
     return found
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _shared_chrome(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory):
+    """Reuse one headless Chrome process per worker when browser tests are selected."""
+    if not any(item.get_closest_marker("browser") is not None for item in request.session.items):
+        yield
+        return
+    from tests import test_dashboard_system
+
+    if test_dashboard_system.CHROME is None:
+        yield
+        return
+    with test_dashboard_system.shared_chrome_host(tmp_path_factory.mktemp("shared-chrome")):
+        yield
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -253,16 +273,26 @@ def _restore_signals():
 
 
 @pytest.fixture(autouse=True)
-def _fake_gh_store(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+def _a_fake_gh_dir(tmp_path_factory: pytest.TempPathFactory):
+    """Per-test directory for `_fake_gh_store`, torn down after `monkeypatch`
+    undoes any test patches to `os`/`shutil` (same `_a_` ordering rule as
+    `_a_ssh_control_dir`)."""
+    directory = tmp_path_factory.mktemp("fake-gh")
+    yield directory
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _fake_gh_store(_a_fake_gh_dir: Path, monkeypatch: pytest.MonkeyPatch):
     """Each test's fake gh answers from its own store, empty until a test
     serves a comment (tests/handoff_store.py); a fake harness posts one with
     $FAKE_POST_HANDOFF."""
-    store = tmp_path_factory.mktemp("fake-gh") / "fake-gh.json"
+    store = _a_fake_gh_dir / "fake-gh.json"
     store.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("FAKE_GH_STORE", str(store))
     monkeypatch.setenv("FAKE_POST_HANDOFF", str(Path(__file__).with_name("post_handoff.py")))
     monkeypatch.setenv("FAKE_GH_HANDOFFS", str(Path(__file__).with_name("fake_gh.py")))
-    yield store
+    return store
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -298,8 +328,11 @@ def _0_reap_spawned_groups(request: pytest.FixtureRequest):
     the leak check runs after the loops are reaped."""
     from tests import child_reaper
 
+    start_spawns = child_reaper.spawn_count() if child_reaper.tracking_spawns() else None
     root = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
     yield
+    if start_spawns is not None and child_reaper.spawn_count() == start_spawns:
+        return
     procs.reap({request.node.stash.get(child_reaper._tag, "")}, root)
 
 
@@ -316,17 +349,65 @@ def _sweep_spawned_groups(tmp_path_factory: pytest.TempPathFactory):
         )
 
 
+def _shared_chrome_pids() -> set[int]:
+    mod = sys.modules.get("tests.test_dashboard_system")
+    if mod is None:
+        return set()
+    host_pid = mod.shared_chrome_pid()
+    if host_pid is None:
+        return set()
+    from tests import child_reaper
+
+    table = child_reaper._table()
+    return (
+        {host_pid}
+        | child_reaper.descendants(host_pid, table)
+        | {pid for pid, (_, pgid) in table.items() if pgid == host_pid}
+    )
+
+
+_test_failed = pytest.StashKey[bool]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    report = yield
+    if report.failed:
+        item.stash[_test_failed] = True
+    return report
+
+
+@pytest.fixture(autouse=True)
+def _00_cleanup_tmp_path(request: pytest.FixtureRequest):
+    """Remove passing tests' `tmp_path` after `_0_no_leaked_processes` and
+    `monkeypatch` finish tearing down, so full-suite single-VM runs stay well
+    within `/dev/shm` quota while background helpers (e.g. `orch-keeper`) still
+    see `tmp_path` during the leak-check grace window."""
+    tmp_dir = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
+    yield
+    if tmp_dir is not None and not request.node.stash.get(_test_failed, False):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
 def _0_no_leaked_processes(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory):
     """#358. pytest orders a module's autouse fixtures by name, so `_0_` is set
     up first and torn down last, after the test's own cleanup."""
     from tests import child_reaper
 
-    before = set(child_reaper._table())
-    yield
+    if child_reaper.tracking_spawns():
+        handle = child_reaper.begin_scope()
+        yield
+        snap = child_reaper.end_scope(handle)
+        if snap is None:
+            return
+        before = set(snap)
+    else:
+        before = set(child_reaper._table())
+        yield
     root = tmp_path_factory.getbasetemp()
     tag = request.node.stash.get(child_reaper._tag, "")
-    _fail_on_survivors("test", before, lambda: child_reaper.leaked(before, tag, root))
+    _fail_on_survivors("test", before, lambda: child_reaper.leaked(before, tag, root) - _shared_chrome_pids())
 
 
 def _fail_on_survivors(owner: str, before: set[int], survivors) -> None:
@@ -367,19 +448,23 @@ def _collection_leak(config: pytest.Config, before: set[int], owner: str) -> str
 def pytest_make_collect_report(collector: pytest.Collector):
     from tests import child_reaper
 
-    before = set(child_reaper._table())
+    lazy = child_reaper.tracking_spawns()
+    handle = child_reaper.begin_scope() if lazy else None
+    before = None if lazy else set(child_reaper._table())
     plugins = set(collector.config.pluginmanager.get_plugins())
     try:
         report = yield
     except BaseException as interrupted:
-        if leak := _collection_leak(collector.config, before, collector.nodeid):
+        snap = child_reaper.end_scope(handle) if handle is not None else before
+        if snap is not None and (leak := _collection_leak(collector.config, set(snap), collector.nodeid)):
             interrupted.add_note(leak)
         raise
     finally:
         if module := collector.getparent(pytest.Module):
             registered = collector.config.stash.setdefault(_registered_by, {})
             registered.update(dict.fromkeys(collector.config.pluginmanager.get_plugins() - plugins, module.path))
-    if leak := _collection_leak(collector.config, before, collector.nodeid):
+    snap = child_reaper.end_scope(handle) if handle is not None else before
+    if snap is not None and (leak := _collection_leak(collector.config, set(snap), collector.nodeid)):
         report.longrepr = f"{report.longrepr}\n\n{leak}" if report.failed else leak
         report.outcome = "failed"
     return report
@@ -467,6 +552,9 @@ def pytest_fixture_post_finalizer(fixturedef: pytest.FixtureDef, request: pytest
                        lambda: _started_since(before, request))
 
 
+_SSH_CONTROL_ROOT = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK) else "/tmp"
+
+
 @pytest.fixture(autouse=True)
 def _a_ssh_control_dir():
     """#222: each test gets its own short ControlMaster socket directory, so
@@ -476,7 +564,7 @@ def _a_ssh_control_dir():
     `_a_` prefix keeps this one ahead of any autouse fixture that requests
     monkeypatch (such as `_skill_preflight`), so monkeypatch is always set up
     after it and undone before its teardown."""
-    directory = tempfile.mkdtemp(prefix="orch-ssh-", dir="/tmp")
+    directory = tempfile.mkdtemp(prefix="orch-ssh-", dir=_SSH_CONTROL_ROOT)
     previous = os.environ.get("ORCH_SSH_CONTROL_DIR")
     os.environ["ORCH_SSH_CONTROL_DIR"] = directory
     yield directory

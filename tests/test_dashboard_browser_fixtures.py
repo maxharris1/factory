@@ -47,28 +47,44 @@ def _served_by(start) -> dict[str, int]:
     return {url: _status(handler, url) for url in sorted(urls)}
 
 
-def _system(tmp_path: Path) -> None:
-    with system._browse(tmp_path, snapshot_for(tmp_path)):
-        pass
+def _system(tmp_path: Path):
+    snap = snapshot_for(tmp_path)
+
+    def start() -> None:
+        with system._browse(tmp_path, snap):
+            pass
+
+    return start
 
 
-def _attention(tmp_path: Path) -> None:
-    with attention._browse(tmp_path, snapshot_for(tmp_path), None):
-        pass
+def _attention(tmp_path: Path):
+    snap = snapshot_for(tmp_path)
+
+    def start() -> None:
+        with attention._browse(tmp_path, snap, None):
+            pass
+
+    return start
 
 
-def _ticket_detail(tmp_path: Path) -> None:
-    ticket_detail._serve(tmp_path, {"first": snapshot_for(tmp_path / "a"), "second": snapshot_for(tmp_path / "b")})
+def _ticket_detail(tmp_path: Path):
+    snaps = {"first": snapshot_for(tmp_path / "a"), "second": snapshot_for(tmp_path / "b")}
+    return lambda: ticket_detail._serve(tmp_path, snaps)
 
 
-def _board(tmp_path: Path) -> None:
-    with patch("tests.test_dashboard_system.CHROME", "chrome"):
-        board.test_the_first_render_keeps_a_keyboard_selection_in_the_find_box(tmp_path, snapshot_for(tmp_path))
+def _board(tmp_path: Path):
+    snap = snapshot_for(tmp_path)
+
+    def start() -> None:
+        with patch("tests.test_dashboard_system.CHROME", "chrome"):
+            board.test_the_first_render_keeps_a_keyboard_selection_in_the_find_box(tmp_path, snap)
+
+    return start
 
 
 @pytest.mark.parametrize("start", [_system, _attention, _ticket_detail, _board])
 def test_every_asset_a_served_page_loads_is_served(tmp_path: Path, start) -> None:
-    served = _served_by(lambda: start(tmp_path))
+    served = _served_by(start(tmp_path))
     assert all(code == 200 for code in served.values()), served
 
 

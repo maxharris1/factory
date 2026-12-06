@@ -114,6 +114,7 @@ class ShipPort(Protocol):
         *,
         merged_head: str | None = None,
         changed_lines: int | None = None,
+        ticket: TrackedTicket | None = None,
     ) -> bool: ...
 
     def _log_plan_calibration(
@@ -646,7 +647,7 @@ class ShipCoordinator:
         if state == "merged":
             return self.port._enter_merged(
                 connection, ticket.repo, ticket.ticket_id, "shipped",
-                merged_head=shipped_head, changed_lines=changed_lines,
+                merged_head=shipped_head, changed_lines=changed_lines, ticket=ticket,
             )
         first_handoff = (
             state == "handed-off"
@@ -1003,6 +1004,7 @@ class ShipCoordinator:
                 connection, ticket.repo, ticket.ticket_id, "shipped",
                 merged_head=merged_head,
                 changed_lines=ticket.changed_lines if ticket.current_head == merged_head else None,
+                ticket=ticket,
             )
             connection.commit()
         self.port._write_state_label(ticket, "merged")

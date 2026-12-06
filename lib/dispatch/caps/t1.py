@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from lib.dispatch.constants import TERMINAL_STATES, WATCHED_STATES
-from lib.dispatch.helpers import _route_go, _scope
+from lib.dispatch.helpers import _planner_harness, _route_go, _scope
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.queue import JobRequest
@@ -111,7 +111,7 @@ class T1Mixin:
                 repo=ticket.repo,
                 ticket_id=ticket.ticket_id,
                 action=action,
-                recipient=ticket.factory.builder_harness,
+                recipient=_planner_harness(ticket) if action == "plan" else ticket.factory.builder_harness,
                 source_comment_id=comment.id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
                 generation=generation,

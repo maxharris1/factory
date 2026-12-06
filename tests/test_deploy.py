@@ -709,32 +709,33 @@ def test_run_poller_is_the_only_deploy_file_that_runs_orch_poll() -> None:
 
 
 def test_ci_runs_once_per_push() -> None:
-    """#107 j: push on main only, plus pull_request."""
+    """#107 j: push on main only (main.yml), plus pull_request (ci.yml)."""
     import yaml
 
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    triggers = workflow[True]
-    assert triggers["push"] == {"branches": ["main"]}
-    assert "pull_request" in triggers
+    pr_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    assert "pull_request" in pr_wf[True]
+    assert main_wf[True]["push"] == {"branches": ["main"]}
 
 
 def test_ci_cancels_superseded_pr_runs_and_runs_every_shard_and_serial_test() -> None:
     import yaml
 
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    concurrency = workflow["concurrency"]
-    assert concurrency["cancel-in-progress"] is True
-    assert "github.event.pull_request.number || github.ref" in concurrency["group"]
+    pr_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    assert pr_wf["concurrency"]["cancel-in-progress"] is True
+    assert main_wf["concurrency"]["cancel-in-progress"] is True
+    assert "github.ref" in main_wf["concurrency"]["group"]
 
-    test = workflow["jobs"]["test"]
+    test = main_wf["jobs"]["test"]
     shards = test["strategy"]["matrix"]["shard"]
     assert shards == list(range(1, len(shards) + 1))
     pytest_runs = [step["run"] for step in test["steps"] if "pytest" in step.get("run", "")]
     assert len(pytest_runs) == 1
-    assert '-m "not serial"' in pytest_runs[0]
-    assert "--shard ${{ matrix.shard }}/${{ strategy.job-total }}" in pytest_runs[0]
+    assert '-m "not serial and not browser"' in pytest_runs[0]
+    assert "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in pytest_runs[0]
 
-    runs = [step.get("run", "") for job in workflow["jobs"].values() for step in job["steps"]]
+    runs = [step.get("run", "") for job in main_wf["jobs"].values() for step in job["steps"]]
     assert any(run.startswith("pytest -m serial -p no:xdist") for run in runs)
 
 
@@ -747,7 +748,7 @@ def _ci_jobs() -> dict:
 def _py311_compile_step() -> str:
     steps = [
         step["run"]
-        for step in _ci_jobs()["checks"]["steps"]
+        for step in _ci_jobs()["ci"]["steps"]
         if step.get("name") == "Byte-compile on Python 3.11"
     ]
     assert len(steps) == 1
@@ -760,7 +761,7 @@ def test_ci_byte_compiles_lib_and_bin_on_python_311() -> None:
     assert "python3.11 -m py_compile bin/orch bin/skill-probe" in script
     assert "sys.version_info[:2] == (3, 11)" in script
 
-    steps = _ci_jobs()["test"]["steps"]
+    steps = _ci_jobs()["ci"]["steps"]
     setup_uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
     assert setup_uv["with"]["python-version"] == "3.12"
     assert any("uv python install 3.11" in step.get("run", "") for step in steps)
