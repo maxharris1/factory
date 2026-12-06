@@ -453,13 +453,18 @@ class GitHubIntakeClient(GitHubReviewActions):
         tree_ish = f"{sha}:{quote(path)}" if path else sha
         tree = self._json(f"{_repo_path(repo)}/git/trees/{tree_ish}?recursive=1")
         entries = tree.get("tree") if isinstance(tree, dict) else None
-        if not isinstance(entries, list):
-            raise GitHubAdapterError(f"tree {sha} has no entries")
-        paths = tuple(
-            entry["path"] for entry in entries
-            if isinstance(entry, dict) and entry.get("type") == "blob" and isinstance(entry.get("path"), str)
-        )
-        return paths, tree.get("truncated") is True
+        if not isinstance(entries, list) or not isinstance(tree.get("truncated"), bool):
+            raise GitHubAdapterError(f"tree {sha} has no entries or truncation flag")
+        paths = []
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") not in ("blob", "tree", "commit"):
+                raise GitHubAdapterError(f"tree {sha} has an invalid entry")
+            name = entry.get("path")
+            if not isinstance(name, str) or not name:
+                raise GitHubAdapterError(f"tree {sha} has an entry without a path")
+            if entry["type"] == "blob":
+                paths.append(name)
+        return tuple(paths), tree["truncated"]
 
     def dir_names(self, repo: str, path: str, sha: str) -> tuple[str, ...]:
         if not _SHA.fullmatch(sha):
@@ -472,10 +477,18 @@ class GitHubIntakeClient(GitHubReviewActions):
             raise
         if not isinstance(entries, list):
             raise GitHubAdapterError(f"{path} is not a folder")
-        return tuple(
-            entry["name"] + ("/" if entry.get("type") == "dir" else "") for entry in entries
-            if isinstance(entry, dict) and entry.get("type") in ("file", "dir") and isinstance(entry.get("name"), str)
-        )
+        if len(entries) >= 1000:
+            raise GitHubAdapterError(f"{path} reaches the GitHub contents directory limit")
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") not in ("file", "dir", "symlink", "submodule"):
+                raise GitHubAdapterError(f"{path} has an invalid directory entry")
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                raise GitHubAdapterError(f"{path} has an entry without a name")
+            if entry["type"] in ("file", "dir"):
+                names.append(name + ("/" if entry["type"] == "dir" else ""))
+        return tuple(names)
 
     def create_start_commit(self, repo: str, base_sha: str, message: str) -> str:
         if not _SHA.fullmatch(base_sha):

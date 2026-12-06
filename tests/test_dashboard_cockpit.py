@@ -320,6 +320,9 @@ def test_dispatcher_request_changes_and_rerun_qa_end_to_end(tmp_path: Path) -> N
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     qa_rows = run.rows("SELECT state, reason, attempt FROM qa_runs WHERE head = ? ORDER BY rowid", HEAD_A)
     assert qa_rows == [("cancelled", "rerun-qa", 1), ("queued", None, 2)]
+    snap = collect_snapshot(run.queue.path, tmp_path / "poller.log", now=run.now[0])
+    [held] = snap["inbox"].values()
+    assert held["substance"]["qa"]["result"] is None
 
     # Duplicate active re-run QA while one is already queued is cleanly refused
     run.post("rr-2", _body("rerun-qa", "Again.", head=HEAD_A))

@@ -5,7 +5,11 @@ import os
 import re
 import shlex
 import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -20,6 +24,7 @@ from tests.regenerate_brief_snapshots import (
     QA_CASES,
     QA_FACTS,
     QA_SNAPSHOTS,
+    UPLOADS,
     download_link,
     render_qa_snapshot,
 )
@@ -37,6 +42,7 @@ HEADINGS = [
     "What cannot be driven",
     "Evidence",
     "Caches and scratch",
+    "Verdict checkpoint",
     "Result file",
     "Hand-over",
     "What a lane never does",
@@ -63,7 +69,7 @@ def test_one_qa_snapshot_per_case_and_no_strays() -> None:
     assert {path.stem for path in QA_SNAPSHOTS.glob("*.txt")} == set(QA_CASES)
 
 
-def test_brief_has_the_fifteen_sections_in_order() -> None:
+def test_brief_has_the_sections_in_order() -> None:
     assert list(sections(render_qa_brief(QA_FACTS, "claude-cloud"))) == HEADINGS
 
 
@@ -132,13 +138,14 @@ def _git(*args: object, cwd: Path) -> str:
 
 
 def run_brief_block(
-    brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20
+    brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
+    errexit: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     block = re.search(r"\n(`{4,})\n(.*?)\n\1", sections(brief)[section], re.S).group(2)
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
-        ["bash", "-e", "-c", block],
+        ["bash", *(["-e"] if errexit else []), "-c", block],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
 
@@ -261,7 +268,7 @@ def test_brief_carries_every_point() -> None:
         and set(result["scenarios"][0]["artifacts"][0]) == {"path", "sha256", "size"}
         and set(result["scenarios"][0]["findings"][0]) >= {"steps", "expected", "observed"}
     )
-    assert "then post `result.json`" in handover and "did not finish" in handover
+    assert "Post `result.json` first" in handover and "did not finish" not in handover
     assert all(phrase in brief["What a lane never does"] for phrase in (
         "Never edit, commit or push", "Never fix what you find", "Never post an `orch:v1` comment",
         "ordinary comment on pull request #42", "gh pr comment 42",
@@ -270,21 +277,223 @@ def test_brief_carries_every_point() -> None:
 
 def _commands(section: str) -> list[list[str]]:
     block = re.search(r"\n(`{4,})\n(.*?)\n\1", section, re.S).group(2)
-    return [shlex.split(line) for line in block.splitlines()]
+    return [_command(line) for line in block.splitlines()]
+
+
+def _command(line: str) -> list[str]:
+    words = shlex.split(line)
+    return words[:-1] if words[-1:] == ["&&"] else words
 
 
 def _form_post(link: object, path: str) -> list[str]:
     fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
-    return ["curl", "--fail", *fields, "-F", f"file=@{path}", link.url]
+    return [
+        "curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "--write-out", "%{http_code}",
+        *fields, "-F", f"file=@{path}", link.url, "|", "grep", "-qx", "2[0-9][0-9]",
+    ]
 
 
-def test_hand_over_packs_the_bundle_then_posts_it_then_the_result() -> None:
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    brief = render_qa_brief(facts, "claude-cloud")
+    section = sections(brief)["Verdict checkpoint"]
+    assert "as soon as" in section.lower()
+    assert "before" in section.lower() and "result" in section.lower()
+    assert "BLOCKED" in section and "skip" in section.lower()
+    path = f"/tmp/swarm-{facts.pr}/verdict-{facts.lane}.json"
+    assert _commands(section)[-1] == _form_post(facts.links.verdict, path)
+
+    uploaded = tmp_path / "posted.json"
+    curl = tmp_path / "curl"
+    curl.write_text(
+        '#!/bin/bash\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == file=@* ]]; then cp "${arg#file=@}" "$POSTED"; printf 204; exit; fi\n'
+        'done\n'
+        'exit 1\n'
+    )
+    curl.chmod(0o755)
+    swarm = tmp_path / "swarm"
+    proc = run_brief_block(brief, "Verdict checkpoint", tmp_path, {f"/tmp/swarm-{facts.pr}": swarm},
+                           env={**GIT_ENV, "PATH": f"{tmp_path}:{os.environ['PATH']}", "POSTED": str(uploaded)})
+    assert proc.returncode == 0, proc.stderr
+    tested = facts.commit if facts.kind == "head" else facts.base_commit
+    assert json.loads(uploaded.read_bytes()) == {"run_id": facts.run_id, "lane": facts.lane, "commit": tested}
+    assert (swarm / f"verdict-{facts.lane}.json").read_bytes() == uploaded.read_bytes()
+    assert not (swarm / f"worker-{facts.lane}").exists()
+
+
+def test_hand_over_posts_the_result_then_packs_and_posts_the_bundle() -> None:
     handover = sections(render_qa_brief(QA_FACTS, "claude-cloud"))["Hand-over"]
     assert _commands(handover) == [
+        _form_post(QA_FACTS.links.result, "/tmp/swarm-42/worker-1/result.json"),
         ["tar", "-czf", "/tmp/swarm-42/bundle-1.tar.gz", "-C", "/tmp/swarm-42/worker-1", "."],
         _form_post(QA_FACTS.links.bundle, "/tmp/swarm-42/bundle-1.tar.gz"),
-        _form_post(QA_FACTS.links.result, "/tmp/swarm-42/worker-1/result.json"),
     ]
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_brief_posts_the_result_right_after_the_verdict_and_before_the_bundle(case: str) -> None:
+    facts = QA_CASES[case]
+    brief = render_qa_brief(facts, "claude-cloud")
+    lines = [
+        _command(line)
+        for match in re.finditer(r"\n(`{4,})\n(.*?)\n\1", brief, re.S)
+        for line in match.group(2).splitlines()
+    ]
+    uploads = [line for line in lines if line[:1] == ["curl"] and any(arg.startswith("file=@") for arg in line)]
+    swarm = f"/tmp/swarm-{facts.pr}"
+    result_post = _form_post(facts.links.result, f"{swarm}/worker-{facts.lane}/result.json")
+    assert uploads == [
+        _form_post(facts.links.verdict, f"{swarm}/verdict-{facts.lane}.json"),
+        result_post,
+        _form_post(facts.links.bundle, f"{swarm}/bundle-{facts.lane}.tar.gz"),
+    ]
+    tar = next(index for index, line in enumerate(lines) if line[:1] == ["tar"])
+    assert lines.index(result_post) < tar
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_hand_over_runs_the_result_post_before_the_bundle(case: str, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "log"
+    (bin_dir / "curl").write_text(
+        '#!/bin/bash\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == file=@* ]]; then echo "curl ${arg#file=@}" >> "$LOG"; printf 204; exit; fi\n'
+        'done\n'
+        'exit 1\n'
+    )
+    (bin_dir / "tar").write_text('#!/bin/bash\necho tar >> "$LOG"\n')
+    for shim in bin_dir.iterdir():
+        shim.chmod(0o755)
+    swarm = tmp_path / "swarm"
+    proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
+                           {f"/tmp/swarm-{facts.pr}": swarm},
+                           env={**GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(log)})
+    assert proc.returncode == 0, proc.stderr
+    assert log.read_text().splitlines() == [
+        f"curl {swarm}/worker-{facts.lane}/result.json",
+        "tar",
+        f"curl {swarm}/bundle-{facts.lane}.tar.gz",
+    ]
+
+
+@pytest.mark.parametrize("failing", ["result.json", "tar", "bundle-"])
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_hand_over_stops_and_fails_at_the_first_failed_step(case: str, failing: str, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "log"
+    (bin_dir / "curl").write_text(
+        '#!/bin/bash\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == file=@* ]]; then\n'
+        '    echo "curl ${arg#file=@}" >> "$LOG"\n'
+        '    [[ "$arg" == *"$FAILING"* ]] && exit 22\n'
+        '    printf 204; exit 0\n'
+        '  fi\n'
+        'done\n'
+        'exit 1\n'
+    )
+    (bin_dir / "tar").write_text('#!/bin/bash\necho tar >> "$LOG"\n[[ "$FAILING" == tar ]] && exit 2\nexit 0\n')
+    for shim in bin_dir.iterdir():
+        shim.chmod(0o755)
+    swarm = tmp_path / "swarm"
+    proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
+                           {f"/tmp/swarm-{facts.pr}": swarm}, errexit=False,
+                           env={**GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(log),
+                                "FAILING": failing})
+    steps = [
+        f"curl {swarm}/worker-{facts.lane}/result.json",
+        "tar",
+        f"curl {swarm}/bundle-{facts.lane}.tar.gz",
+    ]
+    stop = next(index for index, step in enumerate(steps) if failing in step)
+    assert proc.returncode != 0
+    assert log.read_text().splitlines() == steps[:stop + 1]
+
+
+@contextmanager
+def _storage(statuses: dict[str, int]) -> Iterator[tuple[str, list[tuple[str, int]]]]:
+    posts: list[tuple[str, int]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            name = re.search(rb'filename="([^"]+)"', body).group(1).decode()
+            status = next((code for prefix, code in statuses.items() if name.startswith(prefix)), 204)
+            posts.append((name, status))
+            self.send_response(status)
+            if 300 <= status < 400:
+                self.send_header("Location", "/correct-bucket")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/factory-qa", posts
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("status", [204, 301, 307, 403])
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_hand_over_bundles_only_after_a_2xx_result_post(case: str, status: int, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    swarm = tmp_path / "swarm"
+    worker = swarm / f"worker-{facts.lane}"
+    worker.mkdir(parents=True)
+    (worker / "result.json").write_text("{}")
+    bundle = swarm / f"bundle-{facts.lane}.tar.gz"
+    with _storage({"result.json": status}) as (url, posts):
+        proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
+                               {f"/tmp/swarm-{facts.pr}": swarm, UPLOADS: url}, errexit=False)
+    if status == 204:
+        assert proc.returncode == 0, proc.stderr
+        assert posts == [("result.json", 204), (bundle.name, 204)]
+        assert bundle.exists()
+    else:
+        assert proc.returncode != 0
+        assert posts == [("result.json", status)]
+        assert not bundle.exists()
+
+
+@pytest.mark.parametrize("upload", ["verdict-", "bundle-"])
+@pytest.mark.parametrize("status", [301, 307, 403])
+def test_every_upload_fails_without_a_2xx_response(upload: str, status: int, tmp_path: Path) -> None:
+    swarm = tmp_path / "swarm"
+    (swarm / "worker-1").mkdir(parents=True)
+    (swarm / "worker-1" / "result.json").write_text("{}")
+    section = "Verdict checkpoint" if upload == "verdict-" else "Hand-over"
+    with _storage({upload: status}) as (url, posts):
+        proc = run_brief_block(render_qa_brief(QA_FACTS, "claude-cloud"), section, tmp_path,
+                               {"/tmp/swarm-42": swarm, UPLOADS: url}, errexit=False)
+    assert proc.returncode != 0
+    assert posts[-1] == (f"{upload}1.{'json' if upload == 'verdict-' else 'tar.gz'}", status)
+
+
+def test_optional_work_waits_until_the_result_is_posted() -> None:
+    brief = sections(render_qa_brief(QA_FACTS, "claude-cloud"))
+    handover = brief["Hand-over"]
+    block_end = handover.rindex("````")
+    assert all(handover.find(phrase) > block_end for phrase in ("only after both posts", "final health check",
+                                                                 "scratch folder"))
+    result = brief["Result file"]
+    assert all(phrase in result for phrase in (
+        "Right after the verdict checkpoint", "last required health check", "never to a later optional check",
+        "change no artifact afterward",
+    ))
 
 
 def test_fixture_packs_downloads_each_named_pack_once() -> None:
@@ -352,6 +561,9 @@ BAD_FACTS = {
     "uppercase base commit": facts_with_fitted_links(base_commit=BASE_COMMIT.upper()),
     "http result link": replace(QA_FACTS, links=replace(
         QA_FACTS.links, result=replace(QA_FACTS.links.result, url="http://uploads.example.com/a")
+    )),
+    "http verdict link": replace(QA_FACTS, links=replace(
+        QA_FACTS.links, verdict=replace(QA_FACTS.links.verdict, url="http://uploads.example.com/a")
     )),
     "missing pack link": _with_packs(download_link("pricing-visitor")),
     "extra pack link": _with_packs(*QA_FACTS.links.packs, download_link("other")),

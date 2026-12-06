@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS {ACCOUNT_EVIDENCE_TABLE} (
 )
 """
 
-_PHRASE = re.compile(r"usage limit|limit reached|hit your limit", re.IGNORECASE)
+_PHRASE = re.compile(r"usage limit|limit reached|hit your limit|resource_exhausted", re.IGNORECASE)
+_CURSOR_RESOURCE_EXHAUSTED = re.compile(r"^RetriableError:\s*\[resource_exhausted\]", re.IGNORECASE)
 _EPOCH = re.compile(r"\|(\d{10})\b")
 _MONTHS = {
     name: number
@@ -137,6 +138,16 @@ def detect(harness: str, event: dict, now: float) -> UsageLimit | None:
     if text is None or not _PHRASE.search(text):
         return None
     return UsageLimit(_parse_reset(text, now))
+
+
+def detect_line(harness: str, line: str, now: float) -> UsageLimit | None:
+    """The usage limit one plain-text (non-JSON) CLI line reports, or None."""
+    if harness != "cursor":
+        return None
+    stripped = line.strip()
+    if not _CURSOR_RESOURCE_EXHAUSTED.match(stripped):
+        return None
+    return UsageLimit(_parse_reset(stripped, now))
 
 
 def error_text(harness: str, event: dict) -> str | None:

@@ -318,7 +318,6 @@ def _phrase_pattern(phrase: str) -> re.Pattern[str]:
     return re.compile(r"\s*".join(re.escape(word) for word in phrase.split()), re.IGNORECASE)
 
 
-# Claude Code's PTY renderer can drop the spaces between words, never the letters inside one.
 _TRUST_PROMPT_MARKERS = (
     (_phrase_pattern("quick safety check"), _phrase_pattern("trust this folder")),
     (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),

@@ -300,6 +300,7 @@ SPLIT_CURSOR_TABLE = "feeder_split_cursor"
 SPLIT_UNSETTLED_TABLE = "feeder_split_unsettled"
 SPLIT_CURSOR_OVERLAP_SECONDS = 120  # clock skew between orch and GitHub
 SPLIT_RECHECK_SECONDS = 120  # GitHub search allows 30 reads a minute
+SPLIT_RECHECK_MAX_PER_CYCLE = 5  # cap due rechecks per repo per poll to stay well under 30 req/min
 # eligible: seen this poll, not fed yet; waiting-capacity: no room for its
 # harness this poll; feeding: some steps done; error: a step failed (retried
 # next poll); fed: brief and go posted; done: fed and its job is queued;
@@ -1560,6 +1561,8 @@ class Feeder:
         return errors
 
     def _close_repo_split_parents(self, repo: str, label: str, now: float) -> int:
+        from lib.poll_source import QuotaDeferred
+
         key = repo.lower()
         with self.queue.connect() as connection:
             row = connection.execute(
@@ -1604,20 +1607,34 @@ class Feeder:
             parent = split_parent(record.body)
             if parent is not None:
                 merged_parents.add(parent)
-        due = {parent for parent, at in pending.items() if now - at >= SPLIT_RECHECK_SECONDS}
+        due_all = sorted((at, parent) for parent, at in pending.items() if now - at >= SPLIT_RECHECK_SECONDS)
+        due = {parent for _, parent in due_all[:SPLIT_RECHECK_MAX_PER_CYCLE]}
         check = merged_parents | due | fresh | (triggers.keys() - pending.keys())
         merged = self._merged_issues(repo) if check else frozenset()
         unsettled = {parent: at for parent, at in pending.items() if parent not in check}
-        for parent in sorted(check):
+        ordered_check = sorted(check)
+        checked_fresh: set[int] = set()
+        for idx, parent in enumerate(ordered_check):
             try:
                 outcome = close_split_parent(
                     self.github, repo, parent, triggers.get(parent, ()), merged, label
                 )
+            except QuotaDeferred as exc:
+                errors += 1
+                self.log(f"feeder: deferring split-parent checks for {repo} at #{parent}: {safe_ship_error(exc)}")
+                for rem in ordered_check[idx:]:
+                    if rem in pending:
+                        unsettled[rem] = pending[rem]
+                    elif rem not in fresh:
+                        unsettled[rem] = 0.0
+                break
             except Exception as exc:
                 errors += 1
                 unsettled[parent] = now
                 self.log(f"feeder: cannot close split parent {repo}#{parent}: {safe_ship_error(exc)}")
                 continue
+            if parent in fresh:
+                checked_fresh.add(parent)
             if outcome == "parts-open":
                 unsettled[parent] = now
             elif outcome == "closed":
@@ -1638,7 +1655,7 @@ class Feeder:
             )
             connection.executemany(
                 f"UPDATE {FEEDER_TABLE} SET split_noted = 1 WHERE repo = ? AND issue = ?",
-                [(key, str(issue)) for issue in sorted({*noted, *fresh})],
+                [(key, str(issue)) for issue in sorted({*noted, *checked_fresh})],
             )
 
         bookkeeping_write(self.queue.connect, work, site="_close_split_parents", ledger=self.ledger)
@@ -1873,7 +1890,7 @@ class Feeder:
                 if base_sha is None:
                     raise ValueError(f"base branch {base} does not exist on {repo}")
                 start = self.github.create_start_commit(
-                    repo, base_sha, f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+                    repo, base_sha, _start_commit_message(issue)
                 )
                 self.github.create_branch(repo, branch, start)
             number = self.github.open_draft_pull(
@@ -3303,7 +3320,7 @@ class Feeder:
         if number is None:
             if not branch_found:
                 start = self.github.create_start_commit(
-                    repo, base_sha, f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+                    repo, base_sha, _start_commit_message(issue)
                 )
                 self.github.create_branch(repo, branch, start)
             number = self.github.open_draft_pull(
@@ -3724,6 +3741,11 @@ def _factory_pull(connection: sqlite3.Connection, repo: str, pulls: Mapping[int,
 
 def _ticket_name(issue: IntakeIssue) -> str:
     return issue.key if issue.tracker == "linear" else f"#{issue.key}"
+
+
+def _start_commit_message(issue: IntakeIssue) -> str:
+    subject = f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+    return f"{subject}\n\n[skip ci]"
 
 
 def _pull_title(issue: IntakeIssue) -> str:

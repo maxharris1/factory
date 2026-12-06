@@ -2229,8 +2229,8 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
                 )
             chrome.run(f"document.querySelector('{move}').click(); true")
             chrome.run(f"document.querySelector('{move}').click(); true")
-            assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex › gemini › claude"
-            assert chrome.run("document.querySelector('#routing .mc-a-rt-bar-lg').textContent") == "cdx-new-plan · first"
+            assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini 100"
+            assert chrome.run("document.querySelector('#routing .mc-a-rt-bar-lg').textContent") == "gem-plan · 100"
             _assert_ordered_controls(chrome.run(ACCOUNTS_LAYOUT), "plan", ["codex", "gemini", "claude"])
             assert chrome.run(f"document.querySelector('{model}').value") == "cdx-new-plan"
             assert chrome.run(f"document.querySelector('{effort}').value") == "max"
@@ -2239,17 +2239,17 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         _assert_ordered_controls(chrome.run(ACCOUNTS_LAYOUT), "plan", ["gemini", "claude", "codex"])
         edit_plan()
         chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=discard]').click(); true")
-        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex"
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini 100"
         assert chrome.run(f"document.querySelector('{model}').value") == "cdx-plan"
         assert chrome.run(f"document.querySelector('{effort}').value") == "medium"
         assert chrome.run(f"document.querySelector('{save}').disabled")
         chrome.run(f"document.querySelector('{add_cursor}').click(); true")
-        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex › cursor"
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini 100"
         assert chrome.run("document.activeElement.getAttribute('aria-label')") == "cursor plan model"
         _assert_ordered_controls(chrome.run(ACCOUNTS_LAYOUT), "plan", ["gemini", "claude", "codex", "cursor"])
         assert chrome.run("document.querySelector('#routing .mc-a-rt-add-none').textContent") == "No more harnesses to add."
         chrome.run("document.querySelector('#routing .mc-a-rt-actions button[data-op=discard]').click(); true")
-        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex"
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini 100"
         assert chrome.run(f"!document.querySelector('{add_cursor}').disabled")
         _select_role(chrome, "build")
 
@@ -2302,17 +2302,17 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         edit_build()
         edit_review()
         chrome.run("document.querySelector('#routing button[data-role=review][data-add=cursor]').click(); true")
-        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "0%"
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] input[data-field=share]').value") == "0"
         assert chrome.run("document.activeElement.getAttribute('aria-label')") == "cursor review model"
         _select_role(chrome, "build")
         chrome.run("document.querySelector('#routing button[data-role=build][data-add=cursor]').click(); true")
-        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "0%"
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] input[data-field=share]').value") == "0"
         chrome.run("document.querySelector('#routing button[aria-label=\"5 more in 100 for cursor build\"]').click(); true")
         chrome.run(
             "(() => { const sel = document.querySelector('#routing select[aria-label=\"cursor build lean\"]');"
             " sel.value = 'hard'; sel.dispatchEvent(new Event('change', {bubbles: true})); return true; })()"
         )
-        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "5%"
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] input[data-field=share]').value") == "5"
         _select_role(chrome, "plan")
         edit_plan()
         chrome.run(f"document.querySelector('{add_cursor}').click(); true")
@@ -2350,7 +2350,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             "applied snapshot reconciled",
         )
 
-        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex › gemini › claude › cursor"
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "codex 100"
         assert chrome.run(f"document.querySelector('{model}').value") == "cdx-new-plan"
         assert chrome.run(f"document.querySelector('{effort}').value") == "max"
         assert chrome.run(f"document.querySelector('{save}').disabled")
@@ -2380,7 +2380,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             "document.querySelector('#routing .mc-a-rt-actions button[data-op=reset]').disabled",
             "reset snapshot reconciled",
         )
-        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini › claude › codex"
+        assert chrome.run(f"document.querySelector('{plan_summary}').textContent") == "gemini 100"
         assert chrome.run(f"document.querySelector('{model}').value") == "cdx-plan"
         assert chrome.run(f"document.querySelector('{effort}').value") == "medium"
 
@@ -2396,10 +2396,10 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
          "pools": {"build": [*build_pool, build_cursor], "plan": plan_pool, "qa": qa_pool,
                    "review": [*review_pool, {"harness": "cursor", "model": "cur-perf", "effort": "medium"}]},
          "value": {
-             "claude": {"difficulty": "hard", "build": 50, "review": 70},
-             "gemini": {"difficulty": "easy", "build": 40},
-             "codex": {"difficulty": "any", "build": 5, "review": 30},
-             "cursor": {"difficulty": "hard", "build": 5, "review": 0},
+             "claude": {"difficulty": "hard", "build": 50, "review": 70, "plan": 0},
+             "gemini": {"difficulty": "easy", "build": 40, "plan": 100},
+             "codex": {"difficulty": "any", "build": 5, "review": 30, "plan": 0},
+             "cursor": {"difficulty": "hard", "build": 5, "review": 0, "plan": 0},
          }},
         {"target": "routing", "op": "reset", "expect": 8},
     ], posted

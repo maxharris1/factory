@@ -232,17 +232,6 @@ _SESSION_NOT_FOUND_PATTERNS = (
 )
 
 
-def _phrase_pattern(phrase: str) -> re.Pattern[str]:
-    return re.compile(r"\s*".join(re.escape(word) for word in phrase.split()), re.IGNORECASE)
-
-
-# Claude Code's PTY renderer can drop the spaces between words, never the letters inside one.
-_TRUST_PROMPT_MARKERS = (
-    (_phrase_pattern("quick safety check"), _phrase_pattern("trust this folder")),
-    (_phrase_pattern("quick safety check"), _phrase_pattern("project you created")),
-    (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
-)
-_CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session\s*:", re.IGNORECASE)
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
@@ -267,14 +256,6 @@ RunPtyCommand = Callable[..., subprocess.CompletedProcess[str]]
 
 def _strip_ansi(text: str) -> str:
     return _ESCAPE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
-
-
-def _looks_like_trust_prompt(text: str) -> bool:
-    plain = _strip_ansi(text)
-    if plain.lstrip().startswith("{"):
-        return False
-    before_launch = _CLOUD_SESSION_CREATED.split(plain, maxsplit=1)[0]
-    return any(all(marker.search(before_launch) for marker in group) for group in _TRUST_PROMPT_MARKERS)
 
 
 def _sanitize_error_text(text: str, *, max_len: int = 160) -> str:
@@ -561,7 +542,7 @@ def _default_run_pty(
                     break
                 if len(buf) < _MAX_OUTPUT_BYTES:
                     buf.extend(chunk[: _MAX_OUTPUT_BYTES - len(buf)])
-                if _looks_like_trust_prompt(buf.decode("utf-8", errors="replace")):
+                if _claude_cloud_exec._looks_like_trust_prompt(buf.decode("utf-8", errors="replace")):
                     trust_detected = True
                     break
             elif proc.poll() is not None:
@@ -603,7 +584,7 @@ class _Started:
 
 def _started(proc: subprocess.CompletedProcess[str], checkout: str, config_dir: str) -> _Started:
     combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-    if _looks_like_trust_prompt(combined):
+    if _claude_cloud_exec._looks_like_trust_prompt(combined):
         raise LaunchFailed(
             f"claude workspace trust is not accepted for {checkout}; "
             "pre-trust this folder once with the QA worker's Claude config directory"
