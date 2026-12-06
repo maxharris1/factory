@@ -2632,7 +2632,7 @@ def test_pool_only_edit_keeps_tracked_shares(tmp_path, version, role):
     model = _ordered_ctl(role, "gemini", **{"data-field": "model"})
     applied = copy.deepcopy(snapshot)
     applied["routing_editor"].update(version=8, shares_defaults=True, pools={role: [
-        {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in _pool_of(snapshot, role)
+        {**c, "model": "gemini-4-hydrogen"} if c["harness"] == "gemini" else c for c in _pool_of(snapshot, role)
     ]})
     applied["mix"]["version"] = 8
     applied["generated_at_epoch"] += 5
@@ -2640,7 +2640,7 @@ def test_pool_only_edit_keeps_tracked_shares(tmp_path, version, role):
         "mix-request", previous="defaults" if version is None else "v7", new="v8"))
     out = _drive_mix(tmp_path / "node", snapshot, [
         ["grab", "routing"], _ordered_role(role), ["read", model],
-        live_editor._set(model, value="gemini-3.8-flash"), ["grab", "routing"],
+        live_editor._set(model, value="gemini-4-hydrogen"), ["grab", "routing"],
         _ordered_role("build"), ["grab", "routing"], SAVE_MIX, SETTLE,
         ["poll", applied], READ_STATUS, ["grab", "routing"],
         ["read", live_editor.SAVE], ["read", live_editor.RESET],
@@ -2674,7 +2674,7 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     snapshot = live_editor._snapshot(db, log, yml)
     model = _ordered_ctl(role, "gemini", **{"data-field": "model"})
     out = _drive_mix(tmp_path / "edit", snapshot, [
-        _ordered_role(role), live_editor._set(model, value="gemini-3.8-flash"), SAVE_MIX, SETTLE,
+        _ordered_role(role), live_editor._set(model, value="gemini-4-hydrogen"), SAVE_MIX, SETTLE,
     ])
     (post,) = live_editor._posts(out)
     active_pool = [
@@ -2691,7 +2691,7 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
         sent = None
     assert post["body"]["value"] == sent
     assert post["body"]["pools"] == {role: [
-        {**c, "model": "gemini-3.8-flash"} if c["harness"] == "gemini" else c for c in active_pool
+        {**c, "model": "gemini-4-hydrogen"} if c["harness"] == "gemini" else c for c in active_pool
     ]}
     request = settings_apply.parse_request(json.dumps({
         **post["body"], "id": "req-2", "actor": "max",
@@ -2704,10 +2704,10 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     editor = updated["routing_editor"]
     rows = copy.deepcopy(snapshot["routing_editor"]["rows"])
     if role in ("review", "build", "plan"):
-        next(row for row in rows if row["harness"] == "gemini")[role]["model"] = "gemini-3.8-flash"
+        next(row for row in rows if row["harness"] == "gemini")[role]["model"] = "gemini-4-hydrogen"
     if saved and role == "build":
         assert [r["harness"] for r in editor["rows"] if r["build"]["listed"]] == ["claude", "codex", "gemini"]
-        assert next(r for r in editor["rows"] if r["harness"] == "gemini")["build"]["model"] == "gemini-3.8-flash"
+        assert next(r for r in editor["rows"] if r["harness"] == "gemini")["build"]["model"] == "gemini-4-hydrogen"
     else:
         if saved and role == "review":
             cursor = next(row for row in rows if row["harness"] == "cursor")
@@ -2726,7 +2726,7 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
         buttons = _parse_role_buttons(markup)
         assert (buttons["build"]["summary"], buttons["review"]["summary"]) == expected
     selected, save = live_editor._reads(reloaded)
-    assert selected["value"] == "gemini-3.8-flash" and save["disabled"]
+    assert selected["value"] == "gemini-4-hydrogen" and save["disabled"]
 
 
 @needs_node
@@ -2745,7 +2745,7 @@ def test_versioned_default_shares_survive_pool_refusal_discard_and_reset(tmp_pat
     default = live_editor._with_results(default, live_editor._result_row(
         "reset-request", op="reset", previous="v7", new="defaults"))
     out = _drive_mix(tmp_path / "node", snapshot, [
-        _ordered_role("plan"), live_editor._set(model, value="gemini-3.8-flash"),
+        _ordered_role("plan"), live_editor._set(model, value="gemini-4-hydrogen"),
         SAVE_MIX, SETTLE, ["poll", refused], READ_STATUS, ["grab", "routing"],
         ["click", live_editor.DISCARD], ["read", model], ["grab", "routing"],
         _ordered_role("build"), live_editor._set(CLAUDE_LEAN, value="easy"), ["grab", "routing"],
@@ -4074,7 +4074,7 @@ def test_build_add_survives_a_dirty_poll(tmp_path, saved, poll, bump):
     assert not save["disabled"]
 
 
-GEMINI_BUILD = {"harness": "gemini", "model": "gemini-3.8-flash", "effort": "high"}
+GEMINI_BUILD = {"harness": "gemini", "model": "gemini-4-hydrogen", "effort": "high"}
 BUILD_ADD_VALUES = {
     "saved": {
         "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 100, "orchestrate": 100, "qa": 100},
