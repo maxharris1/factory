@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Literal, TextIO
 
 from lib.harnesses.resume_steer import (
     Ack,
@@ -75,27 +75,51 @@ class _NullBudget:
         pass
 
 
+def _silence(stream: BinaryIO | TextIO) -> None:
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, stream.fileno())
+    os.close(devnull)
+
+
 class _Output:
     def __init__(self, stream: BinaryIO) -> None:
         self._stream = stream
         self._lock = threading.Lock()
         self._open = False
+        self._dropping_child = False
+        self.error: OSError | None = None
 
     def child(self, chunk: bytes) -> None:
         with self._lock:
-            self._stream.write(chunk)
-            self._stream.flush()
-            self._open = not chunk.endswith(b"\n")
+            if not self._dropping_child:
+                self._write(chunk)
+                self._open = not chunk.endswith(b"\n")
 
     def steer(self, line: bytes) -> None:
         with self._lock:
-            self._stream.write(b"\n" + line if self._open else line)
-            self._stream.flush()
+            self._write(b"\n" + line if self._open else line)
             self._open = False
+
+    def drop_child(self) -> None:
+        with self._lock:
+            self._dropping_child = True
+
+    def _write(self, data: bytes) -> None:
+        if self.error is not None:
+            return
+        try:
+            self._stream.write(data)
+            self._stream.flush()
+        except OSError as error:
+            self.error = error
+            _silence(self._stream)
 
 
 def _log(message: str) -> None:
-    print(f"steer-run: {message}", file=sys.stderr, flush=True)
+    try:
+        print(f"steer-run: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        _silence(sys.stderr)
 
 
 def _session_id(harness: str, line: bytes) -> str | None:
@@ -113,16 +137,31 @@ class _Copier(threading.Thread):
         self._out = out
         self._session = session
         self._harness = harness
+        self._reading_since: float | None = None
         self.error: Exception | None = None
 
     def run(self) -> None:
         try:
-            for chunk in iter(self._pipe.readline, b""):
+            while True:
+                self._reading_since = time.monotonic()
+                chunk = self._pipe.readline()
+                self._reading_since = None
+                if not chunk:
+                    return
                 self._out.child(chunk)
                 if self._session.harness_session_id is None:
                     self._session.harness_session_id = _session_id(self._harness, chunk)
         except Exception as error:
             self.error = error
+
+    def drain(self) -> bool:
+        started = time.monotonic()
+        while self.is_alive():
+            self.join(REAP_SECONDS)
+            since = self._reading_since
+            if since is not None and time.monotonic() - max(since, started) >= OUTPUT_GRACE_SECONDS:
+                return False
+        return True
 
 
 def _signal_group(child: subprocess.Popen[bytes], signum: int) -> bool:
@@ -145,7 +184,7 @@ def _end_group(child: subprocess.Popen[bytes]) -> None:
 
 
 def _supervise(
-    child: subprocess.Popen[bytes], copier: _Copier, loop: SteerLoop
+    child: subprocess.Popen[bytes], copier: _Copier, out: _Output, loop: SteerLoop
 ) -> Literal["exited", "stop", "cancel", "broken"]:
     verdict: Literal["exited", "stop", "cancel", "broken", "keep"] = "keep"
     while verdict == "keep":
@@ -153,7 +192,9 @@ def _supervise(
             child.wait(POLL_SECONDS)
             verdict = "exited"
         except subprocess.TimeoutExpired:
-            verdict = "broken" if copier.error is not None else loop.tick()
+            verdict = loop.tick()
+            if verdict == "keep" and (copier.error or out.error) is not None:
+                verdict = "broken"
     _end_group(child)
     return verdict
 
@@ -199,14 +240,15 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
         assert child.stdout is not None
         copier = _Copier(child.stdout, out, session, harness)
         copier.start()
-        verdict = _supervise(child, copier, loop)
-        copier.join(OUTPUT_GRACE_SECONDS)
-        if copier.is_alive():
-            _log(f"{launch[0]} output is still open after its process group ended")
-        else:
+        verdict = _supervise(child, copier, out, loop)
+        if copier.drain():
             child.stdout.close()
-        if copier.error is not None:
-            _log(f"copying {launch[0]} output failed: {copier.error}")
+        else:
+            out.drop_child()
+            _log(f"{launch[0]} output is still open after its process group ended")
+        error = copier.error or out.error
+        if error is not None and verdict in ("exited", "broken"):
+            _log(f"copying {launch[0]} output failed: {error}")
             return 1
         status = 128 - child.returncode if child.returncode < 0 else child.returncode
         stopped = stopped or verdict == "cancel"

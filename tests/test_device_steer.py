@@ -372,3 +372,103 @@ def test_steer_run_ends_the_harness_when_its_output_breaks(tmp_path: Path) -> No
             proc.wait()
     _wait(lambda: _gone(int(_lines(state / "pids")[0])), "the child to be reaped", timeout=2)
     assert b"steer-run: copying cursor-agent output failed" in proc.stderr.read()
+
+
+def _read_until(proc: subprocess.Popen[bytes], marker: bytes) -> None:
+    data = b""
+    while marker not in data:
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        assert chunk, "steer-run output ended early"
+        data += chunk
+
+
+@pytest.mark.parametrize("phase", ["running", "paused"])
+def test_steer_run_stops_the_harness_after_its_reader_goes_away(tmp_path: Path, phase: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "cursor", HARNESSES["cursor"][0])
+    try:
+        _read_until(proc, MARKER)
+        if phase == "paused":
+            _steer(spool, "pause")
+        proc.stdout.close()
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        assert proc.wait(10) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+    assert _outcomes(spool, [stop]) == [("applied", "")]
+    assert all(_gone(int(pid)) for pid in _lines(state / "pids"))
+    assert b"Traceback" not in proc.stderr.read()
+
+
+@pytest.mark.parametrize("closed", ["stdout", "stderr"])
+def test_steer_run_settles_requests_after_its_reader_goes_away(tmp_path: Path, closed: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    queued = [enqueue_request(spool, new_request(JOB, "nudge", "max", text="early"))]
+    proc = _steer_run(bin_dir, state, spool, "cursor", ["no-such-harness"])
+    getattr(proc, closed).close()
+    assert proc.wait(10) == 127
+    assert _outcomes(spool, queued) == [("rejected", "stopping")]
+
+
+class _SlowReader:
+    def __init__(self, delay: float) -> None:
+        self.buffer = self
+        self.data = bytearray()
+        self._delay = delay
+
+    def write(self, chunk: bytes) -> int:
+        if not self.data:
+            time.sleep(self._delay)
+        self.data += chunk
+        return len(chunk)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_steer_run_waits_for_a_slow_reader_to_take_all_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    printed = tmp_path / "printed"
+    printed.write_bytes(b"x" * 262144 + b"\n" + b"hello\n" * 2000)
+    reader = _SlowReader(delay=2.0)
+    monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(sys, "stdout", reader)
+
+    assert device_steer.run(tmp_path / "spool", JOB, "cursor", ["cat", str(printed)]) == 0
+    out = bytes(reader.data)
+    assert out.startswith(printed.read_bytes())
+    assert json.loads(out[len(printed.read_bytes()) :])["type"] == "orch_steer"
+
+
+def test_steer_run_returns_while_an_escaped_process_holds_the_output_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfdbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    pidfile = tmp_path / "escaped"
+    script = tmp_path / "escape"
+    script.write_text(
+        f"#!{sys.executable}\nimport subprocess, sys\n"
+        "sleeper = subprocess.Popen(['sleep', '30'], start_new_session=True)\n"
+        f"open({str(pidfile)!r}, 'w').write(str(sleeper.pid))\n"
+        "sys.stdout.write('hi\\n')\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.2)
+    try:
+        started = time.monotonic()
+        assert device_steer.run(tmp_path / "spool", JOB, "cursor", [str(script)]) == 0
+        assert time.monotonic() - started < 5
+    finally:
+        if pidfile.exists() and not _gone(int(pidfile.read_text())):
+            os.kill(int(pidfile.read_text()), 9)
+    out, err = capfdbinary.readouterr()
+    assert out.startswith(b"hi\n")
+    assert b"output is still open" in err
