@@ -3662,3 +3662,209 @@ def test_skewed_publish_retries_when_existing_qa_record_updates_in_status(tmp_pa
         )
         assert [step["tickets"] for step in cancel_out["steps"] if "tickets" in step] == [1, 2]
         assert 'data-sec="qa"' not in cancel_out["html"]["ticketview"]
+
+
+@needs_node
+def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import REPO, _run
+
+    db_dir = tmp_path / "older-records"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "b@example.invalid", state="review")
+        _run(connection, "a" * 32, "b@example.invalid", head="h1", state="reported", result="FAIL",
+             finished_at=NOW - 100)
+    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "a@example.invalid", state="review")
+    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    key = f"{REPO}#[redacted-email]"
+    assert key in older[RECORDS] and older[RECORDS][key]["qa"]
+    assert newer[RECORDS][key]["qa"] == []
+    assert f"{key}~2" in newer[RECORDS] and newer[RECORDS][f"{key}~2"]["qa"]
+
+    server = _ticket_server(newer, key)
+    assert 'data-sec="qa"' not in server and "QA FAIL" not in server
+    script = page_script(newer.get("statechart"))
+    status = _unloaded(newer)
+    out = run_harness(
+        tmp_path / "skew-idle-redacted", SKEWED, script, status, "ticket", TICKET_IDS,
+        [
+            ["snap", ["ticketview"]],
+            ["count"],
+            ["publish", tickets_json(newer)],
+            ["poll", status],
+            ["poll", status],
+            ["snap", ["ticketview"]],
+            ["count"],
+        ],
+        "#t=" + _quote(key), tickets_json(older),
+    )
+    snaps = [step["snap"]["ticketview"] for step in out["steps"] if "snap" in step]
+    counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
+    assert 'data-sec="qa"' not in snaps[0] and "QA FAIL" not in snaps[0]
+    assert 'data-sec="qa"' not in snaps[1] and "QA FAIL" not in snaps[1]
+    assert out["html"]["ticketview"] == server
+    assert counts == [1, 2]
+
+    rev_dir = tmp_path / "newer-records"
+    rev_dir.mkdir()
+    rev_db = rev_dir / "orch.db"
+    make_db(rev_db)
+    with closing(sqlite3.connect(rev_db)) as connection, connection:
+        add_ticket(connection, REPO, "b@example.invalid", state="review")
+    rev_older = collect_snapshot(rev_db, rev_dir / "missing.log", now=NOW - 60, alive=None)
+    with closing(sqlite3.connect(rev_db)) as connection, connection:
+        add_ticket(connection, REPO, "a@example.invalid", state="review")
+        _run(connection, "b" * 32, "a@example.invalid", head="h1", state="reported", result="FAIL",
+             finished_at=NOW - 10)
+    rev_newer = collect_snapshot(rev_db, rev_dir / "missing.log", now=NOW, alive=None)
+    assert rev_newer[RECORDS][key]["qa"]
+    rev_mixed = run_harness(
+        tmp_path / "mixed-idle-newer", POLLED, script, rev_older, "ticket", TICKET_IDS, AT_SNAPSHOT,
+        "#t=" + _quote(key), tickets_json(rev_newer),
+    )
+    assert 'data-sec="qa"' not in rev_mixed["html"]["ticketview"]
+    assert "QA FAIL" not in rev_mixed["html"]["ticketview"]
+
+    ctrl_dir = tmp_path / "non-redacted-twin"
+    ctrl_dir.mkdir()
+    ctrl_db = ctrl_dir / "orch.db"
+    make_db(ctrl_db)
+    with closing(sqlite3.connect(ctrl_db)) as connection, connection:
+        add_ticket(connection, REPO, "7\x01", state="review")
+        _run(connection, "c" * 32, "7\x01", head="h1", state="reported", result="FAIL", finished_at=NOW - 100)
+    ctrl_older = collect_snapshot(ctrl_db, ctrl_dir / "missing.log", now=NOW - 60, alive=None)
+    with closing(sqlite3.connect(ctrl_db)) as connection, connection:
+        add_ticket(connection, REPO, "7", state="review")
+    ctrl_newer = collect_snapshot(ctrl_db, ctrl_dir / "missing.log", now=NOW, alive=None)
+    ctrl_key = f"{REPO}#7"
+    assert ctrl_key in ctrl_older[RECORDS] and ctrl_older[RECORDS][ctrl_key]["qa"]
+    assert ctrl_newer[RECORDS][ctrl_key]["qa"] == []
+    assert f"{ctrl_key}~2" in ctrl_newer[RECORDS] and ctrl_newer[RECORDS][f"{ctrl_key}~2"]["qa"]
+    ctrl_server = _ticket_server(ctrl_newer, ctrl_key)
+    assert 'data-sec="qa"' not in ctrl_server and "QA FAIL" not in ctrl_server
+    ctrl_status = _unloaded(ctrl_newer)
+    ctrl_out = run_harness(
+        tmp_path / "skew-idle-twin", SKEWED, script, ctrl_status, "ticket", TICKET_IDS,
+        [
+            ["snap", ["ticketview"]],
+            ["count"],
+            ["publish", tickets_json(ctrl_newer)],
+            ["poll", ctrl_status],
+            ["poll", ctrl_status],
+            ["count"],
+        ],
+        "#t=" + _quote(ctrl_key), tickets_json(ctrl_older),
+    )
+    ctrl_snap = next(step["snap"]["ticketview"] for step in ctrl_out["steps"] if "snap" in step)
+    ctrl_counts = [step["tickets"] for step in ctrl_out["steps"] if "tickets" in step]
+    assert 'data-sec="qa"' not in ctrl_snap and "QA FAIL" not in ctrl_snap
+    assert ctrl_out["html"]["ticketview"] == ctrl_server
+    assert ctrl_counts == [1, 2]
+
+
+@needs_node
+def test_status_only_updates_keep_published_qa_panel_visible_for_live_tickets(tmp_path: Path) -> None:
+    import importlib.util
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from tests.test_dashboard_qa import REPO
+
+    lane_path = Path(__file__).resolve().parents[1] / "deploy" / "qa-dashboard-lane.py"
+    spec = importlib.util.spec_from_file_location("qa_dashboard_lane_ticket_detail", lane_path)
+    assert spec is not None and spec.loader is not None
+    lane = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lane)
+
+    db_dir = tmp_path / "db"
+    evals_dir = tmp_path / "evals"
+    db_dir.mkdir()
+    evals_dir.mkdir()
+    db = db_dir / "orch.db"
+    lane.seed_ticket_qa(db, evals_dir, NOW)
+    snap_0 = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    snap_60 = collect_snapshot(db, db_dir / "missing.log", now=NOW + 60, alive=None)
+    snap_65 = collect_snapshot(db, db_dir / "missing.log", now=NOW + 65, alive=None)
+
+    qa_harness = SKEWED.replace(
+        "    } else if (kind === 'poll') {",
+        "    } else if (kind === 'qa_present') {\n"
+        "      steps.push({qa_present: !!find(body, n => n.attrs['data-sec'] === 'qa')});\n"
+        "    } else if (kind === 'poll') {",
+    )
+    script = page_script(snap_0.get("statechart"))
+    actions = [
+        ["qa_present"],
+        ["poll", _unloaded(snap_60)],
+        ["qa_present"],
+        ["publish", tickets_json(snap_60)],
+        ["poll", _unloaded(snap_65)],
+        ["qa_present"],
+        ["poll", _unloaded(snap_65)],
+        ["qa_present"],
+        ["count"],
+    ]
+    for tid in ("101", "102", "103"):
+        addr = f"{REPO}#{tid}"
+        out = run_harness(
+            tmp_path / f"status-only-{tid}", qa_harness, script, _unloaded(snap_0), "ticket", TICKET_IDS,
+            actions, "#t=" + _quote(addr), tickets_json(snap_0),
+        )
+        present = [step["qa_present"] for step in out["steps"] if "qa_present" in step]
+        assert present == [True, True, True, True], (tid, present)
+        if tid in ("102", "103"):
+            counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
+            assert counts == [3], (tid, counts)
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ("idle", "running"))
+def test_skewed_publish_refreshes_when_older_reported_qa_evidence_is_pruned(tmp_path: Path, kind: str) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from lib.queue import JobRequest
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    queue = make_db(db)
+    old_run = "6" * 32
+    new_run = "7" * 32
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "302", state="review")
+        _run(connection, old_run, "302", head="h1", state="reported", result="PASS",
+             evidence_dir=f"{EVIDENCE_ROOT}/{old_run}", finished_at=NOW - 300)
+        _run(connection, new_run, "302", head="h2", state="reported", result="PASS",
+             evidence_dir=f"{EVIDENCE_ROOT}/{new_run}", finished_at=NOW - 100)
+    if kind == "running":
+        queue.enqueue(
+            JobRequest(repo=REPO, ticket_id="302", action="review", recipient="codex",
+                       source_comment_id="c-302", timeout_seconds=600),
+            dedupe_key="k-302",
+        )
+        assert queue.claim("codex") is not None
+    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 10, old_run))
+    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    script = page_script(newer.get("statechart"))
+    addr = f"{REPO}#302"
+    status = _unloaded(newer)
+    out = run_harness(
+        tmp_path / f"pruned-{kind}", SKEWED, script, status, "ticket", TICKET_IDS,
+        [["count"], ["publish", tickets_json(newer)], ["poll", status], ["poll", status], ["count"]],
+        "#t=" + _quote(addr), tickets_json(older),
+    )
+    assert [step["tickets"] for step in out["steps"] if "tickets" in step] == [1, 2]
+    section = _qa_section(out["html"]["ticketview"])
+    assert f"/qa/runs/{old_run}" not in section
+    assert "evidence pruned" in section
+    assert out["html"]["ticketview"] == _ticket_server(newer, addr)
