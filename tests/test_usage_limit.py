@@ -753,3 +753,59 @@ def test_status_names_the_account_of_each_pause(tmp_path: Path) -> None:
     assert SQLiteStatusReader(db, serving=serving).lane_limits(now[0]) == {
         "claude": label, "claude (claude-a)": label, "claude (claude-b)": label,
     }
+
+
+def test_detect_line_catches_cursor_resource_exhausted_and_ignores_prose_and_other_harnesses() -> None:
+    assert lane_limit.detect_line("cursor", "RetriableError: [resource_exhausted] Error\n", START) == lane_limit.UsageLimit(None)
+    assert lane_limit.detect_line("cursor", "  RetriableError: [resource_exhausted] quota exceeded\n", START) == lane_limit.UsageLimit(None)
+    assert lane_limit.detect_line("cursor", "Note: RetriableError: [resource_exhausted] Error\n", START) is None
+    assert lane_limit.detect_line("cursor", "resource_exhausted\n", START) is None
+    assert lane_limit.detect_line("claude", "RetriableError: [resource_exhausted] Error\n", START) is None
+    assert lane_limit.detect_line("codex", "RetriableError: [resource_exhausted] Error\n", START) is None
+
+
+def test_detect_catches_cursor_json_resource_exhausted_error() -> None:
+    event = {"type": "error", "message": "RetriableError: [resource_exhausted] Error"}
+    assert lane_limit.detect("cursor", event, START) == lane_limit.UsageLimit(None)
+
+
+def test_a_cursor_session_fed_non_json_resource_exhausted_limits_the_cursor_lane(tmp_path: Path) -> None:
+    db = tmp_path / "d.db"
+    now = [START]
+    queue = SQLiteJobQueue(db, clock=lambda: now[0])
+    job = queue.enqueue(
+        JobRequest("owner/repo", "9", "review", "cursor", "c1", 3600, head="a" * 40),
+        dedupe_key="review:9",
+    )
+    setup(tmp_path, now=now)
+    out = io.BytesIO()
+    session = Session(
+        connect=lambda: sqlite3.connect(db),
+        job_id=job.id,
+        bot="cursor-bot",
+        repo="owner/repo",
+        harness="cursor",
+        flags=stream_flags(["agent", "-p", "hi"]),
+        raw_log=EventLog(tmp_path / job.id / "events.jsonl", log=lambda _: None),
+        scrub=Scrubber({}),
+        log=lambda _: None,
+        stdout=out,
+        clock=lambda: now[0],
+        account="cursor-ultra",
+    )
+    raw_stream = (
+        json.dumps({"type": "connection", "subtype": "reconnecting", "attempt": 3}) + "\n"
+        + "RetriableError: [resource_exhausted] Error\n"
+    ).encode()
+    session.consume(io.BytesIO(raw_stream))
+    session.finish(1)
+    assert b"RetriableError: [resource_exhausted] Error\n" in out.getvalue()
+    limit = _limit(db, now[0], account="cursor-ultra")
+    assert limit is not None
+    assert limit.until == int(START) + lane_limit.DEFAULT_LIMIT_SECONDS
+    with sqlite3.connect(db) as connection:
+        reason = connection.execute(
+            "SELECT exit_reason FROM job_telemetry WHERE job_id = ?", (job.id,)
+        ).fetchone()[0]
+    assert reason == f"{lane_limit.USAGE_LIMIT_REASON}; exit 1"
+
