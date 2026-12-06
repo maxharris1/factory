@@ -36,6 +36,7 @@ from lib.github_actions import (
     rate_limited,
 )
 from lib.evidence.ci import base_red, ci_evidence, main_red
+from lib import main_fix
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.queue import Job, SQLiteJobQueue
@@ -3032,6 +3033,52 @@ def test_base_checks_reads_past_a_job_a_newer_push_cancelled_to_the_last_decided
     assert checks["test (1/3)"].run_id == "503"
     assert checks["test (2/3)"] == BaseCheck("test (2/3)", "failure", "502", "5022", "sha502")
     assert main_red(checks, ["test (*)"]) is not None
+
+
+def test_base_checks_reads_no_job_a_cancelled_run_dropped_from_its_inventory() -> None:
+    actions, gh = adapter()
+    newer = [
+        {"id": 5030 + n, "name": f"test ({n}/4)", "conclusion": "success"} for n in (1, 2, 3, 4)
+    ]
+    newer.append({"id": 5039, "name": "checks", "conclusion": "cancelled"})
+    route_cancelled_run_over_decided_run(
+        gh, json_result({"jobs": newer}), shards(502, "failure")
+    )
+
+    red = main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"])
+
+    assert red is None
+    read = main_fix.MainRead(red, False)
+    assert main_fix.decide(None, read, issue_open=None, feed_begun=False) == ()
+
+
+def test_base_checks_reads_every_job_of_the_last_decided_run_past_a_run_with_no_jobs() -> None:
+    actions, gh = adapter()
+    route_cancelled_run_over_decided_run(gh, json_result({"jobs": []}), shards(502, "failure"))
+
+    red = main_red(actions.base_checks("owner/repo", "release/1"), ["test (*)"])
+
+    assert red is not None
+    assert red.head == "sha502"
+    assert [check.name for check in red.checks] == ["test (1/3)"]
+
+
+def test_base_checks_takes_the_inventory_of_the_newest_run_that_has_jobs() -> None:
+    actions, gh = adapter()
+    runs = [{**base_run(run_id), "conclusion": "cancelled"} for run_id in (504, 503)]
+    runs.append({**base_run(502), "conclusion": "failure"})
+    gh.route(BASE_RUNS, json_result({"workflow_runs": runs}))
+    gh.route(base_jobs(504), json_result({"jobs": []}))
+    gh.route(
+        base_jobs(503),
+        json_result({"jobs": [{"id": 5031, "name": "test (1/1)", "conclusion": "success"}]}),
+    )
+    gh.route(base_jobs(502), shards(502, "failure"))
+
+    checks = actions.base_checks("owner/repo", "release/1")
+
+    assert sorted(checks) == ["test (1/1)"]
+    assert main_red(checks, ["test (*)"]) is None
 
 
 def test_base_checks_never_reads_a_run_still_going_on_the_base_tip() -> None:

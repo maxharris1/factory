@@ -1275,19 +1275,23 @@ class GitHubReviewActions:
                 )
             if len(runs) < 100:
                 break
-        read: list[tuple[int, str, bool]] = []
-        for workflow_runs in runs_by_workflow.values():
-            for run in sorted(workflow_runs, reverse=True):
-                read.append(run)
-                if not run[2]:
+        read: list[tuple[int, str, bool, object]] = []
+        for workflow, workflow_runs in runs_by_workflow.items():
+            for run_id, head, cancelled in sorted(workflow_runs, reverse=True):
+                read.append((run_id, head, cancelled, workflow))
+                if not cancelled:
                     break
         checks: dict[str, BaseCheck] = {}
-        for run_id, head, cancelled in sorted(read, reverse=True):
-            for job in map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")):
+        inventories: dict[object, set[str]] = {}
+        for run_id, head, cancelled, workflow in sorted(read, key=lambda run: run[0], reverse=True):
+            jobs = list(map(_object, self._run_jobs(f"{path}/actions/runs/{run_id}/jobs")))
+            inventory = inventories.get(workflow) or {str(job.get("name")) for job in jobs}
+            inventories[workflow] = inventory
+            for job in jobs:
                 job_id, name, conclusion = job.get("id"), str(job.get("name")), job.get("conclusion")
                 if isinstance(job_id, bool) or not isinstance(job_id, int):
                     raise GitHubAdapterError("run job has no numeric id")
-                if cancelled and conclusion == "cancelled":
+                if cancelled and conclusion == "cancelled" or inventory and name not in inventory:
                     continue
                 checks.setdefault(
                     name,
