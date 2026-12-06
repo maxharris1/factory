@@ -1574,13 +1574,16 @@ BULK = r"""
   const shown = n => !!n && n.checkVisibility();
   const list = document.getElementById('in-list');
   const card = document.getElementById('in-card');
-  const bar = list.querySelector('.in-bulk');
+  const acts = list.querySelector('[data-run="round"]') && list.querySelector('[data-run="round"]').parentNode;
+  const run = op => list.querySelector('[data-run="' + op + '"]');
   const panel = card.querySelector('.in-bulk-card');
   const pad = getComputedStyle(card);
   const [l, t, r, b] = exact(card);
   return {
     list: exact(list),
-    bar: shown(bar) ? exact(bar) : null,
+    acts: shown(acts) ? exact(acts) : null,
+    pass: shown(run('pass')) ? exact(run('pass')) : null,
+    round: shown(run('round')) ? exact(run('round')) : null,
     card: shown(card) ? exact(card) : null,
     inner: [l + parseFloat(pad.paddingLeft), t + parseFloat(pad.paddingTop),
             r - parseFloat(pad.paddingRight), b - parseFloat(pad.paddingBottom)],
@@ -1640,8 +1643,8 @@ def _repeat_rows(snapshot: dict) -> dict:
 
 def _bulk_run(chrome: _Chrome, site: _Site) -> tuple[dict, dict]:
     _open(chrome, site, "inbox.html")
-    chrome.wait_for("!!document.querySelector('#in-list .in-bulk-btn')", "the bulk button drew once signed in")
-    chrome.run("document.querySelector('#in-list .in-bulk-btn').click(); true")
+    chrome.wait_for("!!document.querySelector('#in-list [data-run=\"round\"]')", "the round button drew once signed in")
+    chrome.run("document.querySelector('#in-list [data-run=\"round\"]').click(); true")
     chrome.wait_for("!!document.querySelector('#in-card .in-bulk-card')", "the bulk card opened")
     opened = chrome.run(BULK)
     chrome.run("[...document.querySelectorAll('#in-card button')].find(b => b.textContent === 'Send to all 3')"
@@ -1655,6 +1658,12 @@ def _fills(panel: list[float], inner: list[float]) -> bool:
     return all(abs(a - b) <= 1 for a, b in zip(panel, inner))
 
 
+def _side_by_side(page: dict) -> bool:
+    acts, list_, pass_, round_ = page["acts"], page["list"], page["pass"], page["round"]
+    return (list_[0] <= acts[0] and acts[2] <= list_[2] and abs(pass_[1] - round_[1]) <= 1
+            and pass_[2] <= round_[0])
+
+
 def test_inbox_bulk_lays_out_at_1440(tmp_path: Path) -> None:
     with _chrome(tmp_path, snapshot=_repeat_rows(_snapshot(tmp_path)), handler=_bulk_site(201)) as (chrome, site):
         chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
@@ -1662,26 +1671,27 @@ def test_inbox_bulk_lays_out_at_1440(tmp_path: Path) -> None:
         scroll = chrome.run(SCROLL)
     assert scroll == {"page": 0, "wider": []}
     for page in (opened, sent):
-        bar, list_, card = page["bar"], page["list"], page["card"]
-        assert abs(bar[3] - list_[3]) <= 1 and bar[0] == list_[0] and bar[2] == list_[2], (bar, list_)
+        list_, card = page["list"], page["card"]
+        assert _side_by_side(page), page
         assert card[0] >= list_[2] and abs(card[1] - list_[1]) <= 1, (card, list_)
         assert _fills(page["panel"], page["inner"]), (page["panel"], page["inner"])
     assert sent["results"] == ["posted the comment ↗"] * 3
 
 
-def test_inbox_bulk_puts_the_bar_on_top_and_the_card_first_at_390(tmp_path: Path) -> None:
+def test_inbox_bulk_keeps_the_head_buttons_side_by_side_and_the_card_first_at_390(tmp_path: Path) -> None:
     with _chrome(tmp_path, width=390, snapshot=_repeat_rows(_snapshot(tmp_path)),
                  handler=_bulk_site(201)) as (chrome, site):
         opened, sent = _bulk_run(chrome, site)
         scroll = chrome.run(SCROLL)
     assert scroll == {"page": 0, "wider": []}
     for page in (opened, sent):
-        bar, list_, card = page["bar"], page["list"], page["card"]
-        assert abs(bar[1] - list_[1]) <= 1 and bar[0] == list_[0] and bar[2] == list_[2], (bar, list_)
+        list_, card = page["list"], page["card"]
+        assert _side_by_side(page), page
         assert card[3] <= list_[1], (card, list_)
         assert _fills(page["panel"], page["inner"]), (page["panel"], page["inner"])
         assert page["taps"] and min(height for _, height in page["taps"]) >= 44, page["taps"]
-    assert {text for text, _ in opened["taps"]} >= {"Another round for all 3 repeats", "Send to all 3", "Cancel"}
+    assert {text for text, _ in opened["taps"]} >= {"Pass group to driver", "Another round for repeats",
+                                                    "Send to all 3", "Cancel"}
     assert {text for text, _ in sent["taps"]} >= {"Done", "the comment ↗"}
     assert sent["results"] == ["posted the comment ↗"] * 3
 
@@ -1699,7 +1709,7 @@ def test_inbox_bulk_ended_offers_sign_in_at_390(tmp_path: Path) -> None:
     assert scroll == {"page": 0, "wider": []}
     assert ended["note"] == "Your GitHub sign-in has ended. 3 of 3 tickets were not sent."
     assert ended["results"] == ["refused: Your GitHub sign-in has ended.", "not sent", "not sent"]
-    assert ended["bar"] is None and ended["card"][3] <= ended["list"][1]
+    assert ended["acts"] is None and ended["card"][3] <= ended["list"][1]
     assert {text for text, _ in ended["taps"]} == {"Sign in with GitHub", "Done"}
     assert min(height for _, height in ended["taps"]) >= 44, ended["taps"]
     assert code_scroll == {"page": 0, "wider": []}
