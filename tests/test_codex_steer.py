@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import job_run, telemetry
+from lib import job_run, steer_control, telemetry
 from lib.harnesses.codex_steer import (
     APP_SERVER,
     OPTION_RULES,
@@ -412,3 +412,169 @@ def test_stdout_eof_with_an_active_turn_drains_telemetry(codex_session, tmp_path
     assert adapter.active_turn is not None and adapter.active_turn.id == "turn-1"
     assert out.getvalue() == b"ORCH-HANDOFF: 123456\n"
     assert (tmp_path / "stream.jsonl").is_file()
+
+
+STEER_SERVER = r'''
+import json
+import os
+import signal
+import sys
+import time
+
+signal.alarm(10)
+thread = "thread-1"
+
+
+def receive():
+    line = sys.stdin.readline()
+    with open("requests.jsonl", "a") as log:
+        log.write(line)
+    return json.loads(line) if line else None
+
+
+def expect(method):
+    frame = receive()
+    assert frame is not None and frame.get("method") == method, (method, frame)
+    return frame
+
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+def notify(method, **params):
+    send(method=method, params={"threadId": thread, **params})
+
+
+def turn(ident, status="inProgress"):
+    return {"id": ident, "status": status}
+
+
+def still_reading():
+    send(id="check", method="unknown", params={})
+    assert receive()["id"] == "check"
+
+
+send(id=expect("initialize")["id"], result={})
+expect("initialized")
+send(id=expect("thread/start")["id"], result={"thread": {"id": thread}})
+send(id=expect("turn/start")["id"], result={"turn": turn("turn-1")})
+notify("turn/started", turn=turn("turn-1"))
+scenario = os.environ["SCENARIO"]
+if scenario == "steer":
+    steer = expect("turn/steer")
+    time.sleep(0.3)
+    send(id=steer["id"], result={"turnId": "turn-1"})
+    notify("turn/completed", turn=turn("turn-1", "completed"))
+elif scenario == "race":
+    steer = expect("turn/steer")
+    notify("turn/completed", turn=turn("turn-1", "completed"))
+    still_reading()
+    send(id=steer["id"], error={"code": -32600, "message": "no active turn to steer"})
+    start = expect("turn/start")
+    send(id=start["id"], result={"turn": turn("turn-2")})
+    notify("turn/started", turn=turn("turn-2"))
+    still_reading()
+    notify("turn/completed", turn=turn("turn-2", "completed"))
+elif scenario == "stop":
+    interrupt = expect("turn/interrupt")
+    send(id=interrupt["id"], result={})
+    notify("turn/completed", turn=turn("turn-1", "interrupted"))
+assert sys.stdin.read() == ""
+'''
+
+
+def _steered(tmp_path: Path, session, scenario: str, *ops: tuple[str, str | None]):
+    fake = tmp_path / "codex"
+    fake.write_text(f"#!{sys.executable}\n{STEER_SERVER}")
+    fake.chmod(0o755)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    ids = []
+    for op, text in ops:
+        request = steer_control.new_request("steer", op, "ops", text=text)
+        steer_control.enqueue_request(spool, request)
+        ids.append(request.id)
+    plan = launch(["codex", "exec", "-"], tmp_path)
+    assert isinstance(plan, AppServerLaunch)
+    logs: list[str] = []
+    adapter = CodexSteer(plan, "brief", session, spool=spool, job_id="steer", log=logs.append, poll_seconds=0.05)
+    code = job_run.run(
+        plan.argv, beat=lambda: None, interval=1, log=print, cwd=tmp_path,
+        env={"PATH": str(tmp_path), "SCENARIO": scenario}, duplex=adapter.run,
+    )
+    sent = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    acks = [json.loads(next(spool.glob(f"*{request_id}.json")).read_text()).get("ack") for request_id in ids]
+    assert logs == []
+    return code, adapter, [frame for frame in sent if "method" in frame], acks
+
+
+def _steer_records(tmp_path: Path) -> list[dict]:
+    replay = [json.loads(line) for line in (tmp_path / "stream.jsonl").read_text().splitlines()]
+    return [
+        {key: record[key] for key in ("actor", "op", "text", "status")}
+        for record in replay if record["kind"] == "steer"
+    ]
+
+
+def _input(text: str) -> list[dict]:
+    return [{"type": "text", "text": text, "text_elements": []}]
+
+
+def test_a_nudge_mid_turn_steers_the_active_turn_once(tmp_path: Path, codex_session) -> None:
+    session, _ = codex_session
+    code, adapter, sent, acks = _steered(tmp_path, session, "steer", ("nudge", "also add tests"))
+    assert code == 0
+    assert [frame["method"] for frame in sent] == [
+        "initialize", "initialized", "thread/start", "turn/start", "turn/steer",
+    ]
+    assert sent[-1]["params"] == {"threadId": "thread-1", "expectedTurnId": "turn-1", "input": _input("also add tests")}
+    assert [ack["status"] for ack in acks] == ["applied"]
+    assert adapter.active_turn is None
+    session.finish(0)
+    assert _steer_records(tmp_path) == [{"actor": "ops", "op": "nudge", "text": "also add tests", "status": "applied"}]
+
+
+def test_a_nudge_that_loses_the_completion_race_starts_a_new_turn(tmp_path: Path, codex_session) -> None:
+    session, _ = codex_session
+    code, adapter, sent, acks = _steered(tmp_path, session, "race", ("nudge", "one more thing"))
+    assert code == 0
+    assert [frame["method"] for frame in sent] == [
+        "initialize", "initialized", "thread/start", "turn/start", "turn/steer", "turn/start",
+    ]
+    assert sent[-1]["params"] == {"threadId": "thread-1", "input": _input("one more thing")}
+    assert [ack["status"] for ack in acks] == ["applied"]
+    assert adapter.active_turn is None
+    events = [json.loads(line)["type"] for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert events == ["thread.started", "turn.started", "turn.completed", "turn.started", "turn.completed"]
+
+
+def test_stop_interrupts_the_turn_and_ends_the_session(tmp_path: Path, codex_session) -> None:
+    session, _ = codex_session
+    code, _adapter, sent, acks = _steered(tmp_path, session, "stop", ("stop", None))
+    assert code == 0
+    assert sent[-1] == {"id": sent[-1]["id"], "method": "turn/interrupt", "params": {
+        "threadId": "thread-1", "turnId": "turn-1",
+    }}
+    assert [ack["status"] for ack in acks] == ["applied"]
+
+
+def test_each_request_is_recorded_and_acked(tmp_path: Path, codex_session) -> None:
+    session, _ = codex_session
+    _code, _adapter, sent, acks = _steered(
+        tmp_path, session, "stop", ("pause", None), ("resume", "go on"), ("stop", None), ("nudge", "too late"),
+    )
+    assert [frame["method"] for frame in sent].count("turn/interrupt") == 1
+    assert [(ack["status"], ack["detail"]) for ack in acks] == [
+        ("rejected", "Codex steering does not support pause yet"),
+        ("rejected", "Codex steering does not support resume yet"),
+        ("applied", ""),
+        ("rejected", "session ended"),
+    ]
+    session.finish(0)
+    assert _steer_records(tmp_path) == [
+        {"actor": "ops", "op": "pause", "text": None, "status": "rejected"},
+        {"actor": "ops", "op": "resume", "text": "go on", "status": "rejected"},
+        {"actor": "ops", "op": "stop", "text": None, "status": "applied"},
+        {"actor": "ops", "op": "nudge", "text": "too late", "status": "rejected"},
+    ]
