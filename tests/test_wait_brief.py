@@ -1,8 +1,10 @@
-"""lib/wait_brief.py: the brief's typed shape, its JSON and key gate (#3429), and its value types."""
-
 import copy
 import dataclasses
 import json
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -46,6 +48,25 @@ NEUTRAL = Brief(
     action_context=MappingProxyType({}),
     confidence="low",
 )
+
+
+FIELDS = [
+    ("tldr", ["tldr"], 200, True),
+    ("decision_prompt", ["decision_prompt"], 240, True),
+    ("why_it_matters", ["why_it_matters"], 400, True),
+    ("recommended.id", ["recommended", "id"], 60, True),
+    ("recommended.reason", ["recommended", "reason"], 300, True),
+    ("choices[0].label", ["choices", 0, "label"], 60, True),
+    ("choices[0].detail", ["choices", 0, "detail"], 200, False),
+    ("choices[0].reply_text", ["choices", 0, "reply_text"], 500, True),
+    ("action_context.question_id", ["action_context", "question_id"], 200, False),
+]
+
+
+def read_field(value, path):
+    for key in path:
+        value = value[key] if isinstance(value, (dict, MappingProxyType, list, tuple)) else getattr(value, key)
+    return value
 
 
 def edited(path, value=None, drop=False):
@@ -148,6 +169,166 @@ def test_six_valid_action_context_keys_are_accepted():
 
 
 @pytest.mark.parametrize(
+    ("path", "cap"), [(path, cap) for _, path, cap, _ in FIELDS], ids=[row[0] for row in FIELDS]
+)
+def test_strings_at_their_cap_are_kept_whole(path, cap):
+    at_cap = "a" * cap
+
+    brief = parse_brief(edited(path, at_cap), WHY)
+
+    assert isinstance(brief, Brief)
+    assert read_field(brief, path) == at_cap
+    assert read_field(brief.as_dict(), path) == at_cap
+
+
+def test_optional_strings_may_be_empty():
+    doc = copy.deepcopy(BASE)
+    doc["choices"][0]["detail"] = ""
+    doc["action_context"]["question_id"] = ""
+
+    brief = parse_brief(json.dumps(doc), WHY)
+
+    assert isinstance(brief, Brief)
+    assert brief.choices[0].detail == ""
+    assert brief.action_context["question_id"] == ""
+    assert brief.as_dict() == doc
+    assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif dataclasses.is_dataclass(value):
+        for field in dataclasses.fields(value):
+            yield from _strings(getattr(value, field.name))
+    elif isinstance(value, MappingProxyType):
+        for key, item in value.items():
+            yield key
+            yield from _strings(item)
+    elif isinstance(value, tuple):
+        for item in value:
+            yield from _strings(item)
+
+
+def test_every_accepted_string_passes_through_redact(monkeypatch):
+    import lib.dashboard
+
+    real_redact = lib.dashboard.redact
+    seen: list[str] = []
+
+    def spy(text):
+        seen.append(text)
+        return real_redact(text)
+
+    monkeypatch.setattr("lib.dashboard.redact", spy)
+
+    for kind, confidence in [("choice", "low"), ("action", "medium"), ("action", "high")]:
+        seen.clear()
+        doc = copy.deepcopy(BASE)
+        doc["recommended"]["kind"] = kind
+        doc["confidence"] = confidence
+        doc["choices"][1]["detail"] = ""
+        doc["action_context"]["empty_note"] = ""
+
+        brief = parse_brief(json.dumps(doc), WHY)
+
+        assert isinstance(brief, Brief)
+        assert brief.recommended is not None
+        assert brief.recommended.kind == kind
+        assert brief.confidence == confidence
+        assert Counter(seen) == Counter(_strings(brief))
+
+
+@pytest.mark.parametrize("target", ["choice", "medium"], ids=["kind", "confidence"])
+def test_a_literal_redact_changes_outside_its_allowed_set_is_rejected(monkeypatch, target):
+    monkeypatch.setattr("lib.dashboard.redact", lambda text: "[redacted]" if text == target else text)
+
+    assert parse_brief(json.dumps(BASE), WHY) == Rejected("wrong-type")
+
+
+def test_a_context_key_redact_would_change_is_rejected(monkeypatch):
+    monkeypatch.setattr("lib.dashboard.redact", lambda text: "[redacted]" if text == "question_id" else text)
+
+    assert parse_brief(json.dumps(BASE), WHY) == Rejected("context-key")
+
+
+def test_every_string_is_redacted():
+    from lib.dashboard import redact
+
+    token = "ghp_" + "A1b2" * 9
+    email = "a@b.co"
+    url = "https://example.com/secret"
+    doc = {
+        "tldr": f"Rotate {token} now.",
+        "decision_prompt": f"Send to {email}?",
+        "why_it_matters": f"Leaked at {url}.",
+        "recommended": {"kind": "choice", "id": f"rotate {token}", "reason": f"Matches {email}."},
+        "choices": [
+            {
+                "label": f"Keep {url}",
+                "detail": f"Detail {token}",
+                "reply_text": f"Reply {email}",
+                "is_default": True,
+            },
+            {
+                "label": f"Drop {token}",
+                "detail": f"See {url}",
+                "reply_text": f"Mail {email} and {url}",
+                "is_default": False,
+            },
+        ],
+        "action_context": {"question_id": f"ctx {token}"},
+        "confidence": "medium",
+    }
+
+    brief = parse_brief(json.dumps(doc), WHY)
+
+    assert isinstance(brief, Brief)
+    paths = [
+        ["tldr"],
+        ["decision_prompt"],
+        ["why_it_matters"],
+        ["recommended", "id"],
+        ["recommended", "reason"],
+        ["choices", 0, "label"],
+        ["choices", 0, "detail"],
+        ["choices", 0, "reply_text"],
+        ["choices", 1, "label"],
+        ["choices", 1, "detail"],
+        ["choices", 1, "reply_text"],
+        ["action_context", "question_id"],
+    ]
+    for path in paths:
+        raw = read_field(doc, path)
+        parsed = read_field(brief, path)
+        assert parsed == redact(raw)
+        assert parsed != raw
+
+    exported = json.dumps(brief.as_dict())
+    for secret in (token, email, url):
+        assert secret not in exported
+    assert parse_brief(exported, WHY) == brief
+
+
+def test_cap_applies_to_the_redacted_text():
+    raw_tldr = "Rotate ghp_" + "A1b2" * 60
+    assert len(raw_tldr) == 251
+
+    brief = parse_brief(edited(["tldr"], raw_tldr), WHY)
+
+    assert isinstance(brief, Brief)
+    assert brief.tldr == "Rotate [redacted-token]"
+
+
+def test_importing_the_module_does_not_load_the_dashboard():
+    subprocess.run(
+        [sys.executable, "-c", "import sys, lib.wait_brief; assert 'lib.dashboard' not in sys.modules"],
+        cwd=Path(__file__).resolve().parent.parent,
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
     ("text", "reason"),
     [
         pytest.param("Keep the shared cache.", "not-json", id="prose"),
@@ -245,6 +426,50 @@ def test_six_valid_action_context_keys_are_accepted():
             pytest.param(edited(["confidence"], value), "wrong-type", id=f"confidence-{name}")
             for name, value in [("other", "very-high"), ("int", 1), ("null", None), ("object", {"level": "high"})]
         ),
+        *(
+            pytest.param(edited(path, "a" * (cap + 1)), "oversize", id=f"oversize-{name}")
+            for name, path, cap, _required in FIELDS
+        ),
+        *(
+            pytest.param(edited(path, ""), "empty", id=f"empty-{name}")
+            for name, path, _cap, required in FIELDS
+            if required
+        ),
+        *(
+            pytest.param(edited(path, " \u00a0 "), "empty", id=f"whitespace-{name}")
+            for name, path, _cap, _required in FIELDS
+        ),
+        *(
+            pytest.param(edited(["choices", 0, "reply_text"], f"Keep{ch}cache"), "control", id=f"control-{name}")
+            for name, ch in [
+                ("newline", "\n"),
+                ("tab", "\t"),
+                ("cr", "\r"),
+                ("nul", "\x00"),
+                ("bel", "\x07"),
+                ("esc", "\x1b"),
+                ("del", "\x7f"),
+                ("c1-nel", "\x85"),
+                ("alm", "\u061c"),
+                ("lrm", "\u200e"),
+                ("rlm", "\u200f"),
+                ("lre", "\u202a"),
+                ("rle", "\u202b"),
+                ("pdf", "\u202c"),
+                ("lro", "\u202d"),
+                ("rlo", "\u202e"),
+                ("lri", "\u2066"),
+                ("rli", "\u2067"),
+                ("fsi", "\u2068"),
+                ("pdi", "\u2069"),
+            ]
+        ),
+        *(
+            pytest.param(edited(path, "line one\nline two"), "control", id=f"control-in-{name}")
+            for name, path, _cap, _required in FIELDS
+        ),
+        pytest.param(edited(["tldr"], "Keep\x07"), "control", id="control-stripped-by-redact"),
+        pytest.param(edited(["tldr"], "x" * 189 + " a@b.co"), "oversize", id="oversize-redaction-grows-past-cap"),
     ],
 )
 def test_rejects(text, reason):
