@@ -932,7 +932,7 @@ class QaWorker:
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
     def _streams_activity(self, runner: str) -> bool:
-        return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and hasattr(self.runners[runner], "activity")
+        return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and hasattr(self.runners.get(runner), "activity")
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
@@ -1135,7 +1135,9 @@ class QaWorker:
             return
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            _set_state(connection, row.lane_id, "dropped", reason, self.queue.now())
+            _set_state(
+                connection, row.lane_id, "dropped", reason, self.queue.now(), streams=self._streams_activity(row.runner)
+            )
             _relaunch(connection, row, self.queue.now())
             connection.commit()
 
@@ -1422,7 +1424,10 @@ class QaWorker:
 
     def _close(self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None) -> None:
         with self.queue.connect() as connection:
-            _set_state(connection, row.lane_id, state, reason, self.queue.now(), result=result)
+            _set_state(
+                connection, row.lane_id, state, reason, self.queue.now(), result=result,
+                streams=self._streams_activity(row.runner),
+            )
 
     def _lanes(self, run_id: str) -> list[LaneRow]:
         with self.queue.connect() as connection:
@@ -1623,11 +1628,14 @@ def _set_state(
     now: float,
     *,
     result: dict | None = None,
+    streams: bool = False,
 ) -> None:
     connection.execute(
         """
-        UPDATE qa_lanes SET state = ?, reason = ?, result = ?, finished_at = ?
+        UPDATE qa_lanes SET state = ?, reason = ?, result = ?, finished_at = ?,
+            activity_polls = CASE WHEN ? AND state = 'running' THEN COALESCE(activity_polls, 0)
+                ELSE activity_polls END
         WHERE lane_id = ? AND state IN ('launching', 'running')
         """,
-        (state, reason, None if result is None else json.dumps(result, sort_keys=True), now, lane_id),
+        (state, reason, None if result is None else json.dumps(result, sort_keys=True), now, streams, lane_id),
     )

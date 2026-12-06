@@ -3496,6 +3496,31 @@ def test_a_lane_running_before_streaming_was_enabled_is_polled_and_finished_when
     assert [(row[0], row[4]) for row in lane_telemetry(lab)] == [(lane_id(lab), finished)]
 
 
+def test_a_lane_running_before_streaming_was_enabled_keeps_its_poll_when_the_worker_restarts_after_it_closes(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, None, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    assert lab.run.rows("SELECT state, activity_polls FROM qa_lanes") == [("running", None)]
+
+    lab.worker.environ[telemetry.REPLAY_ROOT_ENV] = str(replay_root)
+    lab.worker = lab.new_worker()
+    activity.say("last evidence")
+    lab.silent.clear()
+    lab.worker.tick()
+    assert lab.lanes()[0][3] == "reported"
+    lab.worker = lab.new_worker()
+    lab.tick(3)
+
+    assert activity.calls == 1
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["last evidence"]
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [(row[0], row[4]) for row in lane_telemetry(lab)] == [(lane_id(lab), finished)]
+
+
 def test_a_poll_owed_after_a_replay_finished_does_not_reopen_it(tmp_path: Path, replay_root: Path) -> None:
     activity = Activity()
     lab = streaming_lab(tmp_path, replay_root, activity)
