@@ -497,11 +497,9 @@ def run(
     through the process group), or a command killed by a signal. A cancel
     seen before run returns gives 128 + SIGTERM; otherwise run returns the
     last command's status. A signal caught once the command has exited is
-    queued instead: the kernel delivered the command's SIGCHLD (to run, or
-    to the macOS anchor) before it, however late its handler runs (_Order).
-    `after` still runs, but
-    the argv it returns never starts and run returns 128 + the first such
-    signal (#3428).
+    queued instead, judged by when the signal was delivered, not when its
+    handler runs. `after` still runs, but the argv it returns never starts
+    and run returns 128 + the first such signal (#3428).
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -537,7 +535,7 @@ def run(
     exited: _Exit | None = None
     anchored: bool | None = None
     spawning: list[int] = []
-    order: _Order | None = None
+    order: _DeliveryOrder | None = None
     asked: list[int] = []
     sent: list[int] = []
     late: list[int] = []
@@ -549,9 +547,9 @@ def run(
         except ProcessLookupError:
             pass
 
-    def alive(signum: int) -> bool:
+    def caught_alive(signum: int) -> bool:
         assert order is not None
-        return order.caught_before_exit(signum, bool(anchored))
+        return order.pop_caught_before_exit(signum, bool(anchored))
 
     def settle(signum: int, running: bool) -> None:
         if anchored:
@@ -599,7 +597,7 @@ def run(
         elif waited:
             late.append(signum)
         else:
-            settle(signum, alive(signum))
+            settle(signum, caught_alive(signum))
 
     def shut() -> None:
         nonlocal status
@@ -736,7 +734,7 @@ def run(
                         return
                     assert gate is not None
                     if order is not None:
-                        order.forget_exits()
+                        order.drop_exits_before_go()
                     try:
                         os.write(gate, b"go\n")
                     except BrokenPipeError:
@@ -794,7 +792,7 @@ def run(
             anchored = False
         if launched:
             for signum in spawning:
-                settle(signum, alive(signum))
+                settle(signum, caught_alive(signum))
         if launched and execed is not None:
             execed()
         if launched and not at_gate and feed is not None:
@@ -870,7 +868,7 @@ def run(
     wakeup: int | None = None
     try:
         if steer is not None:
-            order = _Order()
+            order = _DeliveryOrder()
             wakeup = signal.set_wakeup_fd(order.mine.fileno())
             if signal.getsignal(signal.SIGCHLD) is not signal.SIG_IGN:
                 previous[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, _ignore)
@@ -1089,12 +1087,8 @@ def _ignore(_signum: int, _frame: FrameType | None) -> None:
     pass
 
 
-class _Order:
-    """The signals run catches and the command's exit, in the order the kernel
-    delivered them (#3428). Run's wakeup fd and, on macOS, the anchor's both
-    write to one datagram socket, each from its own address: run catches
-    SIGCHLD for a command it spawned directly, the anchor for the command it
-    started. The order holds however late a signal's Python handler runs."""
+class _DeliveryOrder:
+    """#3428: Python runs a signal's handler late; its wakeup byte is written at delivery."""
 
     def __init__(self) -> None:
         linux = sys.platform.startswith("linux")
@@ -1125,14 +1119,11 @@ class _Order:
         self._drain()
         self.seen.clear()
 
-    def forget_exits(self) -> None:
-        """Before the command can run, a SIGCHLD is some other child's."""
+    def drop_exits_before_go(self) -> None:
         self._drain()
         self.seen = [event for event in self.seen if event[1] != signal.SIGCHLD]
 
-    def caught_before_exit(self, signum: int, anchored: bool) -> bool:
-        """Whether run caught signum before the command exited. Each call
-        takes every catch of signum seen so far and judges by the first."""
+    def pop_caught_before_exit(self, signum: int, anchored: bool) -> bool:
         self._drain()
         me = self.mine.getsockname()
         exits = (self.anchor if anchored else self.mine).getsockname(), signal.SIGCHLD
