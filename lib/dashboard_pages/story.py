@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import json
 
-from lib.dashboard_pages.ticket_detail import _no_ticket
+from lib.dashboard_pages.common import _e
 from lib.dashboard_static import read_asset
 from lib.queue import STOPPED_BY_APPROVER
+
+PANELS = {
+    "none": ("No ticket chosen", ""),
+    "loading": ("Loading ticket", "Loading ticket {}… "),
+    "missing": ("Ticket not found", "{} is not a tracked ticket. "),
+}
 
 STORY_TILES = {
     "running": ("elapsed", "heartbeat", "round", "hops"),
@@ -75,6 +81,14 @@ SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
     "hold": STORY_HOLD,
 }))
+
+
+def _no_ticket(address: str | None, loaded: bool, href: str = "job.html", name: str = "Tickets board") -> str:
+    title, lead = PANELS["none" if address is None else "missing" if loaded else "loading"]
+    return (
+        f'<section class="panel"><h1><span>{title}</span></h1>'
+        f'<p class="empty">{lead.format(_e(address))}Pick a ticket on the <a href="{href}">{name}</a>.</p></section>'
+    )
 
 
 def story_main(snapshot: dict) -> str:

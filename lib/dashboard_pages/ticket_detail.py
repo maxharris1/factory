@@ -20,6 +20,7 @@ from lib.dashboard_pages.common import (
 from lib.dashboard_pages import journey_canvas
 from lib.dashboard_pages.journey_canvas import TINT
 from lib.dashboard_pages.lanes import TILE_STATE
+from lib.dashboard_pages.story import PANELS, _no_ticket
 from lib.dashboard_pages.tickets import WAITING, _px
 from lib.dashboard_static import read_asset
 from lib.exposure import UNKNOWN
@@ -66,11 +67,6 @@ END_PHASES = ("Stop", "Shipped")
 READ_ONLY = ("This page is read-only.", "This page is read-only; it is not done from here.",
              "This page is read-only; neither is done from here.",
              "This page is read-only; none of these is done from here.")
-PANELS = {
-    "none": ("No ticket chosen", ""),
-    "loading": ("Loading ticket", "Loading ticket {}… "),
-    "missing": ("Ticket not found", "{} is not a tracked ticket. "),
-}
 
 
 PHONE_CSS = read_asset("css/ticket_detail_phone.css")
@@ -996,14 +992,6 @@ def _ticket_article(found: dict, snapshot: dict) -> str:
         + "".join(SECTIONS[name](part) for name in spec.get("lead", ()))
         + _cols(part, spec["sections"])
         + "</article>"
-    )
-
-
-def _no_ticket(address: str | None, loaded: bool, href: str = "job.html", name: str = "Tickets board") -> str:
-    title, lead = PANELS["none" if address is None else "missing" if loaded else "loading"]
-    return (
-        f'<section class="panel"><h1><span>{title}</span></h1>'
-        f'<p class="empty">{lead.format(_e(address))}Pick a ticket on the <a href="{href}">{name}</a>.</p></section>'
     )
 
 
