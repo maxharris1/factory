@@ -16,13 +16,15 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
+import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-from typing import Literal, get_args
+from typing import IO, Literal, Protocol, get_args
 
 from lib import device_pool, job_detail, lane_limit, live_settings, telemetry
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
@@ -62,11 +64,215 @@ BACKOFF_SECONDS = 300
 BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
+LOCAL_DOCKER_RUNNER = "local-docker"
+_LOCAL_DOCKER_TELEMETRY_COMMAND = ("claude", "-p", "--output-format", "stream-json", "--verbose")
+TELEMETRY_FINISH_TIMEOUT = 0.5
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
+
 def _safe_log_detail(exc: Exception, *, max_len: int = 240) -> str:
     return _sanitize_error_text(str(exc), max_len=max_len)
+
+
+class _LogProc(Protocol):
+    stdout: IO[bytes] | None
+
+    def poll(self) -> int | None: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    def wait(self, timeout: float | None = None) -> int: ...
+
+
+def _proc_running(proc: _LogProc) -> bool:
+    try:
+        return proc.poll() is None
+    except Exception:
+        return False
+
+
+def _wait_proc(proc: _LogProc, timeout: float) -> None:
+    if timeout <= 0:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        pass
+
+
+def _terminate_proc(proc: _LogProc, *, deadline: float) -> None:
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    _wait_proc(proc, min(0.15, max(0.0, deadline - time.monotonic())))
+    if _proc_running(proc):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        _wait_proc(proc, min(0.1, max(0.0, deadline - time.monotonic())))
+
+
+def _close_session_logs(session: telemetry.Session) -> None:
+    if session.raw_log is not None:
+        try:
+            session.raw_log.close()
+        except Exception:
+            pass
+    if session.replay is not None:
+        try:
+            session.replay.log.close()
+        except Exception:
+            pass
+
+
+class _LocalLaneTelemetry:
+    def __init__(
+        self,
+        *,
+        lane_id: str,
+        parent_job_id: str,
+        lane_no: int,
+        run_id: str,
+        log: Callable[[str], None],
+    ) -> None:
+        self.lane_id = lane_id
+        self.parent_job_id = parent_job_id
+        self.lane_no = lane_no
+        self.run_id = run_id
+        self._log = log
+        self._session: telemetry.Session | None = None
+        self._proc: _LogProc | None = None
+        self._thread: threading.Thread | None = None
+        self._started = False
+        self._finished = False
+        self._warned: set[str] = set()
+        self._warn_lock = threading.Lock()
+
+    def _warn(self, key: str, detail: str) -> None:
+        with self._warn_lock:
+            if key in self._warned:
+                return
+            self._warned.add(key)
+        self._log(" ".join(f"qa lane {self.lane_no} of {self.run_id}: telemetry {detail}".split()))
+
+    def start(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        repo: str,
+        open_log_stream: Callable[[str], _LogProc],
+        agent_id: str,
+        environ: Mapping[str, str],
+    ) -> None:
+        if self._started or self._finished:
+            return
+        self._started = True
+        session_env = {key: value for key, value in environ.items() if key != telemetry.STATE_DIR_ENV}
+        try:
+            session = telemetry.start_session(
+                connect=queue.connect,
+                database=queue.path,
+                job_id=self.lane_id,
+                parent_job_id=self.parent_job_id,
+                bot="qa",
+                repo=repo,
+                command=_LOCAL_DOCKER_TELEMETRY_COMMAND,
+                log=self._log,
+                environ=session_env,
+            )
+        except Exception as exc:
+            self._warn("start", f"start failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return
+        if session is None:
+            return
+        session.stdout = None
+        try:
+            proc = open_log_stream(agent_id)
+        except Exception as exc:
+            self._warn("stream", f"log stream failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            _close_session_logs(session)
+            return
+        stream = getattr(proc, "stdout", None)
+        if stream is None:
+            self._warn("stream", "log stream failed: missing stdout")
+            _close_session_logs(session)
+            if _proc_running(proc):
+                _terminate_proc(proc, deadline=time.monotonic() + TELEMETRY_FINISH_TIMEOUT)
+            return
+
+        def _consume() -> None:
+            try:
+                session.consume(stream)
+            except Exception as exc:
+                self._warn("consume", f"stream read failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_consume, name=f"qa-telemetry-{self.lane_id[:12]}", daemon=True)
+        self._session = session
+        self._proc = proc
+        self._thread = thread
+        try:
+            thread.start()
+        except Exception as exc:
+            self._session = None
+            self._proc = None
+            self._thread = None
+            self._warn("thread", f"reader start failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            try:
+                stream.close()
+            except Exception:
+                pass
+            if _proc_running(proc):
+                _terminate_proc(proc, deadline=time.monotonic() + TELEMETRY_FINISH_TIMEOUT)
+            _close_session_logs(session)
+
+    def poll(self) -> None:
+        session = self._session
+        if self._finished or session is None:
+            return
+        try:
+            session.flush()
+        except Exception as exc:
+            self._warn("flush", f"flush failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+
+    def finish(self, exit_code: int | None = None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        session, proc, thread = self._session, self._proc, self._thread
+        self._session = None
+        self._proc = None
+        self._thread = None
+        if session is None:
+            return
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
+        if thread is not None and thread.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            if proc is not None and _proc_running(proc):
+                thread.join(timeout=min(0.05, remaining))
+            else:
+                thread.join(timeout=remaining)
+        if proc is not None and _proc_running(proc):
+            _terminate_proc(proc, deadline=deadline)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                self._warn(
+                    "finish-timeout",
+                    f"stream reader still active after {TELEMETRY_FINISH_TIMEOUT:.1f}s; finishing anyway",
+                )
+        try:
+            session.finish(exit_code)
+        except Exception as exc:
+            self._warn("finish", f"finish failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+        finally:
+            _close_session_logs(session)
 
 
 _WORDS = {
@@ -550,7 +756,9 @@ class QaWorker:
     linear: LinearClient | None = None
     upload_cap: int = UPLOAD_CAP_BYTES
     place: Callable[[sqlite3.Connection, str, str], bool] = lambda connection, job_id, repo: True
+    environ: Mapping[str, str] | None = None
     _plans: dict[str, RunPlan] = field(default_factory=dict)
+    _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict)
     _low_disk: set[str] = field(default_factory=set)
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
@@ -845,7 +1053,7 @@ class QaWorker:
             break
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
+            updated = connection.execute(
                 """
                 UPDATE qa_lanes SET agent_id = ?, agent_url = ?, state = 'running', started_at = ?, pack_keys = ?,
                     activity_polls = ?
@@ -855,8 +1063,13 @@ class QaWorker:
                     launched.agent_id, launched.url, self.queue.now(), _keys(links),
                     0 if self._streams_activity(runner) else None, row.lane_id,
                 ),
-            )
+            ).rowcount
             connection.commit()
+        if updated == 1:
+            self._start_telemetry(
+                plan,
+                replace(row, runner=runner, agent_id=launched.agent_id, agent_url=launched.url, state="running"),
+            )
         return "launched"
 
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
@@ -896,9 +1109,11 @@ class QaWorker:
         try:
             if trigger not in FINAL_INTAKE:
                 if self.queue.now() - row.started_at >= plan.qa.timeout_minutes * 60:
+                    self._finish_telemetry(row)
                     runner.stop(row.agent_id)
                     trigger = "timeout-final-intake"
                 else:
+                    self._poll_telemetry(plan, row)
                     try:
                         found = self._intake(plan, row)
                     except StorageError:
@@ -1108,11 +1323,12 @@ class QaWorker:
         if pending:
             return False
         if release:
-            self._release(row)
+            self._release(row, exit_code=0)
         self._close(row, "reported", None, result=result)
         return True
 
-    def _release(self, row: LaneRow) -> None:
+    def _release(self, row: LaneRow, *, exit_code: int | None = None) -> None:
+        self._finish_telemetry(row, exit_code=exit_code)
         try:
             self.runners[row.runner].stop(row.agent_id)
         except Exception as exc:
@@ -1128,6 +1344,7 @@ class QaWorker:
         )
 
     def _drop(self, row: LaneRow, reason: str, *, stop: bool = True) -> None:
+        self._finish_telemetry(row)
         if stop:
             self.runners[row.runner].stop(row.agent_id)
         if row.attempt == 2:
@@ -1285,6 +1502,7 @@ class QaWorker:
                         " WHERE lane_id = ? AND agent_id IS NULL",
                         (agent_id, launched.url, _keys(links), row.lane_id),
                     )
+            self._finish_telemetry(row)
             runner.stop(agent_id)
         except Exception as exc:
             self.log(f"qa lane {row.lane_id}: stop failed: {type(exc).__name__}; retrying")
@@ -1422,7 +1640,53 @@ class QaWorker:
             _fail_unplanned(connection, job.id, reason, now)
         self.log(f"qa job {job.id}: failed, {reason}")
 
+    def _environ(self) -> Mapping[str, str]:
+        return os.environ if self.environ is None else self.environ
+
+    def _log_stream_opener(self, row: LaneRow) -> Callable[[str], _LogProc] | None:
+        if row.runner != LOCAL_DOCKER_RUNNER or not row.agent_id:
+            return None
+        if not self._environ().get(telemetry.REPLAY_ROOT_ENV):
+            return None
+        opener = getattr(self.runners.get(row.runner), "open_log_stream", None)
+        return opener if callable(opener) else None
+
+    def _start_telemetry(self, plan: RunPlan, row: LaneRow) -> _LocalLaneTelemetry | None:
+        existing = self._telemetry.get(row.lane_id)
+        if existing is not None:
+            return existing
+        opener = self._log_stream_opener(row)
+        if opener is None or not row.agent_id:
+            return None
+        entry = _LocalLaneTelemetry(
+            lane_id=row.lane_id,
+            parent_job_id=row.job_id,
+            lane_no=row.lane_no,
+            run_id=row.run_id,
+            log=self.log,
+        )
+        self._telemetry[row.lane_id] = entry
+        entry.start(
+            queue=self.queue,
+            repo=plan.repo,
+            open_log_stream=opener,
+            agent_id=row.agent_id,
+            environ=self._environ(),
+        )
+        return entry
+
+    def _poll_telemetry(self, plan: RunPlan, row: LaneRow) -> None:
+        entry = self._start_telemetry(plan, row)
+        if entry is not None:
+            entry.poll()
+
+    def _finish_telemetry(self, row: LaneRow, *, exit_code: int | None = None) -> None:
+        entry = self._telemetry.pop(row.lane_id, None)
+        if entry is not None:
+            entry.finish(exit_code)
+
     def _close(self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None) -> None:
+        self._finish_telemetry(row)
         with self.queue.connect() as connection:
             _set_state(
                 connection, row.lane_id, state, reason, self.queue.now(), result=result,
