@@ -3818,9 +3818,167 @@ def test_status_only_updates_keep_published_qa_panel_visible_for_live_tickets(tm
         )
         present = [step["qa_present"] for step in out["steps"] if "qa_present" in step]
         assert present == [True, True, True, True], (tid, present)
-        if tid in ("102", "103"):
-            counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
-            assert counts == [3], (tid, counts)
+        counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
+        assert counts == [3], (tid, counts)
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ("running", "idle"))
+def test_skewed_publish_refreshes_qa_when_newest_head_is_scope_none(tmp_path: Path, kind: str) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from lib.queue import JobRequest
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _run
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    queue = make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "310", state="review")
+    if kind == "running":
+        queue.enqueue(
+            JobRequest(repo=REPO, ticket_id="310", action="review", recipient="codex",
+                       source_comment_id="c-310", timeout_seconds=600),
+            dedupe_key="k-310",
+        )
+        assert queue.claim("codex") is not None
+    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
+    run_id = "8" * 32
+    with closing(sqlite3.connect(db)) as connection, connection:
+        _run(connection, run_id, "310", head="h1", state="reported", result="PASS",
+             started_at=NOW - 200, finished_at=NOW - 30, evidence_dir=f"{EVIDENCE_ROOT}/{run_id}",
+             comment_id="9310")
+        _lane(connection, run_id, 0, ["qa-1"], results={"qa-1": "verified"})
+        _run(connection, "9" * 32, "310", head="h2", scope="none", state="reported", result="PASS",
+             reason="qa-not-required", started_at=NOW - 20, finished_at=NOW - 10)
+    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    addr = f"{REPO}#310"
+    assert newer["qa"]["runs"] == []
+    assert len(newer[RECORDS][addr]["qa"]) == 1
+
+    script = page_script(newer.get("statechart"))
+    status = _unloaded(newer)
+    out = run_harness(
+        tmp_path / f"scope-none-{kind}", SKEWED, script, status, "ticket", TICKET_IDS,
+        [["count"], ["publish", tickets_json(newer)], ["poll", status], ["poll", status], ["count"]],
+        "#t=" + _quote(addr), tickets_json(older),
+    )
+    assert [step["tickets"] for step in out["steps"] if "tickets" in step] == [1, 2]
+    assert '<span class="chip ok">QA PASS</span>' in _qa_section(out["html"]["ticketview"])
+    assert out["html"]["ticketview"] == _ticket_server(newer, addr)
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ("running", "idle"))
+def test_unchanged_two_head_qa_record_does_not_refetch_on_repeated_skewed_polls(tmp_path: Path, kind: str) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from lib.queue import JobRequest
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    queue = make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "311", state="review")
+        _run(connection, "a" * 32, "311", head="h1", state="reported", result="PASS",
+             evidence_dir=f"{EVIDENCE_ROOT}/{'a' * 32}", finished_at=NOW - 300)
+        _run(connection, "b" * 32, "311", head="h2", state="reported", result="PASS",
+             evidence_dir=f"{EVIDENCE_ROOT}/{'b' * 32}", finished_at=NOW - 100)
+    if kind == "running":
+        queue.enqueue(
+            JobRequest(repo=REPO, ticket_id="311", action="review", recipient="codex",
+                       source_comment_id="c-311", timeout_seconds=600),
+            dedupe_key="k-311",
+        )
+        assert queue.claim("codex") is not None
+    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
+    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    addr = f"{REPO}#311"
+    assert len(newer["qa"]["runs"]) == 1
+    assert len(newer[RECORDS][addr]["qa"]) == 2
+
+    script = page_script(newer.get("statechart"))
+    status = _unloaded(newer)
+    out = run_harness(
+        tmp_path / f"steady-two-head-{kind}", SKEWED, script, status, "ticket", TICKET_IDS,
+        [["count"], ["poll", status], ["poll", status], ["count"]],
+        "#t=" + _quote(addr), tickets_json(older),
+    )
+    assert [step["tickets"] for step in out["steps"] if "tickets" in step] == [1, 1]
+    assert _qa_section(out["html"]["ticketview"]) == _qa_section(_ticket_server(newer, addr))
+
+
+@needs_node
+def test_status_only_updates_keep_published_qa_visible_for_nonnumeric_and_redacted_records(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from lib.queue import JobRequest
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+
+    qa_harness = SKEWED.replace(
+        "    } else if (kind === 'poll') {",
+        "    } else if (kind === 'qa_present') {\n"
+        "      steps.push({qa_present: !!find(body, n => n.attrs['data-sec'] === 'qa')});\n"
+        "    } else if (kind === 'poll') {",
+    )
+    cases = (
+        ("hash-id-running", [("a#b", "c" * 32, True)], f"{REPO}#a#b"),
+        ("tilde-id-running", [("~2", "d" * 32, True)], f"{REPO}#~2"),
+        ("redacted-idle", [("b@example.invalid", "e" * 32, False)], f"{REPO}#[redacted-email]"),
+        ("redacted-pair-idle", [
+            ("a@example.invalid", "1" * 32, False),
+            ("b@example.invalid", "2" * 32, False),
+        ], f"{REPO}#[redacted-email]~2"),
+    )
+    for label, specs, addr in cases:
+        case_dir = tmp_path / label
+        db_dir = case_dir / "db"
+        db_dir.mkdir(parents=True)
+        db = db_dir / "orch.db"
+        queue = make_db(db)
+        for index, (tid, run_id, live) in enumerate(specs):
+            with closing(sqlite3.connect(db)) as connection, connection:
+                add_ticket(connection, REPO, tid, state="review")
+                _run(connection, run_id, tid, head="h1", state="reported", result="PASS",
+                     evidence_dir=f"{EVIDENCE_ROOT}/{run_id}", finished_at=NOW - 100)
+            if live:
+                queue.enqueue(
+                    JobRequest(repo=REPO, ticket_id=tid, action="review", recipient="codex",
+                               source_comment_id=f"c-{label}-{index}", timeout_seconds=600),
+                    dedupe_key=f"k-{label}-{index}",
+                )
+                assert queue.claim("codex") is not None
+        snap_0 = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+        snap_60 = collect_snapshot(db, db_dir / "missing.log", now=NOW + 60, alive=None)
+        snap_65 = collect_snapshot(db, db_dir / "missing.log", now=NOW + 65, alive=None)
+        assert 'data-sec="qa"' in _ticket_server(snap_65, addr), label
+        script = page_script(snap_0.get("statechart"))
+        actions = [
+            ["qa_present"],
+            ["poll", _unloaded(snap_60)],
+            ["qa_present"],
+            ["publish", tickets_json(snap_60)],
+            ["poll", _unloaded(snap_65)],
+            ["qa_present"],
+            ["poll", _unloaded(snap_65)],
+            ["qa_present"],
+            ["count"],
+        ]
+        out = run_harness(
+            case_dir / "run", qa_harness, script, _unloaded(snap_0), "ticket", TICKET_IDS,
+            actions, "#t=" + _quote(addr), tickets_json(snap_0),
+        )
+        present = [step["qa_present"] for step in out["steps"] if "qa_present" in step]
+        counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
+        assert present == [True, True, True, True], (label, present)
+        assert counts == [3], (label, counts)
+        assert "Loading ticket" not in out["html"]["ticketview"], label
 
 
 @needs_node
@@ -3868,3 +4026,71 @@ def test_skewed_publish_refreshes_when_older_reported_qa_evidence_is_pruned(tmp_
     assert f"/qa/runs/{old_run}" not in section
     assert "evidence pruned" in section
     assert out["html"]["ticketview"] == _ticket_server(newer, addr)
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ("idle", "running"))
+@pytest.mark.parametrize("replacement_qa", ("none", "pass"))
+def test_reassigned_record_key_one_for_one_redacted_swap_never_attaches_stale_qa(
+    tmp_path: Path, kind: str, replacement_qa: str
+) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from lib.queue import JobRequest
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    queue = make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "b@example.invalid", state="review")
+        _run(connection, "a" * 32, "b@example.invalid", head="h1", state="reported", result="FAIL",
+             evidence_dir=f"{EVIDENCE_ROOT}/{'a' * 32}", finished_at=NOW - 100)
+    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
+
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DELETE FROM qa_runs WHERE repo = ? AND ticket_id = ?", (REPO, "b@example.invalid"))
+        connection.execute("DELETE FROM ticket_state WHERE repo = ? AND ticket_id = ?", (REPO, "b@example.invalid"))
+        connection.execute("DELETE FROM tracked_tickets WHERE repo = ? AND ticket_id = ?", (REPO, "b@example.invalid"))
+        add_ticket(connection, REPO, "a@example.invalid", state="review")
+        if replacement_qa == "pass":
+            _run(connection, "b" * 32, "a@example.invalid", head="h1", state="reported", result="PASS",
+                 evidence_dir=f"{EVIDENCE_ROOT}/{'b' * 32}", finished_at=NOW - 20)
+    if kind == "running":
+        queue.enqueue(
+            JobRequest(repo=REPO, ticket_id="a@example.invalid", action="review", recipient="codex",
+                       source_comment_id="c-swap", timeout_seconds=600),
+            dedupe_key="k-swap",
+        )
+        assert queue.claim("codex") is not None
+    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    key = f"{REPO}#[redacted-email]"
+    assert list(older[RECORDS]) == [key] and list(newer[RECORDS]) == [key]
+
+    script = page_script(newer.get("statechart"))
+    status = _unloaded(newer)
+    out = run_harness(
+        tmp_path / f"swap-{kind}-{replacement_qa}", SKEWED, script, status, "ticket", TICKET_IDS,
+        [
+            ["snap", ["ticketview"]],
+            ["count"],
+            ["publish", tickets_json(newer)],
+            ["poll", status],
+            ["poll", status],
+            ["count"],
+        ],
+        "#t=" + _quote(key), tickets_json(older),
+    )
+    snap = next(step["snap"]["ticketview"] for step in out["steps"] if "snap" in step)
+    counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
+    assert "QA FAIL" not in snap
+    assert 'data-sec="qa"' not in snap
+    assert counts == [1, 2]
+    assert "QA FAIL" not in out["html"]["ticketview"]
+    assert out["html"]["ticketview"] == _ticket_server(newer, key)
+    if replacement_qa == "pass":
+        assert '<span class="chip ok">QA PASS</span>' in _qa_section(out["html"]["ticketview"])
+    else:
+        assert 'data-sec="qa"' not in out["html"]["ticketview"]
