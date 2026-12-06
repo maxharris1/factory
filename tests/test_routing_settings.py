@@ -111,13 +111,21 @@ def test_small_tier_drops_cursor_and_uses_the_tier_models():
         ),
         HarnessRow(
             "gemini",
-            Seat("gemini-3.8-flash", "google"),
-            Seat("gemini-3.8-flash", "google"),
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
             Seat("gemini-4-neon", "google"),
             Seat("gemini-4-neon", "google"),
             Seat("gemini-4-neon", "google"),
         ),
     )
+
+
+def test_shipped_gemini_seats_never_name_the_crashing_flash_model():
+    pools = [*SHIPPED.roles.values()]
+    pools += [pool for tier in SHIPPED.budget_overrides.values() for pool in tier.values()]
+    gemini = {c.model for pool in pools if pool != "inherit" for c in pool if c.harness == "gemini"}
+    assert "gemini-3.8-flash" not in gemini
+    assert [c.model for c in SHIPPED.roles["helper:fast"] if c.harness == "gemini"] == ["gemini-4-neon"]
 
 
 def test_unlimited_tier_keeps_cursor_as_a_builder_only():
