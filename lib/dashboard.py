@@ -1000,27 +1000,36 @@ def read_log_tail(
     is replaced by a marker rather than cut, so a cut can never leave half a
     secret that the redactor no longer recognizes.
     """
+    return _log_tail(path, lines, line_limit)[2]
+
+
+def _log_tail(path: Path, lines: int, line_limit: int) -> tuple[int, int, list[str]]:
+    """read_log_tail's lines, after the byte offsets where the first of them
+    starts and where the file ends."""
     if not path.is_file():
-        return []
+        return 0, 0, []
     with path.open("rb") as handle:
         handle.seek(0, os.SEEK_END)
         size = handle.tell()
         start = max(0, size - LOG_TAIL_BYTES)
         handle.seek(start)
         data = handle.read(size - start)
+    size = start + len(data)
     raw = data.split(b"\n")
     if start > 0 and raw:
         raw = raw[1:]
     if raw and raw[-1] == b"":
         raw = raw[:-1]
+    kept = raw[-lines:]
+    first = size - sum(len(item) + 1 for item in kept) + (0 if data.endswith(b"\n") or not kept else 1)
     result: list[str] = []
-    for item in raw[-lines:]:
+    for item in kept:
         text = item.decode("utf-8", errors="replace").rstrip("\r")
         if len(text) > line_limit:
             result.append("[long line omitted]")
         else:
             result.append(_strip_control(text))
-    return result
+    return first, size, result
 
 
 def _age(now: float, then: float | str | None) -> int | None:
@@ -1216,7 +1225,7 @@ def collect_snapshot(
             "devices": devices,
             "held": {_clean(name, DEVICE_NAME_LIMIT): count for name, count in held.items() if count},
         },
-        "settings": {"results": _settings_results(db_path.parent / SETTINGS_AUDIT, live)},
+        "settings": _settings(db_path.parent / SETTINGS_AUDIT, live),
         "stuck": {
             "tickets": db["stuck_tickets"],
             "overdue_jobs": db["overdue_jobs"],
@@ -3940,13 +3949,26 @@ def _supersedes(later: dict, row: dict) -> bool:
             and isinstance(row["account"], str) and later["account"] == row["account"])
 
 
+def _settings(path: Path, live: live_settings.Live | None) -> dict:
+    """_settings_results with the byte offsets of the log they span (#3266).
+    A request posted while the log ended at `end` is logged at or after that
+    offset, so while `start` is at most that offset a result missing from
+    `results` has not landed yet, and once `start` passes it, it may have left."""
+    start, end, lines = _log_tail(path, SETTINGS_RESULTS, RAW_LINE_LIMIT)
+    return {"results": _settings_rows(lines, live), "start": start, "end": end}
+
+
 def _settings_results(path: Path, live: live_settings.Live | None) -> list[dict]:
     """The last SETTINGS_RESULTS entries of the settings audit log (#777),
     oldest first, each cut to the AuditEntry keys with its strings clipped.
     A landed change that a later landed change replaced reads `superseded`
     (#990 f-2), so it never waits on a restart that can no longer finish it."""
+    return _settings_rows(read_log_tail(path, lines=SETTINGS_RESULTS), live)
+
+
+def _settings_rows(lines: list[str], live: live_settings.Live | None) -> list[dict]:
     rows = []
-    for line in read_log_tail(path, lines=SETTINGS_RESULTS):
+    for line in lines:
         try:
             entry = json.loads(line)
         except ValueError:

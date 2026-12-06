@@ -680,9 +680,12 @@ def test_verify_factory_inbox_repos_journey_passes_a_filtered_group_to_a_routed_
     applied = {"id": "qa-pass-1", "target": "owner", "field": "pass", "result": "applied", "error": None}
     refused = {"id": "qa-pass-2", "target": "owner", "field": "pass", "result": "refused", "error": "not-waiting"}
 
+    later = [int(n) for n in re.findall(r"`generated_at_epoch` becomes the lane's value plus `(\d+)`", step)]
+    assert len(later) == 2 and 0 < later[0] < later[1], later
+
     def edited(step: int, results: list[dict]) -> dict:
         fresh = json.loads(json.dumps(snapshot))
-        fresh["generated_at_epoch"] += 2 * step
+        fresh["generated_at_epoch"] += later[step - 1]
         fresh["settings"] = dict(fresh.get("settings") or {}, results=results)
         for row in fresh["tickets"]:
             if (row["repo"], row["ticket_id"]) == ("acme/app", "1"):
