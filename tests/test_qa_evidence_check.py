@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
-from lib import handoff_check
+from lib import handoff_check, job_detail
 from lib.brief import render_brief
 from lib.dispatch.types import Comment
 from lib.factory_md import parse_factory_context
@@ -18,6 +18,7 @@ from tests.qa_support import (
     REPO,
     TICKET,
     Harness,
+    approve_evidence_check,
     qa_config,
     qa_report,
     ready,
@@ -201,26 +202,20 @@ def test_evidence_check_approve_recorded_without_shipping_and_hidden_from_latest
     ) == [("queued",)]
 
 
-def test_evidence_check_approve_recorded_in_merge_queue(tmp_path: Path) -> None:
-    run, approve = _waiting_approve(tmp_path, ship="handoff", finish_line="merge")
+def test_evidence_check_approve_releases_the_waiting_approve_into_the_merge_queue(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path, ship="handoff", finish_line="merge")
     run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
     run.finish("qa", "9001")
     run.poll(2)
-    assert _state(run) == ("merge-queue", 0)
-    ship_intents_before = run.rows("SELECT comment_id, status FROM ship_intents ORDER BY rowid")
+    assert _state(run) == ("review", 0)
+    assert run.rows("SELECT * FROM ship_intents") == []
 
-    assert run.dispatcher._queue_evidence_check(
-        run.thread.snapshot(), approve, head=HEAD_A, review_round=1, report_id="9001"
-    ) == (True, None)
-    job = run.queue.claim("codex")
-    assert job is not None
-    run.post("e1", _evidence_approve(HEAD_A, "1/3"))
-    run.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    approve_evidence_check(run)
+    assert _outcome(run, "e1") == "evidence-check-approved"
     run.poll()
 
-    assert _outcome(run, "e1") == "evidence-check-approved"
     assert _state(run) == ("merge-queue", 0)
-    assert run.rows("SELECT comment_id, status FROM ship_intents ORDER BY rowid") == ship_intents_before
+    assert [row[0] for row in run.rows("SELECT comment_id FROM ship_intents ORDER BY rowid")] == ["v1"]
     latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
     assert latest is not None and latest[0].id == "v1"
 
@@ -346,8 +341,9 @@ def test_evidence_job_unmarked_verdict_rejected_by_handoff_check_and_dispatcher(
     assert run.rows("SELECT comment_id FROM verdict_heads WHERE comment_id = '9002'") == []
 
     run.poll()
-    assert _outcome(run, "v1") == "handed-off"
-    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+    assert _outcome(run, "v1") is None
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == []
+    assert run.actions.handoffs == []
 
 
 def test_evidence_job_unmarked_revise_rejected_without_spending_round(tmp_path: Path) -> None:
@@ -377,3 +373,166 @@ def test_running_evidence_job_does_not_hold_unmarked_verdict_pending(tmp_path: P
     assert run.rows("SELECT state FROM jobs WHERE id = ?", job.id) == [("running",)]
     latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
     assert latest is not None and latest[0].id == "v1"
+
+
+def _evidence_checks(run: Harness) -> list[tuple]:
+    return run.rows(
+        "SELECT dedupe_key, json_extract(detail, '$.round'), state FROM jobs "
+        "WHERE action = 'review' AND json_extract(detail, '$.source') = 'qa-evidence' ORDER BY rowid"
+    )
+
+
+def _check_key(report_id: str) -> str:
+    return f"review:{REPO.lower()}\x1f{TICKET}:{HEAD_A}:r1:qa-{report_id}"
+
+
+def _qa_passes(run: Harness, report_id: str) -> None:
+    run.post(report_id, qa_report(HEAD_A, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"))
+    run.finish("qa", report_id)
+
+
+def _reported_again(run: Harness, report_id: str, body: str) -> None:
+    run.post(report_id, body)
+    with run.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO qa_runs (run_id, repo, ticket_id, head, patch_id, round, attempt, scope, runner, arm,
+                                 job_id, state, result, cause, reason, comment_id, started_at, finished_at)
+            SELECT ?, repo, ticket_id, head, patch_id, round, attempt + 1, scope, ?, arm,
+                   job_id, 'reported', ?, ?, NULL, ?, started_at, finished_at
+            FROM qa_runs WHERE head = ? AND arm = 'primary' ORDER BY rowid DESC LIMIT 1
+            """,
+            (
+                f"run-{report_id}",
+                f"runner-{report_id}",
+                "FAIL" if "result=FAIL" in body else "PASS",
+                "product" if "result=FAIL" in body else None,
+                report_id,
+                HEAD_A,
+            ),
+        )
+        connection.commit()
+
+
+def test_pass_after_approve_queues_one_evidence_check_and_releases_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]
+    assert _state(run) == ("review", 0)
+    assert run.actions.handoffs == []
+    assert _outcome(run, "v1") is None
+
+    approve_evidence_check(run)
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == []
+
+    run.poll()
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
+    assert len(_evidence_checks(run)) == 1
+
+
+def test_redrive_path_waits_for_evidence_check_then_ships_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    with run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status, redrive) "
+            "VALUES (?, ?, 'v1', ?, 'handoff', 'failed', 'eligible')",
+            (REPO.lower(), TICKET, HEAD_A),
+        )
+        connection.execute(
+            "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) "
+            "VALUES (?, ?, 'v1', 'failed-verdict-GitHubAdapterError')",
+            (REPO.lower(), TICKET),
+        )
+        connection.commit()
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]
+    assert run.rows("SELECT status, redrive FROM ship_intents") == [("failed", "eligible")]
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run)
+    run.poll()
+
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT status, redrive FROM ship_intents") == [("completed", "spent")]
+
+
+def test_second_pass_queues_distinct_check_and_fail_after_check_does_not_ship(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(2)
+    _reported_again(run, "q2", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/q2\n"))
+    run.poll(3)
+
+    assert _evidence_checks(run) == [
+        (_check_key("q1"), "1/3", "queued"),
+        (_check_key("q2"), "1/3", "queued"),
+    ]
+
+    approve_evidence_check(run, "e1")
+    run.poll()
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == []
+
+    _reported_again(
+        run,
+        "q3",
+        qa_report(
+            HEAD_A,
+            "FAIL",
+            cause="product",
+            body="- [blocking] f-1 broken\nEvidence: https://evidence.example/run/q3\n| qa-1 | ac-1 | Failed | x |\n",
+        ),
+    )
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT * FROM ship_intents") == []
+    assert [row[:2] for row in run.rows("SELECT action, head FROM jobs WHERE action = 'fix'")] == [("fix", HEAD_A)]
+    assert len(_evidence_checks(run)) == 2
+
+
+def test_approving_review_carrying_report_ships_without_evidence_check(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    with run.queue.connect() as connection:
+        [(job_id, detail)] = connection.execute(
+            "SELECT id, detail FROM jobs WHERE action = 'review' AND handoff_comment_id = 'v1'"
+        ).fetchall()
+        data = json.loads(job_detail.load_row(connection, job_id, detail) or "{}")
+        data["evidence"]["qa"] = {"report_id": "q1", "result": "PASS", "report_url": None, "evidence_url": None}
+        slim, spill = job_detail.split(json.dumps(data))
+        assert spill is not None
+        job_detail.write(job_detail.root(connection), job_id, spill)
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (slim, job_id))
+        connection.commit()
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert run.actions.handoffs == [HEAD_A]
+    assert _evidence_checks(run) == []
+
+
+def test_retried_evidence_check_job_releases_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(2)
+    failed = run.queue.claim("codex")
+    assert failed is not None
+    run.queue.finish(failed.id, owner="codex", handoff_comment_id=None)
+    run.poll()
+
+    retried = [row for row in _evidence_checks(run) if row[2] == "queued"]
+    assert len(retried) == 1 and retried[0][0].startswith("t6-retry:")
+
+    approve_evidence_check(run)
+    run.poll()
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == [HEAD_A]
