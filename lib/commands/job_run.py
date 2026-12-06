@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from lib import job_run, job_token, placed_run
 from lib.commands.common import DB_ENV, _Parser
@@ -265,18 +265,37 @@ def _job_row(queue: SQLiteJobQueue, job_id: str) -> tuple[str, str | None, int, 
     return str(row["repo"]), row["head"], int(row["timeout_seconds"]), row["detail"]
 
 
+class BriefTooLarge(placed_run.CheckoutError):
+    def __init__(self, message: str, head: bytes) -> None:
+        super().__init__(message)
+        self.head = head
+
+
 def _stdin_brief(*, allow_pipe: bool = False) -> bytes:
     try:
         mode = os.fstat(0).st_mode
         if not (stat.S_ISREG(mode) or (allow_pipe and stat.S_ISFIFO(mode))):
             return b""
-        with open(0, "rb", closefd=False) as stream:
-            data = stream.read(MAX_BRIEF_BYTES + 1)
+        chunks: list[bytes] = []
+        size = 0
+        while size <= MAX_BRIEF_BYTES and (chunk := os.read(0, MAX_BRIEF_BYTES + 1 - size)):
+            chunks.append(chunk)
+            size += len(chunk)
     except (OSError, ValueError, AttributeError):
         return b""
+    data = b"".join(chunks)
     if len(data) > MAX_BRIEF_BYTES:
-        raise placed_run.CheckoutError(f"the brief on stdin is over {MAX_BRIEF_BYTES} bytes")
+        raise BriefTooLarge(f"the brief on stdin is over {MAX_BRIEF_BYTES} bytes", data)
     return data
+
+
+def _replay_stdin(head: bytes) -> Callable[[IO[bytes]], None]:
+    def feed(stdin: IO[bytes]) -> None:
+        stdin.write(head)
+        while chunk := os.read(0, 65536):
+            stdin.write(chunk)
+
+    return feed
 
 
 def _read_brief(path: str | None) -> bytes | None:
