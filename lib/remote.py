@@ -172,7 +172,6 @@ from lib.handoff_marker import MARKER_LINE_LIMIT, MARKER_PREFIX, MARKER_SEARCH_L
 from lib.harness_env import CPU_CAP, NEVER_INDEX, shared_cache_sh
 from lib.oom import raise_sh
 from lib.ssh_mux import Multiplexer
-from lib.steer_control import ID_PATTERN, MAX_BODY_BYTES, SPOOL_NAME_PATTERN
 
 SSH_BINARY = "ssh"
 SSH_OPTIONS = (
@@ -1151,6 +1150,8 @@ def steer_relay_script(target: RemoteTarget, request_id: str, name: str) -> str:
     (it is never made) or the body is not one whole line of at most
     MAX_BODY_BYTES.
     """
+    from lib.steer_control import ID_PATTERN, MAX_BODY_BYTES, SPOOL_NAME_PATTERN
+
     spool = SPOOL_NAME_PATTERN.fullmatch(name)
     if not ID_PATTERN.fullmatch(request_id) or spool is None or spool.group(1) != request_id:
         raise RemoteError("a steer relay needs a request id and a spool name for it")
