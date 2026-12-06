@@ -8,7 +8,8 @@ project both omit it, the timeout is 60 minutes. refused_harnesses
 (optional) names harnesses whose jobs are refused, so health expects no
 waiter for them. Unknown fields are refused so v1 stays closed. A
 gitignored orch.local.yml beside the file is merged in before validation
-(lib/config_overlay.py).
+(lib/config_overlay.py). The optional wait_brief section names the LLM
+endpoint that summarizes wait briefs; absent means off.
 """
 
 from __future__ import annotations
@@ -54,12 +55,16 @@ DEFAULT_LINEAR_RECONCILE_SECONDS = 900
 LINEAR_RECONCILE_MIN_SECONDS = 60
 LINEAR_RECONCILE_MAX_SECONDS = 3600
 DEFAULT_TUNNEL_ALERT_MINUTES = 30
+WAIT_BRIEF_TIMEOUT_SECONDS = 10
+WAIT_BRIEF_TIMEOUT_MIN = 1
+WAIT_BRIEF_TIMEOUT_MAX = 30
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 _URL_PATH = re.compile(r"^(?:/[A-Za-z0-9._~-]+)+$")
 # The listener's Funnel URL (#92): https, a DNS name, an optional port, a plain path.
 _PUBLIC_URL = re.compile(
@@ -87,6 +92,7 @@ _TOP_KEYS = {
     "github_app",
     "poller_reads_app",
     "qa",
+    "wait_brief",
 }
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 DEFAULT_MAX_CLOUD_LANES = 10
@@ -240,6 +246,14 @@ class GrokConfig:
 
 
 @dataclass(frozen=True)
+class WaitBriefConfig:
+    endpoint: str
+    api_key_env: str
+    model: str
+    timeout_seconds: int = WAIT_BRIEF_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
 class ClaudeDriverConfig:
     fire_url_env: str
     fire_token_env: str
@@ -353,6 +367,7 @@ class OrchConfig:
     approver_linear_users: frozenset[str] | None = None
     approver_gh_config_dir: Path | None = None
     qa: QaWorkerConfig = field(default_factory=QaWorkerConfig)
+    wait_brief: WaitBriefConfig | None = None
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -369,6 +384,8 @@ class OrchConfig:
             )
         if self.claude is not None:
             names.extend((self.claude.fire_url_env, self.claude.fire_token_env))
+        if self.wait_brief is not None:
+            names.append(self.wait_brief.api_key_env)
         return tuple(dict.fromkeys(names))
 
 
@@ -652,6 +669,7 @@ def _validate(
     )
     linear = _linear(data, findings)
     grok = _grok(data, findings)
+    wait_brief = _wait_brief(data, findings)
     driver = _driver(data, findings)
     claude = _claude(data, findings)
     if driver == "claude" and data.get("claude") is None:
@@ -727,6 +745,7 @@ def _validate(
             approver_linear_users=approver_linear_users,
             approver_gh_config_dir=approver_gh_config_dir,
             qa=qa,
+            wait_brief=wait_brief,
         ),
         findings,
     )
@@ -1768,6 +1787,40 @@ def _grok(data: dict, findings: list[Finding]) -> GrokConfig | None:
     if url_name is None or key_name is None or auth_name is None:
         return None
     return GrokConfig(url_name, key_name, auth_name)
+
+
+def _wait_brief(data: dict, findings: list[Finding]) -> WaitBriefConfig | None:
+    value = data.get("wait_brief")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        findings.append(Finding("error", "wait_brief must be a mapping"))
+        return None
+    before = len(findings)
+    _unknown_keys(
+        value,
+        {"endpoint", "api_key_env", "model", "timeout_seconds"},
+        "wait_brief",
+        findings,
+    )
+    endpoint = value.get("endpoint")
+    if not _https_url(endpoint):
+        findings.append(Finding("error", "wait_brief.endpoint must be an https URL"))
+    api_key_env = _env_name(value.get("api_key_env"), "wait_brief.api_key_env", findings)
+    model = value.get("model")
+    if not isinstance(model, str) or _MODEL.fullmatch(model) is None:
+        findings.append(Finding("error", "wait_brief.model must be a model name"))
+    timeout = value.get("timeout_seconds", WAIT_BRIEF_TIMEOUT_SECONDS)
+    if not is_strict_int(timeout) or not WAIT_BRIEF_TIMEOUT_MIN <= timeout <= WAIT_BRIEF_TIMEOUT_MAX:
+        findings.append(
+            Finding(
+                "error",
+                f"wait_brief.timeout_seconds must be an integer from {WAIT_BRIEF_TIMEOUT_MIN} to {WAIT_BRIEF_TIMEOUT_MAX}",
+            )
+        )
+    if len(findings) > before or api_key_env is None:
+        return None
+    return WaitBriefConfig(endpoint, api_key_env, model, timeout)
 
 
 def _driver(data: dict, findings: list[Finding]) -> Driver:

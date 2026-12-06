@@ -7,6 +7,7 @@ from lib.orch_yml import (
     DEFAULT_JOB_TIMEOUT_MINUTES,
     POLL_SECONDS,
     DriverInbox,
+    WaitBriefConfig,
     load_orch_yml,
     resolve_job_timeout,
 )
@@ -822,3 +823,108 @@ def test_project_without_devices_runs_on_every_device(tmp_path: Path) -> None:
     assert config is not None and pinned is not None
     assert config.projects[0].devices is None
     assert replace(pinned.projects[0], devices=None) == config.projects[0]
+
+
+WAIT_BRIEF_SECTION = """\
+wait_brief:
+  endpoint: https://api.example.com/v1/chat/completions
+  api_key_env: WAIT_BRIEF_API_KEY
+  model: some-small-model
+"""
+
+
+def test_wait_brief_section_parses(tmp_path: Path) -> None:
+    config, findings = _driver_config(tmp_path, WAIT_BRIEF_SECTION + "  timeout_seconds: 10\n")
+    assert findings == []
+    assert config is not None
+    assert config.wait_brief == WaitBriefConfig(
+        "https://api.example.com/v1/chat/completions",
+        "WAIT_BRIEF_API_KEY",
+        "some-small-model",
+        10,
+    )
+    config, findings = _driver_config(tmp_path, WAIT_BRIEF_SECTION)
+    assert findings == []
+    assert config is not None and config.wait_brief is not None
+    assert config.wait_brief.timeout_seconds == 10
+    for seconds in (1, 30):
+        config, findings = _driver_config(tmp_path, WAIT_BRIEF_SECTION + f"  timeout_seconds: {seconds}\n")
+        assert findings == []
+        assert config is not None and config.wait_brief is not None
+        assert config.wait_brief.timeout_seconds == seconds
+
+
+def test_wait_brief_is_off_when_the_section_is_missing(tmp_path: Path) -> None:
+    for extra in ("", "wait_brief:\n"):
+        config, findings = _driver_config(tmp_path, extra)
+        assert findings == []
+        assert config is not None
+        assert config.wait_brief is None
+
+
+_WAIT_BRIEF_ENDPOINT = "  endpoint: https://api.example.com/v1/chat/completions\n"
+_WAIT_BRIEF_KEY_ENV = "  api_key_env: WAIT_BRIEF_API_KEY\n"
+_WAIT_BRIEF_MODEL = "  model: some-small-model\n"
+_HTTPS_MESSAGE = "wait_brief.endpoint must be an https URL"
+_TIMEOUT_MESSAGE = "wait_brief.timeout_seconds must be an integer from 1 to 30"
+_MODEL_MESSAGE = "wait_brief.model must be a model name"
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        (WAIT_BRIEF_SECTION + "  api_key: sk-live-abc123\n", "unknown field 'wait_brief.api_key'"),
+        (
+            "wait_brief:\n" + _WAIT_BRIEF_ENDPOINT + "  api_key_env: sk-ant-api03-abc123\n" + _WAIT_BRIEF_MODEL,
+            "wait_brief.api_key_env must be an environment variable name",
+        ),
+        (
+            "wait_brief:\n  endpoint: http://api.example.com/v1\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL,
+            _HTTPS_MESSAGE,
+        ),
+        (
+            "wait_brief:\n  endpoint: https://user:pw@api.example.com/v1\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL,
+            _HTTPS_MESSAGE,
+        ),
+        ("wait_brief:\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL, _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION + "  timeout_seconds: 0\n", _TIMEOUT_MESSAGE),
+        (WAIT_BRIEF_SECTION + "  timeout_seconds: 31\n", _TIMEOUT_MESSAGE),
+        (WAIT_BRIEF_SECTION + '  timeout_seconds: "10"\n', _TIMEOUT_MESSAGE),
+        (WAIT_BRIEF_SECTION + "  timeout_seconds: true\n", _TIMEOUT_MESSAGE),
+        ("wait_brief:\n" + _WAIT_BRIEF_ENDPOINT + _WAIT_BRIEF_KEY_ENV, _MODEL_MESSAGE),
+        ("wait_brief:\n" + _WAIT_BRIEF_ENDPOINT + _WAIT_BRIEF_KEY_ENV + '  model: "a b"\n', _MODEL_MESSAGE),
+        ("wait_brief: [x]\n", "wait_brief must be a mapping"),
+    ],
+)
+def test_wait_brief_section_is_validated(tmp_path: Path, section: str, message: str) -> None:
+    config, findings = _driver_config(tmp_path, section)
+    assert config is None
+    assert [finding.message for finding in findings] == [message]
+
+
+def test_wait_brief_findings_never_echo_a_literal_key(tmp_path: Path) -> None:
+    _config, findings = _driver_config(
+        tmp_path,
+        "wait_brief:\n" + _WAIT_BRIEF_ENDPOINT + "  api_key_env: sk-ant-api03-abc123\n"
+        + _WAIT_BRIEF_MODEL + "  api_key: sk-live-abc123\n",
+    )
+    assert findings
+    for finding in findings:
+        assert "sk-ant-api03-abc123" not in finding.message
+        assert "sk-live-abc123" not in finding.message
+
+
+def test_wait_brief_api_key_env_is_a_secret_env_name(tmp_path: Path) -> None:
+    baseline, _findings = _driver_config(tmp_path, "")
+    config, _findings = _driver_config(tmp_path, WAIT_BRIEF_SECTION)
+    assert baseline is not None and config is not None
+    assert "WAIT_BRIEF_API_KEY" in config.secret_env_names
+    assert "WAIT_BRIEF_API_KEY" not in baseline.secret_env_names
+    assert config.secret_env_names == baseline.secret_env_names + ("WAIT_BRIEF_API_KEY",)
+
+
+def test_shipped_files_leave_wait_brief_off() -> None:
+    for name in ("orch.yml", "config/orch.example.yml"):
+        config, _findings = load_orch_yml(ROOT / name, allow_placeholders=True)
+        assert config is not None
+        assert config.wait_brief is None
