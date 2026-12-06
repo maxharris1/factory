@@ -37,7 +37,6 @@
   lib/cursor_usage.py's own source under `python3 -I -S -c` as the
   account, its HOME, XDG and CURSOR_CONFIG_DIR set from `account_home_env`
   and CURSOR_API_KEY and CURSOR_AUTH_TOKEN dropped, and it prints one line.
-  Part 3 of #3307 wires it into the pass.
 
 Each pass reads every account signed in for the harness on the placed
 device (`account_probes`), the placed account first: one Claude probe
