@@ -333,14 +333,14 @@ class Heartbeat:
             except JobCancelledError as exc:
                 if self._on_cancel is not None:
                     self._on_cancel()
-                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 if self._on_end is not None:
                     self._on_end()
+                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 return
             except QueueError as exc:
-                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 if self._on_end is not None:
                     self._on_end()
+                self._log(f"heartbeat stopped: {_one_line(exc)}")
                 return
             except TRANSIENT_ERRORS as exc:
                 self._log(f"heartbeat failed, retrying: {_one_line(exc)}")
@@ -416,17 +416,24 @@ def run(
     `cpu_cap` (#1221): a gated command is pinned to that many of the CPUs it
     may use before its gate opens, so every descendant inherits the pin.
 
-    `steer` (#3426): once a command exits on its own (status >= 0, not
-    cancelled, inside its budget) and is reaped, run calls
-    `steer.after(True)`, which returns the next argv or "end". The next argv
-    runs with its own run tag, scope, session keeper, gate and reader, in
-    the same working directory and with the same `output` or `duplex`; run
-    returns the last command's status. Every signal run catches is also
-    queued: `after` still runs for an own exit, but the argv it returns
-    never starts and run returns 128 + the first signal. A return that is
+    `steer` (#3426): once a command exits on its own and is reaped, run
+    calls `steer.after(True)`, which returns the next argv or "end". The
+    next argv runs with its own run tag, scope, session keeper, gate and
+    reader, in the same working directory and with the same `output` or
+    `duplex`; run returns the last command's status. A return that is
     neither "end" nor a non-empty sequence of strings raises TypeError once
     the command is reaped. A next argv that cannot start returns 127
-    without another call to `after`.
+    without another call to `after`. The run stops without calling `after`,
+    or before starting the argv it returned, on a cancel, a heartbeat
+    stopped by any other queue error (the command is left to exit on its
+    own), a budget that ran out (even after the command exited, which
+    leaves budget.expired unset), a signal sent to the live command (SIGINT
+    counts while the command is alive, though it reaches the command only
+    through the process group), or a command killed by a signal. A cancel
+    returns 128 + SIGTERM; otherwise run returns the last command's status.
+    A signal caught once the command has exited is queued instead: `after`
+    still runs, but the argv it returns never starts and run returns 128 +
+    the first such signal (#3428).
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -434,7 +441,11 @@ def run(
         raise ValueError("run takes feed or duplex, not both")
     beat()
     cancelled = threading.Event()
-    heartbeat = Heartbeat(beat, interval, log, on_cancel=cancelled.set)
+    ended = threading.Event()
+    heartbeat = Heartbeat(
+        beat, interval, log, on_cancel=cancelled.set,
+        on_end=ended.set if steer is not None else None,
+    )
     child: subprocess.Popen[bytes] | None = None
     keeper: subprocess.Popen[bytes] | None = None
     reader: threading.Thread | None = None
@@ -445,19 +456,48 @@ def run(
     previous: dict[int, object] = {}
     at_gate = False
     own = False
-    caught: list[int] = []
+    waited = False
+    sent: list[int] = []
+    late: list[int] = []
+
+    def _signal_live(signum: int) -> bool:
+        """Whether signum reached a live command: sent to it, or SIGINT probed."""
+        if child is None or at_gate or waited:
+            return False
+        # A reaped command can still poll None here: the signal may land inside
+        # Popen's own exit-status handling, or (macOS) the anchor outlives it.
+        if status is not None and _readable(status, 0):
+            return False
+        if child.poll() is not None:
+            return False
+        try:
+            os.kill(child.pid, 0 if signum == signal.SIGINT else signum)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def stopped() -> bool:
+        if cancelled.is_set() or ended.is_set() or sent:
+            return True
+        return budget is not None and (budget.expired or budget.remaining() <= 0)
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
-        if steer is not None:
-            caught.append(signum)
         if child is None or at_gate:
             pending.append(signum)
-        elif signum != signal.SIGINT and child.poll() is None:
-            child.send_signal(signum)
+            if steer is not None:
+                late.append(signum)
+        elif steer is None:
+            if signum != signal.SIGINT and child.poll() is None:
+                child.send_signal(signum)
+        elif _signal_live(signum):
+            sent.append(signum)
+        else:
+            late.append(signum)
 
     def launch(argv: Sequence[str]) -> int:
-        nonlocal child, keeper, reader, writer, status, at_gate, own
+        nonlocal child, keeper, reader, writer, status, at_gate, own, waited
         own = False
+        waited = False
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -617,16 +657,16 @@ def run(
         for signum in pending:  # arrived while the command was being spawned
             if child.poll() is None:
                 child.send_signal(signum)
+                if steer is not None:
+                    sent.append(signum)
         tree = tree_of(scope)
         try:
             code = _wait(child, budget, argv[0], log, tree, cancelled, status)
+            waited = True
         finally:
             tree.end(log)
             child.wait()
-        own = (
-            steer is not None and launched and code >= 0 and not cancelled.is_set()
-            and not (budget is not None and budget.expired)
-        )
+        own = steer is not None and launched and code >= 0 and not stopped()
         if not launched:
             return 127
         return code if code >= 0 else 128 - code
@@ -634,8 +674,8 @@ def run(
     def reap() -> None:
         nonlocal child, keeper, reader, writer, status, at_gate
         if status is not None:
-            os.close(status)
-            status = None
+            fd, status = status, None
+            os.close(fd)
         if keeper is not None:
             keeper.kill()
             keeper.wait()
@@ -672,6 +712,8 @@ def run(
         code = launch(argv)
         while own:
             reap()
+            if stopped():
+                break
             assert steer is not None
             decision = steer.after(True)
             if decision == "end":
@@ -681,12 +723,16 @@ def run(
                 or not all(isinstance(arg, str) for arg in decision)
             ):
                 raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
-            if caught:
-                log(f"not starting {decision[0]}: got signal {caught[0]}")
-                code = 128 + caught[0]
+            if late:
+                log(f"not starting {decision[0]}: got signal {late[0]}")
+                code = 128 + late[0]
+                break
+            if stopped():
                 break
             code = launch(list(decision))
         code = _past_budget(code, budget)
+        if steer is not None and cancelled.is_set():
+            code = 128 + signal.SIGTERM
     finally:
         if status is not None:
             os.close(status)
