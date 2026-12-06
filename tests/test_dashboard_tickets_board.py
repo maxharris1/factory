@@ -2113,6 +2113,7 @@ FIELD_STATE = """(() => {
 })()"""
 
 
+@pytest.mark.browser
 def test_the_first_render_keeps_a_keyboard_selection_in_the_find_box(tmp_path: Path, snapshot: dict) -> None:
     import functools
     import http.server

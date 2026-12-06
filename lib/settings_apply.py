@@ -178,9 +178,11 @@ REQUESTED_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 REQUEST_KEYS = frozenset({"id", "actor", "requested_at", "device", "field", "expect", "value"})
 ROUTING_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "expect"})
 ADD_MODEL_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "harness", "model"})
+REMOVE_MODEL_KEYS = ADD_MODEL_KEYS
 ROUTING_OP_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
     **{op: (ROUTING_KEYS | {"value"} if op == "save" else ROUTING_KEYS) for op in routing_settings.ACTIONS},
     "add-model": ADD_MODEL_KEYS,
+    "remove-model": REMOVE_MODEL_KEYS,
 })
 _ROUTING_MIX_KEYS = ("pools", "name")
 INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
@@ -228,6 +230,16 @@ class RoutingRequest:
 @dataclass(frozen=True)
 class AddModelRequest:
     op: ClassVar[Literal["add-model"]] = "add-model"
+    id: str
+    actor: str
+    requested_at: str
+    harness: object
+    model: object
+
+
+@dataclass(frozen=True)
+class RemoveModelRequest:
+    op: ClassVar[Literal["remove-model"]] = "remove-model"
     id: str
     actor: str
     requested_at: str
@@ -291,7 +303,7 @@ def _parse_intake(data: dict, stem: str) -> IntakeRequest:
                          expect=data["expect"], value=data["value"])
 
 
-def _parse_routing(data: dict, stem: str) -> RoutingRequest | AddModelRequest:
+def _parse_routing(data: dict, stem: str) -> RoutingRequest | AddModelRequest | RemoveModelRequest:
     keys = frozenset(data)
     op = data.get("op")
     if isinstance(op, str) and op in ROUTING_OP_KEYS:
@@ -306,6 +318,8 @@ def _parse_routing(data: dict, stem: str) -> RoutingRequest | AddModelRequest:
     _validate_envelope(data, stem)
     if op == "add-model":
         return AddModelRequest(data["id"], data["actor"], data["requested_at"], data["harness"], data["model"])
+    if op == "remove-model":
+        return RemoveModelRequest(data["id"], data["actor"], data["requested_at"], data["harness"], data["model"])
     return RoutingRequest(
         id=data["id"],
         actor=data["actor"],
@@ -325,6 +339,7 @@ def parse_request(
     | PairRequest
     | RoutingRequest
     | AddModelRequest
+    | RemoveModelRequest
     | IntakeRequest
     | JobStopRequest
     | RestartRequest
@@ -1040,6 +1055,8 @@ class Applier:
             return self._apply_routing(request)
         if isinstance(request, AddModelRequest):
             return self._apply_add_model(request)
+        if isinstance(request, RemoveModelRequest):
+            return self._apply_remove_model(request)
         if isinstance(request, JobStopRequest):
             return self._apply_job_stop(request)
         if isinstance(request, IntakeRequest):
@@ -1150,6 +1167,26 @@ class Applier:
             return self._routing_entry(request, now, actor=actor, result=FAILED, error="routing-db")
         return self._routing_entry(request, now, actor=actor, result=APPLIED, previous=label, new=label)
 
+    def _apply_remove_model(self, request: RemoveModelRequest) -> AuditEntry:
+        now = self.clock()
+        if not is_approver(request.actor, self.approver):
+            return self._routing_entry(request, now, actor="(other)", result=REFUSED, error="not-approver")
+        actor = self.approver
+        config = _load_routing(self.routing)
+        if config is None:
+            return self._routing_entry(request, now, actor=actor, result=REFUSED, error="no-routing-config")
+        if self.db is None or not _has_file(self.db):
+            return self._routing_entry(request, now, actor=actor, result=REFUSED, error="no-orch-db")
+        try:
+            with closing(sqlite3.connect(self.db)) as connection:
+                label = routing_settings.label(routing_settings.mix(connection)["version"])
+            routing_settings.remove_model(self.db, config, request.harness, request.model)
+        except routing_settings.OverrideRefused as refusal:
+            return self._routing_entry(request, now, actor=actor, result=REFUSED, error=refusal.reason)
+        except sqlite3.Error:
+            return self._routing_entry(request, now, actor=actor, result=FAILED, error="routing-db")
+        return self._routing_entry(request, now, actor=actor, result=APPLIED, previous=label, new=label)
+
     def _apply_job_stop(self, request: JobStopRequest) -> AuditEntry:
         authorized = is_approver(request.actor, self.approver)
 
@@ -1200,7 +1237,7 @@ class Applier:
 
     def _routing_entry(
         self,
-        request: RoutingRequest | AddModelRequest,
+        request: RoutingRequest | AddModelRequest | RemoveModelRequest,
         now: float,
         *,
         actor: str | None,

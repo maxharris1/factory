@@ -41,11 +41,38 @@ _open, _read, _close, _listdir = os.open, os.read, os.close, os.listdir
 
 _spawned: set[int] = set()
 _spawning = threading.Lock()
+_spawn_count: int = 0
+_subreaper_active: bool = False
+_pre_spawn_tables: list[dict[int, tuple[int, int]] | None] = []
 
 issued: set[str] = set()
 
 _before = pytest.StashKey[set]()
 _tag = pytest.StashKey[str]()
+
+
+def tracking_spawns() -> bool:
+    """True when Linux spawn wrappers intercept every Python child-process launch."""
+    return _subreaper_active
+
+
+def spawn_count() -> int:
+    return _spawn_count
+
+
+def begin_scope() -> int:
+    """Open a lazy leak-tracking scope; returns a handle for `end_scope`."""
+    with _spawning:
+        _pre_spawn_tables.append(None)
+        return len(_pre_spawn_tables) - 1
+
+
+def end_scope(handle: int) -> dict[int, tuple[int, int]] | None:
+    """Close a lazy leak-tracking scope and return its pre-first-spawn table, or None if nothing spawned."""
+    with _spawning:
+        table = _pre_spawn_tables[handle]
+        del _pre_spawn_tables[handle:]
+        return table
 
 
 def _table() -> dict[int, tuple[int, int]]:
@@ -143,7 +170,14 @@ def reap(before: set[int], tag: str) -> None:
 def _registered(spawn):
     @functools.wraps(spawn)
     def wrapper(*args, **kwargs):
+        global _spawn_count
         with _spawning:
+            if _pre_spawn_tables and any(slot is None for slot in _pre_spawn_tables):
+                snap = _table()
+                for idx, slot in enumerate(_pre_spawn_tables):
+                    if slot is None:
+                        _pre_spawn_tables[idx] = snap
+            _spawn_count += 1
             result = spawn(*args, **kwargs)
             pid = result[0] if isinstance(result, tuple) else result
             if pid:
@@ -201,6 +235,7 @@ def _reap_orphans_forever() -> None:
 
 
 def _become_subreaper() -> None:
+    global _subreaper_active
     if not sys.platform.startswith("linux") or not (PROC / "self/task").is_dir():
         return
     import _posixsubprocess
@@ -211,6 +246,7 @@ def _become_subreaper() -> None:
             setattr(module, name, _registered(getattr(module, name)))
     if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER)")
+    _subreaper_active = True
     threading.Thread(target=_reap_orphans_forever, name="orphan-reaper", daemon=True).start()
 
 
@@ -224,7 +260,10 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem):
     tag = uuid.uuid4().hex
     item.stash[_tag] = tag
     issued.add(tag)
-    item.stash[_before] = descendants(os.getpid())
+    if _subreaper_active and not _children():
+        item.stash[_before] = set()
+    else:
+        item.stash[_before] = descendants(os.getpid())
     os.environ[TAG] = tag
     try:
         return (yield)

@@ -87,9 +87,11 @@ class T3Mixin:
         ci_failure: tuple[str, ...] = (),
         qa: QaFix | None = None,
         from_approve: bool = False,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         outcome, state = self._record_revise(
-            ticket, comment, reported_round, ci_failure, qa, from_approve, convergence=convergence
+            ticket, comment, reported_round, ci_failure, qa, from_approve, convergence=convergence,
+            accepted_ready=accepted_ready,
         )
         if state is None:
             self._wake_comment_problem(ticket, comment, "stale", outcome)
@@ -109,6 +111,7 @@ class T3Mixin:
         from_approve: bool = False,
         *,
         convergence: Continue | Stalled,
+        accepted_ready: bool = False,
     ) -> tuple[str, str | None]:
         ticket = self._fresh_issue(ticket)
         with self._connect() as connection:
@@ -121,6 +124,8 @@ class T3Mixin:
                 (ticket.repo.lower(), ticket.ticket_id, comment.id),
             ).fetchone()
             if prior is not None:
+                if accepted_ready:
+                    self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
                 connection.commit()
                 outcome = str(prior["outcome"])
                 return outcome, (
@@ -152,6 +157,8 @@ class T3Mixin:
             ):
                 connection.commit()
                 return "stale-revise", None
+            if accepted_ready:
+                self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
             granted = (
                 self.review.auto_granted_cap_extra(ticket, state, convergence)
                 if round_number >= cap and not answers_rebase_review(connection, ticket, round_number)

@@ -85,6 +85,7 @@ class ApprovalCarryMixin:
                 at=now,
                 also=rebase.approval(),
             )
+            self._capture_upkeep(connection, ticket, head, merged=False)
             connection.commit()
         if rebase.from_state != "review":
             source = self._retarget_approval_comment(ticket, rebase, head)

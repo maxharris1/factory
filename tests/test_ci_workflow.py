@@ -9,6 +9,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+PR_FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository"
 MACOS_LABELS = ["self-hosted", "macOS", "factory-mac"]
 SECRET_REF = re.compile(r"\bsecrets\s*(?:\.(?!GITHUB_TOKEN\b)|\[)")
 TOKEN_SHAPE = re.compile(r"\bA[A-Z0-9]{28}\b|--token\s+\S")
@@ -44,22 +45,65 @@ def _self_hosted_credential_jobs(workflow: dict) -> list[str]:
     ]
 
 
-def test_ci_coalesces_both_pr_and_main_push_runs() -> None:
+def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     workflow = _workflow("ci.yml")
-    assert workflow[True]["push"] == {"branches": ["main"]}
-    assert "pull_request" in workflow[True]
-    concurrency = workflow["concurrency"]
-    assert concurrency["cancel-in-progress"] is True
-    assert "github.event.pull_request.number || github.ref" in concurrency["group"]
+    assert set(workflow[True]) == {"pull_request"}
+    assert workflow["concurrency"]["cancel-in-progress"] is True
+    assert set(workflow["jobs"]) == {"plan", "ci"}
+    plan = workflow["jobs"]["plan"]
+    assert plan["runs-on"] == "ubuntu-latest"
+    assert PR_FORK_GUARD in plan.get("if", "")
+    plan_runs = "\n".join(step.get("run", "") for step in plan["steps"])
+    assert "scripts/select_tests.py" in plan_runs
+    assert "uv" not in plan_runs
+    job = workflow["jobs"]["ci"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["needs"] == "plan"
+    assert PR_FORK_GUARD in job.get("if", "")
+    runs = "\n".join(step.get("run", "") for step in job["steps"])
+    assert "scripts/select_tests.py" in runs
+    assert "scripts/shard_files.py" in runs
+    assert '-m "not serial and not browser"' in runs
+    assert "scripts/check_invariants.py --check-prose" in runs
 
 
-def test_ci_runs_only_hosted_test_shards_and_checks_without_a_changes_hop() -> None:
-    jobs = _workflow("ci.yml")["jobs"]
+def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
+    workflow = _workflow("main.yml")
+    triggers = workflow[True]
+    assert triggers["push"] == {"branches": ["main"]}
+    assert "schedule" in triggers and "workflow_dispatch" in triggers
+    assert workflow["concurrency"]["cancel-in-progress"] is True
+    assert "github.ref" in workflow["concurrency"]["group"]
+    jobs = workflow["jobs"]
     assert set(jobs) == {"test", "checks"}
-    for name, job in jobs.items():
-        assert job["runs-on"] == "ubuntu-latest", name
-        assert "needs" not in job, name
-        assert FORK_GUARD in job.get("if", ""), name
+    test = jobs["test"]
+    assert test["strategy"]["matrix"]["shard"] == [1, 2, 3]
+    assert any(
+        "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")
+        and 'pytest -n 4 -m "not serial and not browser"' in step.get("run", "")
+        for step in test["steps"]
+    )
+
+
+def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> None:
+    workflow = _workflow("browser.yml")
+    triggers = workflow[True]
+    assert "lib/dashboard*.py" in triggers["pull_request"]["paths"]
+    assert "lib/dashboard_static/**" in triggers["pull_request"]["paths"]
+    assert triggers["push"]["branches"] == ["main"]
+    job = workflow["jobs"]["browser"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert FORK_GUARD in job.get("if", "")
+    cmd = next(step["run"] for step in job["steps"] if "-m browser" in step.get("run", ""))
+    chrome_files = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "tests").rglob("test_*.py")
+        if re.search(r"CHROME is None|@pytest\.mark\.browser\b", path.read_text(encoding="utf-8", errors="ignore"))
+        and path.name not in {"test_ci_workflow.py", "test_dashboard_ci.py"}
+    )
+    assert chrome_files, "expected browser test files"
+    for rel in chrome_files:
+        assert rel in cmd, f"{rel} runs Chrome tests but is missing from browser.yml: {cmd}"
 
 
 def test_statechart_is_path_gated_in_its_own_workflow() -> None:
@@ -92,7 +136,7 @@ def test_macos_runs_only_on_nightly_schedule_and_manual_dispatch() -> None:
 
 
 def test_checks_runs_every_file_containing_serial_markers_explicitly() -> None:
-    steps = _workflow("ci.yml")["jobs"]["checks"]["steps"]
+    steps = _workflow("main.yml")["jobs"]["checks"]["steps"]
     serial_cmd = next(step["run"] for step in steps if "pytest -m serial" in step.get("run", ""))
     marker = re.compile(r"^\s*(?:@|pytestmark\s*=.*\b)pytest\.mark\.serial\b", re.M)
     serial_files = sorted(
@@ -102,7 +146,7 @@ def test_checks_runs_every_file_containing_serial_markers_explicitly() -> None:
     )
     assert serial_files, "expected at least one serial test file"
     for rel in serial_files:
-        assert rel in serial_cmd, f"{rel} has serial tests missing from checks step: {serial_cmd}"
+        assert rel in serial_cmd, f"{rel} has serial tests missing from main.yml checks: {serial_cmd}"
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
@@ -177,21 +221,12 @@ def test_no_runner_registration_token_is_committed() -> None:
     assert hits == []
 
 
-def test_the_test_shards_start_a_lingering_user_manager_before_pytest() -> None:
-    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
-    runs = [step.get("run", "") for step in steps]
-    linger = next(i for i, run in enumerate(runs) if "enable-linger" in run)
-    pytest_step = next(i for i, run in enumerate(runs) if run.startswith("pytest"))
-    assert linger < pytest_step
-    assert "XDG_RUNTIME_DIR" in runs[linger]
-    assert "systemd-run --user --scope" in runs[linger]
-
-
-def test_test_shards_run_4_workers_across_3_shards() -> None:
-    job = _workflow("ci.yml")["jobs"]["test"]
-    assert job["strategy"]["matrix"]["shard"] == [1, 2, 3]
-    assert job["timeout-minutes"] == 25
-    assert any(
-        step.get("run") == 'pytest -n 4 -m "not serial" --shard ${{ matrix.shard }}/${{ strategy.job-total }}'
-        for step in job["steps"]
-    )
+def test_the_test_jobs_start_a_lingering_user_manager_before_pytest() -> None:
+    for wf_name, job_name in (("ci.yml", "ci"), ("main.yml", "test")):
+        steps = _workflow(wf_name)["jobs"][job_name]["steps"]
+        runs = [step.get("run", "") for step in steps]
+        linger = next(i for i, run in enumerate(runs) if "enable-linger" in run)
+        pytest_step = next(i for i, run in enumerate(runs) if "pytest -n 4" in run)
+        assert linger < pytest_step, (wf_name, job_name)
+        assert "XDG_RUNTIME_DIR" in runs[linger]
+        assert "systemd-run --user --scope" in runs[linger]

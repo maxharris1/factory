@@ -1,62 +1,61 @@
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: test (${{ matrix.shard }}/${{ strategy.job-total }})
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  plan:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      shards: ${{ steps.select.outputs.shards }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          python-version: "3.12"
-          activate-environment: true
-      - name: Put python3.11 on PATH
+          fetch-depth: 0
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          uv python install 3.11
-          mkdir -p "$RUNNER_TEMP/py311"
-          ln -sf "$(uv python find 3.11)" "$RUNNER_TEMP/py311/python3.11"
-          echo "$RUNNER_TEMP/py311" >> "$GITHUB_PATH"
-      - run: uv pip install -r requirements-dev.txt
-      - name: Start a lingering systemd user manager for the run scope tests
-        run: |
-          user=$(id -un)
-          sudo -n loginctl enable-linger "$user" 2>/dev/null || loginctl enable-linger "$user" 2>/dev/null || true
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          for _ in $(seq 20); do
-            systemd-run --user --scope --quiet --collect true 2>/dev/null && exit 0
-            sleep 0.5
-          done
-          echo "::warning::no systemd user manager for $user; the run scope tests skip"
-      - run: pytest -n 4 -m "not serial" --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+          set -euo pipefail
+          mapfile -t selected < <(python3 scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA")
+          if [[ "${selected[0]:-}" == "ALL" ]]; then
+            echo "Diff-aware selector promoted to sharded full non-browser suite (3 shards)"
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+            echo "shards=[1,2,3]" >> "$GITHUB_OUTPUT"
+          else
+            echo "Diff-aware selector picked ${#selected[@]} test files (1 job)"
+            echo "mode=diff" >> "$GITHUB_OUTPUT"
+            echo "shards=[1]" >> "$GITHUB_OUTPUT"
+          fi
 
-  checks:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  ci:
+    needs: plan
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read
       issues: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    name: ${{ needs.plan.outputs.mode == 'all' && format('ci ({0}/3)', matrix.shard) || 'ci' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: "3.12"
@@ -69,24 +68,65 @@ jobs:
           echo "$RUNNER_TEMP/py311" >> "$GITHUB_PATH"
       - run: uv pip install -r requirements-dev.txt
       - name: Byte-compile on Python 3.11
+        if: matrix.shard == 1
         run: |
           python3.11 -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
           python3.11 -m compileall -q lib bin
           python3.11 -m py_compile bin/orch bin/skill-probe
       - name: Quarantined tests link open issues
+        if: matrix.shard == 1
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -m tests.quarantine
-      - name: Serial tests
-        run: pytest -m serial -p no:xdist tests/test_wait.py
       - name: Validate shipped config including install placeholders
+        if: matrix.shard == 1
         run: python bin/orch check-config --orch orch.yml --allow-placeholders
       - name: Validate placeholder-free example config
+        if: matrix.shard == 1
         run: python bin/orch check-config --orch config/orch.example.yml
       - name: Validate shipped machines.yml including install placeholders
+        if: matrix.shard == 1
         run: python bin/orch check-config --orch orch.yml --machines machines.yml --allow-placeholders
       - name: Validate placeholder-free example machines.yml
+        if: matrix.shard == 1
         run: python bin/orch check-config --orch config/orch.example.yml --machines config/machines.example.yml
-      - run: python bin/orch eval-report --input tests/fixtures/eval/week
+      - if: matrix.shard == 1
+        run: python bin/orch eval-report --input tests/fixtures/eval/week
       - name: Check executable repo invariants
+        if: matrix.shard == 1
         run: python scripts/check_invariants.py --check-prose
+      - name: Start a lingering systemd user manager for the run scope tests
+        run: |
+          user=$(id -un)
+          sudo -n loginctl enable-linger "$user" 2>/dev/null || loginctl enable-linger "$user" 2>/dev/null || true
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 20); do
+            systemd-run --user --scope --quiet --collect true 2>/dev/null && exit 0
+            sleep 0.5
+          done
+          echo "::warning::no systemd user manager for $user; the run scope tests skip"
+      - name: Run diff-selected or sharded tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_MODE: ${{ needs.plan.outputs.mode }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          if [[ "$CI_MODE" == "all" ]]; then
+            echo "Running ALL shard ${SHARD}/3"
+            if [[ "$SHARD" == "1" ]]; then
+              pytest -m serial -p no:xdist tests/test_wait.py
+            fi
+            mapfile -t files < <(python scripts/shard_files.py --shard "${SHARD}/3")
+            echo "Shard ${SHARD}/3: ${#files[@]} test files"
+            pytest -n 4 -m "not serial and not browser" "${files[@]}"
+          else
+            mapfile -t selected < <(python scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA")
+            echo "Diff-aware selector picked ${#selected[@]} test files"
+            if printf '%s\n' "${selected[@]}" | grep -qx 'tests/test_wait.py'; then
+              pytest -m serial -p no:xdist tests/test_wait.py
+            fi
+            pytest -n 4 -m "not serial and not browser" "${selected[@]}"
+          fi

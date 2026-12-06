@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from lib import cli
+from lib.commands.common import _runtime_config
 from lib.orch_yml import QaStorage, load_orch_yml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,9 @@ projects:
       access_key_env: QA_S3_KEY_ID
       secret_key_env: QA_S3_SECRET
       evidence_root: /srv/factory/qa-evidence
+      evidence_url: https://dash.example.ts.net
 """
+NO_EVIDENCE_URL = ENTRY.replace("      evidence_url: https://dash.example.ts.net\n", "")
 
 
 @pytest.fixture(autouse=True)
@@ -104,6 +107,18 @@ def test_placeholder_mode_accepts_an_unpaired_path_with_a_warning(
     assert "--factory owner/name=PATH" in out.err
 
 
+def test_a_storage_entry_without_an_evidence_url_passes_with_a_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orch = write_orch(tmp_path, NO_EVIDENCE_URL)
+    factory = qa_factory_md(tmp_path)
+
+    status = cli._check_config(["--orch", str(orch), "--factory", f"owner/repo={factory}"])
+
+    assert status == 0
+    assert "qa_storage.evidence_url is unset" in capsys.readouterr().err
+
+
 def test_qa_enabled_with_a_storage_entry_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -140,6 +155,7 @@ def test_a_storage_entry_parses_from_the_local_overlay(tmp_path: Path) -> None:
         access_key_env="QA_S3_KEY_ID",
         secret_key_env="QA_S3_SECRET",
         evidence_root=Path("/srv/factory/qa-evidence"),
+        evidence_url="https://dash.example.ts.net",
     )
 
 
@@ -149,6 +165,9 @@ def test_a_storage_entry_parses_from_the_local_overlay(tmp_path: Path) -> None:
         ("      access_key_env: qa-key\n", "qa_storage.access_key_env must be an environment variable name"),
         ("      evidence_root: relative/dir\n", "qa_storage.evidence_root must be an absolute path"),
         ("      endpoint: ftp://example.com\n", "qa_storage.endpoint must be an https URL"),
+        ('      endpoint: "https://[::1"\n', "qa_storage.endpoint must be an https URL"),
+        ("      endpoint: https://example.com:wrong\n", "qa_storage.endpoint must be an https URL"),
+        ("      endpoint: https://example.com:65536\n", "qa_storage.endpoint must be an https URL"),
         ("      bucket: Bad_Bucket\n", "qa_storage.bucket must be an S3 bucket name"),
         ("      color: blue\n", "unknown field 'projects[0].qa_storage.color'"),
     ],
@@ -246,3 +265,48 @@ def test_a_misspelled_lifecycle_days_is_refused(tmp_path: Path) -> None:
 
     assert config is None
     assert "unknown field 'projects[0].qa_storage.lifecycle_dayz'" in [finding.message for finding in findings]
+
+
+def test_evidence_url_parses_without_a_trailing_slash(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + "      evidence_url: https://dash.example.ts.net/\n"))
+
+    assert findings == []
+    assert config.projects[0].qa_storage.evidence_url == "https://dash.example.ts.net"
+
+
+@pytest.mark.parametrize("value", ["http://dash.example", "dash.example", "https://dash.example/?a=1", "7"])
+def test_a_bad_evidence_url_is_refused(tmp_path: Path, value: str) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + f"      evidence_url: {value}\n"))
+
+    assert config is None
+    assert "qa_storage.evidence_url must be an https URL" in [finding.message for finding in findings]
+
+
+def test_the_runtime_loader_keeps_starting_on_an_overlay_written_before_evidence_url(tmp_path: Path) -> None:
+    config = _runtime_config(write_orch(tmp_path, NO_EVIDENCE_URL))
+
+    storage = config.projects[0].qa_storage
+    assert (storage.bucket, storage.evidence_root, storage.evidence_url) == (
+        "factory-qa-owner", Path("/srv/factory/qa-evidence"), None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "origin"),
+    [
+        ("HTTPS://Dash.Test/", "https://dash.test"),
+        ("https://dash.test:8443/factory/", "https://dash.test:8443/factory"),
+    ],
+)
+def test_an_evidence_url_is_stored_as_its_lowercased_origin_without_a_trailing_slash(tmp_path: Path, value: str, origin: str) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + f"      evidence_url: {value}\n"))
+
+    assert findings == [], findings
+    assert config.projects[0].qa_storage.evidence_url == origin
+
+
+def test_an_evidence_url_with_characters_a_link_cannot_carry_is_refused(tmp_path: Path) -> None:
+    config, findings = load_orch_yml(write_orch(tmp_path, NO_EVIDENCE_URL + "      evidence_url: https://dash.test/qa<runs>\n"))
+
+    assert config is None
+    assert "qa_storage.evidence_url must be an https URL" in [finding.message for finding in findings]

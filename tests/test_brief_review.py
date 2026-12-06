@@ -200,6 +200,51 @@ def test_the_reviewer_never_boots_the_app_and_runs_no_verify_skill(case: str) ->
         assert gone not in text
 
 
+QA_MODE_CASES = {"full": "review", "fix-check": "review-user-impact-round-2", "update-check": "review-update"}
+LANE_LINES = (
+    "- verify skill:",
+    ".claude/skills/verify-cleffy/SKILL.md",
+    "bash scripts/qa/boot-lane.sh",
+    "bash scripts/qa/doctor.sh",
+    "http://127.0.0.1:8080",
+    "base_url",
+    "Run the boot command",
+    "doctor",
+)
+
+
+def case_brief(case: str, factory_md: str) -> str:
+    job = snapshots._job(*snapshots.CASES[case])
+    context, findings = parse_factory_context(factory_md)
+    assert context is not None, findings
+    return render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+
+
+def qa_factory_md(case: str, gate: str) -> str:
+    md = snapshots.FACTORY_MDS.get(case, snapshots.FACTORY_MD)
+    if "\nqa:\n" in md:
+        return md
+    return md.replace("---\n\n## Review", snapshots.QA_BLOCK.format(gate=gate) + "---\n\n## Review")
+
+
+@pytest.mark.parametrize("gate", ["block", "report"])
+@pytest.mark.parametrize("case", [name for name in snapshots.CASES if name.startswith("review")])
+def test_no_review_brief_boots_the_lane_or_names_the_verify_skill(case: str, gate: str) -> None:
+    text = case_brief(case, qa_factory_md(case, gate))
+    for gone in LANE_LINES:
+        assert gone not in text
+
+
+@pytest.mark.parametrize("mode", list(QA_MODE_CASES))
+def test_every_review_mode_drops_the_verify_skill(mode: str) -> None:
+    case = QA_MODE_CASES[mode]
+    text = case_brief(case, qa_factory_md(case, "block"))
+    assert f"Mode: `{mode}`." in text
+    assert "verify-cleffy" not in text
+
+
 def test_the_review_rules_name_no_verify_skill() -> None:
     review_rules = review_brief("1/3").split("## Review rules", 1)[1].split("\n## ", 1)[0]
     assert "runs the project's verify skill" not in review_rules
@@ -666,3 +711,14 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
 
 
+
+
+REPO_FACTORY_MDS = sorted(Path(__file__).resolve().parents[1].glob("examples/*/factory.md"))
+
+
+@pytest.mark.parametrize("path", REPO_FACTORY_MDS, ids=lambda path: path.parent.name)
+@pytest.mark.parametrize("mode", list(QA_MODE_CASES))
+def test_no_review_brief_carries_the_repo_lane_prose(mode: str, path: Path) -> None:
+    text = case_brief(QA_MODE_CASES[mode], path.read_text())
+    for gone in ("lane.boot", "lane.base_url", "base_url", "verify skill", "doctor"):
+        assert gone not in text

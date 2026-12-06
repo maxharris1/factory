@@ -1,0 +1,202 @@
+"""The brief a model writes for each wait on Max, and the gate it must pass (#3429).
+
+`parse_brief` accepts one JSON object, optionally inside one backtick code
+fence, whose keys are exactly the fields of `Brief`, `Recommendation` and
+`Choice`. Text fields must be strings, `is_default` a bool, and `kind` and
+`confidence` one of their literals. `action_context` holds at most
+`MAX_CONTEXT_KEYS` string values under `CONTEXT_KEY` names. Anything else is
+`Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
+not the model, so it raises.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import math
+import re
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal, TypeVar, cast, get_args
+
+from lib.max_actions import WHYS, Why
+
+RejectReason = Literal[
+    "not-json", "duplicate-key", "unknown-key", "missing-key", "context-size", "context-key", "wrong-type"
+]
+Kind = Literal["action", "choice"]
+Confidence = Literal["low", "medium", "high"]
+
+KINDS: frozenset[Kind] = frozenset(get_args(Kind))
+CONFIDENCES: frozenset[Confidence] = frozenset(get_args(Confidence))
+MAX_CONTEXT_KEYS = 6
+CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
+T = TypeVar("T", bound=str)
+
+FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class Rejected:
+    reason: RejectReason
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    kind: Kind
+    id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Choice:
+    label: str
+    detail: str
+    reply_text: str
+    is_default: bool
+
+
+@dataclass(frozen=True)
+class Brief:
+    tldr: str
+    decision_prompt: str
+    why_it_matters: str
+    recommended: Recommendation | None
+    choices: tuple[Choice, ...]
+    action_context: MappingProxyType[str, str]
+    confidence: Confidence
+
+    def as_dict(self) -> dict[str, object]:
+        return copy.deepcopy(
+            {
+                **vars(self),
+                "recommended": None if self.recommended is None else vars(self.recommended),
+                "choices": [vars(choice) for choice in self.choices],
+                "action_context": dict(self.action_context),
+            }
+        )
+
+
+class _Reject(Exception):
+    def __init__(self, reason: RejectReason) -> None:
+        super().__init__(reason)
+        self.reason: RejectReason = reason
+
+
+def parse_brief(text: str, why: Why) -> Brief | Rejected:
+    if why not in WHYS:
+        raise ValueError(f"unknown wait reason: {why!r}")
+    try:
+        return _brief(_load(text))
+    except _Reject as rejected:
+        return Rejected(rejected.reason)
+
+
+def _load(text: str) -> dict[str, object]:
+    stripped = text.strip()
+    fenced = FENCED_JSON.fullmatch(stripped)
+    try:
+        raw = json.loads(
+            fenced.group(1) if fenced else stripped,
+            object_pairs_hook=_unique,
+            parse_constant=_not_json,
+            parse_float=_finite,
+        )
+    except (ValueError, RecursionError) as error:
+        raise _Reject("not-json") from error
+    if not isinstance(raw, dict):
+        raise _Reject("not-json")
+    return raw
+
+
+def _not_json(literal: str) -> object:
+    raise _Reject("not-json")
+
+
+def _finite(literal: str) -> float:
+    number = float(literal)
+    if not math.isfinite(number):
+        raise _Reject("not-json")
+    return number
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    raw = dict(pairs)
+    if len(raw) != len(pairs):
+        raise _Reject("duplicate-key")
+    return raw
+
+
+def _keys(raw: object, shape: type) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise _Reject("wrong-type")
+    names = {field.name for field in dataclasses.fields(shape)}
+    if raw.keys() - names:
+        raise _Reject("unknown-key")
+    if names - raw.keys():
+        raise _Reject("missing-key")
+    return raw
+
+
+def _brief(raw: dict[str, object]) -> Brief:
+    top = _keys(raw, Brief)
+    choices = top["choices"]
+    if not isinstance(choices, list):
+        raise _Reject("wrong-type")
+    return Brief(
+        tldr=_text(top["tldr"]),
+        decision_prompt=_text(top["decision_prompt"]),
+        why_it_matters=_text(top["why_it_matters"]),
+        recommended=_recommendation(top["recommended"]),
+        choices=tuple(_choice(choice) for choice in choices),
+        action_context=_context(top["action_context"]),
+        confidence=_literal(top["confidence"], CONFIDENCES),
+    )
+
+
+def _recommendation(raw: object) -> Recommendation | None:
+    if raw is None:
+        return None
+    fields = _keys(raw, Recommendation)
+    return Recommendation(
+        kind=_literal(fields["kind"], KINDS), id=_text(fields["id"]), reason=_text(fields["reason"])
+    )
+
+
+def _choice(raw: object) -> Choice:
+    fields = _keys(raw, Choice)
+    return Choice(
+        label=_text(fields["label"]),
+        detail=_text(fields["detail"]),
+        reply_text=_text(fields["reply_text"]),
+        is_default=_bool(fields["is_default"]),
+    )
+
+
+def _context(raw: object) -> MappingProxyType[str, str]:
+    if not isinstance(raw, dict):
+        raise _Reject("wrong-type")
+    if len(raw) > MAX_CONTEXT_KEYS:
+        raise _Reject("context-size")
+    if not all(CONTEXT_KEY.fullmatch(key) for key in raw):
+        raise _Reject("context-key")
+    return MappingProxyType({key: _text(value) for key, value in raw.items()})
+
+
+def _literal(value: object, allowed: frozenset[T]) -> T:
+    if not isinstance(value, str) or value not in allowed:
+        raise _Reject("wrong-type")
+    return cast(T, value)
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise _Reject("wrong-type")
+    return value
+
+
+def _bool(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise _Reject("wrong-type")
+    return value
