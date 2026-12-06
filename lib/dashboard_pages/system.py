@@ -4,14 +4,14 @@ poll and Linear budget beside poller.log, rules and limits, and harnesses with n
 
 from __future__ import annotations
 
-from lib.health import CODE_COMPONENTS
 from lib.pr_title import label
 from lib.dashboard_pages.accounts import _project_line
 from lib.dashboard_pages.common import (
     _b, _chip, duration, _e, _feed, _num, _panel, _span, _td, _ticket, _when,
 )
 from lib.dashboard_pages.machine import (  # noqa: F401
-    _ANCHOR, _BROKEN_STATES, _LOG_KINDS, _log_kinds, _matrix_key, _no_waiter_text, _valid_anchor, broken_items,
+    _ANCHOR, _BROKEN_STATES, _BUDGET_STATE, _LOG_KINDS, _POLL_STATE, _log_kinds, _matrix_key, _no_waiter_text,
+    _valid_anchor, broken_items, version_drift,
 )
 from lib.dashboard_static import read_asset
 
@@ -78,14 +78,6 @@ def _rules(snapshot: dict) -> str:
 
 
 # --- system page: poll and Linear budget ----------------------------------------------
-
-
-_POLL_STATE = {"ok": ("OK", "ok"), "late": ("LATE", "warn"), "stale": ("STALE", "bad"),
-               "unknown": ("UNKNOWN", "muted")}
-
-
-_BUDGET_STATE = {"ok": ("OK", "ok"), "deferring": ("DEFERRING", "warn"),
-                 "exhausted": ("EXHAUSTED", "bad"), "rate_limited": ("RATE LIMITED", "bad")}
 
 
 def _health(snapshot: dict) -> str:
@@ -409,22 +401,6 @@ def version_groups(health: dict) -> list[dict]:
         version = group["version"]
         group["tone"] = "ok" if version == newest else "bad" if version == "unknown" else "warn"
     return ordered
-
-
-def version_drift(health: dict | None) -> dict:
-    """newest: the checkout's version; behind: configured code components on
-    another known version (lib/health.py stale_code); unknown: configured code
-    components whose version is unknown, not counted as behind."""
-    health = health or {}
-    rows = [
-        row for row in health.get("components") or []
-        if row.get("configured") is not False and row.get("component") in CODE_COMPONENTS
-    ]
-    return {
-        "newest": str(health.get("code_version") or "unknown"),
-        "behind": [row["label"] for row in rows if row.get("stale_code")],
-        "unknown": [row["label"] for row in rows if row.get("version") == "unknown"],
-    }
 
 
 def _drift(health: dict) -> str:

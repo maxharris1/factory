@@ -34,6 +34,7 @@ TOUCHED_MODULES = (
 SYSTEM_REEXPORTS = (
     "_LOG_KINDS", "_log_kinds", "_ANCHOR", "_matrix_key",
     "_valid_anchor", "_BROKEN_STATES", "broken_items", "_no_waiter_text",
+    "_POLL_STATE", "_BUDGET_STATE", "version_drift",
 )
 TICKET_DETAIL_REEXPORTS = (
     "PANELS", "_no_ticket", "VERBS", "HB_TONE", "HEARTBEAT_TONE", "TRACKER_NAMES", "PHONE",
