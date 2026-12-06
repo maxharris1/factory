@@ -437,8 +437,7 @@ def test_pass_after_approve_queues_one_evidence_check_and_releases_waiting_appro
     assert len(_evidence_checks(run)) == 1
 
 
-def test_redrive_path_waits_for_evidence_check_then_ships_waiting_approve(tmp_path: Path) -> None:
-    run, _approve = _waiting_approve(tmp_path)
+def _failed_ship_to_redrive(run: Harness) -> None:
     with run.queue.connect() as connection:
         connection.execute(
             "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status, redrive) "
@@ -451,6 +450,11 @@ def test_redrive_path_waits_for_evidence_check_then_ships_waiting_approve(tmp_pa
             (REPO.lower(), TICKET),
         )
         connection.commit()
+
+
+def test_redrive_path_waits_for_evidence_check_then_ships_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _failed_ship_to_redrive(run)
     _qa_passes(run, "q1")
     run.poll(3)
 
@@ -567,3 +571,36 @@ def test_a_later_review_reusing_the_approve_id_does_not_carry_its_report_for_the
 
     assert run.actions.handoffs == []
     assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]
+
+
+@pytest.mark.parametrize("path", ["verdict", "redrive", "merge-queue"])
+def test_question_pause_in_evidence_check_keeps_waiting_approve_for_release(tmp_path: Path, path: str) -> None:
+    run, _approve = _waiting_approve(tmp_path, finish_line="merge" if path == "merge-queue" else "ready-for-review")
+    if path == "redrive":
+        _failed_ship_to_redrive(run)
+    _qa_passes(run, "q1")
+    run.poll(3)
+    run.finish("codex", "question")
+    run.post(
+        "question",
+        "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+        "## Questions\n1. Does the evidence cover the empty state?\n",
+    )
+    run.poll(3)
+    assert _state(run) == ("waiting-max", 0)
+    assert _outcome(run, "v1") == (None if path != "redrive" else "failed-verdict-GitHubAdapterError")
+
+    run.post("answers", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nAnswers.\n")
+    run.poll(2)
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run)
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    if path == "merge-queue":
+        assert _state(run) == ("merge-queue", 0)
+        assert [row[0] for row in run.rows("SELECT comment_id FROM ship_intents")] == ["v1"]
+    else:
+        assert run.actions.handoffs == [HEAD_A]
+        assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]

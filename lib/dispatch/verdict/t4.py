@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 
+from lib import job_detail
 from lib.approve_rule import ApproveRefusal, approve_refusal
 from lib.dispatch.constants import APPROVE_ROUND_STATES, MERGED_BEFORE_HANDOFF
 from lib.dispatch.helpers import (
@@ -82,6 +83,8 @@ class T4Mixin:
         stale_state = state not in ("review", "awaiting-ok") and not held_fix
         if state == "waiting-max" and self._paused_for_qa(ticket):
             return False, "waiting-max-qa"
+        if state == "waiting-max" and self._paused_evidence_check(ticket, comment.id):
+            return False, "waiting-max-evidence-check"
         if state == "fixing" and self._carry_waits(ticket, approved_head):
             return False, "approve-carry-waits"
         if stale_state and self.ship.reconcile_handoff(ticket, reading_comment_id=comment.id):
@@ -175,6 +178,23 @@ class T4Mixin:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
         return row is not None and row["paused_action"] == "qa"
+
+    def _paused_evidence_check(self, ticket: TrackedTicket, approve_id: str) -> bool:
+        with self._connect() as connection:
+            asker = connection.execute(
+                """
+                SELECT jobs.id, jobs.detail FROM ticket_state
+                JOIN jobs
+                  ON lower(jobs.repo) = ticket_state.repo
+                 AND jobs.ticket_id = ticket_state.ticket_id
+                 AND jobs.handoff_comment_id = ticket_state.paused_question_id
+                WHERE ticket_state.repo = ? AND ticket_state.ticket_id = ?
+                  AND jobs.action = 'review' AND jobs.source_comment_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, approve_id),
+            ).fetchone()
+            detail = None if asker is None else job_detail.load_row(connection, asker["id"], asker["detail"])
+        return _detail_field(detail, "source") == "qa-evidence"
 
     def _held_approval_gate(
         self, ticket: TrackedTicket, comment: Comment, head: str, *, accepted_ready: bool = False,
