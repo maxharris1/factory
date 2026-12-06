@@ -147,18 +147,55 @@
     }
   ],
   "feeder": {
-    "eligible": 0,
+    "eligible": 2,
     "fed": 0,
     "waiting_capacity": 0,
-    "waiting_blocked": 0,
-    "items": []
+    "waiting_blocked": 2,
+    "items": [
+      {
+        "repo": "acme/app",
+        "issue": "50",
+        "state": "waiting-blocked",
+        "blocked_by": [
+          {
+            "kind": "ticket",
+            "ref": "acme/app#1",
+            "path": null,
+            "note": null
+          }
+        ]
+      },
+      {
+        "repo": "Other/APP",
+        "issue": "51",
+        "state": "waiting-blocked",
+        "blocked_by": [
+          {
+            "kind": "file",
+            "ref": "Other/APP#3",
+            "path": "lib/schema.py",
+            "note": null
+          }
+        ]
+      }
+    ]
   },
-  "driver_inbox": [],
+  "driver_inbox": [
+    {
+      "repo": "maxharris1/coo",
+      "ticket_id": "4",
+      "source": "#4",
+      "pr": null,
+      "reason": "critical-path-blocker",
+      "detail": "coo#4 gates the next release.",
+      "wake": null
+    }
+  ],
   "attention": {
     "count": 0,
     "items": [],
     "driver": {
-      "count": 0,
+      "count": 1,
       "more": 0
     }
   }
