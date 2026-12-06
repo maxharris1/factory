@@ -439,6 +439,9 @@ def _validate_timeout(value: object, field_name: str, default: float) -> float:
 def build_claude_env(
     environ: Mapping[str, str],
     config_dir: str | None = None,
+    *,
+    claude_binary: str,
+    home: Path,
 ) -> dict[str, str]:
     env = {
         name: value
@@ -448,6 +451,14 @@ def build_claude_env(
     }
     if config_dir is not None:
         env["CLAUDE_CONFIG_DIR"] = _validate_single_line_str(config_dir, "config_dir")
+    path = env.get("PATH", os.defpath)
+    local_bin = str(home / ".local" / "bin")
+    if (
+        os.sep not in claude_binary
+        and shutil.which(claude_binary, path=path) is None
+        and shutil.which(claude_binary, path=local_bin) is not None
+    ):
+        env["PATH"] = path + os.pathsep + local_bin
     return env
 
 
@@ -1290,11 +1301,11 @@ def _run_cli(
     return stdout, stderr
 
 
-def _op_version(req: VersionRequest, environ: Mapping[str, str], _home: Path) -> dict[str, object]:
+def _op_version(req: VersionRequest, environ: Mapping[str, str], home: Path) -> dict[str, object]:
     stdout, stderr = _run_cli(
         [req.claude_binary, "--version"],
         cwd=None,
-        env=build_claude_env(environ, req.config_dir),
+        env=build_claude_env(environ, req.config_dir, claude_binary=req.claude_binary, home=home),
         timeout=req.timeout,
         label="claude --version",
     )
@@ -1402,7 +1413,7 @@ def _launch_session(
         )
         last = len(req.accounts) - 1
         for index, account in enumerate(req.accounts):
-            proc = _launch_claude(req, account, checkout, environ)
+            proc = _launch_claude(req, account, checkout, environ, home)
             if index == last or not _hit_usage_limit(proc.returncode, proc.stdout or ""):
                 break
 
@@ -1420,7 +1431,7 @@ def _launch_session(
 
 
 def _launch_claude(
-    req: LaunchRequest, account: LaunchAccount, checkout: Path, environ: Mapping[str, str]
+    req: LaunchRequest, account: LaunchAccount, checkout: Path, environ: Mapping[str, str], home: Path
 ) -> subprocess.CompletedProcess[str]:
     argv = [req.claude_binary]
     if account.cli_environment:
@@ -1429,7 +1440,8 @@ def _launch_claude(
         argv.extend(["--model", req.model])
     argv.extend(["--cloud", req.brief])
     try:
-        return _run_pty(argv, cwd=checkout, env=build_claude_env(environ, account.config_dir), timeout=req.timeout)
+        env = build_claude_env(environ, account.config_dir, claude_binary=req.claude_binary, home=home)
+        return _run_pty(argv, cwd=checkout, env=env, timeout=req.timeout)
     except _TrustPromptDetected as exc:
         raise _ExecError(
             "trust_prompt",
@@ -1461,7 +1473,7 @@ def _op_stop(req: StopRequest, environ: Mapping[str, str], home: Path) -> dict[s
     stdout, stderr = _run_cli(
         [req.claude_binary, "-p", req.stop_message, "--cloud", req.agent_id, "--output-format", "json"],
         cwd=cwd,
-        env=build_claude_env(environ, req.config_dir),
+        env=build_claude_env(environ, req.config_dir, claude_binary=req.claude_binary, home=home),
         timeout=req.timeout,
         label="claude stop",
     )

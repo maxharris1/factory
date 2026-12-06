@@ -265,15 +265,13 @@ def _job_row(queue: SQLiteJobQueue, job_id: str) -> tuple[str, str | None, int, 
     return str(row["repo"]), row["head"], int(row["timeout_seconds"]), row["detail"]
 
 
-def _stdin_brief() -> bytes:
-    """This process's stdin as the remote brief, when it is a regular file (#128).
-
-    A pipe or terminal is never read: it may never end.
-    """
+def _stdin_brief(*, allow_pipe: bool = False) -> bytes:
     try:
-        if not stat.S_ISREG(os.fstat(0).st_mode):
+        mode = os.fstat(0).st_mode
+        if not (stat.S_ISREG(mode) or (allow_pipe and stat.S_ISFIFO(mode))):
             return b""
-        data = sys.stdin.buffer.read(MAX_BRIEF_BYTES + 1)
+        with open(0, "rb", closefd=False) as stream:
+            data = stream.read(MAX_BRIEF_BYTES + 1)
     except (OSError, ValueError, AttributeError):
         return b""
     if len(data) > MAX_BRIEF_BYTES:

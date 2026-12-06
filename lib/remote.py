@@ -979,6 +979,7 @@ def stop_script(target: RemoteTarget, *, kill: bool = False) -> str:
 # removes: it never enters the log).
 LAUNCH_MARK = "orch-launch:"
 FOLLOW_MARK = "orch-follow:"
+STEER_MARK = "orch-steer:"
 LAUNCH_STARTED = ("started", "already", "pending")
 LAUNCH_BUSY = "busy"
 LAUNCH_SHORT = "short"
@@ -1078,7 +1079,7 @@ _DEADLINE = (
 
 # #2297: $p a start's temp_dir.
 _DROP_TEMP = (
-    'chmod -R u+rwx -- "$p" 2>/dev/null; rm -rf -- "$p"; rmdir -- "${p%/*}" 2>/dev/null || :; '
+    'chmod -R -- u+rwx "$p" 2>/dev/null; rm -rf -- "$p"; rmdir -- "${p%/*}" 2>/dev/null || :; '
 )
 
 # #1210: the wrapper's last step. $1 the run's directory, $2 the start's
@@ -1139,6 +1140,37 @@ def run_file(target: RemoteTarget, name: str) -> str:
 def env_clear_script(target: RemoteTarget) -> str:
     """Remove the start's environment report once the box has it."""
     return _sh(f"rm -f -- {shlex.quote(run_file(target, ENV_FILE))}")
+
+
+def steer_relay_script(target: RemoteTarget, request_id: str, name: str) -> str:
+    """Land one steer request (its JSON line on stdin) as the start's steer/<name>, once.
+
+    Prints `orch-steer: relayed`, or `orch-steer: already` when a file for
+    request_id is there. Prints nothing when the start's directory is missing
+    (it is never made) or the body is not one whole line of at most
+    MAX_BODY_BYTES.
+    """
+    from lib.steer_control import ID_PATTERN, MAX_BODY_BYTES, SPOOL_NAME_PATTERN
+
+    spool = SPOOL_NAME_PATTERN.fullmatch(name)
+    if not ID_PATTERN.fullmatch(request_id) or spool is None or spool.group(1) != request_id:
+        raise RemoteError("a steer relay needs a request id and a spool name for it")
+    start = shlex.quote(f"{run_dir(target)}/{target.require_tag()}")
+    return _sh(
+        f"say() {{ printf '{STEER_MARK} %s\\n' \"$1\"; }}; "
+        f'T={start}; S="$T/steer"; '
+        '[ -d "$T" ] && [ ! -L "$T" ] || exit 0; '
+        'mkdir -m 700 -- "$S" 2>/dev/null; '
+        '[ -d "$S" ] && [ ! -L "$S" ] && chmod -- u=rwx,go=,ug-s,-t "$S" || exit 0; '
+        f'for f in "$S"/*-{request_id}.json; do [ -e "$f" ] && {{ say already; exit 0; }}; done; '
+        f'i="$S/.{request_id}.$$.tmp"; '
+        'umask 077; { : > "$i" && chmod -- 640 "$i" && cat > "$i"; } || { rm -f -- "$i"; exit 0; }; '
+        f'one_whole_line() {{ [ "$(($(wc -l < "$1") + 0))" -eq 1 ] && [ -z "$(tail -c 1 "$1")" ] '
+        f'&& [ "$(($(wc -c < "$1") + 0))" -le {MAX_BODY_BYTES} ]; }}; '
+        'one_whole_line "$i" || { rm -f -- "$i"; exit 0; }; '
+        f'if ln -- "$i" "$S/{name}" 2>/dev/null; then rm -f -- "$i"; say relayed; '
+        f'else rm -f -- "$i"; [ -e "$S/{name}" ] && say already; fi'
+    )
 
 
 SWEPT_FILE = "swept"

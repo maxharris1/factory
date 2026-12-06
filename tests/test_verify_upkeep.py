@@ -10,16 +10,23 @@ from threading import Barrier
 import pytest
 
 from lib import cli, verify_upkeep
-from lib.dispatcher import Dispatcher
+from lib.dispatch.poll import PollLoop
+from lib.dispatcher import CIResult, Dispatcher
+from lib.github_actions import GhResult
 from lib.grok_delivery import PullDriverDelivery, WebhookGrokDelivery, WebhookResult
 from lib.intake_live import GitHubIntakeClient
+from lib.journeys import Journey, qa_plan
 from lib.orch_yml import DriverInbox, OrchConfig, Project
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
-from lib.poll_source import LivePollSource
+from lib.poll_source import HTTPResult, LivePollSource
 from lib.queue import SQLiteJobQueue
-from tests.test_dispatcher import FakeSource, setup as setup_dispatcher
+from tests.test_dispatcher import (
+    BRIEF, READY, FakeGrokDelivery, FakeReviewActions, FakeSource, comment,
+    setup as setup_dispatcher, ticket,
+)
 from tests.test_driver_inbox import InboxIssue
 from tests.test_hooks import TRUSTED_LOGINS
+from tests.test_live_poll import FakeGh, config, linear_issue
 from tests.test_stopped_poll import _seed_states
 
 
@@ -91,6 +98,22 @@ def test_lifecycle_request_failure_is_retryable(tmp_path, monkeypatch):
     assert request(queue, "key", resolve_scope=unavailable) == first
 
 
+def test_correction_linked_and_closed_during_scope_read_does_not_start_a_pass(tmp_path):
+    queue = SQLiteJobQueue(tmp_path / "queue.db", clock=lambda: 0)
+
+    def resolve_scope():
+        item = request(queue, "scheduled")
+        verify_upkeep.complete_pass(queue, item.id, "changed", "Updated the journey.", 72)
+        assert verify_upkeep.close_correction(queue, item.id, 72)
+        return SCOPE
+
+    item = verify_upkeep.request_pass(
+        queue, PROJECT, "pr:72:head", resolve_scope, timeout_seconds=600, pr_number=72,
+    )
+    assert item.closed and item.correction_pr == 72
+    assert [job.request.ticket_id for job in queue.outstanding()] == [item.id]
+
+
 def test_lifecycle_correction_holds_pass_until_observed_pr_closes(tmp_path):
     queue = SQLiteJobQueue(tmp_path / "queue.db", clock=lambda: 0)
     item = request(queue, "week-1")
@@ -128,11 +151,13 @@ def test_lifecycle_existing_database_migrates_on_dispatcher_start(tmp_path):
     path = tmp_path / "queue.db"
     queue = SQLiteJobQueue(path, clock=lambda: 0)
     with queue.connect() as db:
+        db.execute("DROP TABLE verify_upkeep_events")
         db.execute("DROP TABLE verify_upkeep_occurrences")
         db.execute("DROP TABLE verify_upkeep")
     existing = ExistingJobQueue(path, clock=lambda: 0)
     StateSchema(state_path=path, connect=existing.connect).initialize()
     assert not verify_upkeep.pending_corrections(existing)
+    assert not verify_upkeep.pending_events(existing)
     assert request(existing, "first").repo == "example/app"
 
 
@@ -362,3 +387,213 @@ def test_brief_resolves_a_top_level_skill(upkeep_cli, skill_tree):
     run, _ = upkeep_cli
     skill_tree[:] = ["verify-app/SKILL.md"]
     assert run("request", "weekly")["skill_dir"] == "verify-app"
+
+
+PR_BASE = "a" * 40
+PR_HEAD = "c" * 40
+NEW_HEAD = "d" * 40
+TRUSTED_REVISION = "b" * 40
+SKILL = ".agents/skills/verify-app"
+
+
+class UpkeepPoll:
+    def __init__(self, db, monkeypatch):
+        self.db = db
+        self.delivery = FakeGrokDelivery()
+        self.config = config(linear=True)
+        self.project = replace(self.config.projects[0], ready_starts_review=True)
+        self.config = replace(self.config, projects=(self.project,), trusted_logins=TRUSTED_LOGINS["github"])
+        factory_md = (Path(__file__).resolve().parents[1] / "examples/cleffy/factory.md").read_text()
+        self.factory_md = factory_md.replace("base_branch: dev", "base_branch: main").replace(
+            "enabled: false", "enabled: true\n  verify: verify-app\n  paths: ['screens/**']",
+        )
+        self.gh = FakeGh(self.factory_md)
+        self.files = []
+        self.ready_diffs = {(PR_BASE, PR_HEAD): ("screens/cart.ts",)}
+        self.ready_reads = []
+        self.restart()
+
+        def ready_diff(source, repo, base, head):
+            assert repo == self.project.repo
+            with sqlite3.connect(self.db, timeout=0) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+            self.ready_reads.append((base, head))
+            paths = self.ready_diffs[base, head]
+            if isinstance(paths, OSError):
+                raise paths
+            return paths
+
+        monkeypatch.setattr(LivePollSource, "_ready_diff", ready_diff)
+
+    def github(self, argv, timeout):
+        repo = f"repos/{self.project.repo}"
+        if f"{repo}/git/ref/heads/main" in argv:
+            value = {"object": {"sha": TRUSTED_REVISION}}
+        elif f"{repo}/git/trees/{TRUSTED_REVISION}?recursive=1" in argv:
+            value = {"tree": [{"type": "blob", "path": f"{SKILL}/SKILL.md"}], "truncated": False}
+        elif f"{repo}/contents/{SKILL}/features?ref={TRUSTED_REVISION}" in argv:
+            value = [{"type": "file", "name": "checkout.md"}]
+        elif f"{repo}/contents/{SKILL}/features/checkout.md" in argv:
+            assert f"ref={TRUSTED_REVISION}" in argv
+            text = "# Checkout\n\n## Source paths\n- `lib/checkout.ts`\n"
+            value = {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+        elif any(arg.endswith("/files?per_page=100") for arg in argv):
+            assert "--paginate" in argv and f"{repo}/pulls/{self.pr_number}/files?per_page=100" in argv
+            return GhResult(0, "\n".join(map(json.dumps, self.files)), "")
+        else:
+            return self.gh(argv, timeout)
+        return GhResult(0, json.dumps(value), "")
+
+    def restart(self):
+        self.queue = SQLiteJobQueue(self.db, clock=lambda: 100)
+        self.dispatcher = Dispatcher(
+            self.db, self.queue, trusted_logins=TRUSTED_LOGINS, projects=(self.project,),
+            review_actions=FakeReviewActions(), grok_delivery=self.delivery,
+        )
+        self.live = LivePollSource(
+            self.config, gh_runner=self.github, environ={"LINEAR_KEY": "fake"},
+            linear_transport=lambda *args: HTTPResult(200, json.dumps({"data": {"issue": linear_issue()}})),
+            terminal_sink=self.dispatcher.record_terminal,
+        )
+
+    def poll(self, source=None):
+        source = source or FakeSource()
+        source.upkeep_surface = self.live.upkeep_surface
+        PollLoop(self.dispatcher, source).run(max_polls=1)
+        return source
+
+    def ready(self, number="42", *, head=PR_HEAD, reported=PR_HEAD, author="claude-login", brief=None):
+        ready = comment(f"ready-{number}", READY.format(head=reported), author=author, created_at=2)
+        comments = (comment(f"brief-{number}", BRIEF, author="grok-login"), brief, ready)
+        snapshot = replace(
+            ticket(*(c for c in comments if c is not None), repo=self.project.repo,
+                   head=head, ci={head: CIResult("success")}, ticket_id=number),
+            pr_base="main", pr_base_sha=PR_BASE, pr_number=number, ready_starts_review=True,
+        )
+        self.poll(FakeSource(snapshot, github=(snapshot,)))
+
+    def merge(self, number, *, tracker="github", ticket_id=None, head=PR_HEAD, count=1, closed=()):
+        self.pr_number = str(number)
+        self.gh = FakeGh(self.factory_md.replace("tickets: github", f"tickets: {tracker}"))
+        self.gh.head = head
+        self.gh.pull = {"merged": True, "changed_files": count,
+                        "base": {"ref": "main", "sha": TRUSTED_REVISION}}
+        self.gh.branch_pulls = [{"number": number, "state": "closed"}]
+        key = ticket_id or self.pr_number
+        with self.queue.connect() as db:
+            db.execute("INSERT OR IGNORE INTO tracked_tickets VALUES (?, ?, ?, 0)",
+                       (self.project.repo, key, tracker))
+        source = FakeSource()
+
+        def tracked(refs):
+            return self.live.tracked_tickets(tuple(ref for ref in refs if ref.ticket_id == key))
+
+        source.tracked_tickets = tracked
+        source.closed_pulls = lambda refs: [(self.project.repo, str(n)) for n in closed]
+        self.poll(source)
+
+    def state(self, key):
+        with self.queue.connect() as db:
+            return db.execute("SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                              (self.project.repo, key)).fetchone()[0]
+
+    def pass_ids(self):
+        with self.queue.connect() as db:
+            ids = [row[0] for row in db.execute("SELECT id FROM verify_upkeep ORDER BY rowid")]
+            wakes = [row[0] for row in db.execute(
+                "SELECT ticket_id FROM jobs WHERE action = 'verify-upkeep' ORDER BY rowid")]
+        assert ids == wakes == [job.request.ticket_id for job in self.delivery.jobs
+                                if job.request.action == "verify-upkeep"]
+        return ids
+
+
+@pytest.fixture
+def upkeep_poll(tmp_path, monkeypatch):
+    return UpkeepPoll(tmp_path / "poll.db", monkeypatch)
+
+
+def test_merge_first_retries_partial_files_for_terminal_linear_ticket(upkeep_poll):
+    run = upkeep_poll
+    first_page = [{"status": "renamed", "filename": "archive/old.ts", "previous_filename": "lib/checkout.ts"}]
+    first_page.extend({"status": "modified", "filename": f"docs/{i}.md"} for i in range(99))
+    run.files = [first_page]
+    run.merge(74, tracker="linear", ticket_id="AUT-42", count=101)
+    assert run.state("AUT-42") == "merged"
+    assert run.pass_ids() == []
+
+    run.restart()
+    run.files.append([{"status": "modified", "filename": "docs/index.md"}])
+    assert run.poll().last_refs == ()
+    item, = run.pass_ids()
+    assert verify_upkeep.get_pass(run.queue, item).revision == TRUSTED_REVISION
+
+
+@pytest.mark.parametrize(("reported", "author", "path", "brief_author", "qualifies"), [
+    (PR_HEAD[:12], "claude-login", "screens/cart.ts", None, True),
+    (PR_HEAD, "claude-login", "docs/overview.md", "grok-login", True),
+    (NEW_HEAD, "claude-login", "screens/cart.ts", None, False),
+    (PR_HEAD, "contributor", "screens/cart.ts", None, False),
+    (PR_HEAD, "claude-login", "docs/overview.md", None, False),
+    (PR_HEAD, "claude-login", "docs/overview.md", "contributor", False),
+], ids=["qa-paths", "validated-journey", "stale-ready", "untrusted-ready", "unrelated", "untrusted-brief"])
+def test_only_a_trusted_matching_ready_queues_upkeep(upkeep_poll, reported, author, path, brief_author, qualifies):
+    run = upkeep_poll
+    run.ready_diffs[PR_BASE, PR_HEAD] = (path,)
+    brief = None
+    if brief_author:
+        plan = qa_plan("verify-app", PR_BASE, (Journey("checkout"),), [("ac-1", "qa: Checkout works.")])
+        brief = comment("qa-plan", BRIEF + "\n".join(plan.render()), author=brief_author, created_at=1.5)
+    run.ready(reported=reported, author=author, brief=brief)
+    assert len(run.pass_ids()) == int(qualifies)
+    reads = [(PR_BASE, PR_HEAD)] if reported != NEW_HEAD and author == "claude-login" else []
+    assert run.ready_reads == reads
+    run.poll()
+    assert run.ready_reads == reads
+
+
+def test_pending_ready_retries_the_accepted_commits_after_branch_advance(upkeep_poll):
+    run = upkeep_poll
+    run.ready_diffs[PR_BASE, PR_HEAD] = OSError("comparison unavailable")
+    run.ready()
+    assert run.ready_reads == [(PR_BASE, PR_HEAD)]
+    assert run.pass_ids() == []
+
+    run.dispatcher.record_terminal(run.project.repo, "42", "done")
+    run.restart()
+    run.gh.head = NEW_HEAD
+    run.ready_diffs[TRUSTED_REVISION, NEW_HEAD] = ("docs/index.md",)
+    run.ready_diffs[PR_BASE, PR_HEAD] = ("screens/cart.ts",)
+    assert run.poll().last_refs == ()
+    assert run.ready_reads == [(PR_BASE, PR_HEAD)] * 2
+    assert len(run.pass_ids()) == 1
+
+
+def test_ready_then_merge_and_repeated_polls_keep_the_delivered_pass(upkeep_poll):
+    run = upkeep_poll
+    run.ready()
+    first, = run.pass_ids()
+    run.restart()
+    run.files = [[{"status": "modified", "filename": "screens/cart.ts"}]]
+    run.merge(42)
+    assert run.state("42") == "merged"
+    run.poll()
+    assert run.pass_ids() == [first]
+
+
+def test_correction_ready_and_merge_do_not_request_upkeep_and_successor_does(upkeep_poll):
+    run = upkeep_poll
+    run.ready()
+    first, = run.pass_ids()
+    verify_upkeep.complete_pass(run.queue, first, "changed", "Updated checkout instructions", 71)
+    run.ready("71")
+    run.files = [[{"status": "modified", "filename": "screens/cart.ts"}]]
+    run.merge(71, closed=(71,))
+    assert verify_upkeep.get_pass(run.queue, first).closed
+    assert run.state("71") == "merged"
+    run.merge(42)
+    assert run.pass_ids() == [first]
+    with run.queue.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM verify_upkeep_occurrences").fetchone()[0] == 1
+    run.ready("73")
+    original, successor = run.pass_ids()
+    assert original == first and successor != original

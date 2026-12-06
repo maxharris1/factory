@@ -57,24 +57,66 @@ def _rows(config: RoutingConfig) -> dict[str, HarnessRow]:
 
 
 def test_roles_are_the_draw_roles():
-    assert ROLES == ("build", "review")
+    assert ROLES == ("build", "review", "plan", "orchestrate", "qa")
 
 
 def test_shipped_table_lists_every_harness_with_its_models():
     assert SHIPPED is not None and SHIPPED.budget == "medium"
     assert editable_harnesses(SHIPPED) == (
-        HarnessRow("claude", Seat("claude-opus-5-5", "anthropic"), Seat("claude-opus-5-5", "anthropic")),
-        HarnessRow("codex", Seat("gpt-6.2-astra", "openai"), Seat("gpt-6.2-sol", "openai")),
+        HarnessRow(
+            "claude",
+            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+        ),
+        HarnessRow(
+            "codex",
+            Seat("gpt-6.2-astra", "openai"),
+            Seat("gpt-6.2-sol", "openai"),
+            Seat("gpt-6.2-astra", "openai"),
+            Seat("gpt-6.2-astra", "openai"),
+            Seat("gpt-6.2-astra", "openai"),
+        ),
         HarnessRow("cursor", Seat("grok-4.7-xhigh", "xai"), Seat("grok-4.7-xhigh", "xai")),
-        HarnessRow("gemini", Seat("gemini-4-neon", "google"), Seat("gemini-4-neon", "google")),
+        HarnessRow(
+            "gemini",
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
+        ),
     )
 
 
 def test_small_tier_drops_cursor_and_uses_the_tier_models():
     assert editable_harnesses(replace(SHIPPED, budget="small")) == (
-        HarnessRow("claude", Seat("claude-sonnet-5-5", "anthropic"), Seat("claude-sonnet-5-5", "anthropic")),
-        HarnessRow("codex", Seat("gpt-6-luna", "openai"), Seat("gpt-6-luna", "openai")),
-        HarnessRow("gemini", Seat("gemini-3.8-flash", "google"), Seat("gemini-3.8-flash", "google")),
+        HarnessRow(
+            "claude",
+            Seat("claude-sonnet-5-5", "anthropic"),
+            Seat("claude-sonnet-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+            Seat("claude-opus-5-5", "anthropic"),
+        ),
+        HarnessRow(
+            "codex",
+            Seat("gpt-6-luna", "openai"),
+            Seat("gpt-6-luna", "openai"),
+            Seat("gpt-6.2-astra", "openai"),
+            Seat("gpt-6.2-astra", "openai"),
+            Seat("gpt-6.2-astra", "openai"),
+        ),
+        HarnessRow(
+            "gemini",
+            Seat("gemini-3.8-flash", "google"),
+            Seat("gemini-3.8-flash", "google"),
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
+            Seat("gemini-4-neon", "google"),
+        ),
     )
 
 
@@ -178,12 +220,16 @@ def test_reasons_and_difficulties_are_exposed_in_order():
         "empty-pool",
         "build-total",
         "review-total",
+        "plan-total",
+        "orchestrate-total",
+        "qa-total",
         "no-cross-family-reviewer",
         "bad-model",
         "model-family-mismatch",
         "bad-effort",
         "bad-name",
         "duplicate-harness",
+        "model-in-use",
     )
     assert DIFFICULTIES == ("hard", "any", "easy")
 
@@ -198,7 +244,7 @@ REFUSALS = [
     ("bad-shape", {"claude": [("difficulty", "any")]}),
     ("bad-shape", _with("claude", build=50, review=50)),
     ("bad-shape", {"claude": {"difficulty": "any", 1: 50}}),
-    ("unknown-role", _with("claude", difficulty="hard", build=50, review=50, qa=10)),
+    ("unknown-role", _with("claude", difficulty="hard", build=50, review=50, helper=10)),
     ("unknown-difficulty", _with("claude", difficulty="medium", build=50, review=50)),
     ("bad-share", _with("claude", difficulty="hard", build=True, review=50)),
     ("bad-share", _with("claude", difficulty="hard", build=50.0, review=50)),
@@ -240,8 +286,8 @@ def test_a_block_with_no_role_key_is_accepted_for_an_unlisted_harness():
 
 
 NEIGHBOURS = [
-    ({"difficulty": "any", 1: 0}, {"difficulty": "any", "qa": 0}, "bad-shape"),
-    ({"difficulty": "any", "qa": 0}, {"difficulty": "nope"}, "unknown-role"),
+    ({"difficulty": "any", 1: 0}, {"difficulty": "any", "helper": 0}, "bad-shape"),
+    ({"difficulty": "any", "helper": 0}, {"difficulty": "nope"}, "unknown-role"),
     ({"difficulty": "nope"}, {"difficulty": "any", "build": 500}, "unknown-difficulty"),
     ({"difficulty": "any", "build": 500}, {"difficulty": "any", "build": 0}, "bad-share"),
 ]
@@ -590,7 +636,7 @@ def test_live_table_returns_defaults_for_a_non_sqlite_file(tmp_path):
 MALFORMED_NEW = [
     ("cut-off-json", '{"claude":'),
     ("json-string", '"hello"'),
-    ("unknown-role", '{"claude":{"difficulty":"any","build":100,"qa":10}}'),
+    ("unknown-role", '{"claude":{"difficulty":"any","build":100,"helper":10}}'),
     ("unknown-difficulty", '{"claude":{"difficulty":"medium","build":100}}'),
     ("bad-share", '{"claude":{"difficulty":"any","build":101}}'),
     ("number", 42),
@@ -1359,3 +1405,58 @@ def test_reset_restores_the_file_pools_and_matrix_for_every_role(tmp_path):
         assert {role: central_pool(reset, role) for role in ROLE_SLOTS} == baseline
         assert table == defaults_table(SHIPPED)
         assert current_matrix(conn) == baseline_matrix
+
+
+def test_five_role_shares_parse_validate_and_populate_table():
+    value = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50, "plan": 80, "orchestrate": 100, "qa": 60},
+        "codex": {"difficulty": "any", "build": 50, "review": 50, "plan": 20, "qa": 40},
+        "gemini": {"difficulty": "easy", "plan": 0, "orchestrate": 0},
+    }
+    table = parse_override(value, SHIPPED).table(version=5)
+    assert table.plan == (ReviewShare("claude", 0.8), ReviewShare("codex", 0.2), ReviewShare("gemini", 0.0))
+    assert table.orchestrate == (ReviewShare("claude", 1.0), ReviewShare("gemini", 0.0))
+    assert table.qa == (ReviewShare("claude", 0.6), ReviewShare("codex", 0.4))
+    assert table.plan_off == frozenset()
+    assert table.orchestrate_off == frozenset({"codex"})
+    assert table.qa_off == frozenset({"gemini"})
+    assert all(table.has_role_shares(role) for role in ROLES)
+
+
+@pytest.mark.parametrize(("role", "reason"), [
+    ("plan", "plan-total"),
+    ("orchestrate", "orchestrate-total"),
+    ("qa", "qa-total"),
+])
+def test_extra_role_shares_must_total_100_when_present(role, reason):
+    value = {
+        "claude": {"difficulty": "hard", "build": 50, "review": 50, role: 70},
+        "codex": {"difficulty": "any", "build": 50, "review": 50, role: 20},
+    }
+    with pytest.raises(OverrideRefused) as refused:
+        parse_override(value, SHIPPED)
+    assert refused.value.reason == reason
+
+
+def test_remove_model_hides_unused_custom_and_builtin_slugs_and_blocks_in_use(tmp_path):
+    db = tmp_path / "orch.db"
+    routing_settings.add_model(db, "codex", "gpt-custom")
+    with closing(sqlite3.connect(db)) as conn:
+        assert "gpt-custom" in routing_settings.catalog(conn, SHIPPED)["codex"]
+    routing_settings.remove_model(db, SHIPPED, "codex", "gpt-custom")
+    with closing(sqlite3.connect(db)) as conn:
+        assert "gpt-custom" not in routing_settings.catalog(conn, SHIPPED)["codex"]
+        assert conn.execute("SELECT harness, model FROM routing_models").fetchall() == []
+
+    # Built-in model currently active in a role is refused with model-in-use.
+    with pytest.raises(OverrideRefused) as refused:
+        routing_settings.remove_model(db, SHIPPED, "codex", "gpt-6.2-sol")
+    assert refused.value.reason == "model-in-use"
+
+    # Built-in model only in budget_overrides (not active in medium tier) can be removed and re-added.
+    routing_settings.remove_model(db, SHIPPED, "codex", "gpt-6-luna")
+    with closing(sqlite3.connect(db)) as conn:
+        assert "gpt-6-luna" not in routing_settings.catalog(conn, SHIPPED)["codex"]
+    routing_settings.add_model(db, "codex", "gpt-6-luna")
+    with closing(sqlite3.connect(db)) as conn:
+        assert "gpt-6-luna" in routing_settings.catalog(conn, SHIPPED)["codex"]

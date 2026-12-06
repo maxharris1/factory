@@ -350,6 +350,19 @@ def test_parse_touches_and_conflicts() -> None:
     assert not lines.blocked_by
 
 
+def test_parse_touches_ignores_parentheticals_and_prose_words() -> None:
+    body = (
+        "Touches: `src/index.css` (around line 700), `src/features/library/LibraryShell.tsx:580` "
+        "(around line 580), Makefile, and the existing clearance test if one covers this width.\n"
+    )
+    lines = parse_gate_lines(body, HOME)
+    assert lines.touches == {
+        "src/index.css",
+        "src/features/library/LibraryShell.tsx",
+        "Makefile",
+    }
+
+
 @pytest.mark.parametrize(
     ("first", "second", "collide"),
     [
