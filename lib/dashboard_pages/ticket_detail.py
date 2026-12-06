@@ -19,51 +19,22 @@ from lib.dashboard_pages.common import (
 )
 from lib.dashboard_pages import journey_canvas
 from lib.dashboard_pages.journey_canvas import TINT
-from lib.dashboard_pages.lanes import TILE_STATE
-from lib.dashboard_pages.story import PANELS, _no_ticket
+from lib.dashboard_pages.story import (  # noqa: F401
+    _ENDED, END_PHASES, END_TINT, EXPOSURE_FIELDS, HB_TONE, HEARTBEAT_TONE, HOW, JOURNEY_SUB, JOURNEY_TAP, LIVE_KINDS,
+    _no_ticket, PANELS, PHONE, RECORD_FLAGS, ROW_FROM_TICKET, SECTION_ORDER, STOP_TINT, TICKET_KINDS, TRACKER_NAMES,
+    VERBS,
+)
 from lib.dashboard_pages.tickets import WAITING, _px
 from lib.dashboard_static import read_asset
 from lib.exposure import UNKNOWN
 
 
-VERBS = {name: spec["verbs"] for name, spec in TILE_STATE.items() if "verbs" in spec}
-HB_TONE = {"live": "ok", "warn": "warn", "bad": "bad", "none": ""}
-HEARTBEAT_TONE = {name: HB_TONE[spec["hb"]] for name, spec in TILE_STATE.items()}
 NEXT_ORDER = {"normal": 0, "human": 1, "stop": 2}
 FIRST_REASON = "ticket arrives"
-STOP_TINT = journey_canvas.STOP
 HOP_TINT = "#c0caf5"
 CHART_SUB = "· {n} states, with this ticket's path drawn on the whole machine"
 ET = ZoneInfo("America/New_York")
-TRACKER_NAMES = {"github": "GitHub", "linear": "Linear"}
-SECTION_ORDER = ("liverun", "journey", "next", "chart")
-PHONE = "(max-width:699.98px)"
-EXPOSURE_FIELDS = (("round", "review round", ""), ("model", "model", ""), ("effort", "effort", ""),
-                   ("harness", "harness", ""), ("cli_version", "CLI version", ""),
-                   ("brief_sha256", "brief sha256", ""), ("skill_paths", "skill paths", ", "), ("host", "host", ""),
-                   ("factory_revision", "factory revision", ""))
 EXPOSURE_SUB = "what this job runs under"
-LIVE_KINDS = ("running", "queued")
-RECORD_FLAGS = ("stopped", "shipped")
-ROW_FROM_TICKET = ("tracker", "source", "pr")
-_ENDED = ("journey", "chart")
-TICKET_KINDS = {
-    "running": {"started": True, "still": False, "tail": "device", "strip": {},
-                "tiles": ("elapsed", "heartbeat", "round", "hops"),
-                "sections": ("liverun", "journey", "next", "exposure", "chart")},
-    "queued": {"started": False, "still": True, "tail": "queued", "strip": {},
-               "tiles": ("waiting", "not_started", "round", "hops"), "sections": SECTION_ORDER},
-    "stopped": {"started": False, "still": True, "tail": "", "line": "stopped",
-                "strip": {"effect": "static", "tint": "#f7768e", "seed": 5},
-                "tiles": ("stopped_for", "hops_before", "stop_round"), "lead": ("why",), "sections": _ENDED},
-    "shipped": {"started": False, "still": True, "tail": "", "line": "shipped",
-                "strip": {"effect": "off", "done": True, "tint": "#9ece6a"},
-                "tiles": ("total", "rounds_done", "hops", "cost"), "sections": ("summary", "journey", "ended", "chart")},
-    "idle": {"started": False, "still": True, "tail": "", "strip": {},
-             "tiles": ("in_state", "record_round", "hops"), "sections": ("journey", "next", "chart")},
-}
-HOW = {"merged": ("merged", "merge"), "handed-off": ("handed off", "hand-off")}
-END_PHASES = ("Stop", "Shipped")
 READ_ONLY = ("This page is read-only.", "This page is read-only; it is not done from here.",
              "This page is read-only; neither is done from here.",
              "This page is read-only; none of these is done from here.")
@@ -769,9 +740,6 @@ def _journey_label(model: dict) -> str:
     return f"Journey: {path}; now {model['state'] or 'unknown'}"
 
 
-END_TINT = {"shipped": "#9ece6a", "stopped": STOP_TINT}
-
-
 def _end_text(model: dict) -> str:
     end, visits = model["end"], model["visits"]
     if model["ended"] == "shipped":
@@ -824,8 +792,6 @@ def _caption(model: dict) -> str:
 
 
 REPLAY = '<button type="button" data-replay="1">replay</button>'
-JOURNEY_SUB = "this ticket through time · pick a step for its reason"
-JOURNEY_TAP = "tap a step for its reason"
 
 
 def _journey(row: dict, model: dict) -> str:
