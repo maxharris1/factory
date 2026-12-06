@@ -7,6 +7,8 @@ from lib.approve_rule import ApproveRefusal, approve_refusal
 from lib.dispatch.constants import APPROVE_ROUND_STATES, MERGED_BEFORE_HANDOFF
 from lib.dispatch.helpers import (
     _comment_link,
+    _detail_field,
+    _detail_round_number,
     _holds,
     _is_full_sha,
     _matching_head,
@@ -135,6 +137,34 @@ class T4Mixin:
         return self._ship_approval(
             ticket, comment, approved_head, current_head, reported_round
         )
+
+    def _t4_evidence(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+    ) -> tuple[bool, str]:
+        if not self._trusted_reviewer(ticket, comment, fields):
+            if self._rerouted_reviewer(ticket, comment, fields) is Registration.PENDING:
+                return False, "verdict-awaiting-registration"
+            return True, "rejected-approve-author"
+        registration, job = self._registering_job(ticket, comment, "verdict")
+        if registration is Registration.UNREGISTERED:
+            return True, "rejected-unregistered-verdict"
+        if registration is Registration.PENDING or job is None:
+            return False, "verdict-awaiting-registration"
+        job_round = _detail_round_number(job["detail"])
+        if (
+            _detail_field(job["detail"], "source") != "qa-evidence"
+            or _matching_head(fields.get("head") or "", job["head"]) is None
+            or job_round is None
+            or _round_number(fields.get("round")) != job_round
+        ):
+            return True, "rejected-evidence-check-job"
+        refusal = self._approve_refusal(comment, fields)
+        if refusal is not None:
+            return True, refusal.outcome
+        return True, "evidence-check-approved"
 
     def _paused_for_qa(self, ticket: TrackedTicket) -> bool:
         with self._connect() as connection:

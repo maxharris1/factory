@@ -555,6 +555,8 @@ def data_section(job: Job, detail: dict[str, object], facts: dict) -> str:
     branch = detail.get("gitBranchName")
     if isinstance(branch, str) and branch:
         payload["gitBranchName"] = _cut(branch)
+    if facts.get("qa_evidence_check"):
+        payload["source"] = "qa-evidence"
     if job.request.action in ("build", "fix", "update-from-main"):
         if (proof := from_detail(detail.get("proof"))) is not None:
             payload["proof"] = to_detail(proof)
