@@ -328,8 +328,11 @@ def _0_reap_spawned_groups(request: pytest.FixtureRequest):
     the leak check runs after the loops are reaped."""
     from tests import child_reaper
 
+    start_spawns = child_reaper.spawn_count() if child_reaper.tracking_spawns() else None
     root = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
     yield
+    if start_spawns is not None and child_reaper.spawn_count() == start_spawns:
+        return
     procs.reap({request.node.stash.get(child_reaper._tag, "")}, root)
 
 
@@ -392,8 +395,16 @@ def _0_no_leaked_processes(request: pytest.FixtureRequest, tmp_path_factory: pyt
     up first and torn down last, after the test's own cleanup."""
     from tests import child_reaper
 
-    before = set(child_reaper._table())
-    yield
+    if child_reaper.tracking_spawns():
+        handle = child_reaper.begin_scope()
+        yield
+        snap = child_reaper.end_scope(handle)
+        if snap is None:
+            return
+        before = set(snap)
+    else:
+        before = set(child_reaper._table())
+        yield
     root = tmp_path_factory.getbasetemp()
     tag = request.node.stash.get(child_reaper._tag, "")
     _fail_on_survivors("test", before, lambda: child_reaper.leaked(before, tag, root) - _shared_chrome_pids())
@@ -437,19 +448,23 @@ def _collection_leak(config: pytest.Config, before: set[int], owner: str) -> str
 def pytest_make_collect_report(collector: pytest.Collector):
     from tests import child_reaper
 
-    before = set(child_reaper._table())
+    lazy = child_reaper.tracking_spawns()
+    handle = child_reaper.begin_scope() if lazy else None
+    before = None if lazy else set(child_reaper._table())
     plugins = set(collector.config.pluginmanager.get_plugins())
     try:
         report = yield
     except BaseException as interrupted:
-        if leak := _collection_leak(collector.config, before, collector.nodeid):
+        snap = child_reaper.end_scope(handle) if handle is not None else before
+        if snap is not None and (leak := _collection_leak(collector.config, set(snap), collector.nodeid)):
             interrupted.add_note(leak)
         raise
     finally:
         if module := collector.getparent(pytest.Module):
             registered = collector.config.stash.setdefault(_registered_by, {})
             registered.update(dict.fromkeys(collector.config.pluginmanager.get_plugins() - plugins, module.path))
-    if leak := _collection_leak(collector.config, before, collector.nodeid):
+    snap = child_reaper.end_scope(handle) if handle is not None else before
+    if snap is not None and (leak := _collection_leak(collector.config, set(snap), collector.nodeid)):
         report.longrepr = f"{report.longrepr}\n\n{leak}" if report.failed else leak
         report.outcome = "failed"
     return report
@@ -537,6 +552,9 @@ def pytest_fixture_post_finalizer(fixturedef: pytest.FixtureDef, request: pytest
                        lambda: _started_since(before, request))
 
 
+_SSH_CONTROL_ROOT = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK) else "/tmp"
+
+
 @pytest.fixture(autouse=True)
 def _a_ssh_control_dir():
     """#222: each test gets its own short ControlMaster socket directory, so
@@ -546,7 +564,7 @@ def _a_ssh_control_dir():
     `_a_` prefix keeps this one ahead of any autouse fixture that requests
     monkeypatch (such as `_skill_preflight`), so monkeypatch is always set up
     after it and undone before its teardown."""
-    directory = tempfile.mkdtemp(prefix="orch-ssh-", dir="/tmp")
+    directory = tempfile.mkdtemp(prefix="orch-ssh-", dir=_SSH_CONTROL_ROOT)
     previous = os.environ.get("ORCH_SSH_CONTROL_DIR")
     os.environ["ORCH_SSH_CONTROL_DIR"] = directory
     yield directory

@@ -733,7 +733,7 @@ def test_ci_cancels_superseded_pr_runs_and_runs_every_shard_and_serial_test() ->
     pytest_runs = [step["run"] for step in test["steps"] if "pytest" in step.get("run", "")]
     assert len(pytest_runs) == 1
     assert '-m "not serial and not browser"' in pytest_runs[0]
-    assert "--shard ${{ matrix.shard }}/${{ strategy.job-total }}" in pytest_runs[0]
+    assert "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in pytest_runs[0]
 
     runs = [step.get("run", "") for job in main_wf["jobs"].values() for step in job["steps"]]
     assert any(run.startswith("pytest -m serial -p no:xdist") for run in runs)

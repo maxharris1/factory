@@ -45,17 +45,24 @@ def _self_hosted_credential_jobs(workflow: dict) -> list[str]:
     ]
 
 
-def test_pr_ci_is_a_single_diff_aware_hosted_job() -> None:
+def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     workflow = _workflow("ci.yml")
     assert set(workflow[True]) == {"pull_request"}
     assert workflow["concurrency"]["cancel-in-progress"] is True
-    assert set(workflow["jobs"]) == {"ci"}
+    assert set(workflow["jobs"]) == {"plan", "ci"}
+    plan = workflow["jobs"]["plan"]
+    assert plan["runs-on"] == "ubuntu-latest"
+    assert PR_FORK_GUARD in plan.get("if", "")
+    plan_runs = "\n".join(step.get("run", "") for step in plan["steps"])
+    assert "scripts/select_tests.py" in plan_runs
+    assert "uv" not in plan_runs
     job = workflow["jobs"]["ci"]
     assert job["runs-on"] == "ubuntu-latest"
-    assert "needs" not in job
+    assert job["needs"] == "plan"
     assert PR_FORK_GUARD in job.get("if", "")
     runs = "\n".join(step.get("run", "") for step in job["steps"])
     assert "scripts/select_tests.py" in runs
+    assert "scripts/shard_files.py" in runs
     assert '-m "not serial and not browser"' in runs
     assert "scripts/check_invariants.py --check-prose" in runs
 
@@ -72,7 +79,8 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     test = jobs["test"]
     assert test["strategy"]["matrix"]["shard"] == [1, 2, 3]
     assert any(
-        step.get("run") == 'pytest -n 4 -m "not serial and not browser" --shard ${{ matrix.shard }}/${{ strategy.job-total }}'
+        "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")
+        and 'pytest -n 4 -m "not serial and not browser"' in step.get("run", "")
         for step in test["steps"]
     )
 

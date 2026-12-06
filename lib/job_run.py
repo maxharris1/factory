@@ -351,6 +351,7 @@ def run(
     started: Callable[[int], None] | None = None,
     open_gate: Callable[[int, Callable[[], None]], None] | None = None,
     output: Callable[[IO[bytes]], None] | None = None,
+    feed: Callable[[IO[bytes]], None] | None = None,
     duplex: Callable[[IO[bytes], IO[bytes]], None] | None = None,
     execed: Callable[[], None] | None = None,
     budget: Budget | None = None,
@@ -390,6 +391,10 @@ def run(
     the pipe closes. After the command exits run waits up to
     OUTPUT_GRACE_SECONDS for it, then returns either way.
 
+    `feed` takes the command's stdin on a separate daemon thread after the
+    command starts. Returning from it closes the pipe. It can run alongside
+    `output` and has the same bounded wait after the command exits.
+
     `duplex` (#3284) takes the command's stdin and stdout: when given, both
     are pipes and `duplex(stdin, stdout)` runs where `output` would, with the
     same wait. It owns stdin, so closing it is how the command sees EOF.
@@ -404,12 +409,15 @@ def run(
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
+    if feed is not None and duplex is not None:
+        raise ValueError("run takes feed or duplex, not both")
     beat()
     cancelled = threading.Event()
     heartbeat = Heartbeat(beat, interval, log, on_cancel=cancelled.set)
     child: subprocess.Popen[bytes] | None = None
     keeper: subprocess.Popen[bytes] | None = None
     reader: threading.Thread | None = None
+    writer: threading.Thread | None = None
     reaper: bool | None = None
     status: int | None = None
     pending: list[int] = []
@@ -476,7 +484,7 @@ def run(
                 cwd=cwd,
                 env=tagged,
                 pass_fds=(read_end, report_write) if gated else (),
-                stdin=subprocess.PIPE if duplex is not None else None,
+                stdin=subprocess.PIPE if feed is not None or duplex is not None else None,
                 stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
         except OSError as exc:
@@ -585,10 +593,17 @@ def run(
                 status = report_read
             else:
                 os.close(report_read)
-            if said != b"x" and execed is not None:
-                execed()
-        elif execed is not None:
+            launched = said != b"x"
+        else:
+            launched = True
+        if launched and execed is not None:
             execed()
+        if launched and not at_gate and feed is not None:
+            assert child.stdin is not None
+            writer = threading.Thread(
+                target=_feed_stdin, args=(feed, child.stdin, log), name="orch-input", daemon=True,
+            )
+            writer.start()
         for signum in pending:  # arrived while the command was being spawned
             if child.poll() is None:
                 child.send_signal(signum)
@@ -609,12 +624,26 @@ def run(
             _subreaper(reaper)
         if reader is not None:
             reader.join(OUTPUT_GRACE_SECONDS)
+        if writer is not None:
+            writer.join(OUTPUT_GRACE_SECONDS)
+        elif feed is not None and child is not None and child.stdin is not None:
+            child.stdin.close()
         heartbeat.stop()
         for signum, handler in previous.items():
             signal.signal(signum, handler)  # type: ignore[arg-type]
         if prepared and teardown is not None:
             teardown()
     return code
+
+
+def _feed_stdin(feed: Callable[[IO[bytes]], None], stdin: IO[bytes], log: Log) -> None:
+    try:
+        with stdin:
+            feed(stdin)
+    except BrokenPipeError:
+        pass
+    except Exception as exc:
+        log(f"feeding stdin failed: {_one_line(exc)}")
 
 
 def _cap_cpus(pid: int, tag: str, cap: int, log: Log) -> None:
