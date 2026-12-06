@@ -15,7 +15,6 @@ from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_ticket, make_db, seeded
 from tests.test_dashboard_accounts import (
-    CURSOR_REASON,
     CURSOR_RESET,
     cursor_snapshot,
     cursor_world,
@@ -240,8 +239,8 @@ CODEX_LOAD = ["0 running · no max", "box unchecked"]
 UNTRACKED_REASON = "no automatic usage probe"
 UNTRACKED = f"not tracked: {UNTRACKED_REASON}"
 CURSOR = "cursor cursor-default"
-CURSOR_NOT_TRACKED = f"not tracked: {CURSOR_REASON}"
-CURSOR_CELLS = [CURSOR_NOT_TRACKED, "0 running · no max", "box unchecked"]
+CURSOR_UNREAD = "cursor cursor-default via usage record · never read"
+CURSOR_LOAD = ["0 running · no max", "box unchecked"]
 
 
 def _mark_untracked(snapshot: dict, *accounts: str, reason: str = UNTRACKED_REASON) -> dict:
@@ -263,7 +262,7 @@ def _mark_untracked(snapshot: dict, *accounts: str, reason: str = UNTRACKED_REAS
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_has_one_row_per_account(tmp_path: Path, render: str) -> None:
     rows = _rows(_render(tmp_path, _snapshot(tmp_path), render, "headroom"))
-    assert list(rows) == [CLAUDE, CODEX, CURSOR]
+    assert list(rows) == [CLAUDE, CODEX, CURSOR_UNREAD]
     assert rows[CLAUDE] == ["41% used", "26% used", "in 2h 05m", "59%", *CLAUDE_LOAD]
     assert rows[CODEX] == ["10% used", "stale", "in 1h 00m", "90% (5-hour only)", *CODEX_LOAD]
 
@@ -275,6 +274,7 @@ def test_headroom_meter_lights_5_percent_per_cell(tmp_path: Path, render: str) -
         ("claude-default headroom 59 percent: 12 of 20 cells lit", ["ok"] * 12 + [None] * 8),
         ("codex-default headroom 90 percent, from the 5-hour window only: 18 of 20 cells lit",
          ["neutral"] * 18 + [None] * 2),
+        ("cursor-default headroom: no reading", [None] * 20),
     ]
     assert '<span class="ef-hn ok">59%</span>' in table
     assert '<span class="ef-hn neutral">90%</span><span class="ef-meter"' in table
@@ -450,9 +450,9 @@ def test_headroom_without_the_table_says_no_telemetry(tmp_path: Path, render: st
     rows = _rows(headroom)
     assert rows[CLAUDE_UNREAD] == ["no telemetry"] * 3 + ["", *CLAUDE_LOAD]
     assert rows[CODEX_UNREAD] == ["no telemetry"] * 3 + ["", *CODEX_LOAD]
-    assert rows[CURSOR] == CURSOR_CELLS
+    assert rows[CURSOR_UNREAD] == ["no telemetry"] * 3 + ["", *CURSOR_LOAD]
     assert _meters(headroom.split("</table>")[0]) == [
-        (f"{h}-default headroom: no telemetry", [None] * 20) for h in ("claude", "codex")
+        (f"{h}-default headroom: no telemetry", [None] * 20) for h in ("claude", "codex", "cursor")
     ]
     assert "%" not in _text(headroom)
 
@@ -546,22 +546,23 @@ def test_headroom_has_one_row_per_account_with_plan_source_age_and_devices(tmp_p
     headroom = _render(tmp_path, _accounts_snapshot(tmp_path), render, "headroom")
     rows = _rows(headroom)
     assert list(rows) == ["claude claude-default via get_usage · never read",
-                          CODEX_A, CODEX_B, GROK, CURSOR]
+                          CODEX_A, CURSOR_UNREAD, CODEX_B, GROK]
     assert rows[GROK] == ["no reading"] * 3 + ["", "0 running · no max", "none"]
-    assert rows[CURSOR] == CURSOR_CELLS
+    assert rows[CURSOR_UNREAD] == ["no reading"] * 3 + ["", *CURSOR_LOAD]
     assert "One account is shared" not in headroom and "bot grok" not in headroom
     blocks = _blocks(headroom)
     assert len(blocks) == len(rows) and all(_text(block).startswith(key) for block, key in zip(blocks, rows))
 
 
-@pytest.mark.parametrize("usage_tables", [False, True], ids=["no-usage-tables", "usage-tables"])
-def test_a_declared_cursor_account_is_not_tracked_and_lists_each_device_doctor_status(
-    tmp_path: Path, usage_tables: bool
+@pytest.mark.parametrize(("usage_tables", "unread"), [(False, "no telemetry"), (True, "no reading")],
+                         ids=["no-usage-tables", "usage-tables"])
+def test_a_declared_unread_cursor_account_is_tracked_and_lists_each_device_doctor_status(
+    tmp_path: Path, usage_tables: bool, unread: str
 ) -> None:
     entries = {e["account"]: e for e in cursor_snapshot(tmp_path, usage_tables=usage_tables)["usage"]["accounts"]}
     cursor = entries["cursor-ultra"]
     assert (cursor["state"], cursor["not_tracked"], cursor["plan"], cursor["label"]) == (
-        "not tracked", CURSOR_REASON, "ultra", "Cursor Ultra")
+        unread, None, "ultra", "Cursor Ultra")
     assert cursor["doctor"] == [{"device": "box", "status": "ok"}, {"device": "mac", "status": "signed-out"},
                                 {"device": "pc", "status": "unreachable"}]
     claude = entries["claude-default"]
@@ -581,14 +582,15 @@ def test_a_declared_cursor_account_row_shows_its_plan_doctor_status_and_why_it_i
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_a_declared_cursor_account_is_not_tracked_with_its_reason(tmp_path: Path, render: str) -> None:
+def test_a_declared_unread_cursor_account_is_tracked_without_a_reason(tmp_path: Path, render: str) -> None:
     snapshot = _accounts_snapshot(tmp_path, CURSOR_ULTRA)
     entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
     for account in ("cursor-default", "cursor-ultra"):
-        assert (entries[account]["state"], entries[account]["not_tracked"]) == ("not tracked", CURSOR_REASON)
+        assert (entries[account]["state"], entries[account]["not_tracked"]) == ("no reading", None)
     assert {entries[a]["not_tracked"] for a in ("claude-default", "codex-a", "cursor-grok-ultra")} == {None}
     rows = _rows(_render(tmp_path, snapshot, render, "headroom"))
-    assert rows["cursor cursor-ultra ultra"] == [CURSOR_NOT_TRACKED, "0 running · no max", "pc unchecked"]
+    assert rows["cursor cursor-ultra ultra · via usage record · never read"] == [
+        "no reading", "no reading", "no reading", "", "0 running · no max", "pc unchecked"]
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -770,7 +772,7 @@ def test_efficiency_has_no_page_scroll_at_375_in_a_browser(tmp_path: Path) -> No
             assert [ident for ident, _ in lefts] == ORDER, script
             assert len({left for _, left in lefts}) == 1, (script, lefts)
             assert browser.eval(HEADROOM_VIEWS) == {
-                "table": "none", "blocks": [True, True], "notes": ["none", "block"]}, script
+                "table": "none", "blocks": [True] * 3, "notes": ["none", "block"]}, script
     finally:
         browser.close()
 
@@ -972,7 +974,7 @@ def test_efficiency_rows_at_1440_in_a_browser(tmp_path: Path) -> None:
             browser.eval("location.hash = '#headroom'")
             assert browser.eval("document.querySelector(':target').id") == "headroom", script
             assert browser.eval(HEADROOM_VIEWS) == {
-                "table": "block", "blocks": [False, False], "notes": ["block", "none"]}, script
+                "table": "block", "blocks": [False] * 3, "notes": ["block", "none"]}, script
     finally:
         browser.close()
 
