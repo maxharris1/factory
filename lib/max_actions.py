@@ -62,19 +62,22 @@ class ActionSpec:
     head_bound: bool = False
     idle: bool = False
     stop_bound: bool = False
+    needs_words: bool = False
 
 
 ACTIONS: dict[ActionName, ActionSpec] = {
     "ok": ActionSpec("Merge OK", frozenset({"awaiting-ok", "visual-qa-review"}), head_bound=True),
-    "request-changes": ActionSpec("Request changes", frozenset({"visual-qa-review"}), head_bound=True),
+    "request-changes": ActionSpec("Request changes", frozenset({"visual-qa-review"}), head_bound=True,
+                                    needs_words=True),
     "rerun-qa": ActionSpec("Re-run QA", frozenset({"visual-qa-review"}), head_bound=True),
     "approve-plan": ActionSpec("Approve plan as-is", frozenset({"plan-size"})),
     "split": ActionSpec("Split", frozenset({"plan-size"})),
-    "change-criterion": ActionSpec("Change the criterion", frozenset({"unsat"}), idle=True, stop_bound=True),
+    "change-criterion": ActionSpec("Change the criterion", frozenset({"unsat"}), idle=True, stop_bound=True,
+                                     needs_words=True),
     "another-round": ActionSpec("Another round", frozenset({"capped", "repeat-stop", "unsat"})),
     "overrule": ActionSpec("Overrule the finding", frozenset({"repeat-stop", "capped"}), idle=True),
     "split-stop": ActionSpec("Split", frozenset({"repeat-stop", "capped", "unsat"}), idle=True),
-    "answer": ActionSpec("Answer", frozenset({"question"})),
+    "answer": ActionSpec("Answer", frozenset({"question"}), needs_words=True),
     "retry": ActionSpec("Requeue", frozenset({"stuck"})),
     "resume": ActionSpec("Resume", frozenset({"blocked"})),
     "close": ActionSpec("Close", frozenset(WHYS)),

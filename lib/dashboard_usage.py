@@ -18,7 +18,7 @@ window holds the account's reading across its rows (lib/usage_readings.py
 `account_reading`: the newest, but a reply with no number never hides a
 fresh number unless it is a newer Codex omission) and is `ok`,
 `stale` (the window has reset or the reading is older than STALE_SECONDS,
-and `used` is then null, except that a NOT_TRACKED harness's window that has
+and `used` is then null, except that a RECORDABLE harness's window that has
 not reset keeps its recorded `used`), `not on plan` (Codex only: left out of
 NOT_ON_PLAN_READINGS fresh readings in a row that report other limits) or
 `no reading`. An account is `not tracked` (its harness is in NOT_TRACKED
@@ -47,6 +47,7 @@ from lib.machines_yml import EXTERNAL, MachinesConfig
 from lib.usage_readings import (
     EXTERNAL_DEVICE,
     NOT_TRACKED,
+    RECORDABLE,
     SOURCES,
     WINDOWS,
     Reading,
@@ -133,7 +134,7 @@ def _window(reading: Reading | None, now: float, harness: str) -> dict:
     if reading is None:
         return {"used": None, "resets_at": None, "observed_at": None, "state": "no reading"}
     state = window_state(reading, now, harness)
-    kept = (state == "stale" and harness in NOT_TRACKED
+    kept = (state == "stale" and harness in RECORDABLE
             and reading.resets_at is not None and reading.resets_at > now)
     return {
         "used": reading.used if state == "ok" or kept else None,

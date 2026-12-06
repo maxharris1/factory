@@ -17,7 +17,7 @@ from typing import NamedTuple, get_args
 
 import pytest
 
-from lib import account_doctor, github_app_token, usage_refresh
+from lib import account_doctor, github_app_token, usage_readings, usage_refresh
 from lib.account_doctor import Probe, SignIn
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -843,6 +843,7 @@ class DoctorTransport:
             "pc-claude-bot": framed((0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B))),
             "pc-codex-bot": framed((0, 0, b"Logged in using ChatGPT\n")),
         }
+        self.usage_replies: dict[str, bytes | Exchanged] = {}
         self.exchanges: list[str] = []
         self.reads: list[str] = []
         self.error: Exception | None = None
@@ -853,7 +854,8 @@ class DoctorTransport:
     def exchange(self, argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
         if "ORCH-ACCOUNTS-BEGIN" not in argv[-1]:
             self.reads.append(argv[-2])
-            return Exchanged(0, b"", "")
+            reply = self.usage_replies.get(argv[-2], b"")
+            return reply if isinstance(reply, Exchanged) else Exchanged(0, reply, "")
         self.exchanges.append(argv[-2])
         if self.error is not None:
             raise self.error
@@ -903,6 +905,15 @@ def poller(tmp_path: Path, *, sign_ins: bool = True, grok_delivery: GrokDelivery
 
 def sign_out_claude_b(transport: DoctorTransport) -> None:
     transport.replies["pc-claude-bot"] = framed((0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE))
+
+
+def codex_usage_reply(now: float, percent: float = 25) -> bytes:
+    return json.dumps({
+        "rateLimits": {
+            "primary": {"windowDurationMins": 300, "usedPercent": percent, "resetsAt": int(now) + 7200},
+            "secondary": {"windowDurationMins": 10080, "usedPercent": percent, "resetsAt": int(now) + 86400},
+        }
+    }).encode() + b"\n"
 
 
 def test_poller_runs_the_doctor_on_the_first_poll_then_every_30_minutes(tmp_path: Path) -> None:
@@ -961,12 +972,13 @@ def test_the_monitor_runs_the_doctor_alone_between_usage_passes(tmp_path: Path) 
 
 
 def test_a_pass_error_is_recorded_and_the_poll_goes_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def unreadable(_stdout: bytes, _now: float) -> list[object]:
-        raise RuntimeError("usage reply blew up")
+    def broken_store(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("usage store blew up")
 
     world = poller(tmp_path)
     sign_out_claude_b(world.transport)
-    monkeypatch.setitem(usage_refresh.READERS, "claude", replace(usage_refresh.READERS["claude"], parse=unreadable))
+    world.transport.usage_replies["pc-codex-bot"] = codex_usage_reply(400.0)
+    monkeypatch.setattr(usage_readings, "store", broken_store)
     job_id = enqueue(world.queue, "claude", "1", timeout=86_400)
     world.pool.claim("claude")
 
@@ -985,6 +997,29 @@ def test_a_pass_error_is_recorded_and_the_poll_goes_on(tmp_path: Path, monkeypat
     world.poll(float(usage_refresh.SLOT_SECONDS))
     assert (len(world.transport.exchanges), len(world.transport.reads)) == (2 * (1 + PROBE_ATTEMPTS), 4)
     assert len(poll_errors(world.queue)) == 2
+
+
+def test_a_parser_error_is_contained_without_a_poll_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(_stdout: bytes, _now: float) -> usage_refresh.Parsed:
+        raise RuntimeError("usage reply blew up")
+
+    world = poller(tmp_path)
+    sign_out_claude_b(world.transport)
+    world.transport.usage_replies["pc-codex-bot"] = codex_usage_reply(400.0)
+    monkeypatch.setitem(usage_refresh.READERS, "claude", replace(usage_refresh.READERS["claude"], parse=unreadable))
+
+    world.poll(400.0)
+    assert poll_errors(world.queue) == []
+    with contextlib.closing(world.queue.connect()) as connection:
+        statuses = {(row.account, row.device): row for row in usage_refresh.read_statuses(connection)}
+        assert statuses[("claude-default", "pc")].outcome == "probe failed"
+        assert statuses[("claude-default", "pc")].failure_reason == "RuntimeError"
+        assert statuses[("codex-default", "pc")].outcome == "read"
+        stored = usage_readings.stored(connection)
+        assert stored is not None
+        assert {row.account for row in stored} == {"codex-default"}
+        assert [tuple(row) for row in connection.execute(
+            "SELECT ticket_id FROM jobs WHERE action = 'account-signin'")] == [("claude-b@pc",)]
 
 
 def test_a_signed_out_pair_raises_one_flag_naming_the_operator_step(tmp_path: Path) -> None:

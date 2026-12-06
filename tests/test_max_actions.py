@@ -125,6 +125,12 @@ def test_the_server_binds_the_same_actions_to_a_stop() -> None:
     } == {"change-criterion"}
 
 
+def test_the_server_requires_words_for_the_same_actions() -> None:
+    assert {name for name, item in server.ACTIONS.items() if item.default is None} == {
+        name for name, item in ACTIONS.items() if item.needs_words
+    }
+
+
 GO = {"kind": "go", "from": "approver", "role": "approver", "state": "building"}
 ANSWERS = {"kind": "answers", "from": "approver", "role": "approver"}
 CLOSE = {**ANSWERS, "state": "abandoned"}

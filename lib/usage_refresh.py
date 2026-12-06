@@ -34,7 +34,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, cast, get_args
+from typing import Literal, NamedTuple, TypeVar, cast, get_args
 
 from lib import (
     account_doctor,
@@ -50,7 +50,7 @@ from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
 from lib.remote import ByteTransport
 from lib.usage_probe import ProbeFailed
-from lib.usage_readings import NOT_TRACKED, SOURCES, Reading
+from lib.usage_readings import NOT_TRACKED, RECORDABLE, SOURCES, Reading
 
 JOB_ID = "orch-usage-refresh"
 DEADLINE_SECONDS = 30.0
@@ -170,6 +170,11 @@ def _parse_codex(stdout: bytes, now: float) -> Parsed:
     return Parsed(rollout, "rollout", f"live: {why}" if has_number else f"live: {why}; rollout: {NO_READING}")
 
 
+def _parse_cursor(stdout: bytes, now: float) -> Parsed:
+    reply = usage_readings.parse_cursor_usage(stdout, now)
+    return Parsed(reply.readings, reply.source or "", reply.why or "")
+
+
 READERS: dict[str, Reader] = {
     "claude": Reader(
         usage_probe.claude_remote_script, usage_probe.REQUEST, _sourced("claude", usage_readings.parse_get_usage)
@@ -282,21 +287,30 @@ def _readings_by_pair(rows: Iterable[usage_readings.StoredRow]) -> dict[tuple[st
     return by_pair
 
 
+_T = TypeVar("_T")
+
+
+def _newest_per_window(items: Iterable[_T], reading_of: Callable[[_T], Reading]) -> list[_T]:
+    by_window: dict[str, tuple[_T, Reading]] = {}
+    for item in items:
+        reading = reading_of(item)
+        current = by_window.get(reading.window)
+        if current is None or (reading.used is not None, reading.observed_at) >= (
+            current[1].used is not None,
+            current[1].observed_at,
+        ):
+            by_window[reading.window] = (item, reading)
+    return [item for item, _ in by_window.values()]
+
+
 def _pair_readings(
     readings_by_pair: Mapping[tuple[str, str], Sequence[Reading]], result: Result
 ) -> list[Reading]:
     own = list(readings_by_pair.get((result.account, result.device), ()))
-    if result.harness not in NOT_TRACKED:
+    if result.harness not in RECORDABLE:
         return own
-    by_window: dict[str, Reading] = {}
-    for reading in (*readings_by_pair.get((result.account, usage_readings.EXTERNAL_DEVICE), ()), *own):
-        current = by_window.get(reading.window)
-        if current is None or (reading.used is not None, reading.observed_at) >= (
-            current.used is not None,
-            current.observed_at,
-        ):
-            by_window[reading.window] = reading
-    return list(by_window.values())
+    external = readings_by_pair.get((result.account, usage_readings.EXTERNAL_DEVICE), ())
+    return _newest_per_window((*external, *own), lambda reading: reading)
 
 
 def _status_values(
@@ -394,17 +408,19 @@ def run(
             if not future.done():
                 raise ProbeFailed(_timed_out())
             stdout = future.result()
+            parsed = READERS[pair.harness].parse(stdout, now)
         except ProbeFailed as failed:
             results[key] = Result(*key, pair.harness, "probe failed", detail=_sanitize_failure_reason(str(failed)))
             continue
         except Exception as exc:
             results[key] = Result(*key, pair.harness, "probe failed", detail=type(exc).__name__)
             continue
-        parsed = READERS[pair.harness].parse(stdout, now)
         if parsed.readings:
             stored.append((pair, parsed))
         if usage_readings.measured_at(parsed.readings) is None:
-            results[key] = Result(*key, pair.harness, "probe failed", detail=parsed.detail or NO_READING)
+            results[key] = Result(
+                *key, pair.harness, "probe failed", detail=_sanitize_failure_reason(parsed.detail or NO_READING)
+            )
             continue
         results[key] = Result(*key, pair.harness, "read", source=parsed.source, detail=parsed.detail)
 
@@ -621,16 +637,26 @@ def report(results: list[Result], rows: list[usage_readings.StoredRow], now: flo
         by_pair.setdefault((str(row.account), str(row.device)), []).append(row)
     pairs = []
     for result in results:
-        own_or_recorded = by_pair.get((result.account, result.device)) or by_pair.get(
-            (result.account, usage_readings.EXTERNAL_DEVICE), []
-        )
-        found = [(row, reading) for row in own_or_recorded if (reading := row.reading()) is not None]
+        own = [
+            (row, reading)
+            for row in by_pair.get((result.account, result.device), ())
+            if (reading := row.reading()) is not None
+        ]
+        if result.harness in RECORDABLE:
+            external = [
+                (row, reading)
+                for row in by_pair.get((result.account, usage_readings.EXTERNAL_DEVICE), ())
+                if (reading := row.reading()) is not None
+            ]
+            found = _newest_per_window((*external, *own), lambda pair: pair[1])
+        else:
+            found = own
         used = {
             reading.window: reading.used
             for _, reading in found
             if usage_readings.window_state(reading, now, result.harness) == "ok"
         }
-        newest = max(found, key=lambda pair: pair[1].observed_at, default=None)
+        newest = max(found, key=lambda pair: (pair[1].used is not None, pair[1].observed_at), default=None)
         status = result.outcome if result.outcome in get_args(account_doctor.Status) else "ok"
         pairs.append(PairUsage(
             result.account,

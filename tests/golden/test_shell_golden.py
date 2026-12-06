@@ -13,7 +13,7 @@ import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
     activity, backlog, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
-    routing_editor, settings, shell, story, system, ticket_detail, tickets, usage_chip,
+    routing_editor, session_drawer, settings, shell, story, system, ticket_detail, tickets, usage_chip,
 )
 from tests.golden.pages import (
     PAGE_FILES, render, sha, snapshots, split, substitutions,
@@ -40,6 +40,7 @@ CSS_ORDER = (
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
     (shell, "CSS_PX"), (inbox, "CSS"), (mc_shell, "CSS"), (machine, "CSS"), (story, "CSS"), (floor, "CSS"),
+    (session_drawer, "CSS"),
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
@@ -48,7 +49,8 @@ SCRIPT_ORDER = (
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (common, "SCRIPT_GITHUB"), (cockpit, "SCRIPT"), (ticket_detail, "SCRIPT"),
     (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
-    (mc_shell, "SCRIPT"), (machine, "SCRIPT"), (story, "SCRIPT"), (floor, "SCRIPT"),
+    (mc_shell, "SCRIPT"), (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
+    (floor, "SCRIPT"),
     (common, "SCRIPT_TAIL"),
 )
 SHELL_SUBSTITUTIONS = ("__PIXELSTRIP__", "__SHELL__", "__POLL_MS__", "__FONTS__")

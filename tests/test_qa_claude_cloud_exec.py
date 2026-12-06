@@ -48,11 +48,13 @@ def _run_isolated(
     *,
     env: dict[str, str] | None = None,
     timeout: float = 30.0,
+    no_site: bool = False,
 ) -> dict[str, object]:
     source = HELPER_PATH.read_text(encoding="utf-8")
     stdin_text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input)
+    argv = [ISOLATED_PYTHON, "-I", *(["-S"] if no_site else []), "-c", source]
     proc = subprocess.run(
-        [ISOLATED_PYTHON, "-I", "-c", source],
+        argv,
         input=stdin_text,
         capture_output=True,
         text=True,
@@ -1776,3 +1778,242 @@ def test_git_error_classifiers_match_claude_cloud(text: str) -> None:
     assert mod._is_missing_remote_ref(text, "refs/heads/main") == claude_cloud._is_missing_remote_ref(
         text, "refs/heads/main"
     )
+
+
+def test_bare_claude_missing_from_path_and_fallback_dirs_returns_not_found(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    fake_git = _write_fake_git(tmp_path / "git-bin", state)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    expected_not_found = {"ok": False, "kind": "not_found", "error": "claude binary is not installed"}
+
+    ver = mod.dispatch({"op": "version", "claude_binary": "claude"}, environ=env, home=home)
+    assert ver == expected_not_found
+
+    stopped = mod.dispatch(
+        {"op": "stop", "agent_id": "session_01ABC", "claude_binary": "claude"},
+        environ=env,
+        home=home,
+    )
+    assert stopped == expected_not_found
+
+    launched = mod.dispatch(
+        {
+            "op": "launch",
+            "repo": "acme/widget",
+            "base_ref": "main",
+            "remote_url": "https://github.com/acme/widget.git",
+            "brief": "run qa",
+            "work_root": str(tmp_path / "work"),
+            "repo_cache": str(tmp_path / "cache"),
+            "lane_id": "lane-missing-claude",
+            "claude_binary": "claude",
+            "git_binary": str(fake_git),
+        },
+        environ=env,
+        home=home,
+    )
+    assert launched["ok"] is False
+    assert launched["kind"] == "not_found"
+    assert launched["error"] == "claude binary is not installed"
+    assert launched["checkout"]
+
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    non_exec = local_bin / "claude"
+    non_exec.write_text("#!/bin/sh\necho 2.1.323\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+
+    ver_non_exec = mod.dispatch({"op": "version", "claude_binary": "claude"}, environ=env, home=home)
+    assert ver_non_exec == expected_not_found
+
+
+def test_bare_claude_fallback_via_isolated_no_site_python_under_minimal_path(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    local_bin = home / ".local" / "bin"
+    state = tmp_path / "state"
+    _write_fake_claude(local_bin, state)
+    fake_git = _write_fake_git(tmp_path / "git-bin", state)
+
+    locked = tmp_path / "locked-config"
+    locked.mkdir()
+    locked.chmod(0o000)
+    env = {**_poisoned_env(home), "PATH": "/usr/bin:/bin"}
+    try:
+        ver = _run_isolated(
+            {"op": "version", "claude_binary": "claude", "config_dir": str(locked)},
+            env=env,
+            no_site=True,
+        )
+        assert ver["ok"] is True
+        assert ver["version"] == "2.1.323"
+
+        stopped = _run_isolated(
+            {
+                "op": "stop",
+                "agent_id": "session_01ABC",
+                "claude_binary": "claude",
+                "config_dir": str(locked),
+            },
+            env=env,
+            no_site=True,
+        )
+        assert stopped["ok"] is True
+
+        launched = _run_isolated(
+            {
+                "op": "launch",
+                "repo": "acme/widget",
+                "base_ref": "main",
+                "remote_url": "https://github.com/acme/widget.git",
+                "brief": "fallback no-site check",
+                "work_root": str(tmp_path / "work"),
+                "repo_cache": str(tmp_path / "cache"),
+                "lane_id": "lane-no-site-fallback",
+                "accounts": [{"config_dir": str(locked)}],
+                "claude_binary": "claude",
+                "git_binary": str(fake_git),
+            },
+            env=env,
+            no_site=True,
+        )
+        assert launched["ok"] is True
+
+        calls = [json.loads(line) for line in (state / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(calls) == 3
+        for call in calls:
+            assert call["env"]["CLAUDE_CONFIG_DIR"] == str(locked)
+            assert str(local_bin) in call["env"]["PATH"].split(os.pathsep)
+            for forbidden in (*FORBIDDEN_ENV_VARS, *WORKER_SECRET_VARS):
+                assert forbidden not in call["env"]
+    finally:
+        locked.chmod(stat.S_IRWXU)
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    missing = _run_isolated(
+        {"op": "version", "claude_binary": "claude"},
+        env={"HOME": str(empty_home), "PATH": "/usr/bin:/bin"},
+        no_site=True,
+    )
+    assert missing == {"ok": False, "kind": "not_found", "error": "claude binary is not installed"}
+
+
+def test_bare_claude_fallback_never_touches_config_dir_or_forbidden_host_subpaths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    local_bin = home / ".local" / "bin"
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    state = tmp_path / "state"
+    _write_fake_claude(local_bin, state)
+    fake_git = _write_fake_git(tmp_path / "git-bin", state)
+
+    sentinel_path = tmp_path / "untouchable-claude-config"
+    sentinel_dir = str(sentinel_path)
+    sentinel_dirs = tuple(dict.fromkeys((sentinel_dir, str(sentinel_path.resolve()))))
+    local_bin_dirs = tuple(dict.fromkeys((str(local_bin), str(local_bin.resolve()))))
+    forbidden_dirs = tuple(
+        dict.fromkeys(
+            str(base / sub)
+            for base in (home, home.resolve(), empty_home, empty_home.resolve())
+            for sub in mod._FORBIDDEN_HOST_SUBPATHS
+        )
+    )
+
+    touched_config: list[tuple[str, str]] = []
+    touched_forbidden: list[tuple[str, str]] = []
+    probed_local_bin: list[tuple[str, str]] = []
+
+    def _matches(text: str, prefix: str) -> bool:
+        return text == prefix or text.startswith(prefix + os.sep)
+
+    for target, attr in (
+        (os, "stat"),
+        (os, "lstat"),
+        (os, "access"),
+        (os, "open"),
+        (os, "listdir"),
+        (os, "scandir"),
+        (builtins, "open"),
+    ):
+        orig: Callable[..., object] = getattr(target, attr)
+        label = f"{target.__name__}.{attr}"
+
+        def _make_spy(fn: Callable[..., object], name: str) -> Callable[..., object]:
+            def _spy(*args: object, **kwargs: object) -> object:
+                candidate = args[0] if args else kwargs.get("path", kwargs.get("file"))
+                if isinstance(candidate, (str, bytes, os.PathLike)):
+                    text = os.fsdecode(candidate)
+                    if any(_matches(text, prefix) for prefix in sentinel_dirs):
+                        touched_config.append((name, text))
+                    if any(_matches(text, prefix) for prefix in forbidden_dirs):
+                        touched_forbidden.append((name, text))
+                    if any(_matches(text, prefix) for prefix in local_bin_dirs):
+                        probed_local_bin.append((name, text))
+                return fn(*args, **kwargs)
+
+            return _spy
+
+        monkeypatch.setattr(target, attr, _make_spy(orig, label))
+
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    assert mod.dispatch(
+        {"op": "version", "claude_binary": "claude", "config_dir": sentinel_dir},
+        environ=env,
+        home=home,
+    )["ok"] is True
+    assert mod.dispatch(
+        {"op": "stop", "agent_id": "session_01ABC", "claude_binary": "claude", "config_dir": sentinel_dir},
+        environ=env,
+        home=home,
+    )["ok"] is True
+    assert probed_local_bin, "expected fallback to probe $HOME/.local/bin"
+    assert touched_config == [], f"config_dir was touched on disk: {touched_config}"
+    assert touched_forbidden == [], f"forbidden host subpath was touched: {touched_forbidden}"
+
+    empty_env = {"HOME": str(empty_home), "PATH": "/usr/bin:/bin"}
+    expected_not_found = {"ok": False, "kind": "not_found", "error": "claude binary is not installed"}
+    assert mod.dispatch(
+        {"op": "version", "claude_binary": "claude", "config_dir": sentinel_dir},
+        environ=empty_env,
+        home=empty_home,
+    ) == expected_not_found
+    assert mod.dispatch(
+        {"op": "stop", "agent_id": "session_01ABC", "claude_binary": "claude", "config_dir": sentinel_dir},
+        environ=empty_env,
+        home=empty_home,
+    ) == expected_not_found
+    assert touched_config == [], f"config_dir was touched on disk: {touched_config}"
+    assert touched_forbidden == [], f"forbidden host subpath was touched: {touched_forbidden}"
+
+    probed_local_bin.clear()
+    launched = mod.dispatch(
+        {
+            "op": "launch",
+            "repo": "acme/widget",
+            "base_ref": "main",
+            "remote_url": "https://github.com/acme/widget.git",
+            "brief": "fallback spy test",
+            "work_root": str(tmp_path / "work"),
+            "repo_cache": str(tmp_path / "cache"),
+            "lane_id": "lane-fallback-spy",
+            "accounts": [{"config_dir": sentinel_dir}],
+            "claude_binary": "claude",
+            "git_binary": str(fake_git),
+        },
+        environ=env,
+        home=home,
+    )
+    assert launched["ok"] is True
+    assert probed_local_bin, "expected launch fallback to probe $HOME/.local/bin"
+    assert touched_config == [], f"config_dir was touched on disk: {touched_config}"
+    forbidden_reads = [
+        entry
+        for entry in touched_forbidden
+        if entry[0] in {"os.open", "os.listdir", "os.scandir", "os.access", "builtins.open"}
+    ]
+    assert forbidden_reads == [], f"forbidden host subpath was opened, listed, or accessed: {forbidden_reads}"

@@ -113,6 +113,7 @@ NOT_TRACKED: Mapping[str, str] = MappingProxyType({
     "cursor": "the Cursor CLI reports no usage without reading its login token; "
               "record its weekly usage with orch usage record",
 })
+RECORDABLE: frozenset[str] = frozenset({"cursor"})
 CODEX_WINDOW_MINUTES = {300: "five_hour", 10080: "seven_day"}
 AGY_GROUP = "Gemini Models"
 AGY_WINDOWS = {"5h": "five_hour", "weekly": "seven_day"}
