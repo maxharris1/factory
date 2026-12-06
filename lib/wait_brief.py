@@ -23,7 +23,15 @@ from typing import Literal, TypeVar, cast, get_args
 from lib.max_actions import WHYS, Why
 
 RejectReason = Literal[
-    "not-json", "duplicate-key", "unknown-key", "missing-key", "context-size", "context-key", "wrong-type"
+    "not-json",
+    "duplicate-key",
+    "unknown-key",
+    "missing-key",
+    "context-size",
+    "context-key",
+    "wrong-type",
+    "empty",
+    "oversize",
 ]
 Kind = Literal["action", "choice"]
 Confidence = Literal["low", "medium", "high"]
@@ -35,6 +43,23 @@ CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
 T = TypeVar("T", bound=str)
 
 FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class Limit:
+    cap: int
+    required: bool = True
+
+
+TLDR = Limit(200)
+DECISION_PROMPT = Limit(240)
+WHY_IT_MATTERS = Limit(400)
+RECOMMENDED_ID = Limit(60)
+RECOMMENDED_REASON = Limit(300)
+LABEL = Limit(60)
+DETAIL = Limit(200, required=False)
+REPLY_TEXT = Limit(500)
+CONTEXT_VALUE = Limit(200, required=False)
 
 
 @dataclass(frozen=True)
@@ -145,9 +170,9 @@ def _brief(raw: dict[str, object]) -> Brief:
     if not isinstance(choices, list):
         raise _Reject("wrong-type")
     return Brief(
-        tldr=_text(top["tldr"]),
-        decision_prompt=_text(top["decision_prompt"]),
-        why_it_matters=_text(top["why_it_matters"]),
+        tldr=_text(top["tldr"], TLDR),
+        decision_prompt=_text(top["decision_prompt"], DECISION_PROMPT),
+        why_it_matters=_text(top["why_it_matters"], WHY_IT_MATTERS),
         recommended=_recommendation(top["recommended"]),
         choices=tuple(_choice(choice) for choice in choices),
         action_context=_context(top["action_context"]),
@@ -160,16 +185,18 @@ def _recommendation(raw: object) -> Recommendation | None:
         return None
     fields = _keys(raw, Recommendation)
     return Recommendation(
-        kind=_literal(fields["kind"], KINDS), id=_text(fields["id"]), reason=_text(fields["reason"])
+        kind=_literal(fields["kind"], KINDS),
+        id=_text(fields["id"], RECOMMENDED_ID),
+        reason=_text(fields["reason"], RECOMMENDED_REASON),
     )
 
 
 def _choice(raw: object) -> Choice:
     fields = _keys(raw, Choice)
     return Choice(
-        label=_text(fields["label"]),
-        detail=_text(fields["detail"]),
-        reply_text=_text(fields["reply_text"]),
+        label=_text(fields["label"], LABEL),
+        detail=_text(fields["detail"], DETAIL),
+        reply_text=_text(fields["reply_text"], REPLY_TEXT),
         is_default=_bool(fields["is_default"]),
     )
 
@@ -181,7 +208,7 @@ def _context(raw: object) -> MappingProxyType[str, str]:
         raise _Reject("context-size")
     if not all(CONTEXT_KEY.fullmatch(key) for key in raw):
         raise _Reject("context-key")
-    return MappingProxyType({key: _text(value) for key, value in raw.items()})
+    return MappingProxyType({key: _text(value, CONTEXT_VALUE) for key, value in raw.items()})
 
 
 def _literal(value: object, allowed: frozenset[T]) -> T:
@@ -190,9 +217,13 @@ def _literal(value: object, allowed: frozenset[T]) -> T:
     return cast(T, value)
 
 
-def _text(value: object) -> str:
+def _text(value: object, limit: Limit) -> str:
     if not isinstance(value, str):
         raise _Reject("wrong-type")
+    if (limit.required or value) and not value.strip():
+        raise _Reject("empty")
+    if len(value) > limit.cap:
+        raise _Reject("oversize")
     return value
 
 

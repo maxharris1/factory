@@ -48,6 +48,25 @@ NEUTRAL = Brief(
 )
 
 
+FIELDS = [
+    ("tldr", ["tldr"], 200, True),
+    ("decision_prompt", ["decision_prompt"], 240, True),
+    ("why_it_matters", ["why_it_matters"], 400, True),
+    ("recommended.id", ["recommended", "id"], 60, True),
+    ("recommended.reason", ["recommended", "reason"], 300, True),
+    ("choices[0].label", ["choices", 0, "label"], 60, True),
+    ("choices[0].detail", ["choices", 0, "detail"], 200, False),
+    ("choices[0].reply_text", ["choices", 0, "reply_text"], 500, True),
+    ("action_context.question_id", ["action_context", "question_id"], 200, False),
+]
+
+
+def read_field(value, path):
+    for key in path:
+        value = value[key] if isinstance(value, (dict, MappingProxyType, list, tuple)) else getattr(value, key)
+    return value
+
+
 def edited(path, value=None, drop=False):
     doc = copy.deepcopy(BASE)
     *parents, last = path
@@ -147,6 +166,31 @@ def test_six_valid_action_context_keys_are_accepted():
     assert brief.as_dict() == doc
 
 
+@pytest.mark.parametrize(("name", "path", "cap", "_required"), FIELDS, ids=[row[0] for row in FIELDS])
+def test_strings_at_their_cap_are_kept_whole(name, path, cap, _required):
+    at_cap = "a" * cap
+
+    brief = parse_brief(edited(path, at_cap), WHY)
+
+    assert isinstance(brief, Brief)
+    assert read_field(brief, path) == at_cap
+    assert read_field(brief.as_dict(), path) == at_cap
+
+
+def test_optional_strings_may_be_empty():
+    doc = copy.deepcopy(BASE)
+    doc["choices"][0]["detail"] = ""
+    doc["action_context"]["question_id"] = ""
+
+    brief = parse_brief(json.dumps(doc), WHY)
+
+    assert isinstance(brief, Brief)
+    assert brief.choices[0].detail == ""
+    assert brief.action_context["question_id"] == ""
+    assert brief.as_dict() == doc
+    assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+
+
 @pytest.mark.parametrize(
     ("text", "reason"),
     [
@@ -244,6 +288,19 @@ def test_six_valid_action_context_keys_are_accepted():
         *(
             pytest.param(edited(["confidence"], value), "wrong-type", id=f"confidence-{name}")
             for name, value in [("other", "very-high"), ("int", 1), ("null", None), ("object", {"level": "high"})]
+        ),
+        *(
+            pytest.param(edited(path, "a" * (cap + 1)), "oversize", id=f"oversize-{name}")
+            for name, path, cap, _required in FIELDS
+        ),
+        *(
+            pytest.param(edited(path, ""), "empty", id=f"empty-{name}")
+            for name, path, _cap, required in FIELDS
+            if required
+        ),
+        *(
+            pytest.param(edited(path, " \u00a0 "), "empty", id=f"whitespace-{name}")
+            for name, path, _cap, _required in FIELDS
         ),
     ],
 )
