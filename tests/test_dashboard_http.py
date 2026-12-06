@@ -357,6 +357,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.label_writes: list[tuple[str, int, list[str], str]] = []
         self.label_removals: list[tuple[str, int, str, str]] = []
         self.cut: str | None = None
+        self.comment_fields: dict = {}
 
     @property
     def base(self) -> str:
@@ -514,7 +515,7 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             app = {"slug": "some-app"} if token in (VIA_APP_TOKEN, OAUTH_VIA_APP_TOKEN) else None
             self._reply(201, {
                 "html_url": f"https://github.com/{found[1]}/issues/{found[2]}#issuecomment-{number}",
-                "user": {"login": login}, "performed_via_github_app": app,
+                "user": {"login": login}, "performed_via_github_app": app, **fake.comment_fields,
             })
             return
         found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)/labels", self.path)
@@ -1921,6 +1922,7 @@ def test_a_github_failure_shows_its_status_and_never_its_body(
     act_client: Client, fake_github, audit: Path, status: int
 ) -> None:
     fake_github.fail = status
+    status = status or 200
     hint = {"hint": HINT} if status in (403, 404) else {}
     assert act(act_client, "42", "another-round") == (
         502, {"error": "github", "github_status": status, **hint})
@@ -2321,6 +2323,7 @@ def test_a_github_failure_reading_a_comment_shows_its_status_and_never_its_body(
     ask_client: Client, fake_github, status: int
 ) -> None:
     fake_github.fail = status
+    status = status or 200
     hint = {"hint": HINT} if status in (403, 404) else {}
     assert ask(ask_client) == (502, {"error": "github", "github_status": status, **hint})
     for _, headers, body in ask_client.seen:
@@ -5075,15 +5078,11 @@ def test_steer_pin_reports_a_github_failure_after_queueing(
     assert steer_client.session()["signed_in"] is (code != 401)
 
 
-@pytest.mark.parametrize("case", ["unreachable", "not-json"])
 def test_steer_pin_without_a_github_http_status_reports_none(
-    steer_client: Client, fake_github, steer_spool: Path, audit: Path, case: str
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path
 ) -> None:
-    if case == "unreachable":
-        fake_github.shutdown()
-        fake_github.server_close()
-    else:
-        fake_github.fail = 0
+    fake_github.shutdown()
+    fake_github.server_close()
     status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
     assert status == 202
     assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
@@ -5091,6 +5090,24 @@ def test_steer_pin_without_a_github_http_status_reports_none(
     assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
     line = _queued_line(audit)
     assert (line["pinned"], line["pin_result"]) == (False, "github") and "github_status" not in line
+
+
+@pytest.mark.parametrize("case,code", [("bad-json", 200), ("no-url", 201)])
+def test_steer_pin_keeps_the_http_status_of_an_unreadable_github_answer(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path, case: str, code: int
+) -> None:
+    if case == "bad-json":
+        fake_github.fail = 0
+    else:
+        fake_github.comment_fields = {"html_url": None}
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "github", "github_status": code}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert line["request_id"] == answer["id"]
+    assert (line["pinned"], line["pin_result"], line["github_status"]) == (False, "github", code)
 
 
 def _read_only_session_files(monkeypatch) -> None:
@@ -5125,17 +5142,19 @@ def test_steer_pin_keeps_the_github_401_when_session_cleanup_fails(
     assert len(list(session_store.iterdir())) == 1
 
 
-def test_github_401_survives_a_failed_session_cleanup_on_every_route(
+def test_a_failed_session_cleanup_after_github_401_keeps_the_session_on_existing_routes(
     serve_actions, fake_github, session_store: Path, monkeypatch
 ) -> None:
     client = serve_actions(session_store=session_store)
     assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
     _read_only_session_files(monkeypatch)
     fake_github.fail = 401
-    assert comment(client) == (500, {"error": "session-store", "github_status": 401})
+    assert comment(client) == (500, {"error": "session-store"})
     set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
     assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
     assert len(list(session_store.iterdir())) == 1
+    fake_github.fail = None
+    assert client.session()["signed_in"] is True
 
 
 @pytest.mark.parametrize("payload", [

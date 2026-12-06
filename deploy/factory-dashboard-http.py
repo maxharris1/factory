@@ -1209,10 +1209,11 @@ DEVICE_ERRORS = {
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, **extra: str | int):
+    def __init__(self, status: int, code: str, *, upstream: int | None = None, **extra: str | int):
         super().__init__(code)
         self.status = status
         self.body = {"error": code, **extra}
+        self.github_status = extra.get("github_status", upstream)
 
 
 class GitHubError(Exception):
@@ -1228,6 +1229,12 @@ HINTED_STATUSES = frozenset({403, 404})
 def github_failure(exc: GitHubError) -> ApiError:
     hint = {"hint": GITHUB_HINT} if exc.status in HINTED_STATUSES else {}
     return ApiError(502, "github", github_status=exc.status, **hint)
+
+
+def pull_sha(pull: dict) -> str | None:
+    head = pull.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    return sha if isinstance(sha, str) and SHA.fullmatch(sha) else None
 
 
 class Target(NamedTuple):
@@ -1545,7 +1552,7 @@ class GitHubClient:
 
     def _call(self, method: str, url: str, *, token: str | None = None,
               form: dict[str, str] | None = None, payload: dict | None = None,
-              shape: type = dict, allow_empty: bool = False):
+              shape: type = dict, allow_empty: bool = False, valid=lambda body: True):
         headers = {"Accept": "application/json", "User-Agent": "factory-dashboard"}
         data = None
         if form is not None:
@@ -1558,18 +1565,22 @@ class GitHubClient:
             headers["Authorization"] = f"Bearer {token}"
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        status = 0
         try:
             with urllib.request.urlopen(request, timeout=GITHUB_TIMEOUT) as response:
+                status = response.status
                 raw = response.read(MAX_BYTES)
-                if allow_empty and response.status == 204 and not raw:
+                if allow_empty and status == 204 and not raw:
                     return None
                 body = json.loads(raw)
         except urllib.error.HTTPError as exc:
             raise GitHubError(exc.code) from None
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException):
             raise GitHubError(0) from None
-        if not isinstance(body, shape):
-            raise GitHubError(0)
+        except ValueError:
+            raise GitHubError(status) from None
+        if not isinstance(body, shape) or not valid(body):
+            raise GitHubError(status)
         return body
 
     def device_code(self) -> dict:
@@ -1587,16 +1598,14 @@ class GitHubClient:
         return self._call("GET", f"{self.config.api_base}/user", token=token)
 
     def pull_head(self, token: str, repo: str, number: int) -> str:
-        pull = self._call("GET", f"{self.config.api_base}/repos/{repo}/pulls/{number}", token=token)
-        head = pull.get("head")
-        sha = head.get("sha") if isinstance(head, dict) else None
-        if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
-            raise GitHubError(0)
-        return sha
+        pull = self._call("GET", f"{self.config.api_base}/repos/{repo}/pulls/{number}", token=token,
+                          valid=lambda pull: pull_sha(pull) is not None)
+        return pull_sha(pull)
 
     def post_comment(self, token: str, repo: str, number: int, body: str) -> dict:
         return self._call("POST", f"{self.config.api_base}/repos/{repo}/issues/{number}/comments",
-                          token=token, payload={"body": body})
+                          token=token, payload={"body": body},
+                          valid=lambda comment: isinstance(comment.get("html_url"), str))
 
     def issue_comment(self, token: str, repo: str, comment_id: str) -> dict:
         return self._call("GET", f"{self.config.api_base}/repos/{repo}/issues/comments/{comment_id}",
@@ -1960,7 +1969,7 @@ class Actions:
             try:
                 self.sign_out(session.session_id)
             except ApiError as cleanup:
-                return ApiError(cleanup.status, cleanup.body["error"], github_status=401)
+                return ApiError(cleanup.status, cleanup.body["error"], upstream=401)
         return github_failure(exc)
 
     def post_as_approver(self, session: Session, target: Target, body: str) -> str:
@@ -1978,8 +1987,6 @@ class Actions:
         ):
             self.sign_out(session.session_id)
             raise ApiError(502, "wrong-author")
-        if not isinstance(url, str):
-            raise ApiError(502, "github")
         return url
 
     def head(self, session: Session, target: Target) -> str:
@@ -4067,7 +4074,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         try:
             return Pin(True, url=actions.post_as_approver(session, target, note)), []
         except ApiError as exc:
-            pin = Pin(False, error=exc.body["error"], github_status=exc.body.get("github_status") or None)
+            pin = Pin(False, error=exc.body["error"], github_status=exc.github_status or None)
             return pin, self._ended_session_cookies(actions, exc)
 
     def _steer_request(self, actions: Actions, steer: SteerSpool, session: Session, job_id: str,
