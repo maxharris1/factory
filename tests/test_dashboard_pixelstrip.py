@@ -8,6 +8,7 @@ PixelStrip.dc.html) beside it to prove the drawing code is the same.
 
 from __future__ import annotations
 
+import ast
 import itertools
 import json
 import re
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_page as page
+from lib.dashboard_pages import common, shell
 from lib.dashboard import collect_snapshot, render_pages
 from tests.test_dashboard import NOW, seeded
 
@@ -690,3 +692,49 @@ def test_csp_header_is_strict() -> None:
         '        "connect-src \'self\'; img-src \'self\'; media-src \'self\'; "\n'
         '        "base-uri \'none\'; form-action \'none\'; frame-ancestors \'none\'"'
     ) in source
+
+
+_COMMON_PX_SYMBOLS = (
+    "PX_SCRIPT", "px_script", "PX_EFFECTS", "PX_ONESHOTS", "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN",
+    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table",
+)
+
+
+def _module_tree(module) -> ast.Module:
+    return ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+
+
+def _defined(tree: ast.Module) -> set[str]:
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _imported_from(tree: ast.Module, module: str) -> set[str]:
+    return {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == module
+        for alias in node.names
+    }
+
+
+def test_common_owns_the_pixelstrip_tables_and_shell_and_page_reexport_them() -> None:
+    assert set(_COMMON_PX_SYMBOLS) <= _defined(_module_tree(common))
+    assert common.px_script.__module__ == common.px_table.__module__ == "lib.dashboard_pages.common"
+    shell_tree = _module_tree(shell)
+    assert not set(_COMMON_PX_SYMBOLS) & _defined(shell_tree)
+    plain_imports = {alias.name for node in shell_tree.body if isinstance(node, ast.Import) for alias in node.names}
+    assert not {"json", "re"} & plain_imports
+    page_tree = _module_tree(page)
+    assert set(_COMMON_PX_SYMBOLS) <= _imported_from(page_tree, "lib.dashboard_pages.common")
+    assert not set(_COMMON_PX_SYMBOLS) & _imported_from(page_tree, "lib.dashboard_pages.shell")
+    for name in _COMMON_PX_SYMBOLS:
+        assert getattr(shell, name) is getattr(common, name), name
+        assert getattr(page, name) is getattr(common, name), name
