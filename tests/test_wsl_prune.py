@@ -32,6 +32,9 @@ from tests.test_job_cleanup import (
     HOUR,
     NOW,
     OLD,
+    OLD_REPLAY,
+    OTHER_RUN,
+    WAKE_RUN,
     InProcessTransport,
     add_process,
     database,
@@ -39,6 +42,11 @@ from tests.test_job_cleanup import (
     flock_on_path,
     job_folder,
     machines,
+    replay_dirs,
+    replay_files,
+    replay_telemetry,
+    wake_inbox,
+    wake_replay,
     work_root,
 )
 
@@ -65,6 +73,8 @@ def sandbox(tmp_path: Path, tmp_path_factory, monkeypatch) -> Path:
     monkeypatch.delenv("ORCH_DB", raising=False)
     monkeypatch.delenv("ORCH_QA_DOCKER_WORK_ROOT", raising=False)
     monkeypatch.delenv("ORCH_RUNNER_HOMES", raising=False)
+    monkeypatch.delenv("ORCH_REPLAY_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("ORCH_REPLAY_ROOT", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(wsl_prune, "TMP", tmp_path / "tmp")
     monkeypatch.setenv(state_backup.BACKUP_ENV, str(tmp_path / "backup" / "orch.db"))
@@ -166,6 +176,81 @@ def test_job_checkouts_remove_finished_and_keep_live_and_recent(tmp_path: Path, 
     assert f"wsl-prune: job-checkouts kept {label}: fresh1 recent" in out
     assert re.search(rf"wsl-prune: job-checkouts removed {re.escape(label)}: done1 [1-9]\d* bytes", out)
     assert "db-copies" not in out
+
+
+def test_job_checkouts_expire_old_finished_wake_replay(tmp_path: Path, capsys) -> None:
+    db = database(tmp_path, [])
+    finished = wake_replay(tmp_path, WAKE_RUN, "wake-done")
+    active = wake_replay(tmp_path, OTHER_RUN, "wake-live")
+    wake_inbox(db, "wake-done", "done")
+    wake_inbox(db, "wake-live", "claimed")
+    homes = {WAKE_RUN: str(finished), OTHER_RUN: str(active)}
+
+    code, dry = prune(tmp_path, capsys, "--dry-run", "--only", "job-checkouts", "-v")
+
+    assert code == 0, dry
+    assert f"wsl-prune: job-checkouts would remove replay: {WAKE_RUN} 150 bytes" in dry
+    assert f"wsl-prune: job-checkouts kept replay: {OTHER_RUN} wake-active" in dry
+    assert sorted(os.listdir(finished)) == ["stream.jsonl", "stream.jsonl.1"]
+    assert replay_dirs(db) == homes
+
+    code, real = prune(tmp_path, capsys, "--only", "job-checkouts", "-v")
+
+    assert code == 0, real
+    assert "1 removed, 1 kept (wake-active 1)" in class_line(real, "job-checkouts")
+    assert f"wsl-prune: job-checkouts removed replay: {WAKE_RUN} 150 bytes" in real
+    assert os.listdir(finished) == []
+    assert sorted(os.listdir(active)) == ["stream.jsonl", "stream.jsonl.1"]
+    assert replay_dirs(db) == {WAKE_RUN: None, OTHER_RUN: str(active)}
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads a mode-000 directory")
+def test_daily_sweep_reports_unrecognized_and_unreachable_bot_replay_homes_and_keeps_them(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    shared = tmp_path / "replay"
+    monkeypatch.setenv("ORCH_REPLAY_ROOT", str(shared))
+    db = database(tmp_path, [("A1", "t1", "done", OLD_REPLAY), ("B1", "t2", "done", OLD_REPLAY)])
+    elsewhere = replay_files(tmp_path / "bot-home" / ".local" / "state" / "factory"
+                             / "waiter-claude-bot" / "jobs" / "A1")
+    behind = replay_files(shared / "claude-bot" / "B1")
+    replay_telemetry(db, "A1", "claude-bot", elsewhere)
+    replay_telemetry(db, "B1", "claude-bot", behind)
+    behind.parent.chmod(0)
+    try:
+        code, out = prune(tmp_path, capsys, "--dry-run", "--only", "job-checkouts", "-v")
+    finally:
+        behind.parent.chmod(0o755)
+
+    assert code == 0, out
+    assert "wsl-prune: job-checkouts kept replay: A1 unsafe-path" in out
+    assert "wsl-prune: job-checkouts kept replay: B1 cannot-scan" in out
+    assert replay_dirs(db) == {"A1": str(elsewhere), "B1": str(behind)}
+
+
+@pytest.mark.parametrize("doc", [
+    wsl_prune.__doc__, job_cleanup.__doc__, (FACTORY_ROOT / "deploy" / "wsl-prune.sh").read_text(),
+], ids=["wsl_prune", "job_cleanup", "wsl-prune.sh"])
+def test_owner_context_docs_name_every_reason_another_accounts_replay_stays(doc: str) -> None:
+    flat = " ".join(re.sub(r"^\s*#", "", line) for line in doc.splitlines())
+    sentence = next(chunk for chunk in re.split(r"(?<=\.)\s", flat)
+                    if "unsafe-path" in chunk and "cannot-scan" in chunk and "not-owner" in chunk)
+    assert "waiter" in sentence and "--bot" in sentence
+
+
+def test_bad_replay_retention_fails_job_checkouts_and_the_others_still_run(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    root = both_classes(tmp_path)
+    monkeypatch.setenv("ORCH_REPLAY_RETENTION_DAYS", "abc")
+
+    code, out = prune(tmp_path, capsys)
+
+    assert code == 1, out
+    assert class_line(out, "job-checkouts").endswith(
+        "; failed: replay: ORCH_REPLAY_RETENTION_DAYS must be a positive number of days, not 'abc'")
+    assert not (root / "jobs" / "done1").exists()
+    assert class_line(out, "db-copies") and freed(out, "db-copies") > 0
 
 
 def test_db_copies_keep_newest_five_and_leave_the_live_db(tmp_path: Path, capsys) -> None:

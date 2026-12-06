@@ -68,9 +68,12 @@ that folder. A root without `jobs/` fails that target.
 
 `expire_replays` names each bot replay (a `job_telemetry` row with a
 `replay_dir` and no `parent_job_id`) whose row and job finished before
-`ORCH_REPLAY_RETENTION_DAYS` (default 14), with the bytes of its old
-`stream.jsonl` and `stream.jsonl.1`. It walks to the home without
-following symlinks. It keeps the replay `unsafe-path` when a component is a
+`ORCH_REPLAY_RETENTION_DAYS` (default 14), and each orchestrator wake
+attempt (a row whose `parent_job_id` names the wake) whose row finished
+before it, with the bytes of its old `stream.jsonl` and `stream.jsonl.1`.
+Every attempt of a wake is kept `wake-active` while the wake's
+`driver_inbox.pull_state` is queued, claimed or acked. It walks to the
+home without following symlinks. It keeps the replay `unsafe-path` when a component is a
 symlink or no directory or a generation is not a single-link regular file,
 `not-owner` when another user owns the home or a generation, and
 `young-generation` when every generation present is newer than the cutoff.
@@ -80,8 +83,19 @@ existing `-shm`; the database and `-wal` bytes stay unchanged.
 
 `orch cleanup run --bot` and `--backlog` run that sweep after the device
 lines, under the `--bot` flock. They run it even with no device targets.
-`--root` never runs it. The sweep keeps 14 days of replays unless
-`ORCH_REPLAY_RETENTION_DAYS` says otherwise. It accepts a replay home only
+`--root` never runs it. `--bot` sweeps only that bot's own replays. Wake
+attempts are swept only by `--backlog` and `orch prune run`
+(lib/wsl_prune.py), at `<orch.db dir>/telemetry-orchestrator/<run-id>` or
+`$ORCH_REPLAY_ROOT/orchestrator/<run-id>`. Each bot account's waiter runs a
+`--bot` pass every 15 minutes with `--state-dir` naming its state dir. The
+account that runs `orch wait orchestrator --autostart` runs `orch prune run`
+daily with the same `ORCH_REPLAY_ROOT`, so the wake homes are its own. That
+daily pass knows only its own account's waiter state dirs, so another bot
+account's replay is `unsafe-path` at that account's own waiter home,
+`cannot-scan` behind a directory this account cannot traverse, and
+`not-owner` only at a home it recognizes and reaches that another account
+owns; each stays for its own account's 15-minute `--bot` pass. The sweep keeps 14 days of
+replays unless `ORCH_REPLAY_RETENTION_DAYS` says otherwise. It accepts a replay home only
 at `<orch.db dir>/telemetry-<bot>/<id>`, at `<state>/jobs/<id>` for the
 waiter's default state dir (`~/.local/state/factory/waiter-<bot>`) and for
 each `--state-dir`, or at `$ORCH_REPLAY_ROOT/<bot>/<id>` when the producer
@@ -89,7 +103,8 @@ accepts that root.
 
 A real pass reads each named replay's row again under a write lock. A busy
 database keeps it `db-locked`. A row that changed since the first read (a
-requeued job, a new `finished_at`, a moved `replay_dir`) keeps it `changed`.
+requeued job, a reclaimed wake, a new `finished_at`, a moved `replay_dir`)
+keeps it `changed`.
 It removes each old generation and leaves a young one. Once neither
 generation is left it sets that row's `replay_dir` to NULL, only while it
 still names the same folder, and removes the job folder when it is a
@@ -224,6 +239,8 @@ def _finish_time(value: object) -> float | None | Unreadable:
 
 REPLAY_RETENTION_ENV = "ORCH_REPLAY_RETENTION_DAYS"
 DEFAULT_REPLAY_DAYS = 14.0
+WAKE_ACTIVE = "wake-active"
+ACTIVE_WAKE_STATES = frozenset({"queued", "claimed", "acked"})
 
 
 @dataclass(frozen=True)
@@ -233,6 +250,8 @@ class ReplayRow:
     replay_dir: str
     finished_at: float | None | Unreadable
     job: JobRow | None
+    parent_job_id: str | None = None
+    wake_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,6 +292,8 @@ def replay_keep_reason(row: ReplayRow, cutoff: float) -> str | None:
     reason = _age_reason(row.finished_at, cutoff)
     if reason is not None:
         return reason
+    if row.parent_job_id is not None:
+        return WAKE_ACTIVE if row.wake_state in ACTIVE_WAKE_STATES else None
     if row.job is None:
         return UNKNOWN
     if row.job.state not in FINISHED:
@@ -342,13 +363,17 @@ def _replay_rows(connection: sqlite3.Connection, bot: str | None,
     columns = {row[1] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
     if not {"replay_dir", "parent_job_id"} <= columns:
         return []
-    query = ("SELECT t.job_id, t.bot, t.replay_dir, t.finished_at, j.id, j.repo, j.ticket_id, j.state,"
-             " j.finished_at, j.recipient, j.failure_handled FROM job_telemetry t"
-             " LEFT JOIN jobs j ON j.id = t.job_id"
-             " WHERE t.replay_dir IS NOT NULL AND t.parent_job_id IS NULL")
+    inbox = "pull_state" in {row[1] for row in connection.execute("PRAGMA table_info(driver_inbox)")}
+    query = ("SELECT t.job_id, t.bot, t.replay_dir, t.finished_at, t.parent_job_id,"
+             + (" i.pull_state," if inbox else " NULL,") +
+             " j.id, j.repo, j.ticket_id, j.state, j.finished_at, j.recipient, j.failure_handled"
+             " FROM job_telemetry t LEFT JOIN jobs j ON t.parent_job_id IS NULL AND j.id = t.job_id"
+             + (" LEFT JOIN driver_inbox i ON t.parent_job_id IS NOT NULL AND i.job_id = t.parent_job_id"
+                if inbox else "")
+             + " WHERE t.replay_dir IS NOT NULL")
     params = []
     if bot is not None:
-        query += " AND t.bot = ?"
+        query += " AND t.parent_job_id IS NULL AND t.bot = ?"
         params.append(bot)
     if job_id is not None:
         query += " AND t.job_id = ?"
@@ -356,9 +381,10 @@ def _replay_rows(connection: sqlite3.Connection, bot: str | None,
     return [
         ReplayRow(job_id, row_bot, replay_dir, _finish_time(finished_at),
                   None if id is None else JobRow(id, repo, ticket, state, _finish_time(job_finished),
-                                                 recipient, bool(handled)))
-        for job_id, row_bot, replay_dir, finished_at, id, repo, ticket, state, job_finished, recipient, handled
-        in connection.execute(query, params)
+                                                 recipient, bool(handled)),
+                  parent, wake_state)
+        for (job_id, row_bot, replay_dir, finished_at, parent, wake_state,
+             id, repo, ticket, state, job_finished, recipient, handled) in connection.execute(query, params)
     ]
 
 
@@ -454,6 +480,11 @@ def _expire_row(connection: sqlite3.Connection, row: ReplayRow, home: ReplayHome
     finally:
         connection.execute("COMMIT" if isinstance(outcome, int) else "ROLLBACK")
     return outcome
+
+
+def replay_state_dirs(bot: str | None, extra: Sequence[Path] = ()) -> dict[str, list[Path]]:
+    from lib.waiter import default_state_dir
+    return {b: [default_state_dir(b), *extra] for b in ((bot,) if bot else tuple(OWNING_BOTS))}
 
 
 def expire_replays(db: Path, *, now: float, environ: Mapping[str, str], bot: str | None,
@@ -1389,11 +1420,9 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
                     print(line, flush=True)
             replay = None
             if args.root is None:
-                from lib.waiter import default_state_dir
                 extra = [path.absolute() for path in args.state_dir]
-                scope = (args.bot,) if args.bot else tuple(OWNING_BOTS)
                 replay = expire_replays(db, now=now, environ=os.environ, bot=args.bot,
-                                        state_dirs={b: [default_state_dir(b), *extra] for b in scope},
+                                        state_dirs=replay_state_dirs(args.bot, extra),
                                         dry_run=args.dry_run)
                 for line in replay_lines(replay, dry_run=args.dry_run):
                     print(line, flush=True)

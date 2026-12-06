@@ -29,7 +29,7 @@ from types import MappingProxyType
 
 import pytest
 
-from lib import job_cleanup, job_leftovers, remote, telemetry, waiter, worktrees
+from lib import job_cleanup, job_leftovers, orchestrator_pull, remote, telemetry, waiter, worktrees
 from lib.job_cleanup import UNREADABLE, JobRow, Plan, ReplayHome, ReplayReport, ReplayRow
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import SQLiteJobQueue
@@ -3838,7 +3838,8 @@ def test_replay_sweep_reads_only_bot_rows_in_scope(tmp_path: Path) -> None:
     scoped_replays(tmp_path)
 
     assert expire(tmp_path) == ReplayReport(removed={"J1": 150}, kept={"J3": "live"})
-    assert expire(tmp_path, bot=None) == ReplayReport(removed={"J1": 150, "J2": 150}, kept={"J3": "live"})
+    assert expire(tmp_path, bot=None) == ReplayReport(removed={"J1": 150, "J2": 150, "W1": 150},
+                                                      kept={"J3": "live"})
     assert expire(tmp_path, bot="codex-bot") == ReplayReport(removed={"J2": 150})
 
 
@@ -3942,7 +3943,7 @@ def test_replay_dry_run_changes_nothing(tmp_path: Path, monkeypatch) -> None:
         after_rest = tree_snapshot(tmp_path)
 
     assert first.kept == {"J3": "live", "F1": "unsafe-path", "Y1": "young-generation"}
-    assert first.removed == {"J1": 150, "J2": 150, "S1": 50, "H1": 100}
+    assert first.removed == {"J1": 150, "J2": 150, "W1": 150, "S1": 50, "H1": 100}
     assert reports == [first, ReplayReport(removed={"J1": 150, "S1": 50, "H1": 100}, kept=first.kept)]
     assert after_first == files
     assert after_rest == files
@@ -4047,6 +4048,84 @@ def after_the_first_read(monkeypatch, *statements: str) -> None:
     monkeypatch.setattr(job_cleanup.health, "_read_orch_ro", then_change)
 
 
+WAKE_RUN = "0123456789abcdef" * 2
+OTHER_RUN = "fedcba9876543210" * 2
+
+
+@pytest.mark.parametrize(("finished_at", "wake_state", "reason"), [
+    (OLD_REPLAY, "queued", "wake-active"),
+    (OLD_REPLAY, "claimed", "wake-active"),
+    (OLD_REPLAY, "acked", "wake-active"),
+    (OLD_REPLAY, "done", None),
+    (OLD_REPLAY, None, None),
+    (None, "done", "recent"),
+    (UNREADABLE, None, "bad-finished-at"),
+])
+def test_wake_replay_kept_only_while_its_wake_is_active(finished_at: object, wake_state: str | None,
+                                                        reason: str | None) -> None:
+    row = ReplayRow(WAKE_RUN, "orchestrator", "/x", finished_at, None, parent_job_id="wake1",
+                    wake_state=wake_state)
+
+    assert job_cleanup.replay_keep_reason(row, REPLAY_CUTOFF) == reason
+
+
+def wake_inbox(db: Path, parent: str, pull_state: str | None) -> None:
+    with sqlite3.connect(db) as connection:
+        orchestrator_pull.ensure_inbox_columns(connection)
+        if pull_state is not None:
+            connection.execute(
+                "INSERT INTO driver_inbox (job_id, inbox_repo, inbox_number, body, status, created_at,"
+                " pull_state) VALUES (?, 'o/r', 1, '', 'posted', 0, ?)", (parent, pull_state))
+    connection.close()
+
+
+def wake_replay(tmp_path: Path, run_id: str = WAKE_RUN, parent: str = "wake1") -> Path:
+    home = replay_files(replay_home(tmp_path, run_id, "orchestrator"))
+    replay_telemetry(tmp_path / "orch.db", run_id, "orchestrator", home, parent=parent)
+    return home
+
+
+@pytest.mark.parametrize("pull_state", ["done", None], ids=["done", "deleted"])
+def test_a_finished_wake_attempt_expires_on_the_host_sweep(tmp_path: Path, pull_state: str | None) -> None:
+    db = database(tmp_path, [])
+    home = wake_replay(tmp_path)
+    (home / "events.jsonl").write_text("{}\n")
+    wake_inbox(db, "wake1", pull_state)
+
+    assert expire(tmp_path, bot="orchestrator", dry_run=False) == ReplayReport()
+    assert expire(tmp_path, bot=None, dry_run=True) == ReplayReport(removed={WAKE_RUN: 150})
+    assert expire(tmp_path, bot=None, dry_run=False) == ReplayReport(removed={WAKE_RUN: 150})
+    assert sorted(os.listdir(home)) == ["events.jsonl"]
+    assert replay_dirs(db) == {WAKE_RUN: None}
+
+
+@pytest.mark.parametrize("pull_state", ["queued", "claimed", "acked"])
+def test_every_attempt_of_an_active_wake_is_kept(tmp_path: Path, pull_state: str) -> None:
+    db = database(tmp_path, [])
+    homes = {run_id: str(wake_replay(tmp_path, run_id)) for run_id in (WAKE_RUN, OTHER_RUN)}
+    wake_inbox(db, "wake1", pull_state)
+    files = homes_snapshot(tmp_path)
+
+    assert expire(tmp_path, bot=None, dry_run=False) == ReplayReport(
+        kept={WAKE_RUN: "wake-active", OTHER_RUN: "wake-active"})
+    assert homes_snapshot(tmp_path) == files
+    assert replay_dirs(db) == homes
+
+
+@pytest.mark.parametrize("pull_state", ["claimed", "queued"])
+def test_a_wake_reclaimed_after_the_first_read_keeps_its_replay(tmp_path: Path, monkeypatch,
+                                                                 pull_state: str) -> None:
+    db = database(tmp_path, [])
+    home = wake_replay(tmp_path)
+    wake_inbox(db, "wake1", "done")
+    files = homes_snapshot(tmp_path)
+    after_the_first_read(monkeypatch, f"UPDATE driver_inbox SET pull_state = '{pull_state}' WHERE job_id = 'wake1'")
+
+    assert expire(tmp_path, bot=None, dry_run=False) == ReplayReport(kept={WAKE_RUN: "changed"})
+    assert homes_snapshot(tmp_path) == files
+    assert replay_dirs(db) == {WAKE_RUN: str(home)}
+
+
 def test_replay_reread_race_keeps_a_requeued_job(tmp_path: Path, monkeypatch) -> None:
     db = scoped_replays(tmp_path)
     rows = rows_snapshot(db)
@@ -4105,8 +4184,8 @@ def test_unsafe_generation_stays_while_its_old_sibling_goes(tmp_path: Path, make
 def test_replay_second_pass_is_a_no_op(tmp_path: Path) -> None:
     db = scoped_replays(tmp_path)
 
-    assert expire(tmp_path, bot=None, dry_run=False) == ReplayReport(removed={"J1": 150, "J2": 150},
-                                                                     kept={"J3": "live"})
+    assert expire(tmp_path, bot=None, dry_run=False) == ReplayReport(
+        removed={"J1": 150, "J2": 150, "W1": 150}, kept={"J3": "live"})
     rows = rows_snapshot(db)
     files = homes_snapshot(tmp_path)
 
@@ -4147,7 +4226,8 @@ def test_reader_on_a_rollback_journal_db_keeps_the_replay_db_locked(tmp_path: Pa
     finally:
         holder.close()
 
-    assert report == ReplayReport(kept={"J1": "db-locked", "J2": "db-locked", "J3": "live"})
+    assert report == ReplayReport(kept={"J1": "db-locked", "J2": "db-locked", "J3": "live",
+                                        "W1": "db-locked"})
     assert homes_snapshot(tmp_path) == files
     assert rows_snapshot(db) == rows
 
@@ -4180,14 +4260,14 @@ def empty_machines(tmp_path: Path, monkeypatch) -> Path:
 
 BOT_REPLAY_LINES = ["replay: removed 1 (0.00 GiB), kept 1 (live 1)",
                     "replay: removed J1 150 bytes", "replay: kept J3 live"]
-BACKLOG_REPLAY_LINES = ["replay: removed 2 (0.00 GiB), kept 1 (live 1)",
+BACKLOG_REPLAY_LINES = ["replay: removed 3 (0.00 GiB), kept 1 (live 1)",
                         "replay: removed J1 150 bytes", "replay: removed J2 150 bytes",
-                        "replay: kept J3 live"]
+                        "replay: removed W1 150 bytes", "replay: kept J3 live"]
 
 
 @pytest.mark.parametrize(("sweep", "lines", "cleared"),
                          [(["--bot", "claude-bot"], BOT_REPLAY_LINES, {"J1"}),
-                          (["--backlog"], BACKLOG_REPLAY_LINES, {"J1", "J2"})],
+                          (["--backlog"], BACKLOG_REPLAY_LINES, {"J1", "J2", "W1"})],
                          ids=["bot", "backlog"])
 def test_replay_sweep_runs_with_no_device_targets(
     tmp_path: Path, capsys, monkeypatch, sweep: list[str], lines: list[str], cleared: set[str]
@@ -4199,7 +4279,7 @@ def test_replay_sweep_runs_with_no_device_targets(
 
     assert code == 0, out
     assert out.splitlines() == lines
-    homes = {"J1": "claude-bot", "J2": "codex-bot", "J3": "claude-bot", "J4": "claude-bot"}
+    homes = {"J1": "claude-bot", "J2": "codex-bot", "J3": "claude-bot", "J4": "claude-bot", "W1": "claude-bot"}
     assert {job_id for job_id, bot in homes.items()
             if not any(replay_home(tmp_path, job_id, bot).iterdir())} == cleared
     assert {job_id for job_id, path in replay_dirs(db).items() if path is None} == cleared
@@ -4218,7 +4298,7 @@ def test_cli_bot_pass_names_only_its_own_replays(tmp_path: Path, capsys, monkeyp
 
     assert named("--bot", "claude-bot") == {"J1", "J3"}
     assert named("--bot", "codex-bot") == {"J2"}
-    assert named("--backlog") == {"J1", "J2", "J3"}
+    assert named("--backlog") == {"J1", "J2", "J3", "W1"}
 
 
 def test_backlog_root_pass_has_no_replay_sweep(tmp_path: Path, capsys, monkeypatch) -> None:
