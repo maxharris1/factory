@@ -8,6 +8,7 @@ from lib.dashboard_pages.common import (
     _GH_REPO, ENCODE_URI_COMPONENT_SAFE, _chip, _e, _span, _tile_label, checks_named, duration, px_strip,
     ticket_page_href,
 )
+from lib.dashboard_pages.slots import GLYPH_ORDER, TILE_STATE, _letters, _tone, verb_at
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/ci.css")
@@ -115,8 +116,6 @@ SINCE = {"running": "started ", "queued": "started ", "failed": "failed "}
 
 
 def _verb(name: str, seed: int) -> str:
-    from lib.dashboard_pages.lanes import GLYPH_ORDER, TILE_STATE, _letters, _tone, verb_at
-
     spec = TILE_STATE[name]
     if not spec.get("verbs"):
         text = spec["text"]

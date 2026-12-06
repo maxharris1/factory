@@ -5,7 +5,6 @@ and the queue studies in Bits.dc.html."""
 from __future__ import annotations
 
 import json
-import math
 from typing import NamedTuple
 
 from lib.dashboard_pages.activity import _health_link
@@ -13,6 +12,7 @@ from lib.dashboard_pages.common import (
     _JOB_STATE, _bot, _chip, duration, _e, github_links, _job_label, _panel,
     model_effort, _short, _span, _ticket, _tile_label, _when, ticket_page_href,
 )
+from lib.dashboard_pages.slots import GLYPH_ORDER, TILE_STATE, _letters, _tone, verb_at
 from lib.dashboard_static import read_asset
 
 
@@ -21,34 +21,11 @@ CSS = read_asset("css/lanes.css")
 
 # --- tables shared with the script (LANES) -------------------------------------------------
 
-# A job tile per PX state (shell.PX_STATE carries the strip). `verbs` rotate while the job
-# works; `text` is the fixed line 2 otherwise; `tone` colours it; `chip` is the state chip
-# (none on healthy work); `hb` is the heartbeat bar's rule; `bad` gives the red border.
-TILE_STATE: dict[str, dict] = {
-    "plan": {"verbs": ["Pondering", "Sketching", "Scheming"], "tone": "live", "hb": "live"},
-    "build": {"verbs": ["Assembling", "Stacking", "Forging"], "tone": "live", "hb": "live"},
-    "review": {"verbs": ["Scrutinizing", "Combing", "Squinting"], "tone": "live", "hb": "live"},
-    "fix": {"verbs": ["Patching", "Mending", "Tinkering"], "tone": "live", "hb": "live"},
-    "clarify": {"verbs": ["Clarifying", "Untangling", "Answering"], "tone": "live", "hb": "live"},
-    "update-from-main": {"verbs": ["Merging", "Syncing", "Reconciling"], "tone": "live", "hb": "live"},
-    "claimed": {"text": "waiting to start", "tone": "", "chip": ["claimed", "warn"], "hb": "none"},
-    "stale": {"text": "no heartbeat", "tone": "warn", "chip": ["stale", "warn"], "hb": "warn"},
-    "dead": {"text": "runner dead", "tone": "bad", "chip": ["dead", "bad"], "hb": "bad", "bad": True},
-    "overdue": {"text": "overdue", "tone": "bad", "hb": "bad", "bad": True},
-    "stuck": {"text": "ticket stuck", "tone": "bad", "chip": ["stuck", "bad"], "hb": "bad", "bad": True},
-    "unknown": {"text": None, "tone": "", "hb": "live"},
-    "ci-running": {"verbs": ["Testing", "Checking", "Linting"], "tone": "live", "hb": "none"},
-    "ci-queued": {"verbs": ["Queueing", "Waiting", "Lining up"], "tone": "warn", "hb": "none"},
-    "ci-failed": {"text": "CI failed", "tone": "bad", "hb": "none", "bad": True},
-}
-
 ATTENTION_CHIPS = [
     ("looping", "looping", "warn"),
     ("tests_failing", "tests failing", "bad"),
     ("stuck", "quiet", "warn"),
 ]
-
-GLYPH_ORDER = [2, 0, 1, 3]
 
 # Queue speed by wait age, through the Bits rail's anchors (0:40 → 1, 6:10 → 2.5, 22:05 → 5).
 QUEUE_SPEED = [[40, 1.0], [370, 2.5], [1325, 5.0]]
@@ -109,11 +86,6 @@ def queue_speed(age: object) -> float:
             return round(y0 + (y1 - y0) * (a - x0) / (x1 - x0), 3)
     (x0, y0), (x1, y1) = pts[-2], pts[-1]
     return round(min(6.0, y1 + (y1 - y0) * (a - x1) / (x1 - x0)), 3)
-
-
-def verb_at(state: str, secs: int, seed: int) -> str:
-    verbs = TILE_STATE[state]["verbs"]
-    return verbs[math.floor((secs + seed * 1.7) / 4) % len(verbs)] + "…"
 
 
 SCRIPT = read_asset("js/lanes.js")
@@ -196,14 +168,6 @@ def _device_chip(device: dict, down: bool) -> str:
     if down:
         return _chip("PROBE DOWN", "bad")
     return ""
-
-
-def _letters(text: str) -> str:
-    return "".join(f"<span>{_e(ch)}</span>" for ch in text)
-
-
-def _tone(cls: str) -> str:
-    return f" {cls}" if cls else ""
 
 
 def _slot(row: dict, seed: int = 1) -> str:

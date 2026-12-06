@@ -5,7 +5,7 @@ import re
 
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED
 from lib.dashboard_pages.common import _e
-from lib.dashboard_pages.lanes import TILE_STATE
+from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 from lib.queue import STOPPED_BY_APPROVER
 
