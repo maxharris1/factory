@@ -534,12 +534,14 @@ def run(
 
     def live() -> bool:
         assert child is not None
+        if anchored:
+            return _has_live_child(child.pid)
         return anchored is False and _running(child.pid)
 
     def settle(signum: int, running: bool) -> None:
         if anchored:
             kill(signum)
-            asked.append(signum)
+            (sent if running else asked).append(signum)
             return
         if running and signum != signal.SIGINT:
             kill(signum)
@@ -1057,6 +1059,51 @@ def _running(pid: int) -> bool:
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
     except ChildProcessError:
         return False
+
+
+PROC_PPID_ONLY = 6
+PROC_PIDT_SHORTBSDINFO = 13
+SZOMB = 5
+
+
+def _has_live_child(parent: int) -> bool:
+    """Whether parent has a child that is neither gone nor a zombie."""
+    if sys.platform == "darwin":
+        return _darwin_has_live_child(parent)
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return False
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                fields = handle.read().rpartition(b")")[2].split()
+        except OSError:
+            continue
+        if fields[1:2] == [str(parent).encode()] and fields[0] not in (b"Z", b"X"):
+            return True
+    return False
+
+
+def _darwin_has_live_child(parent: int) -> bool:
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    except OSError:
+        return False
+    pids = (ctypes.c_int * 256)()
+    if libproc.proc_listpids(PROC_PPID_ONLY, parent, pids, ctypes.sizeof(pids)) <= 0:
+        return False
+    info = (ctypes.c_uint32 * 16)()
+    for pid in pids:
+        if pid <= 0:
+            continue
+        size = libproc.proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 1, info, ctypes.sizeof(info))
+        _, ppid, _, status = info[:4]
+        if size == ctypes.sizeof(info) and ppid == parent and status != SZOMB:
+            return True
+    return False
 
 
 class _Exit:

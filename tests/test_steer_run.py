@@ -1492,3 +1492,58 @@ def test_a_sigterm_the_anchor_gets_before_its_command_exists_keeps_the_code(
     assert code == 0, "the command's own status stands"
     assert calls == [], "after was not called after a forwarded signal"
     assert not marker.exists(), "nothing was relaunched"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_to_the_runner_while_the_anchored_command_lives_keeps_its_code(
+    signum: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "marker"
+    calls: list[bool] = []
+
+    def wait_for(check, what: str) -> None:
+        end = time.monotonic() + 10
+        while not check():
+            assert time.monotonic() < end, what
+            time.sleep(0.01)
+
+    def open_gate(anchor: int, go) -> None:
+        go()
+        wait_for((tmp_path / "ready").exists, "the command started")
+        command = int((tmp_path / "ready").read_text())
+        os.kill(anchor, signal.SIGSTOP)
+        wait_for(lambda: anchor_state(anchor) == "T", "the anchor stopped")
+        assert anchor_state(command) not in ("Z", "X"), "the command is alive"
+        os.kill(os.getpid(), signum)
+        (tmp_path / "go").touch()
+        wait_for(lambda: anchor_state(command) == "Z", "the command exited")
+        os.kill(anchor, signal.SIGCONT)
+        wait_for(lambda: not Path(f"/proc/{command}").exists(), "the anchor reaped the command")
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", WRITES, str(marker)]
+
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    monkeypatch.setattr(job_run, "_GATE", ANCHORED_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+
+    code = job_run.run(
+        [sys.executable, "-c", WAITS_7, str(tmp_path)],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=lambda _pid: None,
+        open_gate=open_gate,
+        steer=Steer(),
+    )
+
+    assert code == 7, "the command's own status stands"
+    assert calls == [], "after was not called after a signal the live command was alive for"
+    assert not marker.exists(), "the next argv never started"
