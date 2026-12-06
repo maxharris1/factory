@@ -1004,8 +1004,6 @@ def read_log_tail(
 
 
 def _log_tail(path: Path, lines: int, line_limit: int) -> tuple[int, int, list[str]]:
-    """read_log_tail's lines, after the byte offsets where the first of them
-    starts and where the file ends."""
     if not path.is_file():
         return 0, 0, []
     with path.open("rb") as handle:
@@ -3950,10 +3948,6 @@ def _supersedes(later: dict, row: dict) -> bool:
 
 
 def _settings(path: Path, live: live_settings.Live | None) -> dict:
-    """_settings_results with the byte offsets of the log they span (#3266).
-    A request posted while the log ended at `end` is logged at or after that
-    offset, so while `start` is at most that offset a result missing from
-    `results` has not landed yet, and once `start` passes it, it may have left."""
     start, end, lines = _log_tail(path, SETTINGS_RESULTS, RAW_LINE_LIMIT)
     return {"results": _settings_rows(lines, live), "start": start, "end": end}
 
