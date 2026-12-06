@@ -368,13 +368,29 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "    } else if (kind === 'fetches') {\n"
     "      steps.push({fetches});\n"
     "    } else if (kind === 'timers') {\n"
-    "      timers.splice(0).forEach(fn => fn());\n"
+    "      const due = [...timers.values()];\n"
+    "      timers.clear();\n"
+    "      due.forEach(timer => timer.fn());\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'delays') {\n"
+    "      steps.push({delays: [...timers.values()].map(timer => timer.ms)});\n"
+    "    } else if (kind === 'tiles') {\n"
+    "      const tiles = [];\n"
+    "      const walk = n => { if (n.tagName === 'button' && n.className.split(' ').includes('in-opt'))\n"
+    "        tiles.push({act: n.attrs['data-act'], disabled: !!n.disabled}); n.children.forEach(walk); };\n"
+    "      walk(document.getElementById('in-card'));\n"
+    "      steps.push({tiles});\n"
     "    } else if (kind === 'press') {",
 ).replace(
     "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
-    "const timers = [];\n"
-    "global.setTimeout = (fn, ms) => { (ms === 1500 ? polls : timers).push(fn); return 0; };",
+    "const timers = new Map();\n"
+    "let timerId = 0;\n"
+    "global.setTimeout = (fn, ms) => {\n"
+    "  timerId += 1;\n"
+    "  if (ms === 1500) polls.push(fn); else timers.set(timerId, {fn, ms});\n"
+    "  return timerId;\n"
+    "};\n"
+    "global.clearTimeout = (id) => { timers.delete(id); };",
 ).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches,").replace(
     "getElementById: (id) => ids[id] || null,",
     "getElementById: (id) => ids[id] && ids[id].isConnected ? ids[id] : null,",
@@ -862,10 +878,12 @@ def test_a_new_wait_reads_its_own_head_and_keeps_the_previous_waits_head(tmp_pat
     ok = ["press", ["data-act", "ok"]]
     out = _card(tmp_path, snapshot, api, [
         ["posted", None], ["poll", same], ["settle", None], PICK, ["settle", None], ["posted", None],
-        ok, ["force", "Send"], ["poll", second], ["settle", None], ok, ok, ["release", None],
-        ["button", "Send"], ["poll", back], ["settle", None], ok, ["button", "Send"]])
+        ["tiles", None], ok, ["settle", None], ["snap", ["in-card"]], ["poll", second], ["settle", None], ok,
+        ["release", None], ["button", "Send"], ["poll", back], ["settle", None], ok, ["button", "Send"]])
     assert [step["posted"] for step in out["steps"] if "posted" in step] == [1, 1]
-    assert {"force": "Send", "disabled": True} in out["steps"]
+    assert {"tiles": [{"act": "ok", "disabled": True}]} in out["steps"]
+    (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert "<textarea" not in snap and ">Send</button>" not in snap
     assert [post["body"] for post in out["posts"] if post["url"] == HEAD_URL] == [{"repo": "acme/app", "pr": 7}] * 2
     assert [post["body"]["head"] for post in out["posts"] if post["url"] == ACT_URL] == [moved, HEAD]
 
@@ -891,12 +909,104 @@ def test_a_row_with_no_pr_names_that_and_does_not_post(tmp_path: Path, seeded: d
     snapshot = _sole(seeded, row)
     sentence = "This ticket has no PR, so there is no head to act on."
     out = _card(tmp_path, snapshot, SESSION, [
-        ["card", None], ["press", ["data-act", "ok"]], ["settle", None], ["force", "Send"], PICK, ["settle", None]])
+        ["card", None], ["tiles", None], ["press", ["data-act", "ok"]], ["settle", None], ["snap", ["in-card"]], PICK,
+        ["settle", None]])
     (card,) = [step["card"] for step in out["steps"] if "card" in step]
     assert sentence in card
-    assert {"force": "Send", "disabled": True} in out["steps"]
+    assert {"tiles": [{"act": "ok", "disabled": True}, {"act": "close", "disabled": False}]} in out["steps"]
+    (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert "<textarea" not in snap
     assert sentence in out["text"]["in-card"]
     assert out["posts"] == []
+
+
+@needs_node
+def test_a_head_bound_tile_follows_the_linked_pr_within_one_wait(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    unlinked = _bumped(snapshot)
+    unlinked["tickets"][0]["pr"] = None
+    relinked = _bumped(unlinked)
+    relinked["tickets"][0]["pr"] = "8"
+    sentence = "This ticket has no PR, so there is no head to act on."
+    out = _card(tmp_path, snapshot, SESSION | HEAD_OK, [
+        ["press", ["data-act", "ok"]], ["settle", None], ["poll", unlinked], ["settle", None], ["tiles", None],
+        ["snap", ["in-card"]], ["poll", relinked], ["settle", None], ["tiles", None], ["snap", ["in-card"]]])
+    unlinked_tiles, relinked_tiles = [step["tiles"] for step in out["steps"] if "tiles" in step]
+    unlinked_card, relinked_card = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert unlinked_tiles == [{"act": "ok", "disabled": True}, {"act": "close", "disabled": False}]
+    assert "<textarea" not in unlinked_card and sentence in unlinked_card
+    assert relinked_tiles == [{"act": "ok", "disabled": False}, {"act": "close", "disabled": False}]
+    assert sentence not in relinked_card
+    assert [post["body"] for post in out["posts"] if post["url"] == HEAD_URL] == [
+        {"repo": "acme/app", "pr": 7}, {"repo": "acme/app", "pr": 8}]
+
+
+@needs_node
+def test_an_open_head_bound_editor_closes_when_its_row_returns_to_a_cached_pr(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    relinked = _bumped(snapshot)
+    relinked["tickets"][0]["pr"] = "8"
+    back = _bumped(relinked)
+    back["tickets"][0]["pr"] = "7"
+    other = "b" * 40
+    api = SESSION | {HEAD_URL: [HEAD_OK[HEAD_URL], {"status": 200, "body": {"head": other}}],
+                     ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    ok = ["press", ["data-act", "ok"]]
+    returned = [["settle", None], ["poll", relinked], ["settle", None], ok, ["settle", None], ["poll", back],
+                ["settle", None]]
+    out = _card(tmp_path, snapshot, api, [*returned, ["tiles", None], ["snap", ["in-card"]]])
+    (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert "<textarea" not in snap and ">Send</button>" not in snap
+    assert {"tiles": [{"act": "ok", "disabled": False}, {"act": "close", "disabled": False}]} in out["steps"]
+    assert [post["body"]["pr"] for post in out["posts"] if post["url"] == HEAD_URL] == [7, 8]
+    out = _card(tmp_path / "send", snapshot, api, [*returned, ok, ["settle", None], ["button", "Send"],
+                                                   ["settle", None]])
+    assert [post["body"]["head"] for post in out["posts"] if post["url"] == ACT_URL] == [HEAD]
+
+
+HEAD_BOUND = ("ok", "request-changes", "rerun-qa")
+HEAD_CASES = {
+    "reading": {HEAD_URL: {**HEAD_OK[HEAD_URL], "hold": True}},
+    "failed": {HEAD_URL: {"status": 502, "body": {"error": "github"}}},
+    "no-pr": {},
+}
+
+
+@needs_node
+@pytest.mark.parametrize("case", list(HEAD_CASES))
+def test_a_head_bound_tile_is_disabled_until_its_head_is_read(tmp_path: Path, seeded: dict, case: str) -> None:
+    row = _waiting(seeded["tickets"][0], "visual-qa-review", comment_id=None, actions=(*HEAD_BOUND, "close"))
+    if case == "no-pr":
+        row["pr"] = None
+    presses = [step for name in HEAD_BOUND
+               for step in (["press", ["data-act", name]], ["settle", None], ["snap", ["in-card"]])]
+    released = [["release", None], ["tiles", None]] if case == "reading" else []
+    out = _card(tmp_path, _sole(seeded, row), SESSION | HEAD_CASES[case], [
+        ["tiles", None], *presses, ["press", ["data-act", "close"]], ["settle", None], ["snap", ["in-card"]],
+        *released])
+    tiles = [step["tiles"] for step in out["steps"] if "tiles" in step]
+    assert tiles[0] == [{"act": name, "disabled": True} for name in HEAD_BOUND] + [{"act": "close", "disabled": False}]
+    *locked, opened = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert len(locked) == len(HEAD_BOUND)
+    for snap in locked:
+        assert "<textarea" not in snap and ">Send</button>" not in snap
+    assert "<textarea" in opened and ">Send</button>" in opened
+    assert [post for post in out["posts"] if post["url"] == ACT_URL] == []
+    if case == "reading":
+        assert tiles[1] == [{"act": name, "disabled": False} for name in (*HEAD_BOUND, "close")]
+
+
+def test_a_disabled_tile_reads_as_disabled() -> None:
+    assert "button.in-opt:disabled{" in inbox.CSS
+    assert "button.in-opt:hover:not(:disabled){" in inbox.CSS
+
+
+@needs_node
+def test_the_harness_clears_a_cleared_timer(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    out = _card(tmp_path, snapshot, SESSION, [["poll", _bumped(snapshot)], ["settle", None], ["delays", None]])
+    (delays,) = [step["delays"] for step in out["steps"] if "delays" in step]
+    assert 5000 not in delays
 
 
 REFUSALS = [
@@ -976,11 +1086,13 @@ def test_a_blank_note_sends_no_words(tmp_path: Path, seeded: dict, why: str, act
 
 @needs_node
 def test_a_typed_note_is_sent_as_typed(tmp_path: Path, seeded: dict) -> None:
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close")))
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "visual-qa-review", comment_id=None,
+                                      actions=("request-changes", "close")))
     api = SESSION | HEAD_OK | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
-    out = _send(tmp_path, snapshot, api, "ok", "  Looks good.\n")
+    out = _send(tmp_path, snapshot, api, "request-changes", "  Looks good.\n")
     (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
     assert post["body"]["words"] == "  Looks good.\n"
+    assert post["body"]["head"] == HEAD
 
 
 def test_the_inbox_script_carries_no_cockpit_note() -> None:
@@ -2956,9 +3068,10 @@ CARD_IDS = INBOX_IDS + ["in-card"]
 PASSED_ROW = 'data-key="acme/app#W-1" tabindex="0" aria-current="true"'
 
 
-def _passed(seeded: dict, owner: str = "driver") -> dict:
+def _passed(seeded: dict, owner: str = "driver", *, why: str = "stuck",
+            actions: tuple[str, ...] = ("retry", "close")) -> dict:
     template = seeded["tickets"][0]
-    row = dict(_waiting(template, "stuck", comment_id=None, actions=("retry", "close")),
+    row = dict(_waiting(template, why, comment_id=None, actions=actions),
                owner={"who": owner, "note": "hold the merge"})
     return _with_flags(_with_rows(seeded, [row, _waiting(template, "question", comment_id=None, ticket_id="W-2")]), [])
 
@@ -3073,17 +3186,17 @@ def _all_driver(snapshot: dict) -> dict:
 def _two_picks(tmp_path: Path, snapshot: dict, first: list, second: list, poll: dict) -> dict:
     return run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
                        [["settle", None], *first, ["settle", None], *second, ["settle", None],
-                        ["press", ["data-act", "close"]], ["settle", None], ["type", NOTE], ["poll", poll],
+                        ["press", ["data-act", "answer"]], ["settle", None], ["type", NOTE], ["poll", poll],
                         ["settle", None], ["value", None]], evals=SESSION)
 
 
 @needs_node
 def test_a_poll_keeps_the_driver_pick_and_its_draft_when_a_yours_pick_joins_the_driver_tab(tmp_path: Path,
                                                                                            seeded: dict) -> None:
-    snapshot = _passed(seeded)
+    snapshot = _passed(seeded, why="question", actions=("answer", "close"))
     out = _two_picks(tmp_path, snapshot, [PICK_W2], [DRIVER_TAB, PICK], _all_driver(snapshot))
     card = out["html"]["in-card"]
-    assert "title stuck" in card and "title question" not in card
+    assert "W-1" in card and "W-2" not in card
     assert ">Send</button>" in card and {"value": NOTE} in out["steps"]
     assert PASSED_ROW in out["html"]["in-driver"]
 
@@ -3106,15 +3219,15 @@ def test_a_poll_keeps_the_driver_pick_while_its_send_is_in_flight(tmp_path: Path
 @needs_node
 def test_a_poll_keeps_the_yours_pick_when_a_driver_pick_comes_back_to_yours(tmp_path: Path, seeded: dict) -> None:
     template = seeded["tickets"][0]
-    picked = _waiting(template, "stuck", comment_id=None, actions=("retry", "close"))
-    passed = dict(_waiting(template, "question", comment_id=None, ticket_id="W-2"),
+    picked = _waiting(template, "question", comment_id=None, actions=("answer", "close"))
+    passed = dict(_waiting(template, "stuck", comment_id=None, ticket_id="W-2"),
                   owner={"who": "driver", "note": "hold the merge"})
     snapshot = _with_flags(_with_rows(seeded, [picked, passed]), [])
     back = _bumped(snapshot)
     back["tickets"][1]["owner"] = {"who": "approver", "note": None}
     out = _two_picks(tmp_path, snapshot, [DRIVER_TAB, PICK_W2], [YOURS_TAB, PICK], back)
     card = out["html"]["in-card"]
-    assert "title stuck" in card and "title question" not in card
+    assert "title question" in card and "title stuck" not in card
     assert 'data-key="acme/app#W-1" tabindex="0" aria-current="true"' in out["html"]["in-list"]
 
 

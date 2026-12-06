@@ -89,7 +89,8 @@ a.in-own:hover{box-shadow:inset 0 0 0 1px #7dcfff}
 .in-opts{display:flex;flex-wrap:wrap;gap:8px}
 .in-opt{flex:1 1 200px;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;background:#1a1b26;box-shadow:0 0 0 1px var(--line-hi)}
 button.in-opt{margin:0;border:0;font:inherit;text-align:left;color:inherit;cursor:pointer}
-button.in-opt:hover{background:#24283b}
+button.in-opt:hover:not(:disabled){background:#24283b}
+button.in-opt:disabled{cursor:not-allowed;opacity:.5}
 button.in-opt:focus-visible{outline:2px solid #7dcfff;outline-offset:2px}
 button.in-opt[aria-expanded="true"]{background:#292e42;box-shadow:inset 0 0 0 1px #7dcfff}
 .in-opt-name{font:600 13px var(--mono);color:var(--text)}
