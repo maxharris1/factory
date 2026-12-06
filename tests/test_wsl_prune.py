@@ -42,8 +42,6 @@ from tests.test_job_cleanup import (
     work_root,
 )
 
-pytestmark = pytest.mark.serial
-
 SQLITE = b"SQLite format 3\x00"
 GIB = 2**30
 

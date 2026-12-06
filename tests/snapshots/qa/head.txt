@@ -129,6 +129,15 @@ Save every artifact under `/tmp/swarm-42/worker-1/<flow-id>/`, where the flow id
 ## Caches and scratch
 Keep `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` and `TMPDIR` when the machine sets them. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path. Make a scratch folder that is not evidence under `${TMPDIR:-/tmp}` with `mktemp -d`, and remove it in an EXIT trap. Never delete evidence during cleanup.
 
+## Verdict checkpoint
+As soon as all scenario verdicts are final, post this checkpoint before formatting the result, hashing artifacts or packing the bundle. Keep it outside the worker folder. If you stopped early with `BLOCKED`, skip this step and report as directed above.
+
+````
+mkdir -p /tmp/swarm-42
+printf '%s\n' '{"run_id": "qa-run-7", "lane": 1, "commit": "3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6"}' > /tmp/swarm-42/verdict-1.json
+curl --fail --form-string key=qa/app/qa-run-7/lane-1/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-1.json https://uploads.example.com/factory-qa
+````
+
 ## Result file
 When every scenario is done, write `/tmp/swarm-42/worker-1/result.json` in this shape. Replace each `<...>` with its value. Give a scenario with no failure an empty `findings` list.
 
@@ -232,7 +241,7 @@ curl --fail --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string
 curl --fail --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa
 ````
 
-The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`. A lane with no uploaded result did not finish.
+The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`.
 
 ## What a lane never does
 Never edit, commit or push, in either checkout. Never fix what you find. Report it. Never post an `orch:v1` comment. You may post an ordinary comment on pull request #42 as information for people, with `gh pr comment 42 --body-file <file>` from inside the clone.

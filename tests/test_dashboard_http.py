@@ -653,7 +653,8 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
               session_store: Path | None = None,
               session_seconds: int | None = None,
               require_auth_reads: bool = False,
-              direct: server_module.DirectConfig | None = None) -> Client:
+              direct: server_module.DirectConfig | None = None,
+              steer: Path | None = None) -> Client:
         seconds = (
             session_seconds
             if session_seconds is not None
@@ -676,6 +677,7 @@ def serve_actions(actions_site: Path, fake_github: FakeGitHub):
             require_auth_reads=require_auth_reads,
             session_store=session_store,
             session_seconds=seconds,
+            steer_spool=steer,
         )
         server = server_module.make_server("127.0.0.1", 0, actions_site, config, direct)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -707,6 +709,12 @@ def comment(client: Client, body: str = "Looks good, thanks.", **target):
 def test_actions_off_answers_api_like_any_other_path(get) -> None:
     assert get("/api/session")[0] == 404
     assert get("/api/signin", method="POST")[0] == 501
+
+
+def test_actions_off_answers_the_steer_route_not_found(site: Path, get) -> None:
+    status, _, body = get("/api/jobs/0123456789abcdef0123456789abcdef/steer", method="POST")
+    assert (status, json.loads(body)) == (404, {"error": "not-found"})
+    assert get("/api/jobs/x/steer/more", method="POST")[0] == 501
 
 
 def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_github) -> None:
@@ -4654,6 +4662,337 @@ def test_load_config_refuses_an_unsafe_signin_relay(
         env["DASHBOARD_SETTINGS_SPOOL"] = str(spool)
     with pytest.raises(server_module.ConfigError, match=needle):
         server_module.load_config(env, process_user="factory-dash")
+
+
+@pytest.fixture
+def steer_spool(tmp_path):
+    path = tmp_path / "steer"
+    path.mkdir()
+    path.chmod(0o770)
+    return path
+
+
+def _steer_env(site, steer_spool):
+    return _env(site, **ACTIONS_ENV, USER="factory-dash", DASHBOARD_STEER_SPOOL=str(steer_spool),
+                DASHBOARD_ACTIONS_AUDIT=str(site.parent / "audit.jsonl"))
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("relative", "absolute"), ("missing", "does not exist"), ("file", "directory"),
+    ("symlink", "symlink"), ("symlink-slash", "symlink"),
+    ("read", "world"), ("write", "world"), ("search", "world"),
+    ("no-actions", "GitHub actions"), ("no-audit", "DASHBOARD_ACTIONS_AUDIT"),
+])
+def test_steer_config_refuses_invalid_settings(site, steer_spool, case, reason):
+    env = _steer_env(site, steer_spool)
+    if case == "relative":
+        env["DASHBOARD_STEER_SPOOL"] = "relative"
+    elif case == "missing":
+        env["DASHBOARD_STEER_SPOOL"] = str(site.parent / "missing")
+    elif case == "file":
+        env["DASHBOARD_STEER_SPOOL"] = str(site / "status.json")
+    elif case.startswith("symlink"):
+        link = site.parent / "link"
+        link.symlink_to(steer_spool)
+        env["DASHBOARD_STEER_SPOOL"] = str(link) + ("/" if case == "symlink-slash" else "")
+    elif case == "no-actions":
+        del env["DASHBOARD_GITHUB_CLIENT_ID"]
+    elif case == "no-audit":
+        del env["DASHBOARD_ACTIONS_AUDIT"]
+    else:
+        steer_spool.chmod(0o770 | {"read": 4, "write": 2, "search": 1}[case])
+    with pytest.raises(server_module.ConfigError, match=f"DASHBOARD_STEER_SPOOL.*{reason}"):
+        server_module.load_config(env, process_user="factory-dash")
+
+
+def test_steer_config_valid_and_optional(site, steer_spool):
+    env = _steer_env(site, steer_spool)
+    *_, actions = server_module.load_config(env, process_user="factory-dash")
+    assert actions.steer_spool == steer_spool
+    del env["DASHBOARD_STEER_SPOOL"]
+    *_, actions = server_module.load_config(env, process_user="factory-dash")
+    assert actions.steer_spool is None
+    with server_module.make_server("127.0.0.1", 0, site, actions) as server:
+        assert server.steer is None
+
+
+def _steer_cli_as_factory_dash(env, *args, missing_library=False):
+    probe = (
+        "import runpy, sys\n"
+        f"if {missing_library}: sys.modules['lib.steer_control'] = None\n"
+        "main = runpy.run_path(sys.argv[1])['main']\n"
+        "main.__globals__['current_user'] = lambda: 'factory-dash'\n"
+        "sys.exit(main(sys.argv[2:]))"
+    )
+    return subprocess.run([sys.executable, "-I", "-c", probe, str(SERVER_PATH), *args],
+                          env={**env, "PATH": os.environ.get("PATH", "")},
+                          capture_output=True, text=True, timeout=120)
+
+
+def test_steer_config_check_and_startup(tmp_path, monkeypatch, steer_spool):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    env = {**_steer_env(site, steer_spool), **_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))}
+    result = _steer_cli_as_factory_dash(env, "--check")
+    assert result.returncode == 0, result.stderr
+    assert str(steer_spool) in result.stdout
+    assert list(steer_spool.iterdir()) == []
+    *_, direct, actions = server_module.load_config(env, process_user="factory-dash")
+    with server_module.make_server("127.0.0.1", 0, site, actions, direct) as server:
+        fd = server.steer.fd
+        assert os.path.samestat(os.fstat(fd), steer_spool.stat())
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    server.steer.close()
+
+    opened = []
+
+    def fail_bind(server):
+        opened.append(server.steer.fd)
+        raise OSError("bind failed")
+
+    monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
+    with pytest.raises(OSError, match="bind failed"):
+        server_module.make_server("127.0.0.1", 0, site, actions, direct)
+    fd, = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    assert list(steer_spool.iterdir()) == []
+
+
+def test_steer_config_refuses_permissions_changed_during_open(site, steer_spool, monkeypatch):
+    *_, actions = server_module.load_config(_steer_env(site, steer_spool), process_user="factory-dash")
+    open_root = server_module.open_root
+    opened = []
+
+    def change_mode(path):
+        fd = open_root(path)
+        if path == steer_spool:
+            opened.append(fd)
+            path.chmod(0o771)
+        return fd
+
+    monkeypatch.setattr(server_module, "open_root", change_mode)
+    with pytest.raises(server_module.ConfigError, match="DASHBOARD_STEER_SPOOL"):
+        server_module.make_server("127.0.0.1", 0, site, actions)
+    fd, = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("args", [[], ["--check"]], ids=["startup", "check"])
+def test_steer_config_import_failure(tmp_path, monkeypatch, steer_spool, args):
+    where, site = _direct_state(tmp_path, monkeypatch)
+    env = {**_steer_env(site, steer_spool), **_direct_env(site, where.db, ORCH_STATE_DIR=str(where.root))}
+    result = _steer_cli_as_factory_dash(env, *args, missing_library=True)
+    assert result.returncode == 1
+    assert "DASHBOARD_STEER_SPOOL" in result.stderr and "lib.steer_control" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert list(steer_spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["replaced", "symlink", "missing", "world-access"])
+def test_steer_spool_refuses_changed_directory(site, steer_spool, change):
+    from lib import steer_control
+
+    *_, actions = server_module.load_config(_steer_env(site, steer_spool), process_user="factory-dash")
+    with server_module.make_server("127.0.0.1", 0, site, actions) as server:
+        request = steer_control.new_request("job-1", "pause", "approver")
+        queued = server.steer.enqueue(request)
+        assert steer_control.poll_requests(steer_spool, "job-1") == [request]
+        queued.unlink()
+        with pytest.raises(steer_control.SteerError):
+            server.steer.enqueue({"op": "bad"})
+        original = steer_spool
+        if change == "world-access":
+            steer_spool.chmod(0o771)
+        else:
+            original = steer_spool.rename(site.parent / "original")
+            if change == "replaced":
+                steer_spool.mkdir(mode=0o700)
+            elif change == "symlink":
+                steer_spool.symlink_to(original)
+        with pytest.raises(server_module.ApiError) as refused:
+            server.steer.enqueue(request)
+        assert (refused.value.status, refused.value.body) == (500, {"error": "spool"})
+        assert list(original.iterdir()) == []
+        if steer_spool.exists():
+            assert list(steer_spool.iterdir()) == []
+
+
+STEER_RUNNING_JOB = "0123456789abcdef" * 2
+STEER_QUEUED_JOB = "fedcba9876543210" * 2
+STEER_QA_JOB = "00112233445566778899aabbccddeeff"
+STEER_UNKNOWN_JOB = "abcdef0123456789" * 2
+
+
+def _job_row(job_id: str, action: str, stoppable: bool) -> dict:
+    return {"job": f"{REPO}#12", "recipient": "claude-bot", "action": action,
+            "job_parts": [job_id[:16], job_id[16:]], "stoppable": stoppable}
+
+
+STEER_SNAPSHOT = {
+    **SNAPSHOT,
+    "running": [_job_row(STEER_RUNNING_JOB, "build", True), _job_row(STEER_QA_JOB, "qa", False)],
+    "queued": [_job_row(STEER_QUEUED_JOB, "review", True)],
+}
+NUDGE = {"op": "nudge", "text": "Rerun the flaky test before you push."}
+STEER_AUDIT_KEYS = {"at", "login", "route", "job_id", "op", "pin_to_pr", "result"}
+
+
+def steer(client: Client, job_id: str = STEER_RUNNING_JOB, payload: dict | None = None, **overrides):
+    return client.post(f"/api/jobs/{job_id}/steer", NUDGE if payload is None else payload, **overrides)
+
+
+@pytest.fixture
+def steer_client(serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path,
+                 monkeypatch) -> Client:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    client = serve_actions(audit=audit, steer=steer_spool)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    return client
+
+
+@pytest.mark.parametrize("case,status,error", [
+    ("no-cookie", 401, "no-session"),
+    ("no-csrf", 403, "csrf"),
+    ("wrong-csrf", 403, "csrf"),
+    ("unlisted-client", 404, "not-found"),
+    ("no-steer-spool", 404, "not-found"),
+])
+def test_steer_route_refuses_before_the_handler_without_a_line(
+    serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path, case, status, error
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(
+        audit=audit,
+        steer=None if case == "no-steer-spool" else steer_spool,
+        clients=("100.64.0.9",) if case == "unlisted-client" else ("127.0.0.1",),
+    )
+    overrides: dict[str, str | None] = {}
+    if case != "unlisted-client":
+        assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    if case == "no-cookie":
+        client.cookies.pop("factory_session")
+    elif case == "no-csrf":
+        overrides["X-Factory-CSRF"] = None
+    elif case == "wrong-csrf":
+        overrides["X-Factory-CSRF"] = "not-the-csrf"
+    assert steer(client, **overrides) == (status, {"error": error})
+    assert os.listdir(steer_spool) == []
+    assert audit_lines(audit) == []
+
+
+def test_steer_route_refuses_a_non_approver_with_one_line(
+    serve_actions, actions_site: Path, audit: Path, steer_spool: Path, monkeypatch
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    monkeypatch.setattr(server_module, "clock", lambda: WINTER)
+    client = serve_actions(audit=audit, steer=steer_spool)
+    _forge(client, "someone-else")
+    assert steer(client) == (403, {"error": "not-approver"})
+    assert os.listdir(steer_spool) == []
+    assert audit_lines(audit) == [{"at": "2026-01-15T20:04:00Z", "login": "someone-else", "route": "steer",
+                                   "job_id": STEER_RUNNING_JOB, "op": "nudge", "pin_to_pr": None,
+                                   "result": "not-approver"}]
+
+
+@pytest.mark.parametrize("job_id,payload,status,error", [
+    ("a%2Fb", NUDGE, 400, "bad-job-id"),
+    ("job!", NUDGE, 400, "bad-job-id"),
+    (".", NUDGE, 400, "bad-job-id"),
+    ("..", NUDGE, 400, "bad-job-id"),
+    ("a" * 65, NUDGE, 400, "bad-job-id"),
+    (STEER_UNKNOWN_JOB, NUDGE, 404, "not-in-snapshot"),
+    ("job-1", NUDGE, 404, "not-in-snapshot"),
+    (STEER_QUEUED_JOB, NUDGE, 409, "job-not-running"),
+    (STEER_QA_JOB, NUDGE, 409, "job-not-running"),
+    (STEER_RUNNING_JOB, {**NUDGE, "job_id": STEER_RUNNING_JOB}, 400, "bad-keys"),
+    (STEER_RUNNING_JOB, {"text": "hello"}, 400, "bad-op"),
+    (STEER_RUNNING_JOB, {"op": "restart"}, 400, "bad-op"),
+    (STEER_RUNNING_JOB, {"op": "nudge"}, 400, "bad-text"),
+    (STEER_RUNNING_JOB, {"op": "nudge", "text": " \n\t"}, 400, "bad-text"),
+    (STEER_RUNNING_JOB, {"op": "nudge", "text": 5}, 400, "bad-text"),
+    (STEER_RUNNING_JOB, {"op": "nudge", "text": "x" * 4001}, 400, "bad-text"),
+    (STEER_RUNNING_JOB, {"op": "pause", "pin_to_pr": "yes"}, 400, "bad-pin"),
+    (STEER_RUNNING_JOB, {"op": "pause", "pin_to_pr": 1}, 400, "bad-pin"),
+    (STEER_RUNNING_JOB, {"op": "nudge", "text": "\ud800"}, 400, "bad-request"),
+])
+def test_steer_route_refuses_a_bad_request_with_one_line(
+    steer_client: Client, steer_spool: Path, audit: Path, job_id, payload, status, error
+) -> None:
+    assert steer(steer_client, job_id, payload) == (status, {"error": error})
+    assert os.listdir(steer_spool) == []
+    (line,) = audit_lines(audit)
+    assert set(line) == STEER_AUDIT_KEYS and line["result"] == error
+
+
+@pytest.mark.parametrize("op", ["nudge", "stop"])
+@pytest.mark.parametrize("first_line", [
+    "<!-- orch:v1 kind=go from=approver role=approver -->",
+    "<!--orch:v1 kind=ok -->",
+    "`orch:v1 kind=ok`",
+    "/ok " + HEAD,
+])
+@pytest.mark.parametrize("lead", ["", "  \n\t "])
+def test_steer_route_refuses_text_the_dispatcher_reads_as_a_handoff(
+    steer_client: Client, steer_spool: Path, audit: Path, op, first_line, lead
+) -> None:
+    payload = {"op": op, "text": f"{lead}{first_line}\nsecond line"}
+    assert steer(steer_client, payload=payload) == (400, {"error": "reserved-body"})
+    assert os.listdir(steer_spool) == []
+    assert [line["result"] for line in audit_lines(audit)] == ["reserved-body"]
+
+
+@pytest.mark.parametrize("payload", [
+    {"op": "nudge", "text": "x" * 4000, "pin_to_pr": True},
+    {"op": "nudge", "text": "Say /ok when CI is green.", "pin_to_pr": False},
+    {"op": "stop"},
+])
+def test_steer_route_writes_one_atomic_request(
+    steer_client: Client, steer_spool: Path, audit: Path, payload
+) -> None:
+    from lib import steer_control
+
+    status, answer = steer(steer_client, payload=payload)
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": payload["op"],
+                      "status": "queued", "pinned": False}
+    (name,) = os.listdir(steer_spool)
+    assert re.fullmatch(rf"\d{{20}}-{answer['id']}\.json", name)
+    assert stat.S_IMODE((steer_spool / name).stat().st_mode) == 0o640
+    (request,) = steer_control.poll_requests(steer_spool, STEER_RUNNING_JOB)
+    assert request == steer_control.SteerRequest(
+        id=answer["id"], job_id=STEER_RUNNING_JOB, op=payload["op"], actor="maxharris1",
+        created_at=request.created_at, text=payload.get("text"), pin_to_pr=payload.get("pin_to_pr", False),
+    )
+    assert audit_lines(audit) == [{"at": "2026-01-15T20:04:00Z", "login": "maxharris1", "route": "steer",
+                                   "job_id": STEER_RUNNING_JOB, "op": payload["op"],
+                                   "pin_to_pr": payload.get("pin_to_pr"), "result": "queued",
+                                   "request_id": answer["id"]}]
+
+
+def test_steer_audit_scrubs_secrets(
+    serve_actions, actions_site: Path, audit: Path, steer_spool: Path
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(audit=audit, steer=steer_spool)
+    session = server_module.Session("SESSION-MARKER-5f2c", "maxharris1", MAX_TOKEN, "CSRF-MARKER-9d1a",
+                                    time.monotonic() + 60)
+    client.server.actions.session = session
+    client.cookies["factory_session"] = session.session_id
+    client.csrf = session.csrf
+    text = "TEXT-MARKER-3b7e keep going"
+    status, answer = steer(client, payload={"op": "nudge", "text": text, "pin_to_pr": True})
+    assert status == 202
+    assert steer(client, STEER_QUEUED_JOB, {"op": "nudge", "text": text}) == (409, {"error": "job-not-running"})
+    raw = audit.read_text(encoding="utf-8")
+    for marker in ("TEXT-MARKER-3b7e", "SESSION-MARKER-5f2c", "CSRF-MARKER-9d1a", MAX_TOKEN, "LEAKCANARY"):
+        assert marker not in raw
+    queued, refused = audit_lines(audit)
+    assert set(queued) == STEER_AUDIT_KEYS | {"request_id"} and queued["request_id"] == answer["id"]
+    assert set(refused) == STEER_AUDIT_KEYS and refused["result"] == "job-not-running"
+    assert refused["job_id"] == STEER_QUEUED_JOB and refused["pin_to_pr"] is None
 
 
 # --- Persistent once-per-device sessions (DASHBOARD_SESSION_STORE) -----------

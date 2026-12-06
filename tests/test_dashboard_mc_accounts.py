@@ -2517,12 +2517,19 @@ DOUBLE_CLICK = (
     "      fire(node, 'click');\n"
     "      fire(node, 'click');\n"
 )
+TYPE_ACTION = (
+    "    } else if (kind === 'type') {\n"
+    "      const node = pick(arg.pick);\n"
+    "      if (!node) throw new Error('nothing to type into: ' + JSON.stringify(arg));\n"
+    "      node.value = arg.value;\n"
+    "      fire(node, 'input');\n"
+)
 
 
 def _drive_mix(tmp_path, snapshot, actions, *, replies=(QUEUED_REPLY,), session=SIGNED_IN):
     harness = live_editor._editor_harness(session, replies)
     return run_harness(
-        tmp_path, harness.replace(live_editor.ACT_KEY, DOUBLE_CLICK + live_editor.ACT_KEY),
+        tmp_path, harness.replace(live_editor.ACT_KEY, DOUBLE_CLICK + TYPE_ACTION + live_editor.ACT_KEY),
         render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], actions,
     )
 
@@ -4577,6 +4584,172 @@ def test_mix_actions_render_inside_detail_between_apply_and_report(tmp_path, bas
     out_html = next(step["grab"] for step in signed_out["steps"] if "grab" in step)
     assert "mc-a-rt-actions" not in out_html and "re-form" not in out_html
     assert out_html == _inner(accounts.main(snapshot), "routing")
+
+
+SLUG_ROW = {"cls": "mc-a-rt-slug"}
+SLUG_HARNESS = {"attr": {"aria-label": "Harness for the model slug"}}
+SLUG_INPUT = {"attr": {"data-field": "add-model"}}
+ADD_MODEL = {"attr": {"data-op": "add-model"}}
+SLUG_STATUS = {"within": SLUG_ROW, "cls": "re-out"}
+READ_SLUG = ["read", SLUG_STATUS]
+SLUG_REPLY = {"status": 202, "body": {"id": "slug-request"}}
+
+
+def _add_slug(harness, model):
+    return [live_editor._set(SLUG_HARNESS, value=harness),
+            ["type", {"pick": SLUG_INPUT, "value": model}], ["click", ADD_MODEL], SETTLE]
+
+
+def _slug_result(snapshot, **fields):
+    return live_editor._with_results(snapshot, live_editor._result_row(
+        "slug-request", **{"op": "add-model", "previous": "v7", "new": "v7", **fields}))
+
+
+def _harness_row(html, harness):
+    return next(row for row in _parse_routing_detail(html)["rows"] if row["harness"] == harness)
+
+
+@needs_node
+def test_add_model_posts_slug_shows_queued_then_applied_and_lists_it(tmp_path, base):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    listed = copy.deepcopy(snapshot)
+    listed["routing_editor"]["catalog"]["gemini"].append({"model": "gem-new", "efforts": EVERY_EFFORT})
+    applied = _slug_result(listed)
+    out = _drive_mix(tmp_path, snapshot, [
+        ["read", ADD_MODEL], ["click", MORE_CODEX], *_add_slug("gemini", "gem-new"), READ_SLUG,
+        ["read", live_editor.SAVE], ["read", live_editor.DISCARD], ["read", live_editor.RESET],
+        ["poll", applied], READ_SLUG, ["read", SLUG_INPUT], ["grab", "routing"],
+        _ordered_role("plan"), ["grab", "routing"],
+    ], replies=[SLUG_REPLY])
+    assert live_editor._posts(out) == [{
+        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
+        "body": {"target": "routing", "op": "add-model", "harness": "gemini", "model": "gem-new"},
+    }]
+    empty, queued, save, discard, reset, status, typed = live_editor._reads(out)
+    assert empty["disabled"]
+    assert queued["text"] == "queued (applies within ~2 min)"
+    assert not save["disabled"] and not discard["disabled"] and not reset["disabled"]
+    assert status["text"] == "applied: gem-new added for gemini"
+    assert typed["value"] == "gem-new"
+    for html in (step["grab"] for step in out["steps"] if "grab" in step):
+        row = _harness_row(html, "gemini")
+        assert "gem-new" in [o["value"] for o in row["model_select"]["options"]]
+        assert [o["value"] for o in row["effort_select"]["options"]] == EVERY_EFFORT
+
+
+@needs_node
+def test_add_model_failed_result_shows_reason(tmp_path, base):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    failed = _slug_result(snapshot, result="failed", new=None, error="routing-db")
+    out = _drive_mix(tmp_path, snapshot, [*_add_slug("claude", "cla-new"), ["poll", failed], READ_SLUG],
+                     replies=[SLUG_REPLY])
+    (status,) = live_editor._reads(out)
+    assert status["text"] == "failed: the routing database could not be updated"
+
+
+@needs_node
+def test_add_model_control_only_when_editable(tmp_path, base):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    missing = copy.deepcopy(snapshot)
+    missing["routing_editor"].update(state="missing", rows=[])
+    cases = [(snapshot, SIGNED_IN, True), (snapshot, {"signed_in": False}, False), (missing, SIGNED_IN, False)]
+    for index, (snap, session, shown) in enumerate(cases):
+        out = _drive_mix(tmp_path / str(index), snap, [["exists", SLUG_ROW], ["exists", ADD_MODEL]], session=session)
+        assert live_editor._exists(out) == [shown, shown]
+
+
+@needs_node
+def test_add_model_ignores_other_results(tmp_path, base):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    other_field = _slug_result(snapshot, op="save", new="v8")
+    pending = _slug_result(other_field, result="pending")
+    out = _drive_mix(tmp_path, snapshot, [
+        *_add_slug("gemini", "gem-new"), ["poll", other_field], READ_SLUG, ["poll", pending], READ_SLUG,
+    ], replies=[SLUG_REPLY])
+    assert [read["text"] for read in live_editor._reads(out)] == ["queued (applies within ~2 min)"] * 2
+
+
+@needs_node
+@pytest.mark.parametrize("path", ["http", "apply"])
+@pytest.mark.parametrize(("code", "sentence"), [
+    ("bad-model", "a model name is invalid"),
+    ("model-family-mismatch", "a model family cannot be resolved for its harness or conflicts with it"),
+])
+def test_add_model_reason_sentences(tmp_path, base, path, code, sentence):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    if path == "http":
+        actions, replies, prefix = [], [{"status": 400, "body": {"error": code}}], "error: "
+    else:
+        refused = _slug_result(snapshot, result="refused", new=None, error=code)
+        actions, replies, prefix = [["poll", refused]], [SLUG_REPLY], "refused: "
+    out = _drive_mix(tmp_path, snapshot, [*_add_slug("codex", "gpt bad"), *actions, READ_SLUG], replies=replies)
+    (status,) = live_editor._reads(out)
+    assert status["text"] == prefix + sentence
+    assert code not in status["text"]
+
+
+QA_STUB = Path(__file__).parent / "fixtures" / "routing_add_model" / "stub.js"
+LANE_POLL = ["poll", None]
+
+
+def _drive_qa_fixture(tmp_path, base, actions, *, stubbed=True):
+    snapshot = _ordered_catalog_snapshot(base)
+    assert snapshot["routing_editor"]["version"] is None
+    harness = live_editor._editor_harness(None, [])
+    stub = QA_STUB.read_text(encoding="utf-8")
+    assert harness.count("\neval(script);\n") == 1
+    if stubbed:
+        harness = harness.replace("\neval(script);\n", f"\neval({json.dumps(stub)});\neval(script);\n")
+    lane = [["poll", snapshot] if action == LANE_POLL else action for action in actions]
+    return run_harness(
+        tmp_path, harness.replace(live_editor.ACT_KEY, TYPE_ACTION + live_editor.ACT_KEY),
+        render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], lane,
+    )
+
+
+@needs_node
+def test_qa_fixture_shows_the_slug_row_only_with_its_session_stub(tmp_path, base):
+    shown = [
+        live_editor._exists(_drive_qa_fixture(tmp_path / str(stubbed), base, [["exists", SLUG_ROW]], stubbed=stubbed))
+        for stubbed in (True, False)
+    ]
+    assert shown == [[True], [False]]
+
+
+@needs_node
+def test_qa_fixture_queues_then_applies_a_slug_into_the_catalog(tmp_path, base):
+    out = _drive_qa_fixture(tmp_path, base, [
+        ["click", MORE_CODEX], *_add_slug("gemini", "qa-new-slug"), READ_SLUG,
+        ["read", live_editor.SAVE], ["read", live_editor.DISCARD], ["read", live_editor.RESET],
+        LANE_POLL, READ_SLUG, LANE_POLL, READ_SLUG, ["read", SLUG_INPUT], ["grab", "routing"],
+        _ordered_role("plan"), ["grab", "routing"],
+    ])
+    queued, save, discard, reset, still, applied, typed = live_editor._reads(out)
+    assert queued["text"] == still["text"] == "queued (applies within ~2 min)"
+    assert not save["disabled"] and not discard["disabled"] and not reset["disabled"]
+    assert applied["text"] == "applied: qa-new-slug added for gemini"
+    assert typed["value"] == "qa-new-slug"
+    for html in (step["grab"] for step in out["steps"] if "grab" in step):
+        row = _harness_row(html, "gemini")
+        assert "qa-new-slug" in [o["value"] for o in row["model_select"]["options"]]
+        assert [o["value"] for o in row["effort_select"]["options"]] == EVERY_EFFORT
+
+
+@needs_node
+@pytest.mark.parametrize(("slug", "code", "status"), [
+    ("qa-bad-model-http", "bad-model", "error: a model name is invalid"),
+    ("qa-mismatch-http", "model-family-mismatch",
+     "error: a model family cannot be resolved for its harness or conflicts with it"),
+    ("qa-bad-model-apply", "bad-model", "refused: a model name is invalid"),
+    ("qa-mismatch-apply", "model-family-mismatch",
+     "refused: a model family cannot be resolved for its harness or conflicts with it"),
+    ("qa-failed", "routing-db", "failed: the routing database could not be updated"),
+])
+def test_qa_fixture_slugs_reach_each_refusal(tmp_path, base, slug, code, status):
+    out = _drive_qa_fixture(tmp_path, base, [*_add_slug("codex", slug), LANE_POLL, LANE_POLL, READ_SLUG])
+    (read,) = live_editor._reads(out)
+    assert read["text"] == status
+    assert code not in read["text"]
 
 
 def _pack_snapshot(base: dict) -> dict:

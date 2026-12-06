@@ -1,0 +1,32 @@
+name: macos
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: [self-hosted, macOS, factory-mac]
+    timeout-minutes: 15
+    steps:
+      - name: Runner identity
+        run: echo "runner $RUNNER_NAME as $(id -un)"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+          activate-environment: true
+      - run: uv pip install -r requirements-dev.txt
+      - run: pytest tests/test_process_discovery.py tests/test_remote_tree.py tests/test_remote_start.py::test_a_lost_box_jobs_untagged_orphan_born_after_the_last_look_is_killed -p no:xdist -s -rs
+      - run: pytest tests/test_job_run.py -k macos -p no:xdist -s -rs -v
+      - run: pytest tests/test_qa_evidence_recycle.py -p no:xdist -rs
+      - run: pytest tests/test_procs.py -p no:xdist -rs
+      - run: pytest tests/test_device_memory.py tests/test_remote_start.py -m device_memory -p no:xdist -s -rs -v

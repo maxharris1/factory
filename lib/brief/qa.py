@@ -117,6 +117,7 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _undrivable(),
         _evidence(facts),
         _caches(),
+        _verdict_checkpoint(facts, kind),
         _result(facts, kind),
         _handover(facts),
         _never(facts),
@@ -164,7 +165,7 @@ def _check(facts: LaneFacts, runner: str) -> None:
 
 def _check_links(facts: LaneFacts) -> None:
     links = facts.links
-    for name, link in (("result", links.result), ("bundle", links.bundle)):
+    for name, link in (("result", links.result), ("bundle", links.bundle), ("verdict", links.verdict)):
         if not _URL.fullmatch(link.url):
             raise BriefError(f"the {name} upload needs an https:// link")
     if not all(_URL.fullmatch(link.url) for link in links.packs):
@@ -411,6 +412,24 @@ def _caches() -> str:
     )
 
 
+def _verdict_checkpoint(facts: LaneFacts, kind: _Kind) -> str:
+    folder = f"/tmp/swarm-{facts.pr}"
+    path = f"{folder}/verdict-{facts.lane}.json"
+    marker = json.dumps({"run_id": facts.run_id, "lane": facts.lane, "commit": _tested(facts, kind)})
+    commands = "\n".join((
+        f"mkdir -p {folder}",
+        f"printf '%s\\n' {shlex.quote(marker)} > {path}",
+        _post(facts.links.verdict, path),
+    ))
+    return (
+        "## Verdict checkpoint\n"
+        "As soon as all scenario verdicts are final, post this checkpoint before formatting the result, "
+        "hashing artifacts or packing the bundle. Keep it outside the worker folder. "
+        "If you stopped early with `BLOCKED`, skip this step and report as directed above.\n\n"
+        + fenced(commands)
+    )
+
+
 def _result(facts: LaneFacts, kind: _Kind) -> str:
     skeleton = {
         "run_id": facts.run_id,
@@ -477,8 +496,7 @@ def _handover(facts: LaneFacts) -> str:
         "goes through its own signed form. Run these commands in this order:\n\n"
         + fenced(commands)
         + "\n\nThe bundle holds every artifact under its scenario folder. Leave a file the lane did not "
-        "produce, such as one for a scenario that needs a human check, out of `artifacts`. "
-        "A lane with no uploaded result did not finish."
+        "produce, such as one for a scenario that needs a human check, out of `artifacts`."
     )
 
 

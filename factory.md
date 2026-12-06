@@ -69,5 +69,5 @@ hold:
 ## Context
 - PRs target `main`; titles follow `#<issue>: <type>(<scope>): <subject>`.
 - Run targeted tests for touched files with `env -u ORCH_DB`, plus `python scripts/check_invariants.py --check-prose`.
-- Never read credentials, runner tokens, or `FACTORY_WEBHOOK_*` values.
+- Never read credentials, runner tokens, or `FACTORY_WEBHOOK_*` values. Exception: an account's own process may use its own login to read its usage, and the token does not leave that process (Max, 2:23 PM ET Dec 5, 2026: "lets proceed wit hthe cursor usage read fix").
 - Run GitHub CLI as `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh`.

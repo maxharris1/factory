@@ -232,7 +232,7 @@ def _options(argv: list[str]) -> list[tuple[str, str | None]]:
             found.append((part, argv[index] if index < len(argv) else None))
             index += 1
         elif not part.startswith("--") and len(part) > 2 and part[:2] in _VALUE_OPTIONS:
-            found.append((part[:2], part[2:]))  # -sworkspace-write
+            found.append((part[:2], part[2:].removeprefix("=")))  # -sworkspace-write, -s=workspace-write
         else:
             found.append((part, None))
     return found

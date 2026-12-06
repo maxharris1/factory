@@ -237,18 +237,23 @@ def test_the_server_reaches_the_dispatcher_database_only_through_direct_mode() -
     tree = ast.parse(SERVER_PATH.read_text(encoding="utf-8"))
     owners = {id(node): owner.name for owner in ast.walk(tree) if isinstance(owner, ast.ClassDef)
               for node in ast.walk(owner)}
+    for guard in tree.body:
+        if isinstance(guard, ast.If) and isinstance(guard.test, ast.Name) and guard.test.id == "TYPE_CHECKING":
+            owners.update({id(node): "if TYPE_CHECKING" for node in guard.body})
     imports = [
-        (owners.get(id(node)), module)
+        (owners.get(id(node), "<module>"), module)
         for node in ast.walk(tree)
         if isinstance(node, (ast.Import, ast.ImportFrom))
         for module in ([alias.name for alias in node.names] if isinstance(node, ast.Import)
                        else [f"{node.module}.{alias.name}" for alias in node.names])
     ]
     assert not [module for _, module in imports if module.split(".")[0] == "sqlite3"]
-    assert [(owner, module) for owner, module in imports if module.split(".")[0] == "lib"] == [
+    assert sorted((owner, module) for owner, module in imports if module.split(".")[0] == "lib") == [
         ("DirectCheckout", "lib.health.checkout_sha"),
-        ("DirectSource", "lib.dashboard_direct"),
         ("DirectEvidence", "lib.qa_evidence"),
+        ("DirectSource", "lib.dashboard_direct"),
+        ("SteerSpool", "lib.steer_control"),
+        ("if TYPE_CHECKING", "lib.steer_control.SteerRequest"),
     ]
 
 

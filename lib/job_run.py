@@ -351,6 +351,7 @@ def run(
     started: Callable[[int], None] | None = None,
     open_gate: Callable[[int, Callable[[], None]], None] | None = None,
     output: Callable[[IO[bytes]], None] | None = None,
+    duplex: Callable[[IO[bytes], IO[bytes]], None] | None = None,
     execed: Callable[[], None] | None = None,
     budget: Budget | None = None,
     cpu_cap: int | None = None,
@@ -389,6 +390,11 @@ def run(
     the pipe closes. After the command exits run waits up to
     OUTPUT_GRACE_SECONDS for it, then returns either way.
 
+    `duplex` (#3284) takes the command's stdin and stdout: when given, both
+    are pipes and `duplex(stdin, stdout)` runs where `output` would, with the
+    same wait. It owns stdin, so closing it is how the command sees EOF.
+    Passing both `output` and `duplex` raises ValueError.
+
     `budget` (#199): a command still running when it runs out gets SIGTERM,
     then SIGKILL after budget.grace seconds; run returns once it is reaped,
     with budget.expired set and budget.signum the last signal sent.
@@ -396,6 +402,8 @@ def run(
     `cpu_cap` (#1221): a gated command is pinned to that many of the CPUs it
     may use before its gate opens, so every descendant inherits the pin.
     """
+    if output is not None and duplex is not None:
+        raise ValueError("run takes output or duplex, not both")
     beat()
     cancelled = threading.Event()
     heartbeat = Heartbeat(beat, interval, log, on_cancel=cancelled.set)
@@ -468,7 +476,8 @@ def run(
                 cwd=cwd,
                 env=tagged,
                 pass_fds=(read_end, report_write) if gated else (),
-                stdout=subprocess.PIPE if output is not None else None,
+                stdin=subprocess.PIPE if duplex is not None else None,
+                stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
         except OSError as exc:
             log(f"cannot start {argv[0]}: {_one_line(exc)}")
@@ -480,10 +489,15 @@ def run(
                 if child is None:
                     os.close(write_end)
                     os.close(report_read)
-        if output is not None and child.stdout is not None:
+        if duplex is not None:
+            reader = threading.Thread(
+                target=duplex, args=(child.stdin, child.stdout), name="orch-output", daemon=True
+            )
+        elif output is not None:
             reader = threading.Thread(
                 target=output, args=(child.stdout,), name="orch-output", daemon=True
             )
+        if reader is not None:
             reader.start()
 
         def tree_of(scope: str | None) -> Tree:
