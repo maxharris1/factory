@@ -607,3 +607,59 @@ def test_steer_run_settles_queued_requests_when_its_output_breaks(tmp_path: Path
     proc.wait(10)
     assert _ack(queued) is not None
     assert poll_requests(spool, JOB) == []
+
+
+SLOW_EXIT = """#!{python}
+import os, signal, sys, time
+
+def shut_down(*_):
+    time.sleep({delay})
+    sys.stdout.buffer.write((b"T" * 1023 + b"\\n") * 2048 + b"TAIL-END\\n")
+    sys.stdout.buffer.flush()
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, shut_down)
+sys.stdout.write('{{"type":"system","subtype":"init","session_id":"S-1"}}\\n')
+sys.stdout.flush()
+open({ready!r}, "w").close()
+while True:
+    time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize(("delay", "pause"), [(0.6, 0.005), (0.0, 0.02)], ids=["slow-shutdown", "slow-reader"])
+def test_steer_run_keeps_a_stopped_childs_shutdown_output_while_its_reader_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: float, pause: float
+) -> None:
+    ready = tmp_path / "ready"
+    script = tmp_path / "cursor-agent"
+    script.write_text(SLOW_EXIT.format(python=sys.executable, delay=delay, ready=str(ready)))
+    script.chmod(0o755)
+    spool = tmp_path / "spool"
+    monkeypatch.setattr(device_steer, "OUTPUT_GRACE_SECONDS", 0.3)
+    read_end, write_end = os.pipe()
+    received = bytearray()
+
+    def read() -> None:
+        while chunk := os.read(read_end, 65536):
+            received.extend(chunk)
+            time.sleep(pause)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    with open(write_end, "w") as stdout:
+        monkeypatch.setattr(sys, "stdout", stdout)
+        worker, result = _run_in_thread([str(spool), str(script), "-p", "hello"])
+        _wait(ready.exists, "the child's SIGTERM handler")
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        worker.join(20)
+        monkeypatch.undo()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, write_end)
+        os.close(devnull)
+    reader.join(10)
+    os.close(read_end)
+    assert result == [143]
+    assert _outcomes(spool, [stop]) == [("applied", "")]
+    assert bytes(received).count(b"T" * 1023 + b"\n") == 2048
+    assert b"TAIL-END\n" in received

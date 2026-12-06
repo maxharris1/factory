@@ -90,6 +90,7 @@ class _Output:
         self._chunks: deque[tuple[bytes, bool]] = deque()
         self._backlog = 0
         self._open = False
+        self._wrote_at = time.monotonic()
         self.error: OSError | None = None
         self.lost = False
         threading.Thread(target=self._write_all, daemon=True).start()
@@ -112,9 +113,14 @@ class _Output:
             copier.abandoned = abandon
             self._ready.notify_all()
 
-    def flush(self, timeout: float | None) -> None:
+    def flush(self, idle: float | None) -> None:
+        started = time.monotonic()
         with self._ready:
-            self._ready.wait_for(lambda: self._backlog == 0, timeout)
+            while self._backlog:
+                left = None if idle is None else max(started, self._wrote_at) + idle - time.monotonic()
+                if left is not None and left <= 0:
+                    return
+                self._ready.wait(left)
 
     def _push(self, data: bytes, from_child: bool) -> None:
         if self.error is not None:
@@ -133,6 +139,7 @@ class _Output:
                 view = memoryview(data)
                 while view:
                     view = view[os.write(self._fd, view) :]
+                    self._wrote_at = time.monotonic()
             except OSError as error:
                 with self._ready:
                     self.error = error
@@ -237,16 +244,15 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
     )
     stdin = None
     status = 0
-    stopped_at: float | None = None
+    stopped = False
     copy_error: Exception | None = None
     launch: tuple[str, ...] | Literal["paused", "end", "cancel"] = tuple(argv)
     while True:
         while launch == "paused":
             time.sleep(POLL_SECONDS)
             launch = loop.idle()
-        if launch == "cancel" or (launch == "end" and stopped_at is not None):
-            stopped_at = stopped_at or time.monotonic()
-            out.flush(max(0.0, stopped_at + OUTPUT_GRACE_SECONDS - time.monotonic()))
+        if launch == "cancel" or (launch == "end" and stopped):
+            out.flush(OUTPUT_GRACE_SECONDS)
             return STOPPED_EXIT
         if launch == "end":
             out.flush(None)
@@ -266,8 +272,7 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
         copier = _Copier(child.stdout, out, session, harness)
         copier.start()
         verdict = _supervise(child, copier, out, loop)
-        if verdict == "cancel":
-            stopped_at = time.monotonic()
+        stopped = stopped or verdict == "cancel"
         out.release(copier)
         _end_group(child)
         copier.join(OUTPUT_GRACE_SECONDS)
