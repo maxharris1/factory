@@ -713,17 +713,20 @@ def test_verify_factory_inbox_repos_journey_presses_unblocks_others_alone_and_wi
     assert at == sorted(at)
 
 
-def _drawer_lane(tmp_path: Path, monkeypatch):
-    lane = _lane()
-    db = _seed_scratch_lane(tmp_path)
-    run = db.parent
-    jobs = lane.seed_drawer_jobs(SQLiteJobQueue(db, clock=time.time), run, time.time())
-    spec = importlib.util.spec_from_file_location("drawer_lane_http", ROOT / "deploy" / "factory-dashboard-http.py")
-    http = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(http)
-    monkeypatch.setattr(http, "REPLAY_POLL_SECONDS", 0.05)
-    monkeypatch.setenv("QA_LANE_DIR", str(tmp_path))
-    return lane, jobs, lane.auth_server(http, run, 0)
+def _boot_default_lane(tmp_path: Path) -> tuple[subprocess.Popen, list[str]]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("QA_LANE_")}
+    env.update(QA_LANE_DIR=str(tmp_path), QA_LANE_PORT="0")
+    lane = subprocess.Popen(
+        [sys.executable, "deploy/qa-dashboard-lane.py"], cwd=ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    lines: list[str] = []
+    for line in lane.stdout:
+        lines.append(line.rstrip("\n"))
+        if line.startswith("ready: "):
+            return lane, lines
+    lane.wait(timeout=5)
+    raise AssertionError(f"lane exited {lane.returncode} before ready: {lines}")
 
 
 class _Browser:
@@ -742,6 +745,14 @@ class _Browser:
             name, _, rest = value.partition("=")
             self.cookies[name] = rest.split(";", 1)[0]
         return connection, response
+
+    def status(self, path: str) -> int:
+        connection, response = self.request("GET", path)
+        try:
+            response.read()
+            return response.status
+        finally:
+            connection.close()
 
     def json(self, method: str, path: str, body: bytes | None = None) -> tuple[int, dict]:
         connection, response = self.request(method, path, body)
@@ -767,50 +778,82 @@ def _sse_block(response) -> dict[str, str]:
     return dict(line.split(": ", 1) for line in lines) if lines else _sse_block(response)
 
 
-def test_session_drawer_lane_gates_signs_in_streams_and_ends_its_fixture_jobs(tmp_path: Path, monkeypatch) -> None:
-    import threading
-
-    lane, jobs, server = _drawer_lane(tmp_path, monkeypatch)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_origin(tmp_path: Path) -> None:
+    lane, lines = _boot_default_lane(tmp_path)
     try:
-        browser = _Browser(server.server_address[1])
+        port = int(urlsplit(lines[-1].removeprefix("ready: ")).port)
+        assert f"session drawer: http://127.0.0.1:{port}/session-drawer/" in lines
+        jobs = dict(re.findall(r"(live|missing|none): (\S+)", next(line for line in lines if line.startswith("live: "))))
+        assert set(jobs) == {"live", "missing", "none"}
+
+        default = _Browser(port)
+        assert default.status("/api/session") == 404
+        assert default.status("/inbox-order/inbox.html") == 200
+        default_running = len(default.json("GET", "/status.json")[1]["running"])
+
+        browser = _Browser(port)
+        connection, response = browser.request("GET", "/session-drawer/")
+        page = response.read().decode()
+        connection.close()
+        assert response.status == 200
+        assert all(job in page for job in jobs.values())
+        assert 'action="/session-drawer/emit"' in page and 'action="/session-drawer/end"' in page
         assert browser.json("GET", "/api/session")[1]["signed_in"] is False
         assert browser.json("GET", f"/api/jobs/{jobs['live']}/stream")[0] == 401
         status, snapshot = browser.json("GET", "/status.json")
         streams = {"".join(row["job_parts"]): (row.get("telemetry") or {}).get("has_stream")
                    for row in snapshot["running"]}
         assert {name: streams[job] for name, job in jobs.items()} == {"live": True, "missing": True, "none": False}
+        assert len(default.json("GET", "/status.json")[1]["running"]) == default_running
+        assert default.status("/api/session") == 404
 
         assert browser.sign_in() == "signed-in"
-        assert browser.json("GET", "/api/session")[1]["login"] == lane.AUTH_LOGIN
         assert browser.json("GET", f"/api/jobs/{jobs['missing']}/stream")[0] == 404
         assert browser.json("GET", f"/api/jobs/{jobs['none']}/stream")[0] == 404
         connection, response = browser.request("GET", f"/api/jobs/{jobs['live']}/stream")
         try:
             assert response.status == 200
             assert [int(_sse_block(response)["id"]) for _ in range(3)] == [1, 2, 3]
-            assert lane.main(["stream", "emit"]) == 0
+            assert "emitted seq 4" in _submit(browser, "/session-drawer/emit")
             assert json.loads(_sse_block(response)["data"])["seq"] == 4
-            assert lane.main(["stream", "end"]) == 0
+            assert "ended" in _submit(browser, "/session-drawer/end")
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
             connection.close()
+
+        connection, response = browser.request("GET", "/session-drawer/leave")
+        connection.close()
+        assert response.status == 303
+        assert browser.status("/api/session") == 404
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+        lane.terminate()
+        lane.wait(timeout=10)
 
 
-def test_session_drawer_journey_drives_every_drawer_state_on_the_auth_lane() -> None:
+def _submit(browser: _Browser, action: str) -> str:
+    connection, response = browser.request("POST", action, b"")
+    try:
+        assert response.status == 200
+        return response.read().decode()
+    finally:
+        connection.close()
+
+
+def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only() -> None:
+    config, _findings = load_factory_md(ROOT / "factory.md")
+    assert config is not None and config.qa is not None
     lane = _lane()
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
+    for env in re.findall(r"\b(QA_LANE_[A-Z_]+)=", doc):
+        assert env in config.qa.lane.boot, env
+    for forbidden in ("python3 deploy/qa-dashboard-lane.py", "dispatchEvent", "QA_LANE_AUTH"):
+        assert forbidden not in doc, forbidden
     for token in (
-        "QA_LANE_AUTH=1", "Sign in with GitHub", lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`",
-        "stream emit", "emitted seq 4", "stream end", "`ended`", "No live transcript recorded for this run",
-        "window.__sources", "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "dispatchEvent",
-        "GET /api/jobs/<missing>/stream -> 404", "live: <job> missing: <job> none: <job>",
+        lane.DRAWER_PREFIX, "Emit frame", "End stream", "emitted seq 4", "`ended`", "Sign in with GitHub",
+        lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
+        "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
+        "live: <job> missing: <job> none: <job>",
     ):
         assert token in drive, token
     assert lane.DRAWER_JOBS == ("live", "missing", "none")
