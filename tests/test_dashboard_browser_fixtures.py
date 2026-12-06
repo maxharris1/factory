@@ -22,7 +22,7 @@ class Served(Exception):
         self.handler = handler
 
 
-def _capture(_address, handler):
+def _capture(_self, _address, handler) -> None:
     raise Served(handler)
 
 
@@ -40,7 +40,7 @@ def _status(handler, path: str) -> int:
 
 
 def _served_by(start) -> dict[str, int]:
-    with patch("http.server.ThreadingHTTPServer", _capture), pytest.raises(Served) as served:
+    with patch.object(http.server.ThreadingHTTPServer, "__init__", _capture), pytest.raises(Served) as served:
         start()
     handler = served.value.handler
     root = Path(handler.keywords["directory"])
