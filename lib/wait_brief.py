@@ -1,4 +1,4 @@
-"""The brief a model writes for each wait on Max, and the gate it must pass (#3429, #3508).
+"""The brief a model writes for each wait on Max, and the gate it must pass (#3429, #3508, #3509).
 
 `enabled` checks whether wait-brief generation is configured with a non-blank
 API key. `BriefInput` and `TriggerComment` model the frozen, serializable inputs
@@ -22,6 +22,11 @@ that recommends an action or nothing has no default. Anything else is
 `Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
 not the model, so it raises.
 
+`generate` POSTs those messages to an OpenAI-compatible `chat/completions`
+endpoint, with `timeout_seconds` as the whole request's deadline, and runs the
+reply through `parse_brief`. Every failure is a `Failed(reason)` whose reason
+is a fixed token or an exception class name, never the endpoint or the key.
+
 The `wait_briefs` table in orch.db stores one brief per (repo, ticket_id,
 wait_key) with its `Status`. `read_ready_briefs` only SELECTs: it matches
 ready rows on the raw wait_key, re-runs `parse_brief` on each stored brief,
@@ -37,10 +42,11 @@ import math
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast, get_args
+from urllib.error import URLError
 
 from lib.max_actions import ACTIONS, WHYS, ActionName, Why
 
@@ -83,7 +89,10 @@ INPUT_MAX_CRITERIA = 12
 INPUT_CRITERION_CAP = 400
 INPUT_AUTHOR_CAP = 80
 INPUT_COMMENT_CAP = 6000
+MAX_COMPLETION_TOKENS = 1200
 CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
+FAILURE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+POLL_SOURCE_FAILURE = re.compile(r"Linear request failed: ([A-Za-z][A-Za-z0-9_]{0,63})")
 T = TypeVar("T", bound=str)
 
 FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
@@ -110,6 +119,19 @@ CONTEXT_VALUE = Limit(200, required=False)
 @dataclass(frozen=True)
 class Rejected:
     reason: RejectReason
+
+
+@dataclass(frozen=True)
+class Failed:
+    reason: str
+
+
+class ResponseLike(Protocol):
+    status: int
+    body: str
+
+
+Transport = Callable[[str, Mapping[str, str], bytes, float], ResponseLike]
 
 
 @dataclass(frozen=True)
@@ -146,6 +168,9 @@ class Brief:
                 "action_context": dict(self.action_context),
             }
         )
+
+
+GenerateResult = Brief | Rejected | Failed
 
 
 def _mapping(raw: object, allowed: set[str], label: str) -> Mapping[str, object]:
@@ -466,6 +491,69 @@ def _bool(value: object) -> bool:
     if not isinstance(value, bool):
         raise _Reject("wrong-type")
     return value
+
+
+def generate(
+    config: WaitBriefConfig | None,
+    environ: Mapping[str, str],
+    input: BriefInput,
+    packet: Mapping[str, object],
+    transport: Transport | None = None,
+) -> GenerateResult:
+    if config is None or not enabled(config, environ):
+        return Failed("disabled")
+    raw_key = environ[config.api_key_env]
+    if any(ch in raw_key for ch in "\r\n\x00"):
+        return Failed("bad-api-key")
+    messages = build_messages(input, packet)
+    body = json.dumps(
+        {"model": config.model, "temperature": 0, "max_tokens": MAX_COMPLETION_TOKENS, "messages": list(messages)}
+    ).encode("utf-8")
+    headers = {"Authorization": f"Bearer {raw_key.strip()}", "Content-Type": "application/json"}
+    send = transport or _default_transport()
+    try:
+        response = send(config.endpoint, headers, body, float(config.timeout_seconds))
+    except Exception as exc:
+        return Failed(_failure_reason(exc))
+    status = response.status
+    if type(status) is not int:
+        return Failed("bad-response")
+    if status != 200:
+        return Failed(f"http-{status}")
+    content = _content(response.body)
+    if content is None:
+        return Failed("bad-response")
+    return parse_brief(content, cast(Why, packet["why"]))
+
+
+def _default_transport() -> Transport:
+    from lib.poll_source import post_json
+
+    return post_json
+
+
+def _failure_reason(exc: Exception) -> str:
+    if isinstance(exc, TimeoutError) or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)):
+        return "timeout"
+    name = type(exc).__name__
+    if name == "PollSourceError":
+        match = POLL_SOURCE_FAILURE.fullmatch(str(exc))
+        return match.group(1) if match else "transport"
+    return name if FAILURE_NAME.fullmatch(name) else "transport"
+
+
+def _content(body: object) -> str | None:
+    if not isinstance(body, str):
+        return None
+    try:
+        envelope = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    choices = envelope.get("choices") if isinstance(envelope, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else None
 
 
 def ensure_table(connection: sqlite3.Connection) -> None:
