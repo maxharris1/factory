@@ -722,9 +722,10 @@ usage migrate [--db PATH]
 usage record --account ID --window five_hour|seven_day|weekly --used FRACTION
              --resets-at EPOCH [--observed-at EPOCH] [--db PATH] [--machines PATH]
   Store one usage reading for an account machines.yml declares with
-  harness: external (Grok) or harness: cursor, whose usage no factory
-  process can read. Claude, Codex and Gemini accounts are read at each
-  job's start and are refused. --used is the used fraction, 0 to 1;
+  harness: external (Grok), whose usage no factory process can read, or
+  harness: cursor, as the fallback when orch usage refresh reads no live
+  number. Claude, Codex and Gemini accounts are read at each job's start
+  and are refused. --used is the used fraction, 0 to 1;
   weekly is stored as seven_day. --resets-at is whole epoch seconds
   within 30 days of now.
   --observed-at defaults to now and may be at most 300 seconds ahead.
@@ -743,8 +744,9 @@ usage refresh [--db PATH] [--machines PATH] [--json]
   pair, <account>@<device> <status> 5h <percent or -> 7d <percent or ->,
   then "read now", the reading's age and source, or why it was not read,
   and a count line per outcome; --json prints the pairs as a JSON list.
-  Cursor is not read: its usage stays on orch usage record. It reads no
-  credential file and signs nothing in. Run orch usage migrate first.
+  Cursor is read live on its device; when that read gives no number the
+  account keeps its orch usage record readings. It reads no credential
+  file and signs nothing in. Run orch usage migrate first.
   --db defaults to $ORCH_DB, --machines to the checkout's machines.yml.
   Exits 0 after a pass whatever the statuses, 2 on a refused argument or
   a missing machines file, 1 when the database cannot be written.
