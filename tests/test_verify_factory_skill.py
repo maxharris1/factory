@@ -596,7 +596,7 @@ def test_verify_factory_inbox_order_journey_shows_the_rank_on_load_and_after_a_p
 
 
 @needs_node
-def test_verify_factory_inbox_order_pack_keeps_passed_and_bulk_lists_longest_first(tmp_path: Path) -> None:
+def test_verify_factory_inbox_order_pack_keeps_passed_longest_first_and_bulk_in_shown_order(tmp_path: Path) -> None:
     snapshot = _inbox_pack(tmp_path / "seed")
     panel = _drawn(tmp_path / "passed", snapshot)["html"]["in-driver"]
     body = panel.split('<h2 class="in-pass">Passed to the driver by you</h2>', 1)[1]
@@ -604,11 +604,11 @@ def test_verify_factory_inbox_order_pack_keeps_passed_and_bulk_lists_longest_fir
 
     out = _bulk(tmp_path / "bulk", snapshot, SESSION, [OPEN_BULK, ["settle", None], ["snap", ["in-list", "in-card"]]])
     (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
-    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-2", "app#R-3"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-3", "app#R-1", "app#R-2"]
 
     doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
     assert "`acme/app#21`, `acme/app#20`" in doc
-    assert "`app#R-1`, `app#R-2`, `app#R-3`" in doc
+    assert "`app#R-3`, `app#R-1`, `app#R-2`" in doc
 
 
 INBOX_REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos"

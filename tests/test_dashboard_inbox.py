@@ -107,6 +107,10 @@ def _list(html: str) -> str:
     return section[section.index(">") + 1:-len("</section>")]
 
 
+def _unacted(list_html: str) -> str:
+    return re.sub(r'<div class="in-head-acts">.*?</div>', "", list_html)
+
+
 def _groups(html: str) -> list[tuple[str, str, list[str]]]:
     found = re.findall(r'<section class="in-group" aria-label="([^"]*)">.*?<span class="in-n">([^<]*)</span>'
                        r"(.*?)</section>", _list(html), flags=re.S)
@@ -257,7 +261,7 @@ def test_the_script_list_matches_that_order(tmp_path: Path, seeded: dict) -> Non
     out = _bulk(tmp_path, bulk, SESSION, [OPEN_BULK, ["settle", None], ["snap", ["in-list", "in-card"]]])
     (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
     assert re.findall(r'data-key="([^"]*)"', opened["in-list"]) == ["acme/app#R-3", "acme/app#R-1", "acme/app#R-2"]
-    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-2", "app#R-3"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-3", "app#R-1", "app#R-2"]
 
 
 @needs_node
@@ -326,7 +330,7 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "    let answer = (evalsAnswer || {})[url];\n"
     "    if (Array.isArray(answer)) answer = answer.shift();\n"
     "    if (!answer) return Promise.reject(new Error('offline'));\n"
-    "    const act = url === '/api/act';\n"
+    "    const act = url === '/api/act' || url === '/api/settings';\n"
     "    if (act) { actInflight += 1; maxInflight = Math.max(maxInflight, actInflight); }\n"
     "    const response = {ok: answer.status >= 200 && answer.status < 300, status: answer.status,\n"
     "      json: () => { if (act) actInflight -= 1; return Promise.resolve(answer.body); }};\n"
@@ -343,6 +347,12 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'release') {\n"
     "      held.shift()();\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'run') {\n"
+    "      const group = find(body, n => n.className === 'in-group' && n.attrs['aria-label'] === arg[0]);\n"
+    "      const node = group && find(group, n => n.attrs['data-run'] === arg[1]);\n"
+    "      if (!node) throw new Error('no run button: ' + arg);\n"
+    "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'answer') {\n"
     "      Object.assign(evalsAnswer, arg);\n"
@@ -457,7 +467,7 @@ def test_nothing_picked_draws_the_server_card(tmp_path: Path, every_why: dict) -
     out = run_harness(tmp_path, INBOX_HARNESS, render_static_assets(every_why)["app.js"], every_why, "inbox",
                       ["in-list", "in-card"], [["settle", None]], evals=SESSION)
     assert out["html"]["in-card"] == EMPTY_CARD
-    assert out["html"]["in-list"] == _list(render_pages(every_why)["inbox.html"])
+    assert _unacted(out["html"]["in-list"]) == _list(render_pages(every_why)["inbox.html"])
     assert out["api"] == ["/api/session"]
 
 
@@ -736,7 +746,7 @@ def test_a_poll_that_answers_the_picked_row_empties_the_card(tmp_path: Path, see
     answered["generated_at_epoch"] += 2
     out = _card(tmp_path, snapshot, SESSION, [["poll", answered]])
     assert out["html"]["in-card"] == EMPTY_CARD
-    assert out["html"]["in-list"] == _list(render_pages(answered)["inbox.html"])
+    assert _unacted(out["html"]["in-list"]) == _list(render_pages(answered)["inbox.html"])
 
 
 @needs_node
@@ -1160,7 +1170,7 @@ def test_changed_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     card = out["text"]["in-card"]
     assert "This ticket moved since you opened it. The row is reloaded; read it again before you act." in card
     assert _acts(out["html"]["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
-    assert out["html"]["in-list"] == _list(render_pages(moved)["inbox.html"]).replace(
+    assert _unacted(out["html"]["in-list"]) == _list(render_pages(moved)["inbox.html"]).replace(
         'tabindex="0">', 'tabindex="0" aria-current="true">', 1)
     assert out["api"].count(ASK_URL) == 2
     assert out["fetches"] == 2
@@ -1409,7 +1419,10 @@ def test_inbox_css_takes_the_artboards_values() -> None:
 
 
 BULK_NOTE = "Another round from Mission Control."
-OPEN_BULK = ["click", {"cls": "in-bulk-btn"}]
+REPEAT_HEAD = "Review stopped on a repeat"
+OPEN_BULK = ["run", [REPEAT_HEAD, "round"]]
+PASS_GROUP = "Pass group to driver"
+ROUND = "Another round for repeats"
 
 
 def _repeats(template: dict, n: int, actions: tuple[str, ...] = ("another-round", "close", "hand-off")) -> list[dict]:
@@ -1427,8 +1440,14 @@ def _bulk(tmp_path: Path, snapshot: dict, api: dict, actions: list) -> dict:
                        ["in-list", "in-card"], [["settle", None], *actions], evals=api)
 
 
-def _triggers(html: str) -> list[str]:
-    return re.findall(r'<div class="in-bulk"><button class="in-bulk-btn" type="button">([^<]*)</button></div>', html)
+def _head_acts(html: str) -> dict[str, list[str]]:
+    acts = {}
+    for section in html.split('<section class="in-group" ')[1:]:
+        label = htmllib.unescape(re.match(r'aria-label="([^"]*)"', section).group(1))
+        head = section[:section.index("<ul")]
+        acts[label] = [htmllib.unescape(text) for text in re.findall(
+            r'<button class="in-bulk-btn" type="button" data-run="[a-z]+">([^<]*)</button>', head)]
+    return acts
 
 
 def _ids(html: str) -> list[str]:
@@ -1441,21 +1460,19 @@ def _results(html: str) -> list[str]:
 
 
 @needs_node
-@pytest.mark.parametrize(("offers", "button"), [
-    ((), None),
-    ((True,), None),
-    ((True, True), "Another round for all 2 repeats"),
-    ((True, True, True), "Another round for all 3 repeats"),
-    ((True, False, False), None),
+@pytest.mark.parametrize(("offers", "round_shown"), [
+    ((True,), False),
+    ((True, True), True),
+    ((True, True, True), True),
+    ((True, False, False), False),
 ])
-def test_the_bulk_button_needs_two_actionable_repeat_stops(tmp_path: Path, seeded: dict, offers: tuple[bool, ...],
-                                                           button: str | None) -> None:
+def test_another_round_for_repeats_needs_two_actionable_repeat_stops(tmp_path: Path, seeded: dict,
+                                                                     offers: tuple[bool, ...], round_shown: bool) -> None:
     rows = _repeats(seeded["tickets"][0], len(offers))
     for row, offered in zip(rows, offers):
         row["actions"] = ["another-round", "close"] if offered else ["close"]
     list_html = _bulk(tmp_path, _with_rows(seeded, rows), SESSION, [])["html"]["in-list"]
-    assert _triggers(list_html) == ([button] if button else [])
-    assert ("in-bulk" in list_html) == bool(button)
+    assert _head_acts(list_html) == {REPEAT_HEAD: [PASS_GROUP] + ([ROUND] if round_shown else [])}
 
 
 @needs_node
@@ -1480,7 +1497,8 @@ def test_the_bulk_card_lists_the_tickets_and_sends_nothing_until_accepted(tmp_pa
     assert "Another round for 3 tickets" in opened["in-card"]
     assert {"value": BULK_NOTE} in out["steps"]
     assert _ids(polled["in-card"]) == listed
-    assert _triggers(polled["in-list"]) == ["Another round for all 4 repeats"]
+    assert len(_ids(polled["in-list"])) == 4
+    assert _head_acts(polled["in-list"]) == {REPEAT_HEAD: [PASS_GROUP, ROUND]}
     assert out["html"]["in-card"] == EMPTY_CARD
     assert out["posts"] == []
 
@@ -1495,10 +1513,10 @@ def test_a_repeat_passed_to_the_driver_is_not_sent_from_the_bulk_card(tmp_path: 
                  ["button", "Send to all 1"], ["settle", None]])
     (shot,) = [step["snap"] for step in out["steps"] if "snap" in step]
     listed = _list(render_pages(moved)["inbox.html"])
-    assert shot["in-list"] == listed
+    assert _unacted(shot["in-list"]) == listed
     assert _ids(shot["in-list"]) == _ids(shot["in-card"])
     assert "R-1" in shot["in-list"] and "R-2" not in shot["in-list"] and "R-2" not in shot["in-card"]
-    assert "Another round for 1 tickets" in shot["in-card"]
+    assert "Another round for 1 ticket" in shot["in-card"]
     assert "Send to all 1" in shot["in-card"] and "Send to all 2" not in shot["in-card"]
     assert shot["in-card"] != EMPTY_CARD
     assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1"]
@@ -1700,6 +1718,132 @@ def test_bulk_double_click_sends_once(tmp_path: Path, repeats: dict) -> None:
     api = SESSION | {ACT_URL: [{"status": 201, "body": {"url": COMMENT_URL}}] * 6}
     out = _bulk(tmp_path, repeats, api, [OPEN_BULK, ["settle", None], ["double", "Send to all 3"], ["settle", None]])
     assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-2", "R-3"]
+
+
+QUESTION_HEAD = "A question for you"
+OPEN_PASS = ["run", [QUESTION_HEAD, "pass"]]
+BUSY = "The factory is busy; the rest send after the next poll."
+
+
+def _questions(template: dict, ages: tuple[int, ...], repos: tuple[str, ...] | None = None) -> list[dict]:
+    rows = []
+    for k, age in enumerate(ages, start=1):
+        row = _waiting(template, "question", comment_id=f"C{k}", ticket_id=f"Q-{k}", actions=("answer", "close"))
+        row.update(state_age_seconds=age, repo=(repos or ("acme/app",) * len(ages))[k - 1])
+        rows.append(row)
+    return rows
+
+
+def _group_pass_body(row: dict, note: str) -> dict:
+    return {"target": "owner", "op": "pass", "repo": row["repo"], "ticket_id": row["ticket_id"], "subject": "wait",
+            "expect": {"state": "waiting-max", "why": row["wait"]["why"], "comment_id": row["wait"]["comment_id"]},
+            "note": note}
+
+
+@needs_node
+@pytest.mark.parametrize("note", ["", "hold these for the driver"])
+def test_pass_group_posts_one_pass_per_visible_row(tmp_path: Path, seeded: dict, note: str) -> None:
+    template = seeded["tickets"][0]
+    first, second, third = _questions(template, (100, 3000, 2000))
+    stuck = _waiting(template, "stuck", comment_id=None, ticket_id="S-1", actions=("retry", "close"))
+    snapshot = _with_flags(_with_rows(seeded, [first, second, third, stuck]), [])
+    typed = [["type", note]] if note else []
+    out = _bulk(tmp_path, snapshot, SESSION | {PASS_URL: _queued("p1", "p2", "p3")},
+                [OPEN_PASS, ["settle", None], ["snap", ["in-card"]], *typed, ["button", "Send to all 3"],
+                 ["settle", None]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert "Pass 3 tickets to the driver" in opened["in-card"]
+    assert f'maxlength="{NOTE_LIMIT}"' in opened["in-card"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#Q-2", "app#Q-3", "app#Q-1"]
+    assert out["posts"] == [{"url": PASS_URL, "body": _group_pass_body(row, note)}
+                            for row in (second, third, first)]
+    assert out["maxInflight"] == 1
+    assert _results(out["html"]["in-card"]) == [QUEUED] * 3
+
+
+@needs_node
+@pytest.mark.parametrize(("chip", "shown"), [
+    (["click", {"attr": {"data-repo": "acme/app"}}], ["Q-1", "Q-3"]),
+    (["click", {"attr": {"data-filter": "unblocks"}}], ["Q-2"]),
+], ids=["repo", "unblocks"])
+def test_pass_group_sends_only_the_filtered_rows(tmp_path: Path, seeded: dict, chip: list, shown: list[str]) -> None:
+    rows = _questions(seeded["tickets"][0], (3000, 2000, 1000), ("acme/app", "other/lib", "acme/app"))
+    snapshot = _with_flags(_with_rows(seeded, rows), [])
+    snapshot["feeder"] = _feeder([_hold("50", "other/lib#Q-2")])
+    out = _bulk(tmp_path, snapshot, SESSION | {PASS_URL: _queued("p1", "p2", "p3")},
+                [chip, ["settle", None], OPEN_PASS, ["settle", None], ["snap", ["in-card"]],
+                 ["button", f"Send to all {len(shown)}"], ["settle", None]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert [shown_id.split("#")[1].split(" ")[0] for shown_id in _ids(opened["in-card"])] == shown
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == shown
+
+
+@needs_node
+def test_pass_group_shows_each_rows_result_and_a_refused_pass_in_words(tmp_path: Path, seeded: dict) -> None:
+    rows = _questions(seeded["tickets"][0], (4000, 3000, 2000, 1000))
+    snapshot = _with_flags(_with_rows(seeded, rows), [])
+    answers = [*_queued("p1"), {"status": 409, "body": {"error": "changed"}},
+               {"status": 404, "body": {"error": "not-in-snapshot"}}, *_queued("p4")]
+    landed = _with_settings(_with_settings(snapshot, _owner_pass("p1", "applied", None)),
+                            _owner_pass("p4", "refused", "not-waiting"))
+    out = _bulk(tmp_path, snapshot, SESSION | {PASS_URL: answers},
+                [OPEN_PASS, ["settle", None], ["button", "Send to all 4"], ["settle", None], ["snap", ["in-card"]],
+                 ["poll", landed], ["settle", None]])
+    (queued,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    gone = "refused: The snapshot no longer lists this ticket; the next poll will catch up."
+    assert _results(queued["in-card"]) == [QUEUED, "changed", gone, QUEUED]
+    assert _results(out["html"]["in-card"]) == ["applied", "changed", gone,
+                                                "refused: The ticket no longer waits on you."]
+    for code in ("not-waiting", "not-in-snapshot", "error"):
+        assert code not in out["text"]["in-card"], code
+
+
+@needs_node
+def test_pass_group_waits_when_busy_and_sends_after_the_next_poll(tmp_path: Path, seeded: dict) -> None:
+    rows = _questions(seeded["tickets"][0], (3000, 2000, 1000))
+    snapshot = _with_flags(_with_rows(seeded, rows), [])
+    answers = [*_queued("p1"), {"status": 429, "body": {"error": "busy"}}, *_queued("p2", "p3")]
+    out = _bulk(tmp_path, snapshot, SESSION | {PASS_URL: answers},
+                [OPEN_PASS, ["settle", None], ["button", "Send to all 3"], ["settle", None], ["posted", None],
+                 ["snap", ["in-card"]], ["poll", _bumped(snapshot)], ["settle", None]])
+    (waiting,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert {"posted": 2} in out["steps"]
+    assert BUSY in htmllib.unescape(waiting["in-card"])
+    assert _results(waiting["in-card"]) == [QUEUED, "", ""]
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["Q-1", "Q-2", "Q-2", "Q-3"]
+    assert _results(out["html"]["in-card"]) == [QUEUED] * 3
+    assert BUSY not in out["text"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize("session", [SESSION, SIGNED_OUT])
+def test_another_round_sits_beside_pass_group(tmp_path: Path, seeded: dict, session: dict) -> None:
+    template = seeded["tickets"][0]
+    rows = _repeats(template, 2) + _questions(template, (500,)) + [
+        _waiting(template, "stuck", comment_id=None, ticket_id="S-1", actions=("retry", "close"))]
+    snapshot = _with_rows(seeded, rows)
+    list_html = _bulk(tmp_path, snapshot, session, [])["html"]["in-list"]
+    if session is SIGNED_OUT:
+        assert "data-run" not in list_html
+        assert list_html == _list(render_pages(snapshot)["inbox.html"])
+        return
+    assert _head_acts(list_html) == {REPEAT_HEAD: [PASS_GROUP, ROUND], QUESTION_HEAD: [PASS_GROUP],
+                                     "Stopped, needs a call": [PASS_GROUP]}
+    assert ('<div class="in-head-acts"><button class="in-bulk-btn" type="button" data-run="pass">'
+            f'{PASS_GROUP}</button><button class="in-bulk-btn" type="button" data-run="round">{ROUND}</button></div>'
+            ) in list_html
+
+
+@needs_node
+def test_another_round_for_repeats_sends_only_the_visible_repeats(tmp_path: Path, seeded: dict) -> None:
+    rows = _repeats(seeded["tickets"][0], 3)
+    rows[1]["repo"] = "other/lib"
+    out = _bulk(tmp_path, _with_rows(seeded, rows), SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}},
+                [["click", {"attr": {"data-repo": "acme/app"}}], ["settle", None], OPEN_BULK, ["settle", None],
+                 ["snap", ["in-card"]], ["button", "Send to all 2"], ["settle", None]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-3"]
+    assert [post["body"]["ticket_id"] for post in out["posts"]] == ["R-1", "R-3"]
 
 
 PACK = Path(__file__).resolve().parent / "fixtures/dashboard_inbox_driver/status.json"
@@ -3408,12 +3552,12 @@ def test_unblocks_others_with_a_repo_chip(tmp_path: Path, seeded: dict) -> None:
         evals=SESSION,
     )
     paired, alone, none = _card_snaps(out)
-    assert paired["in-list"] == _list(both)
+    assert _unacted(paired["in-list"]) == _list(both)
     assert paired["in-card"] == EMPTY_CARD
     yours = str(inbox.yours_waiting(snapshot))
     assert {key: count for key, count, _, _ in _cells(paired["in-owners"])}["yours"] == yours == "5"
-    assert alone["in-list"] == _list(inbox.inbox_main(snapshot, unblocks=True))
-    assert none["in-list"] == _list(inbox.inbox_main(snapshot))
+    assert _unacted(alone["in-list"]) == _list(inbox.inbox_main(snapshot, unblocks=True))
+    assert _unacted(none["in-list"]) == _list(inbox.inbox_main(snapshot))
     assert none["in-card"] == EMPTY_CARD
     assert out["html"]["in-list"] == _list(nothing)
     assert {key: count for key, count, _, _ in _cells(out["html"]["in-owners"])}["yours"] == yours
@@ -3471,6 +3615,6 @@ def test_a_repo_chip_clears_and_keeps_the_pick(tmp_path: Path, seeded: dict) -> 
         'data-key="acme/app#A1" tabindex="0"',
         'data-key="acme/app#A1" tabindex="0" aria-current="true"',
     )
-    assert out["html"]["in-list"] == expected
+    assert _unacted(out["html"]["in-list"]) == expected
     assert 'data-key="other/app#B1"' in out["html"]["in-list"]
     assert "title A1" in out["html"]["in-card"]
