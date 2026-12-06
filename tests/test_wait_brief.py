@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import dataclasses
 import json
@@ -19,7 +20,10 @@ from urllib.error import URLError
 
 import pytest
 
+import lib.dashboard as dashboard
+from lib.device_pool import DevicePool
 from lib.dispatch.schema import StateSchema
+from lib.machines_yml import MachinesConfig
 from lib.max_actions import ACTIONS, WHYS
 from lib.orch_yml import WaitBriefConfig
 from lib.queue import SQLiteJobQueue
@@ -31,6 +35,7 @@ from lib.wait_brief import (
     MAX_RUNNING_REQUESTS,
     RETENTION_SECONDS,
     STATUSES,
+    WAIT_BRIEFS_TABLE,
     Brief,
     BriefInput,
     Choice,
@@ -47,6 +52,8 @@ from lib.wait_brief import (
     read_ready_briefs,
     stored_brief,
 )
+from tests.test_dashboard import NOW as DASH_NOW
+from tests.test_dashboard import add_ticket, seeded
 
 WHY = "question"
 
@@ -1393,3 +1400,217 @@ def test_drain_opens_the_literal_database_filename(tmp_path, name, decoy):
     assert summary == DrainSummary(interrupted=1)
     assert connection.execute("SELECT status, detail FROM wait_briefs").fetchall() == [("failed", "interrupted")]
     assert other.execute("SELECT status, detail FROM wait_briefs").fetchall() == [("pending", None)]
+
+
+REPO = "maxharris1/cleffy"
+ASKED = """<!-- orch:v1 kind=questions from=claude-bot role=builder -->
+
+- [product] Which cache should we keep?
+  - Shared
+  - Per job
+  - Default: Shared
+"""
+LINEAR_COMMENT = "0f3c2a4e-9b1d-4c7a-8e2f-5a6b7c8d9e0f"
+GOAL_INPUT = json.dumps({"goal": "Keep CI fast.", "criteria": ["Warm cache"]})
+
+
+def _question_key(question_id="902"):
+    return dashboard.wait_key("waiting-max", {"why": "question", "comment_id": question_id, "detail": None})
+
+
+def _ask(connection, ticket_id, *, question_id="902", tracker="github"):
+    add_ticket(connection, REPO, ticket_id, tracker=tracker, state="waiting-max", paused_action="build")
+    connection.execute(
+        "UPDATE ticket_state SET paused_question_id = ?, paused_question_text = ? WHERE repo = ? AND ticket_id = ?",
+        (question_id, ASKED, REPO, ticket_id),
+    )
+
+
+def _queue(connection, ticket_id, *, key=None, input_json=GOAL_INPUT):
+    connection.execute(
+        "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, created_at, updated_at) "
+        "VALUES (?, ?, ?, 'pending', ?, ?, ?)",
+        (REPO, ticket_id, _question_key() if key is None else key, input_json, DASH_NOW - 60, DASH_NOW - 60),
+    )
+
+
+def _asked_db(tmp_path, *ticket_ids, input_json=GOAL_INPUT):
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for ticket_id in ticket_ids:
+            _ask(connection, ticket_id)
+            _queue(connection, ticket_id, input_json=input_json)
+    return db, log
+
+
+def _drain_at(db, log, send):
+    return drain(db, _wait_config(), ENV, log_path=log, transport=send, clock=lambda: DASH_NOW)
+
+
+def _brief_rows(db):
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        return {
+            row[0]: row[1:]
+            for row in connection.execute(
+                "SELECT ticket_id, status, attempts, detail, updated_at FROM wait_briefs WHERE repo = ?", (REPO,)
+            )
+        }
+
+
+def _ready(db, ticket_id, key):
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        return read_ready_briefs(connection, {(REPO.casefold(), ticket_id): (key, WHY)})
+
+
+def _move_on(connection, ticket_id):
+    connection.execute(
+        "UPDATE ticket_state SET workflow_state = 'building', paused_question_id = NULL, paused_question_text = NULL "
+        "WHERE repo = ? AND ticket_id = ?",
+        (REPO, ticket_id),
+    )
+
+
+def test_drain_commits_claim_before_call_and_calls_once_per_key(tmp_path):
+    db, log = _asked_db(tmp_path, "40", "41")
+    inner = fake_transport()
+    seen = []
+
+    def send(url, headers, data, timeout):
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            seen.append(connection.execute(
+                "SELECT ticket_id, status, attempts FROM wait_briefs WHERE repo = ? ORDER BY ticket_id", (REPO,)
+            ).fetchall())
+        return inner(url, headers, data, timeout)
+
+    assert _drain_at(db, log, send) == DrainSummary(ready=2)
+    assert seen[0] == [("40", "pending", 1), ("41", "pending", 0)]
+    assert len(inner.calls) == 2
+
+    assert _drain_at(db, log, send) == DrainSummary()
+    assert len(inner.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("send", "input_json", "status", "detail", "attempts", "calls"),
+    [
+        pytest.param(fake_transport(), GOAL_INPUT, "ready", None, 1, 1, id="ready"),
+        pytest.param(
+            fake_transport(body=envelope("not json")), GOAL_INPUT, "rejected", "not-json", 1, 1, id="rejected"
+        ),
+        pytest.param(fake_transport(status=429), GOAL_INPUT, "failed", "http-429", 1, 1, id="http-429"),
+        pytest.param(fake_transport(raises=TimeoutError()), GOAL_INPUT, "failed", "timeout", 1, 1, id="timeout"),
+        pytest.param(fake_transport(), "{not json", "failed", "bad-input", 0, 0, id="bad-input"),
+    ],
+)
+def test_drain_writes_outcomes_with_short_detail(tmp_path, send, input_json, status, detail, attempts, calls):
+    send.calls.clear()
+    db, log = _asked_db(tmp_path, "40", input_json=input_json)
+
+    assert _drain_at(db, log, send) == DrainSummary(**{status: 1})
+    assert _brief_rows(db) == {"40": (status, attempts, detail, DASH_NOW)}
+    assert len(send.calls) == calls
+    shown = {(REPO.casefold(), "40"): {**BASE, "status": "ready", "updated_at": DASH_NOW}}
+    assert _ready(db, "40", _question_key()) == (shown if status == "ready" else {})
+
+    assert _drain_at(db, log, send) == DrainSummary()
+    assert len(send.calls) == calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda connection: _move_on(connection, "40"), id="moved-on"),
+        pytest.param(
+            lambda connection: connection.execute(
+                "UPDATE ticket_state SET paused_question_id = '903' WHERE repo = ? AND ticket_id = '40'", (REPO,)
+            ),
+            id="new-question",
+        ),
+    ],
+)
+def test_drain_marks_moved_on_and_changed_wait_stale_without_calling(tmp_path, change):
+    db, log = _asked_db(tmp_path, "40")
+    with sqlite3.connect(db) as connection:
+        change(connection)
+    send = fake_transport()
+
+    assert _drain_at(db, log, send) == DrainSummary(stale=1)
+    assert _brief_rows(db) == {"40": ("stale", 0, "wait-changed", DASH_NOW)}
+    assert send.calls == []
+
+
+def test_drain_rechecks_wait_live_before_each_claim(tmp_path):
+    db, log = _asked_db(tmp_path, "40", "41")
+    inner = fake_transport()
+
+    def send(url, headers, data, timeout):
+        with sqlite3.connect(db) as connection:
+            _move_on(connection, "41")
+        return inner(url, headers, data, timeout)
+
+    assert _drain_at(db, log, send) == DrainSummary(ready=1, stale=1)
+    assert _brief_rows(db) == {
+        "40": ("ready", 1, None, DASH_NOW),
+        "41": ("stale", 0, "wait-changed", DASH_NOW),
+    }
+    assert len(inner.calls) == 1
+
+
+def _spy_snapshot(monkeypatch):
+    captured = []
+    real = dashboard.collect_snapshot
+
+    def spy(*args, **kwargs):
+        captured.append(real(*args, **kwargs))
+        return captured[-1]
+
+    monkeypatch.setattr(dashboard, "collect_snapshot", spy)
+    return captured
+
+
+def _packet(snapshot, ticket_id):
+    row = next(row for row in snapshot["tickets"] if row["repo"] == REPO and row["ticket_id"] == ticket_id)
+    return snapshot[dashboard.INBOX][row["record"]]
+
+
+def test_drain_preserves_linear_uuid_wait_key(tmp_path, monkeypatch):
+    db, log = seeded(tmp_path)
+    key = _question_key(LINEAR_COMMENT)
+    with sqlite3.connect(db) as connection:
+        _ask(connection, "OPS-55", question_id=LINEAR_COMMENT, tracker="linear")
+        _queue(connection, "OPS-55", key=key)
+    captured = _spy_snapshot(monkeypatch)
+    send = fake_transport()
+
+    assert _drain_at(db, log, send) == DrainSummary(ready=1)
+    assert _packet(captured[0], "OPS-55")["wait_key"] != key
+    assert len(send.calls) == 1
+    assert _brief_rows(db) == {"OPS-55": ("ready", 1, None, DASH_NOW)}
+    assert _ready(db, "OPS-55", key) == {
+        (REPO.casefold(), "OPS-55"): {**BASE, "status": "ready", "updated_at": DASH_NOW}
+    }
+
+
+def _everything_but_briefs(db):
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        schema = connection.execute("SELECT * FROM sqlite_master ORDER BY type, name").fetchall()
+        tables = [row[1] for row in schema if row[0] == "table" and row[1] != WAIT_BRIEFS_TABLE]
+        rows = {name: sorted(connection.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr) for name in tables}
+    return schema, rows
+
+
+def test_drain_leaves_other_tables_unchanged_and_sends_snapshot_packet(tmp_path, monkeypatch):
+    db, log = _asked_db(tmp_path, "40")
+    DevicePool(SQLiteJobQueue(db, clock=lambda: DASH_NOW), MachinesConfig())
+    before = _everything_but_briefs(db)
+    assert {"device_slots", "account_placements"} <= before[1].keys()
+    captured = _spy_snapshot(monkeypatch)
+    send = fake_transport()
+
+    assert _drain_at(db, log, send) == DrainSummary(ready=1)
+
+    assert _everything_but_briefs(db) == before
+    packet = _packet(captured[0], "40")
+    assert packet["history"] and packet["substance"]
+    sent = json.loads(send.calls[0][2])["messages"][1]["content"]
+    assert sent == build_messages(BriefInput.from_dict(json.loads(GOAL_INPUT)), packet)[1]["content"]
