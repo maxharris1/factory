@@ -1398,11 +1398,34 @@ def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded
                                                   "interval": 5}}
     api["/api/signin/poll"] = {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}
     out = _now(tmp_path, snapshot, api, "ok", [["snap", ["in-toast"]], ["button", "Sign in with GitHub"],
-                                               ["timers", None], ["settle", None]])
-    (ended,) = _snaps(out)
+                                               ["snap", ["in-toast"]], ["timers", None], ["settle", None]])
+    ended, flow = _snaps(out)
     assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in ended["in-toast"]
     assert SIGN_IN_BUTTON in ended["in-toast"]
+    assert DEVICE_CODE in flow["in-toast"] and SIGN_IN_BUTTON not in flow["in-toast"]
     assert out["hidden"]["in-toast"] is True
+
+
+DEVICE_CODE = "<code>AB-12</code>"
+SIGNIN_FLOW = {"/api/signin": {"status": 200, "body": {"user_code": "AB-12",
+                                                       "verification_uri": "https://github.com/login/device"}}}
+
+
+@needs_node
+@pytest.mark.parametrize("path", ["flushed", "left-the-inbox"])
+def test_an_ended_sign_in_offers_a_working_sign_in_after_the_toast_changes(tmp_path: Path, seeded: dict,
+                                                                         path: str) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    api = SESSION | SIGNIN_FLOW | {ACT_URL: {"status": 401, "body": {"error": "no-session"}, "hold": True}}
+    sent = [*CLOSE_HELD] if path == "flushed" else [["button", "Send now"], ["poll", _with_rows(seeded, [])]]
+    out = _card(tmp_path, snapshot, api, [
+        *RETRY_HELD, *sent, ["settle", None], ["release", None], ["snap", ["in-toast"]],
+        ["button", "Sign in with GitHub"], ["snap", ["in-toast"]]])
+    ended, flow = _snaps(out)
+    assert "Requeue on app#W-1 (PR #7). Your GitHub sign-in has ended." in ended["in-toast"]
+    assert SIGN_IN_BUTTON in ended["in-toast"] and "Sign out" not in ended["in-toast"]
+    assert DEVICE_CODE in flow["in-toast"] and SIGN_IN_BUTTON not in flow["in-toast"]
+    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == ["retry"]
 
 
 def _rewaited(snapshot: dict, step: int, wait: dict | None, actions: tuple[str, ...]) -> dict:
