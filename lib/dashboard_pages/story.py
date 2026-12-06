@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 
+from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED
 from lib.dashboard_pages.common import _e
+from lib.dashboard_pages.lanes import TILE_STATE
 from lib.dashboard_static import read_asset
 from lib.queue import STOPPED_BY_APPROVER
 
@@ -11,6 +13,74 @@ PANELS = {
     "loading": ("Loading ticket", "Loading ticket {}… "),
     "missing": ("Ticket not found", "{} is not a tracked ticket. "),
 }
+
+LANE = {
+    "intake": "ask",
+    "questions": "ask",
+    "waiting-max": "ask",
+    "planning": "plan",
+    "plan-check": "plan",
+    "building": "build",
+    "fixing": "build",
+    "updating": "ship",
+    "review": "review",
+    "capped": "review",
+    "ship": "ship",
+    "awaiting-ok": "ship",
+    "waiting-external": "ship",
+    "merge-queue": "ship",
+    "merged": "shipped",
+    "post-merge": "shipped",
+    "done": "shipped",
+    "handed-off": "shipped",
+    "refused": "stop",
+    "abandoned": "stop",
+    "stuck": "stop",
+    "blocked": "stop",
+}
+
+TINT = FLOWMAP_TINT
+STOP = STOP_RED
+
+JOURNEY_SCRIPT = read_asset("js/journey_canvas.js").replace(
+    "__JOURNEY__", json.dumps({"lane": LANE, "tint": TINT, "stop": STOP}, sort_keys=True)
+)
+
+VERBS = {name: spec["verbs"] for name, spec in TILE_STATE.items() if "verbs" in spec}
+HB_TONE = {"live": "ok", "warn": "warn", "bad": "bad", "none": ""}
+HEARTBEAT_TONE = {name: HB_TONE[spec["hb"]] for name, spec in TILE_STATE.items()}
+STOP_TINT = STOP
+TRACKER_NAMES = {"github": "GitHub", "linear": "Linear"}
+SECTION_ORDER = ("liverun", "journey", "next", "chart")
+PHONE = "(max-width:699.98px)"
+EXPOSURE_FIELDS = (("round", "review round", ""), ("model", "model", ""), ("effort", "effort", ""),
+                   ("harness", "harness", ""), ("cli_version", "CLI version", ""),
+                   ("brief_sha256", "brief sha256", ""), ("skill_paths", "skill paths", ", "), ("host", "host", ""),
+                   ("factory_revision", "factory revision", ""))
+LIVE_KINDS = ("running", "queued")
+RECORD_FLAGS = ("stopped", "shipped")
+ROW_FROM_TICKET = ("tracker", "source", "pr")
+_ENDED = ("journey", "chart")
+TICKET_KINDS = {
+    "running": {"started": True, "still": False, "tail": "device", "strip": {},
+                "tiles": ("elapsed", "heartbeat", "round", "hops"),
+                "sections": ("liverun", "journey", "next", "exposure", "chart")},
+    "queued": {"started": False, "still": True, "tail": "queued", "strip": {},
+               "tiles": ("waiting", "not_started", "round", "hops"), "sections": SECTION_ORDER},
+    "stopped": {"started": False, "still": True, "tail": "", "line": "stopped",
+                "strip": {"effect": "static", "tint": "#f7768e", "seed": 5},
+                "tiles": ("stopped_for", "hops_before", "stop_round"), "lead": ("why",), "sections": _ENDED},
+    "shipped": {"started": False, "still": True, "tail": "", "line": "shipped",
+                "strip": {"effect": "off", "done": True, "tint": "#9ece6a"},
+                "tiles": ("total", "rounds_done", "hops", "cost"), "sections": ("summary", "journey", "ended", "chart")},
+    "idle": {"started": False, "still": True, "tail": "", "strip": {},
+             "tiles": ("in_state", "record_round", "hops"), "sections": ("journey", "next", "chart")},
+}
+HOW = {"merged": ("merged", "merge"), "handed-off": ("handed off", "hand-off")}
+END_PHASES = ("Stop", "Shipped")
+END_TINT = {"shipped": "#9ece6a", "stopped": STOP_TINT}
+JOURNEY_SUB = "this ticket through time · pick a step for its reason"
+JOURNEY_TAP = "tap a step for its reason"
 
 STORY_TILES = {
     "running": ("elapsed", "heartbeat", "round", "hops"),
