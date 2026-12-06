@@ -13,6 +13,11 @@ from tests.qa_support import evidence_verdict, qa_config, qa_report, scenarios
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
+QUESTION = (
+    "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+    "## Questions\n1. Does the evidence cover the empty state?\n"
+)
+
 
 def _evidence_checks(board: Board) -> list[tuple[str, str, str]]:
     return [
@@ -80,6 +85,34 @@ def test_an_update_that_keeps_the_approval_merges_only_once_qa_covers_the_new_he
     assert board.outcome("e2") == "evidence-check-approved"
     assert board.actions.merges == [(True, sha(2))]
 
+
+
+def test_a_question_in_the_carried_heads_evidence_check_returns_the_ticket_to_the_merge_queue(
+    tmp_path: Path,
+) -> None:
+    board, pr = _carried_approval(tmp_path)
+    board.post(pr, "qa-2", qa_report(sha(2), "PASS"), "grok-login")
+    board.finish("qa")
+    board.poll()
+    board.poll()
+    assert board.state("42")["workflow_state"] == "merge-queue"
+    assert _evidence_checks(board)[1:] == [(sha(2), "1/3", "queued")]
+
+    asking = board.claim("codex")
+    board.post(pr, "question", QUESTION, "codex-login")
+    board.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    board.poll()
+    assert board.state("42")["workflow_state"] == "waiting-max"
+    board.post(pr, "answers", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nAnswers.\n", "grok-login")
+    board.poll()
+    assert board.state("42")["workflow_state"] == "merge-queue"
+
+    _approve_evidence_check(board, pr, "e2")
+    for _ in range(5):
+        board.poll()
+
+    assert board.outcome("e2") == "evidence-check-approved"
+    assert board.actions.merges == [(True, sha(2))]
 
 QA_FAILURE = "- [blocking] f-1 broken\n| qa-1 | ac-1 | Failed | https://example.test/qa |\n"
 

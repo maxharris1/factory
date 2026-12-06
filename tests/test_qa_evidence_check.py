@@ -604,3 +604,52 @@ def test_question_pause_in_evidence_check_keeps_waiting_approve_for_release(tmp_
     else:
         assert run.actions.handoffs == [HEAD_A]
         assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+
+
+QUESTION = (
+    "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+    "## Questions\n1. Does the evidence cover the empty state?\n"
+)
+ANSWER = "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nAnswers.\n"
+
+
+def test_repeated_question_pause_in_evidence_check_keeps_waiting_approve_for_release(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(3)
+    for n in (1, 2):
+        run.finish("codex", f"question{n}")
+        run.post(f"question{n}", QUESTION)
+        run.poll(3)
+        assert _state(run) == ("waiting-max", 0)
+        assert _outcome(run, "v1") is None
+        run.post(f"answer{n}", ANSWER)
+        run.poll(2)
+
+    approve_evidence_check(run)
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+
+
+def test_question_posted_before_evidence_check_registers_keeps_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    run.post("question", QUESTION)
+    run.poll(3)
+    assert _state(run) == ("waiting-max", 0)
+    assert _outcome(run, "v1") is None
+
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.post("answers", ANSWER)
+    run.poll(2)
+    approve_evidence_check(run)
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == [HEAD_A]
