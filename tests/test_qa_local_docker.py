@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -120,14 +121,26 @@ def _runner(
     home: Path | None = None,
     environ: dict[str, str] | None = None,
     work_root: Path | None = None,
+    stream_json: bool = False,
+    popen: object = subprocess.Popen,
+    docker_binary: str = "docker",
 ) -> LocalDockerRunner:
     source, _ = source_repo(tmp_path)
     cfg = LocalDockerConfig(
         work_root=work_root or tmp_path / "lanes",
         repo_cache_root=tmp_path / "repos",
         repo_url_template=str(source),
+        docker_binary=docker_binary,
     )
-    return LocalDockerRunner(cfg, run=stub, home=home or tmp_path / "home", environ=CREDENTIAL if environ is None else environ)
+    if stream_json:
+        cfg = replace(cfg, stream_json=True)
+    return LocalDockerRunner(
+        cfg,
+        run=stub,
+        popen=popen,
+        home=home or tmp_path / "home",
+        environ=CREDENTIAL if environ is None else environ,
+    )
 
 
 def _lane(
@@ -518,24 +531,83 @@ def test_docker_run_waits_long_enough_for_a_first_image_pull(tmp_path: Path) -> 
     assert stub.run_timeouts and min(stub.run_timeouts) >= 600
 
 
-def test_lane_script_feeds_the_brief_to_headless_claude(tmp_path: Path) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    record = tmp_path / "claude-call.txt"
+def _fake_claude(bin_dir: Path, record: Path, *, exit_code: int = 0) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
     fake = bin_dir / "claude"
-    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {record}\necho --- >> {record}\ncat >> {record}\n')
+    fake.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" > {record}\necho --- >> {record}\ncat >> {record}\n'
+        f'echo claude-output\nexit {exit_code}\n'
+    )
     fake.chmod(0o755)
+
+
+def _run_lane_script(tmp_path: Path, bin_dir: Path, **extra: str) -> subprocess.CompletedProcess[str]:
     brief = tmp_path / "brief.md"
     brief.write_text("# QA lane brief\n")
-
-    proc = subprocess.run(
+    return subprocess.run(
         [str(LANE_SCRIPT)], capture_output=True, text=True, timeout=30,
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "QA_BRIEF_PATH": str(brief), "QA_MODEL": "opus"},
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "QA_BRIEF_PATH": str(brief), **extra},
     )
+
+
+@pytest.mark.parametrize("stream_env", [{}, {"QA_STREAM_JSON": "0"}])
+def test_lane_script_feeds_the_brief_to_headless_claude(tmp_path: Path, stream_env: dict[str, str]) -> None:
+    record = tmp_path / "claude-call.txt"
+    _fake_claude(tmp_path / "bin", record)
+
+    proc = _run_lane_script(tmp_path, tmp_path / "bin", QA_MODEL="opus", **stream_env)
     assert proc.returncode == 0, proc.stderr
     argv, stdin = record.read_text().split("---\n")
     assert argv.split() == ["-p", "--dangerously-skip-permissions", "--model", "opus"]
     assert stdin == "# QA lane brief\n"
+
+
+def test_lane_script_streams_json_when_qa_stream_json_is_set(tmp_path: Path) -> None:
+    record = tmp_path / "claude-call.txt"
+    _fake_claude(tmp_path / "bin", record)
+
+    proc = _run_lane_script(tmp_path, tmp_path / "bin", QA_MODEL="opus", QA_STREAM_JSON="1")
+    assert proc.returncode == 0, proc.stderr
+    argv, stdin = record.read_text().split("---\n")
+    assert argv.split() == [
+        "-p", "--dangerously-skip-permissions", "--model", "opus", "--output-format", "stream-json", "--verbose",
+    ]
+    assert stdin == "# QA lane brief\n"
+
+
+@pytest.mark.parametrize("stream_env", [{}, {"QA_STREAM_JSON": "1"}])
+def test_lane_script_propagates_claude_exit_status(tmp_path: Path, stream_env: dict[str, str]) -> None:
+    _fake_claude(tmp_path / "bin", tmp_path / "claude-call.txt", exit_code=7)
+    proc = _run_lane_script(tmp_path, tmp_path / "bin", **stream_env)
+    assert proc.returncode == 7
+
+
+def test_lane_script_keeps_npm_install_output_off_stdout(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "cat", "printf", "echo", "mkdir", "chmod"):
+        found = shutil.which(tool, path="/usr/bin:/bin")
+        if found:
+            (bin_dir / tool).symlink_to(found)
+    installed = tmp_path / ".npm-global" / "bin"
+    npm = bin_dir / "npm"
+    npm.write_text(
+        "#!/bin/sh\necho npm-noise\n"
+        f"mkdir -p {installed}\n"
+        f"printf '#!/bin/sh\\ncat >/dev/null\\necho claude-output\\n' > {installed}/claude\n"
+        f"chmod 755 {installed}/claude\n"
+    )
+    npm.chmod(0o755)
+    brief = tmp_path / "brief.md"
+    brief.write_text("# QA lane brief\n")
+
+    proc = subprocess.run(
+        [str(bin_dir / "sh"), str(LANE_SCRIPT)], capture_output=True, text=True, timeout=30,
+        env={"PATH": str(bin_dir), "HOME": str(tmp_path), "QA_BRIEF_PATH": str(brief), "QA_STREAM_JSON": "1"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "claude-output\n"
+    assert "npm-noise" in proc.stderr
 
 
 def test_lane_script_fails_when_claude_cannot_be_installed(tmp_path: Path) -> None:
@@ -646,3 +718,130 @@ def test_ping_returns_the_docker_server_version(tmp_path: Path) -> None:
 def test_ping_raises_runner_outage_when_the_daemon_is_down(tmp_path: Path) -> None:
     with pytest.raises(RunnerOutage):
         _runner(tmp_path, FakeDocker(daemon_down=True)).ping()
+
+
+def test_replay_root_turns_on_stream_json_mode() -> None:
+    assert LocalDockerConfig.from_env({"ORCH_REPLAY_ROOT": "/srv/replay"}).stream_json is True
+    assert LocalDockerConfig.from_env({}).stream_json is False
+    assert LocalDockerConfig.from_env({"ORCH_REPLAY_ROOT": ""}).stream_json is False
+
+
+def _env_values(argv: list[str]) -> list[str]:
+    return [argv[i + 1] for i, part in enumerate(argv) if part == "-e"]
+
+
+def test_replay_launch_mounts_a_private_browser_capture_dir(tmp_path: Path) -> None:
+    stub = FakeDocker()
+    runner = _runner(tmp_path, stub, stream_json=True)
+    launched = runner.launch(_lane("replay-lane"))
+    argv = stub.runs()[0]
+
+    env = _env_values(argv)
+    assert "QA_STREAM_JSON=1" in env
+    assert "QA_BROWSER_CAPTURE_DIR=/qa-browser" in env
+    assert f"{runner.browser_capture_dir(launched.agent_id)}:/qa-browser:rw" in argv
+    capture = Path(_mounts(argv)["/qa-browser"])
+    assert capture == runner.browser_capture_dir(launched.agent_id)
+    assert capture == (tmp_path / "lanes" / launched.agent_id / "browser-capture").resolve()
+    assert capture.is_dir() and not capture.is_symlink()
+    assert stat.S_IMODE(capture.stat().st_mode) == 0o700
+
+    assert "--read-only" in argv
+    assert argv[argv.index("--cap-drop") + 1] == "ALL"
+    assert argv[argv.index("--security-opt") + 1] == "no-new-privileges:true"
+    assert argv[argv.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
+
+    runner.stop(launched.agent_id)
+    assert not capture.exists()
+
+
+def test_plain_launch_has_no_replay_flags(tmp_path: Path) -> None:
+    stub = FakeDocker()
+    launched = _runner(tmp_path, stub).launch(_lane("plain-lane"))
+    argv = stub.runs()[0]
+    assert "/qa-browser" not in _mounts(argv)
+    assert not any(value.startswith(("QA_STREAM_JSON", "QA_BROWSER_CAPTURE_DIR")) for value in _env_values(argv))
+    assert not (tmp_path / "lanes" / launched.agent_id / "browser-capture").exists()
+
+
+@pytest.mark.parametrize("relative", [".", "..", ".ssh/keys"])
+def test_browser_capture_mount_refuses_protected_paths(tmp_path: Path, relative: str) -> None:
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    safe = tmp_path / "lane"
+    safe.mkdir()
+    runner = _runner(tmp_path, FakeDocker(), home=home)
+    with pytest.raises(LaunchFailed, match="protected directory"):
+        runner.build_docker_run_argv(
+            _lane(), agent_id="factory-qa-x", worktree=safe, brief_file=safe / "brief.md",
+            evidence_dir=safe / "evidence", browser_capture_dir=home / relative,
+        )
+
+
+@pytest.mark.parametrize("target", ["protected", "harmless"])
+def test_browser_capture_mount_refuses_a_symlink(tmp_path: Path, target: str) -> None:
+    home = tmp_path / "home"
+    protected = home / ".config" / "factory"
+    protected.mkdir(parents=True)
+    harmless = tmp_path / "harmless"
+    harmless.mkdir()
+    safe = tmp_path / "lane"
+    safe.mkdir()
+    link = safe / "browser-capture"
+    link.symlink_to(protected if target == "protected" else harmless, target_is_directory=True)
+    runner = _runner(tmp_path, FakeDocker(), home=home)
+    with pytest.raises(LaunchFailed):
+        runner.build_docker_run_argv(
+            _lane(), agent_id="factory-qa-x", worktree=safe, brief_file=safe / "brief.md",
+            evidence_dir=safe / "evidence", browser_capture_dir=link,
+        )
+
+
+class RecordingPopen:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def __call__(self, argv: list[str], **kwargs: object) -> object:
+        self.calls.append((list(argv), kwargs))
+        if self.error is not None:
+            raise self.error
+        return "proc"
+
+
+def test_open_log_stream_follows_container_logs(tmp_path: Path) -> None:
+    popen = RecordingPopen()
+    runner = _runner(tmp_path, FakeDocker(), popen=popen)
+    agent_id = container_name_for("lane-logs")
+    assert runner.open_log_stream(agent_id) == "proc"
+    assert popen.calls == [(
+        ["docker", "logs", "-f", agent_id],
+        {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL},
+    )]
+
+    with pytest.raises(LaunchFailed):
+        runner.open_log_stream("../x")
+    assert len(popen.calls) == 1
+
+    missing = _runner(tmp_path, FakeDocker(), popen=RecordingPopen(FileNotFoundError("docker")))
+    with pytest.raises(RunnerOutage):
+        missing.open_log_stream(agent_id)
+
+
+def test_open_log_stream_streams_real_process_output(tmp_path: Path) -> None:
+    fake = tmp_path / "fake-docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "echo '{\"type\":\"system\"}'\n"
+        "echo noise >&2\n"
+        "echo '{\"type\":\"result\"}'\n"
+    )
+    fake.chmod(0o755)
+    runner = _runner(tmp_path, FakeDocker(), docker_binary=str(fake))
+    proc = runner.open_log_stream(container_name_for("lane-real-logs"))
+    try:
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert out.decode().splitlines() == ['{"type":"system"}', '{"type":"result"}']
