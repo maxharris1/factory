@@ -13,9 +13,7 @@ policy other than `never` is refused rather than carried.
 
 Given a steer spool (#3287), CodexSteer polls it between reads. A nudge steers
 the active turn, or starts a new turn when none is active or the steer fails;
-stop interrupts the active turn and closes stdin. Pause (#3288) interrupts the
-autonomous turn and holds the run open; a nudge while paused runs an
-interactive turn, and resume starts a turn that tells Codex to continue.
+stop interrupts the active turn and closes stdin.
 """
 
 from __future__ import annotations
