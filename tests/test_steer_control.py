@@ -203,6 +203,15 @@ def test_spool_dir_accepts_private_dir(tmp_path, mode):
     assert spool_dir({SPOOL_ENV: str(spool)}) == spool
 
 
+def test_spool_dir_rejects_a_dir_it_cannot_write(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root writes a mode 0500 directory")
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o500)
+    with pytest.raises(SteerError, match="read, write and search access"):
+        spool_dir({SPOOL_ENV: str(spool)})
+
+
 def test_spool_dir_rejects_empty():
     with pytest.raises(SteerError):
         spool_dir({SPOOL_ENV: ""})

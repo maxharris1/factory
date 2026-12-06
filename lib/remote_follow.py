@@ -143,7 +143,8 @@ class Follower:
         self._env_relayed = False
         self._logged: set[bool] = set()
         self.steer_spool = steer_spool
-        self._last_steer_error: str | None = None
+        self._last_poll_error: str | None = None
+        self._ack_failing: set[str] = set()
 
     def run(self, launch: str, brief: bytes, control: Control) -> FollowEnd:
         """Launch (lib/remote.py launch_script) and follow until the run ends."""
@@ -231,6 +232,7 @@ class Follower:
                 self.offset += len(poll.data)
             if poll.state == "running" and not stopping and self.steer_spool is not None:
                 self._relay_steer(self.steer_spool)
+                contact = self.clock()
             if self.offset < poll.size:
                 continue
             if poll.state in (EXITED, GONE, "none") and stopping:
@@ -239,7 +241,7 @@ class Follower:
                 return FollowEnd(EXITED, poll.code)
             if poll.state in (GONE, "none"):
                 return FollowEnd(GONE, None, "worker gone without an exit status")
-            if self.clock() - contact >= self.grace:
+            if poll.state != "running" and self.clock() - contact >= self.grace:
                 return FollowEnd(LOST, None, f"no certain answer for {self.grace:g} seconds")
             if stopping and poll.state == "running":
                 assert stopped_at is not None
@@ -261,9 +263,12 @@ class Follower:
         try:
             requests = poll_requests(spool, self.target.job_id)
         except SpoolReadError as exc:
-            failure, requests = f"spool poll failed: {exc}", list(exc.requests)
+            failure, requests = str(exc), list(exc.requests)
         except (SteerError, OSError) as exc:
-            failure, requests = f"spool poll failed: {exc}", []
+            failure, requests = str(exc), []
+        if failure is not None and failure != self._last_poll_error:
+            self.log(f"steer relay: spool poll failed: {failure}")
+        self._last_poll_error = failure
         for request in requests:
             name = f"{min(round(request.created_at * 1e9), 10**20 - 1):020d}-{request.id}.json"
             body = (json.dumps(dataclasses.asdict(request)) + "\n").encode()
@@ -274,11 +279,11 @@ class Follower:
             try:
                 ack_request(spool, request.id, "applied", f"relayed to {self.target.device}")
             except (SteerError, OSError) as exc:
-                failure = f"ack failed: {exc}"
+                if request.id not in self._ack_failing:
+                    self.log(f"steer relay: ack {request.id} failed: {exc}")
+                self._ack_failing.add(request.id)
                 break
-        if failure is not None and failure != self._last_steer_error:
-            self.log(f"steer relay: {failure}")
-        self._last_steer_error = failure
+            self._ack_failing.discard(request.id)
 
     def _stop(self, *, kill: bool) -> None:
         if kill not in self._logged:

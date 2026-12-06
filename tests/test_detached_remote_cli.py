@@ -549,6 +549,23 @@ def test_an_invalid_steer_spool_is_logged_once_and_ignored(tmp_path: Path) -> No
     assert steer_calls(ssh) == []
 
 
+def test_an_unwritable_steer_spool_is_turned_off_at_start(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root writes a mode 0500 directory")
+    poller, db, job_id, ssh = setup(tmp_path)
+    spool, request = steer_spool(tmp_path, job_id)
+    spool.chmod(0o500)
+    proc = run(poller, job_id, ssh, "--", *harness(tmp_path / "count", 5, 0.1),
+               env={steer_control.SPOOL_ENV: str(spool)})
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert [line for line in err.splitlines() if "steer relay" in line] == [
+        "orch job run: steer relay: off (the spool requires read, write and search access)"
+    ]
+    assert steer_calls(ssh) == []
+    assert steer_control.poll_requests(spool, job_id) == [request]
+
+
 def test_a_remote_runs_teardown_removes_its_labelled_containers_on_the_device(tmp_path: Path) -> None:
     poller, db, job_id, ssh = setup(tmp_path)
     docker = Docker(tmp_path)

@@ -13,6 +13,7 @@ import dataclasses
 import io
 import json
 import os
+import secrets
 import shutil
 import signal
 import stat
@@ -1127,11 +1128,17 @@ def failing_poll(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def failing_ack(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def ack(*_args, **_kwargs):
-        raise OSError(28, "No space left on device")
+        raise OSError(28, "No space left on device", str(spool / f".{secrets.token_hex(6)}.tmp"))
     monkeypatch.setattr(remote_follow, "ack_request", ack)
 
 
-@pytest.mark.parametrize("fault", [unreadable_entry, failing_poll, failing_ack])
+def unwritable_spool(spool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root writes a mode 0500 directory")
+    spool.chmod(0o500)
+
+
+@pytest.mark.parametrize("fault", [unreadable_entry, failing_poll, failing_ack, unwritable_spool])
 def test_a_box_spool_error_is_logged_once_and_the_follow_carries_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault
 ) -> None:
@@ -1148,6 +1155,57 @@ def test_a_box_spool_error_is_logged_once_and_the_follow_carries_on(
     assert (end.kind, end.code) == (EXITED, 0)
     assert len([line for line in logs if line.startswith("steer relay:")]) == 1, logs
     assert stops(transport.calls) == []
+
+
+def test_a_spool_poll_error_and_an_ack_error_are_each_logged_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    unreadable_entry(spool, monkeypatch)
+    failing_ack(spool, monkeypatch)
+    logs: list[str] = []
+    transport = Relays(
+        [launched(), *[polled(0, "running")] * 4, polled(0, "exited 0")], [relay_answer("already")]
+    )
+    end = follower(transport, Clock(), io.BytesIO(), steer_spool=spool, log=logs.append).run(
+        "LAUNCH", b"", Stop()
+    )
+    assert (end.kind, end.code) == (EXITED, 0)
+    steer_logs = [line for line in logs if line.startswith("steer relay:")]
+    assert len(steer_logs) == 2, logs
+    assert sum(request.id in line for line in steer_logs) == 1, logs
+
+
+class SlowRelays(Relays):
+    def __init__(self, answers, relays, clock: Clock, seconds: float):
+        super().__init__(answers, relays)
+        self.clock, self.seconds = clock, seconds
+
+    def exchange(self, argv, *, timeout, input=b""):
+        if remote.STEER_MARK in argv[-1]:
+            self.clock.now += self.seconds
+        return super().exchange(argv, timeout=timeout, input=input)
+
+
+TIMED_OUT = remote.Exchanged(255, b"", "timed out after 60 seconds", timed_out=True)
+
+
+@pytest.mark.parametrize("polls", [
+    [polled(0, "running"), polled(0, "exited 0")],
+    [polled(0, "running"), DROP, polled(0, "exited 0")],
+    [polled(0, "running"), polled(0, "unsure"), polled(0, "exited 0")],
+], ids=["running", "then-dropped", "then-unsure"])
+def test_a_relay_that_times_out_never_spends_the_grace(tmp_path: Path, polls) -> None:
+    spool = make_spool(tmp_path)
+    enqueue(spool)
+    clock = Clock()
+    transport = SlowRelays([launched(), *polls], [TIMED_OUT], clock, 60.0)
+    end = follower(transport, clock, io.BytesIO(), grace=60.0, steer_spool=spool).run(
+        "LAUNCH", b"", Stop()
+    )
+    assert (end.kind, end.code) == (EXITED, 0), end
+    assert len(transport.steers) == 1
 
 
 def test_a_spool_with_no_request_for_the_job_makes_no_extra_call(tmp_path: Path) -> None:

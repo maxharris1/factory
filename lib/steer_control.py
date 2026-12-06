@@ -131,6 +131,8 @@ def spool_dir(environ: Mapping[str, str]) -> Path | None:
         raise SteerError(f"{SPOOL_ENV} must be a directory, not a symlink or file")
     if info.st_mode & stat.S_IRWXO:
         raise SteerError(f"{SPOOL_ENV} must not grant world access")
+    if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        raise SteerError("the spool requires read, write and search access")
     return path
 
 
