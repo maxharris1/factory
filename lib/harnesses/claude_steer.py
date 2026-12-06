@@ -10,10 +10,15 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from lib import steer_control
+from lib.harnesses.claude import DRIVER
 from lib.steer_control import SpoolReadError, SteerError, SteerRequest
+
+if TYPE_CHECKING:
+    from lib.job_run import Budget
+    from lib.telemetry import Session
 
 ABORTED = "aborted_streaming"
 
@@ -30,20 +35,37 @@ def interrupt_frame(request_id: str) -> bytes:
     return _frame({"type": "control_request", "request_id": request_id, "request": {"subtype": "interrupt"}})
 
 
+def continuation(text: str | None) -> str:
+    resumed = "The operator resumed the job. Continue where you left off."
+    return f"{resumed}\n\n{text}" if text and text.strip() else resumed
+
+
+def requested(owner: str, environment: Mapping[str, str]) -> bool:
+    return owner == DRIVER.name and steer_control.SPOOL_ENV in environment
+
+
+def _claude_print(argv: Sequence[str]) -> bool:
+    return bool(argv and os.path.basename(argv[0]) in ("claude", "claude-harness")
+                and ("-p" in argv[1:] or "--print" in argv[1:]))
+
+
+def streams_results(argv: Sequence[str]) -> bool:
+    return _claude_print(argv) and (
+        "--output-format=stream-json" in argv
+        or ("--output-format", "stream-json") in zip(argv, argv[1:])
+    )
+
+
 def steer_argv(argv: Sequence[str]) -> list[str]:
-    cmd = list(argv)
-    if not cmd or os.path.basename(cmd[0]) not in ("claude", "claude-harness"):
-        return cmd
-    rest = cmd[1:]
-    if "-p" not in rest and "--print" not in rest:
-        return cmd
-    kept, parts = [], iter(rest)
+    if not _claude_print(argv):
+        return list(argv)
+    kept, parts = [], iter(argv[1:])
     for part in parts:
         if part == "--input-format":
             next(parts, None)
         elif not part.startswith("--input-format="):
             kept.append(part)
-    return [cmd[0], "--input-format", "stream-json", *kept]
+    return [argv[0], "--input-format", "stream-json", *kept]
 
 
 @dataclass
@@ -69,6 +91,17 @@ class TurnLedger:
         with self._lock:
             self.outstanding += 1
             self.steering = False
+
+    def hold(self, paused: bool) -> bool | None:
+        with self._lock:
+            if self.closed:
+                return None
+            if self.paused == paused:
+                return False
+            self.paused = paused
+            if not paused:
+                self.outstanding += 1
+            return True
 
     def sent_interrupt(self, request_id: str) -> None:
         with self._lock:
@@ -128,11 +161,13 @@ SESSION_ENDED: Outcome = ("rejected", "session ended")
 
 @dataclass
 class ClaudeSteer:
-    brief: str
+    brief: str | Callable[[], str]
     spool: Path
     job_id: str
     record_steer: Callable[[str, str, str | None, str, bool], None]
     log: Callable[[str], None]
+    budget: Budget
+    session: Session
     ledger: TurnLedger = field(default_factory=TurnLedger)
     poll_seconds: float = 0.5
     interrupt_wait: float = 2.0
@@ -147,7 +182,8 @@ class ClaudeSteer:
         self._stdin = stdin
         self.ledger.wrote_user()
         try:
-            self._write(user_frame(self.brief))
+            brief = self.brief() if callable(self.brief) else self.brief
+            self._write(user_frame(brief))
         except (OSError, ValueError) as exc:
             self.log(f"steer: brief write failed: {exc}")
             self._close()
@@ -166,6 +202,12 @@ class ClaudeSteer:
         for request in requests:
             self._apply(request)
         return {request.id for request in requests}
+
+    def consume(self, stdout: IO[bytes]) -> None:
+        try:
+            tee_output(self.session.consume, self.observe)(stdout)
+        finally:
+            self._close()  # Claude can exit without a result frame.
 
     def observe(self, event: dict[str, Any]) -> None:
         if self.ledger.observe(event):
@@ -239,8 +281,26 @@ class ClaudeSteer:
         self._close()
         return ("applied", "")
 
-    def _unsupported(self, request: SteerRequest) -> Outcome:
-        return ("rejected", f"{request.op} is not supported yet")
+    def _pause(self, request: SteerRequest) -> Outcome:
+        changed = self.ledger.hold(True)
+        if changed is None:
+            return SESSION_ENDED
+        if changed:
+            self.budget.pause()
+            self.session.set_paused(True)
+            self._interrupt(request)
+        return ("applied", "")
+
+    def _resume(self, request: SteerRequest) -> Outcome:
+        changed = self.ledger.hold(False)
+        if changed is None:
+            return SESSION_ENDED
+        if not changed:
+            return ("rejected", "not paused")
+        self.budget.resume()
+        self.session.set_paused(False)
+        self._write(user_frame(continuation(request.text)))
+        return ("applied", "")
 
     def _interrupt(self, request: SteerRequest) -> None:
         if self.ledger.outstanding == 0:
@@ -265,6 +325,6 @@ class ClaudeSteer:
 OPS: Mapping[str, Callable[[ClaudeSteer, SteerRequest], Outcome]] = {
     "nudge": ClaudeSteer._nudge,
     "stop": ClaudeSteer._stop,
-    "pause": ClaudeSteer._unsupported,
-    "resume": ClaudeSteer._unsupported,
+    "pause": ClaudeSteer._pause,
+    "resume": ClaudeSteer._resume,
 }

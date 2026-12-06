@@ -60,7 +60,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from lib import codex_app_server, codex_rollout, telemetry
+from lib import codex_app_server, codex_rollout, cursor_usage, telemetry
 from lib.harness_env import ACCOUNT_ISOLATION, account_home_env
 from lib.harnesses.gemini import UNSET as GEMINI_UNSET
 from lib.job_token import PROOF_ENV
@@ -196,6 +196,13 @@ def codex_usage_remote_script(home: str | None = None) -> str:
     return _login(
         f'{account} python3 -I -S -c "$2" 2>/dev/null; exec {account} python3 -I -S -c "$3"', (home, driver, rollout)
     )
+
+
+def cursor_usage_remote_script(home: str | None = None) -> str:
+    source = Path(cursor_usage.__file__).read_text(encoding="utf-8")
+    dropped = "".join(f"-u {name} " for name in ACCOUNT_ISOLATION["cursor"].tokens)
+    assigns = "".join(f"{name}={shlex.quote(value)} " for name, value in sorted(account_home_env("cursor", home).items()))
+    return _login(f'cd && exec /usr/bin/env {dropped}{assigns}python3 -I -S -c "$1"', (source,))
 
 
 def _positional(first: int, count: int) -> str:

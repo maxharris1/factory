@@ -1062,7 +1062,8 @@ def _smoke_orch(tmp_path: Path) -> Path:
         "    qa_storage:\n"
         "      bucket: factory-qa\n      region: us-east-1\n"
         "      access_key_env: QA_KEY\n      secret_key_env: QA_SECRET\n"
-        f"      evidence_root: {evidence_root}\n",
+        f"      evidence_root: {evidence_root}\n"
+        "      evidence_url: https://dash.test\n",
         encoding="utf-8",
     )
     return orch

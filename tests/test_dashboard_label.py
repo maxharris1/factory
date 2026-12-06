@@ -305,9 +305,9 @@ def test_a_github_connection_cut_mid_reply_is_audited(
     label_client: Client, fake_github: FakeGitHub, audit: Path, cut: str, written: list[str]
 ) -> None:
     fake_github.cut = cut
-    assert label(label_client, f"{REPO}#7") == (502, {"error": "github", "github_status": 0})
+    assert label(label_client, f"{REPO}#7") == (502, {"error": "github", "github_status": 200})
     assert fake_github.issues[(REPO, 7)]["labels"] == written
-    assert audit_lines(audit) == [{**audit_line(f"{REPO}#7", READY, "github"), "github_status": 0}]
+    assert audit_lines(audit) == [{**audit_line(f"{REPO}#7", READY, "github"), "github_status": 200}]
 
 
 def test_an_unexpected_failure_in_the_handler_is_audited(
@@ -665,8 +665,8 @@ def test_cut_reply_on_delete_is_audited(
 ) -> None:
     fake_github.issues[(REPO, 34)]["labels"] = [HOLD]
     fake_github.cut = rf"DELETE /repos/{REPO}/issues/34/labels/.*"
-    assert label(label_client, f"{REPO}#34", op="release") == (502, {"error": "github", "github_status": 0})
-    assert audit_lines(audit) == [{**audit_line(f"{REPO}#34", HOLD, "github", op="release"), "github_status": 0}]
+    assert label(label_client, f"{REPO}#34", op="release") == (502, {"error": "github", "github_status": 200})
+    assert audit_lines(audit) == [{**audit_line(f"{REPO}#34", HOLD, "github", op="release"), "github_status": 200}]
 
 
 def test_label_routes_keep_audit_permissions_compact_and_leak_no_credentials(

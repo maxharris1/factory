@@ -18,6 +18,8 @@ day, weekends included, when it is over STALE_SECONDS old or from an earlier
 day, and no pass stamped that day in `usage_record_reminder`. Each stale
 record queues one Grok wake asking Max to run `orch usage record`; the
 table keeps the announced record's time, so only a newer record rearms it.
+A record's time is that of the account's newest number, a live one
+included, so a fresh live number keeps it quiet.
 Nothing here reads a credential file.
 """
 
@@ -45,8 +47,9 @@ from lib.usage_readings import (
     RESET_HORIZON_SECONDS,
     STALE_SECONDS,
     TABLE,
+    Reading,
     ensure_table,
-    newest_by_account,
+    measured_at,
     reset_time,
     stored,
     tables,
@@ -172,7 +175,7 @@ def due(connection: sqlite3.Connection, config: MachinesConfig, now: float) -> l
     today = _day(now)
     stamped = dict(connection.execute(f"SELECT account, day FROM {REMINDER_TABLE}").fetchall())
     return [
-        record for record in _newest(connection, config, now)
+        record for record in _newest(connection, config)
         if stamped.get(record.account) != today
         and (now - record.observed_at > STALE_SECONDS or _day(record.observed_at) < today)
     ]
@@ -207,18 +210,24 @@ def remind(queue: SQLiteJobQueue, config: MachinesConfig, repo: str | None, now:
     return jobs
 
 
-def _newest(connection: sqlite3.Connection, config: MachinesConfig, now: float) -> list[Record]:
+def _newest(connection: sqlite3.Connection, config: MachinesConfig) -> list[Record]:
     manual = {account.id: account.harness for account in config.accounts if account.harness in NOT_TRACKED}
-    return [
-        Record(
+    found: dict[str, list[Reading]] = {}
+    for row in stored(connection) or []:
+        reading = row.reading()
+        if reading is not None and row.account in manual:
+            found.setdefault(str(row.account), []).append(reading)
+    records = []
+    for account, readings in sorted(found.items()):
+        weekly = [r for r in readings if r.window == "seven_day" and r.used is not None]
+        observed = measured_at(readings)
+        records.append(Record(
             account,
             manual[account],
-            max(reading.observed_at for reading in windows.values()),
-            windows["seven_day"].used if "seven_day" in windows else None,
-        )
-        for account, windows in sorted(newest_by_account(stored(connection) or [], now).items())
-        if account in manual
-    ]
+            max(r.observed_at for r in readings) if observed is None else observed,
+            max(weekly, key=lambda r: r.observed_at).used if weekly else None,
+        ))
+    return records
 
 
 def _day(at: float) -> str:

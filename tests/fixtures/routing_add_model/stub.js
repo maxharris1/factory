@@ -5,7 +5,8 @@
     'qa-mismatch-http': {status: 400, error: 'model-family-mismatch'},
     'qa-bad-model-apply': {result: 'refused', error: 'bad-model'},
     'qa-mismatch-apply': {result: 'refused', error: 'model-family-mismatch'},
-    'qa-failed': {result: 'failed', error: 'routing-db'}
+    'qa-failed': {result: 'failed', error: 'routing-db'},
+    'qa-held-slug': {result: 'applied', error: null, held: true}
   };
   var APPLIED = {result: 'applied', error: null};
   var realFetch = window.fetch.bind(window);
@@ -24,7 +25,8 @@
     if (body.op !== 'add-model') return reply(202, {id: 'qa-mix-' + seq});
     var outcome = OUTCOMES[body.model] || APPLIED;
     if (outcome.status) return reply(outcome.status, {error: outcome.error});
-    queued.push({id: 'qa-slug-' + seq, harness: body.harness, model: body.model, outcome: outcome, due: polls + 2});
+    queued.push({id: 'qa-slug-' + seq, harness: body.harness, model: body.model, outcome: outcome,
+                 due: outcome.held ? Infinity : polls + 2});
     return reply(202, {id: 'qa-slug-' + seq});
   }
   function resultRow(req) {
@@ -56,6 +58,9 @@
     return copy;
   }
 
+  window.qaFixtureRelease = function () {
+    queued.forEach(function (req) { req.due = Math.min(req.due, polls + 1); });
+  };
   window.fetch = function (url, opts) {
     var path = String(url).split('?')[0];
     if (path === '/api/session') return reply(200, {signed_in: true, login: 'qa-fixture', csrf: 'qa-fixture'});

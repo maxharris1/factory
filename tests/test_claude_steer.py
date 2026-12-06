@@ -15,7 +15,7 @@ import pytest
 from lib import steer_control
 from lib.harnesses.claude import ClaudeDriver
 from lib.harnesses.claude_steer import (
-    ClaudeSteer, Tee, TurnLedger, interrupt_frame, steer_argv, tee_output, user_frame,
+    ClaudeSteer, Tee, TurnLedger, continuation, interrupt_frame, requested, steer_argv, tee_output, user_frame,
 )
 from lib.telemetry import MAX_LINE_BYTES, Scrubber, Session, stream_flags
 
@@ -55,6 +55,17 @@ def test_frames_match_the_measured_stdin_writes():
         interrupt_frame("interrupt-2967"),
         user_frame("Reply only FOLLOWUP-2967."),
     ]
+
+
+@pytest.mark.parametrize(("owner", "environment", "expected"), [
+    ("claude", {steer_control.SPOOL_ENV: "/spool"}, True),
+    ("claude", {steer_control.SPOOL_ENV: ""}, True),
+    ("claude", {}, False),
+    ("codex", {steer_control.SPOOL_ENV: "/spool"}, False),
+    ("codex", {}, False),
+])
+def test_steering_requested_only_for_claude_owner_with_spool_set(owner, environment, expected):
+    assert requested(owner, environment) is expected
 
 
 @pytest.mark.parametrize(("argv", "expected"), [
@@ -278,12 +289,27 @@ class StampedPipe:
 
 
 @dataclass
+class Recorder:
+    calls: list[str]
+
+    def pause(self) -> None:
+        self.calls.append("Budget.pause")
+
+    def resume(self) -> None:
+        self.calls.append("Budget.resume")
+
+    def set_paused(self, paused: bool) -> None:
+        self.calls.append(f"Session.set_paused({paused})")
+
+
+@dataclass
 class Live:
     proc: subprocess.Popen
     spool: Path
     transcript: Path
     records: list[tuple] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
+    calls: list[str] = field(default_factory=list)
     writes: list[tuple[float, bytes]] = field(default_factory=list)
     feeder: threading.Thread | None = None
 
@@ -296,7 +322,11 @@ class Live:
         self.feeder.join(10)
         assert not self.feeder.is_alive(), "feed returned"
         assert self.proc.wait(10) == 0
-        rows = (row.split(" ", 1) for row in self.transcript.read_text().splitlines())
+        return self.seen()
+
+    def seen(self) -> list[tuple[float, str]]:
+        text = self.transcript.read_text() if self.transcript.exists() else ""
+        rows = (row.split(" ", 1) for row in text.splitlines())
         return [(float(stamp), tag(line)) for stamp, line in rows]
 
     def lines(self) -> list[str]:
@@ -325,6 +355,7 @@ def live(tmp_path):
         ids = [run.enqueue(op, text) for op, text in queued]
         steer = ClaudeSteer(brief=brief, spool=run.spool, job_id=JOB,
                             record_steer=lambda *args: run.records.append(args), log=run.logs.append,
+                            budget=Recorder(run.calls), session=Recorder(run.calls),
                             poll_seconds=0.02, interrupt_wait=interrupt_wait)
         threading.Thread(target=tee_output(drain, steer.observe), args=(proc.stdout,), daemon=True).start()
         run.feeder = threading.Thread(target=steer.feed, args=(StampedPipe(proc.stdin, run.writes),), daemon=True)
@@ -390,17 +421,37 @@ def test_stop_interrupts_the_turn_then_closes_stdin_and_rejects_a_queued_nudge(l
     assert run.acks() == {stop: "applied", nudge: "rejected"}
 
 
-def test_pause_is_rejected_without_writing_a_frame(live):
-    run, [pause, stop] = live("LONG brief", queued=(("pause", None), ("stop", None)))
+def test_pause_holds_stdin_open_through_a_chat_turn_until_resume(live):
+    run, [pause, again] = live("LONG brief", "--delay", "0.1", queued=(("pause", None), ("pause", None)))
+    wait_for(lambda: "< result:aborted_streaming" in [line for _, line in run.seen()])
+    nudge = run.enqueue("nudge", "short")
+    wait_for(lambda: [line for _, line in run.seen()][-2:] == ["> user:short", "< result:completed"])
+    resume = run.enqueue("resume", "go on")
     assert run.lines() == [
         "> user:LONG brief",
         "> control_request:interrupt",
-        f"< control_response:interrupt-{stop}",
+        f"< control_response:interrupt-{pause}",
         "< result:aborted_streaming",
+        "> user:short",
+        "< result:completed",
+        f"> user:{continuation('go on')}",
+        "< result:completed",
         "> EOF",
     ]
-    assert run.records == [("ops", "pause", None, "rejected", False), ("ops", "stop", None, "applied", False)]
-    assert run.acks() == {pause: "rejected", stop: "applied"}
+    assert continuation("go on").endswith("\n\ngo on") and continuation("  ") == continuation(None)
+    assert run.records == [("ops", "pause", None, "applied", False), ("ops", "pause", None, "applied", False),
+                           ("ops", "nudge", "short", "applied", False), ("ops", "resume", "go on", "applied", False)]
+    assert run.acks() == {pause: "applied", again: "applied", nudge: "applied", resume: "applied"}
+    assert run.calls == ["Budget.pause", "Session.set_paused(True)", "Budget.resume", "Session.set_paused(False)"]
+
+
+def test_resume_while_running_is_rejected_without_a_frame(live):
+    run, [resume, stop] = live("LONG brief", queued=(("resume", "go on"), ("stop", None)))
+    assert [line for line in run.lines() if line.startswith("> user")] == ["> user:LONG brief"]
+    assert run.records == [("ops", "resume", "go on", "rejected", False), ("ops", "stop", None, "applied", False)]
+    assert run.acks() == {resume: "rejected", stop: "applied"}
+    assert json.loads(next(run.spool.glob(f"*{resume}.json")).read_text())["ack"]["detail"] == "not paused"
+    assert run.calls == []
 
 
 def test_a_write_after_the_cli_exits_is_acked_failed(live):
@@ -510,7 +561,7 @@ def test_a_nudge_accepted_against_the_last_result_keeps_stdin_open(tmp_path):
     stdin = os.fdopen(write_end, "wb")
     records = []
     steer = ClaudeSteer(brief="brief", spool=spool, job_id=JOB, record_steer=lambda *args: records.append(args),
-                        log=print, interrupt_wait=0.05)
+                        log=print, budget=Recorder([]), session=Recorder([]), interrupt_wait=0.05)
     steer._stdin = stdin
     steer.ledger.wrote_user()
     try:
@@ -561,8 +612,10 @@ class PipeRun:
         frames = []
         reader = threading.Thread(target=lambda: frames.extend(os.fdopen(read_end, "rb")), daemon=True)
         reader.start()
+        calls: list[str] = []
         steer = ClaudeSteer(brief="brief", spool=self.spool, job_id=JOB, record_steer=self.record, log=self.log,
-                            poll_seconds=0.01, interrupt_wait=0.01, ack_retry_seconds=ack_retry_seconds)
+                            budget=Recorder(calls), session=Recorder(calls), poll_seconds=0.01, interrupt_wait=0.01,
+                            ack_retry_seconds=ack_retry_seconds)
         feeder = threading.Thread(target=steer.feed, args=(os.fdopen(write_end, "wb"),), daemon=True)
         feeder.start()
         feeder.join(10)
@@ -588,15 +641,15 @@ def pipe_run(tmp_path):
 
 def test_an_ack_that_cannot_read_the_request_keeps_its_outcome_and_never_replays_it(pipe_run):
     nudge = pipe_run.enqueue("nudge", "send this once")
-    pipe_run.enqueue("pause")
+    pipe_run.enqueue("resume")
     [nudge_file] = [path for path in pipe_run.spool.iterdir() if nudge in path.name]
     pipe_run.on_record[("nudge", 1)] = lambda: nudge_file.chmod(0)
-    pipe_run.on_record[("pause", 2)] = lambda: (nudge_file.chmod(0o640), pipe_run.enqueue("stop"))
+    pipe_run.on_record[("resume", 2)] = lambda: (nudge_file.chmod(0o640), pipe_run.enqueue("stop"))
     assert pipe_run.feed() == ["brief", "send this once"]
-    assert pipe_run.records == [("nudge", "applied"), ("pause", "rejected"), ("stop", "applied")]
+    assert pipe_run.records == [("nudge", "applied"), ("resume", "rejected"), ("stop", "applied")]
     assert [log.split(": ", 2)[:2] for log in pipe_run.logs] == [["steer", f"ack {nudge} failed"]]
     assert {body["op"]: body["ack"]["status"] for body in pipe_run.entries().values()} == {
-        "nudge": "applied", "pause": "rejected", "stop": "applied"}
+        "nudge": "applied", "resume": "rejected", "stop": "applied"}
 
 
 def test_an_ack_failure_on_the_final_drain_is_retried_before_feed_returns(pipe_run):

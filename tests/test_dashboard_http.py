@@ -357,6 +357,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.label_writes: list[tuple[str, int, list[str], str]] = []
         self.label_removals: list[tuple[str, int, str, str]] = []
         self.cut: str | None = None
+        self.comment_fields: dict = {}
 
     @property
     def base(self) -> str:
@@ -514,7 +515,7 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             app = {"slug": "some-app"} if token in (VIA_APP_TOKEN, OAUTH_VIA_APP_TOKEN) else None
             self._reply(201, {
                 "html_url": f"https://github.com/{found[1]}/issues/{found[2]}#issuecomment-{number}",
-                "user": {"login": login}, "performed_via_github_app": app,
+                "user": {"login": login}, "performed_via_github_app": app, **fake.comment_fields,
             })
             return
         found = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)/labels", self.path)
@@ -719,7 +720,7 @@ def test_actions_off_answers_the_steer_route_not_found(site: Path, get) -> None:
 
 def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_github) -> None:
     assert max_client.session() == {"signed_in": True, "login": "maxharris1",
-                                     "csrf": max_client.csrf, "account_signin": False}
+                                     "csrf": max_client.csrf, "account_signin": False, "steer": False}
     status, answer = comment(max_client)
     assert status == 201
     assert answer["url"].startswith(f"https://github.com/{REPO}/issues/12#issuecomment-")
@@ -1921,6 +1922,7 @@ def test_a_github_failure_shows_its_status_and_never_its_body(
     act_client: Client, fake_github, audit: Path, status: int
 ) -> None:
     fake_github.fail = status
+    status = status or 200
     hint = {"hint": HINT} if status in (403, 404) else {}
     assert act(act_client, "42", "another-round") == (
         502, {"error": "github", "github_status": status, **hint})
@@ -2321,12 +2323,21 @@ def test_a_github_failure_reading_a_comment_shows_its_status_and_never_its_body(
     ask_client: Client, fake_github, status: int
 ) -> None:
     fake_github.fail = status
+    status = status or 200
     hint = {"hint": HINT} if status in (403, 404) else {}
     assert ask(ask_client) == (502, {"error": "github", "github_status": status, **hint})
     for _, headers, body in ask_client.seen:
         assert CANARY.encode() not in body
         assert CANARY not in " ".join(value for _, value in headers)
     assert ask_client.session()["signed_in"] is True
+
+
+def test_a_github_answer_cut_after_its_status_reading_a_comment_shows_that_status(
+    ask_client: Client, fake_github
+) -> None:
+    fake_github.comments[(REPO, ASK_ID)] = github_comment("Which colour?")
+    fake_github.cut = r"GET /repos/[^/]+/[^/]+/issues/comments/\d+"
+    assert ask(ask_client) == (502, {"error": "github", "github_status": 200})
 
 
 @pytest.mark.parametrize("require_auth_reads,expected_path", [(False, "Path=/api"), (True, "Path=/;")])
@@ -3247,6 +3258,23 @@ def test_add_model_bad_token(settings_client: Client, spool: Path, model: object
     assert (spool / f"{answer['id']}.json").is_file()
 
 
+def test_remove_model_queues_without_version_and_validates_token(
+    settings_client: Client, spool: Path, actions_site: Path,
+) -> None:
+    body = {"target": "routing", "op": "remove-model", "harness": "codex", "model": "gpt-custom"}
+    status_data = json.loads((actions_site / "status.json").read_text(encoding="utf-8"))
+    status_data.pop("routing_editor", None)
+    (actions_site / "status.json").write_text(json.dumps(status_data), encoding="utf-8")
+    assert settings_client.post("/api/settings", {**body, "model": "bad/slug"}) == (400, {"error": "bad-model"})
+    assert settings_client.post("/api/settings", {**body, "model": "claude-opus-5-5"}) == (
+        400, {"error": "model-family-mismatch"},
+    )
+    status, answer = settings_client.post("/api/settings", body)
+    assert status == 202 and set(answer) == {"id"}
+    queued = json.loads((spool / f"{answer['id']}.json").read_bytes())
+    assert {key: queued[key] for key in body} == body
+
+
 @pytest.mark.parametrize("harness", role_router.KNOWN_HARNESSES)
 @pytest.mark.parametrize("model", [
     "claude-custom", "sonnet", "opus.4", "haiku:3", "fable5", "FABLE-CUSTOM",
@@ -3307,7 +3335,7 @@ def test_http_add_model_family_faults(
 
 
 def test_the_server_routing_rules_match_lib() -> None:
-    assert server_module.ROUTING_OPS == routing_settings.ACTIONS + ("add-model",)
+    assert server_module.ROUTING_OPS == routing_settings.ACTIONS + ("add-model", "remove-model")
     assert server_module.ROUTING_ROLES == routing_settings.ROLES
     assert server_module.ROUTING_DIFFICULTIES == routing_settings.DIFFICULTIES
     assert server_module.ROUTING_POOL_ROLES == routing_settings._POOL_ROLES
@@ -3315,6 +3343,7 @@ def test_the_server_routing_rules_match_lib() -> None:
     assert server_module.ROUTING_MODEL_TOKEN.pattern == schema.MODEL_TOKEN.pattern
     assert server_module.ROUTING_MIX_KEYS == frozenset(settings_apply._ROUTING_MIX_KEYS)
     assert server_module.ROUTING_OP_KEYS["add-model"] | {"id", "actor", "requested_at"} == settings_apply.ADD_MODEL_KEYS
+    assert server_module.ROUTING_OP_KEYS["remove-model"] | {"id", "actor", "requested_at"} == settings_apply.REMOVE_MODEL_KEYS
     assert set(server_module.ROUTING_OP_KEYS) == set(settings_apply.ROUTING_OP_KEYS)
     for op, keys in server_module.ROUTING_OP_KEYS.items():
         assert keys | {"id", "actor", "requested_at"} == settings_apply.ROUTING_OP_KEYS[op]
@@ -3485,7 +3514,17 @@ def test_pool_only_posts_preserve_inherited_then_explicit_shares(
             assert editor["pools"] == expected["pools"]
             if expected_shares is None:
                 assert editor["shares_defaults"] is True
-                assert editor["rows"] == defaults["rows"]
+                assert [
+                    {k: row[k] for k in ("harness", "difficulty", "build", "review", "orchestrate", "qa")}
+                    for row in editor["rows"]
+                ] == [
+                    {k: row[k] for k in ("harness", "difficulty", "build", "review", "orchestrate", "qa")}
+                    for row in defaults["rows"]
+                ]
+                plan_by_harness = {row["harness"]: row["plan"] for row in editor["rows"]}
+                assert plan_by_harness["codex"]["share"] == 100
+                assert plan_by_harness["codex"]["model"] == expected["pools"]["plan"][0]["model"]
+                assert plan_by_harness["claude"]["listed"] is False
                 assert editor["audit"][0]["new"] == "defaults"
                 table = routing_settings.live_table(conn, config)
                 assert (table.build, table.review, table.build_off, table.review_off) == (
@@ -4823,20 +4862,30 @@ STEER_RUNNING_JOB = "0123456789abcdef" * 2
 STEER_QUEUED_JOB = "fedcba9876543210" * 2
 STEER_QA_JOB = "00112233445566778899aabbccddeeff"
 STEER_UNKNOWN_JOB = "abcdef0123456789" * 2
+STEER_ISSUE_JOB = "1111222233334444" * 2
+STEER_LINEAR_JOB = "5555666677778888" * 2
 
 
-def _job_row(job_id: str, action: str, stoppable: bool) -> dict:
+def _job_row(job_id: str, action: str, stoppable: bool, **ticket) -> dict:
     return {"job": f"{REPO}#12", "recipient": "claude-bot", "action": action,
-            "job_parts": [job_id[:16], job_id[16:]], "stoppable": stoppable}
+            "job_parts": [job_id[:16], job_id[16:]], "stoppable": stoppable, **ticket}
 
 
 STEER_SNAPSHOT = {
     **SNAPSHOT,
-    "running": [_job_row(STEER_RUNNING_JOB, "build", True), _job_row(STEER_QA_JOB, "qa", False)],
+    "running": [
+        _job_row(STEER_RUNNING_JOB, "build", True, repo=REPO, ticket_id="12", source="#12", pr="34"),
+        _job_row(STEER_QA_JOB, "qa", False),
+        _job_row(STEER_ISSUE_JOB, "build", True, repo=REPO, ticket_id="12", source="#12", pr=None),
+        _job_row(STEER_LINEAR_JOB, "build", True, repo=REPO, ticket_id="ENG-7", source=None, pr=None),
+    ],
     "queued": [_job_row(STEER_QUEUED_JOB, "review", True)],
 }
 NUDGE = {"op": "nudge", "text": "Rerun the flaky test before you push."}
+NUDGE_NOTE = (f"**Steering note** (nudge) for job `{STEER_RUNNING_JOB[:8]}` from maxharris1 via Mission Control"
+              f"\n\n> {NUDGE['text']}")
 STEER_AUDIT_KEYS = {"at", "login", "route", "job_id", "op", "pin_to_pr", "result"}
+STEER_QUEUED_KEYS = STEER_AUDIT_KEYS | {"request_id", "pinned", "pin_result"}
 
 
 def steer(client: Client, job_id: str = STEER_RUNNING_JOB, payload: dict | None = None, **overrides):
@@ -4956,8 +5005,10 @@ def test_steer_route_writes_one_atomic_request(
 
     status, answer = steer(steer_client, payload=payload)
     assert status == 202
+    pinned = payload.get("pin_to_pr", False)
+    pin = {"pin_url": f"https://github.com/{REPO}/issues/34#issuecomment-1"} if pinned else {}
     assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": payload["op"],
-                      "status": "queued", "pinned": False}
+                      "status": "queued", "pinned": pinned, **pin}
     (name,) = os.listdir(steer_spool)
     assert re.fullmatch(rf"\d{{20}}-{answer['id']}\.json", name)
     assert stat.S_IMODE((steer_spool / name).stat().st_mode) == 0o640
@@ -4969,7 +5020,8 @@ def test_steer_route_writes_one_atomic_request(
     assert audit_lines(audit) == [{"at": "2026-01-15T20:04:00Z", "login": "maxharris1", "route": "steer",
                                    "job_id": STEER_RUNNING_JOB, "op": payload["op"],
                                    "pin_to_pr": payload.get("pin_to_pr"), "result": "queued",
-                                   "request_id": answer["id"]}]
+                                   "request_id": answer["id"], "pinned": pinned,
+                                   "pin_result": "posted" if pinned else None}]
 
 
 def test_steer_audit_scrubs_secrets(
@@ -4989,10 +5041,208 @@ def test_steer_audit_scrubs_secrets(
     raw = audit.read_text(encoding="utf-8")
     for marker in ("TEXT-MARKER-3b7e", "SESSION-MARKER-5f2c", "CSRF-MARKER-9d1a", MAX_TOKEN, "LEAKCANARY"):
         assert marker not in raw
+    assert answer["pinned"] is True and "issuecomment-" not in raw
     queued, refused = audit_lines(audit)
-    assert set(queued) == STEER_AUDIT_KEYS | {"request_id"} and queued["request_id"] == answer["id"]
+    assert set(queued) == STEER_QUEUED_KEYS and queued["request_id"] == answer["id"]
     assert set(refused) == STEER_AUDIT_KEYS and refused["result"] == "job-not-running"
     assert refused["job_id"] == STEER_QUEUED_JOB and refused["pin_to_pr"] is None
+
+
+def _queued_line(audit: Path) -> dict:
+    (line,) = audit_lines(audit)
+    assert set(line) <= STEER_QUEUED_KEYS | {"github_status"} and line["result"] == "queued"
+    return line
+
+
+def _spooled(steer_spool: Path, job_id: str) -> list:
+    from lib import steer_control
+
+    return steer_control.poll_requests(steer_spool, job_id)
+
+
+def test_steer_pin_posts_the_note_on_the_pr(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path
+) -> None:
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert fake_github.posts == [(REPO, 34, NUDGE_NOTE, "maxharris1")]
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": True, "pin_url": f"https://github.com/{REPO}/issues/34#issuecomment-1"}
+    (request,) = _spooled(steer_spool, STEER_RUNNING_JOB)
+    assert (request.id, request.text, request.pin_to_pr) == (answer["id"], NUDGE["text"], True)
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (True, "posted") and "github_status" not in line
+
+
+def test_steer_pin_falls_back_to_the_issue(steer_client: Client, fake_github, audit: Path) -> None:
+    status, answer = steer(steer_client, STEER_ISSUE_JOB, {**NUDGE, "pin_to_pr": True})
+    assert status == 202 and answer["pinned"] is True
+    assert answer["pin_url"] == f"https://github.com/{REPO}/issues/12#issuecomment-1"
+    assert [(repo, number) for repo, number, _, _ in fake_github.posts] == [(REPO, 12)]
+    assert _queued_line(audit)["pin_result"] == "posted"
+
+
+def test_steer_pin_has_no_target_for_a_linear_ticket(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path
+) -> None:
+    status, answer = steer(steer_client, STEER_LINEAR_JOB, {**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_LINEAR_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "no-target"}
+    assert fake_github.posts == []
+    assert len(_spooled(steer_spool, STEER_LINEAR_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (False, "no-target")
+
+
+@pytest.mark.parametrize("code", [500, 401])
+def test_steer_pin_reports_a_github_failure_after_queueing(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path, code: int
+) -> None:
+    fake_github.fail = code
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "github", "github_status": code}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"], line["github_status"]) == (False, "github", code)
+    set_cookies = [value for key, value in steer_client.seen[-1][1] if key.lower() == "set-cookie"]
+    cleared = any(c.startswith("factory_session=;") and "Max-Age=0" in c for c in set_cookies)
+    assert cleared is (code == 401), set_cookies
+    fake_github.fail = None
+    assert steer_client.session()["signed_in"] is (code != 401)
+
+
+def test_steer_pin_without_a_github_http_status_reports_none(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path
+) -> None:
+    fake_github.shutdown()
+    fake_github.server_close()
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "github"}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (False, "github") and "github_status" not in line
+
+
+@pytest.mark.parametrize("case,code", [("bad-json", 200), ("no-url", 201), ("cut-body", 201)])
+def test_steer_pin_keeps_the_http_status_of_an_unreadable_github_answer(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path, case: str, code: int
+) -> None:
+    if case == "bad-json":
+        fake_github.fail = 0
+    elif case == "no-url":
+        fake_github.comment_fields = {"html_url": None}
+    else:
+        fake_github.cut = r"POST /repos/[^/]+/[^/]+/issues/\d+/comments"
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "github", "github_status": code}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert line["request_id"] == answer["id"]
+    assert (line["pinned"], line["pin_result"], line["github_status"]) == (False, "github", code)
+
+
+def _read_only_session_files(monkeypatch) -> None:
+    real_unlink = os.unlink
+
+    def read_only_unlink(path, *args, **kwargs):
+        if server_module.SESSION_FILE.fullmatch(os.fsdecode(path)):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(server_module.os, "unlink", read_only_unlink)
+
+
+def test_steer_pin_keeps_the_github_401_when_session_cleanup_fails(
+    serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path,
+    session_store: Path, monkeypatch
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(audit=audit, steer=steer_spool, session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    _read_only_session_files(monkeypatch)
+    fake_github.fail = 401
+    status, answer = steer(client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "session-store", "github_status": 401}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pin_result"], line["github_status"]) == ("session-store", 401)
+    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
+    assert len(list(session_store.iterdir())) == 1
+
+
+def test_a_failed_session_cleanup_after_github_401_keeps_the_session_on_existing_routes(
+    serve_actions, fake_github, session_store: Path, monkeypatch
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    _read_only_session_files(monkeypatch)
+    fake_github.fail = 401
+    assert comment(client) == (500, {"error": "session-store"})
+    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
+    assert len(list(session_store.iterdir())) == 1
+    fake_github.fail = None
+    assert client.session()["signed_in"] is True
+
+
+@pytest.mark.parametrize("payload", [
+    {"op": "pause", "pin_to_pr": True},
+    {"op": "stop", "text": "  ", "pin_to_pr": True},
+])
+def test_steer_pin_needs_text(steer_client: Client, fake_github, steer_spool: Path, audit: Path,
+                              payload) -> None:
+    status, answer = steer(steer_client, payload=payload)
+    assert status == 202
+    assert (answer["status"], answer["pinned"], answer["pin_error"]) == ("queued", False, "no-text")
+    assert fake_github.posts == [] and not any(call.startswith("POST /repos") for call in fake_github.calls)
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    assert _queued_line(audit)["pin_result"] == "no-text"
+
+
+def test_steer_pin_not_asked_posts_nothing(steer_client: Client, fake_github, audit: Path) -> None:
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": False})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False}
+    assert fake_github.posts == []
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (False, None) and "github_status" not in line
+
+
+def test_steer_pin_quotes_every_line_of_the_text() -> None:
+    note = server_module.format_steer_note("stop", STEER_RUNNING_JOB, "maxharris1", "First.\n\n/ok then")
+    assert note == (f"**Steering note** (stop) for job `{STEER_RUNNING_JOB[:8]}` from maxharris1 via Mission Control"
+                    "\n\n> First.\n>\n> /ok then")
+    assert server_module.REFUSED_FIRST_LINE.match(note.splitlines()[0]) is None
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("approver", {"steer": True}),
+    ("no-spool", {"steer": False}),
+    ("non-approver", {"steer": False}),
+    ("signed-out", {}),
+])
+def test_session_steer_flag(serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path,
+                            case, expected) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(audit=audit, steer=None if case == "no-spool" else steer_spool)
+    if case == "non-approver":
+        _forge(client, "someone-else")
+    elif case != "signed-out":
+        assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    body = client.session()
+    assert {key: body[key] for key in ("steer",) if key in body} == expected
+    assert body["signed_in"] is (case != "signed-out")
 
 
 # --- Persistent once-per-device sessions (DASHBOARD_SESSION_STORE) -----------
@@ -5068,10 +5318,10 @@ def test_persistent_sessions_survive_server_restart_for_multiple_devices(
         assert phone.raw("GET", "/")[0] == 200
         assert laptop.raw("GET", "/")[0] == 200
         assert phone.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False,
+            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False, "steer": False,
         }
         assert laptop.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False,
+            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False, "steer": False,
         }
         assert comment(phone, "from phone after reboot")[0] == 201
         assert comment(laptop, "from laptop after reboot")[0] == 201
@@ -6552,17 +6802,23 @@ def live_stream(job_stream, monkeypatch):
 def replay_reads(monkeypatch) -> list[str]:
     reads: list[str] = []
     real_open = server_module._ReplaySource.open
+    real_frame = server_module._ReplaySource.open_browser_frame
     real_metadata = server_module.DirectSource.replay_metadata
 
     def opening(source, job_id):
         reads.append(f"open {job_id}")
         return real_open(source, job_id)
 
+    def frame(source, job_id, frame_id):
+        reads.append(f"frame {job_id} {frame_id}")
+        return real_frame(source, job_id, frame_id)
+
     def metadata(source, job_id):
         reads.append(f"metadata {job_id}")
         return real_metadata(source, job_id)
 
     monkeypatch.setattr(server_module._ReplaySource, "open", opening)
+    monkeypatch.setattr(server_module._ReplaySource, "open_browser_frame", frame)
     monkeypatch.setattr(server_module.DirectSource, "replay_metadata", metadata)
     return reads
 
@@ -7009,6 +7265,403 @@ def test_job_stream_stops_when_replay_row_vanishes(live_stream, tmp_path: Path,
                             str(tmp_path / "elsewhere" / STREAM_JOB), STREAM_JOB)
         assert stream.frame() is None
     assert _get_stream(client)[::2] == (404, NOT_FOUND)
+
+
+def _jpeg_segment(marker: int, payload: bytes) -> bytes:
+    return bytes((0xFF, marker)) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
+def _make_browser_jpeg(*comments: bytes) -> bytes:
+    return b"".join(
+        (
+            b"\xff\xd8",
+            _jpeg_segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"),
+            *(_jpeg_segment(0xFE, comment) for comment in comments),
+            _jpeg_segment(0xDB, b"\x00" + b"\x01" * 64),
+            _jpeg_segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"),
+            _jpeg_segment(0xC4, b"\x00\x01" + b"\x00" * 15 + b"\x00"),
+            _jpeg_segment(0xC4, b"\x10\x01" + b"\x00" * 15 + b"\x00"),
+            _jpeg_segment(0xDA, b"\x01\x01\x00\x00\x3f\x00"),
+            b"\x3f",
+            b"\xff\xd9",
+        )
+    )
+
+
+BROWSER_JPEG = _make_browser_jpeg()
+
+
+def _sized_browser_jpeg(target_size: int) -> bytes:
+    extra = target_size - len(BROWSER_JPEG)
+    if extra == 0:
+        return BROWSER_JPEG
+    assert extra >= 4
+    comments: list[bytes] = []
+    while extra:
+        if extra <= 65537:
+            payload_len = extra - 4
+        elif extra < 65537 + 4:
+            payload_len = extra - 8
+        else:
+            payload_len = 65533
+        comments.append(b"a" * payload_len)
+        extra -= payload_len + 4
+    data = _make_browser_jpeg(*comments)
+    assert len(data) == target_size
+    return data
+
+
+def _add_frame(directory: Path, frame_id: str = "000001", data: bytes = BROWSER_JPEG) -> Path:
+    frames = directory / "browser" / "frames"
+    frames.mkdir(parents=True, exist_ok=True)
+    path = frames / f"{frame_id}.jpg"
+    path.write_bytes(data)
+    return path
+
+
+def _get_frame(
+    client: Client, job: str = STREAM_JOB, frame: str = "000001", method: str = "GET", **headers: str
+) -> tuple[int, dict[str, str], bytes]:
+    status, body = client.raw(method, f"/api/jobs/{job}/browser/frames/{frame}.jpg", headers=headers)
+    return status, {key.lower(): value for key, value in client.seen[-1][1]}, body
+
+
+def _assert_no_host_paths(headers: dict[str, str], body: bytes, *paths: object) -> None:
+    header_text = "\n".join(f"{k}: {v}" for k, v in headers.items())
+    for item in paths:
+        secret = str(item)
+        assert secret.encode() not in body
+        assert secret not in header_text
+
+
+def _assert_valid_jpeg(data: bytes) -> tuple[int, int]:
+    assert data[:2] == b"\xff\xd8"
+    pos = 2
+    seen_dqt = False
+    seen_dht = False
+    seen_sos = False
+    seen_eoi = False
+    dimensions: tuple[int, int] | None = None
+
+    while pos < len(data):
+        assert pos + 2 <= len(data) and data[pos] == 0xFF
+        marker = data[pos + 1]
+        pos += 2
+        assert marker not in (0x00, 0xFF)
+        if marker == 0xD9:
+            assert pos == len(data)
+            seen_eoi = True
+            break
+        assert pos + 2 <= len(data)
+        length = int.from_bytes(data[pos : pos + 2], "big")
+        assert length >= 2 and pos + length <= len(data)
+        payload = data[pos + 2 : pos + length]
+        pos += length
+
+        if marker == 0xDB:
+            assert len(payload) >= 65
+            offset = 0
+            while offset < len(payload):
+                pq = payload[offset] >> 4
+                tq = payload[offset] & 0x0F
+                assert pq in (0, 1) and tq <= 3
+                offset += 1 + 64 * (pq + 1)
+                assert offset <= len(payload)
+            assert offset == len(payload)
+            seen_dqt = True
+        elif marker in (0xC0, 0xC1, 0xC2):
+            assert len(payload) >= 6
+            precision = payload[0]
+            height = int.from_bytes(payload[1:3], "big")
+            width = int.from_bytes(payload[3:5], "big")
+            components = payload[5]
+            assert precision in (8, 12)
+            assert width > 0 and height > 0 and components >= 1
+            assert len(payload) == 6 + 3 * components
+            dimensions = (width, height)
+        elif marker == 0xC4:
+            assert payload
+            offset = 0
+            while offset < len(payload):
+                assert offset + 17 <= len(payload)
+                tc = payload[offset] >> 4
+                th = payload[offset] & 0x0F
+                assert tc in (0, 1) and th <= 3
+                offset += 17 + sum(payload[offset + 1 : offset + 17])
+                assert offset <= len(payload)
+            assert offset == len(payload)
+            seen_dht = True
+        elif marker == 0xDA:
+            assert len(payload) >= 4
+            ns = payload[0]
+            assert ns >= 1 and len(payload) == 1 + 2 * ns + 3
+            scan_start = pos
+            while pos < len(data):
+                if data[pos] != 0xFF:
+                    pos += 1
+                    continue
+                assert pos + 1 < len(data)
+                next_byte = data[pos + 1]
+                if next_byte == 0x00 or 0xD0 <= next_byte <= 0xD7:
+                    pos += 2
+                    continue
+                break
+            assert pos > scan_start
+            seen_sos = True
+
+    assert seen_dqt and seen_dht and seen_sos and seen_eoi and dimensions is not None
+    return dimensions
+
+
+def test_browser_frame_streams_jpeg_headers_and_head(
+    job_stream, session_store: Path, advance_clock
+) -> None:
+    from lib.browser_stream import FrameStore
+    from lib.telemetry import ReplayTarget, Scrubber
+
+    _add_frame(job_stream.dir)
+    client = job_stream.start(session_store=session_store)
+    status, headers, body = _get_frame(client)
+    assert (status, body) == (200, BROWSER_JPEG)
+    assert _assert_valid_jpeg(body) == (1, 1)
+    assert headers["content-type"] == "image/jpeg"
+    assert headers["content-length"] == str(len(BROWSER_JPEG))
+    assert headers["cache-control"] == "private, max-age=86400"
+    for key, value in server_module.SECURITY_HEADERS.items():
+        if key != "Cache-Control":
+            assert headers[key.lower()] == value
+    assert "img-src 'self'" in headers["content-security-policy"]
+
+    head_status, head_headers, head_body = _get_frame(client, method="HEAD")
+    assert (head_status, head_body) == (200, b"")
+    assert _without_date(head_headers) == _without_date(headers)
+
+    raw_cookie = client.cookies["factory_session"]
+    advance_clock(2 * 86400)
+    seen = len(client.seen)
+    assert _get_frame(client)[0] == 200
+    (renewed,) = _session_set_cookies(client, seen)
+    assert renewed.startswith(f"factory_session={raw_cookie};")
+
+    published_job = "job-framestore-1"
+    published_dir = job_stream.root / published_job
+    published_jpeg = _make_browser_jpeg(b"hello")
+    store = FrameStore(ReplayTarget(published_dir), Scrubber({}), lambda _: None)
+    try:
+        frame_id = store.add(published_jpeg, NOW, "https://example.test/", "Demo", "click", True)
+    finally:
+        store.close()
+    assert frame_id == "000001"
+    job_stream.add(published_job, replay_dir=str(published_dir), finished_at=NOW)
+    pub_status, pub_headers, pub_body = _get_frame(client, published_job, frame_id)
+    assert (pub_status, pub_headers["content-type"], pub_body) == (200, "image/jpeg", published_jpeg)
+    assert pub_body != body
+    assert _assert_valid_jpeg(pub_body) == (1, 1)
+    pub_head_status, pub_head_headers, pub_head_body = _get_frame(
+        client, published_job, frame_id, method="HEAD"
+    )
+    assert (pub_head_status, pub_head_body) == (200, b"")
+    assert _without_date(pub_head_headers) == _without_date(pub_headers)
+
+
+def test_browser_frame_gates_before_replay_io(job_stream, replay_reads) -> None:
+    _add_frame(job_stream.dir)
+    anonymous = job_stream.start(sign_in=False)
+    assert _get_frame(anonymous)[::2] == (401, b'{"error": "no-session"}')
+    assert _get_frame(anonymous, method="HEAD")[::2] == (401, b"")
+
+    unlisted = job_stream.start(sign_in=False, clients=("100.64.0.9",))
+    assert _get_frame(unlisted)[::2] == (403, b'{"error": "forbidden-client"}')
+    assert _get_frame(unlisted, method="HEAD")[::2] == (403, b"")
+
+    for login in ("someone-else", "claude-bot", "maxharris1[bot]"):
+        _forge(anonymous, login)
+        assert _get_frame(anonymous)[::2] == (403, b'{"error": "not-approver"}')
+        assert _get_frame(anonymous, method="HEAD")[::2] == (403, b"")
+    assert replay_reads == []
+
+    approver = job_stream.start()
+    assert _get_frame(approver)[::2] == (200, BROWSER_JPEG)
+    assert _get_frame(approver, method="HEAD")[::2] == (200, b"")
+    assert replay_reads == [
+        f"frame {STREAM_JOB} 000001", f"metadata {STREAM_JOB}",
+        f"frame {STREAM_JOB} 000001", f"metadata {STREAM_JOB}",
+    ]
+
+
+def test_browser_frame_off_modes_404(
+    job_stream, actions_site, serve_actions, fake_github, replay_reads
+) -> None:
+    _add_frame(job_stream.dir)
+    no_replay = job_stream.start(replay=False)
+    assert _get_frame(no_replay)[::2] == (404, NOT_FOUND)
+    assert _get_frame(no_replay, method="HEAD")[::2] == (404, b"")
+
+    no_direct = serve_actions()
+    assert no_direct.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert _get_frame(no_direct)[::2] == (404, NOT_FOUND)
+    assert _get_frame(no_direct, method="HEAD")[::2] == (404, b"")
+
+    env = _direct_env(actions_site, job_stream.db, DASHBOARD_REPLAY_ROOT=str(job_stream.root))
+    with _serving(actions_site, env) as port:
+        no_actions = Client(port)
+        assert _get_frame(no_actions)[0] == 404
+        assert _get_frame(no_actions, method="HEAD")[::2] == (404, b"")
+    assert replay_reads == []
+
+
+def test_browser_frame_bad_ids_and_non_jpeg_404(job_stream, replay_reads) -> None:
+    _add_frame(job_stream.dir)
+    frames = job_stream.dir / "browser" / "frames"
+    for decoy in ("000001.png", "000001.jpeg", "000001.jpg.bak"):
+        (frames / decoy).write_bytes(BROWSER_JPEG)
+    (job_stream.dir / "browser" / "timeline.jsonl").write_bytes(b'{"frame_id":"000001"}\n')
+    job_stream.add("job-null-dir", replay_dir=None, finished_at=NOW)
+    client = job_stream.start()
+
+    no_db_paths = [
+        "/api/jobs/a/b/browser/frames/000001.jpg",
+        "/api/jobs/a%2Fb/browser/frames/000001.jpg",
+        f"/api/jobs/{'a' * 65}/browser/frames/000001.jpg",
+        "/api/jobs/%2e%2e/browser/frames/000001.jpg",
+        "/api/jobs/job!1/browser/frames/000001.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/abc.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/123456789.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/-1.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/...jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/1.2.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/%2e%2e.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/1%2F2.jpg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/000001.png",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/000001.jpeg",
+        f"/api/jobs/{STREAM_JOB}/browser/frames/000001.jpg.bak",
+        f"/api/jobs/{STREAM_JOB}/browser/timeline.jsonl",
+        f"/api/jobs/{STREAM_JOB}/events.jsonl",
+    ]
+    for path in no_db_paths:
+        for method in ("GET", "HEAD"):
+            status, body = client.raw(method, path)
+            headers = {key.lower(): value for key, value in client.seen[-1][1]}
+            assert status == 404, (method, path)
+            if method == "HEAD":
+                assert body == b"", path
+            _assert_no_host_paths(headers, body, job_stream.dir, job_stream.root)
+    assert [entry for entry in replay_reads if entry.startswith("metadata ")] == []
+
+    for job in ("..", "never-ran", "job-null-dir"):
+        for method in ("GET", "HEAD"):
+            status, headers, body = _get_frame(client, job, method=method)
+            assert (status, body) == (404, NOT_FOUND if method == "GET" else b""), (method, job)
+            _assert_no_host_paths(headers, body, job_stream.dir, job_stream.root)
+
+
+def test_browser_frame_refuses_unsafe_files_and_escapes(job_stream, tmp_path: Path) -> None:
+    outside = tmp_path / "outside-secret"
+    _add_frame(outside)
+    outside_jpg = tmp_path / "outside.jpg"
+    outside_jpg.write_bytes(BROWSER_JPEG)
+    real_dir = job_stream.root / "real-target"
+    _add_frame(real_dir)
+    _add_frame(job_stream.root)
+    (job_stream.root / "sub").mkdir()
+
+    cases: dict[str, str] = {
+        "job-outside": str(outside),
+        "job-root": str(job_stream.root),
+        "job-relative": "real-target",
+        "job-dot": f"{job_stream.root}/./real-target",
+        "job-parent": f"{job_stream.root}/sub/../real-target",
+        "job-empty-part": f"{job_stream.root}//real-target",
+    }
+
+    sym_job = job_stream.root / "sym-job"
+    sym_job.symlink_to(outside)
+    cases["job-sym-dir"] = str(sym_job)
+
+    sym_browser = job_stream.root / "sym-browser"
+    sym_browser.mkdir()
+    (sym_browser / "browser").symlink_to(outside / "browser")
+    cases["job-sym-browser"] = str(sym_browser)
+
+    sym_frames = job_stream.root / "sym-frames"
+    (sym_frames / "browser").mkdir(parents=True)
+    (sym_frames / "browser" / "frames").symlink_to(outside / "browser" / "frames")
+    cases["job-sym-frames"] = str(sym_frames)
+
+    sym_leaf = job_stream.root / "sym-leaf"
+    (sym_leaf / "browser" / "frames").mkdir(parents=True)
+    (sym_leaf / "browser" / "frames" / "000001.jpg").symlink_to(outside_jpg)
+    cases["job-sym-leaf"] = str(sym_leaf)
+
+    hardlink_leaf = job_stream.root / "hardlink-leaf"
+    (hardlink_leaf / "browser" / "frames").mkdir(parents=True)
+    os.link(outside_jpg, hardlink_leaf / "browser" / "frames" / "000001.jpg")
+    cases["job-hardlink"] = str(hardlink_leaf)
+
+    fifo_leaf = job_stream.root / "fifo-leaf"
+    (fifo_leaf / "browser" / "frames").mkdir(parents=True)
+    os.mkfifo(fifo_leaf / "browser" / "frames" / "000001.jpg")
+    cases["job-fifo"] = str(fifo_leaf)
+
+    dir_leaf = job_stream.root / "dir-leaf"
+    (dir_leaf / "browser" / "frames" / "000001.jpg").mkdir(parents=True)
+    cases["job-dir-leaf"] = str(dir_leaf)
+
+    missing_file = job_stream.root / "missing-file"
+    (missing_file / "browser" / "frames").mkdir(parents=True)
+    cases["job-missing"] = str(missing_file)
+
+    job_stream.add("job-valid", replay_dir=str(real_dir), finished_at=NOW)
+    for job_id, replay_dir in cases.items():
+        job_stream.add(job_id, replay_dir=replay_dir, finished_at=NOW)
+
+    client = job_stream.start()
+    assert _get_frame(client, "job-valid")[::2] == (200, BROWSER_JPEG)
+    for job_id in cases:
+        for method in ("GET", "HEAD"):
+            started = time.monotonic()
+            status, headers, body = _get_frame(client, job_id, method=method)
+            elapsed = time.monotonic() - started
+            assert (status, body) == (404, NOT_FOUND if method == "GET" else b""), (method, job_id)
+            assert elapsed < 2.0, (method, job_id, elapsed)
+            _assert_no_host_paths(headers, body, job_stream.dir, job_stream.root, outside, tmp_path)
+
+
+def test_browser_frame_size_cap(job_stream, monkeypatch) -> None:
+    cap = server_module.BROWSER_FRAME_MAX_BYTES
+    assert cap == 2 * 1024 * 1024
+    exact = _sized_browser_jpeg(cap)
+    over = _sized_browser_jpeg(cap + 1)
+    _add_frame(job_stream.dir, "000001", exact)
+    _add_frame(job_stream.dir, "000002", over)
+    client = job_stream.start()
+
+    status, headers, body = _get_frame(client, frame="000001")
+    assert (status, headers["content-length"], len(body)) == (200, str(cap), cap)
+    assert body == exact
+    assert _assert_valid_jpeg(body) == (1, 1)
+    head_status, head_headers, head_body = _get_frame(client, frame="000001", method="HEAD")
+    assert (head_status, head_headers["content-length"], head_body) == (200, str(cap), b"")
+
+    assert _get_frame(client, frame="000002")[::2] == (404, NOT_FOUND)
+    assert _get_frame(client, frame="000002", method="HEAD")[::2] == (404, b"")
+
+    small_cap = 256
+    small_exact = _sized_browser_jpeg(small_cap)
+    small_over = _sized_browser_jpeg(small_cap + 1)
+    _add_frame(job_stream.dir, "000003", small_exact)
+    _add_frame(job_stream.dir, "000004", small_over)
+    monkeypatch.setattr(server_module, "BROWSER_FRAME_MAX_BYTES", small_cap)
+
+    status, headers, body = _get_frame(client, frame="000003")
+    assert (status, headers["content-length"], body) == (200, str(small_cap), small_exact)
+    assert _assert_valid_jpeg(body) == (1, 1)
+    head_status, head_headers, head_body = _get_frame(client, frame="000003", method="HEAD")
+    assert (head_status, head_headers["content-length"], head_body) == (200, str(small_cap), b"")
+
+    assert _get_frame(client, frame="000004")[::2] == (404, NOT_FOUND)
+    assert _get_frame(client, frame="000004", method="HEAD")[::2] == (404, b"")
 
 
 QA_SHOT = f"{QA_PAGE}/lane-1/login/shot.png"

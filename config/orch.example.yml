@@ -47,6 +47,14 @@ dashboard:
 # no waiter for them.
 # refused_harnesses:
 #   - cursor
+# Optional (#3149): the LLM endpoint that summarizes wait briefs. Omit
+# `wait_brief` to keep it off. api_key_env names the variable holding the
+# key, never the key itself. timeout_seconds is 1 to 30 (default 10).
+# wait_brief:
+#   endpoint: https://api.example.com/v1/chat/completions
+#   api_key_env: WAIT_BRIEF_API_KEY
+#   model: some-small-model
+#   timeout_seconds: 10
 # Host-specific values belong in a gitignored orch.local.yml beside this
 # file, merged in at load (config/orch.local.example.yml).
 # Optional job states (README "Job states"), whole minutes, defaults shown:

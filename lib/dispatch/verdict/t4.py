@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 
 from lib.approve_rule import ApproveRefusal, approve_refusal
@@ -144,10 +145,10 @@ class T4Mixin:
         return row is not None and row["paused_action"] == "qa"
 
     def _held_approval_gate(
-        self, ticket: TrackedTicket, comment: Comment, head: str
+        self, ticket: TrackedTicket, comment: Comment, head: str, *, accepted_ready: bool = False,
     ) -> tuple[bool, str] | None:
         if ticket.mergeable_state in ("dirty", "behind"):
-            return self.holds.base_update(ticket, comment, head)
+            return self.holds.base_update(ticket, comment, head, accepted_ready=accepted_ready)
         result = ticket.ci.get(head)
         if result is None or result.status == "pending":
             if head == ticket.current_head:
@@ -155,11 +156,14 @@ class T4Mixin:
             return False, "approve-ci-not-green"
         if result.status == "failure":
             state, review_round = self._review_context(ticket)
-            return self._held_ci_red(ticket, comment, head, result, state, review_round)
+            return self._held_ci_red(
+                ticket, comment, head, result, state, review_round, accepted_ready=accepted_ready,
+            )
         return None
 
     def _approve_qa(
-        self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None
+        self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None,
+        *, accepted_ready: bool = False,
     ) -> tuple[bool, str] | None:
         match self.qa.gate(ticket, "APPROVE", head):
             case Wait(outcome):
@@ -185,11 +189,13 @@ class T4Mixin:
                 match self._convergence(ticket, comment, reported_round, frozenset(qa.failed)):
                     case Repeated() as repeated:
                         return self._t3_repeat(
-                            ticket, comment, repeated, reported_round, qa=qa, states=APPROVE_ROUND_STATES
+                            ticket, comment, repeated, reported_round, qa=qa, states=APPROVE_ROUND_STATES,
+                            accepted_ready=accepted_ready,
                         )
                     case convergence:
                         return self._spend_review_round(
-                            ticket, comment, reported_round, qa=qa, from_approve=True, convergence=convergence
+                            ticket, comment, reported_round, qa=qa, from_approve=True, convergence=convergence,
+                            accepted_ready=accepted_ready,
                         )
         return None
 
@@ -200,6 +206,8 @@ class T4Mixin:
         approved_head: str,
         current_head: str,
         reported_round: int | None,
+        *,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         ship = ticket.factory.ship
         result = ticket.ci.get(current_head)
@@ -207,21 +215,23 @@ class T4Mixin:
             self._record_ci_result(ticket, current_head, "success")
         covered = self._approval_carries(ticket, approved_head, current_head)
         if not covered:
-            return self._queue_patch_review(ticket, comment, current_head)
+            return self._queue_patch_review(ticket, comment, current_head, accepted_ready=accepted_ready)
         if ship == "handoff" and _stack_wait(ticket, current_head) is not None:
             return False, "stacked-handoff-waits"
-        gated = self._approve_qa(ticket, comment, current_head, reported_round)
+        gated = self._approve_qa(ticket, comment, current_head, reported_round, accepted_ready=accepted_ready)
         if gated is not None:
             return gated
         self.qa.enqueue(
             ticket, comment, head=current_head, review_round=reported_round or 0, trigger="approve"
         )
         if _holds(ticket):
-            held = self.holds.gate(ticket, comment, current_head)
+            held = self.holds.gate(ticket, comment, current_head, accepted_ready=accepted_ready)
             if held is not None:
                 return held
         with self._connect() as connection:
             self.followups.record(connection, ticket, comment, reported_round)
+            if accepted_ready:
+                self._capture_upkeep(connection, ticket, current_head, merged=False)
             connection.commit()
         intent_status, replay = self.ship.prepare_intent(
             ticket,
@@ -291,27 +301,34 @@ class T4Mixin:
         approve: Comment,
         approved_head: str,
         approved_round: int,
-        head: str,
+        reported_head: str,
     ) -> tuple[bool, str]:
         """Ship the red-CI APPROVE a ready covers (T2, #493), with T4's
         intent replay and failure handling kept on the APPROVE."""
+        head = ticket.current_head
+        assert head is not None
+        accepted_ready = _matching_head(reported_head, head) is not None
         intent = self.ship.intent(ticket, approve.id)
+        if accepted_ready and intent is not None and intent[:2] == (head, ticket.factory.ship):
+            with self._connect() as connection:
+                self._capture_upkeep(connection, ticket, head, merged=False)
         try:
             if intent is not None:
                 return self.ship.replay_intent(
                     ticket, approve, head, ticket.factory.ship, intent
                 )
             if self._review_context(ticket)[0] == "awaiting-ok":
-                held = self._held_approval_gate(ticket, approve, head)
+                held = self._held_approval_gate(ticket, approve, head, accepted_ready=accepted_ready)
                 if held is not None:
                     return held
             return self._ship_approval(
-                ticket, approve, approved_head, head, approved_round
+                ticket, approve, approved_head, head, approved_round,
+                accepted_ready=accepted_ready,
             )
         except RetryableShipError:
             self.ship.discard_pending_intent(ticket, approve.id, "fixing")
             raise
-        except RetryableStateError:
+        except (RetryableStateError, sqlite3.Error):
             raise
         except Exception as exc:
             self._ship_raised(ticket, approve, exc)
@@ -334,6 +351,8 @@ class T4Mixin:
         result: CIResult,
         state: str,
         review_round: int,
+        *,
+        accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         if not ticket.factory.start_before_ci:
             return False, "approve-ci-red"
@@ -347,7 +366,7 @@ class T4Mixin:
             if isinstance(settled, str):
                 return False, f"approve-{settled}"
             _status, count = self._record_ci_result(ticket, head, "failure")
-            if self._mark_stuck_on_third_red(ticket, comment, head, count):
+            if self._mark_stuck_on_third_red(ticket, comment, head, count, accepted_ready=accepted_ready):
                 return True, "stuck-ci-red-3"
             self._queue_ci_fix(
                 ticket,
