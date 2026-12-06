@@ -151,6 +151,7 @@ def test_lifecycle_existing_database_migrates_on_dispatcher_start(tmp_path):
     path = tmp_path / "queue.db"
     queue = SQLiteJobQueue(path, clock=lambda: 0)
     with queue.connect() as db:
+        db.execute("DROP TABLE verify_upkeep_cadence")
         db.execute("DROP TABLE verify_upkeep_events")
         db.execute("DROP TABLE verify_upkeep_occurrences")
         db.execute("DROP TABLE verify_upkeep")
@@ -159,6 +160,10 @@ def test_lifecycle_existing_database_migrates_on_dispatcher_start(tmp_path):
     assert not verify_upkeep.pending_corrections(existing)
     assert not verify_upkeep.pending_events(existing)
     assert request(existing, "first").repo == "example/app"
+    weekly = verify_upkeep.request_cadence_pass(
+        existing, replace(PROJECT, repo="Example/Other"), lambda: SCOPE, timeout_seconds=600,
+    )
+    assert weekly.repo == "example/other"
 
 
 @pytest.fixture
@@ -396,22 +401,43 @@ TRUSTED_REVISION = "b" * 40
 SKILL = ".agents/skills/verify-app"
 
 
+def _content(text):
+    return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+
+
 class UpkeepPoll:
-    def __init__(self, db, monkeypatch):
+    def __init__(self, db, monkeypatch, *, weekly=False):
         self.db = db
+        self.now = 100
+        self.weekly = weekly
         self.delivery = FakeGrokDelivery()
         self.config = config(linear=True)
         self.project = replace(self.config.projects[0], ready_starts_review=True)
-        self.config = replace(self.config, projects=(self.project,), trusted_logins=TRUSTED_LOGINS["github"])
         factory_md = (Path(__file__).resolve().parents[1] / "examples/cleffy/factory.md").read_text()
-        self.factory_md = factory_md.replace("base_branch: dev", "base_branch: main").replace(
+        plain_md = factory_md.replace("base_branch: dev", "base_branch: main")
+        self.factory_md = plain_md.replace(
             "enabled: false", "enabled: true\n  verify: verify-app\n  paths: ['screens/**']",
         )
+        self.factories = {"acme/idle": self.factory_md, "acme/plain": plain_md} if weekly else {}
+        self.factory_down = set()
+        self.tree_down = set()
+        projects = (self.project, *(Project(repo, factory_ref="main") for repo in self.factories))
+        self.config = replace(self.config, projects=projects, trusted_logins=TRUSTED_LOGINS["github"])
         self.gh = FakeGh(self.factory_md)
         self.files = []
         self.ready_diffs = {(PR_BASE, PR_HEAD): ("screens/cart.ts",)}
         self.ready_reads = []
+        self.scope_reads = []
         self.restart()
+        upkeep_scope = LivePollSource.upkeep_scope
+
+        def scope(source, project):
+            with sqlite3.connect(self.db, timeout=0) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+            self.scope_reads.append(project.repo)
+            return upkeep_scope(source, project)
+
+        monkeypatch.setattr(LivePollSource, "upkeep_scope", scope)
 
         def ready_diff(source, repo, base, head):
             assert repo == self.project.repo
@@ -426,7 +452,14 @@ class UpkeepPoll:
         monkeypatch.setattr(LivePollSource, "_ready_diff", ready_diff)
 
     def github(self, argv, timeout):
-        repo = f"repos/{self.project.repo}"
+        name = next((r for r in self.factories if any(a.startswith(f"repos/{r}/") for a in argv)), None)
+        repo = f"repos/{name or self.project.repo}"
+        if name and any(a.startswith(f"{repo}/contents/factory.md") for a in argv):
+            if name in self.factory_down:
+                return GhResult(1, "", "failed (HTTP 404)")
+            return GhResult(0, json.dumps(_content(self.factories[name])), "")
+        if name in self.tree_down and f"{repo}/git/trees/{TRUSTED_REVISION}?recursive=1" in argv:
+            return GhResult(1, "", "failed (HTTP 404)")
         if f"{repo}/git/ref/heads/main" in argv:
             value = {"object": {"sha": TRUSTED_REVISION}}
         elif f"{repo}/git/trees/{TRUSTED_REVISION}?recursive=1" in argv:
@@ -435,8 +468,7 @@ class UpkeepPoll:
             value = [{"type": "file", "name": "checkout.md"}]
         elif f"{repo}/contents/{SKILL}/features/checkout.md" in argv:
             assert f"ref={TRUSTED_REVISION}" in argv
-            text = "# Checkout\n\n## Source paths\n- `lib/checkout.ts`\n"
-            value = {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+            value = _content("# Checkout\n\n## Source paths\n- `lib/checkout.ts`\n")
         elif any(arg.endswith("/files?per_page=100") for arg in argv):
             assert "--paginate" in argv and f"{repo}/pulls/{self.pr_number}/files?per_page=100" in argv
             return GhResult(0, "\n".join(map(json.dumps, self.files)), "")
@@ -445,9 +477,9 @@ class UpkeepPoll:
         return GhResult(0, json.dumps(value), "")
 
     def restart(self):
-        self.queue = SQLiteJobQueue(self.db, clock=lambda: 100)
+        self.queue = SQLiteJobQueue(self.db, clock=lambda: self.now)
         self.dispatcher = Dispatcher(
-            self.db, self.queue, trusted_logins=TRUSTED_LOGINS, projects=(self.project,),
+            self.db, self.queue, trusted_logins=TRUSTED_LOGINS, projects=self.config.projects,
             review_actions=FakeReviewActions(), grok_delivery=self.delivery,
         )
         self.live = LivePollSource(
@@ -459,6 +491,11 @@ class UpkeepPoll:
     def poll(self, source=None):
         source = source or FakeSource()
         source.upkeep_surface = self.live.upkeep_surface
+        if self.weekly:
+            self.live.begin_cycle()
+            source.config = self.config
+            source.factory_reads = self.live.factory_reads
+            source.upkeep_scope = self.live.upkeep_scope
         PollLoop(self.dispatcher, source).run(max_polls=1)
         return source
 
@@ -502,8 +539,8 @@ class UpkeepPoll:
             ids = [row[0] for row in db.execute("SELECT id FROM verify_upkeep ORDER BY rowid")]
             wakes = [row[0] for row in db.execute(
                 "SELECT ticket_id FROM jobs WHERE action = 'verify-upkeep' ORDER BY rowid")]
-        assert ids == wakes == [job.request.ticket_id for job in self.delivery.jobs
-                                if job.request.action == "verify-upkeep"]
+        delivered = [job.request.ticket_id for job in self.delivery.jobs if job.request.action == "verify-upkeep"]
+        assert ids == wakes and sorted(wakes) == sorted(delivered)
         return ids
 
 
@@ -597,3 +634,197 @@ def test_correction_ready_and_merge_do_not_request_upkeep_and_successor_does(upk
     run.ready("73")
     original, successor = run.pass_ids()
     assert original == first and successor != original
+
+
+WEEK = 7 * 24 * 60 * 60
+WIDGETS, IDLE, PLAIN = "acme/widgets", "acme/idle", "acme/plain"
+
+
+@pytest.fixture
+def cadence_poll(tmp_path, monkeypatch):
+    return UpkeepPoll(tmp_path / "poll.db", monkeypatch, weekly=True)
+
+
+def passes(run):
+    run.pass_ids()
+    with run.queue.connect() as db:
+        rows = db.execute("SELECT repo, id, closed FROM verify_upkeep ORDER BY rowid").fetchall()
+    return {repo: [(row["id"], bool(row["closed"])) for row in rows if row["repo"] == repo]
+            for repo in (WIDGETS, IDLE, PLAIN)}
+
+
+def counts(run):
+    return [len(items) for items in passes(run).values()]
+
+
+def wakes(run):
+    jobs = [job for job in run.delivery.jobs if job.request.action == "verify-upkeep"]
+    return [sum(job.request.repo == repo for job in jobs) for repo in (WIDGETS, IDLE, PLAIN)]
+
+
+def checkpoints(run):
+    with run.queue.connect() as db:
+        return dict(db.execute("SELECT repo, last_at FROM verify_upkeep_cadence").fetchall())
+
+
+def close_open(run):
+    for items in passes(run).values():
+        for pass_id, closed in items:
+            if not closed:
+                verify_upkeep.complete_pass(run.queue, pass_id, "clean", "Journeys still match.")
+
+
+def test_cadence_reaches_idle_projects_skips_skill_less_and_keeps_the_boundary_across_restart(cadence_poll):
+    run = cadence_poll
+    active = replace(ticket(comment("brief-9", BRIEF, author="grok-login"), repo=WIDGETS, ticket_id="9"),
+                     pr_number="9")
+    run.poll(FakeSource(active, github=(active,)))
+    assert counts(run) == [1, 1, 0]
+    assert wakes(run) == [1, 1, 0]
+    assert sorted(run.scope_reads) == [IDLE, WIDGETS]
+    for job in run.delivery.jobs:
+        detail = json.loads(job.request.detail)["detail"]
+        assert f"Run `maintain-verification-skill` in `{SKILL}`" in detail
+        assert job.request.timeout_seconds == 60 * 60
+    assert checkpoints(run) == {WIDGETS: 100, IDLE: 100}
+
+    close_open(run)
+    run.restart()
+    run.now = 100 + WEEK - 1
+    run.poll()
+    assert counts(run) == [1, 1, 0]
+    assert len(run.scope_reads) == 2
+    run.now = 100 + WEEK
+    run.poll()
+    assert counts(run) == [2, 2, 0]
+    assert wakes(run) == [2, 2, 0]
+
+    close_open(run)
+    run.restart()
+    run.now = 100 + 4 * WEEK
+    run.poll()
+    assert counts(run) == [3, 3, 0]
+    close_open(run)
+    reads = len(run.scope_reads)
+    run.poll()
+    assert counts(run) == [3, 3, 0]
+    assert len(run.scope_reads) == reads
+    assert checkpoints(run) == {WIDGETS: 100 + 4 * WEEK, IDLE: 100 + 4 * WEEK}
+
+
+def widget_passes(run):
+    return [pass_id for pass_id, _ in passes(run)[WIDGETS]]
+
+
+def test_cadence_after_an_event_joins_the_open_pass_and_restarts_the_week(cadence_poll):
+    run = cadence_poll
+    run.weekly = False
+    run.ready()
+    first, = widget_passes(run)
+    run.weekly = True
+    run.now = 200
+    run.poll()
+    assert passes(run)[WIDGETS] == [(first, False)]
+    assert wakes(run)[0] == 1
+    assert run.scope_reads.count(WIDGETS) == 2
+    assert checkpoints(run)[WIDGETS] == 200
+
+    verify_upkeep.complete_pass(run.queue, first, "clean", "Journeys still match.")
+    run.restart()
+    run.now = 200 + WEEK - 1
+    run.poll()
+    assert widget_passes(run) == [first]
+    run.now = 200 + WEEK
+    run.poll()
+    original, successor = widget_passes(run)
+    assert original == first and successor != first
+
+
+def test_cadence_before_an_event_absorbs_the_ready_without_a_later_replay(cadence_poll):
+    run = cadence_poll
+    run.poll()
+    weekly, = widget_passes(run)
+    run.now = 200
+    run.ready()
+    assert passes(run)[WIDGETS] == [(weekly, False)]
+    assert wakes(run)[0] == 1
+    assert run.ready_reads == [(PR_BASE, PR_HEAD)]
+
+    verify_upkeep.complete_pass(run.queue, weekly, "clean", "Journeys still match.")
+    run.now = 300
+    run.poll()
+    assert widget_passes(run) == [weekly]
+    run.restart()
+    run.now = 100 + WEEK - 1
+    run.poll()
+    assert widget_passes(run) == [weekly]
+    run.now = 100 + WEEK
+    run.poll()
+    assert len(widget_passes(run)) == 2
+
+
+def test_cadence_failed_factory_read_retries_without_a_checkpoint(cadence_poll):
+    run = cadence_poll
+    run.factory_down.add(IDLE)
+    run.poll()
+    assert counts(run) == [1, 0, 0]
+    assert checkpoints(run) == {WIDGETS: 100}
+    assert run.scope_reads == [WIDGETS]
+    with run.queue.connect() as db:
+        reason, = db.execute("SELECT reason FROM project_rules WHERE repo = ?", (IDLE,)).fetchone()
+        errors = db.execute("SELECT error FROM poll_errors WHERE repo = ?", (IDLE,)).fetchall()
+    assert "HTTP 404" in reason and errors == []
+
+    run.factory_down.clear()
+    run.now = 160
+    run.poll()
+    assert counts(run) == [1, 1, 0]
+    assert wakes(run) == [1, 1, 0]
+    assert checkpoints(run) == {WIDGETS: 100, IDLE: 160}
+
+
+def test_cadence_failed_scope_read_is_recorded_and_retried_without_blocking_others(cadence_poll):
+    run = cadence_poll
+    run.tree_down.add(IDLE)
+    run.poll()
+    assert counts(run) == [1, 0, 0]
+    assert checkpoints(run) == {WIDGETS: 100}
+    with run.queue.connect() as db:
+        errors = db.execute("SELECT error FROM poll_errors WHERE repo = ? AND ticket_id = 'weekly'",
+                            (IDLE,)).fetchall()
+    assert [row[0].startswith("verify-upkeep:") for row in errors] == [True]
+
+    run.tree_down.clear()
+    run.now = 160
+    run.poll()
+    assert counts(run) == [1, 1, 0]
+    assert wakes(run) == [1, 1, 0]
+    assert checkpoints(run) == {WIDGETS: 100, IDLE: 160}
+
+
+@pytest.mark.parametrize("broken", ["verify-missing", "malformed"])
+def test_cadence_ineligible_while_a_pass_is_open_keeps_the_week_due(cadence_poll, broken):
+    run = cadence_poll
+    run.poll()
+    healthy = run.factories[IDLE]
+    run.factories[IDLE] = (
+        healthy.replace("verify: verify-app", "verify: verify-missing") if broken == "verify-missing"
+        else "# factory\n\n```yaml\nnot: [valid\n```\n"
+    )
+    run.now = 100 + WEEK
+    run.poll()
+    assert counts(run) == [1, 1, 0]
+    assert checkpoints(run) == {WIDGETS: 100 + WEEK, IDLE: 100}
+    assert run.scope_reads.count(IDLE) == 2
+    with run.queue.connect() as db:
+        errors = db.execute("SELECT error FROM poll_errors WHERE repo = ? AND ticket_id = 'weekly'",
+                            (IDLE,)).fetchall()
+    assert [row[0].startswith("verify-upkeep:") for row in errors] == [True]
+
+    close_open(run)
+    run.factories[IDLE] = healthy
+    run.now = 100 + WEEK + 60
+    run.poll()
+    assert [sum(not closed for _, closed in items) for items in passes(run).values()] == [0, 1, 0]
+    assert counts(run) == [1, 2, 0]
+    assert checkpoints(run) == {WIDGETS: 100 + WEEK, IDLE: 100 + WEEK + 60}
