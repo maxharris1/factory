@@ -73,6 +73,10 @@ class HoldPort(Protocol):
 
     def _approval_covers(self, ticket: TrackedTicket, approved_head: str, head: str) -> bool: ...
 
+    def _capture_upkeep(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str | None, *, merged: bool,
+    ) -> None: ...
+
     def _base_update_out(self, ticket: TrackedTicket) -> bool: ...
 
     def _base_update_request(
@@ -219,6 +223,7 @@ class HoldCoordinator:
         ticket: TrackedTicket,
         comment: Comment,
         head: str,
+        *, accepted_ready: bool = False,
     ) -> tuple[bool, str] | None:
         """Issue #86: None lets T4 merge; otherwise the APPROVE stays
         unhandled and T4 re-checks it on every poll, at whatever the head
@@ -231,7 +236,7 @@ class HoldCoordinator:
         if not decision.blocks:
             return None
         if ticket.mergeable_state in ("dirty", "behind"):
-            return self.base_update(ticket, comment, head)
+            return self.base_update(ticket, comment, head, accepted_ready=accepted_ready)
         scope = (ticket.repo.lower(), ticket.ticket_id)
         reasons = ",".join(decision.reasons)
         with self.connect() as connection:
@@ -325,6 +330,7 @@ class HoldCoordinator:
         ticket: TrackedTicket,
         comment: Comment,
         head: str,
+        *, accepted_ready: bool = False,
     ) -> tuple[bool, str]:
         _state, review_round = self.port._review_context(ticket)
         base = ticket.factory.base_branch
@@ -342,6 +348,8 @@ class HoldCoordinator:
         ticket = self.port._fresh_issue(ticket)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if accepted_ready:
+                self.port._capture_upkeep(connection, ticket, head, merged=False)
             if not out:
                 job, _answered = self.port._enqueue_step(
                     connection,

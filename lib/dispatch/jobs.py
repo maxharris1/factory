@@ -2066,6 +2066,7 @@ class JobsMixin:
         timeout_seconds: int,
         reason: str,
         detail: str,
+        accepted_ready: TrackedTicket | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2077,6 +2078,8 @@ class JobsMixin:
                 timeout_seconds=timeout_seconds,
                 reason=reason,
             )
+            if accepted_ready is not None:
+                self._capture_upkeep(connection, accepted_ready, accepted_ready.current_head, merged=False)
             self._ensure_stuck_wake_in_transaction(
                 connection,
                 repo=repo,

@@ -524,6 +524,7 @@ class DetailMixin:
         *,
         dedupe_key: str,
         ci: CIEvidence | None = None,
+        accepted_ready: bool = False,
     ) -> tuple[Job, Comment | None]:
         """Enqueue comment's step; when dedupe drops the job, flag the ticket
         (issue #84). Returns the job holding the key and the later trusted
@@ -542,6 +543,8 @@ class DetailMixin:
             job, answered = self._enqueue_step(
                 connection, ticket, comment, request, dedupe_key=dedupe_key, ci=ci
             )
+            if accepted_ready:
+                self._capture_upkeep(connection, ticket, request.head, merged=False)
             if answered is None:
                 self._flag_dropped(connection, ticket, request, job)
             connection.commit()
