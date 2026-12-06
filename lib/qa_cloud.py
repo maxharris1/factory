@@ -52,6 +52,7 @@ Result = Literal["PASS", "FAIL", "BLOCKED"]
 Cause = Literal["product", "drift"]
 
 OPEN = ("launching", "running")
+REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
@@ -937,7 +938,7 @@ class QaWorker:
         if self._streams_activity(row.runner):
             self._owed_polls.put(row.lane_id)
 
-    def _record_owed(self, connection: sqlite3.Connection, open_lanes: str) -> None:
+    def _record_owed(self, connection: sqlite3.Connection) -> None:
         owed: Counter[str] = Counter()
         while True:
             try:
@@ -946,9 +947,9 @@ class QaWorker:
                 break
         try:
             connection.executemany(
-                f"""
+                """
                 UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
-                WHERE lane_id = ? AND (activity_polls IS NOT NULL OR state IN ({open_lanes}))
+                WHERE lane_id = ? AND COALESCE(activity_polls, 0) >= 0
                 """,
                 [(count, lane) for lane, count in owed.items()],
             )
@@ -968,7 +969,7 @@ class QaWorker:
                     telemetry.ensure_table(connection)
                 self._telemetry_ready = True
             with self.queue.connect() as connection:
-                self._record_owed(connection, open_lanes)
+                self._record_owed(connection)
                 owed = connection.execute(
                     f"""
                     SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
@@ -1011,7 +1012,9 @@ class QaWorker:
                         """,
                         (row.lane_id, self.queue.now(), self.queue.now(), row.lane_id, row.job_id),
                     )
-                    connection.execute("UPDATE qa_lanes SET activity_polls = NULL WHERE lane_id = ?", (row.lane_id,))
+                    connection.execute(
+                        "UPDATE qa_lanes SET activity_polls = ? WHERE lane_id = ?", (REPLAY_FINISHED, row.lane_id)
+                    )
                 elif polled:
                     connection.execute(
                         "UPDATE qa_lanes SET activity_polls = MAX(activity_polls - ?, 0) WHERE lane_id = ?",
