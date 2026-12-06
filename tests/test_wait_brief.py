@@ -1,4 +1,4 @@
-"""lib/wait_brief.py: the brief's typed shape, its JSON and key gate (#3429), and its value types (#3430)."""
+"""lib/wait_brief.py: the brief's typed shape, its JSON and key gate (#3429), and its value types."""
 
 import copy
 import dataclasses

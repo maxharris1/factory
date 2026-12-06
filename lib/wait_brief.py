@@ -3,7 +3,7 @@
 `parse_brief` accepts one JSON object, optionally inside one backtick code
 fence, whose keys are exactly the fields of `Brief`, `Recommendation` and
 `Choice`. Text fields must be strings, `is_default` a bool, and `kind` and
-`confidence` one of their literals (#3430). `action_context` holds at most
+`confidence` one of their literals. `action_context` holds at most
 `MAX_CONTEXT_KEYS` string values under `CONTEXT_KEY` names. Anything else is
 `Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
 not the model, so it raises.
