@@ -774,8 +774,8 @@ def anchor_state(pid: int) -> str:
 
 
 REAPED_ANCHOR = job_run._ANCHOR.replace(
-    'say(b"%d\\n" % child.wait())',
-    'code = child.wait()\nos.kill(os.getpid(), signal.SIGSTOP)\nsay(b"%d\\n" % code)',
+    'say(b"%d\\n" % status)',
+    'os.kill(os.getpid(), signal.SIGSTOP)\nsay(b"%d\\n" % status)',
 )
 REAPED_ANCHOR_GATE = ANCHORED_GATE.replace(repr(job_run._ANCHOR), repr(REAPED_ANCHOR))
 
@@ -928,3 +928,270 @@ def test_a_signal_while_the_exited_command_is_being_reaped_is_queued(
     assert code == 128 + signum, "the queued signal set the status"
     assert calls == [True], "after ran for the command's own exit"
     assert not marker.exists(), "the argv after a queued signal never started"
+
+
+@pytest.mark.parametrize("stop", ["queue", "signal"])
+def test_a_stop_while_the_last_gate_reads_the_budget_keeps_that_argv_from_starting(
+    stop: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "marker"
+    calls: list[bool] = []
+    gates: list[int] = []
+    armed = threading.Event()
+    failing = threading.Event()
+    heartbeat_stopped = threading.Event()
+
+    def clock() -> float:
+        if armed.is_set():
+            armed.clear()
+            if stop == "queue":
+                failing.set()
+                assert heartbeat_stopped.wait(10), "the heartbeat stopped"
+            else:
+                signal.raise_signal(signal.SIGINT)
+        return time.monotonic()
+
+    def beat() -> None:
+        if failing.is_set():
+            raise QueueError("the queue went away")
+
+    def log(message: str) -> None:
+        if message.startswith("heartbeat stopped"):
+            heartbeat_stopped.set()
+
+    def open_gate(pid: int, go) -> None:
+        gates.append(pid)
+        if len(gates) == 2:
+            armed.set()
+        go()
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", EXITS_9, str(marker)]
+
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+    budget = job_run.Budget(60, clock=clock)
+
+    code = job_run.run(
+        [sys.executable, "-c", EXITS, "23"],
+        beat=beat,
+        interval=0.05,
+        log=log,
+        started=lambda _pid: None,
+        open_gate=open_gate,
+        budget=budget,
+        steer=Steer(),
+    )
+
+    assert len(gates) == 2 and not armed.is_set(), "the stop came inside the second gate"
+    assert code == (23 if stop == "queue" else 128 + signal.SIGINT)
+    assert calls == [True], "after ran once, for the first command"
+    assert not marker.exists(), "the gated argv never started"
+    assert (budget.expired, budget.signum) == (False, None), "the budget was not expired"
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs waitid")
+@pytest.mark.parametrize("first", [0, 23])
+def test_a_budget_read_after_the_command_exited_keeps_its_code(
+    first: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = tmp_path / "release"
+    marker = tmp_path / "marker"
+    workers: list[int] = []
+    calls: list[bool] = []
+    armed = threading.Event()
+    statuses: list[int] = []
+
+    def clock() -> float:
+        if not armed.is_set() or statuses:
+            return 10.0 if statuses else 0.0
+        release.touch()
+        statuses.append(os.waitid(os.P_PID, workers[0], os.WEXITED | os.WNOWAIT).si_status)
+        return 10.0
+
+    real_exit_wait = job_run._Exit.wait
+
+    def exit_wait(self, timeout: float):
+        code = real_exit_wait(self, timeout)
+        if code is None and timeout > 0:
+            armed.set()
+        return code
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", WRITES, str(marker)]
+
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+    monkeypatch.setattr(job_run._Exit, "wait", exit_wait)
+    budget = job_run.Budget(10, grace=0.3, clock=clock)
+
+    code = job_run.run(
+        [
+            sys.executable, "-c",
+            "import os, sys, time\n"
+            "while not os.path.exists(sys.argv[1]):\n"
+            "    time.sleep(0.01)\n"
+            "sys.exit(int(sys.argv[2]))\n",
+            str(release), str(first),
+        ],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=workers.append,
+        budget=budget,
+        steer=Steer(),
+    )
+
+    assert statuses == [first], "the command exited before the budget read that spent it"
+    assert code == first, "run returned the command's own status"
+    assert (budget.expired, budget.signum) == (False, None), "the budget was not expired"
+    assert calls == [], "a spent budget stopped the run before after"
+    assert not marker.exists()
+
+
+NO_WAITID_GATE = ANCHORED_GATE.replace(
+    repr(job_run._ANCHOR),
+    repr(job_run._ANCHOR.replace("import os, signal, subprocess, sys, time\n",
+                                 "import os, signal, subprocess, sys, time\ndel os.waitid\n")),
+)
+
+
+@pytest.mark.parametrize("steered", [False, True])
+def test_the_anchor_forwards_sigterm_without_waitid(
+    steered: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert NO_WAITID_GATE != ANCHORED_GATE
+    calls: list[bool] = []
+    workers: list[int] = []
+
+    def signal_the_worker_once_ready() -> None:
+        end = time.monotonic() + 10
+        while not (workers and (tmp_path / "ready").exists()):
+            if time.monotonic() >= end:
+                return
+            time.sleep(0.01)
+        os.kill(workers[0], signal.SIGTERM)
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return "end"
+
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    monkeypatch.setattr(job_run, "_GATE", NO_WAITID_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+    sender = threading.Thread(target=signal_the_worker_once_ready, daemon=True)
+    sender.start()
+
+    code = job_run.run(
+        [sys.executable, "-c", STAYS, str(tmp_path), "exit", "0"],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=workers.append,
+        steer=Steer() if steered else None,
+    )
+    sender.join(5)
+
+    assert (tmp_path / "term").exists(), "the anchor forwarded SIGTERM to the command"
+    assert code == 0, "the command's own status stands"
+    assert calls == [], "after was not called after a forwarded signal"
+
+
+STOPPED_ANCHOR_GATE = ANCHORED_GATE.replace(
+    repr(job_run._ANCHOR),
+    repr(job_run._ANCHOR.replace(
+        '\nsay(b"s")\n', '\nos.kill(os.getpid(), signal.SIGSTOP)\nsay(b"s")\n'
+    )),
+)
+WAITS_7 = (
+    "import os, signal, sys, time\n"
+    "out = sys.argv[1]\n"
+    "signal.signal(signal.SIGINT, lambda *_: open(os.path.join(out, 'int'), 'w').close())\n"
+    "with open(os.path.join(out, 'pid'), 'w') as f:\n"
+    "    f.write(str(os.getpid()))\n"
+    "os.replace(os.path.join(out, 'pid'), os.path.join(out, 'ready'))\n"
+    "end = time.monotonic() + 20\n"
+    "while not os.path.exists(os.path.join(out, 'go')) and time.monotonic() < end:\n"
+    "    time.sleep(0.01)\n"
+    "sys.exit(7)\n"
+)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_signal_while_the_anchor_starts_keeps_its_report_framed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert STOPPED_ANCHOR_GATE != ANCHORED_GATE
+    calls: list[bool] = []
+    first: list[bytes] = []
+    opened = threading.Event()
+
+    def wait_for(check, what: str) -> None:
+        end = time.monotonic() + 10
+        while not check():
+            assert time.monotonic() < end, what
+            time.sleep(0.01)
+
+    def open_gate(anchor: int, go) -> None:
+        go()
+        wait_for(lambda: (tmp_path / "ready").exists() and anchor_state(anchor) == "T",
+                 "the anchor stopped before saying it started the command")
+        os.kill(int((tmp_path / "ready").read_text()), signal.SIGINT)
+        wait_for((tmp_path / "int").exists, "the command handled SIGINT")
+        os.kill(anchor, signal.SIGINT)
+        os.kill(anchor, signal.SIGCONT)
+        opened.set()
+
+    real_read = os.read
+
+    def read(fd: int, n: int) -> bytes:
+        chunk = real_read(fd, n)
+        if opened.is_set() and not first and n == 1:
+            first.append(chunk)
+            (tmp_path / "go").touch()
+        return chunk
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return "end"
+
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    monkeypatch.setattr(job_run, "_GATE", STOPPED_ANCHOR_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+    monkeypatch.setattr(os, "read", read)
+    budget = job_run.Budget(5, grace=0.1)
+
+    code = job_run.run(
+        [sys.executable, "-c", WAITS_7, str(tmp_path)],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=lambda _pid: None,
+        open_gate=open_gate,
+        budget=budget,
+        steer=Steer(),
+    )
+
+    assert first == [b"s"], "the anchor said it started the command before any f"
+    assert code == 7, "the command's own status stands"
+    assert not budget.expired
+    assert calls == [], "after was not called after a signal the live command got"

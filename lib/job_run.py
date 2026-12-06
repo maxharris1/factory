@@ -188,13 +188,17 @@ except Exception as exc:
 # reaches the command through their shared process group. For each signal
 # it gets after "s" while the command has not exited it writes "f" before
 # the status, so run can tell a signal the live command got from a late one.
-# It never exits on its own: only the run's kill round ends it.
+# It reaps the command with waitpid, as macOS Python before 3.13 has no
+# waitid. It never exits on its own: only the run's kill round ends it.
 _ANCHOR = """\
 import os, signal, subprocess, sys, time
 report = int(sys.argv[1])
 os.set_inheritable(report, False)
 child = None
-pending = []
+status = None
+ready = False
+before_child = []
+before_s = []
 
 def say(message):
     try:
@@ -202,21 +206,31 @@ def say(message):
     except OSError:
         pass
 
+def gone():
+    global status
+    if status is None:
+        try:
+            pid, wait_status = os.waitpid(child.pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if pid:
+            status = os.waitstatus_to_exitcode(wait_status)
+    return status is not None
+
 def deliver(signum):
-    try:
-        if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-            return
-    except ChildProcessError:
+    if gone():
         return
     if signum != signal.SIGINT:
         os.kill(child.pid, signum)
     say(b"f")
 
 def forward(signum, frame):
-    if child is None:
-        pending.append(signum)
-    else:
+    if ready:
         deliver(signum)
+    elif child is None:
+        before_child.append(signum)
+    else:
+        before_s.append(signum)
 
 for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     if signal.getsignal(signum) is not signal.SIG_IGN:
@@ -228,9 +242,19 @@ except Exception as exc:
     print(f"orch job run: cannot start {sys.argv[2]}: {exc}", file=sys.stderr)
     sys.exit(127)
 say(b"s")
-for signum in pending:
-    child.send_signal(signum)
-say(b"%d\\n" % child.wait())
+ready = True
+for signum in before_child:
+    if not gone():
+        os.kill(child.pid, signum)
+for signum in before_s:
+    deliver(signum)
+while status is None:
+    try:
+        pid, wait_status = os.waitpid(child.pid, 0)
+    except ChildProcessError:
+        continue
+    status = os.waitstatus_to_exitcode(wait_status)
+say(b"%d\\n" % status)
 while True:
     time.sleep(3600)
 """
@@ -457,9 +481,17 @@ def run(
     beat()
     cancelled = threading.Event()
     ended = threading.Event()
+    opening = threading.Lock()
+
+    def under_gate(event: threading.Event) -> Callable[[], None]:
+        def set_event() -> None:
+            with opening:
+                event.set()
+        return set_event
+
     heartbeat = Heartbeat(
-        beat, interval, log, on_cancel=cancelled.set,
-        on_end=ended.set if steer is not None else None,
+        beat, interval, log, on_cancel=under_gate(cancelled),
+        on_end=under_gate(ended) if steer is not None else None,
     )
     child: subprocess.Popen[bytes] | None = None
     keeper: subprocess.Popen[bytes] | None = None
@@ -494,15 +526,19 @@ def run(
         else:
             late.append(signum)
 
-    def stopped() -> bool:
-        if cancelled.is_set() or ended.is_set() or sent:
-            return True
+    def spent() -> bool:
         return budget is not None and (budget.expired or budget.remaining() <= 0)
+
+    def halted() -> bool:
+        return cancelled.is_set() or ended.is_set() or bool(sent)
+
+    def stopped() -> bool:
+        return spent() or halted()
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         if child is None or at_gate:
             pending.append(signum)
-            if steer is not None:
+            if steer is not None and child is None:
                 late.append(signum)
         elif steer is None:
             if signum != signal.SIGINT and child.poll() is None:
@@ -635,14 +671,16 @@ def run(
 
             def go() -> None:
                 nonlocal at_gate, stopped_before_go
-                at_gate = False
-                if pending or cancelled.is_set() or (last is not None and stopped()):
-                    stopped_before_go = True
-                    return
-                try:
-                    os.write(gate, b"go\n")
-                except BrokenPipeError:
-                    pass  # the gate already died (a forwarded signal); its status says so
+                over = last is not None and spent()
+                with opening:
+                    if pending or cancelled.is_set() or over or (last is not None and halted()):
+                        stopped_before_go = True
+                        return
+                    try:
+                        os.write(gate, b"go\n")
+                    except BrokenPipeError:
+                        pass  # the gate already died (a forwarded signal); its status says so
+                    at_gate = False
 
             step = "could not record worker pid"
             try:
@@ -675,6 +713,9 @@ def run(
                     return 128 + signal.SIGTERM
                 log(f"not starting {argv[0]}: the run was stopped")
                 return last
+            if steer is not None:
+                spawning.extend(pending)
+                pending.clear()
             try:
                 said = os.read(report_read, 1)
             except BaseException:
@@ -710,7 +751,10 @@ def run(
         finally:
             tree.end(log)
             child.wait()
-        own = steer is not None and launched and code >= 0 and not stopped()
+        own = (
+            steer is not None and launched and code >= 0
+            and not exited.forwarded and not stopped()
+        )
         if not launched:
             return 127
         return code if code >= 0 else 128 - code
@@ -923,6 +967,9 @@ def _wait(
             was_cancelled = True
             break
         if budget is not None and budget.remaining() <= 0:
+            code = exited.wait(0)
+            if code is not None:
+                return code
             break
     if was_cancelled:
         log(f"job cancelled; stopping {name} (pid {child.pid}) (SIGTERM)")
