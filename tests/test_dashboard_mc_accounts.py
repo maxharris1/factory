@@ -4753,6 +4753,36 @@ def test_add_model_reason_sentences(tmp_path, base, path, code, sentence):
     assert code not in status["text"]
 
 
+CARET_ACTIONS = (
+    "    } else if (kind === 'select') {\n"
+    "      slugNode = pick(arg.pick);\n"
+    "      slugNode.focus();\n"
+    "      slugNode.setSelectionRange(arg.start, arg.end);\n"
+    "    } else if (kind === 'caret') {\n"
+    "      steps.push({caret: {active: document.activeElement === slugNode, connected: slugNode.isConnected,\n"
+    "        value: slugNode.value, selection: [slugNode.selectionStart, slugNode.selectionEnd]}});\n"
+)
+
+
+@needs_node
+def test_add_model_keeps_focus_value_and_caret_across_polls(tmp_path, base):
+    snapshot = _ordered_catalog_snapshot(base, version=7)
+    newer = copy.deepcopy(snapshot)
+    newer["generated_at_epoch"] += 5
+    harness = live_editor._editor_harness(SIGNED_IN, [])
+    for needle in (legacy.DETACH_BLURS[0], legacy.FOCUS_MOVES_CARET[0]):
+        assert needle in harness
+    harness = ("let slugNode = null;\n" + harness.replace(*legacy.DETACH_BLURS).replace(*legacy.FOCUS_MOVES_CARET)
+               .replace(live_editor.ACT_KEY, TYPE_ACTION + CARET_ACTIONS + live_editor.ACT_KEY))
+    out = run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], [
+        ["type", {"pick": SLUG_INPUT, "value": "gem-new"}],
+        ["select", {"pick": SLUG_INPUT, "start": 2, "end": 5}], ["caret", None],
+        ["poll", newer], ["caret", None],
+    ])
+    kept = {"active": True, "connected": True, "value": "gem-new", "selection": [2, 5]}
+    assert [step["caret"] for step in out["steps"] if "caret" in step] == [kept, kept]
+
+
 QA_STUB = Path(__file__).parent / "fixtures" / "routing_add_model" / "stub.js"
 LANE_POLL = ["poll", None]
 
