@@ -462,7 +462,7 @@ class CodexSteer:
         return self._turn_done and self.active_turn is None and not self._pending and not self._stdin.closed
 
     def _ready(self) -> bool:
-        return self.thread_id is not None and not self._starting
+        return self.thread_id is not None and (self.active_turn is not None or not self._starting)
 
     def _poll(self, *, force: bool = False) -> bool:
         if self.spool is None:

@@ -811,6 +811,39 @@ def test_stop_interrupts_a_turn_announced_before_its_start_reply(tmp_path: Path,
     assert _ack(spool, stop)["status"] == "applied"
 
 
+@pytest.mark.parametrize("announced_first", [True, False])
+def test_a_nudge_steers_a_turn_announced_before_its_start_reply(
+    tmp_path: Path, codex_session, app_server, announced_first: bool,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    for method in ("initialize", "thread/start"):
+        peer.send(id=peer.expect(method)["id"], result=REPLIES[method])
+        if method == "initialize":
+            peer.expect("initialized")
+    start = peer.expect("turn/start")
+    if announced_first:
+        peer.notify("turn/started", turn={"id": "turn-1", "status": "inProgress"})
+        peer.still_reading()
+    nudge = _enqueue(spool, "nudge", "incorporate this before finishing")
+    if not announced_first:
+        pause = _enqueue(spool, "pause")
+        while _ack(spool, pause) is None:
+            peer.still_reading()
+        peer.notify("turn/started", turn={"id": "turn-1", "status": "inProgress"})
+    steer = peer.expect("turn/steer")
+    assert steer["params"] == {
+        "threadId": "thread-1", "expectedTurnId": "turn-1", "input": _input("incorporate this before finishing"),
+    }
+    peer.send(id=steer["id"], result={"turnId": "turn-1"})
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    peer.send(id=start["id"], result=REPLIES["turn/start"])
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, nudge)["status"] == "applied"
+
+
 def test_an_unreadable_spool_entry_keeps_an_idle_session_open(tmp_path: Path, codex_session, app_server) -> None:
     session, _ = codex_session
     spool = _spool(tmp_path)
