@@ -7267,7 +7267,48 @@ def test_job_stream_stops_when_replay_row_vanishes(live_stream, tmp_path: Path,
     assert _get_stream(client)[::2] == (404, NOT_FOUND)
 
 
-BROWSER_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+def _jpeg_segment(marker: int, payload: bytes) -> bytes:
+    return bytes((0xFF, marker)) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
+def _make_browser_jpeg(*comments: bytes) -> bytes:
+    return b"".join(
+        (
+            b"\xff\xd8",
+            _jpeg_segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"),
+            *(_jpeg_segment(0xFE, comment) for comment in comments),
+            _jpeg_segment(0xDB, b"\x00" + b"\x01" * 64),
+            _jpeg_segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"),
+            _jpeg_segment(0xC4, b"\x00\x01" + b"\x00" * 15 + b"\x00"),
+            _jpeg_segment(0xC4, b"\x10\x01" + b"\x00" * 15 + b"\x00"),
+            _jpeg_segment(0xDA, b"\x01\x01\x00\x00\x3f\x00"),
+            b"\x3f",
+            b"\xff\xd9",
+        )
+    )
+
+
+BROWSER_JPEG = _make_browser_jpeg()
+
+
+def _sized_browser_jpeg(target_size: int) -> bytes:
+    extra = target_size - len(BROWSER_JPEG)
+    if extra == 0:
+        return BROWSER_JPEG
+    assert extra >= 4
+    comments: list[bytes] = []
+    while extra:
+        if extra <= 65537:
+            payload_len = extra - 4
+        elif extra < 65537 + 4:
+            payload_len = extra - 8
+        else:
+            payload_len = 65533
+        comments.append(b"a" * payload_len)
+        extra -= payload_len + 4
+    data = _make_browser_jpeg(*comments)
+    assert len(data) == target_size
+    return data
 
 
 def _add_frame(directory: Path, frame_id: str = "000001", data: bytes = BROWSER_JPEG) -> Path:
@@ -7293,6 +7334,85 @@ def _assert_no_host_paths(headers: dict[str, str], body: bytes, *paths: object) 
         assert secret not in header_text
 
 
+def _assert_valid_jpeg(data: bytes) -> tuple[int, int]:
+    assert data[:2] == b"\xff\xd8"
+    pos = 2
+    seen_dqt = False
+    seen_dht = False
+    seen_sos = False
+    seen_eoi = False
+    dimensions: tuple[int, int] | None = None
+
+    while pos < len(data):
+        assert pos + 2 <= len(data) and data[pos] == 0xFF
+        marker = data[pos + 1]
+        pos += 2
+        assert marker not in (0x00, 0xFF)
+        if marker == 0xD9:
+            assert pos == len(data)
+            seen_eoi = True
+            break
+        assert pos + 2 <= len(data)
+        length = int.from_bytes(data[pos : pos + 2], "big")
+        assert length >= 2 and pos + length <= len(data)
+        payload = data[pos + 2 : pos + length]
+        pos += length
+
+        if marker == 0xDB:
+            assert len(payload) >= 65
+            offset = 0
+            while offset < len(payload):
+                pq = payload[offset] >> 4
+                tq = payload[offset] & 0x0F
+                assert pq in (0, 1) and tq <= 3
+                offset += 1 + 64 * (pq + 1)
+                assert offset <= len(payload)
+            assert offset == len(payload)
+            seen_dqt = True
+        elif marker in (0xC0, 0xC1, 0xC2):
+            assert len(payload) >= 6
+            precision = payload[0]
+            height = int.from_bytes(payload[1:3], "big")
+            width = int.from_bytes(payload[3:5], "big")
+            components = payload[5]
+            assert precision in (8, 12)
+            assert width > 0 and height > 0 and components >= 1
+            assert len(payload) == 6 + 3 * components
+            dimensions = (width, height)
+        elif marker == 0xC4:
+            assert payload
+            offset = 0
+            while offset < len(payload):
+                assert offset + 17 <= len(payload)
+                tc = payload[offset] >> 4
+                th = payload[offset] & 0x0F
+                assert tc in (0, 1) and th <= 3
+                offset += 17 + sum(payload[offset + 1 : offset + 17])
+                assert offset <= len(payload)
+            assert offset == len(payload)
+            seen_dht = True
+        elif marker == 0xDA:
+            assert len(payload) >= 4
+            ns = payload[0]
+            assert ns >= 1 and len(payload) == 1 + 2 * ns + 3
+            scan_start = pos
+            while pos < len(data):
+                if data[pos] != 0xFF:
+                    pos += 1
+                    continue
+                assert pos + 1 < len(data)
+                next_byte = data[pos + 1]
+                if next_byte == 0x00 or 0xD0 <= next_byte <= 0xD7:
+                    pos += 2
+                    continue
+                break
+            assert pos > scan_start
+            seen_sos = True
+
+    assert seen_dqt and seen_dht and seen_sos and seen_eoi and dimensions is not None
+    return dimensions
+
+
 def test_browser_frame_streams_jpeg_headers_and_head(
     job_stream, session_store: Path, advance_clock
 ) -> None:
@@ -7303,6 +7423,7 @@ def test_browser_frame_streams_jpeg_headers_and_head(
     client = job_stream.start(session_store=session_store)
     status, headers, body = _get_frame(client)
     assert (status, body) == (200, BROWSER_JPEG)
+    assert _assert_valid_jpeg(body) == (1, 1)
     assert headers["content-type"] == "image/jpeg"
     assert headers["content-length"] == str(len(BROWSER_JPEG))
     assert headers["cache-control"] == "private, max-age=86400"
@@ -7324,7 +7445,7 @@ def test_browser_frame_streams_jpeg_headers_and_head(
 
     published_job = "job-framestore-1"
     published_dir = job_stream.root / published_job
-    published_jpeg = BROWSER_JPEG[:-2] + b"\xff\xfe\x00\x05hello\xff\xd9"
+    published_jpeg = _make_browser_jpeg(b"hello")
     store = FrameStore(ReplayTarget(published_dir), Scrubber({}), lambda _: None)
     try:
         frame_id = store.add(published_jpeg, NOW, "https://example.test/", "Demo", "click", True)
@@ -7334,6 +7455,8 @@ def test_browser_frame_streams_jpeg_headers_and_head(
     job_stream.add(published_job, replay_dir=str(published_dir), finished_at=NOW)
     pub_status, pub_headers, pub_body = _get_frame(client, published_job, frame_id)
     assert (pub_status, pub_headers["content-type"], pub_body) == (200, "image/jpeg", published_jpeg)
+    assert pub_body != body
+    assert _assert_valid_jpeg(pub_body) == (1, 1)
     pub_head_status, pub_head_headers, pub_head_body = _get_frame(
         client, published_job, frame_id, method="HEAD"
     )
@@ -7508,8 +7631,8 @@ def test_browser_frame_refuses_unsafe_files_and_escapes(job_stream, tmp_path: Pa
 def test_browser_frame_size_cap(job_stream, monkeypatch) -> None:
     cap = server_module.BROWSER_FRAME_MAX_BYTES
     assert cap == 2 * 1024 * 1024
-    exact = BROWSER_JPEG + b"\x00" * (cap - len(BROWSER_JPEG))
-    over = exact + b"\x00"
+    exact = _sized_browser_jpeg(cap)
+    over = _sized_browser_jpeg(cap + 1)
     _add_frame(job_stream.dir, "000001", exact)
     _add_frame(job_stream.dir, "000002", over)
     client = job_stream.start()
@@ -7517,21 +7640,23 @@ def test_browser_frame_size_cap(job_stream, monkeypatch) -> None:
     status, headers, body = _get_frame(client, frame="000001")
     assert (status, headers["content-length"], len(body)) == (200, str(cap), cap)
     assert body == exact
+    assert _assert_valid_jpeg(body) == (1, 1)
     head_status, head_headers, head_body = _get_frame(client, frame="000001", method="HEAD")
     assert (head_status, head_headers["content-length"], head_body) == (200, str(cap), b"")
 
     assert _get_frame(client, frame="000002")[::2] == (404, NOT_FOUND)
     assert _get_frame(client, frame="000002", method="HEAD")[::2] == (404, b"")
 
-    small_cap = 64
-    small_exact = BROWSER_JPEG + b"\x00" * (small_cap - len(BROWSER_JPEG))
-    small_over = small_exact + b"\x00"
+    small_cap = 256
+    small_exact = _sized_browser_jpeg(small_cap)
+    small_over = _sized_browser_jpeg(small_cap + 1)
     _add_frame(job_stream.dir, "000003", small_exact)
     _add_frame(job_stream.dir, "000004", small_over)
     monkeypatch.setattr(server_module, "BROWSER_FRAME_MAX_BYTES", small_cap)
 
     status, headers, body = _get_frame(client, frame="000003")
     assert (status, headers["content-length"], body) == (200, str(small_cap), small_exact)
+    assert _assert_valid_jpeg(body) == (1, 1)
     head_status, head_headers, head_body = _get_frame(client, frame="000003", method="HEAD")
     assert (head_status, head_headers["content-length"], head_body) == (200, str(small_cap), b"")
 
