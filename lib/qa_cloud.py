@@ -70,7 +70,8 @@ TELEMETRY_FINISH_TIMEOUT = 0.5
 TELEMETRY_POLL_TIMEOUT = 0.2
 TELEMETRY_DB_TIMEOUT = 0.15
 _TELEMETRY_DB_MARGIN = 0.05
-_TELEMETRY_FINISH_DB_RESERVE = 0.15
+_TELEMETRY_JOIN_MARGIN = 0.02
+_TELEMETRY_FINISH_DB_RESERVE = 0.18
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
@@ -159,17 +160,45 @@ def _connect_bounded(queue: SQLiteJobQueue, *, deadline: float | None = None) ->
     return connection
 
 
-def _clear_stuck_attention(raw: object) -> object:
-    if not isinstance(raw, str):
-        return raw
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return raw
-    if not isinstance(data, dict):
-        return raw
-    data["stuck"] = False
-    return json.dumps(data)
+def _finalize_telemetry_on_connection(
+    connection: sqlite3.Connection,
+    lane_id: str,
+    parent_job_id: str,
+    *,
+    exit_code: int | None = None,
+) -> bool:
+    has_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (telemetry.TABLE,),
+    ).fetchone()
+    if has_table is None:
+        return False
+    existing = connection.execute(
+        f"SELECT started_at, updated_at, attention FROM {telemetry.TABLE}"
+        " WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL",
+        (lane_id, parent_job_id),
+    ).fetchone()
+    if existing is None:
+        return False
+    at = max(time.time(), float(existing["updated_at"]))
+    elapsed = max(0.0, at - float(existing["started_at"]))
+    connection.execute(
+        f"UPDATE {telemetry.TABLE}"
+        " SET updated_at = ?, finished_at = ?, elapsed_seconds = ?,"
+        " exit_code = ?, exit_reason = ?, attention = ?"
+        " WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL",
+        (
+            at,
+            at,
+            elapsed,
+            exit_code,
+            telemetry.exit_reason(exit_code, None),
+            telemetry.clear_stuck_attention(existing["attention"]),
+            lane_id,
+            parent_job_id,
+        ),
+    )
+    return True
 
 
 def _close_session_logs(session: telemetry.Session) -> None:
@@ -219,12 +248,17 @@ class _LocalLaneTelemetry:
         self._session: telemetry.Session | None = None
         self._proc: _LogProc | None = None
         self._thread: threading.Thread | None = None
+        self._poll_thread: threading.Thread | None = None
         self._started = False
         self._finished = False
         self._stopping = False
         self._warned: set[str] = set()
         self._warn_lock = threading.Lock()
         self._deadline_local = threading.local()
+
+    @property
+    def has_session(self) -> bool:
+        return self._session is not None
 
     def _warn(self, key: str, detail: str, *, ignore_if_stopping: bool = False) -> None:
         with self._warn_lock:
@@ -338,15 +372,29 @@ class _LocalLaneTelemetry:
             return
         if proc is not None:
             self._report_proc_exit(proc)
-        self._deadline_local.deadline = time.monotonic() + TELEMETRY_POLL_TIMEOUT
-        try:
-            session.flush()
-        except Exception as exc:
-            self._warn("flush", f"flush failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
-        finally:
-            self._deadline_local.deadline = None
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            return
+        deadline = time.monotonic() + TELEMETRY_POLL_TIMEOUT
 
-    def finish(self, exit_code: int | None = None) -> bool:
+        def _do_flush() -> None:
+            self._deadline_local.deadline = deadline
+            try:
+                session.flush()
+            except Exception as exc:
+                self._warn("flush", f"flush failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            finally:
+                self._deadline_local.deadline = None
+
+        op = threading.Thread(target=_do_flush, name=f"qa-telemetry-poll-{self.lane_id[:12]}", daemon=True)
+        op.start()
+        op.join(timeout=max(0.0, deadline - time.monotonic() - _TELEMETRY_JOIN_MARGIN))
+        if op.is_alive():
+            self._poll_thread = op
+            self._warn("flush-timeout", f"flush timed out after {TELEMETRY_POLL_TIMEOUT:.1f}s")
+        else:
+            self._poll_thread = None
+
+    def finish(self, exit_code: int | None = None, *, deadline: float | None = None) -> bool:
         if self._finished:
             return False
         self._finished = True
@@ -356,7 +404,8 @@ class _LocalLaneTelemetry:
         self._thread = None
         if session is None:
             return False
-        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
+        session.request_finish()
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT if deadline is None else deadline
         reader_deadline = deadline - _TELEMETRY_FINISH_DB_RESERVE
         if thread is not None and thread.is_alive():
             remaining = max(0.0, reader_deadline - time.monotonic())
@@ -387,15 +436,26 @@ class _LocalLaneTelemetry:
                     "finish-timeout",
                     f"stream reader still active after {TELEMETRY_FINISH_TIMEOUT:.1f}s; finishing anyway",
                 )
-        self._deadline_local.deadline = deadline
-        try:
-            session.finish(exit_code)
-        except Exception as exc:
-            self._warn("finish", f"finish failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
-        finally:
-            self._deadline_local.deadline = None
-            _close_session_logs(session)
-        return True
+        completed = [False]
+
+        def _do_finish() -> None:
+            self._deadline_local.deadline = deadline
+            try:
+                session.finish(exit_code)
+                completed[0] = True
+            except Exception as exc:
+                self._warn("finish", f"finish failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            finally:
+                self._deadline_local.deadline = None
+                _close_session_logs(session)
+
+        op = threading.Thread(target=_do_finish, name=f"qa-telemetry-finish-{self.lane_id[:12]}", daemon=True)
+        op.start()
+        op.join(timeout=max(0.0, deadline - time.monotonic() - _TELEMETRY_JOIN_MARGIN))
+        if op.is_alive():
+            self._warn("finish-write-timeout", f"finish timed out after {TELEMETRY_FINISH_TIMEOUT:.1f}s")
+            return False
+        return completed[0] and session.final_written
 
 
 _WORDS = {
@@ -898,6 +958,7 @@ class QaWorker:
             ensure_qa_lanes(connection)
 
     def tick(self) -> None:
+        self._reconcile_terminal_telemetry()
         self._recycle()
         try:
             self._post_linear()
@@ -1237,7 +1298,6 @@ class QaWorker:
                     runner.stop(row.agent_id)
                     trigger = "timeout-final-intake"
                 else:
-                    self._poll_telemetry(plan, row)
                     try:
                         found = self._intake(plan, row)
                     except StorageError:
@@ -1248,6 +1308,7 @@ class QaWorker:
                     if self._settle_intake(plan, row, found, release=True):
                         return
                     if runner.status(row.agent_id) != "ended":
+                        self._poll_telemetry(plan, row)
                         return
                     self._release(row)
                     trigger = "ended-final-intake"
@@ -1479,6 +1540,11 @@ class QaWorker:
             _set_state(
                 connection, row.lane_id, "dropped", reason, self.queue.now(), streams=self._streams_activity(row.runner)
             )
+            if row.runner == LOCAL_DOCKER_RUNNER:
+                try:
+                    _finalize_telemetry_on_connection(connection, row.lane_id, row.job_id, exit_code=None)
+                except Exception:
+                    pass
             _relaunch(connection, row, self.queue.now())
             connection.commit()
 
@@ -1808,44 +1874,31 @@ class QaWorker:
         if entry is not None:
             entry.poll()
 
-    def _finalize_persisted_telemetry(self, row: LaneRow, *, exit_code: int | None = None) -> None:
-        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
+    def _finalize_persisted_telemetry(
+        self,
+        row: LaneRow,
+        *,
+        exit_code: int | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT if deadline is None else deadline
         try:
             with _connect_bounded(self.queue, deadline=deadline) as connection:
-                connection.execute("BEGIN IMMEDIATE")
                 has_table = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                     (telemetry.TABLE,),
                 ).fetchone()
                 if has_table is None:
-                    connection.commit()
                     return
-                existing = connection.execute(
-                    f"SELECT started_at, updated_at, attention FROM {telemetry.TABLE}"
+                pending = connection.execute(
+                    f"SELECT 1 FROM {telemetry.TABLE}"
                     " WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL",
                     (row.lane_id, row.job_id),
                 ).fetchone()
-                if existing is None:
-                    connection.commit()
+                if pending is None:
                     return
-                at = max(time.time(), float(existing["updated_at"]))
-                elapsed = max(0.0, at - float(existing["started_at"]))
-                connection.execute(
-                    f"UPDATE {telemetry.TABLE}"
-                    " SET updated_at = ?, finished_at = ?, elapsed_seconds = ?,"
-                    " exit_code = ?, exit_reason = ?, attention = ?"
-                    " WHERE job_id = ? AND parent_job_id = ? AND finished_at IS NULL",
-                    (
-                        at,
-                        at,
-                        elapsed,
-                        exit_code,
-                        telemetry.exit_reason(exit_code, None),
-                        _clear_stuck_attention(existing["attention"]),
-                        row.lane_id,
-                        row.job_id,
-                    ),
-                )
+                connection.execute("BEGIN IMMEDIATE")
+                _finalize_telemetry_on_connection(connection, row.lane_id, row.job_id, exit_code=exit_code)
                 connection.commit()
         except Exception as exc:
             self.log(
@@ -1855,21 +1908,67 @@ class QaWorker:
                 )
             )
 
+    def _reconcile_terminal_telemetry(self) -> None:
+        deadline = time.monotonic() + TELEMETRY_POLL_TIMEOUT
+        try:
+            with _connect_bounded(self.queue, deadline=deadline) as connection:
+                has_table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (telemetry.TABLE,),
+                ).fetchone()
+                if has_table is None:
+                    return
+                rows = connection.execute(
+                    f"SELECT t.job_id, t.parent_job_id, l.state FROM {telemetry.TABLE} t"
+                    " JOIN qa_lanes l ON l.lane_id = t.job_id AND l.job_id = t.parent_job_id"
+                    " WHERE t.finished_at IS NULL AND l.runner = ?"
+                    " AND (l.state NOT IN ('launching', 'running')"
+                    " OR l.reason IN ('timeout-final-intake', 'ended-final-intake'))",
+                    (LOCAL_DOCKER_RUNNER,),
+                ).fetchall()
+                stale = [item for item in rows if item["job_id"] not in self._telemetry]
+                if not stale:
+                    return
+                connection.execute("BEGIN IMMEDIATE")
+                for item in stale:
+                    _finalize_telemetry_on_connection(
+                        connection,
+                        item["job_id"],
+                        item["parent_job_id"],
+                        exit_code=0 if item["state"] == "reported" else None,
+                    )
+                connection.commit()
+        except Exception as exc:
+            self.log(
+                " ".join(
+                    f"qa telemetry reconcile failed: {type(exc).__name__}: {_safe_log_detail(exc)}".split()
+                )
+            )
+
     def _finish_telemetry(self, row: LaneRow, *, exit_code: int | None = None) -> None:
         self._telemetry_failed.discard(row.lane_id)
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
         entry = self._telemetry.pop(row.lane_id, None)
-        if entry is not None and entry.finish(exit_code):
-            return
+        if entry is not None:
+            had_session = entry.has_session
+            if entry.finish(exit_code, deadline=deadline) or had_session:
+                return
         if row.runner == LOCAL_DOCKER_RUNNER:
-            self._finalize_persisted_telemetry(row, exit_code=exit_code)
+            self._finalize_persisted_telemetry(row, exit_code=exit_code, deadline=deadline)
 
     def _close(self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None) -> None:
-        self._finish_telemetry(row)
+        exit_code = 0 if state == "reported" else None
+        self._finish_telemetry(row, exit_code=exit_code)
         with self.queue.connect() as connection:
             _set_state(
                 connection, row.lane_id, state, reason, self.queue.now(), result=result,
                 streams=self._streams_activity(row.runner),
             )
+            if row.runner == LOCAL_DOCKER_RUNNER:
+                try:
+                    _finalize_telemetry_on_connection(connection, row.lane_id, row.job_id, exit_code=exit_code)
+                except Exception:
+                    pass
 
     def _lanes(self, run_id: str) -> list[LaneRow]:
         with self.queue.connect() as connection:
