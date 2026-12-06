@@ -146,7 +146,7 @@ def test_every_journey_url_is_on_the_origin_the_qa_brief_permits() -> None:
             assert urlsplit(url)._replace(path="", query="", fragment="") == origin, (path.name, url)
 
 
-def test_every_browser_journey_proof_allows_the_favicon_console_error() -> None:
+def test_every_browser_journey_proof_handles_the_session_404_and_the_favicon() -> None:
     proofs = {
         path.name: re.search(r"^- \*\*Proof\.\*\*.*$", path.read_text(encoding="utf-8"), re.M)
         for path in sorted(FEATURES_DIR.glob("dashboard-*.md"))
@@ -154,8 +154,14 @@ def test_every_browser_journey_proof_allows_the_favicon_console_error() -> None:
     assert proofs
     for name, proof in proofs.items():
         assert proof is not None, name
-        assert "`GET /api/session -> 404`" in proof.group(0), name
-        assert "`GET /favicon.ico -> 404`" in proof.group(0), name
+        text = proof.group(0)
+        shared_check = (
+            "the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`" in text
+            and "browser_errors.py --origin" in text
+            and "--read-only" in text
+        )
+        by_eye = "`GET /api/session -> 404`" in text and "`GET /favicon.ico -> 404`" in text
+        assert shared_check or by_eye, name
 
 
 def test_verify_factory_is_pinned_in_skills_lock() -> None:
