@@ -279,14 +279,14 @@ class CodexSteer:
         self._ids = count(1)
         self._pending: dict[int, tuple[Callable[[dict], None], Callable[[str], None]]] = {}
         self._starting = False
-        self._early: dict[str, dict] = {}
+        self._early: dict[str, dict | None] = {}
         self._turn_done = False
         self._next_poll = 0.0
         self._last_poll_error: str | None = None
         self._failing_since: float | None = None
         self._handled: set[str] = set()
         self._awaiting: dict[str, SteerRequest] = {}
-        self._deferred: list[SteerRequest] = []
+        self._deferred: list[Callable[[], None]] = []
         self._unacked: dict[str, Outcome] = {}
         self._ack_failing: set[str] = set()
         self._stdin: IO[bytes]
@@ -341,7 +341,7 @@ class CodexSteer:
             if not chunk:
                 break
             *lines, buffer = (buffer + chunk).split(b"\n")
-            yield from lines
+            yield from lines or [None]
         if buffer:
             yield buffer
 
@@ -384,14 +384,15 @@ class CodexSteer:
         )
 
     def _turn_started(self, request: SteerRequest | None, result: dict) -> None:
-        self.active_turn = ActiveTurn(_result_id(result, "turn"), autonomous=True)
+        ident = _result_id(result, "turn")
         self._starting = False
-        early = self._early.pop(self.active_turn.id, None)
-        self._early.clear()
+        early, self._early = self._early, {}
+        if ident not in early:
+            self.active_turn = ActiveTurn(ident, autonomous=True)
         if request is not None:
             self._finish(request, "applied")
-        if early is not None:
-            self._turn_completed(self.active_turn, early)
+        if (params := early.get(ident)) is not None:
+            self._turn_completed(ActiveTurn(ident, autonomous=True), params)
         self._undefer()
 
     def _turn_refused(self, request: SteerRequest | None, message: str) -> None:
@@ -406,7 +407,8 @@ class CodexSteer:
     def _turn_completed(self, turn: ActiveTurn, params: dict) -> None:
         self._emit("turn/completed", params)
         self._turn_done = turn.autonomous
-        self.active_turn = None
+        if self.active_turn == turn:
+            self.active_turn = None
 
     def _emit(self, method: str, params: dict) -> None:
         events, self._usage = translate(method, params, self._usage)
@@ -418,15 +420,19 @@ class CodexSteer:
             return
         if method != "turn/completed":
             self._emit(method, params)
+        if method not in ("turn/started", "turn/completed"):
             return
         try:
             ident = _result_id(params, "turn")
         except ValueError:
             return
-        if self.active_turn and self.active_turn.id == ident:
+        if method == "turn/started":
+            self.active_turn = self.active_turn or ActiveTurn(ident, autonomous=True)
+        elif self.active_turn and self.active_turn.id == ident:
             self._turn_completed(self.active_turn, params)
+            if self._starting:
+                self._early[ident] = None
         elif self._starting:
-            # A fast turn can finish before turn/start returns its id.
             self._early[ident] = params
 
     def _receive(self, frame: dict) -> None:
@@ -500,7 +506,7 @@ class CodexSteer:
         if self._stdin.closed:
             self._finish(request, *SESSION_ENDED)
         elif request.op == "nudge" and not self._ready():
-            self._deferred.append(request)
+            self._deferred.append(partial(self._act, request))
         else:
             self._awaiting[request.id] = request
             outcome = OPS[request.op](self, request)
@@ -509,8 +515,8 @@ class CodexSteer:
 
     def _undefer(self) -> None:
         deferred, self._deferred = self._deferred, []
-        for request in deferred:
-            self._act(request)
+        for action in deferred:
+            action()
 
     def _finish(self, request: SteerRequest, status: str, detail: str = "") -> None:
         self._awaiting.pop(request.id, None)
@@ -551,9 +557,10 @@ class CodexSteer:
         if self._stdin.closed:
             self._finish(request, *SESSION_ENDED)
         elif self._starting:
-            self._awaiting.pop(request.id)
-            self._deferred.append(request)
+            self._awaiting.pop(request.id, None)
+            self._deferred.append(partial(self._start_nudge, request))
         else:
+            self._awaiting[request.id] = request
             self._start_turn(request.text or "", request)
 
     def _stop(self, _request: SteerRequest) -> Outcome:

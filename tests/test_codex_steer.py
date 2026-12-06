@@ -587,7 +587,10 @@ class Peer:
         return frame
 
     def send(self, **frame) -> None:
-        self._out.write(json.dumps(frame).encode() + b"\n")
+        self.write(json.dumps(frame).encode() + b"\n")
+
+    def write(self, raw: bytes) -> None:
+        self._out.write(raw)
         self._out.flush()
 
     def notify(self, method: str, **params) -> None:
@@ -702,6 +705,110 @@ def test_queued_nudges_start_one_turn_at_a_time_and_settle(tmp_path: Path, codex
     peer.close()
     assert adapter.active_turn is None
     assert [_ack(spool, request_id)["status"] for request_id in (first, second)] == ["applied", "applied"]
+
+
+def _two_steers(peer: Peer, spool: Path) -> tuple[str, str, dict, dict]:
+    peer.start()
+    first, second = _enqueue(spool, "nudge", "one"), _enqueue(spool, "nudge", "two")
+    steers = peer.expect("turn/steer"), peer.expect("turn/steer")
+    assert [steer["params"]["expectedTurnId"] for steer in steers] == ["turn-1", "turn-1"]
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    return first, second, *steers
+
+
+def _refuse(peer: Peer, steer: dict) -> None:
+    peer.send(id=steer["id"], error={"code": -32600, "message": "no active turn to steer"})
+
+
+def test_a_fallback_start_that_joins_a_turn_completed_before_its_reply_settles(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    adapter = _adapter(session, spool)
+    peer = app_server(adapter)
+    first, second, steer_one, steer_two = _two_steers(peer, spool)
+    _refuse(peer, steer_one)
+    start = peer.expect("turn/start")
+    peer.send(id=start["id"], result={"turn": {"id": "shared"}})
+    _refuse(peer, steer_two)
+    restart = peer.expect("turn/start")
+    assert restart["params"] == {"threadId": "thread-1", "input": _input("two")}
+    peer.notify("turn/completed", turn={"id": "shared", "status": "completed"})
+    peer.send(id=restart["id"], result={"turn": {"id": "shared"}})
+    assert peer.receive() is None
+    peer.close()
+    assert adapter.active_turn is None
+    assert [_ack(spool, request_id)["status"] for request_id in (first, second)] == ["applied", "applied"]
+
+
+def test_a_steer_refused_while_a_start_is_outstanding_falls_back_to_a_start(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    first, second, steer_one, steer_two = _two_steers(peer, spool)
+    _refuse(peer, steer_one)
+    start = peer.expect("turn/start")
+    _refuse(peer, steer_two)
+    peer.send(id=start["id"], result={"turn": {"id": "shared"}})
+    restart = peer.expect("turn/start")
+    assert restart["params"] == {"threadId": "thread-1", "input": _input("two")}
+    peer.notify("turn/completed", turn={"id": "shared", "status": "completed"})
+    peer.send(id=restart["id"], result={"turn": {"id": "turn-3"}})
+    peer.notify("turn/completed", turn={"id": "turn-3", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert [_ack(spool, request_id)["status"] for request_id in (first, second)] == ["applied", "applied"]
+
+
+def test_stop_is_polled_while_a_long_frame_is_still_arriving(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    peer.start()
+    item = {"threadId": "thread-1", "turnId": "turn-1", "item": {"id": "m", "type": "agentMessage", "text": "TAIL"}}
+    head, tail = json.dumps({"method": "item/completed", "params": item}).encode().split(b"TAIL")
+    peer.write(head)
+    done = threading.Event()
+
+    def stream() -> None:
+        while not done.wait(0.005):
+            peer.write(b"x" * 1024)
+
+    writer = threading.Thread(target=stream, daemon=True)
+    writer.start()
+    stop = _enqueue(spool, "stop")
+    try:
+        interrupt = peer.expect("turn/interrupt")
+    finally:
+        done.set()
+        writer.join()
+    assert interrupt["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    peer.write(tail + b"\n")
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, stop)["status"] == "applied"
+
+
+def test_stop_interrupts_a_turn_announced_before_its_start_reply(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    for method in ("initialize", "thread/start"):
+        peer.send(id=peer.expect(method)["id"], result=REPLIES[method])
+        if method == "initialize":
+            peer.expect("initialized")
+    peer.expect("turn/start")
+    peer.notify("turn/started", turn={"id": "turn-1", "status": "inProgress"})
+    peer.still_reading()
+    stop = _enqueue(spool, "stop")
+    interrupt = peer.expect("turn/interrupt")
+    assert interrupt["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, stop)["status"] == "applied"
 
 
 def test_an_unreadable_spool_entry_keeps_an_idle_session_open(tmp_path: Path, codex_session, app_server) -> None:
