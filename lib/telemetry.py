@@ -824,11 +824,12 @@ class EventLog:
 
     def __init__(
         self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False,
-        shared_root: str | None = None, whole_lines: bool = False,
+        shared_root: str | None = None, whole_lines: bool = False, defer_truncate: bool = False,
     ):
         self.path = path
         self.records = records
         self.shared_root = shared_root
+        self._pending_reset = records and defer_truncate
         self._gid = -1
         self.available = False
         self.max_bytes = max_bytes
@@ -841,7 +842,7 @@ class EventLog:
                 path.parent.mkdir(mode=0o700, exist_ok=True)
             else:
                 self._gid = _shared_job_dir(shared_root, path.parent)
-            if records:
+            if records and not self._pending_reset:
                 self.rotated.unlink(missing_ok=True)
             self._fd = self._open()
             self._size = os.fstat(self._fd).st_size
@@ -857,11 +858,12 @@ class EventLog:
 
     def _open(self) -> int:
         shared = self.shared_root is not None
-        mode = (0 if shared else os.O_TRUNC) if self.records else os.O_APPEND
+        truncate = self.records and not self._pending_reset
+        mode = (0 if shared or not truncate else os.O_TRUNC) if self.records else os.O_APPEND
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             if shared:
-                _publish_fd(fd, self._gid, truncate=self.records)
+                _publish_fd(fd, self._gid, truncate=truncate)
             else:
                 os.fchmod(fd, 0o600)
         except OSError:
@@ -884,6 +886,12 @@ class EventLog:
         if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
             return False
         try:
+            if self._pending_reset:
+                self.rotated.unlink(missing_ok=True)
+                os.ftruncate(self._fd, 0)
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                self._size = 0
+                self._pending_reset = False
             if self._size and self._size + len(data) > self.max_bytes:
                 os.close(self._fd)
                 self._fd = -1
@@ -3439,15 +3447,18 @@ class Session:
         skills: SkillReads | None = None,
         replay_target: ReplayTarget | None = None,
         parent_job_id: str | None = None,
+        observe_only: bool = False,
+        defer_replay_truncate: bool = False,
     ):
         self.connect = connect
         self.parent_job_id = parent_job_id
+        self.observe_only = observe_only
         self.guard = guard
         self.device = device
-        self.account = account or default_account(harness)
+        self.account = None if observe_only else (account or default_account(harness))
         self.rollout_home = rollout_home  # a box Codex run's CODEX_HOME (#151)
-        self.usage: dict[str, dict[str, Reading]] = {self.account: {}}
-        self._own_login = {self.account: own_login}
+        self.usage: dict[str, dict[str, Reading]] = {} if observe_only else {self.account: {}}
+        self._own_login: dict[str, bool] = {} if observe_only else {self.account: own_login}
         self.job_id = job_id
         self.bot = bot
         self.repo = repo
@@ -3472,7 +3483,8 @@ class Session:
                 log(f"telemetry: replay log off ({target.refused})")
             else:
                 replay_log = EventLog(target.directory / REPLAY_LOG_NAME, log=log, records=True,
-                                      max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), shared_root=target.shared_root)
+                                      max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), shared_root=target.shared_root,
+                                      defer_truncate=defer_replay_truncate)
                 if replay_log.available:
                     self.replay = Replay(replay_log, scrub)
         self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
@@ -3556,7 +3568,7 @@ class Session:
                 if chunk.lstrip().startswith(b"{") and self.replay is not None:
                     with self._lock:
                         self.replay.invalidate_pending()
-                if self._limit is None:
+                if not self.observe_only and self._limit is None:
                     self._limit = lane_limit.detect_line(
                         self.harness, chunk.decode("utf-8", errors="replace"), self.clock()
                     )
@@ -3576,17 +3588,18 @@ class Session:
                         self.replay.invalidate_pending()
                     self._warn("parse", f"telemetry: skipped an event ({type(exc).__name__})")
             immediate = False
-            if self._limit is None:
-                self._limit = lane_limit.detect(self.harness, event, self.clock())
-                immediate = self._limit is not None
-            if not self._signout and account_doctor.detect_signout(self.harness, event):
-                self._signout = True
-                immediate = True
+            if not self.observe_only:
+                if self._limit is None:
+                    self._limit = lane_limit.detect(self.harness, event, self.clock())
+                    immediate = self._limit is not None
+                if not self._signout and account_doctor.detect_signout(self.harness, event):
+                    self._signout = True
+                    immediate = True
             if immediate:
                 self.flush()
             elif changed:
                 self._coalesce_live_flush()
-            if self.harness == "claude":
+            if not self.observe_only and self.harness == "claude":
                 self.add_usage(parse_rate_limit_event(event, self.clock()))
             try:
                 message = final_message(event, self.harness)
@@ -3747,20 +3760,22 @@ class Session:
                         f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
                         tuple(data[name] for name in COLUMNS),
                     )
-                    for account, own_login, readings in buckets:
-                        store(
-                            connection,
-                            harness=self.harness,
-                            bot=self.bot,
-                            device=self.device,
-                            job_id=self.job_id,
-                            readings=readings,
-                            account=account,
-                            own_login=own_login,
-                        )
-                    self._record_limit(connection)
-                    self._record_signout(connection)
-                    was = None if model is None else exposure.replace_model(connection, self.job_id, model)
+                    was = None
+                    if not self.observe_only:
+                        for account, own_login, readings in buckets:
+                            store(
+                                connection,
+                                harness=self.harness,
+                                bot=self.bot,
+                                device=self.device,
+                                job_id=self.job_id,
+                                readings=readings,
+                                account=account,
+                                own_login=own_login,
+                            )
+                        self._record_limit(connection)
+                        self._record_signout(connection)
+                        was = None if model is None else exposure.replace_model(connection, self.job_id, model)
                     if event:
                         with self._lock:
                             self._last_event_publish_at = self.monotonic()
@@ -3869,7 +3884,7 @@ class Session:
             self._warn("event-flush", f"telemetry: event flush skipped ({type(exc).__name__}: {exc})")
 
     def _record_limit(self, connection: sqlite3.Connection) -> None:
-        if self._limit is None or self._limit_recorded:
+        if self.observe_only or self._limit is None or self._limit_recorded:
             return
         now = self.clock()
         held = lane_limit.record(
@@ -3886,7 +3901,7 @@ class Session:
         self._limit_recorded = True
 
     def _record_signout(self, connection: sqlite3.Connection) -> None:
-        if not self._signout or self._signout_recorded:
+        if self.observe_only or not self._signout or self._signout_recorded:
             return
         now = self.clock()
         account = self.account or default_account(self.harness)
@@ -3920,6 +3935,8 @@ class Session:
 
     def add_usage(self, readings: list[Reading], account: str | None = None, own_login: bool = False) -> None:
         """Keep each window's newest reading per account; the next flush stores them (#151)."""
+        if self.observe_only:
+            return
         account = account or self.account
         with self._lock:
             windows = self.usage.setdefault(account, {})
@@ -3992,6 +4009,8 @@ def start_session(
     guard: Guard | None = None,
     skills_root: str | None = None,
     parent_job_id: str | None = None,
+    observe_only: bool = False,
+    defer_replay_truncate: bool = False,
 ) -> Session | None:
     """A session for one `orch job run`, or None when ORCH_TELEMETRY is off.
 
@@ -4043,4 +4062,6 @@ def start_session(
         skills=skill_reads(skills_root, log),
         replay_target=replay,
         parent_job_id=parent_job_id,
+        observe_only=observe_only,
+        defer_replay_truncate=defer_replay_truncate,
     )

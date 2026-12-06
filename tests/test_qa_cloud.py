@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -16,23 +18,28 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import get_args
 
 import pytest
 
+from lib import account_doctor
 from lib import cli
+from lib import device_pool
 from lib import lane_limit
 from lib import telemetry
+from lib import usage_readings
 from lib.commands import qa as qa_command
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QaRunner
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
+from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    Decision, LaneRow, QaWorker, Stale, audited, decide, newest, plan_slices, qa_id, render_comment, s_id, save_name,
-    _safe_log_detail,
+    TELEMETRY_FINISH_TIMEOUT, Decision, LaneRow, QaWorker, Stale, _LocalLaneTelemetry, audited, decide, newest,
+    plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
@@ -41,7 +48,7 @@ from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, Curs
 from lib.qa_runners.fake import FakeRunner
 from lib.poll_source import HTTPResult
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, StorageError
-from lib.queue import JobRequest, job_from_row
+from lib.queue import JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.qa_support import (
@@ -3844,6 +3851,9 @@ def test_local_docker_telemetry_streams_live_scrubbed_replay_and_finalizes_befor
         assert len(stop_snapshots) == 1
         assert stop_snapshots[0] is not None
         assert stop_snapshots[0]["finished_at"] is not None
+        assert not [
+            line for line in lab.logs if "exited with code" in line or "stream read failed" in line
+        ]
         assert stop_snapshots[0]["exit_code"] == 0
         final_row = lab.telemetry_row(lane_id)
         assert final_row is not None
@@ -3925,6 +3935,9 @@ def test_local_docker_telemetry_survives_worker_restart_via_watch_adoption(
         assert len(stop_snapshots) == 1
         assert stop_snapshots[0] is not None
         assert stop_snapshots[0]["finished_at"] is not None
+        assert not [
+            line for line in lab.logs if "exited with code" in line or "stream read failed" in line
+        ]
     finally:
         for pipe in open_pipes:
             if not pipe.closed:
@@ -3972,7 +3985,8 @@ def test_local_docker_telemetry_start_session_error_is_non_fatal(
         raise RuntimeError("start_session exploded")
 
     monkeypatch.setattr(telemetry, "start_session", broken_start)
-    runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(io.BytesIO(b""), already_exited=True))
+    proc = _FakeLogProc(io.BytesIO(b""))
+    runner = _FakeLocalDockerRunner(lambda agent_id: proc)
     lab = _LocalDockerLab(
         tmp_path,
         runner,
@@ -3986,7 +4000,8 @@ def test_local_docker_telemetry_start_session_error_is_non_fatal(
     lab.tick(2)
 
     assert lab.header()["result"] == "PASS"
-    assert runner.open_log_stream_calls == []
+    assert len(runner.open_log_stream_calls) == 1
+    assert proc.terminated == 1
     start_errors = [line for line in lab.logs if "telemetry" in line and "start failed" in line]
     assert len(start_errors) == 1
 
@@ -4121,6 +4136,9 @@ def test_local_docker_telemetry_hung_stream_finalization_is_bounded_and_non_fata
         assert len(stop_snapshots) == 1
         assert stop_snapshots[0] is not None
         assert stop_snapshots[0]["finished_at"] is not None
+        assert not [
+            line for line in lab.logs if "exited with code" in line or "stream read failed" in line
+        ]
         assert len([line for line in lab.logs if "still active" in line]) == 1
     finally:
         release.set()
@@ -4186,6 +4204,9 @@ def test_local_docker_telemetry_finalizes_before_stop_on_timeout_and_cancel(
         assert len(stop_snapshots) == 1
         assert stop_snapshots[0] is not None
         assert stop_snapshots[0]["finished_at"] is not None
+        assert not [
+            line for line in lab.logs if "exited with code" in line or "stream read failed" in line
+        ]
     finally:
         close_writer()
 
@@ -4224,3 +4245,419 @@ def test_local_docker_telemetry_noop_when_replay_root_unset(tmp_path: Path) -> N
     assert lab.header()["result"] == "PASS"
     assert runner.open_log_stream_calls == []
     assert lab.telemetry_row(lab.lane_id()) is None
+
+
+def test_local_docker_telemetry_poll_and_finish_are_bounded_under_db_contention(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    queue = SQLiteJobQueue(tmp_path / "contended.db", clock=time.time)
+    logs: list[str] = []
+    entry = _LocalLaneTelemetry(
+        lane_id="lane-contended-1",
+        parent_job_id="job-contended-1",
+        lane_no=1,
+        run_id="run-contended-1",
+        log=logs.append,
+    )
+    entry.start(
+        queue=queue,
+        repo=REPO,
+        open_log_stream=lambda agent_id: _FakeLogProc(io.BytesIO(b""), already_exited=True),
+        agent_id="local-docker-1",
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    assert entry._thread is not None
+    entry._thread.join(timeout=2.0)
+
+    def _run_under_write_lock(action: Callable[[], None], hold_seconds: float = 1.5) -> float:
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_lock() -> None:
+            conn = sqlite3.connect(queue.path, timeout=30)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                locked.set()
+                release.wait(timeout=hold_seconds)
+            finally:
+                conn.rollback()
+                conn.close()
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        assert locked.wait(timeout=2.0)
+        try:
+            started = time.monotonic()
+            action()
+            return time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(timeout=3.0)
+
+    poll_elapsed = _run_under_write_lock(entry.poll)
+    assert poll_elapsed < TELEMETRY_FINISH_TIMEOUT
+
+    finish_elapsed = _run_under_write_lock(lambda: entry.finish(0))
+    assert finish_elapsed < TELEMETRY_FINISH_TIMEOUT
+
+    def _unused_factory(repo: str) -> object:
+        raise AssertionError(repo)
+
+    worker = QaWorker(
+        queue,
+        runners={},
+        factory=_unused_factory,
+        base_commit=lambda repo, branch, head: BASE,
+        post=lambda repo, pr, body, tag: "1",
+        log=logs.append,
+    )
+    persisted_row = LaneRow(
+        lane_id="lane-contended-1",
+        run_id="run-contended-1",
+        job_id="job-contended-1",
+        slice=0,
+        kind="head",
+        lane_no=1,
+        scenarios=("s1",),
+        commit=HEAD_A,
+        base_commit=BASE,
+        runner="local-docker",
+        agent_id="local-docker-1",
+        agent_url=None,
+        state="running",
+        attempt=1,
+        reason=None,
+        result=None,
+        started_at=0.0,
+        launch_called_at=0.0,
+        pack_keys=None,
+    )
+    fallback_elapsed = _run_under_write_lock(lambda: worker._finish_telemetry(persisted_row))
+    assert fallback_elapsed < TELEMETRY_FINISH_TIMEOUT
+
+
+@pytest.mark.parametrize("stop_mode", ["timeout", "cancel"])
+def test_local_docker_telemetry_restarted_worker_finalizes_before_stop(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    stop_mode: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    stop_snapshots: list[dict | None] = []
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    proc = _FakeLogProc(reader, on_terminate=close_writer)
+    lab: _LocalDockerLab
+
+    def on_stop(agent_id: str) -> None:
+        stop_snapshots.append(lab.telemetry_row(lab.lane_id()))
+
+    runner = _FakeLocalDockerRunner(lambda agent_id: proc, on_stop=on_stop)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    job_id = lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(
+            _claude_stream_lines(
+                {
+                    "type": "assistant",
+                    "message": {"id": "msg_r", "role": "assistant", "content": [{"type": "text", "text": "Alive"}]},
+                }
+            )
+        )
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and stream_path.stat().st_size > 0)
+        lab.tick()
+        live = lab.telemetry_row(lane_id)
+        assert live is not None and live["finished_at"] is None
+        prior_replay = stream_path.read_bytes()
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab.worker = lab.new_worker()
+        if stop_mode == "timeout":
+            lab.run.now[0] += 400
+            lab.tick()
+        else:
+            with lab.run.queue.connect() as connection:
+                connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job_id,))
+            lab.tick()
+
+        assert len(runner.open_log_stream_calls) == 1
+        assert len(stop_snapshots) == 1
+        assert stop_snapshots[0] is not None
+        assert stop_snapshots[0]["finished_at"] is not None
+        assert not [
+            line for line in lab.logs if "exited with code" in line or "stream read failed" in line
+        ]
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["finished_at"] is not None
+        assert final_row["events"] == live["events"]
+        assert stream_path.read_bytes() == prior_replay
+    finally:
+        close_writer()
+
+
+@pytest.mark.parametrize("failure_mode", ["open_outage", "missing_stdout", "start_session_error"])
+def test_local_docker_telemetry_failed_adoption_preserves_replay_and_finalizes(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    stop_snapshots: list[dict | None] = []
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    first_proc = _FakeLogProc(reader, on_terminate=close_writer)
+    second_proc = _FakeLogProc(io.BytesIO(b"")) if failure_mode == "start_session_error" else _FakeLogProc(None)
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first_proc
+        if failure_mode == "open_outage":
+            raise RunnerOutage("docker daemon offline")
+        return second_proc
+
+    lab: _LocalDockerLab
+
+    def on_stop(agent_id: str) -> None:
+        stop_snapshots.append(lab.telemetry_row(lab.lane_id()))
+
+    runner = _FakeLocalDockerRunner(stream_factory, on_stop=on_stop)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(
+            _claude_stream_lines(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_keep",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Keep this replay"}],
+                    },
+                }
+            )
+        )
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and stream_path.stat().st_size > 0)
+        lab.tick()
+        prior_bytes = stream_path.read_bytes()
+        assert len(prior_bytes) > 0
+        live = lab.telemetry_row(lane_id)
+        assert live is not None and live["finished_at"] is None
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab.worker = lab.new_worker()
+        if failure_mode == "start_session_error":
+            def broken_start(**kwargs: object) -> object:
+                raise RuntimeError("start_session exploded")
+
+            monkeypatch.setattr(telemetry, "start_session", broken_start)
+
+        lab.tick()
+        assert stream_path.read_bytes() == prior_bytes
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+
+        assert lab.header()["result"] == "PASS"
+        assert stream_path.read_bytes() == prior_bytes
+        assert len(stop_snapshots) == 1
+        assert stop_snapshots[0] is not None
+        assert stop_snapshots[0]["finished_at"] is not None
+        assert not [
+            line for line in lab.logs if "exited with code" in line or "stream read failed" in line
+        ]
+        assert stop_snapshots[0]["exit_code"] == 0
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["finished_at"] is not None
+    finally:
+        close_writer()
+
+
+@pytest.mark.parametrize("error_mode", ["nonzero_exit", "eio"])
+def test_local_docker_telemetry_stream_exit_and_io_errors_log_once(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    error_mode: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    procs: list[subprocess.Popen[bytes]] = []
+
+    def stream_factory(agent_id: str) -> object:
+        if error_mode == "nonzero_exit":
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.exit(1)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            procs.append(proc)
+            return proc
+        stream = _ExplodingStream([], OSError(errno.EIO, "Input/output error"))
+        return _FakeLogProc(stream, already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        entry = lab.worker._telemetry[lane_id]
+        assert entry._thread is not None
+        entry._thread.join(timeout=2.0)
+        lab.tick()
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+
+        assert lab.header()["result"] == "PASS"
+        if error_mode == "nonzero_exit":
+            matches = [line for line in lab.logs if "telemetry" in line and "exited with code 1" in line]
+        else:
+            matches = [line for line in lab.logs if "telemetry" in line and "stream read failed" in line]
+        assert len(matches) == 1
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
+@pytest.mark.parametrize("event_kind", ["auth_failure", "full_usage", "usage_limit"])
+def test_local_docker_telemetry_does_not_affect_worker_placement(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    event_kind: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    now = time.time()
+    if event_kind == "auth_failure":
+        event = {
+            "type": "assistant",
+            "error": account_doctor.AUTHENTICATION_FAILED,
+            "message": {
+                "id": "msg_auth",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Invalid API key"}],
+            },
+        }
+    elif event_kind == "full_usage":
+        event = {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 1.0, "resetsAt": int(now + 3600)},
+                    "seven_day": {"utilization": 1.0, "resetsAt": int(now + 86400)},
+                }
+            },
+        }
+    else:
+        event = {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "result": "You've hit your limit · resets 5pm (UTC)",
+        }
+
+    payload = _claude_stream_lines(event)
+    runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(io.BytesIO(payload), already_exited=True))
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    machines = MachinesConfig(
+        devices=(
+            Device(
+                name=DEFAULT_ORCH_HOST,
+                slot_max=2,
+                harnesses=MappingProxyType({"claude": "claude-bot"}),
+                tailscale_name=f"{DEFAULT_ORCH_HOST}.example.ts.net",
+                enabled=True,
+                drain=False,
+                workdir_root="/home/work",
+                placeholders=(),
+            ),
+        )
+    )
+
+    def current_choice() -> tuple[str, Device] | None:
+        with lab.run.queue.connect() as connection:
+            loads = device_pool.account_loads(connection, machines, time.time())
+        return device_pool.choose_pair(machines, "claude", {}, device_pool.Blocked(), loads)
+
+    before = current_choice()
+    assert before is not None and before[0] == "claude-default"
+
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+    lab.tick()
+    lane_id = lab.lane_id()
+    entry = lab.worker._telemetry[lane_id]
+    assert entry._thread is not None
+    entry._thread.join(timeout=2.0)
+    lab.tick()
+    lab.silent.discard((0, 1))
+    lab.tick(2)
+
+    assert lab.header()["result"] == "PASS"
+    after = current_choice()
+    assert after == before
+    with lab.run.queue.connect() as connection:
+        assert account_doctor.held(connection) == frozenset()
+        assert (usage_readings.stored(connection) or []) == []
+        assert lane_limit.account_limits(connection, time.time()) == {}
+    row = lab.telemetry_row(lane_id)
+    assert row is not None
+    assert row["account"] is None
+    if event_kind == "usage_limit":
+        assert lane_limit.USAGE_LIMIT_REASON not in (row["exit_reason"] or "")
