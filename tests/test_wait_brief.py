@@ -1733,7 +1733,7 @@ def test_cli_drain_exits_0_when_disabled(tmp_path, monkeypatch, capsys, wait_bri
 SENTINEL = "max@example.com"
 
 
-@pytest.mark.parametrize("case", ["invalid-orch", "missing-db"])
+@pytest.mark.parametrize("case", ["invalid-orch", "missing-db", "unreadable-db"])
 def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path, monkeypatch, capsys, case):
     monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
     send = _cli_transport(monkeypatch)
@@ -1741,9 +1741,15 @@ def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path, monkeypatch, cap
         token = "ghp_" + "A1b2" * 9
         orch = _orch_yml(tmp_path / SENTINEL, WAIT_BRIEF_YML.replace("https://", f"http://{token}@"))
         db, _ = _asked_db(tmp_path, "40")
-    else:
+    elif case == "missing-db":
         orch = _orch_yml(tmp_path / "config")
         db = tmp_path / SENTINEL / "orch.db"
+    else:
+        orch = _orch_yml(tmp_path / "config")
+        db, _ = _asked_db(tmp_path / SENTINEL, "40")
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            connection.execute("ALTER TABLE jobs RENAME COLUMN recipient TO old_recipient")
+            connection.commit()
 
     assert cli.main(["wait-brief", "drain", "--db", str(db), "--orch", str(orch)]) == 1
     err = capsys.readouterr().err

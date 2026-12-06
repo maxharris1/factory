@@ -428,7 +428,7 @@ def _maint_weekly(argv: list[str]) -> int:
 
 
 def _wait_brief(argv: list[str]) -> int:
-    from lib.dashboard import redact
+    from lib.dashboard import DashboardError, redact
 
     parser = _Parser(prog="orch wait-brief", add_help=True, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -457,7 +457,7 @@ def _wait_brief(argv: list[str]) -> int:
         return 1
     try:
         summary = wait_brief.drain(db, config.wait_brief, os.environ, orch=config)
-    except (sqlite3.Error, OSError, ValueError) as exc:
+    except (DashboardError, sqlite3.Error, OSError, ValueError) as exc:
         print(f"{prog}: {redact(' '.join(str(exc).split()) or type(exc).__name__)}", file=sys.stderr)
         return 1
     if summary.busy:
