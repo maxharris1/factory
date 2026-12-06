@@ -501,7 +501,7 @@ def run(
                 stdin=subprocess.PIPE if feed is not None or duplex is not None else None,
                 stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log(f"cannot start {argv[0]}: {_one_line(exc)}")
             return 127
         finally:
@@ -589,7 +589,7 @@ def run(
                 os.close(report_read)
                 raise
             os.close(write_end)
-            if pending or stopped_before_go:
+            if stopped_before_go or (at_gate and pending):
                 os.close(report_read)
                 if pending:
                     log(f"not starting {argv[0]}: got signal {pending[0]}")
