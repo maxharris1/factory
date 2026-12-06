@@ -53,7 +53,10 @@ same process that runs the command:
 * with a `cpu_cap` (#1221), a gated command's pid is pinned before its gate
   opens to cpu_cap CPUs (lib/harness_env.py cpu_window), which the command
   and every descendant inherit; where affinity is unavailable a log line
-  says so, and the env cap the caller passed still applies.
+  says so, and the env cap the caller passed still applies;
+* with a `steer` (#3426), a command that ran to its own exit, inside its
+  budget and not cancelled, can be followed by another argv under the same
+  heartbeat, handlers, subreaper, setup and teardown.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
@@ -74,7 +77,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import IO
+from typing import IO, Literal, Protocol
 
 from lib import oom
 from lib.harness_env import cpu_window
@@ -107,6 +110,11 @@ PR_GET_CHILD_SUBREAPER = 37
 
 Beat = Callable[[], object]
 Log = Callable[[str], None]
+
+
+class Steer(Protocol):
+    def after(self, by_itself: bool) -> Sequence[str] | Literal["end"]: ...
+
 
 # With `started`, the command is spawned behind this gate: it waits for
 # "go" on the pipe whose read end is fd argv[1], then execs the command
@@ -356,6 +364,7 @@ def run(
     execed: Callable[[], None] | None = None,
     budget: Budget | None = None,
     cpu_cap: int | None = None,
+    steer: Steer | None = None,
 ) -> int:
     """Beat once, run argv with a heartbeat, and return its exit status.
 
@@ -406,6 +415,13 @@ def run(
 
     `cpu_cap` (#1221): a gated command is pinned to that many of the CPUs it
     may use before its gate opens, so every descendant inherits the pin.
+
+    `steer` (#3426): once a command exits on its own (status >= 0, not
+    cancelled, inside its budget) and is reaped, run calls
+    `steer.after(True)`, which returns the next argv or "end". The next argv
+    runs with its own run tag, scope, session keeper, gate and reader, in
+    the same working directory and with the same `output` or `duplex`; run
+    returns the last command's status.
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -423,6 +439,7 @@ def run(
     pending: list[int] = []
     previous: dict[int, object] = {}
     at_gate = False
+    own = False
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         if child is None or at_gate:
@@ -430,30 +447,15 @@ def run(
         elif signum != signal.SIGINT and child.poll() is None:
             child.send_signal(signum)
 
-    heartbeat.start()
-    prepared = False
-    try:
-        for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
-            if signal.getsignal(signum) is not signal.SIG_IGN:
-                previous[signum] = signal.signal(signum, on_signal)
-        if setup is not None:
-            workdir = setup()
-            if workdir is not None:
-                cwd = workdir
-        prepared = True
-        if pending:
-            log(f"not starting {argv[0]}: got signal {pending[0]}")
-            return 128 + pending[0]
-        if cancelled.is_set():
-            log(f"not starting {argv[0]}: the job was cancelled")
-            return 128 + signal.SIGTERM
+    def launch(argv: Sequence[str]) -> int:
+        nonlocal child, keeper, reader, writer, status, at_gate, own
+        own = False
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
         except ProcessesUnknown as exc:
             log(f"not starting {argv[0]}: {exc}")
             return 127
-        reaper = _subreaper(True)
         tagged = {**(dict(env) if env is not None else os.environ), RUN_TAG_ENV: tag}
         try:
             keeper = _session_keeper(tagged)
@@ -613,7 +615,59 @@ def run(
         finally:
             tree.end(log)
             child.wait()
-        code = _past_budget(code if code >= 0 else 128 - code, budget)
+        own = (
+            steer is not None and code >= 0 and not cancelled.is_set()
+            and not (budget is not None and budget.expired)
+        )
+        return code if code >= 0 else 128 - code
+
+    def reap() -> None:
+        nonlocal child, keeper, reader, writer, status, at_gate
+        if status is not None:
+            os.close(status)
+            status = None
+        if keeper is not None:
+            keeper.kill()
+            keeper.wait()
+            keeper = None
+        if reader is not None:
+            reader.join(OUTPUT_GRACE_SECONDS)
+            reader = None
+        if writer is not None:
+            writer.join(OUTPUT_GRACE_SECONDS)
+            writer = None
+        elif feed is not None and child is not None and child.stdin is not None:
+            child.stdin.close()
+        child = None
+        at_gate = False
+
+    heartbeat.start()
+    prepared = False
+    try:
+        for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
+            if signal.getsignal(signum) is not signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, on_signal)
+        if setup is not None:
+            workdir = setup()
+            if workdir is not None:
+                cwd = workdir
+        prepared = True
+        if pending:
+            log(f"not starting {argv[0]}: got signal {pending[0]}")
+            return 128 + pending[0]
+        if cancelled.is_set():
+            log(f"not starting {argv[0]}: the job was cancelled")
+            return 128 + signal.SIGTERM
+        reaper = _subreaper(True)
+        code = launch(argv)
+        while own:
+            reap()
+            assert steer is not None
+            decision = steer.after(True)
+            if decision == "end":
+                break
+            code = launch(list(decision))
+        code = _past_budget(code, budget)
     finally:
         if status is not None:
             os.close(status)
