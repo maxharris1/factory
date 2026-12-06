@@ -43,6 +43,7 @@ FULL_SUITE_PATHS: frozenset[str] = frozenset({
     "requirements-dev.txt",
     ".github/workflows/ci.yml",
     "scripts/select_tests.py",
+    "scripts/shard_files.py",
     "tests/conftest.py",
     "tests/child_reaper.py",
     "tests/procs.py",

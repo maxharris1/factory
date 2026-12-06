@@ -28,6 +28,7 @@ def test_harness_infra_change_promotes_to_full_suite() -> None:
     assert select_tests(["pytest.ini"], root=ROOT) is None
     assert select_tests(["requirements-dev.txt"], root=ROOT) is None
     assert select_tests([".github/workflows/ci.yml"], root=ROOT) is None
+    assert select_tests(["scripts/shard_files.py"], root=ROOT) is None
 
 
 def test_docs_only_change_runs_only_core_fast_set() -> None:

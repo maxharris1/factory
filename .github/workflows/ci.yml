@@ -18,6 +18,8 @@ jobs:
     outputs:
       mode: ${{ steps.select.outputs.mode }}
       shards: ${{ steps.select.outputs.shards }}
+      shard_count: ${{ steps.select.outputs.shard_count }}
+      run_serial: ${{ steps.select.outputs.run_serial }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -30,28 +32,83 @@ jobs:
           set -euo pipefail
           mapfile -t selected < <(python3 scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA")
           if [[ "${selected[0]:-}" == "ALL" ]]; then
-            echo "Diff-aware selector promoted to sharded full non-browser suite (3 shards)"
+            shard_count=6
+            echo "Diff-aware selector promoted to sharded full non-browser suite (${shard_count} shards)"
             echo "mode=all" >> "$GITHUB_OUTPUT"
-            echo "shards=[1,2,3]" >> "$GITHUB_OUTPUT"
+            echo "shard_count=${shard_count}" >> "$GITHUB_OUTPUT"
+            echo "shards=[1,2,3,4,5,6]" >> "$GITHUB_OUTPUT"
+            echo "run_serial=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Diff-aware selector picked ${#selected[@]} test files (1 job)"
+            shard_count=$(printf '%s\n' "${selected[@]}" | python3 scripts/shard_files.py --plan-shards --files-from - --target-seconds 180 --max-shards 6)
+            shards=$(python3 -c 'import json, sys; print(json.dumps(list(range(1, int(sys.argv[1]) + 1))))' "$shard_count")
+            run_serial=false
+            if printf '%s\n' "${selected[@]}" | grep -qx 'tests/test_wait.py'; then
+              run_serial=true
+            fi
+            echo "Diff-aware selector picked ${#selected[@]} test files (${shard_count} shard(s), serial=${run_serial})"
             echo "mode=diff" >> "$GITHUB_OUTPUT"
-            echo "shards=[1]" >> "$GITHUB_OUTPUT"
+            echo "shard_count=${shard_count}" >> "$GITHUB_OUTPUT"
+            echo "shards=${shards}" >> "$GITHUB_OUTPUT"
+            echo "run_serial=${run_serial}" >> "$GITHUB_OUTPUT"
           fi
+
+  checks:
+    needs: plan
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+          activate-environment: true
+      - name: Put python3.11 on PATH
+        run: |
+          uv python install 3.11
+          mkdir -p "$RUNNER_TEMP/py311"
+          ln -sf "$(uv python find 3.11)" "$RUNNER_TEMP/py311/python3.11"
+          echo "$RUNNER_TEMP/py311" >> "$GITHUB_PATH"
+      - run: uv pip install -r requirements-dev.txt
+      - name: Byte-compile on Python 3.11
+        run: |
+          python3.11 -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
+          python3.11 -m compileall -q lib bin
+          python3.11 -m py_compile bin/orch bin/skill-probe
+      - name: Quarantined tests link open issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tests.quarantine
+      - name: Serial tests
+        if: needs.plan.outputs.run_serial == 'true'
+        run: pytest -m serial -p no:xdist tests/test_wait.py
+      - name: Validate shipped config including install placeholders
+        run: python bin/orch check-config --orch orch.yml --allow-placeholders
+      - name: Validate placeholder-free example config
+        run: python bin/orch check-config --orch config/orch.example.yml
+      - name: Validate shipped machines.yml including install placeholders
+        run: python bin/orch check-config --orch orch.yml --machines machines.yml --allow-placeholders
+      - name: Validate placeholder-free example machines.yml
+        run: python bin/orch check-config --orch config/orch.example.yml --machines config/machines.example.yml
+      - run: python bin/orch eval-report --input tests/fixtures/eval/week
+      - name: Check executable repo invariants
+        run: python scripts/check_invariants.py --check-prose
 
   ci:
     needs: plan
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     permissions:
       contents: read
-      issues: read
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
-    name: ${{ needs.plan.outputs.mode == 'all' && format('ci ({0}/3)', matrix.shard) || 'ci' }}
+    name: ${{ needs.plan.outputs.shard_count != '1' && format('ci ({0}/{1})', matrix.shard, needs.plan.outputs.shard_count) || 'ci' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -67,34 +124,6 @@ jobs:
           ln -sf "$(uv python find 3.11)" "$RUNNER_TEMP/py311/python3.11"
           echo "$RUNNER_TEMP/py311" >> "$GITHUB_PATH"
       - run: uv pip install -r requirements-dev.txt
-      - name: Byte-compile on Python 3.11
-        if: matrix.shard == 1
-        run: |
-          python3.11 -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
-          python3.11 -m compileall -q lib bin
-          python3.11 -m py_compile bin/orch bin/skill-probe
-      - name: Quarantined tests link open issues
-        if: matrix.shard == 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -m tests.quarantine
-      - name: Validate shipped config including install placeholders
-        if: matrix.shard == 1
-        run: python bin/orch check-config --orch orch.yml --allow-placeholders
-      - name: Validate placeholder-free example config
-        if: matrix.shard == 1
-        run: python bin/orch check-config --orch config/orch.example.yml
-      - name: Validate shipped machines.yml including install placeholders
-        if: matrix.shard == 1
-        run: python bin/orch check-config --orch orch.yml --machines machines.yml --allow-placeholders
-      - name: Validate placeholder-free example machines.yml
-        if: matrix.shard == 1
-        run: python bin/orch check-config --orch config/orch.example.yml --machines config/machines.example.yml
-      - if: matrix.shard == 1
-        run: python bin/orch eval-report --input tests/fixtures/eval/week
-      - name: Check executable repo invariants
-        if: matrix.shard == 1
-        run: python scripts/check_invariants.py --check-prose
       - name: Start a lingering systemd user manager for the run scope tests
         run: |
           user=$(id -un)
@@ -112,21 +141,16 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_MODE: ${{ needs.plan.outputs.mode }}
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
         run: |
           set -euo pipefail
           if [[ "$CI_MODE" == "all" ]]; then
-            echo "Running ALL shard ${SHARD}/3"
-            if [[ "$SHARD" == "1" ]]; then
-              pytest -m serial -p no:xdist tests/test_wait.py
-            fi
-            mapfile -t files < <(python scripts/shard_files.py --shard "${SHARD}/3")
-            echo "Shard ${SHARD}/3: ${#files[@]} test files"
-            pytest -n 4 -m "not serial and not browser" "${files[@]}"
+            mapfile -t files < <(python scripts/shard_files.py --shard "${SHARD}/${SHARD_COUNT}")
           else
-            mapfile -t selected < <(python scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA")
-            echo "Diff-aware selector picked ${#selected[@]} test files"
-            if printf '%s\n' "${selected[@]}" | grep -qx 'tests/test_wait.py'; then
-              pytest -m serial -p no:xdist tests/test_wait.py
-            fi
-            pytest -n 4 -m "not serial and not browser" "${selected[@]}"
+            mapfile -t files < <(
+              python scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA" \
+                | python scripts/shard_files.py --files-from - --shard "${SHARD}/${SHARD_COUNT}"
+            )
           fi
+          echo "Running ${CI_MODE} shard ${SHARD}/${SHARD_COUNT}: ${#files[@]} test files"
+          pytest -n 4 --dist worksteal -m "not serial and not browser" "${files[@]}"
