@@ -2098,3 +2098,139 @@ def test_a_command_that_exited_before_cancel_fires_during_a_slow_tree_scan_logs_
     assert stalled == [True]
     assert code == 0
     assert not any("SIGTERM" in line for line in logs), logs
+
+
+ECHO_UPPER = (
+    "import sys\n"
+    "line = sys.stdin.readline()\n"
+    "sys.stdout.write(line.upper())\n"
+    "sys.stdout.flush()\n"
+    "sys.exit(5 if sys.stdin.read() == '' else 9)\n"
+)
+
+
+def test_duplex_round_trips_through_a_gated_command_and_passes_its_exit_status_through() -> None:
+    workers: list[int] = []
+    heard: list[bytes] = []
+
+    def converse(stdin, stdout) -> None:
+        stdin.write(b"hello\n")
+        stdin.flush()
+        heard.append(stdout.readline())
+        stdin.close()
+        heard.append(stdout.read())
+
+    code = job_run.run(
+        [sys.executable, "-c", ECHO_UPPER],
+        beat=lambda: None,
+        interval=1,
+        log=lambda _m: None,
+        started=workers.append,
+        duplex=converse,
+    )
+    assert len(workers) == 1, "the command ran behind the gate"
+    assert heard == [b"HELLO\n", b""], "the command answered on stdout and then closed it"
+    assert code == 5, "the command saw EOF once duplex closed stdin and its status came through"
+
+
+def test_a_command_the_gate_never_runs_never_answers_duplex() -> None:
+    heard: list[bytes] = []
+
+    def refuse(_pid: int) -> None:
+        raise RuntimeError("no worker slot")
+
+    def converse(_stdin, stdout) -> None:
+        heard.append(stdout.read())
+
+    code = job_run.run(
+        [sys.executable, "-c", ECHO_UPPER],
+        beat=lambda: None,
+        interval=1,
+        log=lambda _m: None,
+        started=refuse,
+        duplex=converse,
+    )
+    assert code == 127
+    assert heard == [b""], "stdout closed with no answer: the command never ran"
+
+
+def test_a_duplex_command_waiting_on_stdin_past_its_budget_is_stopped() -> None:
+    budget = job_run.Budget(seconds=1, grace=1)
+
+    def hold_stdin_open(_stdin, stdout) -> None:
+        stdout.read()
+
+    started = time.monotonic()
+    code = job_run.run(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        beat=lambda: None,
+        interval=1,
+        log=lambda _m: None,
+        started=lambda _pid: None,
+        duplex=hold_stdin_open,
+        budget=budget,
+    )
+    assert budget.expired, "the budget stopped a command duplex never released"
+    assert code == 128 + signal.SIGTERM
+    assert time.monotonic() - started < 15
+
+
+def test_a_duplex_that_outlives_its_command_is_left_after_the_output_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_run, "OUTPUT_GRACE_SECONDS", 0.2)
+    release = threading.Event()
+
+    def linger(stdin, stdout) -> None:
+        stdin.close()
+        stdout.read()
+        release.wait(10)
+
+    started = time.monotonic()
+    code = job_run.run(
+        [sys.executable, "-c", "import sys; sys.exit(4)"],
+        beat=lambda: None,
+        interval=1,
+        log=lambda _m: None,
+        duplex=linger,
+    )
+    release.set()
+    assert code == 4
+    assert time.monotonic() - started < 5, "run returned after the output grace, not when duplex did"
+
+
+def test_run_takes_output_or_duplex_never_both() -> None:
+    beats = Beats()
+    with pytest.raises(ValueError, match="output or duplex"):
+        job_run.run(
+            [sys.executable, "-c", "pass"],
+            beat=beats,
+            interval=1,
+            log=lambda _m: None,
+            output=lambda _stdout: None,
+            duplex=lambda _stdin, _stdout: None,
+        )
+    assert beats.count() == 0, "nothing ran"
+
+
+def test_without_duplex_the_command_inherits_stdin(tmp_path: Path) -> None:
+    brief = tmp_path / "brief"
+    brief.write_text("the brief\n")
+    seen = tmp_path / "seen"
+    source = f"import sys; open({str(seen)!r}, 'w').write(sys.stdin.read())"
+    with brief.open("rb") as stdin:
+        saved = os.dup(0)
+        os.dup2(stdin.fileno(), 0)
+        try:
+            code = job_run.run(
+                [sys.executable, "-c", source],
+                beat=lambda: None,
+                interval=1,
+                log=lambda _m: None,
+                output=lambda stdout: stdout.read(),
+            )
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+    assert code == 0
+    assert seen.read_text() == "the brief\n"

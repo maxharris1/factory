@@ -87,6 +87,16 @@ HEADER = "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
       asked("Should I wait for CI?")]),
     ("Pick the format for the export.\n- CSV\n- JSON\n",
      [asked("Pick the format for the export.", ["CSV", "JSON"])]),
+    ("We still need an export format. Which option settles it?\n\n"
+     "Options:\n- CSV: Preserves rows.\n- JSON: Preserves nesting.",
+     [asked("We still need an export format. Which option settles it?",
+            ["CSV: Preserves rows.", "JSON: Preserves nesting."])]),
+    ("Which export format?\n**Options:**\n- CSV\n- JSON\n", [asked("Which export format?", ["CSV", "JSON"])]),
+    ("Could you confirm these two decisions?\n1. Which region?\n2. Which export format?",
+     [asked("Which region?"), asked("Which export format?")]),
+    ("Could you confirm these two decisions?\n1. Which region?\n   - East\n   - West\n   - Default: East\n"
+     "2. Which export format?\n   - CSV\n   - JSON\n   - Default: CSV",
+     [asked("Which region?", ["East", "West"], "East"), asked("Which export format?", ["CSV", "JSON"], "CSV")]),
     ("No questions.", []),
     ("**Questions**\nNone.\n", []),
 ])

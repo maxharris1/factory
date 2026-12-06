@@ -777,3 +777,136 @@ def test_signin_verdict_preserves_gh_hold_when_harness_recovers_and_gh_times_out
             ("claude-default", "pc", account_doctor.GH_NOT_LOGGED_IN),
         ]
         assert account_loads(connection, config, NOW + 240).signed_in_on(config, "pc", "claude") == []
+
+
+def test_signin_scopes_doctor_probes_to_target_device_and_preserves_other_devices(tmp_path: Path) -> None:
+    """Signing in on pc must not probe unrelated offline devices or erase their doctor rows."""
+    import contextlib
+    from lib.account_settings import PairRequest
+    from lib.machines_yml import load_machines_yml
+    from tests.test_account_doctor import (
+        DOCTOR_MACHINES,
+        EMAIL_B,
+        ORG_B,
+        PLACEHOLDER_MAC,
+        SIGNED_OUT_CLAUDE,
+        DoctorTransport,
+        claude_reply,
+        framed,
+    )
+
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        DOCTOR_MACHINES
+        + PLACEHOLDER_MAC.replace("REPLACE_WITH_SSH_ALIAS", "mac-{bot}").replace(
+            "REPLACE_WITH_HOME", "/Users/{bot}"
+        ),
+        encoding="utf-8",
+    )
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    db = tmp_path / "orch.db"
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "ok")
+    )
+    transport.replies["pc-codex-bot"] = framed((0, 0, b"Logged in using ChatGPT\n"), gh=(0, "ok"))
+    transport.replies["mac-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "ok")
+    )
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as connection:
+        account_doctor.run(connection, config, transport, NOW, "owner/factory")
+
+    # Now mac and codex would fail if probed; record all SSH hosts touched during sign-in on (pc, claude).
+    probed_hosts: list[str] = []
+
+    class RecordingTransport:
+        def exchange(self, argv: list[str], *, timeout: float, input: bytes = b""):
+            host = argv[-2]
+            probed_hosts.append(host)
+            if host != "pc-claude-bot":
+                raise AssertionError(f"unexpected probe of unrelated host {host!r}")
+            return transport.exchange(argv, timeout=timeout, input=input)
+
+    relay = signin_relay.LocalRelay(tmp_path / "spool", tmp_path / "relay")
+    (tmp_path / "spool").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "relay").mkdir(parents=True, exist_ok=True)
+
+    runner = signin_attempt.Runner(
+        relay=relay,
+        machines=machines,
+        db=db,
+        transport=RecordingTransport(),
+        repo="owner/factory",
+        clock=lambda: NOW + 60,
+    )
+    device = config.device("pc")
+    assert device is not None
+    attempt = signin_broker.Attempt(
+        request=PairRequest(id="req-scoped-1", op="signin", account="claude-b", device="pc", actor="max", requested_at=NOW + 60),
+        harness="claude",
+        device=device,
+        home=config.account_home("pc", "claude", "claude-b") or "",
+        previous="signed-out",
+        config=config,
+    )
+    before = runner._others(
+        config,
+        attempt,
+        account_doctor.observe(
+            config,
+            runner.transport,
+            NOW + 60,
+            repo="owner/factory",
+            devices=(device.name,),
+            harnesses=(attempt.harness,),
+        ),
+    )
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 0, claude_reply(org=ORG_B, email=EMAIL_B)), gh=(0, "ok")
+    )
+    outcome, new = runner._verdict(config, attempt, before, "exit")
+    assert (outcome.result, outcome.error, new) == ("ok", None, "ok")
+    assert probed_hosts and set(probed_hosts) == {"pc-claude-bot"}
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        rows = {
+            (acct, dev): status
+            for acct, dev, status in connection.execute(
+                f"SELECT account, device, status FROM {account_doctor.TABLE}"
+            )
+        }
+        # Updated target pair on pc AND preserved untouched mac & codex rows!
+        assert rows[("claude-b", "pc")] == "ok"
+        assert rows[("claude-default", "pc")] == "ok"
+        assert rows[("claude-b", "mac")] == "signed-out"
+        assert rows[("claude-default", "mac")] == "ok"
+        assert rows[("codex-default", "pc")] == "ok"
+        # Hold on mac must remain intact while hold on pc was cleared.
+        holds = connection.execute(
+            f"SELECT account, device FROM {account_doctor.HOLDS} ORDER BY account, device"
+        ).fetchall()
+        assert holds == [("claude-b", "mac")]
+
+
+def test_local_relay_publish_aligns_group_with_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    relay_dir = tmp_path / "relay"
+    relay_dir.mkdir()
+    relay = signin_relay.LocalRelay(tmp_path / "spool", relay_dir)
+    real_stat = os.stat
+    fchown_calls: list[tuple[int, int]] = []
+
+    def fake_stat(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if Path(path) == relay_dir:
+            class _St:
+                st_gid = 99999
+            return _St()
+        return st
+
+    monkeypatch.setattr(signin_relay.os, "stat", fake_stat)
+    monkeypatch.setattr(signin_relay.os, "getegid", lambda: 1000)
+    monkeypatch.setattr(signin_relay.os, "getgroups", lambda: [1000, 99999])
+    monkeypatch.setattr(signin_relay.os, "fchown", lambda fd, uid, gid: fchown_calls.append((uid, gid)))
+    relay.publish("AbCdEfGhIjKlMnOpQrStUv", {"state": "launching"})
+    assert fchown_calls == [(-1, 99999)]

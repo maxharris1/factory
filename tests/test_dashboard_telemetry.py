@@ -432,7 +432,7 @@ def test_published_stream_summary_hides_replay_paths_and_activity_secrets(tmp_pa
         live_activity="Read\nlib/reader.py " + "x" * 70 + " " + GH_CLASSIC + " more details" * 4,
         replay_dir="/private/REPLAY_SENTINEL",
     )
-    finished_attention = {**ATTENTION, "quiet_seconds": None}
+    finished_attention = {**ATTENTION, "quiet_seconds": None, "paused": True}
     add_telemetry(
         db, "finished", finished_at=NOW - 5, attention=json.dumps(finished_attention),
         live_activity='Inspect "/srv/ACTIVITY_SENTINEL workspace/log"', replay_dir="",
@@ -443,7 +443,7 @@ def test_published_stream_summary_hides_replay_paths_and_activity_secrets(tmp_pa
     snapshot = json.loads(status)
     active = _running(snapshot)["13"]["telemetry"]
     finished = snapshot["telemetry"]["recent"][0]
-    assert active["attention"] == ATTENTION and active["has_stream"] is True
+    assert active["attention"] == {**ATTENTION, "paused": False} and active["has_stream"] is True
     assert finished["attention"] == finished_attention and finished["has_stream"] is False
     assert finished["live_activity"] == "Inspect [path]"
     assert active["live_activity"].startswith("Read lib/reader.py ")
@@ -454,9 +454,11 @@ def test_published_stream_summary_hides_replay_paths_and_activity_secrets(tmp_pa
     None, "{bad", "[]", "[" * 2000 + "]" * 2000,
     json.dumps({key: value for key, value in ATTENTION.items() if key != "quiet_seconds"}),
     *(json.dumps({**ATTENTION, "quiet_seconds": bad}) for bad in (-1, 1.5, True, "1")),
-    *(json.dumps({**ATTENTION, key: bad}) for key, bad in (("stuck", 1), ("looping", "false"), ("tests_failing", None))),
+    *(json.dumps({**ATTENTION, key: bad}) for key, bad in (
+        ("stuck", 1), ("looping", "false"), ("tests_failing", None), ("paused", 1), ("paused", "true"),
+    )),
 ], ids=["null", "malformed", "array", "nested", "missing", "negative", "float", "bool", "string",
-        "numeric-flag", "string-flag", "null-flag"])
+        "numeric-flag", "string-flag", "null-flag", "numeric-paused", "string-paused"])
 def test_invalid_stream_fields_leave_the_summary_readable(tmp_path: Path, attention) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review", attention=attention, live_activity=b"blob", replay_dir=None)

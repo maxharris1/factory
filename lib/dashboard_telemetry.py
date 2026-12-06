@@ -23,7 +23,8 @@ Snapshot shape:
   or nothing captured yet. An empty list means the source is there and empty.
     live_activity: null | str<=ACTIVITY_LIMIT (host paths removed)
     attention:     null | {quiet_seconds: int >= 0 | null,
-                           stuck: bool, looping: bool, tests_failing: bool}
+                           stuck: bool, looping: bool, tests_failing: bool,
+                           paused: bool (false in rows from before it existed)}
     has_stream:    bool (the row has a replay directory)
     has_browser:   bool (the run recorded a browser frame)
     plan:          null | [{text: str<=TASK_TEXT_LIMIT,
@@ -223,9 +224,10 @@ def _attention(value: object) -> dict | None:
     quiet = data["quiet_seconds"]
     if quiet is not None and (type(quiet) is not int or quiet < 0):
         return None
-    if not all(isinstance(data.get(key), bool) for key in flags):
+    paused = data.get("paused", False)
+    if not all(isinstance(data.get(key), bool) for key in flags) or not isinstance(paused, bool):
         return None
-    return {key: data[key] for key in ("quiet_seconds", *flags)}
+    return {**{key: data[key] for key in ("quiet_seconds", *flags)}, "paused": paused}
 
 
 def _live(row: sqlite3.Row | dict, now: float) -> dict:

@@ -2161,6 +2161,13 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     editor["name"] = "browser-mix"
     snapshot["mix"]["name"] = "browser-mix"
     editor["catalog"]["codex"].append({"model": "cdx-new-plan", "efforts": list(EFFORTS)})
+    roles = snapshot["routing"]["roles"]
+    for role in roles:
+        if role["role"].split(":")[0] == "build":
+            role["candidates"] = [cand for cand in role["candidates"] if cand["harness"] != "cursor"]
+    roles[:] = [role for role in roles if role["candidates"]]
+    next(row for row in editor["rows"] if row["harness"] == "cursor")["build"] = accounts_test._seat(
+        None, listed=False, on=False)
     qa_pool = [
         {"harness": "cursor", "model": "cur-qa", "effort": "high"},
         {"harness": "claude", "model": "cla-qa", "effort": "medium"},
@@ -2270,8 +2277,8 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             {"harness": "gemini", "model": "gem-alpha", "effort": "medium"},
             {"harness": "claude", "model": "cla-rev", "effort": "max"},
             {"harness": "codex", "model": "cdx-bug", "effort": "low"},
-            {"harness": "cursor", "model": "cur-perf", "effort": "low"},
         ]
+        build_cursor = {"harness": "cursor", "model": "cur-perf", "effort": "low"}
 
         def edit_build() -> None:
             for selector, value in ((build_model, "cla-rev"), (build_effort, "max")):
@@ -2298,7 +2305,14 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "0%"
         assert chrome.run("document.activeElement.getAttribute('aria-label')") == "cursor review model"
         _select_role(chrome, "build")
-        assert chrome.run("!document.querySelector('#routing [data-ctl=add]')")
+        chrome.run("document.querySelector('#routing button[data-role=build][data-add=cursor]').click(); true")
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "0%"
+        chrome.run("document.querySelector('#routing button[aria-label=\"5 more in 100 for cursor build\"]').click(); true")
+        chrome.run(
+            "(() => { const sel = document.querySelector('#routing select[aria-label=\"cursor build lean\"]');"
+            " sel.value = 'hard'; sel.dispatchEvent(new Event('change', {bubbles: true})); return true; })()"
+        )
+        assert chrome.run("document.querySelector('#routing .mc-a-rt-row[data-harness=cursor] .mc-a-rt-val').textContent") == "5%"
         _select_role(chrome, "plan")
         edit_plan()
         chrome.run(f"document.querySelector('{add_cursor}').click(); true")
@@ -2319,7 +2333,7 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
         ]
         for row in site.snapshot["routing_editor"]["rows"]:
             if row["harness"] == "claude":
-                row["build"]["share"] = 55
+                row["build"]["share"] = 50
             elif row["harness"] == "codex":
                 row["build"]["share"] = 5
         site.snapshot["settings"] = {
@@ -2379,13 +2393,13 @@ def test_accounts_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
     assert seen["urls"] and all(url.startswith(seen["origin"] + "/") for url in seen["urls"]), seen
     assert posted == [
         {"target": "routing", "op": "save", "expect": 7, "name": "browser-mix",
-         "pools": {"build": build_pool, "plan": plan_pool, "qa": qa_pool,
+         "pools": {"build": [*build_pool, build_cursor], "plan": plan_pool, "qa": qa_pool,
                    "review": [*review_pool, {"harness": "cursor", "model": "cur-perf", "effort": "medium"}]},
          "value": {
-             "claude": {"difficulty": "hard", "build": 55, "review": 70},
+             "claude": {"difficulty": "hard", "build": 50, "review": 70},
              "gemini": {"difficulty": "easy", "build": 40},
              "codex": {"difficulty": "any", "build": 5, "review": 30},
-             "cursor": {"difficulty": "any", "review": 0},
+             "cursor": {"difficulty": "hard", "build": 5, "review": 0},
          }},
         {"target": "routing", "op": "reset", "expect": 8},
     ], posted

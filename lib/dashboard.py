@@ -127,7 +127,7 @@ slots, the GitHub-hosted, queued and failed groups and one card per ticket
 with its progress counts. The script draws it; the server render works it
 out again from ci_pool, ci_runs and tickets.
 
-QA (#790): `qa` is {runs, cap, runners, queued} from the qa_runs and
+QA (#790): `qa` is {runs, cap, runners, queued, lanes} from the qa_runs and
 qa_lanes tables the QA worker writes. `runs` holds each tracked ticket's
 runs at the head of its newest run row of any scope or state, by ticket
 and primary before shootout, then leaves out that head's scope none and
@@ -147,13 +147,27 @@ else "no evidence" or "evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
 report comment id (max_actions.public_comment_id): a GitHub comment id
-or a Linear comment UUID. The evidence folder, the prune time and the
-cloud agents' URLs are not carried. `cap` is orch.yml
+or a Linear comment UUID. The evidence folder and the prune time are not
+carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
 its lanes launching or running. `queued` is {repo, count} of queued qa
-jobs per repo, by repo. Missing tables read as no runs, no open lanes
-and no queued jobs.
+jobs per repo, by repo. `lanes` lists the launching and running lanes,
+newest started first, then up to RECENT_QA_LANES other lanes that finished
+within QA_LANE_WINDOW seconds, newest finished first. Each is {repo,
+ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream}.
+`repo` and `ticket_id` come from the lane's qa_runs row, or None without
+one. `run` and `lane` are the run and lane ids as two 16-character halves,
+or None when an id is not 32 hex. A page can open `/replay/<lane_id>` from
+`lane`. `agent_url` is the lane's cloud agent URL for claude-cloud and
+cursor-cloud alike. It must be https with a host whose labels are nonempty
+letters, digits, `_` and `-`, or a dotted-quad IPv4 address when the last
+label is numeric, no userinfo, only characters from a strict allowlist and
+no secret-shaped part, else it is None. It is a QaAgentUrl, so the final
+scrub keeps it. `has_stream` is true when a job_telemetry row keyed by the
+lane_id has a non-empty replay_dir. It is false when that table or column
+is missing. Missing tables read as no runs, no open lanes, no queued jobs
+and no lanes.
 
 Ticket rows (#670, #671): each status.json `tickets` row carries
 `state_age_seconds`, its record's value below (null when unknown), and
@@ -216,17 +230,56 @@ job whose ticket is not tracked has no record.
 
 Inbox packets: inbox.json holds one packet per status.json ticket
 row whose `wait` is set, keyed by that row's tickets.json key. They are
-built from the scrubbed rows and carried under INBOX, kept out of
+carried under INBOX, so the final scrub covers them, kept out of
 status.json and the pages, and written in tickets.json's format:
 
     {schema: 1, generated_at_epoch, tickets: {<tickets.json key>: packet}}
-    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why}
+    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history, substance}
+    history:  {state, round, round_cap, hops, retries, ci, qa, spend, blocks, latest_job}
+
+`round_cap` is the cap of the newest job whose detail.round is `<n>/<cap>`.
+`ci` is the ci_jobs check that ran newest {check, status, conclusion}, by
+its own created, started or completed time before the poll that saw it. `qa`
+is the primary-arm run at the newest QA head {result, passed, total, evidence},
+where evidence is the `/qa/runs/` path as parts to join, or null unless
+present. `spend` is {jobs, tokens_in, tokens_out, cost_usd}. `blocks` lists
+the feeder items whose `blocked_by` names the ticket. `latest_job` is the
+newest job {job_id (8 characters), has_stream}. Each of round_cap, ci, qa
+and latest_job is null when its table or row is missing.
+
+`substance` is what the wait is about, one SUBSTANCE builder per why:
+
+    plan-size:        {estimate, padded, cap_lines, criteria, cap_criteria, parts: [{title, estimate}]}
+    question:         {questions: [{text, options, default}], asked_on: "github" | "linear"}
+    stuck:            {stuck_reason, stuck_since, failing_step: {action, recipient} | null}
+    waiting-external: {linear_state, external_at}
+    repeat-stop:      {stop, finding_ids, qa_failed, context, options}
+    unsat:            {stop, finding_ids, qa_failed, context, options}
+    capped:           {finding_ids, qa_failed, engine_outcome}
+    blocked:          {finding_ids, qa_failed, engine_outcome}
+    awaiting-ok:      {hold_reasons, approver, qa: {result, passed, total} | null}
+    visual-qa-review: {hold_reasons, approver, qa: {result, passed, total} | null, media_count}
+
+padded, cap_lines, criteria and cap_criteria come from the over-size line
+of the clarify job that parked the plan, all null without it. asked_on is
+"linear" for a Linear ticket with no PR yet. failing_step is the stuck wake
+job's, else the paused action's. finding_ids and qa_failed come from the
+review event that parked or stopped the ticket, the newest one for capped
+and blocked. stop is the Stop kind, options its STOP_OPTIONS names, and
+context the question of the clarify job that event woke. engine_outcome is
+the engine decision on that event, null without one. hold_reasons and
+approver come from the ship hold, empty and null without one. qa is the
+newest primary run at the held head, null without a hold or a run, with
+result, passed and total null while that run is not reported. media_count
+counts the ticket's visual QA media, which keep the previous run's while a
+rerun waits.
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -239,7 +292,7 @@ from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, cast
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -272,11 +325,13 @@ from lib.dispatch.constants import (
     OK_OUTCOMES,
     OK_WITHOUT_APPROVE,
 )
+from lib.ask_questions import asked_questions
 from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
+from lib.dispatch.shared_rules import STOP_OPTIONS, Stop
 from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, machine, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
-from lib.dispatch.questions import extract_open_questions
+from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
@@ -290,6 +345,8 @@ from lib.feeder import (
     last_feeder_poll,
 )
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.handoff import plan_estimate
+from lib.followups import split_parts
 from lib import heal
 from lib.job_state import (
     DEAD,
@@ -379,6 +436,28 @@ ATTENTION_REASONS = (
 )
 DRIVER_INBOX_LIMIT = 200
 REPO_LIMIT = 39 + 1 + 100
+CAPS = {
+    "repo": REPO_LIMIT,
+    "ticket_id": 64,
+    "source": 64,
+    "pr": 16,
+    "wait_key": 320,
+    "check": 120,
+    "block": 160,
+    "job_id": 8,
+    "evidence": 16,
+    "part_title": 120,
+    "question": 240,
+    "option": 160,
+    "stuck_reason": 200,
+    "finding_id": 64,
+    "stop_context": 600,
+    "hold_reason": 64,
+    "approver": 64,
+}
+LIST_CAPS = {"blocks": 20, "parts": 10, "questions": 8, "options": 8, "finding_ids": 10, "hold_reasons": 8}
+NO_SPEND = {"jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None}
+QA_RUNS_PATH = "/qa/runs/"
 DEVICE_NAME_LIMIT = 64
 PULL_STATES = ("queued", "claimed", "acked", "done")
 _WAKE_COLUMNS = {"pull_state", "payload", "claimed_by", "claimed_at", "finished_at", "result", "created_at"}
@@ -830,7 +909,11 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
-_SCRUB_KEEPS = frozenset({int, bool, type(None), max_actions.CommentId})
+class QaAgentUrl(str):
+    pass
+
+
+_SCRUB_KEEPS = frozenset({int, bool, type(None), max_actions.CommentId, QaAgentUrl})
 
 
 def _scrub(value: object) -> object:
@@ -1197,10 +1280,10 @@ def collect_snapshot(
         },
         "measures": measures,
         RECORDS: records,
+        INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"]),
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
     snapshot = cast(dict, _scrub(snapshot))
-    snapshot[INBOX] = inbox_packets(snapshot["tickets"])
     snapshot["machine_faults"] = []
     for fault in machine.needs_model(snapshot).faults:
         row = {"kind": fault.kind, "device": fault.device, "title": fault.title}
@@ -1533,6 +1616,8 @@ QA_RUN_STATES = ("queued", "running", "reported")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
+QA_LANE_WINDOW = 86400
+RECENT_QA_LANES = 20
 
 
 def _id_parts(identifier: str) -> list[str] | None:
@@ -1559,7 +1644,7 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
     passed = total = 0
     for lane in newest.values():
         asked = [item for item in _list(_json(lane["scenarios"])) if isinstance(item, str)]
-        result = _json(lane["result"])
+        result = _json(lane["result"]) if lane["state"] == "reported" else None
         verified = {
             qa_id(item["id"]) for item in _list(result.get("scenarios") if isinstance(result, dict) else None)
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("result") == "verified"
@@ -1572,9 +1657,9 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
 QA_EVIDENCE_LABELS = {"present": None, "none": "no evidence", "pruned": "evidence pruned"}
 
 
-def _qa(
+def _qa_runs(
     connection: sqlite3.Connection, now: float, tables: set[str], tracked: dict[tuple[str, str], TicketInfo]
-) -> dict:
+) -> dict[tuple[str, str], list[dict]]:
     newest: dict[tuple[str, str], object] = {}
     heads: dict[tuple[str, str], list[sqlite3.Row]] = {}
     if "qa_runs" in tables:
@@ -1585,11 +1670,11 @@ def _qa(
             if row["scope"] != "none" and row["state"] not in ("cancelled", "stale"):
                 heads.setdefault(key, []).append(row)
     lanes = "qa_lanes" in tables
-    runs = []
+    runs: dict[tuple[str, str], list[dict]] = {}
     for key in sorted(heads):
         for row in sorted(heads[key], key=lambda row: (row["arm"] != "primary", row["rowid"])):
             found = connection.execute(
-                "SELECT slice, kind, attempt, scenarios, result FROM qa_lanes "
+                "SELECT slice, kind, attempt, scenarios, state, result FROM qa_lanes "
                 "WHERE run_id = ? AND kind != 'base-check'", (row["run_id"],)
             ).fetchall() if lanes else []
             state = _enum(row["state"], QA_RUN_STATES)
@@ -1603,7 +1688,7 @@ def _qa(
                 row["evidence_dir"] if "evidence_dir" in columns else None,
                 row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
             )
-            runs.append({
+            runs.setdefault(key, []).append({
                 "repo": _clean(row["repo"], REPO_LIMIT),
                 "ticket_id": _clean(row["ticket_id"], 64),
                 "runner": _enum(row["runner"], QA_RUNNERS),
@@ -1620,6 +1705,87 @@ def _qa(
                 "evidence_label": QA_EVIDENCE_LABELS[evidence],
                 "comment": max_actions.public_comment_id(row["comment_id"]),
             })
+    return runs
+
+
+def _qa_host(host: str) -> bool:
+    labels = host.removesuffix(".").split(".")
+    if re.fullmatch(r"[0-9]+|0[xX][0-9A-Fa-f]*", labels[-1]):
+        try:
+            ipaddress.IPv4Address(".".join(labels))
+        except ValueError:
+            return False
+        return True
+    return all(re.fullmatch(r"[A-Za-z0-9_-]+", label) for label in labels)
+
+
+def _qa_agent_url(value: object) -> QaAgentUrl | None:
+    if not isinstance(value, str) or len(value) > 512 or not value.startswith("https://"):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._~:/?#&=+-]+", value):
+        return None
+    parts = urlsplit(value)
+    try:
+        _ = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname or not _qa_host(parts.hostname) or parts.username is not None or parts.password is not None:
+        return None
+    text = re.sub(r"[/?&#]", " ", value.removeprefix("https://"))
+    if _apply_rules(text, _NON_OPAQUE_RULES)[2]:
+        return None
+    return QaAgentUrl(value)
+
+
+def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> list[dict]:
+    if "qa_lanes" not in tables:
+        return []
+    epoch.register(connection)
+    telemetry = (
+        {str(row["name"]) for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+        if "job_telemetry" in tables else set()
+    )
+    stream = (
+        "EXISTS (SELECT 1 FROM job_telemetry AS t WHERE t.job_id = l.lane_id "
+        "AND typeof(t.replay_dir) = 'text' AND t.replay_dir <> '')"
+        if {"job_id", "replay_dir"} <= telemetry else "0"
+    )
+    runs = "qa_runs" in tables
+    select = (
+        f"SELECT {'r.repo, r.ticket_id' if runs else 'NULL AS repo, NULL AS ticket_id'}, l.run_id, l.lane_id, "
+        f"l.lane_no, l.runner, l.state, l.agent_url, {stream} AS has_stream FROM qa_lanes AS l "
+        + ("LEFT JOIN qa_runs AS r ON r.run_id = l.run_id " if runs else "")
+    )
+    rows = [
+        *connection.execute(
+            select + f"WHERE l.state IN ('launching', 'running') ORDER BY {epoch.sql('l.started_at')} DESC, l.rowid"
+        ),
+        *connection.execute(
+            select + f"WHERE l.state NOT IN ('launching', 'running') AND {epoch.sql('l.finished_at')} >= ? "
+            f"ORDER BY {epoch.sql('l.finished_at')} DESC, l.rowid LIMIT ?",
+            (now - QA_LANE_WINDOW, RECENT_QA_LANES),
+        ),
+    ]
+    return [
+        {
+            "repo": _clean(row["repo"], REPO_LIMIT) if row["repo"] is not None else None,
+            "ticket_id": _clean(row["ticket_id"], 64) if row["ticket_id"] is not None else None,
+            "run": _id_parts(str(row["run_id"])),
+            "lane": _id_parts(str(row["lane_id"])),
+            "lane_no": int(row["lane_no"]),
+            "runner": _enum(row["runner"], QA_RUNNERS),
+            "state": _enum(row["state"], QA_LANE_STATES),
+            "agent_url": _qa_agent_url(row["agent_url"]),
+            "has_stream": bool(row["has_stream"]),
+        }
+        for row in rows
+    ]
+
+
+def _qa(
+    connection: sqlite3.Connection, tables: set[str], runs: dict[tuple[str, str], list[dict]], now: float
+) -> dict:
+    lanes = "qa_lanes" in tables
     open_lanes = dict(connection.execute(
         "SELECT runner, COUNT(*) FROM qa_lanes WHERE state IN ('launching', 'running') GROUP BY runner"
     ).fetchall()) if lanes else {}
@@ -1630,7 +1796,12 @@ def _qa(
             "SELECT repo, COUNT(*) FROM jobs WHERE action = 'qa' AND state = 'queued' GROUP BY repo ORDER BY repo"
         )
     ] if "jobs" in tables else []
-    return {"runs": runs, "runners": runners, "queued": queued}
+    return {
+        "runs": [run for key in sorted(runs) for run in runs[key]],
+        "runners": runners,
+        "queued": queued,
+        "lanes": _qa_lanes(connection, tables, now),
+    }
 
 
 def _qa_run_parts(run_id: str) -> list[str] | None:
@@ -1662,8 +1833,9 @@ def _held_qa_run(
     connection: sqlite3.Connection, key: tuple[str, str], head: str, cols: set[str]
 ) -> sqlite3.Row | None:
     deleted = "bucket_deleted_at" if "bucket_deleted_at" in cols else "NULL AS bucket_deleted_at"
+    evidence = "evidence_dir" if "evidence_dir" in cols else "NULL AS evidence_dir"
     select = f"""
-        SELECT run_id, scope, result, reason, evidence_dir, {deleted} FROM qa_runs
+        SELECT run_id, state, scope, result, reason, {evidence}, {deleted} FROM qa_runs
         WHERE (
             state = 'reported'
             OR (state = 'cancelled' AND (reason = 'rerun-qa' OR reason LIKE 'rerun-qa:carried:%'))
@@ -1776,7 +1948,7 @@ def _open_questions_for_tickets(
         raw = texts.get(key)
         if not raw:
             continue
-        parsed = extract_open_questions(raw)
+        parsed = asked_questions(raw)[:8]
         if not parsed:
             continue
         cleaned = [
@@ -1827,17 +1999,362 @@ def wait_key(state: str | None, wait: dict) -> str:
     return "|".join(part or "" for part in (state, wait["why"], wait.get("comment_id"), wait.get("detail")))
 
 
-def inbox_packets(tickets: list[dict]) -> dict[str, dict]:
+def inbox_packets(tickets: list[dict], histories: dict[str, dict], substances: dict[str, dict]) -> dict[str, dict]:
     return {
         row["record"]: {
-            "wait_key": wait_key(row["state"], row["wait"]),
-            **_same_ref(row),
+            "wait_key": _capped("wait_key", wait_key(row["state"], row["wait"])),
+            **{field: None if value is None else _capped(field, value) for field, value in _same_ref(row).items()},
             "tracker": row["tracker"],
             "why": row["wait"]["why"],
+            "history": histories[row["record"]],
+            "substance": substances[row["record"]],
         }
         for row in tickets
         if row["wait"]
     }
+
+
+def _capped(field: str, value: object) -> str:
+    return _clean(value, CAPS[field])
+
+
+def _capped_or_none(field: str, value: object) -> str | None:
+    return None if value is None else _capped(field, value)
+
+
+class InboxFacts(NamedTuple):
+    ticket: dict
+    stuck_at: float | None
+    stored: dict
+
+
+_OVER_SIZE_LINES = re.compile(r"(?:estimate=\d+ x\S+=(\d+)|lines=\d+) \(line (\d+)\)")
+_OVER_SIZE_CRITERIA = re.compile(r"criteria=(\d+) \(line (\d+)\)")
+
+
+def _over_size(detail: object) -> dict:
+    reason = detail.partition("\n")[0] if isinstance(detail, str) and detail.startswith("plan-over-size: ") else ""
+    lines = _OVER_SIZE_LINES.search(reason)
+    criteria = _OVER_SIZE_CRITERIA.search(reason)
+    found = (lines.groups() if lines else (None, None)) + (criteria.groups() if criteria else (None, None))
+    fields = ("padded", "cap_lines", "criteria", "cap_criteria")
+    return {field: None if value is None else int(value) for field, value in zip(fields, found)}
+
+
+def _plan_size_substance(facts: InboxFacts) -> dict:
+    plan = facts.stored.get("paused_plan_text") or ""
+    return {
+        "estimate": plan_estimate(plan),
+        **_over_size(facts.stored.get("over_size")),
+        "parts": [
+            {"title": _capped("part_title", part.title), "estimate": part.estimate}
+            for part in split_parts(plan)[: LIST_CAPS["parts"]]
+        ],
+    }
+
+
+def _question_substance(facts: InboxFacts) -> dict:
+    asked = asked_questions(facts.stored.get("paused_question_text") or "")[: LIST_CAPS["questions"]]
+    pre_pr_linear = facts.ticket["tracker"] == "linear" and not facts.ticket.get("pr")
+    return {
+        "questions": [
+            {
+                "text": _capped("question", entry["text"]),
+                "options": [_capped("option", option) for option in entry["options"][: LIST_CAPS["options"]]],
+                "default": _capped_or_none("option", entry["default"]),
+            }
+            for entry in asked
+        ],
+        "asked_on": "linear" if pre_pr_linear else "github",
+    }
+
+
+def _failing_step(facts: InboxFacts) -> dict | None:
+    stored = facts.stored
+    action, recipient = (
+        (stored["wake_action"], stored["wake_recipient"])
+        if stored.get("wake_action") is not None
+        else (facts.ticket["paused_action"], stored.get("paused_recipient"))
+    )
+    if action is None:
+        return None
+    return {"action": _enum(action, ACTIONS), "recipient": None if recipient is None else _enum(recipient, RECIPIENTS)}
+
+
+def _stuck_substance(facts: InboxFacts) -> dict:
+    return {
+        "stuck_reason": _capped_or_none("stuck_reason", facts.stored.get("stuck_reason")),
+        "stuck_since": facts.stuck_at,
+        "failing_step": _failing_step(facts),
+    }
+
+
+def _waiting_external_substance(facts: InboxFacts) -> dict:
+    return {"linear_state": facts.ticket.get("linear_state"), "external_at": facts.ticket.get("external_at")}
+
+
+def _finding_ids(text: object) -> list[str]:
+    found = [item for item in _list(_json(text)) if isinstance(item, str)]
+    return [_capped("finding_id", item) for item in found[: LIST_CAPS["finding_ids"]]]
+
+
+_PARKED_STOPS: dict[max_actions.Why, Stop] = {"repeat-stop": "repeat", "unsat": "unsat"}
+ENGINE_OUTCOMES = ("granted", "landed", "waiting", "escalated")
+
+
+def _parked_stop_substance(facts: InboxFacts) -> dict:
+    stop = _PARKED_STOPS[facts.ticket["wait"]["why"]]
+    return {
+        "stop": stop,
+        "finding_ids": _finding_ids(facts.stored.get("stop_finding_ids")),
+        "qa_failed": _finding_ids(facts.stored.get("stop_qa_failed")),
+        "context": _capped_or_none("stop_context", facts.stored.get("stop_context")),
+        "options": [option.name for option in STOP_OPTIONS[stop]],
+    }
+
+
+def _review_stop_substance(facts: InboxFacts) -> dict:
+    outcome = facts.stored.get("engine_outcome")
+    return {
+        "finding_ids": _finding_ids(facts.stored.get("stop_finding_ids")),
+        "qa_failed": _finding_ids(facts.stored.get("stop_qa_failed")),
+        "engine_outcome": None if outcome is None else _enum(outcome, ENGINE_OUTCOMES),
+    }
+
+
+def _hold_substance(facts: InboxFacts) -> dict:
+    reasons = [part.strip() for part in str(facts.stored.get("hold_reasons") or "").split(",") if part.strip()]
+    return {
+        "hold_reasons": [_capped("hold_reason", reason) for reason in reasons[: LIST_CAPS["hold_reasons"]]],
+        "approver": _capped_or_none("approver", facts.stored.get("approver")),
+        "qa": facts.stored.get("hold_qa"),
+    }
+
+
+def _visual_qa_review_substance(facts: InboxFacts) -> dict:
+    return {**_hold_substance(facts), "media_count": len((facts.ticket.get("visual_qa") or {}).get("media") or [])}
+
+
+def _no_substance(facts: InboxFacts) -> dict:
+    return {}
+
+
+SUBSTANCE: dict[max_actions.Why, Callable[[InboxFacts], dict]] = {
+    **dict.fromkeys(max_actions.WHYS, _no_substance),
+    "plan-size": _plan_size_substance,
+    "question": _question_substance,
+    "stuck": _stuck_substance,
+    "waiting-external": _waiting_external_substance,
+    "repeat-stop": _parked_stop_substance,
+    "unsat": _parked_stop_substance,
+    "capped": _review_stop_substance,
+    "blocked": _review_stop_substance,
+    "awaiting-ok": _hold_substance,
+    "visual-qa-review": _visual_qa_review_substance,
+}
+_PAUSED_FACTS = (
+    "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient",
+    "wake_action", "wake_recipient", "over_size",
+)
+
+
+def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], dict]:
+    epoch.register(connection)
+    facts: dict[tuple[str, str], dict] = {}
+
+    def of(row: sqlite3.Row) -> dict:
+        return facts.setdefault((str(row["repo"]).casefold(), str(row["ticket_id"])), {})
+
+    if "jobs" in tables:
+        telemetry = (
+            {str(row["name"]) for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+            if "job_telemetry" in tables else set()
+        )
+        stream = (
+            "EXISTS (SELECT 1 FROM job_telemetry AS t WHERE t.job_id = jobs.id "
+            "AND typeof(t.replay_dir) = 'text' AND t.replay_dir <> '')"
+            if {"job_id", "replay_dir"} <= telemetry else "0"
+        )
+        for row in connection.execute(
+            f"SELECT id, repo, ticket_id, {_DETAIL_ROUND} AS round, {stream} AS has_stream FROM jobs "
+            f"ORDER BY {epoch.sql('created_at')}, rowid"
+        ):
+            item = of(row)
+            item["latest_job"] = {"job_id": _capped("job_id", str(row["id"])[:8]), "has_stream": bool(row["has_stream"])}
+            if (found := _round(row["round"])) is not None:
+                item["round_cap"] = int(found.split("/")[1])
+    if "ci_jobs" in tables:
+        ci_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ci_jobs)")}
+        own = [column for column in ("created_at", "started_at", "completed_at", "first_seen_at") if column in ci_columns]
+        columns = ", ".join(["repo", "ticket_id", "check_name", "status", "conclusion", "seen_at", *own])
+
+        def ran_at(row: sqlite3.Row) -> tuple[float, str]:
+            moments = [moment for column in own if (moment := epoch.cell(row[column])) is not None]
+            return min(moments, default=epoch.cell(row["seen_at"]) or 0.0), str(row["check_name"])
+
+        for row in sorted(connection.execute(f"SELECT {columns} FROM ci_jobs"), key=ran_at):
+            of(row)["ci"] = {
+                "check": _capped("check", row["check_name"]),
+                "status": _enum(row["status"], CI_JOB_STATUSES),
+                "conclusion": _enum(row["conclusion"], CI_CONCLUSIONS) if row["conclusion"] is not None else None,
+            }
+    state_columns = (
+        {str(row["name"]) for row in connection.execute("PRAGMA table_info(ticket_state)")}
+        if "ticket_state" in tables else set()
+    )
+    held = [
+        f"state.{name} IS NOT NULL" for name in (
+            "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient", "stuck_wake_job_id",
+        ) if name in state_columns
+    ]
+    if held:
+        def column(name: str) -> str:
+            return f"state.{name}" if name in state_columns else "NULL"
+
+        jobs = "jobs" in tables
+        clarify = f"""
+            WITH clarify AS (
+                SELECT lower(repo) AS repo, ticket_id, source_comment_id,
+                       CASE WHEN json_valid(detail) THEN json_extract(detail, '$.detail') END AS over_size,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY lower(repo), ticket_id, source_comment_id
+                           ORDER BY {epoch.sql('created_at')} DESC, rowid DESC
+                       ) AS newest
+                FROM jobs WHERE action = 'clarify'
+            )""" if jobs else ""
+        joins = f"""
+            LEFT JOIN jobs AS wake ON wake.id = {column('stuck_wake_job_id')}
+            LEFT JOIN clarify ON clarify.repo = state.repo AND clarify.ticket_id = state.ticket_id
+              AND clarify.source_comment_id = {column('paused_question_id')} AND clarify.newest = 1
+            """ if jobs else ""
+        for row in connection.execute(
+            f"""{clarify}
+            SELECT state.repo, state.ticket_id,
+                   {column('paused_plan_text')} AS paused_plan_text,
+                   {column('paused_question_text')} AS paused_question_text,
+                   {column('stuck_reason')} AS stuck_reason, {column('paused_recipient')} AS paused_recipient,
+                   {'wake.action' if jobs else 'NULL'} AS wake_action,
+                   {'wake.recipient' if jobs else 'NULL'} AS wake_recipient,
+                   {'clarify.over_size' if jobs else 'NULL'} AS over_size
+            FROM ticket_state AS state
+            {joins}
+            WHERE {" OR ".join(held)}
+            """
+        ):
+            of(row).update({name: row[name] for name in _PAUSED_FACTS})
+    if {"ticket_state", "review_events"} <= tables:
+        for row in _review_stops(connection, tables, state_columns):
+            of(row).update({name: row[name] for name in _STOP_FACTS})
+    if "ship_holds" in tables:
+        for row, qa in _ship_holds(connection, tables):
+            of(row).update({"hold_reasons": row["reasons"], "approver": row["approver"], "hold_qa": qa})
+    return facts
+
+
+_STOP_FACTS = ("stop_finding_ids", "stop_qa_failed", "stop_context", "engine_outcome")
+
+
+def _review_stops(connection: sqlite3.Connection, tables: set[str], state_columns: set[str]) -> list[sqlite3.Row]:
+    epoch.register(connection)
+    event_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(review_events)")}
+
+    def event(name: str) -> str:
+        return f"event.{name}" if name in event_columns else "NULL"
+
+    parked = (
+        "(state.workflow_state = 'waiting-max' AND event.comment_id = state.paused_question_id "
+        "AND event.outcome IN ('waiting-max-repeat', 'waiting-max-unsat')) OR "
+        if "paused_question_id" in state_columns else ""
+    )
+    context = f"""(
+        SELECT CASE WHEN json_valid(job.detail) THEN json_extract(job.detail, '$.question') END FROM jobs AS job
+        WHERE job.action = 'clarify' AND lower(job.repo) = lower(stop.repo) AND job.ticket_id = stop.ticket_id
+          AND job.source_comment_id = stop.comment_id
+        ORDER BY {epoch.sql('job.created_at')} DESC, job.rowid DESC LIMIT 1
+    )""" if "jobs" in tables else "NULL"
+    engine = """(
+        SELECT decision.outcome FROM engine_decisions AS decision
+        WHERE lower(decision.repo) = lower(stop.repo) AND decision.ticket_id = stop.ticket_id
+          AND decision.subject = stop.comment_id
+        ORDER BY decision.decided_at DESC LIMIT 1
+    )""" if "engine_decisions" in tables else "NULL"
+    return connection.execute(
+        f"""
+        WITH stop AS (
+            SELECT event.repo, event.ticket_id, event.comment_id,
+                   {event('finding_ids')} AS finding_ids, {event('qa_failed')} AS qa_failed,
+                   ROW_NUMBER() OVER (PARTITION BY event.repo, event.ticket_id ORDER BY event.rowid DESC) AS newest
+            FROM ticket_state AS state
+            JOIN review_events AS event ON event.repo = state.repo AND event.ticket_id = state.ticket_id
+            WHERE {parked}(state.workflow_state = 'capped' AND event.outcome = 'capped-review')
+               OR (state.workflow_state = 'blocked' AND event.outcome = 'blocked-review')
+        )
+        SELECT repo, ticket_id, finding_ids AS stop_finding_ids, qa_failed AS stop_qa_failed,
+               {context} AS stop_context, {engine} AS engine_outcome
+        FROM stop WHERE newest = 1
+        """
+    ).fetchall()
+
+
+def _ship_holds(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[sqlite3.Row, dict | None]]:
+    hold_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(ship_holds)")}
+    columns = ", ".join(name if name in hold_columns else f"NULL AS {name}" for name in ("head", "approver", "reasons"))
+    qa_columns = (
+        {str(row["name"]) for row in connection.execute("PRAGMA table_info(qa_runs)")} if "qa_runs" in tables else set()
+    )
+    holds = []
+    for row in connection.execute(f"SELECT repo, ticket_id, {columns} FROM ship_holds"):
+        key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
+        current = connection.execute(
+            "SELECT state FROM qa_runs WHERE lower(repo) = ? AND ticket_id = ? AND head = ? AND arm = 'primary' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (*key, row["head"]),
+        ).fetchone() if qa_columns and row["head"] is not None else None
+        if current is None:
+            qa = None
+        elif current["state"] != "reported":
+            qa = {"result": None, "passed": None, "total": None}
+        else:
+            run = _held_qa_run(connection, key, str(row["head"]), qa_columns)
+            qa = None if run is None else _held_qa(connection, tables, run)
+        holds.append((row, qa))
+    return holds
+
+
+def _held_qa(connection: sqlite3.Connection, tables: set[str], run: sqlite3.Row) -> dict:
+    lanes = connection.execute(
+        "SELECT slice, attempt, scenarios, result, state FROM qa_lanes WHERE run_id = ? AND kind = 'head'", (run["run_id"],)
+    ).fetchall() if run["state"] == "reported" and "qa_lanes" in tables else None
+    passed, total = (None, None) if lanes is None else _qa_scenarios(lanes)
+    return {
+        "result": None if run["result"] is None else _enum(run["result"], QA_RESULTS),
+        "passed": passed,
+        "total": total,
+    }
+
+
+def _primary_qa(runs: list[dict]) -> dict | None:
+    run = next((run for run in runs if run["arm"] == "primary"), None)
+    if run is None:
+        return None
+    present = run["evidence"] == "present" and run["run"] is not None
+    return {
+        "result": run["result"],
+        "passed": run["passed"],
+        "total": run["total"],
+        "evidence": [QA_RUNS_PATH, *(_capped("evidence", part) for part in run["run"])] if present else None,
+    }
+
+
+def _blocked_feeder_refs(feeder: dict | None, labels: dict[str, tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
+    found: dict[tuple[str, str], set[str]] = {}
+    for item in feeder["items"] if feeder else []:
+        ref = f"{item['repo']}#{item['issue']}" if item["issue"].isdigit() else item["issue"]
+        for blocker in item.get("blocked_by", []):
+            key = labels.get(blocker["ref"].casefold()) if blocker["kind"] == "ticket" else None
+            if key is not None:
+                found.setdefault(key, set()).add(_capped("block", ref))
+    return {key: sorted(refs)[: LIST_CAPS["blocks"]] for key, refs in found.items()}
 
 
 def _signin_pair(row: Mapping[str, object]) -> tuple[str, str] | None:
@@ -2528,6 +3045,7 @@ def _read_db(
     paused: list[dict] = []
     ticket_info: dict[tuple[str, str], TicketInfo] = {}
     waiting_on: dict[tuple[str, str], str] = {}
+    labels: dict[str, tuple[str, str]] = {}
     ci_waits = _ci_waits(connection, now) if "ci_waits" in tables else {}
     if "tracked_tickets" in tables and "ticket_state" in tables:
         approvers = _hold_approvers(connection)
@@ -2607,6 +3125,11 @@ def _read_db(
             )
             owner = owners.get((*key, item_owner.WAIT_SUBJECT)) if wait is not None else None
             issue = ref["source"].removeprefix("#") if ref.get("source") else str(row["ticket_id"])
+            aliases = {f"{row['repo']}#{issue}" if row["tracker"] == "github" else str(row["ticket_id"])}
+            if ref.get("pr"):
+                aliases.add(f"{row['repo']}#{ref['pr']}")
+            for alias in aliases:
+                labels[alias.casefold()] = key
             tickets.append(
                 {
                     **ref,
@@ -2773,6 +3296,30 @@ def _read_db(
                 for item in items
             ],
         }
+    qa_runs = _qa_runs(connection, now, tables, ticket_info)
+    facts = _inbox_facts(connection, tables)
+    blocks = _blocked_feeder_refs(feeder, labels)
+    inbox_history = {
+        record_keys[key]: {
+            "state": row["state"],
+            "round": row["round"],
+            "round_cap": facts.get(key, {}).get("round_cap"),
+            "hops": max(0, len(flows[key]["visits"]) - 1),
+            "retries": retries.get(key, 0),
+            "ci": facts.get(key, {}).get("ci"),
+            "qa": _primary_qa(qa_runs.get(key, [])),
+            "spend": spent.get(key, NO_SPEND),
+            "blocks": blocks.get(key, []),
+            "latest_job": facts.get(key, {}).get("latest_job"),
+        }
+        for row, key in ticket_rows
+        if row["wait"]
+    }
+    inbox_substance = {
+        record_keys[key]: SUBSTANCE[row["wait"]["why"]](InboxFacts(row, ticket_info[key].stuck_at, facts.get(key, {})))
+        for row, key in ticket_rows
+        if row["wait"]
+    }
     attention_flags: list[dict] = []
     driver_inbox: list[dict] = []
     if "needs_attention" in tables:
@@ -2958,7 +3505,9 @@ def _read_db(
         "relay": _relay(connection, tables, sources, handled, ticket_records, waiting_on, len(tickets), now),
         "ci_runs": ci_runs,
         "ci_pool": ci_pool,
-        "qa": _qa(connection, now, tables, ticket_info),
+        "qa": _qa(connection, tables, qa_runs, now),
+        "inbox_history": inbox_history,
+        "inbox_substance": inbox_substance,
         "linear_budget": {
             "state": budget_state,
             "deferrals_last_hour": budget["deferrals"],

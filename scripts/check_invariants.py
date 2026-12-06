@@ -12,6 +12,7 @@ import argparse
 import ast
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -303,6 +304,71 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
     return errors
 
 
+TRUST_PROMPT_OWNER = "lib/qa_runners/_claude_cloud_exec.py"
+_TRUST_PROMPT_NAMES = frozenset({"_looks_like_trust_prompt", "looks_like_trust_prompt"})
+
+
+def _python_source(path: Path) -> str | None:
+    """Read a Python file the way the interpreter does, including a UTF-8 BOM."""
+    try:
+        with tokenize.open(path) as handle:
+            return handle.read()
+    except (OSError, SyntaxError, UnicodeError):
+        return None
+
+
+def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str, bool]]:
+    source = _python_source(path)
+    if source is None:
+        return []
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        return []
+    module_level = {
+        id(node)
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _TRUST_PROMPT_NAMES
+    }
+    found: list[tuple[str, int, str, bool]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _TRUST_PROMPT_NAMES:
+            found.append((rel, node.lineno, node.name, id(node) in module_level))
+    return found
+
+
+def check_trust_prompt_detector(root: Path = ROOT) -> list[str]:
+    """One packed-PTY trust-prompt detector, the copy the SSH helper ships."""
+    errors: list[str] = []
+    lib_dir = root / "lib"
+    if not lib_dir.is_dir():
+        return errors
+    hits: list[tuple[str, int, str, bool]] = []
+    for path in sorted(lib_dir.rglob("*.py")):
+        hits.extend(_trust_prompt_defs(path, path.relative_to(root).as_posix()))
+    owner_hits = [
+        hit for hit in hits
+        if hit[0] == TRUST_PROMPT_OWNER and hit[2] == "_looks_like_trust_prompt" and hit[3]
+    ]
+    kept = owner_hits[0] if owner_hits else None
+    for rel, lineno, name, _module_level in hits:
+        if kept is not None and (rel, lineno, name) == kept[:3]:
+            continue
+        errors.append(
+            f"{rel}:{lineno}: trust-prompt detector copied here; "
+            "call `_claude_cloud_exec._looks_like_trust_prompt` "
+            f"(the copy shipped over SSH in {TRUST_PROMPT_OWNER})"
+        )
+    runner_present = (lib_dir / "qa_runners" / "claude_cloud.py").is_file()
+    owner_present = (root / TRUST_PROMPT_OWNER).is_file()
+    if (owner_present or runner_present) and not owner_hits:
+        errors.append(
+            f"{TRUST_PROMPT_OWNER}: define `_looks_like_trust_prompt` here; "
+            "the local runner calls this SSH-shipped copy"
+        )
+    return errors
+
+
 def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
     """Prevent recurring non-CommonMark fence regexes (`^\\s*`, `^[ \\t]*`, `^ *`) in lib/."""
     errors: list[str] = []
@@ -327,6 +393,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_no_secret_literals(root))
     errors.extend(check_test_isolation(root))
     errors.extend(check_handoff_and_route_contract(root))
+    errors.extend(check_trust_prompt_detector(root))
     errors.extend(check_commonmark_fence_regexes(root))
     if check_prose:
         errors.extend(check_prose_hygiene(root))

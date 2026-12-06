@@ -157,6 +157,7 @@ def test_extract_open_questions_prioritizes_product_questions_and_options() -> N
         {
             "text": "Which Gemini auth mode should we use?",
             "options": ["Google sign-in OAuth", "API key"],
+            "default": None,
         }
     ]
     prose = (
@@ -169,7 +170,33 @@ def test_extract_open_questions_prioritizes_product_questions_and_options() -> N
         {
             "text": "Should Cursor run as a build harness?",
             "options": ["Yes, allow Cursor", "No, review only"],
+            "default": None,
         }
+    ]
+
+
+def test_extract_open_questions_names_the_default() -> None:
+    body = (
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n"
+        "- [product] Retry backoff seconds?\n"
+        "  - 5s\n"
+        "  - 30s\n"
+        "  - Default: 30s\n"
+        "- [product] Which region?\n"
+        "  - us-east\n"
+    )
+    assert extract_open_questions(body) == [
+        {"text": "Retry backoff seconds?", "options": ["5s", "30s", "Default: 30s"], "default": "30s"},
+        {"text": "Which region?", "options": ["us-east"], "default": None},
+    ]
+    prose = (
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n"
+        "Should Cursor run as a build harness?\n"
+        "Default: No, review only\n"
+    )
+    assert extract_open_questions(prose) == [
+        {"text": "Should Cursor run as a build harness?", "options": ["No, review only"],
+         "default": "No, review only"},
     ]
 
 
@@ -293,6 +320,9 @@ def test_dispatcher_request_changes_and_rerun_qa_end_to_end(tmp_path: Path) -> N
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     qa_rows = run.rows("SELECT state, reason, attempt FROM qa_runs WHERE head = ? ORDER BY rowid", HEAD_A)
     assert qa_rows == [("cancelled", "rerun-qa", 1), ("queued", None, 2)]
+    snap = collect_snapshot(run.queue.path, tmp_path / "poller.log", now=run.now[0])
+    [held] = snap["inbox"].values()
+    assert held["substance"]["qa"]["result"] is None
 
     # Duplicate active re-run QA while one is already queued is cleanly refused
     run.post("rr-2", _body("rerun-qa", "Again.", head=HEAD_A))

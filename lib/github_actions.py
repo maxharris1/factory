@@ -1737,6 +1737,7 @@ def _check_row(run: dict[str, Any], gates: bool = True) -> CheckRow:
         log_url=None if job is None else details,
         run_id=None if job is None else job.group(2),
         job_id=None if job is None else job.group(3),
+        check_id=None if run.get("id") is None else str(run["id"]),
         workflow=_workflow_identity(run),
         gates=gates,
     )

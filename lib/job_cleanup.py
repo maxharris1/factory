@@ -65,11 +65,34 @@ once per ssh login the device lists (or once as LOGIN). Its device steps get
 `--owner-guard`: a job with any entry under `jobs/` another user owns is kept
 `not-owner`, and old `jobs-kept/` archives are pruned only when this user owns
 that folder. A root without `jobs/` fails that target.
+
+`expire_replays` only reads. It names each bot replay (a
+`job_telemetry` row with a `replay_dir` and no `parent_job_id`) whose row and
+job finished before `ORCH_REPLAY_RETENTION_DAYS` (default 14), with the bytes
+of its old `stream.jsonl` and `stream.jsonl.1`. It walks to the home without
+following symlinks. It keeps the replay `unsafe-path` when a component is a
+symlink or no directory or a generation is not a single-link regular file,
+`not-owner` when another user owns the home or a generation, and
+`young-generation` when every generation present is newer than the cutoff.
+It reads an idle WAL orch.db without creating `-wal` or `-shm`. While another
+connection holds the database open, SQLite may update the read marks in the
+existing `-shm`; the database and `-wal` bytes stay unchanged.
+
+`orch cleanup run --bot` and `--backlog` run that sweep after the device
+lines, under the `--bot` flock. They run it even with no device targets.
+`--root` never runs it. The sweep keeps 14 days of replays unless
+`ORCH_REPLAY_RETENTION_DAYS` says otherwise. It accepts a replay home only
+at `<orch.db dir>/telemetry-<bot>/<id>`, at `<state>/jobs/<id>` for the
+waiter's default state dir (`~/.local/state/factory/waiter-<bot>`) and for
+each `--state-dir`, or at `$ORCH_REPLAY_ROOT/<bot>/<id>` when the producer
+accepts that root. The pass only reports what it would remove. It deletes
+no file and writes no row.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import math
@@ -78,12 +101,13 @@ import posixpath
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
@@ -91,7 +115,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TextIO
 
-from lib import health, job_leftovers, remote, scratch, worktrees
+from lib import health, job_leftovers, remote, scratch, telemetry, worktrees
 from lib.device_deploy import PICK_PYTHON, PROBE_JOB, Target, targets
 from lib.job_leftovers import GONE, WORKER_RECORD, disk_bytes
 from lib.remote import (
@@ -189,18 +213,196 @@ def _finish_time(value: object) -> float | None | Unreadable:
     return UNREADABLE
 
 
-def read_jobs(db: Path) -> list[JobRow]:
-    connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+REPLAY_RETENTION_ENV = "ORCH_REPLAY_RETENTION_DAYS"
+DEFAULT_REPLAY_DAYS = 14.0
+
+
+@dataclass(frozen=True)
+class ReplayRow:
+    job_id: str
+    bot: str
+    replay_dir: str
+    finished_at: float | None | Unreadable
+    job: JobRow | None
+
+
+@dataclass(frozen=True)
+class ReplayHome:
+    path: Path
+    dedicated: bool
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    removed: dict[str, int] = field(default_factory=dict)
+    kept: dict[str, str] = field(default_factory=dict)
+    failed: str | None = None
+
+
+def replay_cutoff(now: float, environ: Mapping[str, str]) -> float:
+    raw = environ.get(REPLAY_RETENTION_ENV, "")
+    if raw == "":
+        return now - DEFAULT_REPLAY_DAYS * 86400
     try:
-        return [
-            JobRow(id, repo, ticket, state, _finish_time(finished_at), recipient, bool(handled))
-            for id, repo, ticket, state, finished_at, recipient, handled in connection.execute(
-                "SELECT id, repo, ticket_id, state, finished_at, recipient, failure_handled"
-                " FROM jobs"
-            )
-        ]
-    finally:
-        connection.close()
+        days = float(raw)
+    except ValueError:
+        days = math.nan
+    if not (math.isfinite(days) and days > 0 and math.isfinite(days * 86400)):
+        raise ValueError(f"{REPLAY_RETENTION_ENV} must be a positive number of days, not {raw!r}")
+    return now - days * 86400
+
+
+def _age_reason(finished_at: float | None | Unreadable, cutoff: float) -> str | None:
+    if finished_at is UNREADABLE or (finished_at is not None and not math.isfinite(finished_at)):
+        return BAD_FINISHED_AT
+    if finished_at is None or finished_at >= cutoff:
+        return RECENT
+    return None
+
+
+def replay_keep_reason(row: ReplayRow, cutoff: float) -> str | None:
+    reason = _age_reason(row.finished_at, cutoff)
+    if reason is not None:
+        return reason
+    if row.job is None:
+        return UNKNOWN
+    if row.job.state not in FINISHED:
+        return LIVE
+    return _age_reason(row.job.finished_at, cutoff)
+
+
+def _normalized(path: str) -> bool:
+    return (path.startswith("/") and not path.startswith("//") and "\0" not in path
+            and path == posixpath.normpath(path))
+
+
+def replay_target(row: ReplayRow, db: Path, environ: Mapping[str, str]) -> telemetry.ReplayTarget:
+    return telemetry.replay_target(row.job_id, row.bot, telemetry.state_dir(row.job_id, row.bot, db, {}), environ)
+
+
+def replay_homes(row: ReplayRow, db: Path, shared: telemetry.ReplayTarget,
+                 state_dirs: Sequence[Path]) -> tuple[ReplayHome, ...]:
+    if not (_normalized(row.replay_dir) and _JOB_ID.fullmatch(row.job_id)
+            and telemetry._REPLAY_NAME.fullmatch(row.bot)):
+        return ()
+    private = telemetry.state_dir(row.job_id, row.bot, db, {})
+    candidates = [(str(private), False), *((str(state / "jobs" / row.job_id), False) for state in state_dirs)]
+    if (shared.shared_root and shared.refused is None
+            and shared.directory == Path(shared.shared_root, row.bot, row.job_id)):
+        candidates.append((str(shared.directory), True))
+    return tuple(ReplayHome(Path(path), dedicated) for path, dedicated in candidates
+                 if _normalized(path) and path == row.replay_dir)
+
+
+def _job_rows(connection: sqlite3.Connection) -> list[JobRow]:
+    return [
+        JobRow(id, repo, ticket, state, _finish_time(finished_at), recipient, bool(handled))
+        for id, repo, ticket, state, finished_at, recipient, handled in connection.execute(
+            "SELECT id, repo, ticket_id, state, finished_at, recipient, failure_handled"
+            " FROM jobs"
+        )
+    ]
+
+
+def read_jobs(db: Path) -> list[JobRow]:
+    return health._read_orch_ro(db, _job_rows)
+
+
+GENERATIONS = (telemetry.REPLAY_LOG_NAME, telemetry.REPLAY_LOG_NAME + ".1")
+UNSAFE_PATH = "unsafe-path"
+YOUNG_GENERATION = "young-generation"
+YOUNG = "young"
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def generation_reason(info: os.stat_result, euid: int, cutoff: float) -> str | None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return UNSAFE_PATH
+    if info.st_uid != euid:
+        return NOT_OWNER
+    if info.st_mtime >= cutoff:
+        return YOUNG
+    return None
+
+
+def _replay_rows(connection: sqlite3.Connection, bot: str | None) -> list[ReplayRow]:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+    if not {"replay_dir", "parent_job_id"} <= columns:
+        return []
+    query = ("SELECT t.job_id, t.bot, t.replay_dir, t.finished_at, j.id, j.repo, j.ticket_id, j.state,"
+             " j.finished_at, j.recipient, j.failure_handled FROM job_telemetry t"
+             " LEFT JOIN jobs j ON j.id = t.job_id"
+             " WHERE t.replay_dir IS NOT NULL AND t.parent_job_id IS NULL")
+    params = () if bot is None else (bot,)
+    return [
+        ReplayRow(job_id, row_bot, replay_dir, _finish_time(finished_at),
+                  None if id is None else JobRow(id, repo, ticket, state, _finish_time(job_finished),
+                                                 recipient, bool(handled)))
+        for job_id, row_bot, replay_dir, finished_at, id, repo, ticket, state, job_finished, recipient, handled
+        in connection.execute(query + ("" if bot is None else " AND t.bot = ?"), params)
+    ]
+
+
+def _open_home(path: Path, euid: int, fds: ExitStack) -> int | str | None:
+    try:
+        fd = os.open("/", _DIRECTORY)
+        fds.callback(os.close, fd)
+        for part in path.parts[1:]:
+            fd = os.open(part, _DIRECTORY, dir_fd=fd)
+            fds.callback(os.close, fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return UNSAFE_PATH if exc.errno in (errno.ELOOP, errno.ENOTDIR) else CANNOT_SCAN
+    return NOT_OWNER if os.fstat(fd).st_uid != euid else fd
+
+
+def _replay_outcome(home: Path, euid: int, cutoff: float) -> int | str:
+    with ExitStack() as fds:
+        fd = _open_home(home, euid, fds)
+        if fd is None:
+            return 0
+        if isinstance(fd, str):
+            return fd
+        present, old = 0, []
+        for name in GENERATIONS:
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return CANNOT_SCAN
+            reason = generation_reason(info, euid, cutoff)
+            if reason not in (None, YOUNG):
+                return reason
+            present += 1
+            if reason is None:
+                old.append(info.st_size)
+        return YOUNG_GENERATION if present and not old else sum(old)
+
+
+def expire_replays(db: Path, *, now: float, environ: Mapping[str, str], bot: str | None,
+                   state_dirs: Mapping[str, Sequence[Path]]) -> ReplayReport:
+    try:
+        cutoff = replay_cutoff(now, environ)
+    except ValueError as exc:
+        return ReplayReport(failed=str(exc))
+    rows = health._read_orch_ro(db, lambda connection: _replay_rows(connection, bot))
+    euid = os.geteuid()
+    removed: dict[str, int] = {}
+    kept: dict[str, str] = {}
+    for row in rows:
+        outcome = replay_keep_reason(row, cutoff)
+        if outcome == RECENT:
+            continue
+        if outcome is None:
+            homes = replay_homes(row, db, replay_target(row, db, environ), state_dirs.get(row.bot, ()))
+            outcome = _replay_outcome(homes[0].path, euid, cutoff) if homes else UNSAFE_PATH
+        if isinstance(outcome, str):
+            kept[row.job_id] = outcome
+        else:
+            removed[row.job_id] = outcome
+    return ReplayReport(removed, kept)
 
 
 def _job_ids(value: object, name: str) -> frozenset[str]:
@@ -831,14 +1033,17 @@ def summary(target: Target, outcome: Report | str) -> str:
     report = outcome
     failed = f"; failed: {report.failed}" if report.failed else ""
     verb = "would remove" if report.dry_run else "removed"
-    counts = Counter(reason.split(":", 1)[0] for reason in report.kept.values())
-    kept = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
     archives = f" and {len(report.pruned)} old archives" if report.pruned else ""
     return (
         f"{label}: {verb} {len(report.removed)} checkouts{archives} "
-        f"({_gib(report.bytes_freed)}), kept {len(report.kept)}" + (f" ({kept})" if kept else "")
-        + failed
+        f"({_gib(report.bytes_freed)}), {_kept_counts(report.kept)}" + failed
     )
+
+
+def _kept_counts(kept: Mapping[str, str]) -> str:
+    counts = Counter(reason.split(":", 1)[0] for reason in kept.values())
+    reasons = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
+    return f"kept {len(kept)}" + (f" ({reasons})" if reasons else "")
 
 
 def report_lines(target: Target, outcome: Report | str) -> list[str]:
@@ -853,6 +1058,15 @@ def report_lines(target: Target, outcome: Report | str) -> list[str]:
               for job_id, size in sorted(outcome.pruned.items())),
             *(f"{label}: kept {job_id} {reason}"
               for job_id, reason in sorted(outcome.kept.items()))]
+
+
+def replay_lines(report: ReplayReport) -> list[str]:
+    if report.failed:
+        return [f"replay: failed: {report.failed}"]
+    return [f"replay: would remove {len(report.removed)} ({_gib(sum(report.removed.values()))}), "
+            f"{_kept_counts(report.kept)}",
+            *(f"replay: would remove {job_id} {size} bytes" for job_id, size in sorted(report.removed.items())),
+            *(f"replay: kept {job_id} {reason}" for job_id, reason in sorted(report.kept.items()))]
 
 
 def device_script(checkout: str, workdir_root: str, *, owner_guard: bool = False) -> str:
@@ -1005,7 +1219,7 @@ ALREADY_RUNNING = 75
 
 USAGE = """\
 orch cleanup run (--backlog [--root [LOGIN@]DEVICE:PATH] | --bot BOT) [--dry-run]
-                  [--grace-hours H] [--db PATH] [--machines PATH]
+                  [--grace-hours H] [--db PATH] [--machines PATH] [--state-dir PATH ...]
 orch cleanup device --root DIR [--owner-guard]  (reads the host's plan as JSON on stdin)
 """
 
@@ -1023,6 +1237,7 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
     host.add_argument("--db", type=Path)
     host.add_argument("--machines", type=Path)
     host.add_argument("--root", metavar="[LOGIN@]DEVICE:PATH")
+    host.add_argument("--state-dir", action="append", type=Path, default=[])
     device = commands.add_parser("device")
     device.add_argument("--root", type=Path, required=True)
     device.add_argument("--owner-guard", action="store_true")
@@ -1044,6 +1259,9 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
         return 0
     if args.root is not None and not args.backlog:
         print("orch cleanup run: --root needs --backlog", file=sys.stderr)
+        return 2
+    if args.state_dir and args.root is not None:
+        print("orch cleanup run: --state-dir does not apply to --root", file=sys.stderr)
         return 2
     if args.grace_hours is None:
         args.grace_hours = BOT_GRACE_MINUTES / 60 if args.bot else DEFAULT_GRACE_HOURS
@@ -1074,13 +1292,23 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
                     return ALREADY_RUNNING
             if args.root is None:
                 machines = health.load_machines(args.machines)
+            now = clock()
             outcomes = run(db, machines,
                            transport if transport is not None else SshTransport(),
-                           now=clock(), grace_hours=args.grace_hours, dry_run=args.dry_run,
+                           now=now, grace_hours=args.grace_hours, dry_run=args.dry_run,
                            bot=args.bot, sweep=sweep)
-        for target, outcome in outcomes:
-            for line in report_lines(target, outcome):
-                print(line, flush=True)
+            for target, outcome in outcomes:
+                for line in report_lines(target, outcome):
+                    print(line, flush=True)
+            replay = None
+            if args.root is None:
+                from lib.waiter import default_state_dir
+                extra = [path.absolute() for path in args.state_dir]
+                scope = (args.bot,) if args.bot else tuple(OWNING_BOTS)
+                replay = expire_replays(db, now=now, environ=os.environ, bot=args.bot,
+                                        state_dirs={b: [default_state_dir(b), *extra] for b in scope})
+                for line in replay_lines(replay):
+                    print(line, flush=True)
     except Exception as exc:
         traceback.print_exc()
         print(f"orch cleanup run: failed: {type(exc).__name__}: {' '.join(str(exc).split())}",
@@ -1089,6 +1317,8 @@ def main(argv: list[str], *, clock: Callable[[], float] = time.time,
     failed = next((f"{_label(target)}: {outcome if isinstance(outcome, str) else outcome.failed}"
                    for target, outcome in outcomes
                    if isinstance(outcome, str) or outcome.failed), None)
+    if failed is None and replay is not None and replay.failed:
+        failed = f"replay: {replay.failed}"
     if failed is None:
         return 0
     print(f"orch cleanup run: failed: {failed}", flush=True)

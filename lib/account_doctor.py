@@ -1567,13 +1567,29 @@ def _sync_holds(
     connection: sqlite3.Connection,
     verdicts: Sequence[tuple[SignIn, tuple[tuple[str | None, str, str | None], ...]]],
     probed_at: float,
+    *,
+    preserve_unlisted: bool = False,
+    preserved_pairs: Collection[tuple[str, str]] = (),
 ) -> dict[tuple[str, str], Hold]:
     _ensure_holds(connection)
     existing = _hold_states(connection)
     listed = {(row.account, row.device) for row, _ in verdicts}
+    preserved = set(preserved_pairs)
     upserts: list[tuple[object, ...]] = []
-    deletes = [(account, device) for account, device in existing if (account, device) not in listed]
-    active: dict[tuple[str, str], Hold] = {}
+    deletes = (
+        []
+        if preserve_unlisted
+        else [
+            (account, device)
+            for account, device in existing
+            if (account, device) not in listed and (account, device) not in preserved
+        ]
+    )
+    active: dict[tuple[str, str], Hold] = {
+        pair: state.visible(*pair)
+        for pair, state in existing.items()
+        if (preserve_unlisted and pair not in listed) or pair in preserved
+    }
     for row, row_verdicts in verdicts:
         pair = (row.account, row.device)
         before = existing.get(pair)
@@ -1598,6 +1614,9 @@ def _record_drops(
     holds: Mapping[tuple[str, str], Hold],
     probed_at: float,
     deliberate: tuple[str, str] | None,
+    *,
+    preserve_unlisted: bool = False,
+    preserved_pairs: Collection[tuple[str, str]] = (),
 ) -> None:
     connection.executemany(
         f"INSERT INTO {DROPS} (account, device, since, announced) VALUES (?, ?, ?, ?) "
@@ -1615,11 +1634,20 @@ def _record_drops(
         ],
     )
     listed = {(row.account, row.device) for row in rows}
+    preserved = set(preserved_pairs)
+    unlisted = (
+        []
+        if preserve_unlisted
+        else [
+            (account, device)
+            for account, device in connection.execute(f"SELECT account, device FROM {DROPS}")
+            if (account, device) not in listed and (account, device) not in preserved
+        ]
+    )
     connection.executemany(
         f"DELETE FROM {DROPS} WHERE account = ? AND device = ?",
         [(row.account, row.device) for row in rows if row.status == "ok" and (row.account, row.device) not in holds]
-        + [(account, device) for account, device in connection.execute(f"SELECT account, device FROM {DROPS}")
-           if (account, device) not in listed],
+        + unlisted,
     )
 
 
@@ -1661,6 +1689,7 @@ def write(
     deliberate: tuple[str, str] | None = None,
     gh: Mapping[tuple[str, str], str] | None = None,
     gh_extra: Mapping[tuple[str, str], Sequence[tuple[str, str, str]]] | None = None,
+    scoped: bool = False,
 ) -> None:
     ensure_table(connection)
     connection.execute(_GH_TABLE_SCHEMA)
@@ -1668,21 +1697,66 @@ def write(
     attention.ensure_table(connection)
     connection.execute("BEGIN IMMEDIATE")
     try:
-        connection.execute(f"DELETE FROM {TABLE}")
+        existing_by_pair: dict[tuple[str, str], SignIn] = {
+            (existing[0], existing[1]): SignIn(*existing)
+            for existing in connection.execute(
+                f"SELECT account, device, status, auth_method, subscription_type, "
+                f"fingerprint, checked_at, detail FROM {TABLE}"
+            )
+        }
+        incoming_pairs = {(row.account, row.device) for row in rows}
+        fresh_rows: list[SignIn] = []
+        stale_kept: dict[tuple[str, str], SignIn] = {}
+        for row in rows:
+            pair = (row.account, row.device)
+            prev = existing_by_pair.get(pair)
+            if prev is not None and prev.checked_at > row.checked_at:
+                stale_kept[pair] = prev
+            else:
+                fresh_rows.append(row)
+        preserved_rows: list[SignIn] = list(stale_kept.values())
+        if scoped:
+            preserved_rows.extend(
+                existing
+                for pair, existing in existing_by_pair.items()
+                if pair not in incoming_pairs
+            )
+        else:
+            removed = [pair for pair in existing_by_pair if pair not in incoming_pairs]
+            if removed:
+                connection.executemany(
+                    f"DELETE FROM {TABLE} WHERE account = ? AND device = ?", removed
+                )
+                connection.executemany(
+                    f"DELETE FROM {GH_TABLE} WHERE account = ? AND device = ?", removed
+                )
         connection.executemany(
-            f"INSERT INTO {TABLE} (account, device, status, auth_method, subscription_type, "
+            f"INSERT OR REPLACE INTO {TABLE} (account, device, status, auth_method, subscription_type, "
             "fingerprint, checked_at, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [(row.account, row.device, row.status, row.auth_method, row.subscription_type,
-              row.fingerprint, row.checked_at, row.detail) for row in rows],
+              row.fingerprint, row.checked_at, row.detail) for row in fresh_rows],
         )
-        verdicts = [(row, _gh_verdicts(row, repo, gh, gh_extra)) for row in rows]
-        connection.execute(f"DELETE FROM {GH_TABLE}")
+        verdicts = [(row, _gh_verdicts(row, repo, gh, gh_extra)) for row in fresh_rows]
         connection.executemany(
-            f"INSERT INTO {GH_TABLE} (account, device, status) VALUES (?, ?, ?)",
+            f"INSERT OR REPLACE INTO {GH_TABLE} (account, device, status) VALUES (?, ?, ?)",
             [(row.account, row.device, _effective_gh_verdict(row_verdicts)) for row, row_verdicts in verdicts],
         )
-        holds = _sync_holds(connection, verdicts, probed_at)
-        _record_drops(connection, rows, holds, probed_at, deliberate)
+        holds = _sync_holds(
+            connection,
+            verdicts,
+            probed_at,
+            preserve_unlisted=scoped,
+            preserved_pairs=stale_kept.keys(),
+        )
+        _record_drops(
+            connection,
+            fresh_rows,
+            holds,
+            probed_at,
+            deliberate,
+            preserve_unlisted=scoped,
+            preserved_pairs=stale_kept.keys(),
+        )
         account_diagnostics.ensure_table(connection)
         for row, row_verdicts in verdicts:
             account_diagnostics.record(
@@ -1696,7 +1770,8 @@ def write(
                 detail=row.detail,
             )
         if repo is not None:
-            attention.sync(connection, (REASON,), (repo,), flags(rows, holds, config, repo), probed_at)
+            all_rows = [*preserved_rows, *fresh_rows]
+            attention.sync(connection, (REASON,), (repo,), flags(all_rows, holds, config, repo), probed_at)
         connection.execute("COMMIT")
     except BaseException:
         connection.execute("ROLLBACK")
@@ -1991,8 +2066,12 @@ def _observe_probes(
     repo: str | None = None,
     extra_repos: Mapping[tuple[str, Harness], Mapping[str, str]] | None = None,
     sleep: Callable[[float], None] | None = None,
+    devices: Collection[str] | None = None,
+    harnesses: Collection[str] | None = None,
 ) -> list[Probe]:
-    pairs = [(device, harness) for device in config.devices for harness in _STATUS]
+    target_devices = [d for d in config.devices if devices is None or d.name in devices]
+    target_harnesses = [h for h in _STATUS if harnesses is None or h in harnesses]
+    pairs = [(device, harness) for device in target_devices for harness in target_harnesses]
     extras = extra_repos or {}
     with ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
         probed = list(
@@ -2018,8 +2097,12 @@ def observe_with_gh(
     *,
     repo: str | None = None,
     sleep: Callable[[float], None] | None = None,
+    devices: Collection[str] | None = None,
+    harnesses: Collection[str] | None = None,
 ) -> tuple[list[SignIn], dict[tuple[str, str], str]]:
-    probes = _observe_probes(config, transport, repo=repo, sleep=sleep)
+    probes = _observe_probes(
+        config, transport, repo=repo, sleep=sleep, devices=devices, harnesses=harnesses
+    )
     gh = {(item.account, item.device): item.gh for item in probes}
     return judge(probes, now), gh
 
@@ -2031,8 +2114,12 @@ def observe(
     *,
     repo: str | None = None,
     sleep: Callable[[float], None] | None = None,
+    devices: Collection[str] | None = None,
+    harnesses: Collection[str] | None = None,
 ) -> list[SignIn]:
-    rows, _ = observe_with_gh(config, transport, now, repo=repo, sleep=sleep)
+    rows, _ = observe_with_gh(
+        config, transport, now, repo=repo, sleep=sleep, devices=devices, harnesses=harnesses
+    )
     return rows
 
 
@@ -2045,6 +2132,8 @@ def run(
     *,
     deliberate: tuple[str, str] | None = None,
     sleep: Callable[[float], None] | None = None,
+    devices: Collection[str] | None = None,
+    harnesses: Collection[str] | None = None,
 ) -> list[SignIn]:
     extra_repos = _held_gh_repos(connection, config, _gh_owner(repo)) if repo is not None else {}
     probes = _observe_probes(
@@ -2053,6 +2142,8 @@ def run(
         repo=repo,
         extra_repos=extra_repos,
         sleep=sleep,
+        devices=devices,
+        harnesses=harnesses,
     )
     rows = judge(probes, now)
     gh = {(item.account, item.device): item.gh for item in probes}
@@ -2063,5 +2154,15 @@ def run(
         and (by_owner := extra_repos.get((item.device, item.harness)))
         and (entries := tuple((owner, verdict, by_owner[owner]) for owner, verdict in item.gh_owners if owner in by_owner))
     }
-    write(connection, rows, config, repo, now, deliberate=deliberate, gh=gh, gh_extra=gh_extra or None)
+    write(
+        connection,
+        rows,
+        config,
+        repo,
+        now,
+        deliberate=deliberate,
+        gh=gh,
+        gh_extra=gh_extra or None,
+        scoped=devices is not None or harnesses is not None,
+    )
     return rows

@@ -172,6 +172,10 @@ ROUTING_CONFIG = {
         "addNone": "No more harnesses to add.",
         "addNeedsSeatPrefix": "Turn on a ",
         "addNeedsSeatSuffix": " seat before adding a fallback.",
+        "addModelLabel": "Add model slug",
+        "addModelAria": "Add a model slug",
+        "addModelHarness": "Harness for the model slug",
+        "addModelSlug": "Model slug",
     },
 }
 

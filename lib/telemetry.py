@@ -63,7 +63,8 @@ stdout on a pipe and hands the pipe to a `Session` here:
   that arrived during that window is written when the window ends even if
   the stream goes quiet. `Session.finish` writes once more when the harness
   exits, with the exit status and reason, and a delayed live write cannot
-  replace that final row.
+  replace that final row. Attention also carries `paused`, which
+  `set_paused` changes and writes through the same two-second window.
 * Subscription usage readings (lib/usage_readings.py, #151): the 5-hour
   and 7-day used fraction and reset time only. Claude's come from the
   `get_usage` probe at the job's start (lib/usage_probe.py, `add_usage`)
@@ -119,7 +120,7 @@ the scrubber is blind and every tool name and live run text is stored as
 `[redacted-env]`. Assistant text and tool output are never stored in the table. In full
 telemetry mode, a private, normalized stream.jsonl beside events.jsonl
 stores replay events (assistant, tool_start, tool_end, plan, subagent,
-error, browser), with a sequence and timestamp. Text previews are scrubbed before
+error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
 being clipped to 4096 UTF-8 bytes. A browser event's URL keeps only its
 scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
@@ -456,6 +457,7 @@ class ReplayTarget(NamedTuple):
 
 
 _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
+HARNESS_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 
 def _replay_root_refusal(root: str, private_dir: Path, environ: Mapping[str, str]) -> str | None:
@@ -491,7 +493,24 @@ def _reader_may(info: os.stat_result, gid: int, bits: int) -> bool:
     return granted & bits == bits
 
 
-def _shared_job_dir(root: str, directory: Path) -> int:
+def _check_job_dir(fd: int, gid: int, name: str) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750 or info.st_gid != gid:
+        raise OSError(f"replay {name} directory must be owned by this user with mode 0750 and the bot directory's group")
+
+
+def _make_subdir(name: str, dir_fd: int) -> bool:
+    old_umask = os.umask(0o027)
+    try:
+        os.mkdir(name, 0o750, dir_fd=dir_fd)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        os.umask(old_umask)
+
+
+def _shared_job_dir(root: str, directory: Path, subdirs: tuple[str, ...] = ()) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     euid = os.geteuid()
     fds = [os.open("/", flags)]
@@ -515,13 +534,29 @@ def _shared_job_dir(root: str, directory: Path) -> int:
         except FileExistsError:
             pass
         fds.append(os.open(directory.name, flags, dir_fd=fds[-1]))
-        info = os.fstat(fds[-1])
-        if info.st_uid != euid or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o750 or info.st_gid != gid:
-            raise OSError("replay job directory must be owned by this user with mode 0750 and the bot directory's group")
+        _check_job_dir(fds[-1], gid, "job")
+        for sub in subdirs:
+            made = _make_subdir(sub, fds[-1])
+            fds.append(os.open(sub, flags, dir_fd=fds[-1]))
+            if made and os.fstat(fds[-1]).st_gid != gid:
+                os.fchown(fds[-1], -1, gid)
+            _check_job_dir(fds[-1], gid, sub)
         return gid
     finally:
         for fd in fds:
             os.close(fd)
+
+
+def _publish_fd(fd: int, gid: int, *, truncate: bool = False) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise OSError("replay file must be a single-link regular file owned by this user")
+    os.fchmod(fd, 0o600)
+    if info.st_gid != gid:
+        os.fchown(fd, -1, gid)
+    if truncate:
+        os.ftruncate(fd, 0)
+    os.fchmod(fd, 0o640)
 
 
 # --- scrubbing ------------------------------------------------------------------
@@ -810,24 +845,13 @@ class EventLog:
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             if shared:
-                self._publish(fd)
+                _publish_fd(fd, self._gid, truncate=self.records)
             else:
                 os.fchmod(fd, 0o600)
         except OSError:
             os.close(fd)
             raise
         return fd
-
-    def _publish(self, fd: int) -> None:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-            raise OSError("replay file must be a single-link regular file owned by this user")
-        os.fchmod(fd, 0o600)
-        if info.st_gid != self._gid:
-            os.fchown(fd, -1, self._gid)
-        if self.records:
-            os.ftruncate(fd, 0)
-        os.fchmod(fd, 0o640)
 
     def write(self, data: bytes) -> bool:
         if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
@@ -2650,9 +2674,29 @@ class Summary:
         self._totals = False
         self._last_total_by_thread: dict[str, dict] = {}
         self.thread_id: str | None = None
+        self.harness_session_id: str | None = None
         self.model: str | None = None
+        self.paused = False
 
     # -- shared --
+
+    def set_paused(self, paused: bool) -> bool:
+        changed = self.paused != bool(paused)
+        self.paused = bool(paused)
+        return changed
+
+    def record_steer(
+        self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False,
+        *, now: float | None = None,
+    ) -> None:
+        if self.replay is None:
+            return
+        self.replay.emit(
+            time.time() if now is None else now, "steer",
+            actor=self.scrub(actor), op=self.scrub(op),
+            text=None if text is None else self.replay.preview(text),
+            status=self.scrub(status), pinned_to_pr=bool(pinned_to_pr),
+        )
 
     def feed(self, event: dict, now: float) -> None:
         self.events += 1
@@ -2764,6 +2808,10 @@ class Summary:
 
     # -- Claude Code: --output-format stream-json --
 
+    def _harness_session(self, value: object) -> None:
+        if isinstance(value, str) and HARNESS_SESSION_ID.fullmatch(value):
+            self.harness_session_id = value
+
     def _claude(self, kind: str, event: dict, now: float) -> None:
         message = event.get("message")
         if self.replay is not None and kind in ("user", "result"):
@@ -2775,6 +2823,8 @@ class Summary:
             subtype = event.get("subtype")
             if subtype == "init" and self.model is None:
                 self.model = exposure.reported_model(event.get("model"))
+            if subtype == "init" and self.harness == "cursor":
+                self._harness_session(event.get("session_id"))
             if self.live is not None and isinstance(subtype, str) and subtype in _TASK_EVENTS:
                 self.live.task_event(subtype, event, now)
             return
@@ -3020,6 +3070,7 @@ class Summary:
         if kind == "init":
             if self.model is None:
                 self.model = exposure.reported_model(payload.get("model"))
+            self._harness_session(event.get("conversation_id"))
         elif kind == "step_update":
             self._agy_step(payload, now)
         elif kind == "result":
@@ -3286,6 +3337,7 @@ class Summary:
             "stuck": not finished and quiet is not None and quiet >= 90,
             "looping": self._failure_streak >= 3,
             "tests_failing": self._tests_failing,
+            "paused": self.paused,
         })
         return live, activity, attention
 
@@ -3315,11 +3367,10 @@ def _is_end_event(event: dict) -> bool:
 
 
 def final_message(event: dict, harness: str | None = None) -> str | None:
-    """The CLI's final answer text in this event, or None.
-
-    Prefer the named harness's driver before trying other registered drivers.
-    """
+    """The CLI's final answer text in this event, or None."""
     own = harnesses.find(harness)
+    if own is not None and own.handles_event(own.event_kind(event)):
+        return own.handoff_marker(event)
     for driver in sorted(harnesses.all_drivers(), key=lambda driver: driver is not own):
         text = driver.handoff_marker(event)
         if text is not None:
@@ -3481,6 +3532,12 @@ class Session:
                 if chunk.lstrip().startswith(b"{") and self.replay is not None:
                     with self._lock:
                         self.replay.invalidate_pending()
+                if self._limit is None:
+                    self._limit = lane_limit.detect_line(
+                        self.harness, chunk.decode("utf-8", errors="replace"), self.clock()
+                    )
+                    if self._limit is not None:
+                        self.flush()
                 self._passthrough(chunk)
                 continue
             now = self.clock()
@@ -3541,6 +3598,25 @@ class Session:
                 return
             self._disarm_event_flush()
         self._write(None, finished=False)
+
+    def set_paused(self, paused: bool) -> None:
+        """Publish the pause flag through the two-second live window when it changes."""
+        with self._lock:
+            if self._finished:
+                return
+            changed = self.summary.set_paused(paused)
+        if changed:
+            self._coalesce_live_flush()
+
+    @property
+    def harness_session_id(self) -> str | None:
+        with self._lock:
+            return self.summary.harness_session_id
+
+    def record_steer(self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False) -> None:
+        """Add one steer record to the replay log; the table row is unchanged."""
+        with self._lock:
+            self.summary.record_steer(actor, op, text, status, pinned_to_pr, now=self.clock())
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""
