@@ -150,18 +150,22 @@ _JS_TOKEN = re.compile(
 
 
 def _js_top_level_names(path: Path) -> set[str]:
+    tokens = _JS_TOKEN.findall(path.read_text(encoding="utf-8"))
+    top = sum(tok in ("{", "(", "[") for tok in tokens) - sum(tok in ("}", ")", "]") for tok in tokens)
     names: set[str] = set()
     depth, in_var, expect = 0, False, False
-    for tok in _JS_TOKEN.findall(path.read_text(encoding="utf-8")):
+    for tok in tokens:
         if tok in ("{", "(", "["):
             depth += 1
         elif tok in ("}", ")", "]"):
             depth -= 1
-        elif depth == 0 and tok.startswith("function") and tok[8:9].isspace():
+            if depth < top:
+                names.clear()
+        elif depth == top and tok.startswith("function") and tok[8:9].isspace():
             names.add(tok.split()[1])
-        elif depth == 0 and tok == "var":
+        elif depth == top and tok == "var":
             in_var = expect = True
-        elif depth == 0 and in_var and tok in (",", ";"):
+        elif depth == top and in_var and tok in (",", ";"):
             in_var = expect = tok == ","
         elif expect and re.fullmatch(r"[A-Za-z_$][\w$]*", tok):
             names.add(tok)
@@ -180,6 +184,22 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
 
+
+
+@pytest.mark.parametrize("legacy", ["efficiency.js", "telemetry.js"])
+@pytest.mark.parametrize("owner", ["common_head.js", "accounts.js"])
+def test_efficiency_and_telemetry_js_bindings_are_disjoint(legacy: str, owner: str) -> None:
+    shared = _js_top_level_names(JS_DIR / legacy) & _js_top_level_names(JS_DIR / owner)
+    assert not shared, sorted(shared)
+
+
+def test_shared_headroom_and_format_helpers_live_in_mc_scripts() -> None:
+    head = _js_top_level_names(JS_DIR / "common_head.js")
+    assert {"el", "num", "pad", "halfUp", "tenths", "usd", "TOKEN_UNITS", "compactCount"} <= head
+    assert "FONTS" not in head
+    assert {"WINDOWS", "WINDOW_NAMES", "METER_CELLS", "usageTone", "accountName", "accountView"} <= (
+        _js_top_level_names(JS_DIR / "accounts.js")
+    )
 
 def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
     backlog = importlib.import_module("lib.dashboard_pages.backlog")
