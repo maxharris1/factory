@@ -56,9 +56,7 @@ same process that runs the command:
   says so, and the env cap the caller passed still applies;
 * with a `steer` (#3426), a command that ran to its own exit, inside its
   budget and not cancelled, can be followed by another argv under the same
-  heartbeat, handlers, subreaper, setup and teardown; a signal run catches
-  stops the next argv, a bad return from `steer.after`
-  raises TypeError, and a next argv that cannot start ends the run with 127.
+  heartbeat, handlers, subreaper, setup and teardown.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
