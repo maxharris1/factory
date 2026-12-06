@@ -10,8 +10,8 @@ from contextlib import contextmanager, nullcontext
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from lib import project_rules, verify_upkeep
-from lib.dispatch import ci_board
+from lib import project_rules, queue as queue_module, verify_upkeep, wait_brief
+from lib.dispatch import bookkeeping, ci_board
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
 from lib.dispatch.constants import (
     GITHUB_STATE_LABEL_PREFIX,
@@ -211,6 +211,8 @@ class PollMixin:
             self._read_ci_pool(reads)
         with self._phase("followup-sweep"):
             self._sweep_followups(source)
+        with self._phase("wait-briefs"):
+            self._queue_wait_briefs(self._cycle_tickets(tracked))
         self.eval_log.export()
         self._prune_poll_errors()
         if not self._send_attention(None):
@@ -480,6 +482,38 @@ class PollMixin:
         except Exception as exc:
             self.record_poll_exception("followup-sweep", "-", exc)
             return None
+
+    def _cycle_tickets(self, tracked: Sequence[TrackedTicket]) -> dict[tuple[str, str], TrackedTicket]:
+        return {(ticket.repo.lower(), ticket.ticket_id): ticket for ticket in tracked} | self._polled | self._fresh_reads
+
+    def _queue_wait_briefs(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
+        if not self.wait_briefs or not tickets:
+            return
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = self._connect()
+            timeout_ms = (
+                0
+                if self.lock_ledger.spent()
+                else int(min(queue_module.BUSY_TIMEOUT_SECONDS, bookkeeping.BOOKKEEPING_BUSY_SECONDS) * 1000)
+            )
+            connection.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+            connection.execute("BEGIN IMMEDIATE")
+            wait_brief.enqueue(connection, tickets.values(), self.queue.now())
+            connection.commit()
+        except Exception as exc:
+            if connection is not None:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    pass
+            if is_locked(exc):
+                self.lock_ledger.missed("wait_briefs")
+            if self.log is not None:
+                self.log(f"wait-briefs: {_wait_brief_error(exc)}")
+        finally:
+            if connection is not None:
+                connection.close()
 
     def _prune_poll_errors(self) -> None:
         try:
@@ -981,3 +1015,13 @@ def _after_poll(hook: Callable[[], None]) -> None:
         hook()
     except Exception as exc:  # a dashboard push never breaks polling
         print(f"dashboard push: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+
+def _wait_brief_error(exc: Exception) -> str:
+    try:
+        from lib.dashboard import redact
+
+        text = " ".join(redact(poll_error_text(exc)).split())
+        return text or type(exc).__name__
+    except Exception:
+        return type(exc).__name__
