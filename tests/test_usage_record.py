@@ -20,6 +20,7 @@ from lib.usage_readings import (
     ACCOUNT_READINGS_DDL,
     CLOCK_SKEW_SECONDS,
     RESET_HORIZON_SECONDS,
+    Reading,
     ensure_table,
 )
 from lib.usage_record import ExternalReading
@@ -515,6 +516,28 @@ def test_an_external_account_is_not_reminded(reminders: Reminders) -> None:
 
     assert reminders.due(et(28, 18)) == []
     assert reminders.remind(et(28, 18)) == []
+
+
+@pytest.mark.parametrize(("live", "wakes"), [
+    (Reading("seven_day", 0.6, WEEK_RESET, et(28, 17)), []),
+    (Reading("seven_day", 0.6, WEEK_RESET, et(27, 17, 40)), [(et(27, 17, 40), 0.6)]),
+    (usage_readings.missing("seven_day", et(28, 17), 0, et(28, 17)), [(FRI_RECORD, 0.4)]),
+], ids=["fresh live number", "stale live number", "fresh live no-number"])
+def test_only_a_fresh_live_number_keeps_the_record_reminder_quiet(
+    reminders: Reminders, live: Reading, wakes: list[tuple[float, float]]
+) -> None:
+    reminders.store(FRI_RECORD)
+    with closing(sqlite3.connect(reminders.db)) as connection, connection:
+        connection.execute(ACCOUNT_READINGS_DDL)
+        usage_readings.store(
+            connection, harness="cursor", bot="cursor-bot", device="pc", job_id="refresh", readings=[live],
+            account="cursor-ultra", own_login=False, source=usage_readings.CURSOR_UNOFFICIAL,
+        )
+
+    jobs = reminders.remind(et(28, 18))
+
+    assert [(json.loads(job.request.detail)["observed_at"], json.loads(job.request.detail)["used"])
+            for job in jobs] == wakes
 
 
 def test_the_hook_opens_no_cursor_credential_file(tmp_path: Path, monkeypatch) -> None:
