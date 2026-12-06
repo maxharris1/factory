@@ -3289,3 +3289,136 @@ def test_merged_ticket_renders_qa_runs_panel_and_keeps_run_log_qa_runner(tmp_pat
     assert "f" * 32 not in section
     runner = _qa_marks(views["server"], job.id[:8])[0]
     assert runner == "cursor-cloud" and runner != "unknown"
+
+
+@needs_node
+def test_qa_runs_panel_duration_tracks_record_epoch_across_status_only_polls(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_page import page_script
+    from tests.test_dashboard_qa import REPO, REPORTED, RUNNING, qa_snapshot
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    qa_snapshot(db_dir)
+    db = db_dir / "orch.db"
+    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
+    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    script = page_script(newer.get("statechart"))
+    running_addr = f"{REPO}#{RUNNING[0]}"
+    reported_addr = f"{REPO}#{REPORTED[0]}"
+
+    stale_records_out = run_harness(
+        tmp_path / "stale", POLLED, script, newer, "ticket", TICKET_IDS, AT_SNAPSHOT,
+        "#t=" + _quote(running_addr), tickets_json(older),
+    )
+    assert '<span class="tk-t">2m 05s</span>' in _qa_section(stale_records_out["html"]["ticketview"])
+
+    replay_harness = SKEWED.replace(
+        "    } else if (kind === 'poll') {",
+        "    } else if (kind === 'qa_time') {\n"
+        "      const sec = find(body, n => n.attrs['data-sec'] === 'qa');\n"
+        "      const t = sec ? find(sec, n => n.className === 'tk-t') : null;\n"
+        "      steps.push({qa_time: t ? t.textContent : null});\n"
+        "    } else if (kind === 'poll') {",
+    )
+    later = {**_unloaded(newer), "generated_at_epoch": NOW + 5}
+    replay_out = run_harness(
+        tmp_path / "replay", replay_harness, script, older, "ticket", TICKET_IDS,
+        [
+            ["advance", -3],
+            ["qa_time"],
+            ["poll", _unloaded(newer)],
+            ["qa_time"],
+            ["advance", 3],
+            ["qa_time"],
+            ["publish", tickets_json(newer)],
+            ["poll", later],
+            ["advance", 5],
+            ["qa_time"],
+        ],
+        "#t=" + _quote(running_addr), tickets_json(older),
+    )
+    times = [step["qa_time"] for step in replay_out["steps"] if "qa_time" in step]
+    assert times == ["2m 02s", "2m 05s", "2m 05s", "2m 10s"]
+
+    steady_out = run_harness(
+        tmp_path / "steady", replay_harness, script, older, "ticket", TICKET_IDS,
+        [["qa_time"], ["poll", _unloaded(newer)], ["qa_time"]],
+        "#t=" + _quote(running_addr), tickets_json(older),
+    )
+    assert [step["qa_time"] for step in steady_out["steps"] if "qa_time" in step] == ["2m 05s", "2m 05s"]
+
+    reported_out = run_harness(
+        tmp_path / "reported", POLLED, script, newer, "ticket", TICKET_IDS, AT_SNAPSHOT,
+        "#t=" + _quote(reported_addr), tickets_json(older),
+    )
+    assert _qa_section(reported_out["html"]["ticketview"]) == _qa_section(_ticket_server(newer, reported_addr))
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ("running", "queued"))
+def test_untracked_live_job_with_colliding_display_id_does_not_show_another_tickets_qa(
+    tmp_path: Path, kind: str
+) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.dashboard_pages.common import ticket_address
+    from lib.queue import JobRequest
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import REPO, _run
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    queue = make_db(db)
+    tracked_id = "LONG-" + "A" * 60 + "1"
+    live_id = "LONG-" + "A" * 60 + "2"
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, tracked_id, state="review")
+        _run(connection, "e" * 32, tracked_id, head="h1", state="reported", result="FAIL", finished_at=NOW - 100)
+    queue.enqueue(
+        JobRequest(repo=REPO, ticket_id=live_id, action="build", recipient="claude",
+                   source_comment_id="c-live", timeout_seconds=600),
+        dedupe_key="k-collide-live",
+    )
+    if kind == "running":
+        assert queue.claim("claude") is not None
+    snapshot = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
+    (tracked_record,) = snapshot[RECORDS].values()
+    row = snapshot[kind][0]
+    assert "record" not in row
+    address = ticket_address(row)
+    assert ticket_address(tracked_record) == address
+    found = ticket_detail.resolve_ticket(snapshot, address, snapshot[RECORDS])
+    assert found is not None and found["kind"] == kind and found["qa"] == []
+    out = tmp_path / kind
+    out.mkdir()
+    views = _both(out, snapshot, address)
+    assert views["script"] == views["server"]
+    assert 'data-sec="qa"' not in views["server"]
+    assert "QA FAIL" not in views["server"]
+
+    exact_key_snap = {**snapshot, RECORDS: {address: tracked_record}}
+    exact_out = tmp_path / "exact"
+    exact_out.mkdir()
+    exact_views = _both(exact_out, exact_key_snap, address)
+    assert exact_views["script"] == exact_views["server"]
+    assert 'data-sec="qa"' not in exact_views["server"]
+    assert "QA FAIL" not in exact_views["server"]
+
+    if kind == "running":
+        case_dir = tmp_path / "case"
+        case_dir.mkdir()
+        tracked_snap = _with_shipped(_snapshot(case_dir))
+        live_addr = ADDRESS["running"]
+        repo, _, tid = live_addr.partition("#")
+        tracked_snap[RECORDS][live_addr]["qa"] = [{
+            "repo": repo, "ticket_id": tid, "runner": "cursor-cloud", "arm": "primary",
+            "state": "reported", "scope": "full", "result": "PASS", "lanes": 1, "passed": 1, "total": 1,
+            "elapsed_seconds": 60, "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+            "evidence": "present", "evidence_label": None, "comment": QA_COMMENT, "pr": "77",
+        }]
+        case_out = tmp_path / "case-render"
+        case_out.mkdir()
+        case_views = _both(case_out, tracked_snap, live_addr.upper())
+        assert case_views["script"] == case_views["server"]
+        assert '<span class="chip ok">QA PASS</span>' in _qa_section(case_views["server"])

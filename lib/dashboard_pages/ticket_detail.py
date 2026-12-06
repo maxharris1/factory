@@ -930,18 +930,6 @@ def record_row(record: dict, ticket: dict | None) -> dict:
     return {"repo": record["repo"], "ticket_id": record["ticket_id"], "flow": record, **refs}
 
 
-def _record_for(row: dict, address: str, records: dict | None, any_case) -> dict | None:
-    if not records:
-        return None
-    key = row.get("record")
-    if key is not None:
-        return records.get(key)
-    if address in records:
-        return records[address]
-    found = next((k for k in sorted(records) if any_case(records[k])), None)
-    return records[found] if found is not None else None
-
-
 def resolve_ticket(snapshot: dict, address: str, records: dict | None = None) -> dict | None:
     repo, _, ticket_id = address.partition("#")
 
@@ -960,7 +948,8 @@ def resolve_ticket(snapshot: dict, address: str, records: dict | None = None) ->
             if rows:
                 row = _PICK[kind](rows)
                 shown = ticket_address(row) if rule is any_case else address
-                rec = _record_for(row, shown, records, any_case)
+                key = row.get("record")
+                rec = records.get(key) if records and key is not None else None
                 return {"kind": kind, "address": shown, "row": row, "ticket": _ticket_of(snapshot, row),
                         "qa": (rec or {}).get("qa") or []}
     if not records:

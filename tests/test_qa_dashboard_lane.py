@@ -339,3 +339,56 @@ def test_the_lane_seeds_stale_cursor_weekly_usage_for_efficiency_and_chip(
     finally:
         process.kill()
         process.wait(timeout=10)
+
+
+def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidden_cases(tmp_path: Path) -> None:
+    from lib.dashboard_pages import ticket_detail
+
+    process = boot(tmp_path, free_port())
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        base = f"{url}ticket-qa"
+        assert f"ticket qa: {base}/ticket.html" in before
+
+        with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+            boot_epoch = json.load(response)["generated_at_epoch"]
+        time.sleep(0.05)
+        with urllib.request.urlopen(f"{base}/ticket.html", timeout=5) as response:
+            assert response.status == 200
+        with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+            status = json.load(response)
+        with urllib.request.urlopen(f"{base}/tickets.json", timeout=5) as response:
+            tickets_doc = json.load(response)
+        assert status["generated_at_epoch"] > boot_epoch
+        records = tickets_doc["tickets"]
+
+        expected_kinds = {
+            "101": ("running", 2),
+            "102": ("queued", 1),
+            "103": ("idle", 1),
+            "104": ("stopped", 1),
+            "105": ("shipped", 1),
+            "106": ("idle", 0),
+            "107": ("idle", 0),
+        }
+        for tid, (kind, qa_count) in expected_kinds.items():
+            addr = f"maxharris1/factory#{tid}"
+            found = ticket_detail.resolve_ticket(status, addr, records)
+            assert found is not None and found["kind"] == kind, (tid, found)
+            assert len(found["qa"]) == qa_count, (tid, found["qa"])
+
+        shipped = records["maxharris1/factory#105"]
+        (ship_visit,) = (visit for visit in shipped["visits"] if visit["state"] == "ship")
+        assert [(job["action"], job["qa"]["runner"], job["qa"]["result"]) for job in ship_visit["jobs"]] == [
+            ("qa", "cursor-cloud", "PASS"),
+        ]
+
+        with urllib.request.urlopen(f"{base}/job.html", timeout=5) as response:
+            board_html = response.read().decode()
+        assert 'class="tk-run"' in board_html
+        assert '<span class="tk-dev">claude-cloud</span>' in board_html
+        assert '<span class="chip ok">QA PASS</span>' in board_html
+    finally:
+        process.kill()
+        process.wait(timeout=10)
