@@ -67,6 +67,7 @@ _REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"
 
 
 RunCommand = Callable[..., subprocess.CompletedProcess[str]]
+PopenFactory = Callable[..., subprocess.Popen[bytes]]
 
 
 def _default_run(
@@ -161,6 +162,7 @@ class LocalDockerConfig:
     docker_binary: str = "docker"
     git_binary: str = "git"
     repo_url_template: str = "https://github.com/{repo}.git"
+    stream_json: bool = False
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> LocalDockerConfig:
@@ -201,6 +203,7 @@ class LocalDockerConfig:
             entrypoint_cmd=entrypoint,
             agent_env=agent_env,
             repo_url_template=url_template,
+            stream_json=bool(env.get("ORCH_REPLAY_ROOT")),
         )
 
 
@@ -211,6 +214,7 @@ class _LanePaths:
     evidence: Path
     marker: Path
     worktree: Path
+    browser_capture: Path
 
 
 def write_lane_evidence(
@@ -271,11 +275,13 @@ class LocalDockerRunner:
         config: LocalDockerConfig | None = None,
         *,
         run: RunCommand = _default_run,
+        popen: PopenFactory = subprocess.Popen,
         home: Path | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> None:
         self.config = config or LocalDockerConfig.from_env(environ)
         self._run = run
+        self._popen = popen
         self._home = Path.home() if home is None else Path(home)
         self._environ = os.environ if environ is None else environ
         self._by_lane: dict[str, Launched] = {}
@@ -371,6 +377,7 @@ class LocalDockerRunner:
             evidence=lane_dir / "evidence",
             marker=lane_dir / "launched.json",
             worktree=lane_dir / "worktree",
+            browser_capture=lane_dir / "browser-capture",
         )
 
     def _prepare_worktree(self, lane: Lane, lane_dir: Path) -> tuple[Path, Path]:
@@ -413,10 +420,15 @@ class LocalDockerRunner:
         worktree: Path,
         brief_file: Path,
         evidence_dir: Path,
+        browser_capture_dir: Path | None = None,
     ) -> list[str]:
+        if browser_capture_dir is not None and browser_capture_dir.is_symlink():
+            raise LaunchFailed(f"refusing a symlinked browser capture dir: {browser_capture_dir}")
         worktree, brief_file, evidence_dir, script = (
             _assert_safe_host_path(path, home=self._home) for path in (worktree, brief_file, evidence_dir, LANE_SCRIPT)
         )
+        if browser_capture_dir is not None:
+            browser_capture_dir = _assert_safe_host_path(browser_capture_dir, home=self._home)
         argv = [
             "run",
             "--detach",
@@ -485,6 +497,17 @@ class LocalDockerRunner:
         )
         if lane.model:
             argv.extend(["-e", f"QA_MODEL={lane.model}"])
+        if browser_capture_dir is not None:
+            argv.extend(
+                [
+                    "-v",
+                    f"{browser_capture_dir}:/qa-browser:rw",
+                    "-e",
+                    "QA_BROWSER_CAPTURE_DIR=/qa-browser",
+                    "-e",
+                    "QA_STREAM_JSON=1",
+                ]
+            )
         for name in self._agent_env():
             argv.extend(["-e", name])
         argv.append(self._image_for(lane))
@@ -517,6 +540,8 @@ class LocalDockerRunner:
         with os.fdopen(brief, "w", encoding="utf-8") as handle:
             handle.write(lane.brief)
         paths.evidence.mkdir()
+        if self.config.stream_json:
+            paths.browser_capture.mkdir(mode=0o700)
         self._mark(paths, lane, launched, "starting")
         try:
             self._prepare_worktree(lane, paths.lane_dir)
@@ -526,6 +551,7 @@ class LocalDockerRunner:
                 worktree=paths.worktree,
                 brief_file=paths.brief,
                 evidence_dir=paths.evidence,
+                browser_capture_dir=paths.browser_capture if self.config.stream_json else None,
             )
         except Exception:
             _remove(paths.lane_dir)
@@ -578,6 +604,23 @@ class LocalDockerRunner:
         lane_dir = self._lane_paths(agent_id).lane_dir
         self._rm_container(agent_id)
         _remove(lane_dir)
+
+    def browser_capture_dir(self, agent_id: str) -> Path:
+        return self._lane_paths(agent_id).browser_capture
+
+    def open_log_stream(self, agent_id: str) -> subprocess.Popen[bytes]:
+        self._lane_paths(agent_id)
+        try:
+            return self._popen(
+                [self.config.docker_binary, "logs", "-f", agent_id],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except FileNotFoundError:
+            raise RunnerOutage("docker binary is not installed") from None
+        except OSError as exc:
+            raise RunnerOutage(f"docker invocation failed: {exc}") from None
 
     def describe(self, agent_id: str) -> AgentInfo:
         version = "unknown"
