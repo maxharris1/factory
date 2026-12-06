@@ -50,13 +50,15 @@ jobs:
       - name: Run sharded tests
         run: |
           set -euo pipefail
-          mapfile -t files < <(python scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }})
-          pytest -n 4 --dist worksteal --junitxml="$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" -m "not serial and not browser" "${files[@]}"
+          mapfile -t shard_args < <(python scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} --pytest-args)
+          printf '%s\n' "${shard_args[@]}" | grep '^--file-shard=' > "$RUNNER_TEMP/file-shards-${{ matrix.shard }}.txt" || true
+          pytest -n 4 --dist worksteal --junitxml="$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" -m "not serial and not browser" "${shard_args[@]}"
       - name: Emit per-file timing summary
         if: always()
         run: |
           if [[ -f "$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" ]]; then
-            python scripts/shard_files.py --emit-timings "$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" --workers 4
+            mapfile -t file_shards < "$RUNNER_TEMP/file-shards-${{ matrix.shard }}.txt" 2>/dev/null || file_shards=()
+            python scripts/shard_files.py --emit-timings "$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" --workers 4 "${file_shards[@]}"
           fi
 
   checks:
