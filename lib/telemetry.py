@@ -898,6 +898,7 @@ class _PriorReplay(NamedTuple):
     contiguous: bool
     digest: bytes
     last_token: bytes
+    current_ends_newline: bool
 
 
 class _WriteSnapshot(NamedTuple):
@@ -962,6 +963,7 @@ def _scan_fd_into(fd: int, state: dict[str, Any], *, cancel: threading.Event | N
             _record_prior_line(line, state)
     if cancel is not None and cancel.is_set():
         return False
+    state["ends_newline"] = not buf
     if buf:
         state["lines"] += 1
         _record_prior_line(buf, state)
@@ -998,6 +1000,7 @@ def _scan_prior_replay(
         "contiguous": True,
         "hash": hashlib.sha256(),
         "last_token": b"",
+        "ends_newline": True,
     }
     try:
         rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1024,6 +1027,7 @@ def _scan_prior_replay(
         contiguous=state["contiguous"],
         digest=state["hash"].digest(),
         last_token=state["last_token"],
+        current_ends_newline=state["ends_newline"],
     )
 
 
@@ -1141,7 +1145,27 @@ class EventLog:
             self._match_next_seq = prior.first_seq
         return True
 
-    def _stage_and_check_caught_up(self, data: bytes) -> bool:
+    def _stage_and_check_caught_up(self, data: bytes) -> str:
+        self._staged_count += 1
+        prior = self._prior
+        if prior is None:
+            return "resume_append"
+        if prior.records > 0:
+            parsed = _parse_replay_record(data)
+            if parsed is None:
+                return "pending"
+            seq, token = parsed
+            if prior.contiguous:
+                if seq == self._match_next_seq and seq <= prior.last_seq:
+                    self._staged_hash.update(token)
+                    self._match_next_seq += 1
+                    if self._match_next_seq > prior.last_seq and self._staged_hash.digest() == prior.digest:
+                        return "resume"
+            elif seq == prior.last_seq and token == prior.last_token and self._staged_count >= prior.records:
+                return "resume"
+            if seq > prior.last_seq and self._staged_count > prior.records:
+                return "resume_append"
+            return "pending"
         if self._staged_curr_bytes and self._staged_curr_bytes + len(data) > self.max_bytes:
             self._staged_prev = self._staged_curr
             self._staged_curr = [data]
@@ -1149,26 +1173,23 @@ class EventLog:
         else:
             self._staged_curr.append(data)
             self._staged_curr_bytes += len(data)
-        self._staged_count += 1
+        return "replace" if self._staged_count >= prior.lines else "pending"
+
+    def _resume_existing(self) -> None:
         prior = self._prior
-        if prior is None:
-            return True
-        if prior.records > 0:
-            parsed = _parse_replay_record(data)
-            if parsed is None:
-                return False
-            seq, token = parsed
-            if prior.contiguous:
-                if seq == self._match_next_seq and seq <= prior.last_seq:
-                    self._staged_hash.update(token)
-                    self._match_next_seq += 1
-                    if self._match_next_seq > prior.last_seq and self._staged_hash.digest() == prior.digest:
-                        return True
-                return seq > prior.last_seq and self._staged_count > prior.records
-            if seq == prior.last_seq and token == prior.last_token and self._staged_count >= prior.records:
-                return True
-            return seq > prior.last_seq and self._staged_count > prior.records
-        return self._staged_count >= prior.lines
+        self._staged_prev = []
+        self._staged_curr = []
+        self._staged_curr_bytes = 0
+        self._staged_count = 0
+        self._prior = None
+        end = os.lseek(self._fd, 0, os.SEEK_END)
+        self._size = end
+        if end > 0 and prior is not None and not prior.current_ends_newline:
+            written = os.write(self._fd, b"\n")
+            if written != 1:
+                raise OSError("short event log write")
+            self._size += 1
+        self._pending_reset = False
 
     def _commit_staged(self) -> None:
         prev = self._staged_prev
@@ -1196,7 +1217,13 @@ class EventLog:
                 if not self._ensure_prior_scanned():
                     return False
                 if self._pending_reset:
-                    if self._stage_and_check_caught_up(data):
+                    action = self._stage_and_check_caught_up(data)
+                    if action == "resume":
+                        self._resume_existing()
+                    elif action == "resume_append":
+                        self._resume_existing()
+                        self._write_raw(data)
+                    elif action == "replace":
                         self._commit_staged()
                     return True
             self._write_raw(data)

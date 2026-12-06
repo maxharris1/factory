@@ -5856,8 +5856,8 @@ def test_local_docker_telemetry_healthy_adoption_resumes_after_scrubber_change(
     _local_docker_replay_root: Path,
 ) -> None:
     _skip_non_fake_local_docker()
-    secret_a = "synthetic-qa-secret-alpha-987654"
-    secret_b = "synthetic-qa-secret-beta-123456"
+    secret_a = "alpha harbor phrase"
+    secret_b = "beta orchard phrase"
     event_1 = {
         "type": "assistant",
         "message": {
@@ -5872,7 +5872,7 @@ def test_local_docker_telemetry_healthy_adoption_resumes_after_scrubber_change(
         "message": {
             "id": "msg_scrub_2",
             "role": "assistant",
-            "content": [{"type": "text", "text": "Post-restart scrubbed action"}],
+            "content": [{"type": "text", "text": f"Post-restart scrubbed action {secret_b}"}],
             "usage": {"input_tokens": 25, "output_tokens": 5},
         },
     }
@@ -5915,8 +5915,9 @@ def test_local_docker_telemetry_healthy_adoption_resumes_after_scrubber_change(
         before_row = lab.telemetry_row(lane_id)
         assert before_row is not None
         assert before_row["events"] == 1
-        assert secret_a not in stream_path.read_text(encoding="utf-8")
-        assert secret_b in stream_path.read_text(encoding="utf-8")
+        prior_text = stream_path.read_text(encoding="utf-8")
+        assert secret_a not in prior_text
+        assert secret_b in prior_text
 
         first_entry = lab.worker._telemetry[lane_id]
         close_writer()
@@ -5932,9 +5933,12 @@ def test_local_docker_telemetry_healthy_adoption_resumes_after_scrubber_change(
         lab.tick()
 
         replay_text = stream_path.read_text(encoding="utf-8")
-        assert len(replay_text.splitlines()) == 2
-        assert secret_b not in replay_text
-        assert "Post-restart scrubbed action" in replay_text
+        replay_lines = replay_text.splitlines()
+        assert len(replay_lines) == 2
+        assert replay_lines[0] == prior_text.splitlines()[0]
+        assert secret_a not in replay_text
+        assert secret_b not in replay_lines[1]
+        assert "Post-restart scrubbed action" in replay_lines[1]
         adopted_row = lab.telemetry_row(lane_id)
         assert adopted_row is not None
         assert adopted_row["events"] == 2
@@ -6204,3 +6208,305 @@ def test_local_docker_telemetry_older_live_snapshot_does_not_overwrite_newer_act
         release_poll_write_tx.set()
         release_feed_event_3.set()
         close_writer()
+
+
+def test_local_docker_telemetry_healthy_adoption_preserves_prior_redaction_when_rotated(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _skip_non_fake_local_docker()
+    monkeypatch.setattr(telemetry, "MAX_LOG_BYTES", 220)
+    phrase_a = "alpha harbor phrase"
+    phrase_b = "beta orchard phrase"
+    events = [
+        {
+            "type": "assistant",
+            "message": {
+                "id": f"msg_rot_scrub_{index:02d}",
+                "role": "assistant",
+                "content": [{"type": "text", "text": f"step-{index:02d} {phrase_a}"}],
+            },
+        }
+        for index in range(6)
+    ]
+    post_restart = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_rot_scrub_post",
+            "role": "assistant",
+            "content": [{"type": "text", "text": f"post-restart {phrase_b}"}],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(*events, post_restart)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN": phrase_a,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(*events))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        rotated_path = stream_path.with_name(stream_path.name + ".1")
+        _wait_until(
+            lambda: stream_path.exists()
+            and rotated_path.exists()
+            and "step-05" in stream_path.read_text(encoding="utf-8")
+        )
+        lab.tick()
+        before_combined = rotated_path.read_text(encoding="utf-8") + stream_path.read_text(encoding="utf-8")
+        assert phrase_a not in before_combined
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = phrase_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        after_combined = (
+            (rotated_path.read_text(encoding="utf-8") if rotated_path.exists() else "")
+            + stream_path.read_text(encoding="utf-8")
+        )
+        assert phrase_a not in after_combined
+        assert phrase_b not in after_combined
+        assert "post-restart" in after_combined
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["events"] == len(events) + 1
+    finally:
+        close_writer()
+
+
+def test_local_docker_telemetry_healthy_adoption_preserves_prior_redaction_across_multiple_restarts(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    phrase_a = "first harbor phrase"
+    phrase_b = "second orchard phrase"
+    phrase_c = "third meadow phrase"
+    event_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_multi_1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": f"first action {phrase_a}"}],
+        },
+    }
+    event_2 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_multi_2",
+            "role": "assistant",
+            "content": [{"type": "text", "text": f"second action {phrase_b}"}],
+        },
+    }
+    event_3 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_multi_3",
+            "role": "assistant",
+            "content": [{"type": "text", "text": f"third action {phrase_c}"}],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        if calls == 2:
+            return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2)), already_exited=True)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2, event_3)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN": phrase_a,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(event_1))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and "first action" in stream_path.read_text(encoding="utf-8"))
+        lab.tick()
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = phrase_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        second_entry = lab.worker._telemetry[lane_id]
+        assert second_entry._thread is not None
+        second_entry._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = phrase_c
+        lab.worker = lab.new_worker()
+        lab.tick()
+        third_entry = lab.worker._telemetry[lane_id]
+        assert third_entry._thread is not None
+        third_entry._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        replay_text = stream_path.read_text(encoding="utf-8")
+        assert len(replay_text.splitlines()) == 3
+        assert phrase_a not in replay_text
+        assert phrase_b not in replay_text
+        assert phrase_c not in replay_text
+        assert "first action" in replay_text
+        assert "second action" in replay_text
+        assert "third action" in replay_text
+    finally:
+        close_writer()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "contiguous_resume",
+        "contiguous_resume_append",
+        "non_contiguous_resume",
+        "non_contiguous_resume_append",
+        "rotated_only_resume",
+        "missing_trailing_newline",
+    ],
+)
+def test_local_docker_telemetry_event_log_cutover_preserves_redacted_prefix_across_all_paths(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    phrase = "synthetic-previously-hidden-phrase-999"
+    stream_path = tmp_path / "qa" / "lane-1" / telemetry.REPLAY_LOG_NAME
+    rotated_path = stream_path.with_name(stream_path.name + ".1")
+    stream_path.parent.mkdir(parents=True, exist_ok=True)
+
+    prior_rec_1 = json.dumps({"seq": 1, "ts": 10.0, "kind": "assistant", "text": "seen [redacted-env]"}) + "\n"
+    prior_rec_2 = json.dumps({"seq": 2, "ts": 11.0, "kind": "tool_end", "status": "ok"}) + "\n"
+    prior_rec_3 = json.dumps({"seq": 3, "ts": 12.0, "kind": "assistant", "text": "after gap [redacted-env]"}) + "\n"
+
+    if case == "contiguous_resume":
+        stream_path.write_text(prior_rec_1, encoding="utf-8")
+        writes = [
+            json.dumps({"seq": 1, "ts": 20.0, "kind": "assistant", "text": f"seen {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 2, "ts": 21.0, "kind": "assistant", "text": "new action"}).encode() + b"\n",
+        ]
+        expected_seqs = [1, 2]
+    elif case == "contiguous_resume_append":
+        stream_path.write_text(prior_rec_1 + prior_rec_2, encoding="utf-8")
+        writes = [
+            json.dumps({"seq": 1, "ts": 20.0, "kind": "assistant", "text": f"seen {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 2, "ts": 21.0, "kind": "tool_end", "status": "error"}).encode() + b"\n",
+            json.dumps({"seq": 3, "ts": 22.0, "kind": "assistant", "text": "new action"}).encode() + b"\n",
+        ]
+        expected_seqs = [1, 2, 3]
+    elif case == "non_contiguous_resume":
+        stream_path.write_text(prior_rec_1 + prior_rec_3, encoding="utf-8")
+        writes = [
+            json.dumps({"seq": 1, "ts": 20.0, "kind": "assistant", "text": f"seen {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 3, "ts": 21.0, "kind": "assistant", "text": f"after gap {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 4, "ts": 22.0, "kind": "assistant", "text": "new action"}).encode() + b"\n",
+        ]
+        expected_seqs = [1, 3, 4]
+    elif case == "non_contiguous_resume_append":
+        stream_path.write_text(prior_rec_1 + prior_rec_3, encoding="utf-8")
+        writes = [
+            json.dumps({"seq": 1, "ts": 20.0, "kind": "assistant", "text": f"seen {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 2, "ts": 21.0, "kind": "assistant", "text": "middle"}).encode() + b"\n",
+            json.dumps({"seq": 4, "ts": 22.0, "kind": "assistant", "text": "new action"}).encode() + b"\n",
+        ]
+        expected_seqs = [1, 3, 4]
+    elif case == "rotated_only_resume":
+        rotated_path.write_text(prior_rec_1, encoding="utf-8")
+        stream_path.write_text("", encoding="utf-8")
+        writes = [
+            json.dumps({"seq": 1, "ts": 20.0, "kind": "assistant", "text": f"seen {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 2, "ts": 21.0, "kind": "assistant", "text": "new action"}).encode() + b"\n",
+        ]
+        expected_seqs = [1, 2]
+    else:
+        stream_path.write_text(prior_rec_1.rstrip("\n"), encoding="utf-8")
+        writes = [
+            json.dumps({"seq": 1, "ts": 20.0, "kind": "assistant", "text": f"seen {phrase}"}).encode() + b"\n",
+            json.dumps({"seq": 2, "ts": 21.0, "kind": "assistant", "text": "new action"}).encode() + b"\n",
+        ]
+        expected_seqs = [1, 2]
+
+    logs: list[str] = []
+    event_log = telemetry.EventLog(stream_path, log=logs.append, records=True, defer_truncate=True)
+    try:
+        for payload in writes:
+            assert event_log.write(payload)
+        assert not event_log.pending_reset
+    finally:
+        event_log.close()
+
+    combined = (
+        (rotated_path.read_text(encoding="utf-8") if rotated_path.exists() else "")
+        + stream_path.read_text(encoding="utf-8")
+    )
+    assert phrase not in combined
+    records = [json.loads(line) for line in combined.splitlines()]
+    assert [rec["seq"] for rec in records] == expected_seqs
+    assert records[-1]["text"] == "new action"
+    assert not logs
