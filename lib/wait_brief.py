@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import math
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -85,7 +86,12 @@ def _load(text: str) -> dict[str, object]:
     stripped = text.strip()
     fenced = FENCED_JSON.fullmatch(stripped)
     try:
-        raw = json.loads(fenced.group(1) if fenced else stripped, object_pairs_hook=_unique, parse_constant=_not_json)
+        raw = json.loads(
+            fenced.group(1) if fenced else stripped,
+            object_pairs_hook=_unique,
+            parse_constant=_not_json,
+            parse_float=_finite,
+        )
     except (ValueError, RecursionError) as error:
         raise _Reject("not-json") from error
     if not isinstance(raw, dict):
@@ -95,6 +101,13 @@ def _load(text: str) -> dict[str, object]:
 
 def _not_json(literal: str) -> object:
     raise _Reject("not-json")
+
+
+def _finite(literal: str) -> float:
+    number = float(literal)
+    if not math.isfinite(number):
+        raise _Reject("not-json")
+    return number
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:

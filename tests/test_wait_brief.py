@@ -120,6 +120,14 @@ RECOMMENDED = json.dumps(BASE["recommended"])
 CHOICE = json.dumps(BASE["choices"][0])
 
 
+@pytest.mark.parametrize("number", ["1.7976931348623157e308", "-0.0", "5e-324", "1e-400", "9" * 400])
+def test_accepted_numbers_round_trip_to_an_equal_brief(number):
+    brief = parse_brief(DOC.replace('"q1"', number), WHY)
+
+    assert isinstance(brief, Brief)
+    assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
+
+
 @pytest.mark.parametrize(
     ("text", "reason"),
     [
@@ -136,6 +144,10 @@ CHOICE = json.dumps(BASE["choices"][0])
         ),
         pytest.param(
             DOC.replace('"q1"', "[1, NaN]"), "not-json", id="nested-nan"
+        ),
+        *(
+            pytest.param(DOC.replace('"q1"', literal), "not-json", id=f"overflow-{literal}")
+            for literal in ("1e400", "-1e400", "[1, 1E+999]")
         ),
         pytest.param('{"tldr": "a", ' + DOC[1:], "duplicate-key", id="duplicate-top-level"),
         pytest.param(
