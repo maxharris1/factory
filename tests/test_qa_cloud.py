@@ -2971,8 +2971,15 @@ def streaming_lab(tmp_path: Path, root: object | None, activity: Activity) -> La
         worker.environ = environ
         return worker
 
+    def tick(count: int = 1) -> None:
+        for _ in range(count):
+            lab.worker.tick()
+            lab.worker.stream_activity()
+            lab.run.now[0] += 30
+
     lab.new_worker = new_worker
     lab.worker = new_worker()
+    lab.tick = tick
     return lab
 
 
@@ -3260,32 +3267,42 @@ def test_a_failing_telemetry_table_does_not_stop_qa_startup(
     assert all("database or disk is full" in line for line in lab.logs if "qa activity" in line)
 
 
-def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch(tmp_path: Path, replay_root: Path) -> None:
+def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch_or_heartbeat(
+    tmp_path: Path, replay_root: Path
+) -> None:
     plain = Lab(tmp_path / "plain", lanes=1)
-    activity = Activity()
-    slow = streaming_lab(tmp_path / "slow", replay_root, activity)
-    jobs = {}
-    for lab in (plain, slow):
-        jobs[id(lab)] = lab.enqueue(ids=1)
-        lab.silent.add((0, 1))
-        lab.worker.tick()
-        started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
-        lab.run.now[0] = started + 299
+    slow = streaming_lab(tmp_path / "slow", replay_root, Activity())
+    calls: list[float] = []
 
     def slow_fetch(agent_id: str) -> list[ActivityEntry]:
-        slow.run.now[0] += 2
+        calls.append(slow.run.now[0])
+        slow.run.now[0] += 10
         raise TimeoutError("conversation fetch timed out")
 
     slow.fakes["claude-cloud"].activity = slow_fetch
     heartbeat = "SELECT state, last_activity_at FROM jobs WHERE id = ?"
-    for lab in (plain, slow):
+    jobs, seen = {}, {}
+    for name, lab in (("plain", plain), ("slow", slow)):
+        jobs[name] = lab.enqueue(ids=1)
+        lab.silent.add((0, 1))
         lab.worker.tick()
-    assert slow.lanes() == plain.lanes()
-    assert slow.lanes()[0][3] == "running"
-    assert slow.run.rows(heartbeat, jobs[id(slow)]) == plain.run.rows(heartbeat, jobs[id(plain)])
+        started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+        lab.run.now[0] = started + 280
+        seen[name] = []
+        while lab.run.rows("SELECT state FROM jobs WHERE id = ?", jobs[name]) == [("running",)]:
+            if lab.run.now[0] >= started + 309:
+                lab.silent.clear()
+            lab.worker.tick()
+            seen[name].append((lab.run.now[0] - started, lab.lanes()[0][3], lab.run.rows(heartbeat, jobs[name])))
+            lab.run.now[0] += 15
 
-    for lab in (plain, slow):
-        lab.silent.clear()
-        lab.worker.tick()
-    assert slow.lanes() == plain.lanes()
+    assert seen["slow"] == seen["plain"]
+    assert [(at, state) for at, state, _ in seen["slow"]] == [(280, "running"), (295, "running"), (310, "reported")]
+    assert calls == []
     assert slow.header()["result"] == plain.header()["result"] == "PASS"
+
+    slow.worker.stream_activity()
+    assert len(calls) == 1
+    assert [line for line in slow.logs if "activity stream" in line] == [
+        "qa lane 1 of run-784-claude-cloud: activity stream: TimeoutError: conversation fetch timed out"
+    ]

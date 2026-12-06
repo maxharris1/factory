@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -558,7 +559,8 @@ class QaWorker:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
     _streams: dict[str, LaneStream] = field(default_factory=dict)
     _replay_notes: dict[str, str] = field(default_factory=dict)
-    _polls: list[tuple[Job, LaneRow]] = field(default_factory=list)
+    _polls: dict[str, tuple[Job, LaneRow]] = field(default_factory=dict)
+    _polls_lock: threading.Lock = field(default_factory=threading.Lock)
     _telemetry_ready: bool = False
 
     def __post_init__(self) -> None:
@@ -585,7 +587,6 @@ class QaWorker:
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
             except Exception as exc:
                 self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
-        self._replay()
 
     def _recycle(self) -> None:
         for repo, entry in self.evidence.items():
@@ -774,7 +775,8 @@ class QaWorker:
         self._grant(job, plan, waiting)
         for row in self._lanes(detail.run_id):
             if row.state == "running":
-                self._polls.append((job, row))
+                with self._polls_lock:
+                    self._polls[row.lane_id] = (job, row)
                 self._watch(plan, row)
         rows = self._lanes(detail.run_id)
         if any(row.state in OPEN for row in rows):
@@ -928,8 +930,9 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
-    def _replay(self) -> None:
-        polls, self._polls = self._polls, []
+    def stream_activity(self) -> None:
+        with self._polls_lock:
+            due, self._polls = self._polls, {}
         if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
             return
         try:
@@ -940,7 +943,6 @@ class QaWorker:
         except Exception as exc:
             self.log(f"qa activity streams: {type(exc).__name__}: {_safe_log_detail(exc)}")
             return
-        due = {row.lane_id: (job, row) for job, row in polls}
         for stream in self._streams.values():
             if not stream.recorded:
                 due.setdefault(stream.row.lane_id, (stream.job, stream.row))
