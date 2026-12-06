@@ -14,7 +14,14 @@ from lib.dashboard_static import read_asset
 from tests import test_dashboard_layout as layout
 from tests.test_dashboard_activity import HARNESS
 from tests.test_dashboard_accounts import recorded_cursor_snapshot
-from tests.test_dashboard_efficiency import CLAUDE_ONLY, NOW, STALE_AT, _accounts_snapshot, _usage_snapshot
+from tests.test_dashboard_efficiency import (
+    CLAUDE_ONLY,
+    NOW,
+    STALE_AT,
+    _accounts_snapshot,
+    _mark_untracked,
+    _usage_snapshot,
+)
 
 OPEN = '<a class="uchip" id="usage-chip" href="efficiency.html#headroom"'
 HIDDEN = f"{OPEN} hidden></a>"
@@ -84,7 +91,7 @@ def test_the_chip_is_one_link_to_the_headroom_panel(tmp_path: Path) -> None:
 
 
 def test_no_tracked_account_draws_a_hidden_empty_link(tmp_path: Path) -> None:
-    snapshot = _usage_snapshot(tmp_path / "untracked", CURSOR_ONLY)
+    snapshot = _untracked(tmp_path / "untracked")
     assert [e["state"] for e in snapshot["usage"]["accounts"]] == ["not tracked"]
     assert usage_chip._usage_chip(snapshot) == HIDDEN
     snapshot["usage"]["accounts"] = []
@@ -107,7 +114,8 @@ def test_the_css_is_served() -> None:
 
 
 def test_one_segment_per_harness_with_a_tracked_account_in_accounts_order(tmp_path: Path) -> None:
-    assert [s["harness"] for s in _segments(_accounts_snapshot(tmp_path))] == ["claude", "codex", "external"]
+    snapshot = _mark_untracked(_accounts_snapshot(tmp_path), "cursor-default")
+    assert [s["harness"] for s in _segments(snapshot)] == ["claude", "codex", "external"]
 
 
 def test_a_segment_shows_the_name_bar_percent_and_reset(tmp_path: Path) -> None:
@@ -289,7 +297,7 @@ def test_the_chip_follows_the_panels_rule(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_the_title_lists_every_account_with_both_windows(tmp_path: Path) -> None:
-    snapshot = _accounts_snapshot(tmp_path)
+    snapshot = _mark_untracked(_accounts_snapshot(tmp_path), "cursor-default")
     assert usage_chip.chip_model(snapshot)["title"] == TITLE
     assert _attr(usage_chip._usage_chip(snapshot), "title") == TITLE
 
@@ -317,7 +325,7 @@ def test_account_names_are_escaped(tmp_path: Path) -> None:
 
 
 def test_an_untracked_accounts_line_keeps_its_limit_label(tmp_path: Path) -> None:
-    snapshot = _accounts_snapshot(tmp_path)
+    snapshot = _mark_untracked(_accounts_snapshot(tmp_path), "cursor-default")
     _entry(snapshot, "cursor-default")["limit_label"] = "usage limit until 2026-11-17 03:00 UTC"
     chip = usage_chip._usage_chip(snapshot)
     line = "cursor cursor-default: not tracked · usage limit until 2026-11-17 03:00 UTC"
@@ -357,7 +365,7 @@ def test_the_phone_segment_is_the_lowest_harness_labelled_usage(tmp_path: Path) 
 
 
 def _two_providers(tmp_path: Path) -> dict:
-    snapshot = _accounts_snapshot(tmp_path)
+    snapshot = _mark_untracked(_accounts_snapshot(tmp_path), "cursor-default")
     _go_fresh(_entry(snapshot, "claude-default"), snapshot["generated_at_epoch"], five_hour=0.7, seven_day=0.2)
     return snapshot
 
@@ -389,7 +397,7 @@ def test_the_phone_segment_reads_usage_stale_when_no_harness_is_fresh(tmp_path: 
 
 
 def test_no_tracked_account_has_no_phone_segment(tmp_path: Path) -> None:
-    snapshot = _usage_snapshot(tmp_path, CURSOR_ONLY)
+    snapshot = _untracked(tmp_path)
     assert usage_chip.chip_model(snapshot)["phone"] is None
     assert "uc-phone" not in usage_chip._usage_chip(snapshot)
 
@@ -456,7 +464,7 @@ def _codex_stale(tmp_path: Path) -> dict:
 
 
 def _untracked(tmp_path: Path) -> dict:
-    return _usage_snapshot(tmp_path, CURSOR_ONLY)
+    return _mark_untracked(_usage_snapshot(tmp_path, CURSOR_ONLY), "cursor-default")
 
 
 def _one_window(tmp_path: Path) -> dict:

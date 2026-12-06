@@ -176,11 +176,29 @@ def test_labels_for_does_not_call_process_or_network(monkeypatch: pytest.MonkeyP
         ("<!-- orch:v1 kind=verdict verdict=REVISE repeat=same -->", "bad repeat 'same'"),
         ("<!-- orch:v1 kind=verdict verdict=REVISE repeat=f-0 -->", "bad repeat 'f-0'"),
         ("<!-- orch:v1 kind=verdict verdict=REVISE unsat=f-2 -->", "bad unsat 'f-2'"),
+        ("<!-- orch:v1 kind=ready head=3f9c2ab check=qa-evidence -->", "check is only valid on kind=verdict"),
+        ("<!-- orch:v1 kind=verdict verdict=REVISE check=other -->", "bad check 'other'"),
     ],
 )
 def test_parser_rejects_bad_headers(line: str, message: str) -> None:
     with pytest.raises(HandoffError, match=re.escape(message)):
         parse_header_line(line)
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_an_evidence_check_verdict_carries_check_and_round_trips(visible: bool) -> None:
+    fields = {
+        "kind": "verdict",
+        "from": "codex-bot",
+        "role": "reviewer",
+        "head": "3f9c2ab",
+        "ac": "met",
+        "verdict": "APPROVE",
+        "check": "qa-evidence",
+    }
+    line = format_header(fields, visible=visible)
+    assert parse_header_line(line) == fields
+    assert parse_header_line(line)["check"] == "qa-evidence"
 
 
 def test_plan_carries_unsat_and_an_estimate_line() -> None:

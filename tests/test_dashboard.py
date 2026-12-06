@@ -29,7 +29,7 @@ from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatcher import Dispatcher
 from lib.feeder_gates import GateLines, Holds, PathPolicy, Progress, Ref, RefStatus, blocker_waits
-from lib.queue import SQLiteJobQueue
+from lib.queue import SQLiteJobQueue, set_ticket_priority
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1_800_000_000.0
@@ -987,6 +987,23 @@ def test_the_driver_owns_a_flag_past_the_driver_inbox_cap(tmp_path: Path) -> Non
         )
         add_feeder_item(connection, "o/r", "124", "t", state="waiting-blocked", reason=f"waiting on #{flags[-1]}")
     assert _gates(db, log)[f"o/r#{flags[-1]}"].who.kind == "driver"
+
+
+def test_ticket_rows_publish_urgent_from_priority_marks(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for ticket_id in ("201", "202", "203"):
+            add_ticket(connection, "MaxHarris1/Cleffy", ticket_id)
+        set_ticket_priority(connection, "MaxHarris1/Cleffy", "201", urgent=True, bug=False, at=NOW)
+        set_ticket_priority(connection, "MaxHarris1/Cleffy", "202", urgent=False, bug=True, at=NOW)
+    urgent = {row["ticket_id"]: row["urgent"] for row in collect_snapshot(db, log, now=NOW)["tickets"]}
+    assert (urgent["201"], urgent["202"], urgent["203"]) == (True, False, False)
+
+    with sqlite3.connect(db) as connection:
+        connection.execute("DROP TABLE ticket_priority")
+    tickets = collect_snapshot(db, log, now=NOW)["tickets"]
+    assert tickets
+    assert all(row["urgent"] is False for row in tickets)
 
 
 def test_ticket_rows_have_a_null_title_without_a_feeder_table(tmp_path: Path) -> None:
@@ -2390,6 +2407,7 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
         },
         "suite_wait_seconds": None,
         "verdict": None,
+        "qa": None,
     }]]
 
 

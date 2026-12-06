@@ -55,6 +55,7 @@ def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     assert PR_FORK_GUARD in plan.get("if", "")
     plan_runs = "\n".join(step.get("run", "") for step in plan["steps"])
     assert "scripts/select_tests.py" in plan_runs
+    assert "scripts/shard_files.py --plan-shards" in plan_runs
     assert "uv" not in plan_runs
     job = workflow["jobs"]["ci"]
     assert job["runs-on"] == "ubuntu-latest"
@@ -63,8 +64,12 @@ def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     runs = "\n".join(step.get("run", "") for step in job["steps"])
     assert "scripts/select_tests.py" in runs
     assert "scripts/shard_files.py" in runs
+    assert "--files-from -" in runs
+    assert "--dist worksteal" in runs
     assert '-m "not serial and not browser"' in runs
     assert "scripts/check_invariants.py --check-prose" in runs
+    assert "pytest -m serial -p no:xdist tests/test_wait.py" in runs
+    assert "scripts/shard_files.py --emit-timings" in runs
 
 
 def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
@@ -77,12 +82,15 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     jobs = workflow["jobs"]
     assert set(jobs) == {"test", "checks"}
     test = jobs["test"]
-    assert test["strategy"]["matrix"]["shard"] == [1, 2, 3]
+    assert test["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, 5, 6]
     assert any(
         "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")
-        and 'pytest -n 4 -m "not serial and not browser"' in step.get("run", "")
+        and "--dist worksteal" in step.get("run", "")
+        and "--junitxml=" in step.get("run", "")
+        and '-m "not serial and not browser"' in step.get("run", "")
         for step in test["steps"]
     )
+    assert any("scripts/shard_files.py --emit-timings" in step.get("run", "") for step in test["steps"])
 
 
 def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> None:

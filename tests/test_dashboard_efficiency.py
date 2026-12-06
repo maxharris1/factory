@@ -237,9 +237,27 @@ CLAUDE_UNREAD = "claude claude-default via get_usage · never read"
 CODEX_UNREAD = "codex codex-default via rollout · never read"
 CLAUDE_LOAD = ["0 running · no max", "box unchecked, pc unchecked"]
 CODEX_LOAD = ["0 running · no max", "box unchecked"]
-NOT_TRACKED = f"not tracked: {usage_readings.NOT_TRACKED['cursor']}"
+UNTRACKED_REASON = "no automatic usage probe"
+UNTRACKED = f"not tracked: {UNTRACKED_REASON}"
 CURSOR = "cursor cursor-default"
-CURSOR_CELLS = [NOT_TRACKED, "0 running · no max", "box unchecked"]
+CURSOR_NOT_TRACKED = f"not tracked: {CURSOR_REASON}"
+CURSOR_CELLS = [CURSOR_NOT_TRACKED, "0 running · no max", "box unchecked"]
+
+
+def _mark_untracked(snapshot: dict, *accounts: str, reason: str = UNTRACKED_REASON) -> dict:
+    empty = {"used": None, "resets_at": None, "observed_at": None, "state": "no reading"}
+    for entry in snapshot["usage"]["accounts"]:
+        if entry["account"] in accounts:
+            entry.update(
+                state="not tracked",
+                not_tracked=reason,
+                five_hour=dict(empty),
+                seven_day=dict(empty),
+                headroom=None,
+                observed_at=None,
+                age_seconds=None,
+            )
+    return snapshot
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -376,9 +394,10 @@ def test_a_lane_limit_replaces_the_number_and_leaves_the_meter_unlit(tmp_path: P
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_each_untracked_account_is_one_muted_row_with_its_reason(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _accounts_snapshot(tmp_path, CURSOR_ULTRA), render, "headroom")
+    snapshot = _mark_untracked(_accounts_snapshot(tmp_path, CURSOR_ULTRA), "cursor-default", "cursor-ultra")
+    headroom = _render(tmp_path, snapshot, render, "headroom")
     table = headroom.split("</table>")[0]
-    muted = f'<td class="ef-v muted" colspan="4">{html.escape(NOT_TRACKED)}</td>'
+    muted = f'<td class="ef-v muted" colspan="4">{html.escape(UNTRACKED)}</td>'
     assert re.findall(r'<tr class="ef-un">(.*?)</tr>', table) == [
         '<td><div class="ef-who"><span class="bot cursor">cursor</span><span class="ef-name">cursor-default</span>'
         f'</div></td>{muted}<td class="ef-v muted">0 running · no max</td>'
@@ -389,8 +408,8 @@ def test_each_untracked_account_is_one_muted_row_with_its_reason(tmp_path: Path,
     ]
     blocks = [_text(block) for block in _blocks(headroom) if block.startswith('<div class="ef-un">')]
     assert blocks == [
-        f"cursor cursor-default {NOT_TRACKED} 0 running · no max · box unchecked",
-        f"cursor cursor-ultra ultra {NOT_TRACKED} 0 running · no max · pc unchecked",
+        f"cursor cursor-default {UNTRACKED} 0 running · no max · box unchecked",
+        f"cursor cursor-ultra ultra {UNTRACKED} 0 running · no max · pc unchecked",
     ]
     assert "never read" not in " ".join(blocks) and "never read" not in "".join(
         re.findall(r'<tr class="ef-un">.*?</tr>', table))
@@ -408,13 +427,14 @@ def test_harness_without_account_is_not_listed(tmp_path: Path, render: str) -> N
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_phone_block_per_account(tmp_path: Path, render: str) -> None:
-    blocks = _blocks(_render(tmp_path, _snapshot(tmp_path), render, "headroom"))
+    snapshot = _mark_untracked(_snapshot(tmp_path), "cursor-default")
+    blocks = _blocks(_render(tmp_path, snapshot, render, "headroom"))
     assert [_text(block) for block in blocks] == [
         f"{CLAUDE} 59% headroom 5-hour 41% used 7-day 26% used resets in 2h 05m"
         " 0 running · no max · box unchecked, pc unchecked",
         f"{CODEX} 90% headroom (5-hour only) 5-hour 10% used 7-day stale resets in 1h 00m"
         " 0 running · no max · box unchecked",
-        f"{CURSOR} {NOT_TRACKED} 0 running · no max · box unchecked",
+        f"{CURSOR} {UNTRACKED} 0 running · no max · box unchecked",
     ]
     assert [block[: block.index(">") + 1] for block in blocks] == ['<div class="ef-acct">'] * 2 + [
         '<div class="ef-un">']
@@ -552,10 +572,11 @@ def test_a_declared_cursor_account_is_not_tracked_and_lists_each_device_doctor_s
 def test_a_declared_cursor_account_row_shows_its_plan_doctor_status_and_why_it_is_not_tracked(
     tmp_path: Path, render: str
 ) -> None:
-    headroom = _render(tmp_path, cursor_snapshot(tmp_path), render, "headroom")
+    snapshot = _mark_untracked(cursor_snapshot(tmp_path), "cursor-ultra")
+    headroom = _render(tmp_path, snapshot, render, "headroom")
     devices = "box ok, mac signed-out, pc unreachable"
-    assert _rows(headroom)["cursor cursor-ultra ultra"] == [NOT_TRACKED, "0 running · no max", devices]
-    assert f"cursor cursor-ultra ultra {NOT_TRACKED} 0 running · no max · {devices}" in [
+    assert _rows(headroom)["cursor cursor-ultra ultra"] == [UNTRACKED, "0 running · no max", devices]
+    assert f"cursor cursor-ultra ultra {UNTRACKED} 0 running · no max · {devices}" in [
         _text(block) for block in _blocks(headroom)]
 
 
@@ -563,12 +584,11 @@ def test_a_declared_cursor_account_row_shows_its_plan_doctor_status_and_why_it_i
 def test_a_declared_cursor_account_is_not_tracked_with_its_reason(tmp_path: Path, render: str) -> None:
     snapshot = _accounts_snapshot(tmp_path, CURSOR_ULTRA)
     entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
-    reason = usage_readings.NOT_TRACKED["cursor"]
     for account in ("cursor-default", "cursor-ultra"):
-        assert (entries[account]["state"], entries[account]["not_tracked"]) == ("not tracked", reason)
+        assert (entries[account]["state"], entries[account]["not_tracked"]) == ("not tracked", CURSOR_REASON)
     assert {entries[a]["not_tracked"] for a in ("claude-default", "codex-a", "cursor-grok-ultra")} == {None}
     rows = _rows(_render(tmp_path, snapshot, render, "headroom"))
-    assert rows["cursor cursor-ultra ultra"] == [NOT_TRACKED, "0 running · no max", "pc unchecked"]
+    assert rows["cursor cursor-ultra ultra"] == [CURSOR_NOT_TRACKED, "0 running · no max", "pc unchecked"]
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])

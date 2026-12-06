@@ -3,6 +3,8 @@
 `KINDS` maps each `Why` a ticket can wait on Max for to a heading and a tone;
 `waiting-external` waits on someone else and has no kind. `js/inbox.js` is
 the list's twin and reads the same table as `__INBOX_KINDS__`.
+Inside a kind, rows that hold up other work come first, then urgent ones,
+then the longest wait.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import json
 from typing import NamedTuple
 
 from lib.account_requests import BROKER_OPS
+from lib.dashboard_pages.backlog import ProjectOption, _blocker_key, _projects, _row_keys, _short_repo
 from lib.dashboard_pages.common import _e, _ticket, duration
 from lib.dashboard_pages.machine import QUEUED
 from lib.dashboard_static import read_asset
@@ -130,6 +133,7 @@ SCRIPT = read_asset("js/inbox.js").replace("__INBOX_KINDS__", _script_json(
     | {f"{name} {why}": option._asdict() for (name, why), option in OPTION_FOR_WHY.items()},
 )).replace("__INBOX_HEAD__", _script_json([name for name, spec in ACTIONS.items() if spec.head_bound])).replace(
     "__INBOX_STOP__", _script_json([name for name, spec in ACTIONS.items() if spec.stop_bound])).replace(
+    "__INBOX_WORDS__", _script_json([name for name, spec in ACTIONS.items() if spec.needs_words])).replace(
     "__INBOX_CAUSES__", _script_json([
         {"key": cause.key, "title": cause.title, "reasons": cause.reasons,
          "link": cause.link and {"href": cause.link[0], "label": cause.link[1]},
@@ -175,14 +179,44 @@ def yours_waiting(snapshot: dict) -> int:
             + sum(flag_owner(row) == "approver" for row in flags))
 
 
-def groups(snapshot: dict) -> list[tuple[Kind, list[dict]]]:
-    rows = [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
+def _approver_waits(snapshot: dict) -> list[dict]:
+    return [row for row in waiting_rows(snapshot) if wait_owner(row) == "approver"]
 
-    def longest_first(row: dict) -> tuple[bool, float, str]:
+
+def repo_chips(snapshot: dict, repo: str = "") -> list[ProjectOption]:
+    chips = _projects(_approver_waits(snapshot))
+    wanted = repo.casefold()
+    if not wanted or any(opt.repo.casefold() == wanted for opt in chips):
+        return chips
+    names = [opt.repo for opt in chips] + [repo]
+    short_counts: dict[str, int] = {}
+    for name in names:
+        skey = _short_repo(name).casefold()
+        short_counts[skey] = short_counts.get(skey, 0) + 1
+    return [
+        ProjectOption(name, name if short_counts[_short_repo(name).casefold()] > 1 else _short_repo(name))
+        for name in names
+    ]
+
+
+def groups(snapshot: dict, repo: str = "") -> list[tuple[Kind, list[dict]]]:
+    rows = _approver_waits(snapshot)
+    if repo:
+        wanted = repo.casefold()
+        rows = [row for row in rows if str(row.get("repo") or "").casefold() == wanted]
+
+    flags = snapshot.get("driver_inbox")
+    critical_keys = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
+                     for entry in item.get("blocked_by") or ()}
+    critical_keys.update(key for flag in (flags if isinstance(flags, list) else ())
+                         if flag.get("reason") == "critical-path-blocker" for key in _row_keys(flag))
+
+    def rank(row: dict) -> tuple[bool, bool, bool, float, str]:
+        critical = bool(_row_keys(row) & critical_keys)
         age = row.get("state_age_seconds")
-        return age is None, -(age or 0), row_key(row)
+        return not critical, not row.get("urgent"), age is None, -(age or 0), row_key(row)
 
-    found = [(kind, sorted((row for row in rows if _kind(row) is kind), key=longest_first)) for kind in KINDS]
+    found = [(kind, sorted((row for row in rows if _kind(row) is kind), key=rank)) for kind in KINDS]
     return [(kind, kind_rows) for kind, kind_rows in found if kind_rows]
 
 
@@ -263,15 +297,34 @@ def _owner(owner: Owner) -> str:
     )
 
 
-def inbox_main(snapshot: dict) -> str:
-    found = groups(snapshot)
-    flags = snapshot.get("driver_inbox")
-    empty = (
-        "No decision is waiting on you."
-        if isinstance(flags, list) and any(flag_owner(row) == "approver" for row in flags)
-        else "Nothing is waiting on you."
+def _filters(chips: list[ProjectOption], repo: str) -> str:
+    if not chips:
+        return ""
+    wanted = repo.casefold()
+    buttons = "".join(
+        f'<button class="in-filter" type="button" data-repo="{_e(opt.repo)}" '
+        f'aria-pressed="{"true" if wanted and opt.repo.casefold() == wanted else "false"}">{_e(opt.label)}</button>'
+        for opt in chips
     )
-    body = "".join(_group(kind, rows) for kind, rows in found) or f'<p class="empty">{empty}</p>'
+    return f'<div class="in-filters" role="group" aria-label="Filter by repo">{buttons}</div>'
+
+
+def inbox_main(snapshot: dict, *, repo: str = "") -> str:
+    chips = repo_chips(snapshot, repo)
+    found = groups(snapshot, repo)
+    if found:
+        content = "".join(_group(kind, rows) for kind, rows in found)
+    elif repo:
+        content = '<p class="empty">Nothing matches these chips.</p>'
+    else:
+        flags = snapshot.get("driver_inbox")
+        empty = (
+            "No decision is waiting on you."
+            if isinstance(flags, list) and any(flag_owner(row) == "approver" for row in flags)
+            else "Nothing is waiting on you."
+        )
+        content = f'<p class="empty">{empty}</p>'
+    body = _filters(chips, repo) + content
     return (
         '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
         'by who has to act. Pick one to see exactly what is asked.</span></div>'

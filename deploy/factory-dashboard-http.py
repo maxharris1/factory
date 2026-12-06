@@ -81,7 +81,10 @@ rotation, and sends a keepalive comment after 15 idle seconds. It sends
 `event: end` only after the job finishes. It closes without one on server
 drain or when the job's replay row vanishes or moves. Two rotations inside
 one check skip the middle file. The raw events.jsonl and host paths are
-never served. No session answers 401. An unlisted client or a non-approver
+never served. GET and HEAD /api/jobs/<job_id>/browser/frames/<frame_id>.jpg
+serve a job's retained browser JPEG frames (up to 2 MiB, Cache-Control:
+private, max-age=86400) under the same approver gate and replay-root
+confinement. No session answers 401. An unlisted client or a non-approver
 gets 403. Every other case answers 404.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
@@ -835,6 +838,10 @@ REPLAY_POLL_SECONDS = 0.5
 REPLAY_KEEPALIVE_SECONDS = 15
 LAST_EVENT_ID = re.compile(r"0|[1-9][0-9]{0,17}")
 JOB_STREAM = re.compile(r"/api/jobs/([^/]+)/stream")
+BROWSER_FRAME_MAX_BYTES = 2 * 1024 * 1024
+BROWSER_FRAME_HEADERS = {**SECURITY_HEADERS, "Cache-Control": "private, max-age=86400"}
+FRAME_ID = re.compile(r"[0-9]{1,8}")
+JOB_BROWSER_FRAME = re.compile(r"/api/jobs/([^/]+)/browser/frames/([^/]+)\.jpg")
 STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
 
 
@@ -889,6 +896,11 @@ class _Replay(NamedTuple):
     current: BinaryIO | None
 
 
+class _BrowserFrame(NamedTuple):
+    handle: BinaryIO
+    size: int
+
+
 class _ReplaySource:
     def __init__(self, source: DirectSource, replay_root: Path):
         self.source = source
@@ -926,6 +938,37 @@ class _ReplaySource:
                 if handle is not None:
                     stack.enter_context(handle)
             yield _Replay(finished_at, parts, rotated, current) if rotated or current else None
+
+    @contextlib.contextmanager
+    def open_browser_frame(self, job_id: str, frame_id: str) -> Iterator[_BrowserFrame | None]:
+        if (
+            self.root_fd < 0
+            or not isinstance(job_id, str)
+            or RUN_ID.fullmatch(job_id) is None
+            or not isinstance(frame_id, str)
+            or FRAME_ID.fullmatch(frame_id) is None
+        ):
+            yield None
+            return
+        metadata = self.lookup(job_id)
+        if metadata is None:
+            yield None
+            return
+        parts, _ = metadata
+        handle = self.open_file((*parts, "browser", "frames"), f"{frame_id}.jpg")
+        if handle is None:
+            yield None
+            return
+        with handle:
+            try:
+                size = os.fstat(handle.fileno()).st_size
+            except OSError:
+                yield None
+                return
+            if size < 0 or size > BROWSER_FRAME_MAX_BYTES:
+                yield None
+                return
+            yield _BrowserFrame(handle, size)
 
     def open_file(self, parts: tuple[str, ...], name: str) -> BinaryIO | None:
         try:
@@ -3754,6 +3797,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         self._renewal_cookies = []
+        if self._api_head():
+            return
         self._serve(body=False)
 
     def _current(self, actions: Actions) -> Session | None:
@@ -3809,16 +3854,35 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         session_path = "/" if actions.config.require_auth_reads else "/api"
         return [cookie("factory_session", "", 0, secure=self._is_https(), path=session_path)]
 
+    def _api_head(self) -> bool:
+        assert isinstance(self.server, SnapshotServer)
+        actions = self.server.actions
+        if actions is None:
+            return False
+        frame = JOB_BROWSER_FRAME.fullmatch(urlsplit(self.path).path)
+        if frame is None:
+            return False
+        if self.server._replay_source is None:
+            self._json(404, {"error": "not-found"}, body=False)
+            return True
+        self._job_browser_frame(actions, self._action_client(), frame[1], frame[2], body=False)
+        return True
+
     def _api_get(self) -> bool:
-        actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
+        assert isinstance(self.server, SnapshotServer)
+        actions = self.server.actions
         path = urlsplit(self.path).path
         if actions is None or not (path == "/api" or path.startswith("/api/")):
             return False
-        relay: RelayDir | None = self.server.relay  # type: ignore[attr-defined]
+        relay = self.server.relay
         client_ip = self._action_client()
-        stream = JOB_STREAM.fullmatch(path) if self.server._replay_source else None  # type: ignore[attr-defined]
+        replay_source = self.server._replay_source
+        stream = JOB_STREAM.fullmatch(path) if replay_source else None
+        frame = JOB_BROWSER_FRAME.fullmatch(path) if replay_source and stream is None else None
         if stream is not None:
             self._job_stream(actions, client_ip, stream[1])
+        elif frame is not None:
+            self._job_browser_frame(actions, client_ip, frame[1], frame[2], body=True)
         elif not actions.allows(client_ip):
             self._json(404, {"error": "not-found"})
         elif path == "/api/session":
@@ -3838,18 +3902,23 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not-found"})
         return True
 
-    def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
+    def _require_replay_approver(self, actions: Actions, client_ip: str, *, body: bool = True) -> bool:
         if not actions.allows(client_ip):
-            self._json(403, {"error": "forbidden-client"})
-            return
+            self._json(403, {"error": "forbidden-client"}, body=body)
+            return False
         session = self._current(actions)
         if session is None:
-            self._json(401, {"error": "no-session"})
-            return
+            self._json(401, {"error": "no-session"}, body=body)
+            return False
         try:
             require_approver(actions, session)
         except ApiError as exc:
-            self._json(exc.status, exc.body)
+            self._json(exc.status, exc.body, body=body)
+            return False
+        return True
+
+    def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
+        if not self._require_replay_approver(actions, client_ip):
             return
         last = self.headers.get("Last-Event-ID", "")
         after = int(last) if LAST_EVENT_ID.fullmatch(last) else 0
@@ -3867,6 +3936,18 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self.end_headers()
             follow_replay(self.server._replay_source, job_id, replay, after,  # type: ignore[attr-defined]
                           self.wfile, self.connection, self.server.draining)  # type: ignore[attr-defined]
+
+    def _job_browser_frame(
+        self, actions: Actions, client_ip: str, job_id: str, frame_id: str, *, body: bool
+    ) -> None:
+        assert isinstance(self.server, SnapshotServer) and self.server._replay_source is not None
+        if not self._require_replay_approver(actions, client_ip, body=body):
+            return
+        with self.server._replay_source.open_browser_frame(job_id, frame_id) as frame:
+            if frame is None:
+                self._json(404, {"error": "not-found"}, body=body)
+                return
+            self._stream(frame.handle, frame.size, "image/jpeg", BROWSER_FRAME_HEADERS, body=body)
 
     def _ask(self, actions: Actions) -> None:
         query = urllib.parse.parse_qs(urlsplit(self.path).query)
@@ -4563,7 +4644,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             raise ApiError(500, "relay") from None
         return 202, {}, []
 
-    def _json(self, code: int, payload: dict, cookies: list[str] | None = None) -> None:
+    def _json(self, code: int, payload: dict, cookies: list[str] | None = None, *, body: bool = True) -> None:
         data = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -4573,7 +4654,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         for value in [*self._renewal_cookies, *(cookies or [])]:
             self.send_header("Set-Cookie", value)
         self.end_headers()
-        self.wfile.write(data)
+        if body:
+            self.wfile.write(data)
 
     def _serve(self, *, body: bool) -> None:
         try:

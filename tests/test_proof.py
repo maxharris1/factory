@@ -1529,12 +1529,16 @@ def test_bot_for_job_and_expected_error_hierarchy() -> None:
         (_job("plan", detail={"pr_number": 7}), "claude-bot"),
         (_job("plan", detail={"pr_number": 7, "evidence": {"instructions": {"plan_attempt": 2}}}), "claude-bot"),
         (_job("review", recipient="codex", head=SHA, detail={"pr_number": 7, "round": "2/3"}), "codex-bot"),
+        (
+            _job("review", recipient="codex", head=SHA, detail={"pr_number": 7, "round": "2/3", "source": "qa-evidence"}),
+            "codex-bot",
+        ),
         (_job("fix", detail={"pr_number": 7}), "claude-bot"),
         (_job("fix", detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:1])}), "claude-bot"),
         (_job("fix", detail={"pr_number": 7, "kind": "rebase"}), "claude-bot"),
         (_job("update-from-main", detail={"pr_number": 7, "gitBranchName": "factory/issue-7"}), "claude-bot"),
     ],
-    ids=["build-proof", "plan-r1", "plan-r2", "review", "fix", "fix-proof", "fix-rebase", "update-from-main"],
+    ids=["build-proof", "plan-r1", "plan-r2", "review", "review-qa-evidence", "fix", "fix-proof", "fix-rebase", "update-from-main"],
 )
 def test_expected_from_brief_round_trips_render_brief(job: Job, bot: str) -> None:
     rendered = render_brief(job, bot=bot, context=None, factory_root="/srv/orch/factory")
@@ -1602,10 +1606,12 @@ def _slim(action: str, **extra: object) -> dict[str, object]:
          Expected("owner/repo", 7, None, "claude-bot", "builder", "plan", None, "2/2", None)),
         ("codex-bot", _slim("review", round="2/3"),
          Expected("owner/repo", 7, None, "codex-bot", "reviewer", "verdict", SHA, "2/3", None)),
+        ("codex-bot", _slim("review", round="2/3", source="qa-evidence"),
+         Expected("owner/repo", 7, None, "codex-bot", "reviewer", "verdict", SHA, "2/3", None, "qa-evidence")),
         ("grok-bot", _slim("qa"),
          Expected("owner/repo", 7, None, "grok-bot", "qa", "qa", SHA, None, None)),
     ],
-    ids=["build-proof", "fix-proof", "update-empty-proof", "update-omitted-proof", "plan-r1", "plan-r2", "review", "qa"],
+    ids=["build-proof", "fix-proof", "update-empty-proof", "update-omitted-proof", "plan-r1", "plan-r2", "review", "review-qa-evidence", "qa"],
 )
 def test_expected_from_brief_parses_slim_payloads(bot: str, payload: dict[str, object], want: Expected) -> None:
     brief = _brief_doc(["- job id: job-42", f"- bot: {bot}", f"- action: {payload['action']}"], payload)
@@ -1622,6 +1628,7 @@ def test_expected_from_brief_parses_slim_payloads(bot: str, payload: dict[str, o
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "pr": True}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "base": 123}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "gitBranchName": 123}),
+        (["- job id: job-42", "- bot: codex-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "review", "source": 123}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "plan", "round": "3/2"}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "proof": "ac-1"}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "detail": {"pr_number": 7}}),
@@ -1630,7 +1637,7 @@ def test_expected_from_brief_parses_slim_payloads(bot: str, payload: dict[str, o
     ],
     ids=[
         "mismatched-job-id", "missing-bot", "unknown-bot", "qa-wrong-bot", "bool-pr", "non-str-base",
-        "non-str-branch", "invalid-plan-round", "non-list-proof", "detail-in-slim", "hybrid-slim-legacy",
+        "non-str-branch", "non-str-source", "invalid-plan-round", "non-list-proof", "detail-in-slim", "hybrid-slim-legacy",
         "missing-both-discriminators",
     ],
 )

@@ -8,11 +8,12 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from lib import cli, usage_readings, usage_record, usage_refresh
+from lib import cli, dashboard_usage, usage_readings, usage_record, usage_refresh
 from lib.machines_yml import MachinesConfig
 from lib.queue import Job, SQLiteJobQueue
 from lib.usage_readings import (
@@ -571,10 +572,60 @@ def test_the_hook_opens_no_cursor_credential_file(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(os, "open", recording(os.open))
     monkeypatch.setattr(Path, "open", path_open)
 
-    jobs = usage_refresh.poll_pass(queue, no_signin.Recording(), no_signin.REPO, config, no_signin.NOW, True)
+    transport = no_signin.Recording()
+    transport.usage["far-cursor-bot", None] = b'{"weekly": null, "why": "no number"}\n'
+    jobs = usage_refresh.poll_pass(queue, transport, no_signin.REPO, config, no_signin.NOW, True)
     monkeypatch.undo()
 
     assert [job.request.ticket_id for job in jobs if job.request.action == "usage-record"] == [
         "usage-record:cursor-ultra"]
     banned = (".cursor", "cursor-agent", "cli-config.json", "auth.json", ".credentials")
     assert not [name for name in opened if any(part in name for part in banned)], opened
+
+
+def test_cursor_manual_fallback_keeps_working_when_not_tracked_is_empty(
+    db: Path, cursor_machines: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = MappingProxyType({})
+    assert not hasattr(usage_record, "NOT_TRACKED")
+    for module in (usage_readings, usage_refresh, dashboard_usage):
+        monkeypatch.setattr(module, "NOT_TRACKED", empty)
+
+    stale_at = float(NOW - usage_readings.STALE_SECONDS - 3600)
+    assert record(db, cursor_machines, account="cursor-ultra", window="weekly", used="0.25", observed_at=str(stale_at)) == 0
+    assert [(row[0], row[2], row[3], row[4], row[10]) for row in rows(db)] == [
+        ("cursor", "external", "seven_day", 0.25, "cursor-ultra")
+    ]
+
+    queue = SQLiteJobQueue(db, clock=lambda: float(NOW))
+    jobs = usage_record.remind(queue, config_of(cursor_machines), "Owner/Factory", float(NOW))
+    assert [job.request.ticket_id for job in jobs] == ["usage-record:cursor-ultra"]
+
+    older_at, newer_at = float(NOW - 600), float(NOW - 60)
+    own_reading = Reading("seven_day", 0.2, RESETS, older_at)
+    manual_reading = Reading("seven_day", 0.45, RESETS, newer_at)
+    result = usage_refresh.Result("cursor-ultra", "box", "cursor", "read", source=usage_readings.LIVE)
+    merged = usage_refresh._pair_readings(
+        {
+            ("cursor-ultra", "box"): [own_reading],
+            ("cursor-ultra", usage_readings.EXTERNAL_DEVICE): [manual_reading],
+        },
+        result,
+    )
+    assert merged == [manual_reading]
+
+    stored_rows = [
+        usage_readings.StoredRow(
+            "cursor-ultra", "box", "cursor", "cursor-bot", "seven_day", 0.2, RESETS, older_at, 0, older_at,
+            usage_readings.LIVE, older_at,
+        ),
+        usage_readings.StoredRow(
+            "cursor-ultra", usage_readings.EXTERNAL_DEVICE, "cursor", "cursor-ultra", "seven_day", 0.45, RESETS,
+            newer_at, 0, newer_at, None, None,
+        ),
+    ]
+    [pair] = usage_refresh.report([result], stored_rows, float(NOW))
+    assert (pair.seven_day, pair.reading_age, pair.source) == (0.45, 60, "usage record")
+
+    stale_window = dashboard_usage._window(Reading("seven_day", 0.31, RESETS, stale_at), float(NOW), "cursor")
+    assert stale_window == {"used": 0.31, "resets_at": RESETS, "observed_at": stale_at, "state": "stale"}

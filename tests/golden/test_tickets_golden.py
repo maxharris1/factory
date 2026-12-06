@@ -10,10 +10,10 @@ NAME = page_name(__file__)
 
 GOLDEN = {
     "tickets.CSS": "381084a5f2be20182876d9794216aaa9cbc407e662e2db03d5ce202d9cb8d821",
-    "tickets.SCRIPT_TICKETS": "a6db4b0928661dee73960ec09d78fdabbac0e1997ecc50db43675eb17aa4752d",
-    "ticket_detail.CSS": "2d92ffacf1b6e95a557bc5db6ff603f9abac0ebbec6d91e5d11db227e14368fb",
-    "ticket_detail.SCRIPT": "292d39ee5cc82522e897add6598963843cb571184f10b5a02aa8585e8a4e9ce4",
-    "__BOARD__": "611cc9d340cdc999b2086c8a76dad3a3170502fa3d7cfa41d439fa1f9eddf1b3",
+    "tickets.SCRIPT_TICKETS": "0b28e67e2156c89c859de0ad1bf1f37bdb0ad831dd8e456928f4709065ed9bf9",
+    "ticket_detail.CSS": "1a84c9b64adf9733d25f441797bc84230abe93925daa5f09ba3ae211a44f9fa5",
+    "ticket_detail.SCRIPT": "98dc39bb362f2f6400c32866935a6654ae22759acac4add44a30891870bd4d23",
+    "__BOARD__": "1fc47e145f2f205a69ad293bb59b350047e0a86610e124856b6b698beffd95a4",
     "__FLOWMAP__": "f1f5b59f415bb1819a43cc224e482179550367747cdb2569fcca9c2036264ba9",
     "seeded/__FLOWMAP__": "f1f5b59f415bb1819a43cc224e482179550367747cdb2569fcca9c2036264ba9",
     "hostile/__FLOWMAP__": "f1f5b59f415bb1819a43cc224e482179550367747cdb2569fcca9c2036264ba9",

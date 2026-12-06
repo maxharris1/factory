@@ -78,3 +78,8 @@
 .fl-intake{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font:12px/1.5 var(--mono);color:var(--muted)}
 .fl-intake-out.ok{color:var(--ok)}
 .fl-intake-out.bad{color:var(--bad)}
+.tile-wrap{position:relative;display:grid;min-width:0}
+.tile-wrap .tile-l4{padding-right:40px}
+.tile-live{position:absolute;right:6px;bottom:6px;padding:1px 6px;font:600 10px/1.4 var(--mono);color:var(--text);
+background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
+.tile-live:hover,.tile-live:focus-visible{border-color:var(--brand)}

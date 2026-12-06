@@ -586,7 +586,7 @@ def test_the_waiter_starts_its_bots_cleanup_on_a_cadence_one_at_a_time(
     assert passes_after(0) == 1
     argv, kwargs = cleanup.calls[0]
     assert argv == ["python3", "/factory/bin/orch", "cleanup", "run", "--bot", "claude-bot",
-                    "--db", str(db), "--machines", str(MACHINES)]
+                    "--db", str(db), "--machines", str(MACHINES), "--state-dir", str(tmp_path / "state")]
     assert kwargs["start_new_session"] is True
     assert Path(kwargs["stdout"].name) == tmp_path / "state" / "cleanup.log"
 

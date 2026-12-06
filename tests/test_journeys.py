@@ -460,11 +460,15 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     assert shared_match.source_path_journeys == (
         "cli-scratch-db",
         "dashboard-backlog-gates",
+        "dashboard-inbox-order",
+        "dashboard-inbox-repos",
         "dashboard-mission-control",
     )
     assert shared_match.journeys == (
         "cli-scratch-db",
         "dashboard-backlog-gates",
+        "dashboard-inbox-order",
+        "dashboard-inbox-repos",
         "dashboard-mission-control",
     )
 
@@ -498,8 +502,12 @@ def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runt
     for path in ("deploy/factory-dashboard-http.py", "lib/dashboard_static/js/common_tail.js"):
         hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map)
         assert hit.matched is True, path
-        assert hit.source_path_journeys == ("dashboard-backlog-gates", "dashboard-mission-control"), path
-        assert hit.journeys == ("dashboard-backlog-gates", "dashboard-mission-control"), path
+        assert hit.source_path_journeys == (
+            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control"
+        ), path
+        assert hit.journeys == (
+            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control"
+        ), path
 
 
 def test_match_pr_surface_path_only_match_and_empty_qa_paths() -> None:

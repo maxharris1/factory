@@ -126,7 +126,7 @@ devices:
     ssh_alias: pc-{bot}
     factory_root: /srv/factory
 """
-CURSOR_REASON = usage_readings.NOT_TRACKED["cursor"]
+CURSOR_REASON = usage_readings.NOT_TRACKED.get("cursor")
 CURSOR_SIGN_INS = (
     sign_in("cursor-ultra", "box", "ok", method=None, subscription=None),
     sign_in("cursor-ultra", "mac", "signed-out", account_doctor.NOT_LOGGED_IN, method=None, subscription=None),

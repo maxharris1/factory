@@ -211,6 +211,8 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "update": _update_scope(detail) if job.request.action == "review" else None,
         "rebase": _rebase_scope(detail) if job.request.action == "review" else None,
         "rebased": job.request.action == "review" and detail.get("source") == "rebase",
+        "qa_evidence_check": job.request.action == "review" and detail.get("source") == "qa-evidence",
+        "qa_report": _qa_report(evidence_part(detail, "qa")) if job.request.action == "review" else None,
         "prior_findings": finding_items(detail) if job.request.action == "review" else (),
         "onto_from": _onto_from(detail) if job.request.action == "fix" else None,
         "size_flag": _size_flag(detail, context) if job.request.action == "review" else None,
@@ -257,6 +259,24 @@ def _qa_criteria(detail: dict[str, object]) -> tuple[str, ...] | None:
     if not isinstance(ids, (list, tuple)) or not all(isinstance(i, str) and _AC.fullmatch(i) for i in ids):
         return None
     return tuple(ids)
+
+
+def _qa_report(part: dict[str, object]) -> dict[str, str | None] | None:
+    report_id, result, report_url, evidence_url = (
+        part.get(key) for key in ("report_id", "result", "report_url", "evidence_url")
+    )
+    if type(report_id) is int and report_id >= 0:
+        report_id = str(report_id)
+    if not (isinstance(report_id, str) and report_id.isascii() and report_id.isdigit()):
+        return None
+    if result not in ("PASS", "FAIL", "BLOCKED") or not (isinstance(report_url, str) and _URL.fullmatch(report_url)):
+        return None
+    return {
+        "report_id": report_id,
+        "result": result,
+        "report_url": report_url,
+        "evidence_url": evidence_url if isinstance(evidence_url, str) and _URL.fullmatch(evidence_url) else None,
+    }
 
 
 def _onto_from(detail: dict[str, object]) -> str | None:
@@ -535,6 +555,8 @@ def data_section(job: Job, detail: dict[str, object], facts: dict) -> str:
     branch = detail.get("gitBranchName")
     if isinstance(branch, str) and branch:
         payload["gitBranchName"] = _cut(branch)
+    if facts.get("qa_evidence_check"):
+        payload["source"] = "qa-evidence"
     if job.request.action in ("build", "fix", "update-from-main"):
         if (proof := from_detail(detail.get("proof"))) is not None:
             payload["proof"] = to_detail(proof)

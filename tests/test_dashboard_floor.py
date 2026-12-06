@@ -18,6 +18,7 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib import health
 from lib.dashboard_pages import efficiency, floor, lanes, machine, mc_shell, tickets
 from lib.dashboard_pages.common import _e, ticket_page_href
+from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
@@ -218,6 +219,28 @@ def tiles(tmp_path: Path) -> dict:
     return _tiles(tmp_path)
 
 
+JOB_A, JOB_B, JOB_W = "a1" * 16, "b2" * 16, "c3" * 16
+
+
+def _parts(job: str) -> dict:
+    return {"job": job[:8], "job_parts": [job[:16], job[16:]]}
+
+
+def _live(tmp_path: Path) -> dict:
+    snapshot = _fourteen(tmp_path)
+    build, review = snapshot["running"]
+    build.update(_parts(JOB_A), telemetry={"attention": {"tests_failing": True}},
+                 exposure=dict(build["exposure"], model="claude-opus-5-5"))
+    review.update(_parts(JOB_B))
+    snapshot["running"] += [dict(build, device=None, **_parts(JOB_W)), dict(review, job="pc-bare", job_parts=None)]
+    return snapshot
+
+
+@pytest.fixture
+def live(tmp_path: Path) -> dict:
+    return _live(tmp_path)
+
+
 def _work(html: str) -> str:
     section = _section(_no_script(html), "fl-work")
     return section[section.index(">") + 1 : section.rindex("<")]
@@ -265,7 +288,7 @@ def _hrefs(tiles: dict[str, list[str]]) -> dict[str, list[str | None]]:
 
 
 @needs_node
-@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles"])
+@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles", "live"])
 def test_the_script_draws_the_same_slots(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     server = _work(render_pages(snapshot)["floor.html"])
@@ -275,7 +298,7 @@ def test_the_script_draws_the_same_slots(tmp_path: Path, request, case: str) -> 
     assert _text(script.split("</h2>", 1)[0]) == _text(server.split("</h2>", 1)[0])
 
 
-@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles"])
+@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles", "live"])
 def test_a_floor_tile_is_the_lanes_tile(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     pages = render_pages(snapshot)
@@ -324,6 +347,22 @@ def test_an_unreachable_device_shows_out_of_reach_slots_and_a_machine_link(tmp_p
 @needs_node
 def test_the_script_shows_an_unreachable_device_the_same_way(tmp_path: Path) -> None:
     _assert_out_of_reach(_run_page(tmp_path, _down(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
+
+
+LIVE = re.compile(r'<button type="button" class="tile-live" data-drawer-job="([0-9a-f]{32})" aria-haspopup="dialog"'
+                  r' aria-label="[^"]+">Live</button>')
+
+
+def test_each_running_device_tile_has_one_live_button_beside_its_ticket_link(live: dict) -> None:
+    work = _work(render_pages(live)["floor.html"])
+    rows = _rows(work.split('<div class="fl-dev fl-ci"', 1)[0], "fl-dev", "fl-tgrid")
+    wraps = re.findall(r'<span class="tile-wrap">(<a class="tile .*?</a>)(.*?)</span>', rows["pc"])
+    assert [LIVE.fullmatch(button)[1] for _, button in wraps] == [JOB_A, JOB_B]
+    by_job = {row["job"]: row for row in live["running"]}
+    for (tile, _), job in zip(wraps, (JOB_A, JOB_B)):
+        assert f'href="{_e(ticket_page_href(by_job[job[:8]]))}"' in tile
+    assert "(job pc-bare)" in rows["pc"] and rows["pc"].count("tile-live") == 2
+    assert "tile-live" not in rows["grok-wakes"] and JOB_W not in work
 
 
 def test_grok_wakes_get_a_row(tmp_path: Path) -> None:
@@ -1009,3 +1048,163 @@ def test_while_paused_the_button_reads_resume_intake_and_confirming_resumes(tmp_
     assert _button(out["snaps"]["resumed"]) == "Pause intake"
     assert "fl-paused" not in out["snaps"]["resumed"]
     assert _status(out["snaps"]["resumed"]) == "applied"
+
+
+DRAWER_DOM = (
+    "function matches(n, sel) { return sel.split(',').some(one => { const m = /^\\s*(\\w+)(?:\\[([\\w-]+)\\])?\\s*$/.exec(one);\n"
+    "  return n.tagName === m[1] && (!m[2] || m[2] in n.attrs); }); }\n"
+    "function stops(root) { const out = []; const walk = (n, off) => { off = off || n.hidden || n.inert;\n"
+    "  if (!off && matches(n, 'button, a[href]') && !n.disabled) out.push(n); n.children.forEach(c => walk(c, off)); };\n"
+    "  walk(root, false); return out; }\n"
+    "function all(root, sel) { return root.children.flatMap(c => (matches(c, sel) ? [c] : []).concat(all(c, sel))); }\n"
+    "class Node {"
+)
+
+
+FIRE = ("function fire(target, type, extra) {\n"
+        "  const ev = Object.assign({type, target, button: 0, defaultPrevented: false,\n"
+        "    preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}}, extra || {});\n"
+        "  for (let n = target; n; n = n.parentNode) (n.listeners[type] || []).forEach(fn => fn.call(n, ev));\n"
+        "  (docListeners[type] || []).forEach(fn => fn(ev));\n"
+        "  return ev;\n"
+        "}\n")
+
+
+def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
+    snap = "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n"
+    drawer = ("      const sd = ids['session-drawer'], head = sd && find(sd, n => n.className === 'sd-head');\n"
+              "      const panel = sd && find(sd, n => n.className === 'sd-panel');\n"
+              "      steps.push({drawer: arg, hidden: sd ? !!sd.hidden : null, head: head ? head.textContent : null,\n"
+              "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
+              "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
+              "        focus: focusedNode && {cls: focusedNode.className, job: focusedNode.attrs['data-drawer-job'] || null,\n"
+              "          connected: focusedNode.isConnected}});\n")
+    query = ("global.document.querySelector = (sel) => { const m = /^\\[([\\w-]+)=\"([^\"]*)\"\\]$/.exec(sel);\n"
+             "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];\n"
+             "const heldStatus = [];\nconst holdStatus = JSON.parse(actionsText).some(([kind]) => kind === 'release');")
+    events = ("const winCapture = {};\n"
+              "global.addEventListener = (type, fn, capture) => {\n"
+              "  if (capture) (winCapture[type] = winCapture[type] || []).push(fn); };\n"
+              "function fire(target, type, extra) { let stopped = false;\n"
+              "  const ev = Object.assign({type, target, button: 0, defaultPrevented: false,\n"
+              "    preventDefault() { this.defaultPrevented = true; }, stopPropagation() { stopped = true; }}, extra || {});\n"
+              "  (winCapture[type] || []).forEach(fn => { if (!stopped) fn(ev); });\n"
+              "  for (let n = target; n && !stopped; n = n.parentNode) (n.listeners[type] || []).forEach(fn => fn.call(n, ev));\n"
+              "  if (!stopped) (docListeners[type] || []).forEach(fn => fn(ev));\n"
+              "  return ev;\n"
+              "}\n"
+              "Node.prototype.click = function () { steps.push({navigated: this.attrs.href || this.attrs.id}); };\n")
+    actions = ("    } else if (kind === 'keyon') {\n"
+               "      fire(arg[0] === 'body' ? body : focusedNode, 'keydown', {key: arg[1]});\n"
+               "    } else if (kind === 'tab') {\n"
+               "      steps.push({tab: arg, prevented: fire(focusedNode, 'keydown', {key: 'Tab', shiftKey: arg}).defaultPrevented});\n"
+               "    } else if (kind === 'seed') {\n"
+               "      const b = ids['fl-work'].appendChild(new Node('button'));\n"
+               "      Object.entries(arg).forEach(([k, v]) => b.setAttribute(k, v));\n"
+               "    } else if (kind === 'release') {\n"
+               "      heldStatus.splice(0).forEach(fn => fn());\n"
+               "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+               "    } else if (kind === 'key') {")
+    reply = "return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };"
+    held = ("const res = {ok: true, status: 200, json: () => Promise.resolve(status)};\n"
+            "  return holdStatus && fetches === 1 ? new Promise(resolve => heldStatus.push(() => resolve(res)))\n"
+            "    : Promise.resolve(res); };")
+    harness = (_floor_harness(session, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
+               .replace("class Node {", DRAWER_DOM, 1).replace("    } else if (kind === 'key') {", actions, 1)
+               .replace(FIRE, events, 1)
+               .replace(reply, held, 1)
+               .replace("  closest(tag) { let n = this; while (n && n.tagName !== tag) n = n.parentNode; return n || null; }",
+                        "  closest(sel) { let n = this; while (n && !matches(n, sel)) n = n.parentNode; return n || null; }\n"
+                        "  querySelectorAll(sel) { return all(this, sel); }", 1))
+    for needle in ("drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
+                   "closest(sel)", "winCapture[type] || []", "stopped = true"):
+        assert needle in harness, needle
+    return harness
+
+
+def _run_drawer(tmp_path: Path, snapshot: dict, actions: list) -> dict:
+    out = run_harness(tmp_path, _drawer_harness(SIGNED_IN, []), render_static_assets(snapshot)["app.js"],
+                      snapshot, "floor", ["fl-work", "mc-find"], [["snap", "start"], *actions])
+    return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
+        "tabs": [step["prevented"] for step in out["steps"] if "tab" in step],
+        "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step]}
+
+
+OPEN_A = ["click", {"attr": {"data-drawer-job": JOB_A}}]
+BACK_ON_A = {"cls": "tile-live", "job": JOB_A, "connected": True}
+
+
+@needs_node
+def test_live_opens_the_drawer_once_on_the_body_with_the_job_header(tmp_path: Path, live: dict) -> None:
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "open"]])
+    assert snap["start"]["mounted"] == 0
+    opened = snap["open"]
+    assert opened["hidden"] is False and opened["mounted"] == 1
+    for text in (f"job {JOB_A[:8]}", "claude", "claude-opus-5-5", "tests failing"):
+        assert text in opened["head"], opened["head"]
+    assert opened["focus"] == {"cls": "sd-close", "job": None, "connected": True}
+
+
+@needs_node
+@pytest.mark.parametrize("close", [["key", "Escape"], ["click", {"cls": "sd-backdrop"}], ["click", {"cls": "sd-close"}]],
+                         ids=["escape", "backdrop", "close-button"])
+def test_closing_hides_the_drawer_and_returns_focus_to_live(tmp_path: Path, live: dict, close: list) -> None:
+    closed = _run_drawer(tmp_path, live, [OPEN_A, close, ["snap", "closed"]])["closed"]
+    assert closed["hidden"] is True and closed["mounted"] == 1
+    assert closed["focus"] == BACK_ON_A
+
+
+@needs_node
+def test_the_drawer_survives_a_poll_and_focus_returns_to_the_new_live_button(tmp_path: Path, live: dict) -> None:
+    later = copy.deepcopy(live)
+    later["generated_at_epoch"] += 2
+    later["running"][0]["telemetry"] = {"attention": {"tests_failing": True, "looping": True}}
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["poll", later], ["snap", "polled"], ["key", "Escape"],
+                                        ["snap", "closed"], OPEN_A, ["snap", "reopened"]])
+    polled = snap["polled"]
+    assert polled["hidden"] is False and polled["mounted"] == 1 and "looping" in polled["head"]
+    assert snap["closed"]["hidden"] is True and snap["closed"]["focus"] == BACK_ON_A
+    assert snap["reopened"]["hidden"] is False and snap["reopened"]["mounted"] == 1
+
+
+@needs_node
+def test_the_server_rendered_live_button_opens_the_drawer_before_the_first_status_reply(tmp_path: Path,
+                                                                                        live: dict) -> None:
+    button = LIVE.search(_work(render_pages(live)["floor.html"]))
+    assert button[1] == JOB_A
+    snap = _run_drawer(tmp_path, live, [["seed", dict(re.findall(r'([\w-]+)="([^"]*)"', button[0]))], OPEN_A,
+                                        ["snap", "held"], ["release"], ["snap", "replied"]])
+    held = snap["held"]
+    assert held["hidden"] is False and held["head"] == f"job {JOB_A[:8]}"
+    assert held["focus"] == {"cls": "sd-close", "job": None, "connected": True}
+    assert snap["replied"]["hidden"] is False and "tests failing" in snap["replied"]["head"]
+
+
+@needs_node
+def test_the_open_drawer_keeps_keyboard_focus_inside_it(tmp_path: Path, live: dict) -> None:
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "open"], ["tab", True], ["snap", "back"], ["tab", False],
+                                        ["snap", "on"], ["key", "Escape"], ["snap", "closed"]])
+    assert "tile-live" in snap["start"]["outside"]
+    assert snap["open"]["outside"] == []
+    assert snap["tabs"] == [True, True]
+    for name in ("back", "on"):
+        assert snap[name]["hidden"] is False and snap[name]["focus"]["cls"] == "sd-close", name
+    assert snap["closed"]["outside"] == snap["start"]["outside"] and snap["closed"]["focus"] == BACK_ON_A
+
+
+@needs_node
+@pytest.mark.parametrize("target", ["focus", "body"])
+def test_the_open_drawer_keeps_background_shortcuts_from_firing(tmp_path: Path, live: dict, target: str) -> None:
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["keyon", [target, "/"]], ["snap", "open"], ["key", "Escape"],
+                                        ["keyon", ["body", "/"]], ["snap", "closed"]])
+    assert snap["open"]["hidden"] is False and snap["open"]["focus"]["cls"] == "sd-close"
+    assert snap["closed"]["hidden"] is True
+    assert snap["navigated"] == ["mc-find"]
+
+
+def test_the_drawer_ships_in_the_bundle_without_html_sinks(seeded: dict) -> None:
+    assets = render_static_assets(seeded)
+    script, css = read_asset("js/session_drawer.js"), read_asset("css/session_drawer.css")
+    assert script in assets["app.js"] and css in assets["app.css"]
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert sink not in script, sink

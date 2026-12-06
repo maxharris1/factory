@@ -47,7 +47,9 @@ from lib.dispatch.helpers import (
     _detail_field,
     _detail_project_bot,
     _detail_round_number,
+    _evidence_check_dedupe_key,
     _has_questions,
+    _is_evidence_check_approve,
     _is_full_sha,
     _matching_head,
     _pull_matches,
@@ -1862,6 +1864,8 @@ class ReadyMixin:
                 fields = parse_comment(item.body).as_dict()
             except HandoffError:
                 continue
+            if _is_evidence_check_approve(fields):
+                continue
             round_number = _round_number(fields.get("round"))
             if (
                 round_number is not None
@@ -1920,6 +1924,8 @@ class ReadyMixin:
             try:
                 fields = parse_comment(item.body).as_dict()
             except HandoffError:
+                continue
+            if _is_evidence_check_approve(fields):
                 continue
             round_number = _round_number(fields.get("round"))
             if (
@@ -2029,6 +2035,53 @@ class ReadyMixin:
             accepted_ready=accepted_ready,
         )
         self.qa.enqueue(ticket, comment, head=head, review_round=review_round)
+        return True, answered
+
+    def _queue_evidence_check(
+        self,
+        ticket: TrackedTicket,
+        approve: Comment,
+        *,
+        head: str,
+        review_round: int,
+        report_id: str,
+    ) -> tuple[bool, Comment | None]:
+        key = _evidence_check_dedupe_key(
+            ticket.repo, ticket.ticket_id, head, review_round, report_id
+        )
+        with self._connect() as connection:
+            if (
+                connection.execute(
+                    "SELECT 1 FROM jobs WHERE dedupe_key = ?", (key,)
+                ).fetchone()
+                is not None
+            ):
+                return False, None
+        self._require_cross_family_review(ticket, approve.id)
+        _job, answered = self._enqueue_or_flag(
+            ticket,
+            approve,
+            JobRequest(
+                repo=ticket.repo,
+                ticket_id=ticket.ticket_id,
+                action="review",
+                recipient=ticket.factory.reviewer_harness,
+                source_comment_id=approve.id,
+                timeout_seconds=ticket.job_timeout_minutes * 60,
+                generation=self._generation(ticket.repo, ticket.ticket_id),
+                head=head,
+                detail=self._job_detail(
+                    ticket,
+                    action="review",
+                    head=head,
+                    round_number=review_round,
+                    source="qa-evidence",
+                ),
+            ),
+            dedupe_key=key,
+            qa=self.qa.evidence(ticket, report_id),
+            accepted_ready=False,
+        )
         return True, answered
 
     def _size_flag(self, ticket: TrackedTicket) -> dict[str, int | float] | None:

@@ -18,11 +18,11 @@ jobs:
   test:
     name: test (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -51,7 +51,13 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t files < <(python scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }})
-          pytest -n 4 -m "not serial and not browser" "${files[@]}"
+          pytest -n 4 --dist worksteal --junitxml="$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" -m "not serial and not browser" "${files[@]}"
+      - name: Emit per-file timing summary
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" ]]; then
+            python scripts/shard_files.py --emit-timings "$RUNNER_TEMP/junit-${{ matrix.shard }}.xml" --workers 4
+          fi
 
   checks:
     runs-on: ubuntu-latest

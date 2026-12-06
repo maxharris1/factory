@@ -8,9 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_isolated_lib_module_selects_small_targeted_set() -> None:
-    selected = select_tests(["lib/steer_control.py"], root=ROOT)
+    selected = select_tests(["lib/ci_route.py"], root=ROOT)
     assert selected is not None
-    assert "tests/test_steer_control.py" in selected
+    assert "tests/test_ci_route.py" in selected
     assert len(selected) < 40
     for core in ALWAYS_INCLUDE:
         assert core in selected
@@ -28,6 +28,7 @@ def test_harness_infra_change_promotes_to_full_suite() -> None:
     assert select_tests(["pytest.ini"], root=ROOT) is None
     assert select_tests(["requirements-dev.txt"], root=ROOT) is None
     assert select_tests([".github/workflows/ci.yml"], root=ROOT) is None
+    assert select_tests(["scripts/shard_files.py"], root=ROOT) is None
 
 
 def test_docs_only_change_runs_only_core_fast_set() -> None:

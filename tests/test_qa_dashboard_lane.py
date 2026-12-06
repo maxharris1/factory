@@ -1,13 +1,20 @@
+import importlib.util
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+from types import MappingProxyType
 
-from lib.dashboard_pages import backlog
+import pytest
+
+from lib import dashboard_usage, usage_readings
+from lib.dashboard_pages import backlog, inbox
+from tests.test_dashboard_layout import _snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
@@ -19,19 +26,21 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def ready_url(process: subprocess.Popen[str], timeout: float = 30) -> str:
+def ready_url(process: subprocess.Popen[str], timeout: float = 30, before: list[str] | None = None) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         line = process.stdout.readline()
         if line.startswith("ready: "):
             return line.removeprefix("ready: ").strip()
+        if before is not None:
+            before.append(line.strip())
         if not line and process.poll() is not None:
             raise AssertionError(f"lane exited {process.returncode}: {process.stderr.read()}")
     raise AssertionError("lane never printed ready:")
 
 
-def boot(tmp_path: Path, port: int, pack: Path | None = None) -> subprocess.Popen[str]:
-    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port)}
+def boot(tmp_path: Path, port: int, pack: Path | None = None, **extra: str) -> subprocess.Popen[str]:
+    env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port), **extra}
     env.pop("ORCH_DB", None)
     env.pop("QA_LANE_PACK", None)
     if pack is not None:
@@ -71,6 +80,12 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             assert [job["verdict"] for job in review["jobs"]] == ["9000000004"]
             assert (in_flight["shipped"], in_flight["stopped"]) == (None, None)
             assert shipped["shipped"] is not None
+            (ship,) = (visit for visit in shipped["visits"] if visit["state"] == "ship")
+            assert [(job["action"], job["qa"]) for job in ship["jobs"]] == [("qa", {
+                "runner": "cursor-cloud", "state": "reported", "result": "PASS",
+                "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "comment": "9000000005",
+                "pr": None,
+            })]
             assert stopped["stopped"] is not None
             with urllib.request.urlopen(url + "evals.json", timeout=5) as response:
                 assert len(json.load(response)["weeks"]) == 5
@@ -95,6 +110,225 @@ def test_the_lane_serves_a_pack_when_asked(tmp_path: Path) -> None:
             assert 'data-action="show-all"' in page
         with urllib.request.urlopen(url + "status.json", timeout=5) as response:
             assert json.load(response)["feeder"]["waiting_blocked"] == 14
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _question_order(url: str) -> tuple[float, list[str]]:
+    with urllib.request.urlopen(url, timeout=5) as response:
+        status = json.load(response)
+    order = {kind.heading: [inbox.row_key(row) for row in rows] for kind, rows in inbox.groups(status)}
+    return status["generated_at_epoch"], order["A question for you"]
+
+
+def test_the_default_boot_serves_the_inbox_order_site_on_the_dashboard_origin(tmp_path: Path) -> None:
+    initial = ["acme/app#4", "acme/app#78", "acme/app#2", "acme/app#1", "acme/app#8", "acme/app#9"]
+    polled = ["acme/app#78", "acme/app#1", "acme/app#2", "acme/app#8", "acme/app#4", "acme/app#9"]
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        page = f"{url}inbox-order/inbox.html"
+        assert f"inbox order: {page}" in before
+        with urllib.request.urlopen(f"{url}status.json", timeout=5) as response:
+            seeded = json.load(response)
+        assert {row["repo"] for row in seeded["tickets"]} == {"maxharris1/factory"}
+        status = page.replace("inbox.html", "status.json")
+        for _load in range(2):
+            with urllib.request.urlopen(page, timeout=5) as response:
+                html = response.read().decode()
+            question = html.split('aria-label="A question for you"', 1)[1].split("</section>", 1)[0]
+            assert re.findall(r'data-key="([^"]*)"', question) == initial
+            loaded_at, order = _question_order(status)
+            assert order == initial
+            deadline = time.monotonic() + 10
+            while order != polled and time.monotonic() < deadline:
+                time.sleep(0.2)
+                polled_at, order = _question_order(status)
+            assert order == polled
+            assert polled_at > loaded_at
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _chips(html: str) -> list[tuple[str, str]]:
+    return [
+        (repo, label)
+        for repo, label in re.findall(
+            r'<button class="in-filter" type="button" data-repo="([^"]*)" aria-pressed="[^"]*">([^<]*)</button>',
+            html,
+        )
+    ]
+
+
+def test_the_default_boot_serves_the_inbox_repos_sites_on_the_dashboard_origin(tmp_path: Path) -> None:
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        static_page = f"{url}inbox-repos/inbox.html"
+        empty_page = f"{url}inbox-repos-empty/inbox.html"
+        assert f"inbox repos: {static_page}" in before
+        assert f"inbox repos empty: {empty_page}" in before
+
+        with urllib.request.urlopen(static_page, timeout=5) as response:
+            html = response.read().decode()
+        assert _chips(html) == [("acme/app", "acme/app"), ("Other/APP", "Other/APP"), ("maxharris1/coo", "coo")]
+        assert "driver-only" not in html
+
+        empty_status = empty_page.replace("inbox.html", "status.json")
+        for _load in range(2):
+            with urllib.request.urlopen(empty_page, timeout=5) as response:
+                empty_html = response.read().decode()
+            assert _chips(empty_html) == [("acme/app", "acme/app"), ("Other/APP", "Other/APP"), ("maxharris1/coo", "coo")]
+            with urllib.request.urlopen(empty_status, timeout=5) as response:
+                loaded = json.load(response)
+            assert [opt.repo for opt in inbox.repo_chips(loaded)] == ["acme/app", "Other/APP", "maxharris1/coo"]
+            deadline = time.monotonic() + 10
+            current = loaded
+            while inbox.groups(current, "acme/app") and time.monotonic() < deadline:
+                time.sleep(0.2)
+                with urllib.request.urlopen(empty_status, timeout=5) as response:
+                    current = json.load(response)
+            assert inbox.groups(current, "acme/app") == []
+            assert [(opt.repo, opt.label) for opt in inbox.repo_chips(current)] == [
+                ("Other/APP", "APP"),
+                ("maxharris1/coo", "coo"),
+            ]
+            assert current["generated_at_epoch"] > loaded["generated_at_epoch"]
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _load_lane():
+    spec = importlib.util.spec_from_file_location("qa_dashboard_lane_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_every_mounted_site_refreshes_snapshot_timestamp_on_inbox_load(tmp_path: Path) -> None:
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="60")
+    try:
+        url = ready_url(process)
+        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty"):
+            base = f"{url}{prefix.lstrip('/')}"
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                boot_epoch = json.load(response)["generated_at_epoch"]
+            time.sleep(0.05)
+            with urllib.request.urlopen(f"{base}/inbox.html", timeout=5) as response:
+                html = response.read().decode()
+            match = re.search(r'data-generated="([^"]+)"', html)
+            assert match is not None, f"missing data-generated in {prefix}/inbox.html"
+            html_generated = float(match.group(1))
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                loaded_epoch = json.load(response)["generated_at_epoch"]
+            assert loaded_epoch > boot_epoch, f"{prefix} did not refresh on load"
+            assert abs(html_generated - loaded_epoch) < 1.0
+            if prefix == "/inbox-repos":
+                assert _chips(html) == [("acme/app", "acme/app"), ("Other/APP", "Other/APP"), ("maxharris1/coo", "coo")]
+            time.sleep(0.05)
+            with urllib.request.urlopen(f"{base}/inbox.html", timeout=5) as response:
+                response.read()
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                reloaded_epoch = json.load(response)["generated_at_epoch"]
+            assert reloaded_epoch > loaded_epoch, f"{prefix} did not refresh on reload"
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_mounted_site_load_refreshes_past_stale_window_and_ignores_superseded_poll(
+    tmp_path: Path, monkeypatch
+) -> None:
+    lane = _load_lane()
+    clock = [1000.0]
+    monkeypatch.setattr(lane.time, "time", lambda: clock[0])
+
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    snapshot = {**_snapshot(seed_dir), **json.loads(lane.REPOS_PACK.read_text(encoding="utf-8"))}
+
+    static_dir = tmp_path / "static"
+    site = lane.MountedSite(static_dir, snapshot, "/inbox-repos")
+    assert json.loads((static_dir / "status.json").read_text(encoding="utf-8"))["generated_at_epoch"] == 1000.0
+
+    clock[0] = 1200.0
+    site.load()
+    assert json.loads((static_dir / "status.json").read_text(encoding="utf-8"))["generated_at_epoch"] == 1200.0
+    assert 'data-generated="1200.0"' in (static_dir / "inbox.html").read_text(encoding="utf-8")
+    assert site.timer is None
+
+    polling_dir = tmp_path / "polling"
+    polling = lane.MountedSite(polling_dir, snapshot, "/inbox-repos-empty", 60.0, lane.repos_empty_poll)
+    stale_timer = None
+    try:
+        polling.load()
+        stale_timer = polling.timer
+        assert stale_timer is not None
+
+        clock[0] = 1210.0
+        polling.load()
+        assert polling.timer is not None and polling.timer is not stale_timer
+
+        clock[0] = 1215.0
+        stale_timer.function(*stale_timer.args, **stale_timer.kwargs)
+
+        status = json.loads((polling_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["generated_at_epoch"] == 1210.0
+        assert inbox.groups(status, "acme/app") != []
+    finally:
+        if stale_timer is not None:
+            stale_timer.cancel()
+        if polling.timer is not None:
+            polling.timer.cancel()
+
+
+def test_the_lane_seeds_stale_cursor_weekly_usage_for_efficiency_and_chip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = boot(tmp_path, free_port())
+    try:
+        url = ready_url(process)
+        with urllib.request.urlopen(url + "status.json", timeout=5) as response:
+            assert response.status == 200
+            status = json.load(response)
+        [cursor] = [entry for entry in status["usage"]["accounts"] if entry["account"] == "cursor-default"]
+        assert cursor["harness"] == "cursor"
+        assert cursor["state"] == "stale"
+        assert cursor["source"] == "usage record"
+        assert cursor["seven_day"]["state"] == "stale"
+        assert cursor["seven_day"]["used"] == 0.64
+        assert cursor["seven_day"]["resets_at"] > status["generated_at_epoch"]
+        assert cursor["age_seconds"] > usage_readings.STALE_SECONDS
+
+        with urllib.request.urlopen(url + "efficiency.html", timeout=5) as response:
+            assert response.status == 200
+            page = response.read().decode()
+        desktop = page.split('<table class="ef-usage">', 1)[1].split("</table>", 1)[0]
+        phone = page.split('<div class="ef-accts">', 1)[1].split('<p class="ef-hnote-ph">', 1)[0]
+        assert "64% used · stale, read 1d 1h ago" in desktop
+        assert "64% used · stale, read 1d 1h ago" in phone
+
+        chip = re.search(r'<a class="uchip" id="usage-chip"[^>]*>.*?</a>', page, flags=re.DOTALL)
+        assert chip is not None
+        assert " hidden>" not in chip.group(0)
+        assert '<span class="uc-name cursor">cursor</span><span class="uc-stale">64% used · stale 1d 1h</span>' in chip.group(0)
+
+        monkeypatch.setattr(dashboard_usage, "NOT_TRACKED", MappingProxyType({}))
+        reading = usage_readings.Reading(
+            "seven_day",
+            cursor["seven_day"]["used"],
+            cursor["seven_day"]["resets_at"],
+            cursor["seven_day"]["observed_at"],
+        )
+        window = dashboard_usage._window(reading, status["generated_at_epoch"], "cursor")
+        assert window["state"] == "stale"
+        assert window["used"] == 0.64
     finally:
         process.kill()
         process.wait(timeout=10)
