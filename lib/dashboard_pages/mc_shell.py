@@ -13,9 +13,9 @@ from typing import NamedTuple
 
 from lib import dashboard_accounts
 from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
-from lib.dashboard_pages.common import _e, duration
+from lib.dashboard_pages.common import _e, duration, px_strip
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, yours_waiting
-from lib.dashboard_pages.shell import _band, document, px_strip
+from lib.dashboard_pages.shell import _band, document
 from lib.dashboard_pages.story import story_main
 from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset

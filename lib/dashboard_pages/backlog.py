@@ -12,9 +12,8 @@ from datetime import datetime
 from typing import Callable, NamedTuple
 
 from lib.dashboard_pages.cockpit import inbox_tickets
-from lib.dashboard_pages.common import _e, _num, _panel, duration, ticket_page_href
+from lib.dashboard_pages.common import _e, _num, _panel, duration, px_strip, ticket_page_href
 from lib.dashboard_pages.lanes import lane_devices
-from lib.dashboard_pages.shell import px_strip
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/backlog.css")
