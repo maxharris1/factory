@@ -2310,15 +2310,15 @@ class ReadyMixin:
 
     def _latest_review_head(self, ticket: TrackedTicket) -> str | None:
         with self._connect() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 """
-                SELECT head FROM jobs
+                SELECT head, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
                 ORDER BY created_at DESC, rowid DESC
-                LIMIT 1
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
+            ).fetchall()
+        row = next((row for row in rows if _detail_field(row["detail"], "source") != "qa-evidence"), None)
         if row is None or row["head"] is None:
             return None
         return str(row["head"])

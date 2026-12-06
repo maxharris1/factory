@@ -165,6 +165,7 @@ class T4Mixin:
         refusal = self._approve_refusal(comment, fields)
         if refusal is not None:
             return True, refusal.outcome
+        self.qa.record_evidence_approval(ticket, comment.id, job)
         return True, "evidence-check-approved"
 
     def _paused_for_qa(self, ticket: TrackedTicket) -> bool:

@@ -224,6 +224,14 @@ def failed_column(qa: QaFix | None) -> str | None:
     return json.dumps(sorted(qa.failed)) if qa is not None and qa.failed else None
 
 
+def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | None:
+    detail = json.loads(job_detail.load_row(connection, job["id"], job["detail"]) or "{}")
+    evidence = detail.get("evidence")
+    qa = evidence.get("qa") if isinstance(evidence, dict) else None
+    report_id = qa.get("report_id") if isinstance(qa, dict) else None
+    return report_id if isinstance(report_id, str) else None
+
+
 def decide_gate(
     verdict: str, status: QaStatus, *, waited_out: bool = False, checked: bool = False
 ) -> GateAction:
@@ -747,32 +755,47 @@ class QaCoordinator:
     def _evidence_checked(
         self, ticket: TrackedTicket, approve_id: str, head: str, report_id: str
     ) -> bool:
+        key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
-            rows = connection.execute(
+            approving = connection.execute(
                 """
-                SELECT jobs.id, jobs.detail, jobs.handoff_comment_id = ? AS approving,
-                       handled_comments.outcome
-                FROM jobs LEFT JOIN handled_comments
-                  ON handled_comments.repo = lower(jobs.repo)
-                 AND handled_comments.ticket_id = jobs.ticket_id
-                 AND handled_comments.comment_id = jobs.handoff_comment_id
-                WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ? AND jobs.action = 'review'
-                  AND (jobs.handoff_comment_id = ? OR jobs.head = ?)
+                SELECT id, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
+                  AND handoff_comment_id = ?
+                ORDER BY rowid LIMIT 1
                 """,
-                (approve_id, ticket.repo.lower(), ticket.ticket_id, approve_id, head),
-            ).fetchall()
-            for row in rows:
-                detail = json.loads(job_detail.load_row(connection, row["id"], row["detail"]) or "{}")
-                evidence = detail.get("evidence")
-                qa = evidence.get("qa") if isinstance(evidence, dict) else None
-                if not isinstance(qa, dict) or qa.get("report_id") != report_id:
-                    continue
-                if detail.get("source") == "qa-evidence":
-                    if row["outcome"] == "evidence-check-approved":
-                        return True
-                elif row["approving"]:
-                    return True
-        return False
+                (*key, approve_id),
+            ).fetchone()
+            if approving is not None and _carried_report(connection, approving) == report_id:
+                return True
+            return (
+                connection.execute(
+                    """
+                    SELECT 1 FROM qa_evidence_approvals AS approval
+                    JOIN handled_comments
+                      ON handled_comments.repo = approval.repo
+                     AND handled_comments.ticket_id = approval.ticket_id
+                     AND handled_comments.comment_id = approval.comment_id
+                     AND handled_comments.outcome = 'evidence-check-approved'
+                    JOIN jobs ON jobs.id = approval.job_id
+                    WHERE approval.repo = ? AND approval.ticket_id = ?
+                      AND approval.report_id = ? AND jobs.head = ?
+                    """,
+                    (*key, report_id, head),
+                ).fetchone()
+                is not None
+            )
+
+    def record_evidence_approval(self, ticket: TrackedTicket, comment_id: str, job: sqlite3.Row) -> None:
+        with self.connect() as connection:
+            report_id = _carried_report(connection, job)
+            if report_id is None:
+                return
+            connection.execute(
+                "INSERT OR IGNORE INTO qa_evidence_approvals VALUES (?, ?, ?, ?, ?)",
+                (ticket.repo.lower(), ticket.ticket_id, comment_id, job["id"], report_id),
+            )
+            connection.commit()
 
     def status(self, ticket: TrackedTicket, head: str) -> QaStatus:
         with self.connect() as connection:

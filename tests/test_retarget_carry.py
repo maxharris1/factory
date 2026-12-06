@@ -15,7 +15,7 @@ from lib.orch_yml import Approvals
 from lib.queue import JobRequest
 from lib.update_check import RebaseScope, RetargetDelta
 from tests.merge_queue_support import sha
-from tests.qa_support import qa_config, scenarios
+from tests.qa_support import evidence_verdict, qa_config, qa_report, scenarios
 from tests.test_dispatch_answers_handoff import HANDOFF
 from tests.test_qa_heads import ISSUE, QA_BRIEF
 from tests.test_dispatcher import READY, VERDICT, comment
@@ -1146,3 +1146,38 @@ def test_manual_rebase_noop_from_handed_off_preserves_handoff_approval(tmp_path:
     assert qa_rows == [(NEW_HEAD, "queued")]
     assert qa_jobs == [(NEW_HEAD, "queued")]
     assert handoff_rows == [("approve-1", NEW_HEAD, 2)]
+
+
+def test_an_evidence_check_at_the_carried_head_releases_the_held_approve(tmp_path: Path) -> None:
+    carry = Carry(tmp_path, "review", UNCHANGED)
+    ticket = ready_on(tmp_path, carry.github, NEW_HEAD)
+    ready_comment = replace(ticket.comments[-1], body=ticket.comments[-1].body + "\n" + scenarios("qa-1"))
+    base = replace(
+        carry._shipped(ticket),
+        comments=(APPROVE, *ticket.comments[:-1], ready_comment),
+        factory=replace(ticket.factory, ship="handoff", qa=qa_config(gate="block")),
+        ci={NEW_HEAD: GREEN},
+        brief_comment=QA_BRIEF,
+        issue_body=ISSUE,
+    )
+    for _ in range(3):
+        carry.dispatcher.process(base)
+    (qa_job,) = [job for job in carry.queue.outstanding() if job.request.action == "qa"]
+    claimed = carry.queue.claim(qa_job.request.recipient)
+    pass_report = comment("qa-pass", qa_report(NEW_HEAD, "PASS"), author="maxharris1", created_at=10**11 + 1)
+    carry.queue.finish(claimed.id, owner=claimed.request.recipient, handoff_comment_id="qa-pass")
+    base = replace(base, comments=(*base.comments, pass_report))
+    for _ in range(2):
+        carry.dispatcher.process(base)
+    check = carry.queue.claim("codex")
+    assert json.loads(check.request.detail)["source"] == "qa-evidence"
+    assert check.request.head == NEW_HEAD
+    evidence = comment("e1", evidence_verdict(NEW_HEAD, "2/3"), author="maxharris1", created_at=10**11 + 2)
+    carry.queue.finish(check.id, owner="codex", handoff_comment_id="e1")
+    base = replace(base, comments=(*base.comments, evidence))
+    for _ in range(3):
+        carry.dispatcher.process(base)
+
+    assert outcome(carry.queue, "e1") == "evidence-check-approved"
+    assert outcome(carry.queue, "approve-1") == "handed-off"
+    assert carry.dispatcher.review_actions.handoffs == [NEW_HEAD]

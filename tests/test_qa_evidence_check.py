@@ -12,6 +12,7 @@ from lib.brief import render_brief
 from lib.dispatch.types import Comment
 from lib.factory_md import parse_factory_context
 from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
+from lib.queue import JobRequest
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -536,3 +537,33 @@ def test_retried_evidence_check_job_releases_waiting_approve(tmp_path: Path) -> 
 
     assert _outcome(run, "e1") == "evidence-check-approved"
     assert run.actions.handoffs == [HEAD_A]
+
+
+def test_a_later_review_reusing_the_approve_id_does_not_carry_its_report_for_the_approve(
+    tmp_path: Path,
+) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    run.queue.enqueue(
+        JobRequest(
+            repo=REPO, ticket_id=TICKET, action="review", recipient="codex",
+            source_comment_id="r1", timeout_seconds=600, head=HEAD_A,
+            detail=json.dumps(
+                {
+                    "action": "review",
+                    "round": "2/3",
+                    "evidence": {
+                        "qa": {"report_id": "q1", "result": "PASS", "report_url": None, "evidence_url": None}
+                    },
+                }
+            ),
+        ),
+        dedupe_key="later-review",
+    )
+    later = run.queue.claim("codex")
+    assert later is not None
+    run.queue.finish(later.id, owner="codex", handoff_comment_id="v1")
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]

@@ -711,3 +711,33 @@ def test_rerun_qa_carries_the_live_scenarios_of_a_spilled_run(tmp_path: Path) ->
 
     [rerun] = [job for job in run.queue.outstanding() if job.request.action == "qa"]
     assert json.loads(rerun.request.detail)["live"] == detail["live"]
+
+
+def test_an_evidence_approve_of_one_report_does_not_release_a_rerun_report(tmp_path: Path) -> None:
+    from tests.test_dashboard_cockpit import _body
+
+    run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
+    _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_a", "lane-1/qa-1/home.png"))
+    run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+    run.poll(4)
+    approve_evidence_check(run, "e1")
+    run.poll(2)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+
+    run.post("rr-1", _body("rerun-qa", "Check again", head=HEAD_A))
+    run.poll()
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
+        ("queued-rerun-qa",)
+    ]
+    run.finish("qa", None)
+    _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_b", "lane-1/qa-1/home.png"))
+    run.post("q2", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+    run.poll(4)
+    second = run.queue.claim("codex")
+    assert second is not None
+    assert json.loads(second.request.detail)["evidence"]["qa"]["report_id"] == "q2"
+    run.queue.finish(second.id, owner="codex", handoff_comment_id="e1")
+    run.post("ok-a", f"/ok {HEAD_A}", author="maxharris1")
+    run.poll(4)
+
+    assert run.actions.merges == []
