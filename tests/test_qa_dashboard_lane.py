@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import urllib.request
 from pathlib import Path
 
 from lib.dashboard_pages import backlog, inbox
+from tests.test_dashboard_layout import _snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
@@ -189,3 +191,88 @@ def test_the_default_boot_serves_the_inbox_repos_sites_on_the_dashboard_origin(t
     finally:
         process.kill()
         process.wait(timeout=10)
+
+
+def _load_lane():
+    spec = importlib.util.spec_from_file_location("qa_dashboard_lane_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_every_mounted_site_refreshes_snapshot_timestamp_on_inbox_load(tmp_path: Path) -> None:
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="60")
+    try:
+        url = ready_url(process)
+        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty"):
+            base = f"{url}{prefix.lstrip('/')}"
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                boot_epoch = json.load(response)["generated_at_epoch"]
+            time.sleep(0.05)
+            with urllib.request.urlopen(f"{base}/inbox.html", timeout=5) as response:
+                html = response.read().decode()
+            match = re.search(r'data-generated="([^"]+)"', html)
+            assert match is not None, f"missing data-generated in {prefix}/inbox.html"
+            html_generated = float(match.group(1))
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                loaded_epoch = json.load(response)["generated_at_epoch"]
+            assert loaded_epoch > boot_epoch, f"{prefix} did not refresh on load"
+            assert abs(html_generated - loaded_epoch) < 1.0
+            if prefix == "/inbox-repos":
+                assert _chips(html) == [("acme/app", "acme/app"), ("Other/APP", "Other/APP"), ("maxharris1/coo", "coo")]
+            time.sleep(0.05)
+            with urllib.request.urlopen(f"{base}/inbox.html", timeout=5) as response:
+                response.read()
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                reloaded_epoch = json.load(response)["generated_at_epoch"]
+            assert reloaded_epoch > loaded_epoch, f"{prefix} did not refresh on reload"
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_mounted_site_load_refreshes_past_stale_window_and_ignores_superseded_poll(
+    tmp_path: Path, monkeypatch
+) -> None:
+    lane = _load_lane()
+    clock = [1000.0]
+    monkeypatch.setattr(lane.time, "time", lambda: clock[0])
+
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    snapshot = {**_snapshot(seed_dir), **json.loads(lane.REPOS_PACK.read_text(encoding="utf-8"))}
+
+    static_dir = tmp_path / "static"
+    site = lane.MountedSite(static_dir, snapshot, "/inbox-repos")
+    assert json.loads((static_dir / "status.json").read_text(encoding="utf-8"))["generated_at_epoch"] == 1000.0
+
+    clock[0] = 1200.0
+    site.load()
+    assert json.loads((static_dir / "status.json").read_text(encoding="utf-8"))["generated_at_epoch"] == 1200.0
+    assert 'data-generated="1200.0"' in (static_dir / "inbox.html").read_text(encoding="utf-8")
+    assert site.timer is None
+
+    polling_dir = tmp_path / "polling"
+    polling = lane.MountedSite(polling_dir, snapshot, "/inbox-repos-empty", 60.0, lane.repos_empty_poll)
+    stale_timer = None
+    try:
+        polling.load()
+        stale_timer = polling.timer
+        assert stale_timer is not None
+
+        clock[0] = 1210.0
+        polling.load()
+        assert polling.timer is not None and polling.timer is not stale_timer
+
+        clock[0] = 1215.0
+        stale_timer.function(*stale_timer.args, **stale_timer.kwargs)
+
+        status = json.loads((polling_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["generated_at_epoch"] == 1210.0
+        assert inbox.groups(status, "acme/app") != []
+    finally:
+        if stale_timer is not None:
+            stale_timer.cancel()
+        if polling.timer is not None:
+            polling.timer.cancel()

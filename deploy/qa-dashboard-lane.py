@@ -127,16 +127,22 @@ class MountedSite:
     def publish(self, snapshot: dict) -> None:
         write_snapshot_pages(self.site, {**snapshot, "generated_at_epoch": time.time()})
 
+    def _poll(self) -> None:
+        with self.lock:
+            if self.timer is not threading.current_thread():
+                return
+            self.publish(self.poll_fn(self.snapshot))
+
     def load(self) -> None:
-        if self.poll_fn is None or self.poll_seconds is None:
-            return
         with self.lock:
             if self.timer is not None:
                 self.timer.cancel()
+                self.timer = None
             self.publish(self.snapshot)
-            self.timer = threading.Timer(self.poll_seconds, self.publish, (self.poll_fn(self.snapshot),))
-            self.timer.daemon = True
-            self.timer.start()
+            if self.poll_fn is not None and self.poll_seconds is not None:
+                self.timer = threading.Timer(self.poll_seconds, self._poll)
+                self.timer.daemon = True
+                self.timer.start()
 
     def mount(self, http, server) -> None:
         view = _Mounted(server, http.DirSource(http.open_root(self.site)))
