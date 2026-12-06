@@ -9,7 +9,7 @@ import pytest
 from lib import steer_loop
 from lib.harnesses.resume_steer import NO_SESSION_ID, RESUME_TEXT, Unsupported, resume_command
 from lib.job_run import Budget
-from lib.steer_control import SteerRequest, enqueue_request, new_request, poll_requests
+from lib.steer_control import SteerError, SteerRequest, ack_request, enqueue_request, new_request, poll_requests
 from lib.steer_loop import SteerLoop
 
 JOB = "job1"
@@ -52,11 +52,12 @@ class Rig:
     resume: object
     now: list[float] = field(default_factory=lambda: [0.0])
     log: list[tuple] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.session = FakeSession(self.log)
         self.budget = LoggedBudget(self.log, lambda: self.now[0])
-        self.loop = SteerLoop(self.spool, JOB, self.resume, self.session, self.budget)
+        self.loop = SteerLoop(self.spool, JOB, self.resume, self.session, self.budget, self.messages.append)
 
     def send(self, op: str, text: str | None = None) -> SteerRequest:
         request = new_request(JOB, op, "alice", text=text)
@@ -129,6 +130,7 @@ def test_pause_runs_its_hooks_only_after_the_child_stops(rig):
         ("record", "alice", "pause", None, "applied", False),
     ]
     assert rig.ack(pause) == ("applied", "")
+    assert rig.messages == []
 
 
 def test_nudge_while_paused_credits_only_paused_time(rig):
@@ -179,6 +181,7 @@ def test_nudge_without_session_id_fails_and_keeps_running(rig):
     assert rig.loop.tick() == "keep"
     assert rig.ack(nudge) == ("failed", NO_SESSION_ID)
     assert rig.log == [("record", "alice", "nudge", "hi", "failed", False)]
+    assert rig.messages == []
 
 
 @pytest.mark.parametrize("op", ["nudge", "pause"])
@@ -222,6 +225,7 @@ def test_idle_stops_at_the_first_launch_or_cancel(rig, ops, expected, left):
 def test_child_exit_while_running_ends_quietly(rig):
     assert rig.loop.after(True) == "end"
     assert rig.log == []
+    assert rig.messages == []
 
 
 def test_idle_without_a_launch_stays_paused(rig):
@@ -241,3 +245,109 @@ def test_session_id_is_read_when_each_request_steps(rig):
     rig.send("nudge", "two")
     rig.loop.tick()
     assert rig.loop.after(False) == argv("S-2", "two")
+
+
+FAILURES = {
+    "oserror": OSError("disk gone"),
+    "steer-error": SteerError("spool broken"),
+    "false": False,
+}
+
+
+def failing_ack(monkeypatch, failure, times: int = 1) -> list[tuple]:
+    calls = []
+
+    def fake(spool, request_id, status, detail=""):
+        calls.append((request_id, status, detail))
+        if len(calls) <= times:
+            if failure is False:
+                return False
+            raise failure
+        return ack_request(spool, request_id, status, detail)
+
+    monkeypatch.setattr(steer_loop, "ack_request", fake)
+    return calls
+
+
+def counted_steps(monkeypatch) -> list[object]:
+    events = []
+    real = steer_loop.step
+
+    def spy(state, event):
+        events.append(event)
+        return real(state, event)
+
+    monkeypatch.setattr(steer_loop, "step", spy)
+    return events
+
+
+@pytest.mark.parametrize("failure", FAILURES.values(), ids=FAILURES.keys())
+def test_failed_ack_is_retried_alone_on_a_later_poll(rig, monkeypatch, failure):
+    calls = failing_ack(monkeypatch, failure)
+    events = counted_steps(monkeypatch)
+    resume = rig.send("resume")
+    assert rig.loop.tick() == "keep"
+    assert rig.ack(resume) is None
+    assert rig.calls("record") == [("record", "alice", "resume", None, "applied", False)]
+    assert len(rig.messages) == 1
+    assert resume.id in rig.messages[0]
+    assert rig.loop.tick() == "keep"
+    assert rig.ack(resume) == ("applied", "already")
+    assert calls == [(resume.id, "applied", "already")] * 2
+    assert len(rig.calls("record")) == 1
+    assert len(rig.messages) == 1
+    assert len(events) == 1
+    assert rig.loop.tick() == "keep"
+    assert len(calls) == 2
+
+
+def test_ack_that_fails_twice_logs_once(rig, monkeypatch):
+    calls = failing_ack(monkeypatch, OSError("disk gone"), times=2)
+    resume = rig.send("resume")
+    rig.loop.tick()
+    rig.loop.tick()
+    assert rig.ack(resume) is None
+    rig.loop.tick()
+    assert rig.ack(resume) == ("applied", "already")
+    assert len(calls) == 3
+    assert len(rig.messages) == 1
+    assert len(rig.calls("record")) == 1
+
+
+def test_terminating_request_retries_its_ack_on_the_next_idle(rig, monkeypatch):
+    failing_ack(monkeypatch, OSError("disk gone"))
+    events = counted_steps(monkeypatch)
+    pause = rig.send("pause")
+    assert rig.loop.tick() == "stop"
+    assert rig.loop.after(False) == "paused"
+    assert rig.ack(pause) is None
+    assert rig.loop.idle() == "paused"
+    assert rig.ack(pause) == ("applied", "")
+    assert rig.calls("budget.pause") == [("budget.pause",)]
+    assert rig.calls("set_paused") == [("set_paused", True)]
+    assert len(rig.calls("record")) == 1
+    assert len(rig.messages) == 1
+    assert len(events) == 1
+
+
+def test_poll_error_logs_once_per_message_and_recovers(rig, monkeypatch):
+    errors = [SteerError("a"), SteerError("a"), OSError("b")]
+
+    def flaky(spool, job_id):
+        if errors:
+            raise errors.pop(0)
+        return poll_requests(spool, job_id)
+
+    monkeypatch.setattr(steer_loop, "poll_requests", flaky)
+    assert rig.loop.tick() == "keep"
+    assert rig.loop.idle() == "paused"
+    assert rig.loop.tick() == "keep"
+    assert len(rig.messages) == 2
+    assert "a" in rig.messages[0]
+    assert "b" in rig.messages[1]
+    assert rig.calls("record") == []
+    resume = rig.send("resume")
+    assert rig.loop.tick() == "keep"
+    assert rig.ack(resume) == ("applied", "already")
+    assert len(rig.calls("record")) == 1
+    assert len(rig.messages) == 2

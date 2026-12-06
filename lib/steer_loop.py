@@ -22,10 +22,10 @@ from lib.harnesses.resume_steer import (
     Unsupported,
     step,
 )
-from lib.steer_control import ack_request, poll_requests
+from lib.steer_control import SteerError, ack_request, poll_requests
 
 if TYPE_CHECKING:
-    from lib.job_run import Budget
+    from lib.job_run import Budget, Log
 
 
 class SteerSession(Protocol):
@@ -47,6 +47,7 @@ class SteerLoop:
         resume: ResumeCommand | Unsupported,
         session: SteerSession,
         budget: Budget,
+        log: Log,
     ) -> None:
         self._spool = spool
         self._job_id = job_id
@@ -55,6 +56,9 @@ class SteerLoop:
         self._state = State(Phase.RUNNING, resume)
         self._kept: tuple[Action, ...] = ()
         self._stepped: set[str] = set()
+        self._log = log
+        self._unacked: dict[str, Ack] = {}
+        self._poll_errors: set[str] = set()
 
     def tick(self) -> Literal["keep", "stop", "cancel"]:
         for actions in self._steps():
@@ -84,7 +88,18 @@ class SteerLoop:
         return "paused" if self._state.phase is Phase.PAUSED else "end"
 
     def _steps(self) -> Iterator[tuple[Action, ...]]:
-        for request in poll_requests(self._spool, self._job_id):
+        try:
+            requests = poll_requests(self._spool, self._job_id)
+        except (SteerError, OSError) as error:
+            if str(error) not in self._poll_errors:
+                self._poll_errors.add(str(error))
+                self._log(f"steer poll failed: {error}")
+            return
+        pending = {request.id for request in requests}
+        self._unacked = {request_id: ack for request_id, ack in self._unacked.items() if request_id in pending}
+        for ack in list(self._unacked.values()):
+            self._ack(ack)
+        for request in requests:
             if request.id not in self._stepped:
                 self._stepped.add(request.id)
                 self._state, actions = step(
@@ -96,8 +111,8 @@ class SteerLoop:
         argv = None
         for action in actions:
             match action:
-                case Ack(request_id, status, detail):
-                    ack_request(self._spool, request_id, status, detail)
+                case Ack():
+                    self._ack(action)
                 case Record(actor, op, text, status, pinned_to_pr):
                     self._session.record_steer(actor, op, text, status, pinned_to_pr)
                 case PauseBudget():
@@ -111,3 +126,16 @@ class SteerLoop:
                 case Terminate() | Cancel():
                     pass
         return argv
+
+    def _ack(self, ack: Ack) -> None:
+        try:
+            acked = ack_request(self._spool, ack.request_id, ack.status, ack.detail)
+            reason = "no pending request"
+        except (SteerError, OSError) as error:
+            acked, reason = False, str(error)
+        if acked:
+            self._unacked.pop(ack.request_id, None)
+            return
+        if ack.request_id not in self._unacked:
+            self._log(f"steer ack {ack.request_id} failed: {reason}")
+        self._unacked[ack.request_id] = ack
