@@ -3213,3 +3213,79 @@ def test_lane_telemetry_finishes_after_the_qa_job_is_done(tmp_path: Path, replay
     lab.tick()
 
     assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+def test_a_written_replay_stays_discoverable_when_its_first_row_write_fails(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    activity.say("final evidence")
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        telemetry.ensure_table(connection)
+        connection.execute(
+            f"CREATE TRIGGER transient BEFORE INSERT ON {telemetry.TABLE} BEGIN SELECT RAISE(FAIL, 'busy'); END"
+        )
+    lab.tick()
+    assert lab.lanes()[0][3] == "reported"
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        connection.execute("DROP TRIGGER transient")
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["final evidence"]
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_failing_telemetry_table_does_not_stop_qa_startup(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
+) -> None:
+    def full(connection: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(telemetry, "ensure_table", full)
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root if replay else None, activity)
+    job = lab.enqueue(ids=1)
+    lab.tick(2)
+
+    assert lab.lanes()[0][3] == "reported"
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert all("database or disk is full" in line for line in lab.logs if "qa activity" in line)
+
+
+def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch(tmp_path: Path, replay_root: Path) -> None:
+    plain = Lab(tmp_path / "plain", lanes=1)
+    activity = Activity()
+    slow = streaming_lab(tmp_path / "slow", replay_root, activity)
+    jobs = {}
+    for lab in (plain, slow):
+        jobs[id(lab)] = lab.enqueue(ids=1)
+        lab.silent.add((0, 1))
+        lab.worker.tick()
+        started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+        lab.run.now[0] = started + 299
+
+    def slow_fetch(agent_id: str) -> list[ActivityEntry]:
+        slow.run.now[0] += 2
+        raise TimeoutError("conversation fetch timed out")
+
+    slow.fakes["claude-cloud"].activity = slow_fetch
+    heartbeat = "SELECT state, last_activity_at FROM jobs WHERE id = ?"
+    for lab in (plain, slow):
+        lab.worker.tick()
+    assert slow.lanes() == plain.lanes()
+    assert slow.lanes()[0][3] == "running"
+    assert slow.run.rows(heartbeat, jobs[id(slow)]) == plain.run.rows(heartbeat, jobs[id(plain)])
+
+    for lab in (plain, slow):
+        lab.silent.clear()
+        lab.worker.tick()
+    assert slow.lanes() == plain.lanes()
+    assert slow.header()["result"] == plain.header()["result"] == "PASS"

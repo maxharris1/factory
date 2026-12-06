@@ -524,8 +524,11 @@ def serving_accounts_for(runners: Mapping[str, Runner]) -> dict[str, dict[str, f
 
 @dataclass
 class LaneStream:
+    job: Job
+    row: LaneRow
     replay: telemetry.Replay
     written: set[str]
+    recorded: bool = False
 
 
 @dataclass
@@ -555,11 +558,12 @@ class QaWorker:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
     _streams: dict[str, LaneStream] = field(default_factory=dict)
     _replay_notes: dict[str, str] = field(default_factory=dict)
+    _polls: list[tuple[Job, LaneRow]] = field(default_factory=list)
+    _telemetry_ready: bool = False
 
     def __post_init__(self) -> None:
         with self.queue.connect() as connection:
             ensure_qa_lanes(connection)
-            telemetry.ensure_table(connection)
 
     def tick(self) -> None:
         self._recycle()
@@ -581,7 +585,7 @@ class QaWorker:
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
             except Exception as exc:
                 self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
-        self._end_streams()
+        self._replay()
 
     def _recycle(self) -> None:
         for repo, entry in self.evidence.items():
@@ -770,7 +774,7 @@ class QaWorker:
         self._grant(job, plan, waiting)
         for row in self._lanes(detail.run_id):
             if row.state == "running":
-                self._stream(job, row)
+                self._polls.append((job, row))
                 self._watch(plan, row)
         rows = self._lanes(detail.run_id)
         if any(row.state in OPEN for row in rows):
@@ -924,18 +928,42 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
+    def _replay(self) -> None:
+        polls, self._polls = self._polls, []
+        if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
+            return
+        try:
+            if not self._telemetry_ready:
+                with self.queue.connect() as connection:
+                    telemetry.ensure_table(connection)
+                self._telemetry_ready = True
+        except Exception as exc:
+            self.log(f"qa activity streams: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return
+        due = {row.lane_id: (job, row) for job, row in polls}
+        for stream in self._streams.values():
+            if not stream.recorded:
+                due.setdefault(stream.row.lane_id, (stream.job, stream.row))
+        for job, row in due.values():
+            self._stream(job, row)
+        self._end_streams()
+
     def _stream(self, job: Job, row: LaneRow) -> None:
         activity: Callable[[str], list[ActivityEntry]] | None = getattr(
             self.runners[row.runner], "activity", None
         )
-        if activity is None or not self.environ.get(telemetry.REPLAY_ROOT_ENV):
+        if activity is None:
             return
         try:
-            stream = self._streams.get(row.lane_id) or self._open_stream(row)
+            stream = self._streams.get(row.lane_id) or self._open_stream(job, row)
             if stream is None:
                 return
             self._streams[row.lane_id] = stream
             replay = stream.replay
+            if not stream.recorded:
+                with self.queue.connect() as connection:
+                    _upsert_lane_telemetry(connection, job, row, replay, self.queue.now())
+                stream.recorded = True
             for entry in activity(row.agent_id):
                 key = _entry_key(row.lane_id, entry.id)
                 if key in stream.written:
@@ -953,7 +981,7 @@ class QaWorker:
                 f"{type(exc).__name__}: {_safe_log_detail(exc)}"
             )
 
-    def _open_stream(self, row: LaneRow) -> LaneStream | None:
+    def _open_stream(self, job: Job, row: LaneRow) -> LaneStream | None:
         def note(line: str) -> None:
             if self._replay_notes.get(row.lane_id) != line:
                 self._replay_notes[row.lane_id] = line
@@ -970,7 +998,7 @@ class QaWorker:
         self._replay_notes.pop(row.lane_id, None)
         replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
         replay.seq, written = _written(path)
-        return LaneStream(replay, written)
+        return LaneStream(job, row, replay, written)
 
     def _end_streams(self) -> None:
         open_lanes = ", ".join(f"'{state}'" for state in OPEN)
@@ -984,8 +1012,9 @@ class QaWorker:
                         held,
                     ).fetchall():
                         self._replay_notes.pop(lane_id, None)
-                        stream = self._streams.pop(lane_id, None)
-                        if stream is not None:
+                        stream = self._streams.get(lane_id)
+                        if stream is not None and stream.recorded:
+                            del self._streams[lane_id]
                             stream.replay.log.close()
                 connection.execute(
                     f"""
