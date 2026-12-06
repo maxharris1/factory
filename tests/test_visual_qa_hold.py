@@ -30,6 +30,7 @@ from tests.qa_support import (
     TICKET,
     Harness,
     approve_evidence_check,
+    evidence_verdict,
     qa_config,
     qa_report,
     ready,
@@ -741,3 +742,46 @@ def test_an_evidence_approve_of_one_report_does_not_release_a_rerun_report(tmp_p
     run.poll(4)
 
     assert run.actions.merges == []
+
+
+def test_a_newer_pass_keeps_a_runnable_check_when_an_older_check_pauses_for_questions(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_check import ANSWER, QUESTION
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    assert run.rows(
+        "SELECT outcome FROM handled_comments WHERE comment_id IN ('rr-1', 'rr-2') ORDER BY comment_id"
+    ) == [("queued-rerun-qa",), ("queued-rerun-qa",)]
+
+    run.post("question", QUESTION)
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.poll(2)
+    run.post("answers", ANSWER)
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(5)
+
+    assert run.actions.merges == []
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e3")
+    run.poll(3)
+
+    assert run.actions.merges == [(True, HEAD_B)]

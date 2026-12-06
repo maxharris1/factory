@@ -151,6 +151,28 @@ def test_queue_evidence_check_carries_qa_evidence_dedupes_and_keeps_state(tmp_pa
     assert run.qa_runs() == before_qa_runs
 
 
+def test_a_cancelled_evidence_check_queues_again_but_a_live_one_dedupes(tmp_path: Path) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
+    snapshot = run.thread.snapshot()
+
+    def queue() -> tuple[bool, Comment | None]:
+        return run.dispatcher._queue_evidence_check(
+            snapshot, approve, head=HEAD_A, review_round=1, report_id="9001"
+        )
+
+    assert queue() == (True, None)
+    [(first,)] = run.rows("SELECT id FROM jobs WHERE dedupe_key = ?", _check_key("9001"))
+    run.queue.cancel(first, "paused-by:question")
+    assert queue() == (True, None)
+    assert queue() == (False, None)
+
+    assert _evidence_checks(run) == [
+        (_check_key("9001"), "1/3", "cancelled"),
+        (f"{_check_key('9001')}:1", "1/3", "queued"),
+    ]
+
+
 def test_queue_evidence_check_without_evidence_line_keeps_none_evidence_url(tmp_path: Path) -> None:
     run, approve = _waiting_approve(tmp_path)
     run.post("9003", qa_report(HEAD_A, "PASS", body="| qa-1 | ac-1 | Verified | local |\n"))
