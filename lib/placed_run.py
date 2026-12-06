@@ -78,6 +78,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import IO, BinaryIO
 
+from lib import steer_control
 from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
 from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
@@ -316,12 +317,18 @@ class PlacedRun:
                 target=output, args=(os.fdopen(read_end, "rb"),), name="orch-output", daemon=True
             )
             reader.start()
+        try:
+            steer_spool = steer_control.spool_dir(os.environ)
+        except steer_control.SteerError as exc:
+            self.log(f"steer relay: off ({exc})")
+            steer_spool = None
         follower = Follower(
             self.transport,
             self.target,
             sink,
             log=self.log,
             grace=self.grace,
+            steer_spool=steer_spool,
         )
         try:
             end = follower.run(launch, brief, control)
