@@ -905,7 +905,7 @@ class EventLog:
     def _fail(self, exc: OSError) -> None:
         self.available = False
         self.close()
-        name = "replay" if self.records else "raw event"
+        name = "replay" if self.records or self.shared_root is not None else "raw event"
         self.log(f"telemetry: {name} log off ({type(exc).__name__}: {exc.strerror or exc})")
 
 
