@@ -340,4 +340,5 @@ def inbox_main(snapshot: dict, *, repo: str = "", unblocks: bool = False) -> str
         '<section class="in-card" id="in-card" aria-label="The decision">'
         '<p class="empty">Pick a row to see exactly what is asked.</p></section></div>'
         '<section class="in-driver" id="in-driver" aria-label="The driver&#x27;s flags" hidden></section>'
+        '<div class="in-toast" id="in-toast" role="status" hidden></div>'
     )
