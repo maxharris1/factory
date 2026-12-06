@@ -12,11 +12,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
 
-LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail"})
+LEGACY_MODULES = frozenset({"system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas"})
 DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
+    "lib.dashboard_pages.journey_canvas",
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
@@ -27,7 +28,12 @@ SYSTEM_REEXPORTS = (
     "_LOG_KINDS", "_log_kinds", "_ANCHOR", "_matrix_key",
     "_valid_anchor", "_BROKEN_STATES", "broken_items", "_no_waiter_text",
 )
-TICKET_DETAIL_REEXPORTS = ("PANELS", "_no_ticket")
+TICKET_DETAIL_REEXPORTS = (
+    "PANELS", "_no_ticket", "VERBS", "HB_TONE", "HEARTBEAT_TONE", "TRACKER_NAMES", "PHONE",
+    "EXPOSURE_FIELDS", "LIVE_KINDS", "RECORD_FLAGS", "ROW_FROM_TICKET", "SECTION_ORDER", "_ENDED",
+    "TICKET_KINDS", "HOW", "END_PHASES", "STOP_TINT", "END_TINT", "JOURNEY_SUB", "JOURNEY_TAP",
+)
+JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
 EFFICIENCY_REEXPORTS = (
     "METER_CELLS", "WINDOWS", "WINDOW_NAMES", "_half_up", "_tone", "_window_cell", "_name",
 )
@@ -79,6 +85,7 @@ def test_fresh_import(module: str) -> None:
 @pytest.mark.parametrize(("legacy_name", "owner_name", "symbols"), [
     pytest.param("system", "machine", SYSTEM_REEXPORTS, id="system-machine"),
     pytest.param("ticket_detail", "story", TICKET_DETAIL_REEXPORTS, id="ticket_detail-story"),
+    pytest.param("journey_canvas", "story", JOURNEY_CANVAS_REEXPORTS, id="journey_canvas-story"),
     pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
     pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
@@ -89,6 +96,12 @@ def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str
     for name in symbols:
         assert hasattr(owner, name), f"{owner_name} missing {name}"
         assert getattr(legacy, name) is getattr(owner, name), f"{legacy_name}.{name} is not {owner_name}.{name}"
+
+
+def test_journey_canvas_script_reexport_identity() -> None:
+    journey_canvas = importlib.import_module("lib.dashboard_pages.journey_canvas")
+    story = importlib.import_module("lib.dashboard_pages.story")
+    assert journey_canvas.SCRIPT is story.JOURNEY_SCRIPT
 
 
 def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch: pytest.MonkeyPatch) -> None:

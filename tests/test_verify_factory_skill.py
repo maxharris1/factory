@@ -26,7 +26,7 @@ from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.regenerate_brief_snapshots import QA_FACTS
-from tests.test_dashboard_inbox import OPEN_BULK, SESSION, _bulk, _drawn, _ids
+from tests.test_dashboard_inbox import OPEN_BULK, PASS_URL, QUEUED, SESSION, _bulk, _drawn, _ids, _results
 from tests.test_dashboard_layout import _snapshot, needs_node
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
@@ -598,7 +598,7 @@ def test_verify_factory_inbox_order_journey_shows_the_rank_on_load_and_after_a_p
 
 
 @needs_node
-def test_verify_factory_inbox_order_pack_keeps_passed_and_bulk_lists_longest_first(tmp_path: Path) -> None:
+def test_verify_factory_inbox_order_pack_keeps_passed_longest_first_and_bulk_in_shown_order(tmp_path: Path) -> None:
     snapshot = _inbox_pack(tmp_path / "seed")
     panel = _drawn(tmp_path / "passed", snapshot)["html"]["in-driver"]
     body = panel.split('<h2 class="in-pass">Passed to the driver by you</h2>', 1)[1]
@@ -606,11 +606,11 @@ def test_verify_factory_inbox_order_pack_keeps_passed_and_bulk_lists_longest_fir
 
     out = _bulk(tmp_path / "bulk", snapshot, SESSION, [OPEN_BULK, ["settle", None], ["snap", ["in-list", "in-card"]]])
     (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
-    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-2", "app#R-3"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-3", "app#R-1", "app#R-2"]
 
     doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
     assert "`acme/app#21`, `acme/app#20`" in doc
-    assert "`app#R-1`, `app#R-2`, `app#R-3`" in doc
+    assert "`app#R-3`, `app#R-1`, `app#R-2`" in doc
 
 
 INBOX_REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos"
@@ -670,6 +670,57 @@ def test_verify_factory_inbox_repos_journey_covers_chips_filtering_and_empty_pol
         path.name: path.read_text(encoding="utf-8") for path in sorted(FEATURES_DIR.iterdir()) if path.is_file()})
     for path in ("lib/dashboard_pages/inbox.py", "lib/dashboard_static/js/inbox.js", "lib/dashboard_static/css/inbox.css"):
         assert "dashboard-inbox-repos" in match_pr_surface([path], feature_map=feature_map).source_path_journeys, path
+
+
+@needs_node
+def test_verify_factory_inbox_repos_journey_passes_a_filtered_group_to_a_routed_writer(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
+    (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
+               if line.startswith("- **Group pass with a stubbed writer.**")]
+    snapshot = {**_snapshot(tmp_path / "seed"), **json.loads((INBOX_REPOS_PACK / "status.json").read_text(encoding="utf-8"))}
+    note = "qa group note"
+    applied = {"id": "qa-pass-1", "target": "owner", "field": "pass", "result": "applied", "error": None}
+    refused = {"id": "qa-pass-2", "target": "owner", "field": "pass", "result": "refused", "error": "not-waiting"}
+
+    later = [int(n) for n in re.findall(r"`generated_at_epoch` becomes the lane's value plus `(\d+)`", step)]
+    assert len(later) == 2 and 0 < later[0] < later[1], later
+
+    def edited(step: int, results: list[dict]) -> dict:
+        fresh = json.loads(json.dumps(snapshot))
+        fresh["generated_at_epoch"] += later[step - 1]
+        fresh["settings"] = dict(fresh.get("settings") or {}, results=results)
+        for row in fresh["tickets"]:
+            if (row["repo"], row["ticket_id"]) == ("acme/app", "1"):
+                row["owner"] = {"who": "driver", "note": note}
+        return fresh
+
+    session = json.loads(re.search(r"`\*\*/api/session` fulfills `200` with `([^`]*)`", step).group(1))
+    queued = [{"status": 202, "body": {"id": request_id, "requested_at": "2026-12-06T00:00:00Z"}}
+              for request_id in ("qa-pass-1", "qa-pass-2")]
+    out = _bulk(tmp_path / "pass", snapshot, {"/api/session": {"status": 200, "body": session}, PASS_URL: queued},
+                [["click", {"attr": {"data-repo": "acme/app"}}], ["settle", None], ["snap", ["in-list"]],
+                 ["run", ["A question for you", "pass"]], ["settle", None], ["snap", ["in-card"]], ["type", note],
+                 ["button", "Send to all 1"], ["settle", None], ["snap", ["in-card"]],
+                 ["poll", edited(1, [applied])], ["settle", None], ["snap", ["in-card"]], ["button", "Done"],
+                 ["settle", None], ["run", ["Stopped, needs a call", "pass"]], ["settle", None],
+                 ["snap", ["in-card"]], ["button", "Send to all 1"], ["settle", None],
+                 ["poll", edited(2, [applied, refused])], ["settle", None]])
+    listed, opened, sent, landed, second = [shot["snap"] for shot in out["steps"] if "snap" in shot]
+    question = listed["in-list"].split('aria-label="A question for you"', 1)[1].split("</section>", 1)[0]
+    assert re.findall(r'<button class="in-bulk-btn" type="button" data-run="([a-z]+)">', question) == ["pass"]
+    assert "Pass 1 ticket to the driver" in opened["in-card"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#1"]
+    bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
+    assert json.dumps(bodies[0], separators=(", ", ": ")) in step
+    assert [(body["repo"], body["ticket_id"]) for body in bodies] == [("acme/app", "1"), ("acme/app", "2")]
+    assert _results(sent["in-card"]) == [QUEUED]
+    assert _results(landed["in-card"]) == ["applied"]
+    assert [shown.split(" ")[0] for shown in _ids(second["in-card"])] == ["app#2"]
+    assert _results(out["html"]["in-card"]) == ["refused: The ticket no longer waits on you."]
+    for said in (QUEUED, "Pass 1 ticket to the driver", "`app#1`", "`app#2`", "reads `applied`",
+                 "`refused: The ticket no longer waits on you.`", json.dumps(applied, separators=(", ", ": ")),
+                 json.dumps(refused, separators=(", ", ": "))):
+        assert said in step, said
 
 
 def test_verify_factory_inbox_repos_journey_presses_unblocks_others_alone_and_with_a_repo_chip(tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import health, live_settings, self_deploy
+from lib import dashboard, health, live_settings, self_deploy
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
 from lib.dashboard_page import LIVE_PAGES
 from lib.fault_wake import hand_fault
@@ -243,7 +243,19 @@ def test_settings_results_keep_only_audit_keys_oldest_first(tmp_path: Path) -> N
 
 
 def test_no_audit_log_is_no_results(tmp_path: Path) -> None:
-    assert _snapshot(tmp_path, audit=None)["settings"] == {"results": []}
+    assert _snapshot(tmp_path, audit=None)["settings"] == {"results": [], "start": 0, "end": 0}
+
+
+@pytest.mark.parametrize("ending", ["\n", ""], ids=["whole", "mid-write"])
+def test_settings_span_the_audit_bytes_their_results_came_from(tmp_path: Path, ending: str) -> None:
+    lines = [json.dumps({**AUDIT[0], "id": f"{n:016x}"}) for n in range(dashboard.SETTINGS_RESULTS + 5)]
+    text = "\n".join(lines) + ending
+    audit = tmp_path / "settings-audit.jsonl"
+    audit.write_text(text, encoding="utf-8")
+    settings = dashboard._settings(audit, None)
+    first = text.index(lines[5])
+    assert (settings["start"], settings["end"]) == (first, len(text))
+    assert [row["id"] for row in settings["results"]] == [f"{n:016x}" for n in range(5, len(lines))]
 
 
 def test_each_card_shows_its_device(tmp_path: Path) -> None:

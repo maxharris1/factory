@@ -1,4 +1,5 @@
-"""Helpers every page uses, the base CSS and the script runtime (head and tail)."""
+"""Helpers every page uses, the base CSS, the script runtime (head and tail) and
+PixelStrip (#138, docs/design/mission-control/SPEC.md section 6)."""
 
 from __future__ import annotations
 
@@ -426,3 +427,48 @@ def px_strip(
         attrs.append(("data-done", "true"))
     attrs += [("data-px-key", str(key)), ("aria-hidden", "true"), ("style", f"{style}height:{height}px")]
     return "<canvas " + " ".join(f'{name}="{_e(value)}"' for name, value in attrs) + "></canvas>"
+
+
+def px_state(row: dict) -> str:
+    """The PX_STATE key for a running job row of the snapshot. Broken rows win
+    over the action, and anything the table does not know is "unknown" (still)."""
+    job_state = row.get("job_state")
+    if job_state == "dead":
+        return "dead"
+    if row.get("overdue"):
+        return "overdue"
+    if row.get("stuck"):
+        return "stuck"
+    if job_state in ("stale", "claimed"):
+        return str(job_state)
+    if job_state == "running" and row.get("action") in PX_ACTIONS:
+        return PX_ACTIONS[row["action"]]
+    return "unknown"
+
+
+def _px_progress(state: str, row: dict) -> float | None:
+    timeout = row.get("timeout_seconds") or 1
+    if state == "build":
+        return (row.get("elapsed_seconds") or 0) / timeout
+    if state == "stale":
+        return (row.get("heartbeat_age_seconds") or 0) / timeout
+    return None
+
+
+def px_frame(state: str) -> str:
+    """The class for the box around a strip in this state ("px-held": the
+    marching dashed border), or ""."""
+    return PX_STATE.get(state, {}).get("frame", "")
+
+
+def px_job_strip(row: dict, height: int = 16) -> str:
+    """The strip of a running job row, keyed by its job id (PX.jobStrip)."""
+    state = px_state(row)
+    return px_strip(
+        f"job-{row.get('job')}",
+        state=state,
+        bot=row.get("recipient"),
+        progress=_px_progress(state, row),
+        heartbeat=None if state == "claimed" else row.get("heartbeat_age_seconds"),
+        height=height,
+    )

@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages import report
-from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration
+from lib.dashboard_pages.common import _chip, _e, _panel, _span, duration, px_strip
 from lib.dashboard_pages.machine import _plural, _reach, head
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEFAULT_ACCOUNT_IDS, DEVICE_NAME, EXTERNAL
@@ -935,8 +935,6 @@ def accounts_model(snapshot: dict) -> tuple[AccountRow, ...]:
 
 
 def _account_row_html(row: AccountRow) -> str:
-    from lib.dashboard_pages.shell import px_strip
-
     tints = _floor().TONE_TINT
     meter = px_strip(
         row.strip_key,

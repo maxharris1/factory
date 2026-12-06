@@ -3,6 +3,9 @@
 
 Partitions test files into `N` deterministic buckets using greedy longest-
 processing-time (LPT) bin packing so each CI shard collects only its ~1/N slice.
+With `--pytest-args`, individual mega-files (e.g. `tests/test_dashboard_http.py`)
+are automatically split across shards via `--file-shard=FILE:J/M`, and shard 1's
+fixed overhead (static checks + serial tests) is credited via `--shard1-overhead`.
 
 Weighting order per test file:
 1. Measured per-file duration in `tests/ci_timings.json` (when present).
@@ -10,10 +13,11 @@ Weighting order per test file:
    or `DEFAULT_BYTES_PER_SECOND` when no timing profile is present).
 
 CLI modes:
-- `--shard K/N [--files-from PATH|-]`          Print test files for shard K of N.
-- `--plan-shards [--files-from PATH|-]`        Print dynamic shard count 1..max.
-- `--emit-timings JUNIT.xml [...]`             Emit `CI_TIMINGS_JSON={...}` from JUnit XML.
-- `--update-timings INPUT [...]`               Merge JUnit XML, JSON, or CI logs into `tests/ci_timings.json`.
+- `--shard K/N [--files-from PATH|-]`             Print test files for shard K of N.
+- `--shard K/N --pytest-args [...]`               Print pytest args (files + `--file-shard=...`).
+- `--plan-shards [--files-from PATH|-]`           Print dynamic shard count 1..max.
+- `--emit-timings JUNIT.xml [...]`                Emit `CI_TIMINGS_JSON={...}` from JUnit XML.
+- `--update-timings INPUT [...]`                  Merge JUnit XML, JSON, or CI logs into `tests/ci_timings.json`.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMINGS_REL = "tests/ci_timings.json"
 DEFAULT_BYTES_PER_SECOND = 6800.0
 MIN_FILE_SECONDS = 0.5
+MIN_SPLIT_THRESHOLD_SECONDS = 60.0
 CI_TIMINGS_PREFIX = "CI_TIMINGS_JSON="
 
 
@@ -43,6 +48,14 @@ def parse_shard(spec: str) -> tuple[int, int]:
     if not sep or not 1 <= k <= n:
         raise argparse.ArgumentTypeError(f"expected K/N with 1 <= K <= N, got {spec!r}")
     return k, n
+
+
+def parse_file_shard(spec: str) -> tuple[str, int, int]:
+    rel, sep, shard_spec = spec.rpartition(":")
+    if not sep or not rel:
+        raise argparse.ArgumentTypeError(f"expected FILE:K/N, got {spec!r}")
+    k, n = parse_shard(shard_spec)
+    return rel.replace("\\", "/").lstrip("./"), k, n
 
 
 def discover_test_files(root: Path = ROOT) -> list[str]:
@@ -113,6 +126,7 @@ def shard_files(
     *,
     root: Path = ROOT,
     timings: Mapping[str, float] | None = None,
+    shard1_overhead: float = 0.0,
 ) -> list[str]:
     if not 1 <= k <= n:
         raise ValueError(f"invalid shard {k}/{n}")
@@ -123,12 +137,70 @@ def shard_files(
         key=lambda item: (-item[0], item[1]),
     )
     loads = [0.0] * n
+    if n > 1 and shard1_overhead > 0:
+        loads[0] = float(shard1_overhead)
     buckets: list[list[str]] = [[] for _ in range(n)]
     for weight, rel in weighted:
         target = min(range(n), key=lambda idx: (loads[idx], idx))
         buckets[target].append(rel)
         loads[target] += weight
     return sorted(buckets[k - 1])
+
+
+def shard_plan(
+    files: Sequence[str],
+    k: int,
+    n: int,
+    *,
+    root: Path = ROOT,
+    timings: Mapping[str, float] | None = None,
+    shard1_overhead: float = 0.0,
+    split_threshold: float | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return `(files, file_shard_specs)` for shard `k/n`, splitting mega-files
+    whose weight exceeds `split_threshold` across multiple shards using
+    `tests/shard.py`'s `--file-shard=FILE:J/M` option."""
+    if not 1 <= k <= n:
+        raise ValueError(f"invalid shard {k}/{n}")
+    unique = sorted(dict.fromkeys(files))
+    if n == 1:
+        return unique, []
+    weights = file_weights(unique, root=root, timings=timings)
+    overhead = max(0.0, float(shard1_overhead))
+    total = sum(weights.values()) + overhead
+    threshold = (
+        float(split_threshold)
+        if split_threshold is not None
+        else max(MIN_SPLIT_THRESHOLD_SECONDS, min(120.0, (total / n) * 0.65))
+    )
+    items: list[tuple[float, str, int | None, int | None]] = []
+    for rel in unique:
+        w = weights[rel]
+        if threshold > 0 and w > threshold:
+            parts = min(n, max(2, math.ceil(w / threshold)))
+            slice_w = w / parts
+            for j in range(1, parts + 1):
+                items.append((slice_w, rel, j, parts))
+        else:
+            items.append((w, rel, None, None))
+
+    items.sort(key=lambda item: (-item[0], item[1], item[2] or 0))
+    loads = [0.0] * n
+    loads[0] = overhead
+    bucket_files: list[list[str]] = [[] for _ in range(n)]
+    bucket_specs: list[list[str]] = [[] for _ in range(n)]
+    bucket_seen: list[set[str]] = [set() for _ in range(n)]
+
+    for weight, rel, part_idx, part_total in items:
+        candidates = [idx for idx in range(n) if rel not in bucket_seen[idx]] or list(range(n))
+        target = min(candidates, key=lambda idx: (loads[idx], idx))
+        bucket_files[target].append(rel)
+        bucket_seen[target].add(rel)
+        if part_idx is not None and part_total is not None:
+            bucket_specs[target].append(f"{rel}:{part_idx}/{part_total}")
+        loads[target] += weight
+
+    return sorted(bucket_files[k - 1]), sorted(bucket_specs[k - 1])
 
 
 def plan_shard_count(
@@ -138,6 +210,8 @@ def plan_shard_count(
     timings: Mapping[str, float] | None = None,
     target_seconds: float = 180.0,
     max_shards: int = 6,
+    shard1_overhead: float = 0.0,
+    allow_split: bool = False,
 ) -> int:
     if max_shards < 1:
         raise ValueError(f"max_shards must be >= 1, got {max_shards}")
@@ -148,8 +222,12 @@ def plan_shard_count(
         return 1
     weights = file_weights(unique, root=root, timings=timings)
     total = sum(weights.values())
-    desired = math.ceil(total / target_seconds)
-    return max(1, min(max_shards, len(unique), desired))
+    overhead = max(0.0, float(shard1_overhead))
+    desired = math.ceil((total + overhead) / target_seconds)
+    if desired <= 1:
+        return 1
+    cap = max_shards if allow_split else min(max_shards, len(unique))
+    return max(1, min(cap, desired))
 
 
 def _resolve_testcase_file(
@@ -175,6 +253,7 @@ def extract_timings_from_junit(
     *,
     root: Path = ROOT,
     workers: int = 4,
+    file_shards: Mapping[str, tuple[int, int]] | None = None,
 ) -> dict[str, float]:
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
@@ -192,8 +271,9 @@ def extract_timings_from_junit(
                 continue
             if math.isfinite(sec) and sec >= 0:
                 totals[rel] = totals.get(rel, 0.0) + sec
+    multipliers = {rel: total_parts for rel, (_, total_parts) in (file_shards or {}).items()}
     return {
-        rel: round(max(MIN_FILE_SECONDS, total / workers), 2)
+        rel: round(max(MIN_FILE_SECONDS, (total * multipliers.get(rel, 1)) / workers), 2)
         for rel, total in sorted(totals.items())
     }
 
@@ -213,7 +293,7 @@ def extract_timings_from_text(text: str) -> dict[str, float]:
                 for k, v in raw.items()
                 if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
             }
-    merged: dict[str, float] = {}
+    samples: dict[str, list[float]] = {}
     for line in text.splitlines():
         idx = line.find(CI_TIMINGS_PREFIX)
         if idx < 0:
@@ -226,8 +306,8 @@ def extract_timings_from_text(text: str) -> dict[str, float]:
         if isinstance(raw, dict):
             for key, value in raw.items():
                 if isinstance(key, str) and isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-                    merged[key] = float(value)
-    return merged
+                    samples.setdefault(key, []).append(float(value))
+    return {key: round(statistics.mean(vals), 2) for key, vals in samples.items()}
 
 
 def merge_timings(
@@ -268,10 +348,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timings", type=Path, default=None, help="Path to ci_timings.json (defaults to <root>/tests/ci_timings.json)")
     parser.add_argument("--files-from", default=None, help="Read newline-separated test files from PATH or '-' (stdin)")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--shard", type=parse_shard, metavar="K/N", help="List test files for shard K/N")
+    mode.add_argument("--shard", type=parse_shard, metavar="K/N", help="List test files (or pytest args) for shard K of N")
     mode.add_argument("--plan-shards", action="store_true", help="Print dynamic shard count for the file list")
     mode.add_argument("--emit-timings", nargs="+", metavar="JUNIT_XML", help="Emit CI_TIMINGS_JSON line from JUnit XML")
     mode.add_argument("--update-timings", nargs="+", metavar="INPUT", help="Merge JUnit XML / JSON / CI logs into ci_timings.json")
+    parser.add_argument("--pytest-args", action="store_true", help="With --shard, split mega-files and emit `--file-shard=...` args alongside file paths")
+    parser.add_argument("--shard1-overhead", type=float, default=0.0, help="Fixed seconds reserved on shard 1 (static checks + serial tests) when N > 1")
+    parser.add_argument("--split-threshold", type=float, default=None, help="Override mega-file split threshold in seconds for --pytest-args")
+    parser.add_argument("--allow-split", action="store_true", help="With --plan-shards, allow shard count to exceed file count when mega-files can be split")
+    parser.add_argument("--file-shard", action="append", type=parse_file_shard, default=[], metavar="FILE:K/N", help="With --emit-timings, scale split file's JUnit sum by N")
     parser.add_argument("--target-seconds", type=float, default=180.0, help="Target wall seconds per shard for --plan-shards")
     parser.add_argument("--max-shards", type=int, default=6, help="Maximum shard count for --plan-shards")
     parser.add_argument("--workers", type=int, default=4, help="xdist worker count used when converting JUnit durations")
@@ -283,8 +368,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.shard is not None:
         k, n = args.shard
         files = _read_file_list(args.files_from, root=args.root)
-        for rel in shard_files(files, k, n, root=args.root, timings=timings):
-            print(rel)
+        if args.pytest_args:
+            selected_files, specs = shard_plan(
+                files,
+                k,
+                n,
+                root=args.root,
+                timings=timings,
+                shard1_overhead=args.shard1_overhead,
+                split_threshold=args.split_threshold,
+            )
+            for spec in specs:
+                print(f"--file-shard={spec}")
+            for rel in selected_files:
+                print(rel)
+        else:
+            for rel in shard_files(
+                files,
+                k,
+                n,
+                root=args.root,
+                timings=timings,
+                shard1_overhead=args.shard1_overhead,
+            ):
+                print(rel)
         return 0
 
     if args.plan_shards:
@@ -296,12 +403,20 @@ def main(argv: list[str] | None = None) -> int:
                 timings=timings,
                 target_seconds=args.target_seconds,
                 max_shards=args.max_shards,
+                shard1_overhead=args.shard1_overhead,
+                allow_split=args.allow_split,
             )
         )
         return 0
 
     if args.emit_timings:
-        measured = extract_timings_from_junit([Path(p) for p in args.emit_timings], root=args.root, workers=args.workers)
+        file_shards = {rel: (fk, fn) for rel, fk, fn in args.file_shard}
+        measured = extract_timings_from_junit(
+            [Path(p) for p in args.emit_timings],
+            root=args.root,
+            workers=args.workers,
+            file_shards=file_shards,
+        )
         print(CI_TIMINGS_PREFIX + json.dumps(measured, sort_keys=True, separators=(",", ":")))
         return 0
 

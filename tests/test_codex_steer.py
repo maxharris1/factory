@@ -1,12 +1,16 @@
 import io
 import json
+import os
+import select
 import sqlite3
 import sys
+import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
 
-from lib import job_run, telemetry
+from lib import job_run, steer_control, telemetry
 from lib.harnesses.codex_steer import (
     APP_SERVER,
     OPTION_RULES,
@@ -412,3 +416,515 @@ def test_stdout_eof_with_an_active_turn_drains_telemetry(codex_session, tmp_path
     assert adapter.active_turn is not None and adapter.active_turn.id == "turn-1"
     assert out.getvalue() == b"ORCH-HANDOFF: 123456\n"
     assert (tmp_path / "stream.jsonl").is_file()
+
+
+STEER_SERVER = r'''
+import json
+import os
+import signal
+import sys
+import time
+
+signal.alarm(10)
+thread = "thread-1"
+
+
+def receive():
+    line = sys.stdin.readline()
+    with open("requests.jsonl", "a") as log:
+        log.write(line)
+    return json.loads(line) if line else None
+
+
+def expect(method):
+    frame = receive()
+    assert frame is not None and frame.get("method") == method, (method, frame)
+    return frame
+
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+def notify(method, **params):
+    send(method=method, params={"threadId": thread, **params})
+
+
+def turn(ident, status="inProgress"):
+    return {"id": ident, "status": status}
+
+
+def still_reading():
+    send(id="check", method="unknown", params={})
+    assert receive()["id"] == "check"
+
+
+send(id=expect("initialize")["id"], result={})
+expect("initialized")
+send(id=expect("thread/start")["id"], result={"thread": {"id": thread}})
+send(id=expect("turn/start")["id"], result={"turn": turn("turn-1")})
+notify("turn/started", turn=turn("turn-1"))
+scenario = os.environ["SCENARIO"]
+if scenario == "steer":
+    steer = expect("turn/steer")
+    time.sleep(0.3)
+    send(id=steer["id"], result={"turnId": "turn-1"})
+    notify("turn/completed", turn=turn("turn-1", "completed"))
+elif scenario == "race":
+    steer = expect("turn/steer")
+    notify("turn/completed", turn=turn("turn-1", "completed"))
+    still_reading()
+    send(id=steer["id"], error={"code": -32600, "message": "no active turn to steer"})
+    start = expect("turn/start")
+    send(id=start["id"], result={"turn": turn("turn-2")})
+    notify("turn/started", turn=turn("turn-2"))
+    still_reading()
+    notify("turn/completed", turn=turn("turn-2", "completed"))
+assert sys.stdin.read() == ""
+'''
+
+
+def _steered(tmp_path: Path, session, scenario: str, *ops: tuple[str, str | None]):
+    fake = tmp_path / "codex"
+    fake.write_text(f"#!{sys.executable}\n{STEER_SERVER}")
+    fake.chmod(0o755)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    ids = []
+    for op, text in ops:
+        request = steer_control.new_request("steer", op, "ops", text=text)
+        steer_control.enqueue_request(spool, request)
+        ids.append(request.id)
+    plan = launch(["codex", "exec", "-"], tmp_path)
+    assert isinstance(plan, AppServerLaunch)
+    logs: list[str] = []
+    adapter = CodexSteer(plan, "brief", session, spool=spool, job_id="steer", log=logs.append, poll_seconds=0.05)
+    code = job_run.run(
+        plan.argv, beat=lambda: None, interval=1, log=print, cwd=tmp_path,
+        env={"PATH": str(tmp_path), "SCENARIO": scenario}, duplex=adapter.run,
+    )
+    sent = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    acks = [json.loads(next(spool.glob(f"*{request_id}.json")).read_text()).get("ack") for request_id in ids]
+    assert logs == []
+    return code, adapter, [frame for frame in sent if "method" in frame], acks
+
+
+def _steer_records(tmp_path: Path) -> list[dict]:
+    replay = [json.loads(line) for line in (tmp_path / "stream.jsonl").read_text().splitlines()]
+    return [
+        {key: record[key] for key in ("actor", "op", "text", "status")}
+        for record in replay if record["kind"] == "steer"
+    ]
+
+
+def _input(text: str) -> list[dict]:
+    return [{"type": "text", "text": text, "text_elements": []}]
+
+
+def test_a_nudge_mid_turn_steers_the_active_turn_once(tmp_path: Path, codex_session) -> None:
+    session, _ = codex_session
+    code, adapter, sent, acks = _steered(tmp_path, session, "steer", ("nudge", "also add tests"))
+    assert code == 0
+    assert [frame["method"] for frame in sent] == [
+        "initialize", "initialized", "thread/start", "turn/start", "turn/steer",
+    ]
+    assert sent[-1]["params"] == {"threadId": "thread-1", "expectedTurnId": "turn-1", "input": _input("also add tests")}
+    assert [ack["status"] for ack in acks] == ["applied"]
+    assert adapter.active_turn is None
+    session.finish(0)
+    assert _steer_records(tmp_path) == [{"actor": "ops", "op": "nudge", "text": "also add tests", "status": "applied"}]
+
+
+def test_a_nudge_that_loses_the_completion_race_starts_a_new_turn(tmp_path: Path, codex_session) -> None:
+    session, _ = codex_session
+    code, adapter, sent, acks = _steered(tmp_path, session, "race", ("nudge", "one more thing"))
+    assert code == 0
+    assert [frame["method"] for frame in sent] == [
+        "initialize", "initialized", "thread/start", "turn/start", "turn/steer", "turn/start",
+    ]
+    assert sent[-1]["params"] == {"threadId": "thread-1", "input": _input("one more thing")}
+    assert [ack["status"] for ack in acks] == ["applied"]
+    assert adapter.active_turn is None
+    events = [json.loads(line)["type"] for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert events == ["thread.started", "turn.started", "turn.completed", "turn.started", "turn.completed"]
+
+
+
+REPLIES = {
+    "initialize": {}, "thread/start": {"thread": {"id": "thread-1"}}, "turn/start": {"turn": {"id": "turn-1"}},
+    "turn/interrupt": {},
+}
+
+
+class Peer:
+    def __init__(self, adapter: CodexSteer) -> None:
+        client_in, self._requests = os.pipe()
+        self._replies, client_out = os.pipe()
+        self._buffer = b""
+        self.methods: list[str] = []
+        self._out = os.fdopen(client_out, "wb")
+        self._thread = threading.Thread(
+            target=adapter.run, args=(os.fdopen(self._requests, "wb"), os.fdopen(self._replies, "rb")), daemon=True,
+        )
+        self._in = client_in
+        self._thread.start()
+
+    def receive(self, timeout: float = 2.0) -> dict | None:
+        while b"\n" not in self._buffer:
+            assert select.select([self._in], [], [], timeout)[0], "client sent nothing"
+            chunk = os.read(self._in, 65536)
+            if not chunk:
+                return None
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        frame = json.loads(line)
+        self.methods.extend([frame["method"]] if "method" in frame else [])
+        return frame
+
+    def expect(self, method: str) -> dict:
+        frame = self.receive()
+        assert frame is not None and frame.get("method") == method, (method, frame)
+        return frame
+
+    def send(self, **frame) -> None:
+        self.write(json.dumps(frame).encode() + b"\n")
+
+    def write(self, raw: bytes) -> None:
+        self._out.write(raw)
+        self._out.flush()
+
+    def notify(self, method: str, **params) -> None:
+        self.send(method=method, params={"threadId": "thread-1", **params})
+
+    def still_reading(self) -> None:
+        self.send(id="check", method="unknown", params={})
+        assert self.receive()["id"] == "check"
+
+    def start(self) -> None:
+        for method in ("initialize", "thread/start", "turn/start"):
+            frame = self.expect(method)
+            self.send(id=frame["id"], result=REPLIES[method])
+            if method == "initialize":
+                self.expect("initialized")
+        self.still_reading()
+
+    def serve(self) -> None:
+        while (frame := self.receive()) is not None:
+            if "id" in frame:
+                self.send(id=frame["id"], result=REPLIES[frame["method"]])
+
+    def close(self) -> None:
+        if not self._out.closed:
+            self._out.close()
+            os.close(self._in)
+        self._thread.join(10)
+        assert not self._thread.is_alive()
+
+
+@pytest.fixture
+def app_server():
+    peers: list[Peer] = []
+
+    def start(adapter: CodexSteer) -> Peer:
+        peers.append(Peer(adapter))
+        return peers[-1]
+
+    yield start
+    for peer in peers:
+        peer.close()
+
+
+def _spool(tmp_path: Path) -> Path:
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    return spool
+
+
+def _enqueue(spool: Path, op: str, text: str | None = None, *, readable: bool = True) -> str:
+    request = steer_control.new_request("steer", op, "ops", text=text)
+    staging = spool.with_name("staging")
+    staging.mkdir(mode=0o700, exist_ok=True)
+    path = steer_control.enqueue_request(staging, request)
+    if not readable:
+        path.chmod(0)
+    path.rename(spool / path.name)
+    return request.id
+
+
+def _ack(spool: Path, request_id: str) -> dict | None:
+    return json.loads(next(spool.glob(f"*{request_id}.json")).read_text()).get("ack")
+
+
+def _restore_later(path: Path, mode: int):
+    timer = threading.Timer(0.3, path.chmod, (mode,))
+    return lambda _message: timer.ident is None and timer.start()
+
+
+def _adapter(session, spool: Path, log=print, poll_seconds: float = 0.05) -> CodexSteer:
+    return CodexSteer(
+        _launched("exec", "-"), "brief", session, spool=spool, job_id="steer", log=log, poll_seconds=poll_seconds,
+    )
+
+
+@pytest.mark.parametrize("withheld", ["initialize", "thread/start", "turn/start"])
+def test_stop_lands_while_a_reply_that_names_the_thread_or_turn_is_withheld(
+    tmp_path: Path, codex_session, app_server, withheld: str,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool, poll_seconds=0.01))
+    while (frame := peer.receive())["method"] != withheld:
+        if "id" in frame:
+            peer.send(id=frame["id"], result=REPLIES[frame["method"]])
+    stop = _enqueue(spool, "stop")
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, stop) == {**_ack(spool, stop), "status": "applied"}
+
+
+def test_queued_nudges_start_one_turn_at_a_time_and_settle(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    adapter = _adapter(session, spool, poll_seconds=60)
+    peer = app_server(adapter)
+    peer.start()
+    first, second = _enqueue(spool, "nudge", "one"), _enqueue(spool, "nudge", "two")
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    start = peer.expect("turn/start")
+    assert start["params"]["input"] == _input("one")
+    peer.send(id=start["id"], result={"turn": {"id": "shared"}})
+    steer = peer.expect("turn/steer")
+    assert steer["params"]["expectedTurnId"] == "shared"
+    peer.notify("turn/completed", turn={"id": "shared", "status": "completed"})
+    peer.send(id=steer["id"], error={"code": -32600, "message": "no active turn to steer"})
+    restart = peer.expect("turn/start")
+    assert restart["params"]["input"] == _input("two")
+    peer.send(id=restart["id"], result={"turn": {"id": "shared"}})
+    peer.notify("turn/completed", turn={"id": "shared", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert adapter.active_turn is None
+    assert [_ack(spool, request_id)["status"] for request_id in (first, second)] == ["applied", "applied"]
+
+
+def _two_steers(peer: Peer, spool: Path) -> tuple[str, str, dict, dict]:
+    peer.start()
+    first, second = _enqueue(spool, "nudge", "one"), _enqueue(spool, "nudge", "two")
+    steers = peer.expect("turn/steer"), peer.expect("turn/steer")
+    assert [steer["params"]["expectedTurnId"] for steer in steers] == ["turn-1", "turn-1"]
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    return first, second, *steers
+
+
+def _refuse(peer: Peer, steer: dict) -> None:
+    peer.send(id=steer["id"], error={"code": -32600, "message": "no active turn to steer"})
+
+
+def test_a_fallback_start_that_joins_a_turn_completed_before_its_reply_settles(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    adapter = _adapter(session, spool)
+    peer = app_server(adapter)
+    first, second, steer_one, steer_two = _two_steers(peer, spool)
+    _refuse(peer, steer_one)
+    start = peer.expect("turn/start")
+    peer.send(id=start["id"], result={"turn": {"id": "shared"}})
+    _refuse(peer, steer_two)
+    restart = peer.expect("turn/start")
+    assert restart["params"] == {"threadId": "thread-1", "input": _input("two")}
+    peer.notify("turn/completed", turn={"id": "shared", "status": "completed"})
+    peer.send(id=restart["id"], result={"turn": {"id": "shared"}})
+    assert peer.receive() is None
+    peer.close()
+    assert adapter.active_turn is None
+    assert [_ack(spool, request_id)["status"] for request_id in (first, second)] == ["applied", "applied"]
+
+
+def test_a_steer_refused_while_a_start_is_outstanding_falls_back_to_a_start(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    first, second, steer_one, steer_two = _two_steers(peer, spool)
+    _refuse(peer, steer_one)
+    start = peer.expect("turn/start")
+    _refuse(peer, steer_two)
+    peer.send(id=start["id"], result={"turn": {"id": "shared"}})
+    restart = peer.expect("turn/start")
+    assert restart["params"] == {"threadId": "thread-1", "input": _input("two")}
+    peer.notify("turn/completed", turn={"id": "shared", "status": "completed"})
+    peer.send(id=restart["id"], result={"turn": {"id": "turn-3"}})
+    peer.notify("turn/completed", turn={"id": "turn-3", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert [_ack(spool, request_id)["status"] for request_id in (first, second)] == ["applied", "applied"]
+
+
+def test_stop_is_polled_while_a_long_frame_is_still_arriving(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    peer.start()
+    item = {"threadId": "thread-1", "turnId": "turn-1", "item": {"id": "m", "type": "agentMessage", "text": "TAIL"}}
+    head, tail = json.dumps({"method": "item/completed", "params": item}).encode().split(b"TAIL")
+    peer.write(head)
+    done = threading.Event()
+
+    def stream() -> None:
+        while not done.wait(0.005):
+            peer.write(b"x" * 1024)
+
+    writer = threading.Thread(target=stream, daemon=True)
+    writer.start()
+    stop = _enqueue(spool, "stop")
+    try:
+        interrupt = peer.expect("turn/interrupt")
+    finally:
+        done.set()
+        writer.join()
+    assert interrupt["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    peer.write(tail + b"\n")
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, stop)["status"] == "applied"
+
+
+def test_stop_interrupts_a_turn_announced_before_its_start_reply(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    for method in ("initialize", "thread/start"):
+        peer.send(id=peer.expect(method)["id"], result=REPLIES[method])
+        if method == "initialize":
+            peer.expect("initialized")
+    peer.expect("turn/start")
+    peer.notify("turn/started", turn={"id": "turn-1", "status": "inProgress"})
+    peer.still_reading()
+    stop = _enqueue(spool, "stop")
+    interrupt = peer.expect("turn/interrupt")
+    assert interrupt["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, stop)["status"] == "applied"
+
+
+@pytest.mark.parametrize("announced_first", [True, False])
+def test_a_nudge_steers_a_turn_announced_before_its_start_reply(
+    tmp_path: Path, codex_session, app_server, announced_first: bool,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    for method in ("initialize", "thread/start"):
+        peer.send(id=peer.expect(method)["id"], result=REPLIES[method])
+        if method == "initialize":
+            peer.expect("initialized")
+    start = peer.expect("turn/start")
+    if announced_first:
+        peer.notify("turn/started", turn={"id": "turn-1", "status": "inProgress"})
+        peer.still_reading()
+    nudge = _enqueue(spool, "nudge", "incorporate this before finishing")
+    if not announced_first:
+        pause = _enqueue(spool, "pause")
+        while _ack(spool, pause) is None:
+            peer.still_reading()
+        peer.notify("turn/started", turn={"id": "turn-1", "status": "inProgress"})
+    steer = peer.expect("turn/steer")
+    assert steer["params"] == {
+        "threadId": "thread-1", "expectedTurnId": "turn-1", "input": _input("incorporate this before finishing"),
+    }
+    peer.send(id=steer["id"], result={"turnId": "turn-1"})
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    peer.send(id=start["id"], result=REPLIES["turn/start"])
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, nudge)["status"] == "applied"
+
+
+def test_an_unreadable_spool_entry_keeps_an_idle_session_open(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    failed = threading.Event()
+    adapter = _adapter(session, spool, log=lambda _message: failed.set(), poll_seconds=60)
+    peer = app_server(adapter)
+    peer.start()
+    nudge = _enqueue(spool, "nudge", "late", readable=False)
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    assert failed.wait(2)
+    next(spool.glob(f"*{nudge}.json")).chmod(0o600)
+    peer.still_reading()
+    start = peer.expect("turn/start")
+    assert start["params"]["input"] == _input("late")
+    peer.send(id=start["id"], result={"turn": {"id": "turn-2"}})
+    peer.notify("turn/completed", turn={"id": "turn-2", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, nudge)["status"] == "applied"
+
+
+def test_a_failed_ack_is_retried_after_the_session_ends(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    stop = _enqueue(spool, "stop")
+    spool.chmod(0o500)
+    peer = app_server(_adapter(session, spool, log=_restore_later(spool, 0o700)))
+    peer.serve()
+    peer.close()
+    assert _ack(spool, stop)["status"] == "applied"
+    session.finish(0)
+    assert [record["status"] for record in _steer_records(tmp_path)] == ["applied"]
+
+
+def test_an_entry_unreadable_at_the_final_scan_is_still_acked(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    _enqueue(spool, "stop")
+    nudge = _enqueue(spool, "nudge", "after stop", readable=False)
+    restore = _restore_later(next(spool.glob(f"*{nudge}.json")), 0o600)
+    peer = app_server(_adapter(session, spool, log=restore))
+    peer.serve()
+    peer.close()
+    assert _ack(spool, nudge) == {**_ack(spool, nudge), "status": "rejected", "detail": "session ended"}
+
+
+def test_stop_interrupts_the_turn_and_ends_the_session(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    peer.start()
+    stop = _enqueue(spool, "stop")
+    interrupt = peer.expect("turn/interrupt")
+    assert interrupt["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    peer.send(id=interrupt["id"], result={})
+    assert peer.receive() is None
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "interrupted"})
+    peer.close()
+    assert _ack(spool, stop)["status"] == "applied"
+
+
+def test_each_request_is_recorded_and_acked(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    peer.start()
+    ops = (("pause", None), ("resume", "go on"), ("stop", None), ("nudge", "too late"))
+    ids = [_enqueue(spool, op, text) for op, text in ops]
+    peer.serve()
+    peer.close()
+    assert peer.methods.count("turn/interrupt") == 1
+    assert [(ack["status"], ack["detail"]) for ack in map(partial(_ack, spool), ids)] == [
+        ("rejected", "Codex steering does not support pause yet"),
+        ("rejected", "Codex steering does not support resume yet"),
+        ("applied", ""),
+        ("rejected", "session ended"),
+    ]
+    session.finish(0)
+    assert _steer_records(tmp_path) == [
+        {"actor": "ops", "op": "pause", "text": None, "status": "rejected"},
+        {"actor": "ops", "op": "resume", "text": "go on", "status": "rejected"},
+        {"actor": "ops", "op": "stop", "text": None, "status": "applied"},
+        {"actor": "ops", "op": "nudge", "text": "too late", "status": "rejected"},
+    ]
