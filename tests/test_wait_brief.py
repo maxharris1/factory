@@ -1591,6 +1591,33 @@ def test_drain_preserves_linear_uuid_wait_key(tmp_path, monkeypatch):
     }
 
 
+def test_drain_joins_packets_by_stored_identity_when_display_redacts_it(tmp_path, monkeypatch):
+    db, log = seeded(tmp_path)
+    repos = {"902": "example-org/customer-portal-2026", "903": "example-org/customer-portal-2027"}
+    with sqlite3.connect(db) as connection:
+        for question_id, repo in repos.items():
+            monkeypatch.setattr(sys.modules[__name__], "REPO", repo)
+            _ask(connection, "40", question_id=question_id)
+            _queue(connection, "40", key=_question_key(question_id))
+    captured = _spy_snapshot(monkeypatch)
+    send = fake_transport()
+
+    assert _drain_at(db, log, send) == DrainSummary(ready=2)
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        assert connection.execute(
+            "SELECT repo, status, attempts, detail FROM wait_briefs ORDER BY repo"
+        ).fetchall() == [(repo, "ready", 1, None) for repo in repos.values()]
+    shown = [packet for packet in captured[0][dashboard.INBOX].values() if packet["repo"] == "[redacted]"]
+    packets = {packet["wait_key"]: packet for packet in shown}
+    assert len(shown) == len(packets) == 2
+    sent = [json.loads(call[2])["messages"][1]["content"] for call in send.calls]
+    assert sent == [
+        build_messages(BriefInput.from_dict(json.loads(GOAL_INPUT)), packets[_question_key(question_id)])[1]["content"]
+        for question_id in repos
+    ]
+
+
 def _everything_but_briefs(db):
     with contextlib.closing(sqlite3.connect(db)) as connection:
         schema = connection.execute("SELECT * FROM sqlite_master ORDER BY type, name").fetchall()

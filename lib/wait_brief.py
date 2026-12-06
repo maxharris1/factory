@@ -715,16 +715,11 @@ def _packets(
     from lib import dashboard
 
     log = log_path or Path(environ.get("ORCH_POLL_LOG") or db_path.parent / "poller.log")
+    waits: dict[tuple[str, str], tuple[str, str]] = {}
     snapshot = dashboard.collect_snapshot(
-        db_path, log, now=now, orch=orch, job_states=None if orch is None else orch.job_states
+        db_path, log, now=now, orch=orch, job_states=None if orch is None else orch.job_states, inbox_waits=waits
     )
-    return {
-        (str(row["repo"]).casefold(), str(row["ticket_id"])): ShownWait(
-            dashboard.wait_key(row["state"], row["wait"]), snapshot[dashboard.INBOX][row["record"]]
-        )
-        for row in snapshot["tickets"]
-        if row["wait"]
-    }
+    return {ticket: ShownWait(key, snapshot[dashboard.INBOX][record]) for ticket, (key, record) in waits.items()}
 
 
 def _settle(
