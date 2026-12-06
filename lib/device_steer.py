@@ -1,6 +1,18 @@
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Sequence
+from pathlib import Path
+from typing import BinaryIO, Literal, TextIO
 
 from lib.harnesses.resume_steer import (
     Ack,
@@ -13,8 +25,18 @@ from lib.harnesses.resume_steer import (
     SetPaused,
     State,
     Steer,
+    resume_command,
 )
-from lib.telemetry import STEER_EVENT
+from lib.job_state import KILL_GRACE_SECONDS
+from lib.steer_control import JOB_ID_PATTERN, SPOOL_ENV, SteerError, spool_dir
+from lib.steer_loop import SteerLoop
+from lib.telemetry import STEER_EVENT, harness_session_id
+
+POLL_SECONDS = 0.5
+REAP_SECONDS = 0.05
+OUTPUT_GRACE_SECONDS = 5.0
+OUTPUT_BACKLOG_BYTES = 1 << 20
+STOPPED_EXIT = 143
 
 _FIELDS = ("request_id", "op", "actor", "status", "detail", "text", "budget", "paused")
 
@@ -36,3 +58,252 @@ def transition_line(state: State, event: Steer | ChildExited, actions: tuple[Act
             case Cancel():
                 line["cancel"] = True
     return (json.dumps(line, separators=(",", ":")) + "\n").encode()
+
+
+class _Session:
+    harness_session_id: str | None = None
+
+    def record_steer(self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False) -> None:
+        pass
+
+    def set_paused(self, paused: bool) -> None:
+        pass
+
+
+class _NullBudget:
+    def pause(self) -> None:
+        pass
+
+    def resume(self) -> None:
+        pass
+
+
+def _silence(stream: TextIO) -> None:
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, stream.fileno())
+    os.close(devnull)
+
+
+class _Output:
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._ready = threading.Condition()
+        self._chunks: deque[tuple[bytes, bool]] = deque()
+        self._backlog = 0
+        self._open = False
+        self._wrote_at = time.monotonic()
+        self.error: OSError | None = None
+        self.lost = False
+        threading.Thread(target=self._write_all, daemon=True).start()
+
+    def child(self, copier: _Copier, chunk: bytes) -> None:
+        with self._ready:
+            self._ready.wait_for(lambda: copier.released or self._backlog < OUTPUT_BACKLOG_BYTES)
+            if not copier.abandoned:
+                self._push(chunk, True)
+                self._open = not chunk.endswith(b"\n")
+
+    def steer(self, line: bytes) -> None:
+        with self._ready:
+            self._push(b"\n" + line if self._open else line, False)
+            self._open = False
+
+    def release(self, copier: _Copier, *, abandon: bool = False) -> None:
+        with self._ready:
+            copier.released = True
+            copier.abandoned = abandon
+            self._ready.notify_all()
+
+    def flush(self, idle: float | None) -> None:
+        started = time.monotonic()
+        with self._ready:
+            while self._backlog:
+                left = None if idle is None else max(started, self._wrote_at) + idle - time.monotonic()
+                if left is not None and left <= 0:
+                    return
+                self._ready.wait(left)
+
+    def _push(self, data: bytes, from_child: bool) -> None:
+        if self.error is not None:
+            self.lost = self.lost or from_child
+            return
+        self._chunks.append((data, from_child))
+        self._backlog += len(data)
+        self._ready.notify_all()
+
+    def _write_all(self) -> None:
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: self._chunks)
+                data, from_child = self._chunks[0]
+            try:
+                view = memoryview(data)
+                while view:
+                    select.select([], [self._fd], [])
+                    view = view[os.write(self._fd, view[: select.PIPE_BUF]) :]
+                    self._wrote_at = time.monotonic()
+            except OSError as error:
+                with self._ready:
+                    self.error = error
+                    self.lost = self.lost or any(child for _, child in self._chunks)
+                    self._chunks.clear()
+                    self._backlog = 0
+                    self._ready.notify_all()
+                return
+            with self._ready:
+                self._chunks.popleft()
+                self._backlog -= len(data)
+                self._ready.notify_all()
+
+
+def _log(message: str) -> None:
+    try:
+        print(f"steer-run: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        _silence(sys.stderr)
+
+
+def _session_id(harness: str, line: bytes) -> str | None:
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return harness_session_id(harness, event) if isinstance(event, dict) else None
+
+
+class _Copier(threading.Thread):
+    def __init__(self, pipe: BinaryIO, out: _Output, session: _Session, harness: str) -> None:
+        super().__init__(daemon=True)
+        self._pipe = pipe
+        self._out = out
+        self._session = session
+        self._harness = harness
+        self.released = False
+        self.abandoned = False
+        self.error: Exception | None = None
+
+    def run(self) -> None:
+        try:
+            while chunk := self._pipe.readline():
+                self._out.child(self, chunk)
+                if self._session.harness_session_id is None:
+                    self._session.harness_session_id = _session_id(self._harness, chunk)
+        except Exception as error:
+            self.error = error
+
+
+def _signal_group(child: subprocess.Popen[bytes], signum: int) -> bool:
+    child.poll()
+    try:
+        os.killpg(child.pid, signum)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _end_group(child: subprocess.Popen[bytes]) -> None:
+    for signum, grace in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, float("inf"))):
+        deadline = time.monotonic() + grace
+        if not _signal_group(child, signum):
+            break
+        while _signal_group(child, 0) and time.monotonic() < deadline:
+            time.sleep(REAP_SECONDS)
+    child.wait()
+
+
+def _supervise(
+    child: subprocess.Popen[bytes], copier: _Copier, out: _Output, loop: SteerLoop
+) -> Literal["exited", "stop", "cancel", "broken"]:
+    verdict: Literal["exited", "stop", "cancel", "broken", "keep"] = "keep"
+    while verdict == "keep":
+        try:
+            child.wait(POLL_SECONDS)
+            verdict = "exited"
+        except subprocess.TimeoutExpired:
+            verdict = loop.tick()
+            if verdict == "keep" and (copier.error is not None or out.lost):
+                verdict = "broken"
+    return verdict
+
+
+def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
+    try:
+        spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+        spool_dir({SPOOL_ENV: str(spool.absolute())})
+    except (SteerError, OSError) as error:
+        _log(f"steer spool {spool}: {error}")
+        return 2
+    out = _Output(sys.stdout.fileno())
+    session = _Session()
+    loop = SteerLoop(
+        spool,
+        job_id,
+        resume_command(harness, argv),
+        session,
+        _NullBudget(),
+        _log,
+        on_step=lambda *transition: out.steer(transition_line(*transition)),
+    )
+    stdin = None
+    status = 0
+    stopped = False
+    copy_error: Exception | None = None
+    launch: tuple[str, ...] | Literal["paused", "end", "cancel"] = tuple(argv)
+    while True:
+        while launch == "paused":
+            time.sleep(POLL_SECONDS)
+            launch = loop.idle()
+        if launch == "cancel" or (launch == "end" and stopped):
+            out.flush(OUTPUT_GRACE_SECONDS)
+            return STOPPED_EXIT
+        if launch == "end":
+            out.flush(None)
+            if copy_error is not None or out.lost:
+                _log(f"copying {argv[0]} output failed: {copy_error or out.error}")
+                return 1
+            return status
+        try:
+            child = subprocess.Popen(launch, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True)
+        except OSError as error:
+            _log(f"cannot start {launch[0]}: {error}")
+            status = 127
+            launch = loop.after(True)
+            continue
+        stdin = subprocess.DEVNULL
+        assert child.stdout is not None
+        copier = _Copier(child.stdout, out, session, harness)
+        copier.start()
+        verdict = _supervise(child, copier, out, loop)
+        stopped = stopped or verdict == "cancel"
+        out.release(copier)
+        _end_group(child)
+        copier.join(OUTPUT_GRACE_SECONDS)
+        if copier.is_alive():
+            out.release(copier, abandon=True)
+            _log(f"{launch[0]} output is still open after its process group ended")
+        else:
+            child.stdout.close()
+        copy_error = copier.error or copy_error
+        if verdict == "broken":
+            _log(f"copying {launch[0]} output failed: {copier.error or out.error}")
+            loop.finish()
+            return 1
+        status = 128 - child.returncode if child.returncode < 0 else child.returncode
+        launch = loop.after(verdict == "exited")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="orch steer-run", usage="orch steer-run --spool DIR --job-id ID --harness H -- ARGV..."
+    )
+    parser.add_argument("--spool", type=Path, required=True)
+    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--harness", required=True)
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    command = argv[split + 1 :]
+    if not command:
+        parser.error("a command is required after --")
+    if not JOB_ID_PATTERN.fullmatch(args.job_id):
+        parser.error(f"invalid job id: {args.job_id!r}")
+    return run(args.spool, args.job_id, args.harness, command)

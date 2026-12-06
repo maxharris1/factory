@@ -263,6 +263,7 @@ commands:
   health           component heartbeats: report or forget (issue #92)
   heal             restart down or stale-code components (issue #107)
   settings         apply device settings asked for in Mission Control (#777)
+  steer-run        run a Cursor or agy command on a device, steered from a spool
   status           read-only snapshot of the queue, devices and paused tickets
   retry            ask the dispatcher to restart a stuck ticket (kind=retry)
   trace            read-only: every job attempt on a ticket and its handoff verdict
@@ -887,6 +888,10 @@ def main(argv: list[str] | None = None) -> int:
         from lib import wsl_prune
 
         return wsl_prune.main(argv[1:])
+    if argv[0] == "steer-run":
+        from lib import device_steer
+
+        return device_steer.main(argv[1:])
     if argv[0] == "settings":
         from lib import settings_apply
 
