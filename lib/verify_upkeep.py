@@ -13,6 +13,8 @@ from lib.handoff import parse_comment
 from lib.orch_yml import Project
 from lib.queue import JobRequest, SQLiteJobQueue
 
+CADENCE_SECONDS = 7 * 24 * 60 * 60
+
 
 @dataclass(frozen=True)
 class PullEvent:
@@ -160,21 +162,78 @@ def request_pass(
         db.execute("BEGIN IMMEDIATE")
         if item := _find_or_join_pass(db, repo, occurrence, pr_number):
             return item
-        pass_id = uuid.uuid4().hex
-        brief = followups.maintenance_brief(pass_id, repo, project.factory_ref, revision, skill_dir)
-        item = MaintenancePass(pass_id, repo, project.factory_ref, revision, skill_dir, brief)
-        db.execute(
-            "INSERT INTO verify_upkeep(id, repo, base, revision, skill_dir, brief) VALUES (?, ?, ?, ?, ?, ?)",
-            (item.id, item.repo, item.base, item.revision, item.skill_dir, item.brief),
+        return _associate(db, occurrence, _create_pass(db, queue, project, revision, skill_dir, timeout_seconds))
+
+
+def _create_pass(
+    db: sqlite3.Connection, queue: SQLiteJobQueue, project: Project,
+    revision: str, skill_dir: str, timeout_seconds: int,
+) -> MaintenancePass:
+    repo = project.repo.lower()
+    pass_id = uuid.uuid4().hex
+    brief = followups.maintenance_brief(pass_id, repo, project.factory_ref, revision, skill_dir)
+    item = MaintenancePass(pass_id, repo, project.factory_ref, revision, skill_dir, brief)
+    db.execute(
+        "INSERT INTO verify_upkeep(id, repo, base, revision, skill_dir, brief) VALUES (?, ?, ?, ?, ?, ?)",
+        (item.id, item.repo, item.base, item.revision, item.skill_dir, item.brief),
+    )
+    key = f"verify-upkeep:{item.id}"
+    wake = JobRequest(
+        repo=repo, ticket_id=item.id, recipient="grok", action="verify-upkeep",
+        source_comment_id=key, timeout_seconds=timeout_seconds,
+        detail=json.dumps({"project_bot": project.grok_bot, "pass_id": item.id, "detail": brief}),
+    )
+    queue.enqueue_in_transaction(db, wake, dedupe_key=key)
+    return item
+
+
+def _cadence_due(db: sqlite3.Connection, repo: str, now: float) -> bool:
+    row = db.execute("SELECT last_at FROM verify_upkeep_cadence WHERE repo = ?", (repo,)).fetchone()
+    return row is None or now - row["last_at"] >= CADENCE_SECONDS
+
+
+def _cadence_checkpoint(db: sqlite3.Connection, repo: str, now: float) -> None:
+    db.execute(
+        """INSERT INTO verify_upkeep_cadence(repo, last_at) VALUES (?, ?)
+           ON CONFLICT(repo) DO UPDATE SET last_at = excluded.last_at""",
+        (repo, now),
+    )
+
+
+def request_cadence_pass(
+    queue: SQLiteJobQueue, project: Project, resolve_scope: Callable[[], tuple[str, str] | None],
+    *, timeout_seconds: int,
+) -> MaintenancePass | None:
+    """Start or join the project's weekly pass once seven days have passed since the last one.
+
+    The checkpoint records this run's time, not the old one plus a week, so
+    a dispatcher that was down for weeks owes one pass, not a backlog.
+    """
+    repo = project.repo.lower()
+    now = queue.now()
+    occurrence = f"weekly:{int(now)}"
+    with queue.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not _cadence_due(db, repo, now):
+            return None
+        if item := _find_or_join_pass(db, repo, occurrence, None):
+            _cadence_checkpoint(db, repo, now)
+            return item
+
+    if not project.factory_ref:
+        raise ValueError("maintenance requires a trusted project factory_ref")
+    scope = resolve_scope()
+    if scope is None:
+        return None
+    with queue.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not _cadence_due(db, repo, now):
+            return None
+        item = _find_or_join_pass(db, repo, occurrence, None) or _associate(
+            db, occurrence, _create_pass(db, queue, project, *scope, timeout_seconds),
         )
-        key = f"verify-upkeep:{item.id}"
-        wake = JobRequest(
-            repo=repo, ticket_id=item.id, recipient="grok", action="verify-upkeep",
-            source_comment_id=key, timeout_seconds=timeout_seconds,
-            detail=json.dumps({"project_bot": project.grok_bot, "pass_id": item.id, "detail": brief}),
-        )
-        queue.enqueue_in_transaction(db, wake, dedupe_key=key)
-        return _associate(db, occurrence, item)
+        _cadence_checkpoint(db, repo, now)
+        return item
 
 
 def complete_pass(
