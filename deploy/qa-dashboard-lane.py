@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli  # noqa: E402
+from lib import dashboard_cli, usage_readings  # noqa: E402
 from lib.dashboard import write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
@@ -43,6 +43,9 @@ ORDER_PREFIX = "/inbox-order"
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
              ("fixing", "fix", "claude", None))
+STALE_CURSOR_USED = 0.64
+STALE_CURSOR_AGE_SECONDS = usage_readings.STALE_SECONDS + 3600
+STALE_CURSOR_RESET_SECONDS = 4 * 86400
 
 
 def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
@@ -80,6 +83,26 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float) -> None:
             clock[0] = at[state] + 80
             queue.finish(job.id, owner=recipient, handoff_comment_id=handoff)
     clock[0] = now
+
+
+def seed_usage(queue: SQLiteJobQueue, now: float) -> None:
+    reading = usage_readings.Reading(
+        "seven_day",
+        STALE_CURSOR_USED,
+        int(now + STALE_CURSOR_RESET_SECONDS),
+        now - STALE_CURSOR_AGE_SECONDS,
+    )
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection,
+            harness="cursor",
+            bot="cursor-bot",
+            device=usage_readings.EXTERNAL_DEVICE,
+            job_id="qa-lane-usage",
+            readings=[reading],
+            account="cursor-default",
+            source=usage_readings.SOURCES["cursor"],
+        )
 
 
 def write_weeks(evals: Path, today: date) -> None:
@@ -174,6 +197,7 @@ def main() -> int:
     clock = [now]
     queue = SQLiteJobQueue(db, clock=lambda: clock[0])
     seed_tickets(queue, clock, now)
+    seed_usage(queue, now)
     for ticket, action, recipient in JOBS:
         request = JobRequest(
             repo=REPO, ticket_id=ticket, action=action,
