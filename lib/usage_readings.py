@@ -32,9 +32,7 @@ Sources, chosen by Max (PR #234, 2026-11-14):
 * Cursor: the one line lib/cursor_usage.py prints. `parse_cursor_usage`
   keeps its weekly `used` and `resetsAt` as `seven_day`, observed now,
   named `live` when the CLI answered (`via` cli) and `cursor dashboard
-  (unofficial)` when the dashboard endpoint did. A reply without a number
-  keeps only its `why` word and gives nothing to store, so the last number
-  stays.
+  (unofficial)` when the dashboard endpoint did.
 
 Only the window, the used fraction and the reset time are kept, as numbers.
 A missing or invalid used value stays None, never 0. A source that answers
@@ -629,9 +627,9 @@ def parse_agy_usage(payload: object, now: float) -> list[Reading]:
 
 
 def parse_cursor_usage(stdout: bytes, now: float) -> CursorReply:
-    """lib/cursor_usage.py's line: one `seven_day` reading and its source
-    name, or no reading and why. Only a WHY word is kept of the reply's
-    text; any other shape is `unexpected reply`."""
+    """lib/cursor_usage.py's last line as one `seven_day` reading and its
+    source name, or no reading and why: a WHY word, `no number` or
+    `unexpected reply`. No other reply text is kept."""
     from lib import cursor_usage
 
     lines = [line for line in stdout[:MAX_REPLY_BYTES].splitlines() if line.strip()]
