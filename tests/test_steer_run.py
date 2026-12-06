@@ -499,3 +499,216 @@ def test_stops_do_not_call_after(
     assert {signum: signal.getsignal(signum) for signum in GUARDED} == handlers, (
         "the handlers were restored"
     )
+
+
+EXITS_9 = "import sys; open(sys.argv[1], 'w').close(); sys.exit(9)"
+
+
+@pytest.mark.parametrize("stop", ["queue", "budget"])
+@pytest.mark.parametrize("where", ["keeper", "spawn", "gate"])
+def test_a_stop_before_the_next_command_keeps_the_last_code(
+    stop: str, where: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keepers: list[int] = []
+    budgets: list[int] = []
+    calls: list[bool] = []
+    late = threading.Event()
+    failing = threading.Event()
+    heartbeat_stopped = threading.Event()
+    marker = tmp_path / "marker"
+    gated = where != "keeper"
+
+    def halt() -> None:
+        if stop == "budget":
+            late.set()
+            return
+        failing.set()
+        assert heartbeat_stopped.wait(10), "the heartbeat stopped"
+
+    def session_keeper(_env) -> Keeper:
+        keepers.append(len(keepers) + 1)
+        if where == "keeper" and len(keepers) == 2:
+            halt()
+        return Keeper(len(keepers), [])
+
+    real_scope_prefix = job_run.scope_prefix
+    prefixes: list[str] = []
+
+    def scope_prefix(tag, env, log):
+        prefixes.append(tag)
+        if where == "spawn" and len(prefixes) == 2:
+            halt()
+        return real_scope_prefix(tag, env, log)
+
+    gates: list[int] = []
+
+    def open_gate(pid: int, go) -> None:
+        gates.append(pid)
+        if where == "gate" and len(gates) == 2:
+            halt()
+        go()
+
+    real_past_budget = job_run._past_budget
+
+    def past_budget(code, budget):
+        budgets.append(code)
+        return real_past_budget(code, budget)
+
+    def beat() -> None:
+        if failing.is_set():
+            raise QueueError("the queue went away")
+
+    def log(message: str) -> None:
+        if message.startswith("heartbeat stopped"):
+            heartbeat_stopped.set()
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", EXITS_9, str(marker)]
+
+    monkeypatch.setattr(job_run, "_session_keeper", session_keeper)
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "scope_prefix", scope_prefix)
+    monkeypatch.setattr(job_run, "_past_budget", past_budget)
+    budget = job_run.Budget(
+        20, grace=0.3, clock=lambda: time.monotonic() + (1e6 if late.is_set() else 0)
+    )
+
+    code = job_run.run(
+        [sys.executable, "-c", EXITS, "23"],
+        beat=beat,
+        interval=0.05,
+        log=log,
+        started=(lambda _pid: None) if gated else None,
+        open_gate=open_gate if gated else None,
+        budget=budget,
+        steer=Steer(),
+    )
+
+    assert code == 23, "run returned the last command's status"
+    assert calls == [True], "after ran once, for the first command"
+    assert budgets == [23], "_past_budget ran once on the last status"
+    assert not marker.exists(), "the next command never ran"
+    assert (budget.expired, budget.signum) == (False, None), "the budget was not expired"
+
+
+def test_a_cancel_seen_while_the_heartbeat_stops_returns_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    beating = tmp_path / "beating"
+    release = threading.Event()
+    calls: list[bool] = []
+
+    def beat() -> None:
+        if threading.current_thread() is threading.main_thread():
+            return
+        beating.touch()
+        assert release.wait(10), "after released the beat"
+        time.sleep(0.2)
+        raise JobCancelledError("cancelled")
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            release.set()
+            return "end"
+
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+
+    code = job_run.run(
+        [
+            sys.executable, "-c",
+            "import os, sys, time\n"
+            "while not os.path.exists(sys.argv[1]):\n"
+            "    time.sleep(0.01)\n"
+            "sys.exit(23)\n",
+            str(beating),
+        ],
+        beat=beat,
+        interval=0.05,
+        log=lambda _m: None,
+        steer=Steer(),
+    )
+
+    assert calls == [True]
+    assert code == 128 + signal.SIGTERM, "a cancel seen before run returned wins"
+
+
+ANCHORED_GATE = job_run._GATE.replace(
+    'if sys.platform == "darwin":\n        disclaimed_exec(',
+    'if True:\n        os.execv(sys.executable, ',
+)
+EXITS_7 = (
+    "import os, sys\n"
+    "with open(sys.argv[1] + '.tmp', 'w') as f:\n"
+    "    f.write(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "sys.exit(7)\n"
+)
+
+
+@pytest.mark.parametrize("when", ["before-status", "after-exit-report"])
+def test_a_signal_after_the_anchored_command_exited_is_queued(
+    when: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert ANCHORED_GATE != job_run._GATE
+    worker = tmp_path / "worker"
+    marker = tmp_path / "marker"
+    calls: list[bool] = []
+    raised: list[str] = []
+
+    def open_gate(_pid: int, go) -> None:
+        go()
+        if when != "before-status" or raised:
+            return
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            if worker.exists():
+                try:
+                    os.kill(int(worker.read_text()), 0)
+                except ProcessLookupError:
+                    break
+            time.sleep(0.01)
+        else:
+            pytest.fail("the worker never exited")
+        raised.append(when)
+        signal.raise_signal(signal.SIGTERM)
+
+    real_exit_wait = job_run._Exit.wait
+
+    def exit_wait(self, timeout: float):
+        code = real_exit_wait(self, timeout)
+        if code is not None and when == "after-exit-report" and not raised:
+            raised.append(when)
+            signal.raise_signal(signal.SIGTERM)
+        return code
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            return [sys.executable, "-c", WRITES, str(marker)]
+
+    for signum in GUARDED:
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            signal.signal(signum, signal.SIG_DFL)
+    monkeypatch.setattr(job_run, "_GATE", ANCHORED_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run._Exit, "wait", exit_wait)
+
+    code = job_run.run(
+        [sys.executable, "-c", EXITS_7, str(worker)],
+        beat=lambda: None,
+        interval=60,
+        log=lambda _m: None,
+        started=lambda _pid: None,
+        open_gate=open_gate,
+        steer=Steer(),
+    )
+
+    assert raised == [when]
+    assert code == 128 + signal.SIGTERM, "the queued signal set the status"
+    assert calls == [True], "after ran for the command's own exit"
+    assert not marker.exists(), "the argv after a queued signal never started"

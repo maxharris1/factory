@@ -64,6 +64,7 @@ same process that runs the command:
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import math
 import os
 import secrets
@@ -72,6 +73,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import termios
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -424,14 +426,15 @@ def run(
     neither "end" nor a non-empty sequence of strings raises TypeError once
     the command is reaped. A next argv that cannot start returns 127
     without another call to `after`. The run stops without calling `after`,
-    or before starting the argv it returned, on a cancel, a heartbeat
+    or before the gate of the argv it returned opens, on a cancel, a heartbeat
     stopped by any other queue error (the command is left to exit on its
     own), a budget that ran out (even after the command exited, which
     leaves budget.expired unset), a signal sent to the live command (SIGINT
     counts while the command is alive, though it reaches the command only
     through the process group), or a command killed by a signal. A cancel
-    returns 128 + SIGTERM; otherwise run returns the last command's status.
-    A signal caught once the command has exited is queued instead: `after`
+    seen before run returns gives 128 + SIGTERM; otherwise run returns the
+    last command's status. A signal caught once the command has exited, by
+    its own pid or by the macOS anchor's exit report, is queued instead: `after`
     still runs, but the argv it returns never starts and run returns 128 +
     the first such signal (#3428).
     """
@@ -457,13 +460,16 @@ def run(
     at_gate = False
     own = False
     waited = False
+    exited: _Exit | None = None
     sent: list[int] = []
     late: list[int] = []
 
     def send_live(signum: int) -> bool:
         if child is None or at_gate or waited:
             return False
-        if status is not None and _readable(status, 0):
+        if exited is not None and exited.reported:
+            return False
+        if status is not None and _unread(status) >= len(b"0\n"):
             return False
         if child.poll() is not None:
             return False
@@ -492,10 +498,17 @@ def run(
         else:
             late.append(signum)
 
-    def launch(argv: Sequence[str]) -> int:
-        nonlocal child, keeper, reader, writer, status, at_gate, own, waited
+    def shut() -> None:
+        nonlocal status
+        if status is not None:
+            fd, status = status, None
+            os.close(fd)
+
+    def launch(argv: Sequence[str], last: int | None = None) -> int:
+        nonlocal child, keeper, reader, writer, status, at_gate, own, waited, exited
         own = False
         waited = False
+        exited = None
         tag = secrets.token_hex(16)
         try:
             others = frozenset({(pid, process.start) for pid, process in processes(tag).items()})
@@ -514,6 +527,9 @@ def run(
         if cancelled.is_set():
             log(f"not starting {argv[0]}: the job was cancelled")
             return 128 + signal.SIGTERM
+        if last is not None and stopped():
+            log(f"not starting {argv[0]}: the run was stopped")
+            return last
         spawn = list(argv)
         read_end = write_end = report_read = report_write = -1
         gated = started is not None or sys.platform == "darwin"
@@ -573,7 +589,10 @@ def run(
                 child.wait()
 
             try:
-                unstarted = _await_gate(child, report_read, budget, pending, cancelled)
+                unstarted = _await_gate(
+                    child, report_read, budget, pending, cancelled,
+                    lambda: last is not None and stopped(),
+                )
             except BaseException:
                 unstart()
                 raise
@@ -584,18 +603,21 @@ def run(
                     return 128 + pending[0]
                 if unstarted == "the job was cancelled":
                     return 128 + signal.SIGTERM
+                if last is not None and stopped():
+                    return last
                 return 127
         scope = entered_scope(child.pid, tag, log) if prefix else None
         if gated and cpu_cap is not None:
             _cap_cpus(child.pid, tag, cpu_cap, log)
         if gated:
+            status = report_read
             gate = write_end
             stopped_before_go = False
 
             def go() -> None:
                 nonlocal at_gate, stopped_before_go
                 at_gate = False
-                if pending or cancelled.is_set():
+                if pending or cancelled.is_set() or (last is not None and stopped()):
                     stopped_before_go = True
                     return
                 try:
@@ -614,33 +636,33 @@ def run(
                     go()
             except Exception as exc:
                 os.close(write_end)  # the gate reads EOF: the command never runs
-                os.close(report_read)
+                shut()
                 log(f"not starting {argv[0]}: {step} {child.pid}: {_one_line(exc)}")
                 child.wait()
                 return 127
             except BaseException:
                 os.close(write_end)
-                os.close(report_read)
+                shut()
                 raise
             os.close(write_end)
             if stopped_before_go or (at_gate and pending):
-                os.close(report_read)
+                shut()
+                child.wait()
                 if pending:
                     log(f"not starting {argv[0]}: got signal {pending[0]}")
-                    child.wait()
                     return 128 + pending[0]
-                log(f"not starting {argv[0]}: the job was cancelled")
-                child.wait()
-                return 128 + signal.SIGTERM
+                if cancelled.is_set() or last is None:
+                    log(f"not starting {argv[0]}: the job was cancelled")
+                    return 128 + signal.SIGTERM
+                log(f"not starting {argv[0]}: the run was stopped")
+                return last
             try:
                 said = os.read(report_read, 1)
             except BaseException:
-                os.close(report_read)
+                shut()
                 raise
-            if said == b"s":
-                status = report_read
-            else:
-                os.close(report_read)
+            if said != b"s":
+                shut()
             launched = said != b"x"
         else:
             launched = True
@@ -658,8 +680,9 @@ def run(
                 if steer is not None:
                     sent.append(signum)
         tree = tree_of(scope)
+        exited = _Exit(child, status)
         try:
-            code = _wait(child, budget, argv[0], log, tree, cancelled, status)
+            code = _wait(child, budget, argv[0], log, tree, cancelled, exited)
             waited = True
         finally:
             tree.end(log)
@@ -670,10 +693,8 @@ def run(
         return code if code >= 0 else 128 - code
 
     def reap() -> None:
-        nonlocal child, keeper, reader, writer, status, at_gate
-        if status is not None:
-            fd, status = status, None
-            os.close(fd)
+        nonlocal child, keeper, reader, writer, at_gate
+        shut()
         if keeper is not None:
             keeper.kill()
             keeper.wait()
@@ -689,24 +710,7 @@ def run(
         child = None
         at_gate = False
 
-    heartbeat.start()
-    prepared = False
-    try:
-        for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
-            if signal.getsignal(signum) is not signal.SIG_IGN:
-                previous[signum] = signal.signal(signum, on_signal)
-        if setup is not None:
-            workdir = setup()
-            if workdir is not None:
-                cwd = workdir
-        prepared = True
-        if pending:
-            log(f"not starting {argv[0]}: got signal {pending[0]}")
-            return 128 + pending[0]
-        if cancelled.is_set():
-            log(f"not starting {argv[0]}: the job was cancelled")
-            return 128 + signal.SIGTERM
-        reaper = _subreaper(True)
+    def steered(argv: Sequence[str]) -> int:
         code = launch(argv)
         while own:
             reap()
@@ -727,13 +731,31 @@ def run(
                 break
             if stopped():
                 break
-            code = launch(list(decision))
-        code = _past_budget(code, budget)
-        if steer is not None and cancelled.is_set():
+            code = launch(list(decision), code)
+        return _past_budget(code, budget)
+
+    heartbeat.start()
+    prepared = False
+    try:
+        for signum in (*FORWARDED_SIGNALS, signal.SIGINT):
+            if signal.getsignal(signum) is not signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, on_signal)
+        if setup is not None:
+            workdir = setup()
+            if workdir is not None:
+                cwd = workdir
+        prepared = True
+        if pending:
+            log(f"not starting {argv[0]}: got signal {pending[0]}")
+            code = 128 + pending[0]
+        elif cancelled.is_set():
+            log(f"not starting {argv[0]}: the job was cancelled")
             code = 128 + signal.SIGTERM
+        else:
+            reaper = _subreaper(True)
+            code = steered(argv)
     finally:
-        if status is not None:
-            os.close(status)
+        shut()
         if keeper is not None:
             keeper.kill()
             keeper.wait()
@@ -750,6 +772,8 @@ def run(
             signal.signal(signum, handler)  # type: ignore[arg-type]
         if prepared and teardown is not None:
             teardown()
+    if steer is not None and cancelled.is_set():
+        return 128 + signal.SIGTERM
     return code
 
 
@@ -820,10 +844,13 @@ def _await_gate(
     budget: Budget | None,
     pending: list[int],
     cancelled: threading.Event,
+    stopped: Callable[[], bool],
 ) -> str | None:
     """None once the gate says "g", else why it never ran: systemd-run can exit
     long after spawn without exec'ing the gate (#1140 r1 f-1)."""
     while not pending and not cancelled.is_set():
+        if stopped():
+            return "the run was stopped"
         left = None if budget is None else budget.remaining()
         if left == 0:
             assert budget is not None
@@ -853,9 +880,8 @@ def _wait(
     log: Log,
     tree: Tree,
     cancelled: threading.Event,
-    status: int | None = None,
+    exited: _Exit,
 ) -> int:
-    exited = _Exit(child, status)
     was_cancelled = False
     next_track = 0.0
     while True:
@@ -899,7 +925,7 @@ def _wait(
         assert budget is not None
         budget.signum = signal.SIGKILL
     tree.track_if_listable()
-    if status is None:
+    if exited.status is None:
         child.kill()
         return child.wait()
     tree.end(log)
@@ -913,11 +939,16 @@ def _readable(fd: int, timeout: float) -> bool:
     return bool(poller.poll(math.ceil(timeout * 1000)))
 
 
+def _unread(fd: int) -> int:
+    return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+
+
 class _Exit:
     def __init__(self, child: subprocess.Popen[bytes], status: int | None):
         self.child = child
         self.status = status
         self.said = b""
+        self.reported = False
 
     def wait(self, timeout: float) -> int | None:
         if self.status is None:
@@ -927,6 +958,7 @@ class _Exit:
                 return None
         if not _readable(self.status, timeout):
             return None
+        self.reported = True
         chunk = os.read(self.status, 64)
         if not chunk:
             return self.child.wait()
