@@ -209,7 +209,7 @@ def _close_session_logs(session: telemetry.Session) -> None:
             pass
     if session.replay is not None:
         try:
-            session.replay.log.close()
+            session.replay.close()
         except Exception:
             pass
 
@@ -251,14 +251,15 @@ class _LocalLaneTelemetry:
         self._poll_thread: threading.Thread | None = None
         self._started = False
         self._finished = False
+        self._finish_pending = False
         self._stopping = False
         self._warned: set[str] = set()
         self._warn_lock = threading.Lock()
         self._deadline_local = threading.local()
 
     @property
-    def has_session(self) -> bool:
-        return self._session is not None
+    def finish_pending(self) -> bool:
+        return self._finish_pending
 
     def _warn(self, key: str, detail: str, *, ignore_if_stopping: bool = False) -> None:
         with self._warn_lock:
@@ -350,11 +351,11 @@ class _LocalLaneTelemetry:
                 if not self._stopping:
                     self._report_proc_exit(proc, wait_timeout=0.05)
 
-        thread = threading.Thread(target=_consume, name=f"qa-telemetry-{self.lane_id[:12]}", daemon=True)
-        self._session = session
-        self._proc = proc
-        self._thread = thread
         try:
+            thread = threading.Thread(target=_consume, name=f"qa-telemetry-{self.lane_id[:12]}", daemon=True)
+            self._session = session
+            self._proc = proc
+            self._thread = thread
             thread.start()
         except Exception as exc:
             self._session = None
@@ -385,8 +386,12 @@ class _LocalLaneTelemetry:
             finally:
                 self._deadline_local.deadline = None
 
-        op = threading.Thread(target=_do_flush, name=f"qa-telemetry-poll-{self.lane_id[:12]}", daemon=True)
-        op.start()
+        try:
+            op = threading.Thread(target=_do_flush, name=f"qa-telemetry-poll-{self.lane_id[:12]}", daemon=True)
+            op.start()
+        except Exception as exc:
+            self._warn("flush", f"flush failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return
         op.join(timeout=max(0.0, deadline - time.monotonic() - _TELEMETRY_JOIN_MARGIN))
         if op.is_alive():
             self._poll_thread = op
@@ -449,10 +454,16 @@ class _LocalLaneTelemetry:
                 self._deadline_local.deadline = None
                 _close_session_logs(session)
 
-        op = threading.Thread(target=_do_finish, name=f"qa-telemetry-finish-{self.lane_id[:12]}", daemon=True)
-        op.start()
+        try:
+            op = threading.Thread(target=_do_finish, name=f"qa-telemetry-finish-{self.lane_id[:12]}", daemon=True)
+            op.start()
+        except Exception as exc:
+            self._warn("finish", f"finish failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            _close_session_logs(session)
+            return False
         op.join(timeout=max(0.0, deadline - time.monotonic() - _TELEMETRY_JOIN_MARGIN))
         if op.is_alive():
+            self._finish_pending = True
             self._warn("finish-write-timeout", f"finish timed out after {TELEMETRY_FINISH_TIMEOUT:.1f}s")
             return False
         return completed[0] and session.final_written
@@ -1882,6 +1893,8 @@ class QaWorker:
         deadline: float | None = None,
     ) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT if deadline is None else deadline
+        if deadline - time.monotonic() <= _TELEMETRY_DB_MARGIN:
+            return
         try:
             with _connect_bounded(self.queue, deadline=deadline) as connection:
                 has_table = connection.execute(
@@ -1950,8 +1963,7 @@ class QaWorker:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
         entry = self._telemetry.pop(row.lane_id, None)
         if entry is not None:
-            had_session = entry.has_session
-            if entry.finish(exit_code, deadline=deadline) or had_session:
+            if entry.finish(exit_code, deadline=deadline) or entry.finish_pending:
                 return
         if row.runner == LOCAL_DOCKER_RUNNER:
             self._finalize_persisted_telemetry(row, exit_code=exit_code, deadline=deadline)

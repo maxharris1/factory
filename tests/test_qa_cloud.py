@@ -5236,3 +5236,519 @@ def test_local_docker_telemetry_complete_adoption_replaces_and_appends_new_event
         assert final_row["tokens_in"] == 279
     finally:
         close_writer()
+
+
+def test_local_docker_telemetry_poll_transaction_does_not_wait_on_replay_io_or_stall_intake(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _skip_non_fake_local_docker()
+    action_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_f1_1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "First action"}],
+        },
+    }
+    action_2 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_f1_2",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Second action"}],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(reader, on_terminate=close_writer))
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    original_last_seen = telemetry.last_seen
+    original_write = telemetry.EventLog.write
+    pause_last_seen = threading.Event()
+    last_seen_entered = threading.Event()
+    release_last_seen = threading.Event()
+    arm_slow_write = threading.Event()
+    slow_write_entered = threading.Event()
+    release_slow_write = threading.Event()
+
+    def paused_last_seen(connection: sqlite3.Connection, job_id: str) -> float | None:
+        if pause_last_seen.is_set() and not last_seen_entered.is_set():
+            last_seen_entered.set()
+            release_last_seen.wait(timeout=3.0)
+        return original_last_seen(connection, job_id)
+
+    def slow_replay_write(self: telemetry.EventLog, data: bytes) -> bool:
+        if self.records and arm_slow_write.is_set() and not slow_write_entered.is_set():
+            slow_write_entered.set()
+            release_slow_write.wait(timeout=1.2)
+        return original_write(self, data)
+
+    monkeypatch.setattr(telemetry, "last_seen", paused_last_seen)
+    monkeypatch.setattr(telemetry.EventLog, "write", slow_replay_write)
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(action_1))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and "First action" in stream_path.read_text(encoding="utf-8"))
+        lab.tick()
+        first_row = lab.telemetry_row(lane_id)
+        assert first_row is not None
+        assert first_row["events"] == 1
+
+        pause_last_seen.set()
+        poll_caller = threading.Thread(target=lab.worker._telemetry[lane_id].poll, daemon=True)
+        poll_caller.start()
+        assert last_seen_entered.wait(timeout=2.0)
+
+        arm_slow_write.set()
+        writer.write(_claude_stream_lines(action_2))
+        assert slow_write_entered.wait(timeout=2.0)
+
+        release_last_seen.set()
+        poll_caller.join(timeout=2.0)
+        assert not poll_caller.is_alive()
+
+        lab.silent.discard((0, 1))
+        intake_started = time.monotonic()
+        lab.tick()
+        intake_elapsed = time.monotonic() - intake_started
+        assert intake_elapsed < 0.75
+        assert lab.header()["result"] == "PASS"
+    finally:
+        release_last_seen.set()
+        release_slow_write.set()
+        close_writer()
+
+
+@pytest.mark.parametrize("target_phase", ["poll", "finish"])
+def test_local_docker_telemetry_thread_start_failure_is_contained_on_poll_and_finish(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_phase: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    action_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_thr_1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Action before thread exhaustion"}],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    stopped: list[str] = []
+    stop_snapshots: list[dict | None] = []
+    lab: _LocalDockerLab
+
+    def on_stop(agent_id: str) -> None:
+        stopped.append(agent_id)
+        stop_snapshots.append(lab.telemetry_row(lab.lane_id()))
+
+    runner = _FakeLocalDockerRunner(
+        lambda agent_id: _FakeLogProc(reader, on_terminate=close_writer),
+        on_stop=on_stop,
+    )
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    original_start = threading.Thread.start
+    injected = [False]
+    prefix = f"qa-telemetry-{target_phase}-"
+
+    def fail_target_thread_start(self: threading.Thread) -> None:
+        if self.name.startswith(prefix) and not injected[0]:
+            injected[0] = True
+            raise RuntimeError("can't start new thread")
+        original_start(self)
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(action_1))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(
+            lambda: stream_path.exists() and "Action before thread exhaustion" in stream_path.read_text(encoding="utf-8")
+        )
+        lab.tick()
+
+        monkeypatch.setattr(threading.Thread, "start", fail_target_thread_start)
+        if target_phase == "poll":
+            lab.tick()
+            assert injected[0]
+            assert not any("qa run " in line and "RuntimeError" in line for line in lab.logs)
+            assert any("telemetry flush failed: RuntimeError" in line for line in lab.logs)
+            lab.silent.discard((0, 1))
+            lab.tick()
+            assert lab.header()["result"] == "PASS"
+            assert len(stopped) == 1
+        else:
+            lab.silent.discard((0, 1))
+            lab.tick()
+            assert injected[0]
+            assert not any("qa run " in line and "RuntimeError" in line for line in lab.logs)
+            assert any("telemetry finish failed: RuntimeError" in line for line in lab.logs)
+            assert len(stopped) == 1
+            assert stop_snapshots[0] is not None
+            assert stop_snapshots[0]["finished_at"] is not None
+            assert lab.header()["result"] == "PASS"
+            final_row = lab.telemetry_row(lane_id)
+            assert final_row is not None
+            assert final_row["finished_at"] is not None
+    finally:
+        close_writer()
+
+
+@pytest.mark.parametrize("mode", ["exit_1", "eio", "complete"])
+def test_local_docker_telemetry_incomplete_delta_adoption_preserves_complete_snapshot(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    mode: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    delta_event = {
+        "type": "assistant",
+        "delta": True,
+        "message": {
+            "id": "msg_delta_1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "begin"}],
+        },
+    }
+    complete_event = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_delta_1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "begin and end of the message"}],
+        },
+    }
+    followup_event = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_delta_2",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "post restart follow-up"}],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    procs: list[subprocess.Popen[bytes]] = []
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        if mode == "complete":
+            full = _claude_stream_lines(delta_event, complete_event, followup_event)
+            return _FakeLogProc(io.BytesIO(full), already_exited=True)
+        partial = _claude_stream_lines(delta_event)
+        if mode == "exit_1":
+            proc = subprocess.Popen(
+                [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({partial!r}); sys.stdout.buffer.flush(); sys.exit(1)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            procs.append(proc)
+            return proc
+        return _FakeLogProc(_ExplodingStream([partial], OSError(errno.EIO, "Input/output error")), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(delta_event, complete_event))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(
+            lambda: stream_path.exists()
+            and "begin and end of the message" in stream_path.read_text(encoding="utf-8")
+        )
+        lab.tick()
+        before_row = lab.telemetry_row(lane_id)
+        assert before_row is not None
+        assert before_row["events"] == 2
+        prior_replay = stream_path.read_bytes()
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        records = [json.loads(line) for line in stream_path.read_text(encoding="utf-8").splitlines()]
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["finished_at"] is not None
+        if mode == "complete":
+            assert [rec["text"] for rec in records] == ["begin and end of the message", "post restart follow-up"]
+            assert final_row["events"] == 3
+        else:
+            assert len(records) == 1
+            assert records[0]["text"] == "begin and end of the message"
+            assert stream_path.read_bytes() == prior_replay
+            assert final_row["events"] == 2
+    finally:
+        close_writer()
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
+@pytest.mark.parametrize("mode", ["exit_1", "eio", "complete"])
+def test_local_docker_telemetry_rotated_adoption_requires_full_history_before_cutover(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    monkeypatch.setattr(telemetry, "MAX_LOG_BYTES", 180)
+    events = [
+        {
+            "type": "assistant",
+            "message": {
+                "id": f"msg_rot_{index:02d}",
+                "role": "assistant",
+                "content": [{"type": "text", "text": f"act-{index:02d}"}],
+            },
+        }
+        for index in range(13)
+    ]
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    procs: list[subprocess.Popen[bytes]] = []
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        if mode == "complete":
+            return _FakeLogProc(io.BytesIO(_claude_stream_lines(*events[:13])), already_exited=True)
+        partial = _claude_stream_lines(*events[:5])
+        if mode == "exit_1":
+            proc = subprocess.Popen(
+                [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({partial!r}); sys.stdout.buffer.flush(); sys.exit(1)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            procs.append(proc)
+            return proc
+        return _FakeLogProc(
+            _ExplodingStream([_claude_stream_lines(item) for item in events[:5]], OSError(errno.EIO, "Input/output error")),
+            already_exited=True,
+        )
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    def read_generations(stream_path: Path) -> list[str]:
+        rotated = stream_path.with_name(stream_path.name + ".1")
+        texts: list[str] = []
+        for path in (rotated, stream_path):
+            if path.exists():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    texts.append(json.loads(line)["text"])
+        return texts
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(*events[:12]))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and "act-11" in stream_path.read_text(encoding="utf-8"))
+        lab.tick()
+        before_row = lab.telemetry_row(lane_id)
+        assert before_row is not None
+        assert before_row["events"] == 12
+        prior_texts = read_generations(stream_path)
+        assert prior_texts[-1] == "act-11"
+        assert len(prior_texts) < 12
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        after_texts = read_generations(stream_path)
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["finished_at"] is not None
+        if mode == "complete":
+            assert after_texts[-1] == "act-12"
+            assert final_row["events"] == 13
+        else:
+            assert after_texts == prior_texts
+            assert final_row["events"] == 12
+    finally:
+        close_writer()
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
+def test_local_docker_telemetry_healthy_restart_preserves_started_at_and_elapsed(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    action_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_life_1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Lifetime action"}],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(action_1)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)},
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(action_1))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and "Lifetime action" in stream_path.read_text(encoding="utf-8"))
+        lab.tick()
+        before_row = lab.telemetry_row(lane_id)
+        assert before_row is not None
+        original_started_at = before_row["started_at"]
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        time.sleep(0.35)
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+        lab.tick()
+
+        mid_row = lab.telemetry_row(lane_id)
+        assert mid_row is not None
+        assert mid_row["started_at"] == pytest.approx(original_started_at, abs=0.01)
+        assert mid_row["elapsed_seconds"] >= 0.35
+
+        lab.silent.discard((0, 1))
+        lab.tick()
+        assert lab.header()["result"] == "PASS"
+
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["finished_at"] is not None
+        assert final_row["started_at"] == pytest.approx(original_started_at, abs=0.01)
+        assert final_row["elapsed_seconds"] >= 0.35
+    finally:
+        close_writer()
