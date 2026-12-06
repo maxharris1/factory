@@ -19,7 +19,10 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_page as page
-from lib.dashboard_pages import common, shell
+from lib.dashboard_pages import (
+    accounts, backlog, ci, common, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, shell, story,
+    tickets2,
+)
 from lib.dashboard import collect_snapshot, render_pages
 from tests.test_dashboard import NOW, seeded
 
@@ -696,7 +699,13 @@ def test_csp_header_is_strict() -> None:
 
 _COMMON_PX_SYMBOLS = (
     "PX_SCRIPT", "px_script", "PX_EFFECTS", "PX_ONESHOTS", "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN",
-    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table", "_fixed3", "px_strip",
+    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table", "_fixed3", "px_strip", "px_state", "_px_progress",
+    "px_frame", "px_job_strip",
+)
+
+
+_MISSION_CONTROL = (
+    accounts, backlog, ci, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story, tickets2,
 )
 
 
@@ -728,13 +737,10 @@ def _imported_from(tree: ast.Module, module: str) -> set[str]:
 def test_common_owns_the_pixelstrip_tables_and_shell_and_page_reexport_them() -> None:
     common_tree = _module_tree(common)
     assert set(_COMMON_PX_SYMBOLS) <= _defined(common_tree)
-    assert (
-        common.px_script.__module__
-        == common.px_table.__module__
-        == common._fixed3.__module__
-        == common.px_strip.__module__
-        == "lib.dashboard_pages.common"
-    )
+    for name in _COMMON_PX_SYMBOLS:
+        value = getattr(common, name)
+        if callable(value):
+            assert value.__module__ == "lib.dashboard_pages.common", name
     assert {"Decimal", "ROUND_HALF_UP"} <= _imported_from(common_tree, "decimal")
     shell_tree = _module_tree(shell)
     assert not set(_COMMON_PX_SYMBOLS) & _defined(shell_tree)
@@ -747,3 +753,23 @@ def test_common_owns_the_pixelstrip_tables_and_shell_and_page_reexport_them() ->
     for name in _COMMON_PX_SYMBOLS:
         assert getattr(shell, name) is getattr(common, name), name
         assert getattr(page, name) is getattr(common, name), name
+
+
+def _pixelstrip_from_shell(tree: ast.Module) -> list[str]:
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += [alias.name for alias in node.names if alias.name == "lib.dashboard_pages.shell"]
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "lib.dashboard_pages" or (node.level and not node.module):
+                found += [alias.name for alias in node.names if alias.name == "shell"]
+            elif node.module in ("lib.dashboard_pages.shell", "shell"):
+                found += [alias.name for alias in node.names if alias.name == "*" or alias.name in _COMMON_PX_SYMBOLS]
+    return found
+
+
+def test_no_mission_control_module_imports_pixelstrip_from_shell() -> None:
+    offenders = {
+        module.__name__: names for module in _MISSION_CONTROL if (names := _pixelstrip_from_shell(_module_tree(module)))
+    }
+    assert offenders == {}

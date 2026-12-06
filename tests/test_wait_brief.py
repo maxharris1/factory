@@ -2,6 +2,7 @@ import copy
 import dataclasses
 import json
 import math
+import os
 import re
 import sqlite3
 import socket
@@ -23,19 +24,23 @@ from lib.max_actions import ACTIONS, WHYS
 from lib.orch_yml import WaitBriefConfig
 from lib.queue import SQLiteJobQueue
 from lib.wait_brief import (
+    DRAIN_LOCK_SUFFIX,
     INPUT_GOAL_CAP,
     INPUT_MAX_CRITERIA,
     MAX_COMPLETION_TOKENS,
     MAX_RUNNING_REQUESTS,
+    RETENTION_SECONDS,
     STATUSES,
     Brief,
     BriefInput,
     Choice,
+    DrainSummary,
     Failed,
     Recommendation,
     Rejected,
     TriggerComment,
     build_messages,
+    drain,
     enabled,
     generate,
     parse_brief,
@@ -626,8 +631,8 @@ def test_neutral_brief_allows_zero_two_and_four_choices(choices, why):
     assert_accepted(brief_text(None, choices), why)
 
 
-def _schema_db(tmp_path):
-    db = tmp_path / "orch.db"
+def _schema_db(tmp_path, name="orch.db"):
+    db = tmp_path / name
     SQLiteJobQueue(db, clock=lambda: 100.0)
 
     def connect():
@@ -1252,3 +1257,139 @@ def test_generate_returns_free_form_question_choices_and_neutral_taste_brief():
     assert [choice.label for choice in brief.choices if choice.is_default] == ["Redis"]
     assert neutral.recommended is None
     assert not any(choice.is_default for choice in neutral.choices)
+
+
+NOW = 10_000_000.0
+
+
+def _pending(connection, *, ticket_id, attempts, updated_at=NOW - 60, status="pending"):
+    connection.execute(
+        "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, attempts, created_at, updated_at) "
+        "VALUES ('o/r', ?, 'waiting-max|question|902|', ?, '{}', ?, ?, ?)",
+        (ticket_id, status, attempts, updated_at, updated_at),
+    )
+    connection.commit()
+
+
+def _rows(db):
+    with sqlite3.connect(db) as connection:
+        return connection.execute("SELECT * FROM wait_briefs ORDER BY repo, ticket_id, wait_key").fetchall()
+
+
+@pytest.mark.parametrize(
+    ("config", "environ"),
+    [
+        pytest.param(None, ENV, id="no-config"),
+        pytest.param(_wait_config(), {}, id="env-missing"),
+        pytest.param(_wait_config(), {"WAIT_BRIEF_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_drain_is_a_no_op_when_disabled(tmp_path, config, environ):
+    db = tmp_path / "absent" / "orch.db"
+    send = fake_transport()
+
+    with patch("lib.wait_brief.sqlite3.connect", side_effect=AssertionError("opened the database")):
+        summary = drain(db, config, environ, transport=send, clock=lambda: NOW)
+
+    assert summary == DrainSummary()
+    assert not (tmp_path / "absent").exists()
+    assert send.calls == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "sidecar_mode"),
+    [
+        pytest.param("a+", None, id="writable"),
+        pytest.param("rb", 0o444, id="read-only-sidecar"),
+    ],
+)
+def test_drain_is_busy_while_another_process_holds_the_lock(tmp_path, mode, sidecar_mode):
+    if sidecar_mode is not None and os.geteuid() == 0:
+        pytest.skip("root ignores file modes")
+    connection = _schema_db(tmp_path)
+    db = tmp_path / "orch.db"
+    _pending(connection, ticket_id="1", attempts=1)
+    _pending(connection, ticket_id="2", attempts=1, status="failed", updated_at=NOW - 31 * 86400)
+    before = _rows(db)
+    send = fake_transport()
+    sidecar = Path(f"{db.resolve()}{DRAIN_LOCK_SUFFIX}")
+    if sidecar_mode is not None:
+        sidecar.touch()
+        sidecar.chmod(sidecar_mode)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, sys; f = open(sys.argv[1], sys.argv[2]); fcntl.flock(f, fcntl.LOCK_EX); "
+            "print('locked', flush=True); sys.stdin.read()",
+            str(sidecar),
+            mode,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+
+        assert drain(db, _wait_config(), ENV, transport=send, clock=lambda: NOW) == DrainSummary(busy=True)
+        assert _rows(db) == before
+    finally:
+        holder.stdin.close()
+        holder.wait(timeout=10)
+
+    assert drain(db, _wait_config(), ENV, transport=send, clock=lambda: NOW) == DrainSummary(interrupted=1, deleted=1)
+    assert send.calls == []
+
+
+def test_drain_fails_interrupted_claims_without_calling(tmp_path):
+    connection = _schema_db(tmp_path)
+    db = tmp_path / "orch.db"
+    _pending(connection, ticket_id="1", attempts=1)
+    _pending(connection, ticket_id="2", attempts=2)
+    send = fake_transport()
+
+    summaries = [drain(db, _wait_config(), ENV, transport=send, clock=lambda: NOW) for _ in range(3)]
+
+    assert summaries == [DrainSummary(interrupted=2), DrainSummary(), DrainSummary()]
+    rows = connection.execute("SELECT ticket_id, status, detail, updated_at FROM wait_briefs ORDER BY ticket_id")
+    assert rows.fetchall() == [("1", "failed", "interrupted", NOW), ("2", "failed", "interrupted", NOW)]
+    assert send.calls == []
+
+
+def test_drain_prunes_terminal_rows_older_than_30_days(tmp_path):
+    connection = _schema_db(tmp_path)
+    db = tmp_path / "orch.db"
+    for status in sorted(STATUSES - {"pending"}):
+        _insert(connection, ticket_id=f"{status}-old", status=status, updated_at=NOW - RETENTION_SECONDS - 1)
+        _insert(connection, ticket_id=f"{status}-edge", status=status, updated_at=NOW - RETENTION_SECONDS)
+    _pending(connection, ticket_id="pending-old", attempts=0, updated_at=NOW - 365 * 86400)
+
+    summary = drain(db, _wait_config(), ENV, transport=fake_transport(), clock=lambda: NOW)
+
+    assert RETENTION_SECONDS == 30 * 86400
+    assert summary.deleted == 4
+    assert {row[0] for row in connection.execute("SELECT ticket_id FROM wait_briefs")} == {
+        "failed-edge", "ready-edge", "rejected-edge", "stale-edge", "pending-old"
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "decoy"),
+    [
+        pytest.param("project#1.db", "project", id="hash"),
+        pytest.param("project?1.db", "project", id="question-mark"),
+        pytest.param("project%41.db", "projectA.db", id="percent"),
+    ],
+)
+def test_drain_opens_the_literal_database_filename(tmp_path, name, decoy):
+    connection = _schema_db(tmp_path, name)
+    _pending(connection, ticket_id="1", attempts=1)
+    other = _schema_db(tmp_path, decoy)
+    _pending(other, ticket_id="1", attempts=1)
+
+    summary = drain(tmp_path / name, _wait_config(), ENV, transport=fake_transport(), clock=lambda: NOW)
+
+    assert summary == DrainSummary(interrupted=1)
+    assert connection.execute("SELECT status, detail FROM wait_briefs").fetchall() == [("failed", "interrupted")]
+    assert other.execute("SELECT status, detail FROM wait_briefs").fetchall() == [("pending", None)]

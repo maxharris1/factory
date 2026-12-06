@@ -5,7 +5,8 @@ import urllib.parse
 
 from lib.ci_lane import SEGMENTS, ci_lane, ci_popup_runs
 from lib.dashboard_pages.common import (
-    _GH_REPO, ENCODE_URI_COMPONENT_SAFE, _chip, _e, _span, _tile_label, checks_named, duration, ticket_page_href,
+    _GH_REPO, ENCODE_URI_COMPONENT_SAFE, _chip, _e, _span, _tile_label, checks_named, duration, px_strip,
+    ticket_page_href,
 )
 from lib.dashboard_static import read_asset
 
@@ -135,8 +136,6 @@ def _bar(card: dict) -> str:
 
 
 def _card(key: str, card: dict, seed: int) -> str:
-    from lib.dashboard_pages.shell import px_strip
-
     repo = _repo(card)
     status = card["status"]
     effect, tint = CARD_STRIP[status]
@@ -170,7 +169,6 @@ def _card(key: str, card: dict, seed: int) -> str:
 
 def _slot(slot: dict, lane: dict, seed: int) -> str:
     from lib.dashboard_pages.lanes import _idle_tile
-    from lib.dashboard_pages.shell import px_strip
 
     runner, state = slot["runner"], slot["state"]
     if state == "lead":
@@ -196,8 +194,6 @@ def _pool_text(pool: dict) -> str:
 
 
 def ci_lane_html(snapshot: dict) -> str:
-    from lib.dashboard_pages.shell import px_strip
-
     lane = ci_lane(snapshot)
     slots = lane["slots"]
     used = sum(slot["state"] in ("lead", "cont", "busy") for slot in slots)

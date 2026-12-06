@@ -10,9 +10,9 @@ import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, shell, tickets
+from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, tickets
 from lib.dashboard_pages.common import (
-    _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, ticket_page_href,
+    PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip, ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
 from lib.dashboard_static import read_asset
@@ -60,8 +60,8 @@ STAGES = (
     _column("queue", "Queue", "Ask"),
     _column("plan", "Plan", "Plan"),
     _column("build", "Build", "Build"),
-    Stage("ci", "CI", None, "tickets.html#phase=ci", str(shell.PX_STATE["waiting"]["effect"]),
-          str(shell.PX_STATE["waiting"]["tint"])),
+    Stage("ci", "CI", None, "tickets.html#phase=ci", str(PX_STATE["waiting"]["effect"]),
+          str(PX_STATE["waiting"]["tint"])),
     _column("review", "Review", "Review"),
     _column("ship", "Ship", "Ship"),
     Stage("shipped", "Shipped", None, "tickets.html#phase=shipped", "off", "#9ece6a"),
@@ -123,8 +123,8 @@ def line_model(snapshot: dict) -> tuple[Cell, ...]:
 def _cell(cell: Cell) -> str:
     stage = cell.stage
     note = f'<span class="fl-note">{_e(cell.note)}</span>' if cell.note else ""
-    strip = shell.px_strip(f"line-{stage.key}", effect=stage.effect if cell.count else "off", tint=stage.tint,
-                           seed=len(stage.label), cell=2, height=6, done=cell.tone == "done")
+    strip = px_strip(f"line-{stage.key}", effect=stage.effect if cell.count else "off", tint=stage.tint,
+                     seed=len(stage.label), cell=2, height=6, done=cell.tone == "done")
     return (
         f'<a class="fl-cell {cell.tone}" href="{_e(stage.href)}" data-stage="{_e(stage.key)}">'
         f'<span class="fl-head"><span class="fl-lab">{_e(stage.label)}</span>'
@@ -164,9 +164,9 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
     name, cap = device["name"], device["slot_max"]
     down = _out_of_reach(snapshot, name)
     slots = max(1, device["used"]) if cap is None else max(1, cap)
-    meter = shell.px_strip(f"meter-{name}", effect="meter", tint="#f7768e" if down else "#9ece6a",
-                           used=device["used"], slots=slots, seed=21 + index, cell=2, height=8,
-                           still=down or not device["enabled"])
+    meter = px_strip(f"meter-{name}", effect="meter", tint="#f7768e" if down else "#9ece6a",
+                     used=device["used"], slots=slots, seed=21 + index, cell=2, height=8,
+                     still=down or not device["enabled"])
     harness = f'<span class="fl-harnesses">{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
     idle = 0 if down else _free(device)
     word = "idle" if device["enabled"] else "off"
@@ -239,8 +239,8 @@ def ci_row(snapshot: dict) -> str:
     lane = ci_lane(snapshot)
     slots = lane["slots"]
     used = sum(slot["state"] in ("lead", "cont", "busy") for slot in slots)
-    meter = shell.px_strip("meter-ci", effect="meter", tint="#9ece6a", used=used, slots=max(1, len(slots)), seed=30,
-                           cell=2, height=8, still=not slots)
+    meter = px_strip("meter-ci", effect="meter", tint="#9ece6a", used=used, slots=max(1, len(slots)), seed=30,
+                     cell=2, height=8, still=not slots)
     failed = _chip(f"{lane['failed_24h']} failed in 24 h", "bad") if lane["failed_24h"] else ""
     held = _chip(f"base red {lane['base_red']}", "warn") if lane["base_red"] else ""
     stale = _chip(f"stale {lane['stale']}", "bad") if lane["stale"] else ""
@@ -314,8 +314,8 @@ def headroom_model(snapshot: dict) -> list[Room]:
 
 
 def _room_row(room: Room, index: int) -> str:
-    meter = shell.px_strip(room.key, effect="meter", tint=TONE_TINT[room.tone], used=room.lit,
-                           slots=accounts.METER_CELLS, seed=index, still=True, cell=2, height=8)
+    meter = px_strip(room.key, effect="meter", tint=TONE_TINT[room.tone], used=room.lit,
+                     slots=accounts.METER_CELLS, seed=index, still=True, cell=2, height=8)
     return (
         f'<div class="fl-room">{_span("bot " + room.harness, room.harness)}{_span("fl-hname", room.name)}'
         f'<span class="fl-hmeter" aria-hidden="true">{meter}</span>'
