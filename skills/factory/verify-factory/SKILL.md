@@ -87,14 +87,14 @@ Browser verification at `http://127.0.0.1:${QA_LANE_PORT:-8787}`:
 - Wait for `document.readyState === 'complete' && document.getElementById('link-text')?.textContent === 'LIVE'` plus `document.fonts.ready`. Never wait for Playwright `networkidle`, because `common_tail.js` polls `/status.json` every 1500 ms. Note that `#link-text` switches to `STALE` after 180 s without a snapshot refresh.
 - Judge browser errors with the browser-error check below. Mark any journey requiring GitHub OAuth or `/api/act`, `/api/comment`, `/api/settings`, or `/api/ask` as `needs-human`.
 
-Browser-error check. `deploy/qa-dashboard-lane.py` starts `deploy/factory-dashboard-http.py` with `actions=None`, so each page load's `ghStart()` gets `GET /api/session -> 404`, and Chromium echoes it as a console error at that URL. On such a read-only lane, the check allows only that exact response and one matching echo per response. It fails on every other HTTP `>=400` response, console error (Chromium reports CSP violations as console errors), and pageerror. Collect the events on the browser context before the first navigation, and keep collecting through every reload:
+Browser-error check. `deploy/qa-dashboard-lane.py` starts `deploy/factory-dashboard-http.py` with `actions=None`, so each page load's `ghStart()` gets `GET /api/session -> 404`, and Chromium echoes it as a console error at that URL. On such a read-only lane, the check allows only that exact response and one matching echo per response. It fails on every other HTTP `>=400` response, console error (Chromium reports CSP violations as console errors), and pageerror. Collect the events on the browser context before the first navigation, so every page and popup the journey opens is covered, and keep collecting through every reload. Never subscribe on one `page`, because its events miss every other tab:
 
 ```js
 const events = [];
 await context.route('**/favicon.ico', route => route.fulfill({ status: 204 }));
-page.on('response', r => { if (r.status() >= 400) events.push({ kind: 'response', method: r.request().method(), url: r.url(), status: r.status() }); });
-page.on('console', m => { if (m.type() === 'error') events.push({ kind: 'console', type: m.type(), text: m.text(), url: m.location().url }); });
-page.on('pageerror', e => events.push({ kind: 'pageerror', text: String(e) }));
+context.on('response', r => { if (r.status() >= 400) events.push({ kind: 'response', method: r.request().method(), url: r.url(), status: r.status() }); });
+context.on('console', m => { if (m.type() === 'error') events.push({ kind: 'console', type: m.type(), text: m.text(), url: m.location().url }); });
+context.on('weberror', e => events.push({ kind: 'pageerror', text: String(e.error()) }));
 ```
 
 The lane serves no favicon, and new-headless Chromium logs a console error for its automatic `/favicon.ico` request with no response event, so the route answers that request instead. After the journey, write `events` to `$EVIDENCE/browser-events.json`, where `EVIDENCE` is the evidence directory, and judge the whole log at once, because a response and its echo arrive in either order:

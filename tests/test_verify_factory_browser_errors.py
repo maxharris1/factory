@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -89,6 +91,52 @@ def test_skill_and_backlog_journey_name_the_same_check() -> None:
         assert command in text
         assert "favicon.ico" in text
     assert "context.route('**/favicon.ico'" in skill
-    assert "page.on('console'" in skill and "m.location().url" in skill
+    assert "m.location().url" in skill
     assert "Allow the console error" not in skill + journey
     assert "Reload" in journey and "#project=maxharris1/cleffy" in journey
+
+
+PLAYWRIGHT_MODEL = """
+const { EventEmitter } = require('node:events');
+const context = new EventEmitter();
+context.route = async () => {};
+const open = () => new EventEmitter();
+const page = open();
+const popup = open();
+const emit = (target, pageEvent, contextEvent, value, contextValue = value) => {
+  target.emit(pageEvent, value);
+  context.emit(contextEvent, contextValue);
+};
+const response = (url, status) => ({ status: () => status, url: () => url, request: () => ({ method: () => 'GET' }) });
+const consoleError = (text, url) => ({ type: () => 'error', text: () => text, location: () => ({ url }) });
+(async () => {
+  RECIPE
+  for (const [target, name] of [[popup, 'popup'], [page, 'page']]) {
+    emit(target, 'response', 'response', response(`ORIGIN/${name}`, 500));
+    emit(target, 'console', 'console', consoleError(`${name} boom`, `ORIGIN/${name}.js`));
+    const error = new Error(`${name} threw`);
+    emit(target, 'pageerror', 'weberror', error, { page: () => target, error: () => error });
+  }
+  console.log(JSON.stringify(events));
+})();
+"""
+
+
+def test_the_skill_recipe_collects_errors_from_every_page_in_the_context(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    check = skill[skill.index("Browser-error check."):]
+    recipe = re.search(r"```js\n(.*?)```", check, re.DOTALL)
+    assert recipe is not None
+    script = tmp_path / "collect.js"
+    script.write_text(PLAYWRIGHT_MODEL.replace("RECIPE", recipe.group(1)).replace("ORIGIN", ORIGIN), encoding="utf-8")
+    run = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)
+    events = json.loads(run.stdout)
+    for name in ("popup", "page"):
+        assert {"kind": "response", "method": "GET", "url": f"{ORIGIN}/{name}", "status": 500} in events
+        assert {"kind": "console", "type": "error", "text": f"{name} boom", "url": f"{ORIGIN}/{name}.js"} in events
+        assert {"kind": "pageerror", "text": f"Error: {name} threw"} in events
+    code, report = _check(tmp_path, [event for event in events if "popup" in json.dumps(event)])
+    assert (code, len(report["unexpected"])) == (1, 3)
