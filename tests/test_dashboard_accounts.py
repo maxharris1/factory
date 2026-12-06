@@ -126,7 +126,6 @@ devices:
     ssh_alias: pc-{bot}
     factory_root: /srv/factory
 """
-CURSOR_REASON = usage_readings.NOT_TRACKED.get("cursor")
 CURSOR_SIGN_INS = (
     sign_in("cursor-ultra", "box", "ok", method=None, subscription=None),
     sign_in("cursor-ultra", "mac", "signed-out", account_doctor.NOT_LOGGED_IN, method=None, subscription=None),
@@ -328,7 +327,7 @@ def test_an_expected_pair_carries_its_sign_in_state_and_reading_age(tmp_path: Pa
     unrecorded = cursor_snapshot(tmp_path / "unrecorded")["accounts"]
     recorded = recorded_cursor_snapshot(tmp_path / "recorded")["accounts"]
     for cursor in (by_id(unrecorded)["cursor-ultra"], by_id(recorded)["cursor-ultra"]):
-        assert [(d["reading"], d["reading_age"]) for d in cursor["signed_in_on"]] == [(None, None)] * 3
+        assert [(d["reading"], d["reading_age"]) for d in cursor["signed_in_on"]] == [("no reading", None)] * 3
 
 
 def test_a_pair_with_no_row_says_no_reading_and_an_old_one_says_stale(tmp_path: Path) -> None:
@@ -379,12 +378,12 @@ def test_each_account_carries_its_usage_floor_and_running_jobs(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("usage_tables", [False, True], ids=["no-usage-tables", "usage-tables"])
-def test_a_cursor_account_carries_its_plan_each_device_doctor_status_and_why_usage_is_not_tracked(
+def test_a_cursor_account_carries_its_plan_each_device_doctor_status_and_is_tracked(
     tmp_path: Path, usage_tables: bool
 ) -> None:
     accounts = by_id(cursor_snapshot(tmp_path, usage_tables=usage_tables)["accounts"])
     cursor = accounts["cursor-ultra"]
-    assert (cursor["harness"], cursor["plan"], cursor["not_tracked"]) == ("cursor", "ultra", CURSOR_REASON)
+    assert (cursor["harness"], cursor["plan"], cursor["not_tracked"]) == ("cursor", "ultra", None)
     assert [(d["device"], d["status"]) for d in cursor["signed_in_on"]] == [
         ("box", "ok"), ("mac", "signed-out"), ("pc", "unreachable")]
     claude = accounts["claude-default"]
@@ -432,7 +431,7 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
          "auth_method": None, "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot",
          "command": "env -u CURSOR_API_KEY -u CURSOR_AUTH_TOKEN -u CURSOR_CONFIG_DIR cursor-agent login",
-         "reading": None, "reading_age": None, "reading_reason": None,
+         "reading": "no reading", "reading_age": None, "reading_reason": None,
          "held": False, "hold_reason": None, "gh_status": None, "signin_supported": False,
          "signin_flow": "device_approval", "signin_href": "accounts.html#signin=cursor-default@box",
          "diagnostic": {"source": "doctor", "updated_at": NOW - 300, "cli_version": None,
@@ -442,7 +441,7 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
         {"device": "pc", "device_hash": hashlib.sha256(b"pc").hexdigest()[:16], "status": "ok",
          "auth_method": "login", "subscription_type": None,
          "checked_at": NOW - 300, "same_login_as": [], "login": "cursor-bot", "command": None,
-         "reading": None, "reading_age": None, "reading_reason": None,
+         "reading": "no reading", "reading_age": None, "reading_reason": None,
          "held": False, "hold_reason": None, "gh_status": None, "signin_supported": False,
          "signin_flow": "device_approval", "signin_href": "accounts.html#signin=cursor-default@pc",
          "diagnostic": {"source": "doctor", "updated_at": NOW - 300, "cli_version": None,
@@ -452,7 +451,7 @@ def test_a_cursor_account_shows_its_doctor_status_and_the_cursor_login_command(t
     ]
 
 
-def test_a_cursor_card_carries_its_plan_and_why_its_usage_is_not_tracked(tmp_path: Path) -> None:
+def test_a_cursor_card_carries_its_plan_and_its_usage_is_tracked(tmp_path: Path) -> None:
     machines = tmp_path / "machines.yml"
     machines.write_text(
         "accounts:\n  - {id: cursor-ultra, harness: cursor, plan: ultra}\n  - {id: claude-b, harness: claude, "
@@ -463,11 +462,10 @@ def test_a_cursor_card_carries_its_plan_and_why_its_usage_is_not_tracked(tmp_pat
         encoding="utf-8")
     with contextlib.closing(sqlite3.connect(tmp_path / "orch.db")) as connection:
         accounts = by_id(read_accounts(connection, NOW, config_of(machines)))
-    reason = usage_readings.NOT_TRACKED["cursor"]
     assert {a: (accounts[a]["plan"], accounts[a]["not_tracked"]) for a in accounts} == {
         "claude-default": (None, None),
-        "cursor-default": (None, reason),
-        "cursor-ultra": ("ultra", reason),
+        "cursor-default": (None, None),
+        "cursor-ultra": ("ultra", None),
         "claude-b": ("max", None),
     }
 
@@ -590,12 +588,6 @@ def test_a_recorded_cursor_reading_fills_the_cursor_card(tmp_path: Path) -> None
     cursor = accounts["cursor-ultra"]
     assert (cursor["not_tracked"], cursor["seven_day_used"], cursor["five_hour_used"]) == (None, 0.01, None)
     assert cursor["headroom"] == 0.99
-
-
-def test_without_a_reading_the_cursor_reason_points_at_orch_usage_record() -> None:
-    reason = usage_readings.NOT_TRACKED["cursor"]
-    assert "orch usage record" in reason
-    assert "shared" not in reason and "pool" not in reason and "external account" not in reason
 
 
 def stored_row(window: str, used: float | None, resets_at: int | None, observed_at: float,

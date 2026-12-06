@@ -1367,7 +1367,7 @@ def _usage_staleness_snapshot(tmp_path: Path) -> tuple[dict, tuple[str, ...]]:
                 ("claude-stale", "far", "claude", NOW - 3601, "probe failed", 40.0, int(NOW) + 3600, dirty),
                 ("claude-paused", "far", "claude", NOW - 9000, "probe failed", None, None, "paused"),
                 ("codex-default", "far", "codex", NOW - 120, "read", 90.0, int(NOW) + 3600, ""),
-                ("cursor-default", "far", "cursor", NOW - 9000, "not tracked", None, None, "not tracked"),
+                ("cursor-default", "far", "cursor", NOW - 120, "read", 90.0, int(NOW) + 3600, ""),
                 ("gemini-default", "far", "gemini", NOW - 120, "read", 90.0, int(NOW) + 3600, ""),
             ],
         )

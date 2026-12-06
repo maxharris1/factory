@@ -637,6 +637,7 @@ def test_the_script_keeps_a_job_awaiting_its_runner_running(tmp_path: Path, pend
 
 
 LIMIT = "usage limit until 2026-11-17 03:00 UTC"
+UNTRACKED_REASON = "no automatic usage probe"
 
 
 def _account(entry: dict, account: str, **fields: object) -> dict:
@@ -654,6 +655,7 @@ def _rooms(tmp_path: Path) -> dict:
         _account(claude, "claude-lim", limit_label=LIMIT, running=1, recent_placements=3),
         _account(claude, "claude-stale", state="stale", **stale),
         _account(codex, "codex-none", state="no telemetry", age_seconds=None, **unread),
+        _account(cursor, "cursor-untracked", state="not tracked", not_tracked=UNTRACKED_REASON, age_seconds=None),
     ]
     rows = [
         {"job": f"h{i}", "repo": "o/factory", "ticket_id": str(100 + i), "source": None, "pr": None,
@@ -673,20 +675,21 @@ def rooms(tmp_path_factory: pytest.TempPathFactory) -> dict:
 
 def test_headroom_rows_are_the_usage_accounts(rooms: dict) -> None:
     found = floor.headroom_model(rooms)
-    cursor = rooms["usage"]["accounts"][2]["not_tracked"]
     assert found == [
         floor.Room("claude", "Claude main", "head-claude-claude-default", "59%", "ok", 12,
                    "resets in 2h 05m · 2 running · 1 recent placement"),
         floor.Room("codex", "codex-default", "head-codex-codex-default", "90%", "neutral", 18,
                    "5-hour only · resets in 1h 00m · 0 running · 0 recent placements"),
         floor.Room("cursor", "cursor-default", "head-cursor-cursor-default", "unknown", "muted", 0,
-                   f"not tracked: {cursor} · never read"),
+                   "no reading · never read"),
         floor.Room("claude", "claude-lim", "head-claude-claude-lim", LIMIT, "bad", 0,
                    "resets in 2h 05m · 1 running · 3 recent placements"),
         floor.Room("claude", "claude-stale", "head-claude-claude-stale", "unknown", "muted", 0,
                    "no reading · read 1m 00s ago"),
         floor.Room("codex", "codex-none", "head-codex-codex-none", "unknown", "muted", 0,
                    "no telemetry · never read"),
+        floor.Room("cursor", "cursor-untracked", "head-cursor-cursor-untracked", "unknown", "muted", 0,
+                   f"not tracked: {UNTRACKED_REASON} · never read"),
     ]
     now = rooms["generated_at_epoch"]
     for room, entry in zip(found, rooms["usage"]["accounts"]):

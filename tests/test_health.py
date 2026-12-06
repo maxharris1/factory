@@ -3195,6 +3195,7 @@ def test_read_usage_staleness_is_read_only_and_handles_missing_or_absent_db(tmp_
         ("claude-missing", "far", None, None),
         ("claude-stale", "far", None, None),
         ("codex-default", "far", None, None),
+        ("cursor-default", "far", None, None),
         ("gemini-default", "far", None, None),
     ]
     assert [(item.account, item.device, item.refreshed_at, item.age_seconds) for item in stale] == expected_stale
