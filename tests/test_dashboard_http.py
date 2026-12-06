@@ -5075,6 +5075,69 @@ def test_steer_pin_reports_a_github_failure_after_queueing(
     assert steer_client.session()["signed_in"] is (code != 401)
 
 
+@pytest.mark.parametrize("case", ["unreachable", "not-json"])
+def test_steer_pin_without_a_github_http_status_reports_none(
+    steer_client: Client, fake_github, steer_spool: Path, audit: Path, case: str
+) -> None:
+    if case == "unreachable":
+        fake_github.shutdown()
+        fake_github.server_close()
+    else:
+        fake_github.fail = 0
+    status, answer = steer(steer_client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "github"}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pinned"], line["pin_result"]) == (False, "github") and "github_status" not in line
+
+
+def _read_only_session_files(monkeypatch) -> None:
+    real_unlink = os.unlink
+
+    def read_only_unlink(path, *args, **kwargs):
+        if server_module.SESSION_FILE.fullmatch(os.fsdecode(path)):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(server_module.os, "unlink", read_only_unlink)
+
+
+def test_steer_pin_keeps_the_github_401_when_session_cleanup_fails(
+    serve_actions, fake_github, actions_site: Path, audit: Path, steer_spool: Path,
+    session_store: Path, monkeypatch
+) -> None:
+    (actions_site / "status.json").write_text(json.dumps(STEER_SNAPSHOT), encoding="utf-8")
+    client = serve_actions(audit=audit, steer=steer_spool, session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    _read_only_session_files(monkeypatch)
+    fake_github.fail = 401
+    status, answer = steer(client, payload={**NUDGE, "pin_to_pr": True})
+    assert status == 202
+    assert answer == {"id": answer["id"], "job_id": STEER_RUNNING_JOB, "op": "nudge", "status": "queued",
+                      "pinned": False, "pin_error": "session-store", "github_status": 401}
+    assert len(_spooled(steer_spool, STEER_RUNNING_JOB)) == 1
+    line = _queued_line(audit)
+    assert (line["pin_result"], line["github_status"]) == ("session-store", 401)
+    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
+    assert len(list(session_store.iterdir())) == 1
+
+
+def test_github_401_survives_a_failed_session_cleanup_on_every_route(
+    serve_actions, fake_github, session_store: Path, monkeypatch
+) -> None:
+    client = serve_actions(session_store=session_store)
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    _read_only_session_files(monkeypatch)
+    fake_github.fail = 401
+    assert comment(client) == (500, {"error": "session-store", "github_status": 401})
+    set_cookies = [value for key, value in client.seen[-1][1] if key.lower() == "set-cookie"]
+    assert not any(c.startswith("factory_session=;") for c in set_cookies), set_cookies
+    assert len(list(session_store.iterdir())) == 1
+
+
 @pytest.mark.parametrize("payload", [
     {"op": "pause", "pin_to_pr": True},
     {"op": "stop", "text": "  ", "pin_to_pr": True},

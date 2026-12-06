@@ -156,8 +156,9 @@ request into the spool through lib.steer_control and answers 202 with
 {id, job_id, op, status: "queued", pinned}. After queueing, pin_to_pr posts
 the text as the approver's own comment on the job's PR, else its GitHub
 issue. pinned is true only when that comment posted, and the answer then adds
-pin_url. A pin that fails adds pin_error (no-text, no-target or the GitHub
-error) and github_status when GitHub gave one. A failed pin never undoes the
+pin_url. A pin that fails adds pin_error (no-text, no-target, the GitHub
+error, or session-store when a GitHub 401 could not end the session) and
+github_status when GitHub sent an HTTP status. A failed pin never undoes the
 queued request. Refusals are not-approver, bad-job-id, bad-keys, bad-op,
 bad-text, reserved-body, bad-pin, bad-request, not-in-snapshot (404),
 job-not-running (409) and spool (500). Each request
@@ -1954,13 +1955,19 @@ class Actions:
             except OSError:
                 raise ApiError(500, "session-store") from None
 
+    def _github_failure(self, session: Session, exc: GitHubError) -> ApiError:
+        if exc.status == 401:
+            try:
+                self.sign_out(session.session_id)
+            except ApiError as cleanup:
+                return ApiError(cleanup.status, cleanup.body["error"], github_status=401)
+        return github_failure(exc)
+
     def post_as_approver(self, session: Session, target: Target, body: str) -> str:
         try:
             comment = self.github.post_comment(session.token, target.repo, target.number, body)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
         author = comment.get("user")
         login = author.get("login") if isinstance(author, dict) else None
         url = comment.get("html_url")
@@ -1979,17 +1986,13 @@ class Actions:
         try:
             return self.github.pull_head(session.token, target.repo, target.number)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
 
     def comment(self, session: Session, repo: str, comment_id: str) -> dict:
         try:
             return self.github.issue_comment(session.token, repo, comment_id)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
 
     def _checked_issue(self, session: Session, plan: LabelPlan) -> dict:
         issue = self.github.issue(session.token, plan.repo, plan.number)
@@ -2026,17 +2029,13 @@ class Actions:
                 raise ApiError(502, "github")
             return "removed"
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
 
     def label_state(self, session: Session, plan: LabelPlan) -> bool:
         try:
             issue = self._checked_issue(session, plan)
         except GitHubError as exc:
-            if exc.status == 401:
-                self.sign_out(session.session_id)
-            raise github_failure(exc) from None
+            raise self._github_failure(session, exc) from None
         return label_named(label_names(issue.get("labels")), plan.digest, exact=plan.exact) is not None
 
     def _repo_label(self, session: Session, repo: str, digest: str, *, exact: bool = True) -> str:
@@ -3797,7 +3796,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self._json(status, body, cookies)
 
     def _ended_session_cookies(self, actions: Actions, exc: ApiError) -> list[str]:
-        if exc.body.get("github_status") != 401 and exc.body.get("error") != "wrong-author":
+        revoked = exc.body.get("error") == "github" and exc.body.get("github_status") == 401
+        if not revoked and exc.body.get("error") != "wrong-author":
             return []
         self._renewal_cookies = []
         session_path = "/" if actions.config.require_auth_reads else "/api"
@@ -4067,7 +4067,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         try:
             return Pin(True, url=actions.post_as_approver(session, target, note)), []
         except ApiError as exc:
-            pin = Pin(False, error=exc.body["error"], github_status=exc.body.get("github_status"))
+            pin = Pin(False, error=exc.body["error"], github_status=exc.body.get("github_status") or None)
             return pin, self._ended_session_cookies(actions, exc)
 
     def _steer_request(self, actions: Actions, steer: SteerSpool, session: Session, job_id: str,
