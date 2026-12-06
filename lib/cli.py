@@ -214,12 +214,14 @@ from lib.commands.ops import (
 )
 from lib.commands.job_run import (
     MAX_BRIEF_BYTES,
+    BriefTooLarge,
     _fail_unfinished,
     _has_slots,
     _job_row,
     _proof_refusal,
     _read_brief,
     _record_wall_clock,
+    _replay_stdin,
     _settle_box,
     _slot_value,
     _stdin_brief,
@@ -1818,6 +1820,7 @@ def _job_run_command(argv: list[str]) -> int:
             output = session.consume if session is not None else None
             feed = duplex = None
             run_argv = command
+            steered: list[codex_steer.CodexSteer] = []
             if claude_steer.requested(owner, environment):
                 try:
                     if session is None:
@@ -1852,6 +1855,9 @@ def _job_run_command(argv: list[str]) -> int:
                     data = _read_brief(box_brief)
                     if data is None and plan.prompt is None:
                         data = _stdin_brief(allow_pipe=True)
+                except BriefTooLarge as exc:
+                    log(f"steer: off ({exc})")
+                    feed = _replay_stdin(exc.head)
                 except (steer_control.SteerError, placed_run.CheckoutError) as exc:
                     log(f"steer: off ({exc})")
                 else:
@@ -1860,9 +1866,10 @@ def _job_run_command(argv: list[str]) -> int:
                     def codex_duplex(stdin: IO[bytes], stdout: IO[bytes]) -> None:
                         steer = codex_steer.launch(command, checkout[0].path if checkout else Path.cwd())
                         assert isinstance(steer, codex_steer.AppServerLaunch)
-                        codex_steer.CodexSteer(
+                        steered.append(codex_steer.CodexSteer(
                             steer, brief_text, session, spool=spool, job_id=args.job_id, log=log, budget=budget,
-                        ).run(stdin, stdout)
+                        ))
+                        steered[-1].run(stdin, stdout)
 
                     run_argv, output, duplex = plan.argv, None, codex_duplex
             code = job_run.run(
@@ -1882,6 +1889,10 @@ def _job_run_command(argv: list[str]) -> int:
                 budget=budget,
                 cpu_cap=CPU_CAP,
             )
+            failure = next((steer.failure for steer in steered if steer.failure), None)
+            if code == 0 and failure is not None:
+                log(f"codex app-server exited 0 but the job failed: {failure}")
+                code = 1
         return code
     except placed_run.CheckoutError as exc:
         reason = " ".join(str(exc).split())

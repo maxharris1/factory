@@ -960,16 +960,16 @@ def test_each_request_is_recorded_and_acked(tmp_path: Path, codex_session, app_s
     assert peer.methods.count("turn/interrupt") == 2
     assert [(ack["status"], ack["detail"]) for ack in map(partial(_ack, spool), ids)] == [
         ("applied", ""),
-        ("applied", ""),
+        ("rejected", "session ended"),
         ("applied", ""),
         ("rejected", "session ended"),
     ]
     session.finish(0)
-    assert _steer_records(tmp_path) == [
-        {"actor": "ops", "op": "pause", "text": None, "status": "applied"},
-        {"actor": "ops", "op": "resume", "text": "go on", "status": "applied"},
-        {"actor": "ops", "op": "stop", "text": None, "status": "applied"},
+    assert sorted(_steer_records(tmp_path), key=lambda record: record["op"]) == [
         {"actor": "ops", "op": "nudge", "text": "too late", "status": "rejected"},
+        {"actor": "ops", "op": "pause", "text": None, "status": "applied"},
+        {"actor": "ops", "op": "resume", "text": "go on", "status": "rejected"},
+        {"actor": "ops", "op": "stop", "text": None, "status": "applied"},
     ]
 
 
@@ -1024,15 +1024,23 @@ def test_pause_resends_the_interrupt_on_the_turns_next_notification_after_no_act
 def test_pause_interrupts_a_turn_whose_start_was_in_flight(tmp_path: Path, codex_session, app_server) -> None:
     session, _ = codex_session
     spool = _spool(tmp_path)
-    peer = app_server(_adapter(session, spool))
+    adapter = _adapter(session, spool)
+    peer = app_server(adapter)
     for method in ("initialize", "thread/start"):
         peer.send(id=peer.expect(method)["id"], result=REPLIES[method])
         if method == "initialize":
             peer.expect("initialized")
     start = peer.expect("turn/start")
-    _settled(peer, spool, _enqueue(spool, "pause"))
+    budget = adapter.budget
+    pause = _enqueue(spool, "pause")
+    while not budget.paused:
+        peer.still_reading()
+    assert _ack(spool, pause) is None
     peer.send(id=start["id"], result=REPLIES["turn/start"])
-    assert peer.expect("turn/interrupt")["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    interrupt = peer.expect("turn/interrupt")
+    assert interrupt["params"] == {"threadId": "thread-1", "turnId": "turn-1"}
+    peer.send(id=interrupt["id"], result={})
+    assert _settled(peer, spool, pause)["status"] == "applied"
 
 
 def test_a_nudge_while_paused_runs_an_interactive_turn_and_resume_continues_to_the_end(
@@ -1091,6 +1099,166 @@ def test_pause_then_resume_through_the_app_server_exits_zero(tmp_path: Path, cod
     ]
 
 
+def test_a_nudge_sent_while_paused_waits_out_the_interrupted_turn_even_after_a_resume(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    adapter = _adapter(session, spool)
+    peer = app_server(adapter)
+    peer.start()
+    _enqueue(spool, "pause")
+    interrupt = peer.expect("turn/interrupt")
+    peer.send(id=interrupt["id"], result={})
+    nudge = _enqueue(spool, "nudge", "what is blocking you?")
+    resume = _enqueue(spool, "resume")
+    while adapter.paused:
+        peer.still_reading()
+    peer.still_reading()
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "interrupted"})
+    start = peer.expect("turn/start")
+    assert start["params"]["input"] == _input("what is blocking you?")
+    peer.send(id=start["id"], result={"turn": {"id": "turn-2"}})
+    peer.notify("turn/completed", turn={"id": "turn-2", "status": "completed"})
+    restart = peer.expect("turn/start")
+    assert restart["params"]["input"] == _input(continuation(None))
+    peer.send(id=restart["id"], result={"turn": {"id": "turn-3"}})
+    peer.notify("turn/completed", turn={"id": "turn-3", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert [_ack(spool, request_id)["status"] for request_id in (nudge, resume)] == ["applied", "applied"]
+
+
+def test_a_resume_before_the_thread_starts_delivers_its_text_after_the_brief(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    adapter = _adapter(session, spool)
+    peer = app_server(adapter)
+    initialize = peer.expect("initialize")
+    _settled(peer, spool, _enqueue(spool, "pause"))
+    resume = _enqueue(spool, "resume", "please fix failing tests first")
+    while adapter.paused:
+        peer.still_reading()
+    peer.send(id=initialize["id"], result={})
+    peer.expect("initialized")
+    peer.send(id=peer.expect("thread/start")["id"], result=REPLIES["thread/start"])
+    start = peer.expect("turn/start")
+    assert start["params"]["input"] == _input("brief")
+    peer.send(id=start["id"], result=REPLIES["turn/start"])
+    peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+    restart = peer.expect("turn/start")
+    assert restart["params"]["input"] == _input(continuation("please fix failing tests first"))
+    peer.send(id=restart["id"], result={"turn": {"id": "turn-2"}})
+    peer.notify("turn/completed", turn={"id": "turn-2", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, resume)["status"] == "applied"
+
+
+def test_a_brief_waits_for_a_resume_when_paused_before_the_thread_starts(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool))
+    initialize = peer.expect("initialize")
+    _settled(peer, spool, _enqueue(spool, "pause"))
+    peer.send(id=initialize["id"], result={})
+    peer.expect("initialized")
+    peer.send(id=peer.expect("thread/start")["id"], result=REPLIES["thread/start"])
+    peer.still_reading()
+    _enqueue(spool, "resume", "go on")
+    assert peer.expect("turn/start")["params"]["input"] == _input("brief")
+
+
+def test_a_failed_pause_interrupt_is_acked_failed_and_unpauses(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    budget = job_run.Budget(600)
+    peer = app_server(_adapter(session, spool, budget=budget))
+    peer.start()
+    pause = _enqueue(spool, "pause")
+    interrupt = peer.expect("turn/interrupt")
+    peer.send(id=interrupt["id"], error={"code": -32603, "message": "internal error"})
+    ack = _settled(peer, spool, pause)
+    assert (ack["status"], ack["detail"]) == ("failed", "internal error")
+    assert not budget.paused and not session.summary.paused
+    item = {"id": "m", "type": "agentMessage", "text": "still working"}
+    peer.notify("item/completed", turnId="turn-1", item=item)
+    peer.still_reading()
+    again = _enqueue(spool, "pause")
+    peer.send(id=peer.expect("turn/interrupt")["id"], result={})
+    assert _settled(peer, spool, again)["status"] == "applied"
+    assert budget.paused and session.summary.paused
+
+
+def test_a_pause_is_acked_only_once_its_interrupt_lands(tmp_path: Path, codex_session, app_server) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    budget = job_run.Budget(600)
+    peer = app_server(_adapter(session, spool, budget=budget))
+    peer.start()
+    pause = _enqueue(spool, "pause")
+    interrupt = peer.expect("turn/interrupt")
+    peer.still_reading()
+    assert _ack(spool, pause) is None
+    peer.send(id=interrupt["id"], result={})
+    assert _settled(peer, spool, pause)["status"] == "applied"
+
+
+def test_a_failed_resume_start_is_acked_failed_and_keeps_the_run_paused(
+    tmp_path: Path, codex_session, app_server,
+) -> None:
+    session, _ = codex_session
+    spool = _spool(tmp_path)
+    budget = job_run.Budget(600)
+    peer = app_server(_adapter(session, spool, budget=budget))
+    _paused(peer, spool)
+    resume = _enqueue(spool, "resume")
+    start = peer.expect("turn/start")
+    peer.send(id=start["id"], error={"code": -32000, "message": "temporarily unavailable"})
+    ack = _settled(peer, spool, resume)
+    assert (ack["status"], ack["detail"]) == ("failed", "temporarily unavailable")
+    assert budget.paused and session.summary.paused
+    retry = _enqueue(spool, "resume")
+    restart = peer.expect("turn/start")
+    peer.send(id=restart["id"], result={"turn": {"id": "turn-2"}})
+    peer.notify("turn/completed", turn={"id": "turn-2", "status": "completed"})
+    assert peer.receive() is None
+    peer.close()
+    assert _ack(spool, retry)["status"] == "applied"
+
+
+@pytest.mark.parametrize("how", ["turn", "thread", "exit"])
+def test_a_failed_turn_or_thread_or_early_exit_marks_the_run_failed(
+    tmp_path: Path, codex_session, app_server, how: str,
+) -> None:
+    session, _ = codex_session
+    adapter = _adapter(session, _spool(tmp_path))
+    peer = app_server(adapter)
+    peer.send(id=peer.expect("initialize")["id"], result={})
+    peer.expect("initialized")
+    thread = peer.expect("thread/start")
+    if how == "thread":
+        peer.send(id=thread["id"], error={"code": -32000, "message": "thread refused"})
+    else:
+        peer.send(id=thread["id"], result=REPLIES["thread/start"])
+        peer.send(id=peer.expect("turn/start")["id"], result=REPLIES["turn/start"])
+        if how == "turn":
+            failed = {"id": "turn-1", "status": "failed", "error": {"message": "provider unavailable"}}
+            peer.notify("turn/completed", turn=failed)
+        else:
+            peer.still_reading()
+            peer.close()
+    if how != "exit":
+        assert peer.receive() is None
+        peer.close()
+    assert adapter.failure == {"turn": "provider unavailable", "thread": "thread refused",
+                               "exit": "app-server exited mid-run"}[how]
+
+
 FAKE_CODEX = r'''
 import json
 import os
@@ -1123,28 +1291,28 @@ def reply(method, result):
 
 reply("initialize", {})
 assert json.loads(sys.stdin.readline())["method"] == "initialized"
+fail = os.environ.get("FAIL")
+if fail == "thread":
+    frame = json.loads(sys.stdin.readline())
+    send(id=frame["id"], error={"code": -32000, "message": "thread refused"})
+    assert sys.stdin.read() == ""
+    sys.exit(0)
 reply("thread/start", {"thread": {"id": "t"}})
 start = reply("turn/start", {"turn": {"id": "u"}})
 log(argv=sys.argv[1:], prompt=start["params"]["input"][0]["text"])
 item = {"id": "m", "type": "agentMessage", "text": "ORCH-HANDOFF: 7"}
 send(method="item/completed", params={"threadId": "t", "turnId": "u", "item": item})
-send(method="turn/completed", params={"threadId": "t", "turn": {"id": "u", "status": "completed"}})
+turn = {"id": "u", "status": "completed"}
+if fail == "turn":
+    turn = {"id": "u", "status": "failed", "error": {"message": "provider unavailable"}}
+send(method="turn/completed", params={"threadId": "t", "turn": turn})
 assert sys.stdin.read() == ""
 '''
 
 
-@pytest.mark.parametrize(
-    "spool_state,options,runs,steer_log",
-    [
-        ("unset", [], ["exec", "--json"], []),
-        ("set", [], ["app-server", "--listen", "stdio://"], []),
-        ("set", ["--add-dir", "/data"], ["exec", "--json"], ["steer: off (--add-dir has no app-server form)"]),
-    ],
-    ids=["unset", "set", "refused"],
-)
-def test_cli_job_run_steers_a_codex_job_only_with_a_spool_and_an_option_launch_keeps(
-    tmp_path: Path, spool_state: str, options: list[str], runs: list[str], steer_log: list[str],
-) -> None:
+def _cli_run(
+    tmp_path: Path, spool_state: str, options: list[str], brief: str = "the brief", **extra: str,
+) -> subprocess.CompletedProcess:
     queue = SQLiteJobQueue(tmp_path / "orch.db", clock=time.time)
     queue.enqueue(
         JobRequest(repo="acme/widgets", ticket_id="12", action="review", recipient="codex",
@@ -1157,19 +1325,46 @@ def test_cli_job_run_steers_a_codex_job_only_with_a_spool_and_an_option_launch_k
     codex.write_text(f"#!{sys.executable}\n{FAKE_CODEX}")
     codex.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in ("ORCH_DB", "ORCH_TELEMETRY", steer_control.SPOOL_ENV)}
-    env.update(ORCH_JOB_STATE_DIR=str(tmp_path / "state"), CODEX_LOG=str(tmp_path / "codex.jsonl"))
+    env.update(ORCH_JOB_STATE_DIR=str(tmp_path / "state"), CODEX_LOG=str(tmp_path / "codex.jsonl"), **extra)
     if spool_state == "set":
         env[steer_control.SPOOL_ENV] = str(_spool(tmp_path))
-    done = subprocess.run(
+    return subprocess.run(
         [sys.executable, str(REPO / "bin" / "orch"), "job", "run", "codex-bot", job.id,
          "--machines", str(LOCAL_BOX_MACHINES), "--db", str(tmp_path / "orch.db"), "--interval", "0.2",
          "--", str(codex), "exec", *options, "-"],
-        input="the brief", env=env, capture_output=True, text=True, timeout=60, check=False,
+        input=brief, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
+
+
+OVERSIZE = "A" * (1024 * 1024 + 1) + "END"
+
+
+@pytest.mark.parametrize(
+    "spool_state,options,brief,runs,steer_log",
+    [
+        ("unset", [], "the brief", ["exec", "--json"], []),
+        ("set", [], "the brief", ["app-server", "--listen", "stdio://"], []),
+        ("set", ["--add-dir", "/data"], "the brief", ["exec", "--json"],
+         ["steer: off (--add-dir has no app-server form)"]),
+        ("unset", [], OVERSIZE, ["exec", "--json"], []),
+        ("set", [], OVERSIZE, ["exec", "--json"], ["steer: off (the brief on stdin is over 1048576 bytes)"]),
+    ],
+    ids=["unset", "set", "refused", "oversize-unset", "oversize-set"],
+)
+def test_cli_job_run_steers_a_codex_job_only_with_a_spool_and_an_option_launch_keeps(
+    tmp_path: Path, spool_state: str, options: list[str], brief: str, runs: list[str], steer_log: list[str],
+) -> None:
+    done = _cli_run(tmp_path, spool_state, options, brief)
     assert done.returncode == 0, done.stderr
     [ran] = [entry for line in (tmp_path / "codex.jsonl").read_text().splitlines()
              if (entry := json.loads(line))["argv"] != ["--version"]]
     assert ran["argv"][: len(runs)] == runs
-    assert ran["prompt"] == "the brief"
+    assert ran["prompt"] == brief
     assert done.stdout.splitlines()[-1] == "ORCH-HANDOFF: 7"
     assert [line.removeprefix("orch job run: ") for line in done.stderr.splitlines() if "steer" in line] == steer_log
+
+
+@pytest.mark.parametrize("fail", ["turn", "thread"])
+def test_cli_job_run_fails_a_steered_codex_job_whose_turn_or_thread_failed(tmp_path: Path, fail: str) -> None:
+    done = _cli_run(tmp_path, "set", [], FAIL=fail)
+    assert done.returncode == 1, done.stderr
