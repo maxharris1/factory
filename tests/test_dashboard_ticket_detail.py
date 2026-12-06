@@ -4301,3 +4301,25 @@ def test_a_signed_out_viewer_s_replay_shows_the_read_only_notice(tmp_path: Path,
                        session={"signed_in": False}, page=page, root=root, hash_=hash_)
     assert snap["open"]["hidden"] is False and "read-only" in snap["open"]["body"].lower(), snap["open"]["body"]
     assert snap["streams"] == []
+
+
+QUEUED_PAGES = {"ticket": ("ticketview", "#t=" + _quote(LIVE["queued"][0])),
+                "story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["queued"][0], safe="/"))}
+
+
+@needs_node
+@pytest.mark.parametrize("page", QUEUED_PAGES)
+def test_a_queued_ticket_s_replay_opens_the_finished_job_s_stream_without_a_record(tmp_path: Path, page: str) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    snapshot = _snapshot(tmp_path)
+    queued = _row(snapshot, LIVE["queued"][1])
+    job = queued["flow"]["visits"][1]["jobs"][0]
+    job |= {"job_parts": [DRAWER_JOB[:16], DRAWER_JOB[16:]], "has_stream": True, "finished": True}
+    snapshot[RECORDS] = {}
+    root, hash_ = QUEUED_PAGES[page]
+    stream = f"/api/jobs/{DRAWER_JOB}/stream"
+    snap = _run_drawer(tmp_path, snapshot, [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["snap", "open"],
+                                            ["end", -1], ["snap", "ended"]], page=page, root=root, hash_=hash_)
+    assert snap["open"]["hidden"] is False and f"job {DRAWER_JOB[:8]}" in snap["open"]["head"]
+    assert snap["streams"] == [("open", stream), ("close", stream)], snap["open"]["body"]
+    assert snap["ended"]["badge"] == "REPLAY"
