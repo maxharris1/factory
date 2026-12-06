@@ -10,7 +10,7 @@ import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, tickets
+from lib.dashboard_pages import accounts, ci, lanes, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip, ticket_page_href,
 )
@@ -149,7 +149,7 @@ def _out_of_reach(snapshot: dict, name: str) -> bool:
 
 
 def _slot_cell(row: dict, seed: int) -> str:
-    tile, parts = lanes._slot(row, seed), row.get("job_parts")
+    tile, parts = slots._slot(row, seed), row.get("job_parts")
     if not (isinstance(parts, list) and len(parts) == 2
             and all(isinstance(p, str) and re.fullmatch(r"[a-f0-9]{16}", p) for p in parts)):
         return tile
@@ -163,9 +163,9 @@ def _slot_cell(row: dict, seed: int) -> str:
 def _device_row(snapshot: dict, device: dict, index: int) -> str:
     name, cap = device["name"], device["slot_max"]
     down = _out_of_reach(snapshot, name)
-    slots = max(1, device["used"]) if cap is None else max(1, cap)
+    slot_count = max(1, device["used"]) if cap is None else max(1, cap)
     meter = px_strip(f"meter-{name}", effect="meter", tint="#f7768e" if down else "#9ece6a",
-                     used=device["used"], slots=slots, seed=21 + index, cell=2, height=8,
+                     used=device["used"], slots=slot_count, seed=21 + index, cell=2, height=8,
                      still=down or not device["enabled"])
     harness = f'<span class="fl-harnesses">{_e(" · ".join(device["harnesses"]))}</span>' if device["harnesses"] else ""
     idle = 0 if down else _free(device)
@@ -187,14 +187,14 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
     else:
         for _ in range(device["used"] - seed):
             seed += 1
-            tiles.append(lanes._held_tile(f"slot-{name}-{seed}", seed))
+            tiles.append(slots._held_tile(f"slot-{name}-{seed}", seed))
         for _ in range(_free(device)):
             seed += 1
-            tiles.append(lanes._idle_tile(f"slot-{name}-{seed}", not device["enabled"], seed))
+            tiles.append(slots._idle_tile(f"slot-{name}-{seed}", not device["enabled"], seed))
     return (
         f'<div class="fl-dev{"" if device["enabled"] else " disabled"}" data-device="{_e(name)}">'
-        f'<div class="fl-dhead"><span class="fl-dname"><b>{_e(name)}</b>{lanes._device_chip(device, down)}'
-        f'<span class="fl-meter" aria-hidden="true" style="width:{6 * slots}px">{meter}</span></span>'
+        f'<div class="fl-dhead"><span class="fl-dname"><b>{_e(name)}</b>{slots._device_chip(device, down)}'
+        f'<span class="fl-meter" aria-hidden="true" style="width:{6 * slot_count}px">{meter}</span></span>'
         f'<span>{device["used"]} / {"?" if cap is None else cap} slots</span>{harness}{rail}</div>'
         f'<div class="fl-tgrid">{"".join(tiles)}</div></div>'
     )
@@ -274,7 +274,7 @@ def working_now(snapshot: dict) -> str:
         rows.append(
             '<div class="fl-dev" data-device="grok-wakes"><div class="fl-dhead"><span class="fl-dname">'
             f'<b>grok wakes</b>{_chip("BOT-TO-BOT", "accent")}</span></div>'
-            f'<div class="fl-tgrid">{"".join(lanes._slot(row, i) for i, row in enumerate(wakes, 1))}</div></div>'
+            f'<div class="fl-tgrid">{"".join(slots._slot(row, i) for i, row in enumerate(wakes, 1))}</div></div>'
         )
     rows.append(ci_row(snapshot))
     held = sum(device["used"] - len(device["jobs"]) for device in devices)

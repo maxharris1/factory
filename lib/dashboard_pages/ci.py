@@ -8,7 +8,7 @@ from lib.dashboard_pages.common import (
     _GH_REPO, ENCODE_URI_COMPONENT_SAFE, _chip, _e, _span, _tile_label, checks_named, duration, px_strip,
     ticket_page_href,
 )
-from lib.dashboard_pages.slots import GLYPH_ORDER, TILE_STATE, _letters, _tone, verb_at
+from lib.dashboard_pages.slots import GLYPH_ORDER, TILE_STATE, _idle_tile, _letters, _tone, verb_at
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/ci.css")
@@ -167,8 +167,6 @@ def _card(key: str, card: dict, seed: int) -> str:
 
 
 def _slot(slot: dict, lane: dict, seed: int) -> str:
-    from lib.dashboard_pages.lanes import _idle_tile
-
     runner, state = slot["runner"], slot["state"]
     if state == "lead":
         tile = _card(slot["card"], lane["cards"][slot["card"]], seed)
