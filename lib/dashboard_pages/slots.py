@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 from lib.dashboard_pages.common import (
     _JOB_STATE, _bot, _chip, _e, _span, _ticket, _tile_label, duration, model_effort,
@@ -33,6 +34,16 @@ ATTENTION_CHIPS = [
     ("tests_failing", "tests failing", "bad"),
     ("stuck", "quiet", "warn"),
 ]
+
+QUEUE_TINT = "#8b93b8"
+
+INTAKE_GROUP = {
+    "error": "trouble",
+    "refused-intake": "trouble",
+    "waiting-blocked": "blocked",
+    "waiting-capacity": "next",
+}
+FED_TODAY_SECONDS = 86400
 
 
 def verb_at(state: str, secs: int, seed: int) -> str:
@@ -140,3 +151,83 @@ def _held_tile(key: str, seed: int) -> str:
 def _idle_tile(key: str, off: bool, seed: int, height: int = 16) -> str:
     strip = px_strip(key, state="held" if off else "idle", seed=seed, height=height)
     return f'<div class="tile empty free">{strip}<div class="lbl">{"off" if off else "idle"}</div></div>'
+
+
+def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
+    """The lanes the script draws: (devices with their running jobs, grok
+    wakes). Mirrors laneDevices in the page script."""
+    slots = snapshot["slots"]
+    host = slots["box"]["name"]
+    devices = [
+        {
+            "name": row["name"],
+            "slot_max": row["slot_max"],
+            "held": row.get("held") or 0,
+            "enabled": row["enabled"],
+            "placeholder": row["placeholder"],
+            "harnesses": row["harnesses"],
+            "listed": True,
+            "jobs": [],
+        }
+        for row in slots["devices"]
+    ]
+    by_name = {device["name"]: device for device in devices}
+    held = slots.get("held") or {}
+    listed = bool(devices)
+
+    def lane(name: str) -> dict:
+        if name not in by_name:
+            by_name[name] = {
+                "name": name,
+                "slot_max": slots["box"]["slot_max"] if name == host else None,
+                "held": held.get(name, 0),
+                "enabled": True,
+                "placeholder": False,
+                "harnesses": [],
+                "listed": name == host and not listed,
+                "jobs": [],
+            }
+            devices.append(by_name[name])
+        return by_name[name]
+
+    wakes: list[dict] = []
+    for row in snapshot["running"]:
+        if row["recipient"] == "qa":
+            continue
+        if row["device"] is None:
+            wakes.append(row)
+        else:
+            lane(row["device"])["jobs"].append(row)
+    for name in held:
+        lane(name)
+    if not devices:
+        lane(host)
+    for device in devices:
+        device["used"] = max(device["held"], len(device["jobs"]))
+    return devices, wakes
+
+
+def probe_down(snapshot: dict, name: str) -> bool:
+    health = snapshot.get("health") or {}
+    return any(
+        c.get("component") == "device-probe" and c.get("device") == name and c.get("state") == "down"
+        for c in health.get("components") or []
+    )
+
+
+class IntakeGroups(NamedTuple):
+    trouble: list[dict]
+    next: list[dict]
+    blocked: list[dict]
+    fed: list[dict]
+
+
+def intake_groups(items: list[dict]) -> IntakeGroups:
+    groups: dict[str, list[dict]] = {"trouble": [], "next": [], "blocked": [], "fed": []}
+    for item in items:
+        age = item.get("fed_age_seconds")
+        group = INTAKE_GROUP.get(item["state"]) or ("fed" if age is not None and age < FED_TODAY_SECONDS else None)
+        if group:
+            groups[group].append(item)
+    groups["fed"].sort(key=lambda item: item["fed_age_seconds"])
+    return IntakeGroups(**groups)
