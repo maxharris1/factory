@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import NamedTuple
 import pytest
 
 from lib import job_run
+from lib.queue import JobCancelledError, QueueError
 
 CHILD = (
     "import json, os, sys\n"
@@ -330,6 +332,170 @@ def test_a_queued_signal_and_the_last_code(
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
     assert shell == ["setup", "teardown"]
+    assert {signum: signal.getsignal(signum) for signum in GUARDED} == handlers, (
+        "the handlers were restored"
+    )
+
+
+STAYS = (
+    "import os, signal, sys, time\n"
+    "out, term, code = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+    "def on_term(*_):\n"
+    "    open(os.path.join(out, 'term'), 'w').close()\n"
+    "    if term == 'exit':\n"
+    "        os._exit(code)\n"
+    "signal.signal(signal.SIGTERM, on_term)\n"
+    "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+    "with open(os.path.join(out, 'pid'), 'w') as f:\n"
+    "    f.write(str(os.getpid()))\n"
+    "os.replace(os.path.join(out, 'pid'), os.path.join(out, 'ready'))\n"
+    "end = time.monotonic() + 20\n"
+    "while not os.path.exists(os.path.join(out, 'go')) and time.monotonic() < end:\n"
+    "    time.sleep(0.01)\n"
+    "sys.exit(code)\n"
+)
+
+
+class Stop(NamedTuple):
+    stop: str
+    term: str
+    exit: int
+    gated: bool
+    code: int
+    budgets: list[int]
+    expired: bool = False
+    signum: int | None = None
+    after_calls: int = 0
+
+
+STOPS = {
+    "cancel-exit-0": Stop("cancel", "exit", 0, False, 143, [0]),
+    "cancel-sigkill": Stop("cancel", "stay", 0, True, 143, [137]),
+    "cancel-in-tree-end": Stop("cancel-in-tree-end", "exit", 0, False, 143, [0]),
+    "budget-expired-exit-0": Stop("budget", "exit", 0, False, 143, [0], True, signal.SIGTERM),
+    "budget-expired-sigkill": Stop("budget", "stay", 0, False, 137, [137], True, signal.SIGKILL),
+    "forwarded-sigterm-exit-0": Stop("sigterm", "exit", 0, True, 0, [0]),
+    "forwarded-sigterm-exit-code": Stop("sigterm", "exit", 42, False, 42, [42]),
+    "sigint-kills-child": Stop("sigint-child", "stay", 0, True, 130, [130]),
+    "sigint-parent-live-child": Stop("sigint", "stay", 7, False, 7, [7]),
+    "queue-error": Stop("queue", "stay", 5, False, 5, [5]),
+    "budget-zero-after-exit": Stop("budget-in-tree-end", "exit", 0, False, 0, [0]),
+    "budget-zero-during-after": Stop("budget-in-after", "exit", 0, True, 0, [0], after_calls=1),
+}
+
+
+@pytest.mark.parametrize("case", STOPS.values(), ids=STOPS.keys())
+def test_stops_do_not_call_after(
+    case: Stop, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    budgets: list[int] = []
+    calls: list[bool] = []
+    fired: list[str] = []
+    late = threading.Event()
+    cancel = threading.Event()
+    heartbeat_stopped = threading.Event()
+    ready, go, term, marker = (tmp_path / n for n in ("ready", "go", "term", "marker"))
+    if case.stop.endswith(("in-tree-end", "in-after")):
+        go.touch()
+
+    def session_keeper(_env) -> Keeper:
+        keeper = Keeper(1 + sum(e.startswith("start") for e in events), events)
+        events.append(f"start {keeper.number}")
+        return keeper
+
+    real_past_budget = job_run._past_budget
+
+    def past_budget(code, budget):
+        budgets.append(code)
+        return real_past_budget(code, budget)
+
+    class StoppingTree(job_run.Tree):
+        def end(self, log) -> None:
+            super().end(log)
+            if case.stop == "budget-in-tree-end":
+                late.set()
+            elif case.stop == "cancel-in-tree-end" and not cancel.is_set():
+                cancel.set()
+                assert heartbeat_stopped.wait(10), "the heartbeat saw the cancel"
+
+    def beat() -> None:
+        if cancel.is_set():
+            raise JobCancelledError("cancelled")
+        if fired or not ready.exists():
+            return
+        fired.append(case.stop)
+        if case.stop == "cancel":
+            raise JobCancelledError("cancelled")
+        if case.stop == "queue":
+            raise QueueError("the queue went away")
+        if case.stop == "budget":
+            late.set()
+        elif case.stop in ("sigterm", "sigint"):
+            os.kill(os.getpid(), signal.SIGTERM if case.stop == "sigterm" else signal.SIGINT)
+        elif case.stop == "sigint-child":
+            os.kill(int(ready.read_text()), signal.SIGINT)
+
+    def log(message: str) -> None:
+        if message.startswith("heartbeat stopped"):
+            heartbeat_stopped.set()
+            if case.stop == "queue":
+                go.touch()
+
+    class Steer:
+        def after(self, by_itself: bool):
+            calls.append(by_itself)
+            if case.stop == "budget-in-after":
+                late.set()
+            return [sys.executable, "-c", WRITES, str(marker)]
+
+    for signum in GUARDED:
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            signal.signal(signum, signal.SIG_DFL)
+    handlers = {signum: signal.getsignal(signum) for signum in GUARDED}
+    real_signal = signal.signal
+
+    def spy_signal(signum, handler):
+        if handler in handlers.values():
+            return real_signal(signum, handler)
+
+        def handled(n, frame) -> None:
+            handler(n, frame)
+            go.touch()
+
+        return real_signal(signum, handled)
+
+    monkeypatch.setattr(job_run, "_session_keeper", session_keeper)
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    monkeypatch.setattr(job_run, "_past_budget", past_budget)
+    monkeypatch.setattr(job_run, "Tree", StoppingTree)
+    monkeypatch.setattr(signal, "signal", spy_signal)
+    budget = job_run.Budget(
+        20, grace=0.3, clock=lambda: time.monotonic() + (1e6 if late.is_set() else 0)
+    )
+
+    code = job_run.run(
+        [sys.executable, "-c", STAYS, str(tmp_path), case.term, str(case.exit)],
+        beat=beat,
+        interval=0.05,
+        log=log,
+        started=(lambda _pid: None) if case.gated else None,
+        open_gate=(lambda _pid, open_it: open_it()) if case.gated else None,
+        budget=budget,
+        steer=Steer(),
+    )
+
+    assert code == case.code, "run returned the expected status"
+    assert calls == [True] * case.after_calls, "after was not called after a stop"
+    assert budgets == case.budgets, "_past_budget ran once on the child's status"
+    assert (budget.expired, budget.signum) == (case.expired, case.signum)
+    assert not marker.exists(), "nothing was relaunched"
+    assert term.exists() == (case.stop in ("cancel", "budget", "sigterm")), (
+        "the child got SIGTERM only from a cancel, the budget, or a forwarded SIGTERM"
+    )
+    assert events == ["start 1", "kill 1"], "one keeper, killed"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(ready.read_text()), 0)
     assert {signum: signal.getsignal(signum) for signum in GUARDED} == handlers, (
         "the handlers were restored"
     )
