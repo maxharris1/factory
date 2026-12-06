@@ -3,14 +3,88 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from lib.dashboard_pages.common import _e, _num, duration
-from lib.dashboard_pages.efficiency import ROUND_BUCKETS, SHIPPED, _tenths
-from lib.dashboard_pages.evals import EVAL_ROWS, KINDS, _format, _half_up, _value
 from lib.dashboard_static import read_asset
 from lib.dashboard_telemetry import _compact, _usd
+
+SHIPPED = ("merged", "done", "handed-off")
+ROUND_BUCKETS = ("0 rounds", "1 round", "2 rounds", "3 rounds", "4 or more")
+
+
+@dataclass(frozen=True)
+class Kind:
+    scale: float
+    digits: int
+    prefix: str = ""
+    suffix: str = ""
+    delta_suffix: str = ""
+
+
+KINDS = {
+    "count": Kind(1, 0),
+    "rate": Kind(100, 0, suffix="%", delta_suffix=" pts"),
+    "hours": Kind(1, 1, suffix=" h", delta_suffix=" h"),
+    "usd": Kind(1, 2, prefix="$"),
+}
+
+
+@dataclass(frozen=True)
+class EvalRow:
+    label: str
+    kind: str
+    better: Literal["up", "down"]
+    metric: str
+    shipped: bool = False
+
+
+EVAL_ROWS = (
+    EvalRow("Throughput (tickets shipped)", "count", "up", "tickets-succeeded", shipped=True),
+    EvalRow("First-pass approve rate (lifetime)", "rate", "up", "first-pass-approve-rate"),
+    EvalRow("Cap rate (lifetime)", "rate", "down", "cap-rate"),
+    EvalRow("Poll errors", "count", "down", "poll-errors"),
+    EvalRow("Stuck jobs", "count", "down", "stuck-jobs"),
+    EvalRow("Failed jobs", "count", "down", "failed-jobs"),
+    EvalRow("Cycle time p50", "hours", "down", "cycle-time-p50-hours"),
+    EvalRow("Cycle time p90", "hours", "down", "cycle-time-p90-hours"),
+    EvalRow("Max interventions", "count", "down", "max-interventions"),
+    EvalRow("Wasted wakes", "count", "down", "wasted-wakes"),
+    EvalRow("Productive spend", "usd", "up", "productive-cost-usd"),
+    EvalRow("Wasted spend", "usd", "down", "wasted-cost-usd"),
+)
+
+
+def _value(row: EvalRow, weeks: list[dict], i: int) -> float | None:
+    def read(j: int) -> float | None:
+        value = weeks[j]["metrics"].get(row.metric) if j < len(weeks) else None
+        return None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+
+    now = read(i)
+    if not row.shipped or now is None:
+        return now
+    before = read(i + 1)
+    return None if before is None else now - before
+
+
+def _half_up(value: float, digits: int) -> float | None:
+    scaled = value * 10**digits
+    if not math.isfinite(scaled):
+        return None
+    whole = math.floor(scaled)
+    return (whole + 1 if scaled - whole >= 0.5 else whole) / 10**digits
+
+
+def _format(kind: Kind, number: float, suffix: str, signed: bool) -> str:
+    sign = "-" if number < 0 else "+" if signed and number > 0 else ""
+    return f"{sign}{kind.prefix}{abs(number):,.{kind.digits}f}{suffix}"
+
+
+def _tenths(value: int) -> str:
+    return f"{value // 10}.{value % 10}"
+
 
 TEXT = {
     "unknown": "unknown",
