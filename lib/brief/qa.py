@@ -482,7 +482,10 @@ def _result(facts: LaneFacts, kind: _Kind) -> str:
 
 def _post(link: UploadLink, path: str) -> str:
     fields = "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
-    return f"curl --fail{fields} -F {shlex.quote('file=@' + path)} {shlex.quote(link.url)}"
+    return (
+        f"curl --fail --silent --show-error --output /dev/null --write-out '%{{http_code}}'{fields} "
+        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} | grep -qx '2[0-9][0-9]'"
+    )
 
 
 def _handover(facts: LaneFacts) -> str:
@@ -495,8 +498,9 @@ def _handover(facts: LaneFacts) -> str:
     return (
         "## Hand-over\n"
         f"Post `{RESULT}` first, as soon as it is written. Then pack the worker folder into one bundle outside "
-        "it and post the bundle. Each goes through its own signed form. Run this chain as one command. It stops "
-        "at the first failure and exits non-zero. If it fails, rerun it, and do no optional work until it succeeds:\n\n"
+        "it and post the bundle. Each goes through its own signed form. Run this chain as one command. It "
+        "stops at the first failure, including a post without a 2xx response, and exits non-zero. If it fails, "
+        "rerun it, and do no optional work until it succeeds:\n\n"
         + fenced(commands)
         + "\n\nThe bundle holds every artifact under its scenario folder. Leave a file the lane did not "
         "produce, such as one for a scenario that needs a human check, out of `artifacts`. The lane may do "

@@ -5,7 +5,11 @@ import os
 import re
 import shlex
 import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -20,6 +24,7 @@ from tests.regenerate_brief_snapshots import (
     QA_CASES,
     QA_FACTS,
     QA_SNAPSHOTS,
+    UPLOADS,
     download_link,
     render_qa_snapshot,
 )
@@ -282,7 +287,10 @@ def _command(line: str) -> list[str]:
 
 def _form_post(link: object, path: str) -> list[str]:
     fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
-    return ["curl", "--fail", *fields, "-F", f"file=@{path}", link.url]
+    return [
+        "curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "--write-out", "%{http_code}",
+        *fields, "-F", f"file=@{path}", link.url, "|", "grep", "-qx", "2[0-9][0-9]",
+    ]
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))
@@ -301,7 +309,7 @@ def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, t
     curl.write_text(
         '#!/bin/bash\n'
         'for arg in "$@"; do\n'
-        '  if [[ "$arg" == file=@* ]]; then cp "${arg#file=@}" "$POSTED"; exit; fi\n'
+        '  if [[ "$arg" == file=@* ]]; then cp "${arg#file=@}" "$POSTED"; printf 204; exit; fi\n'
         'done\n'
         'exit 1\n'
     )
@@ -355,7 +363,7 @@ def test_hand_over_runs_the_result_post_before_the_bundle(case: str, tmp_path: P
     (bin_dir / "curl").write_text(
         '#!/bin/bash\n'
         'for arg in "$@"; do\n'
-        '  if [[ "$arg" == file=@* ]]; then echo "curl ${arg#file=@}" >> "$LOG"; exit; fi\n'
+        '  if [[ "$arg" == file=@* ]]; then echo "curl ${arg#file=@}" >> "$LOG"; printf 204; exit; fi\n'
         'done\n'
         'exit 1\n'
     )
@@ -387,7 +395,7 @@ def test_hand_over_stops_and_fails_at_the_first_failed_step(case: str, failing: 
         '  if [[ "$arg" == file=@* ]]; then\n'
         '    echo "curl ${arg#file=@}" >> "$LOG"\n'
         '    [[ "$arg" == *"$FAILING"* ]] && exit 22\n'
-        '    exit 0\n'
+        '    printf 204; exit 0\n'
         '  fi\n'
         'done\n'
         'exit 1\n'
@@ -408,6 +416,71 @@ def test_hand_over_stops_and_fails_at_the_first_failed_step(case: str, failing: 
     stop = next(index for index, step in enumerate(steps) if failing in step)
     assert proc.returncode != 0
     assert log.read_text().splitlines() == steps[:stop + 1]
+
+
+@contextmanager
+def _storage(statuses: dict[str, int]) -> Iterator[tuple[str, list[tuple[str, int]]]]:
+    posts: list[tuple[str, int]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            name = re.search(rb'filename="([^"]+)"', body).group(1).decode()
+            status = next((code for prefix, code in statuses.items() if name.startswith(prefix)), 204)
+            posts.append((name, status))
+            self.send_response(status)
+            if 300 <= status < 400:
+                self.send_header("Location", "/correct-bucket")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/factory-qa", posts
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("status", [204, 301, 307, 403])
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_hand_over_bundles_only_after_a_2xx_result_post(case: str, status: int, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    swarm = tmp_path / "swarm"
+    worker = swarm / f"worker-{facts.lane}"
+    worker.mkdir(parents=True)
+    (worker / "result.json").write_text("{}")
+    bundle = swarm / f"bundle-{facts.lane}.tar.gz"
+    with _storage({"result.json": status}) as (url, posts):
+        proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
+                               {f"/tmp/swarm-{facts.pr}": swarm, UPLOADS: url}, errexit=False)
+    if status == 204:
+        assert proc.returncode == 0, proc.stderr
+        assert posts == [("result.json", 204), (bundle.name, 204)]
+        assert bundle.exists()
+    else:
+        assert proc.returncode != 0
+        assert posts == [("result.json", status)]
+        assert not bundle.exists()
+
+
+@pytest.mark.parametrize("upload", ["verdict-", "bundle-"])
+@pytest.mark.parametrize("status", [301, 307, 403])
+def test_every_upload_fails_without_a_2xx_response(upload: str, status: int, tmp_path: Path) -> None:
+    swarm = tmp_path / "swarm"
+    (swarm / "worker-1").mkdir(parents=True)
+    (swarm / "worker-1" / "result.json").write_text("{}")
+    section = "Verdict checkpoint" if upload == "verdict-" else "Hand-over"
+    with _storage({upload: status}) as (url, posts):
+        proc = run_brief_block(render_qa_brief(QA_FACTS, "claude-cloud"), section, tmp_path,
+                               {"/tmp/swarm-42": swarm, UPLOADS: url}, errexit=False)
+    assert proc.returncode != 0
+    assert posts[-1] == (f"{upload}1.{'json' if upload == 'verdict-' else 'tar.gz'}", status)
 
 
 def test_optional_work_waits_until_the_result_is_posted() -> None:

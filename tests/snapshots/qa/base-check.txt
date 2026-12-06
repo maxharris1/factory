@@ -135,7 +135,7 @@ As soon as all scenario verdicts are final, post this checkpoint before formatti
 ````
 mkdir -p /tmp/swarm-42
 printf '%s\n' '{"run_id": "qa-run-7", "lane": 3, "commit": "9b8a7c6d5e4f3021fedcba9876543210abcdef01"}' > /tmp/swarm-42/verdict-3.json
-curl --fail --form-string key=qa/app/qa-run-7/lane-3/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-3.json https://uploads.example.com/factory-qa
+curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-3/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-3.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
 ````
 
 ## Result file
@@ -233,12 +233,12 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-3/result.json` i
 `status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` otherwise.
 
 ## Hand-over
-Post `result.json` first, as soon as it is written. Then pack the worker folder into one bundle outside it and post the bundle. Each goes through its own signed form. Run this chain as one command. It stops at the first failure and exits non-zero. If it fails, rerun it, and do no optional work until it succeeds:
+Post `result.json` first, as soon as it is written. Then pack the worker folder into one bundle outside it and post the bundle. Each goes through its own signed form. Run this chain as one command. It stops at the first failure, including a post without a 2xx response, and exits non-zero. If it fails, rerun it, and do no optional work until it succeeds:
 
 ````
-curl --fail --form-string key=qa/app/qa-run-7/lane-3/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-3/result.json https://uploads.example.com/factory-qa &&
+curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-3/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-3/result.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]' &&
 tar -czf /tmp/swarm-42/bundle-3.tar.gz -C /tmp/swarm-42/worker-3 . &&
-curl --fail --form-string key=qa/app/qa-run-7/lane-3/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-3.tar.gz https://uploads.example.com/factory-qa
+curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-3/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-3.tar.gz https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
 ````
 
 The bundle holds every artifact under its scenario folder. Leave a file the lane did not produce, such as one for a scenario that needs a human check, out of `artifacts`. The lane may do optional work only after both posts succeed, such as a final health check, which never changes the posted result, or removing the scratch folder.
