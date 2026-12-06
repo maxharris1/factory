@@ -616,6 +616,35 @@ def test_an_address_whose_socket_cannot_be_made_falls_through_to_the_next(
     assert result.status == 200
 
 
+def test_a_stalled_name_lookup_holds_its_linear_slot_across_cycles() -> None:
+    released = threading.Event()
+    lookups: list[threading.Thread] = []
+
+    def stalled_resolver(host, requested_port, *args, **kwargs):
+        lookups.append(threading.current_thread())
+        released.wait()
+        raise socket.gaierror("released")
+
+    source = LivePollSource(mixed_config(), environ={"LINEAR_KEY": "key"}, read_deadline_seconds=DEADLINE)
+    live: list[int] = []
+    try:
+        with patch("urllib.request.getproxies", return_value={}), patch(
+            "socket.getaddrinfo", side_effect=stalled_resolver
+        ):
+            for _ in range(5):
+                source.begin_cycle()
+                for _ in range(HANG_STRIKES + 1):
+                    with pytest.raises(RetryablePollSourceError):
+                        source._linear_request(DOCUMENT)
+                live.append(sum(thread.is_alive() for thread in lookups))
+    finally:
+        released.set()
+        for thread in lookups:
+            thread.join(2)
+
+    assert live == [HANG_STRIKES] * 5
+
+
 def test_a_linear_hang_trip_records_its_timeouts_and_one_trip_row_and_defers_the_rest(
     tmp_path: Path,
 ) -> None:

@@ -1267,7 +1267,7 @@ class LivePollSource:
         self.read_deadline_seconds = read_deadline_seconds
         self.tracked_read_budget_seconds = tracked_read_budget_seconds
         self._hangs: dict[str, int] = {}
-        self._linear_calls = _Abandoning(HANG_STRIKES)
+        self._linear_calls = Abandoning(HANG_STRIKES)
         self._trusted = {
             "github": config.trusted_logins,
             "linear": config.trusted_linear_users,
@@ -4518,7 +4518,7 @@ class LivePollSource:
         self._apply(record)
 
 
-class _Abandoning:
+class Abandoning:
     def __init__(self, max_running: int) -> None:
         self.max_running = max_running
         self._running = 0
@@ -4528,7 +4528,7 @@ class _Abandoning:
         with self._lock:
             if self._running >= self.max_running:
                 raise RetryablePollSourceError(
-                    f"{self._running} timed-out Linear requests are still running"
+                    f"{self._running} timed-out requests are still running"
                 )
             self._running += 1
         done: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()
