@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from lib.ci_lane import ci_lane
-from lib.dashboard import collect_snapshot, render_pages, render_static_assets
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json
 from lib import health
 from lib.dashboard_pages import efficiency, floor, lanes, machine, mc_shell, tickets
 from lib.dashboard_pages.common import _e, ticket_page_href
@@ -349,7 +349,7 @@ def test_the_script_shows_an_unreachable_device_the_same_way(tmp_path: Path) -> 
     _assert_out_of_reach(_run_page(tmp_path, _down(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
 
 
-LIVE = re.compile(r'<button type="button" class="tile-live" data-drawer-job="([0-9a-f]{32})" aria-haspopup="dialog"'
+LIVE = re.compile(r'<button class="tile-live" type="button" data-drawer-job="([0-9a-f]{32})" aria-haspopup="dialog"'
                   r' aria-label="[^"]+">Live</button>')
 
 
@@ -1089,7 +1089,7 @@ EVENT_SOURCE = (
 )
 
 
-def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
+def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-work") -> str:
     snap = "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n"
     drawer = ("      const sd = ids['session-drawer'], head = sd && find(sd, n => n.className === 'sd-head');\n"
               "      const panel = sd && find(sd, n => n.className === 'sd-panel');\n"
@@ -1147,17 +1147,22 @@ def _drawer_harness(session: dict | None, replies: list[dict]) -> str:
                .replace(reply, held, 1)
                .replace("  closest(tag) { let n = this; while (n && n.tagName !== tag) n = n.parentNode; return n || null; }",
                         "  closest(sel) { let n = this; while (n && !matches(n, sel)) n = n.parentNode; return n || null; }\n"
-                        "  querySelectorAll(sel) { return all(this, sel); }", 1))
-    for needle in ("drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
+                        "  querySelectorAll(sel) { return all(this, sel); }", 1)
+               .replace("global.location = {hash, ", "global.location = {hash, search: query, ", 1)
+               .replace("const replaced = [];", "const replaced = [], query = hash.startsWith('?') ? hash : '';", 1)
+               .replace("ids['fl-work']", f"ids[{json.dumps(root)}]"))
+    for needle in ("search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
                    "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
                    "kind === 'frame'"):
         assert needle in harness, needle
     return harness
 
 
-def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | None = SIGNED_IN) -> dict:
-    out = run_harness(tmp_path, _drawer_harness(session, []), render_static_assets(snapshot)["app.js"],
-                      snapshot, "floor", ["fl-work", "mc-find"], [["snap", "start"], *actions])
+def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | None = SIGNED_IN, page: str = "floor",
+                root: str = "fl-work", hash_: str = "") -> dict:
+    tickets = "null" if page == "floor" else tickets_json(snapshot)
+    out = run_harness(tmp_path, _drawer_harness(session, [], root), render_static_assets(snapshot)["app.js"],
+                      snapshot, page, [root, "mc-find"], [["snap", "start"], *actions], hash_, tickets)
     return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
         "tabs": [step["prevented"] for step in out["steps"] if "tab" in step],
         "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step],

@@ -40,6 +40,8 @@
 .jd-panel h2 .t{display:flex;align-items:center;gap:9px}
 .jd-panel h2 .t::before{content:"";width:7px;height:7px;background:var(--ok)}
 .jd-panel h2 .count{font-weight:400;font-size:12px;color:var(--muted)}
+.lr-open{display:block;min-height:24px;margin:-4px 0 12px auto;padding:0 10px;font:12px var(--mono);color:var(--text);background:var(--field);border:1px solid var(--line-hi);cursor:pointer}
+.lr-open:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .jd-runlog>summary{cursor:pointer;list-style:none}
 .jd-runlog>summary::-webkit-details-marker{display:none}
 .jd-runlog:not([open])>summary h2{margin:0}

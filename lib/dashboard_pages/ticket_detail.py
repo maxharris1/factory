@@ -18,6 +18,7 @@ from lib.dashboard_pages.common import (
     _thread_key, ticket_address, _tile_label,
 )
 from lib.dashboard_pages.journey_canvas import TINT
+from lib.dashboard_pages.session_drawer import drawer_button
 from lib.dashboard_pages.story import (  # noqa: F401
     _ENDED, END_PHASES, END_TINT, EXPOSURE_FIELDS, HB_TONE, HEARTBEAT_TONE, HOW, JOURNEY_SUB, JOURNEY_TAP, LIVE_KINDS,
     _no_ticket, PANELS, PHONE, RECORD_FLAGS, ROW_FROM_TICKET, SECTION_ORDER, STOP_TINT, TICKET_KINDS, TRACKER_NAMES,
@@ -613,9 +614,10 @@ def live_run(row: dict, queued: bool = False) -> str:
 
 def _liverun(row: dict, started: bool) -> str:
     sub = f"{row.get('recipient')} · job {row['job']}"
+    open_ = drawer_button(row, "lr-open", "Open live transcript") if started else ""
     return (
         f'<section class="jd-panel" id="liverun-{_e(anchor(row["job"]))}" data-sec="liverun">'
-        f'<h2>{_span("t", "Live run")}{_span("count", sub)}</h2>{live_run(row, not started)}</section>'
+        f'<h2>{_span("t", "Live run")}{_span("count", sub)}</h2>{open_}{live_run(row, not started)}</section>'
     )
 
 

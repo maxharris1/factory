@@ -6,7 +6,6 @@ Tape, the newest finished handoffs."""
 from __future__ import annotations
 
 import json
-import re
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
@@ -15,6 +14,7 @@ from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip, ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
+from lib.dashboard_pages.session_drawer import drawer_button
 from lib.dashboard_static import read_asset
 
 
@@ -149,15 +149,8 @@ def _out_of_reach(snapshot: dict, name: str) -> bool:
 
 
 def _slot_cell(row: dict, seed: int) -> str:
-    tile, parts = slots._slot(row, seed), row.get("job_parts")
-    if not (isinstance(parts, list) and len(parts) == 2
-            and all(isinstance(p, str) and re.fullmatch(r"[a-f0-9]{16}", p) for p in parts)):
-        return tile
-    job = "".join(parts)
-    return (
-        f'<span class="tile-wrap">{tile}<button type="button" class="tile-live" data-drawer-job="{_e(job)}" '
-        f'aria-haspopup="dialog" aria-label="{_e(f"Open the live session of job {job[:8]}")}">Live</button></span>'
-    )
+    tile, live = slots._slot(row, seed), drawer_button(row, "tile-live", "Live")
+    return f'<span class="tile-wrap">{tile}{live}</span>' if live else tile
 
 
 def _device_row(snapshot: dict, device: dict, index: int) -> str:
