@@ -181,6 +181,16 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
 
 
+SHELL_TO_MC_SHELL = frozenset({"laneDevices", "headerLoad", "renderBand", "versionDrift", "agedHealth"})
+
+
+def test_shell_and_mc_shell_js_bindings_are_disjoint() -> None:
+    shell = _js_top_level_names(JS_DIR / "shell.js")
+    mc = _js_top_level_names(JS_DIR / "mc_shell.js")
+    assert not shell & mc, sorted(shell & mc)
+    assert SHELL_TO_MC_SHELL <= mc
+
+
 def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
     backlog = importlib.import_module("lib.dashboard_pages.backlog")
     cockpit = importlib.import_module("lib.dashboard_pages.cockpit")
