@@ -192,7 +192,7 @@ def _cadence_due(db: sqlite3.Connection, repo: str, now: float) -> bool:
     return row is None or now - row["last_at"] >= CADENCE_SECONDS
 
 
-def _cadence_checkpoint(db: sqlite3.Connection, repo: str, now: float) -> None:
+def _restart_week_at(db: sqlite3.Connection, repo: str, now: float) -> None:
     db.execute(
         """INSERT INTO verify_upkeep_cadence(repo, last_at) VALUES (?, ?)
            ON CONFLICT(repo) DO UPDATE SET last_at = excluded.last_at""",
@@ -204,11 +204,6 @@ def request_cadence_pass(
     queue: SQLiteJobQueue, project: Project, resolve_scope: Callable[[], tuple[str, str] | None],
     *, timeout_seconds: int,
 ) -> MaintenancePass | None:
-    """Start or join the project's weekly pass once seven days have passed since the last one.
-
-    The checkpoint records this run's time, not the old one plus a week, so
-    a dispatcher that was down for weeks owes one pass, not a backlog.
-    """
     repo = project.repo.lower()
     now = queue.now()
     occurrence = f"weekly:{int(now)}"
@@ -217,7 +212,7 @@ def request_cadence_pass(
         if not _cadence_due(db, repo, now):
             return None
         if item := _find_or_join_pass(db, repo, occurrence, None):
-            _cadence_checkpoint(db, repo, now)
+            _restart_week_at(db, repo, now)
             return item
 
     if not project.factory_ref:
@@ -232,7 +227,7 @@ def request_cadence_pass(
         item = _find_or_join_pass(db, repo, occurrence, None) or _associate(
             db, occurrence, _create_pass(db, queue, project, *scope, timeout_seconds),
         )
-        _cadence_checkpoint(db, repo, now)
+        _restart_week_at(db, repo, now)
         return item
 
 
