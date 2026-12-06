@@ -48,6 +48,7 @@ import fcntl
 import functools
 import json
 import math
+import os
 import re
 import sqlite3
 import time
@@ -610,7 +611,8 @@ class DrainSummary:
 
 @contextlib.contextmanager
 def _drain_lock(db_path: Path) -> Iterator[bool]:
-    with open(Path(f"{db_path.resolve()}{DRAIN_LOCK_SUFFIX}"), "a+") as lock:
+    path = Path(f"{db_path.resolve()}{DRAIN_LOCK_SUFFIX}")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_CREAT, 0o666), "rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

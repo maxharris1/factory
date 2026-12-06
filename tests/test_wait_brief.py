@@ -2,6 +2,7 @@ import copy
 import dataclasses
 import json
 import math
+import os
 import re
 import sqlite3
 import socket
@@ -1295,20 +1296,34 @@ def test_drain_is_a_no_op_when_disabled(tmp_path, config, environ):
     assert send.calls == []
 
 
-def test_drain_is_busy_while_another_process_holds_the_lock(tmp_path):
+@pytest.mark.parametrize(
+    ("mode", "sidecar_mode"),
+    [
+        pytest.param("a+", None, id="writable"),
+        pytest.param("rb", 0o444, id="read-only-sidecar"),
+    ],
+)
+def test_drain_is_busy_while_another_process_holds_the_lock(tmp_path, mode, sidecar_mode):
+    if sidecar_mode is not None and os.geteuid() == 0:
+        pytest.skip("root ignores file modes")
     connection = _schema_db(tmp_path)
     db = tmp_path / "orch.db"
     _pending(connection, ticket_id="1", attempts=1)
     _pending(connection, ticket_id="2", attempts=1, status="failed", updated_at=NOW - 31 * 86400)
     before = _rows(db)
     send = fake_transport()
+    sidecar = Path(f"{db.resolve()}{DRAIN_LOCK_SUFFIX}")
+    if sidecar_mode is not None:
+        sidecar.touch()
+        sidecar.chmod(sidecar_mode)
     holder = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "import fcntl, sys; f = open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); "
+            "import fcntl, sys; f = open(sys.argv[1], sys.argv[2]); fcntl.flock(f, fcntl.LOCK_EX); "
             "print('locked', flush=True); sys.stdin.read()",
-            f"{db.resolve()}{DRAIN_LOCK_SUFFIX}",
+            str(sidecar),
+            mode,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
