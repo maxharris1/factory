@@ -497,6 +497,16 @@ def test_linear_webhook_check_does_not_read_the_secret_file(tmp_path: Path) -> N
         ),
         (
             "linear_webhook:\n  bind: 127.0.0.1:8787\n  secret_file: /s\n"
+            "  public_url: https://box.example.ts.net:99999/linear-webhook\n",
+            "linear_webhook.public_url must be an https URL whose path is linear_webhook.path",
+        ),
+        (
+            "linear_webhook:\n  bind: 127.0.0.1:8787\n  secret_file: /s\n"
+            "  public_url: https://box.example.ts.net:0/linear-webhook\n",
+            "linear_webhook.public_url must be an https URL whose path is linear_webhook.path",
+        ),
+        (
+            "linear_webhook:\n  bind: 127.0.0.1:8787\n  secret_file: /s\n"
             "  reconcile_seconds: 30\n",
             "linear_webhook.reconcile_seconds must be an integer from 60 to 3600",
         ),
@@ -900,6 +910,31 @@ def test_wait_brief_section_is_validated(tmp_path: Path, section: str, message: 
     config, findings = _driver_config(tmp_path, section)
     assert config is None
     assert [finding.message for finding in findings] == [message]
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://[::1",
+        "https://[::1",
+        "https://example.invalid:wrong/v1",
+        "https://example.invalid:65536/v1",
+        "https://example.invalid:0/v1",
+    ],
+)
+def test_a_malformed_wait_brief_endpoint_is_a_finding(tmp_path: Path, endpoint: str) -> None:
+    section = f'wait_brief:\n  endpoint: "{endpoint}"\n' + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL
+    config, findings = _driver_config(tmp_path, section)
+    assert config is None
+    assert [finding.message for finding in findings] == [_HTTPS_MESSAGE]
+
+
+def test_an_endpoint_with_a_valid_port_parses(tmp_path: Path) -> None:
+    section = "wait_brief:\n  endpoint: https://example.invalid:8443/v1\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL
+    config, findings = _driver_config(tmp_path, section)
+    assert findings == []
+    assert config is not None and config.wait_brief is not None
+    assert config.wait_brief.endpoint == "https://example.invalid:8443/v1"
 
 
 def test_wait_brief_findings_never_echo_a_literal_key(tmp_path: Path) -> None:

@@ -1454,7 +1454,7 @@ def _linear_webhook(
 
 
 def _public_url_ok(url: object, path: object) -> bool:
-    if not isinstance(url, str) or _PUBLIC_URL.fullmatch(url) is None:
+    if not isinstance(url, str) or _PUBLIC_URL.fullmatch(url) is None or not _https_url(url):
         return False
     return urlsplit(url).path == path
 
@@ -1960,9 +1960,14 @@ def _qa_storage(value: object, where: str, findings: list[Finding]) -> QaStorage
 def _https_url(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return False
     return (
         parts.scheme == "https"
+        and port != 0
         and bool(parts.hostname)
         and not parts.username
         and not parts.password
