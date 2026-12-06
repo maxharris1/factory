@@ -14,8 +14,8 @@ from lib.dashboard_flow import FLOWMAP_SCRIPT, flowmap_layout, ticket_phases
 from lib.dashboard_telemetry import NO_DATA
 from lib.dashboard_pages.cockpit import ticket_cockpit_html
 from lib.dashboard_pages.common import (
-    anchor, _bot, _chip, duration, _e, model_effort, qa_comment_href, qa_href, qa_tone, _span, _state_chip,
-    _thread_key, ticket_address, _tile_label,
+    anchor, _bot, _chip, duration, _e, model_effort, qa_comment_href, qa_href, qa_run_line, qa_tone, _span,
+    _state_chip, _thread_key, ticket_address, _tile_label,
 )
 from lib.dashboard_pages.journey_canvas import TINT
 from lib.dashboard_pages.session_drawer import drawer_button
@@ -890,10 +890,26 @@ SECTIONS = {
 }
 
 
+def _qa_runs(row: dict, runs: list[dict]) -> str:
+    if not runs:
+        return ""
+    count = f"{len(runs)} run{'' if len(runs) == 1 else 's'} · newest first"
+    body = "".join(qa_run_line(row, run) for run in runs)
+    return (
+        f'<section class="jd-panel jd-qa" data-sec="qa">'
+        f'<h2>{_span("t", "QA runs")}{_span("count", count)}</h2>'
+        f'<div class="jd-qa-list">{body}</div></section>'
+    )
+
+
 def _cols(part: dict, sections: tuple[str, ...]) -> str:
     after = "next" if "next" in sections else "journey"
     log = _runlog(part["key"], part["model"])
-    stack = "".join(SECTIONS[name](part) + (log if name == after else "") for name in sections)
+    qa = _qa_runs(part["row"], part.get("qa") or [])
+    stack = "".join(
+        (qa if name == "journey" else "") + SECTIONS[name](part) + (log if name == after else "")
+        for name in sections
+    )
     return f'<div class="jd-cols">{stack}</div>'
 
 
@@ -934,7 +950,10 @@ def resolve_ticket(snapshot: dict, address: str, records: dict | None = None) ->
             if rows:
                 row = _PICK[kind](rows)
                 shown = ticket_address(row) if rule is any_case else address
-                return {"kind": kind, "address": shown, "row": row, "ticket": _ticket_of(snapshot, row)}
+                key = row.get("record")
+                rec = records.get(key) if records and key is not None else None
+                return {"kind": kind, "address": shown, "row": row, "ticket": _ticket_of(snapshot, row),
+                        "qa": (rec or {}).get("qa") or []}
     if not records:
         return None
     key = address if address in records else next((k for k in sorted(records) if any_case(records[k])), None)
@@ -943,7 +962,8 @@ def resolve_ticket(snapshot: dict, address: str, records: dict | None = None) ->
     record = records[key]
     ticket = _ticket_of(snapshot, record, key)
     kind = next((flag for flag in RECORD_FLAGS if record.get(flag)), "idle")
-    return {"kind": kind, "address": key, "row": record_row(record, ticket), "ticket": ticket}
+    return {"kind": kind, "address": key, "row": record_row(record, ticket), "ticket": ticket,
+            "qa": record.get("qa") or []}
 
 
 def _ticket_article(found: dict, snapshot: dict) -> str:
@@ -951,7 +971,8 @@ def _ticket_article(found: dict, snapshot: dict) -> str:
     spec = TICKET_KINDS[found["kind"]]
     chart = snapshot.get("statechart")
     model = {**_detail_model(row, chart), "now": snapshot.get("generated_at_epoch")}
-    part = {"row": row, "model": model, "chart": chart, "key": address, "started": spec["started"]}
+    part = {"row": row, "model": model, "chart": chart, "key": address, "started": spec["started"],
+            "qa": found.get("qa") or []}
     return (
         f'<article class="jobpage ticketpage" data-ticket="{_e(address)}">'
         + _crumb(_tile_label(row), HERO_LINES[spec.get("line", "state")]["crumb"](model))

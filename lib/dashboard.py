@@ -1077,6 +1077,7 @@ def collect_snapshot(
     uptime: component_health.Uptime | None = None,
     waiters: Mapping[str, Sequence[str] | None] | None = None,
     routing_path: Path = ROOT / ROUTING_PATH,
+    inbox_waits: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -1094,7 +1095,10 @@ def collect_snapshot(
     `uptime` is the boot and monotonic clock at `now`, so a heartbeat's age
     leaves out time the box was suspended (lib/health.py). `waiters` is
     each bot's waiter argv by bot name (`waiter_argv`), from which the Role
-    routing panel shows what a new job runs; None looks at no waiter."""
+    routing panel shows what a new job runs; None looks at no waiter.
+    `inbox_waits`, when given, is filled with each waiting ticket's stored
+    (casefolded repo, ticket id) mapped to its raw wait key and its INBOX
+    record."""
     from lib import fault_wake, self_deploy
 
     if (
@@ -1158,6 +1162,8 @@ def collect_snapshot(
     finally:
         connection.close()
 
+    if inbox_waits is not None:
+        inbox_waits.update({key: (wait, db["record_keys"][key]) for key, (wait, _) in db["waiting_keys"].items()})
     log_present = log_path.is_file()
     log_mtime = log_path.stat().st_mtime if log_present else None
     tail = (
@@ -1753,6 +1759,44 @@ def _qa_run_view(row: sqlite3.Row, lanes: list[sqlite3.Row], now: float) -> dict
         "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
         "evidence_label": QA_EVIDENCE_LABELS[facts["evidence"]],
     }
+
+
+def _fnv32(text: str, seed: int, prime: int) -> str:
+    value = seed & 0xFFFFFFFF
+    encoded = text.encode("utf-16-le")
+    for index in range(0, len(encoded), 2):
+        value ^= encoded[index] | (encoded[index + 1] << 8)
+        value = (value * prime) & 0xFFFFFFFF
+    return f"{value:08x}"
+
+
+def _qa_history_rev(runs: list[dict]) -> str | None:
+    if not runs:
+        return None
+    payload = json.dumps(
+        [
+            [
+                run.get("run"),
+                run.get("runner"),
+                run.get("arm"),
+                run.get("state"),
+                run.get("scope"),
+                run.get("result"),
+                run.get("lanes"),
+                run.get("passed"),
+                run.get("total"),
+                run.get("evidence"),
+                run.get("evidence_label"),
+                run.get("comment"),
+                run.get("pr"),
+                run.get("elapsed_seconds") if run.get("state") == "reported" else None,
+            ]
+            for run in runs
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return _fnv32(payload, 0x811C9DC5, 0x01000193) + _fnv32(payload, 0x9E3779B1, 0x85EBCA6B)
 
 
 def _job_pr(tables: set[str]) -> str:
@@ -3292,6 +3336,9 @@ def _read_db(
     record_keys = _record_keys(ticket_info)
     for item, key in ticket_rows:
         item["record"] = record_keys[key]
+        qa_rev = _qa_history_rev(qa_runs.history.get(key, []))
+        if qa_rev is not None:
+            item["qa_rev"] = qa_rev
     ci_runs = (
         _ci_runs(connection, now, sources, {key: info.tracker for key, info in ticket_info.items()})
         if "ci_jobs" in tables else {"runs": [], "failures": []}
@@ -3575,6 +3622,7 @@ def _read_db(
         "queued": queued,
         "ticket_records": ticket_records,
         "record_keys": record_keys,
+        "waiting_keys": waiting_keys,
         "ticket_jobs": ticket_jobs,
         "unplaced_running": unplaced_running,
         "running_on": running_on,

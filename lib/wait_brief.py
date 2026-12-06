@@ -36,7 +36,14 @@ and drops any row that fails it.
 lock file beside orch.db and returns `busy` if another drain holds it. Under
 the lock, in one transaction, it fails each pending row already claimed by an
 earlier drain as `interrupted` and deletes terminal rows not updated in the
-last 30 days. It never creates orch.db.
+last 30 days. It never creates orch.db and writes no table but `wait_briefs`.
+
+A pending row with `attempts = 0` whose ticket no longer shows a wait under
+its raw wait_key becomes `stale` with detail `wait-changed`. A row whose input
+does not parse becomes `failed` with `bad-input`. Otherwise the drain commits
+`attempts = 1` before calling `generate` with the ticket's inbox packet, then
+writes `ready`, or `rejected` / `failed` with the short reason as detail. A
+repeat drain converges without a second call.
 """
 
 from __future__ import annotations
@@ -53,17 +60,18 @@ import re
 import sqlite3
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeVar, cast, get_args
 from urllib.error import URLError
 
-from lib.max_actions import ACTIONS, WHYS, ActionName, Why
+from lib.max_actions import ACTIONS, WHYS, ActionName, Why, ticket_wait
 
 if TYPE_CHECKING:
-    from lib.orch_yml import WaitBriefConfig
+    from lib.orch_yml import OrchConfig, WaitBriefConfig
 
 RejectReason = Literal[
     "not-json",
@@ -604,9 +612,22 @@ def ensure_table(connection: sqlite3.Connection) -> None:
 
 @dataclass(frozen=True)
 class DrainSummary:
+    ready: int = 0
+    rejected: int = 0
+    failed: int = 0
+    stale: int = 0
     interrupted: int = 0
     deleted: int = 0
     busy: bool = False
+
+
+PendingRow = tuple[str, str, str, str]
+class ShownWait(NamedTuple):
+    wait_key: str
+    packet: Mapping[str, object]
+
+
+Packets = dict[tuple[str, str], ShownWait]
 
 
 @contextlib.contextmanager
@@ -621,11 +642,24 @@ def _drain_lock(db_path: Path) -> Iterator[bool]:
         yield True
 
 
+@contextlib.contextmanager
+def _immediate(connection: sqlite3.Connection) -> Iterator[None]:
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+
+
 def drain(
     db_path: Path,
     config: WaitBriefConfig | None,
     environ: Mapping[str, str],
     *,
+    orch: OrchConfig | None = None,
+    log_path: Path | None = None,
     transport: Transport | None = None,
     clock: Callable[[], float] = time.time,
 ) -> DrainSummary:
@@ -644,8 +678,7 @@ def drain(
                 return DrainSummary()
             now = clock()
             terminal = sorted(TERMINAL)
-            connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate(connection):
                 interrupted = connection.execute(
                     f"UPDATE {WAIT_BRIEFS_TABLE} SET status = 'failed', detail = 'interrupted', updated_at = ? "
                     "WHERE status = 'pending' AND attempts >= 1",
@@ -656,11 +689,103 @@ def drain(
                     "AND updated_at < ?",
                     (*terminal, now - RETENTION_SECONDS),
                 ).rowcount
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
-    return DrainSummary(interrupted=interrupted, deleted=deleted)
+                pending: list[PendingRow] = connection.execute(
+                    f"SELECT repo, ticket_id, wait_key, input_json FROM {WAIT_BRIEFS_TABLE} "
+                    "WHERE status = 'pending' AND attempts = 0 ORDER BY created_at, repo, ticket_id, wait_key"
+                ).fetchall()
+            if not pending:
+                return DrainSummary(interrupted=interrupted, deleted=deleted)
+            packets = _packets(db_path, environ, orch, log_path, clock())
+            settled = Counter(
+                _settle(connection, row, packets, config, environ, transport, clock) for row in pending
+            )
+    return DrainSummary(
+        ready=settled["ready"],
+        rejected=settled["rejected"],
+        failed=settled["failed"],
+        stale=settled["stale"],
+        interrupted=interrupted,
+        deleted=deleted,
+    )
+
+
+def _packets(
+    db_path: Path, environ: Mapping[str, str], orch: OrchConfig | None, log_path: Path | None, now: float
+) -> Packets:
+    from lib import dashboard
+
+    log = log_path or Path(environ.get("ORCH_POLL_LOG") or db_path.parent / "poller.log")
+    waits: dict[tuple[str, str], tuple[str, str]] = {}
+    snapshot = dashboard.collect_snapshot(
+        db_path, log, now=now, orch=orch, job_states=None if orch is None else orch.job_states, inbox_waits=waits
+    )
+    return {ticket: ShownWait(key, snapshot[dashboard.INBOX][record]) for ticket, (key, record) in waits.items()}
+
+
+def _settle(
+    connection: sqlite3.Connection,
+    row: PendingRow,
+    packets: Packets,
+    config: WaitBriefConfig | None,
+    environ: Mapping[str, str],
+    transport: Transport | None,
+    clock: Callable[[], float],
+) -> Status | None:
+    from lib import dashboard
+
+    repo, ticket_id, key, input_json = row
+    shown = packets.get((str(repo).casefold(), str(ticket_id)))
+    if shown is None or shown.wait_key != key:
+        with _immediate(connection):
+            return _move(connection, row, "stale", claimed=0, attempts=0, detail="wait-changed", now=clock())
+    brief_input = _brief_input(input_json)
+    with _immediate(connection):
+        live = ticket_wait(connection, repo, ticket_id)
+        if live is None or live.wait is None or dashboard.wait_key(live.state, live.wait.as_dict()) != key:
+            return _move(connection, row, "stale", claimed=0, attempts=0, detail="wait-changed", now=clock())
+        if brief_input is None:
+            return _move(connection, row, "failed", claimed=0, attempts=0, detail="bad-input", now=clock())
+        if _move(connection, row, "pending", claimed=0, attempts=1, detail=None, now=clock()) is None:
+            return None
+    try:
+        result = generate(config, environ, brief_input, shown.packet, transport=transport)
+    except Exception as exc:
+        result = Failed(_failure_reason(exc))
+    with _immediate(connection):
+        if isinstance(result, Brief):
+            return _move(
+                connection, row, "ready", claimed=1, attempts=1, detail=None, now=clock(),
+                brief_json=json.dumps(result.as_dict()),
+            )
+        status: Status = "rejected" if isinstance(result, Rejected) else "failed"
+        return _move(connection, row, status, claimed=1, attempts=1, detail=result.reason, now=clock())
+
+
+def _brief_input(input_json: object) -> BriefInput | None:
+    try:
+        return BriefInput.from_dict(json.loads(cast(str, input_json)))
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _move(
+    connection: sqlite3.Connection,
+    row: PendingRow,
+    status: Status,
+    *,
+    claimed: int,
+    attempts: int,
+    detail: str | None,
+    now: float,
+    brief_json: str | None = None,
+) -> Status | None:
+    repo, ticket_id, key, _ = row
+    moved = connection.execute(
+        f"UPDATE {WAIT_BRIEFS_TABLE} SET status = ?, attempts = ?, detail = ?, brief_json = ?, updated_at = ? "
+        "WHERE repo = ? AND ticket_id = ? AND wait_key = ? AND status = 'pending' AND attempts = ?",
+        (status, attempts, detail, brief_json, now, repo, ticket_id, key, claimed),
+    ).rowcount
+    return status if moved == 1 else None
 
 
 def stored_brief(brief_json: object, why: Why, updated_at: object) -> dict[str, object] | None:
