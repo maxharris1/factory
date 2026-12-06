@@ -3005,11 +3005,11 @@ def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Pat
     lab.tick(2)
 
     records = stream_records(replay_root, lab)
-    assert [(r["seq"], r["kind"], r["id"], r["text"]) for r in records] == [
-        (1, "assistant", "msg-1", "opening the page"),
-        (2, "assistant", "msg-2", "the title shows"),
-        (3, "assistant", "msg-3", "saving the screenshot"),
-        (4, "assistant", "msg-4", "uploading the bundle"),
+    assert [(r["seq"], r["kind"], r["text"]) for r in records] == [
+        (1, "assistant", "opening the page"),
+        (2, "assistant", "the title shows"),
+        (3, "assistant", "saving the screenshot"),
+        (4, "assistant", "uploading the bundle"),
     ]
     assert activity.calls == 5
 
@@ -3110,3 +3110,106 @@ def test_an_activity_error_leaves_the_lane_outcome_and_heartbeat_unchanged(
 
     assert broken.lanes() == plain.lanes()
     assert broken.only_comment() == plain.only_comment()
+
+
+def test_distinct_entry_ids_that_scrub_alike_are_both_written(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    first, second = "36d6f6b4-d169-49ab-a245-659c4e3d689e", "9a675890-c7e5-4dc8-ad07-237351597b70"
+    activity.entries = [ActivityEntry(first, "assistant", "first"), ActivityEntry(second, "assistant", "second")]
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    lab.tick()
+
+    records = stream_records(replay_root, lab)
+    assert [(r["seq"], r["text"]) for r in records] == [(1, "first"), (2, "second")]
+    raw = (replay_root / "qa" / lane_id(lab) / telemetry.REPLAY_LOG_NAME).read_text(encoding="utf-8")
+    assert first not in raw and second not in raw
+
+
+def fail_writes(monkeypatch: pytest.MonkeyPatch, *, short: int | None = None) -> Callable[[], None]:
+    real = os.write
+    state = {"on": True, "short": short}
+
+    def write(fd: int, data: bytes) -> int:
+        if not state["on"]:
+            return real(fd, data)
+        if state["short"] is not None:
+            count, state["short"] = state["short"], None
+            return real(fd, bytes(data)[:count])
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(telemetry.os, "write", write)
+    return lambda: state.update(on=False)
+
+
+def test_a_failed_write_does_not_stop_later_ticks_from_appending(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+    activity.say("second")
+    recover = fail_writes(monkeypatch)
+    lab.tick()
+    recover()
+    activity.say("third")
+    lab.tick(2)
+
+    assert [(r["seq"], r["text"]) for r in stream_records(replay_root, lab)] == [
+        (1, "first"), (2, "second"), (3, "third"),
+    ]
+    assert activity.calls == 4
+
+
+def test_a_torn_write_is_repaired_before_a_restarted_worker_appends(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+    activity.say("second")
+    recover = fail_writes(monkeypatch, short=16)
+    lab.tick()
+    recover()
+    lab.worker = lab.new_worker()
+    activity.say("third")
+    lab.tick(2)
+
+    assert [(r["seq"], r["text"]) for r in stream_records(replay_root, lab)] == [
+        (1, "first"), (2, "second"), (3, "third"),
+    ]
+
+
+def test_lane_telemetry_finishes_after_the_qa_job_is_done(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("opening the page")
+    lab.tick()
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        connection.execute(
+            f"CREATE TRIGGER block BEFORE UPDATE OF finished_at ON {telemetry.TABLE} "
+            "BEGIN SELECT RAISE(FAIL, 'blocked'); END"
+        )
+    lab.silent.clear()
+    lab.tick(2)
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+    assert lab.lanes()[0][3] == "reported"
+    assert not lab.worker._streams
+    with sqlite3.connect(lab.run.queue.path) as connection:
+        connection.execute("DROP TRIGGER block")
+    lab.tick()
+
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
