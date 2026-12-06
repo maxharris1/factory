@@ -51,7 +51,8 @@ def test_cursor_driver_registered_and_satisfies_protocol() -> None:
     assert driver.family_for_model("auto") is None
     assert driver.family_for_model(None) is None
     assert driver.probe_usage({}, NOW) == []
-    assert usage_readings.NOT_TRACKED["cursor"]
+    assert "cursor" not in usage_readings.NOT_TRACKED
+    assert "cursor" in usage_readings.RECORDABLE
 
 
 def test_a_cursor_account_isolates_home_xdg_and_config_dir_while_dropping_tokens() -> None:

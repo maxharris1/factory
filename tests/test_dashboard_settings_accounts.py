@@ -10,13 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from lib import account_doctor, usage_readings
+from lib import account_doctor
 from lib.account_requests import ADD_REFUSED
 from lib.dashboard import collect_snapshot, render_pages
 from tests import test_dashboard_layout as layout
 from tests import test_dashboard_settings as test_settings
 from tests.test_dashboard_accounts import (
-    CURSOR_REASON,
     MACHINES,
     NOW,
     PLANTED,
@@ -145,7 +144,8 @@ def test_a_device_row_shows_reading_age_or_no_reading_or_stale(tmp_path: Path) -
     assert claude_b_pc.index("no reading") < claude_b_pc.index("same login as claude-default")
     cursor = _card(_panel(cursor_snapshot(tmp_path / "cursor")), "cursor-ultra")
     for device in ("box", "mac", "pc"):
-        assert "read " not in _text(_device(cursor, device)) and "no reading" not in _device(cursor, device)
+        row = _device(cursor, device)
+        assert row.index(f"checked {CHECKED}") < row.index('<span class="ac-when">no reading</span>'), row
 
 
 def test_a_mismatch_names_the_account_with_the_same_login(tmp_path: Path) -> None:
@@ -161,14 +161,15 @@ def test_used_and_headroom_show_with_the_floor_marked(tmp_path: Path) -> None:
     assert (claude_b["5h used"], claude_b["7d used"], claude_b["headroom"]) == ("—", "—", "— · floor 5%")
 
 
-def test_a_cursor_card_shows_its_plan_each_device_doctor_status_and_why_usage_is_not_tracked(
+def test_an_unread_cursor_card_shows_its_plan_each_device_doctor_status_and_its_usage_as_unread(
     tmp_path: Path,
 ) -> None:
     panel = _panel(cursor_snapshot(tmp_path))
     card = _card(panel, "cursor-ultra")
     facts = _facts(card)
-    assert (facts["harness"], facts["plan"], facts["usage"]) == ("cursor", "ultra", f"not tracked: {CURSOR_REASON}")
-    assert not {"5h used", "7d used", "headroom"} & set(facts)
+    assert (facts["harness"], facts["plan"]) == ("cursor", "ultra")
+    assert (facts["5h used"], facts["7d used"], facts["headroom"]) == ("—", "—", "— · floor 5%")
+    assert "usage" not in facts and "not tracked" not in card
     assert re.findall(r'<li class="ac-dev" data-device="([^"]+)">', card) == ["box", "mac", "pc"]
     assert '<span class="chip ok">ok</span>' in _device(card, "box")
     assert '<span class="chip bad">signed-out</span>' in _device(card, "mac")
@@ -293,13 +294,13 @@ def _cursor_snapshot(tmp_path: Path) -> dict:
     return collect_snapshot(db, tmp_path / "poll.log", now=NOW, machines_path=machines)
 
 
-def test_a_cursor_card_shows_plan_doctor_status_login_command_and_not_tracked_reason(tmp_path: Path) -> None:
+def test_a_cursor_card_shows_plan_doctor_status_login_command_and_unread_usage(tmp_path: Path) -> None:
     card = _card(_panel(_cursor_snapshot(tmp_path)), "cursor-ultra")
     facts = _facts(card)
     assert (facts["harness"], facts["plan"]) == ("cursor", "ultra")
-    assert facts["usage"] == f"not tracked: {usage_readings.NOT_TRACKED['cursor']}"
-    assert not {"5h used", "7d used", "headroom"} & set(facts)
-    assert '<dd class="muted">not tracked: ' in card
+    assert (facts["5h used"], facts["7d used"], facts["headroom"]) == ("—", "—", "— · floor 5%")
+    assert "usage" not in facts and "not tracked" not in card
+    assert '<span class="ac-when">no reading</span>' in _device(card, "pc")
     assert '<span class="chip bad">signed-out</span>' in _device(card, "box")
     assert '<span class="chip ok">ok</span>' in _device(card, "pc")
     assert re.findall(r'<code class="ac-cmd">([^<]*)</code>', card) == [CURSOR_LOGIN]
@@ -370,7 +371,34 @@ def test_script_draws_a_cursor_card_like_the_server(tmp_path: Path) -> None:
     out = _run(tmp_path / "run", snapshot)
     server = _panel(snapshot)
     assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
-    assert "not tracked: " in _card(out["html"]["accounts"], "cursor-ultra")
+    card = _card(out["html"]["accounts"], "cursor-ultra")
+    assert "not tracked" not in card and '<span class="ac-when">no reading</span>' in card
+
+
+UNTRACKED_REASON = "no automatic usage probe"
+
+
+def _untracked_snapshot(tmp_path: Path) -> dict:
+    snapshot = _cursor_snapshot(tmp_path)
+    next(a for a in snapshot["accounts"] if a["id"] == "cursor-ultra")["not_tracked"] = UNTRACKED_REASON
+    return snapshot
+
+
+def test_a_not_tracked_card_shows_its_reason_instead_of_usage_numbers(tmp_path: Path) -> None:
+    card = _card(_panel(_untracked_snapshot(tmp_path)), "cursor-ultra")
+    facts = _facts(card)
+    assert (facts["harness"], facts["plan"], facts["usage"]) == ("cursor", "ultra", f"not tracked: {UNTRACKED_REASON}")
+    assert not {"5h used", "7d used", "headroom"} & set(facts)
+    assert f'<dd class="muted">not tracked: {UNTRACKED_REASON}</dd>' in card
+
+
+@needs_node
+def test_script_draws_a_not_tracked_card_like_the_server(tmp_path: Path) -> None:
+    snapshot = _untracked_snapshot(tmp_path)
+    out = _run(tmp_path / "run", snapshot)
+    server = _panel(snapshot)
+    assert out["html"]["accounts"] == server[server.index(">") + 1:server.rindex("<")]
+    assert f"not tracked: {UNTRACKED_REASON}" in _card(out["html"]["accounts"], "cursor-ultra")
 
 
 @needs_node
