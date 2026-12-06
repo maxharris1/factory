@@ -3120,7 +3120,9 @@ def test_a_poll_keeps_the_yours_pick_when_a_driver_pick_comes_back_to_yours(tmp_
 
 def test_repo_chips_name_the_repos_on_the_list(repos: dict) -> None:
     listed = _list(render_pages(repos)["inbox.html"])
-    assert '<div class="in-filters" role="group" aria-label="Filter by repo">' in listed
+    assert '<div class="in-filters" role="group" aria-label="Filter the list">' in listed
+    assert listed.count('<button class="in-filter" type="button" data-filter="unblocks" aria-pressed="false">'
+                        'Unblocks others</button></div>') == 1
     assert _chips(listed) == [
         ("acme/app", "acme/app", "false"),
         ("Other/APP", "Other/APP", "false"),
@@ -3182,6 +3184,126 @@ def test_a_poll_that_empties_the_pressed_repo_says_nothing_matches(tmp_path: Pat
         ("maxharris1/coo", "coo", "false"),
     ]
     assert "Nothing matches these chips." not in out["html"]["in-list"]
+
+
+UNBLOCKS = '<button class="in-filter" type="button" data-filter="unblocks" aria-pressed="{}">Unblocks others</button>'
+
+
+def _held(seeded: dict) -> dict:
+    template = seeded["tickets"][0]
+    snapshot = _with_flags(_with_rows(seeded, [
+        _row(template, "1", "question", age=30, title="held by a ticket"),
+        _row(template, "2", "stuck", age=20, title="held by a file"),
+        _row(template, "78", "question", age=10, pr="78", source="#77", title="held by its source"),
+        _row(template, "3", "plan-size", age=40, title="critical only"),
+        _row(template, "4", "question", age=50, title="plain"),
+    ]), [_flag("3", "critical-path-blocker", "gates others")])
+    snapshot["feeder"] = _feeder([_hold("50", "acme/app#1"), _hold("51", "acme/app#2", "file"),
+                                  _hold("52", "acme/app#77")])
+    return snapshot
+
+
+@needs_node
+def test_unblocks_others_keeps_rows_holding_up_a_feeder_item(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _held(seeded)
+    assert [(kind.heading, [inbox.row_key(row) for row in rows]) for kind, rows in
+            inbox.groups(snapshot, unblocks=True)] == [
+        ("A question for you", ["acme/app#1", "acme/app#78"]),
+        ("Stopped, needs a call", ["acme/app#2"]),
+    ]
+    filtered = inbox.inbox_main(snapshot, unblocks=True)
+    assert "A plan to approve" not in filtered and "critical only" not in filtered and "plain" not in filtered
+    assert UNBLOCKS.format("true") in _list(filtered)
+
+    polled = _bumped(snapshot)
+    polled["feeder"] = _feeder([])
+    out = _script(tmp_path, snapshot, ["in-owners", "in-list"], [
+        ["press", ["data-filter", "unblocks"]],
+        ["focused", "data-filter"],
+        ["snap", ["in-owners", "in-list"]],
+        ["poll", polled],
+        ["snap", ["in-list"]],
+        ["press", ["data-filter", "unblocks"]],
+    ])
+    pressed, emptied = _card_snaps(out)
+    assert pressed["in-list"] == _list(filtered)
+    assert {"focused": ["button", "unblocks"]} in out["steps"]
+    yours = str(inbox.yours_waiting(snapshot))
+    assert {key: count for key, count, _, _ in _cells(pressed["in-owners"])}["yours"] == yours == "5"
+
+    assert emptied["in-list"] == _list(inbox.inbox_main(polled, unblocks=True))
+    assert '<p class="empty">Nothing matches these chips.</p>' in emptied["in-list"]
+    assert UNBLOCKS.format("true") in emptied["in-list"]
+    assert out["html"]["in-list"] == _list(inbox.inbox_main(polled))
+    assert UNBLOCKS.format("false") in out["html"]["in-list"]
+
+
+@needs_node
+def test_unblocks_others_with_a_repo_chip(tmp_path: Path, seeded: dict) -> None:
+    template = seeded["tickets"][0]
+    snapshot = _with_rows(seeded, [
+        _row(template, "1", "question", repo="acme/app", age=30, title="acme held"),
+        _row(template, "2", "stuck", repo="acme/app", age=20, title="acme plain"),
+        _row(template, "3", "question", repo="Other/APP", age=15, title="other held"),
+        _row(template, "5", "question", repo="Other/APP", age=12, title="other plain"),
+        _row(template, "4", "plan-size", repo="maxharris1/coo", age=10, title="coo plain"),
+    ])
+    snapshot["feeder"] = _feeder([_hold("50", "acme/app#1"), _hold("51", "Other/APP#3", "file")])
+
+    def keyed(repo: str = "", unblocks: bool = False) -> list:
+        return [(kind.heading, [inbox.row_key(row) for row in rows])
+                for kind, rows in inbox.groups(snapshot, repo, unblocks=unblocks)]
+
+    assert keyed("other/app", unblocks=True) == [("A question for you", ["other/app#3"])]
+    assert keyed(unblocks=True) == [("A question for you", ["acme/app#1", "other/app#3"])]
+    assert keyed("maxharris1/coo", unblocks=True) == []
+    both = inbox.inbox_main(snapshot, repo="Other/APP", unblocks=True)
+    assert _chips(_list(both)) == [
+        ("acme/app", "acme/app", "false"),
+        ("Other/APP", "Other/APP", "true"),
+        ("maxharris1/coo", "coo", "false"),
+    ]
+    assert UNBLOCKS.format("true") in _list(both)
+    nothing = inbox.inbox_main(snapshot, repo="maxharris1/coo", unblocks=True)
+    assert '<p class="empty">Nothing matches these chips.</p>' in _list(nothing)
+
+    out = run_harness(
+        tmp_path,
+        INBOX_HARNESS,
+        render_static_assets(snapshot)["app.js"],
+        snapshot,
+        "inbox",
+        ["in-list", "in-card", "in-owners"],
+        [
+            ["settle", None],
+            ["click", {"attr": {"data-key": "other/app#5"}}],
+            ["settle", None],
+            ["press", ["data-repo", "Other/APP"]],
+            ["press", ["data-filter", "unblocks"]],
+            ["settle", None],
+            ["snap", ["in-list", "in-card", "in-owners"]],
+            ["press", ["data-repo", "Other/APP"]],
+            ["settle", None],
+            ["snap", ["in-list", "in-card"]],
+            ["press", ["data-filter", "unblocks"]],
+            ["settle", None],
+            ["snap", ["in-list", "in-card"]],
+            ["press", ["data-repo", "maxharris1/coo"]],
+            ["press", ["data-filter", "unblocks"]],
+            ["settle", None],
+        ],
+        evals=SESSION,
+    )
+    paired, alone, none = _card_snaps(out)
+    assert paired["in-list"] == _list(both)
+    assert paired["in-card"] == EMPTY_CARD
+    yours = str(inbox.yours_waiting(snapshot))
+    assert {key: count for key, count, _, _ in _cells(paired["in-owners"])}["yours"] == yours == "5"
+    assert alone["in-list"] == _list(inbox.inbox_main(snapshot, unblocks=True))
+    assert none["in-list"] == _list(inbox.inbox_main(snapshot))
+    assert none["in-card"] == EMPTY_CARD
+    assert out["html"]["in-list"] == _list(nothing)
+    assert {key: count for key, count, _, _ in _cells(out["html"]["in-owners"])}["yours"] == yours
 
 
 @needs_node

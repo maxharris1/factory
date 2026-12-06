@@ -199,17 +199,19 @@ def repo_chips(snapshot: dict, repo: str = "") -> list[ProjectOption]:
     ]
 
 
-def groups(snapshot: dict, repo: str = "") -> list[tuple[Kind, list[dict]]]:
+def groups(snapshot: dict, repo: str = "", *, unblocks: bool = False) -> list[tuple[Kind, list[dict]]]:
+    flags = snapshot.get("driver_inbox")
+    feeder_keys = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
+                   for entry in item.get("blocked_by") or ()}
+    critical_keys = feeder_keys | {key for flag in (flags if isinstance(flags, list) else ())
+                                   if flag.get("reason") == "critical-path-blocker" for key in _row_keys(flag)}
+
     rows = _approver_waits(snapshot)
     if repo:
         wanted = repo.casefold()
         rows = [row for row in rows if str(row.get("repo") or "").casefold() == wanted]
-
-    flags = snapshot.get("driver_inbox")
-    critical_keys = {_blocker_key(entry) for item in (snapshot.get("feeder") or {}).get("items") or ()
-                     for entry in item.get("blocked_by") or ()}
-    critical_keys.update(key for flag in (flags if isinstance(flags, list) else ())
-                         if flag.get("reason") == "critical-path-blocker" for key in _row_keys(flag))
+    if unblocks:
+        rows = [row for row in rows if _row_keys(row) & feeder_keys]
 
     def rank(row: dict) -> tuple[bool, bool, bool, float, str]:
         critical = bool(_row_keys(row) & critical_keys)
@@ -297,8 +299,8 @@ def _owner(owner: Owner) -> str:
     )
 
 
-def _filters(chips: list[ProjectOption], repo: str) -> str:
-    if not chips:
+def _filters(chips: list[ProjectOption], repo: str, unblocks: bool = False) -> str:
+    if not chips and not unblocks:
         return ""
     wanted = repo.casefold()
     buttons = "".join(
@@ -306,15 +308,19 @@ def _filters(chips: list[ProjectOption], repo: str) -> str:
         f'aria-pressed="{"true" if wanted and opt.repo.casefold() == wanted else "false"}">{_e(opt.label)}</button>'
         for opt in chips
     )
-    return f'<div class="in-filters" role="group" aria-label="Filter by repo">{buttons}</div>'
+    buttons += (
+        '<button class="in-filter" type="button" data-filter="unblocks" '
+        f'aria-pressed="{"true" if unblocks else "false"}">Unblocks others</button>'
+    )
+    return f'<div class="in-filters" role="group" aria-label="Filter the list">{buttons}</div>'
 
 
-def inbox_main(snapshot: dict, *, repo: str = "") -> str:
+def inbox_main(snapshot: dict, *, repo: str = "", unblocks: bool = False) -> str:
     chips = repo_chips(snapshot, repo)
-    found = groups(snapshot, repo)
+    found = groups(snapshot, repo, unblocks=unblocks)
     if found:
         content = "".join(_group(kind, rows) for kind, rows in found)
-    elif repo:
+    elif repo or unblocks:
         content = '<p class="empty">Nothing matches these chips.</p>'
     else:
         flags = snapshot.get("driver_inbox")
@@ -324,7 +330,7 @@ def inbox_main(snapshot: dict, *, repo: str = "") -> str:
             else "Nothing is waiting on you."
         )
         content = f'<p class="empty">{empty}</p>'
-    body = _filters(chips, repo) + content
+    body = _filters(chips, repo, unblocks) + content
     return (
         '<div class="in-top"><h1 class="in-h1">Inbox</h1><span class="in-lede">Everything that is waiting, '
         'by who has to act. Pick one to see exactly what is asked.</span></div>'

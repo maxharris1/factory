@@ -647,3 +647,44 @@ def test_verify_factory_inbox_repos_journey_covers_chips_filtering_and_empty_pol
         path.name: path.read_text(encoding="utf-8") for path in sorted(FEATURES_DIR.iterdir()) if path.is_file()})
     for path in ("lib/dashboard_pages/inbox.py", "lib/dashboard_static/js/inbox.js", "lib/dashboard_static/css/inbox.css"):
         assert "dashboard-inbox-repos" in match_pr_surface([path], feature_map=feature_map).source_path_journeys, path
+
+
+def test_verify_factory_inbox_repos_journey_presses_unblocks_others_alone_and_with_a_repo_chip(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
+    (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
+               if line.startswith("- **Unblocks others")]
+    pack = json.loads((INBOX_REPOS_PACK / "status.json").read_text(encoding="utf-8"))
+    snapshot = {**_snapshot(tmp_path / "seed"), **pack}
+    holds = {entry["kind"]: inbox.row_key({"repo": entry["ref"].rpartition("#")[0],
+                                           "ticket_id": entry["ref"].rpartition("#")[2]})
+             for item in pack["feeder"]["items"] for entry in item["blocked_by"]}
+    (flagged,) = [inbox.row_key(flag) for flag in pack["driver_inbox"] if flag["reason"] == "critical-path-blocker"]
+    assert holds == {"ticket": "acme/app#1", "file": "other/app#3"}
+    assert flagged == "maxharris1/coo#4" and flagged not in holds.values()
+
+    def keyed(repo: str = "", unblocks: bool = False) -> dict[str, list[str]]:
+        return {kind.heading: [inbox.row_key(row) for row in rows]
+                for kind, rows in inbox.groups(snapshot, repo, unblocks=unblocks)}
+
+    assert keyed(unblocks=True) == {"A question for you": ["acme/app#1", "other/app#3"]}
+    assert keyed("acme/app", unblocks=True) == {"A question for you": ["acme/app#1"]}
+    assert keyed("maxharris1/coo", unblocks=True) == {}
+    assert keyed("maxharris1/coo") == {"A plan to approve": ["maxharris1/coo#4"]}
+    assert inbox.yours_waiting(snapshot) == 4
+
+    order = [
+        "Press the `Unblocks others` chip",
+        "`acme/app#1` (ticket hold)",
+        "`other/app#3` (file hold)",
+        "`acme/app#2` is gone",
+        "flag-only `maxharris1/coo#4` is gone",
+        "Press the `acme/app` chip",
+        "only `A question for you` count `1` with `acme/app#1`, so `other/app#3` is gone",
+        "Press the `coo` chip",
+        "`Nothing matches these chips.`",
+        "Press `Unblocks others` again",
+        "only `A plan to approve` count `1` with `maxharris1/coo#4`",
+    ]
+    at = [step.find(token) for token in order]
+    assert -1 not in at, [token for token, i in zip(order, at) if i == -1]
+    assert at == sorted(at)
