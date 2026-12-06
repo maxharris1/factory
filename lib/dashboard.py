@@ -127,7 +127,7 @@ slots, the GitHub-hosted, queued and failed groups and one card per ticket
 with its progress counts. The script draws it; the server render works it
 out again from ci_pool, ci_runs and tickets.
 
-QA (#790): `qa` is {runs, cap, runners, queued} from the qa_runs and
+QA (#790): `qa` is {runs, cap, runners, queued, lanes} from the qa_runs and
 qa_lanes tables the QA worker writes. `runs` holds each tracked ticket's
 runs at the head of its newest run row of any scope or state, by ticket
 and primary before shootout, then leaves out that head's scope none and
@@ -147,13 +147,27 @@ else "no evidence" or "evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
 report comment id (max_actions.public_comment_id): a GitHub comment id
-or a Linear comment UUID. The evidence folder, the prune time and the
-cloud agents' URLs are not carried. `cap` is orch.yml
+or a Linear comment UUID. The evidence folder and the prune time are not
+carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
 its lanes launching or running. `queued` is {repo, count} of queued qa
-jobs per repo, by repo. Missing tables read as no runs, no open lanes
-and no queued jobs.
+jobs per repo, by repo. `lanes` lists the launching and running lanes,
+newest started first, then up to RECENT_QA_LANES other lanes that finished
+within QA_LANE_WINDOW seconds, newest finished first. Each is {repo,
+ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream}.
+`repo` and `ticket_id` come from the lane's qa_runs row, or None without
+one. `run` and `lane` are the run and lane ids as two 16-character halves,
+or None when an id is not 32 hex. A page can open `/replay/<lane_id>` from
+`lane`. `agent_url` is the lane's cloud agent URL for claude-cloud and
+cursor-cloud alike. It must be https with a host whose labels are nonempty
+letters, digits, `_` and `-`, or a dotted-quad IPv4 address when the last
+label is numeric, no userinfo, only characters from a strict allowlist and
+no secret-shaped part, else it is None. It is a QaAgentUrl, so the final
+scrub keeps it. `has_stream` is true when a job_telemetry row keyed by the
+lane_id has a non-empty replay_dir. It is false when that table or column
+is missing. Missing tables read as no runs, no open lanes, no queued jobs
+and no lanes.
 
 Ticket rows (#670, #671): each status.json `tickets` row carries
 `state_age_seconds`, its record's value below (null when unknown), and
@@ -250,6 +264,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -262,7 +277,7 @@ from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, cast
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -300,6 +315,7 @@ from lib.ci_lane import CI_WAIT_CAUSE, ci_lane
 from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, machine, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
+from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
@@ -873,7 +889,11 @@ def _blocked_by(reason: object, repo: object) -> list[dict]:
     ]
 
 
-_SCRUB_KEEPS = frozenset({int, bool, type(None), max_actions.CommentId})
+class QaAgentUrl(str):
+    pass
+
+
+_SCRUB_KEEPS = frozenset({int, bool, type(None), max_actions.CommentId, QaAgentUrl})
 
 
 def _scrub(value: object) -> object:
@@ -1576,6 +1596,8 @@ QA_RUN_STATES = ("queued", "running", "reported")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
+QA_LANE_WINDOW = 86400
+RECENT_QA_LANES = 20
 
 
 def _id_parts(identifier: str) -> list[str] | None:
@@ -1666,7 +1688,83 @@ def _qa_runs(
     return runs
 
 
-def _qa(connection: sqlite3.Connection, tables: set[str], runs: dict[tuple[str, str], list[dict]]) -> dict:
+def _qa_host(host: str) -> bool:
+    labels = host.removesuffix(".").split(".")
+    if re.fullmatch(r"[0-9]+|0[xX][0-9A-Fa-f]*", labels[-1]):
+        try:
+            ipaddress.IPv4Address(".".join(labels))
+        except ValueError:
+            return False
+        return True
+    return all(re.fullmatch(r"[A-Za-z0-9_-]+", label) for label in labels)
+
+
+def _qa_agent_url(value: object) -> QaAgentUrl | None:
+    if not isinstance(value, str) or len(value) > 512 or not value.startswith("https://"):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._~:/?#&=+-]+", value):
+        return None
+    parts = urlsplit(value)
+    try:
+        _ = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname or not _qa_host(parts.hostname) or parts.username is not None or parts.password is not None:
+        return None
+    text = re.sub(r"[/?&#]", " ", value.removeprefix("https://"))
+    if _apply_rules(text, _NON_OPAQUE_RULES)[2]:
+        return None
+    return QaAgentUrl(value)
+
+
+def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> list[dict]:
+    if "qa_lanes" not in tables:
+        return []
+    epoch.register(connection)
+    telemetry = (
+        {str(row["name"]) for row in connection.execute("PRAGMA table_info(job_telemetry)")}
+        if "job_telemetry" in tables else set()
+    )
+    stream = (
+        "EXISTS (SELECT 1 FROM job_telemetry AS t WHERE t.job_id = l.lane_id "
+        "AND typeof(t.replay_dir) = 'text' AND t.replay_dir <> '')"
+        if {"job_id", "replay_dir"} <= telemetry else "0"
+    )
+    runs = "qa_runs" in tables
+    select = (
+        f"SELECT {'r.repo, r.ticket_id' if runs else 'NULL AS repo, NULL AS ticket_id'}, l.run_id, l.lane_id, "
+        f"l.lane_no, l.runner, l.state, l.agent_url, {stream} AS has_stream FROM qa_lanes AS l "
+        + ("LEFT JOIN qa_runs AS r ON r.run_id = l.run_id " if runs else "")
+    )
+    rows = [
+        *connection.execute(
+            select + f"WHERE l.state IN ('launching', 'running') ORDER BY {epoch.sql('l.started_at')} DESC, l.rowid"
+        ),
+        *connection.execute(
+            select + f"WHERE l.state NOT IN ('launching', 'running') AND {epoch.sql('l.finished_at')} >= ? "
+            f"ORDER BY {epoch.sql('l.finished_at')} DESC, l.rowid LIMIT ?",
+            (now - QA_LANE_WINDOW, RECENT_QA_LANES),
+        ),
+    ]
+    return [
+        {
+            "repo": _clean(row["repo"], REPO_LIMIT) if row["repo"] is not None else None,
+            "ticket_id": _clean(row["ticket_id"], 64) if row["ticket_id"] is not None else None,
+            "run": _id_parts(str(row["run_id"])),
+            "lane": _id_parts(str(row["lane_id"])),
+            "lane_no": int(row["lane_no"]),
+            "runner": _enum(row["runner"], QA_RUNNERS),
+            "state": _enum(row["state"], QA_LANE_STATES),
+            "agent_url": _qa_agent_url(row["agent_url"]),
+            "has_stream": bool(row["has_stream"]),
+        }
+        for row in rows
+    ]
+
+
+def _qa(
+    connection: sqlite3.Connection, tables: set[str], runs: dict[tuple[str, str], list[dict]], now: float
+) -> dict:
     lanes = "qa_lanes" in tables
     open_lanes = dict(connection.execute(
         "SELECT runner, COUNT(*) FROM qa_lanes WHERE state IN ('launching', 'running') GROUP BY runner"
@@ -1678,7 +1776,12 @@ def _qa(connection: sqlite3.Connection, tables: set[str], runs: dict[tuple[str, 
             "SELECT repo, COUNT(*) FROM jobs WHERE action = 'qa' AND state = 'queued' GROUP BY repo ORDER BY repo"
         )
     ] if "jobs" in tables else []
-    return {"runs": [run for key in sorted(runs) for run in runs[key]], "runners": runners, "queued": queued}
+    return {
+        "runs": [run for key in sorted(runs) for run in runs[key]],
+        "runners": runners,
+        "queued": queued,
+        "lanes": _qa_lanes(connection, tables, now),
+    }
 
 
 def _qa_run_parts(run_id: str) -> list[str] | None:
@@ -3245,7 +3348,7 @@ def _read_db(
         "relay": _relay(connection, tables, sources, handled, ticket_records, waiting_on, len(tickets), now),
         "ci_runs": ci_runs,
         "ci_pool": ci_pool,
-        "qa": _qa(connection, tables, qa_runs),
+        "qa": _qa(connection, tables, qa_runs, now),
         "inbox_history": inbox_history,
         "inbox_substance": inbox_substance,
         "linear_budget": {
