@@ -65,6 +65,34 @@ def _scope(repo: str, ticket_id: str) -> str:
     return f"{repo.lower()}\x1f{ticket_id}"
 
 
+def _evidence_check_dedupe_key(
+    repo: str, ticket_id: str, head: str, review_round: int, report_id: str
+) -> str:
+    return f"review:{_scope(repo, ticket_id)}:{head}:r{review_round}:qa-{report_id}"
+
+
+def _is_evidence_check_approve(fields: Mapping[str, str]) -> bool:
+    return (
+        fields.get("kind") == "verdict"
+        and fields.get("verdict") == "APPROVE"
+        and fields.get("check") == "qa-evidence"
+    )
+
+
+def _evidence_job_owns_handoff(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, comment_id: str
+) -> bool:
+    rows = connection.execute(
+        """
+        SELECT detail FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ?
+          AND action = 'review' AND handoff_comment_id = ?
+        """,
+        (repo.lower(), ticket_id, comment_id),
+    ).fetchall()
+    return any(_detail_field(row["detail"], "source") == "qa-evidence" for row in rows)
+
+
 def grant_open(
     connection: sqlite3.Connection, ticket: TrackedTicket, grant: RoundGrant, open_stop: str | None
 ) -> bool:

@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_ch
 from lib import job_detail
 from lib.approver_commands import SlashQa
 from lib.dispatch.constants import ORCHESTRATOR, REJECTED_QA_NO_SCENARIOS
-from lib.dispatch.helpers import _comment_link, _scope
+from lib.dispatch.helpers import (
+    _comment_link,
+    _evidence_job_owns_handoff,
+    _is_evidence_check_approve,
+    _scope,
+    action_pull_number,
+)
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, QaDiff, TrackedTicket
 from lib.factory_md import QaConfig
@@ -37,6 +43,8 @@ _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
 _SCENARIO_ROW = re.compile(r"^\s*\|\s*(qa-[1-9][0-9]*)\s*\|(.*)\|\s*$")
 _RESULT_WORDS = ("Verified", "Failed", "Drift")
+_HTTPS_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
+_QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
 
 
 @dataclass(frozen=True)
@@ -195,6 +203,14 @@ class QaFix:
     link: str
     evidence_link: str | None
     failed: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class QaEvidence:
+    report_id: str
+    result: str | None
+    report_url: str | None
+    evidence_url: str | None
 
 
 def failed_column(qa: QaFix | None) -> str | None:
@@ -1090,6 +1106,36 @@ class QaCoordinator:
             tuple(qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"),
         )
 
+    def evidence(self, ticket: TrackedTicket, report_id: str) -> QaEvidence:
+        report = next((comment for comment in ticket.comments if comment.id == report_id), None)
+        result: str | None = None
+        if report is not None:
+            try:
+                fields = parse_comment(report.body).as_dict()
+            except HandoffError:
+                fields = {}
+            if fields.get("kind") == "qa" and fields.get("result") in _QA_RESULTS:
+                result = fields["result"]
+        if result is None:
+            with self.connect() as connection:
+                row = connection.execute(
+                    "SELECT result FROM qa_runs WHERE repo = ? AND ticket_id = ? "
+                    "AND comment_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (ticket.repo.lower(), ticket.ticket_id, report_id),
+                ).fetchone()
+            if row is not None and row["result"] in _QA_RESULTS:
+                result = str(row["result"])
+        report_url: str | None = None
+        if report is not None and report.url is not None and _HTTPS_URL.fullmatch(report.url):
+            report_url = report.url
+        elif (pull := action_pull_number(ticket)) and ticket.repo:
+            candidate = f"https://github.com/{ticket.repo}/pull/{pull}#issuecomment-{report_id}"
+            if _HTTPS_URL.fullmatch(candidate):
+                report_url = candidate
+        match = _EVIDENCE.search(report.body) if report is not None else None
+        evidence_url = match.group(1) if match is not None and _HTTPS_URL.fullmatch(match.group(1)) else None
+        return QaEvidence(report_id=report_id, result=result, report_url=report_url, evidence_url=evidence_url)
+
     def wake_skill_drift(self, ticket: TrackedTicket, report_id: str, head: str) -> None:
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
         drift = () if report is None else _tagged(report.body, "drift")
@@ -1165,8 +1211,14 @@ class QaCoordinator:
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "APPROVE"
                 and fields.get("head") == head
+                and not _is_evidence_check_approve(fields)
                 and self.port._trusted_reviewer(ticket, comment, fields)
             ):
+                with self.connect() as connection:
+                    if _evidence_job_owns_handoff(
+                        connection, ticket.repo, ticket.ticket_id, comment.id
+                    ):
+                        continue
                 return True
         return False
 

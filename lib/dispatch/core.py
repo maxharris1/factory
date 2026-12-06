@@ -23,9 +23,11 @@ from lib.dispatch.helpers import (
     _base_mismatch,
     _builder_pick,
     _comment_order,
+    _detail_field,
     _detail_round,
     _detail_routing,
     _disabled_harnesses,
+    _evidence_job_owns_handoff,
     _fallback_deprioritized,
     _family_errors,
     _is_planner_only_picks,
@@ -321,6 +323,12 @@ class DispatcherBase:
             return None
         return registration
 
+    def _is_evidence_job_handoff(self, ticket: TrackedTicket, comment_id: str) -> bool:
+        with self._connect() as connection:
+            return _evidence_job_owns_handoff(
+                connection, ticket.repo, ticket.ticket_id, comment_id
+            )
+
     def _counted_verdict(
         self,
         ticket: TrackedTicket,
@@ -330,6 +338,7 @@ class DispatcherBase:
         return (
             self._trusted_reviewer(ticket, comment, fields)
             and self._registration(ticket, comment, "verdict") is not Registration.UNREGISTERED
+            and not self._is_evidence_job_handoff(ticket, comment.id)
         )
 
     def _registration(
@@ -388,8 +397,11 @@ class DispatcherBase:
         if kind != "verdict":
             return True
         job_round = _detail_round(job["detail"])
-        return _matching_head(fields.get("head") or "", job["head"]) is not None and (
-            job_round is None or fields.get("round") == job_round
+        return (
+            _matching_head(fields.get("head") or "", job["head"]) is not None
+            and (job_round is None or fields.get("round") == job_round)
+            and (_detail_field(job["detail"], "source") == "qa-evidence")
+            == (fields.get("check") == "qa-evidence")
         )
 
     def _trusted_session(

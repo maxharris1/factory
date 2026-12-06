@@ -1653,6 +1653,8 @@ class JobsMixin:
             head=job.request.head,
             round_number=_detail_round_number(job.request.detail),
             plan_round=plan_round(job.request.detail),
+            source=_detail_field(job.request.detail, "source"),
+            job_id=job.id,
         )
         if answer is None:
             return False
@@ -1831,6 +1833,20 @@ class JobsMixin:
                 if _matching_head(head, job.request.head) is None:
                     continue
                 if fields.get("round") != round_field:
+                    continue
+                is_evidence = _detail_field(job.request.detail, "source") == "qa-evidence"
+                if (fields.get("check") == "qa-evidence") != is_evidence:
+                    continue
+                if is_evidence:
+                    with self._connect() as connection:
+                        owner = connection.execute(
+                            "SELECT id FROM jobs WHERE lower(repo) = ? AND ticket_id = ? "
+                            "AND action = 'review' AND handoff_comment_id = ? LIMIT 1",
+                            (ticket.repo.lower(), ticket.ticket_id, item.id),
+                        ).fetchone()
+                    if owner is not None and owner["id"] != job.id:
+                        continue
+                elif self._is_evidence_job_handoff(ticket, item.id):
                     continue
             elif kind == "plan":
                 reported = _round_number(fields.get("round"))

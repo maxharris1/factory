@@ -7,6 +7,7 @@ and the pages. Each packet's wait_key is the Inbox page's inWaitKey.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import sqlite3
@@ -14,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import urllib.request
 
 from lib import feeder, telemetry
 from lib.max_actions import WHYS
@@ -44,6 +46,7 @@ from tests.test_dashboard_cockpit import _make_lane_evidence
 from tests.test_dashboard_direct import direct, state
 from tests.test_dashboard_qa import _lane, _run
 from tests.test_dispatcher import factory
+from tests.test_wait_brief import BASE as BRIEF, action, brief_text, edited
 
 ROOT = Path(__file__).resolve().parents[1]
 INBOX_JS = ROOT / "lib" / "dashboard_static" / "js" / "inbox.js"
@@ -119,6 +122,7 @@ def test_a_packet_carries_the_ref_fields_tracker_why_and_wait_key(tmp_path: Path
             "ticket_id": "AUT-7",
             "tracker": "linear",
             "why": "stuck",
+            "brief": None,
         },
         "maxharris1/tracy-harris-coaching#5": {
             "wait_key": "waiting-max|question||",
@@ -128,6 +132,7 @@ def test_a_packet_carries_the_ref_fields_tracker_why_and_wait_key(tmp_path: Path
             "pr": "5",
             "tracker": "github",
             "why": "question",
+            "brief": None,
         },
     }
 
@@ -1120,3 +1125,111 @@ def test_inbox_json_stays_under_its_byte_budget_at_120_tickets(tmp_path: Path) -
             else:
                 assert field in FIELD_CAPS, (key, field)
                 assert len(text) <= CAPS[FIELD_CAPS[field]], (key, field)
+
+
+UUID_WAIT_KEY = wait_key("waiting-max", {"why": "question", "comment_id": LINEAR_COMMENT, "detail": None})
+BRIEF_AT = NOW - 30
+
+
+def _uuid_question(connection: sqlite3.Connection) -> None:
+    add_ticket(connection, REPO, WAITING, state="waiting-max", paused_action="build")
+    _ticket_state(connection, WAITING, paused_question_id=LINEAR_COMMENT, paused_question_text=QUESTIONS)
+
+
+def _brief_row(connection: sqlite3.Connection, brief_json: str | None = None, *, key: str = UUID_WAIT_KEY,
+               status: str = "ready", updated_at: object = BRIEF_AT) -> None:
+    connection.execute(
+        "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, brief_json, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, '{}', ?, ?, ?)",
+        (REPO, WAITING, key, status, json.dumps(BRIEF) if brief_json is None else brief_json, NOW - 60,
+         updated_at),
+    )
+
+
+def _briefed(tmp_path: Path, *rows: dict) -> dict:
+    def seed(connection: sqlite3.Connection) -> None:
+        _uuid_question(connection)
+        for row in rows:
+            _brief_row(connection, **row)
+
+    return packet(*substance_db(tmp_path, seed))
+
+
+def test_ready_brief_joins_packet_by_raw_wait_key(tmp_path: Path) -> None:
+    found = _briefed(tmp_path / "raw", {})
+    assert found["wait_key"] != UUID_WAIT_KEY
+    assert found["brief"] == {**BRIEF, "status": "ready", "updated_at": BRIEF_AT}
+
+    assert _briefed(tmp_path / "capped", {"key": found["wait_key"]})["brief"] is None
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected", "failed", "stale"])
+def test_old_wait_key_and_non_ready_rows_are_not_merged(tmp_path: Path, status: str) -> None:
+    old_key = wait_key("waiting-max", {"why": "question", "comment_id": "901", "detail": None})
+    found = _briefed(tmp_path, {"key": old_key}, {"status": status})
+    assert found["brief"] is None
+
+
+@pytest.mark.parametrize("row", [
+    pytest.param({"brief_json": "{not json"}, id="invalid-json"),
+    pytest.param({"brief_json": edited(["tldr"], "x" * 201)}, id="oversize-tldr"),
+    pytest.param({"brief_json": brief_text(action("retry"), BRIEF["choices"])}, id="wrong-why-action"),
+    pytest.param({"brief_json": "null"}, id="json-null"),
+    pytest.param({"updated_at": "soon"}, id="string-updated-at"),
+])
+def test_tampered_stored_brief_is_dropped_to_null(tmp_path: Path, row: dict) -> None:
+    assert _briefed(tmp_path, row)["brief"] is None
+
+
+def test_null_stored_brief_is_dropped_to_null(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _uuid_question(connection)
+        _brief_row(connection)
+        connection.execute("UPDATE wait_briefs SET brief_json = NULL")
+
+    assert packet(*substance_db(tmp_path, seed))["brief"] is None
+
+
+def _refuse_network(*args: object, **kwargs: object) -> None:
+    raise AssertionError("the inbox build reached the network")
+
+
+def test_inbox_builds_without_wait_briefs_table_and_stays_read_only(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(urllib.request, "urlopen", _refuse_network)
+    monkeypatch.setattr(http.client.HTTPConnection, "request", _refuse_network)
+    where = state(tmp_path)
+    with sqlite3.connect(where.db) as connection:
+        _uuid_question(connection)
+        connection.execute("DROP TABLE wait_briefs")
+    connection.close()
+
+    built = json.loads(snapshot_text(collect_snapshot(where.db, where.log, now=NOW), "inbox.json"))
+    served = json.loads(direct(where).read("inbox.json"))
+
+    for inbox in (built, served):
+        assert inbox["tickets"][f"{REPO}#{WAITING}"]["brief"] is None
+    with sqlite3.connect(where.db) as connection:
+        assert connection.execute("SELECT name FROM sqlite_master WHERE name = 'wait_briefs'").fetchall() == []
+    connection.close()
+
+
+def test_brief_strings_are_redacted_in_inbox_json(tmp_path: Path) -> None:
+    url = "https://evil.example/leak?id=7"
+    doc = json.loads(json.dumps(BRIEF))
+    doc["tldr"] = f"Rotate {SECRET} first."
+    doc["choices"][0]["reply_text"] = f"Mail {EMAIL} today."
+    doc["action_context"]["question_id"] = f"see {url}"
+
+    def seed(connection: sqlite3.Connection) -> None:
+        _uuid_question(connection)
+        _brief_row(connection, json.dumps(doc))
+
+    db, log = substance_db(tmp_path, seed)
+    raw = snapshot_text(collect_snapshot(db, log, now=NOW), "inbox.json")
+    brief = json.loads(raw)["tickets"][f"{REPO}#{WAITING}"]["brief"]
+
+    for secret in (SECRET, EMAIL, url):
+        assert secret not in raw
+    assert brief["tldr"] == "Rotate [redacted-token] first."
+    assert brief["choices"][0]["reply_text"] == "Mail [redacted-email] today."
+    assert brief["action_context"]["question_id"] == "see [redacted-url]"

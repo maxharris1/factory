@@ -147,8 +147,11 @@ else "no evidence" or "evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
 report comment id (max_actions.public_comment_id): a GitHub comment id
-or a Linear comment UUID. The evidence folder and the prune time are not
-carried. `cap` is orch.yml
+or a Linear comment UUID. `pr` is the run's QA job's PR number (its
+detail's pr_number, all digits), the PR the QA worker posted that
+comment on, or None. The page's QA comment link goes to `pr`, else to
+the ticket's PR or source issue. The evidence folder and the prune time are
+not carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
 its lanes launching or running. `queued` is {repo, count} of queued qa
@@ -210,9 +213,12 @@ every <, > and & is written as a JSON escape:
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
-               verdict}]}], every job of the ticket in exactly one visit;
+               verdict, qa}]}], every job of the ticket in exactly one visit;
                `verdict` is a review job's handoff comment id when it is
-               all digits, else null
+               all digits, else null; `qa` is null for a job with no
+               qa_runs row, else {runner, state, result, run, evidence,
+               comment, pr} of its row (the primary arm's newest), each
+               valued as in a QA run's entry
     shipped:  null | {at, how: "merged" | "handed-off", intake_to_ship_seconds,
                revise_rounds, jobs, tokens_in, tokens_out, cost_usd}
     stopped:  null | {state, at, stopped_in, reason, ways_out: [{to, label}]}
@@ -238,7 +244,7 @@ carried under INBOX, so the final scrub covers them, kept out of
 status.json and the pages, and written in tickets.json's format:
 
     {schema: 1, generated_at_epoch, tickets: {<tickets.json key>: packet}}
-    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history, substance}
+    packet:   {wait_key, repo, ticket_id, source?, pr?, tracker, why, history, substance, brief}
     history:  {state, round, round_cap, hops, retries, ci, qa, spend, blocks, latest_job}
 
 `round_cap` is the cap of the newest job whose detail.round is `<n>/<cap>`.
@@ -250,6 +256,10 @@ present. `spend` is {jobs, tokens_in, tokens_out, cost_usd}. `blocks` lists
 the feeder items whose `blocked_by` names the ticket. `latest_job` is the
 newest job {job_id (8 characters), has_stream}. Each of round_cap, ci, qa
 and latest_job is null when its table or row is missing.
+
+`brief` is the newest `ready` wait_briefs row whose wait_key equals the raw,
+uncapped wait_key, re-checked by `wait_brief.parse_brief`, plus its `status`
+and `updated_at`; it is null when no row matches or the stored brief fails.
 
 `substance` is what the wait is about, one SUBSTANCE builder per why:
 
@@ -300,7 +310,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly
+from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
@@ -1284,7 +1294,7 @@ def collect_snapshot(
         },
         "measures": measures,
         RECORDS: records,
-        INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"]),
+        INBOX: inbox_packets(db["tickets"], db["inbox_history"], db["inbox_substance"], db["inbox_briefs"]),
     }
     snapshot["ci_lane"] = ci_lane(snapshot)
     snapshot = cast(dict, _scrub(snapshot))
@@ -1616,7 +1626,7 @@ def _ci_runs(
     }
 
 
-QA_RUN_STATES = ("queued", "running", "reported")
+QA_RUN_STATES = ("queued", "running", "reported", "cancelled", "stale")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
@@ -1667,7 +1677,9 @@ def _qa_runs(
     newest: dict[tuple[str, str], object] = {}
     heads: dict[tuple[str, str], list[sqlite3.Row]] = {}
     if "qa_runs" in tables:
-        for row in connection.execute("SELECT rowid, * FROM qa_runs ORDER BY rowid DESC"):
+        for row in connection.execute(
+            f"SELECT q.rowid AS rowid, q.*, {_job_pr(tables)} AS job_pr FROM qa_runs q ORDER BY q.rowid DESC"
+        ):
             key = (str(row["repo"]).casefold(), str(row["ticket_id"]))
             if key not in tracked or newest.setdefault(key, row["head"]) != row["head"]:
                 continue
@@ -1681,35 +1693,48 @@ def _qa_runs(
                 "SELECT slice, kind, attempt, scenarios, state, result FROM qa_lanes "
                 "WHERE run_id = ? AND kind != 'base-check'", (row["run_id"],)
             ).fetchall() if lanes else []
-            state = _enum(row["state"], QA_RUN_STATES)
+            facts = _qa_run_facts(row)
+            state = facts["state"]
             passed, total = (
                 _qa_scenarios([lane for lane in found if lane["kind"] == "head"]) if state == "reported" else (None, None)
             )
-            run_id = str(row["run_id"])
             reported = state == "reported" and row["finished_at"] is not None
-            columns = row.keys()
-            evidence = evidence_status(
-                row["evidence_dir"] if "evidence_dir" in columns else None,
-                row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
-            )
             runs.setdefault(key, []).append({
+                **facts,
                 "repo": _clean(row["repo"], REPO_LIMIT),
                 "ticket_id": _clean(row["ticket_id"], 64),
-                "runner": _enum(row["runner"], QA_RUNNERS),
                 "arm": _enum(row["arm"], QA_ARMS),
-                "state": state,
                 "scope": _enum(row["scope"], QA_SCOPES),
-                "result": _enum(row["result"], QA_RESULTS) if row["result"] is not None else None,
                 "lanes": len({lane["slice"] for lane in found}),
                 "passed": passed,
                 "total": total,
                 "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
-                "run": _id_parts(run_id),
-                "evidence": evidence,
-                "evidence_label": QA_EVIDENCE_LABELS[evidence],
-                "comment": max_actions.public_comment_id(row["comment_id"]),
+                "evidence_label": QA_EVIDENCE_LABELS[facts["evidence"]],
             })
     return runs
+
+
+def _job_pr(tables: set[str]) -> str:
+    if "jobs" not in tables:
+        return "NULL"
+    return "(SELECT json_extract(j.detail, '$.pr_number') FROM jobs j WHERE j.id = q.job_id AND json_valid(j.detail))"
+
+
+def _qa_run_facts(row: sqlite3.Row) -> dict:
+    columns = row.keys()
+    pr = str(row["job_pr"])
+    return {
+        "runner": _enum(row["runner"], QA_RUNNERS),
+        "state": _enum(row["state"], QA_RUN_STATES),
+        "result": _enum(row["result"], QA_RESULTS) if row["result"] is not None else None,
+        "run": _id_parts(str(row["run_id"])),
+        "evidence": evidence_status(
+            row["evidence_dir"] if "evidence_dir" in columns else None,
+            row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
+        ),
+        "comment": max_actions.public_comment_id(row["comment_id"]),
+        "pr": pr if re.fullmatch(r"[0-9]{1,16}", pr) else None,
+    }
 
 
 def _qa_host(host: str) -> bool:
@@ -2003,7 +2028,12 @@ def wait_key(state: str | None, wait: dict) -> str:
     return "|".join(part or "" for part in (state, wait["why"], wait.get("comment_id"), wait.get("detail")))
 
 
-def inbox_packets(tickets: list[dict], histories: dict[str, dict], substances: dict[str, dict]) -> dict[str, dict]:
+def inbox_packets(
+    tickets: list[dict],
+    histories: dict[str, dict],
+    substances: dict[str, dict],
+    briefs: Mapping[str, dict[str, object]],
+) -> dict[str, dict]:
     return {
         row["record"]: {
             "wait_key": _capped("wait_key", wait_key(row["state"], row["wait"])),
@@ -2012,6 +2042,7 @@ def inbox_packets(tickets: list[dict], histories: dict[str, dict], substances: d
             "why": row["wait"]["why"],
             "history": histories[row["record"]],
             "substance": substances[row["record"]],
+            "brief": briefs.get(row["record"]),
         }
         for row in tickets
         if row["wait"]
@@ -2754,19 +2785,28 @@ def _digest(value: str) -> list[str]:
     return [value[i : i + 16] for i in range(0, len(value), 16)]
 
 
-def _qa_rounds(connection: sqlite3.Connection, tables: set[str]) -> dict[str, int]:
+class QaJob(NamedTuple):
+    round: int
+    run: dict
+
+
+def _qa_jobs(connection: sqlite3.Connection, tables: set[str]) -> dict[str, QaJob]:
     if "qa_runs" not in tables:
         return {}
     return {
-        str(job_id): int(number)
-        for job_id, number in connection.execute("SELECT job_id, round FROM qa_runs WHERE job_id IS NOT NULL")
+        str(row["job_id"]): QaJob(int(row["round"]), _qa_run_facts(row))
+        for row in connection.execute(
+            f"SELECT * FROM (SELECT q.*, {_job_pr(tables)} AS job_pr, row_number() OVER "
+            "(PARTITION BY q.job_id ORDER BY q.arm = 'primary' DESC, q.rowid DESC) AS pick "
+            "FROM qa_runs q WHERE q.job_id IS NOT NULL) WHERE pick = 1"
+        )
     }
 
 
-def _review_round(found: str | None, qa_round: int | None) -> str:
+def _review_round(found: str | None, qa: QaJob | None) -> str:
     if found is not None:
         return found.split("/")[0]
-    return exposure.UNKNOWN if qa_round is None else str(qa_round)
+    return exposure.UNKNOWN if qa is None else str(qa.round)
 
 
 def _exposure(found: exposure.Exposure | None, review_round: str) -> dict:
@@ -2889,7 +2929,7 @@ def _read_db(
     jobs = "jobs" in tables
     exposures = exposure.read_all(connection)
     owners = _item_owners(connection, tables)
-    qa_rounds = _qa_rounds(connection, tables)
+    qa_jobs = _qa_jobs(connection, tables)
     sources = read_sources(connection)
     if "tracked_tickets" in tables:
         for repo, ticket_id in connection.execute(
@@ -3009,7 +3049,7 @@ def _read_db(
                     "elapsed_seconds": _age(now, started) or 0,
                     "elapsed_from": elapsed_from,
                     "exposure": _exposure(
-                        exposures.get(str(row["id"])), _review_round(_round(row["round"]), qa_rounds.get(str(row["id"])))
+                        exposures.get(str(row["id"])), _review_round(_round(row["round"]), qa_jobs.get(str(row["id"])))
                     ),
                 }
                 running.append(item)
@@ -3182,7 +3222,7 @@ def _read_db(
         now,
         tables,
         exposures,
-        qa_rounds,
+        qa_jobs,
     )
     for key, info in ticket_info.items():
         flows[key] = anchor_close(flows[key], info.closed_at, now)
@@ -3325,6 +3365,11 @@ def _read_db(
         for row, key in ticket_rows
         if row["wait"]
     }
+    waiting_keys = {
+        key: (wait_key(row["state"], row["wait"]), row["wait"]["why"]) for row, key in ticket_rows if row["wait"]
+    }
+    ready_briefs = wait_brief.read_ready_briefs(connection, waiting_keys, tables=tables)
+    inbox_briefs = {record_keys[key]: ready_briefs[key] for key in waiting_keys if key in ready_briefs}
     attention_flags: list[dict] = []
     driver_inbox: list[dict] = []
     if "needs_attention" in tables:
@@ -3513,6 +3558,7 @@ def _read_db(
         "qa": _qa(connection, tables, qa_runs, now),
         "inbox_history": inbox_history,
         "inbox_substance": inbox_substance,
+        "inbox_briefs": inbox_briefs,
         "linear_budget": {
             "state": budget_state,
             "deferrals_last_hour": budget["deferrals"],
@@ -3628,7 +3674,7 @@ def _ticket_flows(
     now: float,
     tables: set[str],
     exposures: dict[str, exposure.Exposure],
-    qa_rounds: dict[str, int],
+    qa_jobs: dict[str, QaJob],
 ) -> tuple[dict[tuple[str, str], dict], dict[tuple[str, str], int], dict[tuple[str, str], float]]:
     """(flow, accepted retries, tracked_at) per ticket key (repo casefolded,
     ticket id). Each table is read whole and kept for `keys` only: no
@@ -3662,6 +3708,7 @@ def _ticket_flows(
             (json.dumps([row["id"] for _, row in kept]),),
         ).fetchall())
         for key, row in kept:
+            qa = qa_jobs.get(str(row["id"]))
             histories[key].append(JobStep(
                 _enum(row["action"], ACTIONS),
                 _enum(row["recipient"], RECIPIENTS),
@@ -3670,12 +3717,10 @@ def _ticket_flows(
                 epoch.cell(row["finished_at"]),
                 int(row["attempt"]),
                 _clean(str(row["id"])[:8], 8),
-                _exposure(
-                    exposures.get(str(row["id"])),
-                    _review_round(_round(rounds.get(row["id"])), qa_rounds.get(str(row["id"]))),
-                ),
+                _exposure(exposures.get(str(row["id"])), _review_round(_round(rounds.get(row["id"])), qa)),
                 _maybe_count(row["suite_wait_seconds"]),
                 _verdict(row["action"], row["handoff_comment_id"]),
+                None if qa is None else qa.run,
             ))
     recorded: dict[tuple[str, str], list[Transition]] = {key: [] for key in keys}
     if "ticket_transitions" in tables:
