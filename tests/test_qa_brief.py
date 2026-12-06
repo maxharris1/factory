@@ -262,7 +262,7 @@ def test_brief_carries_every_point() -> None:
         and set(result["scenarios"][0]["artifacts"][0]) == {"path", "sha256", "size"}
         and set(result["scenarios"][0]["findings"][0]) >= {"steps", "expected", "observed"}
     )
-    assert "then post `result.json`" in handover and "did not finish" not in handover
+    assert "Post `result.json` first" in handover and "did not finish" not in handover
     assert all(phrase in brief["What a lane never does"] for phrase in (
         "Never edit, commit or push", "Never fix what you find", "Never post an `orch:v1` comment",
         "ordinary comment on pull request #42", "gh pr comment 42",
@@ -310,13 +310,75 @@ def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, t
     assert not (swarm / f"worker-{facts.lane}").exists()
 
 
-def test_hand_over_packs_the_bundle_then_posts_it_then_the_result() -> None:
+def test_hand_over_posts_the_result_then_packs_and_posts_the_bundle() -> None:
     handover = sections(render_qa_brief(QA_FACTS, "claude-cloud"))["Hand-over"]
     assert _commands(handover) == [
+        _form_post(QA_FACTS.links.result, "/tmp/swarm-42/worker-1/result.json"),
         ["tar", "-czf", "/tmp/swarm-42/bundle-1.tar.gz", "-C", "/tmp/swarm-42/worker-1", "."],
         _form_post(QA_FACTS.links.bundle, "/tmp/swarm-42/bundle-1.tar.gz"),
-        _form_post(QA_FACTS.links.result, "/tmp/swarm-42/worker-1/result.json"),
     ]
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_brief_posts_the_result_right_after_the_verdict_and_before_the_bundle(case: str) -> None:
+    facts = QA_CASES[case]
+    brief = render_qa_brief(facts, "claude-cloud")
+    lines = [
+        shlex.split(line)
+        for match in re.finditer(r"\n(`{4,})\n(.*?)\n\1", brief, re.S)
+        for line in match.group(2).splitlines()
+    ]
+    uploads = [line for line in lines if line[:1] == ["curl"] and any(arg.startswith("file=@") for arg in line)]
+    swarm = f"/tmp/swarm-{facts.pr}"
+    result_post = _form_post(facts.links.result, f"{swarm}/worker-{facts.lane}/result.json")
+    assert uploads == [
+        _form_post(facts.links.verdict, f"{swarm}/verdict-{facts.lane}.json"),
+        result_post,
+        _form_post(facts.links.bundle, f"{swarm}/bundle-{facts.lane}.tar.gz"),
+    ]
+    tar = next(index for index, line in enumerate(lines) if line[:1] == ["tar"])
+    assert lines.index(result_post) < tar
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_hand_over_runs_the_result_post_before_the_bundle(case: str, tmp_path: Path) -> None:
+    facts = QA_CASES[case]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "log"
+    (bin_dir / "curl").write_text(
+        '#!/bin/bash\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == file=@* ]]; then echo "curl ${arg#file=@}" >> "$LOG"; exit; fi\n'
+        'done\n'
+        'exit 1\n'
+    )
+    (bin_dir / "tar").write_text('#!/bin/bash\necho tar >> "$LOG"\n')
+    for shim in bin_dir.iterdir():
+        shim.chmod(0o755)
+    swarm = tmp_path / "swarm"
+    proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
+                           {f"/tmp/swarm-{facts.pr}": swarm},
+                           env={**GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(log)})
+    assert proc.returncode == 0, proc.stderr
+    assert log.read_text().splitlines() == [
+        f"curl {swarm}/worker-{facts.lane}/result.json",
+        "tar",
+        f"curl {swarm}/bundle-{facts.lane}.tar.gz",
+    ]
+
+
+def test_optional_work_waits_until_the_result_is_posted() -> None:
+    brief = sections(render_qa_brief(QA_FACTS, "claude-cloud"))
+    handover = brief["Hand-over"]
+    block_end = handover.rindex("````")
+    assert all(handover.find(phrase) > block_end for phrase in ("only after both posts", "final health check",
+                                                                 "scratch folder"))
+    result = brief["Result file"]
+    assert all(phrase in result for phrase in (
+        "Right after the verdict checkpoint", "last required health check", "never to a later optional check",
+        "change no artifact afterward",
+    ))
 
 
 def test_fixture_packs_downloads_each_named_pack_once() -> None:
