@@ -632,7 +632,8 @@ def drain(
     with _drain_lock(db_path) as taken:
         if not taken:
             return DrainSummary(busy=True)
-        connection = sqlite3.connect(f"file:{db_path}?mode=rw", uri=True, isolation_level=None, timeout=30)
+        uri = db_path.resolve().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30)
         with contextlib.closing(connection):
             exists = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (WAIT_BRIEFS_TABLE,)

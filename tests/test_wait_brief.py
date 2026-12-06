@@ -630,8 +630,8 @@ def test_neutral_brief_allows_zero_two_and_four_choices(choices, why):
     assert_accepted(brief_text(None, choices), why)
 
 
-def _schema_db(tmp_path):
-    db = tmp_path / "orch.db"
+def _schema_db(tmp_path, name="orch.db"):
+    db = tmp_path / name
     SQLiteJobQueue(db, clock=lambda: 100.0)
 
     def connect():
@@ -1357,3 +1357,24 @@ def test_drain_prunes_terminal_rows_older_than_30_days(tmp_path):
     assert {row[0] for row in connection.execute("SELECT ticket_id FROM wait_briefs")} == {
         "failed-edge", "ready-edge", "rejected-edge", "stale-edge", "pending-old"
     }
+
+
+@pytest.mark.parametrize(
+    ("name", "decoy"),
+    [
+        pytest.param("project#1.db", "project", id="hash"),
+        pytest.param("project?1.db", "project", id="question-mark"),
+        pytest.param("project%41.db", "projectA.db", id="percent"),
+    ],
+)
+def test_drain_opens_the_literal_database_filename(tmp_path, name, decoy):
+    connection = _schema_db(tmp_path, name)
+    _pending(connection, ticket_id="1", attempts=1)
+    other = _schema_db(tmp_path, decoy)
+    _pending(other, ticket_id="1", attempts=1)
+
+    summary = drain(tmp_path / name, _wait_config(), ENV, transport=fake_transport(), clock=lambda: NOW)
+
+    assert summary == DrainSummary(interrupted=1)
+    assert connection.execute("SELECT status, detail FROM wait_briefs").fetchall() == [("failed", "interrupted")]
+    assert other.execute("SELECT status, detail FROM wait_briefs").fetchall() == [("pending", None)]
