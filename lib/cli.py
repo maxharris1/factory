@@ -211,6 +211,7 @@ from lib.commands.ops import (
     _usage_line,
     _usage_migrate,
     _usage_refresh,
+    _wait_brief,
 )
 from lib.commands.job_run import (
     MAX_BRIEF_BYTES,
@@ -269,6 +270,7 @@ commands:
   usage            per-account usage readings: migrate orch.db, record an external reading, refresh every pair (#772)
   accounts         prepare account folders, check sign-ins, run the dashboard sign-in broker
   maint-weekly     record one Sunday WSL VHDX shrink run (deploy/wsl-weekly)
+  wait-brief       drain pending wait briefs: ask the configured model for each
 
 check-config [--orch PATH] [--machines PATH] [--factory [owner/name=]PATH ...]
              [--allow-placeholders] [--digest]
@@ -444,6 +446,17 @@ maint-weekly record --db PATH
   on a bad payload, a failed write, a missing PATH on a failed run, an
   unreadable PATH, or a failed run when no wake could be queued (this
   checkout's origin names no repo).
+
+wait-brief drain [--db PATH] [--orch PATH]
+  Generate the brief for each pending wait_briefs row in PATH (default
+  $ORCH_DB) whose ticket still shows that wait, using the wait_brief section
+  of --orch (default orch.yml; REPLACE_WITH_ values are allowed). Ready briefs
+  appear in inbox.json on the next dashboard snapshot. Writes no table but
+  wait_briefs and never creates PATH. Prints the outcome counts, busy when
+  another drain holds the lock, or wait-brief disabled when the section is
+  missing or its api_key_env variable is unset or blank. Exit 0 drained, busy
+  or disabled; 1 invalid orch.yml, missing database or drain error; 2 usage,
+  including no --db and no $ORCH_DB.
 
 db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
   Move bulky job detail out of the database (#653, #1777). --dry-run opens
@@ -892,6 +905,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_accounts, argv[1:])
     if argv[0] == "maint-weekly":
         return _call(_maint_weekly, argv[1:])
+    if argv[0] == "wait-brief":
+        return _call(_wait_brief, argv[1:])
     if argv[0] == "orchestrator":
         return _call(_orchestrator, argv[1:])
     print(f"unknown command: {argv[0]}", file=sys.stderr)

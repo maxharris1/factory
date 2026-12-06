@@ -1641,3 +1641,145 @@ def test_drain_leaves_other_tables_unchanged_and_sends_snapshot_packet(tmp_path,
     assert packet["history"] and packet["substance"]
     sent = json.loads(send.calls[0][2])["messages"][1]["content"]
     assert sent == build_messages(BriefInput.from_dict(json.loads(GOAL_INPUT)), packet)[1]["content"]
+
+
+WAIT_BRIEF_YML = """\
+wait_brief:
+  endpoint: https://api.example/v1
+  api_key_env: WAIT_BRIEF_KEY
+  model: gpt-5
+"""
+
+
+def _orch_yml(directory, wait_brief=WAIT_BRIEF_YML):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "orch.yml"
+    path.write_text(
+        "poll_seconds: 60\n"
+        "linear:\n  api_key_env: LINEAR_API_KEY\n"
+        + wait_brief
+        + f"projects:\n  - repo: {REPO}\n    linear_project_id: REPLACE_WITH_LINEAR_PROJECT_ID\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _cli_transport(monkeypatch):
+    send = fake_transport()
+    monkeypatch.setattr("lib.wait_brief._default_transport", lambda: send)
+    return send
+
+
+def _jobs(db):
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        return connection.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+
+
+def test_cli_drain_writes_a_ready_brief_into_inbox_json(tmp_path, monkeypatch, capsys):
+    from lib import cli
+
+    db, log = _asked_db(tmp_path, "40")
+    orch = _orch_yml(tmp_path / "config")
+    monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
+    monkeypatch.setenv("ORCH_POLL_LOG", str(log))
+    send = _cli_transport(monkeypatch)
+    jobs, rest = _jobs(db), _everything_but_briefs(db)
+    drain_argv = ["wait-brief", "drain", "--db", str(db), "--orch", str(orch)]
+
+    assert cli.main(drain_argv) == 0
+    assert capsys.readouterr().out.strip() == "ready=1 rejected=0 failed=0 stale=0 interrupted=0 deleted=0"
+    assert len(send.calls) == 1
+    status, attempts, detail, updated_at = _brief_rows(db)["40"]
+    assert (status, attempts, detail) == ("ready", 1, None)
+
+    out = tmp_path / "site"
+    assert cli.main(
+        ["dashboard", "snapshot", "--db", str(db), "--log", str(log), "--out", str(out), "--orch", str(orch)]
+    ) == 0
+    inbox = json.loads((out / "inbox.json").read_text(encoding="utf-8"))
+    assert inbox["tickets"][f"{REPO}#40"]["brief"] == {**BASE, "status": "ready", "updated_at": updated_at}
+    assert _jobs(db) == jobs
+    assert _everything_but_briefs(db) == rest
+    capsys.readouterr()
+
+    assert cli.main(drain_argv) == 0
+    assert capsys.readouterr().out.strip() == "ready=0 rejected=0 failed=0 stale=0 interrupted=0 deleted=0"
+    assert len(send.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("wait_brief", "environ"),
+    [
+        pytest.param("", {"WAIT_BRIEF_KEY": KEY}, id="no-section"),
+        pytest.param(WAIT_BRIEF_YML, {}, id="env-unset"),
+        pytest.param(WAIT_BRIEF_YML, {"WAIT_BRIEF_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_cli_drain_exits_0_when_disabled(tmp_path, monkeypatch, capsys, wait_brief, environ):
+    from lib import cli
+
+    monkeypatch.delenv("WAIT_BRIEF_KEY", raising=False)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    send = _cli_transport(monkeypatch)
+    monkeypatch.setattr("lib.wait_brief.sqlite3.connect", lambda *a, **k: pytest.fail("opened the database"))
+    orch = _orch_yml(tmp_path / "config", wait_brief)
+    db = tmp_path / "absent" / "orch.db"
+
+    assert cli.main(["wait-brief", "drain", "--db", str(db), "--orch", str(orch)]) == 0
+    assert capsys.readouterr().out.strip() == "wait-brief disabled"
+    assert send.calls == []
+    assert not (tmp_path / "absent").exists()
+
+
+SENTINEL = "max@example.com"
+
+
+@pytest.mark.parametrize("case", ["invalid-orch", "missing-db"])
+def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path, monkeypatch, capsys, case):
+    from lib import cli
+
+    monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
+    send = _cli_transport(monkeypatch)
+    if case == "invalid-orch":
+        token = "ghp_" + "A1b2" * 9
+        orch = _orch_yml(tmp_path / SENTINEL, WAIT_BRIEF_YML.replace("https://", f"http://{token}@"))
+        db, _ = _asked_db(tmp_path, "40")
+    else:
+        orch = _orch_yml(tmp_path / "config")
+        db = tmp_path / SENTINEL / "orch.db"
+
+    assert cli.main(["wait-brief", "drain", "--db", str(db), "--orch", str(orch)]) == 1
+    err = capsys.readouterr().err
+    assert "orch wait-brief drain:" in err
+    assert SENTINEL not in err
+    assert "ghp_" not in err
+    assert send.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param([], id="no-subcommand"),
+        pytest.param(["drain", "--bogus"], id="unknown-flag"),
+        pytest.param(["nope"], id="unknown-subcommand"),
+        pytest.param(["drain"], id="no-db"),
+    ],
+)
+def test_cli_drain_usage_errors_exit_2(tmp_path, monkeypatch, argv):
+    from lib import cli
+
+    monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    send = _cli_transport(monkeypatch)
+    orch = _orch_yml(tmp_path / "config")
+    extra = ["--orch", str(orch)] if argv[:1] == ["drain"] else []
+
+    assert cli.main(["wait-brief", *argv, *extra]) == 2
+    assert send.calls == []
+
+
+def test_cli_usage_documents_wait_brief_drain():
+    from lib import cli
+
+    assert "wait-brief drain [--db PATH] [--orch PATH]" in " ".join(cli.USAGE.split())
