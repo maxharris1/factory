@@ -351,6 +351,13 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      if (!node) throw new Error('no button: ' + arg);\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'focusbutton') {\n"
+    "      find(body, n => n.tagName === 'button' && n.textContent === arg).focus();\n"
+    "    } else if (kind === 'enter') {\n"
+    "      const node = document.activeElement;\n"
+    "      steps.push({entered: node ? node.textContent : 'BODY'});\n"
+    "      if (node) fire(node, 'click');\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'status') {\n"
     "      status = arg;\n"
     "    } else if (kind === 'force') {\n"
@@ -921,6 +928,18 @@ def test_an_earlier_acts_refusal_shows_after_a_later_hold(tmp_path: Path, seeded
     toast = _toast(out)
     assert "Requeue on app#W-1 (PR #7). Only the factory's approver can act from the dashboard. Nothing was posted." in toast
     assert (">Undo</button>" in out["html"]["in-toast"]) is not undo
+
+
+@needs_node
+@pytest.mark.parametrize("reply", [HELD_POSTED, {"status": 403, "body": {"error": "not-approver"}, "hold": True}])
+def test_a_focused_undo_survives_an_earlier_acts_reply(tmp_path: Path, seeded: dict, reply: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    out = _card(tmp_path, snapshot, SESSION | {ACT_URL: reply}, [
+        *RETRY_HELD, *CLOSE_HELD, ["focusbutton", "Undo"], ["poll", _bumped(snapshot)], ["release", None],
+        ["enter", None], ["timers", None], ["settle", None]])
+    assert {"entered": "Undo"} in out["steps"]
+    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == ["retry"]
+    assert ">Undo</button>" not in out["html"]["in-toast"]
 
 
 @needs_node
