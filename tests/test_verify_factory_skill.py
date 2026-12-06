@@ -398,6 +398,21 @@ def test_verify_factory_backlog_fed_today_matches_local_day_window() -> None:
     assert "and `#bl-fed` (`Fed today`) renders fixture tickets `cleffy#130` and `cleffy#50`." not in doc
 
 
+def test_verify_factory_backlog_all_filter_restores_the_rows_recorded_before_expansion() -> None:
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "dashboard_backlog" / "status.json").read_text(encoding="utf-8"))
+    capped = [gate.key for gate in backlog_model(fixture).shown]
+    expanded = [gate.key for gate in backlog_model(fixture, show_all=True).shown]
+    assert (len(capped), len(expanded)) == (10, 14)
+
+    journey = _section((FEATURES_DIR / "dashboard-backlog-gates.md").read_text(encoding="utf-8"), "Driving it with verify-factory")
+    record = journey.index("as the capped baseline")
+    assert record < journey.index("Click `Show all gates`")
+    filters = journey[journey.index("**Project filters.**"):]
+    filters = filters[:filters.index("\n")]
+    assert "Note the gate rows" not in filters
+    assert filters.rstrip().endswith("renders exactly the capped baseline rows.")
+
+
 def _source_rel(obj: object) -> str:
     source = inspect.getsourcefile(obj)
     assert source is not None, f"could not resolve source file for {obj!r}"
