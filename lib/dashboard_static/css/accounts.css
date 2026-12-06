@@ -144,6 +144,9 @@
 .mc-a-rt-actions button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .mc-a-rt-actions .re-confirm{min-width:0;overflow-wrap:anywhere}
 .mc-a-rt-actions .re-out,.mc-a-rt-slug .re-out{min-width:0;overflow-wrap:anywhere}
+.mc-a-rt-actions .mc-a-rt-name{flex:0 1 16em;color:var(--text)}
+.mc-a-rt-actions .mc-a-rt-name:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.mc-a-rt-actions .mc-a-rt-hint{flex-basis:100%;margin:0;font:12px/1.5 var(--mono);color:var(--muted)}
 .mc-a-rt-report{color:var(--text-2)}
 .mc-a-rt-report a{color:var(--accent);text-decoration:none}
 .mc-a-rt-report a:hover{text-decoration:underline}

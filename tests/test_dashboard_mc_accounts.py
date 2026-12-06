@@ -6519,3 +6519,188 @@ def test_catalog_model_removal_blocks_in_use_and_removes_unused(tmp_path):
         "body": {"target": "routing", "op": "remove-model", "harness": "claude", "model": "claude-unused-test"},
     }]
     assert slug_status["text"] == "applied: claude-unused-test removed from claude"
+
+
+MIX_NAME = {"attr": {"data-field": "mix-name"}}
+MIX_NAME_HINT = {"cls": "mc-a-rt-hint"}
+MIX_LINE = re.compile(r'<p class="mc-a-rt-mix">(.*?)</p>', flags=re.S)
+SAVED_AT = 1796479320
+NAME_POOLS = {"plan": [{"harness": "claude", "model": "claude-opus-5-5", "effort": "xhigh"},
+                       {"harness": "codex", "model": "gpt-6.2-astra", "effort": "low"}]}
+
+
+def _type_name(value):
+    return ["type", {"pick": MIX_NAME, "value": value}]
+
+
+def _named_snapshot(base, name="Monday mix", *, version=7):
+    snapshot = _ordered_catalog_snapshot(base, version=version)
+    snapshot["routing_editor"]["name"] = name
+    snapshot["mix"].update(name=name, saved_at=SAVED_AT)
+    return snapshot
+
+
+def _mix_line(html):
+    return unescape(MIX_LINE.search(html).group(1))
+
+
+def _apply_post(db, log, yml, body):
+    request = settings_apply.parse_request(json.dumps({
+        **body, "id": "req-2", "actor": "max", "requested_at": "2027-01-15T08:00:00Z",
+    }).encode(), "req-2")
+    assert isinstance(request, settings_apply.RoutingRequest)
+    outcome = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
+    assert outcome.result == "applied"
+    return live_editor._snapshot(db, log, yml)["routing_editor"]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["explicit-shares", "default-shares", "cleared"])
+def test_mix_name_save_bodies(tmp_path, case):
+    db, log = live_editor.seeded(tmp_path / "db")
+    yml = live_editor._yml(tmp_path)
+    saved = {
+        "explicit-shares": {"shares": live_editor.OVERRIDE},
+        "default-shares": {"shares": None, "pools": NAME_POOLS},
+        "cleared": {"shares": live_editor.OVERRIDE, "pools": NAME_POOLS, "name": "Monday mix"},
+    }[case]
+    assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
+    snapshot = live_editor._snapshot(db, log, yml)
+    out = _drive_mix(tmp_path / "node", snapshot, [
+        _type_name("" if case == "cleared" else "  canary  "), SAVE_MIX, SETTLE,
+    ])
+    (post,) = live_editor._posts(out)
+    body = post["body"]
+    expected = {"target": "routing", "op": "save", "expect": 1}
+    if case == "explicit-shares":
+        assert {h: {k: v for k, v in s.items() if k in ("difficulty", "build", "review")}
+                for h, s in body["value"].items()} == live_editor.OVERRIDE
+        expected.update(value=body["value"], pools={}, name="canary")
+    elif case == "default-shares":
+        expected.update(value=None, pools=NAME_POOLS, name="canary")
+    else:
+        expected.update(value=None, pools=NAME_POOLS)
+    assert body == expected
+    before = snapshot["routing_editor"]
+    after = _apply_post(db, log, yml, body)
+    assert (after["version"], after["pools"], after["name"]) == (
+        2, saved.get("pools", {}), None if case == "cleared" else "canary")
+    assert after["rows"] == before["rows"]
+    assert after.get("shares_defaults", False) is before.get("shares_defaults", False)
+
+
+@needs_node
+def test_mix_name_seeded_from_saved_name_and_discard_restores_it(tmp_path, base):
+    out = _drive_mix(tmp_path, _named_snapshot(base), [
+        ["read", MIX_NAME], ["read", live_editor.SAVE],
+        _type_name("Tuesday mix"), ["read", MIX_NAME], ["read", live_editor.SAVE],
+        ["click", live_editor.DISCARD], ["read", MIX_NAME], ["read", live_editor.SAVE],
+    ])
+    seeded, clean, typed, typed_save, restored, discarded = live_editor._reads(out)
+    assert (seeded["value"], clean["disabled"]) == ("Monday mix", True)
+    assert (typed["value"], typed_save["disabled"]) == ("Tuesday mix", False)
+    assert (restored["value"], discarded["disabled"]) == ("Monday mix", True)
+    assert not live_editor._posts(out)
+
+
+@needs_node
+@pytest.mark.parametrize("version", [None, 7], ids=["tracked-defaults", "saved-default-shares"])
+def test_mix_name_only_change_on_defaults_keeps_save_disabled_with_hint(tmp_path, base, version):
+    snapshot = _ordered_catalog_snapshot(base, version=version)
+    if version is not None:
+        snapshot["routing_editor"]["shares_defaults"] = True
+    out = _drive_mix(tmp_path, snapshot, [
+        ["exists", MIX_NAME_HINT], _type_name("canary"), ["read", live_editor.SAVE], ["read", MIX_NAME_HINT],
+        SAVE_MIX, SETTLE, READ_STATUS,
+    ])
+    assert live_editor._exists(out) == [False]
+    save, hint, status = live_editor._reads(out)
+    assert save["disabled"]
+    assert hint["text"] == "Change a share or pool to save a named mix"
+    assert status["text"] == ""
+    assert not live_editor._posts(out)
+
+
+@needs_node
+@pytest.mark.parametrize(("name", "version", "shown"), [
+    ("canary", 7, "mix version 7 · “canary” · saved 2026-12-05 14:02 UTC"),
+    ('<b>&"x"</b>', 7, 'mix version 7 · “<b>&"x"</b>” · saved 2026-12-05 14:02 UTC'),
+    ("canary", None, "tracked defaults · saved 2026-12-05 14:02 UTC"),
+], ids=["plain", "markup", "tracked-defaults"])
+@pytest.mark.parametrize("saved_at", [SAVED_AT, None], ids=["saved-at", "no-save-time"])
+def test_mix_name_shows_beside_version_in_ssr_and_js(tmp_path, base, name, version, shown, saved_at):
+    snapshot = _named_snapshot(base, name, version=version)
+    snapshot["mix"]["saved_at"] = saved_at
+    if saved_at is None:
+        shown = shown.replace(" · saved 2026-12-05 14:02 UTC",
+                              " · save time unavailable" if version is not None else " · not saved yet")
+    server = MIX_LINE.search(_inner(accounts.main(snapshot), "routing")).group(1)
+    out = _drive_mix(tmp_path, snapshot, [["grab", "routing"]])
+    client = MIX_LINE.search(next(step["grab"] for step in out["steps"] if "grab" in step)).group(1)
+    assert unescape(server) == unescape(client) == shown
+    assert "<b>" not in server and "<b>" not in client
+    if "<" in name:
+        assert "&lt;b&gt;" in server
+
+
+@needs_node
+def test_mix_reset_clears_name_input_and_mix_line(tmp_path, base):
+    snapshot = _named_snapshot(base, "canary")
+    defaults = copy.deepcopy(snapshot)
+    defaults["routing_editor"].update(version=None, name=None)
+    defaults["mix"].update(version=None, name=None)
+    defaults = live_editor._with_results(defaults, live_editor._result_row(
+        "mix-request", op="reset", previous="v7", new="defaults"))
+    out = _drive_mix(tmp_path, snapshot, [
+        ["read", MIX_NAME], ["grab", "routing"],
+        ["click", live_editor.RESET], ["click", live_editor.CONFIRM_RESET], SETTLE,
+        ["poll", defaults], READ_STATUS, ["read", MIX_NAME], ["read", live_editor.SAVE], ["grab", "routing"],
+    ])
+    (post,) = live_editor._posts(out)
+    assert post["body"] == {"target": "routing", "op": "reset", "expect": 7}
+    before, status, after, save = live_editor._reads(out)
+    assert before["value"] == "canary"
+    assert status["text"] == "applied: tracked defaults"
+    assert after["value"] == "" and save["disabled"]
+    named, reset = [_mix_line(step["grab"]) for step in out["steps"] if "grab" in step]
+    assert "“canary”" in named
+    assert reset == "tracked defaults · saved 2026-12-05 14:02 UTC"
+
+
+@needs_node
+@pytest.mark.parametrize("path", ["http", "apply"])
+@pytest.mark.parametrize(("code", "sentence"), [
+    ("bad-name", "a mix name must be text of at most 120 characters without control characters"),
+    ("bad-effort", "an effort must be low, medium, high, xhigh or max"),
+    ("duplicate-harness", "a role pool lists a harness more than once"),
+])
+def test_mix_name_reason_sentences(tmp_path, base, path, code, sentence):
+    snapshot = _named_snapshot(base)
+    if path == "http":
+        actions, replies, prefix = [], [{"status": 400, "body": {"error": code}}], "error: "
+    else:
+        refused = live_editor._with_results(snapshot, live_editor._result_row(
+            "mix-request", result="refused", previous="v7", new=None, error=code))
+        actions, replies, prefix = [["poll", refused]], [QUEUED_REPLY], "refused: "
+    out = _drive_mix(tmp_path, snapshot, [_type_name("canary"), SAVE_MIX, SETTLE, *actions, READ_STATUS],
+                     replies=replies)
+    assert len(live_editor._posts(out)) == 1
+    (status,) = live_editor._reads(out)
+    assert status["text"] == prefix + sentence
+    assert code not in status["text"]
+
+
+@needs_node
+def test_mix_name_keeps_focus_value_and_caret_across_polls(tmp_path, base):
+    snapshot = _named_snapshot(base, "")
+    newer = copy.deepcopy(snapshot)
+    newer["generated_at_epoch"] += 5
+    harness = live_editor._editor_harness(SIGNED_IN, [])
+    harness = ("let slugNode = null;\n" + harness.replace(*legacy.DETACH_BLURS).replace(*legacy.FOCUS_MOVES_CARET)
+               .replace(live_editor.ACT_KEY, TYPE_ACTION + CARET_ACTIONS + live_editor.ACT_KEY))
+    out = run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], [
+        _type_name("canary"), ["select", {"pick": MIX_NAME, "start": 2, "end": 5}], ["caret", None],
+        ["poll", newer], ["caret", None],
+    ])
+    kept = {"active": True, "connected": True, "value": "canary", "selection": [2, 5]}
+    assert [step["caret"] for step in out["steps"] if "caret" in step] == [kept, kept]
