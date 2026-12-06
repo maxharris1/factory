@@ -1,8 +1,9 @@
 import json
 import os
-import select
 import signal
+import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
@@ -163,15 +164,9 @@ def exited_unreaped(pid: int) -> None:
     if hasattr(os, "waitid"):
         os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
         return
-    queue = select.kqueue()
-    try:
-        queue.control(
-            [select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 1
-        )
-    except ProcessLookupError:
-        pass
-    finally:
-        queue.close()
+    ps = ["ps", "-o", "stat=", "-p", str(pid)]
+    while not subprocess.run(ps, capture_output=True, text=True).stdout.strip().startswith("Z"):
+        time.sleep(0.01)
 
 
 EXITS = "import sys; sys.exit(int(sys.argv[1]))"
