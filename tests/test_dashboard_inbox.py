@@ -935,6 +935,20 @@ def test_send_is_enabled_once_words_are_typed(tmp_path: Path, seeded: dict) -> N
     assert ACT_URL in out["api"]
 
 
+def test_the_live_send_fixture_offers_each_action_the_qa_scenario_drives(seeded: dict) -> None:
+    fixture = json.loads((Path(__file__).parent / "fixtures/dashboard_inbox_send/status.json").read_text(
+        encoding="utf-8"))
+    rows = fixture["tickets"]
+    for row in rows:
+        assert row["actions"] == applicable(Wait(row["wait"]["why"]), hand_off=True), row["ticket_id"]
+    offered = {(row["ticket_id"], action) for row in rows for action in row["actions"]}
+    assert {("7", "ok"), ("6", "close"), ("8", "answer"), ("9", "request-changes"),
+            ("10", "change-criterion")} <= offered
+    assert next(row for row in rows if row["ticket_id"] == "7")["pr"]
+    placed = {key for _, _, keys in _groups(render_pages({**seeded, **fixture})["inbox.html"]) for key in keys}
+    assert placed == {f"maxharris1/factory#{n}" for n in ("6", "7", "8", "9", "10")}
+
+
 @needs_node
 def test_changed_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
