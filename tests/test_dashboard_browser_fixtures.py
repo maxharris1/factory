@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import http.server
 import re
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from lib import ask_questions
 from tests import test_dashboard_attention_actions as attention
 from tests import test_dashboard_system as system
 from tests import test_dashboard_ticket_detail as ticket_detail
@@ -77,3 +79,10 @@ def test_sites_with_different_statecharts_cannot_share_one_root_script(tmp_path:
     other["statechart"] = None
     with pytest.raises(AssertionError, match="statechart"):
         ticket_detail._serve(tmp_path, {"first": snapshot_for(tmp_path / "a"), "second": other})
+
+
+def test_browser_fixture_capture_succeeds_with_cold_ask_parser_cache(tmp_path: Path) -> None:
+    ask_questions._server.cache_clear()
+    served = _served_by(lambda: _system(tmp_path))
+    assert all(code == 200 for code in served.values()), served
+    assert ask_questions._server().SnapshotServer.__bases__ == (http.server.ThreadingHTTPServer,)
