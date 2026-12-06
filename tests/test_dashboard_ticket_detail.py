@@ -3167,3 +3167,125 @@ def test_a_qa_job_whose_run_went_stale_shows_stale(tmp_path: Path, render: str) 
     views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS) if render == "script" else {"server": _ticket_server(snapshot, EXPOSURE_ADDRESS)}
     assert len(set(views.values())) == 1
     assert _qa_marks(views["server"], qa_job)[1] == '<span class="exp-qa"><span class="chip muted">QA stale</span></span>'
+
+
+def _qa_section(markup: str) -> str:
+    match = re.search(r'<section class="jd-panel jd-qa" data-sec="qa">.*?</section>', markup, re.S)
+    assert match, markup
+    return match.group(0)
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ticket_detail.TICKET_KINDS)
+def test_qa_runs_panel_renders_before_journey_for_every_ticket_kind(tmp_path: Path, kind: str) -> None:
+    snapshot = _with_shipped(_snapshot(tmp_path))
+    address = ADDRESS[kind]
+    repo, _, ticket_id = address.partition("#")
+    snapshot[RECORDS][address]["qa"] = [{
+        "repo": repo, "ticket_id": ticket_id, "runner": "cursor-cloud", "arm": "primary",
+        "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 3, "total": 4,
+        "elapsed_seconds": 125, "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+        "evidence": "present", "evidence_label": None, "comment": QA_COMMENT, "pr": "77",
+    }]
+    views = _both(tmp_path, snapshot, address)
+    assert views["script"] == views["server"]
+    secs = _secs(views["server"])
+    assert secs.index("qa") == secs.index("journey") - 1, secs
+    section = _qa_section(views["server"])
+    assert '<span class="t">QA runs</span><span class="count">1 run · newest first</span>' in section
+    assert '<span class="chip ok">QA PASS</span>' in section
+    assert '<span class="tk-dev">cursor-cloud</span>' in section
+    assert '<span class="tk-out">reported · full · 2 lanes · 3/4 scenarios</span>' in section
+    assert '<span class="tk-t">2m 05s</span>' in section
+    assert f'<a href="/qa/runs/{QA_RUN_ID}">evidence</a>' in section
+    assert (
+        f'<a href="https://github.com/{repo}/issues/77#issuecomment-{QA_COMMENT}" '
+        'rel="noopener noreferrer" target="_blank">QA comment</a>'
+    ) in section
+
+
+@needs_node
+def test_qa_runs_panel_stays_hidden_when_only_non_real_or_no_qa_runs_exist(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import REPO, _run
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "2001", state="review")
+        add_ticket(connection, REPO, "2002", state="review")
+        _run(connection, "a" * 32, "2001", head="h1", scope="none", state="reported", result="PASS",
+             reason="qa-not-required", finished_at=NOW - 300)
+        _run(connection, "b" * 32, "2001", head="h2", scope="none", state="reported", result="PASS",
+             reason="qa-no-scenarios", finished_at=NOW - 200)
+        _run(connection, "c" * 32, "2001", head="h3", state="cancelled")
+        _run(connection, "d" * 32, "2001", head="h4", state="stale")
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW, alive=None)
+    for ticket_id in ("2001", "2002"):
+        out = tmp_path / ticket_id
+        out.mkdir()
+        views = _both(out, snapshot, f"{REPO}#{ticket_id}")
+        assert views["script"] == views["server"]
+        assert 'data-sec="qa"' not in views["server"]
+        assert "QA runs" not in views["server"]
+
+
+@needs_node
+def test_merged_ticket_renders_qa_runs_panel_and_keeps_run_log_qa_runner(tmp_path: Path) -> None:
+    from lib.dashboard import collect_snapshot
+    from lib.queue import JobRequest, SQLiteJobQueue
+    from tests.test_dashboard import add_ticket, make_db
+    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _run
+
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    db = db_dir / "orch.db"
+    queue = make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        add_ticket(connection, REPO, "1014", state="merged")
+        connection.execute(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (REPO, "1014", "#1014", "3569"),
+        )
+    queue.enqueue(
+        JobRequest(repo=REPO, ticket_id="1014", action="qa", recipient="qa", source_comment_id="c-qa", timeout_seconds=600),
+        dedupe_key="k-qa-merged",
+    )
+    job = queue.claim("qa")
+    assert job is not None
+    SQLiteJobQueue(db, clock=lambda: NOW - 100).finish(job.id, owner="qa", handoff_comment_id="h-qa")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+            "comment_id, started_at, finished_at, evidence_dir) "
+            "VALUES (?, ?, '1014', 'h1', 1, 'full', 'cursor-cloud', 'primary', ?, 'reported', 'PASS', ?, ?, ?, ?)",
+            (QA_RUN_ID, REPO, job.id, QA_COMMENT, NOW - 400, NOW - 100, f"{EVIDENCE_ROOT}/{QA_RUN_ID}"),
+        )
+        _lane(connection, QA_RUN_ID, 0, ["qa-1", "qa-2"], runner="cursor-cloud",
+              results={"qa-1": "verified", "qa-2": "verified"})
+        _run(connection, "f" * 32, "1014", head="h2", scope="none", state="reported", result="PASS",
+             reason="qa-not-required", started_at=NOW - 50, finished_at=NOW - 40)
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW, alive=None)
+    found = ticket_detail.resolve_ticket(snapshot, EXPOSURE_ADDRESS, snapshot[RECORDS])
+    assert found is not None and found["kind"] == "shipped"
+    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
+    assert views["script"] == views["server"]
+    secs = _secs(views["server"])
+    assert secs.index("qa") == secs.index("journey") - 1, secs
+    section = _qa_section(views["server"])
+    assert '<span class="t">QA runs</span><span class="count">1 run · newest first</span>' in section
+    assert '<span class="chip ok">QA PASS</span>' in section
+    assert '<span class="tk-dev">cursor-cloud</span>' in section
+    assert '<span class="tk-out">reported · full · 1 lane · 2/2 scenarios</span>' in section
+    assert '<span class="tk-t">5m 00s</span>' in section
+    assert f'<a href="/qa/runs/{QA_RUN_ID}">evidence</a>' in section
+    assert (
+        f'<a href="https://github.com/{REPO}/issues/3569#issuecomment-{QA_COMMENT}" '
+        'rel="noopener noreferrer" target="_blank">QA comment</a>'
+    ) in section
+    assert section.count('class="tk-run"') == 1
+    assert "none" not in section
+    assert "f" * 32 not in section
+    runner = _qa_marks(views["server"], job.id[:8])[0]
+    assert runner == "cursor-cloud" and runner != "unknown"
