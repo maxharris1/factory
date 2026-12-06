@@ -30,6 +30,9 @@ from lib.role_router import (
 from lib.schema import EFFORTS, MODEL_TOKEN
 
 ROLES: tuple[DrawRole, ...] = get_args(DrawRole)
+_CORE_ROLES: tuple[DrawRole, ...] = ("build", "review")
+_EXTRA_ROLES: tuple[DrawRole, ...] = ("plan", "orchestrate", "qa")
+_OBSERVED_ROLES: tuple[DrawRole, ...] = ("build", "review")
 DIFFICULTIES: tuple[Difficulty, ...] = get_args(Difficulty)
 Reason = Literal[
     "bad-shape",
@@ -40,18 +43,34 @@ Reason = Literal[
     "empty-pool",
     "build-total",
     "review-total",
+    "plan-total",
+    "orchestrate-total",
+    "qa-total",
     "no-cross-family-reviewer",
     "bad-model",
     "model-family-mismatch",
     "bad-effort",
     "bad-name",
     "duplicate-harness",
+    "model-in-use",
 ]
 REASONS: tuple[Reason, ...] = get_args(Reason)
-_TOTALS: dict[DrawRole, Reason] = {"build": "build-total", "review": "review-total"}
+_TOTALS: dict[DrawRole, Reason] = {
+    "build": "build-total",
+    "review": "review-total",
+    "plan": "plan-total",
+    "orchestrate": "orchestrate-total",
+    "qa": "qa-total",
+}
 _POOL_ROLES = ("build", "review", "plan", "orchestrate", "qa")
 _BLOCK_KEYS = frozenset({"difficulty", *ROLES})
-_ROLE_POOLS = {role: tuple(slot for slot in ROLE_SLOTS if slot.split(":")[0] == role) for role in ROLES}
+_ROLE_POOLS = {
+    "build": tuple(slot for slot in ROLE_SLOTS if slot == "build" or slot.startswith("build:")),
+    "review": ("review",),
+    "plan": ("plan",),
+    "orchestrate": ("orchestrate",),
+    "qa": ("qa",),
+}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS routing_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,6 +131,9 @@ class HarnessRow:
     harness: str
     build: Seat | None
     review: Seat | None
+    plan: Seat | None = None
+    orchestrate: Seat | None = None
+    qa: Seat | None = None
 
 
 def _seat(config: RoutingConfig, role: DrawRole, harness: str) -> Seat | None:
@@ -123,8 +145,18 @@ def _seat(config: RoutingConfig, role: DrawRole, harness: str) -> Seat | None:
 
 
 def editable_harnesses(config: RoutingConfig) -> tuple[HarnessRow, ...]:
-    rows = (HarnessRow(h, _seat(config, "build", h), _seat(config, "review", h)) for h in KNOWN_HARNESSES)
-    return tuple(row for row in rows if row.build or row.review)
+    rows = (
+        HarnessRow(
+            h,
+            _seat(config, "build", h),
+            _seat(config, "review", h),
+            _seat(config, "plan", h),
+            _seat(config, "orchestrate", h),
+            _seat(config, "qa", h),
+        )
+        for h in KNOWN_HARNESSES
+    )
+    return tuple(row for row in rows if any(getattr(row, role) for role in ROLES))
 
 
 class OverrideRefused(ValueError):
@@ -138,6 +170,9 @@ class HarnessSetting:
     difficulty: Difficulty
     build: int | None
     review: int | None
+    plan: int | None = None
+    orchestrate: int | None = None
+    qa: int | None = None
 
 
 @dataclass(frozen=True)
@@ -155,8 +190,14 @@ class SavedMix:
         seats = _seats(config)
         on = _on(self.settings)
         return Override(
-            self.settings, self.pools, self.name,
-            build_off=seats["build"] - on["build"], review_off=seats["review"] - on["review"],
+            self.settings,
+            self.pools,
+            self.name,
+            build_off=seats["build"] - on["build"],
+            review_off=seats["review"] - on["review"],
+            plan_off=(seats["plan"] - on["plan"]) if on["plan"] else frozenset(),
+            orchestrate_off=(seats["orchestrate"] - on["orchestrate"]) if on["orchestrate"] else frozenset(),
+            qa_off=(seats["qa"] - on["qa"]) if on["qa"] else frozenset(),
         )
 
 
@@ -165,18 +206,27 @@ class Override(SavedMix):
     build_off: frozenset[str]
     review_off: frozenset[str]
     tracked: ShareTable | None = None
+    plan_off: frozenset[str] = frozenset()
+    orchestrate_off: frozenset[str] = frozenset()
+    qa_off: frozenset[str] = frozenset()
 
     def table(self, *, version: int) -> ShareTable:
         if self.tracked is not None:
             return replace(self.tracked, version=version, shares_defaults=True)
         assert self.settings is not None
-        settings = self.settings.items()
+        settings = list(self.settings.items())
         return ShareTable(
             build=tuple(BuildShare(h, s.build / 100, s.difficulty) for h, s in settings if s.build is not None),
             review=tuple(ReviewShare(h, s.review / 100) for h, s in settings if s.review is not None),
             build_off=self.build_off,
             review_off=self.review_off,
             version=version,
+            plan=tuple(ReviewShare(h, s.plan / 100) for h, s in settings if s.plan is not None),
+            orchestrate=tuple(ReviewShare(h, s.orchestrate / 100) for h, s in settings if s.orchestrate is not None),
+            qa=tuple(ReviewShare(h, s.qa / 100) for h, s in settings if s.qa is not None),
+            plan_off=self.plan_off,
+            orchestrate_off=self.orchestrate_off,
+            qa_off=self.qa_off,
         )
 
 
@@ -209,7 +259,15 @@ def _parse_shape(value: object) -> Mapping[str, HarnessSetting]:
     rank = {h: i for i, h in enumerate(KNOWN_HARNESSES)}
     ordered = sorted(blocks.items(), key=lambda item: rank.get(item[0], len(rank)))
     return MappingProxyType({
-        h: HarnessSetting(b["difficulty"], b.get("build"), b.get("review")) for h, b in ordered
+        h: HarnessSetting(
+            b["difficulty"],
+            b.get("build"),
+            b.get("review"),
+            b.get("plan"),
+            b.get("orchestrate"),
+            b.get("qa"),
+        )
+        for h, b in ordered
     })
 
 
@@ -299,10 +357,14 @@ def _parse(saved: SavedMix, config: RoutingConfig) -> Override:
     if any(h not in KNOWN_HARNESSES for h in settings) or any(not on[role] <= seats[role] for role in ROLES):
         raise OverrideRefused("unknown-harness")
     pools = [(role, central_pool(config, slot)) for role in ROLES for slot in _ROLE_POOLS[role]]
-    if any(pool and {c.harness for c in pool}.isdisjoint(on[role]) for role, pool in pools):
+    if any(
+        pool and (role in _CORE_ROLES or on[role]) and {c.harness for c in pool}.isdisjoint(on[role])
+        for role, pool in pools
+    ):
         raise OverrideRefused("empty-pool")
     for role in ROLES:
-        if seats[role] and sum(getattr(s, role) for s in settings.values() if getattr(s, role) is not None) != 100:
+        required = bool(seats[role]) if role in _CORE_ROLES else bool(on[role])
+        if required and sum(getattr(s, role) for s in settings.values() if getattr(s, role) is not None) != 100:
             raise OverrideRefused(_TOTALS[role])
     review_pool = central_pool(config, "review")
     reviewers = {family_for(c.harness, c.model)[0] for c in review_pool if c.harness in on["review"]}
@@ -328,6 +390,38 @@ def add_model(db: Path, harness: str, model: str) -> None:
         connection.execute(
             "INSERT INTO routing_models (harness, model) VALUES (?, ?) ON CONFLICT(harness, model) DO NOTHING", pair,
         )
+        if _has_table(connection, "routing_models_hidden"):
+            connection.execute("DELETE FROM routing_models_hidden WHERE harness = ? AND model = ?", pair)
+
+
+def _active_models(connection: sqlite3.Connection, config: RoutingConfig) -> set[tuple[str, str]]:
+    effective, table = live_routing(connection, config)
+    active: set[tuple[str, str]] = set()
+    for role in _POOL_ROLES:
+        off = table.off_for(role)
+        for slot in _ROLE_POOLS[role]:
+            for candidate in central_pool(effective, slot):
+                if candidate.model is not None and candidate.harness not in off:
+                    active.add((candidate.harness, candidate.model))
+    return active
+
+
+def remove_model(db: Path, config: RoutingConfig, harness: str, model: str) -> None:
+    pair = _model(harness, model)
+    with closing(sqlite3.connect(db, timeout=30)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if pair in _active_models(connection, config):
+            raise OverrideRefused("model-in-use")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS routing_models_hidden (harness TEXT NOT NULL, model TEXT NOT NULL,"
+            " PRIMARY KEY (harness, model))"
+        )
+        connection.execute(
+            "INSERT INTO routing_models_hidden (harness, model) VALUES (?, ?) ON CONFLICT(harness, model) DO NOTHING",
+            pair,
+        )
+        if _has_table(connection, "routing_models"):
+            connection.execute("DELETE FROM routing_models WHERE harness = ? AND model = ?", pair)
 
 
 def _has_table(connection: sqlite3.Connection, name: str) -> bool:
@@ -347,6 +441,11 @@ def catalog(connection: sqlite3.Connection, config: RoutingConfig) -> dict[str, 
     if _has_table(connection, "routing_models"):
         for harness, model in connection.execute("SELECT harness, model FROM routing_models"):
             models[harness].add(model)
+    if _has_table(connection, "routing_models_hidden"):
+        active = _active_models(connection, config)
+        for harness, model in connection.execute("SELECT harness, model FROM routing_models_hidden"):
+            if (harness, model) not in active and harness in models:
+                models[harness].discard(model)
     return {h: {model: EFFORTS for model in sorted(slugs)} for h, slugs in models.items()}
 
 
@@ -439,6 +538,14 @@ def _rows(live: Live, config: RoutingConfig) -> list[dict]:
     seats = {row.harness: row for row in editable_harnesses(config)}
     settings = None if live is None else live[1].settings
     entries = {role: {e.harness: e for e in getattr(table, role)} for role in ROLES}
+    extra_explicit = {
+        role: settings is not None and any(getattr(s, role) is not None for s in settings.values())
+        for role in _EXTRA_ROLES
+    }
+    extra_first = {
+        role: next((c.harness for slot in _ROLE_POOLS[role] for c in central_pool(config, slot)), None)
+        for role in _EXTRA_ROLES
+    }
     rows = []
     for harness in KNOWN_HARNESSES:
         if harness not in seats and (settings is None or harness not in settings):
@@ -451,6 +558,15 @@ def _rows(live: Live, config: RoutingConfig) -> list[dict]:
         row = {"harness": harness, "difficulty": difficulty}
         for role in ROLES:
             seat = getattr(seats[harness], role) if harness in seats else None
+            if role in _EXTRA_ROLES and not extra_explicit[role]:
+                row[role] = {
+                    "model": seat.model if seat is not None else None,
+                    "listed": seat is not None,
+                    "on": seat is not None,
+                    "share": (100 if harness == extra_first[role] else 0) if seat is not None else None,
+                    "flag": None,
+                }
+                continue
             entry = entries[role].get(harness)
             row[role] = {
                 "model": seat.model if seat is not None else None,
@@ -504,7 +620,7 @@ def _observed_roles(raw: object) -> dict | None:
         roles = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
         return None
-    if not isinstance(roles, dict) or set(roles) != set(ROLES) or not all(map(_observed_role_ok, roles.values())):
+    if not isinstance(roles, dict) or set(roles) != set(_OBSERVED_ROLES) or not all(map(_observed_role_ok, roles.values())):
         return None
     return roles
 
@@ -538,6 +654,7 @@ def editor(connection: sqlite3.Connection, routing_path: Path, *, now: float) ->
         "state": state,
         "version": _version(live),
         **({"shares_defaults": True} if live is not None and live[1].settings is None else {}),
+        **({"shares": _shares(live[1].settings)} if live is not None and live[1].settings is not None else {}),
         "name": None if live is None else live[1].name,
         "pools": {} if live is None else {
             role: [asdict(candidate) for candidate in pool] for role, pool in live[1].pools.items()
@@ -580,7 +697,7 @@ def mix(connection: sqlite3.Connection) -> dict:
 
 def observed(db: Path, *, now: float) -> dict:
     report = harness_report.rows(db, since=now - OBSERVED_WINDOW)
-    return {role: _observed_role([row for row in report if row.role == role]) for role in ROLES}
+    return {role: _observed_role([row for row in report if row.role == role]) for role in _OBSERVED_ROLES}
 
 
 def _distinct(report: list[harness_report.Row]) -> dict:
@@ -660,12 +777,16 @@ def _version(live: Live) -> Version:
     return None if live is None else live[0]
 
 
-def _canonical(saved: SavedMix) -> str:
-    shares = None if saved.settings is None else {
+def _shares(settings: Mapping[str, HarnessSetting]) -> dict:
+    return {
         harness: {"difficulty": s.difficulty, **{r: getattr(s, r) for r in ROLES if getattr(s, r) is not None}}
-        for harness, s in saved.settings.items()
+        for harness, s in settings.items()
         if harness in KNOWN_HARNESSES
     }
+
+
+def _canonical(saved: SavedMix) -> str:
+    shares = None if saved.settings is None else _shares(saved.settings)
     value = shares
     if saved.pools or saved.name is not None:
         pools = {role: [asdict(c) for c in pool] for role, pool in saved.pools.items()}

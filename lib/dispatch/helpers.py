@@ -795,6 +795,12 @@ def _routing_config(ticket: TrackedTicket) -> RoutingConfig | None:
     return ticket.routing_snapshot[0] if ticket.routing_snapshot is not None else central_routing()
 
 
+def _planner_harness(ticket: TrackedTicket) -> str:
+    if ticket.router_picks is not None and ticket.router_picks.planner is not None:
+        return ticket.router_picks.planner.harness
+    return ticket.factory.builder_harness
+
+
 def _resolve_plan_routing(
     ticket: TrackedTicket,
     mode: Literal["light", "full"],
@@ -802,7 +808,7 @@ def _resolve_plan_routing(
 ) -> tuple[Literal["light", "full"], TrackedTicket, Candidate | None]:
     base = ticket.factory_md or ticket.factory
     central = _routing_config(ticket)
-    on = ticket.factory.builder_harness
+    on = _planner_harness(ticket)
     if mode == "light":
         planner = _plan_pick(
             central,
@@ -827,16 +833,20 @@ def _resolve_plan_routing(
 
 
 def _disabled_harnesses(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
-    if table is None or not table.has_share_override:
+    if table is None or not (
+        table.has_share_override if role in ("build", "review") else table.has_role_shares(role)
+    ):
         return frozenset()
-    entries = table.build if role == "build" else table.review
+    entries = table.entries_for(role)
     return frozenset(KNOWN_HARNESSES) - {entry.harness for entry in entries}
 
 
 def _zero_shares(table: ShareTable | None, role: DrawRole) -> frozenset[str]:
-    if table is None or not table.has_share_override:
+    if table is None or not (
+        table.has_share_override if role in ("build", "review") else table.has_role_shares(role)
+    ):
         return frozenset()
-    entries = table.build if role == "build" else table.review
+    entries = table.entries_for(role)
     return frozenset(entry.harness for entry in entries if entry.share <= 0)
 
 
@@ -1007,16 +1017,68 @@ def _router_picks(
         ),
     )
     plan_slot = plan_slot_for(plan_mode_of(None if brief is None else brief.body))
-    planner = _plan_pick(
-        central,
-        base,
-        refused,
-        on=builder.harness,
-        slot=plan_slot,
-        require_slot=plan_slot == "plan:light",
-    )
-    if planner is None and plan_slot == "plan:light":
-        planner = _plan_pick(central, base, refused, on=builder.harness, slot="plan")
+    if live is not None and live.has_role_shares("plan") and builder_only is None:
+        def _plan_share_pick(slot: str, *, require_slot: bool = False) -> Candidate | None:
+            pool, source = slot_pool(slot, routing=central, factory=base)
+            if require_slot and source == "factory-fallback":
+                return None
+            if source != "routing.yml" or central is None:
+                return _plan_pick(
+                    central, base, refused, on=builder.harness, slot=slot, require_slot=require_slot
+                )
+            plan_draw = drawn("plan", slot, None)
+            blocked = set(_UNQUEUEABLE) | _disabled_harnesses(live, "plan")
+            zero_share = _zero_shares(live, "plan")
+            deprioritized: frozenset[str] = frozenset()
+            if looked_up is not None:
+                pool_harnesses = {c.harness for c in pool} - (
+                    plan_draw.off if plan_draw is not None else frozenset()
+                )
+                draw_will_win = (
+                    plan_draw is not None
+                    and plan_draw.picked
+                    and plan_draw.harness in pool_harnesses
+                    and plan_draw.harness not in blocked
+                    and plan_draw.harness not in refused
+                )
+                if not draw_will_win:
+                    skip_already = blocked | refused | (plan_draw.off if plan_draw is not None else frozenset())
+                    if plan_draw is not None:
+                        skip_already = skip_already | {plan_draw.harness}
+                    deprioritized = _fallback_deprioritized(
+                        "plan", pool, looked_up, central.shares, skip_already=skip_already
+                    )
+            try:
+                resolved = resolve_slot(
+                    slot,
+                    routing=central,
+                    factory=base,
+                    refused_harnesses=refused,
+                    unavailable_harnesses=blocked,
+                    drawn=plan_draw,
+                    zero_share_harnesses=zero_share,
+                    deprioritized_harnesses=deprioritized,
+                )
+            except RoutingError:
+                return None
+            if require_slot and resolved.source == "factory-fallback":
+                return None
+            return Candidate(resolved.harness, resolved.model, resolved.effort)
+
+        planner = _plan_share_pick(plan_slot, require_slot=plan_slot == "plan:light")
+        if planner is None and plan_slot == "plan:light":
+            planner = _plan_share_pick("plan")
+    else:
+        planner = _plan_pick(
+            central,
+            base,
+            refused,
+            on=builder.harness,
+            slot=plan_slot,
+            require_slot=plan_slot == "plan:light",
+        )
+        if planner is None and plan_slot == "plan:light":
+            planner = _plan_pick(central, base, refused, on=builder.harness, slot="plan")
     return RouterPicks(
         builder,
         reviewer,
@@ -1169,6 +1231,7 @@ def fallback_candidate(
     placeable: Callable[[str], bool],
     factory: FactoryConfig | None,
     central: RoutingConfig | None,
+    off_plan: Collection[str] = (),
 ) -> Candidate | None:
     """Return the first placeable candidate outside the opposing side's family."""
     if not routing_enabled or recipient == "grok":
@@ -1176,7 +1239,7 @@ def fallback_candidate(
     if action == "review":
         slot, opposing, off = "review", builder, off_review
     elif action == "plan":
-        slot, opposing, off = plan_slot_for(plan_mode), reviewer, ()
+        slot, opposing, off = plan_slot_for(plan_mode), reviewer, off_plan
     elif action in ("build", "fix"):
         slot, opposing, off = build_role_for_ticket_type(ticket_type), reviewer, off_build
     else:

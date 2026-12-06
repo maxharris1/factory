@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 
 from lib.dispatch.helpers import (
     _comment_link,
+    _planner_harness,
     _round_number,
     _scope,
     _stored_plan_mode,
@@ -333,7 +334,7 @@ class PlanCoordinator:
                         repo=ticket.repo,
                         ticket_id=ticket.ticket_id,
                         action="plan",
-                        recipient=ticket.factory.builder_harness,
+                        recipient=_planner_harness(ticket),
                         source_comment_id=comment.id,
                         timeout_seconds=ticket.job_timeout_minutes * 60,
                         generation=generation,

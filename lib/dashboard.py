@@ -176,6 +176,10 @@ Ticket rows (#670, #671): each status.json `tickets` row carries
 the time is unknown). An `abandoned` ticket with a stored `closed_at` (#991)
 counts its current visit, and so its age and `stopped.at`, from that close.
 
+Urgent (#3294): each `tickets` row carries `urgent`, its ticket_priority
+mark looked up by lowercased repo and ticket id; false with no mark or no
+table.
+
 Titles (#1751): each feeder item and each `tickets` row carries `title`,
 the feeder_items title through `_clean` capped at 120. A ticket row's is
 looked up in the whole feeder_items table by repo (casefolded) and issue
@@ -2945,7 +2949,7 @@ def _read_db(
     # Each running or queued job's ticket as stored, to find its history.
     active: list[tuple[dict, str, str]] = []
     unplaced_running = 0
-    marks = priority_marks(connection) if jobs else {}
+    marks = priority_marks(connection)
     running_on: dict[str, int] = {}  # running jobs per device they are placed on
     if jobs:
         for row in connection.execute(
@@ -3134,6 +3138,7 @@ def _read_db(
                 {
                     **ref,
                     "title": titles.get((str(row["repo"]).casefold(), issue)),
+                    "urgent": marks.get((str(row["repo"]).lower(), str(row["ticket_id"])), PriorityMark()).urgent,
                     "tracker": _enum(row["tracker"], TRACKERS),
                     "state": state,
                     "round": int(row["review_round"]),

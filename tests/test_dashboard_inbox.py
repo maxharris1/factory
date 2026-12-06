@@ -140,6 +140,42 @@ def test_groups_keep_the_kinds_order_and_list_the_longest_wait_first(seeded: dic
     ]
 
 
+def _hold(issue: str, ref: str, kind: str = "ticket") -> dict:
+    return {"repo": "acme/app", "issue": issue, "state": "waiting-blocked",
+            "blocked_by": [{"kind": kind, "ref": ref, "path": "lib/x.py" if kind == "file" else None, "note": None}]}
+
+
+RANKED = {"A question for you": ["acme/app#4", "acme/app#5", "acme/app#78", "acme/app#2", "acme/app#3",
+                                 "acme/app#1", "acme/app#8", "acme/app#9"],
+          "Stopped, needs a call": ["acme/app#10", "acme/app#11"]}
+
+
+def _ranked(seeded: dict) -> dict:
+    template = seeded["tickets"][0]
+    snapshot = _with_flags(_with_rows(seeded, [
+        _row(template, "1", "question", age=900),
+        dict(_row(template, "2", "question", age=10), urgent=True),
+        dict(_row(template, "3", "question"), urgent=True),
+        dict(_row(template, "4", "question", age=5), urgent=True),
+        _row(template, "5", "question", age=7),
+        _row(template, "78", "question", age=3, pr="78", source="#77"),
+        _row(template, "8", "question", age=20),
+        _row(template, "9", "question"),
+        _row(template, "11", "stuck", age=500),
+        _row(template, "10", "stuck", age=1),
+    ]), [_flag("77", "critical-path-blocker", "gates others"), _flag("8", "ci-silent", "not a blocker")])
+    snapshot["feeder"] = _feeder([_hold("50", "acme/app#4"), _hold("51", "acme/app#5", "file"),
+                                  _hold("52", "acme/app#10")])
+    return snapshot
+
+
+def test_groups_order_critical_path_then_urgent_then_longest_wait(seeded: dict) -> None:
+    snapshot = _ranked(seeded)
+    assert [(kind.heading, [inbox.row_key(row) for row in rows]) for kind, rows in inbox.groups(snapshot)] == list(
+        RANKED.items())
+    assert [(label, keys) for label, _, keys in _groups(render_pages(snapshot)["inbox.html"])] == list(RANKED.items())
+
+
 def test_a_row_reads_its_tone_id_pr_age_and_title(hostile: dict) -> None:
     rows = re.findall(r'<li class="in-row" data-key="[^"]*" tabindex="0">(.*?)</li>',_list(render_pages(hostile)["inbox.html"]))
     shown = "script&gt;#"
@@ -171,6 +207,34 @@ def _script(tmp_path: Path, snapshot: dict, ids: list[str], actions: list | None
 def test_the_script_list_is_the_server_list(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     assert _script(tmp_path, snapshot, ["in-list"])["html"]["in-list"] == _list(render_pages(snapshot)["inbox.html"])
+
+
+@needs_node
+def test_the_script_list_matches_that_order(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _ranked(seeded)
+    listed = _script(tmp_path, snapshot, ["in-list"])["html"]["in-list"]
+    assert listed == _list(render_pages(snapshot)["inbox.html"])
+    assert re.findall(r'data-key="([^"]*)"', listed) == [key for keys in RANKED.values() for key in keys]
+
+    template = seeded["tickets"][0]
+    passed = _with_flags(_with_rows(seeded, [
+        dict(_row(template, "1", "question", age=10), urgent=True, owner={"who": "driver", "note": "a"}),
+        dict(_row(template, "2", "question", age=500), owner={"who": "driver", "note": "b"}),
+    ]), [_flag("1", "critical-path-blocker", "gates others")])
+    passed["feeder"] = _feeder([_hold("50", "acme/app#1")])
+    panel = _drawn(tmp_path, passed)["html"]["in-driver"]
+    body = panel.split('<h2 class="in-pass">Passed to the driver by you</h2>', 1)[1]
+    assert re.findall(r'data-key="([^"]*)"', body) == ["acme/app#2", "acme/app#1"]
+
+    first, second, young = _repeats(template, 3)
+    first["state_age_seconds"] = 5000
+    young.update(state_age_seconds=10, urgent=True)
+    bulk = _with_rows(seeded, [first, second, young])
+    bulk["feeder"] = _feeder([_hold("50", "acme/app#R-3")])
+    out = _bulk(tmp_path, bulk, SESSION, [OPEN_BULK, ["settle", None], ["snap", ["in-list", "in-card"]]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert re.findall(r'data-key="([^"]*)"', opened["in-list"]) == ["acme/app#R-3", "acme/app#R-1", "acme/app#R-2"]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-2", "app#R-3"]
 
 
 @needs_node

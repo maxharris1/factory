@@ -48,7 +48,7 @@ READ_ONLY_TEXT: dict[str, str] = {
 }
 
 ROLES = ("build", "review", "plan", "orchestrate", "qa")
-DRAWN_ROLES = ("build", "review")
+DRAWN_ROLES = ROLES
 ROLE_SLOTS = {
     "build": ("build", "build:feature", "build:bug", "build:refactor", "build:perf"),
     "review": ("review",),
@@ -97,13 +97,26 @@ ROUTING_CONFIG = {
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
     "rules": {
         "build": (
-            "Lean sends a harness the hard tickets, the easy ones, or any. A share of 0 is a fallback. "
-            "Each ticket\u2019s draw is fixed by its repo and number, so the same ticket always lands "
-            "the same way under a given mix."
+            "Lean sends a harness the hard tickets, the easy ones, or any. A share of 0 is a fallback "
+            "(row order breaks fallback ties). Each ticket\u2019s draw is fixed by its repo and number, "
+            "so the same ticket always lands the same way under a given mix."
         ),
         "review": (
             "A reviewer never comes from the builder\u2019s model family, so a share here is of the reviews "
-            "that harness may take. A mix that leaves a builder with no reviewer is refused."
+            "that harness may take. A share of 0 is a fallback (row order breaks ties). A mix that leaves "
+            "a builder with no reviewer is refused."
+        ),
+        "plan": (
+            "A share of 0 is a fallback (row order breaks fallback ties). Each ticket\u2019s draw is fixed "
+            "by its repo and number, so the same ticket always lands the same way under a given mix."
+        ),
+        "orchestrate": (
+            "A share of 0 is a fallback (row order breaks fallback ties). Saved shares and row order "
+            "govern orchestrate routing."
+        ),
+        "qa": (
+            "A share of 0 is a fallback (row order breaks fallback ties). Saved shares and row order "
+            "govern QA routing."
         ),
         "ordered": (
             "No ratio is drawn for this role. Candidates are listed in configured preference order "
@@ -116,6 +129,11 @@ ROUTING_CONFIG = {
         "mixPrefix": "mix version ",
         "mixSaved": " · saved ",
         "mixSaveTimeUnavailable": " · save time unavailable",
+        "mixNameOpen": " · \u201c",
+        "mixNameClose": "\u201d",
+        "nameLabel": "name this mix",
+        "nameAria": "Mix name",
+        "nameNeedsChange": "Change a share or pool to save a named mix",
         "trackedDefaults": "tracked defaults",
         "notSavedYet": " · not saved yet",
         "routingMissing": "config/routing.yml not found",
@@ -166,7 +184,12 @@ ROUTING_CONFIG = {
         "moreLabel": "+",
         "lessAria": "5 fewer in 100",
         "moreAria": "5 more in 100",
+        "shareAria": " share percent",
         "leanAria": " build lean",
+        "removeLabel": "Remove",
+        "removeAria": "Remove ",
+        "totalPrefix": "Total: ",
+        "totalBadSuffix": " — must equal 100% to save",
         "addLabel": "+ Add a harness",
         "addAria": "Add a harness to ",
         "addNone": "No more harnesses to add.",
@@ -176,6 +199,11 @@ ROUTING_CONFIG = {
         "addModelAria": "Add a model slug",
         "addModelHarness": "Harness for the model slug",
         "addModelSlug": "Model slug",
+        "catalogLabel": "Saved models for ",
+        "catalogEmpty": "No models in catalog.",
+        "removeModelAria": "Remove model ",
+        "inUseTag": "in use",
+        "inUseTitle": "Currently selected in: ",
     },
 }
 
@@ -311,9 +339,11 @@ def _mix_text(mix: object) -> str:
         version = None
     saved = _utc(mix.get("saved_at"))
     if version is not None:
-        if saved is not None:
-            return f"{t['mixPrefix']}{version}{t['mixSaved']}{saved}"
-        return f"{t['mixPrefix']}{version}{t['mixSaveTimeUnavailable']}"
+        name = mix.get("name")
+        named = f"{t['mixPrefix']}{version}"
+        if isinstance(name, str) and name:
+            named += f"{t['mixNameOpen']}{name}{t['mixNameClose']}"
+        return named + (t["mixSaved"] + saved if saved is not None else t["mixSaveTimeUnavailable"])
     if saved is not None:
         return f"{t['trackedDefaults']}{t['mixSaved']}{saved}"
     return f"{t['trackedDefaults']}{t['notSavedYet']}"
@@ -408,7 +438,10 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
         if not isinstance(seat, dict):
             continue
         listed = bool(seat.get("listed"))
+        on = bool(seat.get("on"))
         flag = seat.get("flag")
+        if listed and not on:
+            continue
         if not listed and flag != "unlisted":
             continue
         harness = row["harness"]
@@ -417,6 +450,22 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
             editor_entries.append((harness, row, seat))
 
     cands = _slot_candidates(roles_map, role)
+    if not by_harness and role not in ("build", "review") and cands:
+        seen_fallback: set[str] = set()
+        for cand in cands:
+            h = cand["harness"]
+            if h in seen_fallback:
+                continue
+            seen_fallback.add(h)
+            seat = {
+                "model": cand.get("model"),
+                "listed": True,
+                "on": True,
+                "share": 100 if len(seen_fallback) == 1 else 0,
+                "flag": None,
+            }
+            by_harness[h] = ({"harness": h, "difficulty": "any", role: seat}, seat)
+            editor_entries.append((h, by_harness[h][0], seat))
     ordered_harnesses: list[str] = []
     seen: set[str] = set()
     for cand in cands:

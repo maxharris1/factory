@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Protocol
+
+from lib.harnesses.resume_steer import (
+    Ack,
+    Action,
+    Cancel,
+    ChildExited,
+    Launch,
+    PauseBudget,
+    Phase,
+    Record,
+    ResumeBudget,
+    ResumeCommand,
+    SetPaused,
+    State,
+    Steer,
+    Terminate,
+    Unsupported,
+    step,
+)
+from lib.steer_control import SteerError, ack_request, poll_requests
+
+if TYPE_CHECKING:
+    from lib.job_run import Budget, Log
+
+
+class SteerSession(Protocol):
+    @property
+    def harness_session_id(self) -> str | None: ...
+
+    def record_steer(
+        self, actor: str, op: str, text: str | None, status: str, pinned_to_pr: bool = False
+    ) -> None: ...
+
+    def set_paused(self, paused: bool) -> None: ...
+
+
+class SteerLoop:
+    def __init__(
+        self,
+        spool: Path,
+        job_id: str,
+        resume: ResumeCommand | Unsupported,
+        session: SteerSession,
+        budget: Budget,
+        log: Log,
+    ) -> None:
+        self._spool = spool
+        self._job_id = job_id
+        self._session = session
+        self._budget = budget
+        self._state = State(Phase.RUNNING, resume)
+        self._kept: tuple[Action, ...] = ()
+        self._stepped: set[str] = set()
+        self._log = log
+        self._unacked: dict[str, Ack] = {}
+        self._poll_errors: set[str] = set()
+
+    def tick(self) -> Literal["keep", "stop", "cancel"]:
+        for actions in self._steps():
+            cut = next((i for i, action in enumerate(actions) if isinstance(action, Terminate)), None)
+            if cut is not None:
+                self._run(actions[:cut])
+                self._kept = actions[cut + 1 :]
+                return "cancel" if any(isinstance(action, Cancel) for action in self._kept) else "stop"
+            self._run(actions)
+        return "keep"
+
+    def idle(self) -> tuple[str, ...] | Literal["paused", "cancel"]:
+        for actions in self._steps():
+            if (argv := self._run(actions)) is not None:
+                return argv
+            if any(isinstance(action, Cancel) for action in actions):
+                return "cancel"
+        return "paused"
+
+    def after(self, by_itself: bool) -> tuple[str, ...] | Literal["paused", "end"]:
+        if by_itself:
+            self._state, actions = step(self._state, ChildExited())
+        else:
+            actions, self._kept = self._kept, ()
+        if (argv := self._run(actions)) is not None:
+            return argv
+        return "paused" if self._state.phase is Phase.PAUSED else "end"
+
+    def _steps(self) -> Iterator[tuple[Action, ...]]:
+        try:
+            requests = poll_requests(self._spool, self._job_id)
+        except (SteerError, OSError) as error:
+            if str(error) not in self._poll_errors:
+                self._poll_errors.add(str(error))
+                self._log(f"steer poll failed: {error}")
+            return
+        pending = {request.id for request in requests}
+        self._unacked = {request_id: ack for request_id, ack in self._unacked.items() if request_id in pending}
+        for ack in list(self._unacked.values()):
+            self._ack(ack)
+        for request in requests:
+            if request.id not in self._stepped:
+                self._stepped.add(request.id)
+                self._state, actions = step(
+                    self._state, Steer(request, self._session.harness_session_id)
+                )
+                yield actions
+
+    def _run(self, actions: tuple[Action, ...]) -> tuple[str, ...] | None:
+        argv = None
+        for action in actions:
+            match action:
+                case Ack():
+                    self._ack(action)
+                case Record(actor, op, text, status, pinned_to_pr):
+                    self._session.record_steer(actor, op, text, status, pinned_to_pr)
+                case PauseBudget():
+                    self._budget.pause()
+                case ResumeBudget():
+                    self._budget.resume()
+                case SetPaused(paused):
+                    self._session.set_paused(paused)
+                case Launch(launch_argv):
+                    argv = launch_argv
+                case Terminate() | Cancel():
+                    pass
+        return argv
+
+    def _ack(self, ack: Ack) -> None:
+        try:
+            acked = ack_request(self._spool, ack.request_id, ack.status, ack.detail)
+            reason = "no pending request"
+        except (SteerError, OSError) as error:
+            acked, reason = False, str(error)
+        if acked:
+            self._unacked.pop(ack.request_id, None)
+            return
+        if ack.request_id not in self._unacked:
+            self._log(f"steer ack {ack.request_id} failed: {reason}")
+        self._unacked[ack.request_id] = ack

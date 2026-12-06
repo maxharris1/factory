@@ -11,18 +11,23 @@ import time
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
 from lib import cli, dashboard, dashboard_evals
 from lib.brief import render_qa_brief
 from lib.commands import common as commands_common
+from lib.dashboard_pages import inbox
 from lib.dashboard_pages.backlog import backlog_model
+from lib.factory_md import load_factory_md
 from lib.journeys import load_feature_map, map_ids, match_pr_surface, parse_source_paths, skill_dir
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.regenerate_brief_snapshots import QA_FACTS
+from tests.test_dashboard_inbox import OPEN_BULK, SESSION, _bulk, _drawn, _ids
+from tests.test_dashboard_layout import _snapshot, needs_node
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
 SKILL_MD = SKILL_ROOT / "SKILL.md"
@@ -30,6 +35,7 @@ FEATURES_DIR = SKILL_ROOT / "features"
 EXPECTED_JOURNEYS = frozenset({
     "dashboard-mission-control",
     "dashboard-backlog-gates",
+    "dashboard-inbox-order",
     "cli-scratch-db",
 })
 EXPECTED_PINNED = frozenset({
@@ -37,6 +43,7 @@ EXPECTED_PINNED = frozenset({
     "verify-factory/features/README.md",
     "verify-factory/features/cli-scratch-db.md",
     "verify-factory/features/dashboard-backlog-gates.md",
+    "verify-factory/features/dashboard-inbox-order.md",
     "verify-factory/features/dashboard-mission-control.md",
 })
 
@@ -125,6 +132,30 @@ def test_verify_factory_journeys_and_brief_discovery() -> None:
     assert '"method": "verify-factory"' in brief
 
 
+def test_every_journey_url_is_on_the_origin_the_qa_brief_permits() -> None:
+    config, _findings = load_factory_md(ROOT / "factory.md")
+    assert config is not None and config.qa is not None
+    brief = render_qa_brief(replace(QA_FACTS, verify="verify-factory", lane_config=config.qa.lane), "claude-cloud")
+    permitted = re.search(r"Give input only through the UI at `([^`]+)`", brief).group(1)
+    origin = urlsplit(permitted)._replace(path="", query="", fragment="")
+    for path in sorted(FEATURES_DIR.glob("*.md")):
+        text = re.sub(r"\$\{[A-Z_]+:-([^}]*)\}", r"\1", path.read_text(encoding="utf-8"))
+        for url in re.findall(r"https?://[^\s`)'\"]+", text):
+            assert urlsplit(url)._replace(path="", query="", fragment="") == origin, (path.name, url)
+
+
+def test_every_browser_journey_proof_allows_the_favicon_console_error() -> None:
+    proofs = {
+        path.name: re.search(r"^- \*\*Proof\.\*\*.*$", path.read_text(encoding="utf-8"), re.M)
+        for path in sorted(FEATURES_DIR.glob("dashboard-*.md"))
+    }
+    assert proofs
+    for name, proof in proofs.items():
+        assert proof is not None, name
+        assert "`GET /api/session -> 404`" in proof.group(0), name
+        assert "`GET /favicon.ico -> 404`" in proof.group(0), name
+
+
 def test_verify_factory_is_pinned_in_skills_lock() -> None:
     assert verify_pin(ROOT) == []
     factory_hashes = load_pin(ROOT).factory_hashes()
@@ -168,11 +199,16 @@ def _orch_commands(text: str) -> list[str]:
     return commands
 
 
-def _seed_scratch_lane(lane_dir: Path) -> Path:
+def _lane():
     spec = importlib.util.spec_from_file_location("qa_dashboard_lane", ROOT / "deploy" / "qa-dashboard-lane.py")
     assert spec is not None and spec.loader is not None
     lane = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lane)
+    return lane
+
+
+def _seed_scratch_lane(lane_dir: Path) -> Path:
+    lane = _lane()
     run_dir = lane_dir / "run"
     db, evals = run_dir / "orch.db", run_dir / "evals"
     evals.mkdir(parents=True)
@@ -487,3 +523,66 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         "lib/dashboard_static/css/accounts.css",
     ):
         assert qa_only not in all_seeded, qa_only
+
+
+INBOX_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order"
+INBOX_ORDER = {
+    "inbox-order-initial": {
+        "Review stopped on a repeat": ["acme/app#R-3", "acme/app#R-1", "acme/app#R-2"],
+        "A question for you": ["acme/app#4", "acme/app#78", "acme/app#2", "acme/app#1", "acme/app#8", "acme/app#9"],
+        "Stopped, needs a call": ["acme/app#10", "acme/app#11"],
+    },
+    "inbox-order-poll": {
+        "Review stopped on a repeat": ["acme/app#R-3", "acme/app#R-1", "acme/app#R-2"],
+        "A question for you": ["acme/app#78", "acme/app#1", "acme/app#2", "acme/app#8", "acme/app#4", "acme/app#9"],
+        "Stopped, needs a call": ["acme/app#10", "acme/app#11"],
+    },
+}
+
+
+def _inbox_pack(tmp_path: Path) -> dict:
+    return {**_snapshot(tmp_path), **json.loads((INBOX_PACK / "status.json").read_text(encoding="utf-8"))}
+
+
+def _inbox_order(snapshot: dict) -> dict[str, list[str]]:
+    return {kind.heading: [inbox.row_key(row) for row in rows] for kind, rows in inbox.groups(snapshot)}
+
+
+def _quoted(keys: list[str]) -> str:
+    return ", ".join(f"`{key}`" for key in keys)
+
+
+def test_verify_factory_inbox_order_journey_shows_the_rank_on_load_and_after_a_poll(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
+    for feature, order in INBOX_ORDER.items():
+        bullet = next(line for line in _section(doc, "Sub-features").splitlines() if f"`{feature}`" in line)
+        assert _quoted(order["A question for you"]) in bullet, feature
+    driving = _section(doc, "Driving it with verify-factory")
+    assert "QA_LANE_PACK" not in doc
+    assert _bash_blocks(driving) == []
+    assert "Give no input and do not reload." in driving
+
+    snapshot = _inbox_pack(tmp_path / "seed")
+    assert _inbox_order(snapshot) == INBOX_ORDER["inbox-order-initial"]
+    assert _inbox_order(_lane().order_poll(snapshot)) == INBOX_ORDER["inbox-order-poll"]
+
+    feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", {
+        path.name: path.read_text(encoding="utf-8") for path in sorted(FEATURES_DIR.iterdir()) if path.is_file()})
+    for path in ("lib/dashboard_pages/inbox.py", "lib/dashboard_static/js/inbox.js", "lib/dashboard.py"):
+        assert "dashboard-inbox-order" in match_pr_surface([path], feature_map=feature_map).source_path_journeys, path
+
+
+@needs_node
+def test_verify_factory_inbox_order_pack_keeps_passed_and_bulk_lists_longest_first(tmp_path: Path) -> None:
+    snapshot = _inbox_pack(tmp_path / "seed")
+    panel = _drawn(tmp_path / "passed", snapshot)["html"]["in-driver"]
+    body = panel.split('<h2 class="in-pass">Passed to the driver by you</h2>', 1)[1]
+    assert re.findall(r'data-key="([^"]*)"', body) == ["acme/app#21", "acme/app#20"]
+
+    out = _bulk(tmp_path / "bulk", snapshot, SESSION, [OPEN_BULK, ["settle", None], ["snap", ["in-list", "in-card"]]])
+    (opened,) = [step["snap"] for step in out["steps"] if "snap" in step]
+    assert [shown.split(" ")[0] for shown in _ids(opened["in-card"])] == ["app#R-1", "app#R-2", "app#R-3"]
+
+    doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
+    assert "`acme/app#21`, `acme/app#20`" in doc
+    assert "`app#R-1`, `app#R-2`, `app#R-3`" in doc

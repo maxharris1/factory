@@ -493,4 +493,64 @@ def test_a_linear_project_reads_no_closed_issues(tmp_path: Path) -> None:
     assert not any(call.startswith("closed-since:") for call in github.calls)
 
 
+def test_due_split_parent_rechecks_cap_per_cycle_and_rotate_oldest_first(tmp_path: Path) -> None:
+    from lib.feeder import SPLIT_RECHECK_MAX_PER_CYCLE, SPLIT_UNSETTLED_TABLE
+
+    feeder, queue, github, clock = board(tmp_path, {11: auto_part(1), 12: auto_part(2)})
+    parents = list(range(100, 100 + SPLIT_RECHECK_MAX_PER_CYCLE + 3))
+    with queue.connect() as connection:
+        connection.executemany(
+            f"INSERT INTO {SPLIT_UNSETTLED_TABLE} (repo, parent, checked_at) VALUES (?, ?, ?)",
+            [(REPO.lower(), p, 100.0 + i) for i, p in enumerate(parents)],
+        )
+    for p in parents:
+        github.filed[(REPO, p)] = {"title": f"Parent {p}", "body": "", "state": "open", "labels": ()}
+    github.calls.clear()
+    clock[0] += 1_000.0
+    feeder.feed_once()
+    first_batch = [
+        int(call.rsplit("#", 1)[1]) for call in github.calls if call.startswith("split-children:")
+    ]
+    assert first_batch == parents[:SPLIT_RECHECK_MAX_PER_CYCLE]
+
+    github.calls.clear()
+    clock[0] += 10.0
+    feeder.feed_once()
+    second_batch = [
+        int(call.rsplit("#", 1)[1]) for call in github.calls if call.startswith("split-children:")
+    ]
+    assert second_batch == parents[SPLIT_RECHECK_MAX_PER_CYCLE:]
+
+
+def test_split_parent_recheck_breaks_on_quota_deferred_and_preserves_remaining(tmp_path: Path) -> None:
+    from lib.feeder import SPLIT_UNSETTLED_TABLE
+    from lib.poll_source import QuotaDeferred
+
+    feeder, queue, github, clock = board(tmp_path, {11: auto_part(1), 12: auto_part(2)})
+    parents = [201, 202, 203]
+    with queue.connect() as connection:
+        connection.executemany(
+            f"INSERT INTO {SPLIT_UNSETTLED_TABLE} (repo, parent, checked_at) VALUES (?, ?, ?)",
+            [(REPO.lower(), p, 100.0 + i) for i, p in enumerate(parents)],
+        )
+    for p in parents:
+        github.filed[(REPO, p)] = {"title": f"Parent {p}", "body": "", "state": "open", "labels": ()}
+    attempted: list[int] = []
+
+    def defer(repo: str, parent_num: int):
+        attempted.append(parent_num)
+        raise QuotaDeferred("secondary limit")
+
+    github.split_children = defer
+    clock[0] += 1_000.0
+    feeder.feed_once()
+    assert attempted == [201]
+    with queue.connect() as connection:
+        kept = dict(connection.execute(
+            f"SELECT parent, checked_at FROM {SPLIT_UNSETTLED_TABLE} WHERE repo = ?", (REPO.lower(),)
+        ).fetchall())
+    assert kept == {201: 100.0, 202: 101.0, 203: 102.0}
+
+
+
 
