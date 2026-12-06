@@ -3314,7 +3314,118 @@ def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch_or_heartbeat(
     assert slow.header()["result"] == plain.header()["result"] == "PASS"
 
     slow.worker.stream_activity()
-    assert len(calls) == 1
+    assert len(calls) == len(seen["slow"]) + 1
     assert [line for line in slow.logs if "activity stream" in line] == [
         "qa lane 1 of run-784-claude-cloud: activity stream: TimeoutError: conversation fetch timed out"
+    ] * len(calls)
+
+
+def test_every_running_tick_polls_even_while_an_earlier_poll_is_running(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    calls: list[float] = []
+
+    def held(agent_id: str) -> list[ActivityEntry]:
+        calls.append(lab.run.now[0])
+        if len(calls) == 1:
+            for _ in range(3):
+                lab.run.now[0] += 15
+                lab.worker.tick()
+        return activity(agent_id)
+
+    lab.fakes["claude-cloud"].activity = held
+    lab.worker.tick()
+    lab.worker.stream_activity()
+    lab.worker.stream_activity()
+
+    assert len(calls) == 4
+    assert lab.lanes()[0][3] == "running"
+
+
+@pytest.mark.parametrize("silent_first", [True, False])
+def test_a_pending_poll_survives_a_worker_restart(
+    tmp_path: Path, replay_root: Path, silent_first: bool
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    expected = ["final message"]
+    if silent_first:
+        lab.silent.add((0, 1))
+        activity.say("start")
+        lab.tick()
+        lab.silent.clear()
+        expected = ["start", "final message"]
+    activity.say("final message")
+    lab.worker.tick()
+    assert lab.lanes()[0][3] == "reported"
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == expected
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+
+
+def test_a_locked_telemetry_table_keeps_the_pending_poll(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = telemetry.ensure_table
+    locked = [True]
+
+    def ensure_table(connection: sqlite3.Connection) -> None:
+        if locked[0]:
+            raise sqlite3.OperationalError("database is locked")
+        real(connection)
+
+    monkeypatch.setattr(telemetry, "ensure_table", ensure_table)
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    job = lab.enqueue(ids=1)
+    activity.say("final evidence")
+    lab.tick()
+    assert lab.lanes()[0][3] == "reported"
+    locked[0] = False
+    lab.tick(2)
+
+    lane = lane_id(lab)
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["final evidence"]
+    assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
+    assert [line for line in lab.logs if "qa activity" in line] == [
+        "qa activity streams: OperationalError: database is locked"
     ]
+
+
+def test_a_replay_finishes_only_after_a_poll_that_started_after_the_lane_closed(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    activity.say("first")
+    lab.tick()
+
+    def closes_during_poll(agent_id: str) -> list[ActivityEntry]:
+        seen = activity(agent_id)
+        lab.fakes["claude-cloud"].activity = activity
+        activity.say("final")
+        lab.silent.clear()
+        lab.worker.tick()
+        return seen
+
+    lab.fakes["claude-cloud"].activity = closes_during_poll
+    lab.worker.tick()
+    lab.worker.stream_activity()
+    assert lab.lanes()[0][3] == "reported"
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["first"]
+    assert [row[4] for row in lane_telemetry(lab)] == [None]
+
+    lab.worker.stream_activity()
+    finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["first", "final"]
+    assert [row[4] for row in lane_telemetry(lab)] == [finished]
