@@ -4787,7 +4787,13 @@ QA_STUB = Path(__file__).parent / "fixtures" / "routing_add_model" / "stub.js"
 LANE_POLL = ["poll", None]
 
 
-def _drive_qa_fixture(tmp_path, base, actions, *, stubbed=True):
+RELEASE_ACTION = (
+    "    } else if (kind === 'release') {\n"
+    "      window.qaFixtureRelease();\n"
+)
+
+
+def _drive_qa_fixture(tmp_path, base, actions, *, stubbed=True, browser_focus=False):
     snapshot = _ordered_catalog_snapshot(base)
     assert snapshot["routing_editor"]["version"] is None
     harness = live_editor._editor_harness(None, [])
@@ -4795,9 +4801,13 @@ def _drive_qa_fixture(tmp_path, base, actions, *, stubbed=True):
     assert harness.count("\neval(script);\n") == 1
     if stubbed:
         harness = harness.replace("\neval(script);\n", f"\neval({json.dumps(stub)});\neval(script);\n")
+    actions_js = TYPE_ACTION
+    if browser_focus:
+        harness = "let slugNode = null;\n" + harness.replace(*legacy.DETACH_BLURS).replace(*legacy.FOCUS_MOVES_CARET)
+        actions_js += CARET_ACTIONS + RELEASE_ACTION
     lane = [["poll", snapshot] if action == LANE_POLL else action for action in actions]
     return run_harness(
-        tmp_path, harness.replace(live_editor.ACT_KEY, TYPE_ACTION + live_editor.ACT_KEY),
+        tmp_path, harness.replace(live_editor.ACT_KEY, actions_js + live_editor.ACT_KEY),
         render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], lane,
     )
 
@@ -4828,6 +4838,20 @@ def test_qa_fixture_queues_then_applies_a_slug_into_the_catalog(tmp_path, base):
         row = _harness_row(html, "gemini")
         assert "qa-new-slug" in [o["value"] for o in row["model_select"]["options"]]
         assert [o["value"] for o in row["effort_select"]["options"]] == EVERY_EFFORT
+
+
+@needs_node
+def test_qa_fixture_holds_a_slug_until_released_so_a_lane_can_select_first(tmp_path, base):
+    out = _drive_qa_fixture(tmp_path, base, [
+        *_add_slug("gemini", "qa-held-slug"), LANE_POLL, LANE_POLL, LANE_POLL, LANE_POLL, READ_SLUG,
+        ["select", {"pick": SLUG_INPUT, "start": 2, "end": 5}], ["exists", SLUG_ROW], ["caret", None],
+        ["release", None], LANE_POLL, READ_SLUG, ["caret", None],
+    ], browser_focus=True)
+    held, applied = live_editor._reads(out)
+    assert held["text"] == "queued (applies within ~2 min)"
+    assert applied["text"] == "applied: qa-held-slug added for gemini"
+    kept = {"active": True, "connected": True, "value": "qa-held-slug", "selection": [2, 5]}
+    assert [step["caret"] for step in out["steps"] if "caret" in step] == [kept, kept]
 
 
 @needs_node
