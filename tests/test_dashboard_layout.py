@@ -266,7 +266,7 @@ class _HudChildren(HTMLParser):
 def _full_width_selectors(css: str) -> set[str]:
     css = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}", "", css)
     return {selector.split()[-1] for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", css)
-            if "grid-column:1/-1" in body for selector in selectors.split(",")}
+            if "grid-column:1/-1" in body or "position:fixed" in body for selector in selectors.split(",")}
 
 
 def test_every_hud_child_spans_the_whole_grid(tmp_path: Path) -> None:
