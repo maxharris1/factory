@@ -1,8 +1,11 @@
-"""lib/wait_brief.py: the brief's typed shape, its JSON and key gate (#3429), and its value types."""
+"""lib/wait_brief.py: typed shape, JSON and key gate, value types, string limits, controls, and redaction."""
 
 import copy
 import dataclasses
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -191,6 +194,88 @@ def test_optional_strings_may_be_empty():
     assert parse_brief(json.dumps(brief.as_dict()), WHY) == brief
 
 
+def test_a_context_key_redact_would_change_is_rejected(monkeypatch):
+    monkeypatch.setattr("lib.dashboard.redact", lambda text: "[redacted]" if text == "question_id" else text)
+
+    assert parse_brief(json.dumps(BASE), WHY) == Rejected("context-key")
+
+
+def test_every_string_is_redacted():
+    from lib.dashboard import redact
+
+    token = "ghp_" + "A1b2" * 9
+    email = "a@b.co"
+    url = "https://example.com/secret"
+    doc = {
+        "tldr": f"Rotate {token} now.",
+        "decision_prompt": f"Send to {email}?",
+        "why_it_matters": f"Leaked at {url}.",
+        "recommended": {"kind": "choice", "id": f"rotate {token}", "reason": f"Matches {email}."},
+        "choices": [
+            {
+                "label": f"Keep {url}",
+                "detail": f"Detail {token}",
+                "reply_text": f"Reply {email}",
+                "is_default": True,
+            },
+            {
+                "label": f"Drop {token}",
+                "detail": f"See {url}",
+                "reply_text": f"Mail {email} and {url}",
+                "is_default": False,
+            },
+        ],
+        "action_context": {"question_id": f"ctx {token}"},
+        "confidence": "medium",
+    }
+
+    brief = parse_brief(json.dumps(doc), WHY)
+
+    assert isinstance(brief, Brief)
+    paths = [
+        ["tldr"],
+        ["decision_prompt"],
+        ["why_it_matters"],
+        ["recommended", "id"],
+        ["recommended", "reason"],
+        ["choices", 0, "label"],
+        ["choices", 0, "detail"],
+        ["choices", 0, "reply_text"],
+        ["choices", 1, "label"],
+        ["choices", 1, "detail"],
+        ["choices", 1, "reply_text"],
+        ["action_context", "question_id"],
+    ]
+    for path in paths:
+        raw = read_field(doc, path)
+        parsed = read_field(brief, path)
+        assert parsed == redact(raw)
+        assert parsed != raw
+
+    exported = json.dumps(brief.as_dict())
+    for secret in (token, email, url):
+        assert secret not in exported
+    assert parse_brief(exported, WHY) == brief
+
+
+def test_cap_applies_to_the_redacted_text():
+    raw_tldr = "Rotate ghp_" + "A1b2" * 60
+    assert len(raw_tldr) == 251
+
+    brief = parse_brief(edited(["tldr"], raw_tldr), WHY)
+
+    assert isinstance(brief, Brief)
+    assert brief.tldr == "Rotate [redacted-token]"
+
+
+def test_importing_the_module_does_not_load_the_dashboard():
+    subprocess.run(
+        [sys.executable, "-c", "import sys, lib.wait_brief; assert 'lib.dashboard' not in sys.modules"],
+        cwd=Path(__file__).resolve().parent.parent,
+        check=True,
+    )
+
+
 @pytest.mark.parametrize(
     ("text", "reason"),
     [
@@ -331,6 +416,8 @@ def test_optional_strings_may_be_empty():
             pytest.param(edited(path, "line one\nline two"), "control", id=f"control-in-{name}")
             for name, path, _cap, _required in FIELDS
         ),
+        pytest.param(edited(["tldr"], "Keep\x07"), "control", id="control-stripped-by-redact"),
+        pytest.param(edited(["tldr"], "x" * 189 + " a@b.co"), "oversize", id="oversize-redaction-grows-past-cap"),
     ],
 )
 def test_rejects(text, reason):

@@ -2,11 +2,14 @@
 
 `parse_brief` accepts one JSON object, optionally inside one backtick code
 fence, whose keys are exactly the fields of `Brief`, `Recommendation` and
-`Choice`. Text fields must be strings, `is_default` a bool, and `kind` and
+`Choice`. Text fields must be strings free of Unicode `Cc` and bidi control
+characters, pass through `lib.dashboard.redact` (imported late), stay within
+their `Limit` cap without truncation, and contain non-whitespace text unless
+the field is optional and empty. `is_default` must be a bool, and `kind` and
 `confidence` one of their literals. `action_context` holds at most
-`MAX_CONTEXT_KEYS` string values under `CONTEXT_KEY` names. Anything else is
-`Rejected(reason)`. A `why` outside `max_actions.WHYS` comes from our code,
-not the model, so it raises.
+`MAX_CONTEXT_KEYS` string values under `CONTEXT_KEY` names that redaction
+leaves unchanged. Anything else is `Rejected(reason)`. A `why` outside
+`max_actions.WHYS` comes from our code, not the model, so it raises.
 """
 
 from __future__ import annotations
@@ -209,7 +212,7 @@ def _context(raw: object) -> MappingProxyType[str, str]:
         raise _Reject("wrong-type")
     if len(raw) > MAX_CONTEXT_KEYS:
         raise _Reject("context-size")
-    if not all(CONTEXT_KEY.fullmatch(key) for key in raw):
+    if not all(CONTEXT_KEY.fullmatch(key) and _redact(key) == key for key in raw):
         raise _Reject("context-key")
     return MappingProxyType({key: _text(value, CONTEXT_VALUE) for key, value in raw.items()})
 
@@ -220,16 +223,23 @@ def _literal(value: object, allowed: frozenset[T]) -> T:
     return cast(T, value)
 
 
+def _redact(text: str) -> str:
+    from lib.dashboard import redact
+
+    return redact(text)
+
+
 def _text(value: object, limit: Limit) -> str:
     if not isinstance(value, str):
         raise _Reject("wrong-type")
     if any(unicodedata.category(ch) == "Cc" or ch in BIDI_CONTROLS for ch in value):
         raise _Reject("control")
-    if (limit.required or value) and not value.strip():
+    text = _redact(value)
+    if (limit.required or text) and not text.strip():
         raise _Reject("empty")
-    if len(value) > limit.cap:
+    if len(text) > limit.cap:
         raise _Reject("oversize")
-    return value
+    return text
 
 
 def _bool(value: object) -> bool:
