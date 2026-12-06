@@ -289,6 +289,10 @@ while True:
 _GATE = _GATE.replace("ANCHOR", repr(_ANCHOR)).replace("WORKER_ADJ", str(oom.WORKER_ADJ))
 
 
+def gate_argv(read_end: int, report: int, order: int, argv: list[str]) -> list[str]:
+    return [sys.executable, "-I", "-S", "-c", _GATE, str(read_end), str(report), str(order), *argv]
+
+
 def heartbeat_interval(timeout_seconds: float, override: float | None) -> float:
     """Every 15 seconds or a third of the job timeout, whichever is shorter.
 
@@ -644,10 +648,7 @@ def run(
         if gated:
             read_end, gate = os.pipe()
             report_read, report_write = os.pipe()
-            spawn = [
-                *prefix, sys.executable, "-I", "-S", "-c", _GATE, str(read_end),
-                str(report_write), str(-1 if order is None else order.anchor.fileno()), *spawn,
-            ]
+            spawn = [*prefix, *gate_argv(read_end, report_write, -1 if order is None else order.anchor.fileno(), spawn)]
         at_gate = gated
         try:
             child = subprocess.Popen(
