@@ -18,9 +18,8 @@ from lib.dashboard_pages import (
 from lib.dashboard_pages import ticket_detail as td
 from lib.dashboard_pages.common import ticket_address
 from lib.dashboard_telemetry import rollup_panel
-from lib.schema import EFFORTS
 from tests.golden.pages import pinned_version
-from tests.dashboard_test_support import _snapshot
+from tests.dashboard_test_support import ROUTING_EDITOR, _snapshot
 from tests.test_dashboard_layout import _held_more_than_running
 from tests.test_dashboard_ticket_detail import SHIPPED, _with_shipped
 
@@ -38,71 +37,6 @@ VISUAL_QA = {
     "visual_qa": {"run": ["0123456789abcdef", "0123456789abcdef"], "media": [
         {"lane": 1, "path_parts": ["qa-1/01-landing.png"], "scenario": "landing", "result": "verified"},
         {"lane": 1, "path_parts": ["qa-1/walkthrough.webm"], "kind": "video", "result": "failed"}]},
-}
-SAVED_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
-FLAT_LINE = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
-ROUTING_EDITOR = {
-    "generated_at_epoch": 1_800_000_000.0,
-    "routing_editor": {
-        "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0,
-        "name": None, "pools": {},
-        "shares": {"claude": {"difficulty": "hard", "build": 50, "review": 50},
-                   "codex": {"difficulty": "any", "build": 25, "review": 50},
-                   "gemini": {"difficulty": "easy", "build": 25, "review": 0}},
-        "catalog": {
-            "claude": [{"model": "claude-opus-5-5", "efforts": list(EFFORTS)}],
-            "codex": [{"model": "gpt-6.2-astra", "efforts": list(EFFORTS)},
-                      {"model": "gpt-6.2-sol", "efforts": list(EFFORTS)}],
-            "cursor": [{"model": "claude-opus-4-6", "efforts": list(EFFORTS)},
-                       {"model": "gpt-5.4", "efforts": list(EFFORTS)}],
-            "gemini": [{"model": "gemini-4-neon", "efforts": list(EFFORTS)}],
-        },
-        "audit": [
-            {"id": 5, "at": 1_799_999_955.0, "actor": "sam", "action": "save", "result": "refused",
-             "error": "build-total", "previous": SAVED_LINE, "new": "refused"},
-            {"id": 4, "at": 1_799_999_700.0, "actor": "max", "action": "save", "result": "applied",
-             "error": None, "previous": "defaults", "new": SAVED_LINE},
-            {"id": 3, "at": 1_799_992_380.0, "actor": "max", "action": "reset", "result": "applied",
-             "error": None, "previous": FLAT_LINE, "new": "defaults"},
-            {"id": 2, "at": 1_799_899_200.0, "actor": "max", "action": "save", "result": "applied",
-             "error": None, "previous": "defaults", "new": FLAT_LINE},
-        ],
-        "rows": [
-            {"harness": "claude", "difficulty": "hard",
-             "build": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},
-             "review": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},
-             "plan": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 100, "flag": None},
-             "orchestrate": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 100, "flag": None},
-             "qa": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 100, "flag": None}},
-            {"harness": "codex", "difficulty": "any",
-             "build": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 25, "flag": None},
-             "review": {"model": "gpt-6.2-sol", "listed": True, "on": True, "share": 50, "flag": None},
-             "plan": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 0, "flag": None},
-             "orchestrate": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 0, "flag": None},
-             "qa": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 0, "flag": None}},
-            {"harness": "cursor", "difficulty": "any",
-             "build": {"model": "claude-opus-4-6", "listed": True, "on": False, "share": None, "flag": "unmentioned"},
-             "review": {"model": "gpt-5.4", "listed": True, "on": False, "share": None, "flag": "unmentioned"},
-             "plan": {"model": None, "listed": False, "on": False, "share": None, "flag": None},
-             "orchestrate": {"model": None, "listed": False, "on": False, "share": None, "flag": None},
-             "qa": {"model": None, "listed": False, "on": False, "share": None, "flag": None}},
-            {"harness": "gemini", "difficulty": "easy",
-             "build": {"model": None, "listed": False, "on": False, "share": 25, "flag": "unlisted"},
-             "review": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None},
-             "plan": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None},
-             "orchestrate": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None},
-             "qa": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None}},
-        ],
-        "live": {"state": "ok", "since": 1_799_395_140.0, "computed_at": 1_799_999_940.0, "roles": {
-            "build": {"tickets": 8, "risk_high": 2, "plan_first": 3, "overlap": 1, "rows": [
-                {"harness": "codex", "model": "gpt-6.2-astra", "tickets": 4, "risk_high": 1, "plan_first": 2},
-                {"harness": "claude", "model": "claude-opus-5-5", "tickets": 2, "risk_high": 0, "plan_first": 1},
-                {"harness": "gemini", "model": "gemini-3", "tickets": 1, "risk_high": 1, "plan_first": 0},
-                {"harness": "grok", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0},
-                {"harness": "claude", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0}]},
-            "review": {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []},
-        }},
-    },
 }
 VARIANTS = {"snapshot": _snapshot, "held_more_than_running": _held_more_than_running}
 
