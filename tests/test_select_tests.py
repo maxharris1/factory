@@ -54,3 +54,15 @@ def test_transitive_import_pulls_in_indirect_test(tmp_path: Path) -> None:
 
 def test_unknown_root_file_falls_back_to_all() -> None:
     assert select_tests(["mystery_config.bin"], root=ROOT) is None
+
+
+def test_skills_change_selects_verify_factory_skill_tests() -> None:
+    selected = select_tests(["skills/factory/verify-factory/features/dashboard-backlog-gates.md"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_verify_factory_skill.py" in selected
+
+
+def test_command_module_change_selects_test_wait_exec_guard() -> None:
+    selected = select_tests(["lib/commands/poll.py"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_wait.py" in selected

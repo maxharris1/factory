@@ -228,7 +228,7 @@ def select_tests(
             continue
 
         if rel.startswith("skills/") or rel.startswith("bots/") or rel in ("factory.md", "orch.yml", "machines.yml", "README.md") or rel.startswith("config/"):
-            for pat in ("test_brief*.py", "test_grok_skill*.py", "test_pstack*.py", "test_skill*.py", "test_factory_md.py", "test_orch_yml.py", "test_machines_yml.py"):
+            for pat in ("test_brief*.py", "test_grok_skill*.py", "test_pstack*.py", "test_*skill*.py", "test_verify*.py", "test_factory_md.py", "test_orch_yml.py", "test_machines_yml.py"):
                 selected.update(_glob_tests(root, pat))
             continue
 
@@ -250,6 +250,9 @@ def select_tests(
             selected.add("tests/test_ci_workflow.py")
             selected.add("tests/test_deploy.py")
             continue
+
+        if rel.startswith("lib/commands/") or rel in ("lib/wait.py", "lib/cli.py"):
+            selected.add("tests/test_wait.py")
 
         mod = _module_name(rel)
         if mod:
