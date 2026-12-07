@@ -2442,3 +2442,221 @@ def test_review_visit_names_its_verdict_comment(tmp_path: Path) -> None:
         }
     assert verdicts("2446") == {"build": None, "review": "9000000004"}
     assert verdicts("2447") == {"build": None, "review": None}
+
+
+def _write_qa_media_dir(
+    root: Path,
+    scenarios: list[tuple[str, str]],
+    paths: list[str],
+    *,
+    lane: int = 1,
+) -> Path:
+    lane_dir = root / f"lane-{lane}"
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    for rel in paths:
+        target = lane_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"media")
+    (lane_dir / "result.json").write_text(
+        json.dumps({"scenarios": [{"id": sid, "result": outcome} for sid, outcome in scenarios]}),
+        encoding="utf-8",
+    )
+    (lane_dir / "manifest.json").write_text(
+        json.dumps({"files": [{"path": rel} for rel in paths]}),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_qa_run_view_serializes_head_scenario_results_in_order(tmp_path: Path) -> None:
+    from tests.test_dashboard_qa import _lane, _run
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    repo = "maxharris1/factory"
+    reported_id = "1122334455667788" * 2
+    running_id = "8877665544332211" * 2
+    qa_job_id = "a" * 32
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, repo, "3852", state="ship")
+        add_ticket(connection, repo, "3853", state="ship")
+        add_job(connection, qa_job_id, action="qa", recipient="qa", state="done", repo=repo,
+                ticket_id="3852", created_at=NOW - 950)
+        _run(connection, reported_id, "3852", repo=repo, result="FAIL", finished_at=NOW - 300)
+        connection.execute("UPDATE qa_runs SET job_id = ? WHERE run_id = ?", (qa_job_id, reported_id))
+        connection.execute(
+            "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, "
+            "base_commit, runner, agent_url, state, attempt, result, started_at, finished_at) "
+            "VALUES (?, ?, ?, 0, 'head', 1, ?, 'c', 'b', 'claude-cloud', NULL, 'reported', 1, ?, ?, ?)",
+            (
+                "l-0", reported_id, qa_job_id, json.dumps(["qa-1", "qa-2"]),
+                json.dumps({"scenarios": [
+                    {"id": "s-2", "result": "failed"},
+                    {"id": "s-1", "result": "verified"},
+                    {"id": "qa-9", "result": "needs-human"},
+                    {"id": "s-99", "result": "bogus"},
+                ]}),
+                NOW - 600, NOW - 400,
+            ),
+        )
+        _lane(connection, reported_id, 1, ["qa-3", "qa-4"], state="gap", attempt=1)
+        _lane(connection, reported_id, 1, ["qa-3", "qa-4"], attempt=2,
+              results={"qa-3": "verified", "qa-4": "inconclusive", "qa-1": "failed"})
+        _lane(connection, reported_id, 2, ["qa-5"], kind="regression", results={"qa-5": "verified"})
+        _lane(connection, reported_id, 3, ["qa-2"], kind="base-check", results={"qa-2": "verified"})
+
+        _run(connection, running_id, "3853", repo=repo, state="running")
+        _lane(connection, running_id, 0, ["qa-1"], state="reported", results={"qa-1": "verified"})
+
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    runs = {run["ticket_id"]: run for run in snapshot["qa"]["runs"]}
+    expected_scenarios = [
+        {"id": "qa-1", "result": "verified"},
+        {"id": "qa-2", "result": "failed"},
+        {"id": "qa-9", "result": "needs-human"},
+        {"id": "qa-3", "result": "verified"},
+        {"id": "qa-4", "result": "inconclusive"},
+    ]
+    assert runs["3852"]["scenarios"] == expected_scenarios
+    assert runs["3852"]["media"] == []
+    assert runs["3853"]["scenarios"] == []
+
+    record = snapshot["ticket_records"][f"{repo}#3852"]
+    assert record["qa"][0]["scenarios"] == expected_scenarios
+    (qa_job,) = [job for visit in record["visits"] for job in visit["jobs"] if job["action"] == "qa"]
+    assert qa_job["qa"]["evidence_label"] == "no evidence"
+    assert qa_job["qa"]["scenarios"] == expected_scenarios
+    assert qa_job["qa"]["media"] == []
+
+    assert runs["3852"]["scenarios"] is not record["qa"][0]["scenarios"]
+    assert runs["3852"]["scenarios"] is not qa_job["qa"]["scenarios"]
+    assert record["qa"][0]["scenarios"] is not qa_job["qa"]["scenarios"]
+    assert runs["3852"]["scenarios"][0] is not record["qa"][0]["scenarios"][0]
+
+
+def test_qa_run_media_chunks_images_and_videos_caps_at_12_and_filters_secrets(tmp_path: Path) -> None:
+    from tests.test_dashboard_qa import _run
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    repo = "maxharris1/factory"
+    capped_id = "ab" * 16
+    secret_id = "cd" * 16
+    capped_dir = _write_qa_media_dir(
+        tmp_path / "evidence-capped",
+        [("qa-1", "verified")],
+        [f"qa-1/{i:02d}-desktop-screenshot.{'webm' if i == 1 else 'png'}" for i in range(15)],
+    )
+    secret_dir = _write_qa_media_dir(
+        tmp_path / "evidence-secret",
+        [("qa-1", "verified")],
+        ["qa-1/clean-shot.png", f"qa-1/{GH_CLASSIC}.png"],
+    )
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, repo, "3854", state="ship")
+        add_ticket(connection, repo, "3855", state="ship")
+        _run(connection, capped_id, "3854", repo=repo, result="PASS", finished_at=NOW - 300,
+             evidence_dir=str(capped_dir))
+        _run(connection, secret_id, "3855", repo=repo, result="PASS", finished_at=NOW - 200,
+             evidence_dir=str(secret_dir))
+
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    runs = {run["ticket_id"]: run for run in snapshot["qa"]["runs"]}
+
+    capped_media = runs["3854"]["media"]
+    assert len(capped_media) == 12
+    assert capped_media[0]["kind"] == "image"
+    assert capped_media[1]["kind"] == "video"
+    assert all(m["lane"] == 1 and m["scenario"] == "qa-1" and m["result"] == "verified" for m in capped_media)
+    assert all(all(len(part) <= 16 for part in m["path_parts"]) for m in capped_media)
+    assert "".join(capped_media[1]["path_parts"]) == "qa-1/01-desktop-screenshot.webm"
+    assert "[redacted]" not in json.dumps(capped_media)
+
+    secret_media = runs["3855"]["media"]
+    assert len(secret_media) == 1
+    assert "".join(secret_media[0]["path_parts"]) == "qa-1/clean-shot.png"
+    dumped = json.dumps(snapshot)
+    assert GH_CLASSIC not in dumped
+    assert str(capped_dir) not in dumped
+    assert str(secret_dir) not in dumped
+    assert capped_id not in dumped
+    assert secret_id not in dumped
+
+
+def test_qa_run_missing_and_pruned_evidence_omit_media_preserve_labels_and_redact_paths(tmp_path: Path) -> None:
+    from tests.test_dashboard_qa import _run
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    repo = "maxharris1/factory"
+    missing_id = "12" * 16
+    pruned_id = "34" * 16
+    short_id = "short-run-id"
+    pruned_dir = _write_qa_media_dir(
+        tmp_path / "private-pruned-evidence",
+        [("qa-1", "verified")],
+        ["qa-1/shot.png"],
+    )
+    with sqlite3.connect(db) as connection:
+        for tid in ("3860", "3861", "3862"):
+            add_ticket(connection, repo, tid, state="ship")
+        _run(connection, missing_id, "3860", repo=repo, result="PASS", finished_at=NOW - 300,
+             evidence_dir=None, bucket_deleted_at=None)
+        _run(connection, pruned_id, "3861", repo=repo, result="PASS", finished_at=NOW - 200,
+             evidence_dir=str(pruned_dir), bucket_deleted_at=NOW - 50)
+        _run(connection, short_id, "3862", repo=repo, result="PASS", finished_at=NOW - 100,
+             evidence_dir=str(pruned_dir), bucket_deleted_at=None)
+
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    out = tmp_path / "out"
+    dashboard.write_snapshot_pages(out, snapshot)
+    status_text = (out / "status.json").read_text(encoding="utf-8")
+    tickets_text = (out / "tickets.json").read_text(encoding="utf-8")
+
+    runs = {run["ticket_id"]: run for run in json.loads(status_text)["qa"]["runs"]}
+    assert (runs["3860"]["evidence"], runs["3860"]["evidence_label"], runs["3860"]["media"]) == (
+        "none", "no evidence", [],
+    )
+    assert (runs["3861"]["evidence"], runs["3861"]["evidence_label"], runs["3861"]["media"]) == (
+        "pruned", "evidence pruned", [],
+    )
+    assert (runs["3862"]["run"], runs["3862"]["evidence"], runs["3862"]["media"]) == (
+        None, "present", [],
+    )
+
+    for text in (status_text, tickets_text):
+        for leaked in (str(pruned_dir), "private-pruned-evidence", missing_id, pruned_id):
+            assert leaked not in text
+
+
+def test_qa_history_rev_changes_when_scenarios_or_media_change() -> None:
+    base = {
+        "run": ["0123456789abcdef", "fedcba9876543210"],
+        "runner": "claude-cloud",
+        "arm": "primary",
+        "state": "reported",
+        "scope": "full",
+        "result": "PASS",
+        "lanes": 1,
+        "passed": 1,
+        "total": 1,
+        "evidence": "present",
+        "evidence_label": None,
+        "comment": "9001",
+        "pr": None,
+        "elapsed_seconds": 60,
+        "scenarios": [{"id": "qa-1", "result": "verified"}],
+        "media": [{"kind": "image", "lane": 1, "path_parts": ["qa-1/01.png"], "scenario": "qa-1", "result": "verified"}],
+    }
+    rev_base = dashboard._qa_history_rev([base])
+    rev_scenario_changed = dashboard._qa_history_rev([{**base, "scenarios": [{"id": "qa-1", "result": "failed"}]}])
+    rev_media_changed = dashboard._qa_history_rev([{
+        **base,
+        "media": [{"kind": "video", "lane": 1, "path_parts": ["qa-1/01.webm"], "scenario": "qa-1", "result": "verified"}],
+    }])
+    rev_empty = dashboard._qa_history_rev([{**base, "scenarios": [], "media": []}])
+    legacy = {k: v for k, v in base.items() if k not in ("scenarios", "media")}
+    assert rev_base != rev_scenario_changed
+    assert rev_base != rev_media_changed
+    assert rev_base != rev_empty
+    assert dashboard._qa_history_rev([legacy]) == rev_empty

@@ -3164,7 +3164,8 @@ def test_a_qa_job_without_exposure_shows_its_runner_verdict_and_links(tmp_path: 
     jobs = _record_jobs(snapshot)
     assert jobs[qa_job]["qa"] == {"runner": "cursor-cloud", "state": "reported", "result": "PASS",
                                   "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]], "evidence": "present",
-                                  "comment": QA_COMMENT, "pr": None}
+                                  "evidence_label": None, "comment": QA_COMMENT, "pr": None,
+                                  "scenarios": [], "media": []}
     assert jobs[build_job]["qa"] is None
     if render == "server":
         markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)

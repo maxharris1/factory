@@ -264,8 +264,17 @@ def test_every_page_links_the_static_css_and_script(site) -> None:
             assert "<script>" not in html and "<style>" not in html, name
 
 
-@pytest.mark.parametrize("module", [machine, story], ids=["machine", "story"])
-@pytest.mark.parametrize(("asset", "attr"), [("app.css", "CSS"), ("app.js", "SCRIPT")])
+@pytest.mark.parametrize(
+    ("module", "asset", "attr"),
+    [
+        (machine, "app.css", "CSS"),
+        (machine, "app.js", "SCRIPT"),
+        (story, "app.css", "CSS"),
+        (story, "app.js", "SCRIPT"),
+        (story, "app.js", "SCRIPT_CORE"),
+    ],
+    ids=["machine-css", "machine-script", "story-css", "story-script", "story-script-core"],
+)
 @pytest.mark.parametrize("snapshot", [{}, {"statechart": load_chart()}], ids=["no-chart", "with-chart"])
 def test_served_machine_and_story_assets_match_shell_golden(
     module: ModuleType, asset: str, attr: str, snapshot: dict,
