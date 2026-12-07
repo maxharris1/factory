@@ -29,6 +29,7 @@ from tests.test_dashboard_lanes import _assert_slot_telemetry, _base, _row, _run
 from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
 from tests.test_dashboard_mc_shell import _with
 from tests.test_dashboard_pixelstrip import _node as _pixel_node
+from tests.test_qa_dashboard_lane import _load_lane
 
 LABELS = ["Backlog", "Queue", "Plan", "Build", "CI", "Review", "Ship", "Shipped"]
 PHASES = {"queue": "Ask", "plan": "Plan", "build": "Build", "review": "Review", "ship": "Ship"}
@@ -1450,3 +1451,28 @@ def test_sub_agents_render_rows_and_counts_that_later_records_update(tmp_path: P
                               ["sd-agent sd-agent-failed", "reviewread the difffailed"],
                               ["sd-agent", "fixpatch itqueued"]]
     assert snap["later"]["body"].count("Sub-agents ·") == 1
+
+
+@needs_node
+def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_hides_the_ignored_ones(tmp_path: Path,
+                                                                                           streaming: dict) -> None:
+    lane = _load_lane()
+    frames = [["frame", [-1, {"seq": seq, "ts": 1800000000.0 + offset, **record}]]
+              for seq, (offset, record) in enumerate(lane.DRAWER_TRANSCRIPT, 1)]
+    rendered = set(re.findall(r"^    (\w+): function", read_asset("js/session_drawer.js"), re.M))
+    assert {record["kind"] for _, record in lane.DRAWER_TRANSCRIPT} == rendered | {"browser", "steer"}
+    seen = _transcript(tmp_path, streaming, frames)
+    assert [(r["seq"], r["cls"], r["status"], r["dur"], r["preview"], r["open"]) for r in seen["transcript"]] == [
+        (1, "sd-frame sd-say", None, None, None, None),
+        (3, "sd-frame sd-tool", "ok", "2.5s", "3 passed in 0.41s", False),
+        (7, "sd-frame sd-tool sd-tool-error", "error", "1.0s", "exit 1: deploy refused", False),
+        (10, "sd-frame sd-error", None, None, None, None)]
+    texts = [r["text"] for r in seen["transcript"]]
+    assert (texts[0], texts[3]) == ("Reading the drawer code.", "Rate limited, retrying")
+    assert seen["plan"] == {"open": True, "summary": "Plan · 1 of 3 done", "rows": [
+        ["sd-plan-done", "[x]Read the drawer"], ["sd-plan-in_progress", "[>]Render tool cards"],
+        ["sd-plan-pending", "[ ]Write the tests"]]}
+    assert seen["agents"] == {"open": True, "summary": "Sub-agents · 2 spawned · 1 running", "rows": [
+        ["sd-agent sd-agent-running", "exploreMap the stream writersrunning"],
+        ["sd-agent sd-agent-finished", "reviewRead the difffinished"]]}
+    assert lane.DRAWER_IGNORED not in seen["body"]

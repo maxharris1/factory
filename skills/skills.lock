@@ -585,7 +585,7 @@ factory:
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: 92edac44fbe41cf3b71679c0b14b001e46f9b0c65284dc154e8dde47700da320
   orchestrator/SKILL.md: c44df72b65bced995e2189a12a573edf46caf2608e53bc50eba39250fc85ce25
-  verify-factory/SKILL.md: abc607f36a6b3bb9458b1bfc9990c69c73279192b3406a19d72f2191a6e8b0c8
+  verify-factory/SKILL.md: 40334acc34659baa099776a71c96ae5a7bb17275ad1a6ad5692cbf58e9e87324
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
   verify-factory/features/README.md: 227df5cc9deaf430b50468615de66cd88d13366e6dd88b4a2c51806b033fa6ea
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
@@ -593,7 +593,7 @@ factory:
   verify-factory/features/dashboard-inbox-order.md: bbcd4cb517b38af1606eadf8a226326eb31342db26b5c12be11340510a24cd18
   verify-factory/features/dashboard-inbox-repos.md: 0001cbaf7a65a414626324ac3c2ab6030306dbe5cfbb38a51d3c65be3c46ab9c
   verify-factory/features/dashboard-mission-control.md: 7093be6f13fe0da197d48a36cff00c34d94b0e28b69445f37c0d5979639dcc71
-  verify-factory/features/dashboard-session-drawer.md: ace532bfef9c736830acc995a024772a443d61738d0e0e8d3f1287f2433b73a1
+  verify-factory/features/dashboard-session-drawer.md: 9d934ad7eda0241cf7d509291853d089aa65420356fc9309361bad38571cdf46
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810
