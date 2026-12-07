@@ -14,6 +14,7 @@ from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages, tickets_json, write_snapshot
 from lib.dashboard_pages import ci as ci_page
 from lib.dashboard_pages import lanes as lanes_page
+from lib.dashboard_pages import slots
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests import test_dashboard_activity as activity
@@ -503,7 +504,8 @@ def test_the_compact_css_leaves_build_cards_alone() -> None:
                  ".tile-body{display:flex;flex-direction:column;gap:6px;padding:8px 10px 10px;",
                  ".verb{display:flex;white-space:pre;font:500 14px/1.25 var(--mono);",
                  ".tile-l2{display:flex;align-items:center;gap:7px;min-height:18px}"):
-        assert rule in lanes_page.CSS, rule
+        assert rule in slots.CSS, rule
+        assert rule not in lanes_page.CSS, rule
     shared = re.compile(r"\.(tile|tile-l\d|tile-body|verb|glyph|px|lbl|ticket|t|action|round)\b")
     scoped = (".tile.ci", ".ci-slot", ".tile.empty.ci-cont", ".ci-body", ".ci-group", ".ci-")
     loose = [sel for sel in _rules(ci_page.CSS) if shared.search(sel) and not sel.startswith(scoped)]

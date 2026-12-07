@@ -53,6 +53,7 @@ def slots_table() -> dict:
             "intake_group": INTAKE_GROUP, "fed_today": FED_TODAY_SECONDS}
 
 
+CSS = read_asset("css/slots.css")
 SCRIPT = read_asset("js/slots.js").replace("__SLOTS__", json.dumps(slots_table(), separators=(",", ":")))
 
 

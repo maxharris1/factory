@@ -22,6 +22,7 @@ from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages
 from lib.dashboard_page import CSS, TILE_STATE, intake_groups, queue_speed
 from lib.dashboard_pages.common import ticket_page_href
+from lib.dashboard_pages import slots
 from lib.dashboard_pages.lanes import _lanes, lane_devices
 from lib.device_pool import DevicePool
 from lib.machines_yml import MachinesConfig, load_machines_yml
@@ -1417,9 +1418,8 @@ def test_head_rules_come_from_the_artboard_and_no_rail_rules_remain() -> None:
     assert not re.search(r"(?<![\w-])\.rail\b", CSS)
     phone = CSS[CSS.index("@media (max-width:640px){.lane{") :]
     phone = phone[: phone.index("}}") + 2]
-    for rule in (".lane{flex-direction:column;align-items:stretch;padding:10px;gap:10px}",
-                 ".tiles{grid-template-columns:1fr}"):
-        assert rule in phone, (rule, phone)
+    assert ".lane{flex-direction:column;align-items:stretch;padding:10px;gap:10px}" in phone, phone
+    assert "@media (max-width:640px){.tiles{grid-template-columns:1fr}}" in slots.CSS
 
 
 @needs_chrome
