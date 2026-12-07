@@ -1603,6 +1603,37 @@ def test_a_passing_probe_closes_the_runner_circuit(tmp_path: Path) -> None:
     assert _backoff_until(lab) == at + BACKOFF_SECONDS
 
 
+def test_failover_skips_a_fallback_runner_whose_circuit_is_open(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
+    _ready_thread(lab)
+    fallback = lab.fakes["cursor-cloud"]
+    launch = fallback.launch
+    called_at: list[float] = []
+
+    def timed_launch(lane):
+        called_at.append(lab.run.now[0])
+        return launch(lane)
+
+    fallback.launch = timed_launch
+
+    def primary_at_limit() -> None:
+        lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+        until = lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = 'claude-cloud'")
+        lab.run.now[0] = max(lab.run.now[0], until[0][0] if until else 0)
+        lab.tick()
+
+    for _ in range(5):
+        fallback.launch_errors.append(RunnerOutage("down"))
+        primary_at_limit()
+    opened = called_at[-1]
+    assert len(called_at) == 5 and "5 consecutive" in _circuit_flags(lab)[0][2]
+
+    primary_at_limit()
+    assert lab.run.now[0] - 30 == opened + BACKOFF_SECONDS
+    assert called_at[-1] == opened
+    assert "5 consecutive" in _circuit_flags(lab)[0][2]
+
+
 def _cancel_by_new_head(lab: Lab) -> None:
     lab.run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
     lab.run.poll()

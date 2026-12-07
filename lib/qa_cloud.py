@@ -1305,9 +1305,7 @@ class QaWorker:
                 self._restart_wait(job)
                 continue
             with self.queue.connect() as connection:
-                backed_off = connection.execute(
-                    "SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?", (runner, now)
-                ).fetchone() is not None
+                backed_off = _backed_off(connection, runner, now)
             if backed_off:
                 try:
                     self._storage(job)
@@ -1964,6 +1962,7 @@ class QaWorker:
                     name for name in following
                     if name in self.runners
                     and self.shares_usage_with.get(name) not in spent
+                    and not _backed_off(connection, name, now)
                     and self._yields(connection, job.id, name, plan.qa, now) is None
                 ),
                 None,
@@ -2316,6 +2315,12 @@ def _open_count(connection: sqlite3.Connection, runner: str) -> int:
     return connection.execute(
         "SELECT COUNT(*) FROM qa_lanes WHERE runner = ? AND state IN ('launching', 'running')", (runner,)
     ).fetchone()[0]
+
+
+def _backed_off(connection: sqlite3.Connection, runner: str, now: float) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?", (runner, now)
+    ).fetchone() is not None
 
 
 def _back_off(connection: sqlite3.Connection, runner: str, until: float) -> None:
