@@ -1772,7 +1772,10 @@ def _account_totals(db: sqlite3.Connection, window: MetricWindow) -> tuple[Accou
         else:
             job_accounts.setdefault(job, fallback)
         old = totals.get(account, AccountTotals(account))
-        t_in, cached, t_out = (0 if unknown else max(0, _count(n)) for n in (t_in, cached, t_out))
+        if unknown:
+            t_in = cached = t_out = 0
+        else:
+            t_in, _, cached, t_out = _normalize_tokens(harness, t_in, cached, t_out)
         usd = resolve_cost(
             harness or "", cost, tokens_unknown=unknown,
             tokens_in=t_in, tokens_cached=cached, tokens_out=t_out,
@@ -2351,19 +2354,20 @@ def _token_metrics(
     for table in ("job_telemetry", "jobs"):
         if table not in tables:
             return [(name, _missing(table)) for name in names]
-    if "tokens_unknown" not in _columns(connection, "job_telemetry"):
+    tel_cols = _columns(connection, "job_telemetry")
+    if "tokens_unknown" not in tel_cols:
         return [(name, Unrecorded("no-tokens_unknown-column")) for name in names]
+    harness_col = "t.harness" if "harness" in tel_cols else "NULL"
     sums = {kind: [0, 0, 0] for kind in SKILL_KINDS}
     measured = dict.fromkeys(SKILL_KINDS, 0)
     unmeasured = dict.fromkeys(SKILL_KINDS, 0)
     clause, bounds = window.sql("j.created_at")
-    for action, detail, unknown, *tokens in connection.execute(
+    for action, detail, unknown, harness, raw_in, raw_cached, raw_out in connection.execute(
         "SELECT j.action, j.detail, CASE WHEN t.job_id IS NULL THEN 1 "
         "WHEN t.tokens_unknown IS NULL THEN "
         "COALESCE(t.tokens_in, 0) = 0 AND COALESCE(t.tokens_cached, 0) = 0 AND COALESCE(t.tokens_out, 0) = 0 "
         "ELSE t.tokens_unknown != 0 END, "
-        "COALESCE(t.tokens_in, 0) - COALESCE(t.tokens_cached, 0), COALESCE(t.tokens_cached, 0), "
-        "COALESCE(t.tokens_out, 0) FROM jobs j "
+        f"{harness_col}, t.tokens_in, t.tokens_cached, t.tokens_out FROM jobs j "
         "LEFT JOIN job_telemetry t ON t.job_id = j.id "
         "WHERE j.state IN ('done', 'failed') "
         f"AND j.action IN ({', '.join('?' * len(SKILL_KINDS))}) AND {clause}",
@@ -2375,7 +2379,8 @@ def _token_metrics(
             unmeasured[action] += 1
             continue
         measured[action] += 1
-        sums[action] = [total + count for total, count in zip(sums[action], tokens)]
+        _, uncached, cached, out = _normalize_tokens(harness, raw_in, raw_cached, raw_out)
+        sums[action] = [total + count for total, count in zip(sums[action], (uncached, cached, out))]
     values: list[tuple[str, MetricValue]] = []
     for kind in SKILL_KINDS:
         totals = sums[kind] if measured[kind] else [Unrecorded("no-token-readings")] * 3
@@ -2519,14 +2524,15 @@ def _spend_split(
         bounds,
     )
     for state, harness, cost_usd, cost_estimated, tokens_unknown, t_in, t_cached, t_out in readings:
+        norm_in, _, norm_cached, norm_out = _normalize_tokens(harness, t_in, t_cached, t_out)
         cost = resolve_cost(
             str(harness or ""),
             cost_usd,
             cost_estimated=cost_estimated,
             tokens_unknown=tokens_unknown,
-            tokens_in=_count(t_in),
-            tokens_cached=_count(t_cached),
-            tokens_out=_count(t_out),
+            tokens_in=norm_in,
+            tokens_cached=norm_cached,
+            tokens_out=norm_out,
         )
         if cost.cost_usd is None:
             continue
@@ -2637,6 +2643,21 @@ def _engine_decision_metrics(
 
 def _count(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _normalize_tokens(
+    harness: object,
+    tokens_in: object,
+    tokens_cached: object,
+    tokens_out: object,
+) -> tuple[int, int, int, int]:
+    """Return (total_in, uncached_in, cached, out), normalizing legacy Gemini rows where tokens_in omitted cache reads."""
+    t_in = max(0, _count(tokens_in))
+    cached = max(0, _count(tokens_cached))
+    t_out = max(0, _count(tokens_out))
+    if isinstance(harness, str) and harness.strip().lower() == "gemini" and cached > t_in:
+        return t_in + cached, t_in, cached, t_out
+    return t_in, max(0, t_in - cached), cached, t_out
 
 
 class _QaRow(NamedTuple):
@@ -3092,15 +3113,17 @@ def _model_scorecard(
             effort = "unknown"
 
         shadow_usd: float | None = None
+        eff_harness = _known_text(tel_harness) or harness
+        norm_in, _, norm_cached, norm_out = _normalize_tokens(eff_harness, t_in, cached, t_out)
         if has_telemetry:
-            c_in, c_cached, c_out = (0 if tokens_unknown else max(0, _count(n)) for n in (t_in, cached, t_out))
+            c_in, c_cached, c_out = (0, 0, 0) if tokens_unknown else (norm_in, norm_cached, norm_out)
             shadow_usd = resolve_cost(
-                _known_text(tel_harness) or harness, cost_usd, cost_estimated=cost_estimated,
+                eff_harness, cost_usd, cost_estimated=cost_estimated,
                 tokens_unknown=tokens_unknown, tokens_in=c_in, tokens_cached=c_cached, tokens_out=c_out,
             ).cost_usd
 
         known_total = (
-            max(0, _count(t_in)) + max(0, _count(t_out))
+            norm_in + norm_out
             if type(tokens_unknown) is int and tokens_unknown == 0
             else None
         )
