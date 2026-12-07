@@ -1119,8 +1119,8 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
         "overruled_reasons": [{"cause": "stale head: retry later", "count": 2}, {"cause": "missing fixture", "count": 1}],
         "decisions": {"another_round": 1, "overrule": 3, "split": 1},
         "qa_by_runner": [
-            dict(runner="a", passed=1, failed=0, blocked=1, cancelled=1),
-            dict(runner="b", passed=0, failed=1, blocked=0, cancelled=0),
+            dict(runner="a", passed=1, failed=0, blocked=1, cancelled=1, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+            dict(runner="b", passed=0, failed=1, blocked=0, cancelled=0, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
         ],
         "account_totals": [
             dict(account="current", jobs=1, tokens_in=0, tokens_cached=1_000_000, tokens_out=0, shadow_usd=0.3),
@@ -1245,6 +1245,48 @@ def test_weekly_digest_with_missing_sources_and_legacy_columns(tmp_path: Path) -
         "decisions": {"another_round": 0, "overrule": 0, "split": 0},
         "qa_by_runner": [], "account_totals": [],
     }
+
+
+def test_weekly_digest_separates_lane_hours_from_queue_wait(tmp_path: Path) -> None:
+    from tests.test_dispatcher import setup
+    from tests.test_eval_qa import DAY, SINCE, UNTIL, _run
+
+    hour = 3600.0
+    _, queue = setup(tmp_path)
+    with sqlite3.connect(queue.path) as db:
+        _run(db, "cloud", runner="a", minutes=180, started_at=DAY)
+        _run(db, "local", runner="c", minutes=60, started_at=DAY)
+        _run(db, "old", runner="b", minutes=60, started_at=DAY - 7 * 24 * hour)
+        db.executemany(
+            "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha,"
+            " base_commit, runner, agent_id, state, attempt, started_at, finished_at)"
+            " VALUES (?, ?, 'job', ?, 'head', 1, '[]', 'h', 'b', ?, ?, ?, 1, ?, ?)",
+            [
+                ("overlap-1", "cloud", 1, "a", "agent-1", "reported", DAY + hour, DAY + 2 * hour),
+                ("overlap-2", "cloud", 2, "a", "agent-2", "reported", DAY + 1.5 * hour, DAY + 2.5 * hour),
+                ("moved", "cloud", 3, "b", "agent-3", "reported", DAY + 2.5 * hour, DAY + 4 * hour),
+                ("queued", "cloud", 4, "a", None, "launching", DAY, None),
+                ("outside", "old", 1, "b", "agent-4", "reported", DAY - 7 * 24 * hour, DAY - 7 * 24 * hour + hour),
+            ],
+        )
+
+    def runners() -> list[dict[str, object]]:
+        metrics = build_metrics(queue.path, since=SINCE, until=UNTIL)
+        return json.loads(render_metrics_json(metrics))["weekly_digest"]["qa_by_runner"]
+
+    counts = dict(passed=1, failed=0, blocked=0, cancelled=0)
+    none = dict(passed=0, failed=0, blocked=0, cancelled=0)
+    assert runners() == [
+        dict(runner="a", **counts, lanes=2, lane_hours=2.0, queue_wait_hours=1.0),
+        dict(runner="b", **none, lanes=1, lane_hours=1.5, queue_wait_hours=0.0),
+        dict(runner="c", **counts, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+    ]
+    with sqlite3.connect(queue.path) as db:
+        db.execute("DROP TABLE qa_lanes")
+    assert runners() == [
+        dict(runner="a", **counts, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+        dict(runner="c", **counts, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+    ]
 
 
 def test_weekly_digest_ranks_repeated_causes_and_paths(tmp_path: Path) -> None:

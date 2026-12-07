@@ -1367,7 +1367,11 @@ DIGEST_SAMPLE = {
     ],
     "decisions": {"another_round": 11, "overrule": 3, "split": 2},
     "qa_by_runner": [
-        {"runner": "qa-gemini", "passed": 1005, "failed": 12, "blocked": 2, "cancelled": 1},
+        {
+            "runner": "qa-gemini", "passed": 1005, "failed": 12, "blocked": 2, "cancelled": 1,
+            "lanes": 14, "lane_hours": 6.24, "queue_wait_hours": 1.5,
+        },
+        {"runner": "qa-local", "passed": 3, "failed": 0, "blocked": 0, "cancelled": 0},
     ],
     "account_totals": [
         {
@@ -1442,9 +1446,14 @@ def test_digest_and_scorecard_populated_render_and_match_script(tmp_path: Path, 
         ("Decisions & overrules", [
             ("Another round", "11"), ("Overrule", "3"), ("Split", "2"), ("stale review <old>", "3"),
         ]),
-        ("QA by runner", [("qa-gemini", "1,005 / 12 / 2 / 1")]),
+        ("QA by runner", [
+            ("qa-gemini", "1,005 / 12 / 2 / 1 · 14 lanes, 6.2 h, 1.5 h wait"), ("qa-local", "3 / 0 / 0 / 0"),
+        ]),
     ]
-    assert '<span class="mc-rp-cap">passed / failed / blocked / cancelled</span>' in digest_html
+    assert (
+        '<span class="mc-rp-cap">passed / failed / blocked / cancelled · lanes, run hours, queue wait</span>'
+        in digest_html
+    )
     assert '<h3 class="mc-rp-dsub">Account tokens &amp; shadow spend</h3>' in digest_html
     assert _grid_rows(digest_html, "mc-rp-g6") == [
         ["acct-<main>", "1,200", "4,567,890", "3,210,000", "123,456", "$12.35"],
