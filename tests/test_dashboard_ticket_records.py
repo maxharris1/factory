@@ -33,7 +33,7 @@ from tests.test_dashboard import (
     seeded,
     spy_on_sqlite,
 )
-from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _legacy_run, _run
+from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _legacy_run, _run
 from tests.test_dashboard_telemetry import add_telemetry
 from tests.test_dispatcher import setup
 

@@ -3325,7 +3325,7 @@ def test_qa_runs_panel_renders_before_journey_for_every_ticket_kind(tmp_path: Pa
 def test_qa_runs_panel_stays_hidden_when_only_non_real_or_no_qa_runs_exist(tmp_path: Path) -> None:
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import REPO, _run
+    from tests.dashboard_test_support import QA_REPO as REPO, _run
 
     db = tmp_path / "orch.db"
     make_db(db)
@@ -3353,7 +3353,7 @@ def test_merged_ticket_renders_qa_runs_panel_and_keeps_run_log_qa_runner(tmp_pat
     from lib.dashboard import collect_snapshot
     from lib.queue import JobRequest, SQLiteJobQueue
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -3412,7 +3412,8 @@ def test_merged_ticket_renders_qa_runs_panel_and_keeps_run_log_qa_runner(tmp_pat
 def test_qa_runs_panel_duration_tracks_record_epoch_across_status_only_polls(tmp_path: Path) -> None:
     from lib.dashboard import collect_snapshot
     from lib.dashboard_page import page_script
-    from tests.test_dashboard_qa import REPO, REPORTED, RUNNING, qa_snapshot
+    from tests.dashboard_test_support import QA_REPO as REPO
+    from tests.test_dashboard_qa import REPORTED, RUNNING, qa_snapshot
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -3481,7 +3482,7 @@ def test_untracked_live_job_with_colliding_display_id_does_not_show_another_tick
     from lib.dashboard_pages.common import ticket_address
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import REPO, _run
+    from tests.dashboard_test_support import QA_REPO as REPO, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -3550,7 +3551,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_another_tickets
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import REPO, _run
+    from tests.dashboard_test_support import QA_REPO as REPO, _run
 
     db_dir = tmp_path / "older-records"
     db_dir.mkdir()
@@ -3630,7 +3631,7 @@ def test_skewed_publish_retries_records_for_live_tickets_and_draws_published_qa(
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -3714,7 +3715,7 @@ def test_skewed_publish_retries_when_existing_qa_record_updates_in_status(tmp_pa
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -3786,7 +3787,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(
     from lib.dashboard import collect_snapshot
     from lib.dashboard_page import page_script
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import REPO, _run
+    from tests.dashboard_test_support import QA_REPO as REPO, _run
 
     db_dir = tmp_path / "older-records"
     db_dir.mkdir()
@@ -3891,7 +3892,7 @@ def test_status_only_updates_keep_published_qa_panel_visible_for_live_tickets(tm
     import importlib.util
     from lib.dashboard import collect_snapshot
     from lib.dashboard_page import page_script
-    from tests.test_dashboard_qa import REPO
+    from tests.dashboard_test_support import QA_REPO as REPO
 
     lane_path = Path(__file__).resolve().parents[1] / "deploy" / "qa-dashboard-lane.py"
     spec = importlib.util.spec_from_file_location("qa_dashboard_lane_ticket_detail", lane_path)
@@ -3946,7 +3947,7 @@ def test_skewed_publish_refreshes_qa_when_newest_head_is_scope_none(tmp_path: Pa
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _lane, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -3994,7 +3995,7 @@ def test_unchanged_two_head_qa_record_does_not_refetch_on_repeated_skewed_polls(
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -4036,7 +4037,7 @@ def test_status_only_updates_keep_published_qa_visible_for_nonnumeric_and_redact
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _run
 
     qa_harness = SKEWED.replace(
         "    } else if (kind === 'poll') {",
@@ -4105,7 +4106,7 @@ def test_skewed_publish_refreshes_when_older_reported_qa_evidence_is_pruned(tmp_
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()
@@ -4155,7 +4156,7 @@ def test_reassigned_record_key_one_for_one_redacted_swap_never_attaches_stale_qa
     from lib.dashboard_page import page_script
     from lib.queue import JobRequest
     from tests.test_dashboard import add_ticket, make_db
-    from tests.test_dashboard_qa import EVIDENCE_ROOT, REPO, _run
+    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _run
 
     db_dir = tmp_path / "db"
     db_dir.mkdir()

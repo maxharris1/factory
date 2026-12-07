@@ -2469,7 +2469,7 @@ def _write_qa_media_dir(
 
 
 def test_qa_run_view_serializes_head_scenario_results_in_order(tmp_path: Path) -> None:
-    from tests.test_dashboard_qa import _lane, _run
+    from tests.dashboard_test_support import _lane, _run
 
     db = tmp_path / "orch.db"
     make_db(db)
@@ -2535,7 +2535,7 @@ def test_qa_run_view_serializes_head_scenario_results_in_order(tmp_path: Path) -
 
 
 def test_qa_run_media_chunks_images_and_videos_caps_at_12_and_filters_secrets(tmp_path: Path) -> None:
-    from tests.test_dashboard_qa import _run
+    from tests.dashboard_test_support import _run
 
     db = tmp_path / "orch.db"
     make_db(db)
@@ -2584,7 +2584,7 @@ def test_qa_run_media_chunks_images_and_videos_caps_at_12_and_filters_secrets(tm
 
 
 def test_qa_run_missing_and_pruned_evidence_omit_media_preserve_labels_and_redact_paths(tmp_path: Path) -> None:
-    from tests.test_dashboard_qa import _run
+    from tests.dashboard_test_support import _run
 
     db = tmp_path / "orch.db"
     make_db(db)
