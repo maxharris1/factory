@@ -357,7 +357,9 @@ INTAKE_REFUSED = "intake-refused"  # needs_attention reason
 TARGET_BRANCH_MISSING = "target-branch-missing"
 LINEAR_URGENT_PRIORITY = 1
 LINEAR_PRIORITIES = (1, 2, 3, 4)  # Urgent, High, Medium, Low; 0 is no priority
-PLANNING_FILE_COUNT = 3  # SPEC section 4.1 (D36): over 3 files starts with a plan
+LIGHT_PROD_FILES = 3
+FULL_PROD_FILES = 5
+LIGHT_TOTAL_PATHS = 4
 # A fed ticket holds room until its job is queued, at most this long: a go
 # the poller never acts on (say, an untrusted author) must not stall the
 # feeder for its harness forever.
@@ -976,24 +978,49 @@ def gate_lines(issue: IntakeIssue) -> GateLines:
 
 PlanMode = Literal["none", "light", "full"]
 
+_TEST_SEGMENTS = frozenset({"test", "tests", "__tests__"})
+_TEST_BASENAME_WORDS = frozenset({"test", "tests", "conftest"})
+_BASENAME_WORD_SPLIT = re.compile(r"[_.*-]+")
+
+
+def _normalize_path(path: str) -> str:
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _is_test_or_doc_path(path: str) -> bool:
+    normalized = _normalize_path(path.strip()).lower().rstrip("/")
+    parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    if parts[0] == "docs" or normalized.endswith(".md"):
+        return True
+    if any(part in _TEST_SEGMENTS for part in parts):
+        return True
+    basename = parts[-1]
+    if ".spec." in basename:
+        return True
+    return any(word in _TEST_BASENAME_WORDS for word in _BASENAME_WORD_SPLIT.split(basename))
+
 
 def plan_mode_for(body: str, plan_first: bool | None = None, *, risk: str = "low") -> PlanMode:
-    """full when Plan first: yes, high risk, or more than 3 touched/named files;
-    light when 2-3 Touches: paths; none otherwise."""
-    touches = parse_gate_lines(body or "", "").touches
+    """full when Plan first: yes, high risk, or >4 production files;
+    light when 3-4 production files or 4+ total paths; none otherwise."""
+    if plan_first or risk == "high":
+        return "full"
+    text = body or ""
+    touches = parse_gate_lines(text, "").touches
     files = {
-        match.group(1)
-        for line in unfenced_lines(body or "")
+        _normalize_path(match.group(1))
+        for line in unfenced_lines(text)
         for match in FILE_PATH.finditer(line)
     }
-    if (
-        plan_first
-        or risk == "high"
-        or len(touches) > PLANNING_FILE_COUNT
-        or len(files) > PLANNING_FILE_COUNT
-    ):
+    paths = touches | files
+    prod_count = sum(1 for path in paths if not _is_test_or_doc_path(path))
+    if prod_count >= FULL_PROD_FILES:
         return "full"
-    if 2 <= len(touches) <= PLANNING_FILE_COUNT:
+    if prod_count >= LIGHT_PROD_FILES or len(paths) >= LIGHT_TOTAL_PATHS:
         return "light"
     return "none"
 

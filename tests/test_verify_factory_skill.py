@@ -1196,8 +1196,16 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         "`error: write a message first`", "`error: reserved-body`", "POST /api/jobs/<live>/steer",
         '`{"op": "nudge", "text": "Run the drawer tests again."}`', "answers 202", "wait 3 s (two polls)",
         "ends above the top of `.sd-steer`", "Shift+Tab", "`.sd-steer` is hidden",
+        ".sd-steer-toggle", "`Pause`", "`Resume`", '`aria-pressed="false"`', '`aria-pressed="true"`',
+        '`{"op": "pause"}`', '`{"op": "resume"}`', '`{"op": "stop"}`', "POST /api/jobs/<none>/steer",
+        "`pause queued`", "`resume queued`", "`stop queued`", "`error: job-not-running`", "times=1",
+        ".sd-steer-stop", ".sd-steer-confirm", ".sd-steer-cancel", "`Confirm stop`", "`Cancel`",
+        "focus is on `Cancel`", "Press Escape again", "the stream ending dropped the confirmation",
+        "POST /api/jobs/<live>/steer -> 409",
+        "confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` and `.sd-steer-stop` in that order",
+        "press Shift+Tab from `Close` and confirm focus lands on `.sd-steer-stop`",
     ):
         assert token in drive, token
     sub = _section(doc, "Sub-features")
-    assert all(f"- `session-drawer-{name}` " in sub for name in ("autoscroll", "paused", "steer"))
+    assert all(f"- `session-drawer-{name}` " in sub for name in ("autoscroll", "paused", "steer", "pause-stop"))
     assert lane.DRAWER_JOBS == ("live", "missing", "none") and lane.DRAWER_PAUSED == "none"
