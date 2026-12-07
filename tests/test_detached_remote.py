@@ -442,14 +442,15 @@ DROP = remote.Exchanged(255, b"", "")
 
 
 def follower(
-    transport, clock: Clock, sink, grace: float = 600.0, *, steer_spool: Path | None = None, log=None
+    transport, clock: Clock, sink, grace: float = 600.0, *, steer_spool: Path | None = None, log=None,
+    steer_relay: bool = True,
 ) -> Follower:
     target = remote.RemoteTarget(
         device="pc", alias=ALIAS, user="codex-bot", workdir_root="/w", job_id="job1",
         tag="0" * 32,
     )
     return Follower(transport, target, sink, log=log or (lambda _: None), grace=grace,
-                    clock=clock, sleep=clock.sleep, steer_spool=steer_spool)
+                    clock=clock, sleep=clock.sleep, steer_spool=steer_spool, steer_relay=steer_relay)
 
 
 def test_backoff_doubles_from_two_seconds_to_a_minute() -> None:
@@ -1046,6 +1047,23 @@ def test_pending_steers_are_relayed_in_enqueue_order_and_acked(tmp_path: Path) -
     }
     assert steer_control.poll_requests(spool, "job1") == []
     assert stops(transport.calls) == []
+
+
+def test_a_follow_that_cannot_steer_rejects_each_pending_steer_without_a_relay(tmp_path: Path) -> None:
+    spool = make_spool(tmp_path)
+    first, second = enqueue(spool), enqueue(spool)
+    transport = Relays([launched(), polled(0, "running"), polled(0, "exited 0")], [relay_answer("relayed")])
+    end = follower(transport, Clock(), io.BytesIO(), steer_spool=spool, steer_relay=False).run(
+        "LAUNCH", b"", Stop()
+    )
+
+    assert (end.kind, end.code) == (EXITED, 0)
+    assert transport.steers == []
+    assert {k: (v["status"], v["detail"]) for k, v in acks(spool).items()} == {
+        first.id: ("rejected", remote_follow.STEER_UNAVAILABLE),
+        second.id: ("rejected", remote_follow.STEER_UNAVAILABLE),
+    }
+    assert remote_follow.STEER_UNAVAILABLE == "steer-unavailable"
 
 
 def stopping() -> Stop:
