@@ -15,21 +15,17 @@ CLAUDE_ADAPTER = Path("skills") / "pstack" / "docs" / "harness" / "claude-code.m
 REQUIRED_PATHS = {
     BUILDER: {
         "skills/poteto-mode/SKILL.md",
-        "skills/figure-it-out/SKILL.md",
         "skills/poteto-mode/playbooks/opening-a-pr.md",
         "skills/poteto-mode/playbooks/feature.md",
-        "skills/poteto-mode/playbooks/bug-fix.md",
-        "skills/poteto-mode/playbooks/refactoring.md",
         "skills/poteto-mode/playbooks/autopilot-full.md",
+        "skills/tdd/SKILL.md",
         "skills/principle-prove-it-works/SKILL.md",
-        "skills/no-comments/SKILL.md",
         "agents/comment-sicko.md",
         "docs/harness/claude-code.md",
     },
     REVIEWER: {
         "skills/poteto-mode/SKILL.md",
         "skills/interrogate/SKILL.md",
-        "skills/blast-radius/SKILL.md",
         "skills/principle-prove-it-works/SKILL.md",
         "skills/poteto-mode/playbooks/autopilot-full.md",
         "skills/poteto-mode/playbooks/shipping.md",
@@ -221,23 +217,27 @@ def test_title_guard_rejects_a_shape_without_the_full_prefix(rel: Path, line: st
 def test_builder_states_the_owner_duties() -> None:
     text = collapse(read(BUILDER))
     for phrase in (
-        "Feature step 4",
-        "Bug fix step 3",
         "Autopilot-full step 2",
         "`--force-with-lease`",
         "<kit>/deslop/SKILL.md",
-        "<pstack>/skills/no-comments/SKILL.md",
+        "<pstack>/agents/comment-sicko.md",
         "<pstack>/skills/principle-prove-it-works/SKILL.md",
+        "skills/factory/headless-engineering/SKILL.md",
+        "skills/factory/headless-plan/SKILL.md",
         "checks for the touched paths",
     ):
         assert phrase in text, f"builder does not say {phrase!r}"
 
 
-def test_builder_lets_poteto_mode_pick_the_playbook() -> None:
+def test_builder_routes_through_curated_headless_skills() -> None:
     text = read(BUILDER)
-    for playbook in ("feature", "bug-fix", "refactoring"):
-        assert f"<pstack>/skills/poteto-mode/playbooks/{playbook}.md" in text
-    assert "<pstack>/skills/figure-it-out/SKILL.md" in text
+    pinned = load_pin(ROOT).factory_hashes()
+    for skill in ("headless-engineering/SKILL.md", "headless-plan/SKILL.md"):
+        assert f"skills/factory/{skill}" in text
+        assert (ROOT / "skills/factory" / skill).is_file()
+        assert skill in pinned
+    assert "skills/factory/headless-review/SKILL.md" in read(REVIEWER)
+    assert "headless-review/SKILL.md" in pinned
 
 
 def test_reviewer_is_the_verifier_and_the_brief_owns_the_rules() -> None:

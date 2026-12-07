@@ -186,9 +186,9 @@ def test_complex_tickets_keep_the_full_plan_even_at_medium_effort(
     assert "Map every acceptance criterion to the work that meets it" in text
     paths = pinned_paths(text)
     assert paths is not None
-    assert f"{FACTORY_ROOT}/skills/pstack/skills/architect/SKILL.md" in paths
-    assert f"{FACTORY_ROOT}/skills/pstack/skills/poteto-mode/playbooks/feature.md" in paths
-    assert "architect runners:" in text and "You may start helper agents" in text
+    assert f"{FACTORY_ROOT}/skills/factory/headless-plan/SKILL.md" in paths
+    assert f"{FACTORY_ROOT}/skills/factory/headless-engineering/SKILL.md" in paths
+    assert "how explorer:" in text and "You may start helper agents" in text
 
 
 def test_role_slot_selection_across_ticket_types() -> None:

@@ -125,17 +125,20 @@ def test_missing_harness_fails(tmp_path):
 
 def test_unknown_override_role_fails(tmp_path):
     root = tmp_root(tmp_path)
-    edit_map(root, "overrides: {}", "overrides:\n  claude:\n    no such role: opus high")
+    edit_map(root, "overrides:\n  claude:\n", "overrides:\n  claude:\n    no such role: opus high\n")
     with pytest.raises(ModelMapError, match="no such role"):
         load_map(root)
 
 
 def test_override_changes_one_role(tmp_path):
     root = tmp_root(tmp_path)
-    edit_map(root, "overrides: {}", "overrides:\n  claude:\n    bug-fix: sonnet medium")
+    edit_map(root, "    bug-fix: sonnet medium", "    bug-fix: haiku medium")
     lines = {line.role: line.value for line in load_map(root)["claude"]}
-    assert lines["bug-fix"] == "sonnet medium"
-    assert lines["perf-issue"] == "opus medium"
+    assert lines["bug-fix"] == "haiku medium"
+    assert lines["perf-issue"] == "sonnet medium"
+    assert lines["hardest tasks"] == "opus medium"
+    assert lines["how explorer"] == "haiku medium"
+    assert lines["judgment and prose"] == "sonnet low"
 
 
 def test_claude_values_adapter_format():
@@ -214,11 +217,11 @@ def test_brief_and_rules_same_source():
 
 def test_rules_follow_yaml(tmp_path):
     root = tmp_root(tmp_path)
-    edit_map(root, "default: opus medium", "default: sonnet medium")
+    edit_map(root, "    feature, refactoring: sonnet medium", "    feature, refactoring: haiku medium")
     brief = brief_lines("claude", root)
     rules = rules_text(root)
-    assert "feature, refactoring: sonnet medium" in brief.splitlines()
-    assert "feature, refactoring: sonnet medium" in rules.splitlines()
+    assert "feature, refactoring: haiku medium" in brief.splitlines()
+    assert "feature, refactoring: haiku medium" in rules.splitlines()
     assert role_lines(rules) == brief.splitlines()
 
 
@@ -235,7 +238,7 @@ def test_rules_shape():
     assert budget == ["# budget: medium (high)"]
     after = lines[lines.index(budget[0]) + 1 :]
     assert [line.split(": ", 1)[0] for line in after] == [role for role, _ in pinned_roles()]
-    assert "interrogate reviewers: fable high, opus medium" in after
+    assert "interrogate reviewers: sonnet high, opus medium" in after
     assert text.endswith("\n")
 
 

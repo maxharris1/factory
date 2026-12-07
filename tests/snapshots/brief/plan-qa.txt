@@ -43,19 +43,15 @@ Read the router (the first path) and the pstack files it names, at these absolut
 2. Read the router in full, then the rest as it says.
 
 - `/srv/orch/factory/skills/factory/factory-builder/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/poteto-mode/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/figure-it-out/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/poteto-mode/playbooks/feature.md`
-- `/srv/orch/factory/skills/pstack/skills/how/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/architect/SKILL.md`
+- `/srv/orch/factory/skills/factory/headless-engineering/SKILL.md`
+- `/srv/orch/factory/skills/factory/headless-plan/SKILL.md`
 - `/srv/orch/factory/skills/pstack/docs/harness/claude-code.md`
 
 Helper models, one `<role>: <value>` line per pstack role:
 
 ```
-how explorer: opus medium
-how explainer: opus medium
-architect runners: fable high, opus medium
+how explorer: haiku medium
+how explainer: sonnet medium
 ```
 
 You may start helper agents as pstack recommends.
@@ -179,19 +175,15 @@ Read the router (the first path) and the pstack files it names, at these absolut
 2. Read the router in full, then the rest as it says.
 
 - `/home/claude-bot/factory/skills/factory/factory-builder/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/poteto-mode/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/figure-it-out/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/poteto-mode/playbooks/feature.md`
-- `/home/claude-bot/factory/skills/pstack/skills/how/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/architect/SKILL.md`
+- `/home/claude-bot/factory/skills/factory/headless-engineering/SKILL.md`
+- `/home/claude-bot/factory/skills/factory/headless-plan/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/docs/harness/claude-code.md`
 
 Helper models, one `<role>: <value>` line per pstack role:
 
 ```
-how explorer: opus medium
-how explainer: opus medium
-architect runners: fable high, opus medium
+how explorer: haiku medium
+how explainer: sonnet medium
 ```
 
 You may start helper agents as pstack recommends.
