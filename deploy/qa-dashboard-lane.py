@@ -5,9 +5,11 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
+import zlib
 from datetime import date, timedelta
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +74,7 @@ IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("fixing", "fix", "claude", None))
 QA_RUN = {"run_id": "0123456789abcdef" * 2, "runner": "cursor-cloud", "comment_id": "9000000005",
           "evidence_dir": "/srv/qa-evidence-private/qa-lane"}
+QA_SCENARIOS = {"qa-1": "verified", "qa-2": "needs-human"}
 STALE_CURSOR_USED = 0.64
 STALE_CURSOR_AGE_SECONDS = usage_readings.STALE_SECONDS + 3600
 STALE_CURSOR_RESET_SECONDS = 4 * 86400
@@ -113,7 +116,29 @@ def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
     return {state: now - 50 - 100 * (len(states) - 1 - index) for index, state in enumerate(states)}
 
 
-def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float) -> None:
+def png(rgb: tuple[int, int, int], width: int = 64, height: int = 40) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def write_qa_evidence(root: Path) -> Path:
+    """factory#5's run folder at <root>/<owner>/<name>/<ticket>/<run_id>, as DirectEvidence serves it."""
+    folder = root / REPO / "5" / QA_RUN["run_id"]
+    lane = folder / "lane-1"
+    for sid, rgb in zip(QA_SCENARIOS, ((158, 206, 106), (224, 175, 104))):
+        (lane / sid).mkdir(parents=True)
+        (lane / sid / "shot.png").write_bytes(png(rgb))
+    (lane / "result.json").write_text(json.dumps(
+        {"scenarios": [{"id": sid, "result": result} for sid, result in QA_SCENARIOS.items()]}))
+    (lane / "manifest.json").write_text(json.dumps({"files": [{"path": f"{sid}/shot.png"} for sid in QA_SCENARIOS]}))
+    return folder
+
+
+def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence: Path) -> None:
     StateSchema(state_path=queue.path, connect=queue.connect).initialize()
     with queue.connect() as connection:
         for ticket, state, review_round, stuck_reason, states in TICKETS:
@@ -143,11 +168,11 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float) -> None:
         if handoff is not None:
             clock[0] = at[state] + 80
             queue.finish(job.id, owner=recipient, handoff_comment_id=handoff)
-    seed_qa_job(queue, clock, walked(TICKETS[1][4], now)["ship"])
+    seed_qa_job(queue, clock, walked(TICKETS[1][4], now)["ship"], evidence)
     clock[0] = now
 
 
-def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float) -> None:
+def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: Path) -> None:
     clock[0] = at + 5
     queue.enqueue(JobRequest(
         repo=REPO, ticket_id="5", action="qa", recipient="qa", source_comment_id="qa-5-qa", timeout_seconds=600,
@@ -161,7 +186,15 @@ def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float) -> None:
             "comment_id, started_at, finished_at, evidence_dir) "
             "VALUES (?, ?, '5', 'qa-lane-head', 1, 'full', ?, 'primary', ?, 'reported', 'PASS', ?, ?, ?, ?)",
             (QA_RUN["run_id"], REPO, QA_RUN["runner"], job.id, QA_RUN["comment_id"], at + 5, at + 80,
-             QA_RUN["evidence_dir"]),
+             str(evidence)),
+        )
+        connection.execute(
+            "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+            "runner, agent_url, state, attempt, result, started_at, finished_at) "
+            "VALUES ('qa-lane-5-0', ?, ?, 0, 'head', 1, ?, 'c', 'b', ?, NULL, 'reported', 1, ?, ?, ?)",
+            (QA_RUN["run_id"], job.id, json.dumps(list(QA_SCENARIOS)), QA_RUN["runner"],
+             json.dumps({"scenarios": [{"id": "s-" + k.removeprefix("qa-"), "result": v} for k, v in QA_SCENARIOS.items()]}),
+             at + 10, at + 75),
         )
 
 
@@ -634,13 +667,17 @@ def packed(db: Path, evals: Path, pack: Path) -> dict:
     return {**snapshot, **json.loads(pack.read_text())}
 
 
+def evidence_root(run: Path) -> Path:
+    return Path(os.path.realpath(run)) / "qa-evidence"
+
+
 def seed(run: Path, now: float) -> SQLiteJobQueue:
     evals = run / "evals"
     evals.mkdir(parents=True)
     write_weeks(evals, date.today())
     clock = [now]
     queue = SQLiteJobQueue(run / "orch.db", clock=lambda: clock[0])
-    seed_tickets(queue, clock, now)
+    seed_tickets(queue, clock, now, write_qa_evidence(evidence_root(run)))
     seed_usage(queue, now)
     for ticket, action, recipient in JOBS:
         request = JobRequest(
@@ -671,6 +708,7 @@ def main() -> int:
         return 1
     poll = float(os.environ.get("QA_LANE_POLL_SECONDS", ORDER_POLL_SECONDS))
     server = http.make_server("127.0.0.1", port, site)
+    server.evidence = http.DirectEvidence(http.DirectConfig(db=db, factory=ROOT, ttl=0, qa_evidence=evidence_root(run)))
     MountedSite(run / "inbox-order", packed(db, evals, ORDER_PACK), ORDER_PREFIX, poll, order_poll).mount(http, server)
     repos = packed(db, evals, REPOS_PACK)
     MountedSite(run / "inbox-repos", repos, REPOS_PREFIX).mount(http, server)

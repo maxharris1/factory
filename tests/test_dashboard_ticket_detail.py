@@ -3112,7 +3112,8 @@ QA_COMMENT = "4242"
 
 def _qa_runner_ticket(
     tmp_path: Path, written: Exposure | None = None, *, runner: str = "cursor-cloud", stale: bool = False,
-    job_pr: str | None = None, ticket_pr: str | None = None,
+    job_pr: str | None = None, ticket_pr: str | None = None, evidence_dir: str | None = "/srv/qa-evidence-private/run",
+    pruned: bool = False, results: dict[str, str] | None = None,
 ) -> tuple[dict, str, str]:
     from lib.dashboard import collect_snapshot
     from lib.dispatch import qa
@@ -3127,9 +3128,19 @@ def _qa_runner_ticket(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
             "comment_id, started_at, finished_at, evidence_dir) "
             "VALUES (?, 'maxharris1/factory', '1014', 'h1', 1, 'full', ?, 'primary', ?, 'reported', "
-            "'PASS', ?, ?, ?, '/srv/qa-evidence-private/run')",
-            (QA_RUN_ID, runner, qa_job, QA_COMMENT, NOW - 60, NOW - 1),
+            "'PASS', ?, ?, ?, ?)",
+            (QA_RUN_ID, runner, qa_job, QA_COMMENT, NOW - 60, NOW - 1, evidence_dir),
         )
+        if pruned:
+            connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 1, QA_RUN_ID))
+        if results is not None:
+            connection.execute(
+                "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, "
+                "base_commit, runner, agent_url, state, attempt, result, started_at, finished_at) "
+                "VALUES ('l-0', ?, ?, 0, 'head', 1, ?, 'c', 'b', ?, NULL, 'reported', 1, ?, ?, ?)",
+                (QA_RUN_ID, qa_job, json.dumps(list(results)), runner,
+                 json.dumps({"scenarios": [{"id": k, "result": v} for k, v in results.items()]}), NOW - 60, NOW - 1),
+            )
         if stale:
             connection.execute(
                 "UPDATE qa_runs SET state = 'running', result = NULL, comment_id = NULL, finished_at = NULL, "
@@ -3212,7 +3223,100 @@ def test_a_qa_job_whose_run_went_stale_shows_stale(tmp_path: Path, render: str) 
     assert _record_jobs(snapshot)[qa_job]["qa"]["state"] == "stale"
     views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS) if render == "script" else {"server": _ticket_server(snapshot, EXPOSURE_ADDRESS)}
     assert len(set(views.values())) == 1
-    assert _qa_marks(views["server"], qa_job)[1] == '<span class="exp-qa"><span class="chip muted">QA stale</span></span>'
+    assert _qa_marks(views["server"], qa_job)[1] == (
+        '<span class="exp-qa"><span class="chip muted">QA stale</span><span>no evidence</span></span>')
+
+
+QA_RESULTS = {"qa-1": "verified", "qa-2": "failed", "qa-3": "needs-human", "qa-4": "inconclusive"}
+
+
+def _qa_evidence_dir(root: Path) -> Path:
+    lane = root / QA_RUN_ID / "lane-1"
+    (lane / "qa-1").mkdir(parents=True)
+    (lane / "qa-2").mkdir()
+    (lane / "qa-1" / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+    (lane / "qa-2" / "clip.webm").write_bytes(b"\x1aE\xdf\xa3fake-webm")
+    (lane / "result.json").write_text(
+        json.dumps({"scenarios": [{"id": k, "result": v} for k, v in QA_RESULTS.items()]}), encoding="utf-8")
+    (lane / "manifest.json").write_text(
+        json.dumps({"files": [{"path": "qa-1/shot.png"}, {"path": "qa-2/clip.webm"}]}), encoding="utf-8")
+    return lane.parent
+
+
+def _run_log_views(tmp_path: Path, snapshot: dict, render: str) -> str:
+    if render == "server":
+        return _ticket_server(snapshot, EXPOSURE_ADDRESS)
+    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
+    script = views["script"].replace("</img>", "").replace(' controls=""', " controls")
+    assert script == views["server"]
+    return script
+
+
+def _run_log_media(markup: str, job: str) -> str:
+    found = re.findall(r'<details class="exp-media" data-key="runlog-media:[^"]*:' + job + r'">.*?</details>',
+                       markup, re.S)
+    return "".join(found)
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_a_qa_job_with_evidence_shows_scenario_badges_and_inline_media(tmp_path: Path, render: str) -> None:
+    (tmp_path / "db").mkdir()
+    folder = _qa_evidence_dir(tmp_path / "evidence")
+    snapshot, qa_job, build_job = _qa_runner_ticket(tmp_path / "db", evidence_dir=str(folder), results=QA_RESULTS)
+    markup = _run_log_views(tmp_path, snapshot, render)
+    qa = _qa_marks(markup, qa_job)[1]
+    assert '<span class="chip ok">QA PASS</span>' in qa
+    assert re.findall(r'<span class="chip (\w+) exp-sc">([^<]*)</span>', qa) == [
+        ("ok", "qa-1 verified"), ("bad", "qa-2 failed"), ("warn", "qa-3 needs-human"), ("muted", "qa-4 inconclusive")]
+    media = _run_log_media(markup, qa_job)
+    assert '<summary>2 evidence media</summary>' in media
+    url = f"/qa/runs/{QA_RUN_ID}/lane-1"
+    assert f'<img src="{url}/qa-1/shot.png" alt="qa-1" loading="lazy">' in media
+    assert f'<video controls preload="metadata" src="{url}/qa-2/clip.webm"></video>' in media
+    assert markup.count('class="exp-media"') == 1
+    assert _run_log_media(markup, build_job) == ""
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+def test_run_log_media_drops_unsafe_urls(tmp_path: Path, render: str) -> None:
+    (tmp_path / "db").mkdir()
+    folder = _qa_evidence_dir(tmp_path / "evidence")
+    snapshot, qa_job, _ = _qa_runner_ticket(tmp_path / "db", evidence_dir=str(folder), results=QA_RESULTS)
+    good = _record_jobs(snapshot)[qa_job]["qa"]["media"][0]
+    edited = [good] + [{**good, "path_parts": [bad]} for bad in ("../x.png", "qa-1//x.png", 'qa-1/"<x.png')]
+
+    def edit(node: object) -> None:
+        if isinstance(node, dict):
+            if node.get("job") == qa_job and node.get("qa"):
+                node["qa"]["media"] = edited
+            for value in node.values():
+                edit(value)
+        elif isinstance(node, list):
+            for value in node:
+                edit(value)
+
+    edit(snapshot)
+    media = _run_log_media(_run_log_views(tmp_path, snapshot, render), qa_job)
+    assert media.count("<img") == 1 and "<video" not in media
+    assert ".." not in media and "x.png" not in media
+
+
+@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
+@pytest.mark.parametrize("gone", ["missing", "pruned"])
+def test_a_qa_job_with_missing_or_pruned_evidence_keeps_chip_and_label(tmp_path: Path, render: str, gone: str) -> None:
+    (tmp_path / "db").mkdir()
+    folder = _qa_evidence_dir(tmp_path / "evidence")
+    snapshot, qa_job, _ = _qa_runner_ticket(
+        tmp_path / "db", evidence_dir=None if gone == "missing" else str(folder), pruned=gone == "pruned",
+        results={"qa-1": "verified"})
+    assert _record_jobs(snapshot)[qa_job]["qa"]["media"] == []
+    markup = _run_log_views(tmp_path, snapshot, render)
+    qa = _qa_marks(markup, qa_job)[1]
+    label = {"missing": "no evidence", "pruned": "evidence pruned"}[gone]
+    assert qa.startswith(f'<span class="exp-qa"><span class="chip ok">QA PASS</span><span>{label}</span>'), qa
+    assert '<span class="chip ok exp-sc">qa-1 verified</span>' in qa
+    assert ">evidence</a>" not in qa
+    assert "exp-media" not in markup and "<img" not in markup and "<video" not in markup
 
 
 def _qa_section(markup: str) -> str:
