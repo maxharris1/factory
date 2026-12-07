@@ -4536,6 +4536,7 @@ class Session:
     def _consume(
         self, stream: IO[bytes], on_steer_budget: Callable[[Literal["pause", "resume"]], None] | None
     ) -> bool:
+        self._streaming = False
         skipping = False
         event_line = False
         dropping = False
