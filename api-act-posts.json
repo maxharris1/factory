@@ -1,0 +1,47 @@
+[
+  {
+    "repo": "acme/app",
+    "ticket_id": "1",
+    "action": "answer",
+    "expect_state": "waiting-max",
+    "expect_why": "question",
+    "words": "Fix header overlap at 600px.",
+    "expect_comment_id": "C1"
+  },
+  {
+    "repo": "acme/app",
+    "ticket_id": "2",
+    "action": "change-criterion",
+    "expect_state": "waiting-max",
+    "expect_why": "unsat",
+    "words": "Fix header overlap at 600px.",
+    "expect_comment_id": "C2"
+  },
+  {
+    "repo": "Other/APP",
+    "ticket_id": "3",
+    "action": "request-changes",
+    "expect_state": "waiting-max",
+    "expect_why": "visual-qa-review",
+    "words": "Fix header overlap at 600px.",
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "repo": "Other/APP",
+    "ticket_id": "3",
+    "action": "request-changes",
+    "expect_state": "waiting-max",
+    "expect_why": "visual-qa-review",
+    "words": "Fix header overlap at 600px.",
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "repo": "Other/APP",
+    "ticket_id": "3",
+    "action": "request-changes",
+    "expect_state": "waiting-max",
+    "expect_why": "visual-qa-review",
+    "words": "Fix header overlap at 600px.",
+    "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+]

@@ -1,0 +1,75 @@
+== qa-1 at 640px
+acme/app#1 blank answer: {"acts": 0, "focused": true, "lab": "Your answer, in your words. It is posted on the PR for the builder.", "ph": "Your answer, in your words. It is posted on the PR for the builder.", "over": 0}
+PASS acme/app#1 answer: 0 /api/act POSTs
+PASS acme/app#1 answer: focus on input[data-note=bar]
+PASS acme/app#1 answer: label and placeholder read the ask
+PASS acme/app#1 answer: no horizontal overflow
+acme/app#2 blank change-criterion: {"acts": 0, "focused": true, "lab": "The new wording of the criterion. The reviewer checks this head against it at the same round.", "ph": "The new wording of the criterion. The reviewer checks this head against it at the same round.", "over": 0}
+PASS acme/app#2 change-criterion: 0 /api/act POSTs
+PASS acme/app#2 change-criterion: focus on input[data-note=bar]
+PASS acme/app#2 change-criterion: label and placeholder read the ask
+PASS acme/app#2 change-criterion: no horizontal overflow
+other/app#3 blank request-changes: {"acts": 0, "focused": true, "lab": "Your words for Request changes.", "ph": "Your words for Request changes.", "over": 0}
+PASS other/app#3 request-changes: 0 /api/act POSTs
+PASS other/app#3 request-changes: focus on input[data-note=bar]
+PASS other/app#3 request-changes: label and placeholder read the ask
+PASS other/app#3 request-changes: no horizontal overflow
+card after Close: "acme stuck"
+held Close then blank answer: {"acts": 0, "buttons": ["Undo", "Send now"], "focused": true, "lab": "Your answer, in your words. It is posted on the PR for the builder."}
+PASS held Close + blank answer: 0 /api/act POSTs
+PASS held Close toast still shows Undo and Send now
+saved blank-ask-640.png
+after Undo of Close, POSTs: 0
+== qa-1 at 1080px
+acme/app#1 blank answer: {"acts": 0, "focused": true, "lab": "Your answer, in your words. It is posted on the PR for the builder.", "ph": "Your answer, in your words. It is posted on the PR for the builder.", "over": 0}
+PASS acme/app#1 answer: 0 /api/act POSTs
+PASS acme/app#1 answer: focus on input[data-note=bar]
+PASS acme/app#1 answer: label and placeholder read the ask
+PASS acme/app#1 answer: no horizontal overflow
+acme/app#2 blank change-criterion: {"acts": 0, "focused": true, "lab": "The new wording of the criterion. The reviewer checks this head against it at the same round.", "ph": "The new wording of the criterion. The reviewer checks this head against it at the same round.", "over": 0}
+PASS acme/app#2 change-criterion: 0 /api/act POSTs
+PASS acme/app#2 change-criterion: focus on input[data-note=bar]
+PASS acme/app#2 change-criterion: label and placeholder read the ask
+PASS acme/app#2 change-criterion: no horizontal overflow
+other/app#3 blank request-changes: {"acts": 0, "focused": true, "lab": "Your words for Request changes.", "ph": "Your words for Request changes.", "over": 0}
+PASS other/app#3 request-changes: 0 /api/act POSTs
+PASS other/app#3 request-changes: focus on input[data-note=bar]
+PASS other/app#3 request-changes: label and placeholder read the ask
+PASS other/app#3 request-changes: no horizontal overflow
+card after Close: "acme stuck"
+held Close then blank answer: {"acts": 0, "buttons": ["Undo", "Send now"], "focused": true, "lab": "Your answer, in your words. It is posted on the PR for the builder."}
+PASS held Close + blank answer: 0 /api/act POSTs
+PASS held Close toast still shows Undo and Send now
+saved blank-ask-1080.png
+after Undo of Close, POSTs: 0
+== qa-2 at 1080px
+acme/app#1 answer queued: {"buttons": ["Undo", "Send now"], "bar": "", "lab": "Optional note", "acts": 0}
+PASS acme/app#1: toast shows Undo and Send now
+PASS acme/app#1: bar blank, label Optional note
+saved queued-toast.png
+PASS acme/app#1: Undo restores the bar text
+acme/app#1 sent body: {"repo": "acme/app", "ticket_id": "1", "action": "answer", "expect_state": "waiting-max", "expect_why": "question", "words": "Fix header overlap at 600px.", "expect_comment_id": "C1"}
+acme/app#2 change-criterion queued: {"buttons": ["Dismiss", "Undo", "Send now"], "bar": "", "lab": "Optional note", "acts": 1}
+PASS acme/app#2: toast shows Undo and Send now
+PASS acme/app#2: bar blank, label Optional note
+PASS acme/app#2: Undo restores the bar text
+acme/app#2 sent body: {"repo": "acme/app", "ticket_id": "2", "action": "change-criterion", "expect_state": "waiting-max", "expect_why": "unsat", "words": "Fix header overlap at 600px.", "expect_comment_id": "C2"}
+other/app#3 request-changes queued: {"buttons": ["Dismiss", "Dismiss", "Undo", "Send now"], "bar": "", "lab": "Optional note", "acts": 2}
+PASS other/app#3: toast shows Undo and Send now
+PASS other/app#3: bar blank, label Optional note
+PASS other/app#3: Undo restores the bar text
+other/app#3 sent body: {"repo": "Other/APP", "ticket_id": "3", "action": "request-changes", "expect_state": "waiting-max", "expect_why": "visual-qa-review", "words": "Fix header overlap at 600px.", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+409 body: {"repo": "Other/APP", "ticket_id": "3", "action": "request-changes", "expect_state": "waiting-max", "expect_why": "visual-qa-review", "words": "Fix header overlap at 600px.", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+moved toast: "Answer on app#1. Posted. The factory acts on its next poll, usually within 4 minutes. the comment \u2197\n\nDismiss\n\nChange the criterion on app#2. Posted. The factory acts on its next poll, usually within 4 minutes. the comment \u2197\n\nDismiss\n\nRequest changes on APP#3 (PR #7). Posted. The factory acts on its next poll, usually within 4 minutes. the comment \u2197\n\nDismiss\n\nRequest changes on APP#3 (PR #7). The PR head moved to bbbbbbb. Check it, then send again to act on the new head.\n\nOpen\nDismiss"
+PASS Other/APP#3: Open puts the words back in the bar
+saved moved-resend.png
+all /api/act bodies: [{"repo": "acme/app", "ticket_id": "1", "action": "answer", "expect_state": "waiting-max", "expect_why": "question", "words": "Fix header overlap at 600px.", "expect_comment_id": "C1"}, {"repo": "acme/app", "ticket_id": "2", "action": "change-criterion", "expect_state": "waiting-max", "expect_why": "unsat", "words": "Fix header overlap at 600px.", "expect_comment_id": "C2"}, {"repo": "Other/APP", "ticket_id": "3", "action": "request-changes", "expect_state": "waiting-max", "expect_why": "visual-qa-review", "words": "Fix header overlap at 600px.", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"repo": "Other/APP", "ticket_id": "3", "action": "request-changes", "expect_state": "waiting-max", "expect_why": "visual-qa-review", "words": "Fix header overlap at 600px.", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"repo": "Other/APP", "ticket_id": "3", "action": "request-changes", "expect_state": "waiting-max", "expect_why": "visual-qa-review", "words": "Fix header overlap at 600px.", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+PASS answer: words is the bar text
+PASS change-criterion: words is the bar text
+PASS request-changes: words is the bar text
+PASS request-changes: words is the bar text
+PASS request-changes: words is the bar text
+PASS answer keeps expect_comment_id C1
+PASS change-criterion keeps expect_comment_id C2
+PASS request-changes heads first a*40 then b*40 after the move: ['aaaa...', 'aaaa...', 'bbbb...']
+RESULT: PASS
