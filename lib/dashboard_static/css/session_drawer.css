@@ -8,10 +8,22 @@ animation:sd-in .18s ease-out}
 .sd-head h2{margin:0;font:600 14px/1.25 var(--mono)}
 .sd-close{position:absolute;top:12px;right:16px;min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);
 background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
+.sd-view{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
 .sd-body{flex:1;min-height:0;overflow:auto}
 .sd-jump{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);min-height:32px;padding:0 12px;
 font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px solid var(--line-hi);box-shadow:var(--elev);
 cursor:pointer}
+.sd-steer{display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--line-hi)}
+.sd-steer[hidden]{display:none}
+.sd-steer-input{min-height:4.5em;padding:6px 8px;resize:vertical;font:12px/1.5 var(--mono);color:var(--text);
+background:var(--dim);border:1px solid var(--line-hi)}
+.sd-steer-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sd-steer-send{min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);
+border:1px solid var(--line-hi);cursor:pointer}
+.sd-steer-send:disabled{opacity:.6;cursor:default}
+.sd-steer-out{font:12px/1.4 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.sd-steer-out.ok{color:var(--ok)}
+.sd-steer-out.bad{color:var(--bad)}
 .sd-badge{padding:1px 6px;font:600 11px/1.4 var(--mono);letter-spacing:.06em;border:1px solid var(--line-hi);color:var(--muted)}
 .sd-badge-live{color:var(--ok);border-color:var(--ok)}
 .sd-badge-paused{color:var(--warn);border-color:var(--warn)}

@@ -4309,6 +4309,17 @@ def test_replay_opens_the_drawer_on_the_finished_job_s_stream(tmp_path: Path, pa
 
 
 @needs_node
+def test_a_replayed_finished_job_shows_no_steering_bar(tmp_path: Path) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    root, hash_ = REPLAY_PAGES["ticket"]
+    opened = _run_drawer(tmp_path, _replayable(_snapshot(tmp_path)),
+                         [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["snap", "open"]],
+                         session=STEERER, page="ticket", root=root, hash_=hash_)["open"]
+    assert opened["hidden"] is False and opened["badge"] == "LIVE"
+    assert opened["steer"]["hidden"] is True
+
+
+@needs_node
 @pytest.mark.parametrize("page", REPLAY_PAGES)
 def test_a_signed_out_viewer_s_replay_shows_the_read_only_notice(tmp_path: Path, page: str) -> None:
     from tests.test_dashboard_floor import _run_drawer

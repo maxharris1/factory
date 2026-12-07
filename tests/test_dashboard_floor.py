@@ -1072,7 +1072,7 @@ DRAWER_DOM = (
     "function matches(n, sel) { return sel.split(',').some(one => { const m = /^\\s*(\\w+)(?:\\[([\\w-]+)\\])?\\s*$/.exec(one);\n"
     "  return n.tagName === m[1] && (!m[2] || m[2] in n.attrs); }); }\n"
     "function stops(root) { const out = []; const walk = (n, off) => { off = off || n.hidden || n.inert;\n"
-    "  if (!off && matches(n, 'button, a[href]') && !n.disabled) out.push(n); n.children.forEach(c => walk(c, off)); };\n"
+    "  if (!off && matches(n, 'button, a[href], input, textarea') && !n.disabled) out.push(n); n.children.forEach(c => walk(c, off)); };\n"
     "  walk(root, false); return out; }\n"
     "function all(root, sel) { return root.children.flatMap(c => (matches(c, sel) ? [c] : []).concat(all(c, sel))); }\n"
     "class Node {"
@@ -1111,11 +1111,36 @@ EVENT_SOURCE = (
 )
 
 
-def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-work") -> str:
+STEER_STUBS = (
+    "  if (url === '/api/session') { const a = sessionAnswers[Math.min(sessionFetches, sessionAnswers.length - 1)];\n"
+    "    sessionFetches += 1; steps.push({session: url});\n"
+    "    return a === null ? Promise.resolve({ok: false, status: 404, json: () => Promise.resolve({})})\n"
+    "      : Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(a)}); }\n"
+    "  if (url in authReplies) { steps.push({auth: url});\n"
+    "    return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(authReplies[url])}); }\n"
+    "  if (/^\\/api\\/jobs\\/[^/]+\\/steer$/.test(url)) {\n"
+    "    steps.push({post: url, method: opts.method, body: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});\n"
+    "    const r = steerReplies.shift() || {status: 202, body: {status: 'queued', op: 'nudge', pinned: false}};\n"
+    "    return r.network ? Promise.reject(new Error('offline'))\n"
+    "      : Promise.resolve({ok: r.status < 300, status: r.status, json: () => Promise.resolve(r.body)}); }\n"
+)
+SIGNIN_REPLIES = {"/api/signin": {"user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device",
+                                  "interval": 5},
+                  "/api/signin/poll": {"state": "signed-in", "login": "maxharris1", "csrf": "csrf-value"},
+                  "/api/signout": {}}
+
+
+def _drawer_harness(session: dict | list | None, replies: list[dict], root: str = "fl-work",
+                    steer_replies: list[dict] | None = None) -> str:
+    sessions = session if isinstance(session, list) else [session]
+    stubs = (f"const sessionAnswers = {json.dumps(sessions)}, authReplies = {json.dumps(SIGNIN_REPLIES)};\n"
+             f"const steerReplies = {json.dumps(steer_replies or [])};\nlet sessionFetches = 0;\n")
     snap = "      steps.push({snap: arg, html: ids['fl-work'].children.map(c => c.html()).join('')});\n"
     drawer = ("      const sd = ids['session-drawer'], head = sd && find(sd, n => n.className === 'sd-head');\n"
               "      const panel = sd && find(sd, n => n.className === 'sd-panel');\n"
               "      const sdBody = sd && find(sd, n => n.className === 'sd-body');\n"
+              "      const bar = sd && find(sd, n => n.className === 'sd-steer');\n"
+              "      const field = cls => find(bar, n => n.classList.contains(cls));\n"
               "      const badge = sd && find(sd, n => n.classList.contains('sd-badge') && !n.hidden);\n"
               "      const items = sdBody ? all(sdBody, 'li').filter(n => 'data-seq' in n.attrs) : [];\n"
               "      const part = (n, cls) => { const c = find(n, x => x.classList.contains(cls)); return c ? c.textContent : null; };\n"
@@ -1134,6 +1159,10 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
               "        scroll: sdBody ? {top: sdBody.scrollTop, max: sdBody.scrollHeight - sdBody.clientHeight} : null,\n"
               "        jump: !!(sd && find(sd, n => n.tagName === 'button' && n.textContent === 'Jump to live' && !n.hidden)),\n"
               "        signin: !!(sdBody && find(sdBody, n => n.tagName === 'button' && n.textContent === 'Sign in with GitHub')),\n"
+              "        steer: bar ? {hidden: !!bar.hidden, value: field('sd-steer-input').value,\n"
+              "          out: field('sd-steer-out').textContent, tone: field('sd-steer-out').className,\n"
+              "          disabled: !!field('sd-steer-send').disabled} : null,\n"
+              "        view: sd ? find(sd, n => n.className === 'sd-jump').parentNode.className : null,\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
               "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
               "        focus: focusedNode && {cls: focusedNode.className, job: focusedNode.attrs['data-drawer-job'] || null,\n"
@@ -1170,6 +1199,13 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
                "      const src = source(arg[0]); src.readyState = arg[1]; src.emit('error', {});\n"
                "    } else if (kind === 'scroll') {\n"
                "      const b = find(ids['session-drawer'], n => n.className === 'sd-body'); b.scrollTop = arg; fire(b, 'scroll');\n"
+               "    } else if (kind === 'tap') {\n"
+               "      const b = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+               "      if (!b) throw new Error('nothing to tap: ' + arg); fire(b, 'click');\n"
+               "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+               "    } else if (kind === 'timers') {\n"
+               "      timers.splice(0).forEach(fn => fn());\n"
+               "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
                "    } else if (kind === 'release') {\n"
                "      heldStatus.splice(0).forEach(fn => fn());\n"
                "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
@@ -1178,7 +1214,12 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
     held = ("const res = {ok: true, status: 200, json: () => Promise.resolve(status)};\n"
             "  return holdStatus && fetches === 1 ? new Promise(resolve => heldStatus.push(() => resolve(res)))\n"
             "    : Promise.resolve(res); };")
-    harness = (_floor_harness(session, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
+    harness = (_floor_harness(None, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
+               .replace("let posts = 0;\n", "let posts = 0;\n" + stubs, 1)
+               .replace("  if (url === '/api/settings')", STEER_STUBS + "  if (url === '/api/settings')", 1)
+               .replace("if (ms === 1500) polls.push(fn); return 0;",
+                        "if (ms === 1500) polls.push(fn); else timers.push(fn); return 0;", 1)
+               .replace("const polls = [];", "const polls = [], timers = [];", 1)
                .replace("class Node {", DRAWER_DOM, 1).replace("function esc(v) {", SCROLL_DOM, 1)
                .replace("    } else if (kind === 'key') {", actions, 1)
                .replace(FIRE, events, 1)
@@ -1189,21 +1230,26 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
                .replace("global.location = {hash, ", "global.location = {hash, search: query, ", 1)
                .replace("const replaced = [];", "const replaced = [], query = hash.startsWith('?') ? hash : '';", 1)
                .replace("ids['fl-work']", f"ids[{json.dumps(root)}]"))
-    for needle in ("search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
+    for needle in ("sessionAnswers[", "steerReplies.shift", "timers.push(fn)", "polls = [], timers", "kind === 'tap'",
+                   "steer: bar", "search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
                    "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
                    "kind === 'frame'", "kind === 'scroll'", "scrollHeight: {get"):
         assert needle in harness, needle
     return harness
 
 
-def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | None = SIGNED_IN, page: str = "floor",
-                root: str = "fl-work", hash_: str = "") -> dict:
+def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | list | None = SIGNED_IN,
+                page: str = "floor", root: str = "fl-work", hash_: str = "",
+                steer_replies: list[dict] | None = None) -> dict:
     tickets = "null" if page == "floor" else tickets_json(snapshot)
-    out = run_harness(tmp_path, _drawer_harness(session, [], root), render_static_assets(snapshot)["app.js"],
+    out = run_harness(tmp_path, _drawer_harness(session, [], root, steer_replies),
+                      render_static_assets(snapshot)["app.js"],
                       snapshot, page, [root, "mc-find"], [["snap", "start"], *actions], hash_, tickets)
     return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
         "tabs": [step["prevented"] for step in out["steps"] if "tab" in step],
         "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step],
+        "posts": [step for step in out["steps"] if "post" in step],
+        "sessions": sum("session" in step for step in out["steps"]),
         "streams": [(step["stream"], step["url"]) for step in out["steps"] if "stream" in step]}
 
 
@@ -1605,3 +1651,125 @@ def test_a_paused_drawer_follows_the_next_job_it_opens(tmp_path: Path, streaming
     assert snap["paused"]["jump"] is True
     switched = snap["switched"]
     assert switched["scroll"]["top"] == switched["scroll"]["max"] > 0 and switched["jump"] is False
+
+
+STEERER = SIGNED_IN | {"steer": True}
+STEER_A = f"/api/jobs/{JOB_A}/steer"
+NUDGE = "Run the tests again."
+TYPE_NUDGE = [["focus", ["aria-label", "Message to the running job"]], ["type", NUDGE]]
+SEND = ["click", {"cls": "sd-steer-send"}]
+SHOWN = {"hidden": False, "value": "", "out": "", "tone": "sd-steer-out", "disabled": False}
+
+
+@pytest.fixture
+def steerable(streaming: dict) -> dict:
+    for row in streaming["running"][:2]:
+        row["stoppable"] = True
+    return streaming
+
+
+def _without_a(snapshot: dict) -> dict:
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    later["running"] = later["running"][1:]
+    return later
+
+
+STEER_GATES = {
+    "visible": (STEERER, True, lambda d: []),
+    "steer-false": (SIGNED_IN | {"steer": False}, True, lambda d: []),
+    "steer-absent": (SIGNED_IN, True, lambda d: []),
+    "signed-out": ({"signed_in": False, "steer": True}, True, lambda d: []),
+    "read-only-lane": (None, True, lambda d: []),
+    "not-stoppable": (STEERER, False, lambda d: []),
+    "job-left-running": (STEERER, True, lambda d: [_frame(1), ["poll", _without_a(d)]]),
+    "stream-ended": (STEERER, True, lambda d: [_frame(1), END]),
+    "stream-gone": (STEERER, True, lambda d: [["error", [-1, 2]]]),
+}
+
+
+@needs_node
+@pytest.mark.parametrize("case", STEER_GATES)
+def test_the_steering_bar_shows_only_for_a_running_stoppable_job_to_the_signed_in_approver(
+        tmp_path: Path, steerable: dict, case: str) -> None:
+    session, stoppable, then = STEER_GATES[case]
+    steerable["running"][0]["stoppable"] = stoppable
+    opened = _run_drawer(tmp_path, steerable, [OPEN_A, *then(steerable), ["snap", "open"]], session=session)["open"]
+    assert opened["hidden"] is False
+    if case == "visible":
+        assert opened["steer"] == SHOWN and opened["badge"] == "LIVE"
+    else:
+        assert opened["steer"]["hidden"] is True
+
+
+@needs_node
+def test_signing_in_rereads_the_session_and_shows_the_steering_bar(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, ["snap", "out"], ["tap", "Sign in with GitHub"], ["snap", "code"],
+                                             ["timers", None], ["snap", "in"]],
+                       session=[{"signed_in": False}, STEERER])
+    assert snap["out"]["signin"] is True and snap["out"]["steer"]["hidden"] is True
+    assert snap["code"]["steer"]["hidden"] is True and "ABCD-1234" in snap["code"]["body"]
+    assert snap["in"]["badge"] == "LIVE" and snap["in"]["steer"] == SHOWN
+    assert snap["sessions"] == 2
+
+
+@needs_node
+def test_send_nudge_posts_the_op_and_text_with_csrf_and_shows_queued(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, *TYPE_NUDGE, ["snap", "typed"], SEND, ["snap", "sent"]],
+                       session=STEERER)
+    assert snap["typed"]["steer"]["value"] == NUDGE
+    assert snap["posts"] == [{"post": STEER_A, "method": "POST", "body": {"op": "nudge", "text": NUDGE},
+                              "csrf": "csrf-value"}]
+    assert snap["sent"]["steer"] == SHOWN | {"out": "queued", "tone": "sd-steer-out ok"}
+
+
+@needs_node
+@pytest.mark.parametrize("reply, shown", [({"status": 409, "body": {"error": "job-not-running"}}, "job-not-running"),
+                                          ({"status": 403, "body": {"error": "not-approver"}}, "not-approver"),
+                                          ({"network": True}, "network")],
+                         ids=["not-running", "not-approver", "network"])
+def test_a_refused_nudge_shows_the_error_inline_and_keeps_the_draft(tmp_path: Path, steerable: dict, reply: dict,
+                                                                    shown: str) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, *TYPE_NUDGE, SEND, ["snap", "refused"]], session=STEERER,
+                       steer_replies=[reply])
+    assert len(snap["posts"]) == 1
+    assert snap["refused"]["steer"] == SHOWN | {"value": NUDGE, "out": "error: " + shown, "tone": "sd-steer-out bad"}
+
+
+@needs_node
+def test_a_blank_nudge_sends_nothing(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, TYPE_NUDGE[0], ["type", "  \n "], SEND, ["snap", "blank"]],
+                       session=STEERER)
+    assert snap["posts"] == []
+    assert snap["blank"]["steer"]["out"] == "error: write a message first"
+
+
+@needs_node
+def test_the_nudge_draft_survives_polls(tmp_path: Path, steerable: dict) -> None:
+    later = copy.deepcopy(steerable)
+    later["generated_at_epoch"] += 2
+    latest_ = copy.deepcopy(later)
+    latest_["generated_at_epoch"] += 2
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, *TYPE_NUDGE, ["poll", later], ["poll", latest_],
+                                             ["snap", "polled"]], session=STEERER)
+    polled = snap["polled"]
+    assert polled["steer"] == SHOWN | {"value": NUDGE}
+    assert polled["focus"] == {"cls": "sd-steer-input", "job": None, "connected": True}
+
+
+@needs_node
+def test_the_open_drawer_keeps_keyboard_focus_inside_it_including_the_steering_bar(tmp_path: Path,
+                                                                                   steerable: dict) -> None:
+    tabs = [step for name in ("input", "send", "wrapped") for step in (["tab", False], ["snap", name])]
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, *tabs, ["tab", True], ["snap", "back"]], session=STEERER)
+    assert [snap[name]["focus"]["cls"] for name in ("input", "send", "wrapped", "back")] == [
+        "sd-steer-input", "sd-steer-send", "sd-close", "sd-steer-send"]
+    assert snap["tabs"] == [True] * 4 and snap["back"]["outside"] == []
+
+
+@needs_node
+def test_jump_to_live_sits_in_the_view_above_the_steering_bar(tmp_path: Path, steerable: dict) -> None:
+    opened = _run_drawer(tmp_path, steerable, [OPEN_A, ["snap", "open"]], session=STEERER)["open"]
+    assert opened["view"] == "sd-view"
+    css = read_asset("css/session_drawer.css")
+    assert ".sd-view{position:relative;" in css and ".sd-jump{position:absolute;bottom:16px;" in css
