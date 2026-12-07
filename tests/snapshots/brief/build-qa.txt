@@ -68,7 +68,6 @@ Read the router (the first path) and the pstack files it names, at these absolut
 - `/srv/orch/factory/skills/pstack/skills/figure-it-out/SKILL.md`
 - `/srv/orch/factory/skills/pstack/skills/poteto-mode/playbooks/feature.md`
 - `/srv/orch/factory/skills/pstack/skills/tdd/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/poteto-mode/playbooks/opening-a-pr.md`
 - `/srv/orch/factory/skills/cursor-team-kit/deslop/SKILL.md`
 - `/srv/orch/factory/skills/pstack/skills/principle-prove-it-works/SKILL.md`
 - `/srv/orch/factory/skills/pstack/skills/no-comments/SKILL.md`
@@ -82,20 +81,8 @@ Helper models, one `<role>: <value>` line per pstack role:
 feature, refactoring: opus medium
 bug-fix: opus medium
 perf-issue: opus medium
-hillclimb: opus medium
 judgment and prose: opus medium
 hardest tasks: opus medium
-how explorer: opus medium
-how explainer: opus medium
-why investigators: opus medium
-why synthesizer: opus medium
-reflect tooling: opus medium
-reflect judgment, divergent, synthesizer: opus medium
-arena runners: fable high, opus medium
-arena cross-judge pool: fable high, opus medium
-swarm workers: opus medium
-architect runners: fable high, opus medium
-interrogate reviewers: fable high, opus medium
 ```
 
 You may start helper agents as pstack recommends.
@@ -259,7 +246,6 @@ Read the router (the first path) and the pstack files it names, at these absolut
 - `/home/claude-bot/factory/skills/pstack/skills/figure-it-out/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/skills/poteto-mode/playbooks/feature.md`
 - `/home/claude-bot/factory/skills/pstack/skills/tdd/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/poteto-mode/playbooks/opening-a-pr.md`
 - `/home/claude-bot/factory/skills/cursor-team-kit/deslop/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/skills/principle-prove-it-works/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/skills/no-comments/SKILL.md`
@@ -273,20 +259,8 @@ Helper models, one `<role>: <value>` line per pstack role:
 feature, refactoring: opus medium
 bug-fix: opus medium
 perf-issue: opus medium
-hillclimb: opus medium
 judgment and prose: opus medium
 hardest tasks: opus medium
-how explorer: opus medium
-how explainer: opus medium
-why investigators: opus medium
-why synthesizer: opus medium
-reflect tooling: opus medium
-reflect judgment, divergent, synthesizer: opus medium
-arena runners: fable high, opus medium
-arena cross-judge pool: fable high, opus medium
-swarm workers: opus medium
-architect runners: fable high, opus medium
-interrogate reviewers: fable high, opus medium
 ```
 
 You may start helper agents as pstack recommends.

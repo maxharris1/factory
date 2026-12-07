@@ -140,7 +140,7 @@ def test_round_one_states_the_bar_and_drops_minor() -> None:
 def test_round_two_checks_the_fix_only() -> None:
     brief = box("review-user-impact-round-2")
     assert "Mode: `fix-check`." in brief
-    assert "(b) Rerun the gates on this head" in brief
+    assert "(b) Rerun only targeted tests for the files the fix touched" in brief
     assert "(c) Read the fix delta for a bug the fix introduced." in brief
     assert "Do not run interrogate or blast-radius: the dispatcher picked `fix-check`." in brief
     assert "Close the earlier rounds first" not in brief

@@ -302,10 +302,24 @@ def test_qa_brief_names_commit_criteria_evidence_and_router(case: str) -> None:
     assert f"router `{QA_ROUTER}`" in brief
 
 
+NO_HELPERS = frozenset({
+    "merge-only",
+    "rebase",
+    "fix",
+    "fix-pre-ready",
+    "ci-fix",
+    "ci-fix-log-unavailable",
+    "review-round-2-evidence",
+    "review-update",
+    "review-update-commits",
+    "review-user-impact-round-2",
+})
+
+
 def check_stated_once(kind: str, brief: str) -> None:
     lowered = brief.lower()
     for phrase in HANDOFF_PHRASES + HELPER_PHRASES:
-        if kind.startswith("qa:") or (kind in NO_ROUTER and phrase in HELPER_PHRASES):
+        if kind.startswith("qa:") or (kind in NO_HELPERS and phrase in HELPER_PHRASES):
             expected = 0
         else:
             expected = 1

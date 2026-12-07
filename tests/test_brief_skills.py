@@ -11,7 +11,10 @@ import pytest
 from lib.brief import render_brief
 from lib.brief.skills import (
     ACTION_FILES,
+    BUILD_HELPER_ROLES,
+    PLAN_HELPER_ROLES,
     PLAYBOOKS,
+    REVIEW_HELPER_ROLES,
     REVIEWER_FULL_FILES,
     REVIEWER_SCOPED_FILES,
     SKILL_SCOPES,
@@ -128,8 +131,21 @@ def test_the_model_lines_and_the_helper_permission_are_there_with_no_cap(
     action: str, recipient: str, extra: dict
 ) -> None:
     text = _brief(action, recipient, extra)
-    assert brief_lines(recipient) in text
-    assert "You may start helper agents as pstack recommends." in text
+    roles_by_action = {
+        "plan": PLAN_HELPER_ROLES,
+        "build": BUILD_HELPER_ROLES,
+        "review": REVIEW_HELPER_ROLES,
+        "fix": (),
+    }
+    expected_roles = roles_by_action[action]
+    if expected_roles:
+        assert brief_lines(recipient, roles=expected_roles) in text
+        assert "You may start helper agents as pstack recommends." in text
+    else:
+        assert "Helper models," not in text
+        assert "You may start helper agents as pstack recommends." not in text
+    assert "arena runners:" not in text
+    assert "arena cross-judge pool:" not in text
     for gone in ("They win over any other model config", "They do research only; you write the verdict.",
                  "start a general helper", "They never post to GitHub or push."):
         assert gone not in text, gone
@@ -187,9 +203,10 @@ def test_a_path_missing_from_the_pin_fails_closed(tmp_path: Path) -> None:
     setup = Path("skills/pstack/skills/setup-pstack/SKILL.md")
     (tmp_path / setup).parent.mkdir(parents=True)
     shutil.copy(ROOT / setup, tmp_path / setup)
-    for action, recipient, extra in [("build", "claude", {}), ("fix", "claude", ROUTER_JOBS[2][2])]:
-        text = _brief(action, recipient, extra, pin_root=tmp_path)
-        _assert_questions_only(text, f"{FACTORY_ROOT}/skills/pstack/agents/comment-sicko.md")
+    build_text = _brief("build", "claude", {}, pin_root=tmp_path)
+    _assert_questions_only(build_text, f"{FACTORY_ROOT}/skills/pstack/agents/comment-sicko.md")
+    fix_text = _brief("fix", "claude", ROUTER_JOBS[2][2], pin_root=tmp_path)
+    assert "kind=ready" in fix_text
     review = _brief("review", "codex", {"round": "2/3"}, pin_root=tmp_path)
     assert "kind=verdict" in review
 
@@ -287,7 +304,8 @@ def _pin_copy(root: Path, bad: str, content: bytes) -> Path:
 def test_any_malformed_pin_input_fails_closed(tmp_path: Path, bad: str, content: bytes) -> None:
     pin = _pin_copy(tmp_path, bad, content)
     named = "skills.lock" if bad == SOURCES[0] else "helper model map"
-    for action, recipient, extra in ROUTER_JOBS:
+    targets = ROUTER_JOBS if bad == SOURCES[0] else [j for j in ROUTER_JOBS if j[0] != "fix"]
+    for action, recipient, extra in targets:
         _assert_questions_only(_brief(action, recipient, extra, pin_root=pin), named)
 
 
@@ -520,7 +538,7 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
     assert POTETO_MODE not in full_round_one
     assert PROVE_IT_WORKS in full_round_one and INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
 
-    full_rebased = _named(
+    rebased_fix = _named(
         _brief(
             "review",
             "codex",
@@ -531,5 +549,19 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
             },
         )
     )
-    assert POTETO_MODE not in full_rebased
-    assert PROVE_IT_WORKS in full_rebased and INTERROGATE in full_rebased and BLAST_RADIUS in full_rebased
+    assert POTETO_MODE not in rebased_fix
+    assert PROVE_IT_WORKS in rebased_fix
+    assert INTERROGATE not in rebased_fix and BLAST_RADIUS not in rebased_fix
+
+    rebased_r1 = _named(
+        _brief(
+            "review",
+            "codex",
+            {
+                "round": "1/3",
+                "rebase": {"last_reviewed_head": "a" * 40, "reviewed_base": "e" * 40, "base": "f" * 40},
+            },
+        )
+    )
+    assert POTETO_MODE not in rebased_r1
+    assert PROVE_IT_WORKS in rebased_r1 and INTERROGATE in rebased_r1 and BLAST_RADIUS in rebased_r1

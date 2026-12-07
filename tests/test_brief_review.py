@@ -656,8 +656,9 @@ _OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "
             },
             "fix-check",
         ),
-        ({"round_number": 2, "rebase": _REBASE_FACT, "block_on": "user-impact", "prior_findings": _OPEN_FINDINGS}, "full"),
-        ({"round_number": 2, "rebased": True, "block_on": "any-failure", "prior_findings": _OPEN_FINDINGS}, "full"),
+        ({"round_number": 2, "rebase": _REBASE_FACT, "block_on": "user-impact", "prior_findings": _OPEN_FINDINGS}, "fix-check"),
+        ({"round_number": 2, "rebased": True, "block_on": "any-failure", "prior_findings": _OPEN_FINDINGS}, "fix-check"),
+        ({"round_number": 1, "rebase": _REBASE_FACT, "block_on": "user-impact"}, "full"),
         ({"round_number": 1, "block_on": "user-impact", "prior_findings": _OPEN_FINDINGS}, "full"),
         ({"round_number": 2, "block_on": "user-impact", "prior_findings": ()}, "fix-check"),
         ({"round_number": 2, "block_on": "any-failure", "prior_findings": _OPEN_FINDINGS}, "fix-check"),
@@ -674,6 +675,7 @@ _OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "
         "round-2-stack-retarget-without-rebase-source",
         "round-2-force-pushed-rebase",
         "round-2-rebased-without-retarget",
+        "round-1-force-pushed-rebase",
         "round-1-non-update",
         "round-2-user-impact",
         "round-2-any-failure-with-prior-findings",
@@ -748,11 +750,10 @@ def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
 @pytest.mark.parametrize(
     ("block_on", "followup_from", "expected_rule", "absent_tag"),
     [
-        ("user-impact", None, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
         ("any-failure", 2, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
         ("any-failure", None, _MINOR_DELTA_RULE, "`[follow-up]`"),
     ],
-    ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
+    ids=["any-failure-with-followup-from", "any-failure-without-followup-from"],
 )
 def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
     block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str
@@ -770,7 +771,7 @@ def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
         "update": None,
         "rebase": _REBASE_FACT,
         "rebased": False,
-        "prior_findings": _OPEN_FINDINGS,
+        "prior_findings": (),
         "size_flag": None,
         "start_before_ci": False,
         "no_ci_base": None,
@@ -799,7 +800,7 @@ def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_foll
         context_ref="dev",
         factory_root=snapshots.BOX_FACTORY_ROOT,
     )
-    assert "Mode: `full`." in rendered
+    assert "Mode: `fix-check`." in rendered
     assert _FOLLOWUP_DELTA_RULE in rendered
     assert "[minor]" not in rendered
     tag = re.search(
@@ -819,7 +820,7 @@ def test_a_fix_check_round_closes_findings_by_id_and_reruns_the_gates() -> None:
         "For each `f-<n>` in **Earlier rounds** below, and each earlier unmet `ac-<n>`, "
         "say whether this head closes it."
     ) in text
-    assert "Rerun the gates on this head" in text
+    assert "Rerun only targeted tests for the files the fix touched" in text
 
 
 def test_the_review_rules_leave_the_mode_to_the_dispatcher() -> None:

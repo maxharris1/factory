@@ -93,11 +93,20 @@ def load_map(root: Path = ROOT) -> dict[str, tuple[RoleLine, ...]]:
     return {harness: lines for harness, (_, lines) in _load(root).items()}
 
 
-def brief_lines(harness: str, root: Path = ROOT) -> str:
+def brief_lines(
+    harness: str,
+    root: Path = ROOT,
+    *,
+    roles: tuple[str, ...] | None = None,
+) -> str:
     """The brief's helper model block for one harness: one `<role>: <value>` line per role."""
     if harness not in HARNESSES:
         raise ModelMapError(f"unknown harness {harness!r}")
-    return _render(load_map(root)[harness])
+    lines = load_map(root)[harness]
+    if roles is not None:
+        wanted = frozenset(roles)
+        lines = tuple(line for line in lines if line.role in wanted)
+    return _render(lines)
 
 
 def rules_text(root: Path = ROOT) -> str:

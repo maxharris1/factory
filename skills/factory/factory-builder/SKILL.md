@@ -7,7 +7,7 @@ description: Route a factory plan, build or fix job through pstack. The builder 
 
 For a light plan (`detail.plan_mode="light"`), read your harness adapter and do the brief's Method yourself in one pass. The light plan needs only this router and the adapter. Post the plan handoff when you finish.
 
-For a full plan or build, read `<pstack>/skills/poteto-mode/SKILL.md` in full, then the playbook it picks, at the absolute paths the brief gives. For a fix or CI-fix job on an already-open PR, read only the scoped skill files the brief lists (skip `<pstack>/skills/poteto-mode/SKILL.md`, the ticket-type playbook, and `<pstack>/skills/poteto-mode/playbooks/opening-a-pr.md`). `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`, never the job's worktree. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
+For a full plan or build, read `<pstack>/skills/poteto-mode/SKILL.md` in full, then the playbook it picks, at the absolute paths the brief gives (skip `<pstack>/skills/poteto-mode/playbooks/opening-a-pr.md`; the brief owns the PR steps). For a fix or CI-fix job on an already-open PR, read only the scoped skill files the brief lists (skip `<pstack>/skills/poteto-mode/SKILL.md`, the ticket-type playbook, `<pstack>/skills/poteto-mode/playbooks/opening-a-pr.md`, and `<pstack>/skills/no-comments/SKILL.md`). `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`, never the job's worktree. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
 
 This skill routes to pstack and never replaces it. In headless factory mode, the brief and this router take precedence over interactive IDE triggers in vendored pstack skills: never invoke `arena` bakeoffs, `shipping.md`, `in-your-own-words`, or `AskQuestion` when operating as a factory worker. The brief wins over this skill where the two differ.
 
@@ -21,14 +21,14 @@ A full plan, build or fix brief names one playbook, picked by the ticket's `Type
 
 ## Owner duties
 
-1. Delegate the code. Delegate code-writing to a helper as Feature step 4 and Bug fix step 3 say (Refactoring step 5 for mechanical edits). Helpers take their models from the brief's model lines. A helper returns a diff or a commit. It never posts, pushes or opens a PR.
+1. Delegate the code. On a first build, delegate code-writing to a helper as Feature step 4 and Bug fix step 3 say (Refactoring step 5 for mechanical edits). Helpers take their models from the brief's model lines. A helper returns a diff or a commit. It never posts, pushes or opens a PR. Fix and CI-fix jobs work directly without spawning helpers.
 
 ### Before ready
 
 2. Reach code-ready before `ready`, as Autopilot-full step 2 says, in this order:
    - Strip slop with `<kit>/deslop/SKILL.md` over the diff.
-   - Run the comments pass with `<pstack>/skills/no-comments/SKILL.md`. It spawns `<pstack>/agents/comment-sicko.md`.
-   - Rebase on the current base and push the ticket branch with `--force-with-lease` only. The ticket branch has one writer, so it is not a shared branch. Never rewrite the base.
+   - On a first build, if your diff adds comments or docstrings, run the comments pass with `<pstack>/skills/no-comments/SKILL.md` (it spawns `<pstack>/agents/comment-sicko.md`). Skip it on fix jobs and when your diff adds no comments.
+   - Rebase on the current base and push the ticket branch with `--force-with-lease` only on a first build; on a fix round for an already-reviewed PR, commit on top of the reviewed head and push without rebasing onto the base unless there is a merge conflict. The ticket branch has one writer, so it is not a shared branch. Never rewrite the base.
    - Run the repo's checks for the touched paths on the committed head.
    - Prove the change with `<pstack>/skills/principle-prove-it-works/SKILL.md`, and paste the run in the handoff.
 3. Post `ready` with the head you pushed. Its `## Proof` section has one entry for each criterion id the brief lists. A `review` entry gives the command you ran, in backticks, and its output in a fenced block. A `qa` entry gives the verify skill's command for the criterion's feature-map journeys and its output, and names each journey. Run the verify skill's doctor before any `qa` entry. If the doctor fails, write that entry as `unverified` with the doctor command and its output. Never leave an entry out.

@@ -322,20 +322,20 @@ def _force_pushed_round_2_board(tmp_path: Path) -> tuple[Board, object, Repo, st
     return board, pr, git, first, rewritten, review_2
 
 
-def _assert_full_force_push_brief(job: Job, base: str, first: str, rewritten: str) -> None:
+def _assert_force_push_fix_check_brief(job: Job, base: str, first: str, rewritten: str) -> None:
     for context in (CONTEXT, USER_IMPACT_CONTEXT):
         text = render_brief(job, bot="codex-bot", context=context, factory_root=BOX_FACTORY_ROOT)
-        assert "Mode: `full`." in text
+        assert "Mode: `fix-check`." in text
         assert f"git range-diff {base}..{first} {base}..{rewritten}" in text
         named = pinned_paths(text) or ()
-        assert any(path.endswith("/skills/interrogate/SKILL.md") for path in named)
-        assert any(path.endswith("/skills/blast-radius/SKILL.md") for path in named)
+        assert not any(path.endswith("/skills/interrogate/SKILL.md") for path in named)
+        assert not any(path.endswith("/skills/blast-radius/SKILL.md") for path in named)
 
 
 @pytest.mark.job_bound
 def test_resumed_review_after_questions_retains_full_scope_and_skills(tmp_path: Path) -> None:
     board, pr, git, first, rewritten, review_2 = _force_pushed_round_2_board(tmp_path)
-    _assert_full_force_push_brief(review_2, git.base, first, rewritten)
+    _assert_force_push_fix_check_brief(review_2, git.base, first, rewritten)
 
     board.post(pr, "q-review-2", REVIEWER_QUESTIONS, "codex-login")
     board.queue.finish(review_2.id, owner="codex", handoff_comment_id="q-review-2")
@@ -354,7 +354,7 @@ def test_resumed_review_after_questions_retains_full_scope_and_skills(tmp_path: 
         "reviewed_base": git.base,
         "base": git.base,
     }
-    _assert_full_force_push_brief(resumed, git.base, first, rewritten)
+    _assert_force_push_fix_check_brief(resumed, git.base, first, rewritten)
 
 
 @pytest.mark.job_bound
@@ -383,7 +383,7 @@ def test_resumed_review_after_blocked_retains_full_scope_and_skills(tmp_path: Pa
         "reviewed_base": git.base,
         "base": git.base,
     }
-    _assert_full_force_push_brief(resumed, git.base, first, rewritten)
+    _assert_force_push_fix_check_brief(resumed, git.base, first, rewritten)
 
 
 @pytest.mark.job_bound
@@ -418,7 +418,7 @@ def test_overruled_review_at_force_pushed_head_retains_full_scope_and_skills(tmp
         "reviewed_base": git.base,
         "base": git.base,
     }
-    _assert_full_force_push_brief(resumed, git.base, first, rewritten)
+    _assert_force_push_fix_check_brief(resumed, git.base, first, rewritten)
 
 
 @pytest.mark.job_bound
@@ -457,6 +457,7 @@ def test_resumed_rebase_only_review_after_questions_retains_source_and_scope(tmp
     board.post(pr, "q-rebase-review", REVIEWER_QUESTIONS, "codex-login")
     board.queue.finish(review_2.id, owner="codex", handoff_comment_id="q-rebase-review")
     board.poll()
+    assert board.outcome("q-rebase-review") == "waiting-max"
     board.post(pr, "a-rebase-review", ANSWERS, "grok-login")
     board.poll()
     assert board.outcome("a-rebase-review") == "resumed-review"
@@ -469,4 +470,10 @@ def test_resumed_rebase_only_review_after_questions_retains_source_and_scope(tmp
         "reviewed_base": git.base,
         "base": git.base,
     }
-    _assert_full_force_push_brief(resumed, git.base, first, rebased)
+    for context, expected_mode in ((CONTEXT, "full"), (USER_IMPACT_CONTEXT, "fix-check")):
+        text = render_brief(resumed, bot="codex-bot", context=context, factory_root=BOX_FACTORY_ROOT)
+        assert f"Mode: `{expected_mode}`." in text
+        assert f"git range-diff {git.base}..{first} {git.base}..{rebased}" in text
+        named = pinned_paths(text) or ()
+        assert any(path.endswith("/skills/interrogate/SKILL.md") for path in named) == (expected_mode == "full")
+        assert any(path.endswith("/skills/blast-radius/SKILL.md") for path in named) == (expected_mode == "full")

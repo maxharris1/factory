@@ -1035,7 +1035,6 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
         f"{pstack}/skills/figure-it-out/SKILL.md",
         f"{pstack}/skills/poteto-mode/playbooks/feature.md",
         f"{pstack}/skills/tdd/SKILL.md",
-        f"{pstack}/skills/poteto-mode/playbooks/opening-a-pr.md",
         f"{kit}/deslop/SKILL.md",
         f"{pstack}/skills/principle-prove-it-works/SKILL.md",
         f"{pstack}/skills/no-comments/SKILL.md",
@@ -1048,9 +1047,6 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
         f"{pstack}/skills/tdd/SKILL.md",
         f"{kit}/deslop/SKILL.md",
         f"{pstack}/skills/principle-prove-it-works/SKILL.md",
-        f"{pstack}/skills/no-comments/SKILL.md",
-        f"{pstack}/agents/comment-sicko.md",
-        f"{pstack}/agents/poteto-agent.md",
         f"{pstack}/docs/harness/claude-code.md",
     )
     build_rendered = render_brief(job("build", "claude"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
