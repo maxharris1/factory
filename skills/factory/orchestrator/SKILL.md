@@ -94,6 +94,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `qa-env-failed` | Under `qa.gate: block`, QA env failed twice. | Tell Max once. |
 | `verify-upkeep` | Verification maintenance pass. | Resume `ticket_id` with `orch qa upkeep-show <id>`; check for marked correction PR before acting. |
 | `qa-skill-drift` | Primary QA `FAIL` with `[drift]` lines. | Run `maintain-verification-skill` per `detail.ask`; tell Max once. |
+| `qa-evidence-revise` | `qa.gate: report` evidence-check REVISE of a QA PASS. | Tell Max once; nothing waits. |
 | `ci-rerun-refused` | Red CI rerun refused and charged. | Tell Max once. |
 | `stack-parent-closed` | Stacked child's parent closed unmerged (`detail.detail`). | Tell Max once: reopen parent, or retarget/close child. |
 | `ci-stale` | Two hours at one head in CI state `detail.detail`. | Run Stalled ticket. |
@@ -105,7 +106,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `maint-weekly-failed` | Weekly WSL VHDX shrink failed (`maint-weekly`, e.g. db-backup error; One wake per run). | Tell Max once with `detail.detail`. Never run shrink or `wsl --shutdown` by hand. |
 | `passed-to-driver` | Max handed a waiting item to driver (`detail` carries `subject`, `state`, `why`, `comment_id`, `note`, `by`). | Decide using `detail.note` and act through normal handoffs. |
 | `done` | Ticket finished (`detail.outcome`, `detail.followup_issue`). | Run Follow-up triage on `followup_issue`; handle `detail.note` (e.g. unmoved Linear issue). |
-| `fault-to-driver` | The factory handed off a machine fault. The payload names the `fault`, optional `device`, sender (`by`), and summary (`detail`). It includes redacted `text` and up to 40 recent host poll-log lines in `log`, scoped to the device when present. | Diagnose the fault from the evidence. Tell Max once if the fix needs his help. |
+| `fault-to-driver` | Machine fault (`fault`, optional `device`, `by`, `detail`, redacted `text`, up to 40 recent poll-log lines in `log`). | Diagnose the fault; tell Max once if needed. |
 
 ## Stalled ticket
 

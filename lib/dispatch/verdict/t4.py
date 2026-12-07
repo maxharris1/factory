@@ -7,7 +7,6 @@ from lib.approve_rule import ApproveRefusal, approve_refusal
 from lib.dispatch.constants import APPROVE_ROUND_STATES, MERGED_BEFORE_HANDOFF
 from lib.dispatch.helpers import (
     _comment_link,
-    _evidence_job_mismatch,
     _holds,
     _is_full_sha,
     _matching_head,
@@ -146,17 +145,12 @@ class T4Mixin:
         comment: Comment,
         fields: Mapping[str, str],
     ) -> tuple[bool, str]:
-        if not self._trusted_reviewer(ticket, comment, fields):
-            if self._rerouted_reviewer(ticket, comment, fields) is Registration.PENDING:
-                return False, "verdict-awaiting-registration"
-            return True, "rejected-approve-author"
-        registration, job = self._registering_job(ticket, comment, "verdict")
-        if registration is Registration.UNREGISTERED:
-            return True, "rejected-unregistered-verdict"
-        if registration is Registration.PENDING or job is None:
-            return False, "verdict-awaiting-registration"
-        if _evidence_job_mismatch(job, fields):
-            return True, "rejected-evidence-check-job"
+        job, rejected = self._evidence_verdict_job(
+            ticket, comment, fields, author_rejection="rejected-approve-author"
+        )
+        if rejected is not None:
+            return rejected
+        assert job is not None
         refusal = self._approve_refusal(comment, fields)
         if refusal is not None:
             return True, refusal.outcome

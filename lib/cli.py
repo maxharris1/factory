@@ -52,7 +52,7 @@ from lib import (
 )
 from lib.dashboard_cli import main as dashboard_main
 from lib.dispatch.constants import HARNESS_WORK
-from lib.dispatch.helpers import _retry_of
+from lib.dispatch.helpers import _is_report_evidence_job, _retry_of
 from lib.dispatch.poll import sleep_on_either_clock
 from lib.dispatcher import Dispatcher, ReviewShipper
 from lib import qa_runners, qa_smoke
@@ -1340,46 +1340,68 @@ def _retry_refusal(
                 if "ticket_state" in tables
                 else None
             )
-            job = (
-                connection.execute(
-                    "SELECT id, action, recipient, state FROM jobs "
+            has_detail = (
+                "jobs" in tables
+                and any(
+                    str(column[1]) == "detail"
+                    for column in connection.execute("PRAGMA table_info(jobs)")
+                )
+            )
+            job = None
+            if "jobs" in tables:
+                detail_col = ", detail" if has_detail else ""
+                for candidate in connection.execute(
+                    f"SELECT id, action, recipient, state{detail_col} FROM jobs "
                     "WHERE lower(repo) = ? AND ticket_id = ? "
                     f"AND state IN ('queued', 'running') AND {HARNESS_WORK} "
-                    "ORDER BY created_at LIMIT 1",
+                    "ORDER BY created_at",
                     (repo.lower(), str(number)),
-                ).fetchone()
-                if "jobs" in tables
-                else None
-            )
-            lost_plan = (
-                connection.execute(
-                    "SELECT 1 FROM jobs JOIN job_events ON job_events.job_id = jobs.id "
-                    "WHERE jobs.id = (SELECT id FROM jobs "
+                ):
+                    detail = candidate[4] if has_detail else None
+                    if not _is_report_evidence_job(str(candidate[1]), detail):
+                        job = candidate[:4]
+                        break
+            lost_plan = None
+            if {"jobs", "job_events"} <= tables:
+                detail_col = ", detail" if has_detail else ""
+                newest_job_id = None
+                for candidate in connection.execute(
+                    f"SELECT id, action{detail_col} FROM jobs "
                     f"WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK} "
                     "AND action IN ('plan', 'build', 'review', 'fix', 'update-from-main') "
-                    "ORDER BY created_at DESC, rowid DESC LIMIT 1) "
-                    "AND jobs.action = 'plan' AND jobs.state = 'done' "
-                    "AND job_events.event = 'handoff-unverified' "
-                    "AND job_events.detail LIKE '%is not on the ticket' LIMIT 1",
+                    "ORDER BY created_at DESC, rowid DESC",
                     (repo.lower(), str(number)),
-                ).fetchone()
-                if {"jobs", "job_events"} <= tables
-                else None
-            )
-            placed = (
-                connection.execute(
-                    "SELECT slots.device, health.failing_since FROM jobs "
+                ):
+                    detail = candidate[2] if has_detail else None
+                    if not _is_report_evidence_job(str(candidate[1]), detail):
+                        newest_job_id = candidate[0]
+                        break
+                if newest_job_id is not None:
+                    lost_plan = connection.execute(
+                        "SELECT 1 FROM jobs JOIN job_events ON job_events.job_id = jobs.id "
+                        "WHERE jobs.id = ? "
+                        "AND jobs.action = 'plan' AND jobs.state = 'done' "
+                        "AND job_events.event = 'handoff-unverified' "
+                        "AND job_events.detail LIKE '%is not on the ticket' LIMIT 1",
+                        (newest_job_id,),
+                    ).fetchone()
+            placed = None
+            if {"jobs", "device_slots", "device_health"} <= tables:
+                detail_col = ", jobs.detail" if has_detail else ""
+                for candidate in connection.execute(
+                    f"SELECT slots.device, health.failing_since, jobs.action{detail_col} FROM jobs "
                     "JOIN device_slots AS slots ON slots.job_id = jobs.id "
                     "LEFT JOIN device_health AS health ON health.device = slots.device "
                     "WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ? "
                     f"AND jobs.{HARNESS_WORK} AND jobs.state = 'running' "
                     "AND jobs.action IN ('plan', 'build', 'review', 'fix', 'update-from-main') "
-                    "ORDER BY jobs.created_at LIMIT 1",
+                    "ORDER BY jobs.created_at",
                     (repo.lower(), str(number)),
-                ).fetchone()
-                if {"jobs", "device_slots", "device_health"} <= tables
-                else None
-            )
+                ):
+                    detail = candidate[3] if has_detail else None
+                    if not _is_report_evidence_job(str(candidate[2]), detail):
+                        placed = candidate[:2]
+                        break
         finally:
             connection.close()
     except sqlite3.Error as exc:

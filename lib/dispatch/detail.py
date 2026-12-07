@@ -24,6 +24,7 @@ from lib.dispatch.helpers import (
     _detail_field,
     _detail_round_number,
     _grok_logical_key,
+    _is_report_evidence_job,
     _post_to,
     _resolve_plan_routing,
     _scope,
@@ -774,14 +775,13 @@ class DetailMixin:
         action: str,
         question_id: str | None,
     ) -> dict[str, object] | None:
-        row = connection.execute(
+        rows = connection.execute(
             """
             SELECT id, detail FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ? AND action = ?
               AND source_comment_id != ?
               AND (? IS NULL OR handoff_comment_id = ? OR handoff_comment_id IS NULL)
             ORDER BY coalesce(handoff_comment_id = ?, 0) DESC, created_at DESC, rowid DESC
-            LIMIT 1
             """,
             (
                 ticket.repo.lower(),
@@ -792,7 +792,15 @@ class DetailMixin:
                 question_id,
                 question_id,
             ),
-        ).fetchone()
+        ).fetchall()
+        row = next(
+            (
+                candidate
+                for candidate in rows
+                if not _is_report_evidence_job(action, candidate["detail"])
+            ),
+            None,
+        )
         if row is None:
             return None
         return json.loads(job_detail.load_row(connection, row["id"], row["detail"]) or "{}")
@@ -835,6 +843,7 @@ class DetailMixin:
         unmapped: str | None = None,
         qa_findings: QaFix | None = None,
         source: str | None = None,
+        qa_gate: str | None = None,
         size_flag: dict[str, int | float] | None = None,
         resume_answer_ids: tuple[str, ...] = (),
         workflow_state: str | None = None,
@@ -870,6 +879,8 @@ class DetailMixin:
             context["instruction"] = instruction
         if source is not None:
             context["source"] = source
+        if qa_gate is not None:
+            context["qa_gate"] = qa_gate
         if action == "build" and ticket.current_head is not None:
             context["start_head"] = ticket.current_head
         if action in ("plan", "build") and ticket.brief_text:

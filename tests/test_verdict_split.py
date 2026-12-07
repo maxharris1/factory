@@ -23,7 +23,9 @@ NAMES_BEFORE_SPLIT = (
 )
 
 RULE_MODULE = {
+    "_evidence_verdict_job": "t3",
     "_t3": "t3",
+    "_t3_evidence_report": "t3",
     "_record_revise": "t3",
     "_spend_review_round": "t3",
     "_t3_unsat": "t3",
@@ -56,6 +58,7 @@ RULE_MODULE = {
     "_paused_evidence_check": "t4",
     "_approve_qa": "t4",
     "_t_blocked": "blocked",
+    "_t_blocked_evidence_report": "blocked",
     "_blocked_by_another": "blocked",
     "_blocked_review_recorded": "blocked",
     "_record_blocked_review": "blocked",

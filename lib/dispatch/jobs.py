@@ -63,7 +63,7 @@ from lib.dispatch.helpers import (
     routing_after_failover,
 )
 from lib.dispatch.qa import _carried_report
-from lib.dispatch.retry import _cancelled_slot_held
+from lib.dispatch.retry import _cancelled_slot_held, _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
@@ -223,12 +223,8 @@ class JobsMixin:
             connection.execute("BEGIN IMMEDIATE")
             if is_split_stop:
                 row = _held_row(connection, ticket)
-                running = connection.execute(
-                    "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                    (ticket.repo.lower(), ticket.ticket_id),
-                ).fetchone()
                 if (
-                    running is not None
+                    _has_running_job(connection, (ticket.repo.lower(), ticket.ticket_id))
                     or row is None
                     or held is None
                     or (row["comment_id"], _held_kind(row)) != (held[1].id, held[0])
@@ -279,11 +275,7 @@ class JobsMixin:
             return "handed-off"
 
         def settle(connection: sqlite3.Connection) -> bool:
-            running = connection.execute(
-                "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                (repo, ticket_id),
-            ).fetchone()
-            job_in_flight = running is not None or _cancelled_slot_held(
+            job_in_flight = _has_running_job(connection, (repo, ticket_id)) or _cancelled_slot_held(
                 connection, (repo, ticket_id)
             )
             if not (
@@ -1470,6 +1462,14 @@ class JobsMixin:
                 ),
             )
             return
+        if self._is_advisory_evidence_job(job, polled):
+            self._record_job_event_once(
+                job,
+                "advisory-failed",
+                "report-gate qa-evidence check failed twice; ticket stays unblocked",
+            )
+            self.queue.mark_failure_handled(job.id)
+            return
         self._mark_stuck_and_wake(
             repo=job.request.repo,
             ticket_id=job.request.ticket_id,
@@ -1506,6 +1506,14 @@ class JobsMixin:
             lagging.past_wait(now, since=paused)
             and job.request.recipient in self._lag_blocked_recipients()
         ):
+            if self._is_advisory_evidence_job(job):
+                self._record_job_event_once(
+                    job,
+                    "advisory-lagging",
+                    "report-gate qa-evidence check lagging past wait; ticket stays unblocked",
+                )
+                self.queue.mark_failure_handled(job.id)
+                return True
             self._mark_stuck_and_wake(
                 repo=job.request.repo,
                 ticket_id=job.request.ticket_id,
@@ -2078,6 +2086,17 @@ class JobsMixin:
             self._record_job_event(connection, job, "retry-skipped", detail, now)
             connection.commit()
         self._log_job_event(job, "retry-skipped", detail)
+
+    def _is_advisory_evidence_job(
+        self, job: Job, ticket: TrackedTicket | None = None
+    ) -> bool:
+        if _detail_field(job.request.detail, "source") != "qa-evidence":
+            return False
+        if _detail_field(job.request.detail, "qa_gate") == "report":
+            return True
+        if ticket is None:
+            ticket = self._polled.get((job.request.repo.lower(), job.request.ticket_id))
+        return ticket is not None and ticket.factory.qa is not None and ticket.factory.qa.gate == "report"
 
     def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None:
         """A restored same-family pair (#206): the ticket goes stuck and no

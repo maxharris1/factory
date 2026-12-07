@@ -79,6 +79,24 @@ def _is_evidence_check_approve(fields: Mapping[str, str]) -> bool:
     )
 
 
+def _is_nonblocking_evidence_verdict(
+    ticket: TrackedTicket, fields: Mapping[str, str]
+) -> bool:
+    return (
+        fields.get("kind") == "verdict"
+        and fields.get("check") == "qa-evidence"
+        and (ticket.factory.qa is None or ticket.factory.qa.gate != "block")
+    )
+
+
+def _is_report_evidence_job(action: str, detail: str | None) -> bool:
+    return (
+        action == "review"
+        and _detail_field(detail, "source") == "qa-evidence"
+        and _detail_field(detail, "qa_gate") == "report"
+    )
+
+
 def _evidence_job_owns_handoff(
     connection: sqlite3.Connection, repo: str, ticket_id: str, comment_id: str
 ) -> bool:

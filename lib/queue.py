@@ -70,6 +70,7 @@ ACTIONS = (
     "qa-failed",
     "qa-env-failed",
     "qa-skill-drift",
+    "qa-evidence-revise",
     "verify-upkeep",
     "qa-head-moved",
     "ci-rerun-refused",

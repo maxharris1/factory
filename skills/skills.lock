@@ -584,7 +584,7 @@ factory:
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: 92edac44fbe41cf3b71679c0b14b001e46f9b0c65284dc154e8dde47700da320
-  orchestrator/SKILL.md: c44df72b65bced995e2189a12a573edf46caf2608e53bc50eba39250fc85ce25
+  orchestrator/SKILL.md: d90c1b44cb0f63a090b9d315d10e949aee376b61dafad6dc368dc10ace8f4a38
   verify-factory/SKILL.md: adc466894be71a5abfb37c93bd23e238c43d5e5fce9343a8316b26639c3f67c5
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
   verify-factory/features/README.md: 578f1fe9ebbb2be1162958459e98ce4c3d3680571f02e55a4203cab1c2405fb9

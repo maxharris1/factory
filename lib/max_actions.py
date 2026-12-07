@@ -318,9 +318,22 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
         if "review_events" in tables
         else "NULL"
     )
+    job_columns = (
+        {str(row[1]) for row in connection.execute("PRAGMA table_info(jobs)")}
+        if "jobs" in tables
+        else set()
+    )
+    not_report_evidence = (
+        " AND NOT (jobs.action = 'review'"
+        " AND COALESCE(json_valid(jobs.detail), 0) = 1"
+        " AND COALESCE(json_extract(jobs.detail, '$.source'), '') = 'qa-evidence'"
+        " AND COALESCE(json_extract(jobs.detail, '$.qa_gate'), '') = 'report')"
+        if {"action", "detail"} <= job_columns
+        else ""
+    )
     running = (
-        """(SELECT 1 FROM jobs WHERE lower(jobs.repo) = state.repo
-             AND jobs.ticket_id = state.ticket_id AND jobs.state = 'running' LIMIT 1)"""
+        f"""(SELECT 1 FROM jobs WHERE lower(jobs.repo) = state.repo
+             AND jobs.ticket_id = state.ticket_id AND jobs.state = 'running'{not_report_evidence} LIMIT 1)"""
         if "jobs" in tables
         else "NULL"
     )
@@ -329,7 +342,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
              JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
              WHERE lower(jobs.repo) = state.repo
                AND jobs.ticket_id = state.ticket_id
-               AND jobs.state = 'cancelled'
+               AND jobs.state = 'cancelled'{not_report_evidence}
              LIMIT 1)"""
         if "jobs" in tables and SLOTS_TABLE in tables
         else "NULL"

@@ -15,6 +15,7 @@ from lib.dispatch.helpers import (
     _evidence_job_mismatch,
     _holds,
     _is_evidence_check_approve,
+    _is_nonblocking_evidence_verdict,
     _matching_head,
     _redrive_eligible,
     _round_number,
@@ -293,6 +294,15 @@ class CommentsMixin:
                     verdict = fields["verdict"]
                     if _is_evidence_check_approve(fields):
                         handled, outcome = self._t4_evidence(ticket, comment, fields)
+                    elif (
+                        fields.get("check") == "qa-evidence"
+                        and ticket.factory.qa is not None
+                        and ticket.factory.qa.gate == "report"
+                    ):
+                        if verdict == "REVISE":
+                            handled, outcome = self._t3_evidence_report(ticket, comment, fields)
+                        else:
+                            handled, outcome = self._t_blocked_evidence_report(ticket, comment, fields)
                     elif (
                         fields.get("check") != "qa-evidence"
                         and self._is_evidence_job_handoff(ticket, comment.id)
@@ -607,6 +617,7 @@ class CommentsMixin:
             if (
                 fields.get("kind") != "verdict"
                 or _is_evidence_check_approve(fields)
+                or _is_nonblocking_evidence_verdict(ticket, fields)
                 or not self._trusted_reviewer(ticket, comment, fields)
             ):
                 continue

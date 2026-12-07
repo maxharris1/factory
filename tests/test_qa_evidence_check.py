@@ -15,6 +15,7 @@ from lib.handoff import parse_comment
 from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
 from lib.queue import JobRequest
 from tests.qa_support import (
+    EVIDENCE_CHECK_FACTORY_MD,
     HEAD_A,
     HEAD_B,
     REPO,
@@ -892,42 +893,7 @@ def test_evidence_check_end_to_end_renders_brief_and_ships_only_after_evidence_a
         ),
         verify="verify-demo",
     )
-    factory_md = """---
-base_branch: dev
-tickets: github
-builder:
-  harness: claude
-reviewer:
-  harness: codex
-review:
-  rounds:
-    low: 1
-    high: 3
-  verify: verify-demo
-ship: handoff
-skills:
-  - verify-demo
-qa:
-  enabled: true
-  gate: block
-  runners: [claude-cloud]
-  claude_cloud:
-    environment: qa-env
-  profile: full-stack
-  verify: verify-demo
-  lane:
-    boot: bash scripts/qa/boot-lane.sh
-    doctor: [bash scripts/qa/doctor.sh]
-    base_url: http://127.0.0.1:8080
----
-
-## Review
-The reviewer checks verify-demo.
-
-## QA
-Boot with bash scripts/qa/boot-lane.sh and check bash scripts/qa/doctor.sh.
-"""
-    context, findings = parse_factory_context(factory_md)
+    context, findings = parse_factory_context(EVIDENCE_CHECK_FACTORY_MD)
     assert context is not None and not [f for f in findings if f.severity == "error"], findings
 
     run = Harness(tmp_path, qa)

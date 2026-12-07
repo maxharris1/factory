@@ -36,6 +36,7 @@ from lib.dispatch.helpers import (
     red_checks,
 )
 from lib.dispatch.plan import gap_of
+from lib.dispatch.retry import _has_running_job
 from lib.dispatch.shared_rules import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
@@ -214,6 +215,25 @@ def _resume_answer_ids(prior: Mapping[str, object], comment_id: str) -> tuple[st
 
 
 class QuestionsMixin:
+    def _is_advisory_evidence_question(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+    ) -> bool:
+        if ticket.factory.qa is None or ticket.factory.qa.gate != "report":
+            return False
+        if self._is_evidence_job_handoff(ticket, comment.id):
+            return True
+        if fields.get("role") != "reviewer":
+            return False
+        latest = self._latest_step(ticket, include_advisory_evidence=True)
+        return (
+            latest is not None
+            and latest[4]
+            and fields.get("from") == f"{latest[1]}-bot"
+        )
+
     def _t5_questions(
         self,
         ticket: TrackedTicket,
@@ -224,6 +244,8 @@ class QuestionsMixin:
             return True, "rejected-questions-author"
         if not _asks_questions(fields, parse_comment(comment.body).body):
             return True, "no-questions"
+        if self._is_advisory_evidence_question(ticket, comment, fields):
+            return True, "evidence-check-questions-ignored"
         step = self._latest_step(ticket)
         if step is None:
             action = "clarify"
@@ -491,10 +513,7 @@ class QuestionsMixin:
             ):
                 connection.commit()
                 return None
-            if criterion and connection.execute(
-                "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone() is not None:
+            if criterion and _has_running_job(connection, (ticket.repo.lower(), ticket.ticket_id)):
                 connection.commit()
                 return True, "rejected-criterion-state"
             resumed_state = self._resume_step(connection, fresh, comment, step, decisions, grant)

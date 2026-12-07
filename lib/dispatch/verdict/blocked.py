@@ -9,6 +9,22 @@ from lib.dispatch.types import Comment, Registration, TrackedTicket
 
 
 class BlockedMixin:
+    def _t_blocked_evidence_report(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+    ) -> tuple[bool, str]:
+        job, rejected = self._evidence_verdict_job(
+            ticket, comment, fields, author_rejection="rejected-blocked-author"
+        )
+        if rejected is not None:
+            return rejected
+        assert job is not None
+        if _matching_head(fields.get("head") or "", ticket.current_head) is None:
+            return True, "stale-blocked"
+        return True, "evidence-check-blocked"
+
     def _t_blocked(
         self,
         ticket: TrackedTicket,

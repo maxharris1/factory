@@ -16,7 +16,6 @@ from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
 from lib.dispatch.constants import (
     GITHUB_STATE_LABEL_PREFIX,
     HANDED_OFF_EXTERNALLY,
-    HARNESS_WORK,
     LINEAR_HANDOFF_QUERY,
     OFF_LOOP_VERIFY_READS,
     POLL_ERROR_RETENTION_SECONDS,
@@ -42,6 +41,7 @@ from lib.dispatch.helpers import (
     retire_unclosed_restart,
     unlanded_close_heads,
 )
+from lib.dispatch.retry import _has_running_job
 from lib.dispatch.types import (
     AlreadyDeferred,
     PollCycleFailed,
@@ -784,14 +784,9 @@ class PollMixin:
         if not (ticket.pr_commits == 0 and ticket.git_branch_name and ticket.pr_base):
             return False
         with self._connect() as connection:
-            return connection.execute(
-                f"""
-                SELECT 1 FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'
-                  AND {HARNESS_WORK}
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone() is not None
+            return _has_running_job(
+                connection, (ticket.repo.lower(), ticket.ticket_id), harness_only=True
+            )
 
     def _reopen_emptied_pull(self, ticket: TrackedTicket) -> bool:
         """GitHub auto-closes a PR whose branch has no commits beyond base and
