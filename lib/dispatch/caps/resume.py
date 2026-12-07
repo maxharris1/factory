@@ -8,11 +8,30 @@ from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _scope, grant_open, red_checks
+from lib.dispatch.qa import QaEvidence
 from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.shared_rules import OVERRULE, _approved_round, _held_kind, _held_row
 from lib.dispatch.types import Comment, RouteError, RoundGrant, TrackedTicket
 from lib.queue import JobRequest
+
+
+def _carried_qa_evidence(
+    prior: dict[str, object] | None, source: str | None
+) -> QaEvidence | None:
+    """Keep the QA report attached when resuming or overruling a qa-evidence review."""
+    if source != "qa-evidence" or not isinstance(prior, dict):
+        return None
+    evidence = prior.get("evidence")
+    qa = evidence.get("qa") if isinstance(evidence, dict) else None
+    if not isinstance(qa, dict) or not isinstance(qa.get("report_id"), str):
+        return None
+    return QaEvidence(
+        report_id=qa["report_id"],
+        result=qa["result"] if isinstance(qa.get("result"), str) else None,
+        report_url=qa["report_url"] if isinstance(qa.get("report_url"), str) else None,
+        evidence_url=qa["evidence_url"] if isinstance(qa.get("evidence_url"), str) else None,
+    )
 
 
 class ResumeMixin:
@@ -66,8 +85,8 @@ class ResumeMixin:
                     (*key, comment.id),
                 )
                 prior = self._resumed_step_detail(connection, ticket, comment, "review", verdict.id)
-                update, review_rebase, _ = self._review_scope(
-                    prior, ticket.current_head, keep_source=False
+                update, review_rebase, prior_source = self._review_scope(
+                    prior, ticket.current_head, keep_source=True
                 )
                 self._enqueue_step(
                     connection,
@@ -94,6 +113,7 @@ class ResumeMixin:
                         ),
                     ),
                     dedupe_key=f"t1:{_scope(ticket.repo, ticket.ticket_id)}:review:{comment.id}",
+                    qa=_carried_qa_evidence(prior, prior_source),
                 )
                 write_workflow_state(
                     connection,
@@ -505,6 +525,7 @@ class ResumeMixin:
                     ),
                 ),
                 dedupe_key=f"t1:{scope}:review:{comment.id}",
+                qa=_carried_qa_evidence(prior_detail, source),
             )
             write_workflow_state(
                 connection,

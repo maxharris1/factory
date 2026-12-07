@@ -15,6 +15,7 @@ from tests.qa_support import (
     HEAD_B,
     Harness,
     approve_evidence_check,
+    evidence_verdict,
     qa_config,
     qa_report,
     ready,
@@ -687,3 +688,70 @@ def test_report_mode_waits_for_accepted_approve_while_block_starts_on_ready(tmp_
     block.poll()
     assert block.rows("SELECT head, state, round FROM qa_runs") == [(HEAD_A, "queued", 1)]
     assert [(job["head"], job["state"]) for job in block.qa_jobs()] == [(HEAD_A, "queued")]
+
+
+def test_resuming_a_blocked_qa_evidence_check_keeps_qa_evidence_and_ships_on_approve(tmp_path: Path) -> None:
+    run, _, _ = _pass_at_a(tmp_path)
+    run.poll(2)
+    job = run.queue.claim("codex")
+    assert job is not None
+    run.post("e1", evidence_verdict(HEAD_A, "1/3", verdict_="BLOCKED"))
+    run.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    run.poll()
+    assert _ticket(run) == [("blocked", 0)]
+
+    run.post("g1", "/go\nQA passed locally; accept it.")
+    run.now[0] += 600
+    run.poll()
+
+    resumed = run.queue.claim("codex")
+    assert resumed is not None
+    detail = json.loads(resumed.request.detail or "{}")
+    assert detail["source"] == "qa-evidence"
+    assert detail["evidence"]["qa"]["report_id"] == "q1"
+
+    run.post("e2", evidence_verdict(HEAD_A, detail["round"], verdict_="APPROVE"))
+    run.queue.finish(resumed.id, owner="codex", handoff_comment_id="e2")
+    run.poll(2)
+    assert run.actions.handoffs == [HEAD_A]
+
+
+def test_overruling_a_capped_qa_evidence_revise_keeps_qa_evidence_and_ships_on_approve(tmp_path: Path) -> None:
+    run = Harness(tmp_path, blocking())
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, rounds_high=1, stop_on="repeat"),
+    )
+    run.post("r1", ready(HEAD_A, "1/1", body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE", "1/1"))
+    run.post("q1", qa_report(HEAD_A, "PASS"))
+    run.poll(2)
+
+    check = run.queue.claim("codex")
+    assert check is not None
+    run.post("e1", evidence_verdict(HEAD_A, "1/1", verdict_="REVISE", body="- [blocking] f-1 no evidence_url"))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e1")
+    run.poll()
+    assert _ticket(run) == [("capped", 1)]
+
+    run.post(
+        "g1",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+        "Overrule the finding: f-1. QA passed locally; evidence_url is not configured yet.\n",
+    )
+    run.now[0] += 600
+    run.poll()
+
+    overruled = run.queue.claim("codex")
+    assert overruled is not None
+    detail = json.loads(overruled.request.detail or "{}")
+    assert detail.get("source") is None
+    assert detail["evidence"]["qa"]["report_id"] == "q1"
+
+    run.post("v2", verdict(HEAD_A, "APPROVE", "1/1"))
+    run.queue.finish(overruled.id, owner="codex", handoff_comment_id="v2")
+    run.poll(2)
+    assert run.actions.handoffs == [HEAD_A]
+    assert len(_evidence_checks(run)) == 1
