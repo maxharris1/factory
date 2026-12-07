@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Literal, NamedTuple
 
+from lib.dashboard_evals import KEEP, METRIC_KEYS, ROLLUP_SCHEMA, UNRECORDED
 from lib.dashboard_pages.common import _e, _num, duration
 from lib.dashboard_static import read_asset
 from lib.dashboard_telemetry import _compact, _usd
@@ -1009,6 +1010,14 @@ def render_main(snapshot: dict, window: Window = WINDOWS[0]) -> str:
     )
 
 
+_EVALS_CONFIG = {
+    "rows": [asdict(row) for row in EVAL_ROWS],
+    "kinds": {name: asdict(kind) for name, kind in KINDS.items()},
+    "keep": KEEP,
+    "metric_keys": METRIC_KEYS,
+    "unrecorded": UNRECORDED,
+    "rollups": ROLLUP_SCHEMA,
+}
 _REPORT_CONFIG = {
     "questions": [question for question, _ in TILES],
     "text": TEXT,
@@ -1022,4 +1031,8 @@ _REPORT_CONFIG = {
     "days": DAYS,
 }
 CSS = read_asset("css/report.css")
-SCRIPT = read_asset("js/report.js").replace("__REPORT__", json.dumps(_REPORT_CONFIG, separators=(",", ":")))
+SCRIPT = (
+    read_asset("js/report.js")
+    .replace("__EVALS__", json.dumps(_EVALS_CONFIG, separators=(",", ":")))
+    .replace("__REPORT__", json.dumps(_REPORT_CONFIG, separators=(",", ":")))
+)

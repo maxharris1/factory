@@ -413,9 +413,10 @@ def test_ac9_report_page_and_assets_comply_with_strict_csp(tmp_path: Path, full:
     for forbidden in ("http://", "url(", "data:", "@import", "//cdn"):
         assert forbidden not in html, forbidden
         assert forbidden not in report.CSS, forbidden
-    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch(",
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
                  "requestAnimationFrame("):
         assert sink not in report.SCRIPT, sink
+    assert re.findall(r"fetch\(([^,)]+)", report.SCRIPT) == ["'evals.json'"]
 
 
 def test_ac10_report_css_is_scoped_and_live_pages_have_no_report_markup(full: dict) -> None:
