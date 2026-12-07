@@ -33,7 +33,7 @@ from lib.dispatch.shared_rules import (  # noqa: F401
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, RoundGrant, TrackedTicket
-from lib.dispatch.verdict.convergence import Convergence, Repeated, RoundFindings, review_step, stop_policy
+from lib.dispatch.verdict.convergence import Continue, Convergence, Repeated, RoundFindings, review_step, stop_policy
 from lib.handoff import HandoffError, parse_comment, repeat_id
 from lib.markdown_items import MARKDOWN
 from lib.queue import JobRequest
@@ -195,6 +195,8 @@ class RepeatBlockMixin:
     ) -> Convergence:
         handoff = parse_comment(comment.body)
         named = repeat_id(handoff)
+        if handoff.as_dict().get("check") == "qa-evidence" and named is None:
+            return Continue(reduced=False)
         earlier = [
             next(revises)
             for _, revises in groupby(self._accepted_revises(ticket, reported_round), key=lambda item: item.round)

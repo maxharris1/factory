@@ -118,6 +118,7 @@ def _retire_superseded_approves(
 ) -> None:
     repo = ticket.repo.lower()
     revise_order = _comment_order(revise_comment)
+    revise_head = parse_comment(revise_comment.body).as_dict().get("head") or ticket.current_head or ""
     for item in ticket.comments:
         if _comment_order(item) >= revise_order:
             continue
@@ -131,22 +132,34 @@ def _retire_superseded_approves(
             and fields.get("check") != "qa-evidence"
             and _round_number(fields.get("round")) == round_number
         ):
+            outcome = "superseded-approve"
             connection.execute(
-                """
-                INSERT OR IGNORE INTO handled_comments (
-                    repo, ticket_id, comment_id, outcome
-                ) VALUES (?, ?, ?, 'superseded-approve')
-                """,
+                "DELETE FROM ship_holds WHERE repo = ? AND ticket_id = ? AND approve_comment_id = ?",
                 (repo, ticket.ticket_id, item.id),
             )
-            connection.execute(
-                "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
-                (repo, ticket.ticket_id, item.id),
-            )
-            connection.execute(
-                "INSERT OR IGNORE INTO handled_times VALUES (?, ?, ?, ?)",
-                (repo, ticket.ticket_id, item.id, now),
-            )
+        elif (
+            fields.get("kind") == "ready"
+            and _matching_head(fields.get("head") or "", revise_head) is not None
+        ):
+            outcome = "stale-ready-verdict"
+        else:
+            continue
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO handled_comments (
+                repo, ticket_id, comment_id, outcome
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (repo, ticket.ticket_id, item.id, outcome),
+        )
+        connection.execute(
+            "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (repo, ticket.ticket_id, item.id),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO handled_times VALUES (?, ?, ?, ?)",
+            (repo, ticket.ticket_id, item.id, now),
+        )
 
 
 def grant_open(
