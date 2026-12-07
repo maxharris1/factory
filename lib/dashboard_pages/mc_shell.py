@@ -15,10 +15,11 @@ from lib import dashboard_accounts
 from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
 from lib.dashboard_pages.common import _e, duration, px_strip
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, yours_waiting
-from lib.dashboard_pages.shell import _band, document
+from lib.dashboard_pages.machine import _BUDGET_STATE, _POLL_STATE, version_drift
+from lib.dashboard_pages.slots import lane_devices
 from lib.dashboard_pages.story import story_main
-from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
+from lib.health import CODE_COMPONENTS
 from lib.machines_yml import ACCOUNT_ID, DEVICE_NAME, EXTERNAL
 
 SHIPPED_WINDOW_SECONDS = 24 * 3600
@@ -105,7 +106,7 @@ def _slowest(snapshot: dict, columns: list[dict]) -> Slowest | None:
 
 
 def pulse_model(snapshot: dict) -> Pulse:
-    tickets = board(snapshot)
+    tickets = tickets2.board(snapshot)
     columns = [col for col in tickets["columns"] if col["phase"] != "Stop"]
     return Pulse(
         working=len(snapshot["running"]),
@@ -187,6 +188,8 @@ def _mc_tabs(pulse: Pulse, page: McPage) -> str:
 
 
 def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
+    from lib.dashboard_pages.shell import _band
+
     current = ' aria-current="page"'
     account_count = dashboard_accounts.attention_count(snapshot.get("accounts") or [])
     badges = {"inbox": _inbox_badge(pulse.you), "machine": machine.attention_badge("mc-machine", account_count)}
@@ -222,6 +225,8 @@ def _not_built(page: McPage) -> str:
 
 
 def mc_page(snapshot: dict, page: McPage, line: str = "") -> str:
+    from lib.dashboard_pages.shell import document
+
     pulse = pulse_model(snapshot)
     if page.key in MAINS:
         main = MAINS[page.key](snapshot)
@@ -231,3 +236,105 @@ def mc_page(snapshot: dict, page: McPage, line: str = "") -> str:
         main = _not_built(page)
     return document(snapshot, page.key, page.label, _mc_topbar(snapshot, page, pulse, line), main,
                     tail=_mc_tabs(pulse, page))
+
+
+STATUS_LINKS: dict[str, str] = {
+    "poll": "health.html#health",
+    "poll-errors": "health.html#health",
+    "linear": "health.html#health",
+    "webhook": "index.html#linear-webhook",
+    "feeder": "index.html#feeder",
+    "components": "health.html#components",
+    "version": "health.html#drift",
+    "ok-count": "health.html#health",
+}
+
+STATUS_ABSENT_LINK: str = "index.html#intake"
+
+
+def shell_table() -> dict:
+    """What the page script's shell needs from here (SHELL in SCRIPT)."""
+    return {"links": STATUS_LINKS, "absent": STATUS_ABSENT_LINK, "code": sorted(CODE_COMPONENTS)}
+
+
+def _segment(key: str, text: str, state: str | None = None, label: str | None = None,
+             age: object = None, prefix: str | None = None, href: str | None = None) -> dict:
+    return {"key": key, "label": label, "text": text, "state": state,
+            "href": href or STATUS_LINKS.get(key), "age": age, "prefix": prefix}
+
+
+def _fmt_count(value: object) -> str:
+    return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
+
+
+def status_segments(snapshot: dict) -> list[dict]:
+    """The status line, one segment per figure, each computed from the
+    snapshot: devices, their slots summed and queue (plain), then the vitals
+    with a state (ok, warn, bad, muted) and a link, then the count of ok
+    vitals. Mirrors statusSegments in SCRIPT."""
+    out = []
+    devices, _ = lane_devices(snapshot)
+    for device in devices:
+        if not device["enabled"] or device["placeholder"]:
+            value = "off"
+        else:
+            value = f'{device["used"]}/{"—" if device["slot_max"] is None else device["slot_max"]}'
+        out.append(_segment(f'device:{device["name"]}', value, label=str(device["name"])))
+    live = [device for device in devices if device["enabled"] and not device["placeholder"]]
+    caps = [device["slot_max"] for device in live]
+    total = sum(caps) if caps and None not in caps else "—"
+    out.append(_segment("slots", f'{sum(device["used"] for device in live)}/{total}', label="slots"))
+    out.append(_segment("queue", _fmt_count(snapshot["queue"]["totals"]["queued"]), label="queue"))
+    poller = snapshot["poller"]
+    health = poller.get("health") or {"state": "unknown"}
+    label, cls = _POLL_STATE.get(health["state"], _POLL_STATE["unknown"])
+    poll = f"poll {label.lower()}"
+    cycle = health.get("last_cycle_age_seconds")
+    if cycle is None:
+        out.append(_segment("poll", poll, cls))
+    else:
+        out.append(_segment("poll", f"{poll} · {duration(cycle)}", cls, age=cycle, prefix=f"{poll} · "))
+    errors = (poller.get("errors") or {}).get("last_hour") or 0
+    plural = "" if errors == 1 else "s"
+    out.append(_segment("poll-errors", f"{_fmt_count(errors)} poll error{plural} / 1 h", "bad" if errors else "ok"))
+    budget = poller.get("linear_budget") or {"state": "ok"}
+    blabel, bcls = _BUDGET_STATE.get(budget["state"], ("OTHER", "muted"))
+    out.append(_segment("linear", f"linear {blabel.lower()}", bcls))
+    webhook = poller.get("linear_webhook")
+    if not webhook:
+        out.append(_segment("webhook", "no webhook", "muted", href=STATUS_ABSENT_LINK))
+    elif webhook.get("last_received_age_seconds") is None:
+        out.append(_segment("webhook", "webhook never",
+                            "bad" if webhook.get("warning") is not None else "warn"))
+    else:
+        age = webhook["last_received_age_seconds"]
+        out.append(_segment("webhook", f"webhook {duration(age)}",
+                            "bad" if webhook.get("warning") is not None else "ok",
+                            age=age, prefix="webhook "))
+    feeder = snapshot.get("feeder")
+    if not feeder:
+        out.append(_segment("feeder", "no feeder", "muted", href=STATUS_ABSENT_LINK))
+    else:
+        failing = any(item.get("state") == "error" for item in feeder.get("items") or [])
+        out.append(_segment("feeder", f"feeder {_fmt_count(feeder['fed'])} fed", "bad" if failing else "ok"))
+    components = snapshot.get("health") or {}
+    rows = [row for row in components.get("components") or [] if row.get("configured") is not False]
+    down = any(row["state"] == "down" for row in rows)
+    if not components.get("known"):
+        out.append(_segment("components", "components unknown",
+                            "bad" if components.get("error") or down else "muted"))
+    else:
+        up = sum(1 for row in rows if row["state"] == "up")
+        out.append(_segment("components", f"{up} / {len(rows)} up",
+                            "bad" if down else "warn" if up < len(rows) else "ok"))
+    drift = version_drift(components)
+    if drift["newest"] == "unknown":
+        out.append(_segment("version", "version unknown", "warn"))
+    else:
+        behind = len(drift["behind"])
+        out.append(_segment("version", f'{drift["newest"][:7]} · {behind} behind',
+                            "warn" if behind else "ok"))
+    ok = sum(1 for seg in out if seg["state"] == "ok")
+    if ok:
+        out.append(_segment("ok-count", f"{ok} ok", "ok"))
+    return out

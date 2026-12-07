@@ -348,7 +348,6 @@ CHILD_ENV = (
     "ORCH_DASHBOARD_DIR",
     "ORCH_STATE_DIR",
 )
-STILL_RUNNING = "dashboard push: previous push still running; skipped this cycle"
 BACKOFF_FIRST_SECONDS = 30.0
 BACKOFF_MAX_SECONDS = 60.0
 BACKOFF_MAX_DOUBLINGS = math.ceil(math.log2(BACKOFF_MAX_SECONDS / BACKOFF_FIRST_SECONDS))
@@ -390,6 +389,7 @@ class PollPusher:
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None],
         record: Record | None = None,
+        label: str = "dashboard push",
     ):
         self.argv = list(argv)
         self.env = dict(env)
@@ -398,6 +398,7 @@ class PollPusher:
         self.clock = clock
         self.log = log
         self.record = record
+        self.label = label
         self._child: object | None = None
         self._last: float | None = None
         self._settled: float | None = None
@@ -432,7 +433,7 @@ class PollPusher:
 
     def _error(self, exc: BaseException) -> None:
         text = " ".join(str(exc).split()) or type(exc).__name__
-        self.log(f"dashboard push: {redact(text)}")
+        self.log(f"{self.label}: {redact(text)}")
 
     def _running(self) -> bool:
         """True while the last push runs; otherwise settle its exit status once."""
@@ -453,7 +454,7 @@ class PollPusher:
             started = self._last if self._last is not None else self.clock()
             self._retry_at = started + pause
             self.log(
-                f"dashboard push: failed (exit {code}), {self._failures} in a row; "
+                f"{self.label}: failed (exit {code}), {self._failures} in a row; "
                 f"pushes paused for {pause:g}s"
             )
         if self.record is not None:
@@ -465,7 +466,7 @@ class PollPusher:
 
     def _tick(self, wait: float) -> None:
         if self._running():
-            self.log(STILL_RUNNING)
+            self.log(f"{self.label}: previous push still running; skipped this cycle")
             return
         now = self.clock()
         if self._backing_off(now):

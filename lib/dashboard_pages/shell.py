@@ -7,25 +7,26 @@ import math
 from typing import NamedTuple
 
 from lib.dashboard_telemetry import TELEMETRY_CSS
-from lib.health import CODE_COMPONENTS
 from lib.pr_title import label
 from lib.dashboard_pages.activity import _ATTENTION, _attention, _attention_key, _health_link, _relay
 from lib.dashboard_pages.cockpit import _needs_max
 from lib.dashboard_pages.common import (  # noqa: F401
     _PX_BAD, _PX_HEX, _PX_LINK, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS, PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT,
-    PX_STATE, _chip, _e, _fixed3, _px_progress, _span, _ticket, duration, px_frame, px_job_strip, px_script, px_state,
+    PX_STATE, _chip, _e, _fixed3, _px_progress, _span, _ticket, px_frame, px_job_strip, px_script, px_state,
     px_strip, px_table, ticket_page_href,
 )
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.efficiency import _jobs_lifetime, balance_row, headroom_row, middle_row, top_row
 from lib.dashboard_pages.evals import _evals
 from lib.dashboard_pages.lanes import _intake, _just_happened, lane_devices, _lanes
+from lib.dashboard_pages.mc_shell import (  # noqa: F401
+    STATUS_ABSENT_LINK, STATUS_LINKS, _fmt_count as _count, _segment, shell_table, status_segments,
+)
 from lib.dashboard_pages.routing import _routing
 from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_pages.settings import _accounts, _settings
 from lib.dashboard_pages.system import (
-    _BUDGET_STATE, _broken, _components, _disk, _log_row, _no_waiter, _POLL_STATE, _rules, _versions,
-    version_drift,
+    _broken, _components, _disk, _log_row, _no_waiter, _rules, _versions,
 )
 from lib.dashboard_pages.ticket_detail import _ticketview
 from lib.dashboard_pages.tickets import _board, _tickets
@@ -210,111 +211,6 @@ def _attention_strip(snapshot: dict, page: str) -> str:
         f'{blk("attention-phone")}<b>{_e(str(model["count"]) + model["need"])}</b>'
         f'{_span("attn-short", model["short"])}<span class="attn-go" aria-hidden="true">→</span></a></div>'
     )
-
-
-# Where each status-line segment links (System anchors or Lanes).
-STATUS_LINKS = {
-    "poll": "health.html#health",
-    "poll-errors": "health.html#health",
-    "linear": "health.html#health",
-    "webhook": "index.html#linear-webhook",
-    "feeder": "index.html#feeder",
-    "components": "health.html#components",
-    "version": "health.html#drift",
-    "ok-count": "health.html#health",
-}
-
-
-# A webhook or feeder segment with no block of its own links to the panel that would hold it.
-STATUS_ABSENT_LINK = "index.html#intake"
-
-
-def shell_table() -> dict:
-    """What the page script's shell needs from here (SHELL in SCRIPT)."""
-    return {"links": STATUS_LINKS, "absent": STATUS_ABSENT_LINK, "code": sorted(CODE_COMPONENTS)}
-
-
-def _segment(key: str, text: str, state: str | None = None, label: str | None = None,
-             age: object = None, prefix: str | None = None, href: str | None = None) -> dict:
-    return {"key": key, "label": label, "text": text, "state": state,
-            "href": href or STATUS_LINKS.get(key), "age": age, "prefix": prefix}
-
-
-def _count(value: object) -> str:
-    return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else str(value)
-
-
-def status_segments(snapshot: dict) -> list[dict]:
-    """The status line, one segment per figure, each computed from the
-    snapshot: devices, their slots summed and queue (plain), then the vitals
-    with a state (ok, warn, bad, muted) and a link, then the count of ok
-    vitals. Mirrors statusSegments in SCRIPT."""
-    out = []
-    devices, _ = lane_devices(snapshot)
-    for device in devices:
-        if not device["enabled"] or device["placeholder"]:
-            value = "off"
-        else:
-            value = f'{device["used"]}/{"—" if device["slot_max"] is None else device["slot_max"]}'
-        out.append(_segment(f'device:{device["name"]}', value, label=str(device["name"])))
-    live = [device for device in devices if device["enabled"] and not device["placeholder"]]
-    caps = [device["slot_max"] for device in live]
-    total = sum(caps) if caps and None not in caps else "—"
-    out.append(_segment("slots", f'{sum(device["used"] for device in live)}/{total}', label="slots"))
-    out.append(_segment("queue", _count(snapshot["queue"]["totals"]["queued"]), label="queue"))
-    poller = snapshot["poller"]
-    health = poller.get("health") or {"state": "unknown"}
-    label, cls = _POLL_STATE.get(health["state"], _POLL_STATE["unknown"])
-    poll = f"poll {label.lower()}"
-    cycle = health.get("last_cycle_age_seconds")
-    if cycle is None:
-        out.append(_segment("poll", poll, cls))
-    else:
-        out.append(_segment("poll", f"{poll} · {duration(cycle)}", cls, age=cycle, prefix=f"{poll} · "))
-    errors = (poller.get("errors") or {}).get("last_hour") or 0
-    plural = "" if errors == 1 else "s"
-    out.append(_segment("poll-errors", f"{_count(errors)} poll error{plural} / 1 h", "bad" if errors else "ok"))
-    budget = poller.get("linear_budget") or {"state": "ok"}
-    blabel, bcls = _BUDGET_STATE.get(budget["state"], ("OTHER", "muted"))
-    out.append(_segment("linear", f"linear {blabel.lower()}", bcls))
-    webhook = poller.get("linear_webhook")
-    if not webhook:
-        out.append(_segment("webhook", "no webhook", "muted", href=STATUS_ABSENT_LINK))
-    elif webhook.get("last_received_age_seconds") is None:
-        out.append(_segment("webhook", "webhook never",
-                            "bad" if webhook.get("warning") is not None else "warn"))
-    else:
-        age = webhook["last_received_age_seconds"]
-        out.append(_segment("webhook", f"webhook {duration(age)}",
-                            "bad" if webhook.get("warning") is not None else "ok",
-                            age=age, prefix="webhook "))
-    feeder = snapshot.get("feeder")
-    if not feeder:
-        out.append(_segment("feeder", "no feeder", "muted", href=STATUS_ABSENT_LINK))
-    else:
-        failing = any(item.get("state") == "error" for item in feeder.get("items") or [])
-        out.append(_segment("feeder", f"feeder {_count(feeder['fed'])} fed", "bad" if failing else "ok"))
-    components = snapshot.get("health") or {}
-    rows = [row for row in components.get("components") or [] if row.get("configured") is not False]
-    down = any(row["state"] == "down" for row in rows)
-    if not components.get("known"):
-        out.append(_segment("components", "components unknown",
-                            "bad" if components.get("error") or down else "muted"))
-    else:
-        up = sum(1 for row in rows if row["state"] == "up")
-        out.append(_segment("components", f"{up} / {len(rows)} up",
-                            "bad" if down else "warn" if up < len(rows) else "ok"))
-    drift = version_drift(components)
-    if drift["newest"] == "unknown":
-        out.append(_segment("version", "version unknown", "warn"))
-    else:
-        behind = len(drift["behind"])
-        out.append(_segment("version", f'{drift["newest"][:7]} · {behind} behind',
-                            "warn" if behind else "ok"))
-    ok = sum(1 for seg in out if seg["state"] == "ok")
-    if ok:
-        out.append(_segment("ok-count", f"{ok} ok", "ok"))
-    return out
 
 
 def _statusline(snapshot: dict) -> str:

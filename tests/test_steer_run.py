@@ -1627,12 +1627,15 @@ def test_a_signal_caught_while_the_command_lives_keeps_its_code_once_it_exits_be
 
 
 class Scripted:
-    def __init__(self, poll_seconds: object, tick: Callable[[], object], after: object = "end"):
+    def __init__(
+        self, poll_seconds: object, tick: Callable[[], object], afters: tuple[object, ...] = ("end",),
+    ):
         self.poll_seconds = poll_seconds
         self._tick = tick
-        self._after = after
+        self._afters = list(afters)
         self.ticks: list[tuple[float, object]] = []
         self.afters: list[float] = []
+        self.by_itself: list[bool] = []
 
     def tick(self) -> object:
         answer = self._tick()
@@ -1641,7 +1644,8 @@ class Scripted:
 
     def after(self, by_itself: bool) -> object:
         self.afters.append(time.monotonic())
-        return self._after
+        self.by_itself.append(by_itself)
+        return self._afters.pop(0) if len(self._afters) > 1 else self._afters[0]
 
 
 @pytest.mark.parametrize(
@@ -1735,7 +1739,7 @@ def test_poll_seconds_is_checked_before_the_first_beat(poll_seconds: object, tmp
     assert not marker.exists(), "the command never ran"
 
 
-@pytest.mark.parametrize("answer", ["stop", "bogus", None])
+@pytest.mark.parametrize("answer", ["bogus", None])
 def test_a_bad_tick_answer_raises_type_error(
     answer: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1745,7 +1749,7 @@ def test_a_bad_tick_answer_raises_type_error(
     monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
     steer = Scripted(0.05, lambda: answer if pidfile.exists() else "keep")
 
-    with pytest.raises(TypeError, match="not 'keep' or 'cancel'"):
+    with pytest.raises(TypeError, match="not 'keep', 'stop' or 'cancel'"):
         job_run.run(
             [
                 sys.executable, "-c",
@@ -1767,3 +1771,194 @@ def test_a_bad_tick_answer_raises_type_error(
         os.kill(int(pidfile.read_text()), 0)
     assert torn == ["teardown"]
     assert steer.afters == []
+
+
+STOPPABLE = (
+    "import os, signal, sys, time\n"
+    "if sys.argv[2] == 'ignore':\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "elif sys.argv[2].startswith('exit:'):\n"
+    "    signal.signal(signal.SIGTERM, lambda *_: os._exit(int(sys.argv[2][5:])))\n"
+    "with open(sys.argv[1] + '.tmp', 'w') as f:\n"
+    "    f.write(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "time.sleep(30)\n"
+)
+
+
+def steer_gate(gate: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    for guarded in GUARDED:
+        if signal.getsignal(guarded) is signal.SIG_IGN:
+            signal.signal(guarded, signal.SIG_DFL)
+    if gate == "anchored":
+        monkeypatch.setattr(job_run, "_GATE", ANCHORED_GATE)
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+
+
+def stop_once_ready(*ready: Path) -> Callable[[], str]:
+    left = list(ready)
+
+    def tick() -> str:
+        if left and left[0].exists():
+            left.pop(0)
+            return "stop"
+        return "keep"
+
+    return tick
+
+
+def gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("on_term", ["exits", "ignores"])
+@pytest.mark.parametrize("gate", ["plain", "anchored"])
+def test_a_tick_stop_stops_the_child_and_calls_after_false(
+    gate: str, on_term: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready"
+    lines: list[str] = []
+    steer_gate(gate, monkeypatch)
+    budget = job_run.Budget(60, grace=0.3)
+    steer = Scripted(0.05, stop_once_ready(ready))
+
+    code = job_run.run(
+        [sys.executable, "-c", STOPPABLE, str(ready), "ignore" if on_term == "ignores" else "default"],
+        beat=lambda: None,
+        interval=1.0,
+        log=lines.append,
+        budget=budget,
+        steer=steer,
+    )
+
+    log = "\n".join(lines)
+    assert "steer: stopping" in log, log
+    assert ("ignored SIGTERM" in log) == (on_term == "ignores"), log
+    assert (budget.expired, budget.signum) == (False, None), "the stop did not mark the budget"
+    assert steer.by_itself == [False], "after was asked once, for a stopped command"
+    assert [answer for _, answer in steer.ticks].count("stop") == 1
+    assert steer.ticks[-1][1] == "stop", "no tick after the stop"
+    assert gone(int(ready.read_text())), "the stopped command is gone"
+    assert code == 128 + signal.SIGTERM
+
+
+EXITS_4_ON_GO = (
+    "import os, sys, time\n"
+    "with open(sys.argv[1] + '.tmp', 'w') as f:\n"
+    "    f.write(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "end = time.monotonic() + 20\n"
+    "while not os.path.exists(sys.argv[1] + '.go') and time.monotonic() < end:\n"
+    "    time.sleep(0.01)\n"
+    "sys.exit(4)\n"
+)
+
+
+@pytest.mark.parametrize("gate", ["plain", "anchored"])
+def test_a_child_that_exits_in_the_stop_poll_counts_as_stopped(
+    gate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready"
+    lines: list[str] = []
+    steer_gate(gate, monkeypatch)
+
+    def tick() -> str:
+        if not ready.exists():
+            return "keep"
+        pid = int(ready.read_text())
+        Path(f"{ready}.go").touch()
+        if gate == "plain":
+            exited_unreaped(pid)
+            return "stop"
+        end = time.monotonic() + 10
+        while not gone(pid):
+            assert time.monotonic() < end, "the command exited"
+            time.sleep(0.01)
+        return "stop"
+
+    steer = Scripted(0.05, tick)
+
+    code = job_run.run(
+        [sys.executable, "-c", EXITS_4_ON_GO, str(ready)],
+        beat=lambda: None,
+        interval=1.0,
+        log=lines.append,
+        steer=steer,
+    )
+
+    assert steer.by_itself == [False], "after kept the stop's answer"
+    assert code == 128 + signal.SIGTERM, "the stopped command's 4 is not the run's code"
+    if gate == "plain":
+        assert "steer: stopping" not in "\n".join(lines), "nothing was sent to an exited command"
+
+
+@pytest.mark.parametrize("gate", ["plain", "anchored"])
+def test_a_runner_signal_during_a_stop_halts_the_run(
+    gate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready"
+    raised: list[int] = []
+    steer_gate(gate, monkeypatch)
+
+    def tick() -> str:
+        if not ready.exists():
+            return "keep"
+        raised.append(signal.SIGHUP)
+        signal.raise_signal(signal.SIGHUP)
+        return "stop"
+
+    steer = Scripted(0.05, tick, (["true"], "end"))
+
+    code = job_run.run(
+        [sys.executable, "-c", STOPPABLE, str(ready), "ignore"],
+        beat=lambda: None,
+        interval=1.0,
+        log=lambda _m: None,
+        budget=job_run.Budget(60, grace=5),
+        steer=steer,
+    )
+
+    assert raised == [signal.SIGHUP]
+    assert steer.by_itself == [], "after was not called after a signal the live command got"
+    assert code == 128 + signal.SIGHUP
+
+
+class Child(NamedTuple):
+    stopped: bool
+    code: int
+
+
+@pytest.mark.parametrize(
+    ("children", "expected"),
+    [
+        ((Child(True, 0), Child(False, 7)), 7),
+        ((Child(True, 9),), 128 + signal.SIGTERM),
+        ((Child(False, 3), Child(True, 0)), 3),
+        ((Child(True, 0), Child(True, 0)), 128 + signal.SIGTERM),
+    ],
+    ids=["stopped-0-then-exits-7", "stopped-9", "exits-3-then-stopped-0", "both-stopped-0"],
+)
+def test_a_stopped_child_code_never_becomes_the_run_code(
+    children: tuple[Child, ...], expected: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steer_gate("plain", monkeypatch)
+    argvs = [
+        [sys.executable, "-c", STOPPABLE, str(tmp_path / f"ready{n}"), f"exit:{child.code}"]
+        if child.stopped else [sys.executable, "-c", EXITS, str(child.code)]
+        for n, child in enumerate(children)
+    ]
+    steer = Scripted(
+        0.05,
+        stop_once_ready(*(tmp_path / f"ready{n}" for n, child in enumerate(children) if child.stopped)),
+        (*argvs[1:], "end"),
+    )
+
+    code = job_run.run(argvs[0], beat=lambda: None, interval=1.0, log=lambda _m: None, steer=steer)
+
+    assert steer.by_itself == [not child.stopped for child in children]
+    assert code == expected

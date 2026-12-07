@@ -16,8 +16,9 @@ JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
     "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes", "cockpit",
+    "activity", "tickets",
 })
-DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog")
+DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
@@ -25,11 +26,12 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
-    "lib.dashboard_pages.shell", "lib.dashboard_pages.usage_chip",
+    "lib.dashboard_pages.shell", "lib.dashboard_pages.mc_shell", "lib.dashboard_pages.usage_chip",
     "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
     "lib.dashboard_pages.activity", "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
+    "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
@@ -59,7 +61,9 @@ TICKETS_REEXPORTS = (
     "GLYPH_TINT", "PHASE_GLYPH", "WAITING", "CARD_KINDS", "CAP", "SHELF_NEWEST", "SHELF_PHONE", "SHELF_PAGE",
     "STOPPED_WINDOW_SECONDS", "FIND_MAX", "JOB_CHIPS", "_WAIT_TINT", "_EMPTY", "COLUMNS", "COLUMN_NAMES",
     "_phase_glyph", "board_constants", "phase_table",
+    "_key", "_join", "_first", "_kind", "_rank", "_closed_long_ago", "_ship_rank", "board",
 )
+SHELL_REEXPORTS = ("STATUS_LINKS", "STATUS_ABSENT_LINK", "shell_table", "_segment", "status_segments")
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -113,6 +117,7 @@ def test_fresh_import(module: str) -> None:
     pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
     pytest.param("activity", "tickets2", ACTIVITY_REEXPORTS, id="activity-tickets2"),
     pytest.param("tickets", "tickets2", TICKETS_REEXPORTS, id="tickets-tickets2"),
+    pytest.param("shell", "mc_shell", SHELL_REEXPORTS, id="shell-mc_shell"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
@@ -126,6 +131,13 @@ def test_journey_canvas_script_reexport_identity() -> None:
     journey_canvas = importlib.import_module("lib.dashboard_pages.journey_canvas")
     story = importlib.import_module("lib.dashboard_pages.story")
     assert journey_canvas.SCRIPT is story.JOURNEY_SCRIPT
+
+
+def test_shell_count_reexport_identity() -> None:
+    shell = importlib.import_module("lib.dashboard_pages.shell")
+    mc_shell = importlib.import_module("lib.dashboard_pages.mc_shell")
+    assert shell._count is mc_shell._fmt_count
+    assert shell._count is not mc_shell._count
 
 
 def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -199,7 +211,11 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
 
 
-SHELL_TO_MC_SHELL = frozenset({"laneDevices", "headerLoad", "renderBand", "versionDrift", "agedHealth"})
+SHELL_TO_MC_SHELL = frozenset({
+    "laneDevices", "headerLoad", "renderBand", "versionDrift", "agedHealth",
+    "segment", "present", "statusSegments", "renderStatusLine",
+})
+SYSTEM_HEALTH_TO_MC_SHELL = frozenset({"POLL_STATE", "BUDGET_STATE"})
 
 
 def test_shell_and_mc_shell_js_bindings_are_disjoint() -> None:
@@ -207,6 +223,13 @@ def test_shell_and_mc_shell_js_bindings_are_disjoint() -> None:
     mc = _js_top_level_names(JS_DIR / "mc_shell.js")
     assert not shell & mc, sorted(shell & mc)
     assert SHELL_TO_MC_SHELL <= mc
+
+
+def test_system_health_and_mc_shell_js_bindings_are_disjoint() -> None:
+    health = _js_top_level_names(JS_DIR / "system_health.js")
+    mc = _js_top_level_names(JS_DIR / "mc_shell.js")
+    assert not health & mc, sorted(health & mc)
+    assert SYSTEM_HEALTH_TO_MC_SHELL <= mc
 
 
 @pytest.mark.parametrize("legacy", ["efficiency.js", "telemetry.js"])
