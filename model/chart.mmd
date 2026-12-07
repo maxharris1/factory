@@ -46,7 +46,7 @@ stateDiagram-v2
   s2 --> s4: kind=go, queue plan
   s2 --> s5: a product question
   s3 --> s5: a product question
-  s3 --> s10: ready, CI green
+  s3 --> s10: ready, CI green or ready, CI pending, start_before_ci
   s4 --> s7: trusted builder posts kind=plan
   s5 --> s2: Max answers
   s5 --> s6: Max drops it
@@ -62,7 +62,7 @@ stateDiagram-v2
   s4 --> s13: job dies twice (T6)
   s10 --> s14: APPROVE on the current head
   s10 --> s15: BLOCKED
-  s10 --> s16: APPROVE on red CI, CI fix or REVISE, under the round cap or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
+  s10 --> s16: APPROVE on red CI, CI fix or REVISE, under the round cap or REVISE on red CI, CI fix or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
   s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
   s11 --> s9: PR merged
   s11 --> s10: trusted ready at a new head, within the effective cap
@@ -76,10 +76,10 @@ stateDiagram-v2
   s14 --> s19: APPROVE, finish_line merge, QA covers the head
   s14 --> s9: ship = merge, QA covers the head
   s14 --> s20: ship = after an approver, QA covers the head
-  s10 --> s13: job dies twice (T6)
+  s10 --> s13: job dies twice (T6) or 3rd red CI at a verdict
   s15 --> s10: approver's go, fresh review at the same round
   s15 --> s11: Max hands it off (answers state=handed-off)
-  s16 --> s10: ready, CI green
+  s16 --> s10: ready, CI green or ready, CI pending, start_before_ci
   s16 --> s14: ready at the approved patch, CI green
   s16 --> s5: a product question
   s5 --> s10: approver's go names Overrule the finding at a repeat stop, review at the same round or answer, same step resumes

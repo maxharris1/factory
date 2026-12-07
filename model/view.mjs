@@ -51,11 +51,13 @@ export const step = (action, from, to) => {
   if (action === "T1PPlanOverSize") return "plan over the size line, the split goes to Max";
   if (action === "T1PPlanAutoSplit") return "plan over the size line with a split, file the parts";
   if (action === "T2ReadyGreen") return "ready, CI green";
+  if (action === "T2ReadyPending") return "ready, CI pending, start_before_ci";
   if (action === "T2CiRed") return "CI red, fix";
   if (action === "T2CiRedStuck") return "CI red three times";
   if (action === "T2ReadyCovered") return "ready at the approved patch, CI green";
   if (action === "T6JobRetry") return "job dies, retry once";
   if (action === "T6JobStuck") return "job dies twice (T6)";
+  if (action === "T3Revise" && from.ci === "red" && to.state === "fixing") return "REVISE on red CI, CI fix";
   if (action === "T3Revise" && to.state === "fixing") return "REVISE, under the round cap";
   if (action === "T3Revise") return "REVISE at the cap";
   if (action === "T3Continue") return "REVISE at the cap, still converging, one more round";
@@ -65,6 +67,7 @@ export const step = (action, from, to) => {
   if (action === "T7Blocked") return "BLOCKED";
   if (action === "T4Approve") return "APPROVE on the current head";
   if (action === "T4ApproveCiRed") return "APPROVE on red CI, CI fix";
+  if (action === "T3ReviseCiRedStuck" || action === "T4ApproveCiRedStuck") return "3rd red CI at a verdict";
   if (action === "T4HeadMoves") return "a new head is pushed";
   if (action === "T4PatchDiffers") return "head changed and the patch differs";
   if (action === "T4ShipMerge") return "ship = merge, QA covers the head";

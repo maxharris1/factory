@@ -461,7 +461,7 @@ def test_a_review_round_with_no_verdict_comment_says_so_and_links_the_pr(tmp_pat
     row = _review(out, 2)
     text = _text(row["markup"])
     assert "The verdict could not be read: no verdict comment is recorded for this round." in text
-    assert "ready, CI green, round 1" in text
+    assert "ready, CI green or ready, CI pending, start_before_ci, round 1" in text
     assert '<a href="https://github.com/maxharris1/cleffy/pull/40" rel="noopener noreferrer" target="_blank">' in \
         row["markup"]
     assert out["asks"] == []
