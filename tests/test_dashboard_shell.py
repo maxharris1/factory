@@ -32,7 +32,9 @@ from tests.test_dashboard import NOW, add_ticket, make_db, seeded
 from tests import test_dashboard_activity as activity
 from tests import dashboard_test_support as layout
 from tests import test_dashboard_system as system
-from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _run_page, _section, _snapshot, _text, needs_node
+from tests.dashboard_test_support import (
+    AT_SNAPSHOT, BAR, POLL_HARNESS, _no_script, _place_harness, _run_page, _section, _snapshot, _text, needs_node,
+)
 from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_pixelstrip import _node
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
@@ -48,9 +50,6 @@ NAV = [("index.html", "Lanes"), ("job.html", "Tickets"), ("activity.html", "Acti
 NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html", "ticket.html": "job.html"}
 CURRENT = ' aria-current="page"'
 SHELL = ["caret", "band", "attention-strip", "statusline"]
-# The harness clock starts 3 s after the snapshot; this puts it back, so
-# every ticking age reads as the server wrote it.
-AT_SNAPSHOT = [["advance", -3]]
 REVIEW_PAGE = ticket_page_href({"repo": "maxharris1/cleffy", "ticket_id": "40"})
 REVIEW_HASH = REVIEW_PAGE.removeprefix("ticket.html")
 
@@ -1090,31 +1089,6 @@ def test_the_no_script_band_reflects_load(base: dict) -> None:
     assert "--l:0.000;" in idle and "--l:1.000;" in full
     rule = re.search(r"\n\.px\[data-load\]\{([^}]*)\}", page.CSS)
     assert rule and "var(--l" in rule.group(1)
-
-
-def _place_harness() -> str:
-    return POLL_HARNESS.replace(
-        "    } else if (kind === 'poll') {",
-        "    } else if (kind === 'put') {\n"
-        "      const scope = arg.in ? find(body, n => n.attrs.id === arg.in || n.className.split(' ')[0] === arg.in) : body;\n"
-        "      const node = find(scope, n => Object.entries(arg.attr || {}).every(([k, v]) => n.attrs[k] === v) &&\n"
-        "        (arg.cls === undefined || n.className.split(' ')[0] === arg.cls) && (arg.tag === undefined || n.tagName === arg.tag) &&\n"
-        "        (arg.has === undefined || n.children.some(c => c.className.split(' ')[0] === arg.has)));\n"
-        "      if (!node) throw new Error('nothing to put: ' + JSON.stringify(arg));\n"
-        "      if (arg.focus) { node.focus(); kept = node; }\n"
-        "      if (arg.left !== undefined) node.scrollLeft = arg.left;\n"
-        "      if (arg.top !== undefined) node.scrollTop = arg.top;\n"
-        "    } else if (kind === 'where') {\n"
-        "      const node = document.activeElement;\n"
-        "      const path = [];\n"
-        "      for (let n = node; n && n !== body; n = n.parentNode) path.unshift(n.attrs.id || n.className.split(' ')[0] || n.tagName);\n"
-        "      const scroll = [];\n"
-        "      (function walk(n) { if (n.scrollLeft || n.scrollTop) scroll.push([n.className.split(' ')[0], n.scrollLeft || 0, n.scrollTop || 0, n.isConnected]);\n"
-        "        n.children.forEach(walk); })(body);\n"
-        "      steps.push({where: {tag: node ? node.tagName : 'BODY', attrs: node ? node.attrs : {}, cls: node ? node.className : '', path,\n"
-        "        same: node === kept, connected: !!kept && kept.isConnected}, scroll});\n"
-        "    } else if (kind === 'poll') {",
-    ).replace("const steps = [];", "const steps = [];\nlet kept = null;")
 
 
 def _place(tmp_path: Path, snapshot: dict, page_name: str, ids: list[str], actions: list, hash_: str = "") -> list[dict]:

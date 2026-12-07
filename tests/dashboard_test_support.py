@@ -592,6 +592,77 @@ POLL_HARNESS = (
 )
 
 
+def _place_harness() -> str:
+    return POLL_HARNESS.replace(
+        "    } else if (kind === 'poll') {",
+        "    } else if (kind === 'put') {\n"
+        "      const scope = arg.in ? find(body, n => n.attrs.id === arg.in || n.className.split(' ')[0] === arg.in) : body;\n"
+        "      const node = find(scope, n => Object.entries(arg.attr || {}).every(([k, v]) => n.attrs[k] === v) &&\n"
+        "        (arg.cls === undefined || n.className.split(' ')[0] === arg.cls) && (arg.tag === undefined || n.tagName === arg.tag) &&\n"
+        "        (arg.has === undefined || n.children.some(c => c.className.split(' ')[0] === arg.has)));\n"
+        "      if (!node) throw new Error('nothing to put: ' + JSON.stringify(arg));\n"
+        "      if (arg.focus) { node.focus(); kept = node; }\n"
+        "      if (arg.left !== undefined) node.scrollLeft = arg.left;\n"
+        "      if (arg.top !== undefined) node.scrollTop = arg.top;\n"
+        "    } else if (kind === 'where') {\n"
+        "      const node = document.activeElement;\n"
+        "      const path = [];\n"
+        "      for (let n = node; n && n !== body; n = n.parentNode) path.unshift(n.attrs.id || n.className.split(' ')[0] || n.tagName);\n"
+        "      const scroll = [];\n"
+        "      (function walk(n) { if (n.scrollLeft || n.scrollTop) scroll.push([n.className.split(' ')[0], n.scrollLeft || 0, n.scrollTop || 0, n.isConnected]);\n"
+        "        n.children.forEach(walk); })(body);\n"
+        "      steps.push({where: {tag: node ? node.tagName : 'BODY', attrs: node ? node.attrs : {}, cls: node ? node.className : '', path,\n"
+        "        same: node === kept, connected: !!kept && kept.isConnected}, scroll});\n"
+        "    } else if (kind === 'poll') {",
+    ).replace("const steps = [];", "const steps = [];\nlet kept = null;")
+
+
+# The harness clock starts 3 s after the snapshot; this puts it back, so
+# every ticking age reads as the server wrote it.
+AT_SNAPSHOT = [["advance", -3]]
+SET_ACTION = (
+    "    } else if (kind === 'set') {\n"
+    "      const node = pick(arg.pick);\n"
+    "      if (!node) throw new Error('nothing to set: ' + JSON.stringify(arg));\n"
+    "      Object.assign(node, arg.props);\n"
+    "      fire(node, 'change');\n"
+    "      steps.push({set: arg});\n"
+)
+
+
+SCOPED_PICK = ("function pick(spec) {\n  return find(body,", "function pick(spec) {\n  return find(spec.within ? pick(spec.within) || new Node('none') : body,")
+
+
+SIGNIN_ID = "sgn-0123456789abcdefgh"
+LOADED_AT = 1800000003
+CLAUDE_URL = "https://claude.com/cai/oauth/authorize?state=s1"
+CODEX_URL = "https://auth.openai.com/codex/device"
+REMIND = "Paste a code only from a sign-in you just started here. Never paste a code someone sent you."
+START = ("POST", "/api/accounts/signin", 202, {"id": SIGNIN_ID})
+TICK = ["advance", 1]
+
+
+def _view(**fields: object) -> tuple:
+    return ("GET", "/api/accounts/signin", 200, {"state": "awaiting-code", "url": None, "code": None,
+                                                 "expires_at": None, "result": None, "error": None, **fields})
+
+
+def _requests(out: dict) -> list[tuple]:
+    return [(step["req"], step["url"], step["body"]) for step in out["steps"] if "req" in step]
+
+
+def _gets(out: dict) -> list[str]:
+    return [url for method, url, _ in _requests(out) if method == "GET"]
+
+
+def _snap(out: dict, name: str) -> str:
+    return next(step["html"] for step in out["steps"] if step.get("snap") == name)
+
+
+def _focused(out: dict, name: str) -> dict | None:
+    return next(step["focus"] for step in out["steps"] if step.get("snap") == name)
+
+
 def feeder(*states: str) -> dict:
     items = [{"repo": "maxharris1/cleffy", "issue": n, "state": state} for n, state in enumerate(states, 1)]
     return {"eligible": 0, "fed": 0, "waiting_capacity": 0, "waiting_blocked": 0, "items": items}

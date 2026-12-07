@@ -10,13 +10,12 @@ from lib.dashboard_pages import lanes
 from lib.dashboard_page import intake_groups
 from lib.dashboard_pages.lanes import FUNNEL, INTAKE, IntakeGroups, lanes_table
 from tests.dashboard_test_support import (
-    BAR, Browser, NODE, _intake_item, _no_script, _page_with_status_stub, _run_page, _section, _tiles,
+    AT_SNAPSHOT, BAR, Browser, NODE, _intake_item, _no_script, _page_with_status_stub, _run_page, _section, _tiles,
     needs_chrome,
 )
 from tests.test_dashboard_lanes import (
     BLOCKER_ITEMS, COLUMNS, EMPTY, FOLD, _assert_columns, _blocked_item, _blockers, _six_and_nine,
 )
-from tests.test_dashboard_shell import AT_SNAPSHOT
 
 LABELS = ["Labelled ready", "Waiting", "Next in line", "Fed today", "Into the factory"]
 RENDERS = ["server", "script"]

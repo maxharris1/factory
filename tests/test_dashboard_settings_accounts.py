@@ -30,7 +30,10 @@ from tests.test_dashboard_accounts import (
     world,
 )
 from tests.test_remote_start import config_of
-from tests.dashboard_test_support import BAR, HARNESS, _no_script, _section, _text, needs_node
+from tests.dashboard_test_support import (
+    BAR, CLAUDE_URL, CODEX_URL, HARNESS, LOADED_AT, REMIND, SCOPED_PICK, SET_ACTION, SIGNIN_ID, START, TICK,
+    _focused, _gets, _no_script, _requests, _section, _snap, _text, _view, needs_node,
+)
 
 CHECKED = "2027-01-15T07:55:00Z"
 CLAUDE_B_PC = "env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=/home/claude-bot/.factory-accounts/claude-b claude auth login"
@@ -412,17 +415,6 @@ def test_script_draws_no_accounts_like_the_server(tmp_path: Path) -> None:
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
 QUEUED = "queued (applies within ~2 min)"
-SET_ACTION = (
-    "    } else if (kind === 'set') {\n"
-    "      const node = pick(arg.pick);\n"
-    "      if (!node) throw new Error('nothing to set: ' + JSON.stringify(arg));\n"
-    "      Object.assign(node, arg.props);\n"
-    "      fire(node, 'change');\n"
-    "      steps.push({set: arg});\n"
-)
-
-
-SCOPED_PICK = ("function pick(spec) {\n  return find(body,", "function pick(spec) {\n  return find(spec.within ? pick(spec.within) || new Node('none') : body,")
 
 
 def _session_harness(session: dict, reply: dict | None = None) -> str:
@@ -653,14 +645,7 @@ def test_an_account_named_like_an_object_property_gets_its_controls(tmp_path: Pa
     assert f'<div class="st-out ok" role="status">{QUEUED}</div>' in _card(accounts, name)
 
 
-SIGNIN_ID = "sgn-0123456789abcdefgh"
-LOADED_AT = 1800000003
-CLAUDE_URL = "https://claude.com/cai/oauth/authorize?state=s1"
-CODEX_URL = "https://auth.openai.com/codex/device"
-REMIND = "Paste a code only from a sign-in you just started here. Never paste a code someone sent you."
-START = ("POST", "/api/accounts/signin", 202, {"id": SIGNIN_ID})
 SIGN_IN_MAC = _click(CLAUDE_B, "signin", **{"data-pair": "mac"})
-TICK = ["advance", 1]
 ROUTER = (
     "  if (url === '/api/settings' || url === '/api/signout' || url.startsWith('/api/accounts/')) {\n"
     "    const method = opts.method || 'GET';\n"
@@ -702,11 +687,6 @@ SETTLED = (
     "setTimeout(async () => {\n  for (const action of JSON.parse(actionsText)) {\n"
     "    act([action]);\n    await new Promise(resolve => setTimeout(resolve, 0));\n  }\n",
 )
-
-
-def _view(**fields: object) -> tuple:
-    return ("GET", "/api/accounts/signin", 200, {"state": "awaiting-code", "url": None, "code": None,
-                                                 "expires_at": None, "result": None, "error": None, **fields})
 
 
 RELAY_EVENTS = """
@@ -771,18 +751,6 @@ def _relay(tmp_path: Path, actions: list, replies: list | tuple = (), *, account
         session["account_signin"] = account_signin
     return layout.run_harness(tmp_path / "run", _relay_harness(session, list(replies)), script, snapshot,
                               page, BAR + ["skip", "settings", "accounts"], actions, hash_)
-
-
-def _requests(out: dict) -> list[tuple]:
-    return [(step["req"], step["url"], step["body"]) for step in out["steps"] if "req" in step]
-
-
-def _gets(out: dict) -> list[str]:
-    return [url for method, url, _ in _requests(out) if method == "GET"]
-
-
-def _snap(out: dict, name: str) -> str:
-    return next(step["html"] for step in out["steps"] if step.get("snap") == name)
 
 
 def _signin(markup: str) -> str:
@@ -990,10 +958,6 @@ def test_signing_out_of_github_stops_the_polling(tmp_path: Path) -> None:
 
 def _focus(within: dict, props: dict | None = None, **attr: str) -> list:
     return ["focus", {"pick": {"within": within, "attr": attr}, "props": props or {}}]
-
-
-def _focused(out: dict, name: str) -> dict | None:
-    return next(step["focus"] for step in out["steps"] if step.get("snap") == name)
 
 
 @needs_node
