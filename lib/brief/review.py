@@ -248,7 +248,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     head = facts["head"] or "the PR head"
     if facts.get("qa_evidence_check"):
-        return _evidence_check_lead(facts, base, head)
+        return _evidence_check_lead(facts, base, head, detail)
     later_round = (facts["round_number"] or 1) > 1
     stacked = () if later_round else stack_lines(facts)
     tip = facts["head"] or "<pr-head>"
@@ -352,7 +352,9 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     )
 
 
-def _evidence_check_lead(facts: dict, base: str, head: str) -> Lead:
+def _evidence_check_lead(
+    facts: dict, base: str, head: str, detail: dict[str, object] | None = None
+) -> Lead:
     mode, reason = review_mode(facts)
     report = facts["qa_report"]
     if report is None:
@@ -388,6 +390,7 @@ def _evidence_check_lead(facts: dict, base: str, head: str) -> Lead:
             f"Review against `{base}`. Follow the router in Skills below.",
             f"Mode: `{mode}`. {reason} {REVIEW_MODES[mode].gate}",
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
+            *(review_resume_lines(detail, facts) if detail is not None else ()),
         ),
         ("The verdict names each `ac-<n>` with an owner, a state and evidence, and each finding in the Handoff form.",),
     )

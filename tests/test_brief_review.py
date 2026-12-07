@@ -240,6 +240,37 @@ def test_an_evidence_check_verdict_header_carries_check_and_parses() -> None:
     assert "check=" not in header(review_brief("2/3"))
 
 
+def test_a_resumed_qa_evidence_review_includes_resume_guidance() -> None:
+    action, recipient, attempt, head, extra = EVIDENCE_CHECK_JOB
+    job = snapshots._job(
+        action,
+        recipient,
+        attempt,
+        head,
+        {
+            **extra,
+            "instruction": "comment:901\ncomment:902",
+            "evidence": {
+                "qa": QA_REPORT,
+                "instructions": {
+                    "cause": "go",
+                    "url": "https://github.com/owner/repo/pull/42#issuecomment-902",
+                    "prose": "Accept local QA evidence.",
+                },
+            },
+        },
+    )
+    context, findings = parse_factory_context(snapshots.FACTORY_MD)
+    assert context is not None, findings
+    brief = render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+    method = task(brief)
+    assert "Mode: `evidence-check`." in method
+    assert "Accept local QA evidence." in method
+    assert "https://github.com/owner/repo/pull/42#issuecomment-902" in method
+
+
 def merge_update_task(verify: str, block_on: str = "user-impact") -> str:
     facts = {
         "base": "dev",
