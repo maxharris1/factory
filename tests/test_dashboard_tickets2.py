@@ -17,9 +17,7 @@ from lib.dashboard_pages import backlog, mc_shell, tickets, tickets2
 from lib.dashboard_pages.common import px_job_strip, px_strip, ticket_page_href
 from lib.dashboard_pages.shell import LIVE_PAGES
 from tests.test_dashboard import NOW, add_feeder_item, add_ticket, make_db
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _history, needs_node, run_harness
-from tests.test_dashboard_layout import seeded as seed_db
+from tests.dashboard_test_support import POLL_HARNESS, _history, needs_node, run_harness, seeded as seed_db
 from tests.test_dashboard_mc_shell import busy as mc_busy
 from tests.test_dashboard_mc_shell import empty as mc_empty
 from tests.test_dashboard_mc_shell import seeded as mc_seeded

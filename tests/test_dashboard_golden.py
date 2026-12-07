@@ -20,7 +20,8 @@ from lib.dashboard_pages.common import ticket_address
 from lib.dashboard_telemetry import rollup_panel
 from lib.schema import EFFORTS
 from tests.golden.pages import pinned_version
-from tests.test_dashboard_layout import _held_more_than_running, _snapshot
+from tests.dashboard_test_support import _snapshot
+from tests.test_dashboard_layout import _held_more_than_running
 from tests.test_dashboard_ticket_detail import SHIPPED, _with_shipped
 
 GOLDEN = Path(__file__).parent / "golden" / "dashboard"
@@ -147,7 +148,7 @@ NET_NEW = (
     "lib/dashboard_static/js/routing_editor.js",
 )
 COPIED = (*NET_NEW, "config/routing.yml", "lib/schema.py", "lib/factory_md.py", "lib/role_router.py", "lib/dashboard_pages/routing.py", "lib/exposure.py",
-          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py", "model/chart.mmd")
+          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py", "model/chart.mmd", "tests/dashboard_test_support.py")
 
 REPRODUCE = f"""\
     git worktree add --detach /tmp/golden-$sha $sha

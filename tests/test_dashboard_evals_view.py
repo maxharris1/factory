@@ -21,16 +21,23 @@ from lib.dashboard_page import render_pages, render_static_assets
 from lib.dashboard_pages.evals import EVAL_ROWS, _evals
 from lib.dashboard_pages.shell import _PAGE_NAMES
 from lib.dashboard_static import read_asset
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
+from tests.dashboard_test_support import (
+    BAR,
+    GOOD,
+    POLLING,
+    SINCE,
+    UNTIL,
+    _run_page,
+    evals_report as report,
+    needs_node,
+    write_week,
+)
 from tests.test_dashboard import run_orch, seeded, snapshot_for
-from tests.test_dashboard_layout import BAR, _run_page, needs_node
 
 ROOT = Path(__file__).resolve().parents[1]
 
-GOOD = "weekly-2026-11-23.json"
 BAD = "weekly-2026-11-16.json"
-SINCE = "2026-11-16T13:00:00Z"
-UNTIL = "2026-11-23T13:00:00Z"
 
 
 DIGEST = {
@@ -47,26 +54,6 @@ SCORE_ROW = {
     "r1_approve_pct": None, "avg_review_rounds": 1.5, "fail_pct": 0, "median_elapsed_seconds": 23.5,
     "shadow_usd_per_ticket": None,
 }
-
-
-def report(metrics: dict | None = None) -> dict:
-    return {
-        "window": {"since": SINCE, "until": UNTIL},
-        "windowed_metrics": ["poll-errors"],
-        "metrics": {"tickets-succeeded": 3} if metrics is None else metrics,
-        "followups": [],
-        "qa": {"unrecorded": "no qa table"},
-    }
-
-
-def write_week(directory: Path, name: str, payload: object = None) -> Path:
-    path = directory / name
-    if isinstance(payload, bytes):
-        path.write_bytes(payload)
-    else:
-        text = payload if isinstance(payload, str) else json.dumps(payload or report())
-        path.write_text(text, encoding="utf-8")
-    return path
 
 
 def weeks(bundle: dict) -> list[str]:
@@ -741,37 +728,6 @@ def test_values_and_deltas_round_half_up_with_thousands_separators() -> None:
         "Wasted spend": ("$0.13", "-$0.01", "ok"),
     }
 
-
-POLLING = (
-    layout.HARNESS.replace("function act(actions) {", "async function act(actions) {")
-    .replace("const intervals = [];", "const intervals = [];\nconst realSetTimeout = setTimeout;\nconst polls = [];\n"
-             "global.setTimeout = (fn, ms) => fn && fn.name === 'poll' ? polls.push(fn) : realSetTimeout(fn, ms);")
-    .replace("let evalsFetches = 0;", "let evalsFetches = 0;\nlet evalsServed = null;\nconst heldEvals = [];")
-    .replace(
-        "    const answer = evalsAnswer || {status: 404, body: null};\n"
-        "    return Promise.resolve(",
-        "    const answer = evalsServed || evalsAnswer || {status: 404, body: null};\n"
-        "    const reply = {ok: answer.status === 200, status: answer.status, json: () => Promise.resolve(answer.body)};\n"
-        "    if (answer.hold) return new Promise((resolve, reject) => heldEvals.push(\n"
-        "      {release: () => resolve(reply), drop: () => reject(new Error('dropped'))}));\n"
-        "    return Promise.resolve(",
-    )
-    .replace(
-        "    } else if (kind === 'record') {",
-        "    } else if (kind === 'poll') {\n"
-        "      Object.assign(status, arg);\n"
-        "      polls.splice(0).forEach(fn => fn());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
-        "    } else if (kind === 'serve') {\n"
-        "      evalsServed = arg;\n"
-        "    } else if (kind === 'drop' || kind === 'release') {\n"
-        "      heldEvals.splice(0).forEach(held => held[kind]());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
-        "    } else if (kind === 'record') {",
-    )
-    .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
-             "realSetTimeout(async () => {\n  await act(JSON.parse(actionsText));")
-)
 
 NOV_16 = {"schema": 1, "state": "ok", "skipped": 0, "weeks": [week("2026-11-16", MIDDLE)]}
 BOTH_WEEKS = {"schema": 1, "state": "ok", "skipped": 0, "weeks": [

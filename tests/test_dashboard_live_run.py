@@ -19,7 +19,7 @@ from lib.dashboard import collect_snapshot
 from lib.dashboard_pages.ticket_detail import compact
 from tests.test_dashboard import NOW, seeded
 from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
-from tests.test_dashboard_layout import _history, _section, needs_node
+from tests.dashboard_test_support import _history, _section, needs_node
 from tests.test_dashboard_telemetry import add_telemetry
 from tests.test_dashboard_ticket_detail import _quote, _ticket_script, _ticket_server
 

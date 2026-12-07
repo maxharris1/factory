@@ -19,8 +19,7 @@ from lib.dashboard_static import read_asset
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.max_actions import ACTIONS, WHYS, Wait, applicable
 from tests import test_dashboard_machine as machine_test
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _section, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import POLL_HARNESS, _section, _snapshot, needs_node, run_harness
 
 HEADING = {
     "repeat-stop": "Review stopped on a repeat",

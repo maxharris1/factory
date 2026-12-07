@@ -7,7 +7,7 @@ from pathlib import Path
 
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot
 from tests.test_dashboard import NOW, seeded
-from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, needs_node
+from tests.dashboard_test_support import BAR, _no_script, _run_page, _section, needs_node
 from tests.test_linear_webhook_health import _with_webhook
 
 

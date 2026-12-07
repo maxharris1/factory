@@ -15,7 +15,7 @@ from lib.dashboard import render_static_assets
 from lib.dashboard_pages import accounts as mc_accounts
 from tests import test_dashboard_routing_editor as live_editor
 from tests import test_dashboard_settings_accounts as legacy
-from tests.test_dashboard_layout import _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import SIGNED_IN as MC_SIGNED_IN, _card, _rich_snapshot, _run_machine
 from tests.test_dashboard_mc_accounts import (
     SETTLE,

@@ -30,7 +30,7 @@ from tests.test_feeder import (
     orch_config,
     rows,
 )
-from tests.test_dashboard_layout import _no_script, _run_page, _section, needs_node
+from tests.dashboard_test_support import _no_script, _run_page, _section, needs_node
 from tests.test_feeder_gates import HOME, MERGED, OPEN, OPEN_PULL, fed_heads, ref, states
 
 TIERS = "      priority_labels: [priority:p0, priority:p1, priority:p2, priority:p3]\n"

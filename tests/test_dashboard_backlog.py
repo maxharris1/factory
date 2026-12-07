@@ -23,8 +23,7 @@ from lib.device_pool import free_slots
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
 from lib.machines_yml import Device, MachinesConfig
 from tests.test_dashboard import add_job, add_ticket, make_db
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _snapshot, run_harness
+from tests.dashboard_test_support import POLL_HARNESS, _snapshot, run_harness
 from tests.test_dashboard_pixelstrip import _node, needs_node
 from tests.test_dashboard_static import _serve
 from tests.test_dashboard_tickets2 import _css_selectors

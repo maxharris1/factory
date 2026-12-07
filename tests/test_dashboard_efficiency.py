@@ -21,75 +21,29 @@ from tests.test_dashboard_accounts import (
     record_cursor,
     recorded_cursor_snapshot,
 )
+from tests.dashboard_test_support import (
+    MACHINES,
+    _inner,
+    _machines,
+    _readings,
+    _run_page,
+    _section,
+    _store,
+    _text,
+    efficiency_snapshot as _snapshot,
+    needs_node,
+)
 from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
-from tests.test_dashboard_layout import _run_page, _section, _text, needs_node
 from tests.test_dashboard_telemetry import add_telemetry
 
 PANELS = ["headroom", "balance", "tokens", "rounds", "savings", "jobs-lifetime"]
 ORDER = ["headroom", "balance", "evals", "tokens", "rounds", "savings", "jobs-lifetime"]
 
-
-MACHINES = (
-    "devices:\n"
-    "  - name: box\n    local: true\n    slot_max: 3\n    harnesses:\n"
-    "      claude: claude-bot\n      codex: codex-bot\n      cursor: cursor-bot\n"
-    "  - name: pc\n    slot_max: 2\n    tailscale_name: pc\n    workdir_root: /w\n    factory_root: /f\n"
-    "    ssh_alias: pc-{bot}\n    harnesses:\n      claude: claude-bot\n"
-)
 CLAUDE_ONLY = "devices:\n  - name: box\n    local: true\n    slot_max: 3\n    harnesses:\n      claude: claude-bot\n"
-
-
-def _machines(tmp_path: Path, text: str = MACHINES) -> Path:
-    path = tmp_path / "machines.yml"
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
-def _store(connection: sqlite3.Connection, harness: str, bot: str, device: str, *readings: Reading) -> None:
-    usage_readings.store(connection, harness=harness, bot=bot, device=device, job_id="j", readings=list(readings))
-
-
-def _readings(connection: sqlite3.Connection) -> None:
-    _store(connection, "claude", "claude-bot", "box",
-           Reading("five_hour", 0.42, int(NOW + 7800), NOW - 600),
-           Reading("seven_day", 0.3, int(NOW + 3 * 86400), NOW - 600))
-    _store(connection, "claude", "claude-bot", "pc",
-           Reading("five_hour", 0.41, int(NOW + 7500), NOW - 60),
-           Reading("seven_day", 0.26, int(NOW + 3 * 86400), NOW - 60))
-    _store(connection, "codex", "codex-bot", "box",
-           Reading("five_hour", 0.1, int(NOW + 3600), NOW - 60),
-           Reading("seven_day", 0.8, int(NOW - 100), NOW - 60))
-    _store(connection, "codex", "codex-bot", "pc",
-           Reading("five_hour", 0.5, int(NOW + 3600), NOW - 3 * 3600),
-           Reading("seven_day", 0.5, int(NOW + 86400), NOW - 3 * 3600))
-
-
-def _snapshot(tmp_path: Path, *, readings: bool = True, telemetry: tuple[dict, ...] = ()) -> dict:
-    db, log = seeded(tmp_path)
-    for n, row in enumerate(telemetry):
-        add_telemetry(db, f"d-job-{n:03d}", **{"finished_at": NOW - 100 - n, "exit_code": 0,
-                                               "exit_reason": "success; exit 0", **row})
-    with sqlite3.connect(db) as connection:
-        for repo, ticket, state, rounds in (
-            ("maxharris1/factory", "65", "merged", 0),
-            ("maxharris1/cleffy", "96", "merged", 0),
-            ("maxharris1/factory", "77", "done", 1),
-            ("maxharris1/factory", "98", "handed-off", 2),
-            ("maxharris1/factory", "99", "building", 0),
-        ):
-            add_ticket(connection, repo, ticket, state=state, review_round=rounds)
-        if readings:
-            _readings(connection)
-    return collect_snapshot(db, log, now=NOW, machines_path=_machines(tmp_path))
 
 
 def _page(snapshot: dict) -> str:
     return render_pages(snapshot)["efficiency.html"]
-
-
-def _inner(page: str, ident: str) -> str:
-    whole = _section(re.sub(r"<script>.*?</script>", "", page, flags=re.S), ident)
-    return whole[whole.index(">") + 1 : whole.rindex("<")]
 
 
 def _with_share(snapshot: dict, scripted: int, grok: int) -> dict:

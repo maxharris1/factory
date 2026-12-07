@@ -15,8 +15,7 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _no_script, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import POLL_HARNESS, _no_script, _snapshot, needs_node, run_harness
 from tests.test_device_requests import Restarts
 from tests import test_dashboard_settings as settings_test
 

@@ -33,8 +33,18 @@ from lib.dashboard_pages.journey_canvas import TINT
 from tests import test_dashboard_attention_actions as attention
 from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
-from tests.test_dashboard_activity import HARNESS as POLLING
-from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _run_page, _section, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import (
+    BAR,
+    HARNESS,
+    POLL_HARNESS as POLLING,
+    _dom,
+    _no_script,
+    _run_page,
+    _section,
+    _snapshot,
+    needs_node,
+    run_harness,
+)
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
@@ -362,7 +372,7 @@ console.log(JSON.stringify(JSON.parse(rowsText).map(r => { nowMs += 20000; retur
 def _beats(tmp_path: Path, rows: list[dict]) -> list:
     """beatStart after each poll's row goes through the page's own selection()."""
     import subprocess
-    from tests.test_dashboard_layout import NODE
+    from tests.dashboard_test_support import NODE
     (tmp_path / "page.js").write_text(story.SCRIPT_CORE + ticket_detail.SCRIPT, encoding="utf-8")
     (tmp_path / "beats.js").write_text(BEATS, encoding="utf-8")
     result = subprocess.run([NODE, str(tmp_path / "beats.js"), str(tmp_path / "page.js"), json.dumps(rows)],
@@ -375,7 +385,8 @@ def test_the_journey_beats_once_per_real_heartbeat(tmp_path: Path) -> None:
     import sqlite3
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_job, seeded
-    from tests.test_dashboard_layout import NOW, _history
+    from tests.dashboard_test_support import _history
+    from tests.test_dashboard_layout import NOW
 
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
@@ -910,7 +921,7 @@ def _tracker(markup: str) -> str:
 def test_the_ticket_page_href_is_the_script_s_and_names_any_ticket(tmp_path: Path) -> None:
     import subprocess
     from lib.dashboard_pages.common import ticket_address, ticket_page_href
-    from tests.test_dashboard_layout import NODE
+    from tests.dashboard_test_support import NODE
     rows = [{"repo": "maxharris1/cleffy", "ticket_id": tid} for tid in AWKWARD]
     from lib.dashboard_page import page_script
     snap = _snapshot(tmp_path)
@@ -1343,9 +1354,9 @@ def test_every_tracked_ticket_opens_in_both_renders(tmp_path: Path, address: str
 
 def _board_links(markup: dict[str, str]) -> dict[str, str]:
     cards = {card["attrs"]["data-ticket"]: board._id_link(card)["attrs"].get("href")
-             for card in board._all(board._dom(markup["pipeline"]), board._cls("tk-card"))}
+             for card in board._all(_dom(markup["pipeline"]), board._cls("tk-card"))}
     tiles = {tile["attrs"]["data-ticket"]: tile["attrs"].get("href")
-             for tile in board._all(board._dom(markup["shipped"]), board._cls("tk-tile"))}
+             for tile in board._all(_dom(markup["shipped"]), board._cls("tk-tile"))}
     assert cards and tiles
     return {**cards, **tiles}
 
@@ -2860,7 +2871,7 @@ RECORDED = [
 @pytest.mark.parametrize("chart", ["chart", "mini", "none"])
 @pytest.mark.parametrize("transitions", [[], RECORDED], ids=["walked", "recorded"])
 def test_every_job_sits_in_exactly_one_visit(chart: str, transitions: list[Transition]) -> None:
-    from tests.test_dashboard_layout import MINI
+    from tests.dashboard_test_support import MINI
 
     loaded = {"chart": load_chart(), "mini": load_chart(MINI), "none": None}[chart]
     result = job_flow(loaded, WALKED, "fixing", 500.0, transitions)
@@ -3054,7 +3065,7 @@ def test_the_run_log_opens_by_key_and_stays_open_through_a_live_redraw(tmp_path:
 def _with_oks(tmp_path: Path, address: str, outcomes: list[tuple[str, str]]) -> dict:
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import seeded
-    from tests.test_dashboard_layout import _history
+    from tests.dashboard_test_support import _history
 
     repo, _, ticket_id = address.partition("#")
     db, log = seeded(tmp_path)

@@ -17,10 +17,9 @@ from lib.dashboard_pages import lanes as lanes_page
 from lib.dashboard_pages import slots
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
-from tests import test_dashboard_activity as activity
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_lanes import CHROME, Browser, _page_with_status_stub, needs_chrome
-from tests.test_dashboard_layout import BAR, _no_script, _section, needs_node, run_harness
+from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _section, needs_node, run_harness
 
 ROOT = Path(__file__).resolve().parents[1]
 SHOTS = ("issue-851-ci-1440.png", "issue-851-ci-375.png")
@@ -323,7 +322,7 @@ def test_the_script_draws_a_rerun_as_the_server_does(tmp_path: Path) -> None:
     html = render_pages(snapshot)["index.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
 
 
@@ -359,7 +358,7 @@ def test_the_script_redraws_the_lane_live_as_the_server_draws_it(tmp_path: Path)
     script = page_script(first.get("statechart"))
     snap = ["snap", ["lanes"]]
     actions = [snap, ["advance", 3], snap, ["poll", running], snap, ["advance", 2], ["poll", passed], snap]
-    out = run_harness(tmp_path, activity.HARNESS, script, first, "main", IDS, actions)
+    out = run_harness(tmp_path, POLL_HARNESS, script, first, "main", IDS, actions)
     seen = [_ci_lane(step["snap"]["lanes"]) for step in out["steps"] if "snap" in step]
     assert out["fetches"] == 3
     assert seen[0] == _lane(first)
@@ -387,12 +386,12 @@ def test_the_ticket_page_script_draws_the_ci_popup_as_the_server_does(tmp_path: 
     html = render_pages(snapshot)["ticket.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "ticket", BAR + ["hud", "ticketview"],
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "ticket", BAR + ["hud", "ticketview"],
                       [["snap", ["ticketview"]]], "#t=maxharris1%2Fcleffy%2313&ci=1", tickets_json(snapshot))
     drawn = out["steps"][0]["snap"]["ticketview"]
     assert "cleffy#13" in drawn
     assert drawn[drawn.index("<dialog"):drawn.index("</dialog>") + 9] == dialog
-    closed = run_harness(tmp_path / "closed", activity.HARNESS, script, snapshot, "ticket",
+    closed = run_harness(tmp_path / "closed", POLL_HARNESS, script, snapshot, "ticket",
                          BAR + ["hud", "ticketview"], [["snap", ["ticketview"]]], "#t=maxharris1%2Fcleffy%2313",
                          tickets_json(snapshot))["steps"][0]["snap"]["ticketview"]
     assert "<dialog" not in closed and 'class="ci-open" href="ticket.html#t=maxharris1%2Fcleffy%2313&amp;ci=1"' in closed
@@ -566,7 +565,7 @@ def test_the_script_draws_a_compact_card_as_the_server_does(tmp_path: Path, name
     html = render_pages(snapshot)["index.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
 
 
@@ -632,7 +631,7 @@ def test_the_script_draws_the_ci_attention_counts_as_the_server_does(tmp_path: P
     html = render_pages(snapshot)["index.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
 
 
@@ -669,7 +668,7 @@ def test_the_script_draws_a_ci_wait_cause_as_the_server_does(tmp_path: Path) -> 
     snapshot = snapshot_with(tmp_path, behind_base_workflow_fixture)
     assert STALE_CAUSE in _lane(snapshot)
     script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
 
 
@@ -710,7 +709,7 @@ def test_the_script_draws_a_stale_ci_queue_row_and_card_as_the_server_does(tmp_p
     from lib.dashboard_page import page_script
     snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
     script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, activity.HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     drawn = out["steps"][0]["snap"]["lanes"]
     server = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
     assert _ci_lane(drawn) == _ci_lane(server)

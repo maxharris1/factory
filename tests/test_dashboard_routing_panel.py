@@ -17,8 +17,7 @@ from lib.role_router import (
 from lib.pstack_pin import ROOT
 from lib.wait import OWNING_BOTS
 from tests.test_dashboard import NOW, seeded, snapshot_for
-from tests.test_dashboard_efficiency import _inner
-from tests.test_dashboard_layout import _run_page, _text, needs_node
+from tests.dashboard_test_support import _inner, _run_page, _text, needs_node
 
 ROUTING = """\
 budget: medium

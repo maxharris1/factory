@@ -12,7 +12,7 @@ from lib.pr_title import SOURCES_TABLE, github_source, label, prefixed
 from lib.queue import JobRequest
 from lib.status import SQLiteStatusReader, build_status, render
 from tests.test_dispatcher import GO, FakeReviewActions, FakeSource, comment, setup, ticket
-from tests.test_dashboard_layout import _run_page, needs_node
+from tests.dashboard_test_support import _run_page, needs_node
 from tests.test_github_actions import REPO, adapter, pr
 
 

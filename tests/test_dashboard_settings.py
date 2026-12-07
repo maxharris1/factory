@@ -17,10 +17,10 @@ from lib.fault_wake import hand_fault
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
 from lib.queue import SQLiteJobQueue
 from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, claim_lock
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
-from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _section, _text, needs_node
+from tests.dashboard_test_support import BAR, HARNESS, _no_script, _section, _text, needs_node
 from tests.test_fault_wake import deliver
 
 PLANTED = "planted-" + "Kq7Vt2Lm9Wx4" * 2

@@ -10,10 +10,9 @@ import lib.dashboard_page as page
 from lib.ci_lane import ci_lane
 from lib.dashboard import render_pages
 from lib.dashboard_pages import cockpit, common, counts, tickets
-from tests import test_dashboard_layout as layout
-from tests.test_dashboard_activity import HARNESS, _inner
+from tests import dashboard_test_support as layout
+from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner, _no_script, _snapshot, feeder  # noqa: F401
 from tests.test_dashboard_ci import ci_snapshot
-from tests.test_dashboard_layout import _no_script, _snapshot
 
 STAGES = ("Ask", "Plan", "Build", "Review", "Ship", "Stop")
 CELL = re.compile(r'<a class="jc-cell" href="([^"]*)" data-cell="([^"]*)"><b(?: class="([^"]*)")?>([^<]*)</b> ([^<]*)</a>')
@@ -29,11 +28,6 @@ def numbers(snapshot: dict) -> dict[str, str]:
 
 def classes(snapshot: dict) -> dict[str, str]:
     return {key: cls for _, key, cls, _, _ in cells(snapshot)}
-
-
-def feeder(*states: str) -> dict:
-    items = [{"repo": "maxharris1/cleffy", "issue": n, "state": state} for n, state in enumerate(states, 1)]
-    return {"eligible": 0, "fed": 0, "waiting_capacity": 0, "waiting_blocked": 0, "items": items}
 
 
 def test_the_cells_are_one_table_in_the_board_order_with_ci_after_build() -> None:

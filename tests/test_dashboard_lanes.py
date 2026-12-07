@@ -28,7 +28,7 @@ from lib.device_pool import DevicePool
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from tests.test_dashboard import NOW, add_job, make_db, seeded
 from tests.test_qa_cloud import Lab, _ready_thread
-from tests.test_dashboard_layout import BAR, HARNESS, NODE, _no_script, _run_page, _section, needs_node, run_harness
+from tests.dashboard_test_support import BAR, HARNESS, NODE, _no_script, _run_page, _section, needs_node, run_harness
 from tests.merge_queue_support import sha
 from tests.test_ready_ci_gate import approved_then_pushed_pending
 

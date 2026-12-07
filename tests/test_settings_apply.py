@@ -68,7 +68,7 @@ from tests.test_dashboard_http import (  # noqa: F401
 )
 from tests.procs import alive
 from tests.test_dashboard import add_ticket, make_db
-from tests.test_dashboard_layout import _no_script, _section
+from tests.dashboard_test_support import _no_script, _section
 from tests.test_harness_report import Db
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 

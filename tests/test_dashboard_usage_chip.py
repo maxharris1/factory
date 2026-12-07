@@ -11,8 +11,8 @@ import lib.dashboard_page as page
 from lib.dashboard import render_pages
 from lib.dashboard_pages import efficiency, shell, usage_chip
 from lib.dashboard_static import read_asset
-from tests import test_dashboard_layout as layout
-from tests.test_dashboard_activity import HARNESS
+from tests import dashboard_test_support as layout
+from tests.dashboard_test_support import POLL_HARNESS as HARNESS
 from tests.test_dashboard_accounts import recorded_cursor_snapshot
 from tests.test_dashboard_efficiency import (
     CLAUDE_ONLY,

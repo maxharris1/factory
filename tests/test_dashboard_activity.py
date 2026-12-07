@@ -13,8 +13,8 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_pages
 from lib.dashboard_pages.common import duration, ticket_page_href
-from tests import test_dashboard_layout as layout
-from tests import test_dashboard_tickets_board as board
+from tests import dashboard_test_support as layout
+from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db, seeded
 from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_pixelstrip import _node as _px_node
@@ -23,25 +23,6 @@ from tests.test_dispatcher import retry, seed_state, setup, ticket
 IDS = layout.BAR + ["hud", "attention", "relay"]
 PANELS = ["attention", "relay"]
 
-HARNESS = (
-    board.HARNESS.replace("const status = JSON.parse(statusText);", "let status = JSON.parse(statusText);")
-    .replace(
-        "const intervals = [];",
-        "const intervals = [];\nconst realSetTimeout = setTimeout;\nconst polls = [];\n"
-        "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
-    )
-    .replace("function act(actions) {", "async function act(actions) {")
-    .replace(
-        "    } else if (kind === 'press') {",
-        "    } else if (kind === 'poll') {\n"
-        "      status = arg;\n"
-        "      polls.splice(0).forEach(fn => fn());\n"
-        "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
-        "    } else if (kind === 'press') {",
-    )
-    .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
-             "realSetTimeout(async () => {\n  await act(JSON.parse(actionsText));")
-)
 STILL = HARNESS.replace("global.window = global;",
                         "global.window = global;\nglobal.matchMedia = q => ({matches: /reduce/.test(q)});")
 
@@ -514,11 +495,6 @@ def test_threads_keep_the_snapshot_order_and_the_count_reads_shown_of_tracked() 
     assert [t["key"] for t in page.relay_threads(snap)] == [
         "maxharris1/factory#1", "maxharris1/factory#2", "maxharris1/factory#4"]
     assert '<span class="count">3 of 222 tickets · newest activity first</span>' in page._relay(snap)
-
-
-def _inner(html: str, ident: str) -> str:
-    outer = layout._section(layout._no_script(html), ident)
-    return outer[outer.index(">") + 1 : outer.rindex("</")]
 
 
 def _server(snapshot: dict) -> dict[str, str]:

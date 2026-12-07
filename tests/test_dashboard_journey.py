@@ -8,7 +8,7 @@ import lib.dashboard_flow as flow
 from lib.dashboard import collect_snapshot
 from lib.telemetry import DDL as TELEMETRY_DDL
 from tests.test_dashboard import NOW, add_job, add_ticket
-from tests.test_dashboard_layout import CHART, _snapshot, seeded
+from tests.dashboard_test_support import CHART, _snapshot, seeded
 from tests.merge_queue_support import Board, sha
 
 FIXTURE = [

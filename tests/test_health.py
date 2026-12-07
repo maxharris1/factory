@@ -1335,7 +1335,7 @@ def test_the_dashboard_push_records_the_dashboard_writer(tmp_path: Path, monkeyp
 
 
 def test_the_page_script_renders_the_health_tab_and_the_queue_flag(tmp_path: Path) -> None:
-    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1460,7 +1460,7 @@ def test_the_page_ages_component_states_with_an_unchanged_snapshot(tmp_path: Pat
     snapshot (no writer, no publication interval) vouches for nothing: a
     component past its thresholds is unknown, and the old snapshot is one
     needs-attention item."""
-    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1486,7 +1486,7 @@ def test_the_page_ages_component_states_with_an_unchanged_snapshot(tmp_path: Pat
 def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path) -> None:
     """#2313: with push off, the leftover dashboard and dashboard-push rows are
     retired, so an old snapshot of them asks for no attention on the page."""
-    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1506,7 +1506,7 @@ def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path
 
 
 def test_the_activity_page_lists_an_old_snapshot_once(tmp_path: Path) -> None:
-    from tests.test_dashboard_layout import BAR, NODE, _run_page
+    from tests.dashboard_test_support import BAR, NODE, _run_page
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1872,7 +1872,7 @@ def test_healthy_components_stay_up_between_scheduled_pushes(tmp_path: Path, mon
     """R2-1/R2-2: within its publication window a snapshot keeps every
     state it observed, and nothing on the page is broken: no Broken now, no
     no-waiter panel, and the no-waiter anchor lands on Components."""
-    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1892,7 +1892,7 @@ def test_an_overdue_snapshot_shows_unknown_and_only_its_writer_alerts(tmp_path: 
     components, so they are unknown, not down; the writer itself ages to
     stale and then down, which is the one needs-attention item, and no
     panel vouches for the waiters the snapshot can no longer see."""
-    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1918,7 +1918,7 @@ def test_an_overdue_snapshot_shows_unknown_and_only_its_writer_alerts(tmp_path: 
 
 def _overdue_page(tmp_path: Path, *, waiter_seen: float, writer_interval: int,
                   publish_seconds: int | None, push: bool, advance: int) -> dict:
-    from tests.test_dashboard_layout import BAR, _run_page
+    from tests.dashboard_test_support import BAR, _run_page
 
     db, queue = make_db(tmp_path, PAGE_NOW)
     queue.enqueue(request("codex"), dedupe_key="queued")
@@ -1944,7 +1944,7 @@ def test_an_overdue_snapshot_vouches_for_no_state_past_its_up_window(
     """R3-2: once the next push is overdue, a component the snapshot already
     showed stale is as unseen as one it showed up: it is unknown, says how
     long the snapshot is overdue, and no panel vouches for its waiter."""
-    from tests.test_dashboard_layout import NODE
+    from tests.dashboard_test_support import NODE
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1961,7 +1961,7 @@ def test_a_retired_writer_row_does_not_hide_an_old_one_off_snapshot(tmp_path: Pa
     """R3-3: only a dashboard row that can alert stands in for the old
     snapshot; a retired (not configured) one still leaves the one
     needs-attention item."""
-    from tests.test_dashboard_layout import NODE, attention_count
+    from tests.dashboard_test_support import NODE, attention_count
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -2106,7 +2106,7 @@ def test_orch_status_shows_stale_code(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_the_health_tab_marks_stale_code_without_raising_attention(tmp_path: Path, monkeypatch) -> None:
-    from tests.test_dashboard_layout import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
 
     monkeypatch.setattr(health, "factory_version", lambda root=health.ROOT: "ba9876543210")
     db, _ = make_db(tmp_path, PAGE_NOW)

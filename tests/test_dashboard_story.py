@@ -11,7 +11,7 @@ import pytest
 
 from lib.dashboard import RECORDS, render_pages, render_static_assets, tickets_json
 from lib.dashboard_pages import story, ticket_detail
-from tests.test_dashboard_layout import BAR, HARNESS, NODE, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import BAR, HARNESS, NODE, _snapshot, needs_node, run_harness
 from tests.test_dashboard_ticket_detail import RECORD, SHIPPED, _with_shipped
 
 

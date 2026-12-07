@@ -11,9 +11,9 @@ import pytest
 from lib import telemetry
 from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_pages
 from lib.orch_yml import OrchConfig, QaWorkerConfig
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
-from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section
+from tests.dashboard_test_support import BAR, _no_script, _run_page, _section
 from tests.test_dashboard_tickets_board import CHART, _card, _script, _server, _text
 
 REPO = "maxharris1/factory"
