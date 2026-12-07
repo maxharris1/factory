@@ -131,6 +131,7 @@ SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
         after_playbook=(),
         helper_roles=REVIEW_HELPER_ROLES,
     ),
+    ("review", "light"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
     ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
     ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
     ("review", "evidence-check"): SkillScope((REVIEWER_ROUTER,), with_playbook=False, after_playbook=()),

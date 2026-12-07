@@ -137,6 +137,17 @@ def test_a_plan_parked_for_size_and_resumed_is_judged_on_its_padded_estimate(
     assert size_flag(review(flow, changed_lines)) == flag
 
 
+@pytest.mark.parametrize("changed_lines", [120, None])
+def test_a_review_records_the_changed_lines_of_the_head_it_reviews(
+    tmp_path: Path, changed_lines: int | None
+) -> None:
+    _, job = planned_review(tmp_path, 250, changed_lines)
+    detail = json.loads(job.request.detail or "{}")
+
+    assert detail.get("changed_lines") == changed_lines
+    assert ("changed_lines" in detail) is (changed_lines is not None)
+
+
 def test_a_ticket_built_without_a_plan_has_no_flag(tmp_path: Path) -> None:
     flow = Lines(tmp_path, enabled=True)
     assert flow.say("1", GO.format(state="building"), "grok-login") == "queued-build"

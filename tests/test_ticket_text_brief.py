@@ -199,16 +199,21 @@ def _typed_feeder_comment(type_line: str) -> str:
                         state="building", visible=False, template=parse_intake(body, ()))
 
 
-@pytest.mark.parametrize("action", ["plan", "build"])
-def test_a_fed_type_reaches_every_builder_jobs_playbook(tmp_path, action: str) -> None:
-    polled = _polled(("grok-login", _typed_feeder_comment("Type: bug-fix")))
+def _assert_type_reaches_headless_engineering(polled, tmp_path, action: str) -> None:
     dispatcher, _ = setup(tmp_path)
     detail = dispatcher._job_detail(polled, action=action)
     assert json.loads(detail)["ticket_type"] == "bug-fix"
     text = render_brief(job(action, head=None, raw_detail=detail), bot="claude-bot",
                         factory_root=FACTORY_ROOT, context=None)
-    assert f"- `{FACTORY_ROOT}/skills/pstack/skills/poteto-mode/playbooks/bug-fix.md`" in text
-    assert "playbooks/feature.md" not in text
+    assert f"- `{FACTORY_ROOT}/skills/factory/headless-engineering/SKILL.md`" in text
+    assert "- Type: bug-fix" in text
+    assert "poteto-mode/playbooks/" not in text
+
+
+@pytest.mark.parametrize("action", ["plan", "build"])
+def test_a_fed_type_reaches_every_builder_jobs_headless_engineering(tmp_path, action: str) -> None:
+    polled = _polled(("grok-login", _typed_feeder_comment("Type: bug-fix")))
+    _assert_type_reaches_headless_engineering(polled, tmp_path, action)
 
 
 def test_a_brief_with_no_type_line_sets_no_ticket_type(tmp_path) -> None:
@@ -345,12 +350,6 @@ def _linear_polled(brief: str):
 
 
 @pytest.mark.parametrize("action", ["plan", "build"])
-def test_a_linear_tickets_type_reaches_every_builder_jobs_playbook(tmp_path, action: str) -> None:
+def test_a_linear_tickets_type_reaches_every_builder_jobs_headless_engineering(tmp_path, action: str) -> None:
     polled = _linear_polled(_typed_feeder_comment("Type: bug-fix"))
-    dispatcher, _ = setup(tmp_path)
-    detail = dispatcher._job_detail(polled, action=action)
-    assert json.loads(detail)["ticket_type"] == "bug-fix"
-    text = render_brief(job(action, head=None, raw_detail=detail), bot="claude-bot",
-                        factory_root=FACTORY_ROOT, context=None)
-    assert f"- `{FACTORY_ROOT}/skills/pstack/skills/poteto-mode/playbooks/bug-fix.md`" in text
-    assert "playbooks/feature.md" not in text
+    _assert_type_reaches_headless_engineering(polled, tmp_path, action)

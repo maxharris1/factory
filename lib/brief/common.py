@@ -156,6 +156,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
     no_ci_base = no_ci_base if isinstance(no_ci_base, str) and _BRANCH.fullmatch(no_ci_base) else None
     gate_head = detail.get("local_gate_head")
     ticket_type = detail.get("ticket_type")
+    changed = detail.get("changed_lines")
     ticket_text = ticket_texts(detail, _plain_repo(job.request.repo), pr)
     return {
         "risk": risk,
@@ -216,6 +217,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "prior_findings": finding_items(detail) if job.request.action == "review" else (),
         "onto_from": _onto_from(detail) if job.request.action == "fix" else None,
         "size_flag": _size_flag(detail, context) if job.request.action == "review" else None,
+        "changed_lines": changed if job.request.action == "review" and _integer(changed) and changed >= 0 else None,
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
