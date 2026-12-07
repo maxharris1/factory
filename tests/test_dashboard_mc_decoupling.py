@@ -214,6 +214,7 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
         "legendItem", "shippedDur", "nowDur", "stepName", "legendWho", "reasonOf", "fillCaption", "journeyPanel", "nextPanel",
         "selection", "pick", "fitJourney", "fitJourneys", "placeHits", "drawOne", "journeyFrame",
         "recordBase", "isFamilyMember", "familyKeys", "familyMatch", "recordSafe", "keyAmbiguous", "fnv32", "qaField", "qaHistoryRev", "qaStale", "usableQa", "liveRecord",
+        "ticketRow", "PICK", "recordRow", "sameTicket", "resolveTicket", "RECORDS", "trackedInStatus", "recordsBehind", "recordPending", "recordNeedsRefresh", "loadRecords",
     } <= core
     assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
