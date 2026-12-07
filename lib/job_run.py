@@ -58,7 +58,8 @@ same process that runs the command:
   budget and not cancelled, can be followed by another argv under the same
   heartbeat, handlers, subreaper, setup and teardown; while each command
   runs, `steer.tick()` is asked about once every `steer.poll_seconds`
-  whether to keep it or cancel the run as a job cancel does.
+  whether to keep it, stop it so another argv can follow, or cancel the
+  run as a job cancel does.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
@@ -120,7 +121,7 @@ Log = Callable[[str], None]
 class Steer(Protocol):
     poll_seconds: float
 
-    def tick(self) -> Literal["keep", "cancel"]: ...
+    def tick(self) -> Literal["keep", "stop", "cancel"]: ...
 
     def after(self, by_itself: bool) -> Sequence[str] | Literal["end"]: ...
 
@@ -516,7 +517,13 @@ def run(
     `steer.tick()` about once every poll_seconds, counted from the end of
     the previous call, and never once the command exited, the run was
     cancelled or its budget ran out. "keep" lets the command run; "cancel"
-    stops it as a job cancel does (128 + SIGTERM, no call to `after`).
+    stops it as a job cancel does (128 + SIGTERM, no call to `after`);
+    "stop" stops it as a budget does (SIGTERM, then SIGKILL after the grace)
+    without marking the budget, then run calls `steer.after(False)`, also
+    when the command exited on its own in that poll. A stopped command's
+    status never becomes the run's: run returns the last status of a
+    command that exited on its own, or 128 + SIGTERM if none did. A runner
+    signal sent to the live command during a stop still halts the run.
     Anything else raises TypeError once the command is killed and reaped.
     """
     if output is not None and duplex is not None:
@@ -556,6 +563,7 @@ def run(
     previous: dict[int, object] = {}
     at_gate = False
     own = False
+    by_steer = False
     waited = False
     exited: _Exit | None = None
     anchored: bool | None = None
@@ -632,8 +640,9 @@ def run(
 
     def launch(argv: Sequence[str], last: int | None = None) -> int:
         nonlocal child, keeper, reader, writer, status, gate, at_gate, own, waited, exited
-        nonlocal anchored
+        nonlocal anchored, by_steer
         own = False
+        by_steer = False
         waited = False
         exited = None
         anchored = None
@@ -829,15 +838,18 @@ def run(
         tree = tree_of(scope)
         exited = _Exit(child, status)
         try:
-            code = _wait(child, budget, argv[0], log, tree, cancelled, exited, steer)
+            code, stopped_by_steer = _wait(
+                child, budget, argv[0], log, tree, cancelled, exited, steer,
+            )
             waited = True
             (sent if exited.forwarded else late).extend(asked)
         finally:
             tree.end(log)
             child.wait()
+        by_steer = launched and stopped_by_steer and not sent
         own = (
-            steer is not None and launched and code >= 0
-            and not exited.forwarded and not stopped()
+            steer is not None and launched and not stopped()
+            and (by_steer or (code >= 0 and not exited.forwarded))
         )
         if not launched:
             return 127
@@ -862,13 +874,23 @@ def run(
         at_gate = False
 
     def steered(argv: Sequence[str]) -> int:
-        code = launch(argv)
+        kept = 128 + signal.SIGTERM
+
+        def kept_code(code: int) -> int:
+            nonlocal kept
+            if by_steer:
+                return kept
+            if own:
+                kept = code
+            return code
+
+        code = kept_code(launch(argv))
         while own:
             reap()
             if stopped():
                 break
             assert steer is not None
-            decision = steer.after(True)
+            decision = steer.after(not by_steer)
             if decision == "end":
                 break
             if (
@@ -882,7 +904,7 @@ def run(
                 break
             if stopped():
                 break
-            code = launch(list(decision), code)
+            code = kept_code(launch(list(decision), kept))
         return _past_budget(code, budget)
 
     heartbeat.start()
@@ -1045,8 +1067,8 @@ def _wait(
     cancelled: threading.Event,
     exited: _Exit,
     steer: Steer | None,
-) -> int:
-    was_cancelled = False
+) -> tuple[int, bool]:
+    reason: Literal["cancel", "budget", "steer"]
     next_track = 0.0
     next_tick = time.monotonic() + steer.poll_seconds if steer is not None else math.inf
     while True:
@@ -1061,31 +1083,41 @@ def _wait(
         timeout = min(timeout, max(0.0, next_tick - now))
         code = exited.wait(timeout)
         if code is not None:
-            return code
+            return code, False
         if cancelled.is_set():
-            was_cancelled = True
+            reason = "cancel"
             break
         if budget is not None and budget.remaining() <= 0:
             code = exited.wait(0)
             if code is not None:
-                return code
+                return code, False
+            reason = "budget"
             break
         if steer is not None and time.monotonic() >= next_tick:
             decision = steer.tick()
             next_tick = time.monotonic() + steer.poll_seconds
             if decision == "cancel":
                 cancelled.set()
+            elif decision == "stop":
+                code = exited.wait(0)
+                if code is not None:
+                    return code, True
+                reason = "steer"
+                break
             elif decision != "keep":
-                raise TypeError(f"steer.tick returned {decision!r}, not 'keep' or 'cancel'")
-    if was_cancelled:
-        log(f"job cancelled; stopping {name} (pid {child.pid}) (SIGTERM)")
-        grace_seconds = budget.grace if budget is not None else KILL_GRACE_SECONDS
-    else:
+                raise TypeError(
+                    f"steer.tick returned {decision!r}, not 'keep', 'stop' or 'cancel'"
+                )
+    if reason == "budget":
         assert budget is not None
         budget.expired = True
         log(f"{name} ran past its {budget.describe()}; stopping pid {child.pid} (SIGTERM)")
         budget.signum = signal.SIGTERM
         grace_seconds = budget.grace
+    else:
+        why = "job cancelled; stopping" if reason == "cancel" else "steer: stopping"
+        log(f"{why} {name} (pid {child.pid}) (SIGTERM)")
+        grace_seconds = budget.grace if budget is not None else KILL_GRACE_SECONDS
     tree.track_if_listable()
     child.send_signal(signal.SIGTERM)
     grace = time.monotonic() + grace_seconds
@@ -1093,19 +1125,19 @@ def _wait(
         tree.track_if_listable()
         code = exited.wait(max(0.0, min(0.2, grace - time.monotonic())))
         if code is not None:
-            return code
+            return code, reason == "steer"
         if time.monotonic() >= grace:
             break
     log(f"{name} (pid {child.pid}) ignored SIGTERM for {grace_seconds:g}s; killing it (SIGKILL)")
-    if not was_cancelled:
+    if reason == "budget":
         assert budget is not None
         budget.signum = signal.SIGKILL
     tree.track_if_listable()
     if exited.status is None:
         child.kill()
-        return child.wait()
+        return child.wait(), reason == "steer"
     tree.end(log)
-    return -signal.SIGKILL
+    return -signal.SIGKILL, reason == "steer"
 
 
 def _readable(fd: int, timeout: float) -> bool:
