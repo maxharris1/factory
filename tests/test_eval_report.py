@@ -373,6 +373,21 @@ def test_qa_fail_labels_are_charted() -> None:
         assert drawn == want
 
 
+def test_visual_hold_labels_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, want in (
+        ("QA PASS with visual evidence, held for an approver's OK", [("ship", "awaiting-ok")]),
+        ("approver removes a label-only hold", [("awaiting-ok", "merged")]),
+    ):
+        drawn = [
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        ]
+        assert drawn == want
+
+
 @pytest.mark.parametrize(
     ("bad", "message"),
     [

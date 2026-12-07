@@ -71,7 +71,7 @@ stateDiagram-v2
   s13 --> s11: Max hands it off (answers state=handed-off)
   s13 --> s17: Max moves the Linear issue to a handoff state
   s14 --> s10: head changed and the patch differs or parent merged, retarget rebase, one scoped review
-  s14 --> s18: ship = merge or handoff and the PR is held, QA covers the head
+  s14 --> s18: ship = merge or handoff and the PR is held, QA covers the head or QA PASS with visual evidence, held for an approver's OK
   s14 --> s11: ship = handoff, QA covers the head
   s14 --> s19: APPROVE, finish_line merge, QA covers the head
   s14 --> s9: ship = merge, QA covers the head
@@ -94,7 +94,7 @@ stateDiagram-v2
   s18 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
   s18 --> s11: approver's OK at the head, ship = handoff, finish_line ready-for-review or Max hands it off (answers state=handed-off)
   s18 --> s19: approver's OK at the head, finish_line merge
-  s18 --> s9: approver's OK at the head, or approver removes a label-only hold
+  s18 --> s9: approver's OK at the head or approver removes a label-only hold
   s19 --> s3: trusted kind=go, queue build
   s19 --> s4: trusted kind=go, queue plan
   s19 --> s10: trusted ready at a new head, within the effective cap

@@ -75,8 +75,10 @@ export const step = (action, from, to) => {
   if (action === "T4ShipMerge") return "ship = merge, QA covers the head";
   if (action === "T4ShipHandoff") return "ship = handoff, QA covers the head";
   if (action === "T4ShipAfter") return "ship = after an approver, QA covers the head";
+  if (action === "T4Hold" && from.qa.visual) return "QA PASS with visual evidence, held for an approver's OK";
   if (action === "T4Hold") return "ship = merge or handoff and the PR is held, QA covers the head";
-  if (action === "T4HoldOk") return "approver's OK at the head, or approver removes a label-only hold";
+  if (action === "T4HoldOk") return "approver's OK at the head";
+  if (action === "T4HoldUnlabel") return "approver removes a label-only hold";
   if (action === "T4HoldOkQueue") return "approver's OK at the head, finish_line merge";
   if (action === "T4HoldOkHandoff") return "approver's OK at the head, ship = handoff, finish_line ready-for-review";
   if (action === "T4HoldPatchDiffers") return "head changed and the patch differs";

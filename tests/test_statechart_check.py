@@ -128,9 +128,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -146,6 +146,7 @@ case $cfg in
   omit-stack-round.cfg) {omit_stack_round} ;;
   omit-stall.cfg) {omit_stall} ;;
   omit-ci-guard.cfg) {omit_ci_guard} ;;
+  omit-visual-guard.cfg) {omit_visual_guard} ;;
   Convergence.cfg) {convergence} ;;
   CiResume.cfg) {ci_resume} ;;
 esac
@@ -178,6 +179,7 @@ BREAK_FIXTURES = {
         "fixing",
     ),
     "omit-ci-guard": ("ShipNeedsGreenCi", "APPROVE on the current head", "ship"),
+    "omit-visual-guard": ("VisualHoldNeedsOk", "ship = merge, QA covers the head", "merged"),
 }
 
 
@@ -364,6 +366,7 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
         "ResumeKeepsCi",
         "GrantKeepsGate",
         "RedCountedOnce",
+        "VisualHoldNeedsOk",
     ],
 )
 @pytest.mark.parametrize(
@@ -503,8 +506,12 @@ STALLED = "REVISE with a second flat round, stalled"
         ("APPROVE with QA FAIL, fix round", "the QA FAIL fix round"),
         ("APPROVE with QA FAIL at the cap", "the QA FAIL cap"),
         ("QA drift FAIL", "the QA drift park"),
+        ("QA PASS with visual evidence, held for an approver's OK", "the visual QA hold"),
     ],
-    ids=["continue", "stalled", "pending-ready", "red-revise", "third-red", "qa-fail-fix", "qa-fail-cap", "qa-drift"],
+    ids=[
+        "continue", "stalled", "pending-ready", "red-revise", "third-red", "qa-fail-fix", "qa-fail-cap", "qa-drift",
+        "visual-hold",
+    ],
 )
 def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(
     tmp_path: Path,
