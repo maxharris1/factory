@@ -17,6 +17,7 @@ pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
 def _partial_comment(tmp_path: Path, outcomes: dict[str, str]) -> str:
     lab = Lab(tmp_path / "lab", lanes=2)
+    lab.evidence.update({repo: replace(entry, evidence_url="https://dash.test") for repo, entry in lab.evidence.items()})
     lab.enqueue(ids=3)
     lab.head_outcome.update(outcomes)
     lab.tick(6)
