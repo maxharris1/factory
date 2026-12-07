@@ -437,17 +437,6 @@ class CommentsMixin:
         fields: Mapping[str, str],
         comments: Sequence[Comment],
     ) -> bool:
-        """An earlier verdict that was accepted and acted on says the same thing.
-
-        Same author, `from`, `role`, head (as a prefix match, as the rows
-        compare heads), round and verdict. The first one already took its
-        action (a fix job, a ship, a wake); a repeat must take none.
-
-        Codex PR #82 r2 F2.3: only an earlier verdict whose recorded outcome
-        is in ACTED_VERDICT_OUTCOMES counts. A rejected (wrong role or
-        author), stale, refused or failed one took no action, so it never
-        suppresses a later verdict, such as its corrected repost.
-        """
         head = fields.get("head") or ""
         for earlier in comments:
             if earlier.id == comment.id:
@@ -463,6 +452,7 @@ class CommentsMixin:
                 and other.get("from") == fields.get("from")
                 and other.get("role") == fields.get("role")
                 and other.get("verdict") == fields.get("verdict")
+                and other.get("check") == fields.get("check")
                 and other.get("round") == fields.get("round")
                 and _matching_head(other.get("head") or "", head) is not None
                 and _acted_verdict(self._handled_outcome(ticket, earlier.id))
