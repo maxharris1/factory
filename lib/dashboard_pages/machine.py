@@ -6,7 +6,7 @@ from typing import Callable, NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
-from lib.health import DASHBOARD, DASHBOARD_PUSH, LISTENER, OWNING_BOTS, POLLER, SIGNIN_BROKER, TUNNEL
+from lib.health import CODE_COMPONENTS, DASHBOARD, DASHBOARD_PUSH, LISTENER, OWNING_BOTS, POLLER, SIGNIN_BROKER, TUNNEL
 from lib.dashboard_static import read_asset
 
 QUEUED = "Queued. Applies within about 2 minutes."
@@ -229,6 +229,22 @@ def _old_code(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
         (f"{_matrix_key(row)} on {row['device']} runs {row['version']}", _heal_text(row.get("heal"), now))
         for row in rows)
     return (Fault("old-code", f"{_plural(len(rows), 'component')} on old code", facts, (), len(rows)),)
+
+
+def version_drift(health: dict | None) -> dict:
+    """newest: the checkout's version; behind: configured code components on
+    another known version (lib/health.py stale_code); unknown: configured code
+    components whose version is unknown, not counted as behind."""
+    health = health or {}
+    rows = [
+        row for row in health.get("components") or []
+        if row.get("configured") is not False and row.get("component") in CODE_COMPONENTS
+    ]
+    return {
+        "newest": str(health.get("code_version") or "unknown"),
+        "behind": [row["label"] for row in rows if row.get("stale_code")],
+        "unknown": [row["label"] for row in rows if row.get("version") == "unknown"],
+    }
 
 
 def _ci_pool(snapshot: dict, items: list[dict]) -> tuple[Fault, ...]:
@@ -511,6 +527,10 @@ def devices_panel(devices: Devices) -> str:
 
 _POLL_TONE = {"ok": "ok", "late": "warn", "stale": "bad"}
 _BUDGET_TONE = {"ok": "ok", "deferring": "warn", "exhausted": "bad", "rate_limited": "bad"}
+_POLL_STATE = {"ok": ("OK", "ok"), "late": ("LATE", "warn"), "stale": ("STALE", "bad"),
+               "unknown": ("UNKNOWN", "muted")}
+_BUDGET_STATE = {"ok": ("OK", "ok"), "deferring": ("DEFERRING", "warn"),
+                 "exhausted": ("EXHAUSTED", "bad"), "rate_limited": ("RATE LIMITED", "bad")}
 _STATE_RANK = {"down": 0, "stale": 1, "unknown": 2, "up": 3}
 
 

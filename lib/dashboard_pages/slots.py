@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from typing import NamedTuple
 
@@ -7,6 +8,7 @@ from lib.dashboard_pages.common import (
     _JOB_STATE, _bot, _chip, _e, _span, _ticket, _tile_label, duration, model_effort,
     px_job_strip, px_state, px_strip, ticket_page_href,
 )
+from lib.dashboard_static import read_asset
 
 
 TILE_STATE: dict[str, dict] = {
@@ -44,6 +46,14 @@ INTAKE_GROUP = {
     "waiting-capacity": "next",
 }
 FED_TODAY_SECONDS = 86400
+
+
+def slots_table() -> dict:
+    return {"tiles": TILE_STATE, "attention": ATTENTION_CHIPS, "glyph": GLYPH_ORDER,
+            "intake_group": INTAKE_GROUP, "fed_today": FED_TODAY_SECONDS}
+
+
+SCRIPT = read_asset("js/slots.js").replace("__SLOTS__", json.dumps(slots_table(), separators=(",", ":")))
 
 
 def verb_at(state: str, secs: int, seed: int) -> str:

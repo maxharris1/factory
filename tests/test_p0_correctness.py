@@ -22,7 +22,18 @@ from lib.poll_source import (
     LivePollSource,
 )
 from lib.queue import SQLiteJobQueue
-from tests.qa_support import HEAD_A, REPO, TICKET, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.qa_support import (
+    HEAD_A,
+    REPO,
+    TICKET,
+    Harness,
+    approve_evidence_check,
+    qa_config,
+    qa_report,
+    ready,
+    scenarios,
+    verdict,
+)
 from tests.test_dispatcher import (
     ANSWERS,
     GO,
@@ -99,6 +110,8 @@ def test_qa_parked_ticket_resumes_via_answers_and_ships(tmp_path: Path) -> None:
     assert "result=PASS" in body
     run.post("q3", body)
     run.poll(3)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.actions.handoffs == []
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]

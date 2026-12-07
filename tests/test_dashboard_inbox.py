@@ -323,6 +323,12 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "const held = [];\n"
     "let actInflight = 0;\n"
     "let maxInflight = 0;\n"
+    "const isHidden = (node) => { for (let n = node; n; n = n.parentNode) if (n.hidden) return true; return false; };\n"
+    "const isDisabled = (node) => !!(node.disabled || node.hasAttribute('disabled'));\n"
+    "const ensureUsable = (node, kind, label) => {\n"
+    "  if (isDisabled(node)) throw new Error('disabled ' + kind + ': ' + label);\n"
+    "  if (isHidden(node)) throw new Error('hidden ' + kind + ': ' + label);\n"
+    "};\n"
     "global.fetch = (url, opts) => {\n"
     "  if (String(url).startsWith('/api/')) {\n"
     "    apiCalls.push(url);\n"
@@ -338,9 +344,14 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "    return Promise.resolve(response);\n"
     "  }",
 ).replace(
-    "    } else if (kind === 'press') {",
+    "    } else if (kind === 'press') {\n"
+    "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
+    "      if (!node) throw new Error('nothing to press: ' + JSON.stringify(arg));\n"
+    "      fire(node, 'click');",
     "    } else if (kind === 'posted') {\n"
     "      steps.push({posted: posts.length});\n"
+    "    } else if (kind === 'acted') {\n"
+    "      steps.push({acted: posts.filter(p => p.url === '/api/act').length});\n"
     "    } else if (kind === 'card') {\n"
     "      steps.push({card: document.getElementById('in-card').textContent});\n"
     "    } else if (kind === 'settle') {\n"
@@ -352,6 +363,7 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      const group = find(body, n => n.className === 'in-group' && n.attrs['aria-label'] === arg[0]);\n"
     "      const node = group && find(group, n => n.attrs['data-run'] === arg[1]);\n"
     "      if (!node) throw new Error('no run button: ' + arg);\n"
+    "      ensureUsable(node, 'button', arg);\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'answer') {\n"
@@ -359,24 +371,35 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "    } else if (kind === 'button') {\n"
     "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
     "      if (!node) throw new Error('no button: ' + arg);\n"
+    "      ensureUsable(node, 'button', arg);\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'focusbutton') {\n"
-    "      find(body, n => n.tagName === 'button' && n.textContent === arg).focus();\n"
+    "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+    "      if (!node) throw new Error('no button: ' + arg);\n"
+    "      ensureUsable(node, 'button', arg);\n"
+    "      node.focus();\n"
     "    } else if (kind === 'enter') {\n"
     "      const node = document.activeElement;\n"
-    "      steps.push({entered: node ? node.textContent : 'BODY'});\n"
-    "      if (node) fire(node, 'click');\n"
+    "      if (!node) throw new Error('no active element to enter');\n"
+    "      ensureUsable(node, 'control', node.textContent);\n"
+    "      steps.push({entered: node.textContent});\n"
+    "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'status') {\n"
     "      status = arg;\n"
     "    } else if (kind === 'force') {\n"
-    "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
-    "      steps.push({force: arg, disabled: !!node.disabled});\n"
+    "      const node = Array.isArray(arg)\n"
+    "        ? find(body, n => n.attrs[arg[0]] === arg[1])\n"
+    "        : find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+    "      if (!node) throw new Error('no control to force: ' + JSON.stringify(arg));\n"
+    "      steps.push({force: arg, disabled: isDisabled(node)});\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'double') {\n"
     "      const node = find(body, n => n.tagName === 'button' && n.textContent === arg);\n"
+    "      if (!node) throw new Error('no button: ' + arg);\n"
+    "      ensureUsable(node, 'button', arg);\n"
     "      fire(node, 'click');\n"
     "      fire(node, 'click');\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
@@ -384,31 +407,64 @@ INBOX_HARNESS = POLL_HARNESS.replace(
     "      steps.push({value: document.activeElement ? document.activeElement.value : null});\n"
     "    } else if (kind === 'fetches') {\n"
     "      steps.push({fetches});\n"
+    "    } else if (kind === 'polls') {\n"
+    "      steps.push({polls: pollTimers.size, pollSchedules});\n"
     "    } else if (kind === 'timers') {\n"
-    "      const due = [...timers.values()];\n"
-    "      timers.clear();\n"
-    "      due.forEach(timer => timer.fn());\n"
+    "      for (const [id, timer] of [...timers.entries()]) {\n"
+    "        if (!timers.has(id)) continue;\n"
+    "        timers.delete(id);\n"
+    "        timer.fn();\n"
+    "      }\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'tick') {\n"
+    "      nowMs += Number(arg) || 0;\n"
+    "      while (true) {\n"
+    "        let next = null;\n"
+    "        for (const [id, timer] of timers.entries()) {\n"
+    "          if (timer.at <= nowMs && (!next || timer.at < next[1].at || (timer.at === next[1].at && id < next[0]))) {\n"
+    "            next = [id, timer];\n"
+    "          }\n"
+    "        }\n"
+    "        if (!next) break;\n"
+    "        timers.delete(next[0]);\n"
+    "        next[1].fn();\n"
+    "      }\n"
     "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
     "    } else if (kind === 'delays') {\n"
-    "      steps.push({delays: [...timers.values()].map(timer => timer.ms)});\n"
+    "      steps.push({delays: [...timers.values()].map(timer => timer.at - nowMs)});\n"
     "    } else if (kind === 'tiles') {\n"
     "      const tiles = [];\n"
     "      const walk = n => { if (n.tagName === 'button' && n.className.split(' ').includes('in-opt'))\n"
     "        tiles.push({act: n.attrs['data-act'], disabled: !!n.disabled}); n.children.forEach(walk); };\n"
     "      walk(document.getElementById('in-card'));\n"
     "      steps.push({tiles});\n"
-    "    } else if (kind === 'press') {",
+    "    } else if (kind === 'press') {\n"
+    "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
+    "      if (!node) throw new Error('nothing to press: ' + JSON.stringify(arg));\n"
+    "      ensureUsable(node, 'control', JSON.stringify(arg));\n"
+    "      fire(node, 'click');",
+).replace(
+    "      polls.splice(0).forEach(fn => fn());\n",
+    "      const due = [...pollTimers.values()];\n"
+    "      pollTimers.clear();\n"
+    "      due.forEach(fn => fn());\n",
 ).replace(
     "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
     "const timers = new Map();\n"
+    "const pollTimers = new Map();\n"
     "let timerId = 0;\n"
+    "let pollSchedules = 0;\n"
     "global.setTimeout = (fn, ms) => {\n"
     "  timerId += 1;\n"
-    "  if (ms === 1500) polls.push(fn); else timers.set(timerId, {fn, ms});\n"
+    "  if (ms === 1500) { pollSchedules += 1; pollTimers.set(timerId, fn); }\n"
+    "  else timers.set(timerId, {fn, ms, at: nowMs + (Number(ms) || 0)});\n"
     "  return timerId;\n"
     "};\n"
-    "global.clearTimeout = (id) => { timers.delete(id); };",
-).replace("process.stdout.write(JSON.stringify({fetches,", "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches,").replace(
+    "global.clearTimeout = (id) => { timers.delete(id); pollTimers.delete(id); };",
+).replace(
+    "process.stdout.write(JSON.stringify({fetches,",
+    "process.stdout.write(JSON.stringify({api: apiCalls, posts, maxInflight, fetches, polls: pollTimers.size, pollSchedules, timers: timers.size, intervals: intervals.length,",
+).replace(
     "getElementById: (id) => ids[id] || null,",
     "getElementById: (id) => ids[id] && ids[id].isConnected ? ids[id] : null,",
 )
@@ -783,7 +839,7 @@ def _acts(html: str) -> list[tuple[str, str]]:
 
 def _send(tmp_path: Path, snapshot: dict, api: dict, action: str, words: str, after: list | None = None) -> dict:
     return _card(tmp_path, snapshot, api, [["press", ["data-act", action]], ["settle", None], ["type", words],
-                                           *(after or []), ["button", "Send"], ["settle", None]])
+                                           *(after or []), ["button", "Send"], ["settle", None], ["timers", None]])
 
 
 def _now(tmp_path: Path, snapshot: dict, api: dict, action: str, after: list | None = None) -> dict:
@@ -849,27 +905,64 @@ def test_close_sends_no_comment_id(tmp_path: Path, seeded: dict) -> None:
 
 
 CLOSE_HELD = [["press", ["data-act", "close"]], ["settle", None]]
+SELF_CONTAINED = [name for name, spec in ACTIONS.items() if not spec.needs_words]
+
+
+def _self_contained_why(action: str) -> str:
+    if action in ("ok", "rerun-qa"):
+        return "visual-qa-review"
+    return next(why for why in HEADING if why in ACTIONS[action].applies)
+
+
+def _snap_steps(out: dict) -> list[dict]:
+    return [step for step in out["steps"] if "snap" in step]
 
 
 def _snaps(out: dict) -> list[dict]:
-    return [step["snap"] for step in out["steps"] if "snap" in step]
+    return [step["snap"] for step in _snap_steps(out)]
+
+
+def test_self_contained_actions_match_the_eleven_words_free_options() -> None:
+    assert SELF_CONTAINED == [
+        "ok", "rerun-qa", "approve-plan", "split", "another-round",
+        "overrule", "split-stop", "retry", "resume", "close", "hand-off",
+    ]
 
 
 @needs_node
-def test_a_self_contained_option_holds_its_act_behind_undo_for_five_seconds(tmp_path: Path, seeded: dict) -> None:
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
-    api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+@pytest.mark.parametrize("action", SELF_CONTAINED)
+def test_a_self_contained_option_holds_its_act_behind_undo_for_five_seconds(
+    tmp_path: Path, seeded: dict, action: str
+) -> None:
+    why = _self_contained_why(action)
+    actions = tuple(applicable(Wait(why), hand_off=True))
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=actions))
+    api = SESSION | HEAD_OK | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
     out = _card(tmp_path, snapshot, api, [
-        *CLOSE_HELD, ["snap", ["in-card", "in-toast"]], ["poll", _bumped(snapshot)], ["settle", None],
-        ["delays", None], ["posted", None], ["timers", None], ["delays", None]])
-    (held,) = _snaps(out)
-    assert "<textarea" not in held["in-card"] and 'aria-expanded' not in held["in-card"]
-    assert ">Undo</button>" in held["in-toast"] and ">Send now</button>" in held["in-toast"]
-    assert "Close" in held["in-toast"] and "app#W-1" in held["in-toast"]
-    assert [step["delays"] for step in out["steps"] if "delays" in step] == [[5000], []]
-    assert {"posted": 0} in out["steps"]
-    assert [post["body"] for post in out["posts"] if post["url"] == ACT_URL] == [{
-        "repo": "acme/app", "ticket_id": "W-1", "action": "close", "expect_state": "waiting-max", "expect_why": "stuck"}]
+        ["press", ["data-act", action]], ["settle", None], ["snap", ["in-card", "in-toast"]],
+        ["delays", None], ["acted", None],
+        ["tick", 3000], ["acted", None],
+        ["poll", _bumped(snapshot)], ["settle", None], ["snap", ["in-toast"]],
+        ["delays", None], ["acted", None],
+        ["tick", 1999], ["delays", None], ["acted", None],
+        ["tick", 1], ["delays", None], ["acted", None],
+    ])
+    held, after_poll = _snap_steps(out)
+    label = (inbox.OPTION_FOR_WHY.get((action, why)) or inbox.OPTIONS[action]).label
+    assert [step["hidden"]["in-toast"] for step in (held, after_poll)] == [False, False]
+    assert "<textarea" not in held["snap"]["in-card"] and 'aria-expanded="true"' not in held["snap"]["in-card"]
+    assert ">Undo</button>" in held["snap"]["in-toast"] and ">Send now</button>" in held["snap"]["in-toast"]
+    assert label in held["snap"]["in-toast"] and "app#W-1" in held["snap"]["in-toast"]
+    assert after_poll["snap"]["in-toast"] == held["snap"]["in-toast"]
+    assert [step["delays"] for step in out["steps"] if "delays" in step] == [[5000], [2000], [1], []]
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 0, 0, 0, 1]
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    expected = {
+        "repo": "acme/app", "ticket_id": "W-1", "action": action,
+        "expect_state": "waiting-max", "expect_why": why,
+        **({"head": HEAD} if ACTIONS[action].head_bound else {}),
+    }
+    assert post["body"] == expected
     assert POSTED in _toast(out)
 
 
@@ -877,10 +970,38 @@ def test_a_self_contained_option_holds_its_act_behind_undo_for_five_seconds(tmp_
 def test_undo_posts_nothing_and_hides_the_toast(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
     api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
-    out = _card(tmp_path, snapshot, api, [*CLOSE_HELD, ["button", "Undo"], ["delays", None], ["timers", None]])
-    assert {"delays": []} in out["steps"]
+    out = _card(tmp_path, snapshot, api, [
+        *CLOSE_HELD, ["snap", ["in-toast"]], ["delays", None],
+        ["tick", 2000], ["delays", None],
+        ["button", "Undo"], ["delays", None],
+        ["tick", 3000], ["timers", None],
+    ])
+    (held,) = _snap_steps(out)
+    assert held["hidden"]["in-toast"] is False
+    assert ">Undo</button>" in held["snap"]["in-toast"] and ">Send now</button>" in held["snap"]["in-toast"]
+    assert [step["delays"] for step in out["steps"] if "delays" in step] == [[5000], [3000], []]
     assert out["posts"] == []
     assert out["hidden"]["in-toast"] is True and out["html"]["in-toast"] == ""
+
+
+@needs_node
+def test_send_now_posts_immediately_once_with_its_comment_link(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _card(tmp_path, snapshot, api, [
+        *CLOSE_HELD, ["acted", None], ["delays", None],
+        ["tick", 2000], ["acted", None], ["delays", None],
+        ["button", "Send now"], ["settle", None],
+        ["acted", None], ["delays", None],
+        ["tick", 3000], ["timers", None], ["acted", None],
+    ])
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 0, 1, 1]
+    assert [step["delays"] for step in out["steps"] if "delays" in step] == [[5000], [3000], []]
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["action"] == "close"
+    assert "words" not in post["body"]
+    assert POSTED in _toast(out)
+    assert f'href="{COMMENT_URL}"' in out["html"]["in-toast"]
 
 
 @needs_node
@@ -898,12 +1019,23 @@ def test_queuing_another_act_sends_the_held_one_first_and_holds_the_new_one(tmp_
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
     api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
     out = _card(tmp_path, snapshot, api, [
-        ["press", ["data-act", "retry"]], ["settle", None], *CLOSE_HELD, *CLOSE_HELD, ["delays", None],
-        ["snap", ["in-toast"]], ["button", "Send now"], ["settle", None]])
-    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == ["retry", "close"]
-    assert {"delays": [5000]} in out["steps"]
-    (held,) = _snaps(out)
-    assert "Close" in held["in-toast"] and ">Undo</button>" in held["in-toast"]
+        ["press", ["data-act", "retry"]], ["settle", None], ["acted", None], ["delays", None],
+        ["tick", 2000], ["acted", None],
+        *CLOSE_HELD, ["acted", None], ["delays", None], ["snap", ["in-toast"]],
+        ["tick", 2000],
+        *CLOSE_HELD, ["acted", None], ["delays", None], ["snap", ["in-toast"]],
+        ["button", "Send now"], ["settle", None], ["acted", None], ["delays", None], ["timers", None], ["acted", None]])
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 0, 1, 1, 2, 2]
+    assert [step["delays"] for step in out["steps"] if "delays" in step] == [[5000], [5000], [3000], []]
+    first_close, dup_close = _snap_steps(out)
+    for step in (first_close, dup_close):
+        assert step["hidden"]["in-toast"] is False
+        assert "Close" in step["snap"]["in-toast"]
+        assert ">Undo</button>" in step["snap"]["in-toast"] and ">Send now</button>" in step["snap"]["in-toast"]
+    assert dup_close["snap"]["in-toast"] == first_close["snap"]["in-toast"]
+    acts = [post["body"] for post in out["posts"] if post["url"] == ACT_URL]
+    assert [body["action"] for body in acts] == ["retry", "close"]
+    assert all("words" not in body for body in acts)
     assert POSTED in _toast(out)
 
 
@@ -918,13 +1050,14 @@ def test_a_repeat_click_while_its_act_is_in_flight_posts_once(tmp_path: Path, se
     api = SESSION | {ACT_URL: [HELD_POSTED, {"status": 201, "body": {"url": COMMENT_URL}}]}
     sent = [["button", "Send now"], ["settle", None]] if path == "send-now" else [*RETRY_HELD]
     out = _card(tmp_path, snapshot, api, [
-        *CLOSE_HELD, *sent, ["tiles", None], *CLOSE_HELD, ["timers", None], ["release", None], ["timers", None],
-        ["settle", None]])
+        *CLOSE_HELD, *sent, ["tiles", None], ["force", ["data-act", "close"]], ["settle", None], ["timers", None],
+        ["release", None], ["timers", None], ["settle", None]])
     acts = [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL]
     assert acts.count("close") == 1
     assert out["maxInflight"] == (1 if path == "send-now" else 2)
     (tiles,) = [step["tiles"] for step in out["steps"] if "tiles" in step]
     assert {"act": "close", "disabled": True} in tiles
+    assert {"force": ["data-act", "close"], "disabled": True} in out["steps"]
 
 
 @needs_node
@@ -1030,10 +1163,12 @@ def test_a_new_wait_reads_its_own_head_and_keeps_the_previous_waits_head(tmp_pat
     ok = ["press", ["data-act", "ok"]]
     out = _card(tmp_path, snapshot, api, [
         ["posted", None], ["poll", same], ["settle", None], PICK, ["settle", None], ["posted", None],
-        ["tiles", None], ok, ["settle", None], ["snap", ["in-card"]], ["poll", second], ["settle", None], ok,
-        ["release", None], ["timers", None], ["poll", back], ["settle", None], ok, ["timers", None]])
+        ["tiles", None], ["force", ["data-act", "ok"]], ["settle", None], ["snap", ["in-card"]], ["poll", second],
+        ["settle", None], ok, ["release", None], ["timers", None], ["poll", back], ["settle", None], ok,
+        ["timers", None]])
     assert [step["posted"] for step in out["steps"] if "posted" in step] == [1, 1]
     assert {"tiles": [{"act": "ok", "disabled": True}]} in out["steps"]
+    assert {"force": ["data-act", "ok"], "disabled": True} in out["steps"]
     (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
     assert "<textarea" not in snap and ">Send</button>" not in snap
     assert [post["body"] for post in out["posts"] if post["url"] == HEAD_URL] == [{"repo": "acme/app", "pr": 7}] * 2
@@ -1061,11 +1196,12 @@ def test_a_row_with_no_pr_names_that_and_does_not_post(tmp_path: Path, seeded: d
     snapshot = _sole(seeded, row)
     sentence = "This ticket has no PR, so there is no head to act on."
     out = _card(tmp_path, snapshot, SESSION, [
-        ["card", None], ["tiles", None], ["press", ["data-act", "ok"]], ["settle", None], ["snap", ["in-card"]], PICK,
+        ["card", None], ["tiles", None], ["force", ["data-act", "ok"]], ["settle", None], ["snap", ["in-card"]], PICK,
         ["settle", None]])
     (card,) = [step["card"] for step in out["steps"] if "card" in step]
     assert sentence in card
     assert {"tiles": [{"act": "ok", "disabled": True}, {"act": "close", "disabled": False}]} in out["steps"]
+    assert {"force": ["data-act", "ok"], "disabled": True} in out["steps"]
     (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
     assert "<textarea" not in snap
     assert sentence in out["text"]["in-card"]
@@ -1136,7 +1272,7 @@ def test_a_head_bound_tile_is_disabled_until_its_head_is_read(tmp_path: Path, se
     if case == "no-pr":
         row["pr"] = None
     presses = [step for name in HEAD_BOUND
-               for step in (["press", ["data-act", name]], ["settle", None], ["snap", ["in-card", "in-toast"]])]
+               for step in (["force", ["data-act", name]], ["settle", None], ["snap", ["in-card", "in-toast"]])]
     released = [["release", None], ["tiles", None]] if case == "reading" else []
     out = _card(tmp_path, _sole(seeded, row), SESSION | HEAD_CASES[case], [
         ["tiles", None], *presses, ["press", ["data-act", "close"]], ["settle", None], ["snap", ["in-card", "in-toast"]],
@@ -1168,6 +1304,71 @@ def test_the_harness_clears_a_cleared_timer(tmp_path: Path, seeded: dict) -> Non
     assert 5000 not in delays
 
 
+@needs_node
+def test_the_harness_tracks_timer_deadlines_across_polls(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
+    api = SESSION | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _card(tmp_path, snapshot, api, [
+        *CLOSE_HELD, ["delays", None], ["acted", None],
+        ["tick", 3000], ["delays", None], ["acted", None],
+        ["poll", _bumped(snapshot)], ["settle", None], ["delays", None], ["acted", None],
+        ["tick", 1999], ["delays", None], ["acted", None],
+        ["tick", 1], ["delays", None], ["acted", None],
+    ])
+    assert [step["delays"] for step in out["steps"] if "delays" in step] == [[5000], [2000], [2000], [1], []]
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 0, 0, 0, 1]
+
+
+@needs_node
+def test_the_harness_rejects_disabled_and_hidden_controls_on_ordinary_actions(tmp_path: Path, seeded: dict) -> None:
+    words_snap = _sole(seeded, _waiting(seeded["tickets"][0], "question", comment_id=None, actions=("answer",)))
+    for name, action in (("button", ["button", "Send"]), ("focusbutton", ["focusbutton", "Send"]),
+                         ("double", ["double", "Send"])):
+        with pytest.raises(AssertionError, match="disabled"):
+            _card(tmp_path / name, words_snap, SESSION, [["press", ["data-act", "answer"]], ["settle", None], action])
+    forced_btn = _card(tmp_path / "force-btn", words_snap, SESSION, [
+        ["press", ["data-act", "answer"]], ["settle", None], ["force", "Send"]])
+    assert forced_btn["steps"][-1] == {"force": "Send", "disabled": True}
+
+    row = _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close"))
+    row["pr"] = None
+    no_pr = _sole(seeded, row)
+    with pytest.raises(AssertionError, match="disabled"):
+        _card(tmp_path / "press", no_pr, SESSION, [["press", ["data-act", "ok"]]])
+    forced_tile = _card(tmp_path / "force-tile", no_pr, SESSION, [["force", ["data-act", "ok"]]])
+    assert forced_tile["steps"][-1] == {"force": ["data-act", "ok"], "disabled": True}
+
+    hidden_script = (
+        "const host = document.getElementById('in-card');\n"
+        "const wrap = document.createElement('div'); wrap.hidden = true;\n"
+        "const btn = document.createElement('button'); btn.textContent = 'Hidden';\n"
+        "btn.setAttribute('data-act', 'hidden-act'); wrap.appendChild(btn); host.appendChild(wrap);\n"
+    )
+    for name, action in (("h-btn", ["button", "Hidden"]), ("h-focus", ["focusbutton", "Hidden"]),
+                         ("h-double", ["double", "Hidden"]), ("h-press", ["press", ["data-act", "hidden-act"]])):
+        with pytest.raises(AssertionError, match="hidden"):
+            run_harness(tmp_path / name, INBOX_HARNESS, hidden_script, seeded, "inbox", ["in-card"], [action])
+
+
+@needs_node
+def test_the_harness_timers_drains_delayed_polls_without_firing_regular_polls(tmp_path: Path, seeded: dict) -> None:
+    script = (
+        "setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1500);\n"
+        "const cancelled = setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1500);\n"
+        "clearTimeout(cancelled);\n"
+        "setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1500);\n"
+        "setTimeout(() => fetch('status.json', {cache: 'no-store'}), 1000);\n"
+    )
+    out = run_harness(tmp_path, INBOX_HARNESS, script, seeded, "inbox", ["in-list"], [
+        ["fetches", None], ["polls", None], ["timers", None], ["fetches", None], ["polls", None], ["timers", None],
+        ["fetches", None], ["poll", _bumped(seeded)], ["fetches", None], ["polls", None],
+    ])
+    assert [step["fetches"] for step in out["steps"] if "fetches" in step] == [0, 1, 1, 3]
+    assert [(step["polls"], step["pollSchedules"]) for step in out["steps"] if "polls" in step] == [
+        (2, 3), (2, 3), (0, 3)]
+    assert (out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (0, 3, 0, 0)
+
+
 REFUSALS = [
     (409, {"error": "not-applicable"}, "This action no longer applies to the ticket. Nothing was posted."),
     (409, {"error": "no-target"}, "This ticket has no PR or issue to post on. Nothing was posted."),
@@ -1177,6 +1378,13 @@ REFUSALS = [
      "The snapshot no longer lists this ticket; the next poll will catch up. Nothing was posted."),
     (503, {"error": "snapshot-unavailable"},
      "The dashboard cannot read the factory's snapshot right now. Nothing was posted."),
+    (400, {"error": "bad-head"}, "The server did not accept the PR head the dashboard read. Nothing was posted."),
+    (400, {"error": "bad-comment-id"},
+     "The server did not accept the ask this answer replies to. Nothing was posted."),
+    (400, {"error": "bad-action"}, "The server does not know this action. Nothing was posted."),
+    (429, {"error": "rate-limited"},
+     "GitHub is rate-limiting the dashboard; wait a minute, then send again. Nothing was posted."),
+    (403, {"error": "read-only"}, "This dashboard is read-only. Nothing was posted."),
     (502, {"error": "github", "github_status": 422}, "GitHub refused the comment (HTTP 422). Nothing was posted."),
     (500, {"error": "something-new"}, "The server refused the action. Nothing was posted."),
     (None, None, "The dashboard did not answer. Nothing was posted."),
@@ -1187,15 +1395,22 @@ REFUSALS = [
 @pytest.mark.parametrize(("status", "body", "sentence"), REFUSALS)
 def test_each_refusal_reads_in_words(tmp_path: Path, seeded: dict, status: int | None, body: dict | None,
                                      sentence: str) -> None:
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id=None, actions=("retry", "close")))
-    api = SESSION | ({ACT_URL: {"status": status, "body": body}} if status else {})
-    out = _now(tmp_path, snapshot, api, "close")
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "stuck", comment_id="C1", actions=("retry", "close")))
+    api = (SESSION | _ask(_stop(("Requeue", "Requeued.")))
+           | ({ACT_URL: {"status": status, "body": body}} if status else {}))
+    out = _card(tmp_path, snapshot, api, [
+        ["status", _bumped(snapshot)], ["polls", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None],
+        ["timers", None], ["polls", None]])
+    assert [(step["polls"], step["pollSchedules"]) for step in out["steps"] if "polls" in step] == [(1, 1), (1, 1)]
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
+    assert out["api"].count(ASK_URL) == 1
     card = _toast(out)
     assert sentence in card
     assert POSTED not in card
     for code in ("not-applicable", "no-target", "not-approver", "bad-words", "not-in-snapshot", "snapshot-unavailable",
+                 "bad-head", "bad-comment-id", "bad-action", "rate-limited", "read-only",
                  "something-new", "network", "error"):
-        assert code not in card, code
+        assert code not in card.replace(sentence, "", 1), code
 
 
 @needs_node
@@ -1204,8 +1419,9 @@ def test_a_moved_head_reads_in_words_and_sends_the_new_head(tmp_path: Path, seed
     moved = "b" * 40
     api = SESSION | {"/api/head": {"status": 200, "body": {"head": HEAD}},
                      ACT_URL: {"status": 409, "body": {"error": "head-changed", "head": moved}}}
-    out = _now(tmp_path, snapshot, api, "ok", [["press", ["data-act", "ok"]], ["settle", None],
-                                               ["button", "Send now"], ["settle", None]])
+    out = _now(tmp_path, snapshot, api, "ok", [["timers", None], ["press", ["data-act", "ok"]], ["settle", None],
+                                               ["button", "Send now"], ["settle", None], ["timers", None]])
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     card = _toast(out)
     assert "The PR head moved to bbbbbbb. Check it, then send again to act on the new head." in card
     assert "head-changed" not in card
@@ -1307,7 +1523,7 @@ def test_changed_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     assert _unacted(out["html"]["in-list"]) == _list(render_pages(moved)["inbox.html"]).replace(
         'tabindex="0">', 'tabindex="0" aria-current="true">', 1)
     assert out["api"].count(ASK_URL) == 2
-    assert out["fetches"] == 2
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (2, 2, 2, 0, 2)
 
 
 @needs_node
@@ -1325,7 +1541,7 @@ def test_already_answered_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     assert "Someone already answered this ask. The row is reloaded with what it waits on now." in card
     assert "A new question." in card and "codex-bot asks" in card
     assert out["api"].count(second) == 1
-    assert out["fetches"] == 2
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (2, 2, 2, 0, 2)
 
 
 @needs_node
@@ -1340,12 +1556,15 @@ def test_a_reload_keeps_its_words_in_the_toast_across_the_reload_poll(tmp_path: 
     moved["tickets"][0]["wait"]["detail"] = "Requeue the review."
     api = SESSION | _ask(_stop(("Requeue", "Requeued."))) | {ACT_URL: {"status": 409, "body": {"error": error}}}
     out = _card(tmp_path, snapshot, api, [
-        ["status", moved], ["press", ["data-act", "close"]], ["settle", None], ["button", "Send now"],
-        ["settle", None], ["snap", ["in-toast"]], ["poll", _bumped(moved)], ["settle", None]])
+        ["status", moved], ["fetches", None], ["polls", None], ["press", ["data-act", "close"]], ["settle", None],
+        ["button", "Send now"], ["settle", None], ["timers", None], ["fetches", None], ["polls", None],
+        ["snap", ["in-toast"]], ["poll", _bumped(moved)], ["settle", None], ["timers", None]])
+    assert [step["fetches"] for step in out["steps"] if "fetches" in step] == [1, 2]
+    assert [(step["polls"], step["pollSchedules"]) for step in out["steps"] if "polls" in step] == [(1, 1), (2, 2)]
     (reloaded,) = [step for step in out["steps"] if "snap" in step]
     assert sentence in reloaded["snap"]["in-toast"] and reloaded["hidden"]["in-toast"] is False
     assert sentence in _toast(out) and "Nothing was posted." not in out["text"]["in-toast"]
-    assert out["fetches"] == 3
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (3, 1, 3, 0, 2)
     assert out["api"].count(ASK_URL) == 2
 
 
@@ -1354,7 +1573,7 @@ def test_other_refusals_do_not_reload(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
     api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 409, "body": {"error": "not-applicable"}}}
     out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", _bumped(snapshot)]])
-    assert out["fetches"] == 1
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     assert out["api"].count(ASK_URL) == 1
 
 
@@ -1397,8 +1616,12 @@ def test_an_ended_sign_in_while_acting_offers_the_sign_in(tmp_path: Path, seeded
     api["/api/signin"] = {"status": 200, "body": {"user_code": "AB-12", "verification_uri": "https://github.com/login/device",
                                                   "interval": 5}}
     api["/api/signin/poll"] = {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}
-    out = _now(tmp_path, snapshot, api, "ok", [["snap", ["in-toast"]], ["button", "Sign in with GitHub"],
-                                               ["snap", ["in-toast"]], ["timers", None], ["settle", None]])
+    out = _now(tmp_path, snapshot, api, "ok", [["timers", None], ["polls", None], ["fetches", None], ["snap", ["in-toast"]],
+                                               ["button", "Sign in with GitHub"], ["snap", ["in-toast"]],
+                                               ["timers", None], ["settle", None]])
+    assert {"fetches": 1} in out["steps"]
+    assert {"polls": 1, "pollSchedules": 1} in out["steps"]
+    assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (1, 1, 1, 0, 2)
     ended, flow = _snaps(out)
     assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in ended["in-toast"]
     assert SIGN_IN_BUTTON in ended["in-toast"]
@@ -1888,25 +2111,39 @@ def test_bulk_confirm_counts_every_ticket_unsent_once_the_page_signed_out(tmp_pa
 def test_bulk_ended_after_a_changed_ticket_still_polls_once(tmp_path: Path, repeats: dict) -> None:
     answers = [{"status": 409, "body": {"error": "changed"}}, {"status": 401, "body": {"error": "no-session"}}]
     out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
-                [OPEN_BULK, ["settle", None], ["fetches", None], ["button", "Send to all 3"], ["settle", None],
-                 ["fetches", None]])
+                [OPEN_BULK, ["settle", None], ["fetches", None], ["polls", None], ["button", "Send to all 3"],
+                 ["settle", None], ["timers", None], ["fetches", None], ["polls", None]])
     before, after = [step["fetches"] for step in out["steps"] if "fetches" in step]
+    before_polls, after_polls = [step for step in out["steps"] if "polls" in step]
     assert after - before == 1
+    assert after_polls["polls"] - before_polls["polls"] == 1
+    assert after_polls["pollSchedules"] - before_polls["pollSchedules"] == 1
+    assert out["timers"] == 0
+    assert out["intervals"] == 2
     assert len(out["posts"]) == 2
     assert _results(out["html"]["in-card"]) == ["changed", ENDED_RESULT, "not sent"]
 
 
 @needs_node
-@pytest.mark.parametrize(("errors", "polls"), [(("changed", "already-answered", None), 1), ((None, None, None), 0)])
+@pytest.mark.parametrize(("errors", "polls"), [
+    (("changed", "already-answered", None), 1),
+    ((None, None, None), 0),
+    (("not-applicable", "not-approver", None), 0),
+])
 def test_bulk_polls_once_on_changed_or_already_answered(tmp_path: Path, repeats: dict,
                                                         errors: tuple[str | None, ...], polls: int) -> None:
     answers = [{"status": 409, "body": {"error": error}} if error else {"status": 201, "body": {"url": COMMENT_URL}}
                for error in errors]
     out = _bulk(tmp_path, repeats, SESSION | {ACT_URL: answers},
-                [OPEN_BULK, ["settle", None], ["fetches", None], ["button", "Send to all 3"], ["settle", None],
-                 ["fetches", None]])
+                [OPEN_BULK, ["settle", None], ["fetches", None], ["polls", None], ["button", "Send to all 3"],
+                 ["settle", None], ["timers", None], ["fetches", None], ["polls", None]])
     before, after = [step["fetches"] for step in out["steps"] if "fetches" in step]
+    before_polls, after_polls = [step for step in out["steps"] if "polls" in step]
     assert after - before == polls
+    assert after_polls["polls"] - before_polls["polls"] == polls
+    assert after_polls["pollSchedules"] - before_polls["pollSchedules"] == polls
+    assert out["timers"] == 0
+    assert out["intervals"] == 2
     assert len(out["posts"]) == 3
 
 

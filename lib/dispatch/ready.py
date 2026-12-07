@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from lib import job_detail
 from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
@@ -68,6 +69,7 @@ from lib.dispatch.helpers import (
     retire_unclosed_restart,
     superseded_closing_head,
 )
+from lib.dispatch.qa import _carried_report
 from lib.dispatch.shared_rules import RebaseStep, _approved_round, carries, newest_rebase, parent_overlap
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
@@ -2050,13 +2052,27 @@ class ReadyMixin:
             ticket.repo, ticket.ticket_id, head, review_round, report_id
         )
         with self._connect() as connection:
-            if (
-                connection.execute(
-                    "SELECT 1 FROM jobs WHERE dedupe_key = ?", (key,)
-                ).fetchone()
-                is not None
+            checks = connection.execute(
+                """
+                SELECT id, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review' AND head = ?
+                  AND state != 'cancelled' AND NOT (state = 'failed' AND failure_handled = 1)
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, head),
+            ).fetchall()
+            if any(
+                _detail_field(job_detail.load_row(connection, check["id"], check["detail"]), "source")
+                == "qa-evidence"
+                and _carried_report(connection, check) == report_id
+                for check in checks
             ):
                 return False, None
+            taken = connection.execute(
+                "SELECT count(*) FROM jobs WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?",
+                (key, len(key) + 1, f"{key}:"),
+            ).fetchone()[0]
+        if taken:
+            key = f"{key}:{taken}"
         self._require_cross_family_review(ticket, approve.id)
         _job, answered = self._enqueue_or_flag(
             ticket,
@@ -2310,15 +2326,15 @@ class ReadyMixin:
 
     def _latest_review_head(self, ticket: TrackedTicket) -> str | None:
         with self._connect() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 """
-                SELECT head FROM jobs
+                SELECT head, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
                 ORDER BY created_at DESC, rowid DESC
-                LIMIT 1
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
+            ).fetchall()
+        row = next((row for row in rows if _detail_field(row["detail"], "source") != "qa-evidence"), None)
         if row is None or row["head"] is None:
             return None
         return str(row["head"])

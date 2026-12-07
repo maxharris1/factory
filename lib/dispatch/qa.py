@@ -116,7 +116,7 @@ def decide_scope(facts: ScopeInput) -> Run | NoRun:
 
 @dataclass(frozen=True)
 class Covered:
-    pass
+    report_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,7 +193,14 @@ class CancelQa:
     pass
 
 
-GateAction = Proceed | Wait | FixFromQa | ReviewFix | EnsureQa | RetryQa | ParkQa | MaintainSkill | CancelQa
+@dataclass(frozen=True)
+class CheckEvidence:
+    report_id: str
+
+
+GateAction = (
+    Proceed | Wait | FixFromQa | ReviewFix | EnsureQa | RetryQa | ParkQa | MaintainSkill | CancelQa | CheckEvidence
+)
 
 ENV_RETRIES = 1
 
@@ -217,8 +224,20 @@ def failed_column(qa: QaFix | None) -> str | None:
     return json.dumps(sorted(qa.failed)) if qa is not None and qa.failed else None
 
 
-def decide_gate(verdict: str, status: QaStatus, *, waited_out: bool = False) -> GateAction:
+def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | None:
+    detail = json.loads(job_detail.load_row(connection, job["id"], job["detail"]) or "{}")
+    evidence = detail.get("evidence")
+    qa = evidence.get("qa") if isinstance(evidence, dict) else None
+    report_id = qa.get("report_id") if isinstance(qa, dict) else None
+    return report_id if isinstance(report_id, str) else None
+
+
+def decide_gate(
+    verdict: str, status: QaStatus, *, waited_out: bool = False, checked: bool = False
+) -> GateAction:
     match verdict, status:
+        case "APPROVE", Covered(report_id) if report_id and not checked:
+            return CheckEvidence(report_id)
         case "APPROVE", Covered():
             return Proceed()
         case "APPROVE", Failed(report_id):
@@ -712,13 +731,71 @@ class QaCoordinator:
             self._wake_on_fail(ticket, failed)
 
     def gate(
-        self, ticket: TrackedTicket, verdict: str, head: str, *, since: float | None = None
+        self,
+        ticket: TrackedTicket,
+        verdict: str,
+        head: str,
+        *,
+        since: float | None = None,
+        approve_id: str | None = None,
     ) -> GateAction:
         qa = ticket.factory.qa
         if qa is None or qa.gate != "block":
             return Proceed()
         waited_out = since is not None and self.queue.now() - since >= qa.timeout_minutes * 60
-        return decide_gate(verdict, self.status(ticket, head), waited_out=waited_out)
+        status = self.status(ticket, head)
+        checked = (
+            isinstance(status, Covered)
+            and status.report_id is not None
+            and approve_id is not None
+            and self._evidence_checked(ticket, approve_id, head, status.report_id)
+        )
+        return decide_gate(verdict, status, waited_out=waited_out, checked=checked)
+
+    def _evidence_checked(
+        self, ticket: TrackedTicket, approve_id: str, head: str, report_id: str
+    ) -> bool:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self.connect() as connection:
+            approving = connection.execute(
+                """
+                SELECT id, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
+                  AND handoff_comment_id = ?
+                ORDER BY rowid LIMIT 1
+                """,
+                (*key, approve_id),
+            ).fetchone()
+            if approving is not None and _carried_report(connection, approving) == report_id:
+                return True
+            return (
+                connection.execute(
+                    """
+                    SELECT 1 FROM qa_evidence_approvals AS approval
+                    JOIN handled_comments
+                      ON handled_comments.repo = approval.repo
+                     AND handled_comments.ticket_id = approval.ticket_id
+                     AND handled_comments.comment_id = approval.comment_id
+                     AND handled_comments.outcome = 'evidence-check-approved'
+                    JOIN jobs ON jobs.id = approval.job_id
+                    WHERE approval.repo = ? AND approval.ticket_id = ?
+                      AND approval.report_id = ? AND jobs.head = ?
+                    """,
+                    (*key, report_id, head),
+                ).fetchone()
+                is not None
+            )
+
+    def record_evidence_approval(self, ticket: TrackedTicket, comment_id: str, job: sqlite3.Row) -> None:
+        with self.connect() as connection:
+            report_id = _carried_report(connection, job)
+            if report_id is None:
+                return
+            connection.execute(
+                "INSERT OR IGNORE INTO qa_evidence_approvals VALUES (?, ?, ?, ?, ?)",
+                (ticket.repo.lower(), ticket.ticket_id, comment_id, job["id"], report_id),
+            )
+            connection.commit()
 
     def status(self, ticket: TrackedTicket, head: str) -> QaStatus:
         with self.connect() as connection:
@@ -746,7 +823,7 @@ class QaCoordinator:
             case ("queued" | "running", _):
                 return Running()
             case ("reported", "PASS"):
-                return Covered()
+                return Covered(row["comment_id"])
             case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
                 return Covered()
             case ("reported", "FAIL") if cause == "drift":

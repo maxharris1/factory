@@ -29,6 +29,8 @@ from tests.qa_support import (
     REPO,
     TICKET,
     Harness,
+    approve_evidence_check,
+    evidence_verdict,
     qa_config,
     qa_report,
     ready,
@@ -239,6 +241,8 @@ def test_visual_evidence_auto_holds_pr_without_explicit_hold_block(tmp_path: Pat
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.actions.merges == []
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
@@ -264,6 +268,8 @@ def test_non_visual_qa_evidence_ships_without_hold(tmp_path: Path) -> None:
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("merged",)]
     assert run.actions.merges == [(True, HEAD_A)]
@@ -276,6 +282,8 @@ def test_visual_hold_false_opts_out_of_auto_hold(tmp_path: Path) -> None:
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("merged",)]
     assert run.actions.merges == [(True, HEAD_A)]
@@ -288,6 +296,8 @@ def test_slash_ok_releases_visual_qa_hold_and_ships(tmp_path: Path) -> None:
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     # Untrusted author cannot clear the visual hold.
@@ -365,6 +375,8 @@ def test_ok_carries_across_rebase_with_same_stable_patch_id_and_blocks_new_patch
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     # Rebase to HEAD_B with same patch_id BEFORE /ok -> carried QA PASS still holds!
@@ -401,6 +413,8 @@ def test_new_patch_does_not_inherit_prior_ok_for_visual_qa_hold(tmp_path: Path) 
     _record_primary_evidence(run, HEAD_A, folder_a)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     # Prior /ok for HEAD_A does not carry to HEAD_B with a different patch_id.
@@ -414,6 +428,8 @@ def test_new_patch_does_not_inherit_prior_ok_for_visual_qa_hold(tmp_path: Path) 
     _record_primary_evidence(run, HEAD_B, folder_b)
     run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run, "e2")
+    run.poll(2)
 
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     assert run.rows("SELECT head, reasons FROM ship_holds") == [(HEAD_B, VISUAL_QA_REASON)]
@@ -431,6 +447,8 @@ def test_aut0_handoff_repo_holds_on_visual_qa_and_hands_off_never_merges(tmp_pat
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
 
     assert run.actions.merges == []
     assert run.actions.handoffs == []
@@ -472,6 +490,8 @@ def _same_patch_rebase_held(
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(3)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     _set_qa_gate(run, gate)
     run.thread.head = HEAD_B
@@ -516,6 +536,8 @@ def test_visual_hold_wake_links_the_visual_run_over_a_later_non_visual_pass(
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_a", "lane-1/qa-1/screen.png"))
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     _set_qa_gate(run, gate)
     run.thread.head = HEAD_B
     run.poll(2)
@@ -525,6 +547,9 @@ def test_visual_hold_wake_links_the_visual_run_over_a_later_non_visual_pass(
     _record_primary_evidence(run, HEAD_B, _make_evidence(tmp_path / "ev_b", "lane-1/qa-1/log.txt"))
     run.post("q2", qa_report(HEAD_B, "PASS", body=TABLE + "Evidence: https://qa.example/runs/logs-2\n"))
     run.poll(4)
+    if gate == "block":
+        approve_evidence_check(run, "e2")
+        run.poll(2)
 
     assert run.rows("SELECT head, reasons FROM ship_holds") == [(HEAD_B, VISUAL_QA_REASON)]
     [wake] = [w for w in _wakes(run) if w["head"] == HEAD_B]
@@ -620,6 +645,8 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
     _record_primary_evidence(run, approved, _make_evidence(tmp_path / "ev_a", "lane-1/shot.png"))
     run.post("q1", qa_report(approved, "PASS", body=TABLE))
     run.poll(3)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
 
     run.post("ok-a", f"/ok {approved}", author="maxharris1")
@@ -631,6 +658,8 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
     _record_primary_evidence(run, head, _make_evidence(tmp_path / "ev_b", "lane-1/shot.png"))
     run.post("q2", qa_report(head, "PASS", body=TABLE))
     run.poll(3)
+    approve_evidence_check(run, "e2")
+    run.poll(2)
 
     assert run.actions.merges == []
     assert run.actions.handoffs == []
@@ -645,6 +674,8 @@ def test_rerun_qa_keeps_visual_hold_and_never_merges_without_ok(tmp_path: Path) 
     _record_primary_evidence(run, HEAD_A, folder)
     run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
     run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     _set_qa_gate(run, "report")
 
@@ -681,3 +712,311 @@ def test_rerun_qa_carries_the_live_scenarios_of_a_spilled_run(tmp_path: Path) ->
 
     [rerun] = [job for job in run.queue.outstanding() if job.request.action == "qa"]
     assert json.loads(rerun.request.detail)["live"] == detail["live"]
+
+
+def test_an_evidence_approve_of_one_report_does_not_release_a_rerun_report(tmp_path: Path) -> None:
+    from tests.test_dashboard_cockpit import _body
+
+    run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
+    _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_a", "lane-1/qa-1/home.png"))
+    run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+    run.poll(4)
+    approve_evidence_check(run, "e1")
+    run.poll(2)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+
+    run.post("rr-1", _body("rerun-qa", "Check again", head=HEAD_A))
+    run.poll()
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
+        ("queued-rerun-qa",)
+    ]
+    run.finish("qa", None)
+    _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_b", "lane-1/qa-1/home.png"))
+    run.post("q2", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+    run.poll(4)
+    second = run.queue.claim("codex")
+    assert second is not None
+    assert json.loads(second.request.detail)["evidence"]["qa"]["report_id"] == "q2"
+    run.queue.finish(second.id, owner="codex", handoff_comment_id="e1")
+    run.post("ok-a", f"/ok {HEAD_A}", author="maxharris1")
+    run.poll(4)
+
+    assert run.actions.merges == []
+
+
+def test_a_newer_pass_keeps_a_runnable_check_when_an_older_check_pauses_for_questions(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_check import ANSWER, QUESTION
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    assert run.rows(
+        "SELECT outcome FROM handled_comments WHERE comment_id IN ('rr-1', 'rr-2') ORDER BY comment_id"
+    ) == [("queued-rerun-qa",), ("queued-rerun-qa",)]
+
+    run.post("question", QUESTION)
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.poll(2)
+    run.post("answers", ANSWER)
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(5)
+
+    assert run.actions.merges == []
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e3")
+    run.poll(3)
+
+    assert run.actions.merges == [(True, HEAD_B)]
+
+
+def test_a_newer_pass_keeps_a_runnable_check_when_its_failed_check_retry_pauses_for_questions(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_check import ANSWER, QUESTION
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    dropped = run.queue.claim("codex")
+    assert dropped is not None
+    assert json.loads(dropped.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.queue.finish(dropped.id, owner="codex", handoff_comment_id=None)
+    run.poll(2)
+    assert run.rows(
+        "SELECT attempt, state FROM jobs WHERE action = 'review' AND id != ? AND head = ?"
+        " AND created_at >= (SELECT created_at FROM jobs WHERE id = ?) ORDER BY created_at",
+        asking.id,
+        HEAD_B,
+        dropped.id,
+    ) == [(1, "failed"), (2, "queued")]
+
+    run.post("question", QUESTION)
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.poll(2)
+    run.post("answers", ANSWER)
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(8)
+
+    assert run.actions.merges == []
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e3")
+    run.poll(3)
+
+    assert run.actions.merges == [(True, HEAD_B)]
+
+
+def test_a_failed_check_never_takes_an_unregistered_verdict_a_running_check_could_have_posted(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    older = run.queue.claim("codex")
+    assert older is not None
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    dropped = run.queue.claim("codex")
+    assert dropped is not None
+    assert json.loads(dropped.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    older_round = json.loads(older.request.detail)["round"]
+    assert json.loads(dropped.request.detail)["round"] == older_round
+    run.queue.finish(dropped.id, owner="codex", handoff_comment_id=None)
+    run.post("only-q2-approved", evidence_verdict(HEAD_B, older_round))
+    run.poll(3)
+
+    assert run.rows(
+        "SELECT job_id FROM qa_evidence_approvals WHERE comment_id = ?", "only-q2-approved"
+    ) == []
+    assert run.rows("SELECT state, handoff_comment_id FROM jobs WHERE id = ?", dropped.id) == [
+        ("failed", None)
+    ]
+
+    run.queue.finish(older.id, owner="codex", handoff_comment_id="only-q2-approved")
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(5)
+
+    assert run.actions.merges == []
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e3")
+    run.poll(3)
+
+    assert run.actions.merges == [(True, HEAD_B)]
+
+
+@pytest.mark.job_bound
+def test_a_failed_check_never_takes_an_unregistered_verdict_a_handled_failed_check_could_have_posted(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    checks = []
+    for rerun, report in (("rr-1", "q2"), ("rr-2", "q3")):
+        run.post(rerun, _rerun_qa())
+        run.poll()
+        run.post(report, qa_report(HEAD_B, "PASS", body=EVIDENCED))
+        run.finish("qa", None)
+        run.poll(3)
+        check = run.queue.claim("codex")
+        assert check is not None
+        assert json.loads(check.request.detail)["round"] == "1/3"
+        assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == report
+        checks.append(check)
+    older, newer = checks
+
+    run.post("only-q2", evidence_verdict(HEAD_B))
+    run.queue.finish(older.id, owner="codex", handoff_comment_id=None)
+    run.poll()
+    assert run.rows(
+        "SELECT state, failure_handled FROM jobs WHERE id = ?", older.id
+    ) == [("failed", 1)]
+    run.queue.finish(newer.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(6)
+
+    assert run.rows(
+        "SELECT job_id FROM qa_evidence_approvals WHERE comment_id = 'only-q2'"
+    ) == []
+    assert run.rows("SELECT handoff_comment_id FROM jobs WHERE id = ?", newer.id) == [(None,)]
+    assert run.actions.merges == []
+
+
+@pytest.mark.job_bound
+def test_a_failed_check_settles_its_own_verdict_past_an_older_check_its_retry_superseded(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    superseded = run.queue.claim("codex")
+    assert superseded is not None
+    assert json.loads(superseded.request.detail)["evidence"]["qa"]["report_id"] == "q2"
+    run.queue.finish(superseded.id, owner="codex", handoff_comment_id=None)
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    assert run.rows("SELECT comment_id FROM qa_evidence_approvals ORDER BY comment_id") == [
+        ("e1",),
+        ("e2",),
+    ]
+    assert run.rows(
+        "SELECT state, failure_handled, handoff_comment_id FROM jobs WHERE id = ?", superseded.id
+    ) == [("failed", 1, None)]
+
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+    run.post("ok-b", f"/ok {HEAD_B}", author="maxharris1")
+    run.poll(3)
+
+    assert run.rows("SELECT job_id FROM qa_evidence_approvals WHERE comment_id = 'e3'") == [
+        (check.id,)
+    ]
+    assert run.actions.merges == [(True, HEAD_B)]
+
+
+@pytest.mark.job_bound
+def test_a_failed_check_settles_its_own_verdict_past_a_released_check_a_question_cancelled(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_check import ANSWER, QUESTION
+    from tests.test_qa_hold_wake import _rerun_qa
+
+    run, _screen = _same_patch_rebase_held(tmp_path, "block")
+    run.post("rr-1", _rerun_qa())
+    run.poll()
+    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    released = run.queue.claim("codex")
+    assert released is not None
+    assert json.loads(released.request.detail)["evidence"]["qa"]["report_id"] == "q2"
+    run.post("rr-2", _rerun_qa())
+    run.poll()
+    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.finish("qa", None)
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    assert json.loads(asking.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.queue.release(released.id, owner="codex")
+    run.post("question", QUESTION)
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.poll(2)
+    assert run.rows(
+        "SELECT state, handoff_comment_id FROM jobs WHERE id = ?", released.id
+    ) == [("cancelled", None)]
+    run.post("answers", ANSWER)
+    run.poll(2)
+
+    check = run.queue.claim("codex")
+    assert check is not None
+    assert json.loads(check.request.detail)["evidence"]["qa"]["report_id"] == "q3"
+    run.post("e3", evidence_verdict(HEAD_B, json.loads(check.request.detail)["round"]))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id=None)
+    run.poll(3)
+
+    assert run.rows("SELECT job_id FROM qa_evidence_approvals WHERE comment_id = 'e3'") == [
+        (check.id,)
+    ]
+    assert run.rows("SELECT state, handoff_comment_id FROM jobs WHERE id = ?", check.id) == [
+        ("done", "e3")
+    ]
