@@ -189,7 +189,11 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
 
 
-SHELL_TO_MC_SHELL = frozenset({"laneDevices", "headerLoad", "renderBand", "versionDrift", "agedHealth"})
+SHELL_TO_MC_SHELL = frozenset({
+    "laneDevices", "headerLoad", "renderBand", "versionDrift", "agedHealth",
+    "segment", "present", "statusSegments", "renderStatusLine",
+})
+SYSTEM_HEALTH_TO_MC_SHELL = frozenset({"POLL_STATE", "BUDGET_STATE"})
 
 
 def test_shell_and_mc_shell_js_bindings_are_disjoint() -> None:
@@ -197,6 +201,13 @@ def test_shell_and_mc_shell_js_bindings_are_disjoint() -> None:
     mc = _js_top_level_names(JS_DIR / "mc_shell.js")
     assert not shell & mc, sorted(shell & mc)
     assert SHELL_TO_MC_SHELL <= mc
+
+
+def test_system_health_and_mc_shell_js_bindings_are_disjoint() -> None:
+    health = _js_top_level_names(JS_DIR / "system_health.js")
+    mc = _js_top_level_names(JS_DIR / "mc_shell.js")
+    assert not health & mc, sorted(health & mc)
+    assert SYSTEM_HEALTH_TO_MC_SHELL <= mc
 
 
 @pytest.mark.parametrize("legacy", ["efficiency.js", "telemetry.js"])
