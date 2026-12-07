@@ -96,6 +96,7 @@ def test_qa_section_reports_each_figure_split_by_runner(tmp_path: Path) -> None:
         _run(connection, "c4", ticket="15", scope="full", state="running")
         _run(connection, "c5", ticket="16", scope="none", result="PASS")
         _run(connection, "c6", ticket="17", started_at=DAY - 7 * 86400, result="FAIL")
+        _run(connection, "c7", ticket="18", scope="full", result="PARTIAL", minutes=20)
         _run(connection, "x1", runner="cursor", arm="shootout", scope="full", result="PASS", minutes=4)
         _run(
             connection, "x2", ticket="13", runner="cursor", arm="shootout", scope="targeted",
@@ -113,8 +114,8 @@ def test_qa_section_reports_each_figure_split_by_runner(tmp_path: Path) -> None:
     assert lines[:2] == ["qa by runner", "window 2026-11-09T00:00:00Z to 2026-11-15T23:59:59Z"]
     codex = lines[lines.index("runner codex") + 1 : lines.index("runner cursor")]
     assert codex == [
-        "runs full 2 targeted 1 smoke 1",
-        "results PASS 1 FAIL 1 BLOCKED 1",
+        "runs full 3 targeted 1 smoke 1",
+        "results PASS 1 FAIL 1 BLOCKED 1 PARTIAL 1",
         "median-minutes 20.00",
         "fail-on-approved-head 1",
         "wrong-fail not ruled",
@@ -123,7 +124,7 @@ def test_qa_section_reports_each_figure_split_by_runner(tmp_path: Path) -> None:
     cursor = lines[lines.index("runner cursor") + 1 : lines.index("runner cursor") + 7]
     assert cursor == [
         "runs full 1 targeted 1 smoke 1",
-        "results PASS 1 FAIL 2 BLOCKED 0",
+        "results PASS 1 FAIL 2 BLOCKED 0 PARTIAL 0",
         "median-minutes 6.00",
         "fail-on-approved-head 1",
         "wrong-fail not ruled",

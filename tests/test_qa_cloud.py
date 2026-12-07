@@ -2726,6 +2726,34 @@ def test_clean_audit_posts_exactly_the_decision(tmp_path: Path, failed: tuple[st
     assert [line for line in lab.logs if line.startswith("qa audit")] == []
 
 
+@pytest.mark.parametrize(
+    ("outcomes", "result", "human"),
+    [
+        ({"qa-1": "needs-human", "qa-2": "needs-human", "qa-3": "needs-human"}, "PARTIAL",
+         ["qa-1 (ac-1)", "qa-2 (ac-2)", "qa-3 (ac-3)"]),
+        ({"qa-2": "needs-human"}, "PARTIAL", ["qa-2 (ac-2)"]),
+        ({}, "PASS", []),
+        ({"qa-1": "needs-human", "qa-2": "failed"}, "FAIL", ["qa-1 (ac-1)"]),
+    ],
+    ids=["all-needs-human", "mixed", "all-verified", "needs-human-and-failed"],
+)
+def test_needs_human_scenarios_make_a_partial_result_that_names_them(
+    tmp_path: Path, outcomes: dict[str, str], result: str, human: list[str]
+) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    lab.enqueue(ids=3)
+    lab.head_outcome.update(outcomes)
+    lab.tick(6)
+
+    decision, expected = _decided_comment(lab)
+    body = lab.only_comment()
+    assert (decision.result, body) == (result, expected)
+    assert lab.header()["result"] == result
+    assert f"## QA result: {result}" in body
+    section = body.partition("Needs a human check:\n")[2].partition("\n\n")[0]
+    assert section.splitlines() == [f"- {item}" for item in human]
+
+
 def test_mismatch_on_a_failed_scenarios_artifact_stays_fail(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=2)

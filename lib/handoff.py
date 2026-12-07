@@ -47,7 +47,7 @@ def _one_of(*values: str) -> re.Pattern[str]:
 
 
 QA_KEYS = {
-    "result": _one_of("PASS", "FAIL", "BLOCKED"),
+    "result": _one_of("PASS", "PARTIAL", "FAIL", "BLOCKED"),
     "cause": _one_of("product", "drift"),
     "scope": _one_of("full", "targeted", "smoke"),
     "lanes": re.compile(r"[1-3]"),

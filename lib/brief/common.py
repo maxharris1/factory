@@ -271,7 +271,7 @@ def _qa_report(part: dict[str, object]) -> dict[str, str | None] | None:
         report_id = str(report_id)
     if not (isinstance(report_id, str) and report_id.isascii() and report_id.isdigit()):
         return None
-    if result not in ("PASS", "FAIL", "BLOCKED") or not (isinstance(report_url, str) and _URL.fullmatch(report_url)):
+    if result not in ("PASS", "PARTIAL", "FAIL", "BLOCKED") or not (isinstance(report_url, str) and _URL.fullmatch(report_url)):
         return None
     return {
         "report_id": report_id,
