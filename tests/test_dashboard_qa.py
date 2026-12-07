@@ -106,15 +106,24 @@ def test_the_snapshot_carries_each_tracked_tickets_runs_at_its_newest_head(snaps
         {"repo": REPO.upper(), "ticket_id": RUNNING[0], "runner": "claude-cloud", "arm": "primary",
          "state": "running", "scope": "full", "result": None, "lanes": 2, "passed": None, "total": None,
          "elapsed_seconds": 125, "run": None, "evidence": "none", "evidence_label": "no evidence", "comment": None,
-         "pr": None},
+         "pr": None, "scenarios": [], "media": []},
         {"repo": REPO, "ticket_id": REPORTED[0], "runner": "claude-cloud", "arm": "primary",
          "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 3, "total": 4,
          "elapsed_seconds": 600, "run": [REPORTED[1][:16], REPORTED[1][16:]], "evidence": "present",
-         "evidence_label": None, "comment": REPORT_COMMENT, "pr": None},
+         "evidence_label": None, "comment": REPORT_COMMENT, "pr": None,
+         "scenarios": [
+             {"id": "qa-1", "result": "verified"},
+             {"id": "qa-2", "result": "failed"},
+             {"id": "qa-3", "result": "verified"},
+             {"id": "qa-4", "result": "verified"},
+         ],
+         "media": []},
         {"repo": REPO, "ticket_id": SHOOTOUT[0], "runner": "cursor-cloud", "arm": "shootout",
          "state": "reported", "scope": "full", "result": "FAIL", "lanes": 1, "passed": 0, "total": 1,
          "elapsed_seconds": 500, "run": [SHOOTOUT[1][:16], SHOOTOUT[1][16:]], "evidence": "pruned",
-         "evidence_label": "evidence pruned", "comment": SHOOTOUT_COMMENT, "pr": None},
+         "evidence_label": "evidence pruned", "comment": SHOOTOUT_COMMENT, "pr": None,
+         "scenarios": [{"id": "qa-1", "result": "failed"}],
+         "media": []},
     ]
     assert snapshot["qa"]["cap"] == CAP
     assert snapshot["qa"]["runners"] == [

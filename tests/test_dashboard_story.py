@@ -1324,16 +1324,44 @@ console.log(JSON.stringify({rev: qaHistoryRev(rec.qa), fresh: qaStale({qa_rev: r
 def test_story_core_qa_history_rev_matches_python_and_marks_stale_qa(tmp_path: Path) -> None:
     from lib.dashboard import _qa_history_rev
 
-    runs = [
-        {"run": 1, "runner": "codex-bot", "arm": "a", "state": "reported", "scope": "ac-1", "result": "pass",
-         "lanes": 2, "passed": 2, "total": 2, "evidence": "https://example.test/e", "comment": 7, "pr": 12,
-         "elapsed_seconds": 41},
-        {"run": 2, "runner": "gemini-bot", "state": "running", "elapsed_seconds": 9},
-    ]
-    rev = _qa_history_rev(runs)
+    present = {
+        "run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-cloud", "arm": "primary",
+        "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 2, "total": 2,
+        "evidence": "present", "evidence_label": None, "comment": "7", "pr": "12", "elapsed_seconds": 41,
+        "scenarios": [{"id": "qa-1", "result": "verified"}, {"id": "qa-2", "result": "failed"}],
+        "media": [{"kind": "image", "lane": 1, "path_parts": ["qa-1/01.png"], "scenario": "qa-1", "result": "verified"}],
+    }
+    missing = {
+        "run": None, "runner": "gemini-bot", "state": "running", "evidence": "none",
+        "evidence_label": "no evidence", "elapsed_seconds": 9, "scenarios": [], "media": [],
+    }
+    pruned = {
+        "run": ["fedcba9876543210", "0123456789abcdef"], "runner": "cursor-cloud", "arm": "shootout",
+        "state": "reported", "scope": "full", "result": "FAIL", "lanes": 1, "passed": 0, "total": 1,
+        "evidence": "pruned", "evidence_label": "evidence pruned", "comment": "8", "pr": None, "elapsed_seconds": 30,
+        "scenarios": [{"id": "qa-1", "result": "failed"}], "media": [],
+    }
+    legacy = {k: v for k, v in pruned.items() if k not in ("scenarios", "media")}
     (tmp_path / "core.js").write_text(story.SCRIPT_CORE, encoding="utf-8")
     (tmp_path / "qa.js").write_text(CORE_QA, encoding="utf-8")
-    result = subprocess.run([NODE, str(tmp_path / "qa.js"), str(tmp_path / "core.js"), json.dumps(runs), rev],
-                            capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"rev": rev, "fresh": False, "moved": True}
+    for runs in (
+        [present, missing, pruned],
+        [{**present, "scenarios": [{"id": "qa-1", "result": "verified"}, None, ["bad"]]}],
+        [legacy],
+    ):
+        rev = _qa_history_rev(runs)
+        result = subprocess.run([NODE, str(tmp_path / "qa.js"), str(tmp_path / "core.js"), json.dumps(runs), rev],
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {"rev": rev, "fresh": False, "moved": True}
+
+    changed_media = [{
+        **present,
+        "media": [{"kind": "video", "lane": 1, "path_parts": ["qa-1/01.webm"], "scenario": "qa-1", "result": "verified"}],
+    }]
+    stale_check = subprocess.run(
+        [NODE, str(tmp_path / "qa.js"), str(tmp_path / "core.js"), json.dumps(changed_media), _qa_history_rev([present])],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert stale_check.returncode == 0, stale_check.stderr
+    assert json.loads(stale_check.stdout)["fresh"] is True

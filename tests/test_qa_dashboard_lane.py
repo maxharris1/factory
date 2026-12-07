@@ -83,14 +83,14 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             (ship,) = (visit for visit in shipped["visits"] if visit["state"] == "ship")
             assert [(job["action"], job["qa"]) for job in ship["jobs"]] == [("qa", {
                 "runner": "cursor-cloud", "state": "reported", "result": "PASS",
-                "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "comment": "9000000005",
-                "pr": None,
+                "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "evidence_label": None,
+                "comment": "9000000005", "pr": None, "scenarios": [], "media": [],
             })]
             assert shipped["qa"] == [{
                 "repo": "maxharris1/factory", "ticket_id": "5", "runner": "cursor-cloud", "arm": "primary",
                 "state": "reported", "scope": "full", "result": "PASS", "lanes": 0, "passed": 0, "total": 0,
                 "elapsed_seconds": 75, "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present",
-                "evidence_label": None, "comment": "9000000005", "pr": None,
+                "evidence_label": None, "comment": "9000000005", "pr": None, "scenarios": [], "media": [],
             }]
             assert all(record["qa"] == [] for key, record in records.items() if key != "maxharris1/factory#5")
             assert stopped["stopped"] is not None

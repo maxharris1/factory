@@ -728,7 +728,7 @@ def test_tickets_json_size_is_bounded(tmp_path: Path, count: int) -> None:
 QA_TICKET = f"{REPO}#501"
 RUN_KEYS = {
     "repo", "ticket_id", "runner", "arm", "state", "scope", "result", "lanes", "passed", "total",
-    "elapsed_seconds", "run", "evidence", "evidence_label", "comment", "pr",
+    "elapsed_seconds", "run", "evidence", "evidence_label", "comment", "pr", "scenarios", "media",
 }
 
 
@@ -802,6 +802,9 @@ def test_the_qa_lanes_of_every_run_are_read_in_one_query(tmp_path: Path, monkeyp
     def build(connection) -> None:
         for n, (ticket, head) in enumerate((("501", "h1"), ("501", "h2"), ("502", "h2"))):
             run_id = str(n) * 32
+            job_id = f"j-{run_id[:8]}"
+            add_job(connection, job_id, action="qa", recipient="qa", state="done", repo=REPO,
+                    ticket_id=ticket, created_at=NOW - 400 + n * 10)
             _run(connection, run_id, ticket, head=head, result="PASS", finished_at=NOW - 300)
             _lane(connection, run_id, 0, ["qa-1"], results={"qa-1": "verified"})
 
@@ -809,7 +812,17 @@ def test_the_qa_lanes_of_every_run_are_read_in_one_query(tmp_path: Path, monkeyp
     spy = spy_on_sqlite(monkeypatch)
     snapshot = collect_snapshot(db, log, now=NOW)
     assert len(snapshot["qa"]["runs"]) == 2
-    assert [run["passed"] for run in snapshot["ticket_records"][QA_TICKET]["qa"]] == [1, 1]
+    record = snapshot["ticket_records"][QA_TICKET]
+    assert [run["passed"] for run in record["qa"]] == [1, 1]
+    assert [run["scenarios"] for run in record["qa"]] == [[{"id": "qa-1", "result": "verified"}]] * 2
+    qa_jobs = [job["qa"] for visit in record["visits"] for job in visit["jobs"] if job["action"] == "qa"]
+    assert len(qa_jobs) == 2
+    assert all(
+        qa["evidence_label"] == "no evidence"
+        and qa["scenarios"] == [{"id": "qa-1", "result": "verified"}]
+        and qa["media"] == []
+        for qa in qa_jobs
+    )
     assert len(spy.reading("qa_lanes", "scenarios")) == 1
 
 
