@@ -2207,3 +2207,51 @@ def test_model_scorecard_missing_exposure_fallback_matches_router_validation(tmp
         ("plan", "claude", "unknown", "unknown", 1),
         ("build", "claude", "unknown", "unknown", 2),
     ]
+
+
+def test_legacy_gemini_tokens_cached_gt_in_normalized_across_metrics(tmp_path: Path) -> None:
+    from lib.pricing import estimate_cost_usd
+
+    db_path = tmp_path / "legacy_gemini.db"
+    with sqlite3.connect(db_path) as db:
+        _seed_scorecard_schema(db)
+        db.execute("ALTER TABLE jobs ADD COLUMN placed_account TEXT")
+        db.execute("ALTER TABLE job_telemetry ADD COLUMN account TEXT")
+        db.execute("ALTER TABLE job_telemetry ADD COLUMN exit_code INTEGER")
+        db.execute("ALTER TABLE job_telemetry ADD COLUMN parent_job_id TEXT")
+        db.executemany(
+            "INSERT INTO jobs(id, repo, ticket_id, action, recipient, state, detail, created_at, placed_account) "
+            "VALUES (?, 'owner/repo', ?, 'review', 'gemini', 'done', '{}', 100.0, 'gemini-ultra')",
+            [("j-legacy", "1"), ("j-modern", "2")],
+        )
+        db.executemany(
+            "INSERT INTO job_telemetry(job_id, harness, account, tokens_in, tokens_cached, tokens_out, "
+            "tokens_unknown, cost_usd, cost_estimated, exit_code, elapsed_seconds) "
+            "VALUES (?, 'gemini', 'gemini-ultra', ?, ?, ?, 0, NULL, NULL, 0, 12.0)",
+            [
+                ("j-legacy", 50_000, 300_000, 10_000),
+                ("j-modern", 400_000, 300_000, 20_000),
+            ],
+        )
+
+    report = build_metrics(db_path)
+    measures = dict(report.values)
+    assert measures["tokens-input-review"] == 150_000
+    assert measures["tokens-cached-review"] == 600_000
+    assert measures["tokens-output-review"] == 30_000
+
+    expected_legacy = estimate_cost_usd("gemini", tokens_in=350_000, tokens_cached=300_000, tokens_out=10_000)
+    expected_modern = estimate_cost_usd("gemini", tokens_in=400_000, tokens_cached=300_000, tokens_out=20_000)
+    assert expected_legacy is not None and expected_modern is not None
+    expected_total = round(expected_legacy + expected_modern, 4)
+    assert measures["productive-cost-usd"] == expected_total
+
+    [acct] = report.weekly_digest.account_totals
+    assert acct.tokens_in == 750_000
+    assert acct.tokens_cached == 600_000
+    assert acct.tokens_out == 30_000
+    assert round(acct.shadow_usd, 4) == expected_total
+
+    [sc] = report.model_scorecard
+    assert sc.avg_total_tokens == (350_000 + 10_000 + 400_000 + 20_000) / 2
+
