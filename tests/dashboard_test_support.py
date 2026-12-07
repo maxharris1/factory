@@ -19,7 +19,8 @@ class Node {
     this.className = ''; this.hidden = false; this.title = ''; this.style = {setProperty: (k, v) => { this.style[k] = v; }};
     this.listeners = {}; this.parentNode = null;
     const self = this;
-    this.classList = {add: (...c) => { self.className = (self.className + ' ' + c.join(' ')).trim(); },
+    this.classList = {add: (...c) => { const has = self.className.split(' ');
+        self.className = has.concat(c.filter(x => !has.includes(x))).join(' ').trim(); },
       remove: (...c) => { self.className = self.className.split(' ').filter(x => !c.includes(x)).join(' '); },
       toggle: (c, on) => { if (on === undefined) on = !self.className.split(' ').includes(c);
         if (on) self.classList.add(c); else self.classList.remove(c); return on; },
