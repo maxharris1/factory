@@ -28,7 +28,21 @@ from lib.device_pool import DevicePool
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from tests.test_dashboard import NOW, add_job, make_db, seeded
 from tests.test_qa_cloud import Lab, _ready_thread
-from tests.dashboard_test_support import BAR, HARNESS, NODE, _no_script, _run_page, _section, needs_node, run_harness
+from tests.dashboard_test_support import (  # noqa: F401
+    BAR,
+    CHROME,
+    HARNESS,
+    NODE,
+    Browser,
+    _no_script,
+    _page_with_status_stub,
+    _run_page,
+    _section,
+    browser,
+    needs_chrome,
+    needs_node,
+    run_harness,
+)
 from tests.merge_queue_support import sha
 from tests.test_ready_ci_gate import approved_then_pushed_pending
 
@@ -874,19 +888,6 @@ def test_beat_only_on_a_real_heartbeat_drop(tmp_path: Path) -> None:
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CHROME = next(
-    (
-        path
-        for path in (
-            *(shutil.which(name) for name in ("google-chrome", "chromium", "chromium-browser", "chrome")),
-            *sorted(glob.glob(str(Path.home() / ".cache/ms-playwright/chromium-*/chrome-linux64/chrome"))),
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        )
-        if path and Path(path).is_file()
-    ),
-    None,
-)
-needs_chrome = pytest.mark.skipif(CHROME is None, reason="no Chrome or Chromium found")
 FOLD = 900
 SHOTS = ("issue-140-lanes-1440.png", "issue-140-lanes-375.png")
 
@@ -914,102 +915,6 @@ def fifteen_slot_snapshot(tmp_path: Path) -> dict:
     snapshot["stuck"] = {"tickets": [], "overdue_jobs": []}
     snapshot["health"] = {"components": [], "counts": {}}
     return snapshot
-
-
-def _page_with_status_stub(snapshot: dict, page: str) -> str:
-    from lib.dashboard_page import app_css, page_script
-    shim = (
-        "<script>window.fetch = function () { return Promise.resolve({ok: true, status: 200,"
-        f" json: function () {{ return Promise.resolve({json.dumps(snapshot)}); }}}}); }};</script>"
-    )
-    return (
-        render_pages(snapshot)[page]
-        .replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1)
-        .replace('<script src="/app.js" defer></script>', shim + f"<script>{page_script(snapshot.get('statechart'))}</script>", 1)
-    )
-
-
-class Browser:
-    def __init__(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        to_chrome, self._send = os.pipe()
-        self._recv, from_chrome = os.pipe()
-
-        def pipes() -> None:
-            os.dup2(to_chrome, 3)
-            os.dup2(from_chrome, 4)
-
-        self.proc = subprocess.Popen(
-            [CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-             "--remote-debugging-pipe", f"--user-data-dir={self.tmp.name}", "about:blank"],
-            pass_fds=(3, 4), preexec_fn=pipes,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        os.close(to_chrome)
-        os.close(from_chrome)
-        self._buffer = b""
-        self._id = 0
-        target = self._call("Target.createTarget", url="about:blank")["targetId"]
-        self.session = self._call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
-        self.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
-
-    def _call(self, method: str, session: str | None = None, **params: object) -> dict:
-        self._id += 1
-        message = {"id": self._id, "method": method, "params": params}
-        if session:
-            message["sessionId"] = session
-        os.write(self._send, json.dumps(message).encode() + b"\0")
-        while True:
-            while b"\0" not in self._buffer:
-                chunk = os.read(self._recv, 1 << 20)
-                assert chunk, "Chrome closed its DevTools pipe"
-                self._buffer += chunk
-            raw, self._buffer = self._buffer.split(b"\0", 1)
-            reply = json.loads(raw)
-            if reply.get("id") == self._id:
-                assert "error" not in reply, reply["error"]
-                return reply["result"]
-
-    def call(self, method: str, **params: object) -> dict:
-        return self._call(method, self.session, **params)
-
-    def eval(self, expression: str) -> object:
-        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True)
-        assert "exceptionDetails" not in result, result["exceptionDetails"]
-        return result["result"].get("value")
-
-    def open(self, html: str, width: int, height: int = FOLD) -> None:
-        page = Path(self.tmp.name) / "page.html"
-        page.write_text(html, encoding="utf-8")
-        # Chrome will not size a window below 500px wide.
-        self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
-        self.call("Page.navigate", url=page.as_uri())
-        state = self.eval("""new Promise(function (done) { (function wait() {
-          var link = document.getElementById('link');
-          if (link && !/ boot/.test(' ' + link.className)) document.fonts.ready.then(function () { done(link.className); });
-          else setTimeout(wait, 50); })(); })""")
-        assert state == "link live", f"the page settled on {state!r}, not 'link live'"
-
-    def screenshot(self, path: Path, width: int, full_page: bool = True) -> None:
-        if full_page:
-            height = self.eval("document.documentElement.scrollHeight")
-            self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
-        self.eval("new Promise(function (done) { requestAnimationFrame(function () { requestAnimationFrame(done); }); })")
-        path.write_bytes(base64.b64decode(self.call("Page.captureScreenshot", format="png")["data"]))
-
-    def close(self) -> None:
-        self.proc.kill()
-        self.proc.wait()
-        os.close(self._send)
-        os.close(self._recv)
-        self.tmp.cleanup()
-
-
-@pytest.fixture
-def browser():
-    chrome = Browser()
-    yield chrome
-    chrome.close()
 
 
 @needs_chrome

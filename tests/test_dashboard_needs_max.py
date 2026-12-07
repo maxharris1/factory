@@ -13,7 +13,7 @@ from lib.dashboard_page import app_css, page_script
 from lib.dashboard_pages import cockpit
 from lib.dashboard_pages.common import ticket_address
 from tests.test_dashboard import NOW
-from tests.test_dashboard_lanes import Browser, browser, needs_chrome  # noqa: F401 (pytest fixture)
+from tests.dashboard_test_support import Browser, browser, needs_chrome  # noqa: F401 (pytest fixture)
 from tests.dashboard_test_support import HARNESS, _run_page, _section, _snapshot, needs_node, run_harness
 
 ASKING = "maxharris1/tracy-harris-coaching#5"

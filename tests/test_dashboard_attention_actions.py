@@ -22,7 +22,7 @@ from lib.dashboard_page import render_pages
 from tests import test_dashboard_activity as activity
 from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, seeded
-from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 
 REPO = "maxharris1/factory"
 LABEL = {"ok": "Merge OK", "approve-plan": "Approve plan as-is", "split": "Split", "another-round": "Another round",

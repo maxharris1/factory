@@ -20,7 +20,7 @@ from tests import dashboard_test_support as layout
 from tests import test_dashboard_pixelstrip as pixelstrip
 from tests.dashboard_test_support import BOARD_HARNESS as HARNESS, _Tree, _dom, _inner  # noqa: F401
 from tests.test_dashboard_layout import _slots_table
-from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard import AUT0, NOW, _hand_off_in_linear, add_job, add_ticket, make_db
 
 CHART = Path(__file__).resolve().parents[1] / "model" / "chart.mmd"
@@ -2051,7 +2051,7 @@ def test_the_first_render_keeps_a_keyboard_selection_in_the_find_box(tmp_path: P
     import http.server
     import threading
 
-    from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
+    from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 
     if CHROME is None:
         pytest.skip("Chrome is not installed")

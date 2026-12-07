@@ -18,7 +18,7 @@ from lib.dashboard_pages import slots
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
-from tests.test_dashboard_lanes import CHROME, Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import CHROME, Browser, _page_with_status_stub, needs_chrome
 from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _section, needs_node, run_harness
 
 ROOT = Path(__file__).resolve().parents[1]

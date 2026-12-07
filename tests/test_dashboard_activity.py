@@ -16,7 +16,7 @@ from lib.dashboard_pages.common import duration, ticket_page_href
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db, seeded
-from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_dispatcher import retry, seed_state, setup, ticket
 

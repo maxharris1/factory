@@ -27,7 +27,26 @@ from lib.dashboard_pages.shell import _PAGE_NAMES, LIVE_PAGES
 from lib.factory_md import load_factory_md
 from lib.orch_yml import OrchConfig
 from tests.test_dashboard import NOW, make_db, seeded
-from tests.dashboard_test_support import BAR, BOARD_HARNESS, NODE, _no_script, _run_page, _section, _text, needs_node, run_harness
+from tests.dashboard_test_support import (  # noqa: F401
+    BAR,
+    BOARD_HARNESS,
+    CHROME,
+    NODE,
+    QuietHandler,
+    TargetNavigated,
+    _Chrome,
+    _ChromeHost,
+    _SHARED_HOST,
+    _no_script,
+    _run_page,
+    _section,
+    _text,
+    needs_node,
+    publish_assets,
+    run_harness,
+    shared_chrome_host,
+    shared_chrome_pid,
+)
 from tests.test_project_rules import FIXTURES, fixture_world
 
 NEWEST = "aaaaaaaaaaaa"
@@ -912,155 +931,6 @@ def test_an_unknown_project_shows_its_reason(tmp_path: Path) -> None:
                              "reason": "factory.md missing", "read_age_seconds": 3}]
     rules = _text(_section(_no_script(render_pages(snapshot)["health.html"]), "rules"))
     assert "ship mode and round cap: unknown (factory.md missing)" in rules
-
-
-CHROME = next(filter(None, map(shutil.which, ("google-chrome", "chromium", "chromium-browser"))), None)
-
-
-class QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:
-        pass
-
-
-def publish_assets(root: Path, *snapshots: dict) -> None:
-    assets, *others = (render_static_assets(snapshot) for snapshot in snapshots)
-    assert all(other == assets for other in others), "sites that share one root app.js need one statechart"
-    for name, text in assets.items():
-        (root / name).write_text(text, encoding="utf-8")
-
-
-class TargetNavigated(Exception):
-    pass
-
-
-class _ChromeHost:
-    """Single headless Chrome process shared across tests via isolated CDP BrowserContexts."""
-
-    def __init__(self, profile: Path) -> None:
-        to_chrome_r, self._to_chrome = os.pipe()
-        self._from_chrome, from_chrome_w = os.pipe()
-        self._proc = subprocess.Popen(
-            ["bash", "-c", f'exec "$0" "$@" 3<&{to_chrome_r} 4>&{from_chrome_w}', CHROME,
-             "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
-             "--disable-crash-reporter", "--disable-breakpad",
-             "--remote-debugging-pipe", f"--user-data-dir={profile}", "--window-size=1440,900",
-             "about:blank"],
-            pass_fds=(to_chrome_r, from_chrome_w), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        os.close(to_chrome_r)
-        os.close(from_chrome_w)
-        self._buf = b""
-        self._next = 0
-        self.send("Browser.getVersion")
-
-    def send(self, method: str, session: str | None = None, **params: object) -> dict:
-        self._next += 1
-        message: dict = {"id": self._next, "method": method, "params": params}
-        if session:
-            message["sessionId"] = session
-        os.write(self._to_chrome, json.dumps(message).encode() + b"\0")
-        while True:
-            while b"\0" not in self._buf:
-                chunk = os.read(self._from_chrome, 1 << 16)
-                assert chunk, "chrome closed the debugging pipe"
-                self._buf += chunk
-            raw, self._buf = self._buf.split(b"\0", 1)
-            reply = json.loads(raw)
-            if reply.get("id") == self._next:
-                if reply.get("error", {}).get("message") == "Inspected target navigated or closed":
-                    raise TargetNavigated(reply)
-                assert "error" not in reply, reply
-                return reply["result"]
-
-    def alive(self) -> bool:
-        return self._proc.poll() is None
-
-    def close(self) -> None:
-        import signal
-
-        with contextlib.suppress(Exception):
-            if self.alive():
-                self.send("Browser.close")
-                self._proc.wait(timeout=3)
-        with contextlib.suppress(OSError):
-            os.killpg(self._proc.pid, signal.SIGKILL)
-        with contextlib.suppress(OSError):
-            self._proc.kill()
-        self._proc.wait()
-        for fd in (self._to_chrome, self._from_chrome):
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
-_SHARED_HOST: _ChromeHost | None = None
-
-
-def shared_chrome_pid() -> int | None:
-    if _SHARED_HOST is not None and _SHARED_HOST.alive():
-        return _SHARED_HOST._proc.pid
-    return None
-
-
-@contextlib.contextmanager
-def shared_chrome_host(profile: Path):
-    global _SHARED_HOST
-    host = _ChromeHost(profile)
-    _SHARED_HOST = host
-    try:
-        yield host
-    finally:
-        _SHARED_HOST = None
-        host.close()
-
-
-class _Chrome:
-    """Headless Chrome driven over --remote-debugging-pipe: NUL-framed CDP JSON on fds 3 and 4."""
-
-    def __init__(self, profile: Path) -> None:
-        if _SHARED_HOST is not None and _SHARED_HOST.alive():
-            self._host = _SHARED_HOST
-            self._owned = False
-            self._context_id: str | None = self._host.send("Target.createBrowserContext")["browserContextId"]
-            self._target_id: str | None = self._host.send(
-                "Target.createTarget", url="about:blank", browserContextId=self._context_id
-            )["targetId"]
-        else:
-            self._host = _ChromeHost(profile)
-            self._owned = True
-            self._context_id = None
-            self._target_id = self._host.send("Target.createTarget", url="about:blank")["targetId"]
-        self.session = self._host.send("Target.attachToTarget", targetId=self._target_id, flatten=True)["sessionId"]
-
-    def send(self, method: str, session: str | None = None, **params: object) -> dict:
-        return self._host.send(method, session, **params)
-
-    def run(self, expression: str) -> object:
-        result = self.send("Runtime.evaluate", self.session, expression=expression,
-                           awaitPromise=True, returnByValue=True)
-        assert "exceptionDetails" not in result, result
-        return result["result"].get("value")
-
-    def wait_for(self, expression: str, what: str) -> None:
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                if self.run(expression):
-                    return
-            except TargetNavigated:
-                pass
-            assert time.monotonic() < deadline, f"never showed {what}"
-            time.sleep(0.05)
-
-    def close(self) -> None:
-        if self._owned:
-            self._host.close()
-            return
-        if self._context_id is not None and self._host.alive():
-            with contextlib.suppress(Exception):
-                self._host.send("Target.disposeBrowserContext", browserContextId=self._context_id)
-            self._context_id = None
-            self._target_id = None
 
 
 LAND_ON_EVERY_LINK = r"""

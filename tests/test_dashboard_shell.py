@@ -35,7 +35,8 @@ from tests import test_dashboard_system as system
 from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _run_page, _section, _snapshot, _text, needs_node
 from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_pixelstrip import _node
-from tests.test_dashboard_lanes import FOLD, Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
+from tests.test_dashboard_lanes import FOLD
 
 PAGES = ("index.html", "job.html", "activity.html", "efficiency.html", "health.html", "evals.html", "settings.html",
          "ticket.html")

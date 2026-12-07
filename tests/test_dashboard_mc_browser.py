@@ -33,7 +33,7 @@ from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _stop_fixture, _with_ci
-from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 
