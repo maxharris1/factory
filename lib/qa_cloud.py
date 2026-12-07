@@ -1010,6 +1010,7 @@ def render_comment(
     runner: str,
     attempt: int,
     lanes: Sequence[tuple[LaneRow, str]],
+    evidence_url: str | None = None,
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -1025,6 +1026,9 @@ def render_comment(
     parts = [f"<!-- orch:v1 {' '.join(fields)} -->", f"## QA result: {decision.result}"]
     if decision.table:
         parts.append(scenario_table(decision.table))
+    audited_lines = _audited_evidence_lines(detail, lanes)
+    if audited_lines:
+        parts.append("Audited evidence:\n" + "\n".join(audited_lines))
     if decision.findings:
         parts.append("Findings:\n" + "\n".join(decision.findings))
     if decision.gaps:
@@ -1034,8 +1038,42 @@ def render_comment(
             "Lanes:\n"
             + "\n".join(f"- lane {row.lane_no} ({row.kind}): {row.agent_url} {info}" for row, info in lanes)
         )
+    if evidence_url:
+        parts.append(f"Evidence: {evidence_url}")
     parts.append(f"<!-- qa-run {detail.run_id} -->")
     return "\n\n".join(parts) + "\n"
+
+
+def _audited_evidence_lines(detail: Detail, lanes: Sequence[tuple[LaneRow, str]]) -> tuple[str, ...]:
+    by_id: dict[str, Mapping] = {}
+    for row, _ in lanes:
+        if row.kind != "head" or row.result is None:
+            continue
+        for item in row.result.get("scenarios") or ():
+            if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                by_id[qa_id(item["id"])] = item
+    lines: list[str] = []
+    for item in detail.ids:
+        entry = by_id.get(item)
+        if entry is None:
+            continue
+        observed = " ".join(str(entry.get("observed") or "").split())
+        if len(observed) > 240:
+            observed = observed[:239].rstrip() + "…"
+        receipts_list = [
+            Path(str(art["path"])).name
+            for art in entry.get("artifacts") or ()
+            if isinstance(art, Mapping) and art.get("path")
+        ]
+        if not observed and not receipts_list:
+            continue
+        criterion = str(detail.live.get(item, {}).get("criterion", ""))
+        label = f"{item} ({criterion})" if criterion else item
+        summary = observed or "verified"
+        if receipts_list:
+            summary += f" (receipts: {', '.join(receipts_list)})"
+        lines.append(f"- {label}: {summary}")
+    return tuple(lines)
 
 
 def scenario_table(table: Sequence[tuple[str, str, str]]) -> str:
@@ -1773,7 +1811,15 @@ class QaWorker:
         for gap in () if verdict == "clean" else verdict:
             self.log(f"qa audit {detail.run_id}: {gap.detail}")
         runner = rows[0].runner if rows else detail.runner
-        body = render_comment(plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes)
+        storage_entry = self.evidence.get(job.request.repo.lower()) or self.evidence.get(job.request.repo)
+        evidence_url = (
+            f"{storage_entry.evidence_url.rstrip('/')}/qa/runs/{detail.run_id}"
+            if storage_entry is not None and storage_entry.evidence_url
+            else None
+        )
+        body = render_comment(
+            plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url
+        )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":
             self._ledger(plan, rows)

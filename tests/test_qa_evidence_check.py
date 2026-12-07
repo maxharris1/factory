@@ -1306,3 +1306,31 @@ def test_full_revise_then_two_evidence_check_revises_parks_and_quotes_evidence_o
     assert "e2" in payload["question"]
     assert "e3" in payload["question"]
     assert "the parser must reject prose" not in payload["question"]
+
+
+def test_qa_pass_without_evidence_url_skips_evidence_check_and_ships(tmp_path: Path) -> None:
+    run = Harness(tmp_path / "block", replace(qa_config(), gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE", round_="1/3"))
+    run.poll()
+    run.post("9001", qa_report(HEAD_A, "PASS", body="| qa-1 | ac-1 | Verified |\n"))
+    run.finish("qa", "9001")
+    run.poll(3)
+
+    assert _evidence_checks(run) == []
+    assert run.actions.handoffs == [HEAD_A]
+
+    report_run = Harness(tmp_path / "report", replace(qa_config(), gate="report"))
+    report_run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    report_run.poll()
+    report_run.finish("codex", "v1")
+    report_run.post("v1", verdict(HEAD_A, "APPROVE", round_="1/3"))
+    report_run.poll()
+    report_run.post("9001", qa_report(HEAD_A, "PASS", body="| qa-1 | ac-1 | Verified |\n"))
+    report_run.finish("qa", "9001")
+    report_run.poll(3)
+
+    assert _evidence_checks(report_run) == []
+

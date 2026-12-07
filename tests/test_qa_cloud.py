@@ -7587,3 +7587,34 @@ def test_local_docker_telemetry_healthy_adoption_db_behind_replay_and_non_adopti
             "SELECT current_task FROM job_telemetry WHERE job_id = ?", ("job-non-adopt",)
         ).fetchone()[0]
     assert current_task == f"working {secret_a1}"
+
+
+def test_render_comment_includes_audited_evidence_and_optional_evidence_url(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.tick(5)
+
+    comment = lab.only_comment()
+    assert "Audited evidence:" in comment
+    assert "- qa-1 (ac-1):" in comment
+    assert "after-screenshot.png" in comment
+    assert "pass-test-output.txt" in comment
+    assert "Evidence: https://" not in comment
+
+    with lab.run.queue.connect() as connection:
+        job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+        rows = [LaneRow.of(row) for row in connection.execute("SELECT * FROM qa_lanes ORDER BY lane_no")]
+    plan = lab.worker._plan(job)
+    decision = decide(rows, plan.detail)
+    lanes = [(row, lab.expected_describe()) for row in newest(rows).values()]
+    with_url = render_comment(
+        plan,
+        plan.detail,
+        decision,
+        runner="claude-cloud",
+        attempt=1,
+        lanes=lanes,
+        evidence_url=f"https://dashboard.example/qa/runs/{plan.detail.run_id}",
+    )
+    assert f"Evidence: https://dashboard.example/qa/runs/{plan.detail.run_id}" in with_url
+

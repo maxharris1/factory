@@ -52,7 +52,7 @@ def _approved(run: Harness, *, qa_result: str | None) -> None:
         failed = qa_result == "FAIL"
         run.post(
             "q1",
-            qa_report(HEAD_A, qa_result, body=FAIL_BODY if failed else "", cause="product" if failed else None),
+            qa_report(HEAD_A, qa_result, body=FAIL_BODY if failed else None, cause="product" if failed else None),
         )
     run.poll()
 
@@ -75,7 +75,7 @@ def _reviewing(run: Harness) -> None:
 
 
 def _lane_reports(run: Harness, comment_id: str, head: str, result: str) -> None:
-    run.post(comment_id, qa_report(head, result, body=FAIL_BODY if result == "FAIL" else ""))
+    run.post(comment_id, qa_report(head, result, body=FAIL_BODY if result == "FAIL" else None))
     run.finish("qa", comment_id)
 
 
