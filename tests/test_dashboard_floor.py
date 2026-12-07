@@ -1063,6 +1063,13 @@ DRAWER_DOM = (
     "function all(root, sel) { return root.children.flatMap(c => (matches(c, sel) ? [c] : []).concat(all(c, sel))); }\n"
     "class Node {"
 )
+SCROLL_DOM = (
+    "Object.defineProperties(Node.prototype, {clientHeight: {get() { return 100; }},\n"
+    "  scrollHeight: {get() { return Math.max(100, 20 * all(this, 'li').length); }},\n"
+    "  scrollTop: {get() { return this._top || 0; },\n"
+    "    set(v) { this._top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)); }}});\n"
+    "function esc(v) {"
+)
 
 
 FIRE = ("function fire(target, type, extra) {\n"
@@ -1108,6 +1115,8 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
               "          return {seq: Number(n.attrs['data-seq']), cls: n.className, text: n.textContent, open: d ? !!d.open : null,\n"
               "            status: part(n, 'sd-status'), dur: part(n, 'sd-dur'), preview: part(n, 'sd-preview')}; }),\n"
               "        plan: section('sd-plan'), agents: section('sd-agents'),\n"
+              "        scroll: sdBody ? {top: sdBody.scrollTop, max: sdBody.scrollHeight - sdBody.clientHeight} : null,\n"
+              "        jump: !!(sd && find(sd, n => n.tagName === 'button' && n.textContent === 'Jump to live' && !n.hidden)),\n"
               "        signin: !!(sdBody && find(sdBody, n => n.tagName === 'button' && n.textContent === 'Sign in with GitHub')),\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
               "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
@@ -1143,6 +1152,8 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
                "      source(arg).emit('end', {data: ''});\n"
                "    } else if (kind === 'error') {\n"
                "      const src = source(arg[0]); src.readyState = arg[1]; src.emit('error', {});\n"
+               "    } else if (kind === 'scroll') {\n"
+               "      const b = find(ids['session-drawer'], n => n.className === 'sd-body'); b.scrollTop = arg; fire(b, 'scroll');\n"
                "    } else if (kind === 'release') {\n"
                "      heldStatus.splice(0).forEach(fn => fn());\n"
                "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
@@ -1152,7 +1163,8 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
             "  return holdStatus && fetches === 1 ? new Promise(resolve => heldStatus.push(() => resolve(res)))\n"
             "    : Promise.resolve(res); };")
     harness = (_floor_harness(session, replies).replace(snap, snap + drawer).replace("const steps = [];", query, 1)
-               .replace("class Node {", DRAWER_DOM, 1).replace("    } else if (kind === 'key') {", actions, 1)
+               .replace("class Node {", DRAWER_DOM, 1).replace("function esc(v) {", SCROLL_DOM, 1)
+               .replace("    } else if (kind === 'key') {", actions, 1)
                .replace(FIRE, events, 1)
                .replace(reply, held, 1)
                .replace("  closest(tag) { let n = this; while (n && n.tagName !== tag) n = n.parentNode; return n || null; }",
@@ -1163,7 +1175,7 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
                .replace("ids['fl-work']", f"ids[{json.dumps(root)}]"))
     for needle in ("search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
                    "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
-                   "kind === 'frame'"):
+                   "kind === 'frame'", "kind === 'scroll'", "scrollHeight: {get"):
         assert needle in harness, needle
     return harness
 
@@ -1476,3 +1488,56 @@ def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_hides_the_ign
         ["sd-agent sd-agent-running", "exploreMap the stream writersrunning"],
         ["sd-agent sd-agent-finished", "reviewRead the difffinished"]]}
     assert lane.DRAWER_IGNORED not in seen["body"]
+
+
+def _frames(first: int, last: int) -> list:
+    return [_frame(seq) for seq in range(first, last + 1)]
+
+
+@needs_node
+def test_the_transcript_stays_pinned_to_the_bottom_as_frames_arrive(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, *_frames(1, 8), ["snap", "first"], *_frames(9, 12),
+                                             ["snap", "more"]])
+    for name, count in (("first", 8), ("more", 12)):
+        seen = snap[name]
+        assert len(seen["frames"]) == count and seen["scroll"]["max"] > 0, name
+        assert seen["scroll"]["top"] == seen["scroll"]["max"] and seen["jump"] is False, name
+
+
+@needs_node
+def test_scrolling_up_pauses_auto_scroll_and_shows_jump_to_live(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, *_frames(1, 8), ["scroll", 20], ["snap", "up"], *_frames(9, 12),
+                                             ["snap", "reading"]])
+    for name in ("up", "reading"):
+        assert snap[name]["scroll"]["top"] == 20 and snap[name]["jump"] is True, name
+    assert snap["reading"]["frames"] == list(range(1, 13))
+    assert snap["reading"]["scroll"]["max"] > snap["up"]["scroll"]["max"]
+
+
+@needs_node
+def test_scrolling_back_to_the_bottom_resumes_auto_scroll(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, *_frames(1, 8), ["scroll", 0], ["scroll", 1000],
+                                             ["snap", "bottom"], *_frames(9, 10), ["snap", "following"]])
+    assert snap["bottom"]["jump"] is False
+    following = snap["following"]
+    assert following["scroll"]["top"] == following["scroll"]["max"] and following["jump"] is False
+
+
+@needs_node
+def test_jump_to_live_returns_to_the_bottom_hides_itself_and_follows_again(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, *_frames(1, 8), ["scroll", 0], *_frames(9, 10),
+                                             ["click", {"cls": "sd-jump"}], ["snap", "jumped"], *_frames(11, 14),
+                                             ["snap", "live"]])
+    for name in ("jumped", "live"):
+        seen = snap[name]
+        assert seen["scroll"]["top"] == seen["scroll"]["max"] > 0 and seen["jump"] is False, name
+    assert snap["live"]["frames"] == list(range(1, 15))
+
+
+@needs_node
+def test_a_paused_drawer_follows_the_next_job_it_opens(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, *_frames(1, 8), ["scroll", 0], ["snap", "paused"], OPEN_B,
+                                             *_frames(1, 8), ["snap", "switched"]])
+    assert snap["paused"]["jump"] is True
+    switched = snap["switched"]
+    assert switched["scroll"]["top"] == switched["scroll"]["max"] > 0 and switched["jump"] is False

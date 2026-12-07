@@ -73,6 +73,7 @@ DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
+DRAWER_BURST = 40
 DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
 DRAWER_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Reading the drawer code."}),
@@ -208,6 +209,11 @@ def emit(run: Path, fields: dict | None = None) -> int:
     return seq
 
 
+def burst(run: Path) -> str:
+    seqs = [emit(run) for _ in range(DRAWER_BURST)]
+    return f"{seqs[0]}-{seqs[-1]}"
+
+
 def end(run: Path) -> None:
     job = json.loads((run / "drawer.json").read_text())["live"]
     with sqlite3.connect(run / "orch.db") as connection:
@@ -283,6 +289,7 @@ class SessionDrawer:
             f'<a href="/floor.html">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/burst"><button>Emit burst</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
@@ -293,6 +300,8 @@ class SessionDrawer:
         cookie = f"{DRAWER_COOKIE}=1; Path=/; HttpOnly; SameSite=Strict"
         if handler.command == "POST" and path == f"{DRAWER_PREFIX}/emit":
             body = self.page(f"emitted seq {emit(self.run)}")
+        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/burst":
+            body = self.page(f"emitted seq {burst(self.run)}")
         elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/plan":
             body = self.page(f"emitted seq {advance_plan(self.run)}")
         elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/end":
