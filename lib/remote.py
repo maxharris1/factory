@@ -1140,6 +1140,22 @@ def run_dir(target: RemoteTarget) -> str:
     return f"{target.job_dir}.run"
 
 
+PICK_PYTHON = (
+    "py=python3; "
+    'if [ -f "$HOME/.local/bin/orch" ]; then '
+    """w=$(sed -n 's/^exec "\\{0,1\\}\\([^" ]*\\)"\\{0,1\\} .*/\\1/p' "$HOME/.local/bin/orch" | head -n 1); """
+    '[ -n "$w" ] && [ -x "$w" ] && py=$w; '
+    "fi; "
+    '[ "$py" = python3 ] && [ -x "$HOME/.local/share/factory/venv/bin/python" ] '
+    '&& py="$HOME/.local/share/factory/venv/bin/python"; '
+)
+
+
+def orch_runner(root: str, *args: str) -> tuple[str, ...]:
+    """Words that run `{root}/bin/orch args` under the bot's factory venv python, else python3."""
+    return ("/bin/sh", "-c", f'{PICK_PYTHON}exec "$py" "$@"', "sh", f"{root}/bin/orch", *args)
+
+
 def run_file(target: RemoteTarget, name: str) -> str:
     """One of this start's files in its run directory."""
     return f"{run_dir(target)}/{target.require_tag()}/{name}"

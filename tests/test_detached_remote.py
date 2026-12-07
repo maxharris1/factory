@@ -45,7 +45,16 @@ from lib.remote_follow import (
 )
 from tests.fake_path import link_path_without
 from tests.test_remote_darwin import Mac
-from tests.test_remote_start import Ssh, gone, kill_quietly, past_uncontained, use_fake_ssh, wait_file, wait_gone
+from tests.test_remote_start import (
+    Ssh,
+    factory_pythons,
+    gone,
+    kill_quietly,
+    past_uncontained,
+    use_fake_ssh,
+    wait_file,
+    wait_gone,
+)
 from tests.test_telemetry import _driven, _row
 
 ALIAS = "fakepc-codex-bot"
@@ -1118,8 +1127,8 @@ def test_a_placed_cursor_or_agy_job_starts_under_steer_run_and_relays_steers(
     request = enqueue(spool)
     transport, target, launch, run = placed_follow(monkeypatch, owner, argv, spool)
 
-    runner = (
-        f"/home/{owner}-bot/fac tory/bin/orch", "steer-run", "--spool", remote.run_file(target, "steer"),
+    runner = remote.orch_runner(
+        f"/home/{owner}-bot/fac tory", "steer-run", "--spool", remote.run_file(target, "steer"),
         "--job-id", "job1", "--harness", owner, "--",
     )
     assert launch == launch_of(target, argv, runner)
@@ -1155,6 +1164,31 @@ def test_a_placed_job_that_cannot_be_steered_starts_as_before_and_rejects_steers
         }
 
 
+@pytest.mark.parametrize(("venv", "ran_under"), [(True, "venv"), (False, "path")], ids=["venv", "no-venv"])
+def test_a_placed_steer_run_runs_bin_orch_under_the_factory_venv_python_else_python3(
+    tmp_path: Path, venv: bool, ran_under: str
+) -> None:
+    home = tmp_path / "bot-home"
+    home.mkdir()
+    root, path_bin, seen = factory_pythons(tmp_path, home, venv=venv)
+    target = remote.RemoteTarget(
+        device="pc", alias="fakepc-cursor-bot", user="cursor-bot", workdir_root="/w", job_id="job1", tag="0" * 32,
+    )
+    device = Device(name="pc", slot_max=1, harnesses={"cursor": "cursor-bot"}, factory_root=str(root))
+    runner = placed_run._remote_steer_runner(target, device, "cursor", ["cursor-agent", "-p"], tmp_path)
+
+    result = subprocess.run(
+        [*runner, "/bin/echo", "hi"], capture_output=True, text=True, timeout=30,
+        env={"PATH": f"{path_bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(home)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(seen.read_text(encoding="utf-8")) == [ran_under, [
+        "steer-run", "--spool", remote.run_file(target, "steer"), "--job-id", "job1", "--harness", "cursor",
+        "--", "/bin/echo", "hi",
+    ]]
+
+
 STEERED_ROOT = "/home/{bot}/factory"
 
 
@@ -1174,8 +1208,8 @@ def test_a_steered_launch_carries_its_pause_credit_and_an_unsteered_one_its_exac
     spool = make_spool(tmp_path) if spooled else None
     _, target, launch, run = placed_follow(monkeypatch, owner, argv, spool, factory_root, budget=budget)
 
-    runner = (
-        f"/home/{owner}-bot/factory/bin/orch", "steer-run", "--spool", remote.run_file(target, "steer"),
+    runner = remote.orch_runner(
+        f"/home/{owner}-bot/factory", "steer-run", "--spool", remote.run_file(target, "steer"),
         "--job-id", "job1", "--harness", owner, "--",
     ) if padded else ()
     expected = 1901 if padded else 101

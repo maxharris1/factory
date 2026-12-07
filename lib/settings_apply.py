@@ -134,13 +134,20 @@ from lib import (
 )
 from lib.config_overlay import apply_overlay, entry_keys, overlay_enabled, overlay_path
 from lib.dashboard_config import PushConfig, SettingsConfig, is_approver
-from lib.device_deploy import PICK_PYTHON
 from lib.device_pool import RunningPair, running_pairs, slots_in_use
 from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.queue import QueueError, SQLiteJobQueue
-from lib.remote import _UNTRACE, PROBE_TIMEOUT_SECONDS, SSH_UNREACHABLE, ByteTransport, SshTransport, _login
+from lib.remote import (
+    _UNTRACE,
+    PICK_PYTHON,
+    PROBE_TIMEOUT_SECONDS,
+    SSH_UNREACHABLE,
+    ByteTransport,
+    SshTransport,
+    _login,
+)
 from lib.role_router import ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.wait import OWNING_BOTS
 
