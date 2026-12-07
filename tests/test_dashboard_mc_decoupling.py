@@ -212,6 +212,7 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
         "TILES", "ageTile", "troubleChips", "trackerText", "trackerSpan",
         "stateLine", "startedClock", "endedClock", "shippedLine", "stoppedClock", "stoppedLine", "LINES", "hero", "jdPanel", "keepOpen",
         "legendItem", "shippedDur", "nowDur", "stepName", "legendWho", "reasonOf", "fillCaption", "journeyPanel", "nextPanel",
+        "selection", "pick", "fitJourney", "fitJourneys", "placeHits", "drawOne", "journeyFrame",
     } <= core
     assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
