@@ -7,9 +7,20 @@ from pathlib import Path
 import pytest
 
 from lib import job_detail
+from lib.dispatch.qa import CheckEvidence, Covered, Proceed, decide_gate
 from lib.dispatch.types import CIResult
 from lib.update_check import HeadDiff
-from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.qa_support import (
+    HEAD_A,
+    HEAD_B,
+    Harness,
+    approve_evidence_check,
+    qa_config,
+    qa_report,
+    ready,
+    scenarios,
+    verdict,
+)
 from tests.test_qa_cloud import Lab, doctor_failed, drifted, with_verify
 from tests.test_qa_scope_table import SRC, FakeDiff
 
@@ -69,6 +80,12 @@ def _lane_reports(run: Harness, comment_id: str, head: str, result: str) -> None
 
 def _ticket(run: Harness) -> list[tuple]:
     return run.rows("SELECT workflow_state, review_round FROM ticket_state")
+
+
+def _evidence_checks(run: Harness) -> list[tuple]:
+    return run.rows(
+        "SELECT head, state FROM jobs WHERE action = 'review' AND json_extract(detail, '$.source') = 'qa-evidence'"
+    )
 
 
 def _fix_detail(run: Harness) -> dict:
@@ -131,11 +148,30 @@ def _qa_no_scenarios(tmp_path: Path) -> tuple[Harness, str, tuple]:
     return run, HEAD_A, (None, "qa-no-scenarios")
 
 
+def test_approve_gate_row_for_a_reported_pass_checks_its_evidence_once() -> None:
+    assert decide_gate("APPROVE", Covered("q1")) == CheckEvidence("q1")
+    assert decide_gate("APPROVE", Covered("q1"), checked=True) == Proceed()
+    assert decide_gate("APPROVE", Covered()) == Proceed()
+
+
+def test_approve_with_a_reported_pass_ships_after_its_evidence_check(tmp_path: Path) -> None:
+    run, head, qa_row = _pass_at_a(tmp_path)
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert _evidence_checks(run) == [(HEAD_A, "queued")]
+
+    approve_evidence_check(run)
+    run.poll()
+
+    assert run.rows("SELECT result, reason FROM qa_runs WHERE head = ? AND arm = 'primary'", head) == [qa_row]
+    assert run.actions.handoffs == [head]
+
+
 @pytest.mark.parametrize(
     "approved_head",
-    [_pass_at_a, _same_patch_id, _outside_qa_paths, _qa_not_required, _qa_no_scenarios],
+    [_same_patch_id, _outside_qa_paths, _qa_not_required, _qa_no_scenarios],
     ids=[
-        "pass",
         "carried-same-patch-id",
         "carried-outside-qa-paths",
         "qa-not-required",
@@ -148,6 +184,7 @@ def test_approve_with_covering_qa_ships(tmp_path: Path, approved_head) -> None:
 
     assert run.rows("SELECT result, reason FROM qa_runs WHERE head = ? AND arm = 'primary'", head) == [qa_row]
     assert run.actions.handoffs == [head]
+    assert _evidence_checks(run) == []
 
 
 def test_approve_with_a_fail_spends_the_round_on_a_qa_fix(tmp_path: Path) -> None:
@@ -239,6 +276,10 @@ def test_approve_while_qa_runs_waits_then_ships_on_pass(tmp_path: Path) -> None:
 
     run.post("q1", qa_report(HEAD_A, "PASS"))
     run.poll(2)
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run)
+    run.poll()
     assert run.actions.handoffs == [HEAD_A]
 
 
@@ -258,6 +299,10 @@ def test_approve_with_no_qa_row_queues_qa_and_ships_once_a_pass_covers(tmp_path:
 
     run.post("q1", qa_report(HEAD_A, "PASS"))
     run.poll(2)
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run)
+    run.poll()
     assert run.actions.handoffs == [HEAD_A]
 
 

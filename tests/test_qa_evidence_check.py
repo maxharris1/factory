@@ -7,17 +7,19 @@ from pathlib import Path
 import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
-from lib import handoff_check
+from lib import handoff_check, job_detail
 from lib.brief import render_brief
 from lib.dispatch.types import Comment
 from lib.factory_md import parse_factory_context
 from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
+from lib.queue import JobRequest
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
     REPO,
     TICKET,
     Harness,
+    approve_evidence_check,
     qa_config,
     qa_report,
     ready,
@@ -149,6 +151,58 @@ def test_queue_evidence_check_carries_qa_evidence_dedupes_and_keeps_state(tmp_pa
     assert run.qa_runs() == before_qa_runs
 
 
+def test_a_cancelled_evidence_check_queues_again_but_a_live_one_dedupes(tmp_path: Path) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
+    snapshot = run.thread.snapshot()
+
+    def queue() -> tuple[bool, Comment | None]:
+        return run.dispatcher._queue_evidence_check(
+            snapshot, approve, head=HEAD_A, review_round=1, report_id="9001"
+        )
+
+    assert queue() == (True, None)
+    [(first,)] = run.rows("SELECT id FROM jobs WHERE dedupe_key = ?", _check_key("9001"))
+    run.queue.cancel(first, "paused-by:question")
+    assert queue() == (True, None)
+    assert queue() == (False, None)
+
+    assert _evidence_checks(run) == [
+        (_check_key("9001"), "1/3", "cancelled"),
+        (f"{_check_key('9001')}:1", "1/3", "queued"),
+    ]
+
+
+def test_a_failed_evidence_check_whose_retry_was_cancelled_queues_again(tmp_path: Path) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
+    snapshot = run.thread.snapshot()
+
+    def queue() -> tuple[bool, Comment | None]:
+        return run.dispatcher._queue_evidence_check(
+            snapshot, approve, head=HEAD_A, review_round=1, report_id="9001"
+        )
+
+    assert queue() == (True, None)
+    first = run.queue.claim("codex")
+    assert first is not None
+    run.queue.finish(first.id, owner="codex", handoff_comment_id=None)
+    assert queue() == (False, None)
+    retry, _inserted = run.queue.enqueue_retry(
+        first.id, replace(first.request, attempt=2), dedupe_key=f"t6-retry:{first.id}:g2"
+    )
+    assert queue() == (False, None)
+    run.queue.cancel(retry.id, "paused-by:question")
+
+    assert queue() == (True, None)
+    assert queue() == (False, None)
+    assert _evidence_checks(run) == [
+        (_check_key("9001"), "1/3", "failed"),
+        (f"t6-retry:{first.id}:g2", "1/3", "cancelled"),
+        (f"{_check_key('9001')}:1", "1/3", "queued"),
+    ]
+
+
 def test_queue_evidence_check_without_evidence_line_keeps_none_evidence_url(tmp_path: Path) -> None:
     run, approve = _waiting_approve(tmp_path)
     run.post("9003", qa_report(HEAD_A, "PASS", body="| qa-1 | ac-1 | Verified | local |\n"))
@@ -201,26 +255,20 @@ def test_evidence_check_approve_recorded_without_shipping_and_hidden_from_latest
     ) == [("queued",)]
 
 
-def test_evidence_check_approve_recorded_in_merge_queue(tmp_path: Path) -> None:
-    run, approve = _waiting_approve(tmp_path, ship="handoff", finish_line="merge")
+def test_evidence_check_approve_releases_the_waiting_approve_into_the_merge_queue(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path, ship="handoff", finish_line="merge")
     run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
     run.finish("qa", "9001")
     run.poll(2)
-    assert _state(run) == ("merge-queue", 0)
-    ship_intents_before = run.rows("SELECT comment_id, status FROM ship_intents ORDER BY rowid")
+    assert _state(run) == ("review", 0)
+    assert run.rows("SELECT * FROM ship_intents") == []
 
-    assert run.dispatcher._queue_evidence_check(
-        run.thread.snapshot(), approve, head=HEAD_A, review_round=1, report_id="9001"
-    ) == (True, None)
-    job = run.queue.claim("codex")
-    assert job is not None
-    run.post("e1", _evidence_approve(HEAD_A, "1/3"))
-    run.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    approve_evidence_check(run)
+    assert _outcome(run, "e1") == "evidence-check-approved"
     run.poll()
 
-    assert _outcome(run, "e1") == "evidence-check-approved"
     assert _state(run) == ("merge-queue", 0)
-    assert run.rows("SELECT comment_id, status FROM ship_intents ORDER BY rowid") == ship_intents_before
+    assert [row[0] for row in run.rows("SELECT comment_id FROM ship_intents ORDER BY rowid")] == ["v1"]
     latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
     assert latest is not None and latest[0].id == "v1"
 
@@ -346,8 +394,9 @@ def test_evidence_job_unmarked_verdict_rejected_by_handoff_check_and_dispatcher(
     assert run.rows("SELECT comment_id FROM verdict_heads WHERE comment_id = '9002'") == []
 
     run.poll()
-    assert _outcome(run, "v1") == "handed-off"
-    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+    assert _outcome(run, "v1") is None
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == []
+    assert run.actions.handoffs == []
 
 
 def test_evidence_job_unmarked_revise_rejected_without_spending_round(tmp_path: Path) -> None:
@@ -377,3 +426,282 @@ def test_running_evidence_job_does_not_hold_unmarked_verdict_pending(tmp_path: P
     assert run.rows("SELECT state FROM jobs WHERE id = ?", job.id) == [("running",)]
     latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
     assert latest is not None and latest[0].id == "v1"
+
+
+def _evidence_checks(run: Harness) -> list[tuple]:
+    return run.rows(
+        "SELECT dedupe_key, json_extract(detail, '$.round'), state FROM jobs "
+        "WHERE action = 'review' AND json_extract(detail, '$.source') = 'qa-evidence' ORDER BY rowid"
+    )
+
+
+def _check_key(report_id: str) -> str:
+    return f"review:{REPO.lower()}\x1f{TICKET}:{HEAD_A}:r1:qa-{report_id}"
+
+
+def _qa_passes(run: Harness, report_id: str) -> None:
+    run.post(report_id, qa_report(HEAD_A, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"))
+    run.finish("qa", report_id)
+
+
+def _reported_again(run: Harness, report_id: str, body: str) -> None:
+    run.post(report_id, body)
+    with run.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO qa_runs (run_id, repo, ticket_id, head, patch_id, round, attempt, scope, runner, arm,
+                                 job_id, state, result, cause, reason, comment_id, started_at, finished_at)
+            SELECT ?, repo, ticket_id, head, patch_id, round, attempt + 1, scope, ?, arm,
+                   job_id, 'reported', ?, ?, NULL, ?, started_at, finished_at
+            FROM qa_runs WHERE head = ? AND arm = 'primary' ORDER BY rowid DESC LIMIT 1
+            """,
+            (
+                f"run-{report_id}",
+                f"runner-{report_id}",
+                "FAIL" if "result=FAIL" in body else "PASS",
+                "product" if "result=FAIL" in body else None,
+                report_id,
+                HEAD_A,
+            ),
+        )
+        connection.commit()
+
+
+def test_pass_after_approve_queues_one_evidence_check_and_releases_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]
+    assert _state(run) == ("review", 0)
+    assert run.actions.handoffs == []
+    assert _outcome(run, "v1") is None
+
+    approve_evidence_check(run)
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == []
+
+    run.poll()
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
+    assert len(_evidence_checks(run)) == 1
+
+
+def _failed_ship_to_redrive(run: Harness) -> None:
+    with run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ship_intents (repo, ticket_id, comment_id, head, policy, status, redrive) "
+            "VALUES (?, ?, 'v1', ?, 'handoff', 'failed', 'eligible')",
+            (REPO.lower(), TICKET, HEAD_A),
+        )
+        connection.execute(
+            "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) "
+            "VALUES (?, ?, 'v1', 'failed-verdict-GitHubAdapterError')",
+            (REPO.lower(), TICKET),
+        )
+        connection.commit()
+
+
+def test_redrive_path_waits_for_evidence_check_then_ships_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _failed_ship_to_redrive(run)
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]
+    assert run.rows("SELECT status, redrive FROM ship_intents") == [("failed", "eligible")]
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run)
+    run.poll()
+
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT status, redrive FROM ship_intents") == [("completed", "spent")]
+
+
+def test_second_pass_queues_distinct_check_and_fail_after_check_does_not_ship(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(2)
+    _reported_again(run, "q2", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/q2\n"))
+    run.poll(3)
+
+    assert _evidence_checks(run) == [
+        (_check_key("q1"), "1/3", "queued"),
+        (_check_key("q2"), "1/3", "queued"),
+    ]
+
+    approve_evidence_check(run, "e1")
+    run.poll()
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == []
+
+    _reported_again(
+        run,
+        "q3",
+        qa_report(
+            HEAD_A,
+            "FAIL",
+            cause="product",
+            body="- [blocking] f-1 broken\nEvidence: https://evidence.example/run/q3\n| qa-1 | ac-1 | Failed | x |\n",
+        ),
+    )
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT * FROM ship_intents") == []
+    assert [row[:2] for row in run.rows("SELECT action, head FROM jobs WHERE action = 'fix'")] == [("fix", HEAD_A)]
+    assert len(_evidence_checks(run)) == 2
+
+
+def test_approving_review_carrying_report_ships_without_evidence_check(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    with run.queue.connect() as connection:
+        [(job_id, detail)] = connection.execute(
+            "SELECT id, detail FROM jobs WHERE action = 'review' AND handoff_comment_id = 'v1'"
+        ).fetchall()
+        data = json.loads(job_detail.load_row(connection, job_id, detail) or "{}")
+        data["evidence"]["qa"] = {"report_id": "q1", "result": "PASS", "report_url": None, "evidence_url": None}
+        slim, spill = job_detail.split(json.dumps(data))
+        assert spill is not None
+        job_detail.write(job_detail.root(connection), job_id, spill)
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (slim, job_id))
+        connection.commit()
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert run.actions.handoffs == [HEAD_A]
+    assert _evidence_checks(run) == []
+
+
+def test_retried_evidence_check_job_releases_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(2)
+    failed = run.queue.claim("codex")
+    assert failed is not None
+    run.queue.finish(failed.id, owner="codex", handoff_comment_id=None)
+    run.poll()
+
+    retried = [row for row in _evidence_checks(run) if row[2] == "queued"]
+    assert len(retried) == 1 and retried[0][0].startswith("t6-retry:")
+
+    approve_evidence_check(run)
+    run.poll()
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == [HEAD_A]
+
+
+def test_a_later_review_reusing_the_approve_id_does_not_carry_its_report_for_the_approve(
+    tmp_path: Path,
+) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    run.queue.enqueue(
+        JobRequest(
+            repo=REPO, ticket_id=TICKET, action="review", recipient="codex",
+            source_comment_id="r1", timeout_seconds=600, head=HEAD_A,
+            detail=json.dumps(
+                {
+                    "action": "review",
+                    "round": "2/3",
+                    "evidence": {
+                        "qa": {"report_id": "q1", "result": "PASS", "report_url": None, "evidence_url": None}
+                    },
+                }
+            ),
+        ),
+        dedupe_key="later-review",
+    )
+    later = run.queue.claim("codex")
+    assert later is not None
+    run.queue.finish(later.id, owner="codex", handoff_comment_id="v1")
+    _qa_passes(run, "q1")
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert _evidence_checks(run) == [(_check_key("q1"), "1/3", "queued")]
+
+
+@pytest.mark.parametrize("path", ["verdict", "redrive", "merge-queue"])
+def test_question_pause_in_evidence_check_keeps_waiting_approve_for_release(tmp_path: Path, path: str) -> None:
+    run, _approve = _waiting_approve(tmp_path, finish_line="merge" if path == "merge-queue" else "ready-for-review")
+    if path == "redrive":
+        _failed_ship_to_redrive(run)
+    _qa_passes(run, "q1")
+    run.poll(3)
+    run.finish("codex", "question")
+    run.post(
+        "question",
+        "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+        "## Questions\n1. Does the evidence cover the empty state?\n",
+    )
+    run.poll(3)
+    assert _state(run) == ("waiting-max", 0)
+    assert _outcome(run, "v1") == (None if path != "redrive" else "failed-verdict-GitHubAdapterError")
+
+    run.post("answers", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nAnswers.\n")
+    run.poll(2)
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run)
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    if path == "merge-queue":
+        assert _state(run) == ("merge-queue", 0)
+        assert [row[0] for row in run.rows("SELECT comment_id FROM ship_intents")] == ["v1"]
+    else:
+        assert run.actions.handoffs == [HEAD_A]
+        assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+
+
+QUESTION = (
+    "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+    "## Questions\n1. Does the evidence cover the empty state?\n"
+)
+ANSWER = "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nAnswers.\n"
+
+
+def test_repeated_question_pause_in_evidence_check_keeps_waiting_approve_for_release(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(3)
+    for n in (1, 2):
+        run.finish("codex", f"question{n}")
+        run.post(f"question{n}", QUESTION)
+        run.poll(3)
+        assert _state(run) == ("waiting-max", 0)
+        assert _outcome(run, "v1") is None
+        run.post(f"answer{n}", ANSWER)
+        run.poll(2)
+
+    approve_evidence_check(run)
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+
+
+def test_question_posted_before_evidence_check_registers_keeps_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "q1")
+    run.poll(3)
+    asking = run.queue.claim("codex")
+    assert asking is not None
+    run.post("question", QUESTION)
+    run.poll(3)
+    assert _state(run) == ("waiting-max", 0)
+    assert _outcome(run, "v1") is None
+
+    run.queue.finish(asking.id, owner="codex", handoff_comment_id="question")
+    run.post("answers", ANSWER)
+    run.poll(2)
+    approve_evidence_check(run)
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == [HEAD_A]

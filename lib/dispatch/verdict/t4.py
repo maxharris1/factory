@@ -16,7 +16,7 @@ from lib.dispatch.helpers import (
     _scope,
     _stack_wait,
 )
-from lib.dispatch.qa import EnsureQa, FixFromQa, MaintainSkill, ParkQa, RetryQa, Wait
+from lib.dispatch.qa import CheckEvidence, EnsureQa, FixFromQa, MaintainSkill, ParkQa, RetryQa, Wait
 from lib.dispatch.types import (
     AlreadyMergedShip,
     CIResult,
@@ -24,6 +24,7 @@ from lib.dispatch.types import (
     Registration,
     RetryableShipError,
     RetryableStateError,
+    RouteError,
     TrackedTicket,
 )
 from lib.dispatch.verdict.convergence import Repeated
@@ -81,6 +82,8 @@ class T4Mixin:
         stale_state = state not in ("review", "awaiting-ok") and not held_fix
         if state == "waiting-max" and self._paused_for_qa(ticket):
             return False, "waiting-max-qa"
+        if state == "waiting-max" and self._paused_evidence_check(ticket):
+            return False, "waiting-max-evidence-check"
         if state == "fixing" and self._carry_waits(ticket, approved_head):
             return False, "approve-carry-waits"
         if stale_state and self.ship.reconcile_handoff(ticket, reading_comment_id=comment.id):
@@ -164,6 +167,7 @@ class T4Mixin:
         refusal = self._approve_refusal(comment, fields)
         if refusal is not None:
             return True, refusal.outcome
+        self.qa.record_evidence_approval(ticket, comment.id, job)
         return True, "evidence-check-approved"
 
     def _paused_for_qa(self, ticket: TrackedTicket) -> bool:
@@ -173,6 +177,14 @@ class T4Mixin:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
         return row is not None and row["paused_action"] == "qa"
+
+    def _paused_evidence_check(self, ticket: TrackedTicket) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT paused_evidence_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        return row is not None and row["paused_evidence_state"] is not None
 
     def _held_approval_gate(
         self, ticket: TrackedTicket, comment: Comment, head: str, *, accepted_ready: bool = False,
@@ -195,9 +207,19 @@ class T4Mixin:
         self, ticket: TrackedTicket, comment: Comment, head: str, reported_round: int | None,
         *, accepted_ready: bool = False,
     ) -> tuple[bool, str] | None:
-        match self.qa.gate(ticket, "APPROVE", head):
+        match self.qa.gate(ticket, "APPROVE", head, approve_id=comment.id):
             case Wait(outcome):
                 return False, outcome
+            case CheckEvidence(report_id):
+                review_round = reported_round or self._review_context(ticket)[1] + 1
+                try:
+                    self._queue_evidence_check(
+                        ticket, comment, head=head, review_round=review_round, report_id=report_id
+                    )
+                except RouteError as error:
+                    self._reject_route(ticket, error)
+                    return False, "approve-evidence-check-route-rejected"
+                return False, "approve-evidence-check"
             case EnsureQa():
                 self.qa.enqueue(
                     ticket, comment, head=head, review_round=reported_round or 0, trigger="approve"
