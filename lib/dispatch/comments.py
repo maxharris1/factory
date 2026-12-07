@@ -328,7 +328,9 @@ class CommentsMixin:
                         # #108: a verdict with no re-entry behind it wakes nobody.
                         self._mark_handled(ticket, comment.id, "after-handoff")
                         continue
-                    elif self._blocked_by_another(ticket, comment):
+                    elif self._blocked_by_another(ticket, comment) and not (
+                        verdict == "APPROVE" and self._blocked_evidence_check(ticket)
+                    ):
                         handled, outcome = True, "verdict-while-blocked"
                     elif verdict == "REVISE":
                         handled, outcome = self._t3(ticket, comment, fields)
