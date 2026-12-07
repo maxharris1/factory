@@ -456,7 +456,8 @@ def test_verify_factory_backlog_all_filter_restores_the_rows_recorded_before_exp
     filters = journey[journey.index("**Project filters.**"):]
     filters = filters[:filters.index("\n")]
     assert "Note the gate rows" not in filters
-    assert filters.rstrip().endswith("renders exactly the capped baseline rows.")
+    all_click = filters[filters.index('Click `[data-project=""]`'):]
+    assert "renders exactly the capped baseline rows." in all_click
 
 
 def _source_rel(obj: object) -> str:
