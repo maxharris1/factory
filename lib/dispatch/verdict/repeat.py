@@ -33,7 +33,14 @@ from lib.dispatch.shared_rules import (  # noqa: F401
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, RoundGrant, TrackedTicket
-from lib.dispatch.verdict.convergence import Continue, Convergence, Repeated, RoundFindings, review_step, stop_policy
+from lib.dispatch.verdict.convergence import (
+    Convergence,
+    Repeated,
+    RoundFindings,
+    review_step,
+    shared_blocking,
+    stop_policy,
+)
 from lib.handoff import HandoffError, parse_comment, repeat_id
 from lib.markdown_items import MARKDOWN
 from lib.queue import JobRequest
@@ -52,6 +59,7 @@ class _EarlierRevise:
     round: int
     comment: Comment
     blocking: frozenset[str]
+    check: str | None = None
 
 
 @dataclass(frozen=True)
@@ -195,8 +203,6 @@ class RepeatBlockMixin:
     ) -> Convergence:
         handoff = parse_comment(comment.body)
         named = repeat_id(handoff)
-        if handoff.as_dict().get("check") == "qa-evidence" and named is None:
-            return Continue(reduced=False)
         earlier = [
             next(revises)
             for _, revises in groupby(self._accepted_revises(ticket, reported_round), key=lambda item: item.round)
@@ -205,9 +211,12 @@ class RepeatBlockMixin:
             reported_round or 0,
             verdict_blocking(comment, qa_ids),
             named,
+            check=handoff.as_dict().get("check"),
         )
         return review_step(
-            stop_policy(ticket.factory), [RoundFindings(item.round, item.blocking, None) for item in earlier], current
+            stop_policy(ticket.factory),
+            [RoundFindings(item.round, item.blocking, None, item.check) for item in earlier],
+            current,
         )
 
     def _accepted_revises(
@@ -233,21 +242,36 @@ class RepeatBlockMixin:
                 handoff = parse_comment(item.body)
             except HandoffError:
                 continue
-            number = _round_number(handoff.as_dict().get("round"))
+            fields = handoff.as_dict()
+            number = _round_number(fields.get("round"))
             if number is not None and number < (reported_round or 0):
-                found.append(_EarlierRevise(number, item, verdict_blocking(item, accepted[item.id])))
+                found.append(
+                    _EarlierRevise(number, item, verdict_blocking(item, accepted[item.id]), fields.get("check"))
+                )
         return sorted(found, key=lambda entry: (entry.round, _comment_order(entry.comment)), reverse=True)
 
     def _stop_question(
         self, ticket: TrackedTicket, verdict: Comment, stop: Stop, disputed: frozenset[str]
     ) -> str:
-        round_number = _round_number(_handoff(verdict.body)[0].get("round")) or 0
+        verdict_fields, _ = _handoff(verdict.body)
+        round_number = _round_number(verdict_fields.get("round")) or 0
         scoped = stop not in ("capped", "stalled") and bool(disputed)
-        rounds = [
-            (item.round, item.comment, disputed if scoped else item.blocking)
-            for item in reversed(self._accepted_revises(ticket, round_number))
-            if not scoped or item.blocking & disputed
-        ]
+        earlier = list(reversed(self._accepted_revises(ticket, round_number)))
+        if scoped:
+            verdict_check = verdict_fields.get("check")
+            try:
+                named = repeat_id(parse_comment(verdict.body))
+            except HandoffError:
+                named = None
+            current = RoundFindings(round_number, disputed, named, verdict_check)
+            matched = [
+                item
+                for item in earlier
+                if shared_blocking(RoundFindings(item.round, item.blocking, None, item.check), current)
+            ] or [item for item in earlier if item.blocking & disputed]
+            rounds = [(item.round, item.comment, disputed) for item in matched]
+        else:
+            rounds = [(item.round, item.comment, item.blocking) for item in earlier]
         rounds.append((round_number, verdict, disputed))
         exchanges = [
             StopExchange(
@@ -386,12 +410,16 @@ class RepeatBlockMixin:
     def _repeat_detail(
         self, ticket: TrackedTicket, comment: Comment, repeated: Repeated, reported_round: int | None, stops: int
     ) -> str:
+        comment_check = _handoff(comment.body)[0].get("check")
         same_round = [
             item
             for item in self._accepted_revises(ticket, reported_round)
             if item.round == repeated.earlier_round
         ]
         holding = next(
+            (item for item in same_round if item.check == comment_check and repeated.rule_id in item.blocking),
+            None,
+        ) or next(
             (item for item in same_round if repeated.rule_id in item.blocking),
             same_round[0] if same_round else None,
         )

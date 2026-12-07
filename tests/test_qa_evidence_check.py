@@ -712,7 +712,9 @@ def test_question_posted_before_evidence_check_registers_keeps_waiting_approve(t
 EVIDENCE_REVISE_BODY = "1. [blocking] f-1. Rule: QA must prove the happy path. Missing screenshot.\n"
 
 
-def _claim_and_revise_evidence(run: Harness, comment_id: str = "e1") -> None:
+def _claim_and_revise_evidence(
+    run: Harness, comment_id: str = "e1", *, body: str = EVIDENCE_REVISE_BODY
+) -> None:
     job = run.queue.claim("codex")
     assert job is not None
     detail = json.loads(job.request.detail or "{}")
@@ -720,7 +722,7 @@ def _claim_and_revise_evidence(run: Harness, comment_id: str = "e1") -> None:
     assert job.request.head is not None
     run.post(
         comment_id,
-        evidence_verdict(job.request.head, detail["round"], verdict_="REVISE", body=EVIDENCE_REVISE_BODY),
+        evidence_verdict(job.request.head, detail["round"], verdict_="REVISE", body=body),
     )
     run.queue.finish(job.id, owner="codex", handoff_comment_id=comment_id)
 
@@ -1160,3 +1162,181 @@ def test_evidence_check_revise_retires_covering_ready_without_extra_review_or_st
         )
     ] == [("fix", "e1", "2/3")]
     assert paused.rows("SELECT action FROM jobs WHERE recipient = 'grok' AND action = 'stale'") == []
+
+
+def _evidence_round(
+    run: Harness,
+    *,
+    number: int,
+    head: str,
+    body: str = EVIDENCE_REVISE_BODY,
+) -> None:
+    if number > 1:
+        run.finish("claude", f"r{number}")
+    run.post(f"r{number}", ready(head, round_=f"{number}/3", body=scenarios("qa-1")), head=head)
+    run.poll()
+    run.finish("codex", f"v{number}")
+    run.post(f"v{number}", verdict(head, "APPROVE", round_=f"{number}/3"))
+    run.poll()
+    report_id = str(9000 + number)
+    run.post(
+        report_id,
+        qa_report(head, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
+    )
+    run.finish("qa", report_id)
+    run.poll(2)
+    _claim_and_revise_evidence(run, f"e{number}", body=body)
+    run.poll(3)
+
+
+@pytest.mark.parametrize("stop_on", ["rounds", "convergence"])
+def test_consecutive_evidence_check_revises_with_same_finding_park_on_repeat(
+    tmp_path: Path, stop_on: str
+) -> None:
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on=stop_on),
+    )
+
+    _evidence_round(run, number=1, head=HEAD_A)
+    assert _outcome(run, "e1") == "queued-review-fix"
+    assert _state(run) == ("fixing", 1)
+
+    _evidence_round(run, number=2, head=HEAD_B)
+    assert _outcome(run, "e2") == "waiting-max-repeat"
+    assert _state(run) == ("waiting-max", 2)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert _outcome(run, "v2") == "superseded-approve"
+    assert run.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("clarify", "e2")
+    ]
+
+
+def test_consecutive_flat_evidence_check_revises_with_fresh_ids_stall_under_convergence(
+    tmp_path: Path,
+) -> None:
+    head_c = "c" * 40
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on="convergence"),
+    )
+
+    _evidence_round(
+        run,
+        number=1,
+        head=HEAD_A,
+        body="1. [blocking] f-1. Rule: QA must prove login. Missing screenshot.\n",
+    )
+    assert _outcome(run, "e1") == "queued-review-fix"
+
+    _evidence_round(
+        run,
+        number=2,
+        head=HEAD_B,
+        body="1. [blocking] f-2. Rule: QA must prove logout. Missing screenshot.\n",
+    )
+    assert _outcome(run, "e2") == "queued-review-fix"
+    assert _state(run) == ("fixing", 2)
+
+    _evidence_round(
+        run,
+        number=3,
+        head=head_c,
+        body="1. [blocking] f-3. Rule: QA must prove settings. Missing screenshot.\n",
+    )
+    assert _outcome(run, "e3") == "capped-review"
+    assert _state(run) == ("capped", 3)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert run.rows("SELECT stop FROM review_events WHERE comment_id = 'e3'") == [("stalled",)]
+    assert _outcome(run, "v3") == "superseded-approve"
+    assert run.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("capped", "e3")
+    ]
+
+
+def test_flat_full_reviews_then_evidence_check_revise_stalls_under_convergence(
+    tmp_path: Path,
+) -> None:
+    head_c = "c" * 40
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on="convergence"),
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    _qa_passes(run, "9001")
+    run.finish("codex", "v1")
+    run.post(
+        "v1",
+        verdict(HEAD_A, "REVISE", round_="1/3")
+        + "1. [blocking] f-1. Rule: the parser must reject prose.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v1") == "queued-review-fix"
+
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.finish("codex", "v2")
+    run.post(
+        "v2",
+        verdict(HEAD_B, "REVISE", round_="2/3")
+        + "1. [blocking] f-2. Rule: empty input must return None.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v2") == "queued-review-fix"
+
+    _evidence_round(run, number=3, head=head_c)
+    assert _outcome(run, "e3") == "capped-review"
+    assert _state(run) == ("capped", 3)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert run.rows("SELECT stop FROM review_events WHERE comment_id = 'e3'") == [("stalled",)]
+    assert _outcome(run, "v3") == "superseded-approve"
+    assert run.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("capped", "e3")
+    ]
+
+
+def test_full_revise_then_two_evidence_check_revises_parks_and_quotes_evidence_only(
+    tmp_path: Path,
+) -> None:
+    head_c = "c" * 40
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on="convergence"),
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    _qa_passes(run, "9001")
+    run.finish("codex", "v1")
+    run.post(
+        "v1",
+        verdict(HEAD_A, "REVISE", round_="1/3")
+        + "1. [blocking] f-1. Rule: the parser must reject prose.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v1") == "queued-review-fix"
+
+    _evidence_round(run, number=2, head=HEAD_B)
+    assert _outcome(run, "e2") == "queued-review-fix"
+    assert _state(run) == ("fixing", 2)
+
+    _evidence_round(run, number=3, head=head_c)
+    assert _outcome(run, "e3") == "waiting-max-repeat"
+    assert _state(run) == ("waiting-max", 3)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert _outcome(run, "v3") == "superseded-approve"
+    wakes = run.rows("SELECT action, source_comment_id, detail FROM jobs WHERE recipient = 'grok'")
+    assert len(wakes) == 1
+    assert wakes[0][:2] == ("clarify", "e3")
+    payload = json.loads(wakes[0][2])
+    assert "repeat-block: f-1" in payload["detail"]
+    assert "e2" in payload["question"]
+    assert "e3" in payload["question"]
+    assert "the parser must reject prose" not in payload["question"]
