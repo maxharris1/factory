@@ -17,9 +17,7 @@ from lib.dashboard_evals import UNRECORDED, evals_json
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import mc_shell, report
 from lib.dashboard_pages.shell import LIVE_PAGES
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_evals_view import POLLING
-from tests.test_dashboard_layout import needs_node, run_harness
+from tests.dashboard_test_support import POLL_HARNESS, POLLING, needs_node, run_harness
 from tests.test_dashboard_mc_shell import empty as mc_empty
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
 from tests.test_dashboard_static import _serve

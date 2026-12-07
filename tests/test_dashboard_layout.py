@@ -34,11 +34,24 @@ from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.dashboard_test_support import (  # noqa: F401
+    BAR,
+    CHART,
     HARNESS,
+    MINI,
     NODE,
+    ROOT,
+    _chart_source,
+    _full_width_selectors,
+    _history,
+    _no_script,
     _run_page,
+    _section,
+    _snapshot,
+    _text,
+    attention_count,
     needs_node,
     run_harness,
+    seeded,
 )
 from tests.test_dashboard import (
     FREE_TEXT_SECRETS,
@@ -48,12 +61,8 @@ from tests.test_dashboard import (
     WEBHOOK_URL,
     add_job,
     add_ticket,
-    seeded,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-CHART = ROOT / "model" / "chart.mmd"
-MINI = ROOT / "tests" / "fixtures" / "statechart" / "mini.mmd"
 NAV = (  # nav order (#78, #92, #777)
     "index.html", "job.html", "activity.html", "efficiency.html", "health.html",
 )
@@ -80,61 +89,8 @@ def _machines(tmp_path: Path) -> Path:
     return path
 
 
-def _history(connection: sqlite3.Connection) -> None:
-    """Ticket 40: built, reviewed, revised once, now in its second review.
-
-    The ticket has one completed review round; the running job's detail
-    says it is round 2 of 3, and that is the round a slot shows (#75)."""
-    add_ticket(connection, "maxharris1/cleffy", "40", state="review", review_round=1)
-    for job_id, action, recipient, state, created, detail in (
-        ("h-build", "build", "claude", "done", NOW - 5000, None),
-        ("h-review1", "review", "codex", "done", NOW - 4000, '{"round":"1/3"}'),
-        ("h-fix", "fix", "claude", "done", NOW - 3000, None),
-        ("h-review2", "review", "codex", "running", NOW - 2000, '{"round":"2/3"}'),
-    ):
-        add_job(
-            connection,
-            job_id,
-            action=action,
-            recipient=recipient,
-            state=state,
-            ticket_id="40",
-            created_at=created,
-            last_activity_at=NOW - 30,
-            detail=detail,
-        )
-
-
-def _snapshot(tmp_path: Path, **kwargs) -> dict:
-    db, log = seeded(tmp_path)
-    with sqlite3.connect(db) as connection:
-        _history(connection)
-    return collect_snapshot(db, log, now=NOW, **kwargs)
-
-
 def _pages(tmp_path: Path, **kwargs) -> dict[str, str]:
     return render_pages(_snapshot(tmp_path, **kwargs))
-
-
-def _no_script(html: str) -> str:
-    return re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.S)
-
-
-def _section(html: str, ident: str) -> str:
-    """The server-rendered markup of the element with this id."""
-    match = re.search(rf'<(section|article|div|aside|nav|main|a)\b[^>]*\bid="{re.escape(ident)}"', html)
-    assert match, ident
-    tag = match.group(1)
-    depth = 0
-    for item in re.finditer(rf"<(/?){tag}\b[^>]*>", html[match.start() :]):
-        depth += -1 if item.group(1) else 1
-        if depth == 0:
-            return html[match.start() : match.start() + item.end()]
-    raise AssertionError(f"unclosed {ident}")
-
-
-def _text(markup: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", markup)).strip()
 
 
 def _job_row(snapshot: dict, job: str) -> dict:
@@ -148,18 +104,6 @@ def _ticket_page(snapshot: dict, job: str) -> str:
 def _tile(html: str, snapshot: dict, job: str) -> re.Match | None:
     href = re.escape(ticket_page_href(_job_row(snapshot, job)))
     return re.search(rf'<a class="tile [^"]*" href="{href}" title="[^"]*\(job {re.escape(job)}\)">.*?</a>', html, re.S)
-
-
-def _chart_source(path: Path) -> tuple[set[str], set[tuple[str, str]]]:
-    """States and transitions read straight from a chart file, independently
-    of lib.dashboard_flow."""
-    text = path.read_text(encoding="utf-8")
-    names = dict(re.findall(r"^  (s\d+): (.+)$", text, flags=re.M))
-    edges = {
-        (names[a], names[b])
-        for a, b in re.findall(r"^  (s\d+) --> (s\d+)", text, flags=re.M)
-    }
-    return set(names.values()), edges
 
 
 # --- the pages and how they are written ----------------------------------------------
@@ -267,12 +211,6 @@ class _HudChildren(HTMLParser):
             self.depth -= 1
             if self.depth == self.hud:
                 self.hud = None
-
-
-def _full_width_selectors(css: str) -> set[str]:
-    css = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}", "", css)
-    return {selector.split()[-1] for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", css)
-            if "grid-column:1/-1" in body or "position:fixed" in body for selector in selectors.split(",")}
 
 
 def test_every_hud_child_spans_the_whole_grid(tmp_path: Path) -> None:
@@ -836,19 +774,7 @@ def test_the_harness_takes_an_action_list_past_the_linux_argument_cap(tmp_path: 
     assert out["steps"] == []
 
 
-# The shell on every page (#139): the TopBar's link state and caret, the band,
-# the attention strip and the status line.
-BAR = ["link", "link-text", "age", "clock", "caret", "band", "attention-strip", "statusline"]
 JOB = BAR + ["hud", "ticket-filter", "pipeline", "shipped", "tickets", "flow-template"]
-
-
-def attention_count(out: dict) -> str:
-    """The attention strip's count as the script drew it; "0" only when the
-    strip is hidden and empty, as it is when nothing needs attention."""
-    if out["hidden"]["attention-strip"]:
-        assert out["html"]["attention-strip"] == "", out["html"]["attention-strip"]
-        return "0"
-    return out["text"]["attention-count"]
 
 
 @needs_node

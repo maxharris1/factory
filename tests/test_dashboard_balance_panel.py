@@ -5,8 +5,14 @@ import pytest
 
 from lib.dashboard import render_pages
 from lib.dashboard_pages import efficiency
-from tests.test_dashboard_efficiency import _inner, _snapshot
-from tests.test_dashboard_layout import _run_page, _section, _text, needs_node
+from tests.dashboard_test_support import (
+    _inner,
+    _run_page,
+    _section,
+    _text,
+    efficiency_snapshot as _snapshot,
+    needs_node,
+)
 
 BOTH = ["server", pytest.param("script", marks=needs_node)]
 HEAD = ('<h2><span>Account balance</span>'

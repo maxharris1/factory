@@ -13,7 +13,7 @@ import pytest
 from lib import account_doctor
 from lib.account_requests import ADD_REFUSED
 from lib.dashboard import collect_snapshot, render_pages
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
 from tests import test_dashboard_settings as test_settings
 from tests.test_dashboard_accounts import (
     MACHINES,
@@ -30,7 +30,7 @@ from tests.test_dashboard_accounts import (
     world,
 )
 from tests.test_remote_start import config_of
-from tests.test_dashboard_layout import BAR, HARNESS, _no_script, _section, _text, needs_node
+from tests.dashboard_test_support import BAR, HARNESS, _no_script, _section, _text, needs_node
 
 CHECKED = "2027-01-15T07:55:00Z"
 CLAUDE_B_PC = "env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=/home/claude-bot/.factory-accounts/claude-b claude auth login"

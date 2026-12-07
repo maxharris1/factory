@@ -20,7 +20,7 @@ import pytest
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import render_pages
 from tests import test_dashboard_activity as activity
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, seeded
 from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
 

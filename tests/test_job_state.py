@@ -38,7 +38,7 @@ from lib.job_state import (
 )
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
-from tests.test_dashboard_layout import BAR, _run_page, attention_count, needs_node
+from tests.dashboard_test_support import BAR, _run_page, attention_count, needs_node
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, TRUSTED_LOGINS
 from tests.test_remote_start import FakeTransport, config_of, machines_file
 

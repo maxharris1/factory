@@ -30,9 +30,10 @@ from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.health import CODE_COMPONENTS
 from tests.test_dashboard import NOW, add_ticket, make_db, seeded
 from tests import test_dashboard_activity as activity
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
 from tests import test_dashboard_system as system
-from tests.test_dashboard_layout import BAR, JOB, _no_script, _run_page, _section, _snapshot, _text, needs_node
+from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _run_page, _section, _snapshot, _text, needs_node
+from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_pixelstrip import _node
 from tests.test_dashboard_lanes import FOLD, Browser, _page_with_status_stub, needs_chrome
 
@@ -1091,7 +1092,7 @@ def test_the_no_script_band_reflects_load(base: dict) -> None:
 
 
 def _place_harness() -> str:
-    return activity.HARNESS.replace(
+    return POLL_HARNESS.replace(
         "    } else if (kind === 'poll') {",
         "    } else if (kind === 'put') {\n"
         "      const scope = arg.in ? find(body, n => n.attrs.id === arg.in || n.className.split(' ')[0] === arg.in) : body;\n"
@@ -1299,7 +1300,7 @@ def test_focus_on_a_resolved_attention_item_falls_back_to_the_panel_root(
 
 def _link_harness() -> str:
     return (
-        activity.HARNESS.replace("const steps = [];", "const steps = [];\nlet failing = false;")
+        POLL_HARNESS.replace("const steps = [];", "const steps = [];\nlet failing = false;")
         .replace(
             "  return Promise.resolve({ok: true, status: 200,",
             "  if (failing) return Promise.reject(new Error('offline'));\n  return Promise.resolve({ok: true, status: 200,",

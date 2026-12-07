@@ -18,7 +18,7 @@ from lib import dashboard, dashboard_cli, dashboard_direct, health
 from lib.dashboard import SNAPSHOT_FILES
 from lib.dashboard_direct import TTL_SECONDS, DirectSnapshot, SnapshotUnavailable, last_cycle_end
 from tests.test_dashboard import NOW, add_job, seeded
-from tests.test_dashboard_evals_view import GOOD, write_week
+from tests.dashboard_test_support import GOOD, write_week
 
 WRITES = {
     sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,

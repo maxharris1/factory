@@ -21,7 +21,7 @@ import lib.dashboard_flow as flow
 import lib.dashboard_page as dashboard_page
 from lib.dashboard import collect_snapshot, render_pages
 from tests.test_dashboard import NOW, add_job, add_ticket
-from tests.test_dashboard_layout import (
+from tests.dashboard_test_support import (
     BAR,
     CHART,
     MINI,

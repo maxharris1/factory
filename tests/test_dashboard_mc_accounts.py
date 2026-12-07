@@ -23,15 +23,22 @@ from lib.dispatch.helpers import _router_picks
 from tests import test_dashboard_routing_editor as live_editor
 from tests import test_dashboard_settings_accounts as legacy
 from tests.test_dashboard import add_job, make_db
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_evals_view import POLLING as EVALS_POLLING
-from tests.test_dashboard_layout import _full_width_selectors, _section, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import (
+    POLL_HARNESS,
+    POLLING as EVALS_POLLING,
+    _dom,
+    _full_width_selectors,
+    _inner,
+    _section,
+    _snapshot,
+    needs_node,
+    run_harness,
+)
 from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
 from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_dashboard_report import SCORECARD_SAMPLE, _bundle, _served
 from tests.test_dashboard_static import _serve
 from tests.test_dashboard_tickets2 import _css_selectors
-from tests.test_dashboard_tickets_board import _dom, _inner
 from tests.test_dispatcher import ticket
 from tests.test_remote_start import config_of
 from tests.test_routing_review_off import ROUTED

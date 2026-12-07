@@ -20,7 +20,8 @@ from lib.dashboard_pages.common import ticket_address
 from lib.dashboard_telemetry import rollup_panel
 from lib.schema import EFFORTS
 from tests.golden.pages import pinned_version
-from tests.test_dashboard_layout import _held_more_than_running, _snapshot
+from tests.dashboard_test_support import _snapshot
+from tests.test_dashboard_layout import _held_more_than_running
 from tests.test_dashboard_ticket_detail import SHIPPED, _with_shipped
 
 GOLDEN = Path(__file__).parent / "golden" / "dashboard"

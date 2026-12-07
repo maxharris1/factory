@@ -27,7 +27,7 @@ from lib.pstack_pin import ROOT, load_pin, verify_pin
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_dashboard_inbox import OPEN_BULK, PASS_URL, QUEUED, SESSION, _bulk, _drawn, _ids, _results
-from tests.test_dashboard_layout import _snapshot, needs_node
+from tests.dashboard_test_support import _snapshot, needs_node
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
 SKILL_MD = SKILL_ROOT / "SKILL.md"

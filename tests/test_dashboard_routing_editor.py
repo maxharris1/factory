@@ -22,9 +22,8 @@ from lib.routing_settings import (
 )
 from lib.schema import EFFORTS
 from tests.test_dashboard import NOW, seeded
-from tests.test_dashboard_efficiency import _inner
 from tests.test_dashboard_golden import ROUTING_EDITOR
-from tests.test_dashboard_layout import _run_page, needs_node, run_harness
+from tests.dashboard_test_support import _inner, _run_page, needs_node, run_harness
 from tests.test_dashboard_lanes import browser, needs_chrome  # noqa: F401
 from tests.test_dashboard_settings import SIGNED_IN
 from tests.test_dashboard_settings_accounts import SCOPED_PICK, SET_ACTION

@@ -1,12 +1,26 @@
 import json
+import re
 import shutil
+import sqlite3
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
 import lib.dashboard as dashboard
-from lib.dashboard import render_pages, tickets_json
+from lib import usage_readings
+from lib.dashboard import collect_snapshot, render_pages, tickets_json
+from lib.usage_readings import Reading
+from tests.test_dashboard import NOW, add_job, add_ticket, seeded  # noqa: F401
+
+ROOT = Path(__file__).resolve().parents[1]
+CHART = ROOT / "model" / "chart.mmd"
+MINI = ROOT / "tests" / "fixtures" / "statechart" / "mini.mmd"
+
+# The shell on every page (#139): the TopBar's link state and caret, the band,
+# the attention strip and the status line.
+BAR = ["link", "link-text", "age", "clock", "caret", "band", "attention-strip", "statusline"]
 
 HARNESS = r"""
 const fs = require('fs');
@@ -217,3 +231,292 @@ def run_harness(
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
+
+
+def _history(connection: sqlite3.Connection) -> None:
+    """Ticket 40: built, reviewed, revised once, now in its second review.
+
+    The ticket has one completed review round; the running job's detail
+    says it is round 2 of 3, and that is the round a slot shows (#75)."""
+    add_ticket(connection, "maxharris1/cleffy", "40", state="review", review_round=1)
+    for job_id, action, recipient, state, created, detail in (
+        ("h-build", "build", "claude", "done", NOW - 5000, None),
+        ("h-review1", "review", "codex", "done", NOW - 4000, '{"round":"1/3"}'),
+        ("h-fix", "fix", "claude", "done", NOW - 3000, None),
+        ("h-review2", "review", "codex", "running", NOW - 2000, '{"round":"2/3"}'),
+    ):
+        add_job(
+            connection,
+            job_id,
+            action=action,
+            recipient=recipient,
+            state=state,
+            ticket_id="40",
+            created_at=created,
+            last_activity_at=NOW - 30,
+            detail=detail,
+        )
+
+
+def _snapshot(tmp_path: Path, **kwargs) -> dict:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _history(connection)
+    return collect_snapshot(db, log, now=NOW, **kwargs)
+
+
+def _no_script(html: str) -> str:
+    return re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.S)
+
+
+def _section(html: str, ident: str) -> str:
+    """The server-rendered markup of the element with this id."""
+    match = re.search(rf'<(section|article|div|aside|nav|main|a)\b[^>]*\bid="{re.escape(ident)}"', html)
+    assert match, ident
+    tag = match.group(1)
+    depth = 0
+    for item in re.finditer(rf"<(/?){tag}\b[^>]*>", html[match.start() :]):
+        depth += -1 if item.group(1) else 1
+        if depth == 0:
+            return html[match.start() : match.start() + item.end()]
+    raise AssertionError(f"unclosed {ident}")
+
+
+def _text(markup: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", markup)).strip()
+
+
+def _chart_source(path: Path) -> tuple[set[str], set[tuple[str, str]]]:
+    """States and transitions read straight from a chart file, independently
+    of lib.dashboard_flow."""
+    text = path.read_text(encoding="utf-8")
+    names = dict(re.findall(r"^  (s\d+): (.+)$", text, flags=re.M))
+    edges = {
+        (names[a], names[b])
+        for a, b in re.findall(r"^  (s\d+) --> (s\d+)", text, flags=re.M)
+    }
+    return set(names.values()), edges
+
+
+def _full_width_selectors(css: str) -> set[str]:
+    css = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}", "", css)
+    return {selector.split()[-1] for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", css)
+            if "grid-column:1/-1" in body or "position:fixed" in body for selector in selectors.split(",")}
+
+
+def attention_count(out: dict) -> str:
+    """The attention strip's count as the script drew it; "0" only when the
+    strip is hidden and empty, as it is when nothing needs attention."""
+    if out["hidden"]["attention-strip"]:
+        assert out["html"]["attention-strip"] == "", out["html"]["attention-strip"]
+        return "0"
+    return out["text"]["attention-count"]
+
+
+class _Tree(HTMLParser):
+    VOID = {"meta", "br", "img", "input", "hr", "link"}
+
+    def __init__(self, markup: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = {"tag": "root", "attrs": {}, "kids": []}
+        self._stack = [self.root]
+        self.feed(markup)
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        node = {"tag": tag, "attrs": {k: "" if v is None else v for k, v in attrs}, "kids": []}
+        self._stack[-1]["kids"].append(node)
+        if tag not in self.VOID:
+            self._stack.append(node)
+
+    def handle_endtag(self, tag: str) -> None:
+        while len(self._stack) > 1 and self._stack.pop()["tag"] != tag:
+            pass
+
+    def handle_data(self, data: str) -> None:
+        self._stack[-1]["kids"].append(data)
+
+
+def _dom(markup: str) -> dict:
+    return _Tree(markup).root
+
+
+def _inner(html: str, ident: str) -> str:
+    outer = _section(_no_script(html), ident)
+    return outer[outer.index(">") + 1 : outer.rindex("</")]
+
+
+BOARD_HARNESS = HARNESS.replace("let nowMs = 1800000003000;", f"let nowMs = {int(NOW * 1000)};").replace(
+    "    } else if (kind === 'record') {",
+    "    } else if (kind === 'press') {\n"
+    "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
+    "      if (!node) throw new Error('nothing to press: ' + JSON.stringify(arg));\n"
+    "      fire(node, 'click');\n"
+    "    } else if (kind === 'snap') {\n"
+    "      steps.push({snap: Object.fromEntries(arg.map(id => [id, ids[id].children.map(c => c.html()).join('')])),\n"
+    "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});\n"
+    "    } else if (kind === 'focus') {\n"
+    "      find(body, n => n.attrs[arg[0]] === arg[1]).focus();\n"
+    "    } else if (kind === 'hashchange') {\n"
+    "      windowListeners.hashchange.forEach(fn => fn());\n"
+    "    } else if (kind === 'type') {\n"
+    "      document.activeElement.value = arg;\n"
+    "      fire(document.activeElement, 'input');\n"
+    "    } else if (kind === 'keyon') {\n"
+    "      steps.push({keyon: arg, prevented: fire(document.activeElement, 'keydown', {key: arg}).defaultPrevented});\n"
+    "    } else if (kind === 'leave') {\n"
+    "      const to = find(body, n => (arg[0] === 'class' ? n.className : n.attrs[arg[0]]) === arg[1]);\n"
+    "      fire(document.activeElement, 'focusout', {relatedTarget: to});\n"
+    "      to.focus();\n"
+    "    } else if (kind === 'where') {\n"
+    "      steps.push({where: location.href || null, value: ids['find-ticket'].value || ''});\n"
+    "    } else if (kind === 'focused') {\n"
+    "      const node = document.activeElement;\n"
+    "      steps.push({focused: node && node.isConnected ? [node.tagName, node.attrs[arg]] : 'BODY'});\n"
+    "    } else if (kind === 'record') {",
+).replace(
+    "'</' + this.tagName + '>'; }",
+    "(this.tagName === 'input' ? '' : '</' + this.tagName + '>'); }",
+).replace(
+    "global.addEventListener = () => {};",
+    "const windowListeners = {hashchange: []};\n"
+    "global.addEventListener = (type, fn) => { if (windowListeners[type]) windowListeners[type].push(fn); };",
+)
+
+
+POLL_HARNESS = (
+    BOARD_HARNESS.replace("const status = JSON.parse(statusText);", "let status = JSON.parse(statusText);")
+    .replace(
+        "const intervals = [];",
+        "const intervals = [];\nconst realSetTimeout = setTimeout;\nconst polls = [];\n"
+        "global.setTimeout = (fn, ms) => { if (ms === 1500) polls.push(fn); return 0; };",
+    )
+    .replace("function act(actions) {", "async function act(actions) {")
+    .replace(
+        "    } else if (kind === 'press') {",
+        "    } else if (kind === 'poll') {\n"
+        "      status = arg;\n"
+        "      polls.splice(0).forEach(fn => fn());\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+        "    } else if (kind === 'press') {",
+    )
+    .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
+             "realSetTimeout(async () => {\n  await act(JSON.parse(actionsText));")
+)
+
+
+def feeder(*states: str) -> dict:
+    items = [{"repo": "maxharris1/cleffy", "issue": n, "state": state} for n, state in enumerate(states, 1)]
+    return {"eligible": 0, "fed": 0, "waiting_capacity": 0, "waiting_blocked": 0, "items": items}
+
+
+MACHINES = (
+    "devices:\n"
+    "  - name: box\n    local: true\n    slot_max: 3\n    harnesses:\n"
+    "      claude: claude-bot\n      codex: codex-bot\n      cursor: cursor-bot\n"
+    "  - name: pc\n    slot_max: 2\n    tailscale_name: pc\n    workdir_root: /w\n    factory_root: /f\n"
+    "    ssh_alias: pc-{bot}\n    harnesses:\n      claude: claude-bot\n"
+)
+
+
+def _machines(tmp_path: Path, text: str = MACHINES) -> Path:
+    path = tmp_path / "machines.yml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _store(connection: sqlite3.Connection, harness: str, bot: str, device: str, *readings: Reading) -> None:
+    usage_readings.store(connection, harness=harness, bot=bot, device=device, job_id="j", readings=list(readings))
+
+
+def _readings(connection: sqlite3.Connection) -> None:
+    _store(connection, "claude", "claude-bot", "box",
+           Reading("five_hour", 0.42, int(NOW + 7800), NOW - 600),
+           Reading("seven_day", 0.3, int(NOW + 3 * 86400), NOW - 600))
+    _store(connection, "claude", "claude-bot", "pc",
+           Reading("five_hour", 0.41, int(NOW + 7500), NOW - 60),
+           Reading("seven_day", 0.26, int(NOW + 3 * 86400), NOW - 60))
+    _store(connection, "codex", "codex-bot", "box",
+           Reading("five_hour", 0.1, int(NOW + 3600), NOW - 60),
+           Reading("seven_day", 0.8, int(NOW - 100), NOW - 60))
+    _store(connection, "codex", "codex-bot", "pc",
+           Reading("five_hour", 0.5, int(NOW + 3600), NOW - 3 * 3600),
+           Reading("seven_day", 0.5, int(NOW + 86400), NOW - 3 * 3600))
+
+
+def efficiency_snapshot(tmp_path: Path, *, readings: bool = True, telemetry: tuple[dict, ...] = ()) -> dict:
+    db, log = seeded(tmp_path)
+    if telemetry:
+        from tests.test_dashboard_telemetry import add_telemetry
+
+        for n, row in enumerate(telemetry):
+            add_telemetry(db, f"d-job-{n:03d}", **{"finished_at": NOW - 100 - n, "exit_code": 0,
+                                                   "exit_reason": "success; exit 0", **row})
+    with sqlite3.connect(db) as connection:
+        for repo, ticket, state, rounds in (
+            ("maxharris1/factory", "65", "merged", 0),
+            ("maxharris1/cleffy", "96", "merged", 0),
+            ("maxharris1/factory", "77", "done", 1),
+            ("maxharris1/factory", "98", "handed-off", 2),
+            ("maxharris1/factory", "99", "building", 0),
+        ):
+            add_ticket(connection, repo, ticket, state=state, review_round=rounds)
+        if readings:
+            _readings(connection)
+    return collect_snapshot(db, log, now=NOW, machines_path=_machines(tmp_path))
+
+
+GOOD = "weekly-2026-11-23.json"
+SINCE = "2026-11-16T13:00:00Z"
+UNTIL = "2026-11-23T13:00:00Z"
+
+
+def evals_report(metrics: dict | None = None) -> dict:
+    return {
+        "window": {"since": SINCE, "until": UNTIL},
+        "windowed_metrics": ["poll-errors"],
+        "metrics": {"tickets-succeeded": 3} if metrics is None else metrics,
+        "followups": [],
+        "qa": {"unrecorded": "no qa table"},
+    }
+
+
+def write_week(directory: Path, name: str, payload: object = None) -> Path:
+    path = directory / name
+    if isinstance(payload, bytes):
+        path.write_bytes(payload)
+    else:
+        text = payload if isinstance(payload, str) else json.dumps(payload or evals_report())
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
+POLLING = (
+    HARNESS.replace("function act(actions) {", "async function act(actions) {")
+    .replace("const intervals = [];", "const intervals = [];\nconst realSetTimeout = setTimeout;\nconst polls = [];\n"
+             "global.setTimeout = (fn, ms) => fn && fn.name === 'poll' ? polls.push(fn) : realSetTimeout(fn, ms);")
+    .replace("let evalsFetches = 0;", "let evalsFetches = 0;\nlet evalsServed = null;\nconst heldEvals = [];")
+    .replace(
+        "    const answer = evalsAnswer || {status: 404, body: null};\n"
+        "    return Promise.resolve(",
+        "    const answer = evalsServed || evalsAnswer || {status: 404, body: null};\n"
+        "    const reply = {ok: answer.status === 200, status: answer.status, json: () => Promise.resolve(answer.body)};\n"
+        "    if (answer.hold) return new Promise((resolve, reject) => heldEvals.push(\n"
+        "      {release: () => resolve(reply), drop: () => reject(new Error('dropped'))}));\n"
+        "    return Promise.resolve(",
+    )
+    .replace(
+        "    } else if (kind === 'record') {",
+        "    } else if (kind === 'poll') {\n"
+        "      Object.assign(status, arg);\n"
+        "      polls.splice(0).forEach(fn => fn());\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+        "    } else if (kind === 'serve') {\n"
+        "      evalsServed = arg;\n"
+        "    } else if (kind === 'drop' || kind === 'release') {\n"
+        "      heldEvals.splice(0).forEach(held => held[kind]());\n"
+        "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+        "    } else if (kind === 'record') {",
+    )
+    .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
+             "realSetTimeout(async () => {\n  await act(JSON.parse(actionsText));")
+)

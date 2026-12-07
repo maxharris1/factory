@@ -19,7 +19,7 @@ import pytest
 from lib import dashboard_telemetry, telemetry
 from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot_pages
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
-from tests.test_dashboard_layout import BAR, _no_script, _run_page, _section, needs_node
+from tests.dashboard_test_support import BAR, _no_script, _run_page, _section, needs_node
 from tests.test_dashboard_ticket_detail import TICKET_IDS, _quote, _ticket_server
 from tests.test_telemetry import _todos, _use, readable
 

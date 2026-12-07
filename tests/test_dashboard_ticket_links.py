@@ -13,7 +13,8 @@ from lib.dashboard import render_pages
 from lib.dashboard_pages.activity import relay_threads
 from lib.dashboard_pages.common import anchor, ticket_address, ticket_page_href
 from tests.test_dashboard_activity import activity_snapshot
-from tests.test_dashboard_layout import BAR, JOB, _no_script, _run_page, _section, _snapshot, needs_node
+from tests.dashboard_test_support import BAR, _no_script, _run_page, _section, _snapshot, needs_node
+from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_system import CHROME, _Chrome
 from tests.test_dashboard_ticket_detail import _open, _serve, _wait
 

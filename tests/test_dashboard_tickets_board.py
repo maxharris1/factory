@@ -16,8 +16,10 @@ import lib.dashboard_page as page
 from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages.common import _ticket, ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as layout
 from tests import test_dashboard_pixelstrip as pixelstrip
+from tests.dashboard_test_support import BOARD_HARNESS as HARNESS, _Tree, _dom, _inner  # noqa: F401
+from tests.test_dashboard_layout import _slots_table
 from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard import AUT0, NOW, _hand_off_in_linear, add_job, add_ticket, make_db
 
@@ -63,7 +65,7 @@ def board_snapshot(tmp_path: Path) -> dict:
         connection.execute(
             "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
             "VALUES (?, ?, 'abc123', ?, 'label', 'c-hold', ?)", (repo, ticket_id, APPROVER, NOW - 300))
-        layout._slots_table(connection)
+        _slots_table(connection)
         for state, (job_id, action, recipient, detail) in JOBS.items():
             repo, ticket_id = tickets[state]
             add_job(connection, job_id, action=action, recipient=recipient, state="running", repo=repo,
@@ -78,33 +80,6 @@ def board_snapshot(tmp_path: Path) -> dict:
     log = tmp_path / "poller.log"
     log.write_text("cycle\n", encoding="utf-8")
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
-
-
-class _Tree(HTMLParser):
-    VOID = {"meta", "br", "img", "input", "hr", "link"}
-
-    def __init__(self, markup: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.root = {"tag": "root", "attrs": {}, "kids": []}
-        self._stack = [self.root]
-        self.feed(markup)
-
-    def handle_starttag(self, tag: str, attrs: list) -> None:
-        node = {"tag": tag, "attrs": {k: "" if v is None else v for k, v in attrs}, "kids": []}
-        self._stack[-1]["kids"].append(node)
-        if tag not in self.VOID:
-            self._stack.append(node)
-
-    def handle_endtag(self, tag: str) -> None:
-        while len(self._stack) > 1 and self._stack.pop()["tag"] != tag:
-            pass
-
-    def handle_data(self, data: str) -> None:
-        self._stack[-1]["kids"].append(data)
-
-
-def _dom(markup: str) -> dict:
-    return _Tree(markup).root
 
 
 def _all(node: dict, pred) -> list[dict]:
@@ -139,52 +114,9 @@ def _wide(node: dict) -> dict:
                              if not (isinstance(kid, dict) and _cls("tk-narrow")(kid))]}
 
 
-def _inner(html: str, ident: str) -> str:
-    outer = layout._section(layout._no_script(html), ident)
-    return outer[outer.index(">") + 1 : outer.rindex("</")]
-
-
 def _server(snapshot: dict) -> dict[str, str]:
     html = render_pages(snapshot)["job.html"]
     return {ident: _inner(html, ident) for ident in BOARD}
-
-
-HARNESS = layout.HARNESS.replace("let nowMs = 1800000003000;", f"let nowMs = {int(NOW * 1000)};").replace(
-    "    } else if (kind === 'record') {",
-    "    } else if (kind === 'press') {\n"
-    "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
-    "      if (!node) throw new Error('nothing to press: ' + JSON.stringify(arg));\n"
-    "      fire(node, 'click');\n"
-    "    } else if (kind === 'snap') {\n"
-    "      steps.push({snap: Object.fromEntries(arg.map(id => [id, ids[id].children.map(c => c.html()).join('')])),\n"
-    "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});\n"
-    "    } else if (kind === 'focus') {\n"
-    "      find(body, n => n.attrs[arg[0]] === arg[1]).focus();\n"
-    "    } else if (kind === 'hashchange') {\n"
-    "      windowListeners.hashchange.forEach(fn => fn());\n"
-    "    } else if (kind === 'type') {\n"
-    "      document.activeElement.value = arg;\n"
-    "      fire(document.activeElement, 'input');\n"
-    "    } else if (kind === 'keyon') {\n"
-    "      steps.push({keyon: arg, prevented: fire(document.activeElement, 'keydown', {key: arg}).defaultPrevented});\n"
-    "    } else if (kind === 'leave') {\n"
-    "      const to = find(body, n => (arg[0] === 'class' ? n.className : n.attrs[arg[0]]) === arg[1]);\n"
-    "      fire(document.activeElement, 'focusout', {relatedTarget: to});\n"
-    "      to.focus();\n"
-    "    } else if (kind === 'where') {\n"
-    "      steps.push({where: location.href || null, value: ids['find-ticket'].value || ''});\n"
-    "    } else if (kind === 'focused') {\n"
-    "      const node = document.activeElement;\n"
-    "      steps.push({focused: node && node.isConnected ? [node.tagName, node.attrs[arg]] : 'BODY'});\n"
-    "    } else if (kind === 'record') {",
-).replace(
-    "'</' + this.tagName + '>'; }",
-    "(this.tagName === 'input' ? '' : '</' + this.tagName + '>'); }",
-).replace(
-    "global.addEventListener = () => {};",
-    "const windowListeners = {hashchange: []};\n"
-    "global.addEventListener = (type, fn) => { if (windowListeners[type]) windowListeners[type].push(fn); };",
-)
 
 
 def _script(tmp_path: Path, snapshot: dict, actions: list | None = None, page_from: dict | None = None) -> dict:

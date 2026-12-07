@@ -27,8 +27,7 @@ from lib.dashboard_pages.shell import _PAGE_NAMES, LIVE_PAGES
 from lib.factory_md import load_factory_md
 from lib.orch_yml import OrchConfig
 from tests.test_dashboard import NOW, make_db, seeded
-from tests import test_dashboard_tickets_board as board
-from tests.test_dashboard_layout import BAR, NODE, _no_script, _run_page, _section, _text, needs_node, run_harness
+from tests.dashboard_test_support import BAR, BOARD_HARNESS, NODE, _no_script, _run_page, _section, _text, needs_node, run_harness
 from tests.test_project_rules import FIXTURES, fixture_world
 
 NEWEST = "aaaaaaaaaaaa"
@@ -344,7 +343,7 @@ def test_script_process_table_times_drop_the_et_their_header_already_names(tmp_p
     assert "waiter codex-bot @ box, device-probe · started Jan 15 2:55:00 AM ET" in _drift_meta(out["html"]["drift"])
 
 
-DETAILS_HARNESS = board.HARNESS.replace(
+DETAILS_HARNESS = BOARD_HARNESS.replace(
     "    } else if (kind === 'record') {",
     "    } else if (kind === 'details') {\n"
     "      const node = pick({cls: 'sys-details'});\n"

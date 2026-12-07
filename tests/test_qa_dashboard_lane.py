@@ -14,7 +14,7 @@ import pytest
 
 from lib import dashboard_usage, usage_readings
 from lib.dashboard_pages import backlog, inbox
-from tests.test_dashboard_layout import _snapshot
+from tests.dashboard_test_support import _snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"

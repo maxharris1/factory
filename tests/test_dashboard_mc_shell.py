@@ -12,8 +12,7 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets, 
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import inbox, mc_shell
 from tests.test_dashboard import NOW, make_db
-from tests.test_dashboard_activity import HARNESS as POLL_HARNESS
-from tests.test_dashboard_layout import _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import POLL_HARNESS, _snapshot, needs_node, run_harness
 from tests.test_dashboard_machine import account_recovery
 from tests.test_dashboard_static import _serve
 
