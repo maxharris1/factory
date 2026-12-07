@@ -9,7 +9,6 @@ Can come next lists normal ways on, then human waits, then stops.
 import copy
 import dataclasses
 import functools
-import hashlib
 import html
 import http.server
 import json
@@ -34,9 +33,19 @@ from tests import test_dashboard_attention_actions as attention
 from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
 from tests.dashboard_test_support import (
-    BAR,
+    EXPOSURE_ADDRESS,
     HARNESS,
     POLL_HARNESS as POLLING,
+    REAL,
+    RECORD,
+    SHIPPED,
+    TICKET_IDS,
+    _exposed,
+    _quote,
+    _requeued_after_a_run,
+    _ticket_server,
+    _visit,
+    _with_shipped,
     _dom,
     _no_script,
     _run_page,
@@ -868,23 +877,12 @@ def test_the_hold_ok_shows_the_whole_head_it_pins_and_the_whole_new_head(tmp_pat
 
 # --- #531a: ticket.html#t=<repo>#<ticket>, one live ticket keyed by ticket ------------------------
 
-TICKET_IDS = BAR + ["hud", "ticketview"]
 AT_SNAPSHOT = [["advance", -3]]
 LIVE = {"running": ("maxharris1/cleffy#40", "h-review"), "queued": ("maxharris1/cleffy#12", "g-grok-c")}
 SECTIONS = ["Live run", "Journey", "Can come next", "Run log", "Full state chart"]
 RUNNING_SECTIONS = ["Live run", "Journey", "Can come next", "Run log", "Exposure", "Full state chart"]
 LIVE_SECTIONS = {"running": RUNNING_SECTIONS, "queued": SECTIONS}
 AWKWARD = ["a/b", "a#b", "50%", "a b", "!*'()", "Ünï-çødé", "~2"]
-
-
-def _quote(address: str) -> str:
-    return urllib.parse.quote(address, safe="-_.!~*'()")
-
-
-def _ticket_server(snapshot: dict, address: str | None) -> str:
-    view = ticket_detail.ticket_view(snapshot, address)
-    assert view.startswith('<div id="ticketview">') and view.endswith("</div>")
-    return view[len('<div id="ticketview">'):-len("</div>")]
 
 
 def _ticket_script(tmp_path: Path, snapshot: dict, hash_: str, actions: list | None = None) -> str:
@@ -1077,28 +1075,6 @@ def test_a_queued_ticket_says_who_it_waits_for_and_holds_still(tmp_path: Path) -
                                              ("not started", "last heartbeat")], render
 
 
-def _requeued_after_a_run(tmp_path: Path) -> dict:
-    import sqlite3
-    from lib.dashboard import collect_snapshot
-    from lib.device_pool import DevicePool
-    from lib.job_state import requeue_link_drop
-    from lib.machines_yml import MachinesConfig
-    from lib.queue import SQLiteJobQueue
-    from tests.test_dashboard import NOW, add_job, seeded
-    from tests.test_dashboard_telemetry import add_telemetry
-
-    db, log = seeded(tmp_path)
-    DevicePool(SQLiteJobQueue(db, clock=lambda: NOW), MachinesConfig(devices=()))
-    with sqlite3.connect(db) as connection:
-        add_job(connection, "r-retry", action="fix", recipient="codex", state="failed", ticket_id="52")
-    add_telemetry(db, "r-retry", finished_at=NOW - 30, exit_code=0, exit_reason="done")
-    with sqlite3.connect(db) as connection:
-        assert requeue_link_drop(connection, "r-retry", now=NOW - 5, reason="SSH link dropped")
-    snapshot = collect_snapshot(db, log, now=NOW)
-    assert _row(snapshot, "r-retry")["telemetry"]["tokens_in"] == 24763
-    return snapshot
-
-
 @needs_node
 def test_a_requeued_ticket_s_live_run_says_not_started_yet_over_the_last_run(tmp_path: Path) -> None:
     snapshot = _requeued_after_a_run(tmp_path)
@@ -1288,8 +1264,6 @@ def test_the_ticket_page_never_scrolls_sideways_on_a_phone(tmp_path: Path, kind:
     assert width == 375
 
 
-SHIPPED = "maxharris1/cleffy#88"
-RECORD = {"idle": "maxharris1/tracy-harris-coaching#5", "stopped": "aut0-code/aut0#AUT-7", "shipped": SHIPPED}
 NO_JOB_SECTIONS = {"idle": ["Journey", "Can come next", "Run log", "Full state chart"],
                    "shipped": ["Run summary", "Journey", "Run log", "Ended", "Full state chart"],
                    "stopped": ["Why it stopped", "Journey", "Run log", "Full state chart"]}
@@ -1305,27 +1279,6 @@ POLLED = POLLING.replace(
     "      steps.push({tickets: ticketFetches});\n"
     "    } else if (kind === 'poll') {",
 )
-
-
-def _visit(state: str, who: str, at: float, took: float | None, reason: str | None, current: bool = False) -> dict:
-    return {"state": state, "who": who, "started_at": at, "duration_seconds": took, "time_known": True,
-            "off_chart": False, "reason": reason, "current": current}
-
-
-def _with_shipped(snapshot: dict) -> dict:
-    visits = [_visit("intake", "script", NOW - 9000, 600, None),
-              _visit("building", "codex", NOW - 8400, 4800, "plan approved"),
-              _visit("merged", "script", NOW - 3600, None, "PR merged", current=True)]
-    snapshot[RECORDS][SHIPPED] = {
-        "repo": "maxharris1/cleffy", "ticket_id": "88", "state": "merged", "state_age_seconds": 3600, "round": 2,
-        "hops": 2, "off_chart_count": 0, "terminal": True, "hops_to_shipped": 0, "all_durations_known": False,
-        "visits": visits, "stopped": None, "jobs": [],
-        "shipped": {"at": NOW - 3600, "how": "merged", "intake_to_ship_seconds": 5400, "revise_rounds": 2, "jobs": 3,
-                    "tokens_in": None, "tokens_out": None, "cost_usd": None},
-    }
-    snapshot["tickets"].append({**snapshot["tickets"][-1], "repo": "maxharris1/cleffy", "ticket_id": "88", "source": "#88",
-                                "pr": "91", "state": "merged", "round": 2})
-    return snapshot
 
 
 def _unloaded(snapshot: dict) -> dict:
@@ -2554,12 +2507,8 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
         assert got["drawn"] > 0, ("the refit canvas is painted", kind, width, height, got)
 
 
-EXPOSURE_ADDRESS = "maxharris1/factory#1014"
 INDEPENDENT = Exposure("independent-model", "independent-cli 1.2.3", "a" * 64, ("/review/SKILL.md",),
                        "independent-host", "b" * 40, "high", "claude")
-REAL = Exposure("gpt-5.5-codex", "codex-cli 0.98.0", hashlib.sha256(b"brief").hexdigest(),
-                ("/skills/factory-reviewer/SKILL.md", "/skills/poteto-mode/SKILL.md"), "mac-mini-2",
-                "d60fba4d163ee847997dad6036db1f19e26b2e4a", "high", "codex")
 UNKNOWN = Exposure("unknown", "unknown", "unknown", None, "unknown", "unknown", "unknown", "unknown")
 
 
@@ -2568,25 +2517,6 @@ def _shown(found: Exposure, number: str = "unknown") -> list[tuple[str, str]]:
     return [("review round", number), ("model", found.model), ("effort", found.effort), ("harness", found.harness),
             ("CLI version", found.cli_version), ("brief sha256", found.brief_sha256),
             ("skill paths", paths), ("host", found.host), ("factory revision", found.factory_revision)]
-
-
-def _exposed(tmp_path: Path, found: Exposure | None) -> dict:
-    from lib import exposure
-    from lib.dashboard import collect_snapshot
-    from lib.queue import JobRequest
-    from tests.test_dashboard import make_db
-
-    db = tmp_path / "orch.db"
-    queue = make_db(db)
-    queue.enqueue(JobRequest(repo="maxharris1/factory", ticket_id="1014", action="review", recipient="codex",
-                             source_comment_id="c1", timeout_seconds=600), dedupe_key="k1")
-    job = queue.claim("codex")
-    assert job is not None and job.state == "running"
-    if found is not None:
-        with closing(sqlite3.connect(db)) as connection, connection:
-            exposure.ensure_table(connection)
-            exposure.write(connection, job.id, found, NOW)
-    return collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_002.0, alive=None)
 
 
 def _exposure_facts(markup: str) -> list[tuple[str, str]]:
@@ -3234,7 +3164,8 @@ def test_a_qa_job_without_exposure_shows_its_runner_verdict_and_links(tmp_path: 
     jobs = _record_jobs(snapshot)
     assert jobs[qa_job]["qa"] == {"runner": "cursor-cloud", "state": "reported", "result": "PASS",
                                   "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]], "evidence": "present",
-                                  "comment": QA_COMMENT, "pr": None}
+                                  "evidence_label": None, "comment": QA_COMMENT, "pr": None,
+                                  "scenarios": [], "media": []}
     assert jobs[build_job]["qa"] is None
     if render == "server":
         markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)

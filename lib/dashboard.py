@@ -133,7 +133,8 @@ runs at the head of its newest run row of any scope or state, by ticket
 and primary before shootout, then leaves out that head's scope none and
 cancelled or stale runs, so an older head never shows: {repo,
 ticket_id, runner, arm, state, scope, result, lanes, passed, total,
-elapsed_seconds, run}. `lanes`
+elapsed_seconds, run, evidence, evidence_label, comment, pr, scenarios,
+media}. `lanes`
 counts the distinct slices launched (base checks left out). `passed` and
 `total` are set only once the run is reported: over the newest attempt of
 each head slice (regression slices run on the base commit and are left
@@ -150,7 +151,11 @@ report comment id (max_actions.public_comment_id): a GitHub comment id
 or a Linear comment UUID. `pr` is the run's QA job's PR number (its
 detail's pr_number, all digits), the PR the QA worker posted that
 comment on, or None. The page's QA comment link goes to `pr`, else to
-the ticket's PR or source issue. The evidence folder and the prune time are
+the ticket's PR or source issue. `scenarios` is the ordered [{id, result}]
+list from the newest attempt of each reported head slice once the run is
+reported, else []. `media` is up to QA_RUN_MEDIA_LIMIT chunked visual media
+entries from qa_evidence.visual_media when `evidence` is present and `run`
+is set, else []. The evidence folder and the prune time are
 not carried. `cap` is orch.yml
 qa.max_cloud_lanes (None without an OrchConfig), the lane cap each runner
 has. `runners` is {runner, open} for each name in QA_RUNNERS, open being
@@ -218,8 +223,9 @@ every <, > and & is written as a JSON escape:
                `verdict` is a review job's handoff comment id when it is
                all digits, else null; `qa` is null for a job with no
                qa_runs row, else {runner, state, result, run, evidence,
-               comment, pr} of its row (the primary arm's newest), each
-               valued as in a QA run's entry; `job_parts` is the job id's
+               evidence_label, comment, pr, scenarios, media} of its row
+               (the primary arm's newest), each valued as in a QA run's
+               entry; `job_parts` is the job id's
                two 16-hex halves, null unless it is 32 hex; `has_stream`
                is true when its job_telemetry row has a non-empty text
                replay_dir; `finished` is true when the job is done or
@@ -391,7 +397,7 @@ from lib.project_rules import Hold
 from lib.project_rules import read_holds as read_project_holds
 from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
-from lib.qa_cloud import qa_id
+from lib.qa_cloud import SCENARIO_RESULTS, qa_id
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
 )
@@ -1651,7 +1657,7 @@ def _ci_runs(
 QA_RUN_STATES = ("queued", "running", "reported", "cancelled", "stale")
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_ARMS = ("primary", "shootout")
-QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
+QA_RESULTS = ("PASS", "PARTIAL", "FAIL", "BLOCKED")
 QA_LANE_WINDOW = 86400
 RECENT_QA_LANES = 20
 
@@ -1690,20 +1696,114 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
     return passed, total
 
 
+def _qa_scenario_id(value: str) -> str:
+    return _clean(value if value.startswith("qa-") else qa_id(value), 64)
+
+
+def _qa_scenario_results(lanes: list[sqlite3.Row]) -> list[dict[str, str]]:
+    newest: dict[int, sqlite3.Row] = {}
+    for lane in sorted(
+        (lane for lane in lanes if lane["kind"] == "head"),
+        key=lambda row: (row["slice"], row["attempt"]),
+    ):
+        newest[lane["slice"]] = lane
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for lane in newest.values():
+        if lane["state"] != "reported":
+            continue
+        result = _json(lane["result"])
+        if not isinstance(result, dict):
+            continue
+        reported: dict[str, str] = {}
+        for item in _list(result.get("scenarios")):
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            outcome = item.get("result")
+            if not isinstance(raw_id, str) or not raw_id.strip() or outcome not in SCENARIO_RESULTS:
+                continue
+            reported.setdefault(_qa_scenario_id(raw_id), outcome)
+        asked = [
+            _qa_scenario_id(item)
+            for item in _list(_json(lane["scenarios"]))
+            if isinstance(item, str) and item.strip()
+        ]
+        for sid in (*asked, *reported):
+            if sid in reported and sid not in seen:
+                seen.add(sid)
+                entries.append({"id": sid, "result": reported[sid]})
+    return entries
+
+
 QA_EVIDENCE_LABELS = {"present": None, "none": "no evidence", "pruned": "evidence pruned"}
 
 
 QA_RECORD_RUNS = 20
 QA_RECORD_COLUMNS = {"evidence_dir", "bucket_deleted_at"}
+QA_RUN_MEDIA_LIMIT = 12
+
+
+def _copy_qa_media(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{**item, "path_parts": list(item["path_parts"])} for item in items]
+
+
+def _copy_qa_view(view: dict) -> dict:
+    return {
+        **view,
+        "run": None if view["run"] is None else list(view["run"]),
+        "scenarios": [dict(item) for item in view["scenarios"]],
+        "media": _copy_qa_media(view["media"]),
+    }
+
+
+def _qa_visual_media(
+    evidence_dir: object, run_id: str, *, limit: int = 24
+) -> list[dict[str, object]]:
+    if not evidence_dir or limit <= 0:
+        return []
+    media_out: list[dict[str, object]] = []
+    try:
+        raw_media = qa_evidence.visual_media(Path(str(evidence_dir)), run_id, limit=limit)
+    except OSError:
+        return []
+    for entry in raw_media:
+        url = str(entry.get("url") or "")
+        lane = entry.get("lane")
+        marker = f"/lane-{lane}/"
+        if isinstance(lane, bool) or not isinstance(lane, int) or lane < 1 or marker not in url:
+            continue
+        encoded_rel = url.split(marker, 1)[1]
+        path_parts = _chunk_qa_path(encoded_rel)
+        if path_parts is None:
+            continue
+        media_out.append({
+            "kind": "video" if entry.get("kind") == "video" else "image",
+            "lane": lane,
+            "path_parts": path_parts,
+            "scenario": _clean(entry["scenario"], 64) if entry.get("scenario") else None,
+            "result": _clean(entry["result"], 32) if entry.get("result") else None,
+        })
+    return media_out
+
+
+class QaJob(NamedTuple):
+    round: int
+    run: dict
 
 
 class QaRuns(NamedTuple):
     current: dict[tuple[str, str], list[dict]]
     history: dict[tuple[str, str], list[dict]]
+    jobs: dict[str, QaJob]
 
 
 def _qa_runs(
-    connection: sqlite3.Connection, now: float, tables: set[str], tracked: dict[tuple[str, str], TicketInfo]
+    connection: sqlite3.Connection,
+    now: float,
+    tables: set[str],
+    tracked: dict[tuple[str, str], TicketInfo],
+    qa_job_rows: dict[str, sqlite3.Row],
 ) -> QaRuns:
     newest: dict[tuple[str, str], object] = {}
     heads: dict[tuple[str, str], list[sqlite3.Row]] = {}
@@ -1725,29 +1825,52 @@ def _qa_runs(
             if len(history.setdefault(key, [])) < record_runs:
                 history[key].append(row)
     rows = {row["rowid"]: row for runs in (*heads.values(), *history.values()) for row in runs}
+    run_ids = sorted(
+        {
+            *(str(row["run_id"]) for row in rows.values()),
+            *(str(row["run_id"]) for row in qa_job_rows.values() if row["state"] == "reported"),
+        }
+    )
     lanes: dict[str, list[sqlite3.Row]] = {}
-    if "qa_lanes" in tables and rows:
+    if "qa_lanes" in tables and run_ids:
         for lane in connection.execute(
             "SELECT run_id, slice, kind, attempt, scenarios, state, result FROM qa_lanes "
             "WHERE kind != 'base-check' AND run_id IN (SELECT value FROM json_each(?))",
-            (json.dumps(sorted({str(row["run_id"]) for row in rows.values()})),),
+            (json.dumps(run_ids),),
         ):
             lanes.setdefault(lane["run_id"], []).append(lane)
-    views = {rowid: _qa_run_view(row, lanes.get(str(row["run_id"]), []), now) for rowid, row in rows.items()}
+    media_cache: dict[tuple[str, str], list[dict[str, object]]] = {}
+    views = {
+        rowid: _qa_run_view(row, lanes.get(str(row["run_id"]), []), now, media_cache)
+        for rowid, row in rows.items()
+    }
+    qa_jobs = {
+        job_id: QaJob(
+            int(row["round"]),
+            _qa_run_facts(row, lanes.get(str(row["run_id"]), []), media_cache),
+        )
+        for job_id, row in qa_job_rows.items()
+    }
     return QaRuns(
         current={
             key: [
-                dict(views[row["rowid"]])
+                _copy_qa_view(views[row["rowid"]])
                 for row in sorted(heads[key], key=lambda row: (row["arm"] != "primary", row["rowid"]))
             ]
             for key in sorted(heads)
         },
-        history={key: [dict(views[row["rowid"]]) for row in runs] for key, runs in history.items()},
+        history={key: [_copy_qa_view(views[row["rowid"]]) for row in runs] for key, runs in history.items()},
+        jobs=qa_jobs,
     )
 
 
-def _qa_run_view(row: sqlite3.Row, lanes: list[sqlite3.Row], now: float) -> dict:
-    facts = _qa_run_facts(row)
+def _qa_run_view(
+    row: sqlite3.Row,
+    lanes: list[sqlite3.Row],
+    now: float,
+    media_cache: dict[tuple[str, str], list[dict[str, object]]],
+) -> dict:
+    facts = _qa_run_facts(row, lanes, media_cache)
     state = facts["state"]
     passed, total = (
         _qa_scenarios([lane for lane in lanes if lane["kind"] == "head"]) if state == "reported" else (None, None)
@@ -1763,7 +1886,6 @@ def _qa_run_view(row: sqlite3.Row, lanes: list[sqlite3.Row], now: float) -> dict
         "passed": passed,
         "total": total,
         "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
-        "evidence_label": QA_EVIDENCE_LABELS[facts["evidence"]],
     }
 
 
@@ -1796,6 +1918,22 @@ def _qa_history_rev(runs: list[dict]) -> str | None:
                 run.get("comment"),
                 run.get("pr"),
                 run.get("elapsed_seconds") if run.get("state") == "reported" else None,
+                [
+                    [item.get("id"), item.get("result")]
+                    for item in _list(run.get("scenarios"))
+                    if isinstance(item, dict)
+                ],
+                [
+                    [
+                        item.get("kind"),
+                        item.get("lane"),
+                        item.get("path_parts"),
+                        item.get("scenario"),
+                        item.get("result"),
+                    ]
+                    for item in _list(run.get("media"))
+                    if isinstance(item, dict)
+                ],
             ]
             for run in runs
         ],
@@ -1811,20 +1949,39 @@ def _job_pr(tables: set[str]) -> str:
     return "(SELECT json_extract(j.detail, '$.pr_number') FROM jobs j WHERE j.id = q.job_id AND json_valid(j.detail))"
 
 
-def _qa_run_facts(row: sqlite3.Row) -> dict:
+def _qa_run_facts(
+    row: sqlite3.Row,
+    lanes: list[sqlite3.Row],
+    media_cache: dict[tuple[str, str], list[dict[str, object]]],
+) -> dict:
     columns = row.keys()
     pr = str(row["job_pr"])
+    state = _enum(row["state"], QA_RUN_STATES)
+    run_id = str(row["run_id"])
+    run_parts = _id_parts(run_id)
+    evidence_dir = row["evidence_dir"] if "evidence_dir" in columns else None
+    evidence = evidence_status(
+        evidence_dir,
+        row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
+    )
+    if evidence == "present" and run_parts is not None and evidence_dir:
+        cache_key = (run_id, str(evidence_dir))
+        if cache_key not in media_cache:
+            media_cache[cache_key] = _qa_visual_media(evidence_dir, run_id, limit=QA_RUN_MEDIA_LIMIT)
+        media = _copy_qa_media(media_cache[cache_key])
+    else:
+        media = []
     return {
         "runner": _enum(row["runner"], QA_RUNNERS),
-        "state": _enum(row["state"], QA_RUN_STATES),
+        "state": state,
         "result": _enum(row["result"], QA_RESULTS) if row["result"] is not None else None,
-        "run": _id_parts(str(row["run_id"])),
-        "evidence": evidence_status(
-            row["evidence_dir"] if "evidence_dir" in columns else None,
-            row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
-        ),
+        "run": None if run_parts is None else list(run_parts),
+        "evidence": evidence,
+        "evidence_label": QA_EVIDENCE_LABELS[evidence],
         "comment": max_actions.public_comment_id(row["comment_id"]),
         "pr": pr if re.fullmatch(r"[0-9]{1,16}", pr) else None,
+        "scenarios": _qa_scenario_results(lanes) if state == "reported" else [],
+        "media": media,
     }
 
 
@@ -2014,28 +2171,7 @@ def _visual_qa_for_holds(
         run_parts = _qa_run_parts(run_id)
         if run_parts is None:
             continue
-        media_out: list[dict[str, object]] = []
-        try:
-            raw_media = qa_evidence.visual_media(Path(str(row["evidence_dir"])), run_id)
-        except OSError:
-            raw_media = []
-        for entry in raw_media:
-            url = str(entry.get("url") or "")
-            lane = entry.get("lane")
-            marker = f"/lane-{lane}/"
-            if not isinstance(lane, int) or lane < 1 or marker not in url:
-                continue
-            encoded_rel = url.split(marker, 1)[1]
-            path_parts = _chunk_qa_path(encoded_rel)
-            if path_parts is None:
-                continue
-            media_out.append({
-                "kind": "video" if entry.get("kind") == "video" else "image",
-                "lane": lane,
-                "path_parts": path_parts,
-                "scenario": _clean(entry["scenario"], 64) if entry.get("scenario") else None,
-                "result": _clean(entry["result"], 32) if entry.get("result") else None,
-            })
+        media_out = _qa_visual_media(row["evidence_dir"], run_id)
         item["visual_qa"] = {
             "run": run_parts,
             "result": _enum(row["result"], QA_RESULTS) if row["result"] is not None else None,
@@ -2876,16 +3012,11 @@ def _digest(value: str) -> list[str]:
     return [value[i : i + 16] for i in range(0, len(value), 16)]
 
 
-class QaJob(NamedTuple):
-    round: int
-    run: dict
-
-
-def _qa_jobs(connection: sqlite3.Connection, tables: set[str]) -> dict[str, QaJob]:
+def _qa_job_rows(connection: sqlite3.Connection, tables: set[str]) -> dict[str, sqlite3.Row]:
     if "qa_runs" not in tables:
         return {}
     return {
-        str(row["job_id"]): QaJob(int(row["round"]), _qa_run_facts(row))
+        str(row["job_id"]): row
         for row in connection.execute(
             f"SELECT * FROM (SELECT q.*, {_job_pr(tables)} AS job_pr, row_number() OVER "
             "(PARTITION BY q.job_id ORDER BY q.arm = 'primary' DESC, q.rowid DESC) AS pick "
@@ -2894,10 +3025,10 @@ def _qa_jobs(connection: sqlite3.Connection, tables: set[str]) -> dict[str, QaJo
     }
 
 
-def _review_round(found: str | None, qa: QaJob | None) -> str:
+def _review_round(found: str | None, qa_round: int | None) -> str:
     if found is not None:
         return found.split("/")[0]
-    return exposure.UNKNOWN if qa is None else str(qa.round)
+    return exposure.UNKNOWN if qa_round is None else str(qa_round)
 
 
 def _exposure(found: exposure.Exposure | None, review_round: str) -> dict:
@@ -3020,7 +3151,7 @@ def _read_db(
     jobs = "jobs" in tables
     exposures = exposure.read_all(connection)
     owners = _item_owners(connection, tables)
-    qa_jobs = _qa_jobs(connection, tables)
+    qa_job_rows = _qa_job_rows(connection, tables)
     sources = read_sources(connection)
     if "tracked_tickets" in tables:
         for repo, ticket_id in connection.execute(
@@ -3140,7 +3271,11 @@ def _read_db(
                     "elapsed_seconds": _age(now, started) or 0,
                     "elapsed_from": elapsed_from,
                     "exposure": _exposure(
-                        exposures.get(str(row["id"])), _review_round(_round(row["round"]), qa_jobs.get(str(row["id"])))
+                        exposures.get(str(row["id"])),
+                        _review_round(
+                            _round(row["round"]),
+                            None if (qa_row := qa_job_rows.get(str(row["id"]))) is None else int(qa_row["round"]),
+                        ),
                     ),
                 }
                 running.append(item)
@@ -3305,6 +3440,7 @@ def _read_db(
                 )
         _visual_qa_for_holds(connection, tables, ticket_rows, wait_facts)
         _open_questions_for_tickets(connection, tables, ticket_rows)
+    qa_runs = _qa_runs(connection, now, tables, ticket_info, qa_job_rows)
     flows, retries, tracked_at = _ticket_flows(
         connection,
         {*ticket_info, *((repo.casefold(), ticket_id) for _, repo, ticket_id in active)},
@@ -3313,7 +3449,7 @@ def _read_db(
         now,
         tables,
         exposures,
-        qa_jobs,
+        qa_runs.jobs,
     )
     for key, info in ticket_info.items():
         flows[key] = anchor_close(flows[key], info.closed_at, now)
@@ -3334,7 +3470,6 @@ def _read_db(
         if ci_cause := ci_waits.get(key, {}).get("cause"):
             item["ci_cause"] = ci_cause
     spent = ticket_totals(connection)
-    qa_runs = _qa_runs(connection, now, tables, ticket_info)
     ticket_records = {
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart, qa_runs.history.get(key, []))
         for key, info in ticket_info.items()
@@ -3819,7 +3954,10 @@ def _ticket_flows(
                 epoch.cell(row["finished_at"]),
                 int(row["attempt"]),
                 _clean(str(row["id"])[:8], 8),
-                _exposure(exposures.get(str(row["id"])), _review_round(_round(rounds.get(row["id"])), qa)),
+                _exposure(
+                    exposures.get(str(row["id"])),
+                    _review_round(_round(rounds.get(row["id"])), None if qa is None else qa.round),
+                ),
                 _maybe_count(row["suite_wait_seconds"]),
                 _verdict(row["action"], row["handoff_comment_id"]),
                 None if qa is None else qa.run,

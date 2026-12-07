@@ -159,7 +159,9 @@ TEXT = {
     "split": "Split",
     "overruled_reasons": "Overruled reasons",
     "qa_by_runner": "QA by runner",
-    "qa_legend": "passed / failed / blocked / cancelled",
+    "qa_legend": "passed / failed / blocked / cancelled · lanes, run hours, queue wait",
+    "lanes": " lanes, ",
+    "wait": " wait",
     "account_totals": "Account tokens & shadow spend",
 }
 HARNESS_TINTS = frozenset({"claude", "codex", "cursor", "gemini", "grok"})
@@ -467,6 +469,16 @@ def _rollup_sub(snapshot: dict) -> str:
     return TEXT["week_of"] + weeks[0]["week"] if weeks else TEXT["latest_report"]
 
 
+def _qa_runner(row: dict) -> str:
+    text = f'{_num(row["passed"])} / {_num(row["failed"])} / {_num(row["blocked"])} / {_num(row["cancelled"])}'
+    time = []
+    if row.get("lanes"):
+        time.append(f'{_num(row["lanes"])}{TEXT["lanes"]}{_shown("hours", row.get("lane_hours") or 0)}')
+    if row.get("queue_wait_hours"):
+        time.append(f'{_shown("hours", row["queue_wait_hours"])}{TEXT["wait"]}')
+    return " · ".join([text, ", ".join(time)]) if time else text
+
+
 def digest_view(snapshot: dict) -> Digest:
     sub = _rollup_sub(snapshot)
     raw = (snapshot.get("evals") or {}).get("weekly_digest")
@@ -481,13 +493,7 @@ def digest_view(snapshot: dict) -> Digest:
         Fact(TEXT["split"], _num(dec.get("split", 0))),
     ]
     overruled_reasons = [Fact(str(r["cause"]), _num(r["count"])) for r in raw.get("overruled_reasons") or []]
-    qa_by_runner = [
-        Fact(
-            str(r["runner"]),
-            f'{_num(r["passed"])} / {_num(r["failed"])} / {_num(r["blocked"])} / {_num(r["cancelled"])}',
-        )
-        for r in raw.get("qa_by_runner") or []
-    ]
+    qa_by_runner = [Fact(str(r["runner"]), _qa_runner(r)) for r in raw.get("qa_by_runner") or []]
     account_totals = [
         AccountRow(
             str(r["account"]),

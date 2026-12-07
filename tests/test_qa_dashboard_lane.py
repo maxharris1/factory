@@ -83,21 +83,23 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             (ship,) = (visit for visit in shipped["visits"] if visit["state"] == "ship")
             assert [(job["action"], job["qa"]) for job in ship["jobs"]] == [("qa", {
                 "runner": "cursor-cloud", "state": "reported", "result": "PASS",
-                "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "comment": "9000000005",
-                "pr": None,
+                "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "evidence_label": None,
+                "comment": "9000000005", "pr": None, "scenarios": [], "media": [],
             })]
             assert shipped["qa"] == [{
                 "repo": "maxharris1/factory", "ticket_id": "5", "runner": "cursor-cloud", "arm": "primary",
                 "state": "reported", "scope": "full", "result": "PASS", "lanes": 0, "passed": 0, "total": 0,
                 "elapsed_seconds": 75, "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present",
-                "evidence_label": None, "comment": "9000000005", "pr": None,
+                "evidence_label": None, "comment": "9000000005", "pr": None, "scenarios": [], "media": [],
             }]
             assert all(record["qa"] == [] for key, record in records.items() if key != "maxharris1/factory#5")
             assert stopped["stopped"] is not None
             with urllib.request.urlopen(url + "evals.json", timeout=5) as response:
                 assert len(json.load(response)["weeks"]) == 5
             with urllib.request.urlopen(url + "report.html", timeout=5) as response:
-                assert "No weekly report yet." not in response.read().decode()
+                report_html = response.read().decode()
+            assert "No weekly report yet." not in report_html
+            assert "<b>6 / 1 / 0 / 1 · 12 lanes, 4.3 h, 0.8 h wait</b>" in report_html
             with socket.socket() as probe:
                 assert probe.connect_ex(("127.0.0.2", port)) != 0
         finally:

@@ -79,3 +79,9 @@ def test_deploy_and_model_static_readers_are_selected() -> None:
     model_sel = select_tests(["model/chart.mmd"], root=ROOT)
     assert model_sel is not None
     assert "tests/test_dashboard_golden.py" in model_sel
+
+
+def test_submodule_change_traverses_enclosing_package_barrel() -> None:
+    selected = select_tests(["lib/brief/review.py"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_followups.py" in selected

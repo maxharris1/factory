@@ -19,9 +19,8 @@ from lib.dashboard_pages import ticket_detail as td
 from lib.dashboard_pages.common import ticket_address
 from lib.dashboard_telemetry import rollup_panel
 from tests.golden.pages import pinned_version
-from tests.dashboard_test_support import ROUTING_EDITOR, _snapshot
+from tests.dashboard_test_support import ROUTING_EDITOR, SHIPPED, _snapshot, _with_shipped
 from tests.test_dashboard_layout import _held_more_than_running
-from tests.test_dashboard_ticket_detail import SHIPPED, _with_shipped
 
 GOLDEN = Path(__file__).parent / "golden" / "dashboard"
 SOURCE = "a2bb7247d6e85731543c23ceabbd0f72ee98e0fa"

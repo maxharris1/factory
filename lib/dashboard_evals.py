@@ -67,6 +67,7 @@ ROLLUP_SCHEMA = {
         "decisions": {"another_round": "count", "overrule": "count", "split": "count"},
         "qa_by_runner": [{
             "runner": "text", "passed": "count", "failed": "count", "blocked": "count", "cancelled": "count",
+            "lanes": "optional_number", "lane_hours": "optional_number", "queue_wait_hours": "optional_number",
         }],
         "account_totals": [{
             "account": "text", "jobs": "count", "tokens_in": "count", "tokens_cached": "count",

@@ -46,7 +46,7 @@ _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
 _SCENARIO_ROW = re.compile(r"^\s*\|\s*(qa-[1-9][0-9]*)\s*\|(.*)\|\s*$")
 _RESULT_WORDS = ("Verified", "Failed", "Drift")
 _HTTPS_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
-_QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
+_QA_RESULTS = ("PASS", "PARTIAL", "FAIL", "BLOCKED")
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,7 @@ class _RerunPlan:
 def decide_scope(facts: ScopeInput) -> Run | NoRun:
     """The first match wins (docs/SPEC.md section 4.2.1)."""
     if facts.same_patch_pass is not None:
-        return NoRun(f"carried:{facts.same_patch_pass.run_id}", "PASS")
+        return NoRun(f"carried:{facts.same_patch_pass.run_id}", facts.same_patch_pass.result)
     if facts.baseline is not None and not facts.touched:
         return NoRun(f"carried:{facts.baseline.run_id}", facts.baseline.result)
     if not facts.live_ids:
@@ -456,7 +456,7 @@ class QaCoordinator:
                 return
             baseline = _prior(
                 connection,
-                "repo = ? AND ticket_id = ? AND head != ? AND result IN ('PASS', 'FAIL')",
+                "repo = ? AND ticket_id = ? AND head != ? AND result IN ('PASS', 'PARTIAL', 'FAIL')",
                 (*key, head),
             )
         diff = self._head_diff(ticket, baseline.head if baseline else None, head)
@@ -466,7 +466,7 @@ class QaCoordinator:
             with self.connect() as connection:
                 same_patch_pass = _prior(
                     connection,
-                    "repo = ? AND ticket_id = ? AND head != ? AND result = 'PASS' AND patch_id = ?",
+                    "repo = ? AND ticket_id = ? AND head != ? AND result IN ('PASS', 'PARTIAL') AND patch_id = ?",
                     (*key, head, patch_id),
                 )
         touched, lines = _under_paths(qa, diff)
@@ -761,7 +761,7 @@ class QaCoordinator:
                     """
                     SELECT head, comment_id FROM qa_runs
                     WHERE repo = ? AND ticket_id = ? AND arm = 'primary' AND state = 'reported'
-                      AND result = 'PASS' AND comment_id IS NOT NULL AND head = ?
+                      AND result IN ('PASS', 'PARTIAL') AND comment_id IS NOT NULL AND head = ?
                     """,
                     (*key, ticket.current_head),
                 ).fetchall()
@@ -862,7 +862,7 @@ class QaCoordinator:
         match (row["state"], row["result"]):
             case ("queued" | "running", _):
                 return Running()
-            case ("reported", "PASS"):
+            case ("reported", "PASS" | "PARTIAL"):
                 return Covered(row["comment_id"])
             case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
                 return Covered()
@@ -1423,7 +1423,7 @@ class QaCoordinator:
                       state = 'reported'
                       OR (state = 'cancelled' AND (reason = 'rerun-qa' OR reason LIKE 'rerun-qa:carried:%'))
                   )
-                  AND result = 'PASS' AND evidence_dir IS NOT NULL
+                  AND result IN ('PASS', 'PARTIAL') AND evidence_dir IS NOT NULL
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchall()
@@ -1479,7 +1479,7 @@ class QaCoordinator:
             and (
                 row["state"] in OPEN_STATES
                 or row["visual"]
-                or (row["state"] == "reported" and row["result"] != "PASS")
+                or (row["state"] == "reported" and row["result"] not in ("PASS", "PARTIAL"))
             )
         ):
             row = visual_source

@@ -340,7 +340,7 @@ class MetricWindow:
 
 
 QA_SCOPES = ("full", "targeted", "smoke")
-QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
+QA_RESULTS = ("PASS", "FAIL", "BLOCKED", "PARTIAL")
 
 
 @dataclass(frozen=True)
@@ -403,6 +403,9 @@ class QaRunnerDigest:
     failed: int
     blocked: int
     cancelled: int
+    lanes: int = 0
+    lane_hours: float = 0.0
+    queue_wait_hours: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1820,14 +1823,19 @@ def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest
                 reasons[_digest_label(reason) or _digest_label(question) or "unspecified"] += 1
 
     qa: dict[str, Counter[str]] = defaultdict(Counter)
-    runs = _digest_rows(db, "qa_runs", "runner scope state result", "started_at", window)
-    for runner, scope, state, result in runs:
+    windowed: dict[str, tuple[str, float | None, float | None]] = {}
+    runs = _digest_rows(
+        db, "qa_runs", "run_id runner scope state result started_at finished_at", "started_at", window
+    )
+    for run_id, runner, scope, state, result, started, finished in runs:
         if scope in QA_SCOPES and runner:
+            windowed[run_id] = (runner, epoch.cell(started), epoch.cell(finished))
             outcomes = qa[runner]
             if state == "cancelled":
                 outcomes["cancelled"] += 1
             elif state == "reported" and result in QA_RESULTS:
                 outcomes[result] += 1
+    _qa_lane_time(db, windowed, qa)
 
     def top(counts: Counter[str]) -> list[tuple[str, int]]:
         return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:5]
@@ -1840,11 +1848,53 @@ def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest
             decisions["Another round"], decisions["Overrule the finding"], decisions["Split"],
         ),
         qa_by_runner=tuple(
-            QaRunnerDigest(name, counts["PASS"], counts["FAIL"], counts["BLOCKED"], counts["cancelled"])
+            QaRunnerDigest(
+                name, counts["PASS"], counts["FAIL"], counts["BLOCKED"], counts["cancelled"],
+                int(counts["lanes"]), round(counts["lane_hours"], 3), round(counts["queue_wait_hours"], 3),
+            )
             for name, counts in sorted(qa.items())
         ),
         account_totals=_account_totals(db, window),
     )
+
+
+def _covered(intervals: list[tuple[float, float]], start: float, end: float) -> float:
+    covered, reach = 0.0, start
+    for low, high in sorted(intervals):
+        low, high = max(low, reach), min(high, end)
+        if high > low:
+            covered += high - low
+            reach = high
+    return covered
+
+
+def _qa_lane_time(
+    db: sqlite3.Connection,
+    runs: dict[str, tuple[str, float | None, float | None]],
+    qa: dict[str, Counter[str]],
+) -> None:
+    if not runs or not {"run_id", "runner", "agent_id", "started_at", "finished_at"} <= _columns(db, "qa_lanes"):
+        return
+    lanes: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for run_id, runner, agent_id, started, finished in db.execute(
+        "SELECT run_id, runner, agent_id, started_at, finished_at FROM qa_lanes"
+    ):
+        if run_id not in runs:
+            continue
+        intervals = lanes[run_id]
+        started, finished = epoch.cell(started), epoch.cell(finished)
+        launched = agent_id is not None and started is not None
+        if not launched:
+            continue
+        qa[runner]["lanes"] += 1
+        if finished is not None:
+            qa[runner]["lane_hours"] += (finished - started) / 3600
+            intervals.append((started, finished))
+    for run_id, intervals in lanes.items():
+        runner, started, finished = runs[run_id]
+        if started is not None and finished is not None and finished > started:
+            idle = finished - started - _covered(intervals, started, finished)
+            qa[runner]["queue_wait_hours"] += idle / 3600
 
 
 def _review_metrics(

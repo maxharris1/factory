@@ -49,6 +49,7 @@ DIGEST = {
     "account_totals": [{"account": "primary", "jobs": 1, "tokens_in": 45, "tokens_cached": 0,
                         "tokens_out": 70, "shadow_usd": 0.125}],
 }
+LANE_RUNNER = dict(DIGEST["qa_by_runner"][0], lanes=3, lane_hours=1.25, queue_wait_hours=0.5)
 SCORE_ROW = {
     "role": "review", "harness": "codex", "model": "sample", "effort": "high", "jobs": 1, "tickets": 0,
     "r1_approve_pct": None, "avg_review_rounds": 1.5, "fail_pct": 0, "median_elapsed_seconds": 23.5,
@@ -241,9 +242,17 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
         {"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, exit0_fail_pct=False)]},
         {"weekly_digest": DIGEST},
     ),
+    (
+        {"weekly_digest": dict(DIGEST, qa_by_runner=[LANE_RUNNER])},
+        {"weekly_digest": dict(DIGEST, qa_by_runner=[LANE_RUNNER])},
+    ),
+    (
+        {"weekly_digest": dict(DIGEST, qa_by_runner=[dict(LANE_RUNNER, lane_hours="x")]), "model_scorecard": []},
+        {"model_scorecard": []},
+    ),
 ], ids=["legacy", "empty scorecard", "digest alone", "missing counts", "wrong container",
         "boolean jobs", "unsafe tickets", "unrepresentable measurement",
-        "optional scorecard measures", "false exit-0 rate"])
+        "optional scorecard measures", "false exit-0 rate", "qa lane hours", "non-numeric lane hours"])
 def test_newest_sections_are_independent(tmp_path: Path, sections: dict, expected: dict) -> None:
     write_week(tmp_path, BAD, dict(report(), weekly_digest=DIGEST, model_scorecard=[SCORE_ROW]))
     write_week(tmp_path, GOOD, dict(report(), **sections))
