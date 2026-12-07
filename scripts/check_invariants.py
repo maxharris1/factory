@@ -472,12 +472,23 @@ def _bind_import(
         returned = returners.get((source, alias.name))
         if returned:
             callables[bound] = returned
+        else:
+            callables.pop(bound, None)
         aliases[bound] = f"{source}.{alias.name}"
 
 
-def _call_returns_module(expr: ast.AST, callables: dict[str, str]) -> str | None:
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
-        return callables.get(expr.func.id)
+def _call_returns_module(
+    expr: ast.AST, aliases: dict[str, str], callables: dict[str, str], returners: dict[tuple[str, str], str],
+) -> str | None:
+    if not isinstance(expr, ast.Call):
+        return None
+    func = expr.func
+    if isinstance(func, ast.Name):
+        return callables.get(func.id)
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id not in callables:
+        module = aliases.get(func.value.id)
+        if module:
+            return returners.get((module, func.attr))
     return None
 
 
@@ -532,7 +543,7 @@ def _attribute_reads(
     reads: set[tuple[str, str]] = set()
 
     def expr_module(expr: ast.AST, aliases: dict[str, str], callables: dict[str, str]) -> str | None:
-        returned = _call_returns_module(expr, callables)
+        returned = _call_returns_module(expr, aliases, callables, returners)
         if returned:
             return returned
         if isinstance(expr, ast.Name) and expr.id in aliases and expr.id not in callables:
@@ -571,14 +582,13 @@ def _attribute_reads(
         callables = dict(callables)
         constants = dict(constants)
         for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (mod, stmt.name) in returners:
+                callables[stmt.name] = returners[(mod, stmt.name)]
+        for stmt in stmts:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 _bind_import(rel, mod, stmt, aliases, callables, returners)
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    returned = returners.get((mod, stmt.name))
-                    if returned:
-                        callables[stmt.name] = returned
                 note(stmt, aliases, callables, constants)
                 scan(stmt.body, aliases, callables, constants)
                 continue
@@ -622,6 +632,32 @@ def _attribute_reads(
     return reads
 
 
+def _module_returners(parsed: dict[str, ast.AST], targets: set[str]) -> dict[tuple[str, str], str]:
+    found: dict[tuple[str, str], str] = {}
+    for rel, tree in parsed.items():
+        mod = _module_name(rel)
+        for node in ast.walk(tree):
+            returned = _returned_module(node, rel, mod)
+            if returned in targets and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found[(mod, node.name)] = returned
+    while True:
+        grown = False
+        for rel, tree in parsed.items():
+            mod = _module_name(rel)
+            for node in tree.body:
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                source = _from_module(rel, mod, node)
+                for alias in node.names:
+                    returned = found.get((source, alias.name))
+                    key = (mod, alias.asname or alias.name)
+                    if returned and key not in found:
+                        found[key] = returned
+                        grown = True
+        if not grown:
+            return found
+
+
 def _python_files(root: Path) -> list[tuple[str, Path]]:
     found: list[tuple[str, Path]] = []
     for folder in ("lib", "tests"):
@@ -663,20 +699,20 @@ def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
                 exporters.add(mod)
                 break
 
-    for rel, source in texts.items():
-        if rel in parsed or not any(_mentions_module(source, mod) for mod in exporters):
-            continue
-        tree = _parse_python(rel, source)
-        if tree is not None:
-            parsed[rel] = tree
-
     returners: dict[tuple[str, str], str] = {}
-    for rel, tree in parsed.items():
-        mod = _module_name(rel)
-        for node in ast.walk(tree):
-            returned = _returned_module(node, rel, mod)
-            if returned and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                returners[(mod, node.name)] = returned
+    reached = set(exporters)
+    while True:
+        for rel, source in texts.items():
+            if rel in parsed or not any(_mentions_module(source, mod) for mod in reached):
+                continue
+            tree = _parse_python(rel, source)
+            if tree is not None:
+                parsed[rel] = tree
+        found = _module_returners(parsed, reached)
+        if found.keys() <= returners.keys():
+            break
+        returners.update(found)
+        reached.update(mod for mod, _ in found)
 
     imported_from: dict[tuple[str, str], list[str]] = {}
     star_imports: set[str] = set()
@@ -721,7 +757,7 @@ def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
                     continue
                 errors.append(
                     f"{rel}:{node.lineno}: unused import `{bound}` from `{source}`; "
-                    f"delete it and import `{bound}` from `{source}` where it is read"
+                    f"delete it and import `{alias.name}` from `{source}` where it is read"
                 )
     return errors
 
