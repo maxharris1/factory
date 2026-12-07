@@ -33,7 +33,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     BAR,
     CHIPS,
     CHROME,
-    DAY,
     INTAKE_ITEMS,
     NODE,
     STATES,

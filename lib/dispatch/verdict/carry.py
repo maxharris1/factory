@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from lib.dispatch.helpers import _matching_head
-from lib.dispatch.shared_rules import (  # noqa: F401
+from lib.dispatch.shared_rules import (
     LEAVES_MERGE_QUEUE,
     RebaseStep,
-    carries,
     newest_rebase,
-    parent_overlap,
 )
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import Comment, TrackedTicket

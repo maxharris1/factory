@@ -18,7 +18,7 @@ from lib.dashboard_pages.common import _ticket, ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
 from tests import dashboard_test_support as layout
 from tests import test_dashboard_pixelstrip as pixelstrip
-from tests.dashboard_test_support import BOARD_HARNESS as HARNESS, _Tree, _dom, _inner  # noqa: F401
+from tests.dashboard_test_support import BOARD_HARNESS as HARNESS, _dom, _inner
 from tests.test_dashboard_layout import _slots_table
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard import AUT0, NOW, _hand_off_in_linear, add_job, add_ticket, make_db

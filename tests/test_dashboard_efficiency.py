@@ -25,7 +25,6 @@ from tests.dashboard_test_support import (
     MACHINES,
     _inner,
     _machines,
-    _readings,
     _run_page,
     _section,
     _store,

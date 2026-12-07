@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from lib.dispatch.helpers import _round_number
-from lib.dispatch.shared_rules import _approved_round  # noqa: F401
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 

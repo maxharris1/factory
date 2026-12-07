@@ -33,16 +33,13 @@ from lib.dashboard_pages import cockpit, common, lanes, shell
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
-from tests.dashboard_test_support import (  # noqa: F401
+from tests.dashboard_test_support import (
     BAR,
     CHART,
-    HARNESS,
     MINI,
-    NODE,
     ROOT,
     _chart_source,
     _full_width_selectors,
-    _history,
     _no_script,
     _run_page,
     _section,
@@ -50,7 +47,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     _text,
     attention_count,
     needs_node,
-    run_harness,
     seeded,
 )
 from tests.test_dashboard import (

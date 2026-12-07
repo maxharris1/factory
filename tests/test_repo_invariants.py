@@ -232,6 +232,209 @@ def test_dashboard_node_harness_lint_ignores_a_single_marker(tmp_path: Path) -> 
     assert inv.check_dashboard_node_harness(tmp_path) == []
 
 
+def test_moved_helper_imports_are_read() -> None:
+    assert inv.check_moved_helper_imports(ROOT) == []
+
+
+def test_moved_helper_import_lint_catches_an_unread_shared_rules_name(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "rebase.py").write_text(
+        "from lib.dispatch.shared_rules import parent_overlap  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert errors == [
+        "lib/dispatch/rebase.py:1: unused import `parent_overlap` from `lib.dispatch.shared_rules`; "
+        "delete it and import `parent_overlap` from `lib.dispatch.shared_rules` where it is read"
+    ]
+
+
+def test_moved_helper_import_lint_allows_a_name_another_module_reads(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "rebase.py").write_text(
+        "from lib.dispatch.shared_rules import answers_rebase_review  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (dispatch / "review.py").write_text(
+        "from lib.dispatch.rebase import answers_rebase_review\n"
+        "def use(connection, ticket, n):\n"
+        "    return answers_rebase_review(connection, ticket, n)\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+def test_moved_helper_import_lint_catches_an_unread_harness_symbol(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_dashboard_layout.py").write_text(
+        "from tests.dashboard_test_support import HARNESS  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert errors == [
+        "tests/test_dashboard_layout.py:1: unused import `HARNESS` from `tests.dashboard_test_support`; "
+        "delete it and import `HARNESS` from `tests.dashboard_test_support` where it is read"
+    ]
+
+
+def test_moved_helper_import_lint_allows_a_name_read_as_an_attribute(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import px_job_strip, PX_BOT_TINTS  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (pages / "tickets.py").write_text(
+        "from lib.dashboard_pages.common import px_strip\n"
+        "def _px():\n"
+        "    from lib.dashboard_pages import shell\n"
+        "    return shell\n"
+        "def row(live):\n"
+        "    return px_strip(live) + _px().px_job_strip(live)\n",
+        encoding="utf-8",
+    )
+    (pages / "ticket_detail.py").write_text(
+        "from lib.dashboard_pages.tickets import _px\n"
+        "def tint(row):\n"
+        "    return row.get('recipient') in _px().PX_BOT_TINTS\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+def test_moved_helper_import_lint_names_the_owner_symbol_of_an_aliased_import(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_dashboard_tickets_board.py").write_text(
+        "from tests.dashboard_test_support import BOARD_HARNESS as HARNESS  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (tests / "test_dashboard_tickets2.py").write_text(
+        "from tests.dashboard_test_support import seeded as seed_db  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == [
+        "tests/test_dashboard_tickets2.py:1: unused import `seed_db` from `tests.dashboard_test_support`; "
+        "delete it and import `seeded` from `tests.dashboard_test_support` where it is read",
+        "tests/test_dashboard_tickets_board.py:1: unused import `HARNESS` from `tests.dashboard_test_support`; "
+        "delete it and import `BOARD_HARNESS` from `tests.dashboard_test_support` where it is read",
+    ]
+
+
+def test_moved_helper_import_lint_sees_a_module_helper_defined_after_its_reader(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import px_state  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (pages / "activity.py").write_text(
+        "def state(live):\n"
+        "    def tone():\n"
+        "        return _inner().px_state(live)\n"
+        "    def _inner():\n"
+        "        from lib.dashboard_pages import shell\n"
+        "        return shell\n"
+        "    return _px().px_state(live), tone()\n"
+        "def _px():\n"
+        "    from lib.dashboard_pages import shell\n"
+        "    return shell\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        {
+            "ticket_detail.py": "from lib.dashboard_pages.tickets import _px\n"
+            "def tint(row):\n"
+            "    return row.get('recipient') in _px().PX_BOT_TINTS\n",
+        },
+        {
+            "ticket_detail.py": "import lib.dashboard_pages.tickets as tickets\n"
+            "def tint(row):\n"
+            "    return row.get('recipient') in tickets._px().PX_BOT_TINTS\n",
+        },
+        {
+            "board.py": "from lib.dashboard_pages.tickets import _px  # noqa: F401\n",
+            "ticket_detail.py": "from lib.dashboard_pages.board import _px\n"
+            "def tint(row):\n"
+            "    return row.get('recipient') in _px().PX_BOT_TINTS\n",
+        },
+    ],
+    ids=["imported", "module-attribute", "reexported"],
+)
+def test_moved_helper_import_lint_follows_an_imported_module_helper(
+    tmp_path: Path, reader: dict[str, str]
+) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import PX_BOT_TINTS  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (pages / "tickets.py").write_text(
+        "def _px():\n"
+        "    from lib.dashboard_pages import shell\n"
+        "    return shell\n",
+        encoding="utf-8",
+    )
+    for name, text in reader.items():
+        (pages / name).write_text(text, encoding="utf-8")
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+def test_moved_helper_import_lint_allows_a_name_read_with_getattr(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import PX_SCRIPT, PX_UNUSED  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_dashboard_pixelstrip.py").write_text(
+        "from lib.dashboard_pages import shell\n"
+        "NAMES = ('PX_SCRIPT',)\n"
+        "def test_reexport():\n"
+        "    for name in NAMES:\n"
+        "        getattr(shell, name)\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert errors == [
+        "lib/dashboard_pages/shell.py:1: unused import `PX_UNUSED` from `lib.dashboard_pages.common`; "
+        "delete it and import `PX_UNUSED` from `lib.dashboard_pages.common` where it is read"
+    ]
+
+
+def test_moved_helper_import_lint_catches_an_unread_shell_pixel_name(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import PX_SCRIPT  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert len(errors) == 1
+    assert "unused import `PX_SCRIPT` from `lib.dashboard_pages.common`" in errors[0]
+
+
+def test_dashboard_page_facade_may_reexport_common(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "dashboard_page.py").write_text(
+        "from lib.dashboard_pages.common import PX_SCRIPT  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
 def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
     assert inv.check_commonmark_fence_regexes(ROOT) == []
     (tmp_path / "lib").mkdir()
