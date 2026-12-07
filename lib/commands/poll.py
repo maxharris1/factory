@@ -6,14 +6,16 @@ import functools
 import os
 import signal
 import sqlite3
+import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, wait_brief, worktrees
-from lib.dashboard_push import LivePusher, PollPusher, poll_pusher_for, push_timer_tick
+from lib.dashboard import redact
+from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
@@ -71,17 +73,21 @@ from lib.commands.common import (
 
 class _AfterPoll:
     """The poll loop's after-cycle hook: the #66 backup, the dashboard push,
-    then the #219 self-deploy kick after a merge of the factory's own repo."""
+    the wait-brief drain kick, then the #219 self-deploy kick after a merge
+    of the factory's own repo."""
 
     def __init__(
         self,
         backup: Callable[[], None],
         pusher: PollPusher | None,
         kick: Callable[[], None] | None = None,
+        *,
+        briefs: Callable[[], None] | None = None,
     ) -> None:
         self.backup = backup
         self.pusher = pusher
         self.kick = kick
+        self.briefs = briefs
         self.cycle_clock: CycleClock | None = None
 
     def __call__(self) -> None:
@@ -90,6 +96,9 @@ class _AfterPoll:
         if self.pusher is not None:
             with self._step("dashboard-push"):
                 self.pusher()
+        if self.briefs is not None:
+            with self._step("wait-briefs"):
+                self.briefs()
         if self.kick is not None:
             with self._step("self-deploy"):
                 self.kick()
@@ -111,6 +120,10 @@ def _merge_kick(dispatcher: Dispatcher, orch_path: Path | None) -> Callable[[], 
     )
 
 
+def _log_stderr(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
 def _dashboard_pusher(db_path: Path, orch_path: Path | None) -> tuple[PollPusher | None, float]:
     """The poll loop's dashboard push hook (None when push is not set) and
     its push interval in seconds.
@@ -127,19 +140,51 @@ def _dashboard_pusher(db_path: Path, orch_path: Path | None) -> tuple[PollPusher
     every = (push.every_minutes or 0) * 60
     interval = every if every and not push.live else config.poll_seconds
 
-    def log(line: str) -> None:
-        print(line, file=sys.stderr, flush=True)
-
     pusher = poll_pusher_for(
         push,
         db=db_path,
         orch=orch_path,
         environ=os.environ,
-        log=log,
+        log=_log_stderr,
         poll_seconds=config.poll_seconds,
-        record=lambda ok: health.push_result(db_path, ok, interval=interval, log=log),
+        record=lambda ok: health.push_result(db_path, ok, interval=interval, log=_log_stderr),
     )
     return pusher, float(interval)
+
+
+def _wait_brief_kick(
+    db_path: Path,
+    orch_path: Path | None,
+    *,
+    environ: Mapping[str, str] = os.environ,
+    spawn: Callable[..., object] = subprocess.Popen,
+    log: Callable[[str], None] = _log_stderr,
+) -> Callable[[], None] | None:
+    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config, findings = load_orch_yml(config_path, allow_placeholders=True)
+    if config is None or any(item.severity == "error" for item in findings):
+        return None
+    if config.wait_brief is None or not wait_brief.enabled(config.wait_brief, environ):
+        return None
+    names = (*CHILD_ENV, config.wait_brief.api_key_env)
+    pusher = PollPusher(
+        [sys.executable, str(ROOT / "bin" / "orch"), "wait-brief", "drain",
+         "--db", str(db_path), "--orch", str(config_path)],
+        {name: environ[name] for name in names if name in environ},
+        0,
+        spawn=spawn,
+        log=log,
+        label="wait briefs",
+    )
+
+    def kick() -> None:
+        try:
+            if wait_brief.has_pending(db_path):
+                pusher()
+        except Exception as exc:
+            log(f"wait briefs: {redact(' '.join(str(exc).split()) or type(exc).__name__)}")
+
+    return kick
 
 
 def _settings_watcher(
@@ -150,9 +195,6 @@ def _settings_watcher(
     if config is None or any(item.severity == "error" for item in findings):
         return None
 
-    def log(line: str) -> None:
-        print(line, file=sys.stderr, flush=True)
-
     return settings_watcher_for(
         config.dashboard.settings,
         config.dashboard.push,
@@ -160,7 +202,7 @@ def _settings_watcher(
         orch=orch_path,
         machines=machines_path,
         environ=os.environ,
-        log=log,
+        log=_log_stderr,
         linear_key_env=config.linear.api_key_env if config.linear else None,
     )
 
@@ -427,6 +469,7 @@ def _poll(argv: list[str]) -> int:
                     ),
                     pusher,
                     _merge_kick(dispatcher, args.orch),
+                    briefs=_wait_brief_kick(path, args.orch),
                 )
                 if args.once:
                     PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)

@@ -31,7 +31,7 @@ PHASES = (
     "wait-briefs",
     "after-poll",
 )
-AFTER_POLL_STEPS = ("backup", "dashboard-push", "self-deploy")
+AFTER_POLL_STEPS = ("backup", "dashboard-push", "wait-briefs", "self-deploy")
 SLOW_STEP_SECONDS = 10.0
 SLOW_CYCLE_SECONDS = 300.0
 LOCKED_CYCLES = 3
