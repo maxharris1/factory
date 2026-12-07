@@ -25,7 +25,7 @@ font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px
 .sd-steer-stop,.sd-steer-confirm{color:var(--bad);border-color:var(--bad)}
 .sd-steer-row button[hidden]{display:none}
 .sd-steer-role{align-self:flex-start;padding:1px 6px;font:11px/1.4 var(--mono);color:var(--muted);
-  border:1px solid var(--line-hi);border-radius:4px}
+  border:1px solid var(--line-hi)}
 .sd-steer-role[hidden]{display:none}
 .sd-steer-pin{display:inline-flex;align-items:center;gap:6px;font:12px/1.4 var(--mono);color:var(--muted)}
 .sd-steer-pin:has(:disabled){opacity:.6}
