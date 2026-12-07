@@ -239,6 +239,30 @@ def test_system_health_and_mc_shell_js_bindings_are_disjoint() -> None:
     assert SYSTEM_HEALTH_TO_MC_SHELL <= mc
 
 
+SYSTEM_COMPONENTS_TO_MACHINE = frozenset({"BROKEN_STATES", "matrixKey", "validAnchor", "noWaiterText", "brokenItems"})
+SYSTEM_LOG_TO_MACHINE = frozenset({"LOG_KINDS", "logKinds"})
+SETTINGS_TO_MACHINE = frozenset({"stValue"})
+SYSTEM_LOG_TO_ACCOUNTS = frozenset({"projectLine"})
+SETTINGS_TO_COMMON_HEAD = frozenset({"stCount"})
+
+
+@pytest.mark.parametrize(("legacy", "owner", "moved"), [
+    pytest.param("system_components.js", "machine.js", SYSTEM_COMPONENTS_TO_MACHINE, id="system_components-machine"),
+    pytest.param("system_log.js", "machine.js", SYSTEM_LOG_TO_MACHINE, id="system_log-machine"),
+    pytest.param("settings.js", "machine.js", SETTINGS_TO_MACHINE, id="settings-machine"),
+    pytest.param("system_log.js", "accounts.js", SYSTEM_LOG_TO_ACCOUNTS, id="system_log-accounts"),
+    pytest.param("settings.js", "common_head.js", SETTINGS_TO_COMMON_HEAD, id="settings-common_head"),
+])
+def test_legacy_and_mc_helper_js_bindings_are_disjoint(
+    legacy: str, owner: str, moved: frozenset[str],
+) -> None:
+    legacy_names = _js_top_level_names(JS_DIR / legacy)
+    owner_names = _js_top_level_names(JS_DIR / owner)
+    shared = legacy_names & owner_names
+    assert not shared, sorted(shared)
+    assert moved <= owner_names
+
+
 @pytest.mark.parametrize("legacy", ["efficiency.js", "telemetry.js"])
 @pytest.mark.parametrize("owner", ["common_head.js", "accounts.js"])
 def test_efficiency_and_telemetry_js_bindings_are_disjoint(legacy: str, owner: str) -> None:
