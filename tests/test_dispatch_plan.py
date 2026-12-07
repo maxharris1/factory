@@ -637,7 +637,7 @@ def test_unrouted_repo_light_plan_uses_plan_light_slot_and_preserves_legacy_buil
 
     feeder, _, github, _ = make_feeder(tmp_path / "feeder", factory_text=tracy_text)
     github.issues["owner/app"] = [
-        feeder_issue(7, body=feeder_body(extra="Touches: lib/a.py, lib/b.py"), template=False)
+        feeder_issue(7, body=feeder_body(extra="Touches: lib/a.py, lib/b.py, lib/c.py"), template=False)
     ]
     assert len(feeder.feed_once().fed) == 1
 
@@ -711,6 +711,39 @@ def test_unrouted_repo_light_plan_uses_plan_light_slot_and_preserves_legacy_buil
     assert routing_argv_for_detail(
         ["claude", "-p", "--effort", "high"], harness="claude", detail=build_job.request.detail
     ) == ["claude", "-p", "--effort", "high"]
+
+
+@pytest.mark.parametrize(
+    "touches",
+    [
+        "Touches: lib/a.py, lib/b.py",
+        "Touches: lib/a.py, lib/b.py, tests/test_a.py",
+    ],
+    ids=["two-prod", "two-prod-one-test"],
+)
+def test_unrouted_repo_two_prod_touches_dispatches_build_without_light_plan(
+    tmp_path: Path, touches: str
+) -> None:
+    tracy_path = Path(__file__).resolve().parents[1] / "examples" / "tracy" / "factory.md"
+    tracy_text = tracy_path.read_text(encoding="utf-8")
+    config, _ = load_factory_md(tracy_path)
+
+    feeder, _, github, _ = make_feeder(tmp_path / "feeder", factory_text=tracy_text)
+    github.issues["owner/app"] = [
+        feeder_issue(7, body=feeder_body(extra=touches), template=False)
+    ]
+    assert len(feeder.feed_once().fed) == 1
+
+    posted = github.posted[("owner/app", 501)]
+    thread = [
+        comment(item.id, item.body, author="grok-login", created_at=index + 1)
+        for index, item in enumerate(posted)
+    ]
+    dispatcher, queue = setup(tmp_path / "dispatch")
+    dispatcher.process(ticket(*thread, factory_config=config))
+
+    build_job = queue.claim("claude")
+    assert build_job is not None and build_job.request.action == "build"
 
 
 def test_unrouted_repo_with_legacy_cursor_reviewer_model_hint_survives_light_plan(
