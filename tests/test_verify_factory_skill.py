@@ -942,4 +942,4 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
     ):
         assert token in drive, token
     assert "- `session-drawer-autoscroll` " in _section(doc, "Sub-features")
-    assert lane.DRAWER_JOBS == ("live", "missing", "none", "replay")
+    assert lane.DRAWER_JOBS == ("live", "missing", "none")
