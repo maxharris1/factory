@@ -1883,8 +1883,8 @@ def _qa_lane_time(
             continue
         intervals = lanes[run_id]
         started, finished = epoch.cell(started), epoch.cell(finished)
-        # A queued lane stamps started_at too; only a lane with an agent was launched.
-        if agent_id is None or started is None:
+        launched = agent_id is not None and started is not None
+        if not launched:
             continue
         qa[runner]["lanes"] += 1
         if finished is not None:

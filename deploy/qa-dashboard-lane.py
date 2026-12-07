@@ -41,6 +41,16 @@ WEEKS = (
     {"max-interventions": 17, "first-pass-approve-rate": 0.51, "cycle-time-p50-hours": 2.6,
      "cycle-time-p90-hours": 8.2, "productive-cost-usd": 120.0, "wasted-cost-usd": 22.335},
 )
+DIGEST = {
+    "failure_causes": [], "conflict_files": [], "overruled_reasons": [],
+    "decisions": {"another_round": 0, "overrule": 0, "split": 0},
+    "qa_by_runner": [
+        {"runner": "cursor-cloud", "passed": 6, "failed": 1, "blocked": 0, "cancelled": 1,
+         "lanes": 12, "lane_hours": 4.25, "queue_wait_hours": 0.75},
+        {"runner": "local", "passed": 2, "failed": 0, "blocked": 0, "cancelled": 0},
+    ],
+    "account_totals": [],
+}
 ORDER_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order" / "status.json"
 ORDER_POLL_SECONDS = 20
 ORDER_PREFIX = "/inbox-order"
@@ -392,7 +402,8 @@ def write_weeks(evals: Path, today: date) -> None:
     monday = today - timedelta(days=today.weekday())
     for i, metrics in enumerate(WEEKS):
         week = (monday - timedelta(days=7 * i)).isoformat()
-        (evals / f"weekly-{week}.json").write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+        report = {"metrics": metrics, "weekly_digest": DIGEST} if i == 0 else {"metrics": metrics}
+        (evals / f"weekly-{week}.json").write_text(json.dumps(report), encoding="utf-8")
 
 
 def order_poll(snapshot: dict) -> dict:
