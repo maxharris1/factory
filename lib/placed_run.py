@@ -298,9 +298,7 @@ class PlacedRun:
         of stdout, as job_run.run's `output` does for a local command.
 
         With a `budget` (#199 r1), the launch carries what is left of it, so
-        the device stops the run past it even when this runner is gone. A
-        steered run's launch adds the budget's pause credit, which the box
-        holds it to instead (#3293).
+        the device stops the run past it even when this runner is gone.
         """
         assert self.target is not None
         # Factory, Nov 13: the waiter config is shared by every device, so a
@@ -321,14 +319,13 @@ class PlacedRun:
             secret_env=secret_env,
             runner=runner,
         )
-        limits = (
-            {
-                "budget": max(1, math.ceil(budget.remaining() + (budget.max_pause_seconds if runner else 0))),
+        limits: dict[str, int] = {}
+        if budget is not None:
+            pause_credit = budget.max_pause_seconds if runner else 0
+            limits = {
+                "budget": max(1, math.ceil(budget.remaining() + pause_credit)),
                 "grace": math.ceil(budget.grace),
             }
-            if budget is not None
-            else {}
-        )
         launch = launch_script(
             self.target,
             start,

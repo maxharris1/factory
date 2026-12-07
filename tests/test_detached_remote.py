@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -1193,14 +1194,20 @@ def steer_line(phase: Phase, op: str | None, text: str | None = None) -> bytes:
 
 ASSISTANT = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}).encode() + b"\n"
 
-# (line, steer row (actor, op, text, status) or None, attention.paused after it, Budget.paused after it)
+class SteerStep(NamedTuple):
+    line: bytes
+    steer_row: tuple | None
+    attention_paused: bool
+    budget_paused: bool
+
+
 STEER_FEED = [
-    (steer_line(Phase.RUNNING, "pause"), ("max", "pause", None, "applied"), True, True),
-    (steer_line(Phase.PAUSED, "nudge", "look"), ("max", "nudge", "look", "applied"), True, False),
-    (steer_line(Phase.PAUSED_TURN, None), None, True, True),
-    (steer_line(Phase.PAUSED, "resume"), ("max", "resume", None, "applied"), False, False),
-    (steer_line(Phase.RUNNING, "stop"), ("max", "stop", None, "applied"), False, False),
-    (steer_line(Phase.RUNNING, None), None, False, False),
+    SteerStep(steer_line(Phase.RUNNING, "pause"), ("max", "pause", None, "applied"), True, True),
+    SteerStep(steer_line(Phase.PAUSED, "nudge", "look"), ("max", "nudge", "look", "applied"), True, False),
+    SteerStep(steer_line(Phase.PAUSED_TURN, None), None, True, True),
+    SteerStep(steer_line(Phase.PAUSED, "resume"), ("max", "resume", None, "applied"), False, False),
+    SteerStep(steer_line(Phase.RUNNING, "stop"), ("max", "stop", None, "applied"), False, False),
+    SteerStep(steer_line(Phase.RUNNING, None), None, False, False),
 ]
 
 

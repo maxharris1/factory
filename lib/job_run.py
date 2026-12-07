@@ -1318,8 +1318,6 @@ def follow(
 
 
 class _BudgetWatch:
-    """Stops a follow's Control once its budget, pause credit included, runs out."""
-
     def __init__(self, budget: Budget, control: Control, log: Log) -> None:
         self._budget, self._control, self._log = budget, control, log
         self._done = threading.Event()
@@ -1342,8 +1340,8 @@ class _BudgetWatch:
                 if not self._done.is_set():
                     _out_of_budget(budget, self._control, self._log)
                 return
-            # paused, the deadline moves with the clock; the floor keeps a spent budget from spinning
-            self._done.wait(max(left, BUDGET_PAUSE_POLL_SECONDS) if budget.paused else left)
+            deadline_moves = budget.paused
+            self._done.wait(max(left, BUDGET_PAUSE_POLL_SECONDS) if deadline_moves else left)
 
 
 def _out_of_budget(budget: Budget, control: Control, log: Log) -> None:

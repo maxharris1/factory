@@ -2300,7 +2300,6 @@ def test_feed_without_output_cannot_hold_up_an_exited_child(monkeypatch, capfd) 
 
 
 def _follow_steered(budget: job_run.Budget, steer, until: float) -> tuple[int, float, list[str]]:
-    """Run a remote follow whose body applies steer(budget, elapsed) until `until` seconds pass."""
     logs: list[str] = []
     started = time.monotonic()
 
