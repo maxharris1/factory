@@ -340,7 +340,7 @@ class MetricWindow:
 
 
 QA_SCOPES = ("full", "targeted", "smoke")
-QA_RESULTS = ("PASS", "FAIL", "BLOCKED")
+QA_RESULTS = ("PASS", "FAIL", "BLOCKED", "PARTIAL")
 
 
 @dataclass(frozen=True)

@@ -772,38 +772,7 @@ class StateSchema:
                 )
                 """
             )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS qa_runs (
-                    run_id TEXT PRIMARY KEY,
-                    repo TEXT NOT NULL,
-                    ticket_id TEXT NOT NULL,
-                    head TEXT NOT NULL,
-                    patch_id TEXT,
-                    round INTEGER NOT NULL,
-                    attempt INTEGER NOT NULL DEFAULT 1,
-                    scope TEXT NOT NULL
-                        CHECK (scope IN ('full', 'targeted', 'smoke', 'none')),
-                    runner TEXT NOT NULL,
-                    arm TEXT NOT NULL CHECK (arm IN ('primary', 'shootout')),
-                    job_id TEXT,
-                    state TEXT NOT NULL CHECK (
-                        state IN ('queued', 'running', 'reported', 'cancelled', 'stale')
-                    ),
-                    result TEXT CHECK (result IS NULL OR result IN ('PASS', 'FAIL', 'BLOCKED')),
-                    cause TEXT CHECK (cause IS NULL OR cause IN ('product', 'drift')),
-                    reason TEXT,
-                    comment_id TEXT,
-                    started_at REAL NOT NULL,
-                    finished_at REAL,
-                    ruling TEXT CHECK (ruling IS NULL OR ruling IN ('right', 'wrong')),
-                    ruled_by TEXT,
-                    ruled_at REAL,
-                    ruling_reason TEXT,
-                    CHECK ((scope = 'none') = (job_id IS NULL))
-                )
-                """
-            )
+            connection.execute(_qa_runs_table("qa_runs"))
             _add_missing_columns(
                 connection,
                 "qa_runs",
@@ -818,6 +787,7 @@ class StateSchema:
                     "bucket_deleted_at": "REAL",
                 },
             )
+            _widen_qa_runs_results(connection)
             connection.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS qa_runs_live
@@ -1140,6 +1110,66 @@ def _backfill_handoff_approvals(connection: sqlite3.Connection) -> None:
 
 
 QA_LANE_STATES = ("launching", "running", "reported", "dropped", "gap", "cancelled", "timed-out")
+
+
+def _qa_runs_table(name: str) -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {name} (
+            run_id TEXT PRIMARY KEY,
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            head TEXT NOT NULL,
+            patch_id TEXT,
+            round INTEGER NOT NULL,
+            attempt INTEGER NOT NULL DEFAULT 1,
+            scope TEXT NOT NULL
+                CHECK (scope IN ('full', 'targeted', 'smoke', 'none')),
+            runner TEXT NOT NULL,
+            arm TEXT NOT NULL CHECK (arm IN ('primary', 'shootout')),
+            job_id TEXT,
+            state TEXT NOT NULL CHECK (
+                state IN ('queued', 'running', 'reported', 'cancelled', 'stale')
+            ),
+            result TEXT CHECK (result IS NULL OR result IN ('PASS', 'PARTIAL', 'FAIL', 'BLOCKED')),
+            cause TEXT CHECK (cause IS NULL OR cause IN ('product', 'drift')),
+            reason TEXT,
+            comment_id TEXT,
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            ruling TEXT CHECK (ruling IS NULL OR ruling IN ('right', 'wrong')),
+            ruled_by TEXT,
+            ruled_at REAL,
+            ruling_reason TEXT,
+            evidence_dir TEXT,
+            visual INTEGER NOT NULL DEFAULT 0,
+            bucket_deleted_at REAL,
+            CHECK ((scope = 'none') = (job_id IS NULL))
+        )
+        """
+
+
+def _qa_runs_lacks_partial(connection: sqlite3.Connection) -> bool:
+    row = connection.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'qa_runs'").fetchone()
+    return "'PARTIAL'" not in row[0]
+
+
+def _widen_qa_runs_results(connection: sqlite3.Connection) -> None:
+    # SQLite cannot widen a CHECK in place.
+    if not _qa_runs_lacks_partial(connection):
+        return
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        if _qa_runs_lacks_partial(connection):
+            columns = ", ".join(_column_names(connection, "qa_runs"))
+            connection.execute("DROP TABLE IF EXISTS qa_runs_next")
+            connection.execute(_qa_runs_table("qa_runs_next"))
+            connection.execute(f"INSERT INTO qa_runs_next ({columns}) SELECT {columns} FROM qa_runs")
+            connection.execute("DROP TABLE qa_runs")
+            connection.execute("ALTER TABLE qa_runs_next RENAME TO qa_runs")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 def _followup_filings_table(name: str) -> str:

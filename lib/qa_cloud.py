@@ -52,7 +52,7 @@ from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
 
 SliceKind = Literal["head", "regression", "base-check"]
-Result = Literal["PASS", "FAIL", "BLOCKED"]
+Result = Literal["PASS", "PARTIAL", "FAIL", "BLOCKED"]
 Cause = Literal["product", "drift"]
 
 OPEN = ("launching", "running")
@@ -951,6 +951,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
         result: Result = "BLOCKED"
     elif findings:
         result = "FAIL"
+    elif any(word == "Needs human" for _, _, word in table):
+        result = "PARTIAL"
     else:
         result = "PASS"
     return Decision(result, table, findings, tuple(gaps))
@@ -1025,6 +1027,8 @@ def render_comment(
     parts = [f"<!-- orch:v1 {' '.join(fields)} -->", f"## QA result: {decision.result}"]
     if decision.table:
         parts.append(scenario_table(decision.table))
+    if human := [f"- {item} ({criterion})" for item, criterion, word in decision.table if word == "Needs human"]:
+        parts.append("Needs a human check:\n" + "\n".join(human))
     if decision.findings:
         parts.append("Findings:\n" + "\n".join(decision.findings))
     if decision.gaps:

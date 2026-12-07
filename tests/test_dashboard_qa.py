@@ -373,6 +373,17 @@ def test_ac1_scenarios_count_only_the_head_slices_and_lanes_count_every_launched
     assert _marks(card) == [[("span", "no evidence", None)]]
 
 
+def test_a_partial_run_shows_partial_not_other(tmp_path: Path) -> None:
+    run_id = "e" * 32
+
+    def build(connection) -> None:
+        _run(connection, run_id, RUNNING[0], result="PARTIAL", finished_at=NOW - 300)
+        _lane(connection, run_id, 0, ["qa-1", "qa-2"], results={"qa-1": "verified", "qa-2": "needs-human"})
+
+    [run] = _one_ticket(tmp_path, build)["qa"]["runs"]
+    assert (run["result"], run["passed"], run["total"]) == ("PARTIAL", 1, 2)
+
+
 @pytest.mark.parametrize("state", ["gap", "timed-out"])
 def test_incomplete_handover_does_not_count_unverified_receipts_as_passed(tmp_path: Path, state: str) -> None:
     run_id = "e" * 32
