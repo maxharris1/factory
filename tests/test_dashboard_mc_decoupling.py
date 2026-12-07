@@ -466,14 +466,32 @@ def test_board_config_and_helpers_leave_tickets_js() -> None:
     assert not re.search(r"__[A-Z]+__", tickets2.SCRIPT)
 
 
-def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js() -> None:
-    legacy = _js_top_level_names(JS_DIR / "tickets.js")
+RELAY_MODEL = frozenset({"VERDICT", "RELAY_WINDOW", "NEEDS_ME", "cmpStep", "liveRows", "relayThreads"})
+
+
+def test_relay_model_leaves_activity_js() -> None:
+    activity_names = _js_top_level_names(JS_DIR / "activity.js")
+    tickets2_names = _js_top_level_names(JS_DIR / "tickets2.js")
+    tickets2_text = (JS_DIR / "tickets2.js").read_text(encoding="utf-8")
+    assert RELAY_MODEL <= tickets2_names
+    assert not (activity_names & RELAY_MODEL), sorted(activity_names & RELAY_MODEL)
+    assert not (activity_names & {"ENDINGS", "liveState", "rests"}), sorted(
+        activity_names & {"ENDINGS", "liveState", "rests"}
+    )
+    assert "RELAY_DRAW" in activity_names
+    assert not (activity_names & tickets2_names), sorted(activity_names & tickets2_names)
+    assert not re.search(r"\bending\s*:|\.\s*ending\b", tickets2_text)
+
+
+@pytest.mark.parametrize("legacy_file", ("tickets.js", "activity.js"))
+def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js(legacy_file: str) -> None:
+    legacy = _js_top_level_names(JS_DIR / legacy_file)
     for name in MC_SCRIPTS:
         mc_names = _js_top_level_names(JS_DIR / name)
-        assert not legacy & mc_names, f"{name} shares top-level bindings with tickets.js: {sorted(legacy & mc_names)}"
+        assert not legacy & mc_names, f"{name} shares top-level bindings with {legacy_file}: {sorted(legacy & mc_names)}"
         toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
         refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
-        assert not refs, f"{name} references tickets.js bindings: {sorted(refs)}"
+        assert not refs, f"{name} references {legacy_file} bindings: {sorted(refs)}"
 
 
 EVALS_TO_REPORT = frozenset({
