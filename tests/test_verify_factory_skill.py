@@ -849,7 +849,7 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection.close()
         assert response.status == 200
         assert all(job in page for job in jobs.values())
-        assert all(f'action="/session-drawer/{verb}"' in page for verb in ("emit", "plan", "end"))
+        assert all(f'action="/session-drawer/{verb}"' in page for verb in ("emit", "burst", "plan", "end"))
         assert browser.json("GET", "/api/session")[1]["signed_in"] is False
         assert browser.json("GET", f"/api/jobs/{jobs['live']}/stream")[0] == 401
         status, snapshot = browser.json("GET", "/status.json")
@@ -875,6 +875,10 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
             assert "emitted seq 12" in _submit(browser, "/session-drawer/plan")
             plan = json.loads(_sse_block(response)["data"])
             assert (plan["seq"], plan["kind"], {step["status"] for step in plan["plan"]}) == (12, "plan", {"done"})
+            assert "emitted seq 13-52" in _submit(browser, "/session-drawer/burst")
+            burst = [json.loads(_sse_block(response)["data"]) for _ in range(40)]
+            assert [(r["seq"], r["kind"], r["text"]) for r in burst] == [
+                (seq, "assistant", f"frame {seq}") for seq in range(13, 53)]
             assert "ended" in _submit(browser, "/session-drawer/end")
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
@@ -915,7 +919,9 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         "`Plan · 1 of 3 done`", "`Plan · 3 of 3 done`", "`Sub-agents · 2 spawned · 1 running`", lane.DRAWER_IGNORED,
         lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
         "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
-        "live: <job> missing: <job> none: <job>",
+        "live: <job> missing: <job> none: <job>", "Emit burst", "emitted seq 13-52", "Jump to live", ".sd-jump",
+        ".sd-body", "mouse wheel",
     ):
         assert token in drive, token
+    assert "- `session-drawer-autoscroll` " in _section(doc, "Sub-features")
     assert lane.DRAWER_JOBS == ("live", "missing", "none")
