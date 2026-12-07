@@ -1,6 +1,7 @@
 import ast
 import json
 import os
+import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import replace
@@ -100,6 +101,13 @@ FF = (
     "-F",
     "force=false",
 )
+PR_COMMITS = ("--paginate", f"{REPO}/pulls/42/commits?per_page=100")
+SQUASH_MESSAGE = (
+    "* Start #42: Preview copy changes\n\n"
+    "* #42: fix(copy): reword the preview banner\n\n"
+    "The banner said and .\n\n"
+    "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+)
 MERGE = (
     "-X",
     "PUT",
@@ -108,6 +116,8 @@ MERGE = (
     "merge_method=squash",
     "-f",
     f"sha={HEAD}",
+    "-f",
+    f"commit_message={SQUASH_MESSAGE}",
 )
 LABELS = ("--paginate", f"{REPO}/issues/42/labels?per_page=100")
 NODE_ID = "PR_kwDOKfac0s6CiTKq"
@@ -235,6 +245,7 @@ def test_every_invocation_starts_with_env_u_gh_token_gh() -> None:
     gh.route(TIP, served("ref-main-base.json"))
     gh.route(PULL, served("pull-42-open.json"))
     gh.route(FF, served("ref-main-head.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
     gh.route(PREVIEW, served("issue-comment-201.json"))
     gh.route(LABELS, served("labels-review.json"))
@@ -253,7 +264,7 @@ def test_every_invocation_starts_with_env_u_gh_token_gh() -> None:
     actions.list_comments("owner/repo", "42")
     actions.ci_status("owner/repo", HEAD)
 
-    assert len(gh.calls) == 12  # merge reads the pull first (#83 mark-ready)
+    assert len(gh.calls) == 13
     for argv in gh.calls:
         assert argv[:11] == [*ENV_PREFIX, "api"]
         assert all(isinstance(part, str) for part in argv)
@@ -716,23 +727,44 @@ def test_a_gh_failure_raises_a_typed_adapter_error(
 def test_squash_merge_sends_squash_and_the_exact_head_sha() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
 
     actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
 
     # #83: the pull is read first; it is not a draft, so no mark-ready.
-    assert gh.keys() == [PULL, MERGE]
+    assert gh.keys() == [PULL, PR_COMMITS, MERGE]
+
+
+def test_squash_merge_message_never_skips_the_push_workflow_on_main() -> None:
+    actions, gh = adapter()
+    gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
+    gh.route(MERGE, served("merge-squash-200.json"))
+
+    actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
+
+    sent = gh.calls[-1]
+    message = next(arg for arg in sent if arg.startswith("commit_message="))
+    assert re.search(
+        r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks:",
+        message,
+        re.IGNORECASE,
+    ) is None
 
 
 def test_squash_merge_raises_when_the_head_does_not_match() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, http_error("merge-head-modified-409.json", 409))
 
     with pytest.raises(HeadMismatchError, match=f"PR head is not {HEAD}"):
         actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
 
-    assert gh.keys() == [PULL, MERGE]
+    assert gh.keys() == [PULL, PR_COMMITS, MERGE]
 
 
 @pytest.mark.parametrize("head", [HEAD[:7], HEAD.upper(), HEAD + "a", "-f", ""])
@@ -1094,6 +1126,7 @@ def test_recorded_gh_http_errors_map_to_a_safe_adapter_error(status: int) -> Non
     actions, gh = adapter()
     gh.route(CHECKS, recorded)
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, recorded)
 
     with pytest.raises(GitHubAdapterError) as checks:
@@ -1496,6 +1529,7 @@ def test_e2e_squash_repo_merges_with_match_head_on_approve(tmp_path: Path) -> No
     dispatcher, queue, gh, source, _shipper = github_dispatcher(tmp_path, "merge")
     gh.route(COMMENTS, served("e2e-comments-approve.json"))
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
     gh.route(LABELS, served("labels-review.json"))
     gh.route(add_label("merged"), served("labels-empty.json"))
@@ -1513,6 +1547,7 @@ def test_e2e_squash_head_mismatch_fails_closed_with_one_wake(tmp_path: Path) -> 
     dispatcher, queue, gh, source, _shipper = github_dispatcher(tmp_path, "merge")
     gh.route(COMMENTS, served("e2e-comments-approve.json"))
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, http_error("merge-head-modified-409.json", 409))
 
     dispatcher.poll_once(source)
@@ -2325,6 +2360,7 @@ def test_merge_and_fast_forward_wrappers_keep_gh_output_out_of_the_error(
 ) -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE if ship == "merge" else FF, response)
 
     with pytest.raises(error) as raised:
@@ -2342,6 +2378,7 @@ def test_e2e_merge_409_records_no_gh_output_in_ship_intents(tmp_path: Path) -> N
     dispatcher, queue, gh, source, _shipper = github_dispatcher(tmp_path, "merge")
     gh.route(COMMENTS, served("e2e-comments-approve.json"))
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, leaky_http_error("merge-head-modified-409.json", 409))
 
     dispatcher.poll_once(source)

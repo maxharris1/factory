@@ -31,6 +31,7 @@ from tests.test_github_actions import (
     HEAD,
     MARK_READY,
     MERGE,
+    PR_COMMITS,
     PULL,
     STATUS,
     CHECKS,
@@ -84,26 +85,29 @@ def test_merge_marks_a_draft_pr_ready_before_merging() -> None:
     actions, gh = adapter()
     gh.route(PULL, draft_pull())
     gh.route(MARK_READY, served("graphql-mark-ready.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
 
     actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
 
-    assert gh.keys() == [PULL, MARK_READY, MERGE]
+    assert gh.keys() == [PULL, MARK_READY, PR_COMMITS, MERGE]
 
 
 def test_merge_of_a_pr_that_is_not_a_draft_sends_no_mutation() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
 
     actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
 
-    assert gh.keys() == [PULL, MERGE]
+    assert gh.keys() == [PULL, PR_COMMITS, MERGE]
 
 
 def test_a_405_merge_failure_is_retryable_and_a_409_is_not() -> None:
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, NOT_MERGEABLE_405)
     with pytest.raises(GitHubAdapterError) as raised:
         actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
@@ -111,6 +115,7 @@ def test_a_405_merge_failure_is_retryable_and_a_409_is_not() -> None:
 
     actions, gh = adapter()
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, HEAD_MODIFIED_409)
     with pytest.raises(HeadMismatchError) as mismatch:
         actions.merge(pr("merge"), squash=True, match_head_commit=HEAD)
@@ -136,6 +141,7 @@ def test_a_retryable_merge_failure_is_retried_and_merges(tmp_path: Path) -> None
     dispatcher, queue, gh, snapshot = merge_setup(tmp_path)
     gh.route(PULL, draft_pull())
     gh.route(MARK_READY, served("graphql-mark-ready.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, NOT_MERGEABLE_405, served("merge-squash-200.json"))
 
     dispatcher.process(snapshot)
@@ -160,6 +166,7 @@ def test_a_retryable_merge_failure_is_retried_and_merges(tmp_path: Path) -> None
 def test_a_merge_that_fails_again_on_retry_is_flagged_needs_attention(tmp_path: Path) -> None:
     dispatcher, queue, gh, snapshot = merge_setup(tmp_path)
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, NOT_MERGEABLE_405)
 
     for _ in range(4):
@@ -174,6 +181,7 @@ def test_a_merge_that_fails_again_on_retry_is_flagged_needs_attention(tmp_path: 
 def test_a_merge_that_fails_with_a_non_retryable_error_is_flagged_at_once(tmp_path: Path) -> None:
     dispatcher, queue, gh, snapshot = merge_setup(tmp_path)
     gh.route(PULL, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, HEAD_MODIFIED_409)
 
     dispatcher.process(snapshot)
@@ -190,6 +198,7 @@ def test_a_merge_retry_finds_the_pr_already_merged_and_completes(tmp_path: Path)
     merged = served("pull-42-open.json").stdout.replace('"merged": false', '"merged": true')
     gh.route(PULL, served("pull-42-open.json"), served("pull-42-open.json"),
              GhResult(0, merged, ""))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, GhResult(1, "", "gh: Server Error (HTTP 502)\n"))
 
     dispatcher.process(snapshot)
@@ -233,6 +242,7 @@ def test_a_transient_merge_preflight_failure_is_retried_and_merges(
 ) -> None:
     dispatcher, queue, gh, snapshot = merge_setup(tmp_path)
     gh.route(PULL, failure, served("pull-42-open.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
 
     for _ in range(3):

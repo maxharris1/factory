@@ -14,6 +14,7 @@ from tests.test_github_actions import HEAD as GH_HEAD
 from tests.test_github_actions import (
     MARK_READY,
     MERGE,
+    PR_COMMITS,
     PULL,
     adapter,
     draft_pull,
@@ -366,6 +367,7 @@ def test_a_held_draft_is_not_marked_ready_until_the_ok_then_merges_from_the_queu
     github, gh = adapter()
     gh.route(PULL, draft_pull())
     gh.route(MARK_READY, served("graphql-mark-ready.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
     board.actions = board.dispatcher.review_actions = GitHubShipActions(board, github)
 

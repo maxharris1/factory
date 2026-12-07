@@ -20,8 +20,11 @@ clone and no cache.
   NotFastForwardError. It never sends force=true, merges or squashes.
 - merge: first the handoff's mark-ready (GET pulls/<n>, and only for a
   draft the GraphQL markPullRequestReadyForReview; issue #83: GitHub
-  refuses to merge a draft with HTTP 405), then PUT pulls/<n>/merge with
-  merge_method=squash and sha=<head>, the API form of --squash
+  refuses to merge a draft with HTTP 405), then GET pulls/<n>/commits and
+  PUT pulls/<n>/merge with merge_method=squash, sha=<head> and a
+  commit_message of the PR's commit messages without any [skip ci]-style
+  directive or skip-checks trailer, so the push to the base branch starts
+  its workflows (#3709). sha=<head> is the API form of --squash
   --match-head-commit. GitHub's 409 head mismatch raises
   HeadMismatchError. A failure that may pass on a later try (405 not
   mergeable, a 5xx, a timeout, or a mark-ready that did not land) is
@@ -146,6 +149,8 @@ _ISO_8601 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
+_CI_SKIP = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
+_SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
 _GRAPHQL_ERROR_TYPE = re.compile(r'"type"\s*:\s*"([A-Z][A-Z_]{0,39})"')
@@ -371,6 +376,11 @@ class GitHubReviewActions:
             exc.retryable = not _refusal(exc)
             raise
         try:
+            message = self._squash_message(ticket)
+        except GitHubAdapterError as exc:
+            exc.retryable = _transient(exc)
+            raise
+        try:
             result = _object(
                 self._json(
                     "-X",
@@ -380,6 +390,8 @@ class GitHubReviewActions:
                     "merge_method=squash",
                     "-f",
                     f"sha={head}",
+                    "-f",
+                    f"commit_message={message}",
                 )
             )
         except GitHubAdapterError as exc:
@@ -392,6 +404,19 @@ class GitHubReviewActions:
             raise
         if result.get("merged") is not True:
             raise GitHubAdapterError(f"squash merge of {head} was not confirmed")
+
+    def _squash_message(self, ticket: TrackedTicket) -> str:
+        endpoint = f"{_repo_path(ticket.repo)}/pulls/{_pr_number(ticket)}/commits?per_page=100"
+        messages: list[str] = []
+        for page in self._pages(endpoint, use_cache=False):
+            if not isinstance(page, list):
+                raise GitHubAdapterError("commit page is not a list")
+            for item in page:
+                message = _object(_object(item).get("commit")).get("message")
+                if not isinstance(message, str):
+                    raise GitHubAdapterError("pull request commit has no message")
+                messages.append(_without_ci_skip(message))
+        return "\n\n".join(f"* {message}" for message in messages if message)
 
     def fast_forward(
         self,
@@ -2022,6 +2047,15 @@ def _object(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise GitHubAdapterError("gh returned JSON that is not an object")
     return value
+
+
+def _without_ci_skip(message: str) -> str:
+    lines = (
+        " ".join(_CI_SKIP.sub("", line).split()) if _CI_SKIP.search(line) else line
+        for line in message.splitlines()
+        if _SKIP_CHECKS.match(line) is None
+    )
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _ref_sha(ref: dict[str, Any], branch: str) -> str:
