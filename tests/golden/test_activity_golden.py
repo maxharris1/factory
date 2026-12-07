@@ -9,7 +9,7 @@ NAME = page_name(__file__)
 
 GOLDEN = {
     "activity.CSS": "f5bd34c68cca48aa53326ec3abfe8932d1a039ab6f258a16974ce28c7a3b1281",
-    "activity.SCRIPT": "52ad7acde924d61e784469accd077e55957e5438046f4d001ade05931cc920d9",
+    "activity.SCRIPT": "636b91fa94fd7bbefcc1eda169c45b00636a170a0934aa7c791be84bb61f8519",
     "seeded/main": "480228e21a51d9a8c4230e0fc6ab204ed08bc4a65d018ecab2dcfd484362fbf0",
     "seeded/chrome": "5f985b496bacfc3c27917e9e9a841c54e173b631a6a6b1b147c8d267750241e3",
     "hostile/main": "af269837ee4703e7d95879613f9db8d866dbd7d8e9eef0a9c63728d0588cce00",
