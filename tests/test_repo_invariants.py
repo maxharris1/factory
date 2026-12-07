@@ -185,6 +185,53 @@ def test_trust_prompt_detector_lint_rejects_a_method_standing_in_for_the_helper(
     assert "lib/qa_runners/_claude_cloud_exec.py:2:" in joined
 
 
+def test_dashboard_node_harness_lives_in_one_module() -> None:
+    assert inv.check_dashboard_node_harness(ROOT) == []
+
+
+def test_dashboard_node_harness_lint_catches_a_second_copy(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    node, click = "class Node {", "nothing to click"
+    (tests / "dashboard_test_support.py").write_text(
+        "HARNESS = '" + node + " " + click + "'\n"
+        "def _run_page():\n"
+        "    return HARNESS\n"
+        "def run_harness():\n"
+        "    return HARNESS\n",
+        encoding="utf-8",
+    )
+    (tests / "test_dashboard_layout.py").write_text(
+        "HARNESS = '''\n" + node + "\n"
+        "  if (!node) throw new Error('" + click + ": ' + JSON.stringify(arg));\n"
+        "'''\n"
+        "def _run_page(tmp_path, snapshot, page, ids):\n"
+        "    return HARNESS\n"
+        "def run_harness(tmp_path, harness):\n"
+        "    return harness\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_dashboard_node_harness(tmp_path)
+    assert errors == [
+        "tests/test_dashboard_layout.py:1: Node page harness copied here; "
+        "import HARNESS from tests.dashboard_test_support",
+        "tests/test_dashboard_layout.py:5: def _run_page copies the Node page harness; "
+        "import _run_page from tests.dashboard_test_support",
+        "tests/test_dashboard_layout.py:7: def run_harness copies the Node page harness; "
+        "import run_harness from tests.dashboard_test_support",
+    ]
+
+
+def test_dashboard_node_harness_lint_ignores_a_single_marker(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_dashboard_floor.py").write_text(
+        "page = page.replace('class Node {', DRAWER_DOM, 1)\n",
+        encoding="utf-8",
+    )
+    assert inv.check_dashboard_node_harness(tmp_path) == []
+
+
 def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
     assert inv.check_commonmark_fence_regexes(ROOT) == []
     (tmp_path / "lib").mkdir()

@@ -369,6 +369,44 @@ def check_trust_prompt_detector(root: Path = ROOT) -> list[str]:
     return errors
 
 
+NODE_HARNESS_OWNER = "tests/dashboard_test_support.py"
+_NODE_HARNESS_MARKERS = ("class Node {", "nothing to click")
+_NODE_HARNESS_FUNCS = frozenset({"run_harness", "_run_page"})
+
+
+def check_dashboard_node_harness(root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    for folder in ("lib", "tests"):
+        base = root / folder
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            rel = path.relative_to(root).as_posix()
+            if rel == NODE_HARNESS_OWNER:
+                continue
+            source = _python_source(path)
+            if source is None:
+                continue
+            try:
+                tree = ast.parse(source, filename=rel)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and all(
+                    marker in node.value for marker in _NODE_HARNESS_MARKERS
+                ):
+                    errors.append(
+                        f"{rel}:{node.lineno}: Node page harness copied here; "
+                        "import HARNESS from tests.dashboard_test_support"
+                    )
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _NODE_HARNESS_FUNCS:
+                    errors.append(
+                        f"{rel}:{node.lineno}: def {node.name} copies the Node page harness; "
+                        f"import {node.name} from tests.dashboard_test_support"
+                    )
+    return sorted(errors, key=lambda err: (err.split(":", 1)[0], int(err.split(":", 2)[1])))
+
+
 def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
     """Prevent recurring non-CommonMark fence regexes (`^\\s*`, `^[ \\t]*`, `^ *`) in lib/."""
     errors: list[str] = []
@@ -394,6 +432,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_test_isolation(root))
     errors.extend(check_handoff_and_route_contract(root))
     errors.extend(check_trust_prompt_detector(root))
+    errors.extend(check_dashboard_node_harness(root))
     errors.extend(check_commonmark_fence_regexes(root))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
