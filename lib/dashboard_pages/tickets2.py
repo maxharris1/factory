@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import NamedTuple
 
-from lib.dashboard_flow import NOT_FACTORY_STEPS, PHASE_OVERRIDES, PHASES, PIPELINE, ticket_phases
+from lib.dashboard_flow import NOT_FACTORY_STEPS, PHASE_OVERRIDES, PHASES, PIPELINE, ticket_phase, ticket_phases
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
     _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
@@ -106,6 +107,100 @@ def phase_table(chart: dict | None) -> dict:
             }
             for phase in COLUMNS
         ] if phases else [],
+    }
+
+
+def _key(row: dict) -> str:
+    return f"{row['repo']}#{row['ticket_id']}"
+
+
+def _join(row: dict) -> str:
+    return _key(row).casefold()
+
+
+def _first(rows: list | None) -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    for row in rows or ():
+        found.setdefault(_join(row), row)
+    return found
+
+
+def _kind(live: dict | None, queued: dict | None) -> str:
+    if live:
+        return "stale" if live.get("job_state") == "stale" else "live"
+    return "queued" if queued else "idle"
+
+
+def _rank(card: dict) -> tuple:
+    kind = CARD_KINDS[card["kind"]]
+    age = card[kind["source"]].get(kind["age"])
+    return kind["group"], age is None, -(age or 0)
+
+
+def _closed_long_ago(ticket: dict) -> bool:
+    age = ticket.get("state_age_seconds")
+    return ticket["state"] == "abandoned" and age is not None and age >= STOPPED_WINDOW_SECONDS
+
+
+def _ship_rank(card: dict) -> tuple:
+    at = card["ticket"].get("shipped_at")
+    return at is None, -(at or 0), _key(card["ticket"])
+
+
+def board(snapshot: dict, project: str | None = None) -> dict:
+    table = phase_table(snapshot.get("statechart"))
+    rows = snapshot["tickets"]
+    counts = Counter(row["repo"] for row in rows)
+    live: dict[str, dict] = {}
+    for row in snapshot["running"]:
+        best = live.get(_join(row))
+        if best is None or (row.get("elapsed_seconds") or 0) < (best.get("elapsed_seconds") or 0):
+            live[_join(row)] = row
+    queued = _first(snapshot["queued"])
+    verdicts = _first(snapshot["poller"].get("verdicts"))
+    reasons = {key: row.get("reason") for key, row in _first(snapshot["stuck"]["tickets"]).items()}
+    qa: dict[str, list[dict]] = {}
+    for run in snapshot.get("qa", {}).get("runs", []):
+        qa.setdefault(_join(run), []).append(run)
+    generated = snapshot.get("generated_at_epoch")
+    cards = [
+        {
+            "ticket": row,
+            "phase": ticket_phase(table["states"], row["state"], row["stuck"]),
+            "live": live.get(_join(row)),
+            "queued": queued.get(_join(row)),
+            "kind": _kind(live.get(_join(row)), queued.get(_join(row))),
+            "verdict": verdicts.get(_join(row)),
+            "reason": reasons.get(_join(row)),
+            "qa": qa.get(_join(row), []),
+            "ago": None if row.get("shipped_at") is None or generated is None else generated - row["shipped_at"],
+        }
+        for row in rows
+        if project in (None, row["repo"])
+    ]
+    tracked = len(cards)
+    cards = [card for card in cards if not _closed_long_ago(card["ticket"])]
+    columns = []
+    for col in table["columns"]:
+        ranked = sorted((c for c in cards if c["phase"] == col["phase"]), key=_rank)
+        columns.append({**col, "cards": ranked, "shown": ranked[:CAP], "more": ranked[CAP:]})
+    busy = [col["phase"] for col in columns if any(c["kind"] in ("live", "stale") for c in col["cards"])]
+    filled = [col["phase"] for col in columns if col["cards"]]
+    tiles = sorted((c for c in cards if c["phase"] == "Shipped"), key=_ship_rank)
+    handed = sum(c["ticket"].get("shipped_how") == "handed-off" for c in tiles)
+    return {
+        "projects": sorted(counts.items(), key=lambda item: (-item[1], _short(item[0]), item[0])),
+        "total": len(rows),
+        "tracked": tracked,
+        "available": bool(table["columns"]),
+        "open": sum(len(col["cards"]) for col in columns),
+        "shipped": len(tiles),
+        "columns": columns,
+        "start": (busy + filled + [COLUMNS[0]])[0],
+        "shelf": {
+            "merged": len(tiles) - handed, "handed": handed, "tiles": tiles,
+            "newest": tiles[:SHELF_NEWEST], "earlier": tiles[SHELF_NEWEST:],
+        },
     }
 
 
@@ -228,7 +323,6 @@ def _waiting_owner(ticket: dict) -> str | None:
 
 
 def _strip(card: dict) -> str:
-    from lib.dashboard_pages.tickets import _key
 
     ticket, live = card["ticket"], card["live"]
     key = f"mc-tk-{_key(ticket)}"
@@ -246,7 +340,6 @@ def _strip(card: dict) -> str:
 
 
 def _card_model(card: dict) -> TicketsCard:
-    from lib.dashboard_pages.tickets import _key
 
     ticket, live, queued, kind = card["ticket"], card["live"], card["queued"], card["kind"]
     if card["phase"] == "Stop":
@@ -367,7 +460,6 @@ def _row_model(card: dict, card_model: TicketsCard) -> TicketsRow:
 
 
 def _tile_model(card: dict) -> ShippedTile:
-    from lib.dashboard_pages.tickets import _key
 
     ticket = card["ticket"]
     label, pr = _id_parts(ticket)
@@ -533,7 +625,6 @@ def fold_threads(threads: list[dict]) -> tuple[LogLine | LogFold, ...]:
 
 
 def view_model(snapshot: dict, project: str | None = None) -> TicketsView:
-    from lib.dashboard_pages.tickets import board
 
     found = board(snapshot, project)
     columns = []
@@ -836,7 +927,6 @@ def _log_ending_html(at: dict, kind: str | None) -> str:
 
 
 def _log_line_html(line: LogLine) -> str:
-    from lib.dashboard_pages.tickets import _key
 
     thread = line.thread
     ref = thread["ref"]
@@ -869,7 +959,6 @@ def _fold_age_text(min_age: int | None, max_age: int | None) -> str:
 
 
 def _log_fold_html(fold: LogFold) -> str:
-    from lib.dashboard_pages.tickets import _key
 
     first = fold.threads[0]
     parts: list[str] = []

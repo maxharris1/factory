@@ -17,7 +17,6 @@ from lib.dashboard_pages.common import _e, duration, px_strip
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, yours_waiting
 from lib.dashboard_pages.shell import _band, document
 from lib.dashboard_pages.story import story_main
-from lib.dashboard_pages.tickets import board
 from lib.dashboard_static import read_asset
 from lib.machines_yml import ACCOUNT_ID, DEVICE_NAME, EXTERNAL
 
@@ -105,7 +104,7 @@ def _slowest(snapshot: dict, columns: list[dict]) -> Slowest | None:
 
 
 def pulse_model(snapshot: dict) -> Pulse:
-    tickets = board(snapshot)
+    tickets = tickets2.board(snapshot)
     columns = [col for col in tickets["columns"] if col["phase"] != "Stop"]
     return Pulse(
         working=len(snapshot["running"]),
