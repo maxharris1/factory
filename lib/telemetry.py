@@ -704,6 +704,45 @@ def _readings(text: str) -> list[Reading]:
     return readings
 
 
+def _extract_hidden_spans(candidate: str, target: str, *, prefix_only: bool = False) -> list[str]:
+    if HIDDEN not in target:
+        return []
+    parts = target.split(HIDDEN)
+    if len(parts) > 9 or any(not part for part in parts[1:-1]):
+        return []
+    if not candidate.startswith(parts[0]):
+        return []
+    pos = len(parts[0])
+    if prefix_only:
+        end_limit = len(candidate)
+        anchors = parts[1:] if parts[-1] else parts[1:-1]
+    else:
+        tail = parts[-1]
+        if tail:
+            if not candidate.endswith(tail):
+                return []
+            end_limit = len(candidate) - len(tail)
+        else:
+            end_limit = len(candidate)
+        if end_limit < pos:
+            return []
+        anchors = parts[1:-1]
+    spans: list[str] = []
+    for anchor in anchors:
+        found = candidate.find(anchor, pos, end_limit)
+        if found < 0 or candidate.find(anchor, found + 1, end_limit) >= 0:
+            return []
+        spans.append(candidate[pos:found])
+        pos = found + len(anchor)
+    if not prefix_only:
+        spans.append(candidate[pos:end_limit])
+    return [
+        stripped
+        for span in spans
+        if (stripped := span.strip()) and "[redacted" not in stripped and "[path]" not in stripped
+    ]
+
+
 class Scrubber:
     """One short, secret-free line from any text that may leave the machine.
 
@@ -715,6 +754,7 @@ class Scrubber:
 
         self._redact = redact
         self._values: list[str] = []
+        self._prior_redacted: dict[tuple[str, int, bool], str] = {}
         self.learn(environ)
         self.blind = blind
 
@@ -738,11 +778,78 @@ class Scrubber:
         self._values = sorted(bare | set(self._values), key=len, reverse=True)
         self.blind = False
 
-    def __call__(self, value: object, limit: int = LABEL_LIMIT) -> str:
-        text = str(value)
+    def _add_redacted_values(self, values: Collection[str]) -> bool:
+        cleaned = {
+            stripped
+            for value in values
+            if isinstance(value, str)
+            and (stripped := value.strip())
+            and stripped.lower() not in _FLAG_VALUES
+        }
+        if not cleaned:
+            return False
+        lines = {line.strip() for value in cleaned for line in value.splitlines() if line.strip()}
+        bare = {
+            item
+            for value in cleaned | lines
+            if (item := "".join(char for char in value if char not in _QUOTING))
+            and item.lower() not in _FLAG_VALUES
+        }
+        if not bare:
+            return False
+        existing = set(self._values)
+        if bare <= existing:
+            return False
+        self._values = sorted(existing | bare, key=len, reverse=True)
+        return True
+
+    def _scrub_core(self, text: str, limit: int) -> str:
         if self.blind or len(text) > SCRUB_LIMIT:
             return HIDDEN
         return _clip(self._redact(" ".join(self._cut(text).split())), limit)
+
+    def _format_core(self, text: str, limit: int, cut_paths: bool) -> str:
+        scrubbed = self._scrub_core(text, limit)
+        return cut_host_paths(scrubbed) if cut_paths else scrubbed
+
+    def __call__(self, value: object, limit: int = LABEL_LIMIT) -> str:
+        text = str(value)
+        override = self._prior_redacted.get((text, limit, False))
+        return self._scrub_core(text if override is None else override, limit)
+
+    def scrub_live(self, value: object, limit: int = TASK_TEXT_LIMIT) -> str:
+        text = str(value)
+        override = self._prior_redacted.get((text, limit, True))
+        return self._format_core(text if override is None else override, limit, True)
+
+    def learn_prior_redaction(
+        self,
+        raw: str,
+        prior: str,
+        *,
+        limit: int = TASK_TEXT_LIMIT,
+        cut_paths: bool = True,
+        store_override: bool = True,
+    ) -> bool:
+        if not raw or HIDDEN not in prior:
+            return False
+        target = self._format_core(prior, limit, cut_paths)
+        learned = False
+        if target != HIDDEN and HIDDEN in target:
+            clipped = target.endswith("…")
+            match_target = target[:-1] if clipped else target
+            cand_base = self._scrub_core(raw, SCRUB_LIMIT if clipped else limit)
+            cand = cut_host_paths(cand_base) if (cut_paths and "[path]" in match_target) else cand_base
+            learned = self._add_redacted_values(_extract_hidden_spans(cand, match_target, prefix_only=clipped))
+        if store_override:
+            current = self._format_core(raw, limit, cut_paths)
+            if current != target:
+                key = (raw, limit, cut_paths)
+                if self._prior_redacted.get(key) != target:
+                    self._prior_redacted[key] = target
+                    _drop_oldest(self._prior_redacted, MAX_TRACKED * 4)
+                    learned = True
+        return learned
 
     def _cut(self, text: str) -> str:
         """Replace every run of `text` that reads as a secret, as written or
@@ -816,7 +923,321 @@ def worker_environ(line: bytes) -> dict[str, str] | None:
     return {name: value for name, _, value in pairs}
 
 
+def clear_stuck_attention(raw: object) -> object:
+    if not isinstance(raw, str):
+        return raw
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    data["stuck"] = False
+    return json.dumps(data)
+
+
+def _recompute_attention(
+    raw: object,
+    *,
+    now: float,
+    last_event_at: float | None,
+    started_at: float | None,
+    finished: bool,
+) -> object:
+    if not isinstance(raw, str):
+        return raw
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    last = last_event_at if last_event_at is not None else started_at
+    quiet = _int(now - last) if last is not None and math.isfinite(now - last) else None
+    data["quiet_seconds"] = quiet
+    data["stuck"] = not finished and quiet is not None and quiet >= 90
+    return json.dumps(data)
+
+
+def _tool_call_total(raw: object) -> int:
+    if isinstance(raw, int):
+        return raw
+    if not isinstance(raw, str):
+        return 0
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return 0
+    return sum(v for v in parsed.values() if isinstance(v, int)) if isinstance(parsed, dict) else 0
+
+
+def _activity_reached(
+    data: Mapping[str, Any],
+    stored: Sequence[Any],
+    *,
+    totals_authoritative: bool,
+    peaks: tuple[int, int, int, int],
+) -> bool:
+    if int(data["events"] or 0) < int(stored[7] or 0):
+        return False
+    if _tool_call_total(data["tool_calls"]) < _tool_call_total(stored[9]):
+        return False
+    if totals_authoritative:
+        return True
+    peak_turns, peak_in, peak_cached, peak_out = peaks
+    return (
+        max(int(data["turns"] or 0), peak_turns) >= int(stored[8] or 0)
+        and max(int(data["tokens_in"] or 0), peak_in) >= int(stored[10] or 0)
+        and max(int(data["tokens_cached"] or 0), peak_cached) >= int(stored[11] or 0)
+        and max(int(data["tokens_out"] or 0), peak_out) >= int(stored[12] or 0)
+    )
+
+
 # --- the raw log -------------------------------------------------------------------
+
+
+_HIDDEN_BYTES = HIDDEN.encode()
+_MAX_PRIOR_REDACTED = 2000
+
+
+class _PriorReplay(NamedTuple):
+    lines: int
+    total_bytes: int
+    records: int
+    first_seq: int
+    last_seq: int
+    contiguous: bool
+    digest: bytes
+    last_token: bytes
+    current_ends_newline: bool
+    redacted: dict[int, dict[str, Any]]
+
+
+class _PriorRow(NamedTuple):
+    events: int
+    plan: list[dict[str, Any]]
+    current_task: str
+    last_finished: str
+    subagents: list[dict[str, Any]]
+    live_activity: str
+    steps: list[dict[str, Any]]
+
+
+def _parse_json_list(raw: object) -> list[dict[str, Any]]:
+    if not isinstance(raw, str) or not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
+def _parse_prior_row(row: Sequence[Any]) -> _PriorRow | None:
+    events = row[1]
+    if isinstance(events, bool) or not isinstance(events, int) or events <= 0:
+        return None
+    return _PriorRow(
+        events=events,
+        plan=_parse_json_list(row[2]),
+        current_task=row[3] if isinstance(row[3], str) else "",
+        last_finished=row[4] if isinstance(row[4], str) else "",
+        subagents=_parse_json_list(row[5]),
+        live_activity=row[6] if isinstance(row[6], str) else "",
+        steps=_parse_json_list(row[7]),
+    )
+
+
+def _extract_prior_redacted(raw: bytes) -> tuple[str, dict[str, Any]] | None:
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    kind = parsed.get("kind")
+    if kind == "plan":
+        plan = parsed.get("plan")
+        if isinstance(plan, list) and any(
+            isinstance(item, dict) and isinstance(item.get("text"), str) and HIDDEN in item["text"]
+            for item in plan
+        ):
+            return "live", {"kind": "plan", "plan": plan}
+        return None
+    if kind == "subagent":
+        subagents = parsed.get("subagents")
+        if isinstance(subagents, list) and any(
+            isinstance(item, dict)
+            and (
+                (isinstance(item.get("kind"), str) and HIDDEN in item["kind"])
+                or (isinstance(item.get("description"), str) and HIDDEN in item["description"])
+            )
+            for item in subagents
+        ):
+            return "live", {"kind": "subagent", "subagents": subagents}
+        return None
+    if kind in ("tool_start", "tool_end", "error"):
+        title = parsed.get("title")
+        output_preview = parsed.get("output_preview")
+        has_title = isinstance(title, str) and HIDDEN in title
+        has_output = isinstance(output_preview, str) and HIDDEN in output_preview
+        if has_title or has_output:
+            return "other", {
+                "kind": kind,
+                "title": title if isinstance(title, str) else None,
+                "output_preview": output_preview if isinstance(output_preview, str) else None,
+            }
+        return None
+    if kind == "assistant":
+        text = parsed.get("text")
+        if isinstance(text, str) and HIDDEN in text:
+            return "other", {"kind": "assistant", "text": text}
+    return None
+
+
+class _WriteSnapshot(NamedTuple):
+    at: float
+    data: dict[str, Any]
+    last_event_at: float | None
+    replay_pending: bool
+    cutover: bool
+    totals_authoritative: bool
+    peaks: tuple[int, int, int, int]
+    state_version: int
+    snap_seq: int
+    buckets: list[tuple[str, bool, list[Reading]]]
+    model: str | None
+
+
+def _parse_replay_record(raw: bytes) -> tuple[int, bytes] | None:
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    seq = parsed.get("seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+        return None
+    kind = parsed.get("kind")
+    kind_str = kind if isinstance(kind, str) else ""
+    status = parsed.get("status") if kind_str in ("tool_start", "tool_end", "error") else ""
+    status_str = status if isinstance(status, str) else ""
+    return seq, f"{seq}\0{kind_str}\0{status_str}\n".encode("utf-8", errors="replace")
+
+
+def _prior_replay_nonempty(rotated: Path, size: int) -> bool:
+    if size > 0:
+        return True
+    try:
+        info = os.lstat(rotated)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_size > 0
+
+
+def _scan_fd_into(fd: int, state: dict[str, Any], *, cancel: threading.Event | None = None) -> bool:
+    os.lseek(fd, 0, os.SEEK_SET)
+    buf = b""
+    while True:
+        if cancel is not None and cancel.is_set():
+            return False
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        state["total_bytes"] += len(chunk)
+        buf += chunk
+        while True:
+            idx = buf.find(b"\n")
+            if idx < 0:
+                break
+            line = buf[:idx]
+            buf = buf[idx + 1 :]
+            state["lines"] += 1
+            _record_prior_line(line, state)
+    if cancel is not None and cancel.is_set():
+        return False
+    state["ends_newline"] = not buf
+    if buf:
+        state["lines"] += 1
+        _record_prior_line(buf, state)
+    return True
+
+
+def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
+    parsed = _parse_replay_record(line)
+    if parsed is None:
+        return
+    seq, token = parsed
+    if state["records"] == 0:
+        state["first_seq"] = seq
+    elif seq != state["last_seq"] + 1:
+        state["contiguous"] = False
+    state["last_seq"] = seq
+    state["last_token"] = token
+    state["records"] += 1
+    state["hash"].update(token)
+    if _HIDDEN_BYTES in line:
+        extracted = _extract_prior_redacted(line)
+        if extracted is not None:
+            bucket, record = extracted
+            if bucket == "live":
+                live_map = state["redacted_live"]
+                live_map[seq] = record
+                _drop_oldest(live_map, _MAX_PRIOR_REDACTED)
+            else:
+                other_map = state["redacted_other"]
+                if seq in other_map or len(other_map) < _MAX_PRIOR_REDACTED:
+                    other_map[seq] = record
+
+
+def _scan_prior_replay(
+    rotated: Path,
+    fd: int,
+    *,
+    cancel: threading.Event | None = None,
+) -> _PriorReplay | None:
+    state: dict[str, Any] = {
+        "lines": 0,
+        "total_bytes": 0,
+        "records": 0,
+        "first_seq": 0,
+        "last_seq": 0,
+        "contiguous": True,
+        "hash": hashlib.sha256(),
+        "last_token": b"",
+        "ends_newline": True,
+        "redacted_other": {},
+        "redacted_live": {},
+    }
+    try:
+        rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        rot_fd = -1
+    if rot_fd >= 0:
+        try:
+            info = os.fstat(rot_fd)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                if not _scan_fd_into(rot_fd, state, cancel=cancel):
+                    return None
+        except OSError:
+            pass
+        finally:
+            os.close(rot_fd)
+    if not _scan_fd_into(fd, state, cancel=cancel):
+        return None
+    return _PriorReplay(
+        lines=state["lines"],
+        total_bytes=state["total_bytes"],
+        records=state["records"],
+        first_seq=state["first_seq"],
+        last_seq=state["last_seq"],
+        contiguous=state["contiguous"],
+        digest=state["hash"].digest(),
+        last_token=state["last_token"],
+        current_ends_newline=state["ends_newline"],
+        redacted={**state["redacted_other"], **state["redacted_live"]},
+    )
 
 
 class EventLog:
@@ -824,11 +1245,22 @@ class EventLog:
 
     def __init__(
         self, path: Path, *, max_bytes: int = MAX_LOG_BYTES, log: Log, records: bool = False,
-        shared_root: str | None = None, whole_lines: bool = False,
+        shared_root: str | None = None, whole_lines: bool = False, defer_truncate: bool = False,
+        cancel_scan: threading.Event | None = None,
     ):
         self.path = path
         self.records = records
         self.shared_root = shared_root
+        self._pending_reset = records and defer_truncate
+        self._prior_scanned = not self._pending_reset
+        self._cancel_scan = cancel_scan or threading.Event()
+        self._staged_prev: list[bytes] = []
+        self._staged_curr: list[bytes] = []
+        self._staged_curr_bytes = 0
+        self._staged_count = 0
+        self._prior: _PriorReplay | None = None
+        self._match_next_seq = 0
+        self._staged_hash = hashlib.sha256()
         self._gid = -1
         self.available = False
         self.max_bytes = max_bytes
@@ -841,27 +1273,40 @@ class EventLog:
                 path.parent.mkdir(mode=0o700, exist_ok=True)
             else:
                 self._gid = _shared_job_dir(shared_root, path.parent)
-            if records:
+            if records and not self._pending_reset:
                 self.rotated.unlink(missing_ok=True)
             self._fd = self._open()
             self._size = os.fstat(self._fd).st_size
             if whole_lines and self._size:
                 self._drop_torn_tail()
+            if self._pending_reset and not _prior_replay_nonempty(self.rotated, self._size):
+                self._pending_reset = False
+                self._prior_scanned = True
             self.available = True
         except OSError as exc:
             self._fail(exc)
+
+    def cancel_scan(self) -> None:
+        self._cancel_scan.set()
+
+    @property
+    def pending_reset(self) -> bool:
+        return self._pending_reset
 
     @property
     def rotated(self) -> Path:
         return self.path.with_name(self.path.name + ".1")
 
-    def _open(self) -> int:
+    def _open(self, *, truncate: bool | None = None) -> int:
         shared = self.shared_root is not None
-        mode = (0 if shared else os.O_TRUNC) if self.records else os.O_APPEND
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        if truncate is None:
+            truncate = self.records and not self._pending_reset
+        access = os.O_RDWR if self.records and not truncate else os.O_WRONLY
+        mode = (0 if shared or not truncate else os.O_TRUNC) if self.records else os.O_APPEND
+        fd = os.open(self.path, access | os.O_CREAT | mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             if shared:
-                _publish_fd(fd, self._gid, truncate=self.records)
+                _publish_fd(fd, self._gid, truncate=truncate)
             else:
                 os.fchmod(fd, 0o600)
         except OSError:
@@ -880,26 +1325,133 @@ class EventLog:
             os.ftruncate(self._fd, whole)
             self._size = whole
 
+    def _write_raw(self, data: bytes) -> None:
+        if self._size and self._size + len(data) > self.max_bytes:
+            os.close(self._fd)
+            self._fd = -1
+            os.replace(self.path, self.rotated)
+            self._fd = self._open(truncate=True)
+            self._size = 0
+        view = memoryview(data)
+        while view:
+            written = os.write(self._fd, view)
+            if not written:
+                raise OSError("short event log write")
+            view = view[written:]
+        self._size += len(data)
+
+    def _ensure_prior_scanned(self) -> bool:
+        if self._prior_scanned:
+            return True
+        prior = _scan_prior_replay(self.rotated, self._fd, cancel=self._cancel_scan)
+        if prior is None:
+            return False
+        self._prior_scanned = True
+        if prior.lines == 0 and prior.total_bytes == 0:
+            self._pending_reset = False
+        else:
+            self._prior = prior
+            self._match_next_seq = prior.first_seq
+        return True
+
+    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+        if not self._pending_reset or self._fd < 0:
+            return {}
+        try:
+            if not self._ensure_prior_scanned():
+                return {}
+        except OSError as exc:
+            self._fail(exc)
+            return {}
+        if self._prior is None or not self._prior.redacted:
+            return {}
+        return dict(self._prior.redacted)
+
+    def _stage_and_check_caught_up(self, data: bytes) -> str:
+        self._staged_count += 1
+        prior = self._prior
+        if prior is None:
+            return "resume_append"
+        if prior.records > 0:
+            parsed = _parse_replay_record(data)
+            if parsed is None:
+                return "pending"
+            seq, token = parsed
+            if prior.contiguous:
+                if seq == self._match_next_seq and seq <= prior.last_seq:
+                    self._staged_hash.update(token)
+                    self._match_next_seq += 1
+                    if self._match_next_seq > prior.last_seq and self._staged_hash.digest() == prior.digest:
+                        return "resume"
+            elif seq == prior.last_seq and token == prior.last_token and self._staged_count >= prior.records:
+                return "resume"
+            if seq > prior.last_seq and self._staged_count > prior.records:
+                return "resume_append"
+            return "pending"
+        if self._staged_curr_bytes and self._staged_curr_bytes + len(data) > self.max_bytes:
+            self._staged_prev = self._staged_curr
+            self._staged_curr = [data]
+            self._staged_curr_bytes = len(data)
+        else:
+            self._staged_curr.append(data)
+            self._staged_curr_bytes += len(data)
+        return "replace" if self._staged_count >= prior.lines else "pending"
+
+    def _resume_existing(self) -> None:
+        prior = self._prior
+        self._staged_prev = []
+        self._staged_curr = []
+        self._staged_curr_bytes = 0
+        self._staged_count = 0
+        self._prior = None
+        end = os.lseek(self._fd, 0, os.SEEK_END)
+        self._size = end
+        if end > 0 and prior is not None and not prior.current_ends_newline:
+            written = os.write(self._fd, b"\n")
+            if written != 1:
+                raise OSError("short event log write")
+            self._size += 1
+        self._pending_reset = False
+
+    def _commit_staged(self) -> None:
+        prev = self._staged_prev
+        curr = self._staged_curr
+        self._staged_prev = []
+        self._staged_curr = []
+        self._staged_curr_bytes = 0
+        self._staged_count = 0
+        self._prior = None
+        self.rotated.unlink(missing_ok=True)
+        os.ftruncate(self._fd, 0)
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        self._size = 0
+        for item in prev:
+            self._write_raw(item)
+        for item in curr:
+            self._write_raw(item)
+        self._pending_reset = False
+
     def write(self, data: bytes) -> bool:
         if self._fd < 0 or not data or (self.records and len(data) > self.max_bytes):
             return False
         try:
-            if self._size and self._size + len(data) > self.max_bytes:
-                os.close(self._fd)
-                self._fd = -1
-                os.replace(self.path, self.rotated)
-                self._fd = self._open()
-                self._size = 0
-            view = memoryview(data)
-            while view:
-                written = os.write(self._fd, view)
-                if not written:
-                    raise OSError("short event log write")
-                view = view[written:]
-            self._size += len(data)
+            if self._pending_reset:
+                if not self._ensure_prior_scanned():
+                    return False
+                if self._pending_reset:
+                    action = self._stage_and_check_caught_up(data)
+                    if action == "resume":
+                        self._resume_existing()
+                    elif action == "resume_append":
+                        self._resume_existing()
+                        self._write_raw(data)
+                    elif action == "replace":
+                        self._commit_staged()
+                    return True
+            self._write_raw(data)
             return True
         except OSError as exc:
-            if self._fd >= 0:
+            if self._fd >= 0 and not self._pending_reset:
                 try:
                     os.ftruncate(self._fd, self._size)
                 except OSError:
@@ -923,23 +1475,113 @@ class EventLog:
 
 
 class Replay:
-    def __init__(self, log: EventLog, scrub: Scrubber):
+    def __init__(self, log: EventLog, scrub: Scrubber, *, defer_io: bool = False):
         self.log = log
         self.scrub = scrub
         self.seq = 0
         self.pending: dict[str, str | None] = {}
         self._overflowed = False
+        self._defer_io = defer_io
+        self._outbox_lock = threading.Lock()
+        self._outbox: deque[bytes] = deque()
+        self._io_lock = threading.Lock()
+        self._closed = False
+        self._on_emit: Callable[[int, str, str], None] | None = None
+
+    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+        if not self.log.available or not self.log.pending_reset:
+            return {}
+        if not self._defer_io:
+            return self.log.load_prior_redacted()
+        result: dict[int, dict[str, Any]] = {}
+        with self._io_lock:
+            try:
+                with self._outbox_lock:
+                    closed = self._closed
+                if not closed:
+                    result = self.log.load_prior_redacted()
+            finally:
+                with self._outbox_lock:
+                    should_close = self._closed
+                if should_close:
+                    self.log.close()
+        if self._closed and self._io_lock.acquire(blocking=False):
+            try:
+                self.log.close()
+            finally:
+                self._io_lock.release()
+        return result
 
     def preview(self, value: str) -> str:
         text = self.scrub(value, SCRUB_LIMIT)
         return text.encode("utf-8", errors="replace")[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
 
-    def emit(self, now: float, kind: str, **fields: Any) -> None:
+    def emit(self, now: float, kind: str, **fields: Any) -> int | None:
         if not self.log.available:
-            return
+            return None
         data = {"seq": self.seq + 1, "ts": now, "kind": kind, **fields}
-        if self.log.write((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")):
-            self.seq += 1
+        payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
+        if self.log.records and len(payload) > self.log.max_bytes:
+            return None
+        if not self._defer_io:
+            if self.log.write(payload):
+                self.seq += 1
+                return self.seq
+            return None
+        self.seq += 1
+        with self._outbox_lock:
+            if not self._closed:
+                self._outbox.append(payload)
+        return self.seq
+
+    def drain(self, *, timeout: float | None = None) -> None:
+        if not self._defer_io:
+            return
+        acquired = (
+            self._io_lock.acquire()
+            if timeout is None
+            else self._io_lock.acquire(timeout=max(0.0, timeout))
+        )
+        if not acquired:
+            return
+        try:
+            while True:
+                with self._outbox_lock:
+                    if self._closed or not self._outbox:
+                        if self._closed:
+                            self._outbox.clear()
+                        break
+                    payload = self._outbox.popleft()
+                if not self.log.available:
+                    with self._outbox_lock:
+                        self._outbox.clear()
+                    break
+                self.log.write(payload)
+        finally:
+            with self._outbox_lock:
+                should_close = self._closed
+            if should_close:
+                self.log.close()
+            self._io_lock.release()
+        if self._closed and self._io_lock.acquire(blocking=False):
+            try:
+                self.log.close()
+            finally:
+                self._io_lock.release()
+
+    def close(self) -> None:
+        self.log.cancel_scan()
+        if not self._defer_io:
+            self.log.close()
+            return
+        with self._outbox_lock:
+            self._closed = True
+            self._outbox.clear()
+        if self._io_lock.acquire(blocking=False):
+            try:
+                self.log.close()
+            finally:
+                self._io_lock.release()
 
     def assistant(self, now: float, key: str, text: str, *, done: bool, snapshot: bool = False) -> None:
         if key in self.pending or text:
@@ -964,7 +1606,9 @@ class Replay:
             if ident not in self.pending:
                 continue
             text = self.pending.pop(ident)
-            self.emit(now, "assistant", text=HIDDEN if text is None else self.preview(text))
+            seq = self.emit(now, "assistant", text=HIDDEN if text is None else self.preview(text))
+            if seq is not None and text is not None and self._on_emit is not None:
+                self._on_emit(seq, "assistant", text)
 
 
 # --- parsing: one summary from either CLI's events ------------------------------------
@@ -1462,16 +2106,32 @@ class LiveRun:
 
     # -- out --
 
-    def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
-        def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-            return cut_host_paths(scrub(value, limit)) if value else ""
-
+    def current_task_raw(self) -> str | None:
         current = next((item for item in self.plan if item["status"] == "in_progress"), None)
-        running = [agent for agent in self.subagents.values() if agent["status"] == "running"]
         if current is not None:
-            current_task = current["active"] or current["text"]
+            return current["active"] or current["text"]
+        running = [agent for agent in self.subagents.values() if agent["status"] == "running"]
+        return running[-1]["description"] if running else None
+
+    def raw_replay_state(self) -> dict[str, tuple[Any, ...]]:
+        return {
+            "plan": tuple((item["text"], item["status"]) for item in self._window()),
+            "subagents": tuple(
+                (agent["kind"], agent["description"], agent["status"], agent["started_at"], agent["finished_at"])
+                for agent in self._kept_subagents()
+            ),
+        }
+
+    def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
+        scrub_live = getattr(scrub, "scrub_live", None)
+        if callable(scrub_live):
+            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+                return scrub_live(value, limit) if value else ""
         else:
-            current_task = running[-1]["description"] if running else None
+            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+                return cut_host_paths(scrub(value, limit)) if value else ""
+
+        current_task = self.current_task_raw()
         return {
             "plan": json.dumps([{"text": text(item["text"]), "status": item["status"]} for item in self._window()]),
             "current_task": text(current_task),
@@ -2704,12 +3364,251 @@ class Summary:
         self.harness_session_id: str | None = None
         self.model: str | None = None
         self.paused = False
+        self._version = 0
+        self._peak_turns = 0
+        self._peak_tokens_in = 0
+        self._peak_tokens_cached = 0
+        self._peak_tokens_out = 0
+        self._prior_replay: dict[int, dict[str, Any]] = {}
+        self._prior_replay_max_seq = 0
+        self._prior_row: _PriorRow | None = None
+        self._raw_tool_labels: dict[str, str] = {}
+
+    def set_prior_redaction(
+        self,
+        prior_replay: dict[int, dict[str, Any]],
+        prior_row: _PriorRow | None,
+    ) -> None:
+        self._prior_replay = dict(prior_replay)
+        self._prior_replay_max_seq = max(self._prior_replay, default=0)
+        self._prior_row = prior_row
+        if self.replay is not None:
+            self.replay._on_emit = self._align_prior_assistant if self._prior_replay else None
+
+    def _maybe_finish_prior_redaction(self) -> None:
+        if not self._prior_replay and self._prior_row is None:
+            self._raw_tool_labels.clear()
+            if self.replay is not None:
+                self.replay._on_emit = None
+
+    def _prune_prior_replay(self, seq: int) -> None:
+        if self._prior_replay and seq >= self._prior_replay_max_seq:
+            self._prior_replay.clear()
+        self._maybe_finish_prior_redaction()
+
+    def _refresh_replay_live(self, live: Mapping[str, Any], *, skip: Collection[str] = ()) -> None:
+        for column in ("plan", "subagents"):
+            if column not in skip and self._replay_live[column] != "[]":
+                self._replay_live[column] = live[column]
+
+    def _rescrub_accumulated(self) -> None:
+        raw_labels = self._raw_tool_labels
+        rebuilt: Counter[str] = Counter()
+        new_raw_labels: dict[str, str] = {}
+        for key, count in self.tool_calls.items():
+            if key == "other":
+                rebuilt[key] += count
+                continue
+            raw = raw_labels.get(key, key)
+            new_key = self.scrub(raw) or "unknown"
+            if new_key not in rebuilt and len(rebuilt) >= MAX_TOOL_TYPES:
+                new_key = "other"
+            rebuilt[new_key] += count
+            if key in raw_labels and new_key != "other":
+                new_raw_labels[new_key] = raw
+        self.tool_calls = rebuilt
+        seen_steps: set[int] = set()
+        for step in itertools.chain(self.steps, (entry.step for entry in self._open.values())):
+            ident = id(step)
+            if ident in seen_steps:
+                continue
+            seen_steps.add(ident)
+            if step.get("kind") == "tool" and isinstance(step.get("label"), str):
+                old_label = step["label"]
+                raw = raw_labels.get(old_label, old_label)
+                new_label = self.scrub(raw) or "unknown"
+                step["label"] = new_label
+                if old_label in raw_labels and new_label != "other":
+                    new_raw_labels[new_label] = raw
+        if self._prior_replay or self._prior_row is not None:
+            self._raw_tool_labels = new_raw_labels
+        if self._activity is not None:
+            act_step, act_text = self._activity
+            scrubbed = self.scrub(act_text, ACTIVITY_LIMIT)
+            if scrubbed != act_text and HIDDEN in scrubbed:
+                self._activity = (act_step, scrubbed)
+
+    def _align_prior_assistant(self, seq: int, kind: str, raw_text: str) -> None:
+        prior_rec = self._prior_replay.pop(seq, None)
+        if prior_rec is not None and prior_rec.get("kind") == kind:
+            prior_text = prior_rec.get("text")
+            learn = getattr(self.scrub, "learn_prior_redaction", None)
+            if (
+                callable(learn)
+                and isinstance(prior_text, str)
+                and HIDDEN in prior_text
+                and len(raw_text.encode("utf-8", errors="replace")) <= PREVIEW_BYTES
+            ):
+                if learn(raw_text, prior_text, limit=SCRUB_LIMIT, cut_paths=False, store_override=False):
+                    self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+
+    def _align_prior_step_record(self, seq: int, expected_kind: str, label: str) -> None:
+        prior_rec = self._prior_replay.pop(seq, None)
+        if prior_rec is not None and prior_rec.get("kind") == expected_kind:
+            prior_title = prior_rec.get("title")
+            learn = getattr(self.scrub, "learn_prior_redaction", None)
+            if callable(learn) and isinstance(prior_title, str) and HIDDEN in prior_title:
+                raw_label = self._raw_tool_labels.get(label, label)
+                if learn(raw_label, prior_title, limit=LABEL_LIMIT, cut_paths=False):
+                    self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+
+    def _align_prior_finished_record(self, seq: int, label: str, output: str) -> None:
+        prior_rec = self._prior_replay.pop(seq, None)
+        if prior_rec is not None and prior_rec.get("kind") == "tool_end":
+            learn = getattr(self.scrub, "learn_prior_redaction", None)
+            if callable(learn):
+                learned = False
+                prior_title = prior_rec.get("title")
+                if isinstance(prior_title, str) and HIDDEN in prior_title:
+                    raw_label = self._raw_tool_labels.get(label, label)
+                    learned |= bool(learn(raw_label, prior_title, limit=LABEL_LIMIT, cut_paths=False))
+                prior_output = prior_rec.get("output_preview")
+                if (
+                    isinstance(prior_output, str)
+                    and HIDDEN in prior_output
+                    and len(output.encode("utf-8", errors="replace")) <= PREVIEW_BYTES
+                ):
+                    learned |= bool(
+                        learn(output, prior_output, limit=SCRUB_LIMIT, cut_paths=False, store_override=False)
+                    )
+                if learned:
+                    self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+
+    def _align_prior_plan(self, prior_plan: Sequence[Any]) -> bool:
+        if self.live is None:
+            return False
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        window = self.live._window()
+        if len(window) != len(prior_plan):
+            return False
+        learned = False
+        for raw_item, prior_item in zip(window, prior_plan):
+            if (
+                isinstance(prior_item, dict)
+                and prior_item.get("status") == raw_item.get("status")
+                and isinstance(prior_item.get("text"), str)
+                and HIDDEN in prior_item["text"]
+            ):
+                learned |= bool(learn(raw_item["text"], prior_item["text"], limit=TASK_TEXT_LIMIT, cut_paths=True))
+        return learned
+
+    def _align_prior_subagents(self, prior_subagents: Sequence[Any]) -> bool:
+        if self.live is None:
+            return False
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        kept = self.live._kept_subagents()
+        if len(kept) != len(prior_subagents):
+            return False
+        learned = False
+        for raw_agent, prior_agent in zip(kept, prior_subagents):
+            if not isinstance(prior_agent, dict) or prior_agent.get("status") != raw_agent.get("status"):
+                continue
+            prior_kind = prior_agent.get("kind")
+            if isinstance(prior_kind, str) and HIDDEN in prior_kind and raw_agent.get("kind"):
+                learned |= bool(learn(raw_agent["kind"], prior_kind, limit=LABEL_LIMIT, cut_paths=True))
+            prior_desc = prior_agent.get("description")
+            if isinstance(prior_desc, str) and HIDDEN in prior_desc and raw_agent.get("description"):
+                learned |= bool(learn(raw_agent["description"], prior_desc, limit=TASK_TEXT_LIMIT, cut_paths=True))
+        return learned
+
+    def _align_prior_live_record(self, seq: int, replay_kind: str) -> bool:
+        prior_rec = self._prior_replay.pop(seq, None)
+        learned = False
+        if prior_rec is not None and prior_rec.get("kind") == replay_kind:
+            if replay_kind == "plan":
+                prior_plan = prior_rec.get("plan")
+                if isinstance(prior_plan, list):
+                    learned = self._align_prior_plan(prior_plan)
+            elif replay_kind == "subagent":
+                prior_subagents = prior_rec.get("subagents")
+                if isinstance(prior_subagents, list):
+                    learned = self._align_prior_subagents(prior_subagents)
+            if learned:
+                self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+        return learned
+
+    def _align_prior_row(self, prior_row: _PriorRow) -> bool:
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        learned = False
+        if prior_row.plan:
+            learned |= self._align_prior_plan(prior_row.plan)
+        if prior_row.subagents:
+            learned |= self._align_prior_subagents(prior_row.subagents)
+        raw_current = self.live.current_task_raw() if self.live is not None else None
+        if HIDDEN in prior_row.current_task and raw_current:
+            learned |= bool(learn(raw_current, prior_row.current_task, limit=TASK_TEXT_LIMIT, cut_paths=True))
+        if self.live is not None and HIDDEN in prior_row.last_finished and self.live.last_done:
+            learned |= bool(learn(self.live.last_done, prior_row.last_finished, limit=TASK_TEXT_LIMIT, cut_paths=True))
+        if HIDDEN in prior_row.live_activity:
+            if raw_current:
+                learned |= bool(
+                    learn(
+                        raw_current,
+                        prior_row.live_activity,
+                        limit=ACTIVITY_LIMIT,
+                        cut_paths=True,
+                        store_override=False,
+                    )
+                )
+            elif self._activity is not None:
+                learned |= bool(
+                    learn(
+                        self._activity[1],
+                        prior_row.live_activity,
+                        limit=ACTIVITY_LIMIT,
+                        cut_paths=False,
+                        store_override=False,
+                    )
+                )
+        if prior_row.steps and len(self.steps) == len(prior_row.steps):
+            for raw_step, prior_step in zip(self.steps, prior_row.steps):
+                if (
+                    raw_step.get("kind") == prior_step.get("kind")
+                    and isinstance(prior_step.get("label"), str)
+                    and HIDDEN in prior_step["label"]
+                    and isinstance(raw_step.get("label"), str)
+                ):
+                    raw_label = self._raw_tool_labels.get(raw_step["label"], raw_step["label"])
+                    learned |= bool(learn(raw_label, prior_step["label"], limit=LABEL_LIMIT, cut_paths=False))
+        return learned
 
     # -- shared --
+
+    def _update_peaks(self) -> None:
+        if self.turns > self._peak_turns:
+            self._peak_turns = self.turns
+        if self.tokens_in > self._peak_tokens_in:
+            self._peak_tokens_in = self.tokens_in
+        if self.tokens_cached > self._peak_tokens_cached:
+            self._peak_tokens_cached = self.tokens_cached
+        if self.tokens_out > self._peak_tokens_out:
+            self._peak_tokens_out = self.tokens_out
 
     def set_paused(self, paused: bool) -> bool:
         changed = self.paused != bool(paused)
         self.paused = bool(paused)
+        if changed:
+            self._version += 1
         return changed
 
     def record_steer(
@@ -2729,27 +3628,65 @@ class Summary:
         if event.get("type") == STEER_EVENT:
             return
         self.events += 1
+        self._version += 1
         self.last_event_at = now
         if (session_id := harness_session_id(self.harness, event)) is not None:
             self.harness_session_id = session_id
         own = harnesses.find(self.harness)
+        tracking_prior = bool(self._prior_replay or self._prior_row is not None)
+        before_raw = (
+            self.live.raw_replay_state()
+            if tracking_prior and self.replay is not None and self.live is not None
+            else None
+        )
         for driver in sorted(harnesses.all_drivers(), key=lambda driver: driver is not own):
             kind = driver.event_kind(event)
             if isinstance(kind, str) and driver.handles_event(kind):
                 driver.parse_event(self, kind, event, now)
+                self._update_peaks()
                 if self.replay is not None and self.live is not None:
                     live = self.live.row(self.scrub)
+                    if before_raw is not None:
+                        after_raw = self.live.raw_replay_state()
+                        for column in ("plan", "subagents"):
+                            if after_raw[column] == before_raw[column] and self._replay_live[column] != "[]":
+                                self._replay_live[column] = live[column]
+                    dirty = {
+                        column for column in ("plan", "subagents") if live[column] != self._replay_live[column]
+                    }
                     for column, replay_kind in (("plan", "plan"), ("subagents", "subagent")):
-                        if live[column] != self._replay_live[column]:
-                            self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
+                        if column in dirty:
+                            seq = self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
                             self._replay_live[column] = live[column]
-                return
+                            dirty.discard(column)
+                            if (
+                                seq is not None
+                                and self._prior_replay
+                                and self._align_prior_live_record(seq, replay_kind)
+                            ):
+                                live = self.live.row(self.scrub)
+                                self._refresh_replay_live(live, skip=dirty)
+                break
+        if self._prior_row is not None:
+            if self.events == self._prior_row.events:
+                prior_row = self._prior_row
+                self._prior_row = None
+                if self._align_prior_row(prior_row):
+                    self._rescrub_accumulated()
+                    if self.live is not None:
+                        self._refresh_replay_live(self.live.row(self.scrub))
+                self._maybe_finish_prior_redaction()
+            elif self.events > self._prior_row.events:
+                self._prior_row = None
+                self._maybe_finish_prior_redaction()
 
     def _tool(self, name: str) -> str:
         """Count a call of the harness's tool `name`; its label for the step."""
         key = self.scrub(name) or "unknown"
         if key not in self.tool_calls and len(self.tool_calls) >= MAX_TOOL_TYPES:
             key = "other"
+        if (self._prior_replay or self._prior_row is not None) and key != "other":
+            self._raw_tool_labels[key] = name
         self.tool_calls[key] += 1
         return key
 
@@ -2758,8 +3695,10 @@ class Summary:
         step = {"at": now, "kind": kind, "status": status, "label": label}
         self.steps.append(step)
         if self.replay is not None:
-            self.replay.emit(now, "error" if kind == "error" else "tool_start",
-                             title=self.replay.preview(label), status=status)
+            replay_kind = "error" if kind == "error" else "tool_start"
+            seq = self.replay.emit(now, replay_kind, title=self.replay.preview(label), status=status)
+            if seq is not None and self._prior_replay:
+                self._align_prior_step_record(seq, replay_kind, label)
         return step
 
     def _record_activity(self, step: dict, verb: str, path: object = None) -> None:
@@ -2795,8 +3734,10 @@ class Summary:
         step, command, identity = entry
         step["status"] = "error" if error else "ok"
         if self.replay is not None:
-            self.replay.emit(now, "tool_end", title=self.replay.preview(step["label"]),
-                             status=step["status"], output_preview=self.replay.preview(output))
+            seq = self.replay.emit(now, "tool_end", title=self.replay.preview(step["label"]),
+                                   status=step["status"], output_preview=self.replay.preview(output))
+            if seq is not None and self._prior_replay:
+                self._align_prior_finished_record(seq, step["label"], output)
         if error:
             self._failure_streak = self._failure_streak + 1 if identity == self._last_failure else 1
             self._last_failure = identity
@@ -3232,6 +4173,8 @@ class Summary:
         self.tokens_in = sum(_int(total.get("input_tokens")) for total in kept)
         self.tokens_cached = sum(_int(total.get("cached_input_tokens")) for total in kept)
         self.tokens_out = sum(_int(total.get("output_tokens")) for total in kept)
+        self._version += 1
+        self._update_peaks()
 
     def _codex_item(self, item: dict, now: float, *, done: bool) -> None:
         item_type = item.get("type")
@@ -3245,7 +4188,9 @@ class Summary:
             if done and ident not in self._seen_items:
                 self._seen_items.add(ident)
                 if self.replay is not None and isinstance(item.get("text"), str):
-                    self.replay.emit(now, "assistant", text=self.replay.preview(item["text"]))
+                    seq = self.replay.emit(now, "assistant", text=self.replay.preview(item["text"]))
+                    if seq is not None and self._prior_replay:
+                        self._align_prior_assistant(seq, "assistant", item["text"])
             return
         if ident not in self._seen_items:
             self._seen_items.add(ident)
@@ -3439,15 +4384,31 @@ class Session:
         skills: SkillReads | None = None,
         replay_target: ReplayTarget | None = None,
         parent_job_id: str | None = None,
+        observe_only: bool = False,
+        defer_replay_truncate: bool = False,
+        cancel_replay_scan: threading.Event | None = None,
     ):
         self.connect = connect
         self.parent_job_id = parent_job_id
+        self.observe_only = observe_only
+        self._preserve_prior = defer_replay_truncate
+        self._prior_redaction_loaded = not defer_replay_truncate
+        self._cancel_scan = cancel_replay_scan
+        self._adopted_cutover = False
+        self._read_error = False
+        self._finish_requested = False
+        self._final_written = False
+        self._state_version = 0
+        self._next_snap_seq = 0
+        self._publish_lock = threading.Lock()
+        self._published_snap_seq = 0
+        self._published_version = -1
         self.guard = guard
         self.device = device
-        self.account = account or default_account(harness)
+        self.account = None if observe_only else (account or default_account(harness))
         self.rollout_home = rollout_home  # a box Codex run's CODEX_HOME (#151)
-        self.usage: dict[str, dict[str, Reading]] = {self.account: {}}
-        self._own_login = {self.account: own_login}
+        self.usage: dict[str, dict[str, Reading]] = {} if observe_only else {self.account: {}}
+        self._own_login: dict[str, bool] = {} if observe_only else {self.account: own_login}
         self.job_id = job_id
         self.bot = bot
         self.repo = repo
@@ -3472,9 +4433,10 @@ class Session:
                 log(f"telemetry: replay log off ({target.refused})")
             else:
                 replay_log = EventLog(target.directory / REPLAY_LOG_NAME, log=log, records=True,
-                                      max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), shared_root=target.shared_root)
+                                      max_bytes=min(raw_log.max_bytes, MAX_LOG_BYTES), shared_root=target.shared_root,
+                                      defer_truncate=defer_replay_truncate, cancel_scan=cancel_replay_scan)
                 if replay_log.available:
-                    self.replay = Replay(replay_log, scrub)
+                    self.replay = Replay(replay_log, scrub, defer_io=True)
         self.summary = Summary(harness, scrub, text=text, skills=skills, replay=self.replay)
         self.started_at = clock()
         self._started = monotonic()
@@ -3492,23 +4454,83 @@ class Session:
         self._signout_recorded = False
         self._has_browser = False
 
+    def request_finish(self) -> None:
+        self._finish_requested = True
+
+    @property
+    def final_written(self) -> bool:
+        return self._final_written
+
     # Runs on the reader thread until the command's stdout closes.
     def consume(self, stream: IO[bytes]) -> None:
+        read_error = False
         try:
-            self._consume(stream)
+            read_error = self._consume(stream)
         finally:
-            self._flush_replay()
+            if read_error:
+                with self._lock:
+                    self._read_error = True
+                    if self.replay is not None:
+                        if self._preserve_prior and self.replay.log.pending_reset:
+                            self.replay.pending.clear()
+                        else:
+                            self.replay.invalidate_pending()
+            else:
+                self._flush_replay()
             self._send_handoff()  # a stream that ended without the CLI's end event
 
-    def _flush_replay(self) -> None:
+    def _drain_replay(self, *, timeout: float | None = None) -> None:
+        replay = self.replay
+        if replay is None:
+            return
         try:
-            with self._lock:
-                if self.replay is not None and self.replay.pending:
-                    self.replay.flush(self.clock())
+            replay.drain(timeout=timeout)
         except Exception as exc:
             self._warn("replay", f"telemetry: replay flush skipped ({type(exc).__name__})")
 
-    def _consume(self, stream: IO[bytes]) -> None:
+    def _flush_replay(self, *, drain_timeout: float | None = None) -> None:
+        try:
+            self._drain_replay(timeout=drain_timeout)
+            flushed = False
+            with self._lock:
+                if self.replay is not None and self.replay.pending:
+                    if not (self._preserve_prior and (self._read_error or self.replay.log.pending_reset)):
+                        self.replay.flush(self.clock())
+                        flushed = True
+            if flushed:
+                self._drain_replay(timeout=drain_timeout)
+        except Exception as exc:
+            self._warn("replay", f"telemetry: replay flush skipped ({type(exc).__name__})")
+
+    def _prepare_prior_redaction(self) -> None:
+        self._prior_redaction_loaded = True
+        if self._finish_requested or (self._cancel_scan is not None and self._cancel_scan.is_set()):
+            return
+        prior_replay: dict[int, dict[str, Any]] = {}
+        if self.replay is not None and self.replay.log.pending_reset:
+            try:
+                prior_replay = self.replay.load_prior_redacted()
+            except Exception:
+                prior_replay = {}
+        prior_row: _PriorRow | None = None
+        if not self._finish_requested and (self._cancel_scan is None or not self._cancel_scan.is_set()):
+            try:
+                with closing(self.connect()) as connection:
+                    row = connection.execute(
+                        f"SELECT parent_job_id, events, plan, current_task, last_finished, "
+                        f"subagents, live_activity, steps FROM {TABLE} WHERE job_id = ?",
+                        (self.job_id,),
+                    ).fetchone()
+            except Exception:
+                row = None
+            if row is not None and row[0] == self.parent_job_id:
+                if any(isinstance(val, str) and HIDDEN in val for val in row[2:]):
+                    prior_row = _parse_prior_row(row)
+        if prior_replay or prior_row is not None:
+            with self._lock:
+                self.summary.set_prior_redaction(prior_replay, prior_row)
+
+    def _consume(self, stream: IO[bytes]) -> bool:
         skipping = False
         event_line = False
         dropping = False
@@ -3516,9 +4538,9 @@ class Session:
             try:
                 chunk = stream.readline(MAX_LINE_BYTES)
             except (OSError, ValueError):
-                break
+                return True
             if not chunk:
-                break
+                return False
             complete = chunk.endswith(b"\n")
             if dropping:  # the rest of an oversized environment report: never kept
                 dropping = not complete
@@ -3556,14 +4578,18 @@ class Session:
                 if chunk.lstrip().startswith(b"{") and self.replay is not None:
                     with self._lock:
                         self.replay.invalidate_pending()
-                if self._limit is None:
+                if not self.observe_only and self._limit is None:
                     self._limit = lane_limit.detect_line(
                         self.harness, chunk.decode("utf-8", errors="replace"), self.clock()
                     )
                     if self._limit is not None:
+                        with self._lock:
+                            self._state_version += 1
                         self.flush()
                 self._passthrough(chunk)
                 continue
+            if not self._prior_redaction_loaded:
+                self._prepare_prior_redaction()
             now = self.clock()
             changed = False
             with self._lock:
@@ -3575,18 +4601,24 @@ class Session:
                     if self.replay is not None:
                         self.replay.invalidate_pending()
                     self._warn("parse", f"telemetry: skipped an event ({type(exc).__name__})")
+            self._drain_replay()
             immediate = False
-            if self._limit is None:
-                self._limit = lane_limit.detect(self.harness, event, self.clock())
-                immediate = self._limit is not None
-            if not self._signout and account_doctor.detect_signout(self.harness, event):
-                self._signout = True
-                immediate = True
-            if immediate:
-                self.flush()
-            elif changed:
-                self._coalesce_live_flush()
-            if self.harness == "claude":
+            if not self.observe_only:
+                if self._limit is None:
+                    self._limit = lane_limit.detect(self.harness, event, self.clock())
+                    immediate = self._limit is not None
+                if not self._signout and account_doctor.detect_signout(self.harness, event):
+                    self._signout = True
+                    immediate = True
+                if immediate:
+                    with self._lock:
+                        self._state_version += 1
+            if not self._finish_requested:
+                if immediate:
+                    self.flush()
+                elif changed:
+                    self._coalesce_live_flush()
+            if not self.observe_only and self.harness == "claude":
                 self.add_usage(parse_rate_limit_event(event, self.clock()))
             try:
                 message = final_message(event, self.harness)
@@ -3617,8 +4649,10 @@ class Session:
         immediately. A live change still inside the two-second window is
         published here too. A finished session keeps its final row.
         """
+        if self._finish_requested:
+            return
         with self._lock:
-            if self._finished:
+            if self._finished or self._finish_requested:
                 return
             self._disarm_event_flush()
         self._write(None, finished=False)
@@ -3641,26 +4675,31 @@ class Session:
         """Add one steer record to the replay log; the table row is unchanged."""
         with self._lock:
             self.summary.record_steer(actor, op, text, status, pinned_to_pr, now=self.clock())
+        self._drain_replay()
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""
-        self._slot_hours_lost = max(0.0, seconds) / 3600
+        with self._lock:
+            self._slot_hours_lost = max(0.0, seconds) / 3600
+            self._state_version += 1
 
     def finish(self, code: int | None) -> None:
         """Write the final summary with the exit status. Never raises."""
+        self._finish_requested = True
         with self._lock:
             if self._finished:
                 return
             self._finished = True
             self._disarm_event_flush()
         try:
-            self._flush_replay()
-            self._write(code, finished=True)
+            self._flush_replay(drain_timeout=0.03 if self.observe_only else None)
+            status = self._write(code, finished=True)
+            self._final_written = status in ("published", "refused")
         finally:
             if self.raw_log is not None:
                 self.raw_log.close()
             if self.replay is not None:
-                self.replay.log.close()
+                self.replay.close()
 
     def row(self, code: int | None, *, finished: bool, now: float | None = None) -> dict[str, Any]:
         with self._lock:
@@ -3701,73 +4740,300 @@ class Session:
         )
         return data
 
+    def _snapshot_for_write(
+        self,
+        code: int | None,
+        *,
+        finished: bool,
+        event: bool,
+        published: float | None = None,
+    ) -> _WriteSnapshot | None:
+        if self._final_row_stands(finished=finished):
+            return None
+        if event and self._event_publish_delay() is not None:
+            return None
+        at = self.clock()
+        if published is not None and published > at:
+            at = published
+        data = self._locked_row(code, finished=finished, now=at)
+        last_event_at = self.summary.last_event_at
+        replay_pending = self.replay is not None and self.replay.log.pending_reset
+        cutover = self._adopted_cutover
+        totals_authoritative = self.summary._totals
+        peaks = (
+            self.summary._peak_turns,
+            self.summary._peak_tokens_in,
+            self.summary._peak_tokens_cached,
+            self.summary._peak_tokens_out,
+        )
+        state_version = self._state_version + self.summary._version
+        self._next_snap_seq += 1
+        snap_seq = self._next_snap_seq
+        buckets = [
+            (account, self._own_login[account], list(windows.values()))
+            for account, windows in self.usage.items()
+        ]
+        model = self.summary.model
+        if event:
+            self._event_dirty = False
+        return _WriteSnapshot(
+            at=at,
+            data=data,
+            last_event_at=last_event_at,
+            replay_pending=replay_pending,
+            cutover=cutover,
+            totals_authoritative=totals_authoritative,
+            peaks=peaks,
+            state_version=state_version,
+            snap_seq=snap_seq,
+            buckets=buckets,
+            model=model,
+        )
+
+    def _finalize_stored_row(
+        self,
+        connection: sqlite3.Connection,
+        stored: Sequence[Any],
+        *,
+        at: float,
+        code: int | None,
+    ) -> None:
+        if stored[5] is not None:
+            return
+        final_at = max(float(at), float(stored[4]))
+        elapsed = max(0.0, final_at - float(stored[3]))
+        connection.execute(
+            f"UPDATE {TABLE}"
+            " SET updated_at = ?, finished_at = ?, elapsed_seconds = ?,"
+            " exit_code = ?, exit_reason = ?, attention = ?"
+            " WHERE job_id = ? AND finished_at IS NULL",
+            (
+                final_at,
+                final_at,
+                elapsed,
+                code,
+                exit_reason(code, None),
+                clear_stuck_attention(stored[6]),
+                self.job_id,
+            ),
+        )
+
+    def _write_tx(
+        self,
+        connection: sqlite3.Connection,
+        code: int | None,
+        *,
+        finished: bool,
+        event: bool,
+        snap: _WriteSnapshot,
+    ) -> tuple[str, str | None, bool, bool, float | None, bool, str | None, str | None, tuple[tuple[int, int], tuple[int, int]] | None]:
+        at = snap.at
+        data = snap.data
+        last_event_at = snap.last_event_at
+        replay_pending = snap.replay_pending
+        cutover = snap.cutover
+        totals_authoritative = snap.totals_authoritative
+        peaks = snap.peaks
+        state_version = snap.state_version
+        snap_seq = snap.snap_seq
+        buckets = snap.buckets
+        model = snap.model
+        marks = ", ".join("?" for _ in COLUMNS)
+        connection.execute("BEGIN IMMEDIATE")
+        if self.guard is not None:
+            self.guard(connection)
+        ensure_table(connection)
+        stored = connection.execute(
+            f"SELECT parent_job_id, explicit_usage, harness, started_at, updated_at, finished_at, "
+            f"attention, events, turns, tool_calls, tokens_in, tokens_cached, tokens_out, "
+            f"elapsed_seconds "
+            f"FROM {TABLE} WHERE job_id = ?",
+            (self.job_id,),
+        ).fetchone()
+        if stored is not None and stored[0] != self.parent_job_id:
+            return ("refused", stored[0] or "a worker", False, False, None, False, None, model, None)
+        if (
+            (stored is not None and self.observe_only and stored[5] is not None and not finished)
+            or self._final_row_stands(finished=finished)
+        ):
+            return ("skipped", None, False, False, None, False, None, model, None)
+        if event and self._event_publish_delay() is not None:
+            return ("skipped", None, True, False, None, False, None, model, None)
+        explicit = None if stored is None else stored[1]
+        published = last_seen(connection, self.job_id)
+        refreshed = False
+        acquire = getattr(self._lock, "acquire", None)
+        if callable(acquire) and acquire(blocking=False):
+            try:
+                fresh = self._snapshot_for_write(code, finished=finished, event=event, published=published)
+            finally:
+                self._lock.release()
+            if fresh is None:
+                restore_dirty = event and not self._final_row_stands(finished=finished)
+                return ("skipped", None, restore_dirty, False, None, False, None, model, None)
+            at = fresh.at
+            data = fresh.data
+            last_event_at = fresh.last_event_at
+            replay_pending = fresh.replay_pending
+            cutover = fresh.cutover
+            totals_authoritative = fresh.totals_authoritative
+            peaks = fresh.peaks
+            state_version = fresh.state_version
+            snap_seq = fresh.snap_seq
+            buckets = fresh.buckets
+            model = fresh.model
+            refreshed = True
+        data = reconcile_usage(data, explicit)
+        if stored is not None and self.parent_job_id is not None and self.harness == "other":
+            data["harness"] = stored[2]
+        data["explicit_usage"] = explicit
+        with self._publish_lock:
+            superseded_in_session = (
+                self._published_snap_seq > snap_seq or self._published_version > state_version
+            )
+        regresses_stored = stored is not None and not _activity_reached(
+            data, stored, totals_authoritative=totals_authoritative, peaks=peaks
+        )
+        stale_same_activity = (
+            not refreshed
+            and stored is not None
+            and published is not None
+            and published > at
+            and int(data["events"] or 0) <= int(stored[7] or 0)
+            and _tool_call_total(data["tool_calls"]) <= _tool_call_total(stored[9])
+            and not totals_authoritative
+        )
+        superseded = not refreshed and (superseded_in_session or regresses_stored or stale_same_activity)
+        if superseded and not finished:
+            return ("skipped", None, False, False, None, False, None, model, None)
+        at_changed = False
+        if not refreshed and published is not None and published > at:
+            at = published
+            at_changed = True
+            data["updated_at"] = at
+            if finished:
+                data["finished_at"] = at
+            if stored is not None and stored[13] is not None:
+                data["elapsed_seconds"] = max(float(data["elapsed_seconds"]), float(stored[13]))
+        adopted_started_at: float | None = None
+        start_changed = False
+        if stored is not None and self._preserve_prior and stored[3] is not None:
+            prior_start = float(stored[3])
+            if prior_start < float(data["started_at"]):
+                data["started_at"] = prior_start
+                data["elapsed_seconds"] = max(float(data["elapsed_seconds"]), max(0.0, float(at) - prior_start))
+                adopted_started_at = prior_start
+                start_changed = True
+            elif prior_start > float(data["started_at"]):
+                data["started_at"] = prior_start
+                adopted_started_at = prior_start
+                start_changed = True
+        if at_changed or start_changed:
+            data["attention"] = _recompute_attention(
+                data["attention"],
+                now=at,
+                last_event_at=last_event_at,
+                started_at=data["started_at"],
+                finished=finished,
+            )
+        became_cutover = False
+        if stored is not None and self._preserve_prior and not cutover:
+            caught_up = not replay_pending and _activity_reached(
+                data, stored, totals_authoritative=totals_authoritative, peaks=peaks
+            )
+            if not caught_up:
+                if not finished:
+                    return ("skipped", None, False, False, adopted_started_at, False, None, model, None)
+                self._finalize_stored_row(connection, stored, at=at, code=code)
+                return ("published", None, False, False, adopted_started_at, False, None, model, None)
+            became_cutover = True
+        elif stored is None and self._preserve_prior and not replay_pending:
+            became_cutover = True
+        if superseded and finished and stored is not None:
+            self._finalize_stored_row(connection, stored, at=at, code=code)
+            return ("published", None, False, False, adopted_started_at, False, None, model, None)
+        if stored is not None and self.observe_only and finished and stored[5] is not None:
+            data["finished_at"] = float(stored[5])
+            data["elapsed_seconds"] = max(0.0, data["finished_at"] - float(data["started_at"]))
+        connection.execute(
+            f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
+            tuple(data[name] for name in COLUMNS),
+        )
+        was = None
+        if not self.observe_only:
+            for account, own_login, readings in buckets:
+                store(
+                    connection,
+                    harness=self.harness,
+                    bot=self.bot,
+                    device=self.device,
+                    job_id=self.job_id,
+                    readings=readings,
+                    account=account,
+                    own_login=own_login,
+                )
+            self._record_limit(connection)
+            self._record_signout(connection)
+            was = None if model is None else exposure.replace_model(connection, self.job_id, model)
+        with self._publish_lock:
+            prev_pub = (self._published_snap_seq, self._published_version)
+            if snap_seq > self._published_snap_seq:
+                self._published_snap_seq = snap_seq
+            if state_version > self._published_version:
+                self._published_version = state_version
+            new_pub = (self._published_snap_seq, self._published_version)
+        return ("published", None, False, became_cutover, adopted_started_at, event, was, model, (prev_pub, new_pub))
+
     def _write(self, code: int | None, *, finished: bool, event: bool = False) -> str:
         cleared = False
+        pub_prev: tuple[int, int] | None = None
+        pub_new: tuple[int, int] | None = None
         try:
             self._read_rollout()
-            marks = ", ".join("?" for _ in COLUMNS)
             with closing(self.connect()) as connection:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    if self.guard is not None:
-                        self.guard(connection)
-                    ensure_table(connection)
-                    stored = connection.execute(
-                        f"SELECT parent_job_id, explicit_usage, harness FROM {TABLE} WHERE job_id = ?", (self.job_id,)
-                    ).fetchone()
-                    if stored is not None and stored[0] != self.parent_job_id:
-                        self._warn("parent", f"telemetry: run {self.job_id} belongs to {stored[0] or 'a worker'}, not written")
-                        if event:
-                            with self._lock:
-                                self._last_event_publish_at = self.monotonic()
-                        return "refused"
-                    explicit = None if stored is None else stored[1]
-                    published = last_seen(connection, self.job_id)
-                    with self._lock:
-                        if self._final_row_stands(finished=finished):
-                            return "skipped"
-                        if event and self._event_publish_delay() is not None:
-                            return "skipped"
-                        at = self.clock()
-                        if published is not None and published > at:
-                            at = published
-                        data = reconcile_usage(self._locked_row(code, finished=finished, now=at), explicit)
-                        if stored is not None and self.parent_job_id is not None and self.harness == "other":
-                            data["harness"] = stored[2]
-                        data["explicit_usage"] = explicit
-                        buckets = [
-                            (account, self._own_login[account], list(windows.values()))
-                            for account, windows in self.usage.items()
-                        ]
-                        model = self.summary.model
-                        if event:
-                            self._event_dirty = False
-                            cleared = True
-                    connection.execute(
-                        f"INSERT OR REPLACE INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({marks})",
-                        tuple(data[name] for name in COLUMNS),
-                    )
-                    for account, own_login, readings in buckets:
-                        store(
-                            connection,
-                            harness=self.harness,
-                            bot=self.bot,
-                            device=self.device,
-                            job_id=self.job_id,
-                            readings=readings,
-                            account=account,
-                            own_login=own_login,
-                        )
-                    self._record_limit(connection)
-                    self._record_signout(connection)
-                    was = None if model is None else exposure.replace_model(connection, self.job_id, model)
+                with self._lock:
+                    snap = self._snapshot_for_write(code, finished=finished, event=event)
+                    if snap is None:
+                        return "skipped"
                     if event:
-                        with self._lock:
-                            self._last_event_publish_at = self.monotonic()
+                        cleared = True
+                with connection:
+                    (
+                        status, refused_owner, restore_dirty, became_cutover,
+                        adopted_started_at, published_event, was, model, pub_transition,
+                    ) = self._write_tx(connection, code, finished=finished, event=event, snap=snap)
+                    if pub_transition is not None:
+                        pub_prev, pub_new = pub_transition
+                pub_prev = None
+            if status == "refused":
+                self._warn("parent", f"telemetry: run {self.job_id} belongs to {refused_owner}, not written")
+                if event:
+                    with self._lock:
+                        self._last_event_publish_at = self.monotonic()
+                return "refused"
+            if status == "skipped":
+                if cleared and restore_dirty:
+                    with self._lock:
+                        self._event_dirty = True
+                return "skipped"
+            if became_cutover or adopted_started_at is not None or published_event:
+                with self._lock:
+                    if became_cutover:
+                        self._adopted_cutover = True
+                    if adopted_started_at is not None and adopted_started_at != self.started_at:
+                        if adopted_started_at < self.started_at:
+                            self._started -= self.started_at - adopted_started_at
+                        self.started_at = adopted_started_at
+                    if published_event:
+                        self._last_event_publish_at = self.monotonic()
             if was is not None:
                 self._warn("model", f"exposure: model {model} from the harness's report (was {was})")
             return "published"
         except Exception as exc:  # telemetry never stops the heartbeat or the job's cleanup
+            if pub_prev is not None and pub_new is not None:
+                with self._publish_lock:
+                    if (self._published_snap_seq, self._published_version) == pub_new:
+                        self._published_snap_seq, self._published_version = pub_prev
             if cleared:
                 with self._lock:
                     self._event_dirty = True
@@ -3784,7 +5050,7 @@ class Session:
         return delay
 
     def _final_row_stands(self, *, finished: bool) -> bool:
-        return self._finished and not finished
+        return (self._finished or self._finish_requested) and not finished
 
     def _disarm_event_flush(self) -> None:
         self._event_flush_token = None
@@ -3869,7 +5135,7 @@ class Session:
             self._warn("event-flush", f"telemetry: event flush skipped ({type(exc).__name__}: {exc})")
 
     def _record_limit(self, connection: sqlite3.Connection) -> None:
-        if self._limit is None or self._limit_recorded:
+        if self.observe_only or self._limit is None or self._limit_recorded:
             return
         now = self.clock()
         held = lane_limit.record(
@@ -3886,7 +5152,7 @@ class Session:
         self._limit_recorded = True
 
     def _record_signout(self, connection: sqlite3.Connection) -> None:
-        if not self._signout or self._signout_recorded:
+        if self.observe_only or not self._signout or self._signout_recorded:
             return
         now = self.clock()
         account = self.account or default_account(self.harness)
@@ -3908,11 +5174,14 @@ class Session:
                     return
                 first = not self._has_browser
                 self._has_browser = True
+                if first:
+                    self._state_version += 1
                 if self.replay is not None:
                     self.replay.emit(
                         self.clock(), "browser", frame_id=self.scrub(frame_id), url=scrub_url(self.scrub, url),
                         action=self.scrub(action), key_moment=bool(key_moment),
                     )
+            self._drain_replay()
             if first:
                 self._coalesce_live_flush()
         except Exception as exc:
@@ -3920,6 +5189,8 @@ class Session:
 
     def add_usage(self, readings: list[Reading], account: str | None = None, own_login: bool = False) -> None:
         """Keep each window's newest reading per account; the next flush stores them (#151)."""
+        if self.observe_only:
+            return
         account = account or self.account
         with self._lock:
             windows = self.usage.setdefault(account, {})
@@ -3928,6 +5199,7 @@ class Session:
                 kept = windows.get(reading.window)
                 if kept is None or reading.observed_at >= kept.observed_at:
                     windows[reading.window] = reading
+                    self._state_version += 1
 
     def add_rollout(self, found: object, account: str | None = None, own_login: bool = False) -> None:
         """One Codex rollout read (lib/codex_rollout.py `latest` or `newest`):
@@ -3992,6 +5264,9 @@ def start_session(
     guard: Guard | None = None,
     skills_root: str | None = None,
     parent_job_id: str | None = None,
+    observe_only: bool = False,
+    defer_replay_truncate: bool = False,
+    cancel_replay_scan: threading.Event | None = None,
 ) -> Session | None:
     """A session for one `orch job run`, or None when ORCH_TELEMETRY is off.
 
@@ -4043,4 +5318,7 @@ def start_session(
         skills=skill_reads(skills_root, log),
         replay_target=replay,
         parent_job_id=parent_job_id,
+        observe_only=observe_only,
+        defer_replay_truncate=defer_replay_truncate,
+        cancel_replay_scan=cancel_replay_scan,
     )
