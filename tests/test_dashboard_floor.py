@@ -22,15 +22,19 @@ from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_ci import HEAD_A, REPO, add_ci, crowded_snapshot, snapshot_with
-from tests.test_dashboard_lanes import _assert_slot_telemetry, _base, _row, _run_series, _shape, _tiles
+from tests.test_dashboard_lanes import _assert_slot_telemetry, _run_series
 from tests.dashboard_test_support import (
     BAR,
     HARNESS,
     POLL_HARNESS,
+    _base,
     _no_script,
+    _row,
     _run_page,
     _section,
+    _shape,
     _snapshot,
+    _tiles,
     efficiency_snapshot as _usage_world,
     feeder,
     needs_node,
