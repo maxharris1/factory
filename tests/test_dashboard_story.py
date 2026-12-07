@@ -11,8 +11,17 @@ import pytest
 
 from lib.dashboard import RECORDS, render_pages, render_static_assets, tickets_json
 from lib.dashboard_pages import story, ticket_detail
-from tests.dashboard_test_support import BAR, HARNESS, NODE, _snapshot, needs_node, run_harness
-from tests.test_dashboard_ticket_detail import RECORD, SHIPPED, _with_shipped
+from tests.dashboard_test_support import (
+    BAR,
+    HARNESS,
+    NODE,
+    RECORD,
+    SHIPPED,
+    _snapshot,
+    _with_shipped,
+    needs_node,
+    run_harness,
+)
 
 
 def _patched(text: str, edits: list[tuple[str, str]]) -> str:
@@ -471,7 +480,7 @@ def test_a_review_round_with_no_verdict_comment_says_so_and_links_the_pr(tmp_pat
 
 @needs_node
 def test_the_now_row_shows_the_whole_factory_revision(tmp_path: Path) -> None:
-    from tests.test_dashboard_ticket_detail import EXPOSURE_ADDRESS, REAL, _exposed
+    from tests.dashboard_test_support import EXPOSURE_ADDRESS, REAL, _exposed
 
     facts = _facts(_rows(_story(tmp_path, _exposed(tmp_path, REAL), _query(EXPOSURE_ADDRESS)))[-1])
     assert (facts["model"], facts["effort"], facts["host"], facts["factory revision"]) == \
@@ -480,7 +489,7 @@ def test_the_now_row_shows_the_whole_factory_revision(tmp_path: Path) -> None:
 
 @needs_node
 def test_a_requeued_ticket_s_now_row_does_not_show_the_last_run_s_tokens(tmp_path: Path) -> None:
-    from tests.test_dashboard_ticket_detail import _requeued_after_a_run
+    from tests.dashboard_test_support import _requeued_after_a_run
 
     rows = _rows(_story(tmp_path, _requeued_after_a_run(tmp_path), _query("maxharris1/cleffy#52")))
     assert "now" in rows[-1]["cls"]

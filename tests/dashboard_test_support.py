@@ -2,6 +2,7 @@ import base64
 import contextlib
 import copy
 import glob
+import hashlib
 import http.server
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -19,9 +21,10 @@ import pytest
 
 import lib.dashboard as dashboard
 from lib import usage_readings
-from lib.dashboard import collect_snapshot, render_pages, tickets_json
+from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
+from lib.exposure import Exposure
 from lib.schema import EFFORTS
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded  # noqa: F401
@@ -1233,3 +1236,87 @@ def browser():
     chrome = Browser()
     yield chrome
     chrome.close()
+
+
+TICKET_IDS = BAR + ["hud", "ticketview"]
+
+
+def _quote(address: str) -> str:
+    return urllib.parse.quote(address, safe="-_.!~*'()")
+
+
+def _ticket_server(snapshot: dict, address: str | None) -> str:
+    from lib.dashboard_pages import ticket_detail
+
+    view = ticket_detail.ticket_view(snapshot, address)
+    assert view.startswith('<div id="ticketview">') and view.endswith("</div>")
+    return view[len('<div id="ticketview">'):-len("</div>")]
+
+
+def _requeued_after_a_run(tmp_path: Path) -> dict:
+    from lib.device_pool import DevicePool
+    from lib.job_state import requeue_link_drop
+    from lib.machines_yml import MachinesConfig
+    from lib.queue import SQLiteJobQueue
+    from tests.test_dashboard_telemetry import add_telemetry
+
+    db, log = seeded(tmp_path)
+    DevicePool(SQLiteJobQueue(db, clock=lambda: NOW), MachinesConfig(devices=()))
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "r-retry", action="fix", recipient="codex", state="failed", ticket_id="52")
+    add_telemetry(db, "r-retry", finished_at=NOW - 30, exit_code=0, exit_reason="done")
+    with sqlite3.connect(db) as connection:
+        assert requeue_link_drop(connection, "r-retry", now=NOW - 5, reason="SSH link dropped")
+    snapshot = collect_snapshot(db, log, now=NOW)
+    row = next(row for row in snapshot["running"] + snapshot["queued"] if row["job"] == "r-retry")
+    assert row["telemetry"]["tokens_in"] == 24763
+    return snapshot
+
+
+SHIPPED = "maxharris1/cleffy#88"
+RECORD = {"idle": "maxharris1/tracy-harris-coaching#5", "stopped": "aut0-code/aut0#AUT-7", "shipped": SHIPPED}
+
+
+def _visit(state: str, who: str, at: float, took: float | None, reason: str | None, current: bool = False) -> dict:
+    return {"state": state, "who": who, "started_at": at, "duration_seconds": took, "time_known": True,
+            "off_chart": False, "reason": reason, "current": current}
+
+
+def _with_shipped(snapshot: dict) -> dict:
+    visits = [_visit("intake", "script", NOW - 9000, 600, None),
+              _visit("building", "codex", NOW - 8400, 4800, "plan approved"),
+              _visit("merged", "script", NOW - 3600, None, "PR merged", current=True)]
+    snapshot[RECORDS][SHIPPED] = {
+        "repo": "maxharris1/cleffy", "ticket_id": "88", "state": "merged", "state_age_seconds": 3600, "round": 2,
+        "hops": 2, "off_chart_count": 0, "terminal": True, "hops_to_shipped": 0, "all_durations_known": False,
+        "visits": visits, "stopped": None, "jobs": [],
+        "shipped": {"at": NOW - 3600, "how": "merged", "intake_to_ship_seconds": 5400, "revise_rounds": 2, "jobs": 3,
+                    "tokens_in": None, "tokens_out": None, "cost_usd": None},
+    }
+    snapshot["tickets"].append({**snapshot["tickets"][-1], "repo": "maxharris1/cleffy", "ticket_id": "88", "source": "#88",
+                                "pr": "91", "state": "merged", "round": 2})
+    return snapshot
+
+
+EXPOSURE_ADDRESS = "maxharris1/factory#1014"
+REAL = Exposure("gpt-5.5-codex", "codex-cli 0.98.0", hashlib.sha256(b"brief").hexdigest(),
+                ("/skills/factory-reviewer/SKILL.md", "/skills/poteto-mode/SKILL.md"), "mac-mini-2",
+                "d60fba4d163ee847997dad6036db1f19e26b2e4a", "high", "codex")
+
+
+def _exposed(tmp_path: Path, found: Exposure | None) -> dict:
+    from lib import exposure
+    from lib.queue import JobRequest
+    from tests.test_dashboard import make_db
+
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    queue.enqueue(JobRequest(repo="maxharris1/factory", ticket_id="1014", action="review", recipient="codex",
+                             source_comment_id="c1", timeout_seconds=600), dedupe_key="k1")
+    job = queue.claim("codex")
+    assert job is not None and job.state == "running"
+    if found is not None:
+        with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+            exposure.ensure_table(connection)
+            exposure.write(connection, job.id, found, NOW)
+    return collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_002.0, alive=None)

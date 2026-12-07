@@ -24,17 +24,19 @@ from tests.test_dashboard import NOW, add_job, add_ticket
 from tests.dashboard_test_support import (
     CHART,
     MINI,
+    TICKET_IDS,
     _chart_source,
     _history,
     _no_script,
+    _quote,
     _run_page,
     _section,
     _snapshot,
     _text,
+    _ticket_server,
     needs_node,
     seeded,
 )
-from tests.test_dashboard_ticket_detail import TICKET_IDS, _quote, _ticket_server
 
 NAV = [
     ("index.html", "Lanes"),
