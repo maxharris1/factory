@@ -1141,6 +1141,7 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "      const sdBody = sd && find(sd, n => n.className === 'sd-body');\n"
               "      const bar = sd && find(sd, n => n.className === 'sd-steer');\n"
               "      const field = cls => find(bar, n => n.classList.contains(cls));\n"
+              "      const pin = bar && find(field('sd-steer-pin'), n => n.tagName === 'input');\n"
               "      const badge = sd && find(sd, n => n.classList.contains('sd-badge') && !n.hidden);\n"
               "      const items = sdBody ? all(sdBody, 'li').filter(n => 'data-seq' in n.attrs) : [];\n"
               "      const part = (n, cls) => { const c = find(n, x => x.classList.contains(cls)); return c ? c.textContent : null; };\n"
@@ -1164,7 +1165,9 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "          disabled: !!field('sd-steer-send').disabled, toggle: field('sd-steer-toggle').textContent,\n"
               "          op: field('sd-steer-toggle').attrs['data-op'], pressed: field('sd-steer-toggle').attrs['aria-pressed'],\n"
               "          stop: !field('sd-steer-stop').hidden, confirm: !field('sd-steer-confirm').hidden,\n"
-              "          cancel: !field('sd-steer-cancel').hidden} : null,\n"
+              "          cancel: !field('sd-steer-cancel').hidden, role: !field('sd-steer-role').hidden,\n"
+              "          pin: {checked: !!pin.checked, disabled: !!pin.disabled},\n"
+              "          link: (a => a ? a.attrs.href : null)(find(field('sd-steer-out'), n => n.tagName === 'a'))} : null,\n"
               "        view: sd ? find(sd, n => n.className === 'sd-jump').parentNode.className : null,\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
               "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
@@ -1186,7 +1189,10 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "  return ev;\n"
               "}\n"
               "Node.prototype.click = function () { steps.push({navigated: this.attrs.href || this.attrs.id}); };\n")
-    actions = ("    } else if (kind === 'keyon') {\n"
+    actions = ("    } else if (kind === 'check') {\n"
+               "      const box = find(pick(arg), n => n.tagName === 'input');\n"
+               "      if (!box.disabled) { box.checked = !box.checked; fire(box, 'change'); }\n"
+               "    } else if (kind === 'keyon') {\n"
                "      fire(arg[0] === 'body' ? body : focusedNode, 'keydown', {key: arg[1]});\n"
                "    } else if (kind === 'tab') {\n"
                "      steps.push({tab: arg, prevented: fire(focusedNode, 'keydown', {key: 'Tab', shiftKey: arg}).defaultPrevented});\n"
@@ -1662,7 +1668,9 @@ NUDGE = "Run the tests again."
 TYPE_NUDGE = [["focus", ["aria-label", "Message to the running job"]], ["type", NUDGE]]
 SEND = ["click", {"cls": "sd-steer-send"}]
 SHOWN = {"hidden": False, "value": "", "out": "", "tone": "sd-steer-out", "disabled": False, "toggle": "Pause",
-         "op": "pause", "pressed": "false", "stop": True, "confirm": False, "cancel": False}
+         "op": "pause", "pressed": "false", "stop": True, "confirm": False, "cancel": False, "role": False,
+         "pin": {"checked": False, "disabled": False}, "link": None}
+PIN = ["check", {"cls": "sd-steer-pin"}]
 TOGGLE = ["click", {"cls": "sd-steer-toggle"}]
 STOP = ["click", {"cls": "sd-steer-stop"}]
 CONFIRM_STOP = ["click", {"cls": "sd-steer-confirm"}]
@@ -1673,7 +1681,7 @@ CONFIRMING = {"stop": False, "confirm": True, "cancel": True}
 @pytest.fixture
 def steerable(streaming: dict) -> dict:
     for row in streaming["running"][:2]:
-        row["stoppable"] = True
+        row.update(stoppable=True, source="#14")
     return streaming
 
 
@@ -1769,12 +1777,12 @@ def test_the_nudge_draft_survives_polls(tmp_path: Path, steerable: dict) -> None
 @needs_node
 def test_the_open_drawer_keeps_keyboard_focus_inside_it_including_the_steering_bar(tmp_path: Path,
                                                                                    steerable: dict) -> None:
-    names = ("input", "send", "toggle", "stop", "wrapped")
+    names = ("input", "send", "pin", "toggle", "stop", "wrapped")
     tabs = [step for name in names for step in (["tab", False], ["snap", name])]
     snap = _run_drawer(tmp_path, steerable, [OPEN_A, *tabs, ["tab", True], ["snap", "back"]], session=STEERER)
     assert [snap[name]["focus"]["cls"] for name in (*names, "back")] == [
-        "sd-steer-input", "sd-steer-send", "sd-steer-toggle", "sd-steer-stop", "sd-close", "sd-steer-stop"]
-    assert snap["tabs"] == [True] * 6 and snap["back"]["outside"] == []
+        "sd-steer-input", "sd-steer-send", "", "sd-steer-toggle", "sd-steer-stop", "sd-close", "sd-steer-stop"]
+    assert snap["tabs"] == [True] * 7 and snap["back"]["outside"] == []
 
 
 def _paused(snapshot: dict, paused: bool | None) -> dict:
@@ -1883,3 +1891,83 @@ def test_jump_to_live_sits_in_the_view_above_the_steering_bar(tmp_path: Path, st
     assert opened["view"] == "sd-view"
     css = read_asset("css/session_drawer.css")
     assert ".sd-view{position:relative;" in css and ".sd-jump{position:absolute;bottom:16px;" in css
+
+
+PIN_URL = "https://github.com/maxharris1/cleffy/issues/14#issuecomment-1"
+
+
+@needs_node
+def test_pin_to_pr_is_unchecked_by_default_and_a_nudge_omits_pin_to_pr(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, ["snap", "open"], *TYPE_NUDGE, SEND, ["snap", "sent"]],
+                       session=STEERER)
+    assert snap["open"]["steer"]["pin"] == {"checked": False, "disabled": False}
+    assert [post["body"] for post in snap["posts"]] == [{"op": "nudge", "text": NUDGE}]
+    assert snap["sent"]["steer"]["out"] == "queued" and snap["sent"]["steer"]["link"] is None
+
+
+@needs_node
+def test_a_checked_pin_sends_pin_to_pr_and_links_the_pin_url(tmp_path: Path, steerable: dict) -> None:
+    reply = {"status": 202, "body": {"status": "queued", "op": "nudge", "pinned": True, "pin_url": PIN_URL}}
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, PIN, ["snap", "checked"], *TYPE_NUDGE, SEND, ["snap", "sent"]],
+                       session=STEERER, steer_replies=[reply])
+    assert snap["checked"]["steer"]["pin"] == {"checked": True, "disabled": False}
+    assert [post["body"] for post in snap["posts"]] == [{"op": "nudge", "text": NUDGE, "pin_to_pr": True}]
+    assert snap["sent"]["steer"] == SHOWN | {"out": "queued · pinned", "tone": "sd-steer-out ok", "link": PIN_URL,
+                                             "pin": {"checked": True, "disabled": False}}
+
+
+NOT_GITHUB = {"linear": {"source": "AUT-9", "pr": None, "tracker": "linear", "ticket_id": "AUT-9"},
+              "repo-without-owner": {"repo": "cleffy"}}
+
+
+@needs_node
+@pytest.mark.parametrize("case", NOT_GITHUB)
+def test_pin_to_pr_is_disabled_and_unchecked_for_a_non_github_ticket(tmp_path: Path, steerable: dict,
+                                                                     case: str) -> None:
+    without_refs = copy.deepcopy(steerable)
+    without_refs["generated_at_epoch"] += 2
+    without_refs["running"][0].update(NOT_GITHUB[case])
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, PIN, ["snap", "checked"], ["poll", without_refs], PIN,
+                                             ["snap", "polled"], *TYPE_NUDGE, SEND], session=STEERER)
+    assert snap["checked"]["steer"]["pin"] == {"checked": True, "disabled": False}
+    assert snap["polled"]["steer"]["pin"] == {"checked": False, "disabled": True}
+    assert [post["body"] for post in snap["posts"]] == [{"op": "nudge", "text": NUDGE}]
+
+
+PIN_ERRORS = {"no-target": ({"pin_error": "no-target"}, "no-target"),
+              "github-422": ({"pin_error": "github", "github_status": 422}, "github (github 422)"),
+              "github-401": ({"pin_error": "github", "github_status": 401}, "github (github 401)")}
+
+
+@needs_node
+@pytest.mark.parametrize("case", PIN_ERRORS)
+def test_a_failed_pin_shows_pin_error_inline(tmp_path: Path, steerable: dict, case: str) -> None:
+    fields, shown = PIN_ERRORS[case]
+    reply = {"status": 202, "body": {"status": "queued", "op": "nudge", "pinned": False, **fields}}
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, PIN, *TYPE_NUDGE, SEND, ["snap", "sent"]],
+                       session=[STEERER, {"signed_in": False}], steer_replies=[reply])
+    assert snap["posts"][0]["body"]["pin_to_pr"] is True
+    sent = snap["sent"]["steer"]
+    signed_out = case == "github-401"
+    assert snap["sessions"] == (2 if signed_out else 1)
+    assert sent["hidden"] is signed_out
+    assert (sent["out"], sent["tone"], sent["link"]) == ("queued · pin failed: " + shown, "sd-steer-out bad", None)
+
+
+@needs_node
+def test_pause_and_stop_never_send_pin_to_pr_even_when_checked(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, PIN, TOGGLE, STOP, CONFIRM_STOP], session=STEERER)
+    assert [post["body"] for post in snap["posts"]] == [{"op": "pause"}, {"op": "stop"}]
+
+
+@needs_node
+@pytest.mark.parametrize("action", ["review", "build", "implement", "fix", "plan", "qa"])
+def test_the_steering_reviewer_badge_shows_only_for_review_jobs(tmp_path: Path, steerable: dict, action: str) -> None:
+    steerable["running"][0]["action"] = action
+    later = copy.deepcopy(steerable)
+    later["generated_at_epoch"] += 2
+    later["running"][0]["action"] = "review"
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, ["snap", "open"], ["poll", later], ["snap", "polled"]],
+                       session=STEERER)
+    assert snap["open"]["steer"]["role"] is (action == "review")
+    assert snap["polled"]["steer"]["role"] is True

@@ -24,9 +24,15 @@ font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px
 .sd-steer-cancel:disabled{opacity:.6;cursor:default}
 .sd-steer-stop,.sd-steer-confirm{color:var(--bad);border-color:var(--bad)}
 .sd-steer-row button[hidden]{display:none}
+.sd-steer-role{align-self:flex-start;padding:1px 6px;font:11px/1.4 var(--mono);color:var(--muted);
+  border:1px solid var(--line-hi);border-radius:4px}
+.sd-steer-role[hidden]{display:none}
+.sd-steer-pin{display:inline-flex;align-items:center;gap:6px;font:12px/1.4 var(--mono);color:var(--muted)}
+.sd-steer-pin:has(:disabled){opacity:.6}
 .sd-steer-out{font:12px/1.4 var(--mono);color:var(--muted);overflow-wrap:anywhere}
 .sd-steer-out.ok{color:var(--ok)}
 .sd-steer-out.bad{color:var(--bad)}
+.sd-steer-out a{color:var(--accent)}
 .sd-badge{padding:1px 6px;font:600 11px/1.4 var(--mono);letter-spacing:.06em;border:1px solid var(--line-hi);color:var(--muted)}
 .sd-badge-live{color:var(--ok);border-color:var(--ok)}
 .sd-badge-paused{color:var(--warn);border-color:var(--warn)}

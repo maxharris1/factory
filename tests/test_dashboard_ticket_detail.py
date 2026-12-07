@@ -4207,15 +4207,49 @@ def test_replay_opens_the_drawer_on_the_finished_job_s_stream(tmp_path: Path, pa
     assert snap["closed"]["focus"] == {"cls": "replay", "job": DRAWER_JOB, "connected": True}
 
 
+def _stoppable(snapshot: dict) -> dict:
+    _with_parts(snapshot)
+    row = _review(snapshot)
+    row.update(stoppable=True, telemetry=dict(row.get("telemetry") or {}, has_stream=True))
+    return snapshot
+
+
 @needs_node
-def test_a_replayed_finished_job_shows_no_steering_bar(tmp_path: Path) -> None:
+@pytest.mark.parametrize("page", DRAWER_PAGES)
+def test_a_live_stoppable_job_shows_the_steering_bar_on_ticket_and_story_pages(tmp_path: Path, page: str) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
-    root, hash_ = REPLAY_PAGES["ticket"]
-    opened = _run_drawer(tmp_path, _replayable(_snapshot(tmp_path)),
+    root, hash_ = DRAWER_PAGES[page]
+    opened = _run_drawer(tmp_path, _stoppable(_snapshot(tmp_path)),
                          [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["snap", "open"]],
-                         session=STEERER, page="ticket", root=root, hash_=hash_)["open"]
-    assert opened["hidden"] is False and opened["badge"] == "LIVE"
-    assert opened["steer"]["hidden"] is True
+                         session=STEERER, page=page, root=root, hash_=hash_)["open"]
+    steer = opened["steer"]
+    assert opened["hidden"] is False and steer["hidden"] is False
+    assert steer["role"] is True and steer["pin"] == {"checked": False, "disabled": False}
+
+
+STEER_HIDDEN = {
+    "finished": (DRAWER_PAGES, _stoppable, "steerer", [["end", -1]]),
+    "replayed": (REPLAY_PAGES, _replayable, "steerer", []),
+    "read-only": (DRAWER_PAGES, _stoppable, None, []),
+    "signed-out": (DRAWER_PAGES, _stoppable, {"signed_in": False, "steer": True}, []),
+}
+
+
+@needs_node
+@pytest.mark.parametrize("page", ["ticket", "story"])
+@pytest.mark.parametrize("case", STEER_HIDDEN)
+def test_the_steering_bar_is_hidden_on_ticket_and_story_pages_when_finished_replayed_or_read_only(
+        tmp_path: Path, case: str, page: str) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    pages, prepare, session, then = STEER_HIDDEN[case]
+    root, hash_ = pages[page]
+    opened = _run_drawer(tmp_path, prepare(_snapshot(tmp_path)),
+                         [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], *then, ["snap", "open"]],
+                         session=STEERER if session == "steerer" else session, page=page, root=root,
+                         hash_=hash_)["open"]
+    assert opened["hidden"] is False and opened["steer"]["hidden"] is True
+    if case == "read-only":
+        assert "read-only" in opened["body"].lower(), opened["body"]
 
 
 @needs_node
