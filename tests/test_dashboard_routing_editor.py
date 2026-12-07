@@ -22,11 +22,11 @@ from lib.routing_settings import (
 )
 from lib.schema import EFFORTS
 from tests.test_dashboard import NOW, seeded
-from tests.dashboard_test_support import ROUTING_EDITOR, _inner, _run_page, needs_node, run_harness
+from tests.dashboard_test_support import (
+    ROUTING_EDITOR, SCOPED_PICK, SET_ACTION, _inner, _place_harness, _run_page, needs_node, run_harness,
+)
 from tests.dashboard_test_support import browser, needs_chrome  # noqa: F401
 from tests.test_dashboard_settings import SIGNED_IN
-from tests.test_dashboard_settings_accounts import SCOPED_PICK, SET_ACTION
-from tests.test_dashboard_shell import _place_harness
 from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
 
 SHIPPED_YML = ROOT / "config" / "routing.yml"
