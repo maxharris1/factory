@@ -425,3 +425,44 @@ def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> N
     assert not hasattr(activity, "_ENDINGS")
     assert not hasattr(activity, "_live_state")
     assert not hasattr(activity, "_rests")
+
+
+BOARD_HELPERS = frozenset({"WAITING", "WAIT_TINT", "BOARD_EMPTY", "ticketKey", "joinKey", "cmp", "phaseTable"})
+MC_SCRIPTS = (
+    "common_github.js", "mc_shell.js", "backlog.js", "tickets2.js", "report.js", "accounts.js", "routing_mix.js",
+)
+
+
+def test_mc_scripts_load_before_legacy_scripts() -> None:
+    import lib.dashboard_page as dashboard_page
+    from lib.dashboard_pages import common, counts, lanes, mc_shell, slots, tickets
+
+    assert dashboard_page.SCRIPT.startswith(common.SCRIPT_HEAD + common.SCRIPT_GITHUB + mc_shell.SCRIPT)
+    assert dashboard_page.SCRIPT.endswith(common.SCRIPT_TAIL)
+    assert tickets.SCRIPT_TICKETS + counts.SCRIPT in dashboard_page.SCRIPT
+    assert slots.SCRIPT + lanes.SCRIPT in dashboard_page.SCRIPT
+
+
+def test_board_config_and_helpers_leave_tickets_js() -> None:
+    from lib.dashboard_pages import tickets2
+
+    head = _js_top_level_names(JS_DIR / "common_head.js")
+    legacy = _js_top_level_names(JS_DIR / "tickets.js")
+    board = _js_top_level_names(JS_DIR / "tickets2.js")
+    moved = BOARD_HELPERS | {"BOARD", "known"}
+    assert {"BOARD", "known"} <= head
+    assert BOARD_HELPERS <= board
+    assert not legacy & moved, sorted(legacy & moved)
+    assert not legacy & board, sorted(legacy & board)
+    assert not legacy & head, sorted(legacy & head)
+    assert not board & head, sorted(board & head)
+    assert "var BOARD = __BOARD__;" in (JS_DIR / "common_head.js").read_text(encoding="utf-8")
+    assert not re.search(r"__[A-Z]+__", tickets2.SCRIPT)
+
+
+def test_mc_scripts_reference_only_board_of_from_tickets_js() -> None:
+    legacy = _js_top_level_names(JS_DIR / "tickets.js")
+    for name in MC_SCRIPTS:
+        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
+        refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
+        assert refs <= {"boardOf"}, f"{name} references tickets.js bindings: {sorted(refs - {'boardOf'})}"

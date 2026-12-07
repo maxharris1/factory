@@ -298,7 +298,7 @@ def test_page_polls_status_json_every_one_to_two_seconds(tmp_path: Path) -> None
     assert f"var POLL_MS = {page.POLL_MS};" in script
     assert "var STATUS_URL = 'status.json';" in script
     assert re.findall(r"fetch\(([^,)]+)", script) == [
-        "'evals.json'", "path", "'/api/session'", "'tickets.json'", "STATUS_URL"]
+        "path", "'/api/session'", "'evals.json'", "'tickets.json'", "STATUS_URL"]
     assert all(path.startswith("/api/") for path in re.findall(r"ghPost\('([^']*)'", script))
     assert "cache: 'no-store'" in script
     assert "location.reload" in script  # falls back to reloading if polling is blocked
