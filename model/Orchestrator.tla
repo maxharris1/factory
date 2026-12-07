@@ -617,6 +617,14 @@ T4Approve ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
+T4ApproveQaFail ==
+  /\ "T4" \notin Omit
+  /\ state = "review"
+  /\ ci = "green"
+  /\ qa.gate
+  /\ qa.run = "fail"
+  /\ T3Revise \/ T3Continue \/ T3Stalled
+
 T4ApproveCiRed ==
   /\ "T4" \notin Omit
   /\ state = "review"
@@ -1177,6 +1185,14 @@ QaEnvFailPark ==
   /\ qa' = [qa EXCEPT !.run = "env-failed", !.envFails = 2]
   /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
 
+QaDriftPark ==
+  /\ QaRunsHere
+  /\ qa.run = "running"
+  /\ state' = "waiting-max"
+  /\ paused' = "qa"
+  /\ qa' = [qa EXCEPT !.run = "fail"]
+  /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
+
 End ==
   /\ state \in Terminal
   /\ UNCHANGED vars
@@ -1259,7 +1275,7 @@ Factory ==
   \/ T2ReadyGreen \/ T2ReadyPending \/ CiSettles \/ T2CiRed \/ T2CiRedStuck \/ T2ReadyCovered
   \/ T6JobRetry \/ T6JobStuck
   \/ T3Revise \/ T3Continue \/ T3Stalled \/ T3Repeat \/ T3Unsat \/ T3ReviseCiRedStuck \/ T7Blocked
-  \/ T4Approve \/ T4ApproveCiRed \/ T4ApproveCiRedStuck \/ T4HeadMoves \/ T4PatchDiffers
+  \/ T4Approve \/ T4ApproveQaFail \/ T4ApproveCiRed \/ T4ApproveCiRedStuck \/ T4HeadMoves \/ T4PatchDiffers
   \/ T4ShipMerge \/ T4ShipHandoff \/ T4ShipAfter
   \/ T4Hold \/ T4HoldOk \/ T4HoldOkQueue \/ T4HoldOkHandoff
   \/ T4HoldPatchDiffers \/ T4HoldBaseUpdate
@@ -1273,7 +1289,7 @@ Factory ==
   \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateRetry \/ UpdateStuck
   \/ RebaseQueued \/ RebaseReady
   \/ StackHold \/ StackRetarget
-  \/ QaStart \/ QaPass \/ QaFail \/ QaNotRequired \/ QaEnvFail \/ QaEnvFailPark
+  \/ QaStart \/ QaPass \/ QaFail \/ QaNotRequired \/ QaEnvFail \/ QaEnvFailPark \/ QaDriftPark
   \/ End
 
 Next ==
@@ -1315,7 +1331,9 @@ CountersBounded ==
   /\ ~Conv => counts.flat = 0 /\ counts.revised = 0
   /\ counts.revised = 0 => counts.flat = 0
   /\ counts.round = 0 => counts.revised = 0
-  /\ paused = "qa" => qa.envFails = 2
+  /\ paused = "qa" =>
+       \/ qa.run = "env-failed" /\ qa.envFails = 2
+       \/ qa.run = "fail" /\ qa.envFails < 2
   /\ qa.envFails = 2 => Prior \in {"waiting-max", "merged", "post-merge", "done", "abandoned"}
   /\ ~qa.gate => qa.run = "none" /\ qa.envFails = 0
 
@@ -1391,10 +1409,11 @@ T4Decided ==
 QaDecided ==
   /\ state = "review" /\ qa.gate =>
        /\ qa.run = "none" => ENABLED QaStart /\ ENABLED QaNotRequired
-       /\ qa.run = "running" => ENABLED QaPass /\ ENABLED QaFail
+       /\ qa.run = "running" => ENABLED QaPass /\ ENABLED QaFail /\ ENABLED QaDriftPark
        /\ qa.run = "running" /\ qa.envFails = 0 => ENABLED QaEnvFail
        /\ qa.run = "running" /\ qa.envFails = 1 => ENABLED QaEnvFailPark
        /\ qa.run = "env-failed" => ENABLED QaStart
+       /\ qa.run = "fail" /\ ci = "green" => ENABLED T4ApproveQaFail
   /\ state = "waiting-max" /\ paused = "qa" => ENABLED QaParkAnswered
 
 T5Decided ==
@@ -1616,10 +1635,21 @@ ChartEdges ==
 \* round is drawn up to the fixing it starts.
 GatedFirstRoundToQaPark ==
   /\ configOk
-  /\ counts = [c \in DOMAIN counts |-> 0]
   /\ ~flags.planOk
-  /\ state \in {"intake", "questions", "building", "review", "waiting-max"}
-  /\ state = "waiting-max" => paused = "qa"
+  /\ flags.stack = "none"
+  /\ flags.rebase = "none"
+  /\ [counts EXCEPT !.round = 0] = [c \in DOMAIN counts |-> 0]
+  /\ \/ /\ counts.round = 0
+        /\ state \in {"intake", "questions", "building", "review", "waiting-max"}
+        /\ state = "waiting-max" => paused = "qa" /\ qa.envFails \in {0, 2}
+     \/ /\ counts.round = 1
+        /\ \/ state = "fixing" /\ qa.run = "fail" /\ qa.envFails = 0
+           \/ state = "review" /\ qa.run = "none" /\ qa.envFails = 0
+     \/ /\ counts.round = 2
+        /\ \/ state = "fixing" /\ qa.run = "none" /\ qa.envFails = 0
+           \/ state = "review" /\ qa.run \in {"none", "running", "fail"} /\ qa.envFails = 0
+     \/ /\ counts.round = 3
+        /\ state = "capped" /\ qa.run = "fail" /\ qa.envFails = 0
 
 \* statechart orders the states of one depth by their TLC text, so this ticket
 \* is high risk: its states sort after every rounds state, and every rounds id

@@ -262,6 +262,9 @@ grep -q 'REVISE with a second flat round, stalled' "$RUN_OUT/chart.mmd" || fail 
 grep -q 'ready, CI pending, start_before_ci' "$RUN_OUT/chart.mmd" || fail "chart is missing the pending-CI ready"
 grep -q 'REVISE on red CI, CI fix' "$RUN_OUT/chart.mmd" || fail "chart is missing the red-CI REVISE"
 grep -q '3rd red CI at a verdict' "$RUN_OUT/chart.mmd" || fail "chart is missing the 3rd red CI at a verdict"
+grep -q 'APPROVE with QA FAIL, fix round' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL fix round"
+grep -q 'APPROVE with QA FAIL at the cap' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL cap"
+grep -q 'QA drift FAIL' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA drift park"
 drawn=$(mktemp)
 add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
 diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"

@@ -66,6 +66,8 @@ export const step = (action, from, to) => {
   if (action === "T3Unsat") return "REVISE with unsat=, the criterion goes to Max";
   if (action === "T7Blocked") return "BLOCKED";
   if (action === "T4Approve") return "APPROVE on the current head";
+  if (action === "T4ApproveQaFail" && to.state === "fixing") return "APPROVE with QA FAIL, fix round";
+  if (action === "T4ApproveQaFail") return "APPROVE with QA FAIL at the cap";
   if (action === "T4ApproveCiRed") return "APPROVE on red CI, CI fix";
   if (action === "T3ReviseCiRedStuck" || action === "T4ApproveCiRedStuck") return "3rd red CI at a verdict";
   if (action === "T4HeadMoves") return "a new head is pushed";
@@ -128,6 +130,7 @@ export const step = (action, from, to) => {
   if (action === "LinearDone") return "Linear Done, PR not merged";
   if (action === "LinearCanceled") return "Linear Canceled";
   if (action === "QaEnvFailPark") return "QA environment fails twice at one head";
+  if (action === "QaDriftPark") return "QA drift FAIL";
   if (action === "QaParkAnswered") return "answer, QA runs again at the same head";
   return action;
 };

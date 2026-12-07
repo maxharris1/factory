@@ -47,6 +47,7 @@ from tests.dashboard_test_support import (
 )
 from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 
+QA_FAIL_CHIP = ">QA FAIL<"
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
 
 
@@ -3509,7 +3510,7 @@ def test_untracked_live_job_with_colliding_display_id_does_not_show_another_tick
     views = _both(out, snapshot, address)
     assert views["script"] == views["server"]
     assert 'data-sec="qa"' not in views["server"]
-    assert "QA FAIL" not in views["server"]
+    assert QA_FAIL_CHIP not in views["server"]
 
     exact_key_snap = {**snapshot, RECORDS: {address: tracked_record}}
     exact_out = tmp_path / "exact"
@@ -3517,7 +3518,7 @@ def test_untracked_live_job_with_colliding_display_id_does_not_show_another_tick
     exact_views = _both(exact_out, exact_key_snap, address)
     assert exact_views["script"] == exact_views["server"]
     assert 'data-sec="qa"' not in exact_views["server"]
-    assert "QA FAIL" not in exact_views["server"]
+    assert QA_FAIL_CHIP not in exact_views["server"]
 
     if kind == "running":
         case_dir = tmp_path / "case"
@@ -3581,9 +3582,9 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_another_tickets
         "#t=" + _quote(key), tickets_json(older),
     )
     server = _ticket_server(newer, key)
-    assert 'data-sec="qa"' not in server and "QA FAIL" not in server
+    assert 'data-sec="qa"' not in server and QA_FAIL_CHIP not in server
     assert 'data-sec="qa"' not in mixed["html"]["ticketview"]
-    assert "QA FAIL" not in mixed["html"]["ticketview"]
+    assert QA_FAIL_CHIP not in mixed["html"]["ticketview"]
 
     rev_dir = tmp_path / "newer-records"
     rev_dir.mkdir()
@@ -3612,7 +3613,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_another_tickets
         "#t=" + _quote(rev_key), tickets_json(rev_newer),
     )
     assert 'data-sec="qa"' not in rev_mixed["html"]["ticketview"]
-    assert "QA FAIL" not in rev_mixed["html"]["ticketview"]
+    assert QA_FAIL_CHIP not in rev_mixed["html"]["ticketview"]
 
     sync_out = tmp_path / "sync-second"
     sync_out.mkdir()
@@ -3803,7 +3804,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(
     assert f"{key}~2" in newer[RECORDS] and newer[RECORDS][f"{key}~2"]["qa"]
 
     server = _ticket_server(newer, key)
-    assert 'data-sec="qa"' not in server and "QA FAIL" not in server
+    assert 'data-sec="qa"' not in server and QA_FAIL_CHIP not in server
     script = page_script(newer.get("statechart"))
     status = _unloaded(newer)
     out = run_harness(
@@ -3821,8 +3822,8 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(
     )
     snaps = [step["snap"]["ticketview"] for step in out["steps"] if "snap" in step]
     counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
-    assert 'data-sec="qa"' not in snaps[0] and "QA FAIL" not in snaps[0]
-    assert 'data-sec="qa"' not in snaps[1] and "QA FAIL" not in snaps[1]
+    assert 'data-sec="qa"' not in snaps[0] and QA_FAIL_CHIP not in snaps[0]
+    assert 'data-sec="qa"' not in snaps[1] and QA_FAIL_CHIP not in snaps[1]
     assert out["html"]["ticketview"] == server
     assert counts == [1, 2]
 
@@ -3844,7 +3845,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(
         "#t=" + _quote(key), tickets_json(rev_newer),
     )
     assert 'data-sec="qa"' not in rev_mixed["html"]["ticketview"]
-    assert "QA FAIL" not in rev_mixed["html"]["ticketview"]
+    assert QA_FAIL_CHIP not in rev_mixed["html"]["ticketview"]
 
     ctrl_dir = tmp_path / "non-redacted-twin"
     ctrl_dir.mkdir()
@@ -3862,7 +3863,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(
     assert ctrl_newer[RECORDS][ctrl_key]["qa"] == []
     assert f"{ctrl_key}~2" in ctrl_newer[RECORDS] and ctrl_newer[RECORDS][f"{ctrl_key}~2"]["qa"]
     ctrl_server = _ticket_server(ctrl_newer, ctrl_key)
-    assert 'data-sec="qa"' not in ctrl_server and "QA FAIL" not in ctrl_server
+    assert 'data-sec="qa"' not in ctrl_server and QA_FAIL_CHIP not in ctrl_server
     ctrl_status = _unloaded(ctrl_newer)
     ctrl_out = run_harness(
         tmp_path / "skew-idle-twin", SKEWED, script, ctrl_status, "ticket", TICKET_IDS,
@@ -3878,7 +3879,7 @@ def test_reassigned_record_key_in_other_snapshot_does_not_attach_to_idle_ticket(
     )
     ctrl_snap = next(step["snap"]["ticketview"] for step in ctrl_out["steps"] if "snap" in step)
     ctrl_counts = [step["tickets"] for step in ctrl_out["steps"] if "tickets" in step]
-    assert 'data-sec="qa"' not in ctrl_snap and "QA FAIL" not in ctrl_snap
+    assert 'data-sec="qa"' not in ctrl_snap and QA_FAIL_CHIP not in ctrl_snap
     assert ctrl_out["html"]["ticketview"] == ctrl_server
     assert ctrl_counts == [1, 2]
 
@@ -4199,10 +4200,10 @@ def test_reassigned_record_key_one_for_one_redacted_swap_never_attaches_stale_qa
     )
     snap = next(step["snap"]["ticketview"] for step in out["steps"] if "snap" in step)
     counts = [step["tickets"] for step in out["steps"] if "tickets" in step]
-    assert "QA FAIL" not in snap
+    assert QA_FAIL_CHIP not in snap
     assert 'data-sec="qa"' not in snap
     assert counts == [1, 2]
-    assert "QA FAIL" not in out["html"]["ticketview"]
+    assert QA_FAIL_CHIP not in out["html"]["ticketview"]
     assert out["html"]["ticketview"] == _ticket_server(newer, key)
     if replacement_qa == "pass":
         assert '<span class="chip ok">QA PASS</span>' in _qa_section(out["html"]["ticketview"])

@@ -500,8 +500,11 @@ STALLED = "REVISE with a second flat round, stalled"
         ("ready, CI pending, start_before_ci", "the pending-CI ready"),
         ("REVISE on red CI, CI fix", "the red-CI REVISE"),
         ("3rd red CI at a verdict", "the 3rd red CI at a verdict"),
+        ("APPROVE with QA FAIL, fix round", "the QA FAIL fix round"),
+        ("APPROVE with QA FAIL at the cap", "the QA FAIL cap"),
+        ("QA drift FAIL", "the QA drift park"),
     ],
-    ids=["continue", "stalled", "pending-ready", "red-revise", "third-red"],
+    ids=["continue", "stalled", "pending-ready", "red-revise", "third-red", "qa-fail-fix", "qa-fail-cap", "qa-drift"],
 )
 def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(
     tmp_path: Path,

@@ -60,10 +60,10 @@ stateDiagram-v2
   s9 --> s12: project has a post-merge check
   s3 --> s13: job dies twice (T6) or CI red three times
   s4 --> s13: job dies twice (T6)
-  s10 --> s16: REVISE, under the round cap or APPROVE on red CI, CI fix or REVISE on red CI, CI fix or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
+  s10 --> s16: REVISE, under the round cap or APPROVE on red CI, CI fix or REVISE on red CI, CI fix or APPROVE with QA FAIL, fix round or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
   s10 --> s14: APPROVE on the current head
   s10 --> s15: BLOCKED
-  s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max or QA environment fails twice at one head
+  s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max or QA drift FAIL or QA environment fails twice at one head
   s11 --> s9: PR merged
   s11 --> s10: trusted ready at a new head, within the effective cap
   s11 --> s16: approver's building go within the cap, reopen or trusted kind=rebase, rebase-only fix or approver's go at the cap, one more round
@@ -104,7 +104,7 @@ stateDiagram-v2
   s20 --> s9: OK names the previewed SHA
   s20 --> s11: Max hands it off (answers state=handed-off)
   s16 --> s13: CI red three times or job dies twice (T6)
-  s10 --> s22: REVISE at the cap or REVISE with a second flat round, stalled
+  s10 --> s22: REVISE at the cap or REVISE with a second flat round, stalled or APPROVE with QA FAIL at the cap
   s21 --> s10: non-trivial update, cross-family re-review
   s21 --> s19: trivial update, approval carried
   s21 --> s13: two failed updates (update-failed-2)
