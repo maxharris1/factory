@@ -822,6 +822,7 @@ def test_enter_on_a_focused_row_picks_it(tmp_path: Path, seeded: dict) -> None:
 
 
 ACT_URL = "/api/act"
+NOTE_BAR = ["data-note", "bar"]
 HEAD_URL = "/api/head"
 HEAD = "a" * 40
 HEAD_OK = {HEAD_URL: {"status": 200, "body": {"head": HEAD}}}
@@ -837,8 +838,9 @@ def _acts(html: str) -> list[tuple[str, str]]:
 
 
 def _send(tmp_path: Path, snapshot: dict, api: dict, action: str, words: str, after: list | None = None) -> dict:
-    return _card(tmp_path, snapshot, api, [["press", ["data-act", action]], ["settle", None], ["type", words],
-                                           *(after or []), ["button", "Send"], ["settle", None], ["timers", None]])
+    return _card(tmp_path, snapshot, api, [["focus", NOTE_BAR], ["type", words], ["press", ["data-act", action]],
+                                           ["settle", None], *(after or []), ["button", "Send now"], ["settle", None],
+                                           ["timers", None]])
 
 
 def _now(tmp_path: Path, snapshot: dict, api: dict, action: str, after: list | None = None) -> dict:
@@ -885,10 +887,8 @@ def test_send_posts_the_act_body_and_shows_posted(tmp_path: Path, seeded: dict) 
     assert [post for post in out["posts"] if post["url"] == ACT_URL] == [{"url": ACT_URL, "body": {
         "repo": "acme/app", "ticket_id": "W-1", "action": "answer", "expect_state": "waiting-max",
         "expect_why": "question", "expect_comment_id": "C1", "words": "Use sqlite."}}]
-    card = out["text"]["in-card"]
-    assert POSTED in card
-    assert ANSWER_LABEL in card
-    assert f'href="{COMMENT_URL}"' in out["html"]["in-card"]
+    assert POSTED in _toast(out)
+    assert f'href="{COMMENT_URL}"' in out["html"]["in-toast"]
 
 
 @needs_node
@@ -1109,12 +1109,9 @@ def test_a_spooled_pre_pr_linear_act_shows_posted_without_a_comment_link(
     row = _waiting(seeded["tickets"][0], why, comment_id=comment_id, actions=("answer", "close"))
     row.update(pr=None, tracker="linear")
     api = SESSION | {ACT_URL: {"status": 202, "body": {"id": "r-1"}}}
-    if sent_id:
-        out = _send(tmp_path, _sole(seeded, row), api, action, "Ship it.")
-        shown, html = out["text"]["in-card"], out["html"]["in-card"]
-    else:
-        out = _now(tmp_path, _sole(seeded, row), api, action)
-        shown, html = _toast(out), out["html"]["in-toast"]
+    out = _send(tmp_path, _sole(seeded, row), api, action, "Ship it.") if sent_id else _now(
+        tmp_path, _sole(seeded, row), api, action)
+    shown, html = _toast(out), out["html"]["in-toast"]
     (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
     assert post["body"] == {"repo": "acme/app", "ticket_id": "W-1", "action": action, "expect_state": "waiting-max",
                             "expect_why": why,
@@ -1233,7 +1230,7 @@ def test_a_head_bound_tile_follows_the_linked_pr_within_one_wait(tmp_path: Path,
 
 
 @needs_node
-def test_an_open_head_bound_editor_closes_when_its_row_returns_to_a_cached_pr(tmp_path: Path, seeded: dict) -> None:
+def test_request_changes_after_a_return_to_a_cached_pr_sends_the_read_head(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "visual-qa-review", comment_id=None,
                                       actions=("request-changes", "close")))
     relinked = _bumped(snapshot)
@@ -1246,13 +1243,11 @@ def test_an_open_head_bound_editor_closes_when_its_row_returns_to_a_cached_pr(tm
     edit = ["press", ["data-act", "request-changes"]]
     returned = [["settle", None], ["poll", relinked], ["settle", None], edit, ["settle", None], ["poll", back],
                 ["settle", None]]
-    out = _card(tmp_path, snapshot, api, [*returned, ["tiles", None], ["snap", ["in-card"]]])
-    (snap,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
-    assert "<textarea" not in snap and ">Send</button>" not in snap
+    out = _card(tmp_path, snapshot, api, [*returned, ["tiles", None]])
     assert {"tiles": [{"act": "request-changes", "disabled": False}, {"act": "close", "disabled": False}]} in out["steps"]
     assert [post["body"]["pr"] for post in out["posts"] if post["url"] == HEAD_URL] == [7, 8]
-    out = _card(tmp_path / "send", snapshot, api, [*returned, edit, ["settle", None], ["type", "Fix the gap."],
-                                                   ["button", "Send"], ["settle", None]])
+    out = _card(tmp_path / "send", snapshot, api, [*returned, ["focus", NOTE_BAR], ["type", "Fix the gap."], edit,
+                                                   ["settle", None], ["button", "Send now"], ["settle", None]])
     assert [post["body"]["head"] for post in out["posts"] if post["url"] == ACT_URL] == [HEAD]
 
 
@@ -1319,15 +1314,16 @@ def test_the_harness_tracks_timer_deadlines_across_polls(tmp_path: Path, seeded:
 
 
 @needs_node
-def test_the_harness_rejects_disabled_and_hidden_controls_on_ordinary_actions(tmp_path: Path, seeded: dict) -> None:
-    words_snap = _sole(seeded, _waiting(seeded["tickets"][0], "question", comment_id=None, actions=("answer",)))
-    for name, action in (("button", ["button", "Send"]), ("focusbutton", ["focusbutton", "Send"]),
-                         ("double", ["double", "Send"])):
+def test_the_harness_rejects_disabled_and_hidden_controls_on_ordinary_actions(tmp_path: Path, seeded: dict,
+                                                                              repeats: dict) -> None:
+    send = "Send to all 3"
+    blank = [OPEN_BULK, ["settle", None], ["type", ""]]
+    for name, action in (("button", ["button", send]), ("focusbutton", ["focusbutton", send]),
+                         ("double", ["double", send])):
         with pytest.raises(AssertionError, match="disabled"):
-            _card(tmp_path / name, words_snap, SESSION, [["press", ["data-act", "answer"]], ["settle", None], action])
-    forced_btn = _card(tmp_path / "force-btn", words_snap, SESSION, [
-        ["press", ["data-act", "answer"]], ["settle", None], ["force", "Send"]])
-    assert forced_btn["steps"][-1] == {"force": "Send", "disabled": True}
+            _bulk(tmp_path / name, repeats, SESSION, [*blank, action])
+    forced_btn = _bulk(tmp_path / "force-btn", repeats, SESSION, [*blank, ["force", send]])
+    assert forced_btn["steps"][-1] == {"force": send, "disabled": True}
 
     row = _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=None, actions=("ok", "close"))
     row["pr"] = None
@@ -1428,19 +1424,136 @@ def test_a_moved_head_reads_in_words_and_sends_the_new_head(tmp_path: Path, seed
     assert out["api"].count(HEAD_URL) == 1
 
 
-@needs_node
-@pytest.mark.parametrize("name", ["request-changes", "answer", "change-criterion"])
-@pytest.mark.parametrize("words", ["", "   ", "\n\t "])
-def test_send_is_disabled_with_blank_words(tmp_path: Path, seeded: dict, name: str, words: str) -> None:
+WORDS_ACTIONS = ["request-changes", "change-criterion", "answer"]
+
+
+def _words_row(seeded: dict, name: str) -> dict:
     why = next(why for why in WHYS if why in ACTIONS[name].applies)
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], why, comment_id=None, actions=(name,)))
-    api = SESSION | {"/api/head": {"status": 200, "body": {"head": HEAD}},
-                     ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
-    out = _card(tmp_path, snapshot, api, [["press", ["data-act", name]], ["settle", None], ["type", words],
-                                          ["force", "Send"]])
-    assert out["steps"][-1] == {"force": "Send", "disabled": True}
+    return _sole(seeded, _waiting(seeded["tickets"][0], why, actions=(name, "close")))
+
+
+def _bar_ask(card: str) -> tuple[str, str]:
+    lab, placeholder = re.search(
+        r'<span class="in-note-lab">([^<]*)</span><input\b[^>]*placeholder="([^"]*)"', card).groups()
+    return htmllib.unescape(lab), htmllib.unescape(placeholder)
+
+
+def test_every_words_action_has_an_ask() -> None:
+    words = [name for name, spec in ACTIONS.items() if spec.needs_words]
+    assert all(inbox.OPTIONS[name].ask for name in words)
+    assert {name: inbox.OPTIONS[name].ask for name in words} == {
+        "request-changes": "Your words for Request changes.",
+        "change-criterion": CRITERION_LABEL,
+        "answer": ANSWER_LABEL,
+    }
+
+
+@needs_node
+@pytest.mark.parametrize("name", WORDS_ACTIONS)
+@pytest.mark.parametrize("draft", ["", "   ", "\n\t "])
+def test_a_words_tile_with_a_blank_bar_asks_and_posts_nothing(tmp_path: Path, seeded: dict, name: str,
+                                                              draft: str) -> None:
+    out = _card(tmp_path, _words_row(seeded, name), SESSION | HEAD_OK | POSTS, [
+        ["focus", NOTE_BAR], ["type", draft], ["press", ["data-act", name]], ["settle", None],
+        ["focused", "data-note"], ["timers", None]])
     assert ACT_URL not in out["api"]
-    assert POSTED not in out["text"]["in-card"]
+    assert out["hidden"]["in-toast"] is True
+    assert {"focused": ["input", "bar"]} in out["steps"]
+    ask = inbox.OPTIONS[name].ask
+    assert _bar_ask(out["html"]["in-card"]) == (ask, ask)
+
+
+@needs_node
+def test_a_blank_words_click_leaves_an_earlier_held_act_held(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    out = _card(tmp_path, snapshot, SESSION | _ask(QUESTION) | POSTS, [
+        *CLOSE_HELD, ["press", ["data-act", "answer"]], ["settle", None], ["acted", None], ["delays", None],
+        ["snap", ["in-toast"]], ["button", "Undo"], ["settle", None], ["timers", None]])
+    assert {"acted": 0} in out["steps"] and {"delays": [5000]} in out["steps"]
+    (held,) = _snap_steps(out)
+    assert held["hidden"]["in-toast"] is False
+    assert "Close" in held["snap"]["in-toast"] and ">Undo</button>" in held["snap"]["in-toast"]
+    assert ACT_URL not in out["api"]
+
+
+@needs_node
+@pytest.mark.parametrize(("name", "bound"), [
+    ("answer", {"expect_comment_id": "C1"}),
+    ("change-criterion", {"expect_comment_id": "C1"}),
+    ("request-changes", {"head": HEAD}),
+])
+def test_a_words_tile_queues_the_bar_text_behind_undo(tmp_path: Path, seeded: dict, name: str, bound: dict) -> None:
+    snapshot = _words_row(seeded, name)
+    why = snapshot["tickets"][0]["wait"]["why"]
+    queued = [["focus", NOTE_BAR], ["type", "Use sqlite."], ["press", ["data-act", name]], ["settle", None]]
+    out = _card(tmp_path, snapshot, SESSION | HEAD_OK | POSTS, [
+        *queued, ["snap", ["in-card", "in-toast"]], ["acted", None], ["focus", NOTE_BAR], ["value", None],
+        ["tick", 5000], ["acted", None]])
+    (held,) = _snaps(out)
+    assert ">Undo</button>" in held["in-toast"] and ">Send now</button>" in held["in-toast"]
+    assert _bar_ask(held["in-card"]) == ("Optional note", "Add a note for the next click")
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 1]
+    assert {"value": ""} in out["steps"]
+    assert [post["body"] for post in out["posts"] if post["url"] == ACT_URL] == [{
+        "repo": "acme/app", "ticket_id": "W-1", "action": name, "expect_state": "waiting-max", "expect_why": why,
+        "words": "Use sqlite.", **bound}]
+    undone = _card(tmp_path / "undo", snapshot, SESSION | HEAD_OK | POSTS, [
+        *queued, ["button", "Undo"], ["settle", None], ["focus", NOTE_BAR], ["value", None], ["timers", None]])
+    assert {"value": "Use sqlite."} in undone["steps"]
+    assert ACT_URL not in undone["api"]
+
+
+UNSENT = [
+    (409, {"error": "head-changed", "head": "b" * 40}),
+    (429, {"error": "rate-limited"}),
+    (502, {"error": "github", "github_status": 422}),
+    (None, None),
+]
+
+
+@needs_node
+@pytest.mark.parametrize("name", WORDS_ACTIONS)
+@pytest.mark.parametrize(("status", "body"), UNSENT)
+def test_a_words_send_that_posts_nothing_gives_the_words_back_to_the_bar(
+        tmp_path: Path, seeded: dict, name: str, status: int | None, body: dict | None) -> None:
+    api = SESSION | HEAD_OK | ({ACT_URL: {"status": status, "body": body}} if status else {})
+    out = _card(tmp_path, _words_row(seeded, name), api, [
+        ["focus", NOTE_BAR], ["type", "Fix header overlap at 600px."], ["press", ["data-act", name]], ["settle", None],
+        ["button", "Send now"], ["settle", None], ["focus", NOTE_BAR], ["value", None]])
+    assert [post["body"]["words"] for post in out["posts"] if post["url"] == ACT_URL] == [
+        "Fix header overlap at 600px."]
+    assert {"value": "Fix header overlap at 600px."} in out["steps"]
+
+
+@needs_node
+def test_request_changes_sends_its_words_again_to_a_moved_head(tmp_path: Path, seeded: dict) -> None:
+    moved = "b" * 40
+    api = SESSION | HEAD_OK | {ACT_URL: {"status": 409, "body": {"error": "head-changed", "head": moved}}}
+    send = [["press", ["data-act", "request-changes"]], ["settle", None], ["button", "Send now"], ["settle", None]]
+    out = _card(tmp_path, _words_row(seeded, "request-changes"), api, [
+        ["focus", NOTE_BAR], ["type", "Fix header overlap at 600px."], *send, ["button", "Open"], *send])
+    assert [(post["body"]["head"], post["body"]["words"]) for post in out["posts"] if post["url"] == ACT_URL] == [
+        (HEAD, "Fix header overlap at 600px."), (moved, "Fix header overlap at 600px.")]
+
+
+TYPED_WORDS = [["focus", NOTE_BAR], ["type", "Fix the gap."], ["press", ["data-act", "request-changes"]],
+               ["settle", None]]
+
+
+@needs_node
+@pytest.mark.parametrize(("ended", "acts"), [
+    ([*TYPED_WORDS, ["button", "Send now"]], ["request-changes"]),
+    ([*CLOSE_HELD, *TYPED_WORDS], ["close"]),
+])
+def test_words_an_ended_sign_in_did_not_post_come_back_to_the_bar(tmp_path: Path, seeded: dict, ended: list,
+                                                                   acts: list) -> None:
+    api = SESSION | HEAD_OK | SIGNIN_FLOW | {ACT_URL: {"status": 401, "body": {"error": "not-signed-in"}}}
+    api["/api/signin/poll"] = {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}
+    out = _card(tmp_path, _words_row(seeded, "request-changes"), api, [
+        *ended, ["settle", None], ["button", "Sign in with GitHub"], ["timers", None], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None]])
+    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == acts
+    assert {"value": "Fix the gap."} in out["steps"]
 
 
 @needs_node
@@ -1461,36 +1574,17 @@ def test_the_inbox_script_carries_no_cockpit_note() -> None:
 
 
 @needs_node
-def test_the_change_the_criterion_words_box_asks_for_the_new_wording(tmp_path: Path, seeded: dict) -> None:
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id=None,
-                                      actions=("change-criterion", "another-round")))
-    out = _card(tmp_path, snapshot, SESSION, [["press", ["data-act", "change-criterion"]], ["settle", None]])
-    assert CRITERION_LABEL in out["text"]["in-card"]
-    assert f'aria-label="{CRITERION_LABEL}"' in out["html"]["in-card"]
-
-
-@needs_node
-def test_a_criterion_change_names_the_stop_it_was_opened_for_after_a_poll(tmp_path: Path, seeded: dict) -> None:
+def test_a_held_criterion_change_is_dropped_when_a_poll_moves_the_stop(tmp_path: Path, seeded: dict) -> None:
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "unsat", comment_id="101",
                                       actions=("change-criterion", "another-round")))
     later = _bumped(snapshot)
     later["tickets"][0]["wait"]["comment_id"] = "102"
-    api = SESSION | {ACT_URL: {"status": 409, "body": {"error": "already-answered"}}}
-    out = _send(tmp_path, snapshot, api, "change-criterion", "ac-1 allows 10 participants.",
-                [["poll", later], ["settle", None]])
-    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
-    assert (post["body"]["action"], post["body"]["expect_comment_id"]) == ("change-criterion", "101")
-
-
-@needs_node
-def test_send_is_enabled_once_words_are_typed(tmp_path: Path, seeded: dict) -> None:
-    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "visual-qa-review", comment_id=None,
-                                      actions=("request-changes",)))
-    out = _card(tmp_path, snapshot, SESSION | HEAD_OK, [
-        ["press", ["data-act", "request-changes"]], ["settle", None], ["type", "  "],
-        ["force", "Send"], ["type", "Done."], ["force", "Send"]])
-    assert [step["disabled"] for step in out["steps"] if "force" in step] == [True, False]
-    assert ACT_URL in out["api"]
+    out = _card(tmp_path, snapshot, SESSION | POSTS, [
+        ["focus", NOTE_BAR], ["type", "ac-1 allows 10 participants."], ["press", ["data-act", "change-criterion"]],
+        ["settle", None], ["delays", None], ["poll", later], ["settle", None], ["timers", None]])
+    assert {"delays": [5000]} in out["steps"]
+    assert out["hidden"]["in-toast"] is True
+    assert ACT_URL not in out["api"]
 
 
 def test_the_live_send_fixture_offers_each_action_the_qa_scenario_drives(seeded: dict) -> None:
@@ -1516,8 +1610,8 @@ def test_changed_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
     moved["tickets"][0]["actions"] = ["retry", "close"]
     api = SESSION | _ask(QUESTION) | {ACT_URL: {"status": 409, "body": {"error": "changed"}}}
     out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", moved]])
+    assert "This ticket moved since you opened it. The row is reloaded; read it again before you act." in _toast(out)
     card = out["text"]["in-card"]
-    assert "This ticket moved since you opened it. The row is reloaded; read it again before you act." in card
     assert _acts(out["html"]["in-card"]) == [("retry", "Requeue"), ("close", "Close")]
     assert _unacted(out["html"]["in-list"]) == _list(render_pages(moved)["inbox.html"]).replace(
         'tabindex="0">', 'tabindex="0" aria-current="true">', 1)
@@ -1536,8 +1630,8 @@ def test_already_answered_reloads_the_row(tmp_path: Path, seeded: dict) -> None:
                                                                         "url": COMMENT_URL, "text": "A new question.",
                                                                         "parsed": {}}}})
     out = _send(tmp_path, snapshot, api, "answer", "Use sqlite.", [["status", answered]])
+    assert "Someone already answered this ask. The row is reloaded with what it waits on now." in _toast(out)
     card = out["text"]["in-card"]
-    assert "Someone already answered this ask. The row is reloaded with what it waits on now." in card
     assert "A new question." in card and "codex-bot asks" in card
     assert out["api"].count(second) == 1
     assert (out["fetches"], out["polls"], out["pollSchedules"], out["timers"], out["intervals"]) == (2, 2, 2, 0, 2)
@@ -1660,8 +1754,8 @@ def _rewaited(snapshot: dict, step: int, wait: dict | None, actions: tuple[str, 
 
 def _posted_then(tmp_path: Path, snapshot: dict, action: str, words: str, after: list) -> dict:
     api = SESSION | _ask(QUESTION) | HEAD_OK | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
-    return _card(tmp_path, snapshot, api, [["press", ["data-act", action]], ["settle", None], ["type", words],
-                                           ["button", "Send"], ["settle", None], *after])
+    return _card(tmp_path, snapshot, api, [["focus", NOTE_BAR], ["type", words], ["press", ["data-act", action]],
+                                           ["settle", None], ["button", "Send now"], ["settle", None], *after])
 
 
 @needs_node
@@ -1685,7 +1779,7 @@ def test_posted_does_not_stay_once_the_rows_wait_moves_on(tmp_path: Path, seeded
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
     moved = _rewaited(snapshot, 1, {"why": "awaiting-ok", "comment_id": None, "detail": None}, ("ok", "close"))
     out = _posted_then(tmp_path, snapshot, "answer", "Use sqlite.", [["poll", moved], ["settle", None]])
-    assert POSTED not in out["text"]["in-card"]
+    assert POSTED not in out["text"]["in-toast"]
     assert _acts(out["html"]["in-card"]) == [("ok", "Merge OK"), ("close", "Close")]
     assert out["api"].count(HEAD_URL) == 1
 
@@ -3907,7 +4001,7 @@ def _two_picks(tmp_path: Path, snapshot: dict, first: list, second: list, poll: 
     return run_harness(tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", CARD_IDS,
                        [["settle", None], *first, ["settle", None], *second, ["settle", None],
                         ["press", ["data-act", "answer"]], ["settle", None], ["type", NOTE], ["poll", poll],
-                        ["settle", None], ["value", None]], evals=SESSION)
+                        ["settle", None], ["value", None], ["focused", "data-note"]], evals=SESSION)
 
 
 @needs_node
@@ -3917,7 +4011,7 @@ def test_a_poll_keeps_the_driver_pick_and_its_draft_when_a_yours_pick_joins_the_
     out = _two_picks(tmp_path, snapshot, [PICK_W2], [DRIVER_TAB, PICK], _all_driver(snapshot))
     card = out["html"]["in-card"]
     assert "W-1" in card and "W-2" not in card
-    assert ">Send</button>" in card and {"value": NOTE} in out["steps"]
+    assert {"value": NOTE} in out["steps"] and {"focused": ["input", "bar"]} in out["steps"]
     assert PASSED_ROW in out["html"]["in-driver"]
 
 
@@ -4187,12 +4281,6 @@ def test_open_waits_for_a_running_batch_on_the_yours_tab(tmp_path: Path, seeded:
     assert _current(running["in-list"]) == [] and "in-bulk-card" in running["in-card"]
     assert _current(out["html"]["in-list"]) == ["R-1"]
     assert _card_id(out["html"]["in-card"]).startswith("app#R-1")
-
-
-def test_no_self_contained_option_is_sent_through_the_words_form() -> None:
-    source = Path(__file__).read_text(encoding="utf-8")
-    pressed = re.findall(r'\["press", \["data-act", "([a-z-]+)"\]\], \["settle", None\], \["button", "Send"\]', source)
-    assert not set(pressed) & set(SELF_CONTAINED)
 
 
 def test_repo_chips_name_the_repos_on_the_list(repos: dict) -> None:

@@ -61,7 +61,11 @@ class Option(NamedTuple):
 
 OPTIONS: dict[ActionName, Option] = {
     "ok": Option("Merge OK", "Approves this head for merge."),
-    "request-changes": Option("Request changes", "Sends your visual QA notes on this head to the builder for a fix."),
+    "request-changes": Option(
+        "Request changes",
+        "Sends your visual QA notes on this head to the builder for a fix.",
+        "Your words for Request changes.",
+    ),
     "rerun-qa": Option("Re-run QA", "Runs visual QA again on this head."),
     "approve-plan": Option("Approve plan as-is", "Approves the plan at its size, and the builder starts."),
     "split": Option("Split", "Ends this ticket so the plan's proposed split can be filed as smaller tickets."),
@@ -76,7 +80,11 @@ OPTIONS: dict[ActionName, Option] = {
     ),
     "overrule": Option(_STOP_OPTION["Overrule the finding"].name, _STOP_OPTION["Overrule the finding"].consequence),
     "split-stop": Option(_STOP_OPTION["Split"].name, _STOP_OPTION["Split"].consequence),
-    "answer": Option("Answer", "Posts your answer on the ticket's PR or issue. The builder continues."),
+    "answer": Option(
+        "Answer",
+        "Posts your answer on the ticket's PR or issue. The builder continues.",
+        "Your answer, in your words. It is posted on the PR for the builder.",
+    ),
     "retry": Option("Requeue", "Queues the failed step again."),
     "resume": Option("Resume", "Resumes the blocked review."),
     "close": Option("Close", "Ends the ticket. The factory does no more work on it."),
