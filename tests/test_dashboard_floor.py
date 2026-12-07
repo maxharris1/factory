@@ -1127,7 +1127,9 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
               "        frames: items.map(n => Number(n.attrs['data-seq'])),\n"
               "        transcript: items.map(n => { const d = find(n, c => c.tagName === 'details');\n"
               "          return {seq: Number(n.attrs['data-seq']), cls: n.className, text: n.textContent, open: d ? !!d.open : null,\n"
-              "            status: part(n, 'sd-status'), dur: part(n, 'sd-dur'), preview: part(n, 'sd-preview')}; }),\n"
+              "            status: part(n, 'sd-status'), dur: part(n, 'sd-dur'), preview: part(n, 'sd-preview'),\n"
+              "            actor: part(n, 'sd-steer-actor'), op: part(n, 'sd-steer-op'), said: part(n, 'sd-steer-text'),\n"
+              "            chips: all(n, 'span').filter(c => c.classList.contains('chip')).map(c => [c.className, c.textContent])}; }),\n"
               "        plan: section('sd-plan'), agents: section('sd-agents'),\n"
               "        scroll: sdBody ? {top: sdBody.scrollTop, max: sdBody.scrollHeight - sdBody.clientHeight} : null,\n"
               "        jump: !!(sd && find(sd, n => n.tagName === 'button' && n.textContent === 'Jump to live' && !n.hidden)),\n"
@@ -1340,6 +1342,21 @@ def test_a_streaming_run_opens_its_stream_with_a_live_badge_that_survives_a_poll
 
 
 @needs_node
+def test_a_paused_run_shows_one_paused_badge_in_the_drawer_head_until_it_resumes(tmp_path: Path,
+                                                                                 streaming: dict) -> None:
+    streaming["running"][0]["telemetry"]["attention"] = {"paused": True, "looping": True}
+    later = copy.deepcopy(streaming)
+    later["generated_at_epoch"] += 2
+    later["running"][0]["telemetry"]["attention"]["paused"] = False
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1), ["snap", "paused"], ["poll", later],
+                                             ["snap", "resumed"]])
+    paused, resumed = snap["paused"], snap["resumed"]
+    assert "PAUSED" in paused["head"] and "looping" in paused["head"] and "paused" not in paused["head"]
+    assert paused["badge"] == "LIVE"
+    assert "PAUSED" not in resumed["head"] and "looping" in resumed["head"] and resumed["badge"] == "LIVE"
+
+
+@needs_node
 @pytest.mark.parametrize("close", [["key", "Escape"], ["click", {"cls": "sd-close"}]], ids=["escape", "close-button"])
 def test_closing_the_drawer_closes_its_stream(tmp_path: Path, streaming: dict, close: list) -> None:
     snap = _run_drawer(tmp_path, streaming, [OPEN_A, close, _frame(1), ["snap", "closed"], OPEN_A])
@@ -1433,12 +1450,30 @@ def test_a_failed_tool_and_an_error_record_read_as_errors(tmp_path: Path, stream
 
 
 @needs_node
-def test_browser_and_steer_records_render_nothing_and_later_frames_still_render(tmp_path: Path,
-                                                                                streaming: dict) -> None:
-    seen = _transcript(tmp_path, streaming, [_frame(1), _frame(2, "browser", url="https://example.com"),
-                                             _frame(3, "steer", text="go"), _frame(4), _frame(3)])
-    assert seen["frames"] == [1, 4]
-    assert "example.com" not in seen["body"] and "go" not in seen["body"].split()
+def test_a_browser_record_renders_nothing_and_later_frames_still_render(tmp_path: Path, streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [_frame(1), _frame(2, "browser", url="https://example.com"), _frame(3),
+                                             _frame(2)])
+    assert seen["frames"] == [1, 3]
+    assert "example.com" not in seen["body"]
+
+
+@needs_node
+def test_steer_records_render_inline_with_actor_op_status_pin_and_literal_text(tmp_path: Path,
+                                                                              streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [
+        _frame(1, "steer", actor="maxharris1", op="nudge", text="Run <b>it</b> again.", status="applied",
+               pinned_to_pr=True),
+        _frame(2, "steer", actor="maxharris1", op="pause", text=None, status="queued", pinned_to_pr=False),
+        _frame(3, "steer", actor="qa-approver", op="resume", text="", status="rejected", pinned_to_pr=False),
+        _frame(4, "steer", actor="qa-approver", op="stop", text="Stop now.", status="failed", pinned_to_pr="yes"),
+        _frame(5, "steer", actor="bot", op="nudge", text="odd", status="parked")])
+    assert [(r["seq"], r["cls"], r["actor"], r["op"], r["said"], r["chips"]) for r in seen["transcript"]] == [
+        (1, "sd-frame sd-steer-event", "maxharris1", "nudge", "Run <b>it</b> again.",
+         [["chip sd-status ok", "delivered"], ["chip muted sd-pin", "pinned to PR"]]),
+        (2, "sd-frame sd-steer-event", "maxharris1", "pause", None, [["chip sd-status warn", "queued"]]),
+        (3, "sd-frame sd-steer-event", "qa-approver", "resume", None, [["chip sd-status bad", "rejected"]]),
+        (4, "sd-frame sd-steer-event", "qa-approver", "stop", "Stop now.", [["chip sd-status bad", "failed"]]),
+        (5, "sd-frame sd-steer-event", "bot", "nudge", "odd", [["chip sd-status muted", "parked"]])]
 
 
 @needs_node
@@ -1486,15 +1521,18 @@ def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_hides_the_ign
     frames = [["frame", [-1, {"seq": seq, "ts": 1800000000.0 + offset, **record}]]
               for seq, (offset, record) in enumerate(lane.DRAWER_TRANSCRIPT, 1)]
     rendered = set(re.findall(r"^    (\w+): function", read_asset("js/session_drawer.js"), re.M))
-    assert {record["kind"] for _, record in lane.DRAWER_TRANSCRIPT} == rendered | {"browser", "steer"}
+    assert {record["kind"] for _, record in lane.DRAWER_TRANSCRIPT} == rendered | {"browser"}
     seen = _transcript(tmp_path, streaming, frames)
     assert [(r["seq"], r["cls"], r["status"], r["dur"], r["preview"], r["open"]) for r in seen["transcript"]] == [
         (1, "sd-frame sd-say", None, None, None, None),
         (3, "sd-frame sd-tool", "ok", "2.5s", "3 passed in 0.41s", False),
         (7, "sd-frame sd-tool sd-tool-error", "error", "1.0s", "exit 1: deploy refused", False),
+        (9, "sd-frame sd-steer-event", "delivered", None, None, None),
         (10, "sd-frame sd-error", None, None, None, None)]
     texts = [r["text"] for r in seen["transcript"]]
-    assert (texts[0], texts[3]) == ("Reading the drawer code.", "Rate limited, retrying")
+    assert (texts[0], texts[3], texts[4]) == ("Reading the drawer code.",
+                                              "qa-approvernudgedeliveredpinned to PRRun the drawer tests again.",
+                                              "Rate limited, retrying")
     assert seen["plan"] == {"open": True, "summary": "Plan · 1 of 3 done", "rows": [
         ["sd-plan-done", "[x]Read the drawer"], ["sd-plan-in_progress", "[>]Render tool cards"],
         ["sd-plan-pending", "[ ]Write the tests"]]}

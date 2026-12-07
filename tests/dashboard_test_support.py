@@ -373,8 +373,10 @@ def _line(tile: str, n: int) -> str:
 
 
 ACTIVITY = """Running "pytest" <suite> & checking 'results' """ + "long test name " * 20
-ATTENTION = {"quiet_seconds": 90, "looping": True, "tests_failing": True, "stuck": True}
-CHIPS = [("warn", "looping"), ("bad", "tests failing"), ("warn", "quiet")]
+ATTENTION = {"quiet_seconds": 90, "looping": True, "tests_failing": True, "stuck": True, "paused": True}
+CHIPS = [("warn", "looping"), ("bad", "tests failing"), ("warn", "quiet"), ("warn", "paused")]
+FLAGS = ("looping", "tests_failing", "stuck", "paused")
+SINGLE = ("loop", "tests", "quiet", "paused")
 
 
 def _telemetry_tiles(tmp_path: Path) -> dict:
@@ -388,9 +390,8 @@ def _telemetry_tiles(tmp_path: Path) -> dict:
         _row(template, "build", job="t-unknown", action="other", telemetry=signal),
         _row(template, "build", job="t-runner-gone", stale_cause="runner-gone", telemetry=signal),
         _row(template, "overdue", job="t-overdue-runner-gone", job_state="stale", stale_cause="runner-gone", telemetry=signal),
-        _row(template, "build", job="t-loop", telemetry={"attention": {**ATTENTION, "stuck": False, "tests_failing": False}}),
-        _row(template, "build", job="t-tests", telemetry={"attention": {**ATTENTION, "looping": False, "stuck": False}}),
-        _row(template, "build", job="t-quiet", telemetry={"attention": {**ATTENTION, "looping": False, "tests_failing": False}}),
+        *(_row(template, "build", job=f"t-{name}", telemetry={"attention": {**ATTENTION, **{f: f == flag for f in FLAGS}}})
+          for name, flag in zip(SINGLE, FLAGS)),
         _row(template, "build", job="t-null", telemetry=None),
         _row(template, "build", job="t-omitted", telemetry={"attention": None}),
         _row(template, "build", job="t-empty", telemetry={"live_activity": "", "attention": {k: False for k in ATTENTION}}),
@@ -422,8 +423,8 @@ def _assert_telemetry_tiles(html: str, snapshot: dict, baseline: str) -> None:
             assert activity and tuple(map(unescape, activity.groups())) == (ACTIVITY, ACTIVITY)
             assert ('class="glyph"' in _line(tile, 2)) == (name != "unknown")
             assert chips == CHIPS and tone == ["bad"]
-        elif name in ("loop", "tests", "quiet"):
-            expected = CHIPS[("loop", "tests", "quiet").index(name)]
+        elif name in SINGLE:
+            expected = CHIPS[SINGLE.index(name)]
             assert chips == [expected] and tone == [expected[0]]
             assert _line(tile, 2) == _line(plain, 2)
         else:

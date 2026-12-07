@@ -88,8 +88,8 @@ DRAWER_TRANSCRIPT = (
         {"kind": "review", "description": "Read the diff", "status": "finished"}]}),
     (6.0, {"kind": "tool_start", "title": "deploy", "status": "running"}),
     (7.0, {"kind": "tool_end", "title": "deploy", "status": "error", "output_preview": "exit 1: deploy refused"}),
-    (8.0, {"kind": "steer", "actor": "qa-approver", "op": "steer", "text": DRAWER_IGNORED, "status": "sent",
-           "pinned_to_pr": False}),
+    (8.0, {"kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Run the drawer tests again.",
+           "status": "applied", "pinned_to_pr": True}),
     (9.0, {"kind": "error", "title": "Rate limited, retrying", "status": "error"}),
 )
 

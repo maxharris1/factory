@@ -325,7 +325,7 @@ def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Pa
     add_telemetry(db, "r-codex-review", live_activity="Reading test results", attention=json.dumps(ATTENTION))
     snapshot = collect_snapshot(db, log, now=NOW)
     row = next(row for row in snapshot["running"] if row["ticket_id"] == "13")
-    assert row["telemetry"]["attention"] == {**ATTENTION, "paused": False}
+    assert row["telemetry"]["attention"] == ATTENTION
     for page in ("index.html", "floor.html"):
         tile = _job_tile(_no_script(render_pages(snapshot)[page]), row["job"])
         assert 'title="Reading test results">Reading test results</span>' in _line(tile, 2)
