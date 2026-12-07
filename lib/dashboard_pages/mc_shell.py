@@ -1,6 +1,6 @@
 """The new Mission Control shell (#2234): its eight addresses, its top bar and nav.
 
-Each page is framed like a live page (`shell.document`) and reuses the live
+Each page is framed like a live page (`document`) and reuses the live
 top bar's ids, so the link state, age, band, freshness bar and status line
 run here with no script change. The top bar draws no attention strip and no
 usage chip: the Inbox count replaces the strip.
@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 from lib import dashboard_accounts
 from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
-from lib.dashboard_pages.common import _e, duration, px_strip
+from lib.dashboard_pages.common import _e, _span, duration, px_strip
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, yours_waiting
 from lib.dashboard_pages.machine import _BUDGET_STATE, _POLL_STATE, version_drift
 from lib.dashboard_pages.slots import lane_devices
@@ -120,6 +120,75 @@ def pulse_model(snapshot: dict) -> Pulse:
     )
 
 
+def header_load(snapshot: dict) -> float:
+    """Running / total slots over the enabled, non-placeholder devices that
+    have a slot_max (the header band's brightness), 0 with no slots."""
+    devices, _ = lane_devices(snapshot)
+    used = total = 0
+    for device in devices:
+        if device["enabled"] and not device["placeholder"] and device["slot_max"]:
+            used += device["used"]
+            total += device["slot_max"]
+    return max(0.0, min(1.0, used / total)) if total else 0.0
+
+
+def _band(snapshot: dict) -> str:
+    return px_strip("band", state="band", load=header_load(snapshot), height=24)
+
+
+def _statusline(snapshot: dict) -> str:
+    parts = ['<span class="sl-brand">factory</span>']
+    filled = False
+    for seg in status_segments(snapshot):
+        if seg["state"] is None:
+            queue = seg["key"] == "queue"
+            label = f'<span class="sl-k" data-short="q">{_e(seg["label"])}</span>' if queue else _span("sl-k", seg["label"])
+            parts.append(
+                f'<span class="{"sl-seg sl-queue" if queue else "sl-seg"}" data-seg="{_e(seg["key"])}">'
+                f'{label}{_span("sl-v", seg["text"])}</span>'
+            )
+            continue
+        if not filled:
+            parts.append(
+                '<span class="sl-fill"></span><span class="sl-age" data-seg="age" hidden>'
+                '<span class="blk" aria-hidden="true"></span><span class="sl-t" data-short=""></span></span>'
+            )
+            filled = True
+        parts.append(
+            f'<a class="sl-vital {seg["state"]}" href="{_e(seg["href"])}" data-seg="{_e(seg["key"])}">'
+            f'<span class="blk" aria-hidden="true"></span>{_span(None, seg["text"])}'
+            f'{_span("vh", ", " + seg["state"])}</a>'
+        )
+    return f'<footer class="statusline" id="statusline" aria-label="Status line">{"".join(parts)}</footer>'
+
+
+def document(snapshot: dict, page: str, label: str, topbar: str, main: str, tail: str = "") -> str:
+    """A whole page around its top bar and main: the head, skip link, status line and script."""
+    refresh = int(snapshot["refresh_seconds"])
+    return "\n".join(
+        [
+            "<!doctype html>",
+            '<html lang="en"><head><meta charset="utf-8">',
+            f'<noscript><meta http-equiv="refresh" content="{refresh}"></noscript>',
+            '<meta name="viewport" content="width=device-width,initial-scale=1">',
+            '<meta name="robots" content="noindex">',
+            '<meta name="color-scheme" content="dark">',
+            f"<title>factory mission control · {label.lower()}</title>",
+            '<link rel="stylesheet" href="/app.css"></head>',
+            f'<body data-page="{page}" '
+            f'data-generated="{float(snapshot["generated_at_epoch"])!r}" '
+            f'data-refresh="{refresh}">',
+            '<a class="skip" id="skip" href="#hud">Skip to content</a>',
+            topbar,
+            f'<main id="hud" tabindex="-1">{main}</main>',
+            _statusline(snapshot),
+            *([tail] if tail else []),
+            '<script src="/app.js" defer></script>',
+            "</body></html>",
+        ]
+    ) + "\n"
+
+
 BLOCK = '<span class="mc-blk" aria-hidden="true"></span>'
 
 
@@ -188,8 +257,6 @@ def _mc_tabs(pulse: Pulse, page: McPage) -> str:
 
 
 def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
-    from lib.dashboard_pages.shell import _band
-
     current = ' aria-current="page"'
     account_count = dashboard_accounts.attention_count(snapshot.get("accounts") or [])
     badges = {"inbox": _inbox_badge(pulse.you), "machine": machine.attention_badge("mc-machine", account_count)}
@@ -225,8 +292,6 @@ def _not_built(page: McPage) -> str:
 
 
 def mc_page(snapshot: dict, page: McPage, line: str = "") -> str:
-    from lib.dashboard_pages.shell import document
-
     pulse = pulse_model(snapshot)
     if page.key in MAINS:
         main = MAINS[page.key](snapshot)

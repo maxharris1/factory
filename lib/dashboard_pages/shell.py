@@ -18,9 +18,10 @@ from lib.dashboard_pages.common import (  # noqa: F401
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.efficiency import _jobs_lifetime, balance_row, headroom_row, middle_row, top_row
 from lib.dashboard_pages.evals import _evals
-from lib.dashboard_pages.lanes import _intake, _just_happened, lane_devices, _lanes
+from lib.dashboard_pages.lanes import _intake, _just_happened, _lanes
 from lib.dashboard_pages.mc_shell import (  # noqa: F401
-    STATUS_ABSENT_LINK, STATUS_LINKS, _fmt_count as _count, _segment, shell_table, status_segments,
+    STATUS_ABSENT_LINK, STATUS_LINKS, _band, _fmt_count as _count, _segment, _statusline, document, header_load,
+    shell_table, status_segments,
 )
 from lib.dashboard_pages.routing import _routing
 from lib.dashboard_pages.routing_editor import _routing_editor
@@ -104,22 +105,6 @@ def _topbar(snapshot: dict, page: str) -> str:
         f"{_attention_strip(snapshot, page)}"
         "</header>"
     )
-
-
-def header_load(snapshot: dict) -> float:
-    """Running / total slots over the enabled, non-placeholder devices that
-    have a slot_max (the header band's brightness), 0 with no slots."""
-    devices, _ = lane_devices(snapshot)
-    used = total = 0
-    for device in devices:
-        if device["enabled"] and not device["placeholder"] and device["slot_max"]:
-            used += device["used"]
-            total += device["slot_max"]
-    return max(0.0, min(1.0, used / total)) if total else 0.0
-
-
-def _band(snapshot: dict) -> str:
-    return px_strip("band", state="band", load=header_load(snapshot), height=24)
 
 
 _TONE_RANK = {"bad": 0, "warn": 1}
@@ -213,32 +198,6 @@ def _attention_strip(snapshot: dict, page: str) -> str:
     )
 
 
-def _statusline(snapshot: dict) -> str:
-    parts = ['<span class="sl-brand">factory</span>']
-    filled = False
-    for seg in status_segments(snapshot):
-        if seg["state"] is None:
-            queue = seg["key"] == "queue"
-            label = f'<span class="sl-k" data-short="q">{_e(seg["label"])}</span>' if queue else _span("sl-k", seg["label"])
-            parts.append(
-                f'<span class="{"sl-seg sl-queue" if queue else "sl-seg"}" data-seg="{_e(seg["key"])}">'
-                f'{label}{_span("sl-v", seg["text"])}</span>'
-            )
-            continue
-        if not filled:
-            parts.append(
-                '<span class="sl-fill"></span><span class="sl-age" data-seg="age" hidden>'
-                '<span class="blk" aria-hidden="true"></span><span class="sl-t" data-short=""></span></span>'
-            )
-            filled = True
-        parts.append(
-            f'<a class="sl-vital {seg["state"]}" href="{_e(seg["href"])}" data-seg="{_e(seg["key"])}">'
-            f'<span class="blk" aria-hidden="true"></span>{_span(None, seg["text"])}'
-            f'{_span("vh", ", " + seg["state"])}</a>'
-        )
-    return f'<footer class="statusline" id="statusline" aria-label="Status line">{"".join(parts)}</footer>'
-
-
 _PANELS = {
     "index.html": (_counts, _needs_max, _intake, _lanes, _just_happened),
     "activity.html": (_attention, _relay),
@@ -256,32 +215,3 @@ def _page(snapshot: dict, name: str) -> str:
     panels = "".join(draw(snapshot) for draw in _PANELS[name])
     heading = "" if name == "ticket.html" else f'<h1 class="vh">{_e(label)}</h1>'
     return document(snapshot, page, label, _topbar(snapshot, name), heading + panels)
-
-
-def document(snapshot: dict, page: str, label: str, topbar: str, main: str, tail: str = "") -> str:
-    """A whole page around its top bar and main: the head, skip link, status line and script."""
-    refresh = int(snapshot["refresh_seconds"])
-    return "\n".join(
-        [
-            "<!doctype html>",
-            '<html lang="en"><head><meta charset="utf-8">',
-            # Without script the page reloads itself; with script it polls
-            # status.json and never reloads.
-            f'<noscript><meta http-equiv="refresh" content="{refresh}"></noscript>',
-            '<meta name="viewport" content="width=device-width,initial-scale=1">',
-            '<meta name="robots" content="noindex">',
-            '<meta name="color-scheme" content="dark">',
-            f"<title>factory mission control · {label.lower()}</title>",
-            '<link rel="stylesheet" href="/app.css"></head>',
-            f'<body data-page="{page}" '
-            f'data-generated="{float(snapshot["generated_at_epoch"])!r}" '
-            f'data-refresh="{refresh}">',
-            '<a class="skip" id="skip" href="#hud">Skip to content</a>',
-            topbar,
-            f'<main id="hud" tabindex="-1">{main}</main>',
-            _statusline(snapshot),
-            *([tail] if tail else []),
-            '<script src="/app.js" defer></script>',
-            "</body></html>",
-        ]
-    ) + "\n"
