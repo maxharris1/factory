@@ -977,6 +977,8 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
             assert [(r["seq"], r["kind"]) for r in seeded] == [
                 (1, "assistant"), (2, "plan"), (3, "tool_start"), (4, "browser"), (5, "tool_end"), (6, "subagent"),
                 (7, "tool_start"), (8, "tool_end"), (9, "steer"), (10, "error")]
+            assert {k: seeded[8][k] for k in ("op", "status", "pinned_to_pr")} == {
+                "op": "nudge", "status": "applied", "pinned_to_pr": True}
             assert "emitted seq 11" in _submit(browser, "/session-drawer/emit")
             assert json.loads(_sse_block(response)["data"]) | {"ts": 0} == {
                 "seq": 11, "ts": 0, "kind": "assistant", "text": "frame 11"}
@@ -1036,7 +1038,7 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
         "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
         "live: <job> missing: <job> none: <job> replay: <job>", "Emit burst", "emitted seq 13-52", "Jump to live",
-        ".sd-jump", ".sd-body", "mouse wheel", "`Replay`", "button.replay[data-drawer-job=\"<replay>\"]",
+        ".sd-jump", ".sd-body", "mouse wheel", ".sd-steer-event", "`delivered`", "`pinned to PR`", "`nudge`", "`Replay`", "button.replay[data-drawer-job=\"<replay>\"]",
         "/ticket.html#t=maxharris1%2Ffactory%234", "/story.html?ticket=maxharris1%2Ffactory%234",
     ):
         assert token in drive, token
