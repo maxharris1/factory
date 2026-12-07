@@ -41,7 +41,7 @@ from lib.dashboard import (
 from tests.test_dashboard import NOW, _fail_replacing, add_job, add_ticket, seeded
 from tests import test_ask_parse as ask_parse
 from tests.test_ci_board import check
-from tests.test_dashboard_ci import add_ci
+from tests.dashboard_test_support import add_ci
 from tests.test_dashboard_cockpit import _make_lane_evidence
 from tests.test_dashboard_direct import direct, state
 from tests.test_dashboard_qa import _lane, _run

@@ -23,6 +23,7 @@ import pytest
 
 import lib.dashboard as dashboard
 from lib import usage_readings
+from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
@@ -1400,3 +1401,80 @@ def _board_script(tmp_path: Path, snapshot: dict, actions: list | None = None, p
 
 def _card(markup: str, key: str) -> dict:
     return _one(_dom(markup), lambda n: n["attrs"].get("data-ticket") == key)
+
+
+CI_REPO = "maxharris1/cleffy"
+CI_HEAD_A = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+CI_HEAD_B = "b2c3d4e5f60718293a4b5c6d7e8f901234567890"
+CI_HEAD_C = "c3d4e5f60718293a4b5c6d7e8f90123456789012"
+CI_HEAD_D = "d4e5f60718293a4b5c6d7e8f9012345678901234"
+
+
+def add_ci(
+    connection: sqlite3.Connection, ticket: str, head: str, name: str, status: str,
+    conclusion: str | None = None, **columns: object,
+) -> None:
+    row = {"repo": CI_REPO, "ticket_id": ticket, "head": head, "workflow": "actions-run:1",
+           "check_name": name, "status": status, "conclusion": conclusion, "created_at": NOW - 600, "seen_at": NOW - 5, **columns}
+    connection.execute(
+        f"INSERT INTO ci_jobs ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values())
+    )
+
+
+def snapshot_with(tmp_path: Path, seed) -> dict:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        seed(connection)
+    return collect_snapshot(db, log, now=NOW)
+
+
+def ci_fixture(connection: sqlite3.Connection) -> None:
+    for shard, runner, kind in ((1, None, "github-hosted"), (2, "pc-wsl-bots-1", "self-hosted"),
+                                (3, "pc-wsl-bots-2", "self-hosted")):
+        add_ci(connection, "13", CI_HEAD_B, f"pytest ({shard}/4)", "in_progress", pr="113", run_id="9100",
+               job_id=f"910{shard}", created_at=NOW - 300, started_at=NOW - 300 + 20 * shard,
+               runner_name=runner, runner_kind=kind)
+    add_ci(connection, "13", CI_HEAD_B, "pytest (4/4)", "queued", pr="113", run_id="9100", job_id="9104",
+           created_at=NOW - 300)
+    add_ci(connection, "13", CI_HEAD_B, "lint", "completed", "success", pr="113", run_id="9100", job_id="9105",
+           created_at=NOW - 300, started_at=NOW - 290, completed_at=NOW - 250, runner_kind="github-hosted")
+    add_ci(connection, "12", CI_HEAD_A, "pytest", "queued", pr="112", run_id="9200", job_id="9201",
+           created_at=NOW - 60)
+    add_ci(connection, "14", CI_HEAD_C, "pytest", "completed", "success", pr="114", created_at=NOW - 900,
+           started_at=NOW - 880, completed_at=NOW - 700, runner_kind="github-hosted")
+    add_ci(connection, "13", CI_HEAD_D, "pytest (2/4)", "completed", "failure", pr="113", run_id="8800",
+           job_id="8802", created_at=NOW - 4000, started_at=NOW - 3990, completed_at=NOW - 3600,
+           runner_name="pc-wsl-bots-1", runner_kind="self-hosted", seen_at=NOW - 3500,
+           failing_tests=json.dumps(["tests/test_dashboard_lanes.py::test_queue_belt_moves",
+                                     "tests/test_feeder.py::test_waiting_on_capacity"]))
+    add_ci(connection, "12", CI_HEAD_C, "lint", "completed", "timed_out", pr="112", run_id="8700", job_id="8701",
+           created_at=NOW - 8000, started_at=NOW - 7990, completed_at=NOW - 7200, runner_kind="github-hosted",
+           seen_at=NOW - 7000)
+
+
+def _pooled(connection: sqlite3.Connection) -> None:
+    ci_fixture(connection)
+    for name in ("pc-wsl-bots-1", "pc-wsl-bots-2", "pc-wsl-bots-3"):
+        connection.execute("INSERT INTO ci_runners VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (CI_REPO, name, "Linux", "online", 0, '["self-hosted","factory-linux"]', NOW))
+
+
+def compact_snapshot(tmp_path: Path) -> dict:
+    snapshot = snapshot_with(tmp_path, _pooled)
+    (ticket,) = [t for t in snapshot["tickets"] if t["repo"] == CI_REPO and str(t["ticket_id"]) == "13"]
+    ticket["ci_wait"] = {"reason": "ci-pending", "checks": ["pytest"], "waiting_seconds": 125, "round": 3}
+    snapshot["ci_lane"] = ci_lane(snapshot)
+    return snapshot
+
+
+def crowded_snapshot(tmp_path: Path, *conclusions: str) -> dict:
+    snapshot = compact_snapshot(tmp_path)
+    (run,) = [r for r in snapshot["ci_runs"]["runs"] if r["ticket_id"] == "13"]
+    (ticket,) = [t for t in snapshot["tickets"] if t["repo"] == CI_REPO and str(t["ticket_id"]) == "13"]
+    lint = next(job for job in run["jobs"] if job["name"] == "lint")
+    run["jobs"] += [{**lint, "name": f"extra ({c})", "conclusion": c} for c in conclusions]
+    for row in (run, ticket):
+        row.update(repo="maxharris1/factory", ticket_id="855")
+    run["pr"] = "856"
+    snapshot["ci_lane"] = ci_lane(snapshot)
+    return snapshot
