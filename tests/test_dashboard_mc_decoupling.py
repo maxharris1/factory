@@ -215,10 +215,19 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
         "selection", "pick", "fitJourney", "fitJourneys", "placeHits", "drawOne", "journeyFrame",
         "recordBase", "isFamilyMember", "familyKeys", "familyMatch", "recordSafe", "keyAmbiguous", "fnv32", "qaField", "qaHistoryRev", "qaStale", "usableQa", "liveRecord",
         "ticketRow", "PICK", "recordRow", "sameTicket", "resolveTicket", "RECORDS", "trackedInStatus", "recordsBehind", "recordPending", "recordNeedsRefresh", "loadRecords",
+        "detailContext", "wireJourney", "heroStrip", "heroTags", "noTicket",
     } <= core
     assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
+
+
+def test_story_and_story_core_read_no_ticket_detail_js_binding_but_flow_model() -> None:
+    detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
+    for name in ("story.js", "story_core.js"):
+        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
+        refs = {tok for i, tok in enumerate(toks) if tok in detail and (i == 0 or toks[i - 1] != ".")}
+        assert refs <= {"flowModel"}, f"{name} reads ticket_detail.js bindings: {sorted(refs - {'flowModel'})}"
 
 
 SHELL_TO_MC_SHELL = frozenset({
