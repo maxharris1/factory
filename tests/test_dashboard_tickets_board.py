@@ -6,7 +6,6 @@ import re
 import sqlite3
 import time
 from collections import Counter
-from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -18,12 +17,23 @@ from lib.dashboard_pages.common import _ticket, ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
 from tests import dashboard_test_support as layout
 from tests import test_dashboard_pixelstrip as pixelstrip
-from tests.dashboard_test_support import BOARD_HARNESS as HARNESS, _dom, _inner
+from tests.dashboard_test_support import (
+    BOARD,
+    BOARD_HARNESS as HARNESS,
+    BOARD_IDS as IDS,
+    CHART,
+    _all,
+    _board_script as _script,
+    _board_server as _server,
+    _card,
+    _dom,
+    _dom_text as _text,
+    _one,
+)
 from tests.test_dashboard_layout import _slots_table
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard import AUT0, NOW, _hand_off_in_linear, add_job, add_ticket, make_db
 
-CHART = Path(__file__).resolve().parents[1] / "model" / "chart.mmd"
 PROJECTS = (("maxharris1/factory", "github"), ("maxharris1/cleffy", "github"), ("aut0-code/aut0", "linear"))
 STUCK = ("maxharris1/cleffy", "200")
 APPROVER = "maxharris1"
@@ -33,8 +43,6 @@ JOBS = {"planning": ("j-plan01", "plan", "claude", None),
         "fixing": ("j-fix001", "fix", "claude", '{"round":"2/3"}')}
 QUEUED = ("plan-check", "j-queue1")
 VERDICT = ("post-merge", "queued-review")
-BOARD = ["ticket-filter", "pipeline", "shipped", "tickets"]
-IDS = layout.BAR + ["hud", *BOARD, "flow-template"]
 COLUMNS = ["Ask", "Plan", "Build", "Review", "Ship", "Stop"]
 GLYPHS = {"Ask": ("twinkle", "#a9b1d6"), "Plan": ("field", "#a9b1d6"), "Build": ("fill", "#a9b1d6"),
           "Review": ("scan", "#a9b1d6"), "Ship": ("off", "#a9b1d6"), "Stop": ("static", "#f7768e")}
@@ -82,16 +90,6 @@ def board_snapshot(tmp_path: Path) -> dict:
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
 
 
-def _all(node: dict, pred) -> list[dict]:
-    found = []
-    for kid in node["kids"]:
-        if isinstance(kid, dict):
-            if pred(kid):
-                found.append(kid)
-            found += _all(kid, pred)
-    return found
-
-
 def _cls(name: str):
     return lambda node: name in node["attrs"].get("class", "").split()
 
@@ -100,35 +98,9 @@ def _attr(name: str, value: str | None = None):
     return lambda node: name in node["attrs"] and (value is None or node["attrs"][name] == value)
 
 
-def _one(node: dict, pred) -> dict:
-    (found,) = _all(node, pred)
-    return found
-
-
-def _text(node: dict) -> str:
-    return "".join(kid if isinstance(kid, str) else _text(kid) for kid in node["kids"])
-
-
 def _wide(node: dict) -> dict:
     return {**node, "kids": [_wide(kid) if isinstance(kid, dict) else kid for kid in node["kids"]
                              if not (isinstance(kid, dict) and _cls("tk-narrow")(kid))]}
-
-
-def _server(snapshot: dict) -> dict[str, str]:
-    html = render_pages(snapshot)["job.html"]
-    return {ident: _inner(html, ident) for ident in BOARD}
-
-
-def _script(tmp_path: Path, snapshot: dict, actions: list | None = None, page_from: dict | None = None) -> dict:
-    assert "kind === 'press'" in HARNESS and f"nowMs = {int(NOW * 1000)};" in HARNESS
-    assert "windowListeners[type].push" in HARNESS
-    assert "kind === 'keyon'" in HARNESS and "this.tagName === 'input'" in HARNESS
-    from lib.dashboard_page import page_script
-    src_snap = page_from or snapshot
-    html = render_pages(src_snap)["job.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(src_snap.get("statechart"))
-    return layout.run_harness(tmp_path, HARNESS, script, snapshot, "job", IDS, actions or [])
 
 
 def _key(row: dict) -> str:
@@ -155,10 +127,6 @@ def _id_link(card: dict) -> dict:
 
 def _page_of(repo_ticket: tuple[str, str]) -> str:
     return "ticket.html#t=" + "%23".join(repo_ticket).replace("/", "%2F")
-
-
-def _card(markup: str, key: str) -> dict:
-    return _one(_dom(markup), lambda n: n["attrs"].get("data-ticket") == key)
 
 
 @pytest.fixture(scope="module")
