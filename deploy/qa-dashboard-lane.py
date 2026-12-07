@@ -70,6 +70,10 @@ AUTH_TOKEN = "gho_QaLaneApproverToken"
 AUTH_USER_CODE = "QALN-0001"
 DRAWER_JOBS = ("live", "missing", "none")
 DRAWER_REPLAY = "replay"
+DRAWER_PAUSED = "none"
+DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
+DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
+                       "pinned_to_pr": False}
 DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -179,7 +183,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             directory = replay / jobs[name]
             if name != "none":
                 directory.mkdir(parents=True)
-            insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory)
+            insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
+                             attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None)
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -191,12 +196,13 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         emit(run, {"ts": now - 30 + offset, **record})
     for _ in range(3):
         emit(run, name=DRAWER_REPLAY)
+    emit(run, DRAWER_REPLAY_STEER, name=DRAWER_REPLAY)
     return jobs
 
 
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
-    finished_at: float | None = None,
+    finished_at: float | None = None, attention: dict | None = None,
 ) -> None:
     row = {
         "job_id": job, "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
@@ -204,6 +210,7 @@ def insert_telemetry(
         "tool_calls": "{}", "files_touched": 0, "commands": 0, "test_runs": 0, "tokens_in": 0,
         "tokens_cached": 0, "tokens_out": 0, "steps": "[]",
         "replay_dir": None if directory is None else str(directory), "finished_at": finished_at,
+        "attention": None if attention is None else json.dumps(attention),
     }
     connection.execute(
         f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",

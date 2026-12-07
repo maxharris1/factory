@@ -1542,6 +1542,18 @@ def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_hides_the_ign
     assert lane.DRAWER_IGNORED not in seen["body"]
 
 
+@needs_node
+def test_the_qa_lane_replay_stream_ends_on_a_queued_unpinned_steer_row(tmp_path: Path, streaming: dict) -> None:
+    lane = _load_lane()
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, *_frames(1, 3), _frame(4, **lane.DRAWER_REPLAY_STEER), END,
+                                             ["snap", "ended"]])
+    ended = snap["ended"]
+    assert ended["badge"] == "REPLAY" and ended["frames"] == [1, 2, 3, 4]
+    steer = ended["transcript"][3]
+    assert (steer["cls"], steer["actor"], steer["op"], steer["said"], steer["chips"]) == (
+        "sd-frame sd-steer-event", "qa-approver", "pause", None, [["chip sd-status warn", "queued"]])
+
+
 def _frames(first: int, last: int) -> list:
     return [_frame(seq) for seq in range(first, last + 1)]
 
