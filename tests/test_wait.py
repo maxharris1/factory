@@ -520,6 +520,13 @@ def test_wait_and_job_never_exec_a_harness(tmp_path: Path) -> None:
     assert "os" not in wait_imports
 
 
+@pytest.mark.parametrize(
+    "source", sorted((ROOT / "lib" / "commands").glob("*.py")), ids=lambda source: source.name
+)
+def test_command_modules_never_exec(source: Path) -> None:
+    assert _exec_calls(source) == []
+
+
 def test_job_run_only_runs_the_command_its_owning_bot_passes(tmp_path: Path) -> None:
     # `orch job run` wraps the owning bot's own command with a heartbeat; it
     # never chooses, names or adds a harness binary itself.

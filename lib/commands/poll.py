@@ -6,7 +6,6 @@ import functools
 import os
 import signal
 import sqlite3
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -15,7 +14,7 @@ from pathlib import Path
 
 from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, wait_brief, worktrees
 from lib.dashboard import redact
-from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, poll_pusher_for, push_timer_tick
+from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, Spawn, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
@@ -157,7 +156,7 @@ def _wait_brief_kick(
     orch_path: Path | None,
     *,
     environ: Mapping[str, str] = os.environ,
-    spawn: Callable[..., object] = subprocess.Popen,
+    spawn: Spawn | None = None,
     log: Callable[[str], None] = _log_stderr,
 ) -> Callable[[], None] | None:
     config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
@@ -172,7 +171,7 @@ def _wait_brief_kick(
          "--db", str(db_path), "--orch", str(config_path)],
         {name: environ[name] for name in names if name in environ},
         0,
-        spawn=spawn,
+        **({} if spawn is None else {"spawn": spawn}),
         log=log,
         label="wait briefs",
     )
