@@ -856,6 +856,15 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         streams = {"".join(row["job_parts"]): (row.get("telemetry") or {}).get("has_stream")
                    for row in snapshot["running"]}
         assert {name: streams[job] for name, job in jobs.items()} == {"live": True, "missing": True, "none": False}
+        replay = re.search(r"\breplay: (\S+)", next(line for line in lines if line.startswith("live: "))).group(1)
+        assert replay in page and replay not in streams
+        visit_jobs = {
+            "".join(job["job_parts"]): job
+            for visit in browser.json("GET", "/tickets.json")[1]["tickets"]["maxharris1/factory#4"]["visits"]
+            for job in visit["jobs"] if job.get("job_parts")
+        }
+        assert {k: visit_jobs[replay][k] for k in ("finished", "has_stream")} == {"finished": True, "has_stream": True}
+        assert [job["action"] for job in visit_jobs.values() if job["finished"] and job["has_stream"]] == ["build"]
         assert len(default.json("GET", "/status.json")[1]["running"]) == default_running
         assert default.status("/api/session") == 404
 
@@ -880,6 +889,14 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
             assert [(r["seq"], r["kind"], r["text"]) for r in burst] == [
                 (seq, "assistant", f"frame {seq}") for seq in range(13, 53)]
             assert "ended" in _submit(browser, "/session-drawer/end")
+            assert _sse_block(response) == {"event": "end", "data": "{}"}
+        finally:
+            connection.close()
+
+        connection, response = browser.request("GET", f"/api/jobs/{replay}/stream")
+        try:
+            assert response.status == 200
+            assert [int(_sse_block(response)["id"]) for _ in range(3)] == [1, 2, 3]
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
             connection.close()
@@ -919,8 +936,9 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         "`Plan · 1 of 3 done`", "`Plan · 3 of 3 done`", "`Sub-agents · 2 spawned · 1 running`", lane.DRAWER_IGNORED,
         lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
         "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
-        "live: <job> missing: <job> none: <job>", "Emit burst", "emitted seq 13-52", "Jump to live", ".sd-jump",
-        ".sd-body", "mouse wheel",
+        "live: <job> missing: <job> none: <job> replay: <job>", "Emit burst", "emitted seq 13-52", "Jump to live",
+        ".sd-jump", ".sd-body", "mouse wheel", "`Replay`", "button.replay[data-drawer-job=\"<replay>\"]",
+        "/ticket.html#t=maxharris1%2Ffactory%234", "/story.html?ticket=maxharris1%2Ffactory%234",
     ):
         assert token in drive, token
     assert "- `session-drawer-autoscroll` " in _section(doc, "Sub-features")

@@ -69,6 +69,7 @@ AUTH_LOGIN = "qa-approver"
 AUTH_TOKEN = "gho_QaLaneApproverToken"
 AUTH_USER_CODE = "QALN-0001"
 DRAWER_JOBS = ("live", "missing", "none")
+DRAWER_REPLAY = "replay"
 DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -178,29 +179,44 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             directory = replay / jobs[name]
             if name != "none":
                 directory.mkdir(parents=True)
-            row = {
-                "job_id": jobs[name], "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
-                "started_at": now - 60, "updated_at": now, "elapsed_seconds": 60.0, "events": 0, "turns": 0,
-                "tool_calls": "{}", "files_touched": 0, "commands": 0, "test_runs": 0, "tokens_in": 0,
-                "tokens_cached": 0, "tokens_out": 0, "steps": "[]",
-                "replay_dir": None if name == "none" else str(directory),
-            }
-            connection.execute(
-                f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
-                tuple(row.values()),
-            )
+            insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory)
+        jobs[DRAWER_REPLAY] = connection.execute(
+            "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
+        ).fetchone()[0]
+        directory = replay / jobs[DRAWER_REPLAY]
+        directory.mkdir(parents=True)
+        insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
         emit(run, {"ts": now - 30 + offset, **record})
+    for _ in range(3):
+        emit(run, name=DRAWER_REPLAY)
     return jobs
+
+
+def insert_telemetry(
+    connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
+    finished_at: float | None = None,
+) -> None:
+    row = {
+        "job_id": job, "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
+        "started_at": now - 60, "updated_at": now, "elapsed_seconds": 60.0, "events": 0, "turns": 0,
+        "tool_calls": "{}", "files_touched": 0, "commands": 0, "test_runs": 0, "tokens_in": 0,
+        "tokens_cached": 0, "tokens_out": 0, "steps": "[]",
+        "replay_dir": None if directory is None else str(directory), "finished_at": finished_at,
+    }
+    connection.execute(
+        f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+        tuple(row.values()),
+    )
 
 
 def advance_plan(run: Path) -> int:
     return emit(run, {"kind": "plan", "plan": [{"text": text, "status": "done"} for text, _ in DRAWER_PLAN]})
 
 
-def emit(run: Path, fields: dict | None = None) -> int:
-    job = json.loads((run / "drawer.json").read_text())["live"]
+def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
+    job = json.loads((run / "drawer.json").read_text())[name]
     stream = run / "replay" / job / "stream.jsonl"
     seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
     record = {"seq": seq, "ts": time.time(), **(fields or {"kind": "assistant", "text": f"frame {seq}"})}

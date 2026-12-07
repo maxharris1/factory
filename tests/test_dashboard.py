@@ -2408,6 +2408,9 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
         "suite_wait_seconds": None,
         "verdict": None,
         "qa": None,
+        "job_parts": [job.id[:16], job.id[16:]],
+        "has_stream": False,
+        "finished": True,
     }]]
 
 

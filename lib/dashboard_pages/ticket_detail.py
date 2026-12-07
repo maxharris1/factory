@@ -18,7 +18,7 @@ from lib.dashboard_pages.common import (
     _state_chip, _thread_key, ticket_address, _tile_label,
 )
 from lib.dashboard_pages.journey_canvas import TINT
-from lib.dashboard_pages.session_drawer import drawer_button
+from lib.dashboard_pages.session_drawer import drawer_button, replay_button
 from lib.dashboard_pages.story import (  # noqa: F401
     _ENDED, END_PHASES, END_TINT, EXPOSURE_FIELDS, HB_TONE, HEARTBEAT_TONE, HOW, JOURNEY_SUB, JOURNEY_TAP, LIVE_KINDS,
     _no_ticket, PANELS, PHONE, RECORD_FLAGS, ROW_FROM_TICKET, SECTION_ORDER, STOP_TINT, TICKET_KINDS, TRACKER_NAMES,
@@ -451,7 +451,7 @@ def _runlog_job(job: dict, github: dict) -> str:
     shown = {"model": qa["runner"], "effort": found["effort"]} if qa and found["model"] == UNKNOWN else found
     model = model_effort(shown) or "unknown"
     return (f'<span class="exp-job">{_span("job", job["job"])}{_span("act", job["action"])}{number}'
-            f'{_span("model", model)}{wait}</span>{_runlog_qa(qa, github)}')
+            f'{_span("model", model)}{wait}{replay_button(job)}</span>{_runlog_qa(qa, github)}')
 
 
 def _runlog_jobs(key: str, visit: dict, github: dict) -> str:

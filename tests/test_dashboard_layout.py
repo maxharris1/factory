@@ -687,9 +687,10 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
          "factory_revision"),
         "unknown")
 
-    def ran(job: str, action: str, recipient: str, number: str = "unknown") -> list[dict]:
+    def ran(job: str, action: str, recipient: str, number: str = "unknown", finished: bool = True) -> list[dict]:
         return [{"job": job, "action": action, "recipient": recipient, "exposure": {**unknown, "round": number},
-                 "suite_wait_seconds": None, "verdict": None, "qa": None}]
+                 "suite_wait_seconds": None, "verdict": None, "qa": None, "job_parts": None, "has_stream": False,
+                 "finished": finished}]
     assert job["flow"] == {
         "state": "review",
         "path": ["intake", "building", "review", "fixing", "review"],
@@ -711,7 +712,7 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
              ran("h-fix", "fix", "claude")),
             ("review", "codex", NOW - 2000, 2000, True, False,
              "ready, CI green or ready, CI pending, start_before_ci", True,
-             ran("h-review", "review", "codex", "2")),
+             ran("h-review", "review", "codex", "2", finished=False)),
         )],
         "hops_to_shipped": 2,
         "all_durations_known": False,

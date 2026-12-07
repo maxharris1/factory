@@ -38,6 +38,8 @@
 .jd-panel h2 .count{font-weight:400;font-size:12px;color:var(--muted)}
 .lr-open{display:block;min-height:24px;margin:-4px 0 12px auto;padding:0 10px;font:12px var(--mono);color:var(--text);background:var(--field);border:1px solid var(--line-hi);cursor:pointer}
 .lr-open:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.replay{min-height:24px;padding:0 10px;font:12px var(--mono);color:var(--text);background:var(--field);border:1px solid var(--line-hi);cursor:pointer}
+.replay:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .jd-next{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px}
 .jd-next .card{display:flex;flex-direction:column;gap:4px;padding:10px 12px;background:var(--bg);border:1px dashed #6b7399}
 .jd-next .card.human{border-color:#ff9e64}.jd-next .card.stop{border-color:var(--bad)}
@@ -146,6 +148,7 @@
 .st-state{font-size:13px;line-height:1.5;font-weight:600;color:var(--text)}
 .st-row.now .st-state{color:var(--accent)}
 .st-who{font-size:11px;color:var(--m)}
+.st-replay{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 0 28px}
 .st-page .st-dur{font-size:11px;color:var(--text-2)}
 .st-page .st-note{display:block;margin-left:28px;font:12px/1.5 var(--sans);color:var(--text-2)}
 .st-verdict>summary{cursor:pointer;list-style:none}
