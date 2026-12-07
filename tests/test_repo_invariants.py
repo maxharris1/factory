@@ -305,6 +305,30 @@ def test_moved_helper_import_lint_allows_a_name_read_as_an_attribute(tmp_path: P
     assert inv.check_moved_helper_imports(tmp_path) == []
 
 
+def test_moved_helper_import_lint_allows_a_name_read_with_getattr(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import PX_SCRIPT, PX_UNUSED  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_dashboard_pixelstrip.py").write_text(
+        "from lib.dashboard_pages import shell\n"
+        "NAMES = ('PX_SCRIPT',)\n"
+        "def test_reexport():\n"
+        "    for name in NAMES:\n"
+        "        getattr(shell, name)\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert errors == [
+        "lib/dashboard_pages/shell.py:1: unused import `PX_UNUSED` from `lib.dashboard_pages.common`; "
+        "delete it and import `PX_UNUSED` from `lib.dashboard_pages.common` where it is read"
+    ]
+
+
 def test_moved_helper_import_lint_catches_an_unread_shell_pixel_name(tmp_path: Path) -> None:
     pages = tmp_path / "lib" / "dashboard_pages"
     pages.mkdir(parents=True)

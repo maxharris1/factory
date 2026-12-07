@@ -499,6 +499,32 @@ def _returned_module(fn: ast.AST, rel: str, mod: str) -> str | None:
     return returned
 
 
+def _string_set(expr: ast.AST, constants: dict[str, set[str]]) -> set[str] | None:
+    if isinstance(expr, ast.Name):
+        return constants.get(expr.id)
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        values: set[str] = set()
+        for elt in expr.elts:
+            if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+                return None
+            values.add(elt.value)
+        return values
+    return None
+
+
+def _getattr_names(call: ast.AST, constants: dict[str, set[str]]) -> set[str] | None:
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "getattr":
+        return None
+    if len(call.args) < 2:
+        return None
+    attr = call.args[1]
+    if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+        return {attr.value}
+    if isinstance(attr, ast.Name):
+        return constants.get(attr.id)
+    return None
+
+
 def _attribute_reads(
     rel: str, tree: ast.AST, returners: dict[tuple[str, str], str],
 ) -> set[tuple[str, str]]:
@@ -513,17 +539,37 @@ def _attribute_reads(
             return aliases[expr.id]
         return None
 
-    def note(node: ast.AST, aliases: dict[str, str], callables: dict[str, str]) -> None:
+    def note(
+        node: ast.AST, aliases: dict[str, str], callables: dict[str, str], constants: dict[str, set[str]],
+    ) -> None:
+        bound = dict(constants)
         for child in ast.walk(node):
-            if not isinstance(child, ast.Attribute):
+            if isinstance(child, ast.For) and isinstance(child.target, ast.Name):
+                values = _string_set(child.iter, bound)
+                if values is not None:
+                    bound[child.target.id] = values
+            elif isinstance(child, ast.Assign) and len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
+                values = _string_set(child.value, bound)
+                if values is not None:
+                    bound[child.targets[0].id] = values
+            if isinstance(child, ast.Attribute):
+                module = expr_module(child.value, aliases, callables)
+                if module:
+                    reads.add((module, child.attr))
                 continue
-            module = expr_module(child.value, aliases, callables)
+            names = _getattr_names(child, bound)
+            if not names or not isinstance(child, ast.Call):
+                continue
+            module = expr_module(child.args[0], aliases, callables)
             if module:
-                reads.add((module, child.attr))
+                reads.update((module, name) for name in names)
 
-    def scan(stmts: list[ast.stmt], aliases: dict[str, str], callables: dict[str, str]) -> None:
+    def scan(
+        stmts: list[ast.stmt], aliases: dict[str, str], callables: dict[str, str], constants: dict[str, set[str]],
+    ) -> None:
         aliases = dict(aliases)
         callables = dict(callables)
+        constants = dict(constants)
         for stmt in stmts:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 _bind_import(rel, mod, stmt, aliases, callables, returners)
@@ -533,8 +579,8 @@ def _attribute_reads(
                     returned = returners.get((mod, stmt.name))
                     if returned:
                         callables[stmt.name] = returned
-                note(stmt, aliases, callables)
-                scan(stmt.body, aliases, callables)
+                note(stmt, aliases, callables, constants)
+                scan(stmt.body, aliases, callables, constants)
                 continue
             value = None
             target = None
@@ -542,25 +588,37 @@ def _attribute_reads(
                 target, value = stmt.targets[0].id, stmt.value
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 target, value = stmt.target.id, stmt.value
-            note(stmt, aliases, callables)
+            loop_constants = constants
+            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+                values = _string_set(stmt.iter, constants)
+                if values is not None:
+                    loop_constants = dict(constants)
+                    loop_constants[stmt.target.id] = values
+            note(stmt, aliases, callables, loop_constants)
             if target and value is not None:
+                strings = _string_set(value, constants)
+                if strings is not None:
+                    constants[target] = strings
                 found = expr_module(value, aliases, callables)
                 if found:
                     aliases[target] = found
                     callables.pop(target, None)
             if isinstance(stmt, ast.If):
-                scan(stmt.body, aliases, callables)
-                scan(stmt.orelse, aliases, callables)
-            elif isinstance(stmt, (ast.For, ast.While, ast.With)):
-                scan(stmt.body, aliases, callables)
+                scan(stmt.body, aliases, callables, constants)
+                scan(stmt.orelse, aliases, callables, constants)
+            elif isinstance(stmt, ast.For):
+                scan(stmt.body, aliases, callables, loop_constants)
+                scan(stmt.orelse, aliases, callables, constants)
+            elif isinstance(stmt, (ast.While, ast.With)):
+                scan(stmt.body, aliases, callables, constants)
             elif isinstance(stmt, ast.Try):
-                scan(stmt.body, aliases, callables)
+                scan(stmt.body, aliases, callables, constants)
                 for handler in stmt.handlers:
-                    scan(handler.body, aliases, callables)
-                scan(stmt.orelse, aliases, callables)
-                scan(stmt.finalbody, aliases, callables)
+                    scan(handler.body, aliases, callables, constants)
+                scan(stmt.orelse, aliases, callables, constants)
+                scan(stmt.finalbody, aliases, callables, constants)
 
-    scan(tree.body, {}, {})
+    scan(tree.body, {}, {}, {})
     return reads
 
 
