@@ -81,17 +81,35 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             assert (in_flight["shipped"], in_flight["stopped"]) == (None, None)
             assert shipped["shipped"] is not None
             (ship,) = (visit for visit in shipped["visits"] if visit["state"] == "ship")
+            scenarios = [{"id": "qa-1", "result": "verified"}, {"id": "qa-2", "result": "needs-human"}]
+            media = [{"kind": "image", "lane": 1, "path_parts": [f"{sid}/shot.png"], "result": result,
+                      "scenario": sid} for sid, result in (("qa-1", "verified"), ("qa-2", "needs-human"))]
             assert [(job["action"], job["qa"]) for job in ship["jobs"]] == [("qa", {
                 "runner": "cursor-cloud", "state": "reported", "result": "PASS",
                 "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present", "evidence_label": None,
-                "comment": "9000000005", "pr": None, "scenarios": [], "media": [],
+                "comment": "9000000005", "pr": None, "scenarios": scenarios, "media": media,
             })]
             assert shipped["qa"] == [{
                 "repo": "maxharris1/factory", "ticket_id": "5", "runner": "cursor-cloud", "arm": "primary",
-                "state": "reported", "scope": "full", "result": "PASS", "lanes": 0, "passed": 0, "total": 0,
+                "state": "reported", "scope": "full", "result": "PASS", "lanes": 1, "passed": 1, "total": 2,
                 "elapsed_seconds": 75, "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present",
-                "evidence_label": None, "comment": "9000000005", "pr": None, "scenarios": [], "media": [],
+                "evidence_label": None, "comment": "9000000005", "pr": None, "scenarios": scenarios, "media": media,
             }]
+            run_url = f"{url}qa/runs/{'0123456789abcdef' * 2}"
+            for sid in ("qa-1", "qa-2"):
+                with urllib.request.urlopen(f"{run_url}/lane-1/{sid}/shot.png", timeout=5) as response:
+                    assert response.status == 200
+                    assert response.headers["Content-Type"] == "image/png"
+                    assert response.read().startswith(b"\x89PNG\r\n\x1a\n")
+            with urllib.request.urlopen(run_url, timeout=5) as response:
+                assert response.status == 200
+            from lib.dashboard_pages import ticket_detail
+            with urllib.request.urlopen(url + "status.json", timeout=5) as response:
+                ticket = ticket_detail.ticket_view(json.load(response) | {"ticket_records": records},
+                                                   "maxharris1/factory#5")
+            assert '<span class="chip ok exp-sc">qa-1 verified</span>' in ticket
+            assert '<span class="chip warn exp-sc">qa-2 needs-human</span>' in ticket
+            assert '<summary>2 evidence media</summary>' in ticket
             assert all(record["qa"] == [] for key, record in records.items() if key != "maxharris1/factory#5")
             assert stopped["stopped"] is not None
             with urllib.request.urlopen(url + "evals.json", timeout=5) as response:

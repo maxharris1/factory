@@ -11,8 +11,8 @@ NAME = page_name(__file__)
 GOLDEN = {
     "tickets.CSS": "381084a5f2be20182876d9794216aaa9cbc407e662e2db03d5ce202d9cb8d821",
     "tickets.SCRIPT_TICKETS": "27e7992c15d5c19711887717c5891d1a8d56c3953e10ca437c2ee5cccab8bca5",
-    "ticket_detail.CSS": "1a74c25f226b7075aab7b69b52d847210cd7c2477c7a1c13b2a57e9acf78200e",
-    "ticket_detail.SCRIPT": "1de3a10da0e90783a5e3d07f0f19e1a2e8b733a335dca7c2db107f7153e41ab0",
+    "ticket_detail.CSS": "7b678ef0662ad9c7a2228b24d09e7a5164f08c00346a80981393792dcb1950f6",
+    "ticket_detail.SCRIPT": "c74bcca051af8c23191c97ed10baf862cdfa6bd92741abf9dafed55ef6233cc3",
     "__BOARD__": "1fc47e145f2f205a69ad293bb59b350047e0a86610e124856b6b698beffd95a4",
     "__FLOWMAP__": "6978f602ec10943b24e3a4bffe61979b03a5f59bee155c5f01d774d42ca1695b",
     "seeded/__FLOWMAP__": "6978f602ec10943b24e3a4bffe61979b03a5f59bee155c5f01d774d42ca1695b",
