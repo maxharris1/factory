@@ -153,7 +153,8 @@ def _affected_tests_for_seeds(
             if parent.startswith("tests."):
                 continue
             parent_tests = mod_to_tests.get(parent, ())
-            if len(parent_tests) <= HUB_TEST_THRESHOLD:
+            is_enclosing_pkg = mod.startswith(parent + ".")
+            if is_enclosing_pkg or len(parent_tests) <= HUB_TEST_THRESHOLD:
                 affected_mods.add(parent)
                 tests.update(parent_tests)
     return tests, affected_mods
