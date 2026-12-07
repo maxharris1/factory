@@ -427,9 +427,13 @@ def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> N
     assert not hasattr(activity, "_rests")
 
 
-BOARD_HELPERS = frozenset({"WAITING", "WAIT_TINT", "BOARD_EMPTY", "ticketKey", "joinKey", "cmp", "phaseTable"})
+BOARD_HELPERS = frozenset({
+    "WAITING", "WAIT_TINT", "BOARD_EMPTY", "ticketKey", "joinKey", "cmp", "phaseTable", "boardOf",
+})
 MC_SCRIPTS = (
     "common_github.js", "mc_shell.js", "backlog.js", "tickets2.js", "report.js", "accounts.js", "routing_mix.js",
+    "slots.js", "ci.js", "inbox.js", "machine.js", "story_core.js", "story.js", "journey_canvas.js",
+    "session_drawer.js", "floor.js",
 )
 
 
@@ -460,9 +464,11 @@ def test_board_config_and_helpers_leave_tickets_js() -> None:
     assert not re.search(r"__[A-Z]+__", tickets2.SCRIPT)
 
 
-def test_mc_scripts_reference_only_board_of_from_tickets_js() -> None:
+def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js() -> None:
     legacy = _js_top_level_names(JS_DIR / "tickets.js")
     for name in MC_SCRIPTS:
+        mc_names = _js_top_level_names(JS_DIR / name)
+        assert not legacy & mc_names, f"{name} shares top-level bindings with tickets.js: {sorted(legacy & mc_names)}"
         toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
         refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
-        assert refs <= {"boardOf"}, f"{name} references tickets.js bindings: {sorted(refs - {'boardOf'})}"
+        assert not refs, f"{name} references tickets.js bindings: {sorted(refs)}"
