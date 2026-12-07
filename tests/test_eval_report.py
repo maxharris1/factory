@@ -340,6 +340,23 @@ def test_start_before_ci_labels_are_charted() -> None:
         assert drawn == want
 
 
+def test_qa_park_is_charted_from_review() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, want in (
+        ("QA environment fails twice at one head", [("review", "waiting-max")]),
+        ("answer, QA runs again at the same head", [("waiting-max", "review")]),
+    ):
+        drawn = [
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        ]
+        assert drawn == want
+    assert ("ship", "waiting-max") not in CHART_TRANSITIONS
+    assert ("waiting-max", "ship") not in CHART_TRANSITIONS
+
+
 @pytest.mark.parametrize(
     ("bad", "message"),
     [

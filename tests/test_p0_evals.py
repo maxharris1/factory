@@ -25,8 +25,8 @@ def test_chart_transitions_parsed_directly_from_model_chart_mmd() -> None:
     parsed = eval_report.load_chart_transitions(ROOT / "model" / "chart.mmd")
     assert parsed == eval_report.CHART_TRANSITIONS
     assert ("intake", "questions") in parsed
-    assert ("ship", "waiting-max") in parsed
-    assert ("waiting-max", "ship") in parsed
+    assert ("ship", "waiting-max") not in parsed
+    assert ("waiting-max", "ship") not in parsed
 
 
 def test_eval_log_sanitizes_synthetic_ids_with_colons_for_handled_token() -> None:
