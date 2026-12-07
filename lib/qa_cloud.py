@@ -1028,9 +1028,8 @@ class QaWorker:
     linear: LinearClient | None = None
     upload_cap: int = UPLOAD_CAP_BYTES
     place: Callable[[sqlite3.Connection, str, str], bool] = lambda connection, job_id, repo: True
-    environ: Mapping[str, str] | None = None
     _plans: dict[str, RunPlan] = field(default_factory=dict)
-    _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict)
+    _telemetry: dict[str, _LocalLaneTelemetry] = field(default_factory=dict, repr=False)
     _telemetry_failed: set[str] = field(default_factory=set)
     _low_disk: set[str] = field(default_factory=set)
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)

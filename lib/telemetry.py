@@ -704,6 +704,45 @@ def _readings(text: str) -> list[Reading]:
     return readings
 
 
+def _extract_hidden_spans(candidate: str, target: str, *, prefix_only: bool = False) -> list[str]:
+    if HIDDEN not in target:
+        return []
+    parts = target.split(HIDDEN)
+    if len(parts) > 9 or any(not part for part in parts[1:-1]):
+        return []
+    if not candidate.startswith(parts[0]):
+        return []
+    pos = len(parts[0])
+    if prefix_only:
+        end_limit = len(candidate)
+        anchors = parts[1:] if parts[-1] else parts[1:-1]
+    else:
+        tail = parts[-1]
+        if tail:
+            if not candidate.endswith(tail):
+                return []
+            end_limit = len(candidate) - len(tail)
+        else:
+            end_limit = len(candidate)
+        if end_limit < pos:
+            return []
+        anchors = parts[1:-1]
+    spans: list[str] = []
+    for anchor in anchors:
+        found = candidate.find(anchor, pos, end_limit)
+        if found < 0 or candidate.find(anchor, found + 1, end_limit) >= 0:
+            return []
+        spans.append(candidate[pos:found])
+        pos = found + len(anchor)
+    if not prefix_only:
+        spans.append(candidate[pos:end_limit])
+    return [
+        stripped
+        for span in spans
+        if (stripped := span.strip()) and "[redacted" not in stripped and "[path]" not in stripped
+    ]
+
+
 class Scrubber:
     """One short, secret-free line from any text that may leave the machine.
 
@@ -715,6 +754,7 @@ class Scrubber:
 
         self._redact = redact
         self._values: list[str] = []
+        self._prior_redacted: dict[tuple[str, int, bool], str] = {}
         self.learn(environ)
         self.blind = blind
 
@@ -738,11 +778,78 @@ class Scrubber:
         self._values = sorted(bare | set(self._values), key=len, reverse=True)
         self.blind = False
 
-    def __call__(self, value: object, limit: int = LABEL_LIMIT) -> str:
-        text = str(value)
+    def _add_redacted_values(self, values: Collection[str]) -> bool:
+        cleaned = {
+            stripped
+            for value in values
+            if isinstance(value, str)
+            and (stripped := value.strip())
+            and stripped.lower() not in _FLAG_VALUES
+        }
+        if not cleaned:
+            return False
+        lines = {line.strip() for value in cleaned for line in value.splitlines() if line.strip()}
+        bare = {
+            item
+            for value in cleaned | lines
+            if (item := "".join(char for char in value if char not in _QUOTING))
+            and item.lower() not in _FLAG_VALUES
+        }
+        if not bare:
+            return False
+        existing = set(self._values)
+        if bare <= existing:
+            return False
+        self._values = sorted(existing | bare, key=len, reverse=True)
+        return True
+
+    def _scrub_core(self, text: str, limit: int) -> str:
         if self.blind or len(text) > SCRUB_LIMIT:
             return HIDDEN
         return _clip(self._redact(" ".join(self._cut(text).split())), limit)
+
+    def _format_core(self, text: str, limit: int, cut_paths: bool) -> str:
+        scrubbed = self._scrub_core(text, limit)
+        return cut_host_paths(scrubbed) if cut_paths else scrubbed
+
+    def __call__(self, value: object, limit: int = LABEL_LIMIT) -> str:
+        text = str(value)
+        override = self._prior_redacted.get((text, limit, False))
+        return self._scrub_core(text if override is None else override, limit)
+
+    def scrub_live(self, value: object, limit: int = TASK_TEXT_LIMIT) -> str:
+        text = str(value)
+        override = self._prior_redacted.get((text, limit, True))
+        return self._format_core(text if override is None else override, limit, True)
+
+    def learn_prior_redaction(
+        self,
+        raw: str,
+        prior: str,
+        *,
+        limit: int = TASK_TEXT_LIMIT,
+        cut_paths: bool = True,
+        store_override: bool = True,
+    ) -> bool:
+        if not raw or HIDDEN not in prior:
+            return False
+        target = self._format_core(prior, limit, cut_paths)
+        learned = False
+        if target != HIDDEN and HIDDEN in target:
+            clipped = target.endswith("…")
+            match_target = target[:-1] if clipped else target
+            cand_base = self._scrub_core(raw, SCRUB_LIMIT if clipped else limit)
+            cand = cut_host_paths(cand_base) if (cut_paths and "[path]" in match_target) else cand_base
+            learned = self._add_redacted_values(_extract_hidden_spans(cand, match_target, prefix_only=clipped))
+        if store_override:
+            current = self._format_core(raw, limit, cut_paths)
+            if current != target:
+                key = (raw, limit, cut_paths)
+                if self._prior_redacted.get(key) != target:
+                    self._prior_redacted[key] = target
+                    _drop_oldest(self._prior_redacted, MAX_TRACKED * 4)
+                    learned = True
+        return learned
 
     def _cut(self, text: str) -> str:
         """Replace every run of `text` that reads as a secret, as written or
@@ -889,6 +996,10 @@ def _activity_reached(
 # --- the raw log -------------------------------------------------------------------
 
 
+_HIDDEN_BYTES = HIDDEN.encode()
+_MAX_PRIOR_REDACTED = 2000
+
+
 class _PriorReplay(NamedTuple):
     lines: int
     total_bytes: int
@@ -899,6 +1010,89 @@ class _PriorReplay(NamedTuple):
     digest: bytes
     last_token: bytes
     current_ends_newline: bool
+    redacted: dict[int, dict[str, Any]]
+
+
+class _PriorRow(NamedTuple):
+    events: int
+    plan: list[dict[str, Any]]
+    current_task: str
+    last_finished: str
+    subagents: list[dict[str, Any]]
+    live_activity: str
+    steps: list[dict[str, Any]]
+
+
+def _parse_json_list(raw: object) -> list[dict[str, Any]]:
+    if not isinstance(raw, str) or not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
+def _parse_prior_row(row: Sequence[Any]) -> _PriorRow | None:
+    events = row[1]
+    if isinstance(events, bool) or not isinstance(events, int) or events <= 0:
+        return None
+    return _PriorRow(
+        events=events,
+        plan=_parse_json_list(row[2]),
+        current_task=row[3] if isinstance(row[3], str) else "",
+        last_finished=row[4] if isinstance(row[4], str) else "",
+        subagents=_parse_json_list(row[5]),
+        live_activity=row[6] if isinstance(row[6], str) else "",
+        steps=_parse_json_list(row[7]),
+    )
+
+
+def _extract_prior_redacted(raw: bytes) -> tuple[str, dict[str, Any]] | None:
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    kind = parsed.get("kind")
+    if kind == "plan":
+        plan = parsed.get("plan")
+        if isinstance(plan, list) and any(
+            isinstance(item, dict) and isinstance(item.get("text"), str) and HIDDEN in item["text"]
+            for item in plan
+        ):
+            return "live", {"kind": "plan", "plan": plan}
+        return None
+    if kind == "subagent":
+        subagents = parsed.get("subagents")
+        if isinstance(subagents, list) and any(
+            isinstance(item, dict)
+            and (
+                (isinstance(item.get("kind"), str) and HIDDEN in item["kind"])
+                or (isinstance(item.get("description"), str) and HIDDEN in item["description"])
+            )
+            for item in subagents
+        ):
+            return "live", {"kind": "subagent", "subagents": subagents}
+        return None
+    if kind in ("tool_start", "tool_end", "error"):
+        title = parsed.get("title")
+        output_preview = parsed.get("output_preview")
+        has_title = isinstance(title, str) and HIDDEN in title
+        has_output = isinstance(output_preview, str) and HIDDEN in output_preview
+        if has_title or has_output:
+            return "other", {
+                "kind": kind,
+                "title": title if isinstance(title, str) else None,
+                "output_preview": output_preview if isinstance(output_preview, str) else None,
+            }
+        return None
+    if kind == "assistant":
+        text = parsed.get("text")
+        if isinstance(text, str) and HIDDEN in text:
+            return "other", {"kind": "assistant", "text": text}
+    return None
 
 
 class _WriteSnapshot(NamedTuple):
@@ -983,6 +1177,18 @@ def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
     state["last_token"] = token
     state["records"] += 1
     state["hash"].update(token)
+    if _HIDDEN_BYTES in line:
+        extracted = _extract_prior_redacted(line)
+        if extracted is not None:
+            bucket, record = extracted
+            if bucket == "live":
+                live_map = state["redacted_live"]
+                live_map[seq] = record
+                _drop_oldest(live_map, _MAX_PRIOR_REDACTED)
+            else:
+                other_map = state["redacted_other"]
+                if seq in other_map or len(other_map) < _MAX_PRIOR_REDACTED:
+                    other_map[seq] = record
 
 
 def _scan_prior_replay(
@@ -1001,6 +1207,8 @@ def _scan_prior_replay(
         "hash": hashlib.sha256(),
         "last_token": b"",
         "ends_newline": True,
+        "redacted_other": {},
+        "redacted_live": {},
     }
     try:
         rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1028,6 +1236,7 @@ def _scan_prior_replay(
         digest=state["hash"].digest(),
         last_token=state["last_token"],
         current_ends_newline=state["ends_newline"],
+        redacted={**state["redacted_other"], **state["redacted_live"]},
     )
 
 
@@ -1144,6 +1353,19 @@ class EventLog:
             self._prior = prior
             self._match_next_seq = prior.first_seq
         return True
+
+    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+        if not self._pending_reset or self._fd < 0:
+            return {}
+        try:
+            if not self._ensure_prior_scanned():
+                return {}
+        except OSError as exc:
+            self._fail(exc)
+            return {}
+        if self._prior is None or not self._prior.redacted:
+            return {}
+        return dict(self._prior.redacted)
 
     def _stage_and_check_caught_up(self, data: bytes) -> str:
         self._staged_count += 1
@@ -1264,26 +1486,53 @@ class Replay:
         self._outbox: deque[bytes] = deque()
         self._io_lock = threading.Lock()
         self._closed = False
+        self._on_emit: Callable[[int, str, str], None] | None = None
+
+    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+        if not self.log.available or not self.log.pending_reset:
+            return {}
+        if not self._defer_io:
+            return self.log.load_prior_redacted()
+        result: dict[int, dict[str, Any]] = {}
+        with self._io_lock:
+            try:
+                with self._outbox_lock:
+                    closed = self._closed
+                if not closed:
+                    result = self.log.load_prior_redacted()
+            finally:
+                with self._outbox_lock:
+                    should_close = self._closed
+                if should_close:
+                    self.log.close()
+        if self._closed and self._io_lock.acquire(blocking=False):
+            try:
+                self.log.close()
+            finally:
+                self._io_lock.release()
+        return result
 
     def preview(self, value: str) -> str:
         text = self.scrub(value, SCRUB_LIMIT)
         return text.encode("utf-8", errors="replace")[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
 
-    def emit(self, now: float, kind: str, **fields: Any) -> None:
+    def emit(self, now: float, kind: str, **fields: Any) -> int | None:
         if not self.log.available:
-            return
+            return None
         data = {"seq": self.seq + 1, "ts": now, "kind": kind, **fields}
         payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
         if self.log.records and len(payload) > self.log.max_bytes:
-            return
+            return None
         if not self._defer_io:
             if self.log.write(payload):
                 self.seq += 1
-            return
+                return self.seq
+            return None
         self.seq += 1
         with self._outbox_lock:
             if not self._closed:
                 self._outbox.append(payload)
+        return self.seq
 
     def drain(self, *, timeout: float | None = None) -> None:
         if not self._defer_io:
@@ -1357,7 +1606,9 @@ class Replay:
             if ident not in self.pending:
                 continue
             text = self.pending.pop(ident)
-            self.emit(now, "assistant", text=HIDDEN if text is None else self.preview(text))
+            seq = self.emit(now, "assistant", text=HIDDEN if text is None else self.preview(text))
+            if seq is not None and text is not None and self._on_emit is not None:
+                self._on_emit(seq, "assistant", text)
 
 
 # --- parsing: one summary from either CLI's events ------------------------------------
@@ -1855,16 +2106,32 @@ class LiveRun:
 
     # -- out --
 
-    def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
-        def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-            return cut_host_paths(scrub(value, limit)) if value else ""
-
+    def current_task_raw(self) -> str | None:
         current = next((item for item in self.plan if item["status"] == "in_progress"), None)
-        running = [agent for agent in self.subagents.values() if agent["status"] == "running"]
         if current is not None:
-            current_task = current["active"] or current["text"]
+            return current["active"] or current["text"]
+        running = [agent for agent in self.subagents.values() if agent["status"] == "running"]
+        return running[-1]["description"] if running else None
+
+    def raw_replay_state(self) -> dict[str, tuple[Any, ...]]:
+        return {
+            "plan": tuple((item["text"], item["status"]) for item in self._window()),
+            "subagents": tuple(
+                (agent["kind"], agent["description"], agent["status"], agent["started_at"], agent["finished_at"])
+                for agent in self._kept_subagents()
+            ),
+        }
+
+    def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
+        scrub_live = getattr(scrub, "scrub_live", None)
+        if callable(scrub_live):
+            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+                return scrub_live(value, limit) if value else ""
         else:
-            current_task = running[-1]["description"] if running else None
+            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+                return cut_host_paths(scrub(value, limit)) if value else ""
+
+        current_task = self.current_task_raw()
         return {
             "plan": json.dumps([{"text": text(item["text"]), "status": item["status"]} for item in self._window()]),
             "current_task": text(current_task),
@@ -3102,6 +3369,228 @@ class Summary:
         self._peak_tokens_in = 0
         self._peak_tokens_cached = 0
         self._peak_tokens_out = 0
+        self._prior_replay: dict[int, dict[str, Any]] = {}
+        self._prior_replay_max_seq = 0
+        self._prior_row: _PriorRow | None = None
+        self._raw_tool_labels: dict[str, str] = {}
+
+    def set_prior_redaction(
+        self,
+        prior_replay: dict[int, dict[str, Any]],
+        prior_row: _PriorRow | None,
+    ) -> None:
+        self._prior_replay = dict(prior_replay)
+        self._prior_replay_max_seq = max(self._prior_replay, default=0)
+        self._prior_row = prior_row
+        if self.replay is not None:
+            self.replay._on_emit = self._align_prior_assistant if self._prior_replay else None
+
+    def _maybe_finish_prior_redaction(self) -> None:
+        if not self._prior_replay and self._prior_row is None:
+            self._raw_tool_labels.clear()
+            if self.replay is not None:
+                self.replay._on_emit = None
+
+    def _prune_prior_replay(self, seq: int) -> None:
+        if self._prior_replay and seq >= self._prior_replay_max_seq:
+            self._prior_replay.clear()
+        self._maybe_finish_prior_redaction()
+
+    def _refresh_replay_live(self, live: Mapping[str, Any], *, skip: Collection[str] = ()) -> None:
+        for column in ("plan", "subagents"):
+            if column not in skip and self._replay_live[column] != "[]":
+                self._replay_live[column] = live[column]
+
+    def _rescrub_accumulated(self) -> None:
+        raw_labels = self._raw_tool_labels
+        rebuilt: Counter[str] = Counter()
+        new_raw_labels: dict[str, str] = {}
+        for key, count in self.tool_calls.items():
+            if key == "other":
+                rebuilt[key] += count
+                continue
+            raw = raw_labels.get(key, key)
+            new_key = self.scrub(raw) or "unknown"
+            if new_key not in rebuilt and len(rebuilt) >= MAX_TOOL_TYPES:
+                new_key = "other"
+            rebuilt[new_key] += count
+            if key in raw_labels and new_key != "other":
+                new_raw_labels[new_key] = raw
+        self.tool_calls = rebuilt
+        seen_steps: set[int] = set()
+        for step in itertools.chain(self.steps, (entry.step for entry in self._open.values())):
+            ident = id(step)
+            if ident in seen_steps:
+                continue
+            seen_steps.add(ident)
+            if step.get("kind") == "tool" and isinstance(step.get("label"), str):
+                old_label = step["label"]
+                raw = raw_labels.get(old_label, old_label)
+                new_label = self.scrub(raw) or "unknown"
+                step["label"] = new_label
+                if old_label in raw_labels and new_label != "other":
+                    new_raw_labels[new_label] = raw
+        if self._prior_replay or self._prior_row is not None:
+            self._raw_tool_labels = new_raw_labels
+        if self._activity is not None:
+            act_step, act_text = self._activity
+            scrubbed = self.scrub(act_text, ACTIVITY_LIMIT)
+            if scrubbed != act_text and HIDDEN in scrubbed:
+                self._activity = (act_step, scrubbed)
+
+    def _align_prior_assistant(self, seq: int, kind: str, raw_text: str) -> None:
+        prior_rec = self._prior_replay.pop(seq, None)
+        if prior_rec is not None and prior_rec.get("kind") == kind:
+            prior_text = prior_rec.get("text")
+            learn = getattr(self.scrub, "learn_prior_redaction", None)
+            if (
+                callable(learn)
+                and isinstance(prior_text, str)
+                and HIDDEN in prior_text
+                and len(raw_text.encode("utf-8", errors="replace")) <= PREVIEW_BYTES
+            ):
+                if learn(raw_text, prior_text, limit=SCRUB_LIMIT, cut_paths=False, store_override=False):
+                    self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+
+    def _align_prior_step_record(self, seq: int, expected_kind: str, label: str) -> None:
+        prior_rec = self._prior_replay.pop(seq, None)
+        if prior_rec is not None and prior_rec.get("kind") == expected_kind:
+            prior_title = prior_rec.get("title")
+            learn = getattr(self.scrub, "learn_prior_redaction", None)
+            if callable(learn) and isinstance(prior_title, str) and HIDDEN in prior_title:
+                raw_label = self._raw_tool_labels.get(label, label)
+                if learn(raw_label, prior_title, limit=LABEL_LIMIT, cut_paths=False):
+                    self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+
+    def _align_prior_finished_record(self, seq: int, label: str, output: str) -> None:
+        prior_rec = self._prior_replay.pop(seq, None)
+        if prior_rec is not None and prior_rec.get("kind") == "tool_end":
+            learn = getattr(self.scrub, "learn_prior_redaction", None)
+            if callable(learn):
+                learned = False
+                prior_title = prior_rec.get("title")
+                if isinstance(prior_title, str) and HIDDEN in prior_title:
+                    raw_label = self._raw_tool_labels.get(label, label)
+                    learned |= bool(learn(raw_label, prior_title, limit=LABEL_LIMIT, cut_paths=False))
+                prior_output = prior_rec.get("output_preview")
+                if (
+                    isinstance(prior_output, str)
+                    and HIDDEN in prior_output
+                    and len(output.encode("utf-8", errors="replace")) <= PREVIEW_BYTES
+                ):
+                    learned |= bool(
+                        learn(output, prior_output, limit=SCRUB_LIMIT, cut_paths=False, store_override=False)
+                    )
+                if learned:
+                    self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+
+    def _align_prior_plan(self, prior_plan: Sequence[Any]) -> bool:
+        if self.live is None:
+            return False
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        window = self.live._window()
+        if len(window) != len(prior_plan):
+            return False
+        learned = False
+        for raw_item, prior_item in zip(window, prior_plan):
+            if (
+                isinstance(prior_item, dict)
+                and prior_item.get("status") == raw_item.get("status")
+                and isinstance(prior_item.get("text"), str)
+                and HIDDEN in prior_item["text"]
+            ):
+                learned |= bool(learn(raw_item["text"], prior_item["text"], limit=TASK_TEXT_LIMIT, cut_paths=True))
+        return learned
+
+    def _align_prior_subagents(self, prior_subagents: Sequence[Any]) -> bool:
+        if self.live is None:
+            return False
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        kept = self.live._kept_subagents()
+        if len(kept) != len(prior_subagents):
+            return False
+        learned = False
+        for raw_agent, prior_agent in zip(kept, prior_subagents):
+            if not isinstance(prior_agent, dict) or prior_agent.get("status") != raw_agent.get("status"):
+                continue
+            prior_kind = prior_agent.get("kind")
+            if isinstance(prior_kind, str) and HIDDEN in prior_kind and raw_agent.get("kind"):
+                learned |= bool(learn(raw_agent["kind"], prior_kind, limit=LABEL_LIMIT, cut_paths=True))
+            prior_desc = prior_agent.get("description")
+            if isinstance(prior_desc, str) and HIDDEN in prior_desc and raw_agent.get("description"):
+                learned |= bool(learn(raw_agent["description"], prior_desc, limit=TASK_TEXT_LIMIT, cut_paths=True))
+        return learned
+
+    def _align_prior_live_record(self, seq: int, replay_kind: str) -> bool:
+        prior_rec = self._prior_replay.pop(seq, None)
+        learned = False
+        if prior_rec is not None and prior_rec.get("kind") == replay_kind:
+            if replay_kind == "plan":
+                prior_plan = prior_rec.get("plan")
+                if isinstance(prior_plan, list):
+                    learned = self._align_prior_plan(prior_plan)
+            elif replay_kind == "subagent":
+                prior_subagents = prior_rec.get("subagents")
+                if isinstance(prior_subagents, list):
+                    learned = self._align_prior_subagents(prior_subagents)
+            if learned:
+                self._rescrub_accumulated()
+        self._prune_prior_replay(seq)
+        return learned
+
+    def _align_prior_row(self, prior_row: _PriorRow) -> bool:
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        learned = False
+        if prior_row.plan:
+            learned |= self._align_prior_plan(prior_row.plan)
+        if prior_row.subagents:
+            learned |= self._align_prior_subagents(prior_row.subagents)
+        raw_current = self.live.current_task_raw() if self.live is not None else None
+        if HIDDEN in prior_row.current_task and raw_current:
+            learned |= bool(learn(raw_current, prior_row.current_task, limit=TASK_TEXT_LIMIT, cut_paths=True))
+        if self.live is not None and HIDDEN in prior_row.last_finished and self.live.last_done:
+            learned |= bool(learn(self.live.last_done, prior_row.last_finished, limit=TASK_TEXT_LIMIT, cut_paths=True))
+        if HIDDEN in prior_row.live_activity:
+            if raw_current:
+                learned |= bool(
+                    learn(
+                        raw_current,
+                        prior_row.live_activity,
+                        limit=ACTIVITY_LIMIT,
+                        cut_paths=True,
+                        store_override=False,
+                    )
+                )
+            elif self._activity is not None:
+                learned |= bool(
+                    learn(
+                        self._activity[1],
+                        prior_row.live_activity,
+                        limit=ACTIVITY_LIMIT,
+                        cut_paths=False,
+                        store_override=False,
+                    )
+                )
+        if prior_row.steps and len(self.steps) == len(prior_row.steps):
+            for raw_step, prior_step in zip(self.steps, prior_row.steps):
+                if (
+                    raw_step.get("kind") == prior_step.get("kind")
+                    and isinstance(prior_step.get("label"), str)
+                    and HIDDEN in prior_step["label"]
+                    and isinstance(raw_step.get("label"), str)
+                ):
+                    raw_label = self._raw_tool_labels.get(raw_step["label"], raw_step["label"])
+                    learned |= bool(learn(raw_label, prior_step["label"], limit=LABEL_LIMIT, cut_paths=False))
+        return learned
 
     # -- shared --
 
@@ -3144,6 +3633,12 @@ class Summary:
         if (session_id := harness_session_id(self.harness, event)) is not None:
             self.harness_session_id = session_id
         own = harnesses.find(self.harness)
+        tracking_prior = bool(self._prior_replay or self._prior_row is not None)
+        before_raw = (
+            self.live.raw_replay_state()
+            if tracking_prior and self.replay is not None and self.live is not None
+            else None
+        )
         for driver in sorted(harnesses.all_drivers(), key=lambda driver: driver is not own):
             kind = driver.event_kind(event)
             if isinstance(kind, str) and driver.handles_event(kind):
@@ -3151,17 +3646,47 @@ class Summary:
                 self._update_peaks()
                 if self.replay is not None and self.live is not None:
                     live = self.live.row(self.scrub)
+                    if before_raw is not None:
+                        after_raw = self.live.raw_replay_state()
+                        for column in ("plan", "subagents"):
+                            if after_raw[column] == before_raw[column] and self._replay_live[column] != "[]":
+                                self._replay_live[column] = live[column]
+                    dirty = {
+                        column for column in ("plan", "subagents") if live[column] != self._replay_live[column]
+                    }
                     for column, replay_kind in (("plan", "plan"), ("subagents", "subagent")):
-                        if live[column] != self._replay_live[column]:
-                            self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
+                        if column in dirty:
+                            seq = self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
                             self._replay_live[column] = live[column]
-                return
+                            dirty.discard(column)
+                            if (
+                                seq is not None
+                                and self._prior_replay
+                                and self._align_prior_live_record(seq, replay_kind)
+                            ):
+                                live = self.live.row(self.scrub)
+                                self._refresh_replay_live(live, skip=dirty)
+                break
+        if self._prior_row is not None:
+            if self.events == self._prior_row.events:
+                prior_row = self._prior_row
+                self._prior_row = None
+                if self._align_prior_row(prior_row):
+                    self._rescrub_accumulated()
+                    if self.live is not None:
+                        self._refresh_replay_live(self.live.row(self.scrub))
+                self._maybe_finish_prior_redaction()
+            elif self.events > self._prior_row.events:
+                self._prior_row = None
+                self._maybe_finish_prior_redaction()
 
     def _tool(self, name: str) -> str:
         """Count a call of the harness's tool `name`; its label for the step."""
         key = self.scrub(name) or "unknown"
         if key not in self.tool_calls and len(self.tool_calls) >= MAX_TOOL_TYPES:
             key = "other"
+        if (self._prior_replay or self._prior_row is not None) and key != "other":
+            self._raw_tool_labels[key] = name
         self.tool_calls[key] += 1
         return key
 
@@ -3170,8 +3695,10 @@ class Summary:
         step = {"at": now, "kind": kind, "status": status, "label": label}
         self.steps.append(step)
         if self.replay is not None:
-            self.replay.emit(now, "error" if kind == "error" else "tool_start",
-                             title=self.replay.preview(label), status=status)
+            replay_kind = "error" if kind == "error" else "tool_start"
+            seq = self.replay.emit(now, replay_kind, title=self.replay.preview(label), status=status)
+            if seq is not None and self._prior_replay:
+                self._align_prior_step_record(seq, replay_kind, label)
         return step
 
     def _record_activity(self, step: dict, verb: str, path: object = None) -> None:
@@ -3207,8 +3734,10 @@ class Summary:
         step, command, identity = entry
         step["status"] = "error" if error else "ok"
         if self.replay is not None:
-            self.replay.emit(now, "tool_end", title=self.replay.preview(step["label"]),
-                             status=step["status"], output_preview=self.replay.preview(output))
+            seq = self.replay.emit(now, "tool_end", title=self.replay.preview(step["label"]),
+                                   status=step["status"], output_preview=self.replay.preview(output))
+            if seq is not None and self._prior_replay:
+                self._align_prior_finished_record(seq, step["label"], output)
         if error:
             self._failure_streak = self._failure_streak + 1 if identity == self._last_failure else 1
             self._last_failure = identity
@@ -3659,7 +4188,9 @@ class Summary:
             if done and ident not in self._seen_items:
                 self._seen_items.add(ident)
                 if self.replay is not None and isinstance(item.get("text"), str):
-                    self.replay.emit(now, "assistant", text=self.replay.preview(item["text"]))
+                    seq = self.replay.emit(now, "assistant", text=self.replay.preview(item["text"]))
+                    if seq is not None and self._prior_replay:
+                        self._align_prior_assistant(seq, "assistant", item["text"])
             return
         if ident not in self._seen_items:
             self._seen_items.add(ident)
@@ -3861,6 +4392,8 @@ class Session:
         self.parent_job_id = parent_job_id
         self.observe_only = observe_only
         self._preserve_prior = defer_replay_truncate
+        self._prior_redaction_loaded = not defer_replay_truncate
+        self._cancel_scan = cancel_replay_scan
         self._adopted_cutover = False
         self._read_error = False
         self._finish_requested = False
@@ -3969,6 +4502,34 @@ class Session:
         except Exception as exc:
             self._warn("replay", f"telemetry: replay flush skipped ({type(exc).__name__})")
 
+    def _prepare_prior_redaction(self) -> None:
+        self._prior_redaction_loaded = True
+        if self._finish_requested or (self._cancel_scan is not None and self._cancel_scan.is_set()):
+            return
+        prior_replay: dict[int, dict[str, Any]] = {}
+        if self.replay is not None and self.replay.log.pending_reset:
+            try:
+                prior_replay = self.replay.load_prior_redacted()
+            except Exception:
+                prior_replay = {}
+        prior_row: _PriorRow | None = None
+        if not self._finish_requested and (self._cancel_scan is None or not self._cancel_scan.is_set()):
+            try:
+                with closing(self.connect()) as connection:
+                    row = connection.execute(
+                        f"SELECT parent_job_id, events, plan, current_task, last_finished, "
+                        f"subagents, live_activity, steps FROM {TABLE} WHERE job_id = ?",
+                        (self.job_id,),
+                    ).fetchone()
+            except Exception:
+                row = None
+            if row is not None and row[0] == self.parent_job_id:
+                if any(isinstance(val, str) and HIDDEN in val for val in row[2:]):
+                    prior_row = _parse_prior_row(row)
+        if prior_replay or prior_row is not None:
+            with self._lock:
+                self.summary.set_prior_redaction(prior_replay, prior_row)
+
     def _consume(self, stream: IO[bytes]) -> bool:
         skipping = False
         event_line = False
@@ -4027,6 +4588,8 @@ class Session:
                         self.flush()
                 self._passthrough(chunk)
                 continue
+            if not self._prior_redaction_loaded:
+                self._prepare_prior_redaction()
             now = self.clock()
             changed = False
             with self._lock:

@@ -6510,3 +6510,892 @@ def test_local_docker_telemetry_event_log_cutover_preserves_redacted_prefix_acro
     assert [rec["seq"] for rec in records] == expected_seqs
     assert records[-1]["text"] == "new action"
     assert not logs
+
+
+@pytest.mark.parametrize("with_post_restart_updates", [True, False])
+def test_local_docker_telemetry_healthy_adoption_preserves_plan_subagent_and_live_column_redaction(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    with_post_restart_updates: bool,
+) -> None:
+    _skip_non_fake_local_docker()
+    secret_a = "alpha harbor phrase"
+    secret_b = "beta orchard phrase"
+    event_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_live_scrub_1",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_todo_1",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {
+                                "content": f"rotate key {secret_a} and check {secret_b}",
+                                "activeForm": f"rotating {secret_a}",
+                                "status": "in_progress",
+                            }
+                        ]
+                    },
+                }
+            ],
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+        },
+    }
+    event_2 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_live_scrub_2",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_task_1",
+                    "name": "Task",
+                    "input": {
+                        "subagent_type": f"agent {secret_a}",
+                        "description": f"probe {secret_a}",
+                    },
+                }
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 8},
+        },
+    }
+    event_3 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_live_scrub_3",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_todo_2",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {
+                                "content": f"rotate key {secret_a} and check {secret_b}",
+                                "activeForm": f"rotating {secret_a}",
+                                "status": "completed",
+                            },
+                            {
+                                "content": f"verify {secret_b}",
+                                "activeForm": f"verifying {secret_b}",
+                                "status": "in_progress",
+                            },
+                        ]
+                    },
+                }
+            ],
+            "usage": {"input_tokens": 30, "output_tokens": 6},
+        },
+    }
+    event_4 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_live_scrub_4",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_task_2",
+                    "name": "Task",
+                    "input": {
+                        "subagent_type": "explorer",
+                        "description": f"check {secret_b}",
+                    },
+                }
+            ],
+            "usage": {"input_tokens": 20, "output_tokens": 4},
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        replayed = (event_1, event_2, event_3, event_4) if with_post_restart_updates else (event_1, event_2)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(*replayed)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN": secret_a,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(event_1, event_2))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and len(stream_path.read_text(encoding="utf-8").splitlines()) == 4)
+        lab.tick()
+        before_row = lab.telemetry_row(lane_id)
+        assert before_row is not None
+        assert before_row["events"] == 2
+        prior_text = stream_path.read_text(encoding="utf-8")
+        assert secret_a not in prior_text
+        assert secret_a not in (before_row["plan"] or "")
+        assert secret_a not in (before_row["current_task"] or "")
+        assert secret_a not in (before_row["live_activity"] or "")
+        assert secret_a not in (before_row["subagents"] or "")
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = secret_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        replay_text = stream_path.read_text(encoding="utf-8")
+        replay_lines = replay_text.splitlines()
+        prior_lines = prior_text.splitlines()
+        assert replay_lines[:4] == prior_lines
+        assert secret_a not in replay_text
+
+        adopted_row = lab.telemetry_row(lane_id)
+        assert adopted_row is not None
+        for col in ("plan", "current_task", "last_finished", "subagents", "live_activity"):
+            val = adopted_row[col] or ""
+            assert secret_a not in val, f"{col} leaked secret_a: {val!r}"
+            assert secret_b not in val, f"{col} leaked secret_b: {val!r}"
+
+        if with_post_restart_updates:
+            assert len(replay_lines) == 8
+            plan_rec = json.loads(replay_lines[5])
+            assert plan_rec["kind"] == "plan"
+            assert plan_rec["plan"] == [
+                {"text": "rotate key [redacted-env] and check [redacted-env]", "status": "done"},
+                {"text": "verify [redacted-env]", "status": "in_progress"},
+            ]
+            sub_rec = json.loads(replay_lines[7])
+            assert sub_rec["kind"] == "subagent"
+            assert [item["kind"] for item in sub_rec["subagents"]] == ["agent [redacted-env]", "explorer"]
+            assert [item["description"] for item in sub_rec["subagents"]] == [
+                "probe [redacted-env]",
+                "check [redacted-env]",
+            ]
+            assert adopted_row["last_finished"] == "rotate key [redacted-env] and check [redacted-env]"
+            assert adopted_row["current_task"] == "verifying [redacted-env]"
+        else:
+            assert len(replay_lines) == 4
+            assert json.loads(adopted_row["plan"]) == [
+                {"text": "rotate key [redacted-env] and check [redacted-env]", "status": "in_progress"}
+            ]
+            assert adopted_row["current_task"] == "rotating [redacted-env]"
+            assert adopted_row["live_activity"] == "rotating [redacted-env]"
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["finished_at"] is not None
+        for col in ("plan", "current_task", "last_finished", "subagents", "live_activity"):
+            val = final_row[col] or ""
+            assert secret_a not in val, f"final {col} leaked secret_a: {val!r}"
+            assert secret_b not in val, f"final {col} leaked secret_b: {val!r}"
+    finally:
+        close_writer()
+
+
+def test_local_docker_telemetry_healthy_adoption_preserves_active_form_tool_name_and_task_lifecycle_redaction(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    secret_a = "cobalt harbor phrase"
+    secret_b = "amber orchard phrase"
+    event_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_edge_1",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_custom_1",
+                    "name": f"mcp_{secret_a}",
+                    "input": {},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_tc_1",
+                    "name": "TaskCreate",
+                    "input": {
+                        "subject": "plain subject",
+                        "activeForm": f"active only {secret_a}",
+                    },
+                },
+            ],
+        },
+    }
+    event_2 = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu_tc_1", "content": "Task #1 created successfully"},
+            ],
+        },
+    }
+    event_3 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_edge_3",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_tu_1",
+                    "name": "TaskUpdate",
+                    "input": {"taskId": "1", "status": "in_progress"},
+                }
+            ],
+        },
+    }
+    event_4 = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu_custom_1", "content": "ok"},
+            ],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2, event_3, event_4)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN": secret_a,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(event_1, event_2, event_3))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and len(stream_path.read_text(encoding="utf-8").splitlines()) >= 5)
+        lab.tick()
+        before_row = lab.telemetry_row(lane_id)
+        assert before_row is not None
+        assert before_row["events"] == 3
+        assert before_row["current_task"] == "active only [redacted-env]"
+        assert secret_a not in (before_row["tool_calls"] or "")
+        assert secret_a not in (before_row["steps"] or "")
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = secret_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        replay_text = stream_path.read_text(encoding="utf-8")
+        assert secret_a not in replay_text
+        adopted_row = lab.telemetry_row(lane_id)
+        assert adopted_row is not None
+        assert adopted_row["current_task"] == "active only [redacted-env]"
+        assert adopted_row["live_activity"] == "active only [redacted-env]"
+        assert secret_a not in (adopted_row["tool_calls"] or "")
+        assert secret_a not in (adopted_row["steps"] or "")
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+    finally:
+        close_writer()
+
+
+def test_local_docker_telemetry_healthy_adoption_preserves_live_redaction_across_multiple_restarts_and_whole_values(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    secret_a = "first harbor phrase"
+    secret_b = "second orchard phrase"
+    secret_c = "third meadow phrase"
+    event_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_mlive_1",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_ml_1",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {"content": secret_a, "activeForm": f"doing {secret_a}", "status": "in_progress"},
+                        ]
+                    },
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_ms_1",
+                    "name": "Task",
+                    "input": {"subagent_type": "explorer", "description": secret_a},
+                },
+            ],
+        },
+    }
+    event_2 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_mlive_2",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_ml_2",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {"content": secret_a, "status": "completed"},
+                            {"content": f"step {secret_b}", "activeForm": f"running {secret_b}", "status": "in_progress"},
+                        ]
+                    },
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_ms_2",
+                    "name": "Task",
+                    "input": {"subagent_type": "explorer", "description": f"scan {secret_b}"},
+                },
+            ],
+        },
+    }
+    event_3 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_mlive_3",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_ml_3",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {"content": secret_a, "status": "completed"},
+                            {"content": f"step {secret_b}", "status": "completed"},
+                            {"content": f"finish {secret_c}", "activeForm": f"finishing {secret_c}", "status": "in_progress"},
+                        ]
+                    },
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_ms_3",
+                    "name": "Task",
+                    "input": {"subagent_type": "explorer", "description": f"audit {secret_c}"},
+                },
+            ],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        if calls == 2:
+            return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2)), already_exited=True)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2, event_3)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN": secret_a,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(event_1))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and len(stream_path.read_text(encoding="utf-8").splitlines()) == 4)
+        lab.tick()
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = secret_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        second_entry = lab.worker._telemetry[lane_id]
+        assert second_entry._thread is not None
+        second_entry._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = secret_c
+        lab.worker = lab.new_worker()
+        lab.tick()
+        third_entry = lab.worker._telemetry[lane_id]
+        assert third_entry._thread is not None
+        third_entry._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        replay_text = stream_path.read_text(encoding="utf-8")
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        for secret in (secret_a, secret_b, secret_c):
+            assert secret not in replay_text
+            for col in ("plan", "current_task", "last_finished", "subagents", "live_activity"):
+                assert secret not in (final_row[col] or "")
+        assert json.loads(final_row["plan"]) == [
+            {"text": "[redacted-env]", "status": "done"},
+            {"text": "step [redacted-env]", "status": "done"},
+            {"text": "finish [redacted-env]", "status": "in_progress"},
+        ]
+        assert final_row["last_finished"] == "step [redacted-env]"
+        assert final_row["current_task"] == "finishing [redacted-env]"
+    finally:
+        close_writer()
+
+
+def test_local_docker_telemetry_healthy_adoption_preserves_plan_and_subagent_redaction_when_rotated(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _skip_non_fake_local_docker()
+    monkeypatch.setattr(telemetry, "MAX_LOG_BYTES", 450)
+    secret_a = "rotated harbor phrase"
+    secret_b = "rotated orchard phrase"
+    event_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_rot_live_1",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_rot_todo_1",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {
+                                "content": f"rotate key {secret_a}",
+                                "activeForm": f"rotating {secret_a}",
+                                "status": "in_progress",
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
+    }
+    event_2 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_rot_live_2",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_rot_task_1",
+                    "name": "Task",
+                    "input": {
+                        "subagent_type": f"agent {secret_a}",
+                        "description": f"probe {secret_a}",
+                    },
+                }
+            ],
+        },
+    }
+    event_3 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_rot_live_3",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_rot_todo_2",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {
+                                "content": f"rotate key {secret_a}",
+                                "activeForm": f"rotating {secret_a}",
+                                "status": "completed",
+                            },
+                            {
+                                "content": f"verify {secret_b}",
+                                "activeForm": f"verifying {secret_b}",
+                                "status": "in_progress",
+                            },
+                        ]
+                    },
+                }
+            ],
+        },
+    }
+    event_4 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_rot_live_4",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_rot_task_2",
+                    "name": "Task",
+                    "input": {
+                        "subagent_type": "explorer",
+                        "description": f"check {secret_b}",
+                    },
+                }
+            ],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2, event_3, event_4)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN": secret_a,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(event_1, event_2))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        rotated_path = stream_path.with_name(stream_path.name + ".1")
+        _wait_until(
+            lambda: stream_path.exists()
+            and rotated_path.exists()
+            and '"kind": "subagent"' in stream_path.read_text(encoding="utf-8")
+        )
+        lab.tick()
+        assert '"kind": "plan"' in rotated_path.read_text(encoding="utf-8")
+        assert secret_a not in (rotated_path.read_text(encoding="utf-8") + stream_path.read_text(encoding="utf-8"))
+
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = secret_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        combined = (
+            (rotated_path.read_text(encoding="utf-8") if rotated_path.exists() else "")
+            + stream_path.read_text(encoding="utf-8")
+        )
+        assert secret_a not in combined
+        assert secret_b not in combined
+        assert "verify [redacted-env]" in combined
+        assert "check [redacted-env]" in combined
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["events"] == 4
+        for col in ("plan", "current_task", "last_finished", "subagents", "live_activity"):
+            val = final_row[col] or ""
+            assert secret_a not in val, f"{col} leaked secret_a: {val!r}"
+            assert secret_b not in val, f"{col} leaked secret_b: {val!r}"
+        assert final_row["last_finished"] == "rotate key [redacted-env]"
+        assert final_row["current_task"] == "verifying [redacted-env]"
+    finally:
+        close_writer()
+
+
+def test_local_docker_telemetry_healthy_adoption_db_behind_replay_and_non_adoption_truncates(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    secret_a1 = "quartz harbor phrase"
+    secret_a2 = "basalt canyon phrase"
+    secret_b = "cedar orchard phrase"
+    event_1 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_behind_1",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_behind_todo_1",
+                    "name": "TodoWrite",
+                    "input": {
+                        "todos": [
+                            {
+                                "content": "plain task",
+                                "activeForm": f"working {secret_a1}",
+                                "status": "in_progress",
+                            }
+                        ]
+                    },
+                }
+            ],
+        },
+    }
+    event_2 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_behind_2",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_behind_task_1",
+                    "name": "Task",
+                    "input": {
+                        "subagent_type": "explorer",
+                        "description": f"inspect {secret_a2}",
+                    },
+                }
+            ],
+        },
+    }
+    event_3 = {
+        "type": "assistant",
+        "message": {
+            "id": "msg_behind_3",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_behind_task_2",
+                    "name": "Task",
+                    "input": {
+                        "subagent_type": "explorer",
+                        "description": f"follow {secret_b}",
+                    },
+                }
+            ],
+        },
+    }
+
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
+    calls = 0
+
+    def close_writer() -> None:
+        if not writer.closed:
+            writer.close()
+
+    def stream_factory(agent_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeLogProc(reader, on_terminate=close_writer)
+        return _FakeLogProc(io.BytesIO(_claude_stream_lines(event_1, event_2, event_3)), already_exited=True)
+
+    runner = _FakeLocalDockerRunner(stream_factory)
+    lab = _LocalDockerLab(
+        tmp_path,
+        runner,
+        environ={
+            telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root),
+            "QA_SYNTHETIC_TOKEN_1": secret_a1,
+            "QA_SYNTHETIC_TOKEN_2": secret_a2,
+        },
+    )
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+
+    try:
+        lab.tick()
+        lane_id = lab.lane_id()
+        writer.write(_claude_stream_lines(event_1))
+        stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
+        _wait_until(lambda: stream_path.exists() and len(stream_path.read_text(encoding="utf-8").splitlines()) == 2)
+        lab.tick()
+        before_row = lab.telemetry_row(lane_id)
+        assert before_row is not None
+        assert before_row["events"] == 1
+        assert before_row["current_task"] == "working [redacted-env]"
+        assert secret_a1 not in stream_path.read_text(encoding="utf-8")
+
+        writer.write(_claude_stream_lines(event_2))
+        _wait_until(lambda: len(stream_path.read_text(encoding="utf-8").splitlines()) == 4)
+        first_entry = lab.worker._telemetry[lane_id]
+        close_writer()
+        assert first_entry._thread is not None
+        first_entry._thread.join(timeout=2.0)
+
+        db_before_restart = lab.telemetry_row(lane_id)
+        assert db_before_restart is not None
+        assert db_before_restart["events"] == 1
+
+        lab._worker_environ.pop("QA_SYNTHETIC_TOKEN_1", None)
+        lab._worker_environ.pop("QA_SYNTHETIC_TOKEN_2", None)
+        lab._worker_environ["QA_SYNTHETIC_TOKEN"] = secret_b
+        lab.worker = lab.new_worker()
+        lab.tick()
+        adopted = lab.worker._telemetry[lane_id]
+        assert adopted._thread is not None
+        adopted._thread.join(timeout=2.0)
+        lab.tick()
+
+        lab.silent.discard((0, 1))
+        lab.tick(2)
+        assert lab.header()["result"] == "PASS"
+
+        replay_text = stream_path.read_text(encoding="utf-8")
+        final_row = lab.telemetry_row(lane_id)
+        assert final_row is not None
+        assert final_row["events"] == 3
+        for secret in (secret_a1, secret_a2, secret_b):
+            assert secret not in replay_text
+            for col in ("plan", "current_task", "last_finished", "subagents", "live_activity"):
+                assert secret not in (final_row[col] or "")
+        assert final_row["current_task"] == "working [redacted-env]"
+        assert final_row["live_activity"] == "working [redacted-env]"
+        assert [item["description"] for item in json.loads(final_row["subagents"])] == [
+            "inspect [redacted-env]",
+            "follow [redacted-env]",
+        ]
+    finally:
+        close_writer()
+
+    non_adopt_dir = tmp_path / "non-adopt"
+    non_adopt_db = non_adopt_dir / "orch.db"
+    non_adopt_dir.mkdir(parents=True, exist_ok=True)
+    prior_stream = non_adopt_dir / telemetry.REPLAY_LOG_NAME
+    prior_stream.write_text(
+        json.dumps({"seq": 1, "ts": 1.0, "kind": "assistant", "text": "prior [redacted-env]"}) + "\n"
+        + json.dumps({"seq": 2, "ts": 2.0, "kind": "assistant", "text": "stale second line"}) + "\n",
+        encoding="utf-8",
+    )
+    with sqlite3.connect(non_adopt_db) as conn:
+        telemetry.ensure_table(conn)
+        conn.execute(
+            "INSERT INTO job_telemetry (job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, "
+            "events, turns, tool_calls, files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, "
+            "steps, current_task) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("job-non-adopt", "qa", "claude", REPO, 1.0, 2.0, 1.0, 1, 1, "{}", 0, 0, 0, 0, 0, 0, "[]", "working [redacted-env]"),
+        )
+    logs: list[str] = []
+    raw_log = telemetry.EventLog(non_adopt_dir / telemetry.RAW_LOG_NAME, log=logs.append)
+    session = telemetry.Session(
+        connect=lambda: sqlite3.connect(non_adopt_db),
+        job_id="job-non-adopt",
+        bot="qa",
+        repo=REPO,
+        harness="claude",
+        flags=telemetry.StreamFlags(["claude"], "claude", True, "claude"),
+        raw_log=raw_log,
+        scrub=telemetry.Scrubber({}),
+        log=logs.append,
+        defer_replay_truncate=False,
+    )
+    assert session._prior_redaction_loaded is True
+    session.consume(io.BytesIO(_claude_stream_lines(event_1)))
+    session.finish(0)
+    lines = [json.loads(line) for line in prior_stream.read_text(encoding="utf-8").splitlines()]
+    assert [rec["seq"] for rec in lines] == [1, 2]
+    assert all("stale second line" not in json.dumps(rec) for rec in lines)
+    with sqlite3.connect(non_adopt_db) as conn:
+        current_task = conn.execute(
+            "SELECT current_task FROM job_telemetry WHERE job_id = ?", ("job-non-adopt",)
+        ).fetchone()[0]
+    assert current_task == f"working {secret_a1}"
