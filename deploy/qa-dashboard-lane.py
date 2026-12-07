@@ -72,7 +72,6 @@ DRAWER_JOBS = ("live", "missing", "none")
 DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-DRAWER_KINDS = ("assistant", "tool_start", "tool_end", "plan", "subagent")
 
 
 def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
@@ -181,8 +180,7 @@ def emit(run: Path) -> int:
     job = json.loads((run / "drawer.json").read_text())["live"]
     stream = run / "replay" / job / "stream.jsonl"
     seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
-    record = {"seq": seq, "ts": time.time(), "kind": DRAWER_KINDS[(seq - 1) % len(DRAWER_KINDS)],
-              "text": f"frame {seq}"}
+    record = {"seq": seq, "ts": time.time(), "kind": "assistant", "text": f"frame {seq}"}
     with stream.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
     return seq

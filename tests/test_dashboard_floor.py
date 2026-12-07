@@ -1095,9 +1095,18 @@ def _drawer_harness(session: dict | None, replies: list[dict], root: str = "fl-w
               "      const panel = sd && find(sd, n => n.className === 'sd-panel');\n"
               "      const sdBody = sd && find(sd, n => n.className === 'sd-body');\n"
               "      const badge = sd && find(sd, n => n.classList.contains('sd-badge') && !n.hidden);\n"
+              "      const items = sdBody ? all(sdBody, 'li').filter(n => 'data-seq' in n.attrs) : [];\n"
+              "      const part = (n, cls) => { const c = find(n, x => x.classList.contains(cls)); return c ? c.textContent : null; };\n"
+              "      const section = cls => { const d = sdBody && find(sdBody, n => n.classList.contains(cls));\n"
+              "        return d && !d.hidden ? {open: !!d.open, summary: part(d, 'sd-sum'),\n"
+              "          rows: all(d, 'li').map(n => [n.className, n.textContent])} : null; };\n"
               "      steps.push({drawer: arg, hidden: sd ? !!sd.hidden : null, head: head ? head.textContent : null,\n"
               "        body: sdBody ? sdBody.textContent : null, badge: badge ? badge.textContent : null,\n"
-              "        frames: sdBody ? all(sdBody, 'li').map(n => Number(n.attrs['data-seq'])) : [],\n"
+              "        frames: items.map(n => Number(n.attrs['data-seq'])),\n"
+              "        transcript: items.map(n => { const d = find(n, c => c.tagName === 'details');\n"
+              "          return {seq: Number(n.attrs['data-seq']), cls: n.className, text: n.textContent, open: d ? !!d.open : null,\n"
+              "            status: part(n, 'sd-status'), dur: part(n, 'sd-dur'), preview: part(n, 'sd-preview')}; }),\n"
+              "        plan: section('sd-plan'), agents: section('sd-agents'),\n"
               "        signin: !!(sdBody && find(sdBody, n => n.tagName === 'button' && n.textContent === 'Sign in with GitHub')),\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
               "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
@@ -1255,8 +1264,9 @@ STREAM_A, STREAM_B = f"/api/jobs/{JOB_A}/stream", f"/api/jobs/{JOB_B}/stream"
 END = ["end", -1]
 
 
-def _frame(seq: int, kind: str = "text", at: int = -1) -> list:
-    return ["frame", [at, {"seq": seq, "ts": 1800000000.0 + seq, "kind": kind}]]
+def _frame(seq: int, kind: str = "assistant", at: int = -1, **fields) -> list:
+    record = {"seq": seq, "ts": 1800000000.0 + seq, "kind": kind}
+    return ["frame", [at, record | ({"text": f"line {seq}"} if kind == "assistant" else {}) | fields]]
 
 
 @pytest.fixture
@@ -1345,3 +1355,98 @@ def test_a_reconnect_keeps_the_stream_and_renders_each_seq_once(tmp_path: Path, 
     assert snap["streams"][0] == ("open", STREAM_A) and ("open", STREAM_A) not in snap["streams"][1:]
     assert snap["dropped"]["frames"] == [1, 2, 3] and NO_STREAM not in snap["dropped"]["body"]
 
+
+def _transcript(tmp_path: Path, streaming: dict, frames: list) -> dict:
+    return _run_drawer(tmp_path, streaming, [OPEN_A, *frames, ["snap", "seen"]])["seen"]
+
+
+@needs_node
+def test_assistant_narration_renders_in_order_with_its_text(tmp_path: Path, streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [_frame(1), _frame(2, text="two\nlines")])
+    assert [(row["seq"], row["text"]) for row in seen["transcript"]] == [(1, "line 1"), (2, "two\nlines")]
+    assert all("sd-say" in row["cls"].split() for row in seen["transcript"])
+    assert seen["plan"] is None and seen["agents"] is None
+
+
+@needs_node
+def test_a_tool_call_pairs_into_one_collapsed_card_with_status_duration_and_preview(tmp_path: Path,
+                                                                                    streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [
+        OPEN_A, _frame(1, "tool_start", title="pytest", status="running"), ["snap", "running"],
+        _frame(2, "tool_end", ts=1800000003.4, title="pytest", status="ok", output_preview="3 passed"),
+        ["snap", "done"]])
+    running, done = snap["running"]["transcript"], snap["done"]["transcript"]
+    assert [(r["seq"], r["status"], r["dur"]) for r in running] == [(1, "running", "")]
+    assert len(done) == 1
+    card = done[0]
+    assert card["seq"] == 1 and "sd-tool" in card["cls"].split() and "pytest" in card["text"]
+    assert (card["status"], card["dur"], card["preview"], card["open"]) == ("ok", "2.4s", "3 passed", False)
+
+
+@needs_node
+def test_two_calls_of_one_tool_pair_first_in_first_out(tmp_path: Path, streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [
+        _frame(1, "tool_start", title="bash", status="running"),
+        _frame(2, "tool_start", title="bash", status="running"),
+        _frame(3, "tool_end", ts=1800000004.0, title="bash", status="ok", output_preview="first"),
+        _frame(4, "tool_end", ts=1800000034.0, title="bash", status="error", output_preview="second")])
+    assert [(r["seq"], r["status"], r["dur"], r["preview"]) for r in seen["transcript"]] == [
+        (1, "ok", "3.0s", "first"), (2, "error", "32s", "second")]
+
+
+@needs_node
+def test_a_failed_tool_and_an_error_record_read_as_errors(tmp_path: Path, streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [
+        _frame(1, "tool_end", title="deploy", status="error", output_preview="boom"),
+        _frame(2, "error", title="runner crashed", status="error")])
+    tool, error = seen["transcript"]
+    assert "sd-tool-error" in tool["cls"].split() and tool["status"] == "error"
+    assert (tool["dur"], tool["preview"], tool["open"]) == ("", "boom", False)
+    assert "sd-error" in error["cls"].split() and error["text"] == "runner crashed"
+
+
+@needs_node
+def test_browser_and_steer_records_render_nothing_and_later_frames_still_render(tmp_path: Path,
+                                                                                streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [_frame(1), _frame(2, "browser", url="https://example.com"),
+                                             _frame(3, "steer", text="go"), _frame(4), _frame(3)])
+    assert seen["frames"] == [1, 4]
+    assert "example.com" not in seen["body"] and "go" not in seen["body"].split()
+
+
+@needs_node
+def test_a_plan_renders_a_checklist_that_each_record_replaces(tmp_path: Path, streaming: dict) -> None:
+    first = [{"text": "read", "status": "done"}, {"text": "write", "status": "in_progress"},
+             {"text": "ship", "status": "pending"}]
+    second = [{"text": "read", "status": "done"}, {"text": "write", "status": "done"},
+              {"text": "ship", "status": "in_progress"}, {"text": "skip", "status": "cancelled"},
+              {"text": "odd", "status": "later"}]
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1, "plan", plan=first), ["snap", "first"],
+                                             _frame(2, "plan", plan=second), ["snap", "second"],
+                                             _frame(3, "plan", plan="nope"), ["snap", "bad"]])
+    assert snap["first"]["plan"] == {"open": True, "summary": "Plan · 1 of 3 done", "rows": [
+        ["sd-plan-done", "[x]read"], ["sd-plan-in_progress", "[>]write"], ["sd-plan-pending", "[ ]ship"]]}
+    plan = snap["second"]["plan"]
+    assert plan["summary"] == "Plan · 2 of 5 done"
+    assert [row[1] for row in plan["rows"]] == ["[x]read", "[x]write", "[>]ship", "[-]skip", "[ ]odd"]
+    assert snap["second"]["frames"] == [] and snap["second"]["body"].count("Plan ·") == 1
+    assert snap["bad"]["plan"] == {"open": True, "summary": "Plan · 0 of 0 done", "rows": []}
+
+
+@needs_node
+def test_sub_agents_render_rows_and_counts_that_later_records_update(tmp_path: Path, streaming: dict) -> None:
+    spawned = [{"kind": "explore", "description": "map the drawer", "status": "running"},
+               {"kind": "review", "description": "read the diff", "status": "running"}]
+    later = [dict(spawned[0], status="finished"), dict(spawned[1], status="failed"),
+             {"kind": "fix", "description": "patch it", "status": "queued"}]
+    snap = _run_drawer(tmp_path, streaming, [OPEN_A, _frame(1, "subagent", subagents=spawned), ["snap", "spawned"],
+                                             _frame(2, "subagent", subagents=later), ["snap", "later"]])
+    assert snap["spawned"]["agents"] == {"open": True, "summary": "Sub-agents · 2 spawned · 2 running", "rows": [
+        ["sd-agent sd-agent-running", "exploremap the drawerrunning"],
+        ["sd-agent sd-agent-running", "reviewread the diffrunning"]]}
+    agents = snap["later"]["agents"]
+    assert agents["summary"] == "Sub-agents · 3 spawned · 0 running"
+    assert agents["rows"] == [["sd-agent sd-agent-finished", "exploremap the drawerfinished"],
+                              ["sd-agent sd-agent-failed", "reviewread the difffailed"],
+                              ["sd-agent", "fixpatch itqueued"]]
+    assert snap["later"]["body"].count("Sub-agents ·") == 1
