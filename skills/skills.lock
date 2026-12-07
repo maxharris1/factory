@@ -595,7 +595,7 @@ factory:
   verify-factory/features/dashboard-backlog-gates.md: f8a5d632ffb9e688fc43ca84b1ad768d08e722bb315d36cdd527e6e6882dca4c
   verify-factory/features/dashboard-inbox-order.md: bbcd4cb517b38af1606eadf8a226326eb31342db26b5c12be11340510a24cd18
   verify-factory/features/dashboard-inbox-repos.md: 2f01b4eedd1de5715ecb68626b35afffba55d9acf2463637c323cf64957fd6d2
-  verify-factory/features/dashboard-mission-control.md: 7093be6f13fe0da197d48a36cff00c34d94b0e28b69445f37c0d5979639dcc71
+  verify-factory/features/dashboard-mission-control.md: 5da9ba61e7999820aa4eac2fc9411deb71f896b83004950b58828305657c9380
   verify-factory/features/dashboard-session-drawer.md: 94a852ef30ed0266ec15333209e3b7c26f363844cd80ee7af652985d10ae52b7
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
