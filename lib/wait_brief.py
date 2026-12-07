@@ -62,16 +62,18 @@ import sqlite3
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeVar, cast, get_args
 from urllib.error import URLError
 
-from lib.max_actions import ACTIONS, WHYS, ActionName, Why, ticket_wait
+from lib.max_actions import ACTIONS, WHYS, ActionName, Wait, Why, ticket_wait, ticket_waits
 
 if TYPE_CHECKING:
+    from markdown_it.token import Token
+
     from lib.orch_yml import OrchConfig, WaitBriefConfig
 
 RejectReason = Literal[
@@ -122,6 +124,30 @@ T = TypeVar("T", bound=str)
 
 FENCED_JSON = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
 BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_GOAL_TITLE = re.compile(r"^goal\s*:?$", re.IGNORECASE)
+_INLINE_LABEL = re.compile(r"^ {0,3}(?:\*\*|__).+?(?::(?:\*\*|__)|(?:\*\*|__)\s*:)[ \t]*(.*)$")
+_GOAL_BULLET = re.compile(
+    r"^[ \t]*[-*+][ \t]+(?:\*\*|__)?goal(?::(?:\*\*|__)|(?:\*\*|__)?\s*:)[ \t]*(.+)$",
+    re.IGNORECASE,
+)
+
+
+class _CommentLike(Protocol):
+    id: str
+    author: str
+    body: str
+
+
+class _TicketLike(Protocol):
+    repo: str
+    ticket_id: str
+    comments: Sequence[_CommentLike]
+    issue_body: str | None
+    brief_text: str | None
+    brief_comment: _CommentLike | None
+    brief: str | None
+    pr_title: str | None
 
 
 @dataclass(frozen=True)
@@ -260,6 +286,155 @@ def enabled(config: WaitBriefConfig | None, environ: Mapping[str, str]) -> bool:
         return False
     value = environ.get(config.api_key_env)
     return isinstance(value, str) and bool(value.strip())
+
+
+def _brief_body(ticket: _TicketLike) -> str | None:
+    if ticket.brief_text and ticket.brief_text.strip():
+        return ticket.brief_text
+    if ticket.brief_comment is not None:
+        from lib.handoff import HandoffError, parse_comment
+
+        try:
+            body = parse_comment(ticket.brief_comment.body).body
+        except HandoffError:
+            body = ticket.brief_comment.body
+        if body.strip():
+            return body
+    if ticket.brief and ticket.brief.strip() and not _URL_SCHEME.match(ticket.brief.strip()):
+        return ticket.brief
+    return None
+
+
+def _inline_labels(
+    tokens: Sequence[Token], lines: Sequence[str], label_level: int
+) -> list[tuple[int, int, int, str, str]]:
+    found: list[tuple[int, int, int, str, str]] = []
+    for index, token in enumerate(tokens[:-1]):
+        if token.type != "paragraph_open" or token.level != 0 or token.map is None:
+            continue
+        children = [
+            child
+            for child in tokens[index + 1].children or []
+            if child.type != "text" or child.content
+        ]
+        kinds = [child.type for child in children[:4]]
+        if kinds[:3] != ["strong_open", "text", "strong_close"] or kinds[3:] in ([], ["softbreak"]):
+            continue
+        title = children[1].content.strip()
+        after_colon = children[3].type == "text" and children[3].content.lstrip().startswith(":")
+        if not (title.endswith(":") or after_colon):
+            continue
+        match = _INLINE_LABEL.match(lines[token.map[0]])
+        if match is not None:
+            found.append((token.map[0], token.map[0] + 1, label_level, title, match.group(1).strip()))
+    return found
+
+
+def _goal_section(text: str | None) -> str:
+    if not text or not text.strip():
+        return ""
+    from lib.evidence import criteria
+
+    lines = text.splitlines()
+    tokens = criteria._parse(lines)
+    markers = sorted(
+        [
+            (line, tokens[index].map[1] if tokens[index].map is not None else line + 1, level, title, None)
+            for index, line, level, title in criteria._headings(tokens)
+        ]
+        + [(line, line + 1, level, title, None) for _, line, level, title in criteria._labels(tokens)]
+        + _inline_labels(tokens, lines, criteria._LABEL_LEVEL),
+        key=lambda item: item[0],
+    )
+    starts = [
+        (line, body_start, level, inline)
+        for line, body_start, level, title, inline in markers
+        if _GOAL_TITLE.match(title)
+    ]
+    if not starts:
+        return ""
+    start, body_start, level, inline = starts[0]
+    end = len(lines)
+    for line, _, other, title, _ in markers:
+        if line > start and (
+            other <= level or criteria._AC_HEADING.match(title) or criteria._END_HEADING.match(title)
+        ):
+            end = line
+            break
+    body_lines = ([inline] if inline is not None else []) + lines[body_start:end]
+    return criteria._trim(body_lines)
+
+
+def _goal_bullet(text: str) -> str:
+    from lib.markdown_fences import non_fenced_lines
+
+    for line in non_fenced_lines(text):
+        match = _GOAL_BULLET.match(line)
+        if match is not None:
+            return match.group(1).strip()
+    return ""
+
+
+def brief_input(ticket: _TicketLike, wait: Wait) -> BriefInput:
+    from lib.evidence import criteria
+
+    brief_body = _brief_body(ticket)
+    quoted = criteria.quoted_ticket(brief_body) if brief_body else None
+    has_quoted = bool(brief_body and quoted != brief_body)
+
+    raw_goal = _goal_section(ticket.issue_body)
+    if not raw_goal and brief_body:
+        if has_quoted:
+            raw_goal = _goal_section(quoted)
+        if not raw_goal:
+            raw_goal = _goal_bullet(brief_body)
+        if not raw_goal:
+            raw_goal = _goal_section(brief_body)
+    if not raw_goal:
+        raw_goal = (ticket.pr_title or "").strip()
+    goal = _cap(_redact(raw_goal), INPUT_GOAL_CAP)
+
+    found = criteria.issue_criteria(ticket.issue_body)
+    if found is None and brief_body:
+        if has_quoted:
+            found = criteria.issue_criteria(quoted)
+        if found is None:
+            found = criteria.issue_criteria(brief_body)
+    items = tuple(_cap(_redact(item.text), INPUT_CRITERION_CAP) for item in (found or ())[:INPUT_MAX_CRITERIA])
+
+    comment: TriggerComment | None = None
+    if wait.comment_id is not None:
+        matched = next((item for item in ticket.comments if str(item.id) == wait.comment_id), None)
+        if matched is not None:
+            tracker: Tracker = "linear" if matched.author.startswith("linear:") or "-" in str(matched.id) else "github"
+            author = _cap(" ".join(_redact(matched.author).split()) or "unknown", INPUT_AUTHOR_CAP)
+            body = _cap(_redact(matched.body), INPUT_COMMENT_CAP)
+            comment = TriggerComment(body=body, author=author, tracker=tracker)
+    return BriefInput(goal=goal, criteria=items, comment=comment)
+
+
+def enqueue(connection: sqlite3.Connection, tickets: Iterable[_TicketLike], now: float) -> int:
+    by_key = {(ticket.repo.casefold(), str(ticket.ticket_id)): ticket for ticket in tickets}
+    if not by_key:
+        return 0
+    waits = ticket_waits(connection, by_key.keys())
+    if not waits:
+        return 0
+    from lib import dashboard
+
+    inserted = 0
+    for (repo, ticket_id), derived in waits.items():
+        if derived.wait is None or derived.wait.why == "waiting-external":
+            continue
+        key = dashboard.wait_key(derived.state, derived.wait.as_dict())
+        payload = json.dumps(brief_input(by_key[(repo, ticket_id)], derived.wait).as_dict())
+        inserted += connection.execute(
+            f"INSERT OR IGNORE INTO {WAIT_BRIEFS_TABLE} "
+            "(repo, ticket_id, wait_key, status, input_json, attempts, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'pending', ?, 0, ?, ?)",
+            (repo, ticket_id, key, payload, now, now),
+        ).rowcount
+    return inserted
 
 
 def build_messages(input: BriefInput, packet: Mapping[str, object]) -> tuple[dict[str, str], dict[str, str]]:

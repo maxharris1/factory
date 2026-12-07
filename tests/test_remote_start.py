@@ -3508,6 +3508,77 @@ def test_a_profile_name_reference_never_puts_the_job_token_on_stderr(
     assert json.loads(report.read_text(encoding="utf-8")) == [["--add-dir", str(tmp_path)], JOB_SECRET]
 
 
+def _runner(tmp_path: Path, name: str = "or ch") -> tuple[Path, Path]:
+    seen = tmp_path / "runner.json"
+    runner = tmp_path / "factory root" / "bin" / name
+    runner.parent.mkdir(parents=True)
+    runner.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"json.dump(sys.argv[1:], open({str(seen)!r}, 'w'))\n"
+        "cmd = sys.argv[sys.argv.index('--') + 1:]\nos.execvp(cmd[0], cmd)\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o755)
+    return runner, seen
+
+
+@pytest.mark.parametrize("report_env", [False, True], ids=["plain", "report-env"])
+def test_a_runner_prefix_runs_the_harness_with_its_argv_verbatim(tmp_path: Path, report_env: bool) -> None:
+    ssh = Ssh(tmp_path)
+    home = tmp_path / "bot-home"
+    home.mkdir()
+    runner, seen = _runner(tmp_path)
+    report = tmp_path / "report.json"
+    dump = f"import json, os, sys\njson.dump([sys.argv[1:], os.environ.get('GH_TOKEN')], open({str(report)!r}, 'w'))\n"
+    target = _token_target(tmp_path)
+    prefix = [str(runner), "steer-run", "--spool", "a b $(touch pwn)", "--"]
+    script = remote.start_script(
+        target, [sys.executable, "-c", dump, "x y"], {"GH_TOKEN": JOB_SECRET},
+        guarded_dirs=[str(tmp_path)], insert_at=3, report_env=report_env, runner=prefix,
+    )
+    result = subprocess.run(
+        remote.ssh_argv(target, script), capture_output=True, text=True, timeout=30,
+        env={**ssh.env(), "FAKE_SSH_HOME": str(home)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(seen.read_text(encoding="utf-8")) == [
+        *prefix[1:], sys.executable, "-c", dump, "--add-dir", str(tmp_path), "x y"
+    ]
+    assert json.loads(report.read_text(encoding="utf-8")) == [["--add-dir", str(tmp_path), "x y"], JOB_SECRET]
+    assert Path(remote.launch_record(target)).read_text(encoding="utf-8") == f"{target.tag}\n"
+    assert JOB_SECRET not in result.stderr
+    assert not any(tmp_path.rglob("pwn*"))
+
+
+@pytest.mark.parametrize("missing", ["harness", "runner"])
+def test_a_start_whose_harness_or_runner_is_missing_exits_127_and_records_no_launch(
+    tmp_path: Path, missing: str
+) -> None:
+    ssh = Ssh(tmp_path)
+    home = tmp_path / "bot-home"
+    home.mkdir()
+    runner, seen = _runner(tmp_path)
+    if missing == "runner":
+        runner.unlink()
+    harness = str(tmp_path / "no-harness") if missing == "harness" else "/bin/echo"
+    target = _token_target(tmp_path)
+    script = remote.start_script(target, [harness, "hi"], {}, runner=[str(runner), "--"])
+    result = subprocess.run(
+        remote.ssh_argv(target, script), capture_output=True, text=True, timeout=30,
+        env={**ssh.env(), "FAKE_SSH_HOME": str(home)},
+    )
+    assert result.returncode == 127, result.stderr
+    assert "not found on the login PATH" in result.stderr
+    assert not Path(remote.launch_record(target)).exists()
+    assert not seen.exists()
+
+
+@pytest.mark.parametrize("runner", [[""], ["", "steer-run"]])
+def test_a_start_refuses_a_runner_with_no_program(tmp_path: Path, runner: list[str]) -> None:
+    with pytest.raises(remote.RemoteError):
+        remote.start_script(_token_target(tmp_path), ["codex"], {}, runner=runner)
+
+
 @pytest.mark.parametrize(
     ("old_systemd", "help_fails", "bus_blip", "launch"),
     [
