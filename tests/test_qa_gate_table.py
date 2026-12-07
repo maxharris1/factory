@@ -700,10 +700,7 @@ def test_resuming_a_blocked_qa_evidence_check_keeps_qa_evidence_and_ships_on_app
     run.poll()
     assert _ticket(run) == [("blocked", 0)]
 
-    run.post(
-        "g1",
-        "<!-- orch:v1 kind=go from=approver role=approver state=building -->\n\nQA passed locally; accept it.",
-    )
+    run.post("g1", "/go\nQA passed locally; accept it.")
     run.poll()
 
     resumed = run.queue.claim("codex")
@@ -720,7 +717,11 @@ def test_resuming_a_blocked_qa_evidence_check_keeps_qa_evidence_and_ships_on_app
 
 def test_overruling_a_capped_qa_evidence_revise_keeps_qa_evidence_and_ships_on_approve(tmp_path: Path) -> None:
     run = Harness(tmp_path, blocking())
-    run.thread.base = replace(run.thread.base, risk="low")
+    run.thread.base = replace(
+        run.thread.base,
+        risk="low",
+        factory=replace(run.thread.base.factory, stop_on="repeat"),
+    )
     run.post("r1", ready(HEAD_A, "1/1", body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.finish("codex", "v1")
@@ -737,8 +738,8 @@ def test_overruling_a_capped_qa_evidence_revise_keeps_qa_evidence_and_ships_on_a
 
     run.post(
         "g1",
-        "<!-- orch:v1 kind=go from=approver role=approver state=building -->\n\n"
-        "**Option**\nOverrule the finding\n\n**Max's words**\nQA passed locally; evidence_url is not configured yet.",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=low state=building -->\n"
+        "Overrule the finding: f-1. QA passed locally; evidence_url is not configured yet.\n",
     )
     run.poll()
 
