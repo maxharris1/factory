@@ -18,16 +18,18 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_ch
 
 from lib import job_detail
 from lib.approver_commands import SlashQa
-from lib.dispatch.constants import ORCHESTRATOR, REJECTED_QA_NO_SCENARIOS
+from lib.dispatch.constants import ORCHESTRATOR, REJECTED_QA_NO_SCENARIOS, TERMINAL_STATES
 from lib.dispatch.helpers import (
     _comment_link,
+    _comment_order,
     _evidence_job_owns_handoff,
     _is_evidence_check_approve,
+    _round_number,
     _scope,
     action_pull_number,
 )
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, QaDiff, TrackedTicket
+from lib.dispatch.types import Comment, QaDiff, RouteError, TrackedTicket
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, parse_comment
@@ -232,6 +234,24 @@ def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | N
     return report_id if isinstance(report_id, str) else None
 
 
+def _approving_carried(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    approve_id: str,
+    report_id: str,
+) -> bool:
+    approving = connection.execute(
+        """
+        SELECT id, detail FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
+          AND handoff_comment_id = ?
+        ORDER BY rowid LIMIT 1
+        """,
+        (ticket.repo.lower(), ticket.ticket_id, approve_id),
+    ).fetchone()
+    return approving is not None and _carried_report(connection, approving) == report_id
+
+
 def decide_gate(
     verdict: str, status: QaStatus, *, waited_out: bool = False, checked: bool = False
 ) -> GateAction:
@@ -324,7 +344,19 @@ class QaPort(Protocol):
         question: str | None = None,
     ) -> str: ...
 
+    def _queue_evidence_check(
+        self,
+        ticket: TrackedTicket,
+        approve: Comment,
+        *,
+        head: str,
+        review_round: int,
+        report_id: str,
+    ) -> tuple[bool, Comment | None]: ...
+
     def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
+
+    def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None: ...
 
     def _trusted(
         self,
@@ -726,9 +758,23 @@ class QaCoordinator:
                 """,
                 key,
             ).fetchall()
+            passed = (
+                connection.execute(
+                    """
+                    SELECT head, comment_id FROM qa_runs
+                    WHERE repo = ? AND ticket_id = ? AND arm = 'primary' AND state = 'reported'
+                      AND result = 'PASS' AND comment_id IS NOT NULL AND head = ?
+                    """,
+                    (*key, ticket.current_head),
+                ).fetchall()
+                if ticket.factory.qa.gate == "report" and ticket.current_head is not None
+                else []
+            )
             connection.commit()
         if ticket.factory.qa.gate != "block":
             self._wake_on_fail(ticket, failed)
+        if ticket.factory.qa.gate == "report":
+            self._check_on_pass(ticket, passed)
 
     def gate(
         self,
@@ -757,16 +803,7 @@ class QaCoordinator:
     ) -> bool:
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
-            approving = connection.execute(
-                """
-                SELECT id, detail FROM jobs
-                WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
-                  AND handoff_comment_id = ?
-                ORDER BY rowid LIMIT 1
-                """,
-                (*key, approve_id),
-            ).fetchone()
-            if approving is not None and _carried_report(connection, approving) == report_id:
+            if _approving_carried(connection, ticket, approve_id, report_id):
                 return True
             return (
                 connection.execute(
@@ -1253,7 +1290,7 @@ class QaCoordinator:
             if report is None:
                 continue
             self.wake_skill_drift(ticket, report.id, row["head"])
-            if not self._approved_head(ticket, row["head"]):
+            if self._approving_verdict(ticket, row["head"]) is None:
                 continue
             blocking = next(iter(_tagged(report.body, "blocking")), None)
             if blocking is None:
@@ -1278,8 +1315,39 @@ class QaCoordinator:
                 once_key=report.id,
             )
 
-    def _approved_head(self, ticket: TrackedTicket, head: str) -> bool:
-        for comment in ticket.comments:
+    def _check_on_pass(self, ticket: TrackedTicket, passed: list[sqlite3.Row]) -> None:
+        if not passed or not ticket.pr_number or ticket.merged or ticket.closed:
+            return
+        with self.connect() as connection:
+            state = connection.execute(
+                "SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+            if state is not None and state["workflow_state"] in TERMINAL_STATES:
+                return
+        for row in passed:
+            approve = self._approving_verdict(ticket, row["head"])
+            if approve is None:
+                continue
+            with self.connect() as connection:
+                if _approving_carried(connection, ticket, approve.id, row["comment_id"]):
+                    continue
+            review_round = _round_number(parse_comment(approve.body).as_dict().get("round")) or 1
+            try:
+                self.port._queue_evidence_check(
+                    ticket,
+                    approve,
+                    head=row["head"],
+                    review_round=review_round,
+                    report_id=row["comment_id"],
+                )
+            except RouteError as error:
+                self.port._reject_route(ticket, error)
+
+    def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
+        for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
+            if comment.edited_at is not None:
+                continue
             try:
                 fields = parse_comment(comment.body).as_dict()
             except HandoffError:
@@ -1296,8 +1364,8 @@ class QaCoordinator:
                         connection, ticket.repo, ticket.ticket_id, comment.id
                     ):
                         continue
-                return True
-        return False
+                return comment
+        return None
 
     def record_unhandled(self, ticket: TrackedTicket) -> None:
         for comment in ticket.comments:

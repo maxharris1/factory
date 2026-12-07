@@ -93,6 +93,7 @@ GROK_WAKE_REASONS = (
     "qa-failed",
     "qa-env-failed",
     "qa-skill-drift",
+    "qa-evidence-revise",
     "ci-rerun-refused",
     STACK_PARENT_CLOSED,
     CI_STALE_REASON,

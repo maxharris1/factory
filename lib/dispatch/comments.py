@@ -294,6 +294,13 @@ class CommentsMixin:
                     if _is_evidence_check_approve(fields):
                         handled, outcome = self._t4_evidence(ticket, comment, fields)
                     elif (
+                        verdict == "REVISE"
+                        and fields.get("check") == "qa-evidence"
+                        and ticket.factory.qa is not None
+                        and ticket.factory.qa.gate == "report"
+                    ):
+                        handled, outcome = self._t3_evidence_report(ticket, comment, fields)
+                    elif (
                         fields.get("check") != "qa-evidence"
                         and self._is_evidence_job_handoff(ticket, comment.id)
                     ):
@@ -607,6 +614,10 @@ class CommentsMixin:
             if (
                 fields.get("kind") != "verdict"
                 or _is_evidence_check_approve(fields)
+                or (
+                    fields.get("check") == "qa-evidence"
+                    and (ticket.factory.qa is None or ticket.factory.qa.gate != "block")
+                )
                 or not self._trusted_reviewer(ticket, comment, fields)
             ):
                 continue

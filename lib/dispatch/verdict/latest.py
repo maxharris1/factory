@@ -20,6 +20,10 @@ class LatestVerdictMixin:
                 continue
             if _is_evidence_check_approve(fields):
                 continue
+            if fields.get("check") == "qa-evidence" and (
+                ticket.factory.qa is None or ticket.factory.qa.gate != "block"
+            ):
+                continue
             if not self._counted_verdict(ticket, item, fields):
                 continue
             latest = (item, fields)

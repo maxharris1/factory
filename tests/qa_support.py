@@ -26,6 +26,42 @@ HEAD_A, HEAD_B, HEAD_C = "a" * 40, "b" * 40, "c" * 40
 SIGNATURE = "sig-7f3c9e1d"
 STORE = "https://store.invalid"
 
+EVIDENCE_CHECK_FACTORY_MD = """---
+base_branch: dev
+tickets: github
+builder:
+  harness: claude
+reviewer:
+  harness: codex
+review:
+  rounds:
+    low: 1
+    high: 3
+  verify: verify-demo
+ship: handoff
+skills:
+  - verify-demo
+qa:
+  enabled: true
+  gate: block
+  runners: [claude-cloud]
+  claude_cloud:
+    environment: qa-env
+  profile: full-stack
+  verify: verify-demo
+  lane:
+    boot: bash scripts/qa/boot-lane.sh
+    doctor: [bash scripts/qa/doctor.sh]
+    base_url: http://127.0.0.1:8080
+---
+
+## Review
+The reviewer checks verify-demo.
+
+## QA
+Boot with bash scripts/qa/boot-lane.sh and check bash scripts/qa/doctor.sh.
+"""
+
 
 class FakeStorage:
     def __init__(self, objects: dict[str, bytes] | None = None) -> None:

@@ -23,7 +23,9 @@ NAMES_BEFORE_SPLIT = (
 )
 
 RULE_MODULE = {
+    "_evidence_verdict_job": "t3",
     "_t3": "t3",
+    "_t3_evidence_report": "t3",
     "_record_revise": "t3",
     "_spend_review_round": "t3",
     "_t3_unsat": "t3",

@@ -94,6 +94,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `qa-env-failed` | Under `qa.gate: block`, QA env failed twice. | Tell Max once. |
 | `verify-upkeep` | Verification maintenance pass. | Resume `ticket_id` with `orch qa upkeep-show <id>`; check for marked correction PR before acting. |
 | `qa-skill-drift` | Primary QA `FAIL` with `[drift]` lines. | Run `maintain-verification-skill` per `detail.ask`; tell Max once. |
+| `qa-evidence-revise` | Under `qa.gate: report`, an evidence-check REVISE of a QA PASS. | Tell Max once; nothing waits on it. |
 | `ci-rerun-refused` | Red CI rerun refused and charged. | Tell Max once. |
 | `stack-parent-closed` | Stacked child's parent closed unmerged (`detail.detail`). | Tell Max once: reopen parent, or retarget/close child. |
 | `ci-stale` | Two hours at one head in CI state `detail.detail`. | Run Stalled ticket. |

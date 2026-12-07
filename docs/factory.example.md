@@ -34,7 +34,7 @@ ship: merge
 #   force_rerun_paths: [.github/workflows/**]  # optional; the default. A green head touching these waits for runs started after its commit; [] turns it off
 # qa:  # optional; what the QA lane must run. The dispatcher queues qa jobs from it (section 4.2.1)
 #   enabled: true
-#   gate: report  # report posts the result; block gates the ship, and a QA PASS after the APPROVE waits for a qa-evidence check
+#   gate: report  # report posts the result and runs an advisory qa-evidence check on a QA PASS after APPROVE without holding ship; block gates ship and waits for the qa-evidence check
 #   runners: [claude-cloud, cursor-cloud]  # one or two; the first is the primary
 #   shootout: true  # every run goes to both runners; needs gate: report
 #   profile: full-stack  # full-stack | supabase | none

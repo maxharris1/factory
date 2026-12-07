@@ -17,7 +17,7 @@ from lib.dispatch.helpers import (
     red_checks,
     verdict_blocking,
 )
-from lib.dispatch.qa import QaFix, ReviewFix, Wait, failed_column
+from lib.dispatch.qa import QaFix, ReviewFix, Wait, _carried_report, failed_column
 from lib.dispatch.shared_rules import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, Registration, TrackedTicket
@@ -32,26 +32,81 @@ class ReviseCIGate:
 
 
 class T3Mixin:
+    def _evidence_verdict_job(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+        *,
+        author_rejection: str,
+    ) -> tuple[sqlite3.Row | None, tuple[bool, str] | None]:
+        if not self._trusted_reviewer(ticket, comment, fields):
+            if self._rerouted_reviewer(ticket, comment, fields) is Registration.PENDING:
+                return None, (False, "verdict-awaiting-registration")
+            return None, (True, author_rejection)
+        registration, job = self._registering_job(ticket, comment, "verdict")
+        if registration is Registration.UNREGISTERED:
+            return None, (True, "rejected-unregistered-verdict")
+        if registration is Registration.PENDING or job is None:
+            return None, (False, "verdict-awaiting-registration")
+        if _evidence_job_mismatch(job, fields):
+            return None, (True, "rejected-evidence-check-job")
+        return job, None
+
+    def _t3_evidence_report(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+    ) -> tuple[bool, str]:
+        job, rejected = self._evidence_verdict_job(
+            ticket, comment, fields, author_rejection="rejected-revise-author"
+        )
+        if rejected is not None:
+            return rejected
+        assert job is not None
+        head = _matching_head(fields.get("head") or "", ticket.current_head)
+        if head is None:
+            return True, "stale-revise"
+        with self._connect() as connection:
+            report_id = _carried_report(connection, job)
+        self.wake_grok_once(
+            ticket,
+            reason="qa-evidence-revise",
+            source_comment_id=comment.id,
+            detail=json.dumps(
+                {
+                    "project_bot": ticket.grok_bot,
+                    "head": head,
+                    "report_id": report_id,
+                    "link": _comment_link(comment),
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ),
+            head=head,
+            once_key=report_id or comment.id,
+        )
+        return True, "evidence-check-revise-reported"
+
     def _t3(
         self,
         ticket: TrackedTicket,
         comment: Comment,
         fields: Mapping[str, str],
     ) -> tuple[bool, str]:
-        if not self._trusted_reviewer(ticket, comment, fields):
-            if self._rerouted_reviewer(ticket, comment, fields) is Registration.PENDING:
-                return False, "verdict-awaiting-registration"
-            return True, "rejected-revise-author"
         evidence_check = fields.get("check") == "qa-evidence"
         if evidence_check:
-            registration, job = self._registering_job(ticket, comment, "verdict")
-            if registration is Registration.UNREGISTERED:
-                return True, "rejected-unregistered-verdict"
-            if registration is Registration.PENDING or job is None:
-                return False, "verdict-awaiting-registration"
-            if _evidence_job_mismatch(job, fields):
-                return True, "rejected-evidence-check-job"
+            _job, rejected = self._evidence_verdict_job(
+                ticket, comment, fields, author_rejection="rejected-revise-author"
+            )
+            if rejected is not None:
+                return rejected
         else:
+            if not self._trusted_reviewer(ticket, comment, fields):
+                if self._rerouted_reviewer(ticket, comment, fields) is Registration.PENDING:
+                    return False, "verdict-awaiting-registration"
+                return True, "rejected-revise-author"
             registration = self._registration(ticket, comment, "verdict")
             if registration is Registration.UNREGISTERED:
                 return True, "rejected-unregistered-verdict"
