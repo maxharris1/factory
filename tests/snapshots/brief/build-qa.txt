@@ -64,24 +64,20 @@ Read the router (the first path) and the pstack files it names, at these absolut
 2. Read the router in full, then the rest as it says.
 
 - `/srv/orch/factory/skills/factory/factory-builder/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/poteto-mode/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/figure-it-out/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/poteto-mode/playbooks/feature.md`
+- `/srv/orch/factory/skills/factory/headless-engineering/SKILL.md`
 - `/srv/orch/factory/skills/pstack/skills/tdd/SKILL.md`
 - `/srv/orch/factory/skills/cursor-team-kit/deslop/SKILL.md`
 - `/srv/orch/factory/skills/pstack/skills/principle-prove-it-works/SKILL.md`
-- `/srv/orch/factory/skills/pstack/skills/no-comments/SKILL.md`
 - `/srv/orch/factory/skills/pstack/agents/comment-sicko.md`
-- `/srv/orch/factory/skills/pstack/agents/poteto-agent.md`
 - `/srv/orch/factory/skills/pstack/docs/harness/claude-code.md`
 
 Helper models, one `<role>: <value>` line per pstack role:
 
 ```
-feature, refactoring: opus medium
-bug-fix: opus medium
-perf-issue: opus medium
-judgment and prose: opus medium
+feature, refactoring: sonnet medium
+bug-fix: sonnet medium
+perf-issue: sonnet medium
+judgment and prose: sonnet low
 hardest tasks: opus medium
 ```
 
@@ -242,24 +238,20 @@ Read the router (the first path) and the pstack files it names, at these absolut
 2. Read the router in full, then the rest as it says.
 
 - `/home/claude-bot/factory/skills/factory/factory-builder/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/poteto-mode/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/figure-it-out/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/poteto-mode/playbooks/feature.md`
+- `/home/claude-bot/factory/skills/factory/headless-engineering/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/skills/tdd/SKILL.md`
 - `/home/claude-bot/factory/skills/cursor-team-kit/deslop/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/skills/principle-prove-it-works/SKILL.md`
-- `/home/claude-bot/factory/skills/pstack/skills/no-comments/SKILL.md`
 - `/home/claude-bot/factory/skills/pstack/agents/comment-sicko.md`
-- `/home/claude-bot/factory/skills/pstack/agents/poteto-agent.md`
 - `/home/claude-bot/factory/skills/pstack/docs/harness/claude-code.md`
 
 Helper models, one `<role>: <value>` line per pstack role:
 
 ```
-feature, refactoring: opus medium
-bug-fix: opus medium
-perf-issue: opus medium
-judgment and prose: opus medium
+feature, refactoring: sonnet medium
+bug-fix: sonnet medium
+perf-issue: sonnet medium
+judgment and prose: sonnet low
 hardest tasks: opus medium
 ```
 

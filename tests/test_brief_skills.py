@@ -247,7 +247,7 @@ def test_the_brief_lists_the_agent_files_and_leaves_the_fallback_to_the_adapter(
                  "tell it first to read and follow the agent file"):
         assert gone not in text, gone
     assert f"`{FACTORY_ROOT}/skills/pstack/agents/comment-sicko.md`" in text
-    assert f"`{FACTORY_ROOT}/skills/pstack/agents/poteto-agent.md`" in text
+    assert f"`{FACTORY_ROOT}/skills/pstack/agents/poteto-agent.md`" not in text
 
 
 def _started_brief(tmp_path: Path, device: str, box_root: str | None = None) -> str:
@@ -359,11 +359,13 @@ def test_the_brief_accepts_exactly_the_factory_roots_the_machines_schema_accepts
 
 
 PSTACK = f"{FACTORY_ROOT}/skills/pstack/skills"
+FACTORY_SKILLS = f"{FACTORY_ROOT}/skills/factory"
 PLAYBOOK_PATH = re.compile(r"/poteto-mode/playbooks/(feature|bug-fix|refactoring|perf-issue)\.md$")
 PLAYBOOK_JOBS = [job_ for job_ in ROUTER_JOBS if job_[0] in ("plan", "build")]
 BUILDER_JOBS = [job_ for job_ in ROUTER_JOBS if job_[0] != "review"]
-HOW = f"{PSTACK}/how/SKILL.md"
-ARCHITECT = f"{PSTACK}/architect/SKILL.md"
+HEADLESS_ENGINEERING = f"{FACTORY_SKILLS}/headless-engineering/SKILL.md"
+HEADLESS_PLAN = f"{FACTORY_SKILLS}/headless-plan/SKILL.md"
+HEADLESS_REVIEW = f"{FACTORY_SKILLS}/headless-review/SKILL.md"
 TDD = f"{PSTACK}/tdd/SKILL.md"
 
 
@@ -371,23 +373,17 @@ def _playbooks(text: str) -> list[str]:
     return [path for path in _named(text) if PLAYBOOK_PATH.search(path)]
 
 
-@pytest.mark.parametrize("ticket_type", ["feature", "bug-fix", "refactoring", "perf-issue"])
+@pytest.mark.parametrize("ticket_type", ["feature", "bug-fix", "refactoring", "perf-issue", None, "bugfix"])
 @pytest.mark.parametrize(("action", "recipient", "extra"), PLAYBOOK_JOBS)
-def test_the_ticket_type_picks_exactly_one_pinned_playbook(
-    ticket_type: str, action: str, recipient: str, extra: dict
-) -> None:
-    text = _brief(action, recipient, {**extra, "ticket_type": ticket_type})
-    assert _playbooks(text) == [f"{PSTACK}/poteto-mode/playbooks/{ticket_type}.md"]
-
-
-@pytest.mark.parametrize("ticket_type", [None, "bugfix", "../feature", 3])
-@pytest.mark.parametrize(("action", "recipient", "extra"), PLAYBOOK_JOBS)
-def test_no_type_or_an_unknown_one_reads_the_feature_playbook(
+def test_plan_and_build_use_curated_headless_engineering_instead_of_interactive_playbooks(
     ticket_type: object, action: str, recipient: str, extra: dict
 ) -> None:
     typed = {} if ticket_type is None else {"ticket_type": ticket_type}
     text = _brief(action, recipient, {**extra, **typed})
-    assert _playbooks(text) == [f"{PSTACK}/poteto-mode/playbooks/feature.md"]
+    named = _named(text)
+    assert _playbooks(text) == []
+    assert POTETO_MODE not in named
+    assert HEADLESS_ENGINEERING in named
 
 
 def test_fix_brief_omits_poteto_mode_playbooks_and_opening_a_pr() -> None:
@@ -395,6 +391,7 @@ def test_fix_brief_omits_poteto_mode_playbooks_and_opening_a_pr() -> None:
     named = _named(text)
     assert _playbooks(text) == []
     assert POTETO_MODE not in named
+    assert HEADLESS_ENGINEERING not in named
     assert f"{PSTACK}/poteto-mode/playbooks/opening-a-pr.md" not in named
     assert TDD in named and PROVE_IT_WORKS in named
 
@@ -404,18 +401,18 @@ def test_a_review_brief_names_no_playbook_whatever_the_type() -> None:
 
 
 @pytest.mark.parametrize(("action", "recipient", "extra"), BUILDER_JOBS)
-def test_build_and_fix_briefs_name_tdd_and_plans_name_how_and_architect(
+def test_build_and_fix_briefs_name_tdd_and_plans_name_headless_plan(
     action: str, recipient: str, extra: dict
 ) -> None:
     text = _brief(action, recipient, extra)
     named = _named(text)
     assert "Test first." not in text
     if action == "plan":
-        assert HOW in named and ARCHITECT in named
+        assert HEADLESS_PLAN in named and HEADLESS_ENGINEERING in named
         assert TDD not in named
     else:
         assert TDD in named
-        assert HOW not in named and ARCHITECT not in named
+        assert HEADLESS_PLAN not in named
 
 
 def test_every_playbook_and_action_file_is_pinned() -> None:
@@ -435,10 +432,10 @@ def test_every_playbook_and_action_file_is_pinned() -> None:
         assert (dirs[item.section] / item.rel).is_file(), item.path
 
 
-@pytest.mark.parametrize(("dropped", "path"), [("skills/how/SKILL.md", HOW), ("skills/architect/SKILL.md", ARCHITECT)])
-def test_a_plan_whose_how_or_architect_is_unpinned_fails_closed(tmp_path: Path, dropped: str, path: str) -> None:
+def test_a_plan_whose_headless_plan_is_unpinned_fails_closed(tmp_path: Path) -> None:
     (tmp_path / "skills").mkdir()
     lock = (ROOT / "skills" / "skills.lock").read_text(encoding="utf-8")
+    dropped = "headless-plan/SKILL.md"
     assert f"  {dropped}:" in lock
     kept = "\n".join(line for line in lock.splitlines() if not line.startswith(f"  {dropped}:"))
     (tmp_path / "skills" / "skills.lock").write_text(kept + "\n", encoding="utf-8")
@@ -446,7 +443,7 @@ def test_a_plan_whose_how_or_architect_is_unpinned_fails_closed(tmp_path: Path, 
     setup = Path("skills/pstack/skills/setup-pstack/SKILL.md")
     (tmp_path / setup).parent.mkdir(parents=True)
     shutil.copy(ROOT / setup, tmp_path / setup)
-    _assert_questions_only(_brief("plan", "claude", {}, pin_root=tmp_path), path)
+    _assert_questions_only(_brief("plan", "claude", {}, pin_root=tmp_path), HEADLESS_PLAN)
     assert "kind=ready" in _brief("build", "claude", {}, pin_root=tmp_path)
 
 
@@ -474,8 +471,8 @@ def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_ful
     full = resolve("reviewer", "codex-bot", FACTORY_ROOT)
     assert not isinstance(full, str)
     assert len(full.paths) == len(REVIEWER_FULL_FILES) + 1
-    assert PROVE_IT_WORKS in full.paths and INTERROGATE in full.paths and BLAST_RADIUS in full.paths
-    assert POTETO_MODE not in full.paths
+    assert PROVE_IT_WORKS in full.paths and HEADLESS_REVIEW in full.paths
+    assert POTETO_MODE not in full.paths and INTERROGATE not in full.paths and BLAST_RADIUS not in full.paths
 
     for mode in ("fix-check", "update-check"):
         scoped = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode=mode)
@@ -483,7 +480,7 @@ def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_ful
         assert len(scoped.paths) == len(REVIEWER_SCOPED_FILES) + 1
         assert PROVE_IT_WORKS in scoped.paths
         assert POTETO_MODE not in scoped.paths
-        assert INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
+        assert HEADLESS_REVIEW not in scoped.paths and INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
 
     evidence_check = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="evidence-check")
     assert not isinstance(evidence_check, str)
@@ -512,13 +509,13 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
     assert user_impact is not None, findings
 
     update_named = _named(_brief("review", "codex", {"round": "1/3", **UPDATE}))
-    assert INTERROGATE not in update_named and BLAST_RADIUS not in update_named
+    assert HEADLESS_REVIEW not in update_named and INTERROGATE not in update_named and BLAST_RADIUS not in update_named
     assert POTETO_MODE not in update_named
     assert f"{FACTORY_ROOT}/skills/factory/factory-reviewer/SKILL.md" in update_named
     assert PROVE_IT_WORKS in update_named
 
     fix_evidence_named = _named(_brief("review", "codex", {"round": "2/3", "evidence": evidence_bundle(2)}))
-    assert INTERROGATE not in fix_evidence_named and BLAST_RADIUS not in fix_evidence_named
+    assert HEADLESS_REVIEW not in fix_evidence_named and INTERROGATE not in fix_evidence_named and BLAST_RADIUS not in fix_evidence_named
     assert POTETO_MODE not in fix_evidence_named
     assert PROVE_IT_WORKS in fix_evidence_named
 
@@ -530,13 +527,13 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
             factory_root=FACTORY_ROOT,
         )
     )
-    assert INTERROGATE not in fix_user_impact_named and BLAST_RADIUS not in fix_user_impact_named
+    assert HEADLESS_REVIEW not in fix_user_impact_named and INTERROGATE not in fix_user_impact_named and BLAST_RADIUS not in fix_user_impact_named
     assert POTETO_MODE not in fix_user_impact_named
     assert PROVE_IT_WORKS in fix_user_impact_named
 
     full_round_one = _named(_brief("review", "codex", {"round": "1/3"}))
     assert POTETO_MODE not in full_round_one
-    assert PROVE_IT_WORKS in full_round_one and INTERROGATE in full_round_one and BLAST_RADIUS in full_round_one
+    assert PROVE_IT_WORKS in full_round_one and HEADLESS_REVIEW in full_round_one
 
     rebased_fix = _named(
         _brief(
@@ -551,7 +548,7 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
     )
     assert POTETO_MODE not in rebased_fix
     assert PROVE_IT_WORKS in rebased_fix
-    assert INTERROGATE not in rebased_fix and BLAST_RADIUS not in rebased_fix
+    assert HEADLESS_REVIEW not in rebased_fix and INTERROGATE not in rebased_fix and BLAST_RADIUS not in rebased_fix
 
     rebased_r1 = _named(
         _brief(
@@ -564,4 +561,4 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
         )
     )
     assert POTETO_MODE not in rebased_r1
-    assert PROVE_IT_WORKS in rebased_r1 and INTERROGATE in rebased_r1 and BLAST_RADIUS in rebased_r1
+    assert PROVE_IT_WORKS in rebased_r1 and HEADLESS_REVIEW in rebased_r1

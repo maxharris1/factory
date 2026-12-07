@@ -39,4 +39,21 @@ harnesses:
     budget: medium (high)
     default: inherit-parent
     panel: [inherit-parent, inherit-parent]
-overrides: {}
+overrides:
+  claude:
+    feature, refactoring: sonnet medium
+    bug-fix: sonnet medium
+    perf-issue: sonnet medium
+    judgment and prose: sonnet low
+    hardest tasks: opus medium
+    how explorer: haiku medium
+    how explainer: sonnet medium
+    architect runners: [sonnet high, opus medium]
+    interrogate reviewers: [sonnet high, opus medium]
+  codex:
+    feature, refactoring: gpt-6.2-astra medium
+    bug-fix: gpt-6.2-astra medium
+    perf-issue: gpt-6.2-astra medium
+    judgment and prose: gpt-6.2-astra medium
+    how explorer: gpt-6.2-astra medium
+    how explainer: gpt-6.2-astra medium

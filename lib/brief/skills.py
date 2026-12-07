@@ -54,29 +54,29 @@ def _kit(rel: str) -> Pinned:
 
 BUILDER_ROUTER = _factory("factory-builder/SKILL.md")
 REVIEWER_ROUTER = _factory("factory-reviewer/SKILL.md")
-AGENT_FILES = (_pstack("agents/comment-sicko.md"), _pstack("agents/poteto-agent.md"))
+HEADLESS_ENGINEERING = _factory("headless-engineering/SKILL.md")
+HEADLESS_PLAN = _factory("headless-plan/SKILL.md")
+HEADLESS_REVIEW = _factory("headless-review/SKILL.md")
+AGENT_FILES = (_pstack("agents/comment-sicko.md"),)
 PLAYBOOKS = {name: _pstack(f"skills/poteto-mode/playbooks/{name}.md") for name in TICKET_TYPES}
 ACTION_FILES = {
-    "plan": (_pstack("skills/how/SKILL.md"), _pstack("skills/architect/SKILL.md")),
+    "plan": (HEADLESS_PLAN,),
     "build": (_pstack("skills/tdd/SKILL.md"),),
     "fix": (_pstack("skills/tdd/SKILL.md"),),
 }
 BUILDER_CORE_FILES = (
     BUILDER_ROUTER,
-    _pstack("skills/poteto-mode/SKILL.md"),
-    _pstack("skills/figure-it-out/SKILL.md"),
+    HEADLESS_ENGINEERING,
 )
 BUILD_ONLY_FILES = (
     _kit("deslop/SKILL.md"),
     _pstack("skills/principle-prove-it-works/SKILL.md"),
-    _pstack("skills/no-comments/SKILL.md"),
     *AGENT_FILES,
 )
 REVIEWER_FULL_FILES = (
     REVIEWER_ROUTER,
     _pstack("skills/principle-prove-it-works/SKILL.md"),
-    _pstack("skills/interrogate/SKILL.md"),
-    _pstack("skills/blast-radius/SKILL.md"),
+    HEADLESS_REVIEW,
 )
 REVIEWER_SCOPED_FILES = (
     REVIEWER_ROUTER,
@@ -89,7 +89,7 @@ FIX_FILES = (
     _pstack("skills/principle-prove-it-works/SKILL.md"),
 )
 
-PLAN_HELPER_ROLES = ("how explorer", "how explainer", "architect runners")
+PLAN_HELPER_ROLES = ("how explorer", "how explainer")
 BUILD_HELPER_ROLES = ("feature, refactoring", "bug-fix", "perf-issue", "hardest tasks", "judgment and prose")
 REVIEW_HELPER_ROLES = ("interrogate reviewers",)
 
@@ -113,14 +113,14 @@ class SkillScope:
 SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
     ("plan", None): SkillScope(
         BUILDER_CORE_FILES,
-        with_playbook=True,
+        with_playbook=False,
         after_playbook=ACTION_FILES["plan"],
         helper_roles=PLAN_HELPER_ROLES,
     ),
     ("plan", "light"): SkillScope((BUILDER_ROUTER,), with_playbook=False, after_playbook=()),
     ("build", None): SkillScope(
         BUILDER_CORE_FILES,
-        with_playbook=True,
+        with_playbook=False,
         after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES),
         helper_roles=BUILD_HELPER_ROLES,
     ),

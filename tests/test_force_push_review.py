@@ -475,5 +475,6 @@ def test_resumed_rebase_only_review_after_questions_retains_source_and_scope(tmp
         assert f"Mode: `{expected_mode}`." in text
         assert f"git range-diff {git.base}..{first} {git.base}..{rebased}" in text
         named = pinned_paths(text) or ()
-        assert any(path.endswith("/skills/interrogate/SKILL.md") for path in named) == (expected_mode == "full")
-        assert any(path.endswith("/skills/blast-radius/SKILL.md") for path in named) == (expected_mode == "full")
+        assert any(path.endswith("/skills/factory/headless-review/SKILL.md") for path in named) == (expected_mode == "full")
+        assert not any(path.endswith("/skills/interrogate/SKILL.md") for path in named)
+        assert not any(path.endswith("/skills/blast-radius/SKILL.md") for path in named)

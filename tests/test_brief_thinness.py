@@ -95,7 +95,7 @@ MOVED_TO_ROUTER = (
     ("never boots or drives the app", REVIEWER_ROUTER, "Do not boot or drive the app."),
     ("Do not boot or drive the app.", REVIEWER_ROUTER, "Do not boot or drive the app."),
     ("A `full` review runs interrogate and blast-radius.", REVIEWER_ROUTER, "In a `full` review, run"),
-    ("reruns the gates and does not boot the app", REVIEWER_ROUTER, "reruns the gates and never boots the app"),
+    ("reruns the gates and does not boot the app", REVIEWER_ROUTER, "runs targeted tests for the fix, and never boots the app"),
 )
 KEPT_IN_REVIEW_RULES = (
     ("You are the one cross-family reviewer", "One reviewer, from a different model family"),
@@ -106,9 +106,9 @@ REVIEW_KINDS = tuple(sorted(kind for kind in CASES if kind.startswith("review"))
 NO_ROUTER = frozenset({"merge-only", "rebase"})
 ROOT = Path(__file__).resolve().parent.parent
 BUILDER_MOVED_TO_ROUTER = (
-    ("Write tests first, as the `tdd` skill says", BUILDER_ROUTER, "writes each test first with"),
+    ("Write tests first, as the `tdd` skill says", BUILDER_ROUTER, "writes failing tests first with"),
     ("Never poll, watch or wait on GitHub Actions", BUILDER_ROUTER, "Never babysit, merge or wait on CI"),
-    ("Start with an architect scaffold", BUILDER_ROUTER, "A full plan job also runs"),
+    ("Start with an architect scaffold", BUILDER_ROUTER, "A full plan job runs"),
     (
         "Before `ready`: `git fetch origin",
         BUILDER_ROUTER,
@@ -195,7 +195,7 @@ def test_boilerplate_drops_data_sections_fences_and_skill_paths() -> None:
     static = boilerplate(brief)
     assert "## Method" in static and "## Rules" in static
     for gone in ("## Job data", "## Ticket", "## Plan", "Visitors leave the pricing page",
-                 "judgment and prose: opus medium", "factory-builder/SKILL.md", "## Additional context"):
+                 "judgment and prose: sonnet low", "factory-builder/SKILL.md", "## Additional context"):
         assert gone in brief and gone not in static, gone
 
 
@@ -363,13 +363,13 @@ def test_each_moved_rule_still_lives_in_its_router(phrase: str, router: str, anc
     assert anchor in (ROOT / router).read_text(encoding="utf-8"), (router, anchor)
 
 
-def test_full_plan_rule_names_the_architect_skill() -> None:
+def test_full_plan_rule_names_the_headless_plan_skill() -> None:
     _, router, anchor = next(
         row for row in BUILDER_MOVED_TO_ROUTER if row[0] == "Start with an architect scaffold"
     )
     sentences = re.split(r"\.\s+", (ROOT / router).read_text(encoding="utf-8"))
-    architect = "`<pstack>/skills/architect/SKILL.md`"
-    assert any(sentence.startswith(anchor) and architect in sentence for sentence in sentences)
+    headless_plan = "`skills/factory/headless-plan/SKILL.md`"
+    assert any(sentence.startswith(anchor) and headless_plan in sentence for sentence in sentences)
 
 
 @pytest.mark.parametrize("kind", sorted(CASES))

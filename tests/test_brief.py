@@ -173,7 +173,7 @@ def test_implement_and_fix_briefs_end_in_a_ready_comment() -> None:
             "<!-- orch:v1 kind=ready from=claude-bot role=builder head=<pushed-head-sha> -->"
         ) in text
         if action == "build":
-            assert "poteto-mode" in text
+            assert "headless-engineering" in text
         else:
             assert "poteto-mode" not in text
 
@@ -1011,14 +1011,15 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
     plan_paths = pinned_paths(plan_brief)
     assert plan_paths == (
         f"{factory}/factory-builder/SKILL.md",
-        f"{pstack}/skills/poteto-mode/SKILL.md",
-        f"{pstack}/skills/figure-it-out/SKILL.md",
-        f"{pstack}/skills/poteto-mode/playbooks/feature.md",
-        f"{pstack}/skills/how/SKILL.md",
-        f"{pstack}/skills/architect/SKILL.md",
+        f"{factory}/headless-engineering/SKILL.md",
+        f"{factory}/headless-plan/SKILL.md",
         f"{pstack}/docs/harness/claude-code.md",
     )
     for excluded in (
+        "poteto-mode",
+        "figure-it-out",
+        "how/SKILL.md",
+        "architect/SKILL.md",
         "deslop",
         "no-comments",
         "principle-prove-it-works",
@@ -1031,15 +1032,11 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
 
     expected_build = (
         f"{factory}/factory-builder/SKILL.md",
-        f"{pstack}/skills/poteto-mode/SKILL.md",
-        f"{pstack}/skills/figure-it-out/SKILL.md",
-        f"{pstack}/skills/poteto-mode/playbooks/feature.md",
+        f"{factory}/headless-engineering/SKILL.md",
         f"{pstack}/skills/tdd/SKILL.md",
         f"{kit}/deslop/SKILL.md",
         f"{pstack}/skills/principle-prove-it-works/SKILL.md",
-        f"{pstack}/skills/no-comments/SKILL.md",
         f"{pstack}/agents/comment-sicko.md",
-        f"{pstack}/agents/poteto-agent.md",
         f"{pstack}/docs/harness/claude-code.md",
     )
     expected_fix = (
@@ -1066,11 +1063,10 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
     assert full_paths == (
         f"{factory}/factory-reviewer/SKILL.md",
         f"{pstack}/skills/principle-prove-it-works/SKILL.md",
-        f"{pstack}/skills/interrogate/SKILL.md",
-        f"{pstack}/skills/blast-radius/SKILL.md",
+        f"{factory}/headless-review/SKILL.md",
         f"{factory}/harness/codex.md",
     )
-    for excluded in ("poteto-mode", "arena", "shipping.md", "in-your-own-words"):
+    for excluded in ("poteto-mode", "arena", "shipping.md", "in-your-own-words", "interrogate/SKILL.md", "blast-radius/SKILL.md"):
         assert not any(excluded in path for path in full_paths), (excluded, full_paths)
 
     expected_scoped_review = (
