@@ -9,7 +9,9 @@ from lib import job_detail
 from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
 from lib.dispatch.helpers import (
     _comment_link,
+    _evidence_job_mismatch,
     _matching_head,
+    _retire_superseded_approves,
     _round_number,
     _scope,
     red_checks,
@@ -40,11 +42,23 @@ class T3Mixin:
             if self._rerouted_reviewer(ticket, comment, fields) is Registration.PENDING:
                 return False, "verdict-awaiting-registration"
             return True, "rejected-revise-author"
-        registration = self._registration(ticket, comment, "verdict")
-        if registration is Registration.UNREGISTERED:
-            return True, "rejected-unregistered-verdict"
-        if registration is Registration.PENDING:
-            return False, "verdict-awaiting-registration"
+        evidence_check = fields.get("check") == "qa-evidence"
+        if evidence_check:
+            registration, job = self._registering_job(ticket, comment, "verdict")
+            if registration is Registration.UNREGISTERED:
+                return True, "rejected-unregistered-verdict"
+            if registration is Registration.PENDING or job is None:
+                return False, "verdict-awaiting-registration"
+            if _evidence_job_mismatch(job, fields):
+                return True, "rejected-evidence-check-job"
+        else:
+            registration = self._registration(ticket, comment, "verdict")
+            if registration is Registration.UNREGISTERED:
+                return True, "rejected-unregistered-verdict"
+            if registration is Registration.PENDING:
+                return False, "verdict-awaiting-registration"
+            if self._is_evidence_job_handoff(ticket, comment.id):
+                return True, "rejected-evidence-check-job"
         reported_round = _round_number(fields.get("round"))
         if self._over_cap(ticket, reported_round):
             return True, "rejected-over-cap"
@@ -52,7 +66,9 @@ class T3Mixin:
         if _matching_head(verdict_head or "", ticket.current_head) is None:
             return True, "stale-revise"
         if "unsat" in fields:
-            return self._t3_unsat(ticket, comment, fields["unsat"], reported_round)
+            return self._t3_unsat(
+                ticket, comment, fields["unsat"], reported_round, evidence_check=evidence_check
+            )
         qa = None
         match self.qa.gate(ticket, "REVISE", ticket.current_head, since=comment.created_at):
             case Wait(outcome):
@@ -65,7 +81,14 @@ class T3Mixin:
         qa_ids = frozenset(qa.failed) if qa is not None else frozenset()
         match self._convergence(ticket, comment, reported_round, qa_ids):
             case Repeated() as repeated:
-                return self._t3_repeat(ticket, comment, repeated, reported_round, qa=qa)
+                return self._t3_repeat(
+                    ticket,
+                    comment,
+                    repeated,
+                    reported_round,
+                    qa=qa,
+                    evidence_check=evidence_check,
+                )
             case convergence:
                 ci_failure: tuple[str, ...] = ()
                 if ticket.factory.start_before_ci:
@@ -74,7 +97,13 @@ class T3Mixin:
                         return gate.outcome
                     ci_failure = gate.ci_failure
                 return self._spend_review_round(
-                    ticket, comment, reported_round, ci_failure=ci_failure, qa=qa, convergence=convergence
+                    ticket,
+                    comment,
+                    reported_round,
+                    ci_failure=ci_failure,
+                    qa=qa,
+                    convergence=convergence,
+                    evidence_check=evidence_check,
                 )
 
     def _spend_review_round(
@@ -88,10 +117,18 @@ class T3Mixin:
         qa: QaFix | None = None,
         from_approve: bool = False,
         accepted_ready: bool = False,
+        evidence_check: bool = False,
     ) -> tuple[bool, str]:
         outcome, state = self._record_revise(
-            ticket, comment, reported_round, ci_failure, qa, from_approve, convergence=convergence,
+            ticket,
+            comment,
+            reported_round,
+            ci_failure,
+            qa,
+            from_approve,
+            convergence=convergence,
             accepted_ready=accepted_ready,
+            evidence_check=evidence_check,
         )
         if state is None:
             self._wake_comment_problem(ticket, comment, "stale", outcome)
@@ -112,6 +149,7 @@ class T3Mixin:
         *,
         convergence: Continue | Stalled,
         accepted_ready: bool = False,
+        evidence_check: bool = False,
     ) -> tuple[str, str | None]:
         ticket = self._fresh_issue(ticket)
         with self._connect() as connection:
@@ -150,7 +188,7 @@ class T3Mixin:
             assert state is not None
             round_number = int(state["review_round"]) + 1
             cap = self._effective_cap(ticket, connection)
-            allowed = APPROVE_ROUND_STATES if from_approve else REVISE_ROUND_STATES
+            allowed = APPROVE_ROUND_STATES if (from_approve or evidence_check) else REVISE_ROUND_STATES
             if (
                 state["workflow_state"] not in allowed
                 or reported_round != round_number
@@ -200,13 +238,14 @@ class T3Mixin:
                         f"t3:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}"
                     ),
                 )
+            now = self.queue.now()
             write_workflow_state(
                 connection,
                 ticket.repo,
                 ticket.ticket_id,
                 next_state,
                 source="t3",
-                at=self.queue.now(),
+                at=now,
                 also={
                     "review_round": round_number,
                     "cap_extra": (
@@ -221,6 +260,10 @@ class T3Mixin:
                 if answered is not None
                 else "queued-review-fix"
             )
+            if evidence_check:
+                _retire_superseded_approves(connection, ticket, comment, round_number, now)
+                if state["workflow_state"] == "merge-queue":
+                    self._clear_approval(connection, ticket, outcome)
             connection.execute(
                 """
                 INSERT INTO review_events (
@@ -257,6 +300,8 @@ class T3Mixin:
         comment: Comment,
         criterion_id: str,
         reported_round: int | None,
+        *,
+        evidence_check: bool = False,
     ) -> tuple[bool, str]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         question = self._stop_question(ticket, comment, "unsat", frozenset({criterion_id}))
@@ -280,22 +325,24 @@ class T3Mixin:
                 """,
                 key,
             ).fetchone()
+            allowed = APPROVE_ROUND_STATES if evidence_check else REVISE_ROUND_STATES
             if (
                 state is None
-                or state["workflow_state"] not in ("review", "awaiting-ok")
+                or state["workflow_state"] not in allowed
                 or reported_round != int(state["review_round"]) + 1
             ):
                 connection.commit()
                 self._wake_comment_problem(ticket, comment, "stale", "stale-revise")
                 return True, "stale-revise"
             generation = int(state["generation"])
+            now = self.queue.now()
             write_workflow_state(
                 connection,
                 ticket.repo,
                 ticket.ticket_id,
                 "waiting-max",
                 source="t3-unsat",
-                at=self.queue.now(),
+                at=now,
                 also={
                     "paused_action": "review",
                     "paused_recipient": ticket.factory.reviewer_harness,
@@ -304,6 +351,12 @@ class T3Mixin:
                     "paused_question_id": comment.id,
                 },
             )
+            if evidence_check:
+                _retire_superseded_approves(
+                    connection, ticket, comment, int(state["review_round"]) + 1, now
+                )
+                if state["workflow_state"] == "merge-queue":
+                    self._clear_approval(connection, ticket, "waiting-max-unsat")
             connection.execute(
                 """
                 INSERT INTO review_events (repo, ticket_id, comment_id, outcome, finding_ids)

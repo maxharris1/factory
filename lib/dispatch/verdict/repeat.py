@@ -9,13 +9,14 @@ from itertools import groupby
 from typing import Literal
 
 from lib import job_detail
-from lib.dispatch.constants import REVISE_ROUND_STATES
+from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
 from lib.dispatch.qa import QaFix, failed_column
 from lib.dispatch.helpers import (
     _comment_link,
     _comment_order,
     _matching_head,
+    _retire_superseded_approves,
     _round_number,
     _scope,
     verdict_blocking,
@@ -414,6 +415,7 @@ class RepeatBlockMixin:
         qa: QaFix | None,
         states: tuple[str, ...] = REVISE_ROUND_STATES,
         accepted_ready: bool = False,
+        evidence_check: bool = False,
     ) -> tuple[bool, str]:
         from lib.dispatch.review import prior_grants
         from lib.evidence.findings import blocking_ids
@@ -463,9 +465,10 @@ class RepeatBlockMixin:
                 """,
                 key,
             ).fetchone()
+            allowed = APPROVE_ROUND_STATES if evidence_check else states
             if (
                 state is None
-                or state["workflow_state"] not in states
+                or state["workflow_state"] not in allowed
                 or reported_round != int(state["review_round"]) + 1
             ):
                 connection.commit()
@@ -474,13 +477,14 @@ class RepeatBlockMixin:
             if accepted_ready:
                 self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
             generation = int(state["generation"])
+            now = self.queue.now()
             write_workflow_state(
                 connection,
                 ticket.repo,
                 ticket.ticket_id,
                 "waiting-max",
                 source="t3-repeat",
-                at=self.queue.now(),
+                at=now,
                 also={
                     "review_round": reported_round,
                     "paused_action": "fix",
@@ -490,6 +494,12 @@ class RepeatBlockMixin:
                     "paused_question_id": comment.id,
                 },
             )
+            if evidence_check:
+                _retire_superseded_approves(
+                    connection, ticket, comment, int(state["review_round"]) + 1, now
+                )
+                if state["workflow_state"] == "merge-queue":
+                    self._clear_approval(connection, ticket, "waiting-max-repeat")
             connection.execute(
                 """
                 INSERT INTO review_events (repo, ticket_id, comment_id, outcome, qa_failed, finding_ids)
