@@ -148,8 +148,6 @@ Uncounted(c) ==
 
 Stalls(low) == "Stall" \notin Omit /\ Conv /\ ~low /\ counts.flat >= 1
 
-\* QA runs in review, so a step into review from a state that held another head
-\* queues it again. A resume into review keeps the result at the same head.
 NewHeadFrom == {"building", "fixing", "ship", "awaiting-ok", "handed-off", "merge-queue", "updating"}
 
 QaFollowsHead == qa' = IF state' = "review" /\ state \in NewHeadFrom THEN QaReset ELSE qa
