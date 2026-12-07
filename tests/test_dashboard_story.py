@@ -23,7 +23,9 @@ def _patched(text: str, edits: list[tuple[str, str]]) -> str:
 
 
 STORY_HARNESS = _patched(HARNESS, [
-    ("global.location = {hash, ", "global.location = {search: hash, hash: '', "),
+    ("global.location = {hash, ",
+     "global.location = {search: hash.startsWith('#') ? '' : hash.split('#')[0], "
+     "hash: hash.includes('#') ? hash.slice(hash.indexOf('#')) : '', "),
     ("  focus() { global.document.activeElement = this; }",
      "  get open() { return 'open' in this.attrs; }\n"
      "  set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }\n"
@@ -189,7 +191,7 @@ def test_an_untracked_ticket_shows_a_plain_not_found_message(tmp_path: Path) -> 
 
 
 @needs_node
-@pytest.mark.parametrize("query", ["", "?ticket=", "?other=1"])
+@pytest.mark.parametrize("query", ["", "?ticket=", "?other=1", "#t=", "#other=1", "#"])
 def test_no_ticket_parameter_says_no_ticket_chosen(tmp_path: Path, query: str) -> None:
     snapshot = _fixture(tmp_path)
     markup = _story(tmp_path, snapshot, query)
@@ -209,6 +211,18 @@ def test_the_served_story_page_is_built(tmp_path: Path) -> None:
 @needs_node
 def test_the_address_may_encode_the_slash_too(tmp_path: Path) -> None:
     markup = _story(tmp_path, _fixture(tmp_path), "?ticket=" + urllib.parse.quote(RUNNING, safe=""))
+    assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{RUNNING}">')
+
+
+@needs_node
+@pytest.mark.parametrize("address", [
+    "#t=" + urllib.parse.quote(RUNNING, safe=""),
+    "#t=" + urllib.parse.quote(RUNNING, safe="") + "&ci=1",
+    "?ticket=" + urllib.parse.quote(RUNNING, safe="") + "#t=" + urllib.parse.quote(QUEUED, safe=""),
+    "?ticket=#t=" + urllib.parse.quote(RUNNING, safe=""),
+])
+def test_story_accepts_hash_ticket_address_with_query_precedence(tmp_path: Path, address: str) -> None:
+    markup = _story(tmp_path, _fixture(tmp_path), address)
     assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{RUNNING}">')
 
 

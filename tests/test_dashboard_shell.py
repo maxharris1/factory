@@ -532,68 +532,68 @@ SEGMENTS = [
     ("slots-unknown-capacity", _devices, "slots", "slots 7/—", None, None),
     ("slots-no-slot-max", lambda s: s, "slots", "slots 2/—", None, None),
     ("poll-ok", _set("poller.health", {"state": "ok", "last_cycle_age_seconds": 50}),
-     "poll", "poll ok · 50s", "ok", "health.html#health"),
+     "poll", "poll ok · 50s", "ok", "machine.html#mc-plumb"),
     ("poll-late", _set("poller.health", {"state": "late", "last_cycle_age_seconds": 200}),
-     "poll", "poll late · 3m 20s", "warn", "health.html#health"),
+     "poll", "poll late · 3m 20s", "warn", "machine.html#mc-plumb"),
     ("poll-stale", _set("poller.health", {"state": "stale", "last_cycle_age_seconds": 4000}),
-     "poll", "poll stale · 1h 06m", "bad", "health.html#health"),
-    ("poll-unknown", _set("poller.health", None), "poll", "poll unknown", "muted", "health.html#health"),
+     "poll", "poll stale · 1h 06m", "bad", "machine.html#mc-plumb"),
+    ("poll-unknown", _set("poller.health", None), "poll", "poll unknown", "muted", "machine.html#mc-plumb"),
     ("poll-errors-0", _set("poller.errors.last_hour", 0), "poll-errors", "0 poll errors / 1 h", "ok",
-     "health.html#health"),
+     "machine.html#mc-plumb"),
     ("poll-errors-1", _set("poller.errors.last_hour", 1), "poll-errors", "1 poll error / 1 h", "bad",
-     "health.html#health"),
+     "machine.html#mc-plumb"),
     ("poll-errors-bad", _set("poller.errors.last_hour", 45), "poll-errors", "45 poll errors / 1 h", "bad",
-     "health.html#health"),
-    ("linear-ok", _set("poller.linear_budget", None), "linear", "linear ok", "ok", "health.html#health"),
+     "machine.html#mc-plumb"),
+    ("linear-ok", _set("poller.linear_budget", None), "linear", "linear ok", "ok", "machine.html#mc-plumb"),
     ("linear-deferring", _set("poller.linear_budget.state", "deferring"), "linear", "linear deferring",
-     "warn", "health.html#health"),
+     "warn", "machine.html#mc-plumb"),
     ("linear-exhausted", _set("poller.linear_budget.state", "exhausted"), "linear", "linear exhausted",
-     "bad", "health.html#health"),
+     "bad", "machine.html#mc-plumb"),
     ("linear-rate-limited", _set("poller.linear_budget.state", "rate_limited"), "linear",
-     "linear rate limited", "bad", "health.html#health"),
-    ("webhook-ok", _webhook(371), "webhook", "webhook 6m 11s", "ok", "index.html#linear-webhook"),
+     "linear rate limited", "bad", "machine.html#mc-plumb"),
+    ("webhook-ok", _webhook(371), "webhook", "webhook 6m 11s", "ok", "machine.html#mc-plumb"),
     ("webhook-warning", _webhook(371, "no event for 6m"), "webhook", "webhook 6m 11s", "bad",
-     "index.html#linear-webhook"),
-    ("webhook-never", _webhook(None), "webhook", "webhook never", "warn", "index.html#linear-webhook"),
+     "machine.html#mc-plumb"),
+    ("webhook-never", _webhook(None), "webhook", "webhook never", "warn", "machine.html#mc-plumb"),
     ("webhook-never-warning", _webhook(None, "listener down"), "webhook", "webhook never", "bad",
-     "index.html#linear-webhook"),
+     "machine.html#mc-plumb"),
     ("webhook-absent", _set("poller.linear_webhook", None), "webhook", "no webhook", "muted",
-     "index.html#intake"),
-    ("feeder-ok", _feeder("fed", "eligible"), "feeder", "feeder 11 fed", "ok", "index.html#feeder"),
-    ("feeder-error", _feeder("fed", "error"), "feeder", "feeder 11 fed", "bad", "index.html#feeder"),
-    ("feeder-absent", _set("feeder", None), "feeder", "no feeder", "muted", "index.html#intake"),
-    ("components-up", _health({}, _waiter(1)), "components", "2 / 2 up", "ok", "health.html#components"),
+     "backlog.html#backlog"),
+    ("feeder-ok", _feeder("fed", "eligible"), "feeder", "feeder 11 fed", "ok", "backlog.html#backlog"),
+    ("feeder-error", _feeder("fed", "error"), "feeder", "feeder 11 fed", "bad", "backlog.html#backlog"),
+    ("feeder-absent", _set("feeder", None), "feeder", "no feeder", "muted", "backlog.html#backlog"),
+    ("components-up", _health({}, _waiter(1)), "components", "2 / 2 up", "ok", "machine.html#mc-devices"),
     ("components-stale", _health({}, _waiter(1, state="stale")), "components", "1 / 2 up", "warn",
-     "health.html#components"),
+     "machine.html#mc-devices"),
     ("components-down", _health({}, _waiter(1, state="down"), _waiter(2, state="stale")), "components",
-     "1 / 3 up", "bad", "health.html#components"),
+     "1 / 3 up", "bad", "machine.html#mc-devices"),
     ("components-not-configured", _health({}, _waiter(1, state="down", configured=False)), "components",
-     "1 / 1 up", "ok", "health.html#components"),
+     "1 / 1 up", "ok", "machine.html#mc-devices"),
     ("components-unknown", _health(known=False), "components", "components unknown", "muted",
-     "health.html#components"),
+     "machine.html#mc-devices"),
     ("components-unreadable", _health(known=False, error="cannot read orch.health.db"), "components",
-     "components unknown", "bad", "health.html#components"),
+     "components unknown", "bad", "machine.html#mc-devices"),
     ("components-unknown-down",
      _health({"component": "settings-apply", "bot": "", "label": "settings-apply @ box",
               "anchor": "health-settings-apply-box", "state": "down", "configured": True,
               "reason": "2 failed passes in a row: spool unreadable", "pid": None,
               "last_seen_age_seconds": None, "last_seen_et": None}, known=False),
-     "components", "components unknown", "bad", "health.html#components"),
+     "components", "components unknown", "bad", "machine.html#mc-devices"),
     ("components-unknown-unconfigured",
      _health({"component": "settings-apply", "bot": "", "label": "settings-apply @ box",
               "anchor": "health-settings-apply-box", "state": "down", "configured": False,
               "reason": "2 failed passes in a row: spool unreadable", "pid": None,
               "last_seen_age_seconds": None, "last_seen_et": None}, known=False),
-     "components", "components unknown", "muted", "health.html#components"),
+     "components", "components unknown", "muted", "machine.html#mc-devices"),
     ("version-current", _health({}, _waiter(1)), "version", "abc1234 · 0 behind", "ok",
-     "health.html#drift"),
+     "machine.html#mc-devices"),
     ("version-behind", _health({"stale_code": True, "version": "0ld0ld0ld"},
                                _waiter(1, stale_code=True, version="0ld0ld0ld"), _waiter(2)),
-     "version", "abc1234 · 2 behind", "warn", "health.html#drift"),
+     "version", "abc1234 · 2 behind", "warn", "machine.html#mc-devices"),
     ("version-unknown-checkout", _health({}, code="unknown"), "version", "version unknown", "warn",
-     "health.html#drift"),
+     "machine.html#mc-devices"),
     ("version-unknown-component", _health({"version": "unknown"}, _waiter(1)), "version",
-     "abc1234 · 0 behind", "ok", "health.html#drift"),
+     "abc1234 · 0 behind", "ok", "machine.html#mc-devices"),
 ]
 
 
@@ -633,7 +633,7 @@ def test_the_script_ticks_the_ages_and_ages_the_components(tmp_path: Path, base:
     assert "<span>poll ok · 3m 23s</span>" in line  # 50 s + 3 s + 150 s
     assert "<span>webhook 8m 44s</span>" in line
     # The snapshot is overdue, so the page can no longer see either component.
-    assert ('<a class="sl-vital warn" href="health.html#components" data-seg="components">'
+    assert ('<a class="sl-vital warn" href="machine.html#mc-devices" data-seg="components">'
             '<span class="blk" aria-hidden="true"></span><span>0 / 2 up</span><span class="vh">, warn</span></a>') in line
 
 
@@ -651,10 +651,10 @@ def _none_ok(snapshot: dict) -> dict:
     (_all_ok, "7 ok"),
     (_health({}, _waiter(1, state="down")), "2 ok"),
 ])
-def test_one_ok_count_stands_for_the_ok_vitals_and_links_to_system(base: dict, change, count: str) -> None:
+def test_one_ok_count_stands_for_the_ok_vitals_and_links_to_machine(base: dict, change, count: str) -> None:
     segments = page.status_segments(change(base))
     *vitals, last = [seg for seg in segments if seg["state"] is not None]
-    assert (last["key"], last["text"], last["state"], last["href"]) == ("ok-count", count, "ok", "health.html#health")
+    assert (last["key"], last["text"], last["state"], last["href"]) == ("ok-count", count, "ok", "machine.html#mc-plumb")
     assert last["text"] == f'{sum(seg["state"] == "ok" for seg in vitals)} ok'
 
 
@@ -744,7 +744,7 @@ def test_the_status_line_is_on_every_page_after_main(base: dict) -> None:
         footer = _footer(html)
         assert footer.count('<span class="sl-brand">factory</span>') == 1
         for href in re.findall(r'href="([^"]+)"', footer):
-            assert re.fullmatch(r"(health|index|efficiency)\.html#[a-z-]+", href), href
+            assert re.fullmatch(r"(machine|backlog)\.html#[a-z-]+", href), href
 
 
 def test_bad_and_warn_segments_are_red_or_orange_text_and_block() -> None:
@@ -955,8 +955,10 @@ def test_slots_open_the_ticket_page(base: dict) -> None:
 def test_shell_links_only_name_dashboard_pages(base: dict, name: str) -> None:
     html = page.render_page(base, name)
     shell = html[html.index('<header class="topbar"') : html.index("</header>")] + _footer(html)
+    status_pages = {urllib.parse.urlsplit(h).path for h in (*page.STATUS_LINKS.values(), page.STATUS_ABSENT_LINK)}
+    allowed = set(PAGES) | status_pages if name in PAGES else page.PAGES
     for target in re.findall(r'href="([^"?#]+)', shell):
-        assert target in (PAGES if name in PAGES else page.PAGES), (name, target)
+        assert target in allowed, (name, target)
 
 
 def test_main_keeps_the_ticket_box_model() -> None:
