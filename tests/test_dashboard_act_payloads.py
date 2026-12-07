@@ -11,7 +11,7 @@ import pytest
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import render_static_assets
 from lib.max_actions import ACTIONS, Wait, applicable
-from tests import test_dashboard_layout as layout
+from tests import dashboard_test_support as support
 from tests.test_dashboard import NOW, seeded
 from tests.test_dashboard_http import (  # noqa: F401
     MAX_TOKEN,
@@ -93,7 +93,7 @@ eval(script);
   process.stdout.write(JSON.stringify({posts}), () => process.exit(0));
 })().catch(err => { console.error(err.stack); process.exit(1); });
 """
-HARNESS = layout.HARNESS[:layout.HARNESS.index("const steps = [];")] + DRIVER
+HARNESS = support.HARNESS[:support.HARNESS.index("const steps = [];")] + DRIVER
 
 
 def _snapshot(tmp_path: Path, rows: list[dict]) -> dict:
@@ -127,7 +127,7 @@ def _drive(tmp_path: Path, surface: str, snap: dict, steps: list, replies: dict)
     page = PAGES[surface]
     script = render_static_assets(snap)["app.js"]
     scenario = {"steps": steps, "replies": replies}
-    return layout.run_harness(tmp_path, HARNESS, script, snap, page.page, page.ids, scenario,
+    return support.run_harness(tmp_path, HARNESS, script, snap, page.page, page.ids, scenario,
                               tickets="null")["posts"]
 
 
@@ -136,7 +136,7 @@ def _act_status(site_dir: Path, snap: dict) -> None:
                                           encoding="utf-8")
 
 
-@layout.needs_node
+@support.needs_node
 @pytest.mark.parametrize("surface", list(PAGES))
 @pytest.mark.parametrize("action", HEAD_BOUND)
 def test_every_head_bound_action_posts_the_head_it_read_and_the_server_takes_it(
@@ -162,7 +162,7 @@ def test_every_head_bound_action_posts_the_head_it_read_and_the_server_takes_it(
     assert client.post("/api/act", body)[0] == 201
 
 
-@layout.needs_node
+@support.needs_node
 @pytest.mark.parametrize("surface", list(PAGES))
 def test_an_answer_stays_bound_to_the_question_it_was_opened_for(
     tmp_path: Path, surface: str, serve_actions, fake_github, actions_site: Path,  # noqa: F811
