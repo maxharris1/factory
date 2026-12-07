@@ -18,11 +18,11 @@ GOLDEN = {
     "counts.SCRIPT": "c65d30a7f29d994eb2324ccc339defe2ad8edc7da28db9f6d21b854f4af30c0a",
     "__LANES__": "48d91d4932970593921a052e0a3e1e28fa3a854af45f4cde89adabeb497e3a95",
     "seeded/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
-    "seeded/chrome": "93ad3ca0eb36a1d294ab167bcb6b1242ae900fe0db81c0cefcdd119288ef6308",
+    "seeded/chrome": "d4524b9cd57133ccd42044ef1b217d784aba49c997d093d761ee3d590ebc3a7a",
     "hostile/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
-    "hostile/chrome": "794be4754f2624a81b9d295c9aaedfe234da12e1633e2a44a8fed77560b1a3fa",
+    "hostile/chrome": "b4acd9410a9c5cbc4444fd624521709376eb50c0b8f929e4b9b328464bc5e647",
     "empty/main": "0a5da8f27f8d251de6e625ad1456e7aef3bb7f4f9b329da22b6a56c17d158dc8",
-    "empty/chrome": "2daa26c130e43cf3716873a27dc86223f95e191cb27a350787dc68a93607f00e",
+    "empty/chrome": "f69e2f3367c869ccdaefc1e34b2a39126591fa5d1dd5163c5bf5dfb0d4563775",
 }
 
 

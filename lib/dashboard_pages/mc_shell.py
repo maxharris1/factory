@@ -304,17 +304,17 @@ def mc_page(snapshot: dict, page: McPage, line: str = "") -> str:
 
 
 STATUS_LINKS: dict[str, str] = {
-    "poll": "health.html#health",
-    "poll-errors": "health.html#health",
-    "linear": "health.html#health",
-    "webhook": "index.html#linear-webhook",
-    "feeder": "index.html#feeder",
-    "components": "health.html#components",
-    "version": "health.html#drift",
-    "ok-count": "health.html#health",
+    "poll": "machine.html#mc-plumb",
+    "poll-errors": "machine.html#mc-plumb",
+    "linear": "machine.html#mc-plumb",
+    "webhook": "machine.html#mc-plumb",
+    "feeder": "backlog.html#backlog",
+    "components": "machine.html#mc-devices",
+    "version": "machine.html#mc-devices",
+    "ok-count": "machine.html#mc-plumb",
 }
 
-STATUS_ABSENT_LINK: str = "index.html#intake"
+STATUS_ABSENT_LINK: str = "backlog.html#backlog"
 
 
 def shell_table() -> dict:

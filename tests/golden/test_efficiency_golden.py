@@ -18,11 +18,11 @@ GOLDEN = {
     "TELEMETRY_CSS": "649dcbbee7a9591b4dac5c5d49a14247192fb5baffe024921698d935b8437071",
     "__TELEMETRY__": "7fb4c4391f67f4a9754662b0ff5e28ea5752458964920c0325495a2cb83f0a2c",
     "seeded/main": "59a2d241ad6053216102cff2cdef0ab661a86b9f2512c6646cb3d5d3c70430ef",
-    "seeded/chrome": "10f3eba33bd6e48faaf9cd6007540862a5cc39283bb4f887e738f1b24357d409",
+    "seeded/chrome": "3b197f7ca001b71eaf9e0acce3f35c4ce8f2b712de69d73052aceef7200320f1",
     "hostile/main": "ffd9414b919f6d38f9df39638c8c83f18893b6f58fcdb87ac1697f17d224655c",
-    "hostile/chrome": "f8a73af2ba38f375b0394697f87b38278f6c34a415aeba51f0fe46319b1fcd2e",
+    "hostile/chrome": "3c1fddde6803df46a9ed9847701a74dc1e6d039e7b9cec0d9bae4028543d101e",
     "empty/main": "353e678fbabae434a83fedf67a4792980990eb91105ef23049201e35a1629d52",
-    "empty/chrome": "d1dedf9c992411bd264ee2e77e996080c5bb8c4edea90caa5ce00d47fa906fed",
+    "empty/chrome": "1a05b76b36af9f458dc00d239c3c558bb216ea55d8650129fd632fe72b405541",
 }
 
 
