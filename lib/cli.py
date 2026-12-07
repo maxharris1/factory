@@ -42,6 +42,7 @@ from lib import (
     skill_preflight,
     skill_probe,
     steer_control,
+    steer_loop,
     suite_slot,
     telemetry,
     trace,
@@ -60,7 +61,7 @@ from lib.github_actions import GitHubAdapterError, _status as gh_status
 from lib.grok_delivery import wake_delivery
 from lib.handoff import format_header
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
-from lib.harnesses import all_drivers, claude_steer, codex_steer
+from lib.harnesses import all_drivers, claude_steer, codex_steer, resume_steer
 from lib.hold import MergeUpdate
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
@@ -1476,6 +1477,28 @@ def _write_status(path: Path, code: int) -> None:
         print(f"orch job run: cannot write {path}: {exc}", file=sys.stderr)
 
 
+def _local_resume_steer(
+    *,
+    session: telemetry.Session | None,
+    environment: dict[str, str],
+    job_id: str,
+    argv: list[str],
+    budget: job_run.Budget,
+    log: Callable[[str], None],
+) -> steer_loop.SteerLoop | None:
+    if session is None or session.harness not in resume_steer.RESUME_SPECS:
+        return None
+    try:
+        spool = steer_control.spool_dir(environment)
+    except steer_control.SteerError as exc:
+        log(f"steer: off ({exc})")
+        return None
+    if spool is None:
+        return None
+    resume = resume_steer.resume_command(session.harness, argv)
+    return steer_loop.SteerLoop(spool, job_id, resume, session, budget, log)
+
+
 def _job_run_command(argv: list[str]) -> int:
     prog = "orch job run"
     if "--" in argv:
@@ -1846,6 +1869,7 @@ def _job_run_command(argv: list[str]) -> int:
             feed = duplex = None
             run_argv = command
             steered: list[codex_steer.CodexSteer] = []
+            resume_loop = None
             if claude_steer.requested(owner, environment):
                 try:
                     if session is None:
@@ -1897,6 +1921,11 @@ def _job_run_command(argv: list[str]) -> int:
                         steered[-1].run(stdin, stdout)
 
                     run_argv, output, duplex = plan.argv, None, codex_duplex
+            else:
+                resume_loop = _local_resume_steer(
+                    session=session, environment=environment, job_id=args.job_id,
+                    argv=command, budget=budget, log=log,
+                )
             code = job_run.run(
                 run_argv,
                 beat=beat,
@@ -1913,6 +1942,7 @@ def _job_run_command(argv: list[str]) -> int:
                 execed=placed.execed,
                 budget=budget,
                 cpu_cap=CPU_CAP,
+                steer=resume_loop,
             )
             failure = next((steer.failure for steer in steered if steer.failure), None)
             if code == 0 and failure is not None:
