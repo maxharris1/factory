@@ -51,6 +51,9 @@ class AfterOnly:
     def tick(self) -> str:
         return "keep"
 
+    def idle(self) -> str:
+        return "paused"
+
 
 @pytest.mark.parametrize("mode", ["output", "duplex"])
 def test_two_children_share_one_shell(
@@ -1628,18 +1631,30 @@ def test_a_signal_caught_while_the_command_lives_keeps_its_code_once_it_exits_be
 
 class Scripted:
     def __init__(
-        self, poll_seconds: object, tick: Callable[[], object], afters: tuple[object, ...] = ("end",),
+        self,
+        poll_seconds: object,
+        tick: Callable[[], object],
+        afters: tuple[object, ...] = ("end",),
+        idle: Callable[[], object] = lambda: "paused",
     ):
         self.poll_seconds = poll_seconds
         self._tick = tick
+        self._idle = idle
         self._afters = list(afters)
         self.ticks: list[tuple[float, object]] = []
+        self.idles: list[tuple[float, object]] = []
         self.afters: list[float] = []
         self.by_itself: list[bool] = []
 
     def tick(self) -> object:
         answer = self._tick()
         self.ticks.append((time.monotonic(), answer))
+        return answer
+
+    def idle(self) -> object:
+        at = time.monotonic()
+        answer = self._idle()
+        self.idles.append((at, answer))
         return answer
 
     def after(self, by_itself: bool) -> object:
@@ -1713,6 +1728,9 @@ def test_a_tick_cancel_stops_the_child_without_after(
 class NoPoll:
     def tick(self) -> str:
         return "keep"
+
+    def idle(self) -> str:
+        return "paused"
 
     def after(self, by_itself: bool) -> str:
         return "end"
@@ -1962,3 +1980,195 @@ def test_a_stopped_child_code_never_becomes_the_run_code(
 
     assert steer.by_itself == [not child.stopped for child in children]
     assert code == expected
+
+
+RECORDS = (
+    "import sys, time\n"
+    "with open(sys.argv[1], 'a') as f:\n"
+    "    f.write(f'{time.monotonic()}\\n')\n"
+    "sys.exit(int(sys.argv[2]))\n"
+)
+
+
+def records(runs: Path) -> list[float]:
+    return [float(line) for line in runs.read_text().split()] if runs.exists() else []
+
+
+def test_a_pause_polls_idle_until_it_returns_the_next_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    steer_gate("plain", monkeypatch)
+    answers: list[object] = ["paused", "paused", [sys.executable, "-c", RECORDS, str(runs), "5"]]
+    steer = Scripted(0.2, lambda: "keep", ("paused", "end"), idle=lambda: answers.pop(0))
+
+    code = job_run.run(
+        [sys.executable, "-c", RECORDS, str(runs), "0"],
+        beat=lambda: None, interval=1.0, log=lambda _m: None, steer=steer,
+    )
+
+    idles = [at for at, _ in steer.idles]
+    starts = records(runs)
+    assert code == 5, "the relaunched command's status is the run's"
+    assert steer.by_itself == [True, True]
+    assert len(idles) == 3 and len(starts) == 2
+    gaps = [b - a for a, b in zip([steer.afters[0], *idles], idles)]
+    assert all(gap >= 0.15 for gap in gaps), f"idle gaps {gaps}"
+    assert starts[1] > idles[2], "the next command started only once idle returned it"
+
+
+@pytest.mark.parametrize("by", ["heartbeat", "idle"])
+def test_a_cancel_while_paused_returns_sigterm(
+    by: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    cancelled_at: list[float] = []
+    steer_gate("plain", monkeypatch)
+
+    def beat() -> None:
+        if by == "heartbeat" and steer.by_itself:
+            cancelled_at.append(time.monotonic())
+            raise JobCancelledError("cancelled")
+
+    def idle() -> str:
+        if by == "idle" and len(steer.idles) == 1:
+            return "cancel"
+        return "paused"
+
+    steer = Scripted(0.05, lambda: "keep", ("paused",), idle=idle)
+    budget = job_run.Budget(60)
+
+    code = job_run.run(
+        [sys.executable, "-c", RECORDS, str(runs), "5"],
+        beat=beat, interval=0.05, log=lambda _m: None, budget=budget, steer=steer,
+    )
+
+    assert code == 128 + signal.SIGTERM
+    assert len(records(runs)) == 1
+    assert budget.expired is False
+    if by == "idle":
+        assert [answer for _, answer in steer.idles] == ["paused", "cancel"], "no idle after the cancel"
+    else:
+        assert all(at < cancelled_at[0] + 0.02 for at, _ in steer.idles), "no idle after the cancel"
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_signal_while_paused_returns_its_code(
+    signum: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    lines: list[str] = []
+    steer_gate("plain", monkeypatch)
+
+    def idle() -> str:
+        if len(steer.idles) == 1:
+            signal.raise_signal(signum)
+        return "paused"
+
+    steer = Scripted(0.05, lambda: "keep", ("paused",), idle=idle)
+
+    code = job_run.run(
+        [sys.executable, "-c", RECORDS, str(runs), "0"],
+        beat=lambda: None, interval=1.0, log=lines.append, steer=steer,
+    )
+
+    assert code == 128 + signum
+    assert f"got signal {signum}" in "\n".join(lines), lines
+    assert len(steer.idles) == 2, "no idle once the signal arrived"
+    assert len(records(runs)) == 1
+
+
+@pytest.mark.parametrize(("first", "expected"), [("exits", 5), ("stopped", 128 + signal.SIGTERM)])
+def test_a_heartbeat_ended_while_paused_keeps_the_last_code(
+    first: str, expected: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready"
+    lines: list[str] = []
+    steer_gate("plain", monkeypatch)
+
+    def beat() -> None:
+        if steer.by_itself:
+            raise QueueError("job is finished")
+
+    steer = Scripted(0.05, stop_once_ready(ready), ("paused",))
+    budget = job_run.Budget(60, grace=0.3)
+    argv = (
+        [sys.executable, "-c", EXITS, "5"] if first == "exits"
+        else [sys.executable, "-c", STOPPABLE, str(ready), "exit:9"]
+    )
+
+    code = job_run.run(argv, beat=beat, interval=0.05, log=lines.append, budget=budget, steer=steer)
+
+    assert code == expected
+    assert steer.by_itself == [first == "exits"]
+    assert "not starting: the run was stopped" in "\n".join(lines), lines
+    assert budget.expired is False
+
+
+def test_a_pause_past_its_credit_expires_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    lines: list[str] = []
+    steer_gate("plain", monkeypatch)
+    monkeypatch.setattr(job_run, "scope_prefix", lambda _tag, _env, _log: [])
+    budget = job_run.Budget(1.0, max_pause_seconds=0.3)
+
+    class Pauses(Scripted):
+        def after(self, by_itself: bool) -> object:
+            budget.pause()
+            return super().after(by_itself)
+
+    steer = Pauses(0.1, lambda: "keep", ("paused",))
+    began = time.monotonic()
+
+    code = job_run.run(
+        [sys.executable, "-c", RECORDS, str(runs), "5"],
+        beat=lambda: None, interval=1.0, log=lines.append, budget=budget, steer=steer,
+    )
+
+    took = time.monotonic() - began
+    assert code == 128 + signal.SIGTERM, "the expired budget overrides the command's 5"
+    assert (budget.expired, budget.signum) == (True, signal.SIGTERM)
+    assert 1.0 < took < 2.5, f"the pause credit extended the budget; took {took:.2f}s"
+    assert "stopping while paused" in "\n".join(lines), lines
+    assert len(records(runs)) == 1
+
+
+def test_a_stopped_child_can_pause_then_relaunch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready"
+    runs = tmp_path / "runs"
+    steer_gate("plain", monkeypatch)
+    answers: list[object] = ["paused", [sys.executable, "-c", RECORDS, str(runs), "5"]]
+    steer = Scripted(0.05, stop_once_ready(ready), ("paused", "end"), idle=lambda: answers.pop(0))
+
+    code = job_run.run(
+        [sys.executable, "-c", STOPPABLE, str(ready), "exit:9"],
+        beat=lambda: None, interval=1.0, log=lambda _m: None, steer=steer,
+    )
+
+    assert steer.by_itself == [False, True]
+    assert len(records(runs)) == 1
+    assert code == 5, "the relaunched command's status replaces the stopped one's"
+
+
+@pytest.mark.parametrize("answer", ["end", "keep", "stop", [], [1], None])
+def test_a_bad_idle_answer_raises_type_error(
+    answer: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    torn: list[str] = []
+    steer_gate("plain", monkeypatch)
+    steer = Scripted(0.05, lambda: "keep", ("paused",), idle=lambda: answer)
+
+    with pytest.raises(TypeError, match="not an argv, 'paused' or 'cancel'"):
+        job_run.run(
+            [sys.executable, "-c", RECORDS, str(runs), "0"],
+            beat=lambda: None, interval=1.0, log=lambda _m: None,
+            teardown=lambda: torn.append("teardown"), steer=steer,
+        )
+
+    assert torn == ["teardown"]
+    assert len(records(runs)) == 1
