@@ -1,6 +1,7 @@
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -12,11 +13,14 @@ from typing import NamedTuple
 
 import pytest
 
-from lib import job_run, steer_loop
+from lib import job_run, placed_run, steer_loop
+from lib.device_pool import DevicePool
 from lib.harnesses.resume_steer import NO_SESSION_ID, RESUME_TEXT, resume_command
-from lib.queue import JobCancelledError, QueueError
-from lib.steer_control import SteerRequest, enqueue_request, new_request
+from lib.machines_yml import load_machines_yml
+from lib.queue import Job, JobCancelledError, JobRequest, QueueError, SQLiteJobQueue
+from lib.steer_control import SPOOL_ENV, SteerRequest, enqueue_request, new_request
 from lib.steer_loop import SteerLoop
+from tests.pool_helpers import pool_claim
 from tests.test_steer_loop import LoggedBudget
 from tests.test_telemetry import _replay, _session
 
@@ -2181,12 +2185,14 @@ def test_a_bad_idle_answer_raises_type_error(
 
 FAKE_HARNESS = (
     "import json, os, sys, time\n"
+    "if sys.argv[1:] == ['--version']:\n"
+    "    sys.exit(0)\n"
     "log = os.environ['FAKE_LOG']\n"
     "launch = 1 + (sum(1 for _ in open(log)) if os.path.exists(log) else 0)\n"
     "st = os.fstat(0)\n"
     "with open(log, 'a') as f:\n"
     "    f.write(json.dumps({'argv': [os.path.basename(sys.argv[0]), *sys.argv[1:]],\n"
-    "        'stdin': [st.st_dev, st.st_ino], 'launch': launch}) + '\\n')\n"
+    "        'stdin': [st.st_dev, st.st_ino], 'launch': launch, 'pid': os.getpid()}) + '\\n')\n"
     "cursor = os.path.basename(sys.argv[0]) == 'cursor-agent'\n"
     "handoff = f'ORCH-HANDOFF: {launch}'\n"
     "lines = [] if os.environ.get('FAKE_NO_INIT') else [\n"
@@ -2347,3 +2353,294 @@ def test_resume_harness_without_a_session_id_refuses_a_nudge(
     assert len(run.launches) == 1
     assert run.acks == [("failed", NO_SESSION_ID), ("applied", "")]
     assert steers(run) == [("nudge", "failed"), ("stop", "applied")]
+
+
+def _claimed(tmp_path: Path, recipient: str, machines: str) -> tuple[SQLiteJobQueue, Job, Path]:
+    path = tmp_path / "machines.yml"
+    path.write_text(machines)
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=time.time)
+    queue.enqueue(
+        JobRequest(repo="acme/widgets", ticket_id="12", action="build", recipient=recipient,
+                   source_comment_id="1", timeout_seconds=600),
+        dedupe_key=f"k-{recipient}",
+    )
+    return queue, pool_claim(queue, recipient, path), path
+
+
+def _slot(queue: SQLiteJobQueue, job_id: str) -> tuple[int | None] | None:
+    with sqlite3.connect(queue.path) as connection:
+        return connection.execute("SELECT worker_pid FROM device_slots WHERE job_id = ?", (job_id,)).fetchone()
+
+
+SWAP_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    slot_max: 3
+    harnesses: {cursor: cursor-bot, gemini: gemini-bot}
+"""
+
+
+def _sleeper() -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+
+@pytest.fixture
+def box_run(tmp_path: Path):
+    queue, job, machines = _claimed(tmp_path, "cursor", SWAP_MACHINES)
+    config, _ = load_machines_yml(machines)
+    alive = {"answer": False}
+    placed = placed_run.prepare(
+        DevicePool(queue, config), config, job_id=job.id, bot="cursor-bot", owner="cursor",
+        worktree=False, log=lambda _m: None, transport=object(),
+        alive=lambda _pid, _start: alive["answer"], pid=os.getpid(),
+    )
+    children = [_sleeper() for _ in range(3)]
+    try:
+        yield queue, job, placed, alive, [child.pid for child in children]
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+
+
+def test_started_swaps_a_dead_worker_for_the_next_child(box_run) -> None:
+    queue, job, placed, alive, (first, second, _) = box_run
+    placed.started(first)
+    assert _slot(queue, job.id) == (first,)
+
+    placed.started(second)
+
+    assert _slot(queue, job.id) == (second,)
+    went: list[int] = []
+    placed.open_gate(second, lambda: went.append(second))
+    assert went == [second]
+    with pytest.raises(QueueError, match=f"worker {first}"):
+        placed.open_gate(first, lambda: went.append(first))
+    assert went == [second]
+
+
+def test_started_refuses_while_the_recorded_worker_still_runs(box_run) -> None:
+    queue, job, placed, alive, (first, second, _) = box_run
+    placed.started(first)
+    alive["answer"] = True
+
+    with pytest.raises(QueueError, match=f"worker pid {first} still runs"):
+        placed.started(second)
+
+    assert _slot(queue, job.id) == (first,)
+    with pytest.raises(QueueError):
+        placed.open_gate(second, lambda: pytest.fail("the refused child ran"))
+
+
+def test_a_failed_attach_after_the_forget_leaves_the_slot_free_for_the_next_child(box_run) -> None:
+    queue, job, placed, alive, (first, second, third) = box_run
+    placed.started(first)
+
+    def set_state(state: str) -> None:
+        with sqlite3.connect(queue.path) as connection:
+            connection.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, job.id))
+
+    set_state("cancelled")
+    with pytest.raises(JobCancelledError):
+        placed.started(second)
+    assert _slot(queue, job.id) == (None,)
+
+    set_state("running")
+    placed.started(third)
+    assert _slot(queue, job.id) == (third,)
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+SPY = (
+    "import json, os, sys\n"
+    f"sys.path.insert(0, {str(ROOT)!r})\n"
+    "from lib import cli, job_run\n"
+    "def spy(name, real):\n"
+    "    def call(*args, **kwargs):\n"
+    "        with open(os.environ['SPY_LOG'], 'a') as f:\n"
+    "            f.write(json.dumps({'call': name, 'steer': type(kwargs.get('steer')).__name__}) + '\\n')\n"
+    "        return real(*args, **kwargs)\n"
+    "    return call\n"
+    "job_run.run = spy('run', job_run.run)\n"
+    "job_run.follow = spy('follow', job_run.follow)\n"
+    "sys.exit(cli.main(sys.argv[1:]))\n"
+)
+
+
+def _fake(directory: Path, name: str, body: str = FAKE_HARNESS) -> Path:
+    path = directory / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{body}")
+    path.chmod(0o755)
+    return path
+
+
+def _cli_command(tmp_path: Path, bot: str, job: Job, machines: Path, argv: list[str], **env: str) -> tuple[list[str], dict]:
+    environ = {k: v for k, v in os.environ.items() if k not in ("ORCH_DB", "ORCH_TELEMETRY", SPOOL_ENV)}
+    environ.update(
+        ORCH_JOB_STATE_DIR=str(tmp_path / "state"), FAKE_LOG=str(tmp_path / "launches.jsonl"),
+        SPY_LOG=str(tmp_path / "spy.jsonl"), **env,
+    )
+    command = [sys.executable, "-c", SPY, "job", "run", bot, job.id, "--machines", str(machines),
+               "--db", str(tmp_path / "orch.db"), "--interval", "0.2", "--", *argv]
+    return command, environ
+
+
+def _lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _wait_for(ready: Callable[[], bool], proc: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 30
+    while not ready():
+        assert proc.poll() is None, proc.communicate()
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def _ack(spool: Path, request: SteerRequest) -> dict | None:
+    [path] = spool.glob(f"*-{request.id}.json")
+    return json.loads(path.read_text()).get("ack")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_cli_job_run_steers_a_local_resume_harness_and_swaps_its_slot_worker(
+    harness: str, tmp_path: Path
+) -> None:
+    queue, job, machines = _claimed(tmp_path, harness, SWAP_MACHINES)
+    name, *args = HARNESSES[harness]
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    command, env = _cli_command(tmp_path, f"{harness}-bot", job, machines, [str(_fake(tmp_path / "bin", name)), *args],
+                        **{SPOOL_ENV: str(spool)})
+    launches, events = tmp_path / "launches.jsonl", tmp_path / "state" / "events.jsonl"
+
+    def marker(launch: int) -> bool:
+        return events.exists() and f'"launch": {launch}' in events.read_text()
+
+    proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        _wait_for(lambda: marker(1), proc)
+        [first] = _lines(launches)
+        assert _slot(queue, job.id) == (first["pid"],)
+        nudge = new_request(job.id, "nudge", "alice", text="look")
+        enqueue_request(spool, nudge)
+        _wait_for(lambda: marker(2), proc)
+        second = _lines(launches)[1]
+        assert second["pid"] != first["pid"]
+        assert _slot(queue, job.id) == (second["pid"],)
+        stop = new_request(job.id, "stop", "alice")
+        enqueue_request(spool, stop)
+        _, stderr = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+    assert proc.returncode == 128 + signal.SIGTERM, stderr
+    assert _lines(tmp_path / "spy.jsonl") == [{"call": "run", "steer": "SteerLoop"}]
+    assert [_ack(spool, request)["status"] for request in (nudge, stop)] == ["applied", "applied"]
+    markers = [json.loads(line) for line in events.read_text().splitlines() if "fake_marker" in line]
+    assert [entry["launch"] for entry in markers] == [1, 2]
+    replay = _replay(tmp_path)
+    assert [(e["op"], e["status"]) for e in replay if e["kind"] == "steer"] == [
+        ("nudge", "applied"), ("stop", "applied"),
+    ]
+    assert [e["kind"] == "steer" for e in replay] == [False, True, False, True]
+    assert _slot(queue, job.id) is None
+
+
+OFF_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    slot_max: 3
+    harnesses: {cursor: cursor-bot}
+"""
+
+
+@pytest.mark.parametrize("case", ["invalid", "unset", "telemetry-off", "other-harness"])
+def test_cli_job_run_leaves_a_local_run_unsteered(case: str, tmp_path: Path) -> None:
+    queue, job, machines = _claimed(tmp_path, "cursor", OFF_MACHINES)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    request = new_request(job.id, "nudge", "alice", text="look")
+    enqueue_request(spool, request)
+    if case == "other-harness":
+        argv = [str(_fake(tmp_path / "bin", "claude", "import sys\nsys.exit(0)\n")), "-p", "quick"]
+    else:
+        argv = [str(_fake(tmp_path / "bin", "cursor-agent")), *HARNESSES["cursor"][1:-1], "quick"]
+    env = {} if case == "unset" else {SPOOL_ENV: str(spool)}
+    if case == "telemetry-off":
+        env["ORCH_TELEMETRY"] = "off"
+    command, environ = _cli_command(tmp_path, "cursor-bot", job, machines, argv, **env)
+    if case == "invalid":
+        spool.chmod(0o755)
+
+    done = subprocess.run(command, env=environ, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert _lines(tmp_path / "spy.jsonl") == [{"call": "run", "steer": "NoneType"}]
+    assert _ack(spool, request) is None
+    off = [line for line in done.stderr.splitlines() if "steer: off" in line]
+    assert off == ([f"orch job run: steer: off ({SPOOL_ENV} must not grant world access)"]
+                   if case == "invalid" else [])
+
+
+REMOTE_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    enabled: false
+    slot_max: 3
+    harnesses: {{gemini: gemini-bot}}
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 3
+    harnesses: {{gemini: gemini-bot}}
+    workdir_root: {root}/remote/{{bot}}/work
+    ssh_alias: fakepc-{{bot}}
+    factory_root: {root}/factory
+"""
+
+
+def test_cli_job_run_follows_a_remote_resume_harness_without_a_local_steer(tmp_path: Path) -> None:
+    from tests.test_remote_start import Ssh
+
+    _, job, machines = _claimed(tmp_path, "gemini", REMOTE_MACHINES.format(root=tmp_path))
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    request = new_request(job.id, "nudge", "alice", text="look")
+    enqueue_request(spool, request)
+    relay = tmp_path / "relay.jsonl"
+    _fake(tmp_path / "factory" / "bin", "orch", (
+        "import json, os, sys\n"
+        f"open({str(relay)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "argv = sys.argv[sys.argv.index('--') + 1:]\n"
+        "os.execvp(argv[0], argv)\n"
+    ))
+    worker_bin = _fake(tmp_path / "worker-bin", "agy").parent
+    home = tmp_path / "worker-home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        f"export PATH={worker_bin}:$PATH FAKE_LOG={tmp_path / 'launches.jsonl'}\n")
+    ssh = Ssh(tmp_path)
+    (ssh.hosts / "fakepc-gemini-bot").write_text("gemini-bot")
+    command, environ = _cli_command(
+        tmp_path, "gemini-bot", job, machines, ["agy", *HARNESSES["gemini"][1:-1], "quick"],
+        HOME=str(tmp_path), **ssh.env(), FAKE_SSH_HOME=str(home), **{SPOOL_ENV: str(spool)},
+    )
+
+    done = subprocess.run(command, env=environ, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert _lines(tmp_path / "spy.jsonl") == [{"call": "follow", "steer": "NoneType"}]
+    assert [argv[0] for argv in _lines(relay)] == ["steer-run"], "the device's relay steers it, not this runner"
+    assert [launch["argv"][-1] for launch in _lines(tmp_path / "launches.jsonl")] == ["quick"]
+    assert _ack(spool, request)["detail"] == "relayed to pc"
+    assert "steer: off" not in done.stderr

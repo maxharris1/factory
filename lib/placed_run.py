@@ -75,7 +75,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, BinaryIO
 
@@ -196,6 +196,7 @@ class PlacedRun:
     grace: float = FOLLOW_GRACE_SECONDS
     follow_end: FollowEnd | None = None
     _worker: list[tuple[int, str | None]] = field(default_factory=list)
+    _recorded: tuple[int, str | None] | None = None
 
     @property
     def remote(self) -> bool:
@@ -411,6 +412,8 @@ class PlacedRun:
     def started(self, pid: int) -> None:
         if self.target is not None:
             return  # the local pid is ssh; the worker is on the device
+        if self._recorded is not None:
+            self._forget_recorded(*self._recorded)
         start = process_start(pid)
         self._worker.append((pid, start))
         self.spawned = True
@@ -429,6 +432,24 @@ class PlacedRun:
                 proof=self.proof,
             )
         )
+        self._recorded = (pid, start)
+
+    def _forget_recorded(self, pid: int, start: str | None) -> None:
+        job_id = self.placement.job_id
+        if self.alive(pid, start):
+            raise QueueError(f"job {job_id}'s worker pid {pid} still runs; no other is recorded")
+        runner = self.runner
+        if runner is None:
+            raise QueueError(f"job {job_id} has no runner pid; worker {pid} stays recorded")
+        earlier = replace(
+            self.placement, worker_pid=pid, worker_start=start, remote_started=False, worker_tag=None
+        )
+        retry_locked(
+            lambda: self.pool.forget_worker(
+                job_id, owner=self.owner, runner=runner, earlier=earlier, proof=self.proof
+            )
+        )
+        self._recorded = None
 
     def open_gate(self, pid: int, go: Callable[[], None]) -> None:
         """Let the box command run only while this run still holds the job (#462)."""
