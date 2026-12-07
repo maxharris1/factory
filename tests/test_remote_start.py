@@ -3573,6 +3573,74 @@ def test_a_start_whose_harness_or_runner_is_missing_exits_127_and_records_no_lau
     assert not seen.exists()
 
 
+FACTORY_PYTHONS = ("venv", "wrapper", "path")
+
+
+def factory_pythons(tmp_path: Path, home: Path, python: str) -> tuple[Path, Path, Path]:
+    """A factory root whose bin/orch shebang cannot run, a python3 for PATH and the bot's own python.
+
+    python names the login home's interpreter: `venv` (its factory venv python), `wrapper` (the one its
+    ~/.local/bin/orch execs) or `path` (none). Each interpreter names itself to bin/orch, which records
+    that name and its argv, then execs the command after `--`.
+    """
+    seen = tmp_path / "orch.json"
+    root = tmp_path / "fac tory"
+    (root / "bin").mkdir(parents=True)
+    orch = root / "bin" / "orch"
+    orch.write_text(
+        "#!/nonexistent/python3\nimport json, os, sys\n"
+        f"json.dump([os.environ['RAN_UNDER'], sys.argv[1:]], open({str(seen)!r}, 'w'))\n"
+        "cmd = sys.argv[sys.argv.index('--') + 1:]\nos.execvp(cmd[0], cmd)\n",
+        encoding="utf-8",
+    )
+    orch.chmod(0o755)
+    path_bin = tmp_path / "path-bin"
+    interpreters = [(path_bin / "python3", "path")]
+    if python == "venv":
+        interpreters.append((home / ".local/share/factory/venv/bin/python", "venv"))
+    if python == "wrapper":
+        wrapped = tmp_path / "wrapped" / "python"
+        interpreters.append((wrapped, "wrapper"))
+        wrapper = home / ".local/bin/orch"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text(f'#!/bin/sh\nexec "{wrapped}" "{root}/bin/orch" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    for interpreter, name in interpreters:
+        interpreter.parent.mkdir(parents=True, exist_ok=True)
+        interpreter.write_text(f'#!/bin/sh\nRAN_UNDER={name} exec {sys.executable} "$@"\n', encoding="utf-8")
+        interpreter.chmod(0o755)
+    return root, path_bin, seen
+
+
+@pytest.mark.parametrize("account", [False, True], ids=["login-home", "account-home"])
+@pytest.mark.parametrize("python", FACTORY_PYTHONS)
+def test_an_orch_runner_starts_bin_orch_under_the_login_homes_factory_python_else_python3(
+    tmp_path: Path, python: str, account: bool
+) -> None:
+    ssh = Ssh(tmp_path)
+    home = tmp_path / "bot-home"
+    home.mkdir()
+    root, path_bin, seen = factory_pythons(tmp_path, home, python)
+    target = _token_target(tmp_path)
+    runner = remote.orch_runner(str(root), "steer-run", "--spool", "a b $(touch pwn)", "--")
+    env = harness_env("cursor", str(home / ".factory-accounts" / "cursor-b")) if account else {}
+    dump = "import json, os; print(json.dumps(dict(os.environ)))"
+    script = remote.start_script(target, [sys.executable, "-c", dump], env, runner=runner)
+    ssh_env = ssh.env()
+    result = subprocess.run(
+        remote.ssh_argv(target, script), capture_output=True, text=True, timeout=30,
+        env={**ssh_env, "PATH": f"{path_bin}{os.pathsep}{ssh_env['PATH']}", "FAKE_SSH_HOME": str(home)},
+    )
+    assert result.returncode == 0, result.stderr
+    seen_env = json.loads(result.stdout)
+    assert seen_env["HOME"] == env.get("HOME", str(home))
+    assert remote.LOGIN_HOME_ENV not in seen_env
+    assert json.loads(seen.read_text(encoding="utf-8")) == [
+        python, ["steer-run", "--spool", "a b $(touch pwn)", "--", sys.executable, "-c", dump]
+    ]
+    assert not any(tmp_path.rglob("pwn*"))
+
+
 @pytest.mark.parametrize("runner", [[""], ["", "steer-run"]])
 def test_a_start_refuses_a_runner_with_no_program(tmp_path: Path, runner: list[str]) -> None:
     with pytest.raises(remote.RemoteError):

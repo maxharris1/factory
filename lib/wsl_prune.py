@@ -127,10 +127,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from lib import health, job_cleanup, job_leftovers, state_backup
-from lib.device_deploy import PICK_PYTHON, Target, targets
+from lib.device_deploy import Target, targets
 from lib.machines_yml import orch_host
 from lib.qa_runners import _claude_cloud_exec as claude_exec
-from lib.remote import SSH_UNREACHABLE, CaptureTransport, SshTransport, _login, _marked, ssh_argv
+from lib.remote import PICK_PYTHON, SSH_UNREACHABLE, CaptureTransport, SshTransport, _login, _marked, ssh_argv
 
 ALREADY_RUNNING = 75
 LOCK = "wsl-prune.lock"

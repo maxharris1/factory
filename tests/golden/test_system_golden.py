@@ -13,7 +13,7 @@ GOLDEN = {
     "system.SCRIPT_HEALTH": "9ec476eb14ec043347df05b264b09d0d591cd4ef47f5806825796b53d9f4ddca",
     "system.SCRIPT_COMPONENTS": "8364d80aeed19263e47c21a413bc40374cd50f5369616cce8cd3a7afa765dc10",
     "routing_editor.CSS": "e2021a0bdb86f12537d927ec0b2236b25ea7af43c1b7b667eda2ba2cab60f8cc",
-    "routing_editor.SCRIPT": "023bf3362e45842b4e11d4f44d0129a606c3788e871a9b094b41872e5625783b",
+    "routing_editor.SCRIPT": "9901624f5fd88b1a925d49adb840a27f0621ba76ccbdfce4fff3d9802651dd25",
     "seeded/main": "a5719a8aad10c0233ab70eada6299fd298fef30d1966cd63a8ef635748930d43",
     "seeded/chrome": "cd54d221d833c80b96e78825599a5869cf473206bcb0fa8d34d1900e4bcdc1bb",
     "hostile/main": "a5719a8aad10c0233ab70eada6299fd298fef30d1966cd63a8ef635748930d43",
