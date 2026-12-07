@@ -16,7 +16,7 @@ GOLDEN = {
     "cockpit.SCRIPT": "1bdbdfc67c97c017710074281203cd90321d4132c7b9204cb62f9fab823cbe50",
     "counts.CSS": "fc5e8cfaa290c726bc5d6a5fb5bff25dd9bbff75864feb867f4419cbabc0ca02",
     "counts.SCRIPT": "c65d30a7f29d994eb2324ccc339defe2ad8edc7da28db9f6d21b854f4af30c0a",
-    "__LANES__": "48d91d4932970593921a052e0a3e1e28fa3a854af45f4cde89adabeb497e3a95",
+    "__LANES__": "4cc537dfc4ec60513c7e6e521bd45b2fb094fde8b0aa999159fc78174c326d10",
     "seeded/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",
     "seeded/chrome": "d4524b9cd57133ccd42044ef1b217d784aba49c997d093d761ee3d590ebc3a7a",
     "hostile/main": "772139303fa08489da4933b14a7053046a6f30ad6aff0a016cb66dd514b31f7b",

@@ -373,8 +373,10 @@ def _line(tile: str, n: int) -> str:
 
 
 ACTIVITY = """Running "pytest" <suite> & checking 'results' """ + "long test name " * 20
-ATTENTION = {"quiet_seconds": 90, "looping": True, "tests_failing": True, "stuck": True}
-CHIPS = [("warn", "looping"), ("bad", "tests failing"), ("warn", "quiet")]
+ATTENTION = {"quiet_seconds": 90, "looping": True, "tests_failing": True, "stuck": True, "paused": True}
+CHIPS = [("warn", "looping"), ("bad", "tests failing"), ("warn", "quiet"), ("warn", "paused")]
+FLAGS = ("looping", "tests_failing", "stuck", "paused")
+SINGLE = ("loop", "tests", "quiet", "paused")
 
 
 def _telemetry_tiles(tmp_path: Path) -> dict:
@@ -388,9 +390,8 @@ def _telemetry_tiles(tmp_path: Path) -> dict:
         _row(template, "build", job="t-unknown", action="other", telemetry=signal),
         _row(template, "build", job="t-runner-gone", stale_cause="runner-gone", telemetry=signal),
         _row(template, "overdue", job="t-overdue-runner-gone", job_state="stale", stale_cause="runner-gone", telemetry=signal),
-        _row(template, "build", job="t-loop", telemetry={"attention": {**ATTENTION, "stuck": False, "tests_failing": False}}),
-        _row(template, "build", job="t-tests", telemetry={"attention": {**ATTENTION, "looping": False, "stuck": False}}),
-        _row(template, "build", job="t-quiet", telemetry={"attention": {**ATTENTION, "looping": False, "tests_failing": False}}),
+        *(_row(template, "build", job=f"t-{name}", telemetry={"attention": {**ATTENTION, **{f: f == flag for f in FLAGS}}})
+          for name, flag in zip(SINGLE, FLAGS)),
         _row(template, "build", job="t-null", telemetry=None),
         _row(template, "build", job="t-omitted", telemetry={"attention": None}),
         _row(template, "build", job="t-empty", telemetry={"live_activity": "", "attention": {k: False for k in ATTENTION}}),
@@ -422,8 +423,8 @@ def _assert_telemetry_tiles(html: str, snapshot: dict, baseline: str) -> None:
             assert activity and tuple(map(unescape, activity.groups())) == (ACTIVITY, ACTIVITY)
             assert ('class="glyph"' in _line(tile, 2)) == (name != "unknown")
             assert chips == CHIPS and tone == ["bad"]
-        elif name in ("loop", "tests", "quiet"):
-            expected = CHIPS[("loop", "tests", "quiet").index(name)]
+        elif name in SINGLE:
+            expected = CHIPS[SINGLE.index(name)]
             assert chips == [expected] and tone == [expected[0]]
             assert _line(tile, 2) == _line(plain, 2)
         else:
@@ -659,6 +660,99 @@ def _snap(out: dict, name: str) -> str:
 
 def _focused(out: dict, name: str) -> dict | None:
     return next(step["focus"] for step in out["steps"] if step.get("snap") == name)
+
+
+ROUTER = (
+    "  if (url === '/api/settings' || url === '/api/signout' || url.startsWith('/api/accounts/')) {\n"
+    "    const method = opts.method || 'GET';\n"
+    "    steps.push({req: method, url, body: opts.body === undefined ? null : JSON.parse(opts.body),\n"
+    "      csrf: opts.headers['X-Factory-CSRF'] === undefined ? null : opts.headers['X-Factory-CSRF']});\n"
+    "    const at = replies.findIndex(r => r[0] === method && r[1] === url.split('?')[0]);\n"
+    "    const [, , code, answer] = at < 0 ? [0, 0, 599, {error: 'unstubbed'}] : replies.splice(at, 1)[0];\n"
+    "    return Promise.resolve({ok: code < 300, status: code, json: () => Promise.resolve(answer)});\n"
+    "  }\n"
+)
+SNAP_ACTION = (
+    "    } else if (kind === 'snap') {\n"
+    "      const at = document.activeElement;\n"
+    "      steps.push({snap: arg, html: ids.accounts.children.map(c => c.html()).join(''),\n"
+    "        focus: at ? {field: at.getAttribute('data-field'), op: at.getAttribute('data-op'), value: at.value,\n"
+    "          selection: [at.selectionStart, at.selectionEnd]} : null});\n"
+    "    } else if (kind === 'focus') {\n"
+    "      const node = pick(arg.pick);\n"
+    "      if (!node) throw new Error('nothing to focus: ' + JSON.stringify(arg));\n"
+    "      node.focus();\n"
+    "      Object.assign(node, arg.props);\n"
+    "      steps.push({focus: arg});\n"
+)
+DETACH_BLURS = (
+    "  replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });\n",
+    "  replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });\n"
+    "    if (focusedNode && !focusedNode.isConnected) focusedNode = null;\n",
+)
+FOCUS_MOVES_CARET = (
+    "  focus() { global.document.activeElement = this; }\n",
+    "  focus() { if (this.disabled || (this.tagName === 'li' && !this.hasAttribute('tabindex'))) return;\n"
+    "    if (this.tagName === 'input' && global.document.activeElement !== this) {\n"
+    "      this.selectionStart = this.selectionEnd = String(this.value || '').length; }\n"
+    "    global.document.activeElement = this; }\n"
+    "  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }\n",
+)
+SETTLED = (
+    "setTimeout(() => {\n  act(JSON.parse(actionsText));\n",
+    "setTimeout(async () => {\n  for (const action of JSON.parse(actionsText)) {\n"
+    "    act([action]);\n    await new Promise(resolve => setTimeout(resolve, 0));\n  }\n",
+)
+
+
+RELAY_EVENTS = """
+const hashListeners = [];
+global.addEventListener = (type, fn) => { if (type === 'hashchange') hashListeners.push(fn); };
+let releaseSession, nextPoll;
+const realTimeout = setTimeout;
+global.setTimeout = (fn, ms, ...args) => {
+  if (ms === pollMs) { nextPoll = fn; return 0; }
+  return realTimeout(fn, ms, ...args);
+};
+Node.prototype.scrollIntoView = function () {
+  steps.push({scroll: [this.tagName, this.getAttribute('data-account')]});
+};
+"""
+
+RELAY_ACTIONS = """
+    } else if (kind === 'session') {
+      releaseSession();
+    } else if (kind === 'hashchange') {
+      location.hash = arg;
+      hashListeners.forEach(fn => fn());
+    } else if (kind === 'poll') {
+      Object.assign(status, arg);
+      nextPoll();
+    } else if (kind === 'markup') {
+      steps.push({markup: body.html()});
+    } else if (kind === 'position') {
+      const at = document.activeElement;
+      const card = at && at.closest('article');
+      steps.push({position: arg, tag: at && at.tagName, attrs: at && {...at.attrs}, cls: at && at.className,
+        account: card && card.getAttribute('data-account'), disabled: !!(at && at.disabled)});
+"""
+
+
+def _relay_harness(session: dict, replies: list) -> str:
+    from lib.dashboard_page import POLL_MS
+    stubs = ("  if (url === '/api/session') {\n"
+             f"    const res = {{ok: true, status: 200, json: () => Promise.resolve({json.dumps(session)})}};\n"
+             "    if (JSON.parse(actionsText).some(([kind]) => kind === 'session'))\n"
+             "      return new Promise(resolve => { releaseSession = () => resolve(res); });\n"
+             "    return Promise.resolve(res);\n  }\n" + ROUTER)
+    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
+    key = "    } else if (kind === 'key') {\n"
+    events = "global.addEventListener = () => {};"
+    for needle in (marker, key, events, SCOPED_PICK[0], SETTLED[0], DETACH_BLURS[0], FOCUS_MOVES_CARET[0]):
+        assert needle in HARNESS
+    return (f"const replies = {json.dumps(replies)}, pollMs = {POLL_MS};\n" + HARNESS.replace(marker, stubs + marker)
+            .replace(events, RELAY_EVENTS).replace(key, SET_ACTION + SNAP_ACTION + RELAY_ACTIONS + key)
+            .replace(*SCOPED_PICK).replace(*SETTLED).replace(*DETACH_BLURS).replace(*FOCUS_MOVES_CARET))
 
 
 def feeder(*states: str) -> dict:

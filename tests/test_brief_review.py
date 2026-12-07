@@ -9,6 +9,7 @@ import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
 from lib.brief import render_brief
+from lib.brief.common import detail_of, facts_of
 from lib.brief.review import lead as review_lead, review_mode
 from lib.dispatcher import Comment
 from lib.evidence.findings import blocking_ids, findings_evidence
@@ -17,9 +18,9 @@ from lib.followups import followup_findings
 from lib.handoff import parse_header_line
 
 
-def review_brief(round_text: str) -> str:
+def review_brief(round_text: str, **detail: object) -> str:
     action, recipient, attempt, head, extra = snapshots.CASES["review"]
-    job = snapshots._job(action, recipient, attempt, head, {**extra, "round": round_text})
+    job = snapshots._job(action, recipient, attempt, head, {**extra, "round": round_text, **detail})
     context, findings = parse_factory_context(snapshots.FACTORY_MD)
     assert context is not None, findings
     return render_brief(
@@ -584,6 +585,7 @@ MODE_CASES = {
     "user-impact-merge-update": ("update-check", REVIEW_TASKS["user-impact-merge-update-none"]),
     "any-failure-merge-update": ("update-check", lambda: merge_update_task("none", block_on="any-failure")),
     "qa-evidence": ("evidence-check", lambda: task(evidence_check_brief())),
+    "round-one-light": ("light", lambda: task(review_brief("1/3", changed_lines=120))),
 }
 FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run."
 
@@ -592,11 +594,35 @@ FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run.
 def test_the_brief_names_one_mode_and_its_reason(case: str) -> None:
     mode, make = MODE_CASES[case]
     text = make()
-    named = re.findall(r"^Mode: `(update-check|fix-check|evidence-check|full)`\. (\S.*)$", text, re.MULTILINE)
+    named = re.findall(r"^Mode: `(update-check|fix-check|evidence-check|light|full)`\. (\S.*)$", text, re.MULTILINE)
     assert [found for found, _ in named] == [mode]
     assert len(named[0][1]) > len("Mode reason.")
     assert "verify-fix" not in text
     assert (FULL_GATE in text) is (mode == "full")
+
+
+def test_a_light_review_reads_the_whole_diff_without_headless_review_or_helpers() -> None:
+    brief = review_brief("1/3", changed_lines=120)
+    text = task(brief)
+    assert "Mode: `light`." in text
+    assert "Read the whole diff and the CI result on that head." in text
+    assert (
+        "Do not run `headless-review`, interrogate or blast-radius, and spawn no helpers: the dispatcher "
+        "picked `light` for a small low-risk PR. In the verdict, say which checks did not run."
+    ) in text
+    assert FULL_GATE not in text
+    assert "headless-review/SKILL.md" not in skills_section(brief)
+    assert "Helper models" not in brief
+
+
+@pytest.mark.parametrize(
+    ("changed_lines", "expected"),
+    [(120, 120), (0, 0), (None, None), ("120", None), (True, None), (-1, None)],
+)
+def test_review_facts_expose_a_valid_changed_lines(changed_lines: object, expected: int | None) -> None:
+    action, recipient, attempt, head, extra = snapshots.CASES["review"]
+    job = snapshots._job(action, recipient, attempt, head, {**extra, "changed_lines": changed_lines})
+    assert facts_of(job, detail_of(job), None)["changed_lines"] == expected
 
 
 @pytest.mark.parametrize("round_text", ["1/3", "2/3", "3/3"])
@@ -626,6 +652,66 @@ def test_an_update_check_verifies_only_the_merge_and_omits_interrogate_and_blast
 _UPDATE_FACT = {"last_reviewed_head": "a" * 40, "merge": "b" * 40, "commits": []}
 _REBASE_FACT = {"last_reviewed_head": "a" * 40, "reviewed_base": "e" * 40, "base": "f" * 40}
 _OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "round": 1},)
+
+
+def mode_of(overrides: dict[str, object]) -> str:
+    facts: dict[str, object] = {
+        "round_number": 1,
+        "block_on": "any-failure",
+        "update": None,
+        "rebase": None,
+        "rebased": False,
+        "prior_findings": (),
+        "qa_evidence_check": False,
+        **overrides,
+    }
+    mode, reason = review_mode(facts)
+    assert reason
+    return mode
+
+
+_SMALL_LOW_RISK = {"risk": "low", "changed_lines": 100}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_mode"),
+    [
+        ({"changed_lines": 150}, "light"),
+        ({}, "light"),
+        ({"changed_lines": 151}, "full"),
+        ({"changed_lines": None}, "full"),
+        ({"risk": "high"}, "full"),
+        ({"risk": None}, "full"),
+        ({"size_flag": {"changed_lines": 100, "estimate": 10, "padding_factor": 1.6, "max_lines": 50}}, "full"),
+        ({"rebased": True}, "full"),
+        ({"rebase": _REBASE_FACT}, "full"),
+        ({"rebased": True, "rebase": {**_REBASE_FACT, "retarget": True}}, "fix-check"),
+        ({"update": _UPDATE_FACT}, "update-check"),
+        ({"qa_evidence_check": True}, "evidence-check"),
+        ({"round_number": 2, "prior_findings": _OPEN_FINDINGS}, "fix-check"),
+        ({"round_number": 2}, "full"),
+    ],
+    ids=[
+        "at-the-cap",
+        "under-the-cap",
+        "over-the-cap",
+        "unknown-size",
+        "high-risk",
+        "unknown-risk",
+        "size-flag",
+        "rebased",
+        "force-pushed-rebase",
+        "retarget",
+        "update",
+        "qa-evidence",
+        "round-2-with-findings",
+        "round-2-without-findings",
+    ],
+)
+def test_light_mode_is_only_for_small_low_risk_round_one_reviews(
+    overrides: dict[str, object], expected_mode: str
+) -> None:
+    assert mode_of({**_SMALL_LOW_RISK, **overrides}) == expected_mode
 
 
 @pytest.mark.parametrize(
@@ -684,19 +770,7 @@ _OPEN_FINDINGS = ({"id": "f-1", "text": "Broken check.", "rule": "tests pass", "
     ],
 )
 def test_review_mode_precedence(overrides: dict[str, object], expected_mode: str) -> None:
-    facts: dict[str, object] = {
-        "round_number": 1,
-        "block_on": "any-failure",
-        "update": None,
-        "rebase": None,
-        "rebased": False,
-        "prior_findings": (),
-        "qa_evidence_check": False,
-        **overrides,
-    }
-    mode, reason = review_mode(facts)
-    assert mode == expected_mode
-    assert reason
+    assert mode_of(overrides) == expected_mode
 
 
 _FOLLOWUP_DELTA_RULE = (
@@ -836,6 +910,7 @@ def test_the_reviewer_skill_runs_interrogate_by_mode_not_on_every_review() -> No
     assert "verify-fix" not in text
     assert "`full`" in text and "`fix-check`" in text and "`update-check`" in text
     assert "`evidence-check`" in text and "check=qa-evidence" in text
+    assert "`light`" in text
 
 
 
