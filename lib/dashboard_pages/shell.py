@@ -39,9 +39,6 @@ CSS = read_asset("css/shell.css")
 CSS_NAV = read_asset("css/shell_nav.css")
 
 
-CSS_PX = read_asset("css/shell_px.css")
-
-
 SCRIPT = read_asset("js/shell.js")
 
 

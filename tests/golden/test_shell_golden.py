@@ -40,7 +40,7 @@ CSS_ORDER = (
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
-    (shell, "CSS_PX"), (inbox, "CSS"), (mc_shell, "CSS"), (machine, "CSS"), (story, "CSS"), (floor, "CSS"),
+    (inbox, "CSS"), (mc_shell, "CSS"), (machine, "CSS"), (story, "CSS"), (floor, "CSS"),
     (session_drawer, "CSS"),
     (common, "CSS_TAIL"),
 )

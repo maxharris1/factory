@@ -1,4 +1,4 @@
-#mc-accounts,#mc-accounts ~ #mc-a-scorecard{grid-column:1/-1}
+#mc-accounts,#mc-accounts ~ #routing,#mc-accounts ~ #mc-a-scorecard,#mc-accounts ~ #rules{grid-column:1/-1}
 #mc-accounts h2,#mc-accounts~#routing h2,#mc-accounts~#mc-a-scorecard h2,#mc-accounts~#rules h2{flex-wrap:wrap;gap:4px 12px}
 .mc-a-rows{display:flex;flex-direction:column}
 .mc-a-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:10px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);color:var(--text-2)}
@@ -47,6 +47,8 @@
 .mc-a-rule:first-child{border-top:0}
 .mc-a-k{flex:0 0 118px;font:12px/1.5 var(--mono);color:var(--muted)}
 .mc-a-v{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+#mc-accounts ~ #rules .sys-sub{margin:16px 0 4px;font:11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+#mc-accounts ~ #rules .feed .sys-proj{flex-basis:100%;font:12px var(--mono);color:var(--muted)}
 .mc-a-rt-mix{margin:-4px 0 12px;font:12px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
 .mc-a-rt-wrap{display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px}
 .mc-a-rt-roles{flex:1 1 360px;max-width:460px;min-width:0;display:flex;flex-direction:column}
@@ -134,7 +136,7 @@
 .mc-a-rt-errors{margin:0;padding-left:20px;font:12px/1.5 var(--mono);color:var(--bad);overflow-wrap:anywhere}
 .mc-a-rt-rule{margin:0;font:13px/1.5 var(--sans);color:var(--text-2)}
 .mc-a-rt-foot{margin:0;font:13px/1.5 var(--sans);color:var(--muted)}
-.mc-a-rt-actions{margin:0;padding-top:12px;border-top:1px solid var(--line);gap:8px 12px}
+.mc-a-rt-actions{display:flex;flex-wrap:wrap;align-items:center;margin:0;padding-top:12px;border-top:1px solid var(--line);gap:8px 12px}
 .mc-a-rt-actions button{min-height:0;padding:5px 10px;border:1px solid var(--line-hi);background:var(--dim);color:var(--text);font:500 12px/1.4 var(--mono);cursor:pointer;transition:background-color .15s var(--ease),border-color .15s var(--ease)}
 .mc-a-rt-actions button:hover:not(:disabled){background:var(--panel-hi);border-color:var(--text-2)}
 .mc-a-rt-actions button[data-op="save"]:not(:disabled){border-color:var(--ok);color:var(--ok)}
@@ -142,8 +144,10 @@
 .mc-a-rt-actions .re-confirm button[data-op="confirm-reset"]:not(:disabled){border-color:var(--warn);color:var(--warn)}
 .mc-a-rt-actions button:disabled{border-color:var(--line);background:var(--dim);color:var(--muted);cursor:not-allowed;opacity:.55}
 .mc-a-rt-actions button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
-.mc-a-rt-actions .re-confirm{min-width:0;overflow-wrap:anywhere}
-.mc-a-rt-actions .re-out,.mc-a-rt-slug .re-out{min-width:0;overflow-wrap:anywhere}
+.mc-a-rt-actions .re-confirm{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;font:12px/1.5 var(--mono);color:var(--warn);overflow-wrap:anywhere}
+.mc-a-rt-actions .re-out,.mc-a-rt-slug .re-out{min-width:0;font:12px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.mc-a-rt-actions .re-out.ok,.mc-a-rt-slug .re-out.ok{color:var(--ok)}
+.mc-a-rt-actions .re-out.bad,.mc-a-rt-slug .re-out.bad{color:var(--bad)}
 .mc-a-rt-actions .mc-a-rt-name{flex:0 1 16em;color:var(--text)}
 .mc-a-rt-actions .mc-a-rt-name:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .mc-a-rt-actions .mc-a-rt-hint{flex-basis:100%;margin:0;font:12px/1.5 var(--mono);color:var(--muted)}
