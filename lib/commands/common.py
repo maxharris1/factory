@@ -15,13 +15,13 @@ from types import FrameType
 from lib import health, waiter
 from lib.dispatch.poll import sleep_on_either_clock
 from lib.device_pool import DevicePool
+from lib.doctor_runtime import DB_ENV
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.orch_yml import OrchConfig, ProjectPins, load_orch_yml
 from lib.queue import QueueError, SQLiteJobQueue
 from lib.wait import OWNING_BOTS, WaitError, retry_locked
 
 
-DB_ENV = "ORCH_DB"
 PIDFILE_ENV = "ORCH_POLL_PIDFILE"
 ROOT = Path(__file__).resolve().parents[2]
 

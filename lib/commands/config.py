@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import importlib
-import os
 import re
 import secrets
-import shutil
-import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable
@@ -30,9 +26,8 @@ from lib.orch_yml import (
 )
 from lib.pstack_models import rules_text
 from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
-from lib.remote import REQUIRED_PYTHON_MODULES
 from lib.role_router import load_routing_yml
-from lib.commands.common import DB_ENV, ROOT, _Parser, _machines_config
+from lib.commands.common import ROOT, _Parser, _machines_config
 
 
 def _check_config(argv: list[str]) -> int:
@@ -227,52 +222,6 @@ def _live_canary(args: argparse.Namespace) -> Callable[[str], list[str]]:
         timeout=args.timeout if args.timeout is not None else skill_probe.DEFAULT_TIMEOUT,
         work=work, run_id=run_id,
     )
-
-
-def _doctor_runtime(argv: list[str]) -> int:
-    parser = _Parser(prog="orch doctor-runtime", add_help=True)
-    parser.parse_args(argv)
-    errors: list[str] = []
-    for module, package in REQUIRED_PYTHON_MODULES.items():
-        try:
-            importlib.import_module(module)
-        except Exception:
-            errors.append(f"{package} ({module}) is not importable under {sys.executable}")
-    expected_orch = Path.home() / ".local/bin/orch"
-    orch = shutil.which("orch")
-    if orch is None:
-        errors.append("orch is not on PATH")
-    elif Path(orch).resolve() != expected_orch.resolve():
-        errors.append(f"orch on PATH is not {expected_orch}")
-    configured = os.environ.get(DB_ENV)
-    if not configured:
-        errors.append(f"{DB_ENV} is not set")
-    else:
-        database = Path(configured)
-        if not database.is_file():
-            errors.append(f"{DB_ENV} database does not exist")
-        else:
-            try:
-                with sqlite3.connect(database) as connection:
-                    connection.execute("SELECT 1").fetchone()
-                    tables = {
-                        str(row[0])
-                        for row in connection.execute(
-                            "SELECT name FROM sqlite_master WHERE type = 'table'"
-                        )
-                    }
-                    if not {"jobs", "handled_comments"} <= tables:
-                        errors.append(
-                            f"{DB_ENV} database is missing runtime tables"
-                        )
-            except sqlite3.Error:
-                errors.append(f"{DB_ENV} database is not valid SQLite")
-    for error in errors:
-        print(f"orch doctor-runtime: {error}", file=sys.stderr)
-    if errors:
-        return 1
-    print("ok")
-    return 0
 
 
 def _anchor(
