@@ -947,10 +947,12 @@ class _Browser:
     def __init__(self, port: int):
         self.port, self.cookies = port, {}
 
-    def request(self, method: str, path: str, body: bytes | None = None, timeout: float = 5):
+    def request(self, method: str, path: str, body: bytes | None = None, timeout: float = 5, csrf: str | None = None):
         import http.client
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items())}
+        if csrf is not None:
+            headers["X-Factory-CSRF"] = csrf
         if body is not None:
             headers.update({"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"})
         connection.request(method, path, body=body, headers=headers)
@@ -1023,6 +1025,42 @@ def test_the_sign_in_lane_keeps_its_running_jobs_running_however_long_the_lane_h
                 break
             time.sleep(0.05)
         assert later > beat
+    finally:
+        drawer.stop()
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_sign_in_lane_lets_its_approver_steer_a_running_job_and_only_a_running_job(tmp_path: Path) -> None:
+    fixture = _lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
+    drawer = fixture.SessionDrawer(http, tmp_path / "session-drawer", time.time() - 600)
+    server = drawer.server
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        browser = _Browser(server.server_address[1])
+        assert browser.json("GET", "/api/session")[1].get("steer") is not True
+        assert browser.sign_in() == "signed-in"
+        session = browser.json("GET", "/api/session")[1]
+        assert (session["login"], session["steer"]) == (fixture.AUTH_LOGIN, True)
+
+        def steer(job: str, payload: dict) -> tuple[int, dict]:
+            connection, response = browser.request(
+                "POST", f"/api/jobs/{job}/steer", json.dumps(payload).encode(), csrf=session["csrf"])
+            try:
+                return response.status, json.loads(response.read())
+            finally:
+                connection.close()
+
+        live = drawer.jobs["live"]
+        status, body = steer(live, {"op": "nudge", "text": "Run the drawer tests again."})
+        assert (status, body["job_id"], body["op"], body["status"]) == (202, live, "nudge", "queued")
+        spooled = [json.loads(path.read_text()) for path in (drawer.run / "steer").rglob("*.json")]
+        assert [(r["job_id"], r["op"], r["text"]) for r in spooled] == [(live, "nudge", "Run the drawer tests again.")]
+        assert steer(live, {"op": "nudge", "text": "  "}) == (400, {"error": "bad-text"})
+        assert steer(drawer.jobs[fixture.DRAWER_REPLAY], {"op": "nudge", "text": "hi"})[0] == 404
     finally:
         drawer.stop()
         server.shutdown()
@@ -1154,7 +1192,12 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         "`pause`", "`queued`", "`PAUSED`", "`paused` chip", ".sd-badge-paused", "`Replay`",
         "button.replay[data-drawer-job=\"<replay>\"]",
         "/ticket.html#t=maxharris1%2Ffactory%234", "/story.html?ticket=maxharris1%2Ffactory%234",
+        "steer: true", ".sd-steer", ".sd-steer-input", ".sd-steer-send", ".sd-steer-out", "Send nudge",
+        "`error: write a message first`", "`error: reserved-body`", "POST /api/jobs/<live>/steer",
+        '`{"op": "nudge", "text": "Run the drawer tests again."}`', "answers 202", "wait 3 s (two polls)",
+        "ends above the top of `.sd-steer`", "Shift+Tab", "`.sd-steer` is hidden",
     ):
         assert token in drive, token
-    assert all(f"- `session-drawer-{name}` " in _section(doc, "Sub-features") for name in ("autoscroll", "paused"))
+    sub = _section(doc, "Sub-features")
+    assert all(f"- `session-drawer-{name}` " in sub for name in ("autoscroll", "paused", "steer"))
     assert lane.DRAWER_JOBS == ("live", "missing", "none") and lane.DRAWER_PAUSED == "none"
