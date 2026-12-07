@@ -1721,7 +1721,7 @@ PASSED_CARD = r"""
 (() => {
   const rect = n => { const r = n.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
   const card = document.getElementById('in-card');
-  const text = card.querySelector('textarea');
+  const text = card.querySelector('input[data-note="bar"]');
   return {
     home: !!card.closest('#in-driver .in-dr-split'),
     card: card.checkVisibility() ? rect(card) : null,
@@ -1754,8 +1754,9 @@ def test_a_passed_row_keeps_its_card_and_draft_on_the_driver_tab_across_a_poll(t
         chrome.run(f"{PASSED_ROW}.click(); true")
         chrome.wait_for(f"!!{ANSWER_TILE}", "the passed row's options drew once signed in")
         chrome.run(f"{ANSWER_TILE}.click(); true")
-        chrome.wait_for("!!document.querySelector('#in-card textarea')", "the answer form opened")
-        chrome.run("const t = document.querySelector('#in-card textarea'); t.focus(); t.value = 'Not needed.';"
+        chrome.wait_for("document.activeElement === document.querySelector('#in-card input[data-note=\"bar\"]')",
+                        "the blank answer focused the note bar")
+        chrome.run("const t = document.activeElement; t.value = 'Not needed.';"
                    "t.dispatchEvent(new Event('input')); window.__row = " + PASSED_ROW + "; true")
         before = chrome.run(PASSED_CARD)
         site.next_snapshot()
