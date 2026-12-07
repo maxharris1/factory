@@ -40,6 +40,9 @@ PSTACK_FIX_ROUND = (
     "Another full swarm runs only for new behavior, a redesign, or a large new diff. A rebase, a "
     "merge-conflict resolution, or a minor fix gets a single verifier at the new head"
 )
+LIGHT_MAX_LINES = 150
+
+
 @dataclass(frozen=True)
 class ReviewMode:
     name: str
@@ -51,6 +54,12 @@ REVIEW_MODES: dict[str, ReviewMode] = {
     "full": ReviewMode(
         "full",
         "Run interrogate and blast-radius, and say which checks did not run.",
+        "Read the whole diff",
+    ),
+    "light": ReviewMode(
+        "light",
+        "Do not run `headless-review`, interrogate or blast-radius, and spawn no helpers: the dispatcher "
+        "picked `light` for a small low-risk PR. In the verdict, say which checks did not run.",
         "Read the whole diff",
     ),
     "fix-check": ReviewMode(
@@ -233,6 +242,17 @@ def review_mode(facts: dict) -> tuple[str, str]:
     if round_number == 1:
         if facts.get("rebase") or facts.get("rebased"):
             return "full", "The branch was force-pushed without a stack retarget, so review the whole PR."
+        changed = facts.get("changed_lines")
+        if (
+            facts.get("risk") == "low"
+            and isinstance(changed, int)
+            and changed <= LIGHT_MAX_LINES
+            and not facts.get("size_flag")
+        ):
+            return "light", (
+                f"Round 1 of a low-risk PR with {changed} changed lines, at most {LIGHT_MAX_LINES}, "
+                "gets a single focused pass."
+            )
         return "full", "Round 1 reviews the whole PR."
     if facts.get("block_on") == "user-impact":
         return "fix-check", (
