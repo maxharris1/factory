@@ -73,7 +73,7 @@ LinearFrom == HandoffFrom \cup {
   "handed-off-externally"
 }
 
-Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound", "Stall", "CiGuard"}
+Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound", "Stall", "CiGuard", "VisualGuard"}
 
 QaRuns == {"none", "running", "pass", "fail", "env-failed", "not-required"}
 
@@ -105,7 +105,7 @@ TypeOK ==
        priorFlat: 0..2,
        priorRevised: 0..1
      ]
-  /\ qa \in [gate: BOOLEAN, run: QaRuns, envFails: 0..2]
+  /\ qa \in [gate: BOOLEAN, run: QaRuns, envFails: 0..2, visual: BOOLEAN]
   /\ ci \in {"none", "pending", "green", "red", "red-counted"}
 
 Init ==
@@ -126,7 +126,7 @@ Init ==
        flat |-> 0, revised |-> 0, priorFlat |-> 0, priorRevised |-> 0
      ]
   /\ external = "none"
-  /\ qa \in [gate: BOOLEAN, run: {"none"}, envFails: {0}]
+  /\ qa \in [gate: BOOLEAN, run: {"none"}, envFails: {0}, visual: {FALSE}]
   /\ ci = "none"
 
 QaReset == [qa EXCEPT !.run = "none", !.envFails = 0]
@@ -664,6 +664,7 @@ T4ShipMerge ==
   /\ state = "ship"
   /\ flags.covered \/ "ShipGuard" \in Omit
   /\ flags.stack = "none" \/ "StackGuard" \in Omit
+  /\ ~qa.visual \/ "VisualGuard" \in Omit
   /\ state' = "merged"
   /\ keep
   /\ flags' = flags
@@ -676,6 +677,7 @@ T4ShipHandoff ==
   /\ state = "ship"
   /\ flags.covered
   /\ flags.stack = "none"
+  /\ ~qa.visual
   /\ state' = "handed-off"
   /\ keep
   /\ flags' = flags
@@ -690,6 +692,7 @@ T4ShipQueue ==
   /\ state = "ship"
   /\ flags.covered
   /\ flags.stack = "none"
+  /\ ~qa.visual
   /\ state' = "merge-queue"
   /\ keep
   /\ flags' = flags
@@ -723,8 +726,9 @@ T4HeadMoves ==
   /\ CiFollowsHead
 
 \* T4H (issues #86, #183). ship = merge or handoff and the PR is held (hold
-\* label or hold.paths): no ship until the approver's OK at the covered head,
-\* or the approver removes a label-only hold. The OK then ships as T4 would:
+\* label, hold.paths, or a QA PASS with visual evidence): no ship until the
+\* approver's OK at the covered head, or the approver removes a label-only
+\* hold. A visual hold is never label-only. The OK then ships as T4 would:
 \* merged, merge-queue (finish_line merge) or handed-off. A head whose patch
 \* differs goes back to review.
 T4Hold ==
@@ -743,6 +747,18 @@ T4HoldOk ==
   /\ "T4" \notin Omit
   /\ state = "awaiting-ok"
   /\ flags.covered
+  /\ state' = "merged"
+  /\ keep
+  /\ flags' = flags
+  /\ counts' = counts
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+T4HoldUnlabel ==
+  /\ "T4" \notin Omit
+  /\ state = "awaiting-ok"
+  /\ flags.covered
+  /\ ~qa.visual
   /\ state' = "merged"
   /\ keep
   /\ flags' = flags
@@ -1033,7 +1049,8 @@ MergeObserved ==
   /\ keep
   /\ flags' = [flags EXCEPT !.byHand = ~flags.covered \/ ~QaCovers \/ state \notin
        {"ship", "awaiting-ok", "waiting-external", "handed-off", "merge-queue",
-        "updating"} \/ flags.stack # "none", !.reopenHold = FALSE, !.rebase = "none"]
+        "updating"} \/ flags.stack # "none" \/ (qa.visual /\ state = "ship"),
+       !.reopenHold = FALSE, !.rebase = "none"]
   /\ counts' = [counts EXCEPT !.gate = 0, !.deaths = 0, !.declines = 0,
        !.planGaps = 0, !.updates = 0]
   /\ QaFollowsHead
@@ -1163,7 +1180,11 @@ QaStart ==
   \/ QaStep("none", "running")
   \/ qa.envFails = 1 /\ QaStep("env-failed", "running")
 
-QaPass == QaStep("running", "pass")
+QaPass ==
+  /\ QaRunsHere
+  /\ qa.run = "running"
+  /\ \E v \in {qa.visual, TRUE}: qa' = [qa EXCEPT !.run = "pass", !.visual = v]
+  /\ UNCHANGED <<state, paused, cap, configOk, flags, counts, external, ci>>
 
 QaFail == QaStep("running", "fail")
 
@@ -1277,7 +1298,7 @@ Factory ==
   \/ T3Revise \/ T3Continue \/ T3Stalled \/ T3Repeat \/ T3Unsat \/ T3ReviseCiRedStuck \/ T7Blocked
   \/ T4Approve \/ T4ApproveQaFail \/ T4ApproveCiRed \/ T4ApproveCiRedStuck \/ T4HeadMoves \/ T4PatchDiffers
   \/ T4ShipMerge \/ T4ShipHandoff \/ T4ShipAfter
-  \/ T4Hold \/ T4HoldOk \/ T4HoldOkQueue \/ T4HoldOkHandoff
+  \/ T4Hold \/ T4HoldOk \/ T4HoldUnlabel \/ T4HoldOkQueue \/ T4HoldOkHandoff
   \/ T4HoldPatchDiffers \/ T4HoldBaseUpdate
   \/ T8Ok \/ T8Decline \/ T8DeclineStuck
   \/ T9PostMerge \/ MergedDone \/ T9Pass \/ T9Fail
@@ -1335,7 +1356,7 @@ CountersBounded ==
        \/ qa.run = "env-failed" /\ qa.envFails = 2
        \/ qa.run = "fail" /\ qa.envFails < 2
   /\ qa.envFails = 2 => Prior \in {"waiting-max", "merged", "post-merge", "done", "abandoned"}
-  /\ ~qa.gate => qa.run = "none" /\ qa.envFails = 0
+  /\ ~qa.gate => qa.run = "none" /\ qa.envFails = 0 /\ ~qa.visual
 
 ContradictoryConfigNeverRuns ==
   ~configOk => state \in {"intake", "refused"}
@@ -1351,6 +1372,11 @@ QaResultFromRun ==
 QaRunsInReview ==
   [][/\ qa'.run \notin {"none", qa.run} => state = "review"
      /\ state = "review" /\ state' = "ship" => QaCovers]_vars
+
+VisualHoldNeedsOk ==
+  [][/\ qa.visual => qa'.visual
+     /\ qa.visual /\ state = "ship" /\ state' \in {"merged", "merge-queue", "handed-off"}
+          => flags'.byHand]_vars
 
 ShipNeedsCoveredQa ==
   qa.gate /\ state \in Covered /\ ~flags.byHand => qa.run \in {"pass", "not-required"}
@@ -1400,16 +1426,19 @@ T4Decided ==
   /\ state = "review" /\ ci = "red-counted" => ENABLED T4ApproveCiRed
   /\ state = "ship" /\ flags.stack # "held" => ENABLED T4PatchDiffers
   /\ state = "ship" /\ flags.covered /\ flags.stack = "none" =>
-       ENABLED T4ShipMerge /\ ENABLED T4ShipHandoff /\ ENABLED T4ShipAfter
-         /\ ENABLED T4Hold /\ ENABLED T4ShipQueue
+       /\ ENABLED T4ShipAfter /\ ENABLED T4Hold
+       /\ ~qa.visual => ENABLED T4ShipMerge /\ ENABLED T4ShipHandoff /\ ENABLED T4ShipQueue
   /\ state = "awaiting-ok" => ENABLED T4HoldPatchDiffers
   /\ state = "awaiting-ok" /\ flags.covered =>
-       ENABLED T4HoldOk /\ ENABLED T4HoldOkQueue /\ ENABLED T4HoldOkHandoff
+       /\ ENABLED T4HoldOk /\ ENABLED T4HoldOkQueue /\ ENABLED T4HoldOkHandoff
+       /\ ENABLED T4HoldUnlabel <=> ~qa.visual
 
 QaDecided ==
   /\ state = "review" /\ qa.gate =>
        /\ qa.run = "none" => ENABLED QaStart /\ ENABLED QaNotRequired
-       /\ qa.run = "running" => ENABLED QaPass /\ ENABLED QaFail /\ ENABLED QaDriftPark
+       /\ qa.run = "running" => ENABLED QaFail /\ ENABLED QaDriftPark
+       /\ qa.run = "running" =>
+            ENABLED (QaPass /\ qa'.visual = qa.visual) /\ ENABLED (QaPass /\ qa'.visual)
        /\ qa.run = "running" /\ qa.envFails = 0 => ENABLED QaEnvFail
        /\ qa.run = "running" /\ qa.envFails = 1 => ENABLED QaEnvFailPark
        /\ qa.run = "env-failed" => ENABLED QaStart
@@ -1639,9 +1668,11 @@ GatedFirstRoundToQaPark ==
   /\ flags.stack = "none"
   /\ flags.rebase = "none"
   /\ [counts EXCEPT !.round = 0] = [c \in DOMAIN counts |-> 0]
+  /\ qa.visual => qa.run = "pass" /\ state \in {"review", "ship", "awaiting-ok"}
   /\ \/ /\ counts.round = 0
         /\ state \in {"intake", "questions", "building", "review", "waiting-max"}
         /\ state = "waiting-max" => paused = "qa" /\ qa.envFails \in {0, 2}
+     \/ counts.round = 0 /\ state \in {"ship", "awaiting-ok"} /\ flags.covered /\ qa.visual
      \/ /\ counts.round = 1
         /\ \/ state = "fixing" /\ qa.run = "fail" /\ qa.envFails = 0
            \/ state = "review" /\ qa.run = "none" /\ qa.envFails = 0
