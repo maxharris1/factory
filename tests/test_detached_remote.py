@@ -12,6 +12,7 @@ import ctypes.util
 import dataclasses
 import io
 import json
+import math
 import os
 import secrets
 import shutil
@@ -21,10 +22,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 from lib import placed_run, remote, remote_follow, skill_probe, steer_control
+from lib.device_steer import transition_line
+from lib.harnesses.resume_steer import ChildExited, Phase, State, Steer, resume_command, step
+from lib.job_run import Budget
 from lib.machines_yml import Device
 from lib.remote_follow import (
     EXITED,
@@ -41,6 +46,7 @@ from lib.remote_follow import (
 from tests.fake_path import link_path_without
 from tests.test_remote_darwin import Mac
 from tests.test_remote_start import Ssh, gone, kill_quietly, past_uncontained, use_fake_ssh, wait_file, wait_gone
+from tests.test_telemetry import _driven, _row
 
 ALIAS = "fakepc-codex-bot"
 ACL_TYPE_DEFAULT = 0x4000
@@ -1069,8 +1075,9 @@ def test_a_follow_that_cannot_steer_rejects_each_pending_steer_without_a_relay(t
 
 def placed_follow(
     monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str], spool: Path | None,
-    factory_root: str | None = "/home/{bot}/fac tory",
-) -> tuple[Relays, remote.RemoteTarget, str]:
+    factory_root: str | None = "/home/{bot}/fac tory", *, budget: Budget | None = None,
+    data: bytes = b"", output=None,
+) -> tuple[Relays, remote.RemoteTarget, str, placed_run.PlacedRun]:
     monkeypatch.setattr(placed_run.time, "time", lambda: 1000.0)
     if spool is None:
         monkeypatch.delenv(steer_control.SPOOL_ENV, raising=False)
@@ -1081,18 +1088,22 @@ def placed_follow(
         job_id="job1", tag="0" * 32,
     )
     device = Device(name="pc", slot_max=1, harnesses={owner: f"{owner}-bot"}, factory_root=factory_root)
-    transport = Relays([launched(), polled(0, "running"), polled(0, "exited 0")], [relay_answer("relayed")])
+    transport = Relays(
+        [launched(), polled(len(data), "running", data), polled(len(data), "exited 0")], [relay_answer("relayed")]
+    )
     run = placed_run.PlacedRun(
         pool=None, placement=None, device=device, owner=owner, log=lambda _: None,
         transport=transport, account=f"{owner}-default", account_home=None, target=target,
     )
-    assert run.follow(argv, {"ORCH_JOB_ID": "job1"}, b"brief", Stop()) == 0
-    return transport, target, transport.calls[0]
+    assert run.follow(argv, {"ORCH_JOB_ID": "job1"}, b"brief", Stop(), budget=budget, output=output) == 0
+    return transport, target, transport.calls[0], run
 
 
-def launch_of(target: remote.RemoteTarget, argv: list[str], runner: tuple[str, ...] = ()) -> str:
+def launch_of(target: remote.RemoteTarget, argv: list[str], runner: tuple[str, ...] = (), **limits: int) -> str:
     start = remote.start_script(target, argv, {"ORCH_JOB_ID": "job1"}, runner=runner)
-    return remote.launch_script(target, start, size=5, not_after=1000 + remote_follow.LAUNCH_TTL_SECONDS)
+    return remote.launch_script(
+        target, start, size=5, not_after=1000 + remote_follow.LAUNCH_TTL_SECONDS, **limits
+    )
 
 
 @pytest.mark.parametrize(("owner", "argv"), [
@@ -1105,13 +1116,14 @@ def test_a_placed_cursor_or_agy_job_starts_under_steer_run_and_relays_steers(
 ) -> None:
     spool = make_spool(tmp_path)
     request = enqueue(spool)
-    transport, target, launch = placed_follow(monkeypatch, owner, argv, spool)
+    transport, target, launch, run = placed_follow(monkeypatch, owner, argv, spool)
 
     runner = (
         f"/home/{owner}-bot/fac tory/bin/orch", "steer-run", "--spool", remote.run_file(target, "steer"),
         "--job-id", "job1", "--harness", owner, "--",
     )
     assert launch == launch_of(target, argv, runner)
+    assert run.steers(argv)
     assert len(transport.steers) == 1
     assert acks(spool)[request.id]["status"] == "applied"
 
@@ -1130,16 +1142,130 @@ def test_a_placed_job_that_cannot_be_steered_starts_as_before_and_rejects_steers
     request = enqueue(spool)
     if not spooled:
         monkeypatch.setattr(steer_control, "poll_requests", lambda *_a, **_k: pytest.fail("spool read"))
-    transport, target, launch = placed_follow(
+    transport, target, launch, run = placed_follow(
         monkeypatch, owner, argv, spool if spooled else None, factory_root
     )
 
     assert launch == launch_of(target, argv)
+    assert not run.steers(argv)
     assert transport.steers == []
     if spooled:
         assert acks(spool)[request.id] | {"acked_at": 0} == {
             "status": "rejected", "detail": remote_follow.STEER_UNAVAILABLE, "acked_at": 0,
         }
+
+
+STEERED_ROOT = "/home/{bot}/factory"
+
+
+@pytest.mark.parametrize(("owner", "argv", "spooled", "factory_root", "padded"), [
+    ("cursor", ["cursor-agent", "-p"], True, STEERED_ROOT, True),
+    ("gemini", ["agy", "-p"], True, STEERED_ROOT, True),
+    ("cursor", ["cursor-agent", "-p"], False, STEERED_ROOT, False),
+    ("claude", ["claude", "-p"], True, STEERED_ROOT, False),
+    ("codex", ["codex", "exec", "-"], True, STEERED_ROOT, False),
+    ("cursor", ["cursor-agent", "-p"], True, None, False),
+], ids=["cursor", "agy", "no-spool", "claude", "codex", "no-factory-root"])
+def test_a_steered_launch_carries_its_pause_credit_and_an_unsteered_one_its_exact_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str], spooled: bool,
+    factory_root: str | None, padded: bool,
+) -> None:
+    budget = Budget(100.4, clock=lambda: 50.0, max_pause_seconds=1800)
+    spool = make_spool(tmp_path) if spooled else None
+    _, target, launch, run = placed_follow(monkeypatch, owner, argv, spool, factory_root, budget=budget)
+
+    runner = (
+        f"/home/{owner}-bot/factory/bin/orch", "steer-run", "--spool", remote.run_file(target, "steer"),
+        "--job-id", "job1", "--harness", owner, "--",
+    ) if padded else ()
+    expected = 1901 if padded else 101
+    assert launch == launch_of(target, argv, runner, budget=expected, grace=math.ceil(budget.grace))
+    assert run.steers(argv) is padded
+
+
+STEER_STATES = {phase: State(phase, resume_command("cursor", ("cursor-agent", "-p", "--force"))) for phase in Phase}
+
+
+def steer_line(phase: Phase, op: str | None, text: str | None = None) -> bytes:
+    event = ChildExited() if op is None else Steer(steer_control.new_request("job1", op, "max", text=text), "S-1")
+    state, actions = step(STEER_STATES[phase], event)
+    return transition_line(state, event, actions)
+
+
+ASSISTANT = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}).encode() + b"\n"
+
+class SteerStep(NamedTuple):
+    line: bytes
+    steer_row: tuple | None
+    attention_paused: bool
+    budget_paused: bool
+
+
+STEER_FEED = [
+    SteerStep(steer_line(Phase.RUNNING, "pause"), ("max", "pause", None, "applied"), True, True),
+    SteerStep(steer_line(Phase.PAUSED, "nudge", "look"), ("max", "nudge", "look", "applied"), True, False),
+    SteerStep(steer_line(Phase.PAUSED_TURN, None), None, True, True),
+    SteerStep(steer_line(Phase.PAUSED, "resume"), ("max", "resume", None, "applied"), False, False),
+    SteerStep(steer_line(Phase.RUNNING, "stop"), ("max", "stop", None, "applied"), False, False),
+    SteerStep(steer_line(Phase.RUNNING, None), None, False, False),
+]
+
+
+def steer_rows(tmp_path: Path) -> list[tuple]:
+    path = tmp_path / "state" / "stream.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [(r["actor"], r["op"], r["text"], r["status"]) for r in rows if r["kind"] == "steer"]
+
+
+def on_budget(budget: Budget):
+    return lambda op: budget.pause() if op == "pause" else budget.resume()
+
+
+@pytest.mark.parametrize("steered", [True, False], ids=["steered", "unsteered"])
+def test_device_steer_lines_drive_the_box_telemetry_and_budget_only_when_steered(
+    tmp_path: Path, steered: bool,
+) -> None:
+    session, db, _, messages, clock, _ = _driven(tmp_path, harness="cursor")
+    (tmp_path / "twin").mkdir()
+    twin, _, _, _, twin_clock, _ = _driven(tmp_path / "twin", harness="cursor")
+    budget = Budget(60, clock=lambda: clock["wall"])
+    callback = on_budget(budget) if steered else None
+    rows: list[tuple] = []
+    for line, row, paused, budget_paused in STEER_FEED:
+        twin.consume(io.BytesIO(ASSISTANT))
+        session.consume(io.BytesIO(ASSISTANT), on_steer_budget=callback)
+        for wall in (clock, twin_clock):
+            wall["wall"] += 1
+        session.consume(io.BytesIO(line), on_steer_budget=callback)
+        session.flush()
+        if steered and row is not None:
+            rows.append(row)
+        assert json.loads(_row(db)["attention"])["paused"] is (paused and steered), line
+        assert budget.paused is (budget_paused and steered), line
+    assert (session.summary.events, session.summary.last_event_at) == (
+        twin.summary.events, twin.summary.last_event_at,
+    )
+    session.finish(0)
+    assert steer_rows(tmp_path) == rows
+    assert messages == []
+
+
+def test_a_placed_steered_run_feeds_device_steer_lines_to_its_session_and_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, db, _, _, _, _ = _driven(tmp_path, harness="cursor")
+    budget = Budget(600)
+    data = ASSISTANT + steer_line(Phase.RUNNING, "pause")
+    placed_follow(
+        monkeypatch, "cursor", ["cursor-agent", "-p"], make_spool(tmp_path), budget=budget, data=data,
+        output=lambda stream: session.consume(stream, on_steer_budget=on_budget(budget)),
+    )
+    session.flush()
+    assert budget.paused
+    assert json.loads(_row(db)["attention"])["paused"] is True
+    assert session.summary.events == 1
+    session.finish(0)
+    assert steer_rows(tmp_path) == [("max", "pause", None, "applied")]
 
 
 def stopping() -> Stop:

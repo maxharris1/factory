@@ -305,12 +305,7 @@ class PlacedRun:
         # codex command runs by its bare name (the device's login PATH finds
         # it) and keeps each --add-dir only where the device has it.
         device = for_device(command)
-        try:
-            steer_spool = steer_control.spool_dir(os.environ)
-        except steer_control.SteerError as exc:
-            self.log(f"steer relay: off ({exc})")
-            steer_spool = None
-        runner = _remote_steer_runner(self.target, self.device, self.owner, device.argv, steer_spool)
+        steer_spool, runner = self._steering(device.argv, os.environ, self.log)
         start = start_script(
             self.target,
             device.argv,
@@ -324,11 +319,13 @@ class PlacedRun:
             secret_env=secret_env,
             runner=runner,
         )
-        limits = (
-            {"budget": max(1, math.ceil(budget.remaining())), "grace": math.ceil(budget.grace)}
-            if budget is not None
-            else {}
-        )
+        limits: dict[str, int] = {}
+        if budget is not None:
+            pause_credit = budget.max_pause_seconds if runner else 0
+            limits = {
+                "budget": max(1, math.ceil(budget.remaining() + pause_credit)),
+                "grace": math.ceil(budget.grace),
+            }
         launch = launch_script(
             self.target,
             start,
@@ -371,6 +368,24 @@ class PlacedRun:
         if end.kind == REFUSED:
             self.log(f"job {self.placement.job_id}: {self.device.name} refused the launch: {end.detail}")
         return end.code if end.code is not None else 255
+
+    def steers(self, command: Sequence[str], environ: Mapping[str, str] | None = None) -> bool:
+        """Whether follow starts command under `orch steer-run`, relaying its steers."""
+        if self.target is None:
+            return False
+        return bool(self._steering(for_device(command).argv, os.environ if environ is None else environ)[1])
+
+    def _steering(
+        self, argv: Sequence[str], environ: Mapping[str, str], log: Log | None = None
+    ) -> tuple[Path | None, tuple[str, ...]]:
+        assert self.target is not None
+        try:
+            spool = steer_control.spool_dir(environ)
+        except steer_control.SteerError as exc:
+            if log is not None:
+                log(f"steer relay: off ({exc})")
+            spool = None
+        return spool, _remote_steer_runner(self.target, self.device, self.owner, argv, spool)
 
     def before_start(self) -> None:
         """Record a remote start before ssh is spawned (a crash then still checks)."""
