@@ -24,6 +24,8 @@ from typing import get_args
 import pytest
 
 from lib import account_doctor
+from lib import browser_stream
+from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
 from lib import device_pool
 from lib import lane_limit
@@ -38,7 +40,8 @@ from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, Stale, _LocalLaneTelemetry, audited, decide, newest,
+    TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, Stale, _BrowserCapture, _LocalLaneTelemetry,
+    audited, decide, newest,
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
@@ -4235,6 +4238,191 @@ def test_local_docker_telemetry_missing_stdout_pipe_is_non_fatal(
     assert lab.header()["result"] == "PASS"
     assert proc.terminated == 1
     assert len([line for line in lab.logs if "missing stdout" in line]) == 1
+
+
+class _CapturingDockerRunner(_FakeLocalDockerRunner):
+    def __init__(self, capture: Path | Callable[[str], Path], **kwargs: object) -> None:
+        super().__init__(lambda agent_id: _FakeLogProc(_BlockingStream(threading.Event())), **kwargs)
+        self._capture = capture
+
+    def browser_capture_dir(self, agent_id: str) -> Path:
+        return self._capture(agent_id) if callable(self._capture) else self._capture
+
+
+def _browser_lab(tmp_path: Path, replay_root: Path, runner: _FakeLocalDockerRunner, **environ: str) -> _LocalDockerLab:
+    lab = _LocalDockerLab(tmp_path, runner, environ={telemetry.REPLAY_ROOT_ENV: str(replay_root), **environ})
+    lab.silent.add((0, 1))
+    lab.enqueue(ids=1, runner="local-docker")
+    return lab
+
+
+def _published(replay_root: Path, lane_id: str) -> tuple[dict[str, bytes], list[dict], list[dict]]:
+    job = replay_root / "qa" / lane_id
+    frames = job / "browser" / "frames"
+    timeline = job / "browser" / "timeline.jsonl"
+    stream = job / telemetry.REPLAY_LOG_NAME
+    return (
+        {path.name: path.read_bytes() for path in sorted(frames.glob("*.jpg"))} if frames.is_dir() else {},
+        [json.loads(line) for line in timeline.read_text().splitlines()] if timeline.exists() else [],
+        [event for event in (json.loads(line) for line in stream.read_text().splitlines()) if event["kind"] == "browser"]
+        if stream.exists() else [],
+    )
+
+
+def test_local_docker_browser_capture_publishes_deduplicated_scrubbed_frames_live_and_before_stop(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    secret = "super-secret-browser-token-xyz"
+    capture = tmp_path / "browser-capture"
+    capture.mkdir()
+    (capture / "1.jpg").write_bytes(b"\xff\xd8first")
+    (capture / "1.json").write_text(json.dumps({
+        "ts": 1700000000.5, "url": f"https://host.example/login?token={secret}", "title": f"Login {secret}",
+        "action": f"click {secret}", "key_moment": True,
+    }))
+    (capture / "2.jpg").write_bytes(b"\xff\xd8first")
+    at_stop: list[tuple[dict[str, bytes], list[dict], list[dict]]] = []
+    lab: _LocalDockerLab
+
+    def on_stop(agent_id: str) -> None:
+        at_stop.append(_published(_local_docker_replay_root, lab.lane_id()))
+        shutil.rmtree(capture)
+
+    runner = _CapturingDockerRunner(capture, on_stop=on_stop)
+    lab = _browser_lab(tmp_path, _local_docker_replay_root, runner, QA_API_TOKEN=secret)
+    lab.tick()
+    lane_id = lab.lane_id()
+
+    def live() -> bool:
+        lab.tick()
+        return bool(_published(_local_docker_replay_root, lane_id)[1])
+
+    _wait_until(live)
+    frames, timeline, events = _published(_local_docker_replay_root, lane_id)
+    assert frames == {"000001.jpg": b"\xff\xd8first"}
+    assert [(item["frame_id"], item["key_moment"]) for item in timeline] == [("000001", True)]
+    assert timeline[0]["ts"] == 1700000000.5
+    assert [(item["frame_id"], item["action"]) for item in events] == [("000001", timeline[0]["action"])]
+
+    (capture / "3.jpg").write_bytes(b"\xff\xd8second")
+    lab.silent.discard((0, 1))
+    lab.tick(2)
+
+    assert lab.header()["result"] == "PASS"
+    assert len(at_stop) == 1
+    frames, timeline, events = at_stop[0]
+    assert frames == {"000001.jpg": b"\xff\xd8first", "000002.jpg": b"\xff\xd8second"}
+    assert [(item["frame_id"], item["action"], item["key_moment"]) for item in timeline] == [
+        ("000001", timeline[0]["action"], True), ("000002", "frame", False),
+    ]
+    assert [(item["frame_id"], item["action"], item["key_moment"]) for item in events] == [
+        (item["frame_id"], item["action"], item["key_moment"]) for item in timeline
+    ]
+    published = json.dumps([timeline, events])
+    assert secret not in published and telemetry.HIDDEN in timeline[0]["action"]
+    assert lab.telemetry_row(lane_id)["has_browser"] == 1
+    assert not [line for line in lab.logs if "browser" in line]
+
+
+def test_local_docker_browser_capture_refuses_symlinks_links_oversized_and_special_files(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    capture = tmp_path / "browser-capture"
+    capture.mkdir()
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"\xff\xd8outside")
+    (capture / "1.jpg").symlink_to(outside)
+    (capture / "2.jpg").write_bytes(b"\xff\xd8linked")
+    os.link(capture / "2.jpg", tmp_path / "second-link.jpg")
+    with open(capture / "3.jpg", "wb") as handle:
+        handle.truncate(FRAME_CAP + 1)
+    os.mkfifo(capture / "4.jpg")
+    (capture / "5.jpg").write_bytes(b"\xff\xd8kept")
+    (capture / "5.json").write_text("{not json")
+    (capture / "6.jpg").write_bytes(b"\xff\xd8also kept")
+    (capture / "6.json").symlink_to(tmp_path / "outside.json")
+    (tmp_path / "outside.json").write_text(json.dumps({"action": "from outside", "key_moment": True}))
+
+    lab = _browser_lab(tmp_path, _local_docker_replay_root, _CapturingDockerRunner(capture))
+    lab.tick()
+    lane_id = lab.lane_id()
+
+    def ingested() -> bool:
+        lab.tick()
+        return len(_published(_local_docker_replay_root, lane_id)[1]) == 2
+
+    _wait_until(ingested)
+    lab.silent.discard((0, 1))
+    lab.tick(2)
+
+    frames, timeline, _ = _published(_local_docker_replay_root, lane_id)
+    assert frames == {"000001.jpg": b"\xff\xd8kept", "000002.jpg": b"\xff\xd8also kept"}
+    assert [(item["action"], item["key_moment"]) for item in timeline] == [("frame", False), ("frame", False)]
+    assert lab.header()["result"] == "PASS"
+    assert len([line for line in lab.logs if "browser frame refused" in line]) == 1
+    assert len([line for line in lab.logs if "browser frame metadata skipped" in line]) == 1
+
+
+@pytest.mark.parametrize("fault", ["missing-dir", "locator-raises", "store-blocked", "record-raises"])
+def test_local_docker_browser_capture_errors_never_fail_or_delay_the_lane(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    capture = tmp_path / "browser-capture"
+    capture.mkdir()
+    (capture / "1.jpg").write_bytes(b"\xff\xd8frame")
+
+    def locate(agent_id: str) -> Path:
+        if fault == "locator-raises":
+            raise OSError("no such lane")
+        return tmp_path / "gone" if fault == "missing-dir" else capture
+
+    if fault == "record-raises":
+        def explode(*args: object) -> None:
+            raise RuntimeError("browser broke")
+
+        monkeypatch.setattr(telemetry.Session, "record_browser_frame", explode)
+    if fault == "store-blocked":
+        def blocked(fd: int, gid: int, *, truncate: bool = False) -> None:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(browser_stream, "_publish_fd", blocked)
+    lab = _browser_lab(tmp_path, _local_docker_replay_root, _CapturingDockerRunner(locate))
+    started = time.monotonic()
+    lab.tick(4)
+    lab.silent.discard((0, 1))
+    lab.tick(2)
+
+    assert lab.header()["result"] == "PASS"
+    assert time.monotonic() - started < 5
+    browser_lines = [line for line in lab.logs if "browser" in line]
+    assert len(browser_lines) == 1, browser_lines
+
+
+def test_browser_capture_ingest_stops_at_its_deadline_and_resumes(tmp_path: Path) -> None:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    for n, body in enumerate((b"a", b"b", b"c"), start=1):
+        (capture / f"{n}.jpg").write_bytes(b"\xff\xd8" + body)
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), telemetry.Scrubber({}), lambda line: None)
+    warned: list[str] = []
+    reader = _BrowserCapture(capture, store, lambda key, detail: warned.append(detail))
+    recorded: list[tuple[str, str, str, bool]] = []
+
+    reader.ingest(lambda *frame: recorded.append(frame), deadline=0.0)
+    assert recorded == []
+    reader.ingest(lambda *frame: recorded.append(frame), deadline=time.monotonic() + 5)
+    reader.ingest(lambda *frame: recorded.append(frame), deadline=time.monotonic() + 5)
+
+    assert [frame[0] for frame in recorded] == ["000001", "000002", "000003"]
+    assert warned == []
 
 
 def test_local_docker_telemetry_noop_when_replay_root_unset(tmp_path: Path) -> None:

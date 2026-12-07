@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -27,6 +28,7 @@ from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
 from lib import device_pool, job_detail, lane_limit, live_settings, telemetry
+from lib.browser_stream import FrameStore
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
@@ -72,6 +74,9 @@ TELEMETRY_DB_TIMEOUT = 0.15
 _TELEMETRY_DB_MARGIN = 0.05
 _TELEMETRY_JOIN_MARGIN = 0.02
 _TELEMETRY_FINISH_DB_RESERVE = 0.18
+BROWSER_INGEST_TIMEOUT = 0.1
+BROWSER_META_CAP = 64 * 1024
+_CAPTURE_FRAME = re.compile(r"(\d{1,12})\.jpg")
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
@@ -230,6 +235,96 @@ class _ObservedStream:
         self._raw.close()
 
 
+class _CaptureRefused(OSError):
+    pass
+
+
+def _read_capture(dir_fd: int, name: str, cap: int) -> tuple[bytes, float]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _CaptureRefused(f"{name} is not a regular file")
+        if info.st_nlink != 1:
+            raise _CaptureRefused(f"{name} has {info.st_nlink} links")
+        if info.st_size > cap:
+            raise _CaptureRefused(f"{name} is over {cap} bytes")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(fd, min(1 << 20, cap + 1 - size)):
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > cap:
+                raise _CaptureRefused(f"{name} is over {cap} bytes")
+        return b"".join(chunks), info.st_mtime
+    finally:
+        os.close(fd)
+
+
+class _Frame:
+    def __init__(self, meta: object, mtime: float) -> None:
+        meta = meta if isinstance(meta, dict) else {}
+        ts, url, title, action = (meta.get(key) for key in ("ts", "url", "title", "action"))
+        self.ts = float(ts) if isinstance(ts, int | float) and not isinstance(ts, bool) else mtime
+        self.url = url if isinstance(url, str) else ""
+        self.title = title if isinstance(title, str) else ""
+        self.action = action if isinstance(action, str) and action else "frame"
+        self.key_moment = meta.get("key_moment") is True
+
+
+class _BrowserCapture:
+    """Frames a local-docker lane's browser writes as `<n>.jpg`, each renamed into place, with an optional `<n>.json`."""
+
+    def __init__(self, directory: Path, store: FrameStore, warn: Callable[[str, str], None]) -> None:
+        self.directory = directory
+        self.store = store
+        self.warn = warn
+        self.seen: set[str] = set()
+
+    def ingest(self, record: Callable[[str, str, str, bool], None], deadline: float) -> None:
+        if not self.store.available:
+            return
+        try:
+            dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            self.warn("browser-dir", f"browser capture dir unreadable: {type(exc).__name__}: {exc.strerror or exc}")
+            return
+        try:
+            with os.scandir(dir_fd) as entries:
+                names = {entry.name for entry in entries}
+            fresh = sorted(
+                (int(match[1]), match[0]) for name in names - self.seen if (match := _CAPTURE_FRAME.fullmatch(name))
+            )
+            for _, name in fresh:
+                if time.monotonic() >= deadline or not self.store.available:
+                    return
+                self.seen.add(name)
+                self._one(dir_fd, name, names, record)
+        except OSError as exc:
+            self.warn("browser-dir", f"browser capture dir unreadable: {type(exc).__name__}: {exc.strerror or exc}")
+        finally:
+            os.close(dir_fd)
+
+    def _one(self, dir_fd: int, name: str, names: set[str], record: Callable[[str, str, str, bool], None]) -> None:
+        try:
+            data, mtime = _read_capture(dir_fd, name, self.store.cap)
+        except OSError as exc:
+            self.warn("browser-frame", f"browser frame refused: {type(exc).__name__}: {exc.strerror or exc}")
+            return
+        meta: object = None
+        sidecar = name.removesuffix(".jpg") + ".json"
+        if sidecar in names:
+            try:
+                meta = json.loads(_read_capture(dir_fd, sidecar, BROWSER_META_CAP)[0])
+            except (OSError, ValueError) as exc:
+                self.warn("browser-meta", f"browser frame metadata skipped: {type(exc).__name__}")
+        frame = _Frame(meta, mtime)
+        action = self.store.scrub(frame.action, telemetry.TASK_TEXT_LIMIT)
+        frame_id = self.store.add(data, frame.ts, frame.url, frame.title, action, frame.key_moment)
+        if frame_id is not None:
+            record(frame_id, frame.url, action, frame.key_moment)
+
+
 class _LocalLaneTelemetry:
     def __init__(
         self,
@@ -260,6 +355,9 @@ class _LocalLaneTelemetry:
         self._warned: set[str] = set()
         self._warn_lock = threading.Lock()
         self._deadline_local = threading.local()
+        self._capture_dir: Path | None = None
+        self._replay_target: telemetry.ReplayTarget | None = None
+        self._browser: _BrowserCapture | None = None
 
     @property
     def finish_pending(self) -> bool:
@@ -298,6 +396,7 @@ class _LocalLaneTelemetry:
         open_log_stream: Callable[[str], _LogProc],
         agent_id: str,
         environ: Mapping[str, str],
+        capture_dir: Path | None = None,
     ) -> bool:
         with self._state_lock:
             if self._started or self._finished:
@@ -309,6 +408,13 @@ class _LocalLaneTelemetry:
                 self._startup_failed = True
             self._ready.set()
             return False
+        if capture_dir is not None:
+            try:
+                state = telemetry.state_dir(self.lane_id, QA_RECIPIENT, queue.path, session_env)
+                self._replay_target = telemetry.replay_target(self.lane_id, QA_RECIPIENT, state, session_env)
+                self._capture_dir = capture_dir
+            except Exception as exc:
+                self._warn("browser", f"browser capture off: {type(exc).__name__}: {_safe_log_detail(exc)}")
 
         def _run() -> None:
             try:
@@ -425,6 +531,7 @@ class _LocalLaneTelemetry:
             return
         if proc is not None:
             self._report_proc_exit(proc)
+        self._ingest_browser(session, time.monotonic() + BROWSER_INGEST_TIMEOUT)
         if self._poll_thread is not None and self._poll_thread.is_alive():
             return
         deadline = time.monotonic() + TELEMETRY_POLL_TIMEOUT
@@ -450,6 +557,18 @@ class _LocalLaneTelemetry:
             self._warn("flush-timeout", f"flush timed out after {TELEMETRY_POLL_TIMEOUT:.1f}s")
         else:
             self._poll_thread = None
+
+    def _ingest_browser(self, session: telemetry.Session, deadline: float) -> None:
+        try:
+            if self._browser is None:
+                if self._capture_dir is None or self._replay_target is None or session.replay is None:
+                    return
+                store = FrameStore(self._replay_target, session.scrub,
+                                   lambda line: self._warn("browser-store", line))
+                self._browser = _BrowserCapture(self._capture_dir, store, self._warn)
+            self._browser.ingest(session.record_browser_frame, deadline)
+        except Exception as exc:
+            self._warn("browser", f"browser capture failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
 
     def finish(self, exit_code: int | None = None, *, deadline: float | None = None) -> bool:
         with self._state_lock:
@@ -488,6 +607,9 @@ class _LocalLaneTelemetry:
             return False
         if session is None:
             return False
+        self._ingest_browser(session, min(time.monotonic() + BROWSER_INGEST_TIMEOUT, reader_deadline))
+        if self._browser is not None:
+            self._browser.store.close()
         session.request_finish()
         if thread is not None and thread.is_alive():
             remaining = max(0.0, reader_deadline - time.monotonic())
@@ -1929,6 +2051,16 @@ class QaWorker:
         opener = getattr(self.runners.get(row.runner), "open_log_stream", None)
         return opener if callable(opener) else None
 
+    def _capture_dir(self, row: LaneRow) -> Path | None:
+        locate = getattr(self.runners.get(row.runner), "browser_capture_dir", None)
+        if not callable(locate):
+            return None
+        try:
+            return locate(row.agent_id)
+        except Exception as exc:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: browser capture off: {type(exc).__name__}")
+            return None
+
     def _start_telemetry(self, plan: RunPlan, row: LaneRow) -> _LocalLaneTelemetry | None:
         existing = self._telemetry.get(row.lane_id)
         if existing is not None:
@@ -1955,6 +2087,7 @@ class QaWorker:
             open_log_stream=opener,
             agent_id=row.agent_id,
             environ=self._environ(),
+            capture_dir=self._capture_dir(row),
         ):
             self._telemetry[row.lane_id] = entry
             return entry
