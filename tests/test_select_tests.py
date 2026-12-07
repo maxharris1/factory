@@ -54,3 +54,28 @@ def test_transitive_import_pulls_in_indirect_test(tmp_path: Path) -> None:
 
 def test_unknown_root_file_falls_back_to_all() -> None:
     assert select_tests(["mystery_config.bin"], root=ROOT) is None
+
+
+def test_skills_change_selects_verify_factory_skill_tests() -> None:
+    selected = select_tests(["skills/factory/verify-factory/features/dashboard-backlog-gates.md"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_verify_factory_skill.py" in selected
+    assert "tests/test_journeys.py" in selected
+    assert "tests/test_gemini_driver.py" in selected
+    assert "tests/test_block_on.py" in selected
+
+
+def test_command_module_change_selects_test_wait_exec_guard() -> None:
+    selected = select_tests(["lib/commands/poll.py"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_wait.py" in selected
+
+
+def test_deploy_and_model_static_readers_are_selected() -> None:
+    deploy_sel = select_tests(["deploy/factory-dashboard-http.py"], root=ROOT)
+    assert deploy_sel is not None
+    assert "tests/test_dashboard_static.py" in deploy_sel
+    assert "tests/test_694_trail.py" in deploy_sel
+    model_sel = select_tests(["model/chart.mmd"], root=ROOT)
+    assert model_sel is not None
+    assert "tests/test_dashboard_golden.py" in model_sel
