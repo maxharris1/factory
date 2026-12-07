@@ -21,6 +21,7 @@ from lib.commands import common as commands_common
 from lib.dashboard_pages import inbox
 from lib.dashboard_pages.backlog import backlog_model
 from lib.factory_md import load_factory_md
+from lib.item_owner import NOTE_LIMIT
 from lib.journeys import load_feature_map, map_ids, match_pr_surface, parse_source_paths, skill_dir
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
@@ -29,6 +30,7 @@ from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_dashboard_inbox import (
     ACT_URL,
     CLOSE_HELD,
+    LET_DRIVER,
     NOTE_BAR,
     OPEN_BULK,
     PASS_URL,
@@ -821,6 +823,65 @@ def test_verify_factory_inbox_repos_journey_drives_the_optional_note_bar_with_a_
     ]
     for body in bodies:
         assert json.dumps(body, separators=(", ", ": ")) in step
+
+
+@needs_node
+def test_verify_factory_inbox_repos_journey_lets_the_driver_decide_with_the_bar_note(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
+    assert "- `inbox-repos-pass-note` " in _section(doc, "Sub-features")
+    (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
+               if line.startswith("- **Let the driver decide with the note bar.**")]
+    readme = (FEATURES_DIR / "README.md").read_text(encoding="utf-8")
+    (repos_row,) = [line for line in readme.splitlines() if "[Dashboard Inbox Repo Chips](./dashboard-inbox-repos.md)" in line]
+    assert "let the driver decide" in repos_row.lower()
+
+    session = json.loads(re.search(r"`\*\*/api/session` fulfills `200` with `([^`]*)`", step).group(1))
+    ids = re.findall(r"\bqa-pass-note-\d\b", step)
+    assert ids == ["qa-pass-note-1", "qa-pass-note-2", "qa-pass-note-3"], ids
+    typed = re.search(r"type `([^`]+)` into `input\[data-note=\"bar\"\]` and click `Let the driver decide`", step).group(1)
+    over = int(re.search(r"type (\d+) `x` characters", step).group(1))
+    assert over == NOTE_LIMIT + 1
+    shortened = re.search(r"Replace the bar's text with `([^`]+)`", step).group(1)
+
+    snapshot = {**_snapshot(tmp_path / "seed"), **json.loads((INBOX_REPOS_PACK / "status.json").read_text(encoding="utf-8"))}
+    queued = [{"status": 202, "body": {"id": request_id}} for request_id in ids]
+    other_pick = ["click", {"attr": {"data-key": "other/app#3"}}]
+    out = _flow(tmp_path / "in", snapshot, {"/api/session": {"status": 200, "body": session}, PASS_URL: queued}, [
+        _pick("1"), ["settle", None], SNAP,
+        ["button", LET_DRIVER], ["settle", None], SNAP, ["focus", NOTE_BAR], ["value", None],
+        _pick("2"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", typed], ["button", LET_DRIVER], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+        other_pick, ["settle", None],
+        ["focus", NOTE_BAR], ["type", "x" * over], ["button", LET_DRIVER], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+        ["type", shortened], ["button", LET_DRIVER], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+    ])
+
+    opened, blank_sent, typed_sent, refused, shortened_sent = [snap["in-card"] for snap in _card_snaps(out)]
+    assert '<div class="in-pass">' in opened and LET_DRIVER in opened
+    assert 'data-pass="note"' not in opened and "in-pass-note" not in opened
+    queued_line = f'class="in-pass-out ok" role="status">{QUEUED}</p>'
+    refusal = (f"Your note is {over} characters; the limit is {NOTE_LIMIT}. "
+               "Shorten it, then send again. Nothing was posted.")
+    for card in (blank_sent, typed_sent, shortened_sent):
+        assert queued_line in card
+    assert f'class="in-pass-out bad" role="status">{refusal}</p>' in refused
+    assert [s["value"] for s in out["steps"] if "value" in s] == ["", "", "x" * over, ""]
+
+    def body(ticket_id: str, why: str, note: str, repo: str = "acme/app") -> dict:
+        return {"target": "owner", "op": "pass", "repo": repo, "ticket_id": ticket_id, "subject": "wait",
+                "expect": {"state": "waiting-max", "why": why, "comment_id": None}, "note": note}
+
+    bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
+    assert bodies == [body("1", "question", ""), body("2", "stuck", typed),
+                      body("3", "question", shortened, repo="Other/APP")]
+    for sent in bodies:
+        assert json.dumps(sent, separators=(", ", ": ")) in step
+    for said in (QUEUED, refusal, '`input[data-pass="note"]`', "`.in-pass-note`", "`#in-card .in-pass-out.bad`",
+                 "1 `/api/settings` POST", "2 `/api/settings` POSTs", "3 `/api/settings` POSTs"):
+        assert said in step, said
 
 
 def test_verify_factory_inbox_repos_journey_presses_unblocks_others_alone_and_with_a_repo_chip(tmp_path: Path) -> None:
