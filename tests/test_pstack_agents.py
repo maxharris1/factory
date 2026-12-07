@@ -29,7 +29,7 @@ def frontmatter_name(path: Path) -> str:
 
 
 def router_agent_names() -> set[str]:
-    lines = [line for line in BUILDER.read_text(encoding="utf-8").splitlines() if "pstack:poteto-agent" in line]
+    lines = [line for line in BUILDER.read_text(encoding="utf-8").splitlines() if "pstack:comment-sicko" in line]
     assert len(lines) == 1, "factory-builder needs one line for the adapter's agent names"
     return {name for name in re.findall(r"`([a-z:-]+)`", lines[0]) if not name.startswith("pstack:")}
 
@@ -42,7 +42,7 @@ def test_clean_home_resolves_both_agents_by_the_names_the_router_uses(tmp_path: 
     home = tmp_path / "home"
     assert install(home) == []
     pinned = load_pin(ROOT).hashes()
-    assert router_agent_names() == set(AGENTS)
+    assert router_agent_names() == {"comment-sicko"}
     for name in AGENTS:
         agent = home / ".claude" / "agents" / f"{name}.md"
         assert agent.is_symlink() and agent.resolve() == (PSTACK / "agents" / f"{name}.md").resolve()

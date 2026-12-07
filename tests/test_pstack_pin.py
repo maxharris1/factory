@@ -29,7 +29,17 @@ OWNERS = {
     "claude": "claude-bot",
     "codex": "codex-bot",
 }
-FACTORY_SKILLS = ("factory-builder", "factory-qa", "factory-reviewer", "feed-ticket", "orchestrator", "verify-factory")
+FACTORY_SKILLS = (
+    "factory-builder",
+    "factory-qa",
+    "factory-reviewer",
+    "feed-ticket",
+    "headless-engineering",
+    "headless-plan",
+    "headless-review",
+    "orchestrator",
+    "verify-factory",
+)
 KIT_SKILLS = ("deslop",)
 
 
