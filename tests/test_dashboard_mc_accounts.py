@@ -21,7 +21,7 @@ from lib.dashboard_pages.shell import LIVE_PAGES
 from lib.dashboard_static import read_asset
 from lib.dispatch.helpers import _router_picks
 from tests import test_dashboard_routing_editor as live_editor
-from tests import test_dashboard_settings_accounts as legacy
+from tests import dashboard_test_support as legacy
 from tests.test_dashboard import add_job, make_db
 from tests.dashboard_test_support import (
     POLL_HARNESS,

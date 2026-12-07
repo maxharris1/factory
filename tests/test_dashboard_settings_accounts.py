@@ -32,7 +32,7 @@ from tests.test_dashboard_accounts import (
 from tests.test_remote_start import config_of
 from tests.dashboard_test_support import (
     BAR, CLAUDE_URL, CODEX_URL, HARNESS, LOADED_AT, REMIND, SCOPED_PICK, SET_ACTION, SIGNIN_ID, START, TICK,
-    _focused, _gets, _no_script, _requests, _section, _snap, _text, _view, needs_node,
+    _focused, _gets, _no_script, _relay_harness, _requests, _section, _snap, _text, _view, needs_node,
 )
 
 CHECKED = "2027-01-15T07:55:00Z"
@@ -646,97 +646,6 @@ def test_an_account_named_like_an_object_property_gets_its_controls(tmp_path: Pa
 
 
 SIGN_IN_MAC = _click(CLAUDE_B, "signin", **{"data-pair": "mac"})
-ROUTER = (
-    "  if (url === '/api/settings' || url === '/api/signout' || url.startsWith('/api/accounts/')) {\n"
-    "    const method = opts.method || 'GET';\n"
-    "    steps.push({req: method, url, body: opts.body === undefined ? null : JSON.parse(opts.body),\n"
-    "      csrf: opts.headers['X-Factory-CSRF'] === undefined ? null : opts.headers['X-Factory-CSRF']});\n"
-    "    const at = replies.findIndex(r => r[0] === method && r[1] === url.split('?')[0]);\n"
-    "    const [, , code, answer] = at < 0 ? [0, 0, 599, {error: 'unstubbed'}] : replies.splice(at, 1)[0];\n"
-    "    return Promise.resolve({ok: code < 300, status: code, json: () => Promise.resolve(answer)});\n"
-    "  }\n"
-)
-SNAP_ACTION = (
-    "    } else if (kind === 'snap') {\n"
-    "      const at = document.activeElement;\n"
-    "      steps.push({snap: arg, html: ids.accounts.children.map(c => c.html()).join(''),\n"
-    "        focus: at ? {field: at.getAttribute('data-field'), op: at.getAttribute('data-op'), value: at.value,\n"
-    "          selection: [at.selectionStart, at.selectionEnd]} : null});\n"
-    "    } else if (kind === 'focus') {\n"
-    "      const node = pick(arg.pick);\n"
-    "      if (!node) throw new Error('nothing to focus: ' + JSON.stringify(arg));\n"
-    "      node.focus();\n"
-    "      Object.assign(node, arg.props);\n"
-    "      steps.push({focus: arg});\n"
-)
-DETACH_BLURS = (
-    "  replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });\n",
-    "  replaceChildren(...kids) { this.children.forEach(c => { c.parentNode = null; });\n"
-    "    if (focusedNode && !focusedNode.isConnected) focusedNode = null;\n",
-)
-FOCUS_MOVES_CARET = (
-    "  focus() { global.document.activeElement = this; }\n",
-    "  focus() { if (this.disabled || (this.tagName === 'li' && !this.hasAttribute('tabindex'))) return;\n"
-    "    if (this.tagName === 'input' && global.document.activeElement !== this) {\n"
-    "      this.selectionStart = this.selectionEnd = String(this.value || '').length; }\n"
-    "    global.document.activeElement = this; }\n"
-    "  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }\n",
-)
-SETTLED = (
-    "setTimeout(() => {\n  act(JSON.parse(actionsText));\n",
-    "setTimeout(async () => {\n  for (const action of JSON.parse(actionsText)) {\n"
-    "    act([action]);\n    await new Promise(resolve => setTimeout(resolve, 0));\n  }\n",
-)
-
-
-RELAY_EVENTS = """
-const hashListeners = [];
-global.addEventListener = (type, fn) => { if (type === 'hashchange') hashListeners.push(fn); };
-let releaseSession, nextPoll;
-const realTimeout = setTimeout;
-global.setTimeout = (fn, ms, ...args) => {
-  if (ms === pollMs) { nextPoll = fn; return 0; }
-  return realTimeout(fn, ms, ...args);
-};
-Node.prototype.scrollIntoView = function () {
-  steps.push({scroll: [this.tagName, this.getAttribute('data-account')]});
-};
-"""
-
-RELAY_ACTIONS = """
-    } else if (kind === 'session') {
-      releaseSession();
-    } else if (kind === 'hashchange') {
-      location.hash = arg;
-      hashListeners.forEach(fn => fn());
-    } else if (kind === 'poll') {
-      Object.assign(status, arg);
-      nextPoll();
-    } else if (kind === 'markup') {
-      steps.push({markup: body.html()});
-    } else if (kind === 'position') {
-      const at = document.activeElement;
-      const card = at && at.closest('article');
-      steps.push({position: arg, tag: at && at.tagName, attrs: at && {...at.attrs}, cls: at && at.className,
-        account: card && card.getAttribute('data-account'), disabled: !!(at && at.disabled)});
-"""
-
-
-def _relay_harness(session: dict, replies: list) -> str:
-    from lib.dashboard_page import POLL_MS
-    stubs = ("  if (url === '/api/session') {\n"
-             f"    const res = {{ok: true, status: 200, json: () => Promise.resolve({json.dumps(session)})}};\n"
-             "    if (JSON.parse(actionsText).some(([kind]) => kind === 'session'))\n"
-             "      return new Promise(resolve => { releaseSession = () => resolve(res); });\n"
-             "    return Promise.resolve(res);\n  }\n" + ROUTER)
-    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
-    key = "    } else if (kind === 'key') {\n"
-    events = "global.addEventListener = () => {};"
-    for needle in (marker, key, events, SCOPED_PICK[0], SETTLED[0], DETACH_BLURS[0], FOCUS_MOVES_CARET[0]):
-        assert needle in HARNESS
-    return (f"const replies = {json.dumps(replies)}, pollMs = {POLL_MS};\n" + HARNESS.replace(marker, stubs + marker)
-            .replace(events, RELAY_EVENTS).replace(key, SET_ACTION + SNAP_ACTION + RELAY_ACTIONS + key)
-            .replace(*SCOPED_PICK).replace(*SETTLED).replace(*DETACH_BLURS).replace(*FOCUS_MOVES_CARET))
 
 
 def _relay(tmp_path: Path, actions: list, replies: list | tuple = (), *, account_signin: bool | None = True,
