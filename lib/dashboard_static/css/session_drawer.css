@@ -18,9 +18,12 @@ cursor:pointer}
 .sd-steer-input{min-height:4.5em;padding:6px 8px;resize:vertical;font:12px/1.5 var(--mono);color:var(--text);
 background:var(--dim);border:1px solid var(--line-hi)}
 .sd-steer-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.sd-steer-send{min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);
-border:1px solid var(--line-hi);cursor:pointer}
-.sd-steer-send:disabled{opacity:.6;cursor:default}
+.sd-steer-send,.sd-steer-toggle,.sd-steer-stop,.sd-steer-confirm,.sd-steer-cancel{min-height:32px;padding:0 12px;
+font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
+.sd-steer-send:disabled,.sd-steer-toggle:disabled,.sd-steer-stop:disabled,.sd-steer-confirm:disabled,
+.sd-steer-cancel:disabled{opacity:.6;cursor:default}
+.sd-steer-stop,.sd-steer-confirm{color:var(--bad);border-color:var(--bad)}
+.sd-steer-row button[hidden]{display:none}
 .sd-steer-out{font:12px/1.4 var(--mono);color:var(--muted);overflow-wrap:anywhere}
 .sd-steer-out.ok{color:var(--ok)}
 .sd-steer-out.bad{color:var(--bad)}

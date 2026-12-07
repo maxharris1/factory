@@ -1161,7 +1161,10 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "        signin: !!(sdBody && find(sdBody, n => n.tagName === 'button' && n.textContent === 'Sign in with GitHub')),\n"
               "        steer: bar ? {hidden: !!bar.hidden, value: field('sd-steer-input').value,\n"
               "          out: field('sd-steer-out').textContent, tone: field('sd-steer-out').className,\n"
-              "          disabled: !!field('sd-steer-send').disabled} : null,\n"
+              "          disabled: !!field('sd-steer-send').disabled, toggle: field('sd-steer-toggle').textContent,\n"
+              "          op: field('sd-steer-toggle').attrs['data-op'], pressed: field('sd-steer-toggle').attrs['aria-pressed'],\n"
+              "          stop: !field('sd-steer-stop').hidden, confirm: !field('sd-steer-confirm').hidden,\n"
+              "          cancel: !field('sd-steer-cancel').hidden} : null,\n"
               "        view: sd ? find(sd, n => n.className === 'sd-jump').parentNode.className : null,\n"
               "        mounted: body.children.filter(c => c.attrs.id === 'session-drawer').length,\n"
               "        outside: stops(body).filter(n => !(panel && panel.contains(n))).map(n => n.className),\n"
@@ -1658,7 +1661,13 @@ STEER_A = f"/api/jobs/{JOB_A}/steer"
 NUDGE = "Run the tests again."
 TYPE_NUDGE = [["focus", ["aria-label", "Message to the running job"]], ["type", NUDGE]]
 SEND = ["click", {"cls": "sd-steer-send"}]
-SHOWN = {"hidden": False, "value": "", "out": "", "tone": "sd-steer-out", "disabled": False}
+SHOWN = {"hidden": False, "value": "", "out": "", "tone": "sd-steer-out", "disabled": False, "toggle": "Pause",
+         "op": "pause", "pressed": "false", "stop": True, "confirm": False, "cancel": False}
+TOGGLE = ["click", {"cls": "sd-steer-toggle"}]
+STOP = ["click", {"cls": "sd-steer-stop"}]
+CONFIRM_STOP = ["click", {"cls": "sd-steer-confirm"}]
+CANCEL_STOP = ["click", {"cls": "sd-steer-cancel"}]
+CONFIRMING = {"stop": False, "confirm": True, "cancel": True}
 
 
 @pytest.fixture
@@ -1760,11 +1769,112 @@ def test_the_nudge_draft_survives_polls(tmp_path: Path, steerable: dict) -> None
 @needs_node
 def test_the_open_drawer_keeps_keyboard_focus_inside_it_including_the_steering_bar(tmp_path: Path,
                                                                                    steerable: dict) -> None:
-    tabs = [step for name in ("input", "send", "wrapped") for step in (["tab", False], ["snap", name])]
+    names = ("input", "send", "toggle", "stop", "wrapped")
+    tabs = [step for name in names for step in (["tab", False], ["snap", name])]
     snap = _run_drawer(tmp_path, steerable, [OPEN_A, *tabs, ["tab", True], ["snap", "back"]], session=STEERER)
-    assert [snap[name]["focus"]["cls"] for name in ("input", "send", "wrapped", "back")] == [
-        "sd-steer-input", "sd-steer-send", "sd-close", "sd-steer-send"]
-    assert snap["tabs"] == [True] * 4 and snap["back"]["outside"] == []
+    assert [snap[name]["focus"]["cls"] for name in (*names, "back")] == [
+        "sd-steer-input", "sd-steer-send", "sd-steer-toggle", "sd-steer-stop", "sd-close", "sd-steer-stop"]
+    assert snap["tabs"] == [True] * 6 and snap["back"]["outside"] == []
+
+
+def _paused(snapshot: dict, paused: bool | None) -> dict:
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    telemetry = later["running"][0]["telemetry"]
+    if paused is None:
+        telemetry.pop("attention", None)
+    else:
+        telemetry["attention"] = dict(telemetry.get("attention") or {}, paused=paused)
+    return later
+
+
+@needs_node
+@pytest.mark.parametrize("paused, label, op", [(True, "Resume", "resume"), (False, "Pause", "pause"),
+                                               (None, "Pause", "pause")], ids=["paused", "running", "absent"])
+def test_the_toggle_reads_pause_or_resume_from_the_paused_telemetry(tmp_path: Path, steerable: dict,
+                                                                    paused: bool | None, label: str, op: str) -> None:
+    flipped = not paused
+    opened = _paused(steerable, paused)
+    snap = _run_drawer(tmp_path, opened, [OPEN_A, ["snap", "open"], ["poll", _paused(opened, flipped)], ["snap", "polled"]],
+                       session=STEERER)
+    assert snap["open"]["steer"] == SHOWN | {"toggle": label, "op": op, "pressed": str(paused is True).lower()}
+    assert {k: snap["polled"]["steer"][k] for k in ("toggle", "op", "pressed")} == (
+        {"toggle": "Resume", "op": "resume", "pressed": "true"} if flipped
+        else {"toggle": "Pause", "op": "pause", "pressed": "false"})
+
+
+@needs_node
+@pytest.mark.parametrize("paused, op", [(False, "pause"), (True, "resume")], ids=["pause", "resume"])
+def test_the_toggle_posts_pause_or_resume_with_csrf_and_shows_queued(tmp_path: Path, steerable: dict,
+                                                                     paused: bool, op: str) -> None:
+    snap = _run_drawer(tmp_path, _paused(steerable, paused), [OPEN_A, TOGGLE, ["snap", "sent"]], session=STEERER,
+                       steer_replies=[{"status": 202, "body": {"status": "queued", "op": op, "pinned": False}}])
+    assert snap["posts"] == [{"post": STEER_A, "method": "POST", "body": {"op": op}, "csrf": "csrf-value"}]
+    sent = snap["sent"]["steer"]
+    assert (sent["out"], sent["tone"], sent["op"]) == (op + " queued", "sd-steer-out ok", op)
+
+
+@needs_node
+@pytest.mark.parametrize("reply, shown", [({"status": 409, "body": {"error": "job-not-running"}}, "job-not-running"),
+                                          ({"status": 403, "body": {"error": "not-approver"}}, "not-approver"),
+                                          ({"network": True}, "network")],
+                         ids=["not-running", "not-approver", "network"])
+def test_a_refused_pause_shows_the_error_inline(tmp_path: Path, steerable: dict, reply: dict, shown: str) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, TOGGLE, ["snap", "refused"]], session=STEERER,
+                       steer_replies=[reply])
+    assert [post["body"] for post in snap["posts"]] == [{"op": "pause"}]
+    assert snap["refused"]["steer"] == SHOWN | {"out": "error: " + shown, "tone": "sd-steer-out bad"}
+
+
+@needs_node
+def test_stop_asks_inline_and_cancel_backs_out_without_posting(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, STOP, ["snap", "asking"], CANCEL_STOP, ["snap", "cancelled"]],
+                       session=STEERER)
+    assert snap["posts"] == []
+    assert snap["asking"]["steer"] == SHOWN | CONFIRMING
+    assert snap["asking"]["focus"]["cls"] == "sd-steer-cancel"
+    assert snap["cancelled"]["steer"] == SHOWN
+    assert snap["cancelled"]["focus"]["cls"] == "sd-steer-stop" and snap["cancelled"]["hidden"] is False
+
+
+@needs_node
+def test_confirm_stop_posts_stop_with_csrf_and_shows_queued(tmp_path: Path, steerable: dict) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, STOP, CONFIRM_STOP, ["snap", "sent"]], session=STEERER,
+                       steer_replies=[{"status": 202, "body": {"status": "queued", "op": "stop", "pinned": False}}])
+    assert snap["posts"] == [{"post": STEER_A, "method": "POST", "body": {"op": "stop"}, "csrf": "csrf-value"}]
+    assert snap["sent"]["steer"] == SHOWN | {"out": "stop queued", "tone": "sd-steer-out ok"}
+    assert snap["sent"]["focus"]["cls"] == "sd-steer-stop"
+
+
+@needs_node
+@pytest.mark.parametrize("escape", [["key", "Escape"], ["keyon", ["focus", "Escape"]]], ids=["outside", "inside"])
+def test_escape_cancels_the_stop_confirmation_before_closing_the_drawer(tmp_path: Path, steerable: dict,
+                                                                        escape: list) -> None:
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, STOP, escape, ["snap", "cancelled"], escape, ["snap", "closed"]],
+                       session=STEERER)
+    assert snap["posts"] == []
+    assert snap["cancelled"]["hidden"] is False and snap["cancelled"]["steer"] == SHOWN
+    assert snap["closed"]["hidden"] is True
+
+
+STOP_RESETS = {
+    "switch-job": (lambda d: [OPEN_B], False),
+    "stream-ended": (lambda d: [END], False),
+    "job-left-running": (lambda d: [["poll", _without_a(d)]], False),
+    "poll-while-steerable": (lambda d: [["poll", _paused(d, False)]], True),
+}
+
+
+@needs_node
+@pytest.mark.parametrize("case", STOP_RESETS)
+def test_the_stop_confirmation_resets_on_switching_jobs_or_the_job_ending(tmp_path: Path, steerable: dict,
+                                                                          case: str) -> None:
+    then, kept = STOP_RESETS[case]
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, _frame(1), STOP, *then(steerable), ["snap", "after"]],
+                       session=STEERER)
+    shown = {k: snap["after"]["steer"][k] for k in CONFIRMING}
+    assert shown == (CONFIRMING if kept else {"stop": True, "confirm": False, "cancel": False})
+    assert snap["posts"] == []
 
 
 @needs_node
