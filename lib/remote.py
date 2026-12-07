@@ -42,7 +42,8 @@ worker. The remote POSIX shell scripts sent as the SSH command:
   there until it is the session's last process, so the session holds a
   tagged member while any process of the start is in it;
 * preflight (#94, `orch job run --worktree`): under `bash -lc`, exit 0 when
-  git, gh and the harness binary are all found, else name the missing ones;
+  git, gh and the harness binary are all found and the factory python
+  (pick_python) imports REQUIRED_PYTHON_MODULES, else name what is missing;
 * checkout (#94): under `bash -lc`, clone (git init + fetch, so a job
   directory already holding a worker record still takes it) or reuse the
   job's checkout in `<workdir>/jobs/<job-id>` at the job's head, and copy
@@ -1399,10 +1400,29 @@ PROBE_SCRIPT = "exit 0"
 # each script is a constant, and the values are its quoted positional
 # arguments (`bash -lc '<script>' <name> <arg>...`).
 
+REQUIRED_PYTHON_MODULES = {"yaml": "PyYAML", "markdown_it": "markdown-it-py"}
+_IMPORT_CHECK = (
+    "import importlib, sys\n"
+    "def broken(name):\n"
+    "    try:\n"
+    "        importlib.import_module(name)\n"
+    "    except Exception:\n"
+    "        return True\n"
+    "    return False\n"
+    'print(", ".join(name for name in sys.argv[1:] if broken(name)))\n'
+)
+
 # Prints `orch-preflight: missing <tool>...` on stderr and exits 3 when any
-# tool is not found under the login PATH.
+# tool is not found under the login PATH, when the factory python is not
+# found, or when it cannot import a REQUIRED_PYTHON_MODULES module.
 _PREFLIGHT = (
     'm=; for t in "$@"; do command -v "$t" >/dev/null 2>&1 || m="$m $t"; done; '
+    + PICK_PYTHON
+    + 'if p=$(command -v "$py" 2>/dev/null); then '
+    f'x=$("$py" -c {shlex.quote(_IMPORT_CHECK)} {" ".join(REQUIRED_PYTHON_MODULES)} 2>/dev/null) '
+    f'|| x={shlex.quote(", ".join(REQUIRED_PYTHON_MODULES))}; '
+    '[ -z "$x" ] || m="$m python modules $x for $p"; '
+    'else m="$m $py"; fi; '
     '[ -z "$m" ] && exit 0; '
     f"printf '{_PREFLIGHT_MARK}%s\\n' \"$m\" >&2; exit 3"
 )
@@ -1567,7 +1587,7 @@ def _login(script: str, name: str, args: Sequence[str]) -> str:
 
 
 def preflight_script(harness: str) -> str:
-    """Exit 0 when git, gh and harness are found under the bot's login PATH."""
+    """Exit 0 when git, gh and harness are found under the bot's login PATH and the factory python imports REQUIRED_PYTHON_MODULES."""
     if not harness:
         raise RemoteError("no harness binary to check")
     return _login(_PREFLIGHT, "orch-preflight", (*PREFLIGHT_TOOLS, harness))
@@ -1649,7 +1669,7 @@ def _git_detail(text: str) -> str:
 
 
 def preflight(transport: CaptureTransport, target: RemoteTarget, harness: str) -> None:
-    """Check over ssh that git, gh and harness exist under bash -lc. Raises CheckoutError."""
+    """Check over ssh that git, gh, harness and the factory python's modules exist under bash -lc. Raises CheckoutError."""
     result = transport.call(
         ssh_argv(target, preflight_script(harness)), timeout=PROBE_TIMEOUT_SECONDS
     )

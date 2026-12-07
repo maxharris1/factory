@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 import secrets
@@ -29,6 +30,7 @@ from lib.orch_yml import (
 )
 from lib.pstack_models import rules_text
 from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
+from lib.remote import REQUIRED_PYTHON_MODULES
 from lib.role_router import load_routing_yml
 from lib.commands.common import DB_ENV, ROOT, _Parser, _machines_config
 
@@ -231,10 +233,11 @@ def _doctor_runtime(argv: list[str]) -> int:
     parser = _Parser(prog="orch doctor-runtime", add_help=True)
     parser.parse_args(argv)
     errors: list[str] = []
-    try:
-        __import__("yaml")
-    except ImportError:
-        errors.append("PyYAML is not importable")
+    for module, package in REQUIRED_PYTHON_MODULES.items():
+        try:
+            importlib.import_module(module)
+        except Exception:
+            errors.append(f"{package} ({module}) is not importable under {sys.executable}")
     expected_orch = Path.home() / ".local/bin/orch"
     orch = shutil.which("orch")
     if orch is None:

@@ -84,7 +84,14 @@ def git(*args: str, cwd: Path | None = None) -> str:
 class Device:
     """The fake remote device: its origin, its bot's HOME and login PATH."""
 
-    def __init__(self, tmp_path: Path, *, login_tools: tuple[str, ...] = ("git", "gh", "harness")):
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        login_tools: tuple[str, ...] = ("git", "gh", "harness"),
+        venv_lacks: tuple[str, ...] | None = (),
+        python3_lacks: tuple[str, ...] | None = None,
+    ):
         self.tmp = tmp_path
         self.ssh = Ssh(tmp_path)
         self.report = tmp_path / "harness.json"
@@ -128,6 +135,11 @@ class Device:
             harness.chmod(0o755)
         self.home = tmp_path / "remote-home"
         self.home.mkdir()
+        self.venv_python = self.home / ".local/share/factory/venv/bin/python"
+        if venv_lacks is not None:
+            python_lacking(self.venv_python, venv_lacks)
+        if python3_lacks is not None:
+            python_lacking(self.bin / "python3", python3_lacks)
         # /etc/profile may reset PATH; the bot's profile then sets its own.
         (self.home / ".bash_profile").write_text(f'PATH="{self.bin}"\nexport PATH\n', encoding="utf-8")
 
@@ -146,6 +158,16 @@ class Device:
 
     def seen(self) -> dict:
         return json.loads(self.report.read_text(encoding="utf-8"))
+
+
+def python_lacking(path: Path, modules: tuple[str, ...]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shadow = path.parent / f"{path.name}-shadow"
+    shadow.mkdir()
+    for module in modules:
+        (shadow / f"{module}.py").write_text(f"raise ImportError('no {module}')\n", encoding="utf-8")
+    path.write_text(f'#!/bin/sh\nPYTHONPATH="{shadow}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
+    path.chmod(0o755)
 
 
 def _which(name: str) -> str | None:
@@ -487,6 +509,68 @@ def test_a_credential_carrying_url_template_is_refused_and_requeued(tmp_path: Pa
     assert_requeued(queue, pool, job_id, before, code, err)
     assert "secret" not in err
     assert device.ssh.calls() == []  # refused on the box: the URL never reached ssh
+
+
+# --- preflight checks the factory python imports bin/orch's modules ----------
+
+
+def preflight_on(device: Device, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in device.env().items():
+        monkeypatch.setenv(name, value)
+    target = remote.RemoteTarget("pc", "fakepc-codex-bot", "codex-bot", str(device.tmp / "work"), "job1")
+    remote.preflight(remote.SshTransport(), target, "fakeharness")
+
+
+def test_preflight_passes_on_the_venv_python_when_path_python3_lacks_the_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device = Device(tmp_path, python3_lacks=("yaml", "markdown_it"))
+    preflight_on(device, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "lacks", [("yaml",), ("markdown_it",), ("yaml", "markdown_it")], ids=["yaml", "markdown_it", "both"]
+)
+def test_preflight_fails_naming_each_module_the_venv_python_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lacks: tuple[str, ...]
+) -> None:
+    device = Device(tmp_path, venv_lacks=lacks, python3_lacks=())
+    with pytest.raises(remote.CheckoutError) as raised:
+        preflight_on(device, monkeypatch)
+    assert str(raised.value) == (
+        f"missing under bash -lc on pc: python modules {', '.join(lacks)} for {device.venv_python}"
+    )
+
+
+def test_preflight_falls_back_to_path_python3_and_fails_when_it_lacks_a_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device = Device(tmp_path, venv_lacks=None, python3_lacks=("markdown_it",))
+    with pytest.raises(remote.CheckoutError) as raised:
+        preflight_on(device, monkeypatch)
+    assert str(raised.value) == (
+        f"missing under bash -lc on pc: python modules markdown_it for {device.bin / 'python3'}"
+    )
+
+
+def test_preflight_fails_when_no_python_is_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    device = Device(tmp_path, venv_lacks=None, login_tools=("git", "harness"))
+    with pytest.raises(remote.CheckoutError) as raised:
+        preflight_on(device, monkeypatch)
+    assert str(raised.value) == "missing under bash -lc on pc: gh python3"
+
+
+def test_a_venv_python_lacking_a_module_requeues_the_job_before_any_clone(tmp_path: Path) -> None:
+    device = Device(tmp_path, venv_lacks=("yaml",))
+    machines, queue, pool, job_id = remote_job(tmp_path, head=device.feature)
+    before = row(queue, job_id)
+
+    code, err = run_job(tmp_path, device, machines, job_id)
+
+    assert_requeued(queue, pool, job_id, before, code, err)
+    assert f"missing under bash -lc on pc: python modules yaml for {device.venv_python}" in err
+    assert len(device.ssh.calls()) == 1
+    assert starts(device) == []
 
 
 # --- the remote command is orch's, never the harness's ------------------------

@@ -20,6 +20,7 @@ import pytest
 from lib import remote, ssh_mux
 from lib.remote_follow import EXITED, Follower
 from tests.test_detached_remote import ALIAS, Box, Stop
+from tests.test_remote_checkout import python_lacking
 from tests.test_remote_start import Ssh, use_fake_ssh
 
 USER = "codex-bot"
@@ -29,6 +30,7 @@ USER = "codex-bot"
 def ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ssh:
     fake = Ssh(tmp_path)
     use_fake_ssh(monkeypatch, fake)
+    python_lacking(tmp_path / "fake-ssh-home/.local/share/factory/venv/bin/python", ())
     return fake
 
 

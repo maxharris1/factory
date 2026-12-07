@@ -241,7 +241,7 @@ commands:
   check-handoff    validate a local handoff body against a job
   install-skills   install the pinned pstack and router skills
   doctor           canary the pinned poteto-mode skill
-  doctor-runtime   check PyYAML and the shared dispatcher database
+  doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
