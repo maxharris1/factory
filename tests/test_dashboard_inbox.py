@@ -4384,3 +4384,122 @@ def test_a_repo_chip_clears_and_keeps_the_pick(tmp_path: Path, seeded: dict) -> 
     assert 'data-key="other/app#B1"' in out["html"]["in-list"]
     assert "title A1" in out["html"]["in-card"]
 
+
+NOTE_BAR = ["data-note", "bar"]
+
+
+@needs_node
+def test_signed_out_card_omits_the_note_bar_and_signed_in_draws_it_under_tiles(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2", passed=("W-2",))
+    signed_out = _flow(tmp_path / "out", snapshot, SIGNED_OUT, [_pick("W-1"), ["settle", None]])
+    assert 'data-note="bar"' not in signed_out["html"]["in-card"]
+
+    signed_in = _flow(tmp_path / "in", snapshot, SESSION, [
+        _pick("W-1"), ["settle", None], SNAP,
+        DRIVER_TAB, _pick("W-2"), ["settle", None], SNAP,
+    ])
+    yours_card, driver_card = (snap["in-card"] for snap in _card_snaps(signed_in))
+    for card in (yours_card, driver_card):
+        bars = re.findall(r'<input\b[^>]*data-note="bar"[^>]*>', card)
+        assert len(bars) == 1, card
+        assert 'type="text"' in bars[0]
+        assert "<textarea" not in card
+        opts_end = card.index("</div>", card.index('<div class="in-opts">'))
+        assert card.index(bars[0]) > opts_end
+    assert yours_card.index('data-note="bar"') < yours_card.index('<div class="in-pass">')
+
+
+@needs_node
+@pytest.mark.parametrize("draft", ["", "   \t "])
+def test_a_blank_note_bar_sends_no_words(tmp_path: Path, seeded: dict, draft: str) -> None:
+    out = _flow(tmp_path, _rows(seeded, "W-1"), SESSION | POSTS, [
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", draft],
+        *CLOSE_HELD, ["timers", None],
+    ])
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["action"] == "close"
+    assert "words" not in post["body"]
+
+
+@needs_node
+def test_a_typed_note_rides_on_the_next_option_and_the_bar_clears_once_queued(tmp_path: Path, seeded: dict) -> None:
+    out = _flow(tmp_path, _rows(seeded, "W-1"), SESSION | POSTS, [
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Keep the branch open."],
+        *CLOSE_HELD, ["acted", None], ["focus", NOTE_BAR], ["value", None],
+        ["timers", None], ["acted", None],
+    ])
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 1]
+    assert [step["value"] for step in out["steps"] if "value" in step] == [""]
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["action"] == "close"
+    assert post["body"]["words"] == "Keep the branch open."
+
+
+@needs_node
+def test_undo_puts_the_note_back_in_the_bar_only_when_blank(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2")
+    restored = _flow(tmp_path / "blank", snapshot, SESSION | POSTS, [
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Hold until Monday."],
+        *CLOSE_HELD,
+        ["button", "Undo"], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None],
+        ["timers", None],
+    ])
+    assert [step["value"] for step in restored["steps"] if "value" in step] == ["Hold until Monday."]
+    assert [post for post in restored["posts"] if post["url"] == ACT_URL] == []
+
+    kept = _flow(tmp_path / "typed", snapshot, SESSION | POSTS, [
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Hold until Monday."],
+        *CLOSE_HELD,
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["value", None], ["type", "Fresh note."],
+        ["button", "Undo"], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None],
+        ["timers", None],
+    ])
+    assert [step["value"] for step in kept["steps"] if "value" in step] == ["", "Fresh note."]
+    assert [post for post in kept["posts"] if post["url"] == ACT_URL] == []
+
+
+@needs_node
+def test_the_note_bar_draft_survives_a_poll_with_text_and_focus_and_stays_per_wait(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2")
+    out = _flow(tmp_path, snapshot, SESSION, [
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Draft one."],
+        _pick("W-2"), ["settle", None],
+        ["focus", NOTE_BAR], ["value", None], ["type", "Draft two."],
+        ["poll", _bumped(snapshot)], ["settle", None],
+        ["focused", "data-note"], ["value", None],
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["value", None],
+    ])
+    assert [step["focused"] for step in out["steps"] if "focused" in step] == [["input", "bar"]]
+    assert [step["value"] for step in out["steps"] if "value" in step] == ["", "Draft two.", "Draft one."]
+
+
+@needs_node
+@pytest.mark.parametrize("next_wait", [
+    {"why": "question", "comment_id": "C2", "detail": None},
+    {"why": "stuck", "comment_id": None, "detail": None},
+])
+def test_a_new_wait_on_the_same_ticket_starts_with_a_blank_bar(tmp_path: Path, seeded: dict, next_wait: dict) -> None:
+    row = _waiting(seeded["tickets"][0], "question", comment_id="C1", actions=("answer", "close"))
+    snapshot = _with_flags(_with_rows(seeded, [row]), [])
+    moved = _bumped(snapshot)
+    moved["tickets"][0]["wait"] = next_wait
+    moved["tickets"][0]["actions"] = ["retry", "close"] if next_wait["why"] == "stuck" else ["answer", "close"]
+    second_ask = {"/api/ask?repo=acme%2Fapp&id=C2": {
+        "status": 200, "body": {"id": "C2", "author": "grok-bot", "created_at": "2026-11-30T10:00:00Z",
+                                "url": COMMENT_URL, "text": "", "truncated": False, "parsed": QUESTION}}}
+    out = _flow(tmp_path, snapshot, SESSION | _ask(QUESTION) | second_ask, [
+        _pick("W-1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Old wait note."],
+        ["poll", moved], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None],
+    ])
+    assert [step["value"] for step in out["steps"] if "value" in step] == [""]
