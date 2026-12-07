@@ -297,9 +297,11 @@ def auth_server(http, run: Path):
         client_id="Ov23liQALANE", approver=AUTH_LOGIN,
         clients=frozenset({http.ipaddress.IPv4Address("127.0.0.1")}),
         api_base=github.base, web_base=github.base,
+        audit=run / "audit.jsonl", steer_spool=run / "steer",
     )
     direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay")
     (run / "site").mkdir(exist_ok=True)
+    (run / "steer").mkdir(mode=0o700, exist_ok=True)
     return http.make_server("127.0.0.1", 0, run / "site", actions, direct)
 
 

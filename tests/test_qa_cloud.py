@@ -40,7 +40,7 @@ from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, Stale, _BrowserCapture, _LocalLaneTelemetry,
+    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest,
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
@@ -1472,6 +1472,166 @@ def test_a_runner_backoff_never_reads_factory_md(tmp_path: Path) -> None:
 
     assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
     assert lab.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job) == []
+
+
+CIRCUIT_OPEN = "qa-runner-circuit-open"
+
+
+def _probe(lab: Lab, *errors: Exception) -> float:
+    lab.fakes["claude-cloud"].launch_errors.extend(errors)
+    until = lab.run.rows("SELECT MAX(until) FROM qa_runner_backoff")[0][0]
+    lab.run.now[0] = max(lab.run.now[0], until or 0)
+    at = lab.run.now[0]
+    lab.tick()
+    return at
+
+
+def _outages(lab: Lab, count: int) -> float:
+    at = lab.run.now[0]
+    for _ in range(count):
+        at = _probe(lab, RunnerOutage("down"))
+    return at
+
+
+def _circuit_flags(lab: Lab) -> list[tuple]:
+    return lab.run.rows(
+        "SELECT repo, ticket_id, detail, raised_at FROM needs_attention WHERE reason = ?", CIRCUIT_OPEN
+    )
+
+
+def _backoff_until(lab: Lab) -> float:
+    return lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = 'claude-cloud'")[0][0]
+
+
+def test_five_consecutive_outages_open_the_runner_circuit(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    at = _outages(lab, 4)
+    assert _circuit_flags(lab) == []
+    assert _backoff_until(lab) == at + BACKOFF_SECONDS
+
+    at = _outages(lab, 1)
+    [(repo, runner, detail, _)] = _circuit_flags(lab)
+    assert (repo, runner) == (REPO, "claude-cloud")
+    assert "claude-cloud failed 5 consecutive" in detail and "RunnerOutage" in detail
+    assert _backoff_until(lab) == at + CIRCUIT_BACKOFF_SECONDS
+
+
+def test_blocked_runs_count_toward_the_runner_circuit(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    for n in range(5):
+        lab.enqueue(ids=2, ticket=str(900 + n))
+        lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("bad image"))
+        lab.tick(3)
+        assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "BLOCKED"
+        if n == 3:
+            assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == [(4, "LaunchFailed")]
+            assert _circuit_flags(lab) == []
+
+    [(_, _, detail, _)] = _circuit_flags(lab)
+    assert "5 consecutive" in detail and "LaunchFailed" in detail
+
+
+def test_a_failing_run_resets_the_runner_failure_count(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    _outages(lab, 4)
+    lab.head_outcome["qa-1"] = "failed"
+    _probe(lab)
+    lab.tick(3)
+    assert lab.header()["result"] == "FAIL"
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+    lab.enqueue(ids=2, ticket="785")
+    _outages(lab, 4)
+    assert _circuit_flags(lab) == []
+
+
+def test_runner_failures_are_counted_per_repo(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.evidence["maxharris1/other"] = lab.evidence[REPO]
+    lab.enqueue(ids=2)
+    lab.enqueue(ids=2, ticket="785", repo="maxharris1/other")
+    for _ in range(4):
+        _probe(lab, RunnerOutage("down"), RunnerOutage("down"))
+
+    assert lab.run.rows("SELECT repo, failures FROM qa_runner_failures ORDER BY repo") == [
+        (REPO, 4), ("maxharris1/other", 4)
+    ]
+    assert _circuit_flags(lab) == []
+
+
+def test_failures_while_the_runner_circuit_is_open_update_one_attention_row(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    fake = lab.fakes["claude-cloud"]
+    launch = fake.launch
+    called_at: list[float] = []
+
+    def timed_launch(lane):
+        called_at.append(lab.run.now[0])
+        return launch(lane)
+
+    fake.launch = timed_launch
+    opened = _outages(lab, 5)
+    [(_, _, _, raised_at)] = _circuit_flags(lab)
+    while lab.run.now[0] < opened + CIRCUIT_BACKOFF_SECONDS:
+        lab.tick()
+    assert called_at[-1] == opened
+
+    at = _outages(lab, 1)
+    assert called_at[-1] == at == opened + CIRCUIT_BACKOFF_SECONDS
+    [(_, _, detail, still_raised_at)] = _circuit_flags(lab)
+    assert still_raised_at == raised_at and "6 consecutive" in detail
+    assert _backoff_until(lab) == at + CIRCUIT_BACKOFF_SECONDS
+
+
+def test_a_passing_probe_closes_the_runner_circuit(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    _outages(lab, 5)
+    assert len(_circuit_flags(lab)) == 1
+
+    _probe(lab)
+    assert lab.header()["result"] == "PASS"
+    assert _circuit_flags(lab) == []
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+    lab.enqueue(ids=2, ticket="785")
+    at = _outages(lab, 4)
+    assert _circuit_flags(lab) == []
+    assert _backoff_until(lab) == at + BACKOFF_SECONDS
+
+
+def test_failover_skips_a_fallback_runner_whose_circuit_is_open(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
+    _ready_thread(lab)
+    fallback = lab.fakes["cursor-cloud"]
+    launch = fallback.launch
+    called_at: list[float] = []
+
+    def timed_launch(lane):
+        called_at.append(lab.run.now[0])
+        return launch(lane)
+
+    fallback.launch = timed_launch
+
+    def primary_at_limit() -> None:
+        lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+        until = lab.run.rows("SELECT until FROM qa_runner_backoff WHERE runner = 'claude-cloud'")
+        lab.run.now[0] = max(lab.run.now[0], until[0][0] if until else 0)
+        lab.tick()
+
+    for _ in range(5):
+        fallback.launch_errors.append(RunnerOutage("down"))
+        primary_at_limit()
+    opened = called_at[-1]
+    assert len(called_at) == 5 and "5 consecutive" in _circuit_flags(lab)[0][2]
+
+    primary_at_limit()
+    assert lab.run.now[0] - 30 == opened + BACKOFF_SECONDS
+    assert called_at[-1] == opened
+    assert "5 consecutive" in _circuit_flags(lab)[0][2]
 
 
 def _cancel_by_new_head(lab: Lab) -> None:
@@ -7615,3 +7775,34 @@ def test_local_docker_telemetry_healthy_adoption_db_behind_replay_and_non_adopti
             "SELECT current_task FROM job_telemetry WHERE job_id = ?", ("job-non-adopt",)
         ).fetchone()[0]
     assert current_task == f"working {secret_a1}"
+
+
+def test_render_comment_includes_audited_evidence_and_optional_evidence_url(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.tick(5)
+
+    comment = lab.only_comment()
+    assert "Audited evidence:" in comment
+    assert "- qa-1 (ac-1):" in comment
+    assert "after-screenshot.png" in comment
+    assert "pass-test-output.txt" in comment
+    assert "Evidence: https://" not in comment
+
+    with lab.run.queue.connect() as connection:
+        job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+        rows = [LaneRow.of(row) for row in connection.execute("SELECT * FROM qa_lanes ORDER BY lane_no")]
+    plan = lab.worker._plan(job)
+    decision = decide(rows, plan.detail)
+    lanes = [(row, lab.expected_describe()) for row in newest(rows).values()]
+    with_url = render_comment(
+        plan,
+        plan.detail,
+        decision,
+        runner="claude-cloud",
+        attempt=1,
+        lanes=lanes,
+        evidence_url=f"https://dashboard.example/qa/runs/{plan.detail.run_id}",
+    )
+    assert f"Evidence: https://dashboard.example/qa/runs/{plan.detail.run_id}" in with_url
+

@@ -791,8 +791,13 @@ class QaCoordinator:
         checked = (
             isinstance(status, Covered)
             and status.report_id is not None
-            and approve_id is not None
-            and self._evidence_checked(ticket, approve_id, head, status.report_id)
+            and (
+                self.evidence(ticket, status.report_id).evidence_url is None
+                or (
+                    approve_id is not None
+                    and self._evidence_checked(ticket, approve_id, head, status.report_id)
+                )
+            )
         )
         return decide_gate(verdict, status, waited_out=waited_out, checked=checked)
 
@@ -1326,6 +1331,8 @@ class QaCoordinator:
         for row in passed:
             approve = self._approving_verdict(ticket, row["head"])
             if approve is None:
+                continue
+            if self.evidence(ticket, row["comment_id"]).evidence_url is None:
                 continue
             with self.connect() as connection:
                 if _approving_carried(connection, ticket, approve.id, row["comment_id"]):

@@ -1342,6 +1342,17 @@ def ensure_qa_lanes(connection: sqlite3.Connection) -> None:
     )
     connection.execute(
         """
+        CREATE TABLE IF NOT EXISTS qa_runner_failures (
+            repo TEXT NOT NULL,
+            runner TEXT NOT NULL,
+            failures INTEGER NOT NULL,
+            last_error TEXT NOT NULL,
+            PRIMARY KEY (repo, runner)
+        )
+        """
+    )
+    connection.execute(
+        """
         CREATE TABLE IF NOT EXISTS qa_linear (
             run_id TEXT PRIMARY KEY,
             repo TEXT NOT NULL,
