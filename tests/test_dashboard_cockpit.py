@@ -307,7 +307,7 @@ def test_dispatcher_request_changes_and_rerun_qa_end_to_end(tmp_path: Path) -> N
     with run.queue.connect() as conn:
         record_evidence_dir(conn, run_id, folder)
         conn.commit()
-    run.post("q1", qa_report(HEAD_A, "PASS", body="| qa-1 | Verified | ok |\n"))
+    run.post("q1", qa_report(HEAD_A, "PASS", body="| qa-1 | Verified | ok |\nEvidence: https://example.test/run/1\n"))
     run.post("v1", verdict(HEAD_A, "APPROVE"))
     run.finish("codex", "v1")
     run.poll()

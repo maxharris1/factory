@@ -474,13 +474,18 @@ def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_ful
     assert PROVE_IT_WORKS in full.paths and HEADLESS_REVIEW in full.paths
     assert POTETO_MODE not in full.paths and INTERROGATE not in full.paths and BLAST_RADIUS not in full.paths
 
-    for mode in ("fix-check", "update-check"):
+    for mode in ("light", "fix-check", "update-check"):
         scoped = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode=mode)
         assert not isinstance(scoped, str)
         assert len(scoped.paths) == len(REVIEWER_SCOPED_FILES) + 1
         assert PROVE_IT_WORKS in scoped.paths
         assert POTETO_MODE not in scoped.paths
         assert HEADLESS_REVIEW not in scoped.paths and INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
+
+    light_scope = SKILL_SCOPES[("review", "light")]
+    assert light_scope.before_playbook == REVIEWER_SCOPED_FILES and light_scope.helper_roles == ()
+    light = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="light")
+    assert not isinstance(light, str) and light.models is None
 
     evidence_check = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="evidence-check")
     assert not isinstance(evidence_check, str)

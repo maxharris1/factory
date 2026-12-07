@@ -121,7 +121,7 @@ def _render_review(
 FILING_ENABLED_CASES = [
     pytest.param("review-user-impact", "user-impact", None, "1/3", "full", id="user-impact-r1-full"),
     pytest.param("review-user-impact-round-2", "user-impact", None, "2/3", "fix-check", id="user-impact-r2-fix-check"),
-    pytest.param("review-rebased", "user-impact", None, "2/3", "full", id="user-impact-r2-force-pushed-full"),
+    pytest.param("review-rebased", "user-impact", None, "2/3", "fix-check", id="user-impact-r2-force-pushed-fix-check"),
     pytest.param("review-update", "user-impact", None, "1/3", "update-check", id="user-impact-r1-update-check"),
     pytest.param("review-update", "user-impact", None, "2/3", "update-check", id="user-impact-r2-update-check"),
     pytest.param("review-user-impact-round-2", "user-impact", 4, "4/5", "fix-check", id="user-impact-f4-r4-fix-check"),

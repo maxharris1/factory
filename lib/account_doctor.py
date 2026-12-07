@@ -1153,7 +1153,8 @@ def _reading(row: SignIn, config: MachinesConfig) -> str:
 def flags(
     rows: Sequence[SignIn], holds: Mapping[tuple[str, str], Hold], config: MachinesConfig, repo: str
 ) -> dict[tuple[str, str, str], str]:
-    shown = [_shown(row, holds.get((row.account, row.device))) for row in rows]
+    enabled_devices = {device.name for device in config.devices if device.enabled}
+    shown = [_shown(row, holds.get((row.account, row.device))) for row in rows if row.device in enabled_devices]
     return {
         (repo.lower(), f"{row.account}@{row.device}", REASON): _reading(row, config)
         for row in shown
@@ -1727,8 +1728,14 @@ def write(
                 connection.executemany(
                     f"DELETE FROM {TABLE} WHERE account = ? AND device = ?", removed
                 )
+            removed_gh = [
+                (account, device)
+                for account, device in connection.execute(f"SELECT account, device FROM {GH_TABLE}")
+                if (account, device) not in incoming_pairs
+            ]
+            if removed_gh:
                 connection.executemany(
-                    f"DELETE FROM {GH_TABLE} WHERE account = ? AND device = ?", removed
+                    f"DELETE FROM {GH_TABLE} WHERE account = ? AND device = ?", removed_gh
                 )
         connection.executemany(
             f"INSERT OR REPLACE INTO {TABLE} (account, device, status, auth_method, subscription_type, "
@@ -1781,8 +1788,13 @@ def write(
 def take_unannounced(connection: sqlite3.Connection, config: MachinesConfig) -> list[Drop]:
     ensure_table(connection)
     connection.execute(_DROPS_SCHEMA)
-    declared = {(account, device.name) for device in config.devices for harness in _STATUS
-                for account in config.accounts_on(device.name, harness)}
+    declared = {
+        (account, device.name)
+        for device in config.devices
+        if device.enabled
+        for harness in _STATUS
+        for account in config.accounts_on(device.name, harness)
+    }
     holds = _holds(connection)
     taken = [
         (since, SignIn(*row)) for since, *row in connection.execute(
@@ -2069,7 +2081,7 @@ def _observe_probes(
     devices: Collection[str] | None = None,
     harnesses: Collection[str] | None = None,
 ) -> list[Probe]:
-    target_devices = [d for d in config.devices if devices is None or d.name in devices]
+    target_devices = [d for d in config.devices if d.enabled and (devices is None or d.name in devices)]
     target_harnesses = [h for h in _STATUS if harnesses is None or h in harnesses]
     pairs = [(device, harness) for device in target_devices for harness in target_harnesses]
     extras = extra_repos or {}

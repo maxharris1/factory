@@ -180,12 +180,13 @@ def evidence_verdict(
 
 
 def qa_report(
-    head: str, result: str, *, arm: str = "primary", runner: str = "claude-cloud", body: str = "",
+    head: str, result: str, *, arm: str = "primary", runner: str = "claude-cloud", body: str | None = None,
     cause: str | None = None,
 ) -> str:
+    text = ("Evidence: https://example.test/run/1\n" if result == "PASS" else "") if body is None else body
     return (
         f"<!-- orch:v1 kind=qa from=grok-bot role=qa head={head} result={result}"
-        f"{f' cause={cause}' if cause else ''} scope=full runner={runner} arm={arm} -->\n{body}"
+        f"{f' cause={cause}' if cause else ''} scope=full runner={runner} arm={arm} -->\n{text}"
     )
 
 

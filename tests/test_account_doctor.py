@@ -427,7 +427,6 @@ devices:
   - name: lap
     tailscale_name: lap.example.ts.net
     slot_max: 1
-    enabled: false
     harnesses: {{claude: claude-bot, codex: codex-bot, cursor: cursor-bot}}
     workdir_root: /home/{{bot}}/work
     ssh_alias: lap-{{bot}}
@@ -3684,3 +3683,159 @@ def test_scoped_run_probes_only_requested_device_and_harness(tmp_path: Path) -> 
     assert rows[("claude-b", "mac")] == "signed-out"
     assert rows[("codex-default", "pc")] == "ok"
     assert [(a, d) for a, d, *_ in holds(connection)] == [("claude-b", "mac")]
+
+
+def _mac_config(tmp_path: Path, *, mac_enabled: bool) -> MachinesConfig:
+    mac_block = PLACEHOLDER_MAC.replace("REPLACE_WITH_SSH_ALIAS", "mac-{bot}").replace(
+        "REPLACE_WITH_HOME", "/Users/{bot}"
+    )
+    if not mac_enabled:
+        mac_block = mac_block.replace("    slot_max: 1\n", "    slot_max: 1\n    enabled: false\n")
+    path = tmp_path / f"machines-mac-{'on' if mac_enabled else 'off'}.yml"
+    path.write_text(DOCTOR_MACHINES + mac_block, encoding="utf-8")
+    return config_of(path)
+
+
+def _gh_rows(connection: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    return [
+        tuple(row)
+        for row in connection.execute(
+            f"SELECT account, device, status FROM {account_doctor.GH_TABLE} ORDER BY account, device"
+        )
+    ]
+
+
+def test_disabled_device_is_skipped_in_unscoped_and_scoped_runs(tmp_path: Path) -> None:
+    config = _mac_config(tmp_path, mac_enabled=False)
+    connection = connect(tmp_path / "orch.db")
+    transport = DoctorTransport()
+    transport.replies["mac-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+
+    unscoped_rows = account_doctor.run(connection, config, transport, NOW, "owner/factory", sleep=lambda _: None)
+    assert "mac-claude-bot" not in transport.exchanges
+    assert set(transport.exchanges) == {"pc-claude-bot", "pc-codex-bot"}
+    assert all(row.device != "mac" for row in unscoped_rows)
+    assert all(row[1] != "mac" for row in stored(connection))
+
+    transport.exchanges.clear()
+    scoped_disabled = account_doctor.run(
+        connection, config, transport, NOW + 60, "owner/factory", devices=("mac",), sleep=lambda _: None
+    )
+    assert transport.exchanges == []
+    assert scoped_disabled == []
+    assert all(row[1] != "mac" for row in stored(connection))
+    assert any(row[1] == "pc" for row in stored(connection))
+
+    transport.exchanges.clear()
+    scoped_mixed = account_doctor.run(
+        connection, config, transport, NOW + 120, "owner/factory", devices=("mac", "pc"), sleep=lambda _: None
+    )
+    assert "mac-claude-bot" not in transport.exchanges
+    assert set(transport.exchanges) == {"pc-claude-bot", "pc-codex-bot"}
+    assert all(row.device != "mac" for row in scoped_mixed)
+    assert all(row[1] != "mac" for row in stored(connection))
+
+
+def test_flags_and_take_unannounced_exclude_disabled_devices(tmp_path: Path) -> None:
+    enabled_config = _mac_config(tmp_path, mac_enabled=True)
+    disabled_config = _mac_config(tmp_path, mac_enabled=False)
+    connection = connect(tmp_path / "orch.db")
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+    transport.replies["mac-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+    rows = account_doctor.run(connection, enabled_config, transport, NOW, "owner/factory", sleep=lambda _: None)
+
+    active_holds = account_doctor._holds(connection)
+    flag_map = account_doctor.flags(rows, active_holds, disabled_config, "owner/factory")
+    assert set(flag_map) == {("owner/factory", "claude-b@pc", account_doctor.REASON)}
+
+    taken = account_doctor.take_unannounced(connection, disabled_config)
+    assert [(item.account, item.device) for item in taken] == [("claude-b", "pc")]
+    assert drops(connection) == [("claude-b", "mac", NOW, 0), ("claude-b", "pc", NOW, 1)]
+
+
+def test_newly_disabled_device_clears_stale_rows_holds_drops_and_flags_on_unscoped_run(tmp_path: Path) -> None:
+    enabled_config = _mac_config(tmp_path, mac_enabled=True)
+    disabled_config = _mac_config(tmp_path, mac_enabled=False)
+    connection = connect(tmp_path / "orch.db")
+    transport = DoctorTransport()
+    transport.replies["pc-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+    transport.replies["mac-claude-bot"] = framed(
+        (0, 0, claude_reply()), (1, 1, SIGNED_OUT_CLAUDE), gh=(0, "success")
+    )
+    account_doctor.run(connection, enabled_config, transport, NOW, "owner/factory", sleep=lambda _: None)
+    connection.execute(
+        f"INSERT INTO {account_doctor.GH_TABLE} (account, device, status) VALUES (?, ?, ?)",
+        ("claude-orphan", "mac", account_doctor.GH_NOT_LOGGED_IN),
+    )
+
+    assert any(row[1] == "mac" for row in stored(connection))
+    assert any(device == "mac" for _, device, _ in _gh_rows(connection))
+    assert any(device == "mac" for _, device, *_ in holds(connection))
+    assert any(device == "mac" for _, device, *_ in drops(connection))
+    assert ("owner/factory", "claude-b@mac", account_doctor.REASON) in [
+        row[:3] for row in attention_rows(connection)
+    ]
+
+    transport.exchanges.clear()
+    account_doctor.run(connection, disabled_config, transport, NOW + 60, "owner/factory", sleep=lambda _: None)
+
+    assert "mac-claude-bot" not in transport.exchanges
+    assert all(row[1] != "mac" for row in stored(connection))
+    assert all(device != "mac" for _, device, _ in _gh_rows(connection))
+    assert [(a, d) for a, d, *_ in holds(connection)] == [("claude-b", "pc")]
+    assert [(a, d) for a, d, *_ in drops(connection)] == [("claude-b", "pc")]
+    assert [row[:3] for row in attention_rows(connection)] == [
+        ("owner/factory", "claude-b@pc", account_doctor.REASON)
+    ]
+
+
+def test_unscoped_write_clears_stale_disabled_device_state_including_orphan_gh(tmp_path: Path) -> None:
+    enabled_config = _mac_config(tmp_path, mac_enabled=True)
+    disabled_config = _mac_config(tmp_path, mac_enabled=False)
+    connection = connect(tmp_path / "orch.db")
+
+    seeded = [
+        SignIn("claude-b", "pc", "signed-out", None, None, None, NOW, account_doctor.NOT_LOGGED_IN),
+        SignIn("claude-b", "mac", "signed-out", None, None, None, NOW, account_doctor.NOT_LOGGED_IN),
+    ]
+    account_doctor.write(
+        connection,
+        seeded,
+        enabled_config,
+        "owner/factory",
+        NOW,
+        gh={("claude-b", "pc"): account_doctor.GH_OK, ("claude-b", "mac"): account_doctor.GH_OK},
+    )
+    connection.execute(
+        f"INSERT INTO {account_doctor.GH_TABLE} (account, device, status) VALUES (?, ?, ?)",
+        ("claude-orphan", "mac", account_doctor.GH_NOT_LOGGED_IN),
+    )
+
+    updated = [
+        SignIn("claude-b", "pc", "signed-out", None, None, None, NOW + 60, account_doctor.NOT_LOGGED_IN),
+    ]
+    account_doctor.write(
+        connection,
+        updated,
+        disabled_config,
+        "owner/factory",
+        NOW + 60,
+        gh={("claude-b", "pc"): account_doctor.GH_OK},
+    )
+
+    assert [(row[0], row[1]) for row in stored(connection)] == [("claude-b", "pc")]
+    assert _gh_rows(connection) == [("claude-b", "pc", account_doctor.GH_OK)]
+    assert [(a, d) for a, d, *_ in holds(connection)] == [("claude-b", "pc")]
+    assert [(a, d) for a, d, *_ in drops(connection)] == [("claude-b", "pc")]
+    assert [row[:3] for row in attention_rows(connection)] == [
+        ("owner/factory", "claude-b@pc", account_doctor.REASON)
+    ]
