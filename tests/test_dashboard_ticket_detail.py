@@ -8,7 +8,6 @@ Can come next lists normal ways on, then human waits, then stops.
 
 import copy
 import dataclasses
-import functools
 import html
 import http.server
 import json
@@ -41,10 +40,13 @@ from tests.dashboard_test_support import (
     SHIPPED,
     TICKET_IDS,
     _exposed,
+    _open,
     _quote,
     _requeued_after_a_run,
+    _serve,
     _ticket_server,
     _visit,
+    _wait,
     _with_shipped,
     _dom,
     _no_script,
@@ -54,7 +56,7 @@ from tests.dashboard_test_support import (
     needs_node,
     run_harness,
 )
-from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.dashboard_test_support import CHROME, _Chrome
 
 QA_FAIL_CHIP = ">QA FAIL<"
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
@@ -229,31 +231,6 @@ def test_the_script_draws_clarify_and_update_from_main_heroes(tmp_path: Path, ac
     assert f'<span class="verb">{verb}…</span>' in view
 
 
-def _serve(tmp_path: Path, sites: dict[str, dict], status_delay: float = 0.0,
-           records_gate: threading.Event | None = None) -> http.server.ThreadingHTTPServer:
-    for name, snapshot in sites.items():
-        site = tmp_path / "site" / name
-        site.mkdir(parents=True)
-        for page, html in render_pages(snapshot).items():
-            (site / page).write_text(html, encoding="utf-8")
-        (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
-        (site / "tickets.json").write_text(tickets_json(snapshot), encoding="utf-8")
-    publish_assets(tmp_path / "site", *sites.values())
-
-    class Handler(QuietHandler):
-        def do_GET(self) -> None:
-            if self.path.endswith("/status.json"):
-                time.sleep(status_delay)
-            if records_gate is not None and self.path.endswith("/tickets.json"):
-                records_gate.wait(30)
-            super().do_GET()
-
-    handler = functools.partial(Handler, directory=str(tmp_path / "site"))
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
-
-
 REVIEW = 'article.ticketpage[data-ticket="maxharris1/cleffy#40"]'
 CURSOR = 'article.ticketpage[data-ticket="maxharris1/cleffy#14"]'
 
@@ -264,15 +241,6 @@ def _ticket_url(server: http.server.ThreadingHTTPServer, site: str, address: str
 
 def _to_ticket(chrome: _Chrome, address: str) -> None:
     chrome.run(f"location.hash = '#t={_quote(address)}'")
-
-
-def _wait(chrome: _Chrome, ready: str) -> None:
-    chrome.wait_for(f"document.readyState === 'complete' && !!({ready})", ready)
-
-
-def _open(chrome: _Chrome, url: str, ready: str) -> None:
-    chrome.send("Page.navigate", chrome.session, url=url)
-    _wait(chrome, ready)
 
 
 PAINTED = r"""
