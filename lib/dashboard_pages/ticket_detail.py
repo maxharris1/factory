@@ -436,8 +436,10 @@ def _runlog_qa(qa: dict | None, github: dict) -> str:
     href = qa_href(qa["run"])
     if qa["evidence"] == "present" and href:
         evidence = f'<a href="{href}">evidence</a>'
+    elif qa["state"] != "stale" and qa.get("evidence_label"):
+        evidence = _span(None, qa["evidence_label"])
     else:
-        evidence = _span(None, qa["evidence_label"]) if qa.get("evidence_label") else ""
+        evidence = ""
     comment_href = qa_comment_href(github, qa)
     comment = (
         f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>' if comment_href else ""

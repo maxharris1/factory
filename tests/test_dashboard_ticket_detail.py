@@ -3223,8 +3223,7 @@ def test_a_qa_job_whose_run_went_stale_shows_stale(tmp_path: Path, render: str) 
     assert _record_jobs(snapshot)[qa_job]["qa"]["state"] == "stale"
     views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS) if render == "script" else {"server": _ticket_server(snapshot, EXPOSURE_ADDRESS)}
     assert len(set(views.values())) == 1
-    assert _qa_marks(views["server"], qa_job)[1] == (
-        '<span class="exp-qa"><span class="chip muted">QA stale</span><span>no evidence</span></span>')
+    assert _qa_marks(views["server"], qa_job)[1] == '<span class="exp-qa"><span class="chip muted">QA stale</span></span>'
 
 
 QA_RESULTS = {"qa-1": "verified", "qa-2": "failed", "qa-3": "needs-human", "qa-4": "inconclusive"}

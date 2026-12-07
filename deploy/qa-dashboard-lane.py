@@ -138,7 +138,7 @@ def write_qa_evidence(root: Path) -> Path:
     return folder
 
 
-def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence: Path) -> None:
+def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence: Path | None = None) -> None:
     StateSchema(state_path=queue.path, connect=queue.connect).initialize()
     with queue.connect() as connection:
         for ticket, state, review_round, stuck_reason, states in TICKETS:
@@ -172,7 +172,7 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence
     clock[0] = now
 
 
-def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: Path) -> None:
+def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: Path | None = None) -> None:
     clock[0] = at + 5
     queue.enqueue(JobRequest(
         repo=REPO, ticket_id="5", action="qa", recipient="qa", source_comment_id="qa-5-qa", timeout_seconds=600,
@@ -186,7 +186,7 @@ def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: 
             "comment_id, started_at, finished_at, evidence_dir) "
             "VALUES (?, ?, '5', 'qa-lane-head', 1, 'full', ?, 'primary', ?, 'reported', 'PASS', ?, ?, ?, ?)",
             (QA_RUN["run_id"], REPO, QA_RUN["runner"], job.id, QA_RUN["comment_id"], at + 5, at + 80,
-             str(evidence)),
+             str(evidence) if evidence else QA_RUN["evidence_dir"]),
         )
         connection.execute(
             "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
