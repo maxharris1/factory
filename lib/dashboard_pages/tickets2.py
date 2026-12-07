@@ -4,13 +4,13 @@ import json
 import re
 from typing import NamedTuple
 
-from lib.dashboard_pages.activity import _VERDICT, RELAY_WINDOW, relay_threads
+from lib.dashboard_flow import NOT_FACTORY_STEPS, PHASE_OVERRIDES, PHASES, PIPELINE, ticket_phases
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
-    _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, checks_named, duration, px_job_strip, px_strip,
-    ticket_page_href,
+    _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
+    px_strip, ticket_page_href,
 )
-from lib.dashboard_pages.tickets import _EMPTY, _WAIT_TINT, JOB_CHIPS, WAITING, _key, board
+from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/tickets2.css")
@@ -18,6 +18,10 @@ SCRIPT = read_asset("js/tickets2.js")
 
 STRIP_HEIGHT = 6
 TABLE_CAP = 14
+RELAY_WINDOW = 6
+_VERDICT = {"routed": "accent", "shipped": "ok", "stale": "muted", "rejected": "warn",
+            "stuck": "bad", "blocked": "bad", "waiting": "warn", "unstuck": "accent", "other": "muted"}
+_NEEDS_ME = {"waiting", "stopped", "stale"}
 VIEWS = (("board", "board"), ("table", "table"))
 STATES = ("open", "shipped", "stopped")
 LOG_FILTERS = (("all", "all"), ("needs", "needs me"), ("shipped", "shipped"), ("wakes", "grok wakes"))
@@ -27,6 +31,37 @@ NO_ROWS = '<tr class="mc-tk-empty-row"><td class="mc-tk-empty" colspan="6">no op
 _ROUND = re.compile(r"([0-9]+)/([0-9]+)")
 _SEP = '<span class="mc-tk-sep" aria-hidden="true">→</span>'
 _DOT_SEP = '<span class="mc-tk-sep" aria-hidden="true">·</span>'
+GLYPH_TINT = "#a9b1d6"
+PHASE_GLYPH = {
+    "Ask": {"effect": "twinkle", "seed": 71},
+    "Plan": {"effect": "field", "seed": 72},
+    "Build": {"effect": "fill", "progress": 0.6, "seed": 73},
+    "Review": {"effect": "scan", "seed": 74},
+    "Ship": {"effect": "off", "done": True, "seed": 75},
+    "Stop": {"effect": "static", "tint": "#f7768e", "seed": 76},
+}
+WAITING = ("awaiting-ok", "waiting-max")
+CARD_KINDS = {
+    "live": {"group": 0, "source": "live", "age": "elapsed_seconds"},
+    "stale": {"group": 0, "source": "live", "age": "elapsed_seconds"},
+    "queued": {"group": 1, "source": "queued", "age": "age_seconds"},
+    "idle": {"group": 2, "source": "ticket", "age": "state_age_seconds"},
+}
+CAP = 6
+SHELF_NEWEST = 10
+SHELF_PHONE = 5
+SHELF_PAGE = 50
+STOPPED_WINDOW_SECONDS = 24 * 3600
+FIND_MAX = 8
+JOB_CHIPS = {
+    **{name: TILE_STATE[name]["chip"] for name in ("claimed", "stale", "dead")},
+    "runner-gone": list(_JOB_STATE["runner-gone"]),
+    "overdue": ["overdue", "bad"],
+}
+_WAIT_TINT = "#ff9e64"
+_EMPTY = {"Ask": "nothing waiting on questions", "Stop": "nothing stopped"}
+COLUMNS = (*PIPELINE, "Stop")
+COLUMN_NAMES = {"Stop": "Stopped"}
 
 _WHY_SHORT = {
     "question": "a question",
@@ -40,6 +75,38 @@ _WHY_SHORT = {
     "stuck": "stuck",
     "waiting-external": "someone else",
 }
+
+
+def _phase_glyph(phase: str) -> dict:
+    return {"tint": GLYPH_TINT, **PHASE_GLYPH[phase], "cell": 2, "height": 16}
+
+
+def board_constants() -> dict:
+    return {
+        "columns": COLUMNS, "names": COLUMN_NAMES, "phases": PHASES, "overrides": PHASE_OVERRIDES,
+        "not_factory_steps": sorted(NOT_FACTORY_STEPS),
+        "chips": JOB_CHIPS, "kinds": CARD_KINDS, "cap": CAP, "shelf_newest": SHELF_NEWEST, "shelf_page": SHELF_PAGE,
+        "shelf_phone": SHELF_PHONE, "find_max": FIND_MAX, "stopped_window": STOPPED_WINDOW_SECONDS,
+        "glyphs": {phase: _phase_glyph(phase) for phase in PHASE_GLYPH},
+    }
+
+
+def phase_table(chart: dict | None) -> dict:
+    phases = ticket_phases(chart)
+
+    def states(phase: str) -> list[str]:
+        return [name for name, found in phases.items() if found == phase]
+
+    return {
+        "states": phases,
+        "columns": [
+            {
+                "phase": phase, "name": COLUMN_NAMES.get(phase, phase), "states": states(phase),
+                "glyph": _phase_glyph(phase),
+            }
+            for phase in COLUMNS
+        ] if phases else [],
+    }
 
 
 class TicketsCard(NamedTuple):
@@ -161,6 +228,8 @@ def _waiting_owner(ticket: dict) -> str | None:
 
 
 def _strip(card: dict) -> str:
+    from lib.dashboard_pages.tickets import _key
+
     ticket, live = card["ticket"], card["live"]
     key = f"mc-tk-{_key(ticket)}"
     if card["phase"] == "Stop":
@@ -177,6 +246,8 @@ def _strip(card: dict) -> str:
 
 
 def _card_model(card: dict) -> TicketsCard:
+    from lib.dashboard_pages.tickets import _key
+
     ticket, live, queued, kind = card["ticket"], card["live"], card["queued"], card["kind"]
     if card["phase"] == "Stop":
         status, tone, age_prefix, age_seconds = (
@@ -296,6 +367,8 @@ def _row_model(card: dict, card_model: TicketsCard) -> TicketsRow:
 
 
 def _tile_model(card: dict) -> ShippedTile:
+    from lib.dashboard_pages.tickets import _key
+
     ticket = card["ticket"]
     label, pr = _id_parts(ticket)
     return ShippedTile(
@@ -326,6 +399,54 @@ def _ending_kind(at: dict) -> str | None:
     if rests == "idle":
         return "idle"
     return None
+
+
+def _place_untimed(ordered: list[dict], verdicts: list[dict]) -> None:
+    for index, step in enumerate(verdicts):
+        if step["at"] is not None:
+            continue
+        previous = verdicts[index - 1] if index else None
+        at = next(i for i, s in enumerate(ordered) if s is previous) + 1 if previous else 0
+        ordered.insert(at, step)
+
+
+def _live_rows(snapshot: dict) -> tuple[dict[str, dict], dict[str, dict]]:
+    running: dict[str, dict] = {}
+    for row in snapshot["running"]:
+        key = _thread_key(row)
+        if key not in running or (row.get("elapsed_seconds") or 0) < (running[key].get("elapsed_seconds") or 0):
+            running[key] = row
+    queued: dict[str, dict] = {}
+    for row in snapshot["queued"]:
+        queued.setdefault(_thread_key(row), row)
+    return running, queued
+
+
+def relay_threads(snapshot: dict) -> list[dict]:
+    running, queued = _live_rows(snapshot)
+    found = []
+    for item in snapshot["relay"]["threads"]:
+        handoffs = [{"type": "handoff", "row": row, "at": row["age_seconds"], "tie": -index}
+                    for index, row in enumerate(item["handoffs"])]
+        verdicts = sorted(({"type": "verdict", "row": row, "at": row.get("age_seconds"), "tie": row["seq"]}
+                           for row in item["verdicts"]), key=lambda s: s["row"]["seq"])
+        ordered = sorted(
+            (step for step in [*handoffs, *verdicts] if step["at"] is not None),
+            key=lambda step: (-step["at"], step["type"] == "verdict", step["tie"]),
+        )
+        _place_untimed(ordered, verdicts)
+        kinds = {(step["type"], step["row"]["kind"]) for step in ordered}
+        key = _thread_key(item)
+        at = {"running": running.get(key), "queued": queued.get(key), "now": item.get("now"),
+              "said": bool(ordered) and (ordered[-1]["type"], ordered[-1]["row"]["kind"]) == ("verdict", "shipped")}
+        name = _ending_kind(at)
+        found.append({
+            "key": key, "ref": item, "steps": ordered, "at": at,
+            "needs": name in _NEEDS_ME,
+            "wakes": ("handoff", "bot_to_bot") in kinds,
+            "shipped": name == "shipped" or ("verdict", "shipped") in kinds,
+        })
+    return found
 
 
 def _stale_cause(row: dict) -> str:
@@ -412,6 +533,8 @@ def fold_threads(threads: list[dict]) -> tuple[LogLine | LogFold, ...]:
 
 
 def view_model(snapshot: dict, project: str | None = None) -> TicketsView:
+    from lib.dashboard_pages.tickets import board
+
     found = board(snapshot, project)
     columns = []
     rows = []
@@ -713,6 +836,8 @@ def _log_ending_html(at: dict, kind: str | None) -> str:
 
 
 def _log_line_html(line: LogLine) -> str:
+    from lib.dashboard_pages.tickets import _key
+
     thread = line.thread
     ref = thread["ref"]
     label, pr = _id_parts(ref)
@@ -744,6 +869,8 @@ def _fold_age_text(min_age: int | None, max_age: int | None) -> str:
 
 
 def _log_fold_html(fold: LogFold) -> str:
+    from lib.dashboard_pages.tickets import _key
+
     first = fold.threads[0]
     parts: list[str] = []
     for step in first["steps"]:

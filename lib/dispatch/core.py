@@ -60,7 +60,7 @@ from lib.dispatch.review import ReviewCoordinator
 from lib.dispatch.schema import StateSchema
 from lib.dispatch.ship import ShipCoordinator
 from lib.dispatch.transitions import write_workflow_state
-from lib import exposure, routing_settings
+from lib import exposure, job_detail, routing_settings
 from lib.factory_md import family_findings
 from lib.followups import OpenTicketRef
 from lib.role_router import (
@@ -138,6 +138,7 @@ class DispatcherBase:
         followup_reader: FollowupReadClient | None = None,
         followup_writer: FollowupWriteClient | None = None,
         followup_open_tickets: Callable[[], Sequence[OpenTicketRef]] | None = None,
+        wait_briefs: bool = False,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -176,6 +177,7 @@ class DispatcherBase:
         self.followup_reader = followup_reader
         self.followup_writer = followup_writer
         self.followup_open_tickets = followup_open_tickets
+        self.wait_briefs = wait_briefs
         self.approvals = approvals if approvals is not None else Approvals()
         self.refused_harnesses = frozenset(refused_harnesses)
         self.ci_logs = ci_logs
@@ -421,11 +423,11 @@ class DispatcherBase:
     def _latest_step(
         self,
         ticket: TrackedTicket,
-    ) -> tuple[str, str, str | None, int] | None:
+    ) -> tuple[str, str, str | None, int, bool] | None:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT action, recipient, head, generation
+                SELECT id, action, recipient, head, generation, detail
                 FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ?
                   AND action IN (
@@ -437,6 +439,7 @@ class DispatcherBase:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
+            detail = None if row is None else job_detail.load_row(connection, row["id"], row["detail"])
         if row is None:
             return None
         return (
@@ -444,6 +447,7 @@ class DispatcherBase:
             str(row["recipient"]),
             str(row["head"]) if row["head"] is not None else None,
             int(row["generation"]),
+            _detail_field(detail, "source") == "qa-evidence",
         )
 
     def _open_pull_confirmed(self, ticket: TrackedTicket, head: str) -> bool:

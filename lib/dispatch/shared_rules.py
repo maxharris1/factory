@@ -53,14 +53,15 @@ class RebaseStep:
 
 
 def answers_rebase_review(connection: sqlite3.Connection, ticket: TrackedTicket, round_number: int) -> bool:
-    row = connection.execute(
+    rows = connection.execute(
         """
         SELECT head, detail FROM jobs
         WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review'
-        ORDER BY rowid DESC LIMIT 1
+        ORDER BY rowid DESC
         """,
         (ticket.repo.lower(), ticket.ticket_id),
-    ).fetchone()
+    ).fetchall()
+    row = next((row for row in rows if _detail_field(row["detail"], "source") != "qa-evidence"), None)
     return (
         row is not None
         and _detail_round_number(row["detail"]) == round_number

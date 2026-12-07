@@ -56,7 +56,9 @@ same process that runs the command:
   says so, and the env cap the caller passed still applies;
 * with a `steer` (#3426), a command that ran to its own exit, inside its
   budget and not cancelled, can be followed by another argv under the same
-  heartbeat, handlers, subreaper, setup and teardown.
+  heartbeat, handlers, subreaper, setup and teardown; while each command
+  runs, `steer.tick()` is asked about once every `steer.poll_seconds`
+  whether to keep it or cancel the run as a job cancel does.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
@@ -116,6 +118,10 @@ Log = Callable[[str], None]
 
 
 class Steer(Protocol):
+    poll_seconds: float
+
+    def tick(self) -> Literal["keep", "cancel"]: ...
+
     def after(self, by_itself: bool) -> Sequence[str] | Literal["end"]: ...
 
 
@@ -504,11 +510,26 @@ def run(
     queued instead, judged by when the signal was delivered, not when its
     handler runs. `after` still runs, but the argv it returns never starts
     and run returns 128 + the first such signal (#3428).
+
+    `steer.poll_seconds` must be a finite number above 0, or run raises
+    ValueError before the first beat. While each command runs, run calls
+    `steer.tick()` about once every poll_seconds, counted from the end of
+    the previous call, and never once the command exited, the run was
+    cancelled or its budget ran out. "keep" lets the command run; "cancel"
+    stops it as a job cancel does (128 + SIGTERM, no call to `after`).
+    Anything else raises TypeError once the command is killed and reaped.
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
     if feed is not None and duplex is not None:
         raise ValueError("run takes feed or duplex, not both")
+    if steer is not None:
+        poll = getattr(steer, "poll_seconds", None)
+        if (
+            not isinstance(poll, (int, float)) or isinstance(poll, bool)
+            or not math.isfinite(poll) or poll <= 0
+        ):
+            raise ValueError("steer.poll_seconds must be a finite number of seconds above 0")
     beat()
     cancelled = threading.Event()
     ended = threading.Event()
@@ -808,7 +829,7 @@ def run(
         tree = tree_of(scope)
         exited = _Exit(child, status)
         try:
-            code = _wait(child, budget, argv[0], log, tree, cancelled, exited)
+            code = _wait(child, budget, argv[0], log, tree, cancelled, exited, steer)
             waited = True
             (sent if exited.forwarded else late).extend(asked)
         finally:
@@ -1023,9 +1044,11 @@ def _wait(
     tree: Tree,
     cancelled: threading.Event,
     exited: _Exit,
+    steer: Steer | None,
 ) -> int:
     was_cancelled = False
     next_track = 0.0
+    next_tick = time.monotonic() + steer.poll_seconds if steer is not None else math.inf
     while True:
         now = time.monotonic()
         if now >= next_track:
@@ -1035,6 +1058,7 @@ def _wait(
         timeout = 0.0 if cancelled.is_set() else min(max(0.0, next_track - now), 0.2)
         if budget is not None:
             timeout = min(timeout, budget.remaining())
+        timeout = min(timeout, max(0.0, next_tick - now))
         code = exited.wait(timeout)
         if code is not None:
             return code
@@ -1046,6 +1070,13 @@ def _wait(
             if code is not None:
                 return code
             break
+        if steer is not None and time.monotonic() >= next_tick:
+            decision = steer.tick()
+            next_tick = time.monotonic() + steer.poll_seconds
+            if decision == "cancel":
+                cancelled.set()
+            elif decision != "keep":
+                raise TypeError(f"steer.tick returned {decision!r}, not 'keep' or 'cancel'")
     if was_cancelled:
         log(f"job cancelled; stopping {name} (pid {child.pid}) (SIGTERM)")
         grace_seconds = budget.grace if budget is not None else KILL_GRACE_SECONDS

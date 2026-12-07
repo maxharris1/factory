@@ -9,11 +9,12 @@ from pathlib import Path
 import pytest
 
 from lib.brief import render_brief
+from lib.queue import JobRequest
 from lib.dispatch.types import RetryableStateError
 from lib.update_check import RebaseScope
 from tests.merge_queue_support import Board, sha
 from tests.test_dispatcher import READY, VERDICT
-from tests.test_lifecycle import HEADS, Flow, jobs, outcome
+from tests.test_lifecycle import HEADS, REPO, Flow, jobs, outcome
 from tests.test_rebase_kind import REBASE, in_review, set_state
 
 
@@ -308,3 +309,23 @@ def test_an_ordinary_review_after_a_rebase_review_takes_the_extra_round(
     body += "- [blocking] f-10: new issue.\n"
     assert flow.post("revise-overrule", body, "codex-login") == "queued-review-fix"
     assert flow.state()["cap_extra"] == 1
+
+
+def test_an_evidence_check_after_a_rebase_review_above_a_lowered_cap_keeps_its_round(
+    tmp_path: Path,
+) -> None:
+    flow = Flow(tmp_path)
+    capped_at_cap(flow)
+    flow.factory = replace(flow.factory, rounds_high=2)
+    assert rebase_then_ready(flow, HEADS[4]) == "queued-review"
+    flow.finish("codex", "verdict-3/2")
+    flow.queue.enqueue(
+        JobRequest(
+            repo=REPO, ticket_id="42", action="review", recipient="codex",
+            source_comment_id="verdict-3/2", timeout_seconds=600, head=flow.head,
+            detail=json.dumps({"action": "review", "round": "3/2", "source": "qa-evidence"}),
+        ),
+        dedupe_key="evidence-3/2",
+    )
+
+    assert not flow.dispatcher._over_cap(flow.snapshot(), 3)

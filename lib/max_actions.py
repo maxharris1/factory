@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -231,26 +231,53 @@ def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> Ti
 
 
 def _ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+    key = (repo.casefold(), str(ticket_id))
+    return _ticket_waits(connection, {key}).get(key)
+
+
+def ticket_waits(
+    connection: sqlite3.Connection, keys: Collection[tuple[str, str]]
+) -> dict[tuple[str, str], TicketWait]:
+    wanted = {(repo.casefold(), str(ticket_id)) for repo, ticket_id in keys}
+    if not wanted:
+        return {}
+    if connection.in_transaction:
+        return _ticket_waits(connection, wanted)
+    connection.execute("BEGIN")
+    try:
+        return _ticket_waits(connection, wanted)
+    finally:
+        connection.execute("ROLLBACK")
+
+
+def _ticket_waits(
+    connection: sqlite3.Connection, wanted: set[tuple[str, str]]
+) -> dict[tuple[str, str], TicketWait]:
     from lib.dashboard import stuck_detail
 
-    if not {"tracked_tickets", "ticket_state"} <= _tables(connection):
-        return None
-    row = connection.execute(
-        """
-        SELECT COALESCE(state.workflow_state, 'intake'), COALESCE(state.stuck, 0),
-               state.stuck_reason, state.paused_action
-        FROM tracked_tickets AS tracked
-        LEFT JOIN ticket_state AS state
-          ON state.repo = tracked.repo AND state.ticket_id = tracked.ticket_id
-        WHERE lower(tracked.repo) = ? AND tracked.ticket_id = ?
-        """,
-        (repo.casefold(), ticket_id),
-    ).fetchone()
-    if row is None:
-        return None
-    state, stuck, reason, paused_action = tuple(row)
-    facts = wait_facts(connection).get((repo.casefold(), ticket_id), {})
-    return ticket_wait_of(str(state), bool(stuck), stuck_detail(reason), paused_action, facts)
+    if not wanted or not {"tracked_tickets", "ticket_state"} <= _tables(connection):
+        return {}
+    matched = [
+        (key, state, stuck, reason, paused_action)
+        for repo, ticket_id, state, stuck, reason, paused_action in connection.execute(
+            """
+            SELECT tracked.repo, tracked.ticket_id,
+                   COALESCE(state.workflow_state, 'intake'), COALESCE(state.stuck, 0),
+                   state.stuck_reason, state.paused_action
+            FROM tracked_tickets AS tracked
+            LEFT JOIN ticket_state AS state
+              ON state.repo = tracked.repo AND state.ticket_id = tracked.ticket_id
+            """
+        )
+        if (key := (str(repo).casefold(), str(ticket_id))) in wanted
+    ]
+    if not matched:
+        return {}
+    all_facts = wait_facts(connection)
+    return {
+        key: ticket_wait_of(str(state), bool(stuck), stuck_detail(reason), paused_action, all_facts.get(key, {}))
+        for key, state, stuck, reason, paused_action in matched
+    }
 
 
 def _tables(connection: sqlite3.Connection) -> set[str]:

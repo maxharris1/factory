@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
-from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, worktrees
+from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, wait_brief, worktrees
 from lib.dashboard_push import LivePusher, PollPusher, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
@@ -267,6 +267,7 @@ def _runtime(
         retarget_delta=_retarget_delta_probe,
         followup_reader=source.github,
         followup_open_tickets=source.open_linear_tickets,
+        wait_briefs=False if create else wait_brief.enabled(config.wait_brief, os.environ),
     )
     source.error_sink = dispatcher.record_poll_error
     source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)

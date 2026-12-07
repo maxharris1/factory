@@ -13,7 +13,8 @@ import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
     activity, backlog, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
-    routing_editor, session_drawer, settings, shell, story, system, ticket_detail, tickets, usage_chip,
+    routing_editor, session_drawer, settings, shell, slots, story, system, ticket_detail, tickets,
+    usage_chip,
 )
 from tests.golden.pages import (
     PAGE_FILES, render, sha, snapshots, split, substitutions,
@@ -44,7 +45,8 @@ CSS_ORDER = (
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
-    (common, "SCRIPT_HEAD"), (shell, "SCRIPT"), (lanes, "SCRIPT"), (ci, "SCRIPT"), (activity, "SCRIPT"),
+    (common, "SCRIPT_HEAD"), (shell, "SCRIPT"), (slots, "SCRIPT"), (lanes, "SCRIPT"), (ci, "SCRIPT"),
+    (activity, "SCRIPT"),
     (tickets, "SCRIPT_TICKETS"), (counts, "SCRIPT"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (common, "SCRIPT_GITHUB"), (cockpit, "SCRIPT"), (story, "SCRIPT_CORE"),
