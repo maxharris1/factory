@@ -2616,6 +2616,7 @@ def _pulse_inner(html: str) -> str:
 
 
 PASS_URL = "/api/settings"
+NOTE_BAR = ["data-note", "bar"]
 LET_DRIVER = "Let the driver decide"
 
 
@@ -2649,7 +2650,7 @@ def test_let_the_driver_decide_posts_pass_and_shows_queued_then_applied(tmp_path
     out = run_harness(
         tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
         ["in-owners", "in-list", "in-card", "in-driver"],
-        [["settle", None], PICK, ["settle", None], ["focus", ["data-pass", "note"]], ["type", "hold the merge"],
+        [["settle", None], PICK, ["settle", None], ["focus", NOTE_BAR], ["type", "hold the merge"],
          ["double", LET_DRIVER], ["settle", None], ["snap", ["in-card"]], ["poll", applied], ["settle", None],
          ["snap", ["in-list", "in-card"]], ["force", LET_DRIVER], ["poll", handed], ["settle", None], DRIVER_TAB],
         evals=SESSION | _ask(QUESTION) | {PASS_URL: {"status": 202, "body": {"id": request_id}}})
@@ -2657,7 +2658,7 @@ def test_let_the_driver_decide_posts_pass_and_shows_queued_then_applied(tmp_path
     assert posts == [{"url": PASS_URL, "body": _pass_body("question", "C1", "hold the merge")}]
     queued, shown = [step["snap"] for step in out["steps"] if "snap" in step]
     assert f'class="in-pass-out ok" role="status">{QUEUED}</p>' in queued["in-card"]
-    assert f'maxlength="{NOTE_LIMIT}"' in queued["in-card"]
+    assert 'data-pass="note"' not in queued["in-card"]
     assert 'class="in-pass-out ok" role="status">applied</p>' in shown["in-card"]
     assert QUEUED not in shown["in-card"]
     assert 'data-key="acme/app#W-1"' in shown["in-list"]
@@ -2681,6 +2682,60 @@ def test_let_the_driver_decide_posts_pass_and_shows_queued_then_applied(tmp_path
     assert 'class="in-pass-out bad" role="status">refused: already-passed</p>' in refused_out["html"]["in-card"]
     assert QUEUED not in refused_out["html"]["in-card"]
     assert 'data-key="acme/app#W-1"' in refused_out["html"]["in-list"]
+
+
+def _question_pass(tmp_path: Path, seeded: dict, steps: list, reply: dict) -> dict:
+    question = _waiting(seeded["tickets"][0], "question", comment_id="C1", actions=("answer", "close"))
+    snapshot = _with_flags(_with_rows(seeded, [question]), [])
+    return run_harness(
+        tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", ["in-list", "in-card"],
+        [["settle", None], PICK, ["settle", None], *steps],
+        evals=SESSION | _ask(QUESTION) | {PASS_URL: reply})
+
+
+@needs_node
+@pytest.mark.parametrize("note", ["", "hold the merge"])
+def test_let_the_driver_decide_sends_the_bar_text_and_clears_it_once_queued(
+        tmp_path: Path, seeded: dict, note: str) -> None:
+    typing = [["focus", NOTE_BAR], ["type", note]] if note else []
+    out = _question_pass(tmp_path, seeded, [
+        *typing, ["button", LET_DRIVER], ["settle", None], ["focus", NOTE_BAR], ["value", None]],
+        {"status": 202, "body": {"id": "pass-q"}})
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [{"url": PASS_URL, "body": _pass_body("question", "C1", note)}]
+    assert [step["value"] for step in out["steps"] if "value" in step] == [""]
+    card = out["html"]["in-card"]
+    assert QUEUED_LINE in card
+    assert 'data-pass="note"' not in card and "in-pass-note" not in card
+    assert len(re.findall(r'<input\b[^>]*data-note="bar"[^>]*>', card)) == 1
+
+
+@needs_node
+def test_a_failed_pass_keeps_the_bar_text(tmp_path: Path, seeded: dict) -> None:
+    out = _question_pass(tmp_path, seeded, [
+        ["focus", NOTE_BAR], ["type", "hold the merge"], ["button", LET_DRIVER], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None]],
+        {"status": 502, "body": {"error": "github"}})
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [{"url": PASS_URL, "body": _pass_body("question", "C1", "hold the merge")}]
+    assert 'class="in-pass-out bad" role="status">error: github</p>' in out["html"]["in-card"]
+    assert [step["value"] for step in out["steps"] if "value" in step] == ["hold the merge"]
+
+
+@needs_node
+def test_an_over_limit_bar_note_is_refused_on_the_pass_row_and_not_posted(tmp_path: Path, seeded: dict) -> None:
+    out = _question_pass(tmp_path, seeded, [
+        ["focus", NOTE_BAR], ["type", "x" * (NOTE_LIMIT + 1)], ["button", LET_DRIVER], ["settle", None],
+        ["snap", ["in-card"]], ["focus", NOTE_BAR], ["value", None],
+        ["type", "\U0001F600" * NOTE_LIMIT], ["button", LET_DRIVER], ["settle", None]],
+        {"status": 202, "body": {"id": "pass-q"}})
+    refused = next(step["snap"]["in-card"] for step in out["steps"] if "snap" in step)
+    assert (f'class="in-pass-out bad" role="status">Your note is {NOTE_LIMIT + 1} characters; '
+            f'the limit is {NOTE_LIMIT}. Shorten it, then send again. Nothing was posted.</p>') in refused
+    assert [step["value"] for step in out["steps"] if "value" in step] == ["x" * (NOTE_LIMIT + 1)]
+    posts = [post for post in out["posts"] if post["url"] == PASS_URL]
+    assert posts == [{"url": PASS_URL, "body": _pass_body("question", "C1", "\U0001F600" * NOTE_LIMIT)}]
+    assert QUEUED_LINE in out["html"]["in-card"]
 
 
 APPLIED_LINE = 'class="in-pass-out ok" role="status">applied</p>'
@@ -2710,7 +2765,7 @@ def test_a_queued_pass_shows_its_result_when_the_row_leaves_yours(tmp_path: Path
     api = SESSION | _ask(QUESTION) | {PASS_URL: {"status": 202, "body": {"id": request_id}}}
     out = run_harness(
         tmp_path / "same", INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", ids,
-        [["settle", None], PICK, ["settle", None], ["focus", ["data-pass", "note"]], ["type", note],
+        [["settle", None], PICK, ["settle", None], ["focus", NOTE_BAR], ["type", note],
          ["button", LET_DRIVER], ["settle", None], ["poll", together], ["settle", None], DRIVER_TAB],
         evals=api)
     posts = [post for post in out["posts"] if post["url"] == PASS_URL]
@@ -2726,7 +2781,7 @@ def test_a_queued_pass_shows_its_result_when_the_row_leaves_yours(tmp_path: Path
     landed = _driver_owned(moved, note, _owner_pass(request_id, "applied", None))
     later = run_harness(
         tmp_path / "later", INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox", ids,
-        [["settle", None], PICK, ["settle", None], ["focus", ["data-pass", "note"]], ["type", note],
+        [["settle", None], PICK, ["settle", None], ["focus", NOTE_BAR], ["type", note],
          ["button", LET_DRIVER], ["settle", None], ["poll", moved], ["settle", None],
          ["snap", ["in-card", "in-driver"]], ["poll", landed], ["settle", None], DRIVER_TAB],
         evals=api)
@@ -2754,9 +2809,9 @@ def test_a_new_approver_wait_is_passable_after_the_previous_pass(tmp_path: Path,
     out = run_harness(
         tmp_path, INBOX_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
         ["in-list", "in-card"],
-        [["settle", None], PICK, ["settle", None], ["focus", ["data-pass", "note"]], ["type", "hold the merge"],
+        [["settle", None], PICK, ["settle", None], ["focus", NOTE_BAR], ["type", "hold the merge"],
          ["button", LET_DRIVER], ["settle", None], ["poll", renewed], ["settle", None], ["snap", ["in-card"]],
-         ["focus", ["data-pass", "note"]], ["value", None], ["type", "take the second"],
+         ["focus", NOTE_BAR], ["value", None], ["type", "take the second"],
          ["button", LET_DRIVER], ["settle", None]],
         evals=SESSION | _ask(QUESTION) | {second_ask: {"status": 200, "body": {
             "id": "C2", "author": "grok-bot", "created_at": "2026-11-30T10:00:00Z", "url": COMMENT_URL,
@@ -2947,7 +3002,7 @@ def test_a_queued_pass_shows_its_refusal_when_the_wait_changes_before_apply(tmp_
     script = render_static_assets(opened)["app.js"]
     captured = run_harness(
         tmp_path / "capture", INBOX_HARNESS, script, opened, "inbox", ["in-list", "in-card"],
-        [["settle", None], pick, ["settle", None], ["focus", ["data-pass", "note"]], ["type", note],
+        [["settle", None], pick, ["settle", None], ["focus", NOTE_BAR], ["type", note],
          ["button", LET_DRIVER], ["settle", None], ["snap", ["in-card"]]],
         evals=api)
     queued = next(step["snap"]["in-card"] for step in captured["steps"] if "snap" in step)
@@ -2970,7 +3025,7 @@ def test_a_queued_pass_shows_its_refusal_when_the_wait_changes_before_apply(tmp_
     assert [row for row in changed["settings"]["results"] if row["id"] == request_id][0]["result"] == "refused"
     shown = run_harness(
         tmp_path / "show", INBOX_HARNESS, script, opened, "inbox", ["in-list", "in-card"],
-        [["settle", None], pick, ["settle", None], ["focus", ["data-pass", "note"]], ["type", note],
+        [["settle", None], pick, ["settle", None], ["focus", NOTE_BAR], ["type", note],
          ["button", LET_DRIVER], ["settle", None], ["poll", _epoch(changed, opened["generated_at_epoch"] + 2)],
          ["settle", None], ["snap", ["in-card"]], ["button", LET_DRIVER], ["settle", None]],
         evals=SESSION | asks | {PASS_URL: [
@@ -3020,7 +3075,7 @@ def _question_change_snapshots(tmp_path: Path):
     script = render_static_assets(opened)["app.js"]
     captured = run_harness(
         tmp_path / "capture", INBOX_HARNESS, script, opened, "inbox", ["in-list", "in-card"],
-        [["settle", None], pick, ["settle", None], ["focus", ["data-pass", "note"]], ["type", note],
+        [["settle", None], pick, ["settle", None], ["focus", NOTE_BAR], ["type", note],
          ["button", LET_DRIVER], ["settle", None], ["snap", ["in-card"]]],
         evals=SESSION | asks | {PASS_URL: {"status": 202, "body": {"id": request_id}}})
     assert QUEUED_LINE in next(step["snap"]["in-card"] for step in captured["steps"] if "snap" in step)
@@ -3068,7 +3123,7 @@ def test_a_queued_pass_shows_its_refusal_when_a_poll_omits_the_wait(tmp_path: Pa
     epoch = opened["generated_at_epoch"]
     shown = run_harness(
         tmp_path / "gap", INBOX_HARNESS, world["script"], opened, "inbox", ["in-list", "in-card"],
-        [["settle", None], world["pick"], ["settle", None], ["focus", ["data-pass", "note"]],
+        [["settle", None], world["pick"], ["settle", None], ["focus", NOTE_BAR],
          ["type", world["note"]], ["button", LET_DRIVER], ["settle", None],
          ["poll", _epoch(world["building"], epoch + 2)], ["settle", None],
          ["poll", _epoch(world["ahead"], epoch + 4)], ["settle", None], world["pick"], ["settle", None],
@@ -3118,7 +3173,7 @@ def test_a_queued_pass_shows_its_refusal_beside_the_next_pass(tmp_path: Path) ->
     shown = run_harness(
         tmp_path / "beside", INBOX_HARNESS, world["script"], opened, "inbox",
         ["in-owners", "in-list", "in-card", "in-driver"],
-        [["settle", None], world["pick"], ["settle", None], ["focus", ["data-pass", "note"]],
+        [["settle", None], world["pick"], ["settle", None], ["focus", NOTE_BAR],
          ["type", world["note"]], ["button", LET_DRIVER], ["settle", None],
          ["poll", _epoch(ahead, epoch + 2)], ["settle", None],
          ["button", LET_DRIVER], ["settle", None],
@@ -4383,9 +4438,6 @@ def test_a_repo_chip_clears_and_keeps_the_pick(tmp_path: Path, seeded: dict) -> 
     assert _unacted(out["html"]["in-list"]) == expected
     assert 'data-key="other/app#B1"' in out["html"]["in-list"]
     assert "title A1" in out["html"]["in-card"]
-
-
-NOTE_BAR = ["data-note", "bar"]
 
 
 @needs_node
