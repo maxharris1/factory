@@ -25,7 +25,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
-    "lib.dashboard_pages.shell", "lib.dashboard_pages.usage_chip",
+    "lib.dashboard_pages.shell", "lib.dashboard_pages.mc_shell", "lib.dashboard_pages.usage_chip",
     "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
@@ -55,6 +55,7 @@ LANES_REEXPORTS = (
     "lane_devices", "probe_down", "IntakeGroups", "intake_groups",
 )
 ACTIVITY_REEXPORTS = ("_VERDICT", "RELAY_WINDOW", "_NEEDS_ME")
+SHELL_REEXPORTS = ("STATUS_LINKS", "STATUS_ABSENT_LINK", "shell_table", "_segment", "status_segments")
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -107,6 +108,7 @@ def test_fresh_import(module: str) -> None:
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
     pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
     pytest.param("activity", "tickets2", ACTIVITY_REEXPORTS, id="activity-tickets2"),
+    pytest.param("shell", "mc_shell", SHELL_REEXPORTS, id="shell-mc_shell"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
@@ -120,6 +122,13 @@ def test_journey_canvas_script_reexport_identity() -> None:
     journey_canvas = importlib.import_module("lib.dashboard_pages.journey_canvas")
     story = importlib.import_module("lib.dashboard_pages.story")
     assert journey_canvas.SCRIPT is story.JOURNEY_SCRIPT
+
+
+def test_shell_count_reexport_identity() -> None:
+    shell = importlib.import_module("lib.dashboard_pages.shell")
+    mc_shell = importlib.import_module("lib.dashboard_pages.mc_shell")
+    assert shell._count is mc_shell._fmt_count
+    assert shell._count is not mc_shell._count
 
 
 def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch: pytest.MonkeyPatch) -> None:
