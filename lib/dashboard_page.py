@@ -64,7 +64,7 @@ FONTS = (
 )
 
 CSS = "".join((
-    common.CSS_BASE, shell.CSS, common.CSS_PANEL, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
+    common.CSS_BASE, shell.CSS, common.CSS_PANEL, slots.CSS, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
     system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
     routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
     inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
