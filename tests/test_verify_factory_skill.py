@@ -26,7 +26,24 @@ from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.regenerate_brief_snapshots import QA_FACTS
-from tests.test_dashboard_inbox import OPEN_BULK, PASS_URL, QUEUED, SESSION, _bulk, _drawn, _ids, _results
+from tests.test_dashboard_inbox import (
+    ACT_URL,
+    CLOSE_HELD,
+    NOTE_BAR,
+    OPEN_BULK,
+    PASS_URL,
+    QUEUED,
+    SESSION,
+    SIGNED_OUT,
+    SNAP,
+    _bulk,
+    _card_snaps,
+    _drawn,
+    _flow,
+    _ids,
+    _pick,
+    _results,
+)
 from tests.dashboard_test_support import _snapshot, needs_node
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
@@ -722,6 +739,88 @@ def test_verify_factory_inbox_repos_journey_passes_a_filtered_group_to_a_routed_
                  "`refused: The ticket no longer waits on you.`", json.dumps(applied, separators=(", ", ": ")),
                  json.dumps(refused, separators=(", ", ": "))):
         assert said in step, said
+
+
+@needs_node
+def test_verify_factory_inbox_repos_journey_drives_the_optional_note_bar_with_a_routed_writer(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
+    assert "- `inbox-repos-note-bar` " in _section(doc, "Sub-features")
+    (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
+               if line.startswith("- **Optional note bar with a stubbed writer.**")]
+    readme = (FEATURES_DIR / "README.md").read_text(encoding="utf-8")
+    (repos_row,) = [line for line in readme.splitlines() if "[Dashboard Inbox Repo Chips](./dashboard-inbox-repos.md)" in line]
+    assert "optional note bar" in repos_row.lower()
+
+    session = json.loads(re.search(r"`\*\*/api/session` fulfills `200` with `([^`]*)`", step).group(1))
+    act_reply = json.loads(re.search(r"`\*\*/api/act` records each request body and fulfills `200` with `([^`]*)`", step).group(1))
+    later = [int(n) for n in re.findall(r"`generated_at_epoch` becomes the lane's value plus `(\d+)`", step)]
+    assert later == [2, 4], later
+
+    snapshot = {**_snapshot(tmp_path / "seed"), **json.loads((INBOX_REPOS_PACK / "status.json").read_text(encoding="utf-8"))}
+    signed_out = _flow(tmp_path / "out", snapshot, SIGNED_OUT, [_pick("1"), ["settle", None]])
+    assert 'data-note="bar"' not in signed_out["html"]["in-card"]
+
+    same_wait = json.loads(json.dumps(snapshot))
+    same_wait["generated_at_epoch"] += later[0]
+    new_wait = json.loads(json.dumps(snapshot))
+    new_wait["generated_at_epoch"] += later[1]
+    for row in new_wait["tickets"]:
+        if (row["repo"], row["ticket_id"]) == ("acme/app", "1"):
+            row["wait"] = {**row["wait"], "why": "stuck", "comment_id": None}
+
+    other_pick = ["click", {"attr": {"data-key": "other/app#3"}}]
+    api = {"/api/session": {"status": 200, "body": session}, ACT_URL: {"status": 200, "body": act_reply}}
+    out = _flow(tmp_path / "in", snapshot, api, [
+        _pick("1"), ["settle", None], SNAP,
+        *CLOSE_HELD, ["button", "Send now"], ["settle", None], ["acted", None],
+        _pick("2"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Superseded by acme/app#9."],
+        *CLOSE_HELD,
+        _pick("2"), ["settle", None], ["acted", None],
+        ["focus", NOTE_BAR], ["value", None],
+        ["button", "Send now"], ["settle", None], ["acted", None],
+        other_pick, ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Check the schema first."],
+        *CLOSE_HELD, ["button", "Undo"], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None], ["acted", None],
+        *CLOSE_HELD,
+        other_pick, ["settle", None],
+        ["focus", NOTE_BAR], ["value", None], ["type", "Keep this draft."],
+        ["button", "Undo"], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None], ["acted", None],
+        _pick("1"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", "Draft for app#1"],
+        _pick("2"), ["settle", None],
+        ["focus", NOTE_BAR], ["value", None], ["type", "Draft for app#2"],
+        _pick("1"), ["settle", None],
+        ["focus", NOTE_BAR], ["value", None],
+        ["poll", same_wait], ["settle", None],
+        ["focused", "data-note"], ["value", None],
+        ["poll", new_wait], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None],
+    ])
+
+    initial_card, after_undo = _card_snaps(out)
+    bars = re.findall(r'<input\b[^>]*data-note="bar"[^>]*>', initial_card["in-card"])
+    assert len(bars) == 1 and 'type="text"' in bars[0], initial_card["in-card"]
+    opts_end = initial_card["in-card"].index("</div>", initial_card["in-card"].index('<div class="in-opts">'))
+    assert opts_end < initial_card["in-card"].index(bars[0]) < initial_card["in-card"].index('<div class="in-pass">')
+    assert re.findall(r'data-key="([^"]*)" tabindex="0" aria-current="true"', after_undo["in-list"]) == ["other/app#3"]
+
+    assert [s["acted"] for s in out["steps"] if "acted" in s] == [1, 1, 2, 2, 2]
+    assert [s["value"] for s in out["steps"] if "value" in s] == [
+        "", "Check the schema first.", "", "Keep this draft.", "", "Draft for app#1", "Draft for app#1", "",
+    ]
+    assert [s["focused"] for s in out["steps"] if "focused" in s] == [["input", "bar"]]
+
+    bodies = [post["body"] for post in out["posts"] if post["url"] == ACT_URL]
+    assert bodies == [
+        {"repo": "acme/app", "ticket_id": "1", "action": "close", "expect_state": "waiting-max", "expect_why": "question"},
+        {"repo": "acme/app", "ticket_id": "2", "action": "close", "expect_state": "waiting-max", "expect_why": "stuck",
+         "words": "Superseded by acme/app#9."},
+    ]
+    for body in bodies:
+        assert json.dumps(body, separators=(", ", ": ")) in step
 
 
 def test_verify_factory_inbox_repos_journey_presses_unblocks_others_alone_and_with_a_repo_chip(tmp_path: Path) -> None:
