@@ -45,14 +45,14 @@ CSS_ORDER = (
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
-    (common, "SCRIPT_HEAD"), (shell, "SCRIPT"), (slots, "SCRIPT"), (lanes, "SCRIPT"), (ci, "SCRIPT"),
-    (activity, "SCRIPT"),
+    (common, "SCRIPT_HEAD"), (common, "SCRIPT_GITHUB"), (mc_shell, "SCRIPT"), (shell, "SCRIPT"), (slots, "SCRIPT"),
+    (lanes, "SCRIPT"), (ci, "SCRIPT"), (activity, "SCRIPT"),
     (tickets, "SCRIPT_TICKETS"), (counts, "SCRIPT"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
-    (routing_editor, "SCRIPT"), (common, "SCRIPT_GITHUB"), (cockpit, "SCRIPT"), (story, "SCRIPT_CORE"),
+    (routing_editor, "SCRIPT"), (cockpit, "SCRIPT"), (story, "SCRIPT_CORE"),
     (ticket_detail, "SCRIPT"),
     (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
-    (mc_shell, "SCRIPT"), (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
+    (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
     (floor, "SCRIPT"),
     (common, "SCRIPT_TAIL"),
 )
