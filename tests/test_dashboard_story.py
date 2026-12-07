@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import html
+import json
 import re
+import subprocess
 import urllib.parse
 from pathlib import Path
 
@@ -9,7 +11,7 @@ import pytest
 
 from lib.dashboard import RECORDS, render_pages, render_static_assets, tickets_json
 from lib.dashboard_pages import story, ticket_detail
-from tests.test_dashboard_layout import BAR, HARNESS, _snapshot, needs_node, run_harness
+from tests.test_dashboard_layout import BAR, HARNESS, NODE, _snapshot, needs_node, run_harness
 from tests.test_dashboard_ticket_detail import RECORD, SHIPPED, _with_shipped
 
 
@@ -447,7 +449,7 @@ def test_a_review_round_with_no_verdict_comment_says_so_and_links_the_pr(tmp_pat
     row = _review(out, 2)
     text = _text(row["markup"])
     assert "The verdict could not be read: no verdict comment is recorded for this round." in text
-    assert "ready, CI green, round 1" in text
+    assert "ready, CI green or ready, CI pending, start_before_ci, round 1" in text
     assert '<a href="https://github.com/maxharris1/cleffy/pull/40" rel="noopener noreferrer" target="_blank">' in \
         row["markup"]
     assert out["asks"] == []
@@ -1270,3 +1272,26 @@ def test_a_hidden_hold_stays_hidden_until_the_recheck_answers_ok(tmp_path: Path)
     assert _hidden(checking) and _hidden(failed) and _hidden(again)
     assert reopened["label"] == HOLD_AT_SHIP and reopened["disabled"] is None
     assert _probes(out) == ["/api/label/state"] * 3
+
+
+CORE_DRAW = r"""
+const script = process.argv[2];
+const core = new Function('window', 'FLOWMAP', require('fs').readFileSync(script, 'utf8') + '\nreturn {SEL: SEL, drawOne: drawOne};');
+const {SEL, drawOne} = core({matchMedia: () => ({matches: false})}, {});
+SEL.k = {selected: 0, picked: false, tPlay: 0, beatAt: null, beatStart: null, flashAt: null, scale: 'even'};
+let asked = 0;
+const j = {key: 'k', canvas: {}, flowCanvas: {getContext: () => { asked += 1; return {}; }}, flow: {open: true},
+           m: {ended: null, visits: [], state: null}, still: false};
+drawOne(j, 1000);
+console.log(JSON.stringify({drawn: true, asked: asked}));
+"""
+
+
+@needs_node
+def test_story_core_draws_an_open_flow_map_journey_without_the_flowmap_script(tmp_path: Path) -> None:
+    (tmp_path / "core.js").write_text(story.SCRIPT_CORE, encoding="utf-8")
+    (tmp_path / "draw.js").write_text(CORE_DRAW, encoding="utf-8")
+    result = subprocess.run([NODE, str(tmp_path / "draw.js"), str(tmp_path / "core.js")],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"drawn": True, "asked": 0}

@@ -1639,6 +1639,25 @@ ConvergenceToStall ==
   /\ counts.deaths = 0
   /\ state \in {"intake", "questions", "building", "review", "fixing", "capped"}
 
+\* statechart orders the states of one depth by their TLC text, and key-on
+\* states sort after key-off ones (FALSE < TRUE), so every existing node id
+\* keeps its place.
+StartBeforeCiToStuck ==
+  /\ configOk
+  /\ ~qa.gate
+  /\ ~Conv
+  /\ flags.stack = "none"
+  /\ ~flags.covered \/ state = "stuck"
+  /\ flags.rebase = "none"
+  /\ cap \in {0, 3}
+  /\ counts.deaths = 0
+  /\ ci # "green"
+  /\ state \in {"intake", "questions", "building", "review", "fixing", "stuck"}
+  /\ state = "stuck" => cap = 3
+  /\ state = "review" /\ counts.round = 0 => counts.gate \in {0, 2}
+  /\ counts.round = 1 => ci \in {"none", "pending"} /\ counts.gate = 1
+  /\ counts.round <= 1
+
 RoundsSlice ==
   /\ ~qa.gate \/ GatedFirstRoundToQaPark
   /\ counts.extra = 0 \/ state = "fixing"
@@ -1653,7 +1672,7 @@ RoundsSlice ==
         /\ counts.gate = 0
         /\ counts.deaths = 0
 
-ChartSlice == ~flags.startBeforeCi /\ IF Conv THEN ConvergenceToStall ELSE RoundsSlice
+ChartSlice == IF flags.startBeforeCi THEN StartBeforeCiToStuck ELSE IF Conv THEN ConvergenceToStall ELSE RoundsSlice
 
 \* Drawing bound for Linear's hand-off (TL). The chart draws the incident
 \* shapes: a capped or stuck ticket parked and resumed. Section 4.1 states the

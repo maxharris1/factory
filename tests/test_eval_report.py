@@ -324,6 +324,22 @@ def test_convergence_labels_are_charted() -> None:
         assert drawn == [("review", dst)]
 
 
+def test_start_before_ci_labels_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, want in (
+        ("ready, CI pending, start_before_ci", [("building", "review"), ("fixing", "review")]),
+        ("REVISE on red CI, CI fix", [("review", "fixing")]),
+        ("3rd red CI at a verdict", [("review", "stuck")]),
+    ):
+        drawn = [
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        ]
+        assert drawn == want
+
+
 @pytest.mark.parametrize(
     ("bad", "message"),
     [

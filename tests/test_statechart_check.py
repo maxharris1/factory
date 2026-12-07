@@ -493,7 +493,15 @@ STALLED = "REVISE with a second flat round, stalled"
 
 
 @pytest.mark.parametrize(
-    ("label", "name"), [(CONTINUE, "Continue"), (STALLED, "Stalled")], ids=["continue", "stalled"]
+    ("label", "name"),
+    [
+        (CONTINUE, "Continue"),
+        (STALLED, "Stalled"),
+        ("ready, CI pending, start_before_ci", "the pending-CI ready"),
+        ("REVISE on red CI, CI fix", "the red-CI REVISE"),
+        ("3rd red CI at a verdict", "the 3rd red CI at a verdict"),
+    ],
+    ids=["continue", "stalled", "pending-ready", "red-revise", "third-red"],
 )
 def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(
     tmp_path: Path,

@@ -257,6 +257,9 @@ grep -q "approver's go at a repeat stop, the paused fix resumes" "$RUN_OUT/chart
 grep -q "approver's go names Overrule the finding at a repeat stop" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's Overrule"
 grep -q 'REVISE at the cap, still converging, one more round' "$RUN_OUT/chart.mmd" || fail "chart is missing Continue"
 grep -q 'REVISE with a second flat round, stalled' "$RUN_OUT/chart.mmd" || fail "chart is missing Stalled"
+grep -q 'ready, CI pending, start_before_ci' "$RUN_OUT/chart.mmd" || fail "chart is missing the pending-CI ready"
+grep -q 'REVISE on red CI, CI fix' "$RUN_OUT/chart.mmd" || fail "chart is missing the red-CI REVISE"
+grep -q '3rd red CI at a verdict' "$RUN_OUT/chart.mmd" || fail "chart is missing the 3rd red CI at a verdict"
 drawn=$(mktemp)
 add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
 diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"

@@ -63,7 +63,8 @@ def test_fixture_visit_fields() -> None:
         "every acceptance criterion mapped",
         OFF_CHART,
         OFF_CHART,
-        "APPROVE on red CI, CI fix or REVISE, under the round cap or trusted kind=rebase, rebase-only fix"
+        "APPROVE on red CI, CI fix or REVISE, under the round cap or REVISE on red CI, CI fix"
+        " or trusted kind=rebase, rebase-only fix"
         " or REVISE at the cap, still converging, one more round",
         "CI red three times or job dies twice (T6)",
         OFF_CHART,
@@ -681,7 +682,7 @@ def test_off_chart_recorded_hop_is_not_bridged() -> None:
     assert [(v["off_chart"], v["reason"]) for v in result["visits"]] == [
         (False, None),
         (True, OFF_CHART),
-        (False, "ready, CI green"),
+        (False, "ready, CI green or ready, CI pending, start_before_ci"),
     ]
     assert result["all_durations_known"] is True
 
