@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -42,6 +43,13 @@ class Keeper:
 
     def wait(self) -> int:
         return 0
+
+
+class AfterOnly:
+    poll_seconds = 60.0
+
+    def tick(self) -> str:
+        return "keep"
 
 
 @pytest.mark.parametrize("mode", ["output", "duplex"])
@@ -107,7 +115,7 @@ def test_two_children_share_one_shell(
     monkeypatch.setattr(job_run, "_past_budget", past_budget)
     monkeypatch.setattr(signal, "signal", spy_signal)
 
-    class Steer:
+    class Steer(AfterOnly):
         def __init__(self) -> None:
             self.calls: list[bool] = []
 
@@ -247,7 +255,7 @@ def test_a_queued_signal_and_the_last_code(
             if case.signal_in == "tree-end" and SignalledTree.ends == 1:
                 signal.raise_signal(signal.SIGTERM)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             if len(calls) > 1:
@@ -442,7 +450,7 @@ def test_stops_do_not_call_after(
             if case.stop == "queue":
                 go.touch()
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             if case.stop == "budget-in-after":
@@ -568,7 +576,7 @@ def test_a_stop_before_the_next_command_keeps_the_last_code(
         if message.startswith("heartbeat stopped"):
             heartbeat_stopped.set()
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -615,7 +623,7 @@ def test_a_cancel_seen_while_the_heartbeat_stops_returns_sigterm(
         time.sleep(0.2)
         raise JobCancelledError("cancelled")
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             release.set()
@@ -694,7 +702,7 @@ def test_a_signal_after_the_anchored_command_exited_is_queued(
             signal.raise_signal(signal.SIGTERM)
         return code
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -743,7 +751,7 @@ def test_a_budget_spent_inside_the_next_gate_keeps_the_last_code(
         reads.append(9.99999 if not reads else 10.0)
         return reads[-1]
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -817,7 +825,7 @@ def test_a_signal_after_the_anchor_reaped_its_command_is_queued(
             os.kill(anchors[0], signal.SIGCONT)
         return real_exit_wait(self, timeout)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -860,7 +868,7 @@ def test_a_signal_the_anchor_forwards_keeps_the_code(
             time.sleep(0.01)
         signal.raise_signal(signal.SIGTERM)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return "end"
@@ -906,7 +914,7 @@ def test_a_signal_while_the_exited_command_is_being_reaped_is_queued(
             signal.raise_signal(signum)
         return real_try_wait(self, wait_flags)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -967,7 +975,7 @@ def test_a_stop_while_the_last_gate_reads_the_budget_keeps_that_argv_from_starti
             armed.set()
         go()
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -1025,7 +1033,7 @@ def test_a_budget_read_after_the_command_exited_keeps_its_code(
             armed.set()
         return code
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -1083,7 +1091,7 @@ def test_the_anchor_forwards_sigterm_without_waitid(
             time.sleep(0.01)
         os.kill(workers[0], signal.SIGTERM)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return "end"
@@ -1167,7 +1175,7 @@ def test_a_signal_while_the_anchor_starts_keeps_its_report_framed(
             (tmp_path / "go").touch()
         return chunk
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return "end"
@@ -1233,7 +1241,7 @@ def test_a_signal_just_before_the_go_write_keeps_that_argv_from_starting(
         finally:
             sys.settrace(previous)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -1280,7 +1288,7 @@ def test_a_sigint_to_the_runner_while_the_command_starts_keeps_its_code(
         (tmp_path / "go").touch()
         exits.append(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_status)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -1333,7 +1341,7 @@ def test_a_sigint_to_the_runner_while_the_anchored_command_runs_keeps_its_code(
             assert time.monotonic() < end, "the command exited"
             time.sleep(0.01)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -1408,7 +1416,7 @@ def test_a_signal_the_anchor_gets_before_it_reports_the_start_keeps_the_code(
         wait_for(lambda: anchor_state(command) == "Z", "the command exited")
         (tmp_path / "permit").touch()
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -1466,7 +1474,7 @@ def test_a_sigterm_the_anchor_gets_before_its_command_exists_keeps_the_code(
     marker = tmp_path / "marker"
     calls: list[bool] = []
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", EXITS_9, str(marker)]
@@ -1521,7 +1529,7 @@ def test_a_signal_to_the_runner_while_the_anchored_command_lives_keeps_its_code(
         os.kill(anchor, signal.SIGCONT)
         wait_for(lambda: not Path(f"/proc/{command}").exists(), "the anchor reaped the command")
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -1589,7 +1597,7 @@ def test_a_signal_caught_while_the_command_lives_keeps_its_code_once_it_exits_be
         if anchored:
             os.kill(pid, signal.SIGCONT)
 
-    class Steer:
+    class Steer(AfterOnly):
         def after(self, by_itself: bool):
             calls.append(by_itself)
             return [sys.executable, "-c", WRITES, str(marker)]
@@ -1616,3 +1624,146 @@ def test_a_signal_caught_while_the_command_lives_keeps_its_code_once_it_exits_be
     assert held == ["Z"], "the command exited after the signal was caught, before its handler ran"
     assert (code, calls) == (7, []), "the command's own status stands and after was not called"
     assert not marker.exists(), "the next argv never started"
+
+
+class Scripted:
+    def __init__(self, poll_seconds: object, tick: Callable[[], object], after: object = "end"):
+        self.poll_seconds = poll_seconds
+        self._tick = tick
+        self._after = after
+        self.ticks: list[tuple[float, object]] = []
+        self.afters: list[float] = []
+
+    def tick(self) -> object:
+        answer = self._tick()
+        self.ticks.append((time.monotonic(), answer))
+        return answer
+
+    def after(self, by_itself: bool) -> object:
+        self.afters.append(time.monotonic())
+        return self._after
+
+
+@pytest.mark.parametrize(
+    ("script", "fewest", "most"),
+    [
+        ("import sys, time; time.sleep(1.0); sys.exit(5)", 3, 6),
+        ("import sys; sys.exit(5)", 0, 0),
+    ],
+    ids=["sleeps", "exits-at-once"],
+)
+def test_tick_runs_about_once_every_poll_seconds(
+    script: str, fewest: int, most: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    steer = Scripted(0.2, lambda: "keep")
+
+    code = job_run.run(
+        [sys.executable, "-c", script], beat=lambda: None, interval=1.0, log=lambda _m: None, steer=steer,
+    )
+
+    times = [at for at, _ in steer.ticks]
+    assert code == 5
+    assert fewest <= len(times) <= most, f"ticked {len(times)} times"
+    assert all(b - a >= 0.15 for a, b in zip(times, times[1:])), f"tick gaps {times}"
+    assert len(steer.afters) == 1
+    assert all(at < steer.afters[0] for at in times), "no tick once the command had exited"
+
+
+def test_a_tick_cancel_stops_the_child_without_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready"
+    lines: list[str] = []
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    budget = job_run.Budget(60, grace=0.3)
+    steer = Scripted(0.05, lambda: "cancel" if ready.exists() else "keep")
+
+    code = job_run.run(
+        [
+            sys.executable, "-c",
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "open(sys.argv[1], 'w').close()\n"
+            "time.sleep(30)\n",
+            str(ready),
+        ],
+        beat=lambda: None,
+        interval=1.0,
+        log=lines.append,
+        budget=budget,
+        steer=steer,
+    )
+
+    log = "\n".join(lines)
+    assert code == 128 + signal.SIGTERM
+    assert "job cancelled; stopping" in log and "ignored SIGTERM" in log, log
+    assert steer.afters == [], "after was never called"
+    assert [answer for _, answer in steer.ticks].count("cancel") == 1
+    assert steer.ticks[-1][1] == "cancel", "no tick after the cancel, through a grace of six polls"
+    assert budget.expired is False
+
+
+class NoPoll:
+    def tick(self) -> str:
+        return "keep"
+
+    def after(self, by_itself: bool) -> str:
+        return "end"
+
+
+@pytest.mark.parametrize(
+    "poll_seconds", ["missing", 0, -1, float("nan"), float("inf"), True, "1"],
+)
+def test_poll_seconds_is_checked_before_the_first_beat(poll_seconds: object, tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    beats: list[None] = []
+    steer = NoPoll() if poll_seconds == "missing" else Scripted(poll_seconds, lambda: "keep")
+
+    with pytest.raises(ValueError, match="steer.poll_seconds must be a finite number of seconds above 0"):
+        job_run.run(
+            [sys.executable, "-c", WRITES, str(marker)],
+            beat=lambda: beats.append(None),
+            interval=1.0,
+            log=lambda _m: None,
+            steer=steer,
+        )
+
+    assert beats == []
+    assert not marker.exists(), "the command never ran"
+
+
+@pytest.mark.parametrize("answer", ["stop", "bogus", None])
+def test_a_bad_tick_answer_raises_type_error(
+    answer: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pidfile = tmp_path / "pid"
+    torn: list[str] = []
+    monkeypatch.setattr(job_run, "_session_keeper", lambda _env: Keeper(1, []))
+    monkeypatch.setattr(job_run, "_subreaper", lambda _on: False)
+    steer = Scripted(0.05, lambda: answer if pidfile.exists() else "keep")
+
+    with pytest.raises(TypeError, match="not 'keep' or 'cancel'"):
+        job_run.run(
+            [
+                sys.executable, "-c",
+                "import os, sys, time\n"
+                "with open(sys.argv[1] + '.tmp', 'w') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+                "time.sleep(30)\n",
+                str(pidfile),
+            ],
+            beat=lambda: None,
+            interval=1.0,
+            log=lambda _m: None,
+            teardown=lambda: torn.append("teardown"),
+            steer=steer,
+        )
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+    assert torn == ["teardown"]
+    assert steer.afters == []
