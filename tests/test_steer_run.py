@@ -12,8 +12,13 @@ from typing import NamedTuple
 
 import pytest
 
-from lib import job_run
+from lib import job_run, steer_loop
+from lib.harnesses.resume_steer import NO_SESSION_ID, RESUME_TEXT, resume_command
 from lib.queue import JobCancelledError, QueueError
+from lib.steer_control import SteerRequest, enqueue_request, new_request
+from lib.steer_loop import SteerLoop
+from tests.test_steer_loop import LoggedBudget
+from tests.test_telemetry import _replay, _session
 
 CHILD = (
     "import json, os, sys\n"
@@ -2172,3 +2177,173 @@ def test_a_bad_idle_answer_raises_type_error(
 
     assert torn == ["teardown"]
     assert len(records(runs)) == 1
+
+
+FAKE_HARNESS = (
+    "import json, os, sys, time\n"
+    "log = os.environ['FAKE_LOG']\n"
+    "launch = 1 + (sum(1 for _ in open(log)) if os.path.exists(log) else 0)\n"
+    "st = os.fstat(0)\n"
+    "with open(log, 'a') as f:\n"
+    "    f.write(json.dumps({'argv': [os.path.basename(sys.argv[0]), *sys.argv[1:]],\n"
+    "        'stdin': [st.st_dev, st.st_ino], 'launch': launch}) + '\\n')\n"
+    "cursor = os.path.basename(sys.argv[0]) == 'cursor-agent'\n"
+    "handoff = f'ORCH-HANDOFF: {launch}'\n"
+    "lines = [] if os.environ.get('FAKE_NO_INIT') else [\n"
+    "    {'type': 'system', 'subtype': 'init', 'session_id': 'S-1'} if cursor\n"
+    "    else {'event': 'init', 'init': {}, 'conversation_id': 'C-1'}]\n"
+    "lines.append({'type': 'fake_marker', 'launch': launch})\n"
+    "result = ({'type': 'result', 'delta': True, 'result': handoff} if cursor\n"
+    "    else {'event': 'result', 'delta': True, 'result': {'response': handoff}})\n"
+    "lines = [*lines, result] if launch == 1 else [result, *lines]\n"
+    "for line in lines:\n"
+    "    print(json.dumps(line), flush=True)\n"
+    "if 'quick' not in sys.argv[-1]:\n"
+    "    time.sleep(60)\n"
+)
+
+HARNESSES = {
+    "cursor": ("cursor-agent", "-p", "--output-format", "stream-json", "--force", "go"),
+    "gemini": ("agy", "-p", "--output-format", "stream-json", "go"),
+}
+
+Ready = Callable[[str, list[str]], bool]
+
+
+@pytest.fixture
+def stdin_pipe():
+    read, write = os.pipe()
+    saved = os.dup(0)
+    os.dup2(read, 0)
+    try:
+        yield os.fstat(0)
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, read, write):
+            os.close(fd)
+
+
+class SteeredRun(NamedTuple):
+    code: int
+    launches: list[dict]
+    acks: list[tuple[str, str] | None]
+    replay: list[dict]
+    events: str
+    out: str
+    budget: list[str]
+
+
+def steered_run(
+    harness: str, script: list[tuple[Ready, str, str | None]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> SteeredRun:
+    spool, launches, bin_dir = tmp_path / "spool", tmp_path / "launches.jsonl", tmp_path / "bin"
+    spool.mkdir(mode=0o700)
+    bin_dir.mkdir()
+    for name in ("cursor-agent", "agy"):
+        (bin_dir / name).write_text(f"#!{sys.executable}\n{FAKE_HARNESS}")
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_LOG", str(launches))
+    steer_gate("plain", monkeypatch)
+    session, _, out, _ = _session(tmp_path, harness=harness)
+    budget_log: list[tuple] = []
+    sent: list[SteerRequest] = []
+    left = list(script)
+    real_poll = steer_loop.poll_requests
+
+    def poll(spool_dir: Path, job_id: str) -> list[SteerRequest]:
+        if left and left[0][0](out.getvalue().decode(), [entry[0] for entry in budget_log]):
+            _, op, text = left.pop(0)
+            sent.append(new_request(job_id, op, "alice", text=text))
+            enqueue_request(spool_dir, sent[-1])
+        return real_poll(spool_dir, job_id)
+
+    monkeypatch.setattr(steer_loop, "poll_requests", poll)
+    argv = HARNESSES[harness]
+    loop = SteerLoop(
+        spool, "job-abc", resume_command(harness, argv), session,
+        LoggedBudget(budget_log, time.monotonic), lambda _m: None, poll_seconds=0.05,
+    )
+    code = job_run.run(
+        argv, beat=lambda: None, interval=1.0, log=lambda _m: None,
+        budget=job_run.Budget(60), output=session.consume, steer=loop,
+    )
+    session.finish(code)
+
+    def ack(request: SteerRequest) -> tuple[str, str] | None:
+        [path] = spool.glob(f"*-{request.id}.json")
+        body = json.loads(path.read_text()).get("ack")
+        return None if body is None else (body["status"], body["detail"])
+
+    return SteeredRun(
+        code=code,
+        launches=[json.loads(line) for line in launches.read_text().splitlines()],
+        acks=[ack(request) for request in sent],
+        replay=_replay(tmp_path),
+        events=(tmp_path / "state" / "events.jsonl").read_text(),
+        out=out.getvalue().decode(),
+        budget=[entry[0] for entry in budget_log],
+    )
+
+
+def steers(run: SteeredRun) -> list[tuple[str, str]]:
+    return [(event["op"], event["status"]) for event in run.replay if event["kind"] == "steer"]
+
+
+def handed_off(launch: int) -> Ready:
+    return lambda out, _budget: f"ORCH-HANDOFF: {launch}" in out
+
+
+def budget_is(*ops: str) -> Ready:
+    return lambda _out, budget: budget == [f"budget.{op}" for op in ops]
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_resume_harness_steers_through_job_run(
+    harness: str, stdin_pipe: os.stat_result, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = steered_run(harness, [
+        (handed_off(1), "nudge", "look"),
+        (handed_off(2), "pause", None),
+        (budget_is("pause"), "nudge", "quick check"),
+        (budget_is("pause", "resume", "pause"), "resume", None),
+        (handed_off(4), "stop", None),
+    ], tmp_path, monkeypatch)
+
+    head, tail = {
+        "cursor": (["cursor-agent", "--resume", "S-1"], ["-p", "--output-format", "stream-json", "--force"]),
+        "gemini": (["agy", "--conversation", "C-1"], ["-p", "--output-format", "stream-json"]),
+    }[harness]
+    assert run.code == 128 + signal.SIGTERM
+    assert [launch["argv"] for launch in run.launches] == [
+        list(HARNESSES[harness]), *[[*head, *tail, text] for text in ("look", "quick check", RESUME_TEXT)],
+    ]
+    assert run.acks == [("applied", "")] * 5
+    assert steers(run) == [(op, "applied") for op in ("nudge", "pause", "nudge", "resume", "stop")]
+    assert run.budget == ["budget.pause", "budget.resume", "budget.pause", "budget.resume"]
+    devnull = os.stat(os.devnull)
+    assert [tuple(launch["stdin"]) for launch in run.launches] == [
+        (stdin_pipe.st_dev, stdin_pipe.st_ino), *[(devnull.st_dev, devnull.st_ino)] * 3,
+    ]
+    markers = [json.loads(line) for line in run.events.splitlines() if "fake_marker" in line]
+    assert [marker["launch"] for marker in markers] == [1, 2, 3, 4]
+    assert run.out.splitlines() == [f"ORCH-HANDOFF: {launch}" for launch in (1, 2, 3, 4)]
+    assert [event["kind"] == "steer" for event in run.replay] == [
+        False, True, False, True, True, False, True, False, True,
+    ], "each child's line lands before the steer that ends it, the stop last"
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_resume_harness_without_a_session_id_refuses_a_nudge(
+    harness: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_NO_INIT", "1")
+    run = steered_run(harness, [
+        (handed_off(1), "nudge", "look"),
+        (lambda _out, _budget: True, "stop", None),
+    ], tmp_path, monkeypatch)
+
+    assert run.code == 128 + signal.SIGTERM
+    assert len(run.launches) == 1
+    assert run.acks == [("failed", NO_SESSION_ID), ("applied", "")]
+    assert steers(run) == [("nudge", "failed"), ("stop", "applied")]

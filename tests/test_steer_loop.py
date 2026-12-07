@@ -445,3 +445,45 @@ def test_finish_rejects_the_requests_still_queued_in_a_paused_turn(rig):
     rig.loop.finish()
     assert rig.ack(late) == ("rejected", "stopping")
     assert rig.pending() == []
+
+
+def test_poll_seconds_defaults_to_half_a_second_and_can_be_set(rig):
+    assert rig.loop.poll_seconds == 0.5
+    loop = SteerLoop(rig.spool, JOB, rig.resume, rig.session, rig.budget, rig.messages.append, poll_seconds=0.1)
+    assert loop.poll_seconds == 0.1
+
+
+def test_finish_settles_a_stop_kept_by_tick(rig):
+    stop = rig.send("stop")
+    assert rig.loop.tick() == "cancel"
+    assert rig.ack(stop) is None
+    rig.loop.finish()
+    assert rig.ack(stop) == ("applied", "")
+    assert rig.calls("record") == [("record", "alice", "stop", None, "applied", False)]
+    assert rig.pending() == []
+
+
+@pytest.mark.parametrize("op", ["nudge", "pause"])
+def test_finish_rejects_an_aborted_kept_step(rig, op):
+    text = "look" if op == "nudge" else None
+    request = rig.send(op, text)
+    assert rig.loop.tick() == "stop"
+    rig.loop.finish()
+    assert rig.ack(request) == ("rejected", "stopping")
+    assert rig.log == [("record", "alice", op, text, "rejected", False)]
+    assert not rig.budget.paused
+    assert rig.pending() == []
+
+
+def test_finish_settles_the_kept_step_before_rejecting_later_requests(rig):
+    stop = rig.send("stop")
+    assert rig.loop.tick() == "cancel"
+    nudge = rig.send("nudge", "late")
+    rig.loop.finish()
+    assert rig.calls("record") == [
+        ("record", "alice", "stop", None, "applied", False),
+        ("record", "alice", "nudge", "late", "rejected", False),
+    ]
+    assert (rig.ack(stop), rig.ack(nudge)) == (("applied", ""), ("rejected", "stopping"))
+    rig.loop.finish()
+    assert len(rig.calls("record")) == 2

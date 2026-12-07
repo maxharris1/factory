@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from lib.harnesses.resume_steer import (
+    STOPPING_DETAIL,
     Ack,
     Action,
     Cancel,
@@ -26,6 +28,8 @@ from lib.steer_control import SteerError, ack_request, poll_requests
 
 if TYPE_CHECKING:
     from lib.job_run import Log
+
+POLL_SECONDS = 0.5
 
 
 class Budget(Protocol):
@@ -56,7 +60,9 @@ class SteerLoop:
         log: Log,
         *,
         on_step: Callable[[State, Steer | ChildExited, tuple[Action, ...]], None] | None = None,
+        poll_seconds: float = POLL_SECONDS,
     ) -> None:
+        self.poll_seconds = poll_seconds
         self._spool = spool
         self._job_id = job_id
         self._session = session
@@ -101,6 +107,10 @@ class SteerLoop:
         return "end"
 
     def finish(self) -> None:
+        kept, self._kept = self._kept, ()
+        if not any(isinstance(action, Cancel) for action in kept):
+            kept = tuple(_rejected(action) for action in kept)
+        self._run(tuple(action for action in kept if isinstance(action, Ack | Record)))
         self._state = State(Phase.STOPPING, self._state.resume)
         for actions in self._steps():
             self._run(actions)
@@ -160,3 +170,12 @@ class SteerLoop:
         if ack.request_id not in self._unacked:
             self._log(f"steer ack {ack.request_id} failed: {reason}")
         self._unacked[ack.request_id] = ack
+
+
+def _rejected(action: Action) -> Action:
+    match action:
+        case Ack(request_id):
+            return Ack(request_id, "rejected", STOPPING_DETAIL)
+        case Record():
+            return replace(action, status="rejected")
+    return action

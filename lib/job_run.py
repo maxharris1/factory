@@ -60,7 +60,9 @@ same process that runs the command:
   runs, `steer.tick()` is asked about once every `steer.poll_seconds`
   whether to keep it, stop it so another argv can follow, or cancel the
   run as a job cancel does; between commands, a paused run starts none and
-  asks `steer.idle()` on the same cadence for the argv that resumes it.
+  asks `steer.idle()` on the same cadence for the argv that resumes it;
+  a command after the first reads stdin from /dev/null, and an optional
+  `steer.finish()` runs once the last command and its reader are done.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
@@ -507,7 +509,8 @@ def run(
     calls `steer.after(True)`, which returns the next argv or "end". The
     next argv runs with its own run tag, scope, session keeper, gate and
     reader, in the same working directory and with the same `output` or
-    `duplex`; run returns the last command's status. A return that is
+    `duplex`, and reads stdin from /dev/null unless `feed` or `duplex` is
+    set; run returns the last command's status. A return that is
     neither "end" nor a non-empty sequence of strings raises TypeError once
     the command is reaped. A next argv that cannot start returns 127
     without another call to `after`. The run stops without calling `after`,
@@ -547,6 +550,11 @@ def run(
     queue error (the last status), or a budget that ran out, which sets
     budget.expired and returns 128 + SIGTERM. A budget paused by the steer
     runs out once the pause outlasts its credit (max_pause_seconds).
+
+    A steer with a `finish` method has it called once, whatever ended the
+    run, after the last command and the runner's other processes are reaped
+    and its reader is joined, and before the heartbeat stops and teardown
+    runs.
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -711,7 +719,10 @@ def run(
                     (read_end, report_write, *([] if order is None else [order.anchor.fileno()]))
                     if gated else ()
                 ),
-                stdin=subprocess.PIPE if feed is not None or duplex is not None else None,
+                stdin=(
+                    subprocess.PIPE if feed is not None or duplex is not None
+                    else subprocess.DEVNULL if last is not None else None
+                ),
                 stdout=subprocess.PIPE if output is not None or duplex is not None else None,
             )
         except (OSError, ValueError) as exc:
@@ -1002,15 +1013,19 @@ def run(
             writer.join(OUTPUT_GRACE_SECONDS)
         elif feed is not None and child is not None and child.stdin is not None:
             child.stdin.close()
-        heartbeat.stop()
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)  # type: ignore[arg-type]
-        if wakeup is not None:
-            signal.set_wakeup_fd(wakeup)
-        if order is not None:
-            order.close()
-        if prepared and teardown is not None:
-            teardown()
+        try:
+            if (finish := getattr(steer, "finish", None)) is not None:
+                finish()
+        finally:
+            heartbeat.stop()
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)  # type: ignore[arg-type]
+            if wakeup is not None:
+                signal.set_wakeup_fd(wakeup)
+            if order is not None:
+                order.close()
+            if prepared and teardown is not None:
+                teardown()
     if steer is not None and cancelled.is_set():
         return 128 + signal.SIGTERM
     return code
