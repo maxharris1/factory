@@ -33,7 +33,7 @@ from tests.dashboard_test_support import (
     efficiency_snapshot as _snapshot,
     needs_node,
 )
-from tests.test_dashboard_lanes import Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_telemetry import add_telemetry
 
 PANELS = ["headroom", "balance", "tokens", "rounds", "savings", "jobs-lifetime"]

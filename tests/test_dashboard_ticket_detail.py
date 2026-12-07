@@ -45,7 +45,7 @@ from tests.dashboard_test_support import (
     needs_node,
     run_harness,
 )
-from tests.test_dashboard_system import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
 

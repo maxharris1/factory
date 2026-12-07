@@ -1,8 +1,15 @@
+import base64
+import contextlib
+import glob
+import http.server
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -11,6 +18,7 @@ import pytest
 import lib.dashboard as dashboard
 from lib import usage_readings
 from lib.dashboard import collect_snapshot, render_pages, tickets_json
+from lib.dashboard_page import render_static_assets
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded  # noqa: F401
 
@@ -520,3 +528,260 @@ POLLING = (
     .replace("setTimeout(() => {\n  act(JSON.parse(actionsText));",
              "realSetTimeout(async () => {\n  await act(JSON.parse(actionsText));")
 )
+
+
+CHROME = next(
+    (
+        path
+        for path in (
+            *(shutil.which(name) for name in ("google-chrome", "chromium", "chromium-browser", "chrome")),
+            *sorted(glob.glob(str(Path.home() / ".cache/ms-playwright/chromium-*/chrome-linux64/chrome"))),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        )
+        if path and Path(path).is_file()
+    ),
+    None,
+)
+needs_chrome = pytest.mark.skipif(CHROME is None, reason="no Chrome or Chromium found")
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def publish_assets(root: Path, *snapshots: dict) -> None:
+    assets, *others = (render_static_assets(snapshot) for snapshot in snapshots)
+    assert all(other == assets for other in others), "sites that share one root app.js need one statechart"
+    for name, text in assets.items():
+        (root / name).write_text(text, encoding="utf-8")
+
+
+class TargetNavigated(Exception):
+    pass
+
+
+class _ChromeHost:
+    """Single headless Chrome process shared across tests via isolated CDP BrowserContexts."""
+
+    def __init__(self, profile: Path) -> None:
+        to_chrome_r, self._to_chrome = os.pipe()
+        self._from_chrome, from_chrome_w = os.pipe()
+        self._proc = subprocess.Popen(
+            ["bash", "-c", f'exec "$0" "$@" 3<&{to_chrome_r} 4>&{from_chrome_w}', CHROME,
+             "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
+             "--disable-crash-reporter", "--disable-breakpad",
+             "--remote-debugging-pipe", f"--user-data-dir={profile}", "--window-size=1440,900",
+             "about:blank"],
+            pass_fds=(to_chrome_r, from_chrome_w), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        os.close(to_chrome_r)
+        os.close(from_chrome_w)
+        self._buf = b""
+        self._next = 0
+        self.send("Browser.getVersion")
+
+    def send(self, method: str, session: str | None = None, **params: object) -> dict:
+        self._next += 1
+        message: dict = {"id": self._next, "method": method, "params": params}
+        if session:
+            message["sessionId"] = session
+        os.write(self._to_chrome, json.dumps(message).encode() + b"\0")
+        while True:
+            while b"\0" not in self._buf:
+                chunk = os.read(self._from_chrome, 1 << 16)
+                assert chunk, "chrome closed the debugging pipe"
+                self._buf += chunk
+            raw, self._buf = self._buf.split(b"\0", 1)
+            reply = json.loads(raw)
+            if reply.get("id") == self._next:
+                if reply.get("error", {}).get("message") == "Inspected target navigated or closed":
+                    raise TargetNavigated(reply)
+                assert "error" not in reply, reply
+                return reply["result"]
+
+    def alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def close(self) -> None:
+        import signal
+
+        with contextlib.suppress(Exception):
+            if self.alive():
+                self.send("Browser.close")
+                self._proc.wait(timeout=3)
+        with contextlib.suppress(OSError):
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            self._proc.kill()
+        self._proc.wait()
+        for fd in (self._to_chrome, self._from_chrome):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+_SHARED_HOST: _ChromeHost | None = None
+
+
+def shared_chrome_pid() -> int | None:
+    if _SHARED_HOST is not None and _SHARED_HOST.alive():
+        return _SHARED_HOST._proc.pid
+    return None
+
+
+@contextlib.contextmanager
+def shared_chrome_host(profile: Path):
+    global _SHARED_HOST
+    host = _ChromeHost(profile)
+    _SHARED_HOST = host
+    try:
+        yield host
+    finally:
+        _SHARED_HOST = None
+        host.close()
+
+
+class _Chrome:
+    """Headless Chrome driven over --remote-debugging-pipe: NUL-framed CDP JSON on fds 3 and 4."""
+
+    def __init__(self, profile: Path) -> None:
+        if _SHARED_HOST is not None and _SHARED_HOST.alive():
+            self._host = _SHARED_HOST
+            self._owned = False
+            self._context_id: str | None = self._host.send("Target.createBrowserContext")["browserContextId"]
+            self._target_id: str | None = self._host.send(
+                "Target.createTarget", url="about:blank", browserContextId=self._context_id
+            )["targetId"]
+        else:
+            self._host = _ChromeHost(profile)
+            self._owned = True
+            self._context_id = None
+            self._target_id = self._host.send("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self._host.send("Target.attachToTarget", targetId=self._target_id, flatten=True)["sessionId"]
+
+    def send(self, method: str, session: str | None = None, **params: object) -> dict:
+        return self._host.send(method, session, **params)
+
+    def run(self, expression: str) -> object:
+        result = self.send("Runtime.evaluate", self.session, expression=expression,
+                           awaitPromise=True, returnByValue=True)
+        assert "exceptionDetails" not in result, result
+        return result["result"].get("value")
+
+    def wait_for(self, expression: str, what: str) -> None:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                if self.run(expression):
+                    return
+            except TargetNavigated:
+                pass
+            assert time.monotonic() < deadline, f"never showed {what}"
+            time.sleep(0.05)
+
+    def close(self) -> None:
+        if self._owned:
+            self._host.close()
+            return
+        if self._context_id is not None and self._host.alive():
+            with contextlib.suppress(Exception):
+                self._host.send("Target.disposeBrowserContext", browserContextId=self._context_id)
+            self._context_id = None
+            self._target_id = None
+
+
+def _page_with_status_stub(snapshot: dict, page: str) -> str:
+    from lib.dashboard_page import app_css, page_script
+    shim = (
+        "<script>window.fetch = function () { return Promise.resolve({ok: true, status: 200,"
+        f" json: function () {{ return Promise.resolve({json.dumps(snapshot)}); }}}}); }};</script>"
+    )
+    return (
+        render_pages(snapshot)[page]
+        .replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1)
+        .replace('<script src="/app.js" defer></script>', shim + f"<script>{page_script(snapshot.get('statechart'))}</script>", 1)
+    )
+
+
+class Browser:
+    def __init__(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        to_chrome, self._send = os.pipe()
+        self._recv, from_chrome = os.pipe()
+
+        def pipes() -> None:
+            os.dup2(to_chrome, 3)
+            os.dup2(from_chrome, 4)
+
+        self.proc = subprocess.Popen(
+            [CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+             "--remote-debugging-pipe", f"--user-data-dir={self.tmp.name}", "about:blank"],
+            pass_fds=(3, 4), preexec_fn=pipes,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        os.close(to_chrome)
+        os.close(from_chrome)
+        self._buffer = b""
+        self._id = 0
+        target = self._call("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self._call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        self.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
+
+    def _call(self, method: str, session: str | None = None, **params: object) -> dict:
+        self._id += 1
+        message = {"id": self._id, "method": method, "params": params}
+        if session:
+            message["sessionId"] = session
+        os.write(self._send, json.dumps(message).encode() + b"\0")
+        while True:
+            while b"\0" not in self._buffer:
+                chunk = os.read(self._recv, 1 << 20)
+                assert chunk, "Chrome closed its DevTools pipe"
+                self._buffer += chunk
+            raw, self._buffer = self._buffer.split(b"\0", 1)
+            reply = json.loads(raw)
+            if reply.get("id") == self._id:
+                assert "error" not in reply, reply["error"]
+                return reply["result"]
+
+    def call(self, method: str, **params: object) -> dict:
+        return self._call(method, self.session, **params)
+
+    def eval(self, expression: str) -> object:
+        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True)
+        assert "exceptionDetails" not in result, result["exceptionDetails"]
+        return result["result"].get("value")
+
+    def open(self, html: str, width: int, height: int = 900) -> None:
+        page = Path(self.tmp.name) / "page.html"
+        page.write_text(html, encoding="utf-8")
+        # Chrome will not size a window below 500px wide.
+        self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+        self.call("Page.navigate", url=page.as_uri())
+        state = self.eval("""new Promise(function (done) { (function wait() {
+          var link = document.getElementById('link');
+          if (link && !/ boot/.test(' ' + link.className)) document.fonts.ready.then(function () { done(link.className); });
+          else setTimeout(wait, 50); })(); })""")
+        assert state == "link live", f"the page settled on {state!r}, not 'link live'"
+
+    def screenshot(self, path: Path, width: int, full_page: bool = True) -> None:
+        if full_page:
+            height = self.eval("document.documentElement.scrollHeight")
+            self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+        self.eval("new Promise(function (done) { requestAnimationFrame(function () { requestAnimationFrame(done); }); })")
+        path.write_bytes(base64.b64decode(self.call("Page.captureScreenshot", format="png")["data"]))
+
+    def close(self) -> None:
+        self.proc.kill()
+        self.proc.wait()
+        os.close(self._send)
+        os.close(self._recv)
+        self.tmp.cleanup()
+
+
+@pytest.fixture
+def browser():
+    chrome = Browser()
+    yield chrome
+    chrome.close()

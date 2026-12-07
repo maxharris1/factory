@@ -130,12 +130,12 @@ def _shared_chrome(request: pytest.FixtureRequest, tmp_path_factory: pytest.Temp
     if not any(item.get_closest_marker("browser") is not None for item in request.session.items):
         yield
         return
-    from tests import test_dashboard_system
+    from tests import dashboard_test_support
 
-    if test_dashboard_system.CHROME is None:
+    if dashboard_test_support.CHROME is None:
         yield
         return
-    with test_dashboard_system.shared_chrome_host(tmp_path_factory.mktemp("shared-chrome")):
+    with dashboard_test_support.shared_chrome_host(tmp_path_factory.mktemp("shared-chrome")):
         yield
 
 
@@ -350,7 +350,7 @@ def _sweep_spawned_groups(tmp_path_factory: pytest.TempPathFactory):
 
 
 def _shared_chrome_pids() -> set[int]:
-    mod = sys.modules.get("tests.test_dashboard_system")
+    mod = sys.modules.get("tests.dashboard_test_support")
     if mod is None:
         return set()
     host_pid = mod.shared_chrome_pid()
