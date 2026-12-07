@@ -30,7 +30,9 @@ def _format_criterion(item_id: str, text: str) -> str:
 def ticket_section(ticket: TicketText, *, review: bool, criteria_url: str) -> str | None:
     listed = "\n".join(_format_criterion(item_id, text) for item_id, text in ticket.criteria)
     brief = [_ticket_block(ticket.brief, ticket.brief_source)] if ticket.brief else []
-    if ticket.criteria_text and listed and all(f"{item_id}:" in ticket.criteria_text for item_id, _ in ticket.criteria):
+    if ticket.criteria_text and listed and all(
+        _format_criterion(item_id, text) in ticket.criteria_text for item_id, text in ticket.criteria
+    ):
         criteria_parts = (ticket.criteria_text,)
     else:
         criteria_parts = (ticket.criteria_text, listed)

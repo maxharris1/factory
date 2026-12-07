@@ -8,6 +8,7 @@ import re
 import pytest
 
 from lib.brief import render_brief
+from lib.brief.skills import BUILD_HELPER_ROLES, REVIEW_HELPER_ROLES
 from lib.factory_md import parse_factory_context
 from lib.pstack_models import brief_lines, load_map
 from lib.schema import HARNESSES
@@ -106,8 +107,9 @@ def _helper_block(text: str) -> str:
 )
 def test_a_brief_lists_the_model_lines_of_its_own_harness_only(harness: str, action: str) -> None:
     extra = {"gitBranchName": "factory/issue-42"} if action == "build" else {"round": "1/3"}
+    expected_roles = BUILD_HELPER_ROLES if action == "build" else REVIEW_HELPER_ROLES
     block = _helper_block(_render(action, harness, extra))
-    assert block == brief_lines(harness)
+    assert block == brief_lines(harness, roles=expected_roles)
     own = {line.split(": ", 1)[1] for line in block.splitlines()}
     models = load_map()
     for other in HARNESSES:
