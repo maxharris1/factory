@@ -2314,3 +2314,209 @@ def test_wait_briefs_locked_db_is_logged_not_a_poll_error(tmp_path, monkeypatch)
     assert len(brief_lines) == 1
     assert "OperationalError" in brief_lines[0]
     assert "\n" not in brief_lines[0]
+
+
+class _Child:
+    def __init__(self) -> None:
+        self.code: int | None = None
+
+    def poll(self) -> int | None:
+        return self.code
+
+
+class _Spawn:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.calls: list[tuple[list[str], dict]] = []
+        self.children: list[_Child] = []
+        self.error = error
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        if self.error is not None:
+            raise self.error
+        self.children.append(_Child())
+        return self.children[-1]
+
+
+def _kick(db, orch, environ=None, spawn=None, lines=None):
+    from lib.commands.poll import _wait_brief_kick
+
+    return _wait_brief_kick(
+        db,
+        orch,
+        environ={"WAIT_BRIEF_KEY": KEY} if environ is None else environ,
+        spawn=_Spawn() if spawn is None else spawn,
+        log=(lines if lines is not None else []).append,
+    )
+
+
+def test_drain_kick_spawns_only_when_a_row_is_pending(tmp_path):
+    db = tmp_path / "orch.db"
+    orch = _orch_yml(tmp_path / "config")
+    spawn = _Spawn()
+    kick = _kick(db, orch, spawn=spawn)
+
+    kick()
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute("CREATE TABLE other (x)")
+    kick()
+    connection = _schema_db(tmp_path)
+    kick()
+    _insert(connection, ticket_id="1", status="ready")
+    _insert(connection, ticket_id="2", status="failed")
+    connection.commit()
+    kick()
+    assert spawn.calls == []
+
+    _insert(connection, ticket_id="3", status="pending")
+    connection.commit()
+    connection.close()
+    kick()
+
+    assert len(spawn.calls) == 1
+    assert spawn.calls[0][0][-6:] == ["wait-brief", "drain", "--db", str(db), "--orch", str(orch)]
+
+
+def test_drain_kick_skips_while_the_drain_child_runs(tmp_path):
+    connection = _schema_db(tmp_path)
+    _insert(connection, status="pending")
+    connection.commit()
+    connection.close()
+    spawn, lines = _Spawn(), []
+    kick = _kick(tmp_path / "orch.db", _orch_yml(tmp_path / "config"), spawn=spawn, lines=lines)
+
+    kick()
+    kick()
+    kick()
+    assert len(spawn.calls) == 1
+    assert lines == ["wait briefs: previous push still running; skipped this cycle"] * 2
+
+    spawn.children[0].code = 0
+    kick()
+    assert len(spawn.calls) == 2
+
+
+def test_after_poll_runs_wait_briefs_after_dashboard_push():
+    from lib.commands.poll import _AfterPoll
+    from lib.dispatch.cycle_clock import CycleClock
+
+    ran: list[str] = []
+    after = _AfterPoll(
+        lambda: ran.append("backup"),
+        lambda: ran.append("push"),
+        lambda: ran.append("kick"),
+        briefs=lambda: ran.append("briefs"),
+    )
+    after.cycle_clock = CycleClock(wall=lambda: 0.0, monotonic=lambda: 0.0)
+    after.cycle_clock.start()
+    with after.cycle_clock.phase("after-poll"):
+        after()
+
+    assert ran == ["backup", "push", "briefs", "kick"]
+    assert after.cycle_clock.end().endswith(
+        "after-poll 0.0s [backup 0.0s, dashboard-push 0.0s, wait-briefs 0.0s, self-deploy 0.0s]"
+    )
+
+
+def test_drain_kick_passes_only_child_env_and_the_api_key_env(tmp_path):
+    connection = _schema_db(tmp_path)
+    _insert(connection, status="pending")
+    connection.commit()
+    connection.close()
+    kept = {"PATH": "/fake/bin", "HOME": "/fake/home", "ORCH_POLL_LOG": "/fake/poller.log", "WAIT_BRIEF_KEY": KEY}
+    decoys = {
+        "GH_TOKEN": "fake-gh",
+        "LINEAR_API_KEY": "fake-linear",
+        "FACTORY_WEBHOOK_SECRET": "fake-secret",
+        "PYTHONUNBUFFERED": "1",
+    }
+    spawn = _Spawn()
+    _kick(tmp_path / "orch.db", _orch_yml(tmp_path / "config"), environ={**kept, **decoys}, spawn=spawn)()
+
+    assert spawn.calls[0][1]["env"] == kept
+
+
+def test_drain_kick_lines_say_wait_briefs(tmp_path):
+    connection = _schema_db(tmp_path)
+    _insert(connection, status="pending")
+    connection.commit()
+    connection.close()
+    db, orch = tmp_path / "orch.db", _orch_yml(tmp_path / "config")
+
+    running, running_lines = _Spawn(), []
+    kick = _kick(db, orch, spawn=running, lines=running_lines)
+    kick()
+    kick()
+    failing_lines: list[str] = []
+    _kick(db, orch, spawn=_Spawn(OSError("no such file")), lines=failing_lines)()
+    exiting, exiting_lines = _Spawn(), []
+    kick = _kick(db, orch, spawn=exiting, lines=exiting_lines)
+    kick()
+    exiting.children[0].code = 1
+    kick()
+
+    for lines in (running_lines, failing_lines, exiting_lines):
+        assert len(lines) == 1, lines
+        assert lines[0].startswith("wait briefs: ")
+        assert "dashboard push" not in lines[0]
+
+
+def test_drain_child_runs_with_only_the_trimmed_env(tmp_path):
+    db, log = _asked_db(tmp_path, "40")
+    with sqlite3.connect(db) as connection:
+        _move_on(connection, "40")
+    orch = _orch_yml(tmp_path / "config")
+    spawn = _Spawn()
+    environ = {**os.environ, "WAIT_BRIEF_KEY": KEY, "ORCH_POLL_LOG": str(log), "GH_TOKEN": "fake-gh"}
+    _kick(db, orch, environ=environ, spawn=spawn)()
+    argv, kwargs = spawn.calls[0]
+    assert "GH_TOKEN" not in kwargs["env"]
+
+    done = subprocess.run(argv, env=kwargs["env"], capture_output=True, text=True, timeout=60)
+
+    assert done.returncode == 0, done.stderr
+    assert _brief_rows(db)["40"][:3] == ("stale", 0, "wait-changed")
+
+
+@pytest.mark.parametrize(
+    ("wait_brief", "environ"),
+    [
+        pytest.param("", {"WAIT_BRIEF_KEY": KEY}, id="no-section"),
+        pytest.param(WAIT_BRIEF_YML, {}, id="env-unset"),
+        pytest.param(WAIT_BRIEF_YML, {"WAIT_BRIEF_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_drain_kick_is_not_built_with_the_feature_off(tmp_path, wait_brief, environ):
+    from lib.commands.poll import _AfterPoll
+    from lib.dispatch.cycle_clock import CycleClock
+
+    briefs = _kick(tmp_path / "orch.db", _orch_yml(tmp_path / "config", wait_brief), environ=environ)
+    assert briefs is None
+
+    after = _AfterPoll(lambda: None, lambda: None, lambda: None, briefs=briefs)
+    after.cycle_clock = CycleClock(wall=lambda: 0.0, monotonic=lambda: 0.0)
+    after.cycle_clock.start()
+    with after.cycle_clock.phase("after-poll"):
+        after()
+    assert "wait-briefs" not in after.cycle_clock.end()
+
+
+@pytest.mark.parametrize("case", ["raises", "db-is-a-directory"])
+def test_drain_kick_failure_is_one_logged_line(tmp_path, monkeypatch, case):
+    token = "ghp_" + "A1b2" * 9
+    db = tmp_path / "orch.db"
+    if case == "raises":
+        def boom(_db):
+            raise RuntimeError(f"boom {token}")
+
+        monkeypatch.setattr("lib.wait_brief.has_pending", boom)
+    else:
+        db.mkdir()
+    spawn, lines = _Spawn(), []
+    kick = _kick(db, _orch_yml(tmp_path / "config"), spawn=spawn, lines=lines)
+
+    assert kick() is None
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("wait briefs: ")
+    assert token not in lines[0]
+    assert spawn.calls == []

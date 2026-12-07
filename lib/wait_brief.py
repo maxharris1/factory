@@ -44,7 +44,8 @@ does not parse becomes `failed` with `bad-input`. Otherwise the drain commits
 `attempts = 1` before calling `generate` with the ticket's inbox packet, then
 writes `ready`, or `rejected` / `failed` with the short reason as detail. A
 repeat drain converges without a second call.
-`orch wait-brief drain` is the CLI that runs `drain`.
+`orch wait-brief drain` is the CLI that runs `drain`. `has_pending` is the poll
+loop's read-only check for a pending row before it starts that CLI.
 """
 
 from __future__ import annotations
@@ -103,6 +104,7 @@ WAIT_BRIEFS_TABLE = "wait_briefs"
 TERMINAL: frozenset[Status] = STATUSES - {"pending"}
 RETENTION_SECONDS = 30 * 86400
 DRAIN_LOCK_SUFFIX = ".wait-brief.lock"
+HAS_PENDING_TIMEOUT_SECONDS = 5.0
 KINDS: frozenset[Kind] = frozenset(get_args(Kind))
 CONFIDENCES: frozenset[Confidence] = frozenset(get_args(Confidence))
 TRACKERS: frozenset[Tracker] = frozenset(get_args(Tracker))
@@ -784,6 +786,19 @@ def ensure_table(connection: sqlite3.Connection) -> None:
     connection.execute(
         f"CREATE INDEX IF NOT EXISTS wait_briefs_status ON {WAIT_BRIEFS_TABLE} (status, updated_at)"
     )
+
+
+def has_pending(db_path: Path) -> bool:
+    if not db_path.exists():
+        return False
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=HAS_PENDING_TIMEOUT_SECONDS)) as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (WAIT_BRIEFS_TABLE,)
+        ).fetchone()
+        return exists is not None and connection.execute(
+            f"SELECT 1 FROM {WAIT_BRIEFS_TABLE} WHERE status = 'pending' LIMIT 1"
+        ).fetchone() is not None
 
 
 @dataclass(frozen=True)
