@@ -572,7 +572,12 @@ def test_refused_harnesses_defaults_empty_and_the_shipped_file_refuses_gemini_on
     assert shipped.refused_harnesses == ("gemini",)
     assert "cursor" not in shipped.refused_harnesses
     by_repo = {p.repo: p for p in shipped.projects}
-    for repo in ("maxharris1/Cleffy", "maxharris1/factory", "maxharris1/coo"):
+    for repo in (
+        "maxharris1/Cleffy",
+        "maxharris1/tracy-harris-coaching",
+        "maxharris1/factory",
+        "maxharris1/coo",
+    ):
         assert by_repo[repo].intake is not None
         assert by_repo[repo].intake.natural_label == "intake-clarify"
 

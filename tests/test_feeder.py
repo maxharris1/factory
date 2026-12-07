@@ -558,7 +558,10 @@ def test_shipped_orch_yml_configures_intake_per_project() -> None:
     assert by_repo["maxharris1/factory"].intake.label == "factory:ready"
     assert by_repo["maxharris1/Cleffy"].intake.label == "factory:ready"
     assert by_repo["aut0-code/aut0"].intake.linear_state == "In Progress"
-    assert by_repo["maxharris1/tracy-harris-coaching"].intake is None
+    tracy = by_repo["maxharris1/tracy-harris-coaching"]
+    assert tracy.intake is not None
+    assert tracy.intake.label == "factory:ready"
+    assert tracy.intake.natural_label == "intake-clarify"
     coo = by_repo["maxharris1/coo"]
     assert coo.intake.label == "factory:ready"
     assert coo.factory_ref == "main"
