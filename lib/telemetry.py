@@ -172,7 +172,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import IO, Any, NamedTuple
+from typing import IO, Any, Literal, NamedTuple
 
 from lib.codex_sandbox import exec_index
 from lib.handoff_marker import marker_line
@@ -4462,10 +4462,13 @@ class Session:
         return self._final_written
 
     # Runs on the reader thread until the command's stdout closes.
-    def consume(self, stream: IO[bytes]) -> None:
+    def consume(
+        self, stream: IO[bytes], *, on_steer_budget: Callable[[Literal["pause", "resume"]], None] | None = None
+    ) -> None:
+        """With on_steer_budget, a placed run's `orch_steer` lines are applied, not fed."""
         read_error = False
         try:
-            read_error = self._consume(stream)
+            read_error = self._consume(stream, on_steer_budget)
         finally:
             if read_error:
                 with self._lock:
@@ -4530,7 +4533,9 @@ class Session:
             with self._lock:
                 self.summary.set_prior_redaction(prior_replay, prior_row)
 
-    def _consume(self, stream: IO[bytes]) -> bool:
+    def _consume(
+        self, stream: IO[bytes], on_steer_budget: Callable[[Literal["pause", "resume"]], None] | None
+    ) -> bool:
         skipping = False
         event_line = False
         dropping = False
@@ -4590,6 +4595,9 @@ class Session:
                 continue
             if not self._prior_redaction_loaded:
                 self._prepare_prior_redaction()
+            if on_steer_budget is not None and event.get("type") == STEER_EVENT:
+                self._apply_steer_event(event, on_steer_budget)
+                continue
             now = self.clock()
             changed = False
             with self._lock:
@@ -4676,6 +4684,23 @@ class Session:
         with self._lock:
             self.summary.record_steer(actor, op, text, status, pinned_to_pr, now=self.clock())
         self._drain_replay()
+
+    def _apply_steer_event(
+        self, event: dict[str, Any], on_budget: Callable[[Literal["pause", "resume"]], None]
+    ) -> None:
+        budget, paused = event.get("budget"), event.get("paused")
+        if budget == "pause" or budget == "resume":
+            try:
+                on_budget(budget)
+            except Exception as exc:
+                self._warn("steer-budget", f"telemetry: steer budget skipped ({type(exc).__name__})")
+        actor, op, status, text = (event.get(key) for key in ("actor", "op", "status", "text"))
+        if isinstance(actor, str) and isinstance(op, str) and isinstance(status, str) and (
+            text is None or isinstance(text, str)
+        ):
+            self.record_steer(actor, op, text, status, event.get("pinned_to_pr") is True)
+        if type(paused) is bool:
+            self.set_paused(paused)
 
     def wall_clock(self, seconds: float) -> None:
         """#199: the run was stopped past its budget after `seconds` holding its slot."""

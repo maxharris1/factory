@@ -105,6 +105,7 @@ FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 # How long run waits, once the command has exited, for `output` to drain the
 # rest of its stdout (a process the command left behind may hold the pipe).
 OUTPUT_GRACE_SECONDS = 5.0
+BUDGET_PAUSE_POLL_SECONDS = 0.2
 TRANSIENT_ERRORS = (sqlite3.Error, OSError)
 # #199: how long a command past its budget has between SIGTERM and SIGKILL.
 WALL_CLOCK = "wall-clock"
@@ -1276,7 +1277,7 @@ def follow(
         beat, interval, log, on_end=lambda: control.stop(signal.SIGTERM, "the job ended")
     )
     previous: dict[int, object] = {}
-    timer: threading.Timer | None = None
+    watch: _BudgetWatch | None = None
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         control.stop(signum, f"got signal {signum}")
@@ -1294,25 +1295,55 @@ def follow(
             log(f"not starting: {control.reason}")
             return 128 + control.signum
         if budget is not None:
-            timer = threading.Timer(budget.remaining(), _out_of_budget, (budget, control, log))
-            timer.daemon = True
-            timer.start()
+            watch = _BudgetWatch(budget, control, log)
+            watch.start()
         code = body(control)
-        if timer is not None:
+        if watch is not None:
+            assert budget is not None
             ended_past_budget = budget.remaining() <= 0
-            timer.cancel()
-            timer.join()
+            watch.cancel()
+            watch.join()
             if ended_past_budget and control.signum is None:
                 _expire(budget, log, "its device stopped its remote worker")
         return _past_budget(code, budget)
     finally:
-        if timer is not None:
-            timer.cancel()
+        if watch is not None:
+            watch.cancel()
+            watch.join()
         heartbeat.stop()
         for signum, handler in previous.items():
             signal.signal(signum, handler)  # type: ignore[arg-type]
         if prepared and teardown is not None:
             teardown()
+
+
+class _BudgetWatch:
+    """Stops a follow's Control once its budget, pause credit included, runs out."""
+
+    def __init__(self, budget: Budget, control: Control, log: Log) -> None:
+        self._budget, self._control, self._log = budget, control, log
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._watch, name="orch-budget", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def cancel(self) -> None:
+        self._done.set()
+
+    def join(self) -> None:
+        self._thread.join()
+
+    def _watch(self) -> None:
+        budget = self._budget
+        while not self._done.is_set() and self._control.signum is None:
+            left = budget.remaining()
+            if left <= 0:
+                if not self._done.is_set():
+                    _out_of_budget(budget, self._control, self._log)
+                return
+            # paused, the deadline moves with the clock; the floor keeps a spent budget from spinning
+            self._done.wait(max(left, BUDGET_PAUSE_POLL_SECONDS) if budget.paused else left)
 
 
 def _out_of_budget(budget: Budget, control: Control, log: Log) -> None:

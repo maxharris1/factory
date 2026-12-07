@@ -2297,3 +2297,72 @@ def test_feed_without_output_cannot_hold_up_an_exited_child(monkeypatch, capfd) 
         assert capfd.readouterr().out == "the brief\n"
     finally:
         release.set()
+
+
+def _follow_steered(budget: job_run.Budget, steer, until: float) -> tuple[int, float, list[str]]:
+    """Run a remote follow whose body applies steer(budget, elapsed) until `until` seconds pass."""
+    logs: list[str] = []
+    started = time.monotonic()
+
+    def body(control: job_run.Control) -> int:
+        while control.signum is None:
+            elapsed = time.monotonic() - started
+            if elapsed >= until:
+                return 0
+            steer(budget, elapsed)
+            control.wait(0.02)
+        return 143
+
+    code = job_run.follow(body, beat=lambda: None, interval=1, log=logs.append, budget=budget)
+    return code, time.monotonic() - started, logs
+
+
+def test_follow_with_a_paused_budget_runs_past_its_seconds_and_ends_cleanly_after_resume() -> None:
+    def steer(budget: job_run.Budget, elapsed: float) -> None:
+        if elapsed < 0.6:
+            budget.pause()
+        else:
+            budget.resume()
+
+    budget = job_run.Budget(0.3, max_pause_seconds=5)
+    code, took, logs = _follow_steered(budget, steer, until=0.7)
+    assert (code, budget.expired, logs) == (0, False, [])
+    assert took >= 0.7
+
+
+def test_follow_with_a_budget_paused_forever_expires_after_its_pause_credit() -> None:
+    budget = job_run.Budget(0.3, max_pause_seconds=0.3)
+    code, took, logs = _follow_steered(budget, lambda b, _e: b.pause(), until=10)
+    assert code == 128 + signal.SIGTERM
+    assert (budget.expired, budget.signum) == (True, signal.SIGTERM)
+    assert 0.6 <= took < 5
+    assert any("stopping its remote worker" in line for line in logs)
+
+
+def test_follow_honors_a_pause_that_lands_with_little_budget_left() -> None:
+    now = [0.0]
+    budget = job_run.Budget(0.3, clock=lambda: now[0], max_pause_seconds=5)
+
+    def body(_control: job_run.Control) -> int:
+        now[0] = 0.25
+        budget.pause()
+        time.sleep(0.6)
+        now[0] = 0.5
+        budget.resume()
+        return 0
+
+    code = job_run.follow(body, beat=lambda: None, interval=1, log=lambda _m: None, budget=budget)
+    assert (code, budget.expired) == (0, False)
+
+
+def test_follow_without_a_pause_expires_on_its_exact_budget() -> None:
+    budget = job_run.Budget(0.3, max_pause_seconds=5)
+    code, took, _ = _follow_steered(budget, lambda _b, _e: None, until=10)
+    assert (code, budget.expired) == (128 + signal.SIGTERM, True)
+    assert 0.3 <= took < 5
+
+
+def test_follow_leaves_no_budget_thread_behind() -> None:
+    for until, budget in ((0.05, job_run.Budget(60)), (10, job_run.Budget(0.1, max_pause_seconds=0))):
+        _follow_steered(budget, lambda b, _e: b.pause(), until=until)
+        assert [t.name for t in threading.enumerate() if t.name == "orch-budget"] == []

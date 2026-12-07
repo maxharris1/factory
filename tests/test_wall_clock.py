@@ -166,7 +166,7 @@ def test_a_remote_run_that_ends_in_time_stays_successful_when_its_timer_cleanup_
         now[0] = 59.9
         return 0
 
-    with patch.object(job_run.threading, "Timer", LateCancel):
+    with patch.object(job_run, "_BudgetWatch", LateCancel):
         code = job_run.follow(
             ends_in_time, beat=lambda: None, interval=0.1, log=lambda _m: None, budget=budget
         )

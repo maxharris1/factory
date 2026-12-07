@@ -1818,6 +1818,11 @@ def _job_run_command(argv: list[str]) -> int:
     budget = job_run.Budget(timeout_seconds)  # #199: the brief prints it
     try:
         if placed.remote:
+            remote_output = session.consume if session is not None else None
+            if session is not None and placed.steers(harness):
+                remote_output = functools.partial(
+                    session.consume, on_steer_budget=lambda op: budget.pause() if op == "pause" else budget.resume()
+                )
             code = job_run.follow(
                 lambda control: placed.follow(
                     harness,
@@ -1825,7 +1830,7 @@ def _job_run_command(argv: list[str]) -> int:
                     brief[0],
                     control,
                     report_env=session is not None,
-                    output=session.consume if session is not None else None,
+                    output=remote_output,
                     budget=budget,
                     secret_env=secret_binding,
                 ),
