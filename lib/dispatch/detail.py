@@ -883,6 +883,8 @@ class DetailMixin:
             context["qa_gate"] = qa_gate
         if action == "build" and ticket.current_head is not None:
             context["start_head"] = ticket.current_head
+        if action == "review" and ticket.changed_lines is not None and ticket.current_head == head:
+            context["changed_lines"] = ticket.changed_lines
         if action in ("plan", "build") and ticket.brief_text:
             context.update(brief_text=ticket.brief_text, brief_url=ticket.brief_url)
         if action in ("build", "fix") and ticket.brief_text:
