@@ -148,7 +148,7 @@ NET_NEW = (
     "lib/dashboard_static/js/routing_editor.js",
 )
 COPIED = (*NET_NEW, "config/routing.yml", "lib/schema.py", "lib/factory_md.py", "lib/role_router.py", "lib/dashboard_pages/routing.py", "lib/exposure.py",
-          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py", "model/chart.mmd")
+          "lib/harnesses/__init__.py", "lib/dashboard_pages/cockpit.py", "model/chart.mmd", "tests/dashboard_test_support.py")
 
 REPRODUCE = f"""\
     git worktree add --detach /tmp/golden-$sha $sha

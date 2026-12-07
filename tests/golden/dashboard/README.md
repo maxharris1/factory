@@ -43,5 +43,6 @@ From the repo root, with `sha` set to one of them:
     cp lib/harnesses/__init__.py /tmp/golden-$sha/lib/harnesses/__init__.py
     cp lib/dashboard_pages/cockpit.py /tmp/golden-$sha/lib/dashboard_pages/cockpit.py
     cp model/chart.mmd /tmp/golden-$sha/model/chart.mmd
+    cp tests/dashboard_test_support.py /tmp/golden-$sha/tests/dashboard_test_support.py
     (cd /tmp/golden-$sha && GOLDEN_UPDATE=1 python3 -m pytest -q -p no:cacheprovider tests/test_dashboard_golden.py)
     diff -r tests/golden/dashboard /tmp/golden-$sha/tests/golden/dashboard
