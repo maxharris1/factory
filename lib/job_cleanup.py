@@ -140,9 +140,10 @@ from pathlib import Path
 from typing import TextIO
 
 from lib import health, job_leftovers, remote, scratch, telemetry, worktrees
-from lib.device_deploy import PICK_PYTHON, PROBE_JOB, Target, targets
+from lib.device_deploy import PROBE_JOB, Target, targets
 from lib.job_leftovers import GONE, WORKER_RECORD, disk_bytes
 from lib.remote import (
+    PICK_PYTHON,
     SSH_UNREACHABLE,
     CaptureTransport,
     RemoteError,

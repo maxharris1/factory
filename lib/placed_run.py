@@ -120,6 +120,7 @@ from lib.remote import (
     harness_launched,
     launch_script,
     new_tag,
+    orch_runner,
     plain_branch,
     preflight,
     run_file,
@@ -167,8 +168,8 @@ def _remote_steer_runner(
     root = device.factory_root_for(owner)
     if driver is None or driver.name not in RESUME_SPECS or root is None:
         return ()
-    return (
-        f"{root}/bin/orch", "steer-run", "--spool", run_file(target, "steer"),
+    return orch_runner(
+        root, "steer-run", "--spool", run_file(target, "steer"),
         "--job-id", target.job_id, "--harness", driver.name, "--",
     )
 
