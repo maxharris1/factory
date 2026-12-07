@@ -22,6 +22,7 @@ from lib import usage_readings
 from lib.dashboard import collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
+from lib.schema import EFFORTS
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded  # noqa: F401
 
@@ -628,6 +629,111 @@ def _readings(connection: sqlite3.Connection) -> None:
     _store(connection, "codex", "codex-bot", "pc",
            Reading("five_hour", 0.5, int(NOW + 3600), NOW - 3 * 3600),
            Reading("seven_day", 0.5, int(NOW + 86400), NOW - 3 * 3600))
+
+
+def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None,
+                capture_panel: str | None = None) -> list[dict]:
+    from lib.dashboard_page import page_script
+    html = render_pages(snapshots[0])["index.html" if page == "main" else f"{page}.html"]
+    assert '<script src="/app.js" defer></script>' in html
+    script = page_script(snapshots[0].get("statechart"))
+    harness = HARNESS.replace(
+        "const status = JSON.parse(statusText);",
+        "const series = JSON.parse(statusText); let status = series[0]; let polled = 0;",
+    ).replace(
+        "return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
+        "const s = series[Math.min(polled++, series.length - 1)]; status = s;"
+        " return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(s)}); };",
+    ).replace("}, 200);\n", "}, 2500 * " + str(len(snapshots)) + ");\n").replace(
+        "  createElement: (tag) => new Node(tag),",
+        "  createElement: (tag) => new Node(tag),\n  querySelectorAll: (sel) => { const out = [];"
+        " (function walk(n) { if (n.tagName === 'canvas') out.push(n); n.children.forEach(walk); })(body);"
+        " return out; },",
+    )
+    harness = harness.replace(
+        "eval(script);",
+        "global.requestAnimationFrame = () => 0; global.performance = global.performance || {now: () => 0};"
+        " eval(script.replace('return {bind: bind,', 'global.__strips = () => STRIPS; return {bind: bind,'));"
+        " const seen = [];"
+        " global.__snap = () => { const out = {}; global.__strips().forEach((s, k) => {"
+        " out[k] = {beats: s.beats, burst: s.props.burst}; });"
+        + (f" out.html = ids[{json.dumps(capture_panel)}].children.map(c => c.html()).join('');" if capture_panel else "")
+        + " seen.push(out); };",
+    )
+    harness = harness.replace(
+        "process.stdout.write(JSON.stringify({fetches, steps,",
+        "process.stdout.write(JSON.stringify({fetches, steps, seen,",
+    )
+    script = script.replace("    PX.bind();\n", "    PX.bind();\n    if (global.__snap) global.__snap();\n")
+    ids = ids or BAR + ["hud", "lanes", "just-happened", "intake"]
+    return run_harness(tmp_path, harness, script, snapshots, page, ids, [])["seen"]
+
+
+SAVED_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
+FLAT_LINE = "build: claude 50, codex 25, gemini 25; review: claude 25, codex 50, gemini 25"
+ROUTING_EDITOR = {
+    "generated_at_epoch": 1_800_000_000.0,
+    "routing_editor": {
+        "state": "ok", "version": 4, "saved_by": "max", "saved_at": 1_799_999_700.0,
+        "name": None, "pools": {},
+        "shares": {"claude": {"difficulty": "hard", "build": 50, "review": 50},
+                   "codex": {"difficulty": "any", "build": 25, "review": 50},
+                   "gemini": {"difficulty": "easy", "build": 25, "review": 0}},
+        "catalog": {
+            "claude": [{"model": "claude-opus-5-5", "efforts": list(EFFORTS)}],
+            "codex": [{"model": "gpt-6.2-astra", "efforts": list(EFFORTS)},
+                      {"model": "gpt-6.2-sol", "efforts": list(EFFORTS)}],
+            "cursor": [{"model": "claude-opus-4-6", "efforts": list(EFFORTS)},
+                       {"model": "gpt-5.4", "efforts": list(EFFORTS)}],
+            "gemini": [{"model": "gemini-4-neon", "efforts": list(EFFORTS)}],
+        },
+        "audit": [
+            {"id": 5, "at": 1_799_999_955.0, "actor": "sam", "action": "save", "result": "refused",
+             "error": "build-total", "previous": SAVED_LINE, "new": "refused"},
+            {"id": 4, "at": 1_799_999_700.0, "actor": "max", "action": "save", "result": "applied",
+             "error": None, "previous": "defaults", "new": SAVED_LINE},
+            {"id": 3, "at": 1_799_992_380.0, "actor": "max", "action": "reset", "result": "applied",
+             "error": None, "previous": FLAT_LINE, "new": "defaults"},
+            {"id": 2, "at": 1_799_899_200.0, "actor": "max", "action": "save", "result": "applied",
+             "error": None, "previous": "defaults", "new": FLAT_LINE},
+        ],
+        "rows": [
+            {"harness": "claude", "difficulty": "hard",
+             "build": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},
+             "review": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 50, "flag": None},
+             "plan": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 100, "flag": None},
+             "orchestrate": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 100, "flag": None},
+             "qa": {"model": "claude-opus-5-5", "listed": True, "on": True, "share": 100, "flag": None}},
+            {"harness": "codex", "difficulty": "any",
+             "build": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 25, "flag": None},
+             "review": {"model": "gpt-6.2-sol", "listed": True, "on": True, "share": 50, "flag": None},
+             "plan": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 0, "flag": None},
+             "orchestrate": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 0, "flag": None},
+             "qa": {"model": "gpt-6.2-astra", "listed": True, "on": True, "share": 0, "flag": None}},
+            {"harness": "cursor", "difficulty": "any",
+             "build": {"model": "claude-opus-4-6", "listed": True, "on": False, "share": None, "flag": "unmentioned"},
+             "review": {"model": "gpt-5.4", "listed": True, "on": False, "share": None, "flag": "unmentioned"},
+             "plan": {"model": None, "listed": False, "on": False, "share": None, "flag": None},
+             "orchestrate": {"model": None, "listed": False, "on": False, "share": None, "flag": None},
+             "qa": {"model": None, "listed": False, "on": False, "share": None, "flag": None}},
+            {"harness": "gemini", "difficulty": "easy",
+             "build": {"model": None, "listed": False, "on": False, "share": 25, "flag": "unlisted"},
+             "review": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None},
+             "plan": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None},
+             "orchestrate": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None},
+             "qa": {"model": "gemini-4-neon", "listed": True, "on": True, "share": 0, "flag": None}},
+        ],
+        "live": {"state": "ok", "since": 1_799_395_140.0, "computed_at": 1_799_999_940.0, "roles": {
+            "build": {"tickets": 8, "risk_high": 2, "plan_first": 3, "overlap": 1, "rows": [
+                {"harness": "codex", "model": "gpt-6.2-astra", "tickets": 4, "risk_high": 1, "plan_first": 2},
+                {"harness": "claude", "model": "claude-opus-5-5", "tickets": 2, "risk_high": 0, "plan_first": 1},
+                {"harness": "gemini", "model": "gemini-3", "tickets": 1, "risk_high": 1, "plan_first": 0},
+                {"harness": "grok", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0},
+                {"harness": "claude", "model": None, "tickets": 1, "risk_high": 0, "plan_first": 0}]},
+            "review": {"tickets": 0, "risk_high": 0, "plan_first": 0, "overlap": 0, "rows": []},
+        }},
+    },
+}
 
 
 def efficiency_snapshot(tmp_path: Path, *, readings: bool = True, telemetry: tuple[dict, ...] = ()) -> dict:

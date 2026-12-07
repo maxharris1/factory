@@ -102,6 +102,9 @@ projects:
       natural_label: intake-clarify
   - repo: maxharris1/tracy-harris-coaching
     factory_ref: main
+    intake:
+      label: factory:ready
+      natural_label: intake-clarify
   # The factory's own PRs: GitHub only, no Linear. They are built outside
   # the queue, so a trusted builder ready starts review (README "Poll").
   # factory.md sets ship: handoff and finish_line: merge, so the poller

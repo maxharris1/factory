@@ -33,7 +33,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     BAR,
     CHIPS,
     CHROME,
-    HARNESS,
     INTAKE_ITEMS,
     NODE,
     STATES,
@@ -47,6 +46,7 @@ from tests.dashboard_test_support import (  # noqa: F401
     _page_with_status_stub,
     _row,
     _run_page,
+    _run_series,
     _section,
     _shape,
     _telemetry_tiles,
@@ -55,7 +55,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     browser,
     needs_chrome,
     needs_node,
-    run_harness,
 )
 from tests.merge_queue_support import sha
 from tests.test_ready_ci_gate import approved_then_pushed_pending
@@ -670,44 +669,6 @@ def test_server_render_equals_script_render(tmp_path: Path, panel: str, build) -
     inner = server[server.index(">") + 1 : server.rindex("<")]
     out = _run_page(tmp_path, snapshot, "main", BAR + ["hud", panel])
     assert _shape(out["html"][panel]) == _shape(inner)
-
-
-def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None,
-                capture_panel: str | None = None) -> list[dict]:
-    from lib.dashboard_page import page_script
-    html = render_pages(snapshots[0])["index.html" if page == "main" else f"{page}.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshots[0].get("statechart"))
-    harness = HARNESS.replace(
-        "const status = JSON.parse(statusText);",
-        "const series = JSON.parse(statusText); let status = series[0]; let polled = 0;",
-    ).replace(
-        "return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };",
-        "const s = series[Math.min(polled++, series.length - 1)]; status = s;"
-        " return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(s)}); };",
-    ).replace("}, 200);\n", "}, 2500 * " + str(len(snapshots)) + ");\n").replace(
-        "  createElement: (tag) => new Node(tag),",
-        "  createElement: (tag) => new Node(tag),\n  querySelectorAll: (sel) => { const out = [];"
-        " (function walk(n) { if (n.tagName === 'canvas') out.push(n); n.children.forEach(walk); })(body);"
-        " return out; },",
-    )
-    harness = harness.replace(
-        "eval(script);",
-        "global.requestAnimationFrame = () => 0; global.performance = global.performance || {now: () => 0};"
-        " eval(script.replace('return {bind: bind,', 'global.__strips = () => STRIPS; return {bind: bind,'));"
-        " const seen = [];"
-        " global.__snap = () => { const out = {}; global.__strips().forEach((s, k) => {"
-        " out[k] = {beats: s.beats, burst: s.props.burst}; });"
-        + (f" out.html = ids[{json.dumps(capture_panel)}].children.map(c => c.html()).join('');" if capture_panel else "")
-        + " seen.push(out); };",
-    )
-    harness = harness.replace(
-        "process.stdout.write(JSON.stringify({fetches, steps,",
-        "process.stdout.write(JSON.stringify({fetches, steps, seen,",
-    )
-    script = script.replace("    PX.bind();\n", "    PX.bind();\n    if (global.__snap) global.__snap();\n")
-    ids = ids or BAR + ["hud", "lanes", "just-happened", "intake"]
-    return run_harness(tmp_path, harness, script, snapshots, page, ids, [])["seen"]
 
 
 @needs_node
