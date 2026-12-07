@@ -167,9 +167,9 @@ from lib.commands.common import (
 from lib.commands.config import (
     _check_config,
     _doctor,
-    _doctor_runtime,
     _install_skills,
 )
+from lib.doctor_runtime import doctor_runtime
 from lib.commands.qa import (
     _qa,
     _qa_runtime,
@@ -241,7 +241,7 @@ commands:
   check-handoff    validate a local handoff body against a job
   install-skills   install the pinned pstack and router skills
   doctor           canary the pinned poteto-mode skill
-  doctor-runtime   check PyYAML and the shared dispatcher database
+  doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
@@ -841,7 +841,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv[0] == "doctor":
         return _call(_doctor, argv[1:])
     if argv[0] == "doctor-runtime":
-        return _call(_doctor_runtime, argv[1:])
+        return _call(doctor_runtime, argv[1:])
     if argv[0] == "eval-report":
         return _call(_eval_report, argv[1:])
     if argv[0] == "log-message":

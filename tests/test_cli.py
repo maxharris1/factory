@@ -528,11 +528,7 @@ def test_doctor_runtime_requires_orch_db(monkeypatch, capsys) -> None:
     assert "ORCH_DB is not set" in capsys.readouterr().err
 
 
-def test_doctor_runtime_accepts_existing_sqlite_db(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-) -> None:
+def healthy_runtime(tmp_path: Path, monkeypatch, capsys) -> None:
     database = tmp_path / "orch.db"
     orch_config = tmp_path / "orch.yml"
     orch_config.write_text(
@@ -561,8 +557,70 @@ def test_doctor_runtime_accepts_existing_sqlite_db(
     monkeypatch.setenv("PATH", str(wrapper.parent))
     monkeypatch.setenv("ORCH_DB", str(database))
 
+
+def test_doctor_runtime_accepts_existing_sqlite_db(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    healthy_runtime(tmp_path, monkeypatch, capsys)
+
     assert cli.main(["doctor-runtime"]) == 0
     assert capsys.readouterr().out == "ok\n"
+
+
+@pytest.mark.parametrize(
+    ("missing", "packages"),
+    [(("yaml",), ["PyYAML"]), (("markdown_it",), ["markdown-it-py"]),
+     (("yaml", "markdown_it"), ["PyYAML", "markdown-it-py"])],
+    ids=["yaml", "markdown_it", "both"],
+)
+def test_doctor_runtime_names_each_python_module_that_does_not_import(
+    tmp_path: Path, monkeypatch, capsys, missing: tuple[str, ...], packages: list[str]
+) -> None:
+    healthy_runtime(tmp_path, monkeypatch, capsys)
+    for module in missing:
+        monkeypatch.setitem(sys.modules, module, None)
+
+    assert cli.main(["doctor-runtime"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        f"orch doctor-runtime: {package} ({module}) is not importable under {sys.executable}"
+        for module, package in zip(missing, packages)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("missing", "packages"),
+    [(("yaml",), ["PyYAML"]), (("markdown_it",), ["markdown-it-py"]),
+     (("yaml", "markdown_it"), ["PyYAML", "markdown-it-py"])],
+    ids=["yaml", "markdown_it", "both"],
+)
+def test_bin_orch_doctor_runtime_names_each_python_module_that_does_not_import(
+    tmp_path: Path, missing: tuple[str, ...], packages: list[str]
+) -> None:
+    for module in missing:
+        (tmp_path / f"{module}.py").write_text(
+            f"raise ImportError('no {module}')\n", encoding="utf-8"
+        )
+    env = {key: value for key, value in os.environ.items() if key != "ORCH_DB"}
+    env["PYTHONPATH"] = str(tmp_path)
+
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "orch"), "doctor-runtime"],
+        cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+    )
+
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    lines = result.stderr.splitlines()
+    for module, package in zip(missing, packages):
+        assert (
+            f"orch doctor-runtime: {package} ({module}) is not importable under {sys.executable}"
+            in lines
+        )
+    assert "orch doctor-runtime: ORCH_DB is not set" in lines
 
 
 def test_doctor_runtime_rejects_database_without_runtime_tables(

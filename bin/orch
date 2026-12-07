@@ -4,8 +4,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lib.cli import main as cli_main
-
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["doctor-runtime"]:
+        from lib.doctor_runtime import doctor_runtime
+
+        raise SystemExit(doctor_runtime(sys.argv[2:]))
+    from lib.cli import main as cli_main
+
     raise SystemExit(cli_main())
