@@ -19,7 +19,7 @@ import pytest
 from lib import lane_limit
 from lib.dashboard import _blocked_by, render_pages
 from lib.dashboard_evals import evals_json
-from lib.dashboard_pages import backlog, mc_shell
+from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
@@ -1773,6 +1773,40 @@ def test_a_passed_row_keeps_its_card_and_draft_on_the_driver_tab_across_a_poll(t
         assert after["card"][3] <= after["passed"][1], (after["card"], after["passed"])
     else:
         assert after["card"][0] >= after["passed"][2], (after["card"], after["passed"])
+
+
+WORDS_ROWS = {"301": ("unsat", "change-criterion"), "302": ("question", "answer")}
+
+
+def _words_rows(snapshot: dict) -> dict:
+    template = snapshot["tickets"][0]
+    snapshot["tickets"] = snapshot["tickets"] + [dict(
+        template, repo="acme/app", ticket_id=ticket_id, state="waiting-max", title=f"ticket {ticket_id}",
+        state_age_seconds=9000, wait={"why": why, "comment_id": "C1", "detail": None}, actions=[action, "close"])
+        for ticket_id, (why, action) in WORDS_ROWS.items()]
+    return snapshot
+
+
+@pytest.mark.parametrize("width", [390, 640, 1080])
+def test_each_words_ask_in_the_note_bar_fits_the_card(tmp_path: Path, width: int) -> None:
+    with _chrome(tmp_path, width=width, snapshot=_words_rows(_snapshot(tmp_path)),
+                 handler=_bulk_site(201)) as (chrome, site):
+        _open(chrome, site, "inbox.html")
+        seen = {}
+        for ticket_id, (_, action) in WORDS_ROWS.items():
+            row = f"document.querySelector('#in-list li[data-key=\"acme/app#{ticket_id}\"]')"
+            tile = f"document.querySelector('#in-card button.in-opt[data-act=\"{action}\"]')"
+            chrome.wait_for(f"!!{row}", f"row {ticket_id} listed")
+            chrome.run(f"{row}.click(); true")
+            chrome.wait_for(f"!!{tile}", f"the {action} tile drew once signed in")
+            chrome.run(f"{tile}.click(); true")
+            chrome.wait_for("document.activeElement === document.querySelector('#in-card input[data-note=\"bar\"]')",
+                            f"the blank {action} focused the note bar")
+            seen[action] = (chrome.run("document.querySelector('#in-card .in-note-lab').textContent"),
+                            chrome.run(SCROLL))
+    for action, (ask, scroll) in seen.items():
+        assert ask == inbox.OPTIONS[action].ask, action
+        assert scroll == {"page": 0, "wider": []}, (action, scroll)
 
 
 def _accounts_handler(*, signed_in: bool = True, policy: str | None = None,

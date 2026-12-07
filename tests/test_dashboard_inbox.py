@@ -822,6 +822,7 @@ def test_enter_on_a_focused_row_picks_it(tmp_path: Path, seeded: dict) -> None:
 
 
 ACT_URL = "/api/act"
+NOTE_BAR = ["data-note", "bar"]
 HEAD_URL = "/api/head"
 HEAD = "a" * 40
 HEAD_OK = {HEAD_URL: {"status": 200, "body": {"head": HEAD}}}
@@ -1500,6 +1501,59 @@ def test_a_words_tile_queues_the_bar_text_behind_undo(tmp_path: Path, seeded: di
         *queued, ["button", "Undo"], ["settle", None], ["focus", NOTE_BAR], ["value", None], ["timers", None]])
     assert {"value": "Use sqlite."} in undone["steps"]
     assert ACT_URL not in undone["api"]
+
+
+UNSENT = [
+    (409, {"error": "head-changed", "head": "b" * 40}),
+    (429, {"error": "rate-limited"}),
+    (502, {"error": "github", "github_status": 422}),
+    (None, None),
+]
+
+
+@needs_node
+@pytest.mark.parametrize("name", WORDS_ACTIONS)
+@pytest.mark.parametrize(("status", "body"), UNSENT)
+def test_a_words_send_that_posts_nothing_gives_the_words_back_to_the_bar(
+        tmp_path: Path, seeded: dict, name: str, status: int | None, body: dict | None) -> None:
+    api = SESSION | HEAD_OK | ({ACT_URL: {"status": status, "body": body}} if status else {})
+    out = _card(tmp_path, _words_row(seeded, name), api, [
+        ["focus", NOTE_BAR], ["type", "Fix header overlap at 600px."], ["press", ["data-act", name]], ["settle", None],
+        ["button", "Send now"], ["settle", None], ["focus", NOTE_BAR], ["value", None]])
+    assert [post["body"]["words"] for post in out["posts"] if post["url"] == ACT_URL] == [
+        "Fix header overlap at 600px."]
+    assert {"value": "Fix header overlap at 600px."} in out["steps"]
+
+
+@needs_node
+def test_request_changes_sends_its_words_again_to_a_moved_head(tmp_path: Path, seeded: dict) -> None:
+    moved = "b" * 40
+    api = SESSION | HEAD_OK | {ACT_URL: {"status": 409, "body": {"error": "head-changed", "head": moved}}}
+    send = [["press", ["data-act", "request-changes"]], ["settle", None], ["button", "Send now"], ["settle", None]]
+    out = _card(tmp_path, _words_row(seeded, "request-changes"), api, [
+        ["focus", NOTE_BAR], ["type", "Fix header overlap at 600px."], *send, ["button", "Open"], *send])
+    assert [(post["body"]["head"], post["body"]["words"]) for post in out["posts"] if post["url"] == ACT_URL] == [
+        (HEAD, "Fix header overlap at 600px."), (moved, "Fix header overlap at 600px.")]
+
+
+TYPED_WORDS = [["focus", NOTE_BAR], ["type", "Fix the gap."], ["press", ["data-act", "request-changes"]],
+               ["settle", None]]
+
+
+@needs_node
+@pytest.mark.parametrize(("ended", "acts"), [
+    ([*TYPED_WORDS, ["button", "Send now"]], ["request-changes"]),
+    ([*CLOSE_HELD, *TYPED_WORDS], ["close"]),
+])
+def test_words_an_ended_sign_in_did_not_post_come_back_to_the_bar(tmp_path: Path, seeded: dict, ended: list,
+                                                                   acts: list) -> None:
+    api = SESSION | HEAD_OK | SIGNIN_FLOW | {ACT_URL: {"status": 401, "body": {"error": "not-signed-in"}}}
+    api["/api/signin/poll"] = {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}
+    out = _card(tmp_path, _words_row(seeded, "request-changes"), api, [
+        *ended, ["settle", None], ["button", "Sign in with GitHub"], ["timers", None], ["settle", None],
+        ["focus", NOTE_BAR], ["value", None]])
+    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == acts
+    assert {"value": "Fix the gap."} in out["steps"]
 
 
 @needs_node
