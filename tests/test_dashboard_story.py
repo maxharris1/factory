@@ -23,7 +23,9 @@ def _patched(text: str, edits: list[tuple[str, str]]) -> str:
 
 
 STORY_HARNESS = _patched(HARNESS, [
-    ("global.location = {hash, ", "global.location = {search: hash, hash: '', "),
+    ("global.location = {hash, ",
+     "global.location = {search: hash.startsWith('#') ? '' : hash.split('#')[0], "
+     "hash: hash.includes('#') ? hash.slice(hash.indexOf('#')) : '', "),
     ("  focus() { global.document.activeElement = this; }",
      "  get open() { return 'open' in this.attrs; }\n"
      "  set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }\n"
@@ -189,7 +191,7 @@ def test_an_untracked_ticket_shows_a_plain_not_found_message(tmp_path: Path) -> 
 
 
 @needs_node
-@pytest.mark.parametrize("query", ["", "?ticket=", "?other=1"])
+@pytest.mark.parametrize("query", ["", "?ticket=", "?other=1", "#t=", "#other=1", "#"])
 def test_no_ticket_parameter_says_no_ticket_chosen(tmp_path: Path, query: str) -> None:
     snapshot = _fixture(tmp_path)
     markup = _story(tmp_path, snapshot, query)
@@ -209,6 +211,18 @@ def test_the_served_story_page_is_built(tmp_path: Path) -> None:
 @needs_node
 def test_the_address_may_encode_the_slash_too(tmp_path: Path) -> None:
     markup = _story(tmp_path, _fixture(tmp_path), "?ticket=" + urllib.parse.quote(RUNNING, safe=""))
+    assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{RUNNING}">')
+
+
+@needs_node
+@pytest.mark.parametrize("address", [
+    "#t=" + urllib.parse.quote(RUNNING, safe=""),
+    "#t=" + urllib.parse.quote(RUNNING, safe="") + "&ci=1",
+    "?ticket=" + urllib.parse.quote(RUNNING, safe="") + "#t=" + urllib.parse.quote(QUEUED, safe=""),
+    "?ticket=#t=" + urllib.parse.quote(RUNNING, safe=""),
+])
+def test_story_accepts_hash_ticket_address_with_query_precedence(tmp_path: Path, address: str) -> None:
+    markup = _story(tmp_path, _fixture(tmp_path), address)
     assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{RUNNING}">')
 
 
@@ -1295,3 +1309,31 @@ def test_story_core_draws_an_open_flow_map_journey_without_the_flowmap_script(tm
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"drawn": True, "asked": 0}
+
+
+CORE_QA = r"""
+const [script, runs, rev] = process.argv.slice(2);
+const core = new Function('window', 'FLOWMAP', require('fs').readFileSync(script, 'utf8') + '\nreturn {qaHistoryRev: qaHistoryRev, qaStale: qaStale};');
+const {qaHistoryRev, qaStale} = core({matchMedia: () => ({matches: false})}, {});
+const rec = {qa: JSON.parse(runs)};
+console.log(JSON.stringify({rev: qaHistoryRev(rec.qa), fresh: qaStale({qa_rev: rev}, rec), moved: qaStale({qa_rev: rev + 'x'}, rec)}));
+"""
+
+
+@needs_node
+def test_story_core_qa_history_rev_matches_python_and_marks_stale_qa(tmp_path: Path) -> None:
+    from lib.dashboard import _qa_history_rev
+
+    runs = [
+        {"run": 1, "runner": "codex-bot", "arm": "a", "state": "reported", "scope": "ac-1", "result": "pass",
+         "lanes": 2, "passed": 2, "total": 2, "evidence": "https://example.test/e", "comment": 7, "pr": 12,
+         "elapsed_seconds": 41},
+        {"run": 2, "runner": "gemini-bot", "state": "running", "elapsed_seconds": 9},
+    ]
+    rev = _qa_history_rev(runs)
+    (tmp_path / "core.js").write_text(story.SCRIPT_CORE, encoding="utf-8")
+    (tmp_path / "qa.js").write_text(CORE_QA, encoding="utf-8")
+    result = subprocess.run([NODE, str(tmp_path / "qa.js"), str(tmp_path / "core.js"), json.dumps(runs), rev],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"rev": rev, "fresh": False, "moved": True}

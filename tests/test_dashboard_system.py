@@ -215,16 +215,16 @@ def _version_href(statusline: str) -> list[str]:
     return re.findall(r'href="([^"]+)" data-seg="version"', statusline)
 
 
-def test_version_segment_links_to_the_drift_panel(tmp_path: Path) -> None:
+def test_version_segment_links_to_the_devices_panel(tmp_path: Path) -> None:
     html = render_pages(_snapshot(tmp_path))["health.html"]
-    assert _version_href(_no_script(html)) == ["health.html#drift"]
+    assert _version_href(_no_script(html)) == ["machine.html#mc-devices"]
     assert 'id="drift"' in _no_script(html)
 
 
 @needs_node
-def test_script_version_segment_links_to_the_drift_panel(tmp_path: Path) -> None:
+def test_script_version_segment_links_to_the_devices_panel(tmp_path: Path) -> None:
     out = _run_page(tmp_path, _snapshot(tmp_path), "health", BAR + ["hud"])
-    assert _version_href(out["html"]["statusline"]) == ["health.html#drift"]
+    assert _version_href(out["html"]["statusline"]) == ["machine.html#mc-devices"]
 
 
 def test_drift_colours_newest_older_and_unknown(tmp_path: Path) -> None:
@@ -1118,9 +1118,8 @@ def _browse(tmp_path: Path, snapshot: dict, *, phone: bool = False, script: bool
 
 LINKS = {
     "drift": (_snapshot, {"health.html#health-linear-listener--box", "#broken-health-linear-listener--box",
-                          "health.html#components",
-                          "health.html#drift"}),
-    "healthy": (_healthy, {"health.html#components", "health.html#drift", "health.html#health"}),
+                          "health.html#components"}),
+    "healthy": (_healthy, {"#hud"}),
 }
 
 

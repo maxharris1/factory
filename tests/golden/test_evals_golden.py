@@ -10,11 +10,11 @@ NAME = page_name(__file__)
 GOLDEN = {
     "evals.CSS": "8bb068c15598b0bd5e27dad2a3607b0aee89384c7a88efb31335bbfec89125d2",
     "seeded/main": "1c206fd1484ae4fb1072cedb13e3ada68a3cdbe6c9294b38074472c0d6b9d7b8",
-    "seeded/chrome": "a9026fa8a53bcb7edc801ae765f8ef33a9a011f106121e1699e61c60e1ef4099",
+    "seeded/chrome": "950be4f4af21c08b26427371746789c54d988a529cef925fbb5f35800e8f2245",
     "hostile/main": "8fa23e066ac211b3f178bf6f5fdaebd2243ab8bc1ced90f2144aef04925c7adc",
-    "hostile/chrome": "1f7c856f707e3e493aac537e9216a4ac47ffd491946bf64b0d1641e6e60ed30f",
+    "hostile/chrome": "5e2e94097b2146db0824aa4bf49502432b9ae34c50a71b1ccab660b883573461",
     "empty/main": "5feb27640c6d506c005acc70c1e1fe857c601ee5744d611075772e1402245230",
-    "empty/chrome": "c228726eb31fc5cac2504b0e08d7433e9385b6b9b2574b611502fd2de91fda50",
+    "empty/chrome": "5621f4029cdfd1aa44f3a11613194ad69ce0f79a057000ac27c0cba69b35ed95",
 }
 
 
