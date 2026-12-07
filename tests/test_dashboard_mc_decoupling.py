@@ -469,6 +469,30 @@ def test_mc_scripts_reference_only_board_of_from_tickets_js() -> None:
         assert refs <= {"boardOf"}, f"{name} references tickets.js bindings: {sorted(refs - {'boardOf'})}"
 
 
+EVALS_TO_REPORT = frozenset({
+    "EV_STATES", "EV_DAY", "EV_TIME", "evNumber", "evObject", "evDay", "evHas", "evKeys", "evCount", "evRollup",
+    "EV_REQUIRED", "evBundleFields", "evTime", "evMetric", "evWeek", "EV_CHECKS", "evValue", "evHalfUp", "evFixed",
+    "evFormat",
+})
+EVALS_STILL_SHARED = frozenset({"EV", "EVALS", "loadEvals"})
+
+
+def test_evals_validators_and_formatters_leave_evals_js() -> None:
+    legacy = _js_top_level_names(JS_DIR / "evals.js")
+    report = _js_top_level_names(JS_DIR / "report.js")
+    assert EVALS_TO_REPORT <= report
+    assert not legacy & report, sorted(legacy & report)
+    assert legacy == EVALS_STILL_SHARED | {"evalsBundle", "evCell", "drawEvals", "renderEvals"}
+
+
+def test_mc_scripts_reference_only_config_state_and_loader_from_evals_js() -> None:
+    legacy = _js_top_level_names(JS_DIR / "evals.js")
+    for name in MC_SCRIPTS:
+        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
+        refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
+        assert refs <= EVALS_STILL_SHARED, f"{name} references evals.js bindings: {sorted(refs - EVALS_STILL_SHARED)}"
+
+
 ROUTING_EDITOR_TO_ROUTING_MIX = frozenset({
     "RE", "RE_WORDS", "reReason", "reOut", "reResultOf", "reAppliedText", "reReconciled", "reTrack", "reButton",
 })
