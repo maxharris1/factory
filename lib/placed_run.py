@@ -76,13 +76,15 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import IO, BinaryIO
 
-from lib import steer_control
+from lib import harnesses, steer_control
 from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
 from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
 from lib.harness_env import account_unset
+from lib.harnesses.resume_steer import RESUME_SPECS
 from lib.job_run import OUTPUT_GRACE_SECONDS, Budget
 from lib.job_state import (
     LINK_DROP,
@@ -149,6 +151,26 @@ Log = Callable[[str], None]
 
 class PlacementError(Exception):
     """The placed job cannot be started. The message is one line."""
+
+
+def _remote_steer_runner(
+    target: RemoteTarget, device: Device, owner: str, argv: Sequence[str], spool: Path | None
+) -> tuple[str, ...]:
+    """`orch steer-run` words to start argv under, or none when the job cannot be steered.
+
+    It can be when the box has a steer spool, the harness's driver resumes
+    for steering (cursor, gemini) and the device names its factory_root.
+    """
+    if spool is None or not argv:
+        return ()
+    driver = harnesses.driver_for_command(os.path.basename(argv[0]), owner)
+    root = device.factory_root_for(owner)
+    if driver is None or driver.name not in RESUME_SPECS or root is None:
+        return ()
+    return (
+        f"{root}/bin/orch", "steer-run", "--spool", run_file(target, "steer"),
+        "--job-id", target.job_id, "--harness", driver.name, "--",
+    )
 
 
 @dataclass
@@ -283,6 +305,12 @@ class PlacedRun:
         # codex command runs by its bare name (the device's login PATH finds
         # it) and keeps each --add-dir only where the device has it.
         device = for_device(command)
+        try:
+            steer_spool = steer_control.spool_dir(os.environ)
+        except steer_control.SteerError as exc:
+            self.log(f"steer relay: off ({exc})")
+            steer_spool = None
+        runner = _remote_steer_runner(self.target, self.device, self.owner, device.argv, steer_spool)
         start = start_script(
             self.target,
             device.argv,
@@ -294,6 +322,7 @@ class PlacedRun:
             env_file=run_file(self.target, ENV_FILE) if report_env else None,
             unset=account_unset(self.owner, self.account_home),
             secret_env=secret_env,
+            runner=runner,
         )
         limits = (
             {"budget": max(1, math.ceil(budget.remaining())), "grace": math.ceil(budget.grace)}
@@ -317,11 +346,6 @@ class PlacedRun:
                 target=output, args=(os.fdopen(read_end, "rb"),), name="orch-output", daemon=True
             )
             reader.start()
-        try:
-            steer_spool = steer_control.spool_dir(os.environ)
-        except steer_control.SteerError as exc:
-            self.log(f"steer relay: off ({exc})")
-            steer_spool = None
         follower = Follower(
             self.transport,
             self.target,
@@ -329,6 +353,7 @@ class PlacedRun:
             log=self.log,
             grace=self.grace,
             steer_spool=steer_spool,
+            steer_relay=bool(runner),
         )
         try:
             end = follower.run(launch, brief, control)

@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from lib import remote, remote_follow, skill_probe, steer_control
+from lib import placed_run, remote, remote_follow, skill_probe, steer_control
+from lib.machines_yml import Device
 from lib.remote_follow import (
     EXITED,
     GONE,
@@ -1064,6 +1065,81 @@ def test_a_follow_that_cannot_steer_rejects_each_pending_steer_without_a_relay(t
         second.id: ("rejected", remote_follow.STEER_UNAVAILABLE),
     }
     assert remote_follow.STEER_UNAVAILABLE == "steer-unavailable"
+
+
+def placed_follow(
+    monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str], spool: Path | None,
+    factory_root: str | None = "/home/{bot}/fac tory",
+) -> tuple[Relays, remote.RemoteTarget, str]:
+    monkeypatch.setattr(placed_run.time, "time", lambda: 1000.0)
+    if spool is None:
+        monkeypatch.delenv(steer_control.SPOOL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(steer_control.SPOOL_ENV, str(spool))
+    target = remote.RemoteTarget(
+        device="pc", alias=f"fakepc-{owner}-bot", user=f"{owner}-bot", workdir_root="/w",
+        job_id="job1", tag="0" * 32,
+    )
+    device = Device(name="pc", slot_max=1, harnesses={owner: f"{owner}-bot"}, factory_root=factory_root)
+    transport = Relays([launched(), polled(0, "running"), polled(0, "exited 0")], [relay_answer("relayed")])
+    run = placed_run.PlacedRun(
+        pool=None, placement=None, device=device, owner=owner, log=lambda _: None,
+        transport=transport, account=f"{owner}-default", account_home=None, target=target,
+    )
+    assert run.follow(argv, {"ORCH_JOB_ID": "job1"}, b"brief", Stop()) == 0
+    return transport, target, transport.calls[0]
+
+
+def launch_of(target: remote.RemoteTarget, argv: list[str], runner: tuple[str, ...] = ()) -> str:
+    start = remote.start_script(target, argv, {"ORCH_JOB_ID": "job1"}, runner=runner)
+    return remote.launch_script(target, start, size=5, not_after=1000 + remote_follow.LAUNCH_TTL_SECONDS)
+
+
+@pytest.mark.parametrize(("owner", "argv"), [
+    ("cursor", ["cursor-agent", "-p"]),
+    ("gemini", ["agy", "-p"]),
+    ("cursor", ["/opt/bin/run-cursor", "-p"]),
+], ids=["cursor", "agy", "cursor-wrapper"])
+def test_a_placed_cursor_or_agy_job_starts_under_steer_run_and_relays_steers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str]
+) -> None:
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    transport, target, launch = placed_follow(monkeypatch, owner, argv, spool)
+
+    runner = (
+        f"/home/{owner}-bot/fac tory/bin/orch", "steer-run", "--spool", remote.run_file(target, "steer"),
+        "--job-id", "job1", "--harness", owner, "--",
+    )
+    assert launch == launch_of(target, argv, runner)
+    assert len(transport.steers) == 1
+    assert acks(spool)[request.id]["status"] == "applied"
+
+
+@pytest.mark.parametrize(("owner", "argv", "spooled", "factory_root"), [
+    ("cursor", ["cursor-agent", "-p"], False, "/home/{bot}/factory"),
+    ("claude", ["claude", "-p"], True, "/home/{bot}/factory"),
+    ("codex", ["codex", "exec", "-"], True, "/home/{bot}/factory"),
+    ("cursor", ["cursor-agent", "-p"], True, None),
+], ids=["no-spool", "claude", "codex", "no-factory-root"])
+def test_a_placed_job_that_cannot_be_steered_starts_as_before_and_rejects_steers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str], spooled: bool,
+    factory_root: str | None,
+) -> None:
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    if not spooled:
+        monkeypatch.setattr(steer_control, "poll_requests", lambda *_a, **_k: pytest.fail("spool read"))
+    transport, target, launch = placed_follow(
+        monkeypatch, owner, argv, spool if spooled else None, factory_root
+    )
+
+    assert launch == launch_of(target, argv)
+    assert transport.steers == []
+    if spooled:
+        assert acks(spool)[request.id] | {"acked_at": 0} == {
+            "status": "rejected", "detail": remote_follow.STEER_UNAVAILABLE, "acked_at": 0,
+        }
 
 
 def stopping() -> Stop:
