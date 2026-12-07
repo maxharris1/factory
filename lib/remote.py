@@ -716,7 +716,8 @@ def start_script(
     so the harness and its descendants inherit the pin; where it cannot, one
     line on stderr says so.
     A runner's words, when given, go before the command at exec; its program
-    must be found too before the start is recorded as launched.
+    must be found too before the start is recorded as launched. The runner
+    alone gets the login HOME, from before env applied, in LOGIN_HOME_ENV.
     """
     tag = target.require_tag()
     if not command:
@@ -773,6 +774,7 @@ def start_script(
     script = (
         ("exec 1>&3 3>&-; " if report_env else "")
         + f'{_UNTRACE}cd -- "$1" || exit {START_REFUSED}; shift; '
+        + ("login_home=$HOME; " if runner else "")
         + f"unset {' '.join(dropped)} || exit {START_REFUSED}; "
         + f'export "${{@:1:{count}}}" || exit {START_REFUSED}; '
         + shared_cache_sh()
@@ -786,7 +788,9 @@ def start_script(
         + secret_load
         + "exec /usr/bin/env "
         + "".join(f"-u {name} " for name in dropped_exec)
-        + f'"${{@: -{count}}}" /bin/sh -c \'exec "$@"\' sh {runs}"${{@:1:$#-{tail}}}"'
+        + f'"${{@: -{count}}}" '
+        + (f'{LOGIN_HOME_ENV}="$login_home" ' if runner else "")
+        + f'/bin/sh -c \'exec "$@"\' sh {runs}"${{@:1:$#-{tail}}}"'
     )
     login = (
         f"{LOGIN_SHELL} -lc {shlex.quote(script)} {LOGIN_NAME} "
@@ -1140,20 +1144,31 @@ def run_dir(target: RemoteTarget) -> str:
     return f"{target.job_dir}.run"
 
 
-PICK_PYTHON = (
-    "py=python3; "
-    'if [ -f "$HOME/.local/bin/orch" ]; then '
-    """w=$(sed -n 's/^exec "\\{0,1\\}\\([^" ]*\\)"\\{0,1\\} .*/\\1/p' "$HOME/.local/bin/orch" | head -n 1); """
-    '[ -n "$w" ] && [ -x "$w" ] && py=$w; '
-    "fi; "
-    '[ "$py" = python3 ] && [ -x "$HOME/.local/share/factory/venv/bin/python" ] '
-    '&& py="$HOME/.local/share/factory/venv/bin/python"; '
-)
+def pick_python(home: str = "$HOME") -> str:
+    """Shell that sets py to the factory python of the login home at `home` (a shell word), else python3."""
+    return (
+        "py=python3; "
+        f'if [ -f "{home}/.local/bin/orch" ]; then '
+        """w=$(sed -n 's/^exec "\\{0,1\\}\\([^" ]*\\)"\\{0,1\\} .*/\\1/p' """
+        f'"{home}/.local/bin/orch" | head -n 1); '
+        '[ -n "$w" ] && [ -x "$w" ] && py=$w; '
+        "fi; "
+        f'[ "$py" = python3 ] && [ -x "{home}/.local/share/factory/venv/bin/python" ] '
+        f'&& py="{home}/.local/share/factory/venv/bin/python"; '
+    )
+
+
+PICK_PYTHON = pick_python()
+LOGIN_HOME_ENV = "ORCH_LOGIN_HOME"
 
 
 def orch_runner(root: str, *args: str) -> tuple[str, ...]:
-    """Words that run `{root}/bin/orch args` under the bot's factory venv python, else python3."""
-    return ("/bin/sh", "-c", f'{PICK_PYTHON}exec "$py" "$@"', "sh", f"{root}/bin/orch", *args)
+    """Words that run `{root}/bin/orch args` under the login home's factory python, else python3.
+
+    The login home is the one start_script hands over in LOGIN_HOME_ENV, else HOME.
+    """
+    pick = f'h=${{{LOGIN_HOME_ENV}:-$HOME}}; unset {LOGIN_HOME_ENV}; {pick_python("$h")}exec "$py" "$@"'
+    return ("/bin/sh", "-c", pick, "sh", f"{root}/bin/orch", *args)
 
 
 def run_file(target: RemoteTarget, name: str) -> str:
