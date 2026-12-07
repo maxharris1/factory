@@ -185,6 +185,7 @@ grep -q 'HandoffCountsApprovedRound' "$RUN_OUT/report.md" || fail "phase 1 repor
 grep -q 'ReopenHoldOnlyAtWork' "$RUN_OUT/report.md" || fail "phase 1 report did not check ReopenHoldOnlyAtWork"
 grep -q 'ShipNeedsCoveredQa' "$RUN_OUT/report.md" || fail "phase 1 report did not check ShipNeedsCoveredQa"
 grep -q 'QaResultFromRun' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaResultFromRun"
+grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaRunsInReview"
 grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseDecided"
 grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatDecided"
 grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
@@ -214,6 +215,7 @@ grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report di
 grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseKeepsExtra"
 grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReviewsAtR"
 grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatCountsStoppedRound"
+grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "T9-enabled report did not check QaRunsInReview"
 for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
   grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
 done
@@ -279,7 +281,7 @@ run_statechart "$root/model/fixtures/omit-ship-guard.cfg"
 expect_clean "omit-ship-guard" 1
 expect_break "omit-ship-guard" ShipPinnedToCoveredHead merged
 
-echo "8/17 fixture dropping the QA guard on ship = merge"
+echo "8/17 fixture dropping the QA guard on APPROVE"
 run_statechart "$root/model/fixtures/omit-qa-guard.cfg"
 expect_clean "omit-qa-guard" 1
 expect_break "omit-qa-guard" ShipNeedsCoveredQa merged
