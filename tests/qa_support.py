@@ -133,10 +133,13 @@ def verdict(head: str, verdict_: str, round_: str = "1/3") -> str:
     )
 
 
-def evidence_verdict(head: str, round_: str = "1/3") -> str:
+def evidence_verdict(
+    head: str, round_: str = "1/3", *, verdict_: str = "APPROVE", body: str = ""
+) -> str:
+    ac = "met" if verdict_ == "APPROVE" else "unmet"
     return (
         f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round={round_} head={head}"
-        " ac=met verdict=APPROVE risk=high check=qa-evidence -->\n"
+        f" ac={ac} verdict={verdict_} risk=high check=qa-evidence -->\n{body}"
     )
 
 
@@ -170,8 +173,16 @@ class Thread:
         head: str | None = None,
         author: str = "maxharris1",
         edited_at: float | None = None,
+        url: str | None = None,
     ) -> Comment:
-        item = Comment(id=comment_id, author=author, body=body, created_at=at, edited_at=edited_at)
+        item = Comment(
+            id=comment_id,
+            author=author,
+            body=body,
+            created_at=at,
+            edited_at=edited_at,
+            url=url,
+        )
         self.comments.append(item)
         if head is not None:
             self.head = head
@@ -245,8 +256,16 @@ class Harness:
             self.dispatcher.poll_once(self.thread)
             self.now[0] += 30
 
-    def post(self, comment_id: str, body: str, *, head: str | None = None, author: str = "maxharris1") -> Comment:
-        return self.thread.post(comment_id, body, at=self.now[0], head=head, author=author)
+    def post(
+        self,
+        comment_id: str,
+        body: str,
+        *,
+        head: str | None = None,
+        author: str = "maxharris1",
+        url: str | None = None,
+    ) -> Comment:
+        return self.thread.post(comment_id, body, at=self.now[0], head=head, author=author, url=url)
 
     def rows(self, sql: str, *args: object) -> list[tuple]:
         with self.queue.connect() as connection:

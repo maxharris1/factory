@@ -10,7 +10,8 @@ import tests.regenerate_brief_snapshots as snapshots
 from lib import handoff_check, job_detail
 from lib.brief import render_brief
 from lib.dispatch.types import Comment
-from lib.factory_md import parse_factory_context
+from lib.factory_md import HoldConfig, QaLane, parse_factory_context
+from lib.handoff import parse_comment
 from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
 from lib.queue import JobRequest
 from tests.qa_support import (
@@ -20,6 +21,7 @@ from tests.qa_support import (
     TICKET,
     Harness,
     approve_evidence_check,
+    evidence_verdict,
     qa_config,
     qa_report,
     ready,
@@ -705,3 +707,280 @@ def test_question_posted_before_evidence_check_registers_keeps_waiting_approve(t
 
     assert _outcome(run, "e1") == "evidence-check-approved"
     assert run.actions.handoffs == [HEAD_A]
+
+
+EVIDENCE_REVISE_BODY = "1. [blocking] f-1. Rule: QA must prove the happy path. Missing screenshot.\n"
+
+
+def _claim_and_revise_evidence(run: Harness, comment_id: str = "e1") -> None:
+    job = run.queue.claim("codex")
+    assert job is not None
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["source"] == "qa-evidence", detail.get("source")
+    assert job.request.head is not None
+    run.post(
+        comment_id,
+        evidence_verdict(job.request.head, detail["round"], verdict_="REVISE", body=EVIDENCE_REVISE_BODY),
+    )
+    run.queue.finish(job.id, owner="codex", handoff_comment_id=comment_id)
+
+
+def test_evidence_check_revise_starts_fix_round_and_supersedes_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "9001")
+    run.poll(2)
+
+    _claim_and_revise_evidence(run, "e1")
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "queued-review-fix"
+    assert _state(run) == ("fixing", 1)
+    fixes = run.rows("SELECT source_comment_id, head, detail FROM jobs WHERE action = 'fix' ORDER BY rowid")
+    assert len(fixes) == 1
+    assert fixes[0][:2] == ("e1", HEAD_A)
+    assert json.loads(fixes[0][2])["round"] == "2/3"
+    assert _outcome(run, "v1") == "superseded-approve"
+    assert run.rows("SELECT action FROM jobs WHERE recipient = 'grok'") == []
+    assert run.actions.handoffs == []
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "e1"
+    assert run.rows("SELECT comment_id, verdict FROM verdict_heads WHERE comment_id = 'e1'") == [("e1", "REVISE")]
+
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.poll()
+
+    assert run.actions.handoffs == [HEAD_B]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v2", "completed")]
+
+
+def test_evidence_check_revise_paths_and_mismatched_job_rejection(tmp_path: Path) -> None:
+    mq, mq_approve = _waiting_approve(tmp_path / "merge-queue", ship="handoff", finish_line="merge")
+    _qa_passes(mq, "9001")
+    mq.poll(2)
+    approve_evidence_check(mq, "e0")
+    mq.poll()
+    assert _state(mq) == ("merge-queue", 0)
+    assert mq.rows("SELECT approved_head FROM ticket_state") == [(HEAD_A,)]
+    _reported_again(mq, "9002", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    assert mq.dispatcher._queue_evidence_check(
+        mq.thread.snapshot(), mq_approve, head=HEAD_A, review_round=1, report_id="9002"
+    ) == (True, None)
+    _claim_and_revise_evidence(mq, "e1")
+    mq.poll(3)
+    assert _outcome(mq, "e1") == "queued-review-fix"
+    assert _state(mq) == ("fixing", 1)
+    assert mq.rows("SELECT approved_head FROM ticket_state") == [(None,)]
+    mq_fixes = mq.rows("SELECT source_comment_id, head, detail FROM jobs WHERE action = 'fix'")
+    assert len(mq_fixes) == 1
+    assert mq_fixes[0][:2] == ("e1", HEAD_A)
+    assert json.loads(mq_fixes[0][2])["round"] == "2/3"
+
+    redrive, _redrive_approve = _waiting_approve(tmp_path / "redrive")
+    _failed_ship_to_redrive(redrive)
+    _qa_passes(redrive, "9001")
+    redrive.poll(3)
+    _claim_and_revise_evidence(redrive, "e1")
+    redrive.poll(3)
+    assert _outcome(redrive, "e1") == "queued-review-fix"
+    assert _state(redrive) == ("fixing", 1)
+    assert redrive.rows("SELECT status, redrive FROM ship_intents") == [("failed", "spent")]
+    assert redrive.actions.handoffs == []
+
+    hold_run = Harness(tmp_path / "hold", replace(qa_config(), gate="block"))
+    hold_run.thread.base = replace(
+        hold_run.thread.base,
+        factory=replace(
+            hold_run.thread.base.factory,
+            hold=HoldConfig(label="factory:hold", approver="maxharris1"),
+        ),
+        labels=("factory:hold",),
+        changed_files=(),
+        label_events=(),
+        factory_md_trust_changed=False,
+    )
+    hold_run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    hold_run.poll()
+    hold_run.finish("codex", "v1")
+    hold_run.post("v1", verdict(HEAD_A, "APPROVE"))
+    hold_run.poll()
+    _qa_passes(hold_run, "9001")
+    hold_run.poll(2)
+    approve_evidence_check(hold_run, "e0")
+    hold_run.poll(2)
+    assert _state(hold_run) == ("awaiting-ok", 0)
+    assert _outcome(hold_run, "v1") is None
+    _reported_again(hold_run, "9002", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    hold_run.poll(2)
+    _claim_and_revise_evidence(hold_run, "e1")
+    hold_run.poll(3)
+    assert _outcome(hold_run, "e1") == "queued-review-fix"
+    assert _state(hold_run) == ("fixing", 1)
+    assert _outcome(hold_run, "v1") == "superseded-approve"
+    assert hold_run.rows("SELECT action FROM jobs WHERE recipient = 'grok' AND action IN ('stale', 'rejected')") == []
+
+    mismatch, _mismatch_approve = _waiting_approve(tmp_path / "mismatch")
+    mismatch.queue.enqueue(
+        JobRequest(
+            repo=REPO,
+            ticket_id=TICKET,
+            action="review",
+            recipient="codex",
+            source_comment_id="r1",
+            timeout_seconds=600,
+            head=HEAD_A,
+            detail=json.dumps({"action": "review", "round": "1/3"}),
+        ),
+        dedupe_key="normal-review-extra",
+    )
+    normal_job = mismatch.queue.claim("codex")
+    assert normal_job is not None
+    mismatch.post("e-normal", evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY))
+    mismatch.queue.finish(normal_job.id, owner="codex", handoff_comment_id="e-normal")
+    mismatch.poll(2)
+    assert _outcome(mismatch, "e-normal") == "rejected-evidence-check-job"
+    assert _state(mismatch) == ("review", 0)
+    assert _outcome(mismatch, "v1") is None
+    assert mismatch.rows("SELECT * FROM jobs WHERE action = 'fix'") == []
+    assert mismatch.rows("SELECT comment_id FROM verdict_heads WHERE comment_id = 'e-normal'") == []
+    latest = mismatch.dispatcher._latest_review_verdict(mismatch.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
+
+
+def test_duplicate_verdict_compares_check_key(tmp_path: Path) -> None:
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    full_approve = run.post("v-approve", verdict(HEAD_A, "APPROVE"), head=HEAD_A)
+    ev_approve = run.post("e-approve", evidence_verdict(HEAD_A, "1/3", verdict_="APPROVE"))
+    full_revise = run.post("v-revise", verdict(HEAD_A, "REVISE"))
+    ev_revise_1 = run.post("e-revise-1", evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY))
+    ev_revise_2 = run.post("e-revise-2", evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY))
+    snapshot = run.thread.snapshot()
+    comments = list(snapshot.comments)
+
+    run.dispatcher._mark_handled(snapshot, full_approve.id, "handed-off")
+    run.dispatcher._mark_handled(snapshot, full_revise.id, "queued-review-fix")
+    assert run.dispatcher._duplicate_verdict(
+        snapshot, ev_approve, parse_comment(ev_approve.body).as_dict(), comments
+    ) is False
+    assert run.dispatcher._duplicate_verdict(
+        snapshot, ev_revise_1, parse_comment(ev_revise_1.body).as_dict(), comments
+    ) is False
+
+    run.dispatcher._mark_handled(snapshot, ev_revise_1.id, "queued-review-fix")
+    assert run.dispatcher._duplicate_verdict(
+        snapshot, ev_revise_2, parse_comment(ev_revise_2.body).as_dict(), comments
+    ) is True
+
+
+def test_evidence_check_end_to_end_renders_brief_and_ships_only_after_evidence_approve(tmp_path: Path) -> None:
+    qa = replace(
+        qa_config(gate="block"),
+        lane=QaLane(
+            boot="bash scripts/qa/boot-lane.sh",
+            doctor=("bash scripts/qa/doctor.sh",),
+            base_url="http://127.0.0.1:8080",
+        ),
+        verify="verify-demo",
+    )
+    factory_md = """---
+base_branch: dev
+tickets: github
+builder:
+  harness: claude
+reviewer:
+  harness: codex
+review:
+  rounds:
+    low: 1
+    high: 3
+  verify: verify-demo
+ship: handoff
+skills:
+  - verify-demo
+qa:
+  enabled: true
+  gate: block
+  runners: [claude-cloud]
+  claude_cloud:
+    environment: qa-env
+  profile: full-stack
+  verify: verify-demo
+  lane:
+    boot: bash scripts/qa/boot-lane.sh
+    doctor: [bash scripts/qa/doctor.sh]
+    base_url: http://127.0.0.1:8080
+---
+
+## Review
+The reviewer checks verify-demo.
+
+## QA
+Boot with bash scripts/qa/boot-lane.sh and check bash scripts/qa/doctor.sh.
+"""
+    context, findings = parse_factory_context(factory_md)
+    assert context is not None and not [f for f in findings if f.severity == "error"], findings
+
+    run = Harness(tmp_path, qa)
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    report_url = "https://github.com/owner/repo/pull/812#issuecomment-9001"
+    run.post(
+        "9001",
+        qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"),
+        url=report_url,
+    )
+    run.finish("qa", "9001")
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert _outcome(run, "v1") is None
+
+    job = run.queue.claim("codex")
+    assert job is not None
+    brief = render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+    for expected in (
+        "Mode: `evidence-check`.",
+        report_url,
+        "https://evidence.example/run/9001",
+        "check=qa-evidence",
+        "Do not boot or drive the app",
+    ):
+        assert expected in brief, expected
+    for forbidden in (
+        "The job data carries no QA report",
+        "bash scripts/qa/boot-lane.sh",
+        "Run the boot command",
+        "bash scripts/qa/doctor.sh",
+        "doctor",
+        "http://127.0.0.1:8080",
+        "base_url",
+        "- verify skill:",
+        ".claude/skills/verify-demo/SKILL.md",
+        "verify-demo",
+        "Run the verify skill",
+        "verify result",
+    ):
+        assert forbidden not in brief, forbidden
+
+    run.post("e1", evidence_verdict(HEAD_A, "1/3"))
+    run.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    run.poll()
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == []
+
+    run.poll()
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
