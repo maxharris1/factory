@@ -55,6 +55,11 @@ LANES_REEXPORTS = (
     "lane_devices", "probe_down", "IntakeGroups", "intake_groups",
 )
 ACTIVITY_REEXPORTS = ("_VERDICT", "RELAY_WINDOW", "_NEEDS_ME")
+TICKETS_REEXPORTS = (
+    "GLYPH_TINT", "PHASE_GLYPH", "WAITING", "CARD_KINDS", "CAP", "SHELF_NEWEST", "SHELF_PHONE", "SHELF_PAGE",
+    "STOPPED_WINDOW_SECONDS", "FIND_MAX", "JOB_CHIPS", "_WAIT_TINT", "_EMPTY", "COLUMNS", "COLUMN_NAMES",
+    "_phase_glyph", "board_constants", "phase_table",
+)
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -107,6 +112,7 @@ def test_fresh_import(module: str) -> None:
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
     pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
     pytest.param("activity", "tickets2", ACTIVITY_REEXPORTS, id="activity-tickets2"),
+    pytest.param("tickets", "tickets2", TICKETS_REEXPORTS, id="tickets-tickets2"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
