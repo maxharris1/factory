@@ -25,11 +25,14 @@ from lib import cli
 from lib.device_pool import DevicePool
 from lib.dispatch.schema import StateSchema
 from lib.machines_yml import MachinesConfig
-from lib.max_actions import ACTIONS, WHYS
+from lib.max_actions import ACTIONS, WHYS, Wait
 from lib.orch_yml import WaitBriefConfig
 from lib.queue import SQLiteJobQueue
 from lib.wait_brief import (
     DRAIN_LOCK_SUFFIX,
+    INPUT_AUTHOR_CAP,
+    INPUT_COMMENT_CAP,
+    INPUT_CRITERION_CAP,
     INPUT_GOAL_CAP,
     INPUT_MAX_CRITERIA,
     MAX_COMPLETION_TOKENS,
@@ -45,9 +48,11 @@ from lib.wait_brief import (
     Recommendation,
     Rejected,
     TriggerComment,
+    brief_input,
     build_messages,
     drain,
     enabled,
+    enqueue,
     generate,
     parse_brief,
     read_ready_briefs,
@@ -1781,3 +1786,531 @@ def test_cli_drain_usage_errors_exit_2(tmp_path, monkeypatch, argv):
 
 def test_cli_usage_documents_wait_brief_drain():
     assert "wait-brief drain [--db PATH] [--orch PATH]" in " ".join(cli.USAGE.split())
+
+
+def _ticket_like(**overrides):
+    defaults = {
+        "repo": REPO,
+        "ticket_id": "40",
+        "comments": (),
+        "issue_body": None,
+        "brief_text": None,
+        "brief_comment": None,
+        "brief": None,
+        "pr_title": None,
+    }
+    return SimpleNamespace(**(defaults | overrides))
+
+
+def _comment_like(comment_id: str, author: str, body: str):
+    return SimpleNamespace(id=comment_id, author=author, body=body)
+
+
+def test_brief_input_extracts_goal_criteria_and_trigger_comment_with_fallbacks():
+    fenced_issue = (
+        "```markdown\n## Goal\nFake goal in fence\n```\n\n"
+        "## Goal\nShip cache warming.\n\n"
+        "## Acceptance criteria\n- [ ] Warm cache\n- [ ] Skip cold paths\n"
+    )
+    comment = _comment_like("902", "claude-bot", "Which cache should we keep?")
+    extracted = brief_input(_ticket_like(issue_body=fenced_issue, comments=(comment,)), Wait("question", "902"))
+    assert extracted == BriefInput(
+        goal="Ship cache warming.",
+        criteria=("Warm cache", "Skip cold paths"),
+        comment=TriggerComment(body="Which cache should we keep?", author="claude-bot", tracker="github"),
+    )
+
+    inline_bold = _ticket_like(issue_body="**Goal:** Inline goal text.\n\n## Out of scope\nNothing.")
+    assert brief_input(inline_bold, Wait("stuck", None)) == BriefInput(goal="Inline goal text.")
+
+    feeder_brief = (
+        "**Brief for #40: Cache** (factory feeder)\n\n"
+        "- Goal: Feeder bullet goal\n"
+        "- Type: feature\n\n"
+        "### Ticket\n"
+        "```\n"
+        "## Acceptance criteria\n- [ ] Quoted criterion\n"
+        "```\n"
+    )
+    brief_comment = _comment_like(
+        "100",
+        "grok-bot",
+        f"<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->\n\n{feeder_brief}",
+    )
+    linear_comment = _comment_like(LINEAR_COMMENT, "linear:alice", "Pick A or B?")
+    from_brief = brief_input(
+        _ticket_like(
+            brief_comment=brief_comment,
+            brief="https://example.com/brief-url",
+            comments=(linear_comment,),
+        ),
+        Wait("question", LINEAR_COMMENT),
+    )
+    assert from_brief == BriefInput(
+        goal="Feeder bullet goal",
+        criteria=("Quoted criterion",),
+        comment=TriggerComment(body="Pick A or B?", author="linear:alice", tracker="linear"),
+    )
+
+    url_brief_only = _ticket_like(brief="https://example.com/brief", pr_title="  Fallback PR title  ")
+    assert brief_input(url_brief_only, Wait("blocked", "missing-id")) == BriefInput(
+        goal="Fallback PR title", criteria=(), comment=None
+    )
+
+    raw_brief = _ticket_like(brief="**Goal**\nFrom raw brief text.\n\n**Acceptance criteria**\n- One\n")
+    assert brief_input(raw_brief, Wait("capped", None)) == BriefInput(
+        goal="From raw brief text.", criteria=("One",), comment=None
+    )
+
+
+def test_enqueue_is_idempotent_and_skips_waiting_external(tmp_path):
+    db, _ = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _ask(connection, "40", question_id="902")
+        add_ticket(connection, REPO, "41", state="waiting-external")
+        add_ticket(connection, REPO, "42", state="building")
+        connection.commit()
+
+        tickets = [
+            _ticket_like(ticket_id="40", issue_body="## Goal\nFix cache.\n", comments=(_comment_like("902", "bot", "Q?"),)),
+            _ticket_like(ticket_id="41", issue_body="## Goal\nExternal.\n"),
+            _ticket_like(ticket_id="42", issue_body="## Goal\nBuilding.\n"),
+        ]
+        assert enqueue(connection, tickets, 100.0) == 1
+        assert enqueue(connection, tickets, 200.0) == 0
+        rows = connection.execute(
+            "SELECT repo, ticket_id, wait_key, status, attempts, created_at, updated_at FROM wait_briefs"
+        ).fetchall()
+        assert rows == [(REPO, "40", _question_key("902"), "pending", 0, 100.0, 100.0)]
+
+
+def _poll_dispatcher(tmp_path: Path, now: list[float], *, wait_briefs: bool = True, log=None):
+    from lib.dispatcher import Dispatcher
+    from lib.orch_yml import Approvals
+    from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, TRUSTED_LOGINS
+
+    path = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(path, clock=lambda: now[0])
+    trusted = {
+        **TRUSTED_LOGINS,
+        "github": {**TRUSTED_LOGINS["github"], "maxharris1": frozenset({"grok-bot"})},
+    }
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=trusted,
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        approvals=Approvals(logins=frozenset({"maxharris1"})),
+        log=log,
+        wait_briefs=wait_briefs,
+    )
+    return dispatcher, queue
+
+
+def _seed_tracked(queue: SQLiteJobQueue, repo: str, ticket_id: str, **state_kwargs) -> None:
+    with queue.connect() as connection:
+        add_ticket(connection, repo, ticket_id, **state_kwargs)
+        connection.commit()
+
+
+def test_poll_queues_one_row_per_wait_key_across_three_cycles(tmp_path, monkeypatch):
+    import lib.max_actions as max_actions
+    from tests.test_dispatcher import FakeSource, comment, ticket
+
+    now = [1000.0]
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True)
+    with queue.connect() as connection:
+        _ask(connection, "40", question_id="902")
+        _ask(connection, "41", question_id="903")
+        connection.commit()
+
+    tickets = (
+        dataclasses.replace(
+            ticket(comment("902", ASKED, author="claude-login", created_at=1), repo=REPO, ticket_id="40"),
+            issue_body="## Goal\nKeep CI fast.\n",
+        ),
+        dataclasses.replace(
+            ticket(comment("903", ASKED, author="claude-login", created_at=1), repo=REPO, ticket_id="41"),
+            issue_body="## Goal\nTrim artifacts.\n",
+        ),
+    )
+    source = FakeSource(*tickets)
+
+    calls = 0
+    real_wait_facts = max_actions.wait_facts
+
+    def spy(connection):
+        nonlocal calls
+        calls += 1
+        return real_wait_facts(connection)
+
+    monkeypatch.setattr(max_actions, "wait_facts", spy)
+
+    dispatcher.poll_once(source)
+    assert calls == 1
+    with queue.connect() as connection:
+        first = connection.execute(
+            "SELECT repo, ticket_id, wait_key, status, attempts, created_at, updated_at "
+            "FROM wait_briefs ORDER BY ticket_id"
+        ).fetchall()
+    assert [tuple(row) for row in first] == [
+        (REPO, "40", _question_key("902"), "pending", 0, 1000.0, 1000.0),
+        (REPO, "41", _question_key("903"), "pending", 0, 1000.0, 1000.0),
+    ]
+
+    for next_time, expected_calls in ((1060.0, 2), (1120.0, 3)):
+        now[0] = next_time
+        dispatcher.poll_once(source)
+        assert calls == expected_calls
+        with queue.connect() as connection:
+            later = connection.execute(
+                "SELECT repo, ticket_id, wait_key, status, attempts, created_at, updated_at "
+                "FROM wait_briefs ORDER BY ticket_id"
+            ).fetchall()
+        assert [tuple(row) for row in later] == [tuple(row) for row in first]
+
+
+def test_poll_queues_a_new_row_for_a_new_question_comment(tmp_path):
+    from tests.test_dispatcher import QUESTIONS, FakeSource, comment, seed_builder_job, ticket
+
+    now = [1000.0]
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True)
+    _seed_tracked(queue, "owner/repo", "42", state="building")
+    seed_builder_job(queue)
+
+    q1 = comment("901", QUESTIONS, author="claude-login", created_at=1)
+    first_ticket = dataclasses.replace(
+        ticket(q1, repo="owner/repo", ticket_id="42"),
+        issue_body="## Goal\nCache policy.\n",
+    )
+    dispatcher.poll_once(FakeSource(first_ticket))
+    with queue.connect() as connection:
+        row1 = connection.execute(
+            "SELECT wait_key, status, input_json, created_at, updated_at FROM wait_briefs"
+        ).fetchall()
+    assert len(row1) == 1
+    assert tuple(row1[0][:2]) == (_question_key("901"), "pending")
+
+    now[0] = 1060.0
+    answer = comment(
+        "902",
+        "<!-- orch:v1 kind=answers from=approver role=approver -->\n\nUse the shared cache.",
+        author="maxharris1",
+        created_at=2,
+    )
+    resumed_ticket = dataclasses.replace(
+        ticket(q1, answer, repo="owner/repo", ticket_id="42"),
+        issue_body="## Goal\nCache policy.\n",
+    )
+    dispatcher.poll_once(FakeSource(resumed_ticket))
+    claimed = queue.claim("claude")
+    assert claimed is not None
+    queue.finish(claimed.id, owner="claude", handoff_comment_id="903")
+
+    now[0] = 1120.0
+    q2 = comment("903", QUESTIONS, author="claude-login", created_at=3)
+    second_ticket = dataclasses.replace(
+        ticket(q1, answer, q2, repo="owner/repo", ticket_id="42"),
+        issue_body="## Goal\nCache policy.\n",
+    )
+    dispatcher.poll_once(FakeSource(second_ticket))
+
+    with queue.connect() as connection:
+        rows = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT wait_key, status, input_json, created_at, updated_at "
+                "FROM wait_briefs ORDER BY created_at"
+            ).fetchall()
+        ]
+    assert len(rows) == 2
+    assert rows[0] == tuple(row1[0])
+    assert rows[1][:2] == (_question_key("903"), "pending")
+    assert rows[1][3:] == (1120.0, 1120.0)
+
+
+def test_poll_skips_waiting_external(tmp_path):
+    from tests.test_dispatcher import FakeSource, ticket
+
+    now = [1000.0]
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True)
+    _seed_tracked(queue, REPO, "40", state="waiting-external")
+    item = dataclasses.replace(ticket(repo=REPO, ticket_id="40"), issue_body="## Goal\nWait upstream.\n")
+
+    dispatcher.poll_once(FakeSource(item))
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT * FROM wait_briefs").fetchall() == []
+
+
+def test_poll_queues_redacted_brief_input(tmp_path):
+    from tests.test_dispatcher import FakeSource, comment, ticket
+
+    now = [1000.0]
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True)
+    with queue.connect() as connection:
+        _ask(connection, "40", question_id="902")
+        _ask(connection, "OPS-55", question_id=LINEAR_COMMENT, tracker="linear")
+        connection.commit()
+
+    token = "ghp_" + "A1b2" * 9
+    email = "ops@example.com"
+    url = "https://internal.example/secret/path"
+    gh_comment = comment(
+        "902",
+        f"<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\nRotate {token} for {email} at {url}?",
+        author=f"bot {email}",
+        created_at=1,
+    )
+    gh_ticket = dataclasses.replace(
+        ticket(gh_comment, repo=REPO, ticket_id="40"),
+        issue_body=(
+            f"## Goal\nFix auth for {email} using {token} at {url}\n\n"
+            f"## Acceptance criteria\n- [ ] Rotate {token}\n- [ ] Notify {email} on {url}\n"
+        ),
+    )
+
+    brief_comment = comment(
+        "100",
+        f"<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->\n\n"
+        f"**Brief for OPS-55** (factory feeder)\n\n"
+        f"- Goal: Rotate {token}\n\n"
+        f"### Ticket\n```\n## Acceptance criteria\n- [ ] Drop {url}\n```\n",
+        author="grok-login",
+        created_at=1,
+    )
+    lin_comment = comment(LINEAR_COMMENT, f"Ask {email} about {token}", author="linear:alice", created_at=2)
+    lin_ticket = dataclasses.replace(
+        ticket(brief_comment, lin_comment, repo=REPO, ticket_id="OPS-55", tickets="linear"),
+        brief_comment=brief_comment,
+    )
+
+    dispatcher.poll_once(FakeSource(gh_ticket, lin_ticket))
+
+    with queue.connect() as connection:
+        by_ticket = {
+            str(row["ticket_id"]): str(row["input_json"])
+            for row in connection.execute("SELECT ticket_id, input_json FROM wait_briefs").fetchall()
+        }
+    assert set(by_ticket) == {"40", "OPS-55"}
+    for raw_json in by_ticket.values():
+        for secret in (token, email, url):
+            assert secret not in raw_json
+
+    gh_parsed = BriefInput.from_dict(json.loads(by_ticket["40"]))
+    assert "[redacted-email]" in gh_parsed.goal
+    assert "[redacted-token]" in gh_parsed.goal
+    assert "[redacted-url]" in gh_parsed.goal
+    assert len(gh_parsed.criteria) == 2
+    assert "[redacted-token]" in gh_parsed.criteria[0]
+    assert "[redacted-email]" in gh_parsed.criteria[1]
+    assert "[redacted-url]" in gh_parsed.criteria[1]
+    assert gh_parsed.comment is not None
+    assert gh_parsed.comment.tracker == "github"
+    assert "[redacted-email]" in gh_parsed.comment.author
+    assert "[redacted-token]" in gh_parsed.comment.body
+
+    lin_parsed = BriefInput.from_dict(json.loads(by_ticket["OPS-55"]))
+    assert "[redacted-token]" in lin_parsed.goal
+    assert lin_parsed.criteria == ("Drop [redacted-url]",)
+    assert lin_parsed.comment is not None
+    assert lin_parsed.comment.tracker == "linear"
+    assert lin_parsed.comment.author == "linear:alice"
+    assert "[redacted-email]" in lin_parsed.comment.body
+    assert "[redacted-token]" in lin_parsed.comment.body
+
+
+@pytest.mark.parametrize("why", ["question", "stuck", "capped", "blocked", "awaiting-ok"])
+def test_phase_wait_key_equals_packet_wait_key(tmp_path, why):
+    from tests.test_dispatcher import FakeSource, comment, ticket
+
+    now = [DASH_NOW]
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True)
+    log_path = tmp_path / "poller.log"
+    log_path.write_text("", encoding="utf-8")
+
+    trigger = comment(
+        "902",
+        ASKED if why == "question" else "Waiting on review decision.",
+        author="claude-login",
+        created_at=1,
+    )
+    with queue.connect() as connection:
+        if why == "question":
+            _ask(connection, "40", question_id="902")
+        elif why == "stuck":
+            add_ticket(connection, REPO, "40", state="fixing", stuck=1, stuck_reason="job-failed-2")
+            connection.execute(
+                "UPDATE ticket_state SET stuck_source_comment_id = '902' WHERE repo = ? AND ticket_id = '40'",
+                (REPO,),
+            )
+        elif why == "capped":
+            add_ticket(connection, REPO, "40", state="capped")
+            connection.execute(
+                "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, '40', '902', 'capped-review')",
+                (REPO,),
+            )
+        elif why == "blocked":
+            add_ticket(connection, REPO, "40", state="blocked")
+            connection.execute(
+                "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, '40', '902', 'blocked-review')",
+                (REPO,),
+            )
+        elif why == "awaiting-ok":
+            add_ticket(connection, REPO, "40", state="awaiting-ok")
+            connection.execute(
+                "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+                "VALUES (?, '40', ?, 'maxharris1', 'risk:high', '902', ?)",
+                (REPO, "a" * 40, DASH_NOW - 10),
+            )
+        connection.execute(
+            "INSERT OR REPLACE INTO ticket_reads (repo, ticket_id, read_at) VALUES (?, '40', 0)",
+            (REPO,),
+        )
+        connection.commit()
+
+    item = dataclasses.replace(
+        ticket(trigger, repo=REPO, ticket_id="40"),
+        issue_body="## Goal\nVerify wait keys.\n",
+    )
+    dispatcher.poll_once(FakeSource(item))
+
+    with queue.connect() as connection:
+        rows = connection.execute("SELECT wait_key, status FROM wait_briefs").fetchall()
+    assert len(rows) == 1
+    queued_key, status = str(rows[0]["wait_key"]), str(rows[0]["status"])
+    assert status == "pending"
+    assert queued_key.split("|")[1] == why
+
+    inbox_waits: dict[tuple[str, str], tuple[str, str]] = {}
+    dashboard.collect_snapshot(queue.path, log_path, now=DASH_NOW, inbox_waits=inbox_waits)
+    assert inbox_waits[(REPO.casefold(), "40")][0] == queued_key
+
+    reply_brief = BASE if why == "question" else NEUTRAL.as_dict()
+    send = fake_transport(body=envelope(json.dumps(reply_brief)))
+    summary = drain(queue.path, _wait_config(), ENV, log_path=log_path, transport=send, clock=lambda: DASH_NOW)
+    assert summary == DrainSummary(ready=1)
+    assert _brief_rows(queue.path)["40"][:2] == ("ready", 1)
+
+
+def test_wait_briefs_feature_off_writes_nothing_and_runtime_gate(tmp_path, monkeypatch):
+    from lib.commands import poll as poll_cmd
+    from tests.test_dispatcher import FakeSource, comment, ticket
+
+    now = [1000.0]
+    dispatcher, queue = _poll_dispatcher(tmp_path / "off", now, wait_briefs=False)
+    with queue.connect() as connection:
+        _ask(connection, "40", question_id="902")
+        connection.commit()
+    item = dataclasses.replace(
+        ticket(comment("902", ASKED, author="claude-login", created_at=1), repo=REPO, ticket_id="40"),
+        issue_body="## Goal\nKeep off.\n",
+    )
+    dispatcher.poll_once(FakeSource(item))
+    with queue.connect() as connection:
+        assert connection.execute("SELECT * FROM wait_briefs").fetchall() == []
+
+    base_yml = (
+        "poll_seconds: 60\n"
+        "grok:\n  webhook_url_env: U\n  webhook_key_env: K\n"
+        "trusted_logins:\n  grok-login: [grok-bot]\n"
+        f"projects:\n  - repo: {REPO}\n    factory_ref: main\n"
+    )
+    db_path = tmp_path / "rt" / "orch.db"
+    no_section = tmp_path / "no_section.yml"
+    no_section.write_text(base_yml, encoding="utf-8")
+    with_section = tmp_path / "with_section.yml"
+    with_section.write_text(base_yml + WAIT_BRIEF_YML, encoding="utf-8")
+
+    monkeypatch.setenv("WAIT_BRIEF_KEY", KEY)
+    created, _ = poll_cmd._runtime(db_path, with_section, create=True)
+    assert created.wait_briefs is False
+
+    enabled_rt, _ = poll_cmd._runtime(db_path, with_section, create=False)
+    assert enabled_rt.wait_briefs is True
+
+    no_sec_rt, _ = poll_cmd._runtime(db_path, no_section, create=False)
+    assert no_sec_rt.wait_briefs is False
+
+    monkeypatch.delenv("WAIT_BRIEF_KEY", raising=False)
+    unset_rt, _ = poll_cmd._runtime(db_path, with_section, create=False)
+    assert unset_rt.wait_briefs is False
+
+
+def test_wait_briefs_phase_failure_is_logged_redacted_not_a_poll_error(tmp_path, monkeypatch):
+    import lib.wait_brief as wait_brief_mod
+    from tests.test_dispatcher import FakeSource, comment, ticket
+
+    now = [1000.0]
+    lines: list[str] = []
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True, log=lines.append)
+    with queue.connect() as connection:
+        _ask(connection, "40", question_id="902")
+        connection.commit()
+
+    token = "ghp_" + "A1b2" * 9
+    url = "https://secret.example/internal"
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(f"failed with {token} at {url}\nsecond line")
+
+    monkeypatch.setattr(wait_brief_mod, "enqueue", boom)
+
+    item = dataclasses.replace(
+        ticket(comment("902", ASKED, author="claude-login", created_at=1), repo=REPO, ticket_id="40"),
+        issue_body="## Goal\nSafe error.\n",
+    )
+    dispatcher.poll_once(FakeSource(item))
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT * FROM poll_errors").fetchall() == []
+    brief_lines = [line for line in lines if line.startswith("wait-briefs:")]
+    assert len(brief_lines) == 1
+    assert "RuntimeError" in brief_lines[0]
+    assert "\n" not in brief_lines[0]
+    assert token not in brief_lines[0]
+    assert url not in brief_lines[0]
+
+
+def test_wait_briefs_locked_db_is_logged_not_a_poll_error(tmp_path, monkeypatch):
+    import lib.queue as queue_mod
+    from lib.dispatch import bookkeeping
+    from tests.test_dispatcher import FakeSource, comment, ticket
+
+    monkeypatch.setattr(queue_mod, "BUSY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(bookkeeping, "BOOKKEEPING_BUSY_SECONDS", 0.01)
+
+    now = [1000.0]
+    lines: list[str] = []
+    dispatcher, queue = _poll_dispatcher(tmp_path, now, wait_briefs=True, log=lines.append)
+    with queue.connect() as connection:
+        _ask(connection, "40", question_id="902")
+        connection.commit()
+
+    lock = sqlite3.connect(queue.path, isolation_level=None)
+    orig_sweep = dispatcher._sweep_followups
+
+    def lock_before_wait_briefs(source):
+        result = orig_sweep(source)
+        lock.execute("BEGIN IMMEDIATE")
+        return result
+
+    dispatcher._sweep_followups = lock_before_wait_briefs
+    item = dataclasses.replace(
+        ticket(comment("902", ASKED, author="claude-login", created_at=1), repo=REPO, ticket_id="40"),
+        issue_body="## Goal\nLocked db.\n",
+    )
+    try:
+        dispatcher.poll_once(FakeSource(item))
+    finally:
+        if lock.in_transaction:
+            lock.execute("ROLLBACK")
+        lock.close()
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT * FROM poll_errors").fetchall() == []
+    brief_lines = [line for line in lines if line.startswith("wait-briefs:")]
+    assert len(brief_lines) == 1
+    assert "OperationalError" in brief_lines[0]
+    assert "\n" not in brief_lines[0]

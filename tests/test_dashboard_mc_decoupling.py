@@ -16,8 +16,9 @@ JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
     "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes", "cockpit",
+    "activity", "tickets",
 })
-DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog")
+DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
@@ -25,11 +26,12 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
-    "lib.dashboard_pages.shell", "lib.dashboard_pages.usage_chip",
+    "lib.dashboard_pages.shell", "lib.dashboard_pages.mc_shell", "lib.dashboard_pages.usage_chip",
     "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
     "lib.dashboard_pages.activity", "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
+    "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
@@ -55,6 +57,13 @@ LANES_REEXPORTS = (
     "lane_devices", "probe_down", "IntakeGroups", "intake_groups",
 )
 ACTIVITY_REEXPORTS = ("_VERDICT", "RELAY_WINDOW", "_NEEDS_ME")
+TICKETS_REEXPORTS = (
+    "GLYPH_TINT", "PHASE_GLYPH", "WAITING", "CARD_KINDS", "CAP", "SHELF_NEWEST", "SHELF_PHONE", "SHELF_PAGE",
+    "STOPPED_WINDOW_SECONDS", "FIND_MAX", "JOB_CHIPS", "_WAIT_TINT", "_EMPTY", "COLUMNS", "COLUMN_NAMES",
+    "_phase_glyph", "board_constants", "phase_table",
+    "_key", "_join", "_first", "_kind", "_rank", "_closed_long_ago", "_ship_rank", "board",
+)
+SHELL_REEXPORTS = ("STATUS_LINKS", "STATUS_ABSENT_LINK", "shell_table", "_segment", "status_segments")
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -107,6 +116,8 @@ def test_fresh_import(module: str) -> None:
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
     pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
     pytest.param("activity", "tickets2", ACTIVITY_REEXPORTS, id="activity-tickets2"),
+    pytest.param("tickets", "tickets2", TICKETS_REEXPORTS, id="tickets-tickets2"),
+    pytest.param("shell", "mc_shell", SHELL_REEXPORTS, id="shell-mc_shell"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
@@ -120,6 +131,13 @@ def test_journey_canvas_script_reexport_identity() -> None:
     journey_canvas = importlib.import_module("lib.dashboard_pages.journey_canvas")
     story = importlib.import_module("lib.dashboard_pages.story")
     assert journey_canvas.SCRIPT is story.JOURNEY_SCRIPT
+
+
+def test_shell_count_reexport_identity() -> None:
+    shell = importlib.import_module("lib.dashboard_pages.shell")
+    mc_shell = importlib.import_module("lib.dashboard_pages.mc_shell")
+    assert shell._count is mc_shell._fmt_count
+    assert shell._count is not mc_shell._count
 
 
 def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,7 +201,11 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
     core = _js_top_level_names(JS_DIR / "story_core.js")
     detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
     assert not core & detail, sorted(core & detail)
-    assert {"DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill", "TILES", "ageTile", "troubleChips", "trackerText", "trackerSpan"} <= core
+    assert {
+        "DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill",
+        "TILES", "ageTile", "troubleChips", "trackerText", "trackerSpan",
+        "stateLine", "startedClock", "endedClock", "shippedLine", "stoppedClock", "stoppedLine", "LINES", "hero", "jdPanel", "keepOpen",
+    } <= core
     assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
@@ -235,9 +257,13 @@ def test_slots_and_lanes_js_bindings_are_disjoint() -> None:
     assert not slots_names & lanes_names, sorted(slots_names & lanes_names)
     assert {
         "LANES", "LANES_MQ", "lanesStill", "probeDown", "deviceChip", "verbAt", "letters",
-        "tileAnims", "tileTick", "tileFrame", "intakeGroups",
+        "tileAnims", "tileTick", "tileFrame", "slotTile", "heldTile", "idleTile", "intakeGroups",
     } <= slots_names
     assert {"queueSpeed", "queueLane", "renderLanes", "renderIntake"} <= lanes_names
+    for name in ("floor.js", "ci.js"):
+        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
+        refs = {tok for i, tok in enumerate(toks) if tok in lanes_names and (i == 0 or toks[i - 1] != ".")}
+        assert not refs, f"{name} references lanes.js bindings: {sorted(refs)}"
     assert not re.search(r"__[A-Z]+__", slots.SCRIPT)
     table = slots.slots_table()
     assert set(table) == {"tiles", "attention", "glyph", "intake_group", "fed_today"}

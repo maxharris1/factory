@@ -967,6 +967,17 @@ def test_main_keeps_the_ticket_box_model() -> None:
         assert part in rule
 
 
+def test_shell_px_is_dropped_and_panel_count_tones_live_in_common_panel() -> None:
+    assert not hasattr(page.shell, "CSS_PX")
+    assert ".topbar{" not in page.shell.CSS
+    assert ".statusline{" not in page.shell.CSS
+    assert page.mc_shell.CSS.startswith(".topbar{")
+    assert ".px{" in page.mc_shell.CSS and page.mc_shell.CSS.index(".px{") < page.mc_shell.CSS.index("#backlog{")
+    for rule in (".panel h2 .count.warn{color:var(--warn)}", ".panel h2 .count.bad{color:var(--bad)}"):
+        assert rule in page.common.CSS_PANEL
+        assert rule not in page.system.CSS
+
+
 @needs_chrome
 def test_main_grows_past_1600px_only_on_wide_screens_in_a_browser(base: dict) -> None:
     probe = """(() => {

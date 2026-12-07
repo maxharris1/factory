@@ -1,5 +1,4 @@
 .sys-row{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:16px;min-width:0}
-.panel h2 .count.warn{color:var(--warn)}
 #health{flex:2 1 520px}#log{flex:3 1 560px}#versions,#disk,#rules{grid-column:1/-1}
 .sys-disk td.sys-fig{font-variant-numeric:tabular-nums;white-space:nowrap}
 .sys-disk td.sys-seen{white-space:nowrap;color:var(--text-2)}
@@ -16,7 +15,6 @@ a.sys-cell{text-decoration:none}
 .sys-sq{display:inline-block;width:10px;height:10px;vertical-align:-1px;background:var(--muted)}
 .sys-sq.ok{background:var(--ok)}
 #broken h2>span:first-child::before{background:var(--bad)}
-.panel h2 .count.bad{color:var(--bad)}
 .sys-table.sys-broken{min-width:820px}
 .sys-what{display:inline-flex;align-items:center;gap:10px}
 .sys-px{display:block;width:12px}
