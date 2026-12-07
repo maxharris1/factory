@@ -689,7 +689,7 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
         "path": ["intake", "building", "review", "fixing", "review"],
         "state_age_seconds": 2000,
         # #78: the chart's direct successors of review, and review is not finished.
-        "next": ["ship", "blocked", "fixing", "waiting-max", "stuck", "capped"],
+        "next": ["fixing", "ship", "blocked", "waiting-max", "stuck", "capped"],
         "terminal": False,
         "visits": [dict(zip(keys, row)) for row in (
             ("intake", "script", None, None, False, False, None, False, []),
@@ -699,7 +699,7 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
              "ready, CI green or ready, CI pending, start_before_ci", False,
              ran("h-review", "review", "codex", "1")),
             ("fixing", "claude", NOW - 3000, 1000, True, False,
-             "APPROVE on red CI, CI fix or REVISE, under the round cap"
+             "REVISE, under the round cap or APPROVE on red CI, CI fix"
              " or REVISE on red CI, CI fix or trusted kind=rebase, rebase-only fix"
              " or REVISE at the cap, still converging, one more round", False,
              ran("h-fix", "fix", "claude")),

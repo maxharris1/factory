@@ -45,8 +45,8 @@ stateDiagram-v2
   s2 --> s3: kind=go, queue build
   s2 --> s4: kind=go, queue plan
   s2 --> s5: a product question
-  s3 --> s5: a product question
   s3 --> s10: ready, CI green or ready, CI pending, start_before_ci
+  s3 --> s5: a product question
   s4 --> s7: trusted builder posts kind=plan
   s5 --> s2: Max answers
   s5 --> s6: Max drops it
@@ -60,10 +60,10 @@ stateDiagram-v2
   s9 --> s12: project has a post-merge check
   s3 --> s13: job dies twice (T6) or CI red three times
   s4 --> s13: job dies twice (T6)
+  s10 --> s16: REVISE, under the round cap or APPROVE on red CI, CI fix or REVISE on red CI, CI fix or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
   s10 --> s14: APPROVE on the current head
   s10 --> s15: BLOCKED
-  s10 --> s16: APPROVE on red CI, CI fix or REVISE, under the round cap or REVISE on red CI, CI fix or trusted kind=rebase, rebase-only fix or REVISE at the cap, still converging, one more round
-  s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max
+  s10 --> s5: REVISE repeats a blocking finding, the fix waits for Max or REVISE with unsat=, the criterion goes to Max or QA environment fails twice at one head
   s11 --> s9: PR merged
   s11 --> s10: trusted ready at a new head, within the effective cap
   s11 --> s16: approver's building go within the cap, reopen or trusted kind=rebase, rebase-only fix or approver's go at the cap, one more round
@@ -82,7 +82,7 @@ stateDiagram-v2
   s16 --> s10: ready, CI green or ready, CI pending, start_before_ci
   s16 --> s14: ready at the approved patch, CI green
   s16 --> s5: a product question
-  s5 --> s10: approver's go names Overrule the finding at a repeat stop, review at the same round or answer, same step resumes
+  s5 --> s10: approver's go names Overrule the finding at a repeat stop, review at the same round or answer, same step resumes or answer, QA runs again at the same head
   s5 --> s16: approver's go at a repeat stop, the paused fix resumes or approver's building go on an unsat= REVISE, fix round or answer, same step resumes
   s17 --> s6: Linear Canceled
   s17 --> s8: Linear Done, PR not merged
@@ -107,7 +107,6 @@ stateDiagram-v2
   s10 --> s22: REVISE at the cap or REVISE with a second flat round, stalled
   s21 --> s10: non-trivial update, cross-family re-review
   s21 --> s19: trivial update, approval carried
-  s14 --> s5: QA environment fails twice at one head
   s21 --> s13: two failed updates (update-failed-2)
   s19 --> s16: trusted kind=rebase, rebase-only fix
   s20 --> s16: trusted kind=rebase, rebase-only fix or declined
@@ -117,7 +116,6 @@ stateDiagram-v2
   s22 --> s11: Max hands it off (answers state=handed-off)
   s18 --> s22: REVISE at the cap
   s17 --> s22: Linear back to a started state, the prior state resumes
-  s5 --> s14: answer, QA runs again at the same head
   s20 --> s13: 3rd decline
   s3 --> s3: CI red, fix
   s16 --> s16: CI red, fix

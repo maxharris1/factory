@@ -82,7 +82,7 @@ ASSUME Omit \subseteq Decided \cup Guards
 
 TypeOK ==
   /\ state \in States
-  /\ paused \in {"none", "questions", "building", "fixing", "review", "ship", "repeat"}
+  /\ paused \in {"none", "questions", "building", "fixing", "review", "qa", "repeat"}
   /\ cap \in {0, 1, 3}
   /\ configOk \in BOOLEAN
   /\ flags \in [
@@ -148,7 +148,9 @@ Uncounted(c) ==
 
 Stalls(low) == "Stall" \notin Omit /\ Conv /\ ~low /\ counts.flat >= 1
 
-QaFollowsHead == qa' = IF flags'.covered THEN qa ELSE QaReset
+NewHeadFrom == {"building", "fixing", "ship", "awaiting-ok", "handed-off", "merge-queue", "updating"}
+
+QaFollowsHead == qa' = IF state' = "review" /\ state \in NewHeadFrom THEN QaReset ELSE qa
 
 ReviewedHead == {"review", "ship", "awaiting-ok"}
 
@@ -158,7 +160,7 @@ ReviewedHead == {"review", "ship", "awaiting-ok"}
 HoldsHead(s, p) ==
   \/ s \in ReviewedHead
   \/ flags.startBeforeCi /\ s \in {"blocked", "capped"}
-  \/ (s = "waiting-max" /\ p \in {"review", "ship", "repeat"})
+  \/ (s = "waiting-max" /\ p \in {"review", "qa", "repeat"})
 
 HeadHeld == HoldsHead(IF state = "handed-off-externally" THEN external ELSE state, paused)
 
@@ -216,7 +218,7 @@ T5Ask ==
 T5Answer ==
   /\ "T5" \notin Omit
   /\ state = "waiting-max"
-  /\ paused \notin {"ship", "repeat"}
+  /\ paused \notin {"qa", "repeat"}
   /\ state' = paused
   /\ paused' = "none"
   /\ external' = external
@@ -230,8 +232,8 @@ T5Answer ==
 QaParkAnswered ==
   /\ "T5" \notin Omit
   /\ state = "waiting-max"
-  /\ paused = "ship"
-  /\ state' = "ship"
+  /\ paused = "qa"
+  /\ state' = "review"
   /\ paused' = "none"
   /\ qa' = QaReset
   /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
@@ -464,6 +466,7 @@ T2ReadyCovered ==
   /\ "T2" \notin Omit
   /\ state = "fixing"
   /\ flags.covered
+  /\ QaCovers
   /\ state' = "ship"
   /\ keep
   /\ flags' = [flags EXCEPT !.reopenHold = FALSE]
@@ -606,6 +609,7 @@ T4Approve ==
   /\ "T4" \notin Omit
   /\ state = "review"
   /\ ci = "green" \/ "CiGuard" \in Omit
+  /\ QaCovers \/ "QaGuard" \in Omit
   /\ state' = "ship"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = TRUE, !.reopenHold = FALSE, !.rebase = "none"]
@@ -651,7 +655,6 @@ T4ShipMerge ==
   /\ "T4" \notin Omit
   /\ state = "ship"
   /\ flags.covered \/ "ShipGuard" \in Omit
-  /\ QaCovers \/ "QaGuard" \in Omit
   /\ flags.stack = "none" \/ "StackGuard" \in Omit
   /\ state' = "merged"
   /\ keep
@@ -664,7 +667,6 @@ T4ShipHandoff ==
   /\ "T4" \notin Omit
   /\ state = "ship"
   /\ flags.covered
-  /\ QaCovers
   /\ flags.stack = "none"
   /\ state' = "handed-off"
   /\ keep
@@ -679,7 +681,6 @@ T4ShipQueue ==
   /\ "T4" \notin Omit
   /\ state = "ship"
   /\ flags.covered
-  /\ QaCovers
   /\ flags.stack = "none"
   /\ state' = "merge-queue"
   /\ keep
@@ -692,7 +693,6 @@ T4ShipAfter ==
   /\ "T4" \notin Omit
   /\ state = "ship"
   /\ flags.covered
-  /\ QaCovers
   /\ flags.stack = "none"
   /\ state' = "waiting-external"
   /\ keep
@@ -711,7 +711,7 @@ T4HeadMoves ==
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE]
   /\ counts' = counts
-  /\ QaFollowsHead
+  /\ qa' = QaReset
   /\ CiFollowsHead
 
 \* T4H (issues #86, #183). ship = merge or handoff and the PR is held (hold
@@ -723,7 +723,6 @@ T4Hold ==
   /\ "T4" \notin Omit
   /\ state = "ship"
   /\ flags.covered
-  /\ QaCovers
   /\ flags.stack = "none"
   /\ state' = "awaiting-ok"
   /\ keep
@@ -1080,7 +1079,7 @@ GoFresh ==
   /\ configOk' = configOk
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.planOk = FALSE]
   /\ counts' = [c \in DOMAIN counts |-> 0]
-  /\ QaFollowsHead
+  /\ qa' = QaReset
   /\ ci' = "none"
 
 QueueGoPlan == GoFresh /\ state' = "planning"
@@ -1144,11 +1143,7 @@ UpdateStuck ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
-QaRunsHere ==
-  /\ state = "ship"
-  /\ Unheld
-  /\ qa.gate
-  /\ flags.covered
+QaRunsHere == state = "review" /\ qa.gate
 
 QaStep(from, to) ==
   /\ QaRunsHere
@@ -1178,7 +1173,7 @@ QaEnvFailPark ==
   /\ qa.run = "running"
   /\ qa.envFails = 1
   /\ state' = "waiting-max"
-  /\ paused' = "ship"
+  /\ paused' = "qa"
   /\ qa' = [qa EXCEPT !.run = "env-failed", !.envFails = 2]
   /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
 
@@ -1295,13 +1290,13 @@ QuestionsBeforeBuilding ==
 
 QuestionResumes ==
   /\ Prior = "waiting-max" =>
-       paused \in {"questions", "building", "fixing", "review", "ship", "repeat"}
+       paused \in {"questions", "building", "fixing", "review", "qa", "repeat"}
   /\ Prior # "waiting-max" => paused = "none"
   /\ paused = "questions" => ~flags.questionsDone /\ cap = 0
   /\ paused = "building" => flags.questionsDone /\ cap = 0
   /\ paused = "fixing" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "review" => flags.questionsDone /\ cap \in {1, 3}
-  /\ paused = "ship" => flags.questionsDone /\ cap \in {1, 3} /\ flags.covered
+  /\ paused = "qa" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "repeat" => flags.questionsDone /\ cap \in {1, 3} /\ counts.round >= 1
 
 MappedBeforeBuilding ==
@@ -1320,9 +1315,9 @@ CountersBounded ==
   /\ ~Conv => counts.flat = 0 /\ counts.revised = 0
   /\ counts.revised = 0 => counts.flat = 0
   /\ counts.round = 0 => counts.revised = 0
-  /\ paused = "ship" => qa.envFails = 2
+  /\ paused = "qa" => qa.envFails = 2
   /\ qa.envFails = 2 => Prior \in {"waiting-max", "merged", "post-merge", "done", "abandoned"}
-  /\ ~qa.gate \/ ~flags.covered => qa.run = "none" /\ qa.envFails = 0
+  /\ ~qa.gate => qa.run = "none" /\ qa.envFails = 0
 
 ContradictoryConfigNeverRuns ==
   ~configOk => state \in {"intake", "refused"}
@@ -1334,6 +1329,10 @@ ShipPinnedToCoveredHead ==
 QaResultFromRun ==
   [][/\ qa'.run = "pass" /\ qa.run # "pass" => qa.run = "running"
      /\ qa'.run = "not-required" /\ qa.run # "not-required" => qa.run = "none"]_vars
+
+QaRunsInReview ==
+  [][/\ qa'.run \notin {"none", qa.run} => state = "review"
+     /\ state = "review" /\ state' = "ship" => QaCovers]_vars
 
 ShipNeedsCoveredQa ==
   qa.gate /\ state \in Covered /\ ~flags.byHand => qa.run \in {"pass", "not-required"}
@@ -1365,7 +1364,7 @@ T2Decided ==
   /\ state = "building" \/ (state = "fixing" /\ flags.rebase = "none") => ENABLED T2ReadyGreen
   /\ state \in {"building", "fixing"} /\ counts.gate < 2 => ENABLED T2CiRed
   /\ state \in {"building", "fixing"} /\ counts.gate = 2 => ENABLED T2CiRedStuck
-  /\ state = "fixing" /\ flags.covered => ENABLED T2ReadyCovered
+  /\ state = "fixing" /\ flags.covered /\ QaCovers => ENABLED T2ReadyCovered
 
 T3Decided ==
   state \in {"review", "awaiting-ok"} /\ ReviseReadsCi =>
@@ -1378,11 +1377,11 @@ RepeatDecided ==
        /\ ~ENABLED T5Answer /\ ~ENABLED QaParkAnswered /\ ~ENABLED T1UnsatFix
 
 T4Decided ==
-  /\ state = "review" /\ ci = "green" => ENABLED T4Approve
+  /\ state = "review" /\ ci = "green" /\ QaCovers => ENABLED T4Approve
   /\ state = "review" /\ counts.gate < 2 /\ (~flags.startBeforeCi \/ ci = "red") => ENABLED T4ApproveCiRed
   /\ state = "review" /\ ci = "red-counted" => ENABLED T4ApproveCiRed
   /\ state = "ship" /\ flags.stack # "held" => ENABLED T4PatchDiffers
-  /\ state = "ship" /\ flags.covered /\ QaCovers /\ flags.stack = "none" =>
+  /\ state = "ship" /\ flags.covered /\ flags.stack = "none" =>
        ENABLED T4ShipMerge /\ ENABLED T4ShipHandoff /\ ENABLED T4ShipAfter
          /\ ENABLED T4Hold /\ ENABLED T4ShipQueue
   /\ state = "awaiting-ok" => ENABLED T4HoldPatchDiffers
@@ -1390,17 +1389,17 @@ T4Decided ==
        ENABLED T4HoldOk /\ ENABLED T4HoldOkQueue /\ ENABLED T4HoldOkHandoff
 
 QaDecided ==
-  /\ state = "ship" /\ qa.gate /\ flags.covered /\ flags.stack # "held" =>
+  /\ state = "review" /\ qa.gate =>
        /\ qa.run = "none" => ENABLED QaStart /\ ENABLED QaNotRequired
        /\ qa.run = "running" => ENABLED QaPass /\ ENABLED QaFail
        /\ qa.run = "running" /\ qa.envFails = 0 => ENABLED QaEnvFail
        /\ qa.run = "running" /\ qa.envFails = 1 => ENABLED QaEnvFailPark
        /\ qa.run = "env-failed" => ENABLED QaStart
-  /\ state = "waiting-max" /\ paused = "ship" => ENABLED QaParkAnswered
+  /\ state = "waiting-max" /\ paused = "qa" => ENABLED QaParkAnswered
 
 T5Decided ==
   /\ state \in {"questions", "building", "fixing"} => ENABLED T5Ask
-  /\ state = "waiting-max" /\ paused \notin {"ship", "repeat"} => ENABLED T5Answer
+  /\ state = "waiting-max" /\ paused \notin {"qa", "repeat"} => ENABLED T5Answer
   /\ state = "waiting-max" => ENABLED T5Abandon
   /\ state \in MaxHandoffFrom \/ (state = "waiting-max" /\ PastGo) => ENABLED T5Handoff
 
@@ -1472,7 +1471,7 @@ RebaseSpendsNoRound ==
 RebaseInFlight ==
   /\ flags.rebase \in {"capped", "other"} =>
        Prior = "fixing" \/ (Prior = "waiting-max" /\ paused = "fixing")
-  /\ flags.rebase = "review" => Prior = "review"
+  /\ flags.rebase = "review" => Prior = "review" \/ (Prior = "waiting-max" /\ paused = "qa")
 
 RebaseKeepsExtra ==
   [][flags.rebase # "none" => counts'.extra = counts.extra]_vars
@@ -1554,7 +1553,7 @@ ShipNeedsGreenCi ==
 PendingReviewNeedsKey ==
   ci = "pending" =>
     /\ flags.startBeforeCi
-    /\ Prior \in {"review", "blocked"} \/ (Prior = "waiting-max" /\ paused \in {"review", "repeat"})
+    /\ Prior \in {"review", "blocked"} \/ (Prior = "waiting-max" /\ paused \in {"review", "qa", "repeat"})
 
 StartBeforeCiDecided ==
   /\ flags.startBeforeCi /\ state \in {"building", "fixing"} /\ flags.rebase = "none"
@@ -1619,16 +1618,16 @@ GatedFirstRoundToQaPark ==
   /\ configOk
   /\ counts = [c \in DOMAIN counts |-> 0]
   /\ ~flags.planOk
-  /\ state \in {"intake", "questions", "building", "review", "ship", "waiting-max"}
-  /\ state = "waiting-max" => paused = "ship"
-  /\ state = "ship" => flags.covered /\ qa.run \in {"none", "running", "env-failed"}
+  /\ state \in {"intake", "questions", "building", "review", "waiting-max"}
+  /\ state = "waiting-max" => paused = "qa"
 
 \* statechart orders the states of one depth by their TLC text, so this ticket
-\* is high risk and QA-gated: its states sort after every rounds state, and
-\* every rounds id and arrow order keeps its place.
+\* is high risk: its states sort after every rounds state, and every rounds id
+\* and arrow order keeps its place. It is not QA-gated, since QA in review would
+\* multiply its review states. RoundsSlice draws the gated first round.
 ConvergenceToStall ==
   /\ configOk
-  /\ qa.gate
+  /\ ~qa.gate
   /\ ~flags.planOk
   /\ ~flags.reopenHold
   /\ ~flags.covered
