@@ -2,15 +2,6 @@
 .ticketpage .runlog li{margin:0 -6px}
 .ticketpage .runlog .visit{min-height:44px;padding:8px 6px}
 .ticketpage .jd-foot{margin:10px 0 0}
-.ticketpage canvas.jd-journey{width:auto;max-width:100%}
-.ticketpage .journey{width:auto}
-.ticketpage .jd-cap{padding:8px 12px}
-.ticketpage .jd-cap .idx,.ticketpage .jd-cap .note,.ticketpage .jd-cap .end{display:none}
-.ticketpage .jd-ctl{gap:6px 10px;padding:0 12px 8px}
-.ticketpage .jd-ctl .axis,.ticketpage .jd-ctl .gap,.ticketpage .jd-ctl .key.stop,.ticketpage .jd-ctl .key.hop,.ticketpage .jd-ctl .endnote~.key{display:none}
-.ticketpage .jd-ctl .endnote{display:inline}
-.ticketpage .count .desk{display:none}
-.ticketpage .count .tap{display:inline}
 .ticketpage .jd-chart{padding:0 12px}
 .ticketpage .jd-chart summary{padding:12px 0;line-height:1.5}
 .ticketpage .jd-chart .jd-box{margin-top:0}
