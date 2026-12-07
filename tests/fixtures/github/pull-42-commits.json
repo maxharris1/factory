@@ -1,0 +1,12 @@
+[
+  {
+    "sha": "1405df66cbe219b0bf6355bc3d60361a8376b6b5",
+    "commit": {"message": "Start #42: Preview copy changes\n\n[skip ci]"}
+  },
+  {
+    "sha": "1a954628a960aaef81d7b2d4521929579f3541e6",
+    "commit": {
+      "message": "#42: fix(copy): reword the preview [CI SKIP] banner [no ci]\n\nThe banner said [skip actions] and [actions skip].\n\nskip-checks: true\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+    }
+  }
+]

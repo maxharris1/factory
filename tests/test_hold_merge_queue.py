@@ -19,6 +19,7 @@ from tests.test_github_actions import (
     HEAD,
     MARK_READY,
     MERGE,
+    PR_COMMITS,
     PULL,
     adapter,
     draft_pull,
@@ -163,13 +164,14 @@ def test_a_draft_queue_head_is_marked_ready_then_merged_at_the_head(tmp_path: Pa
     github, gh = adapter()
     gh.route(PULL, draft_pull())
     gh.route(MARK_READY, served("graphql-mark-ready.json"))
+    gh.route(PR_COMMITS, served("pull-42-commits.json"))
     gh.route(MERGE, served("merge-squash-200.json"))
     board.actions = board.dispatcher.review_actions = GitHubMergeActions(board, github)
 
     board.post(pr, "ok-1", OK.format(head=HEAD), APPROVER)
     board.poll()
 
-    assert gh.keys() == [PULL, MARK_READY, MERGE]
+    assert gh.keys() == [PULL, MARK_READY, PR_COMMITS, MERGE]
     assert f"sha={HEAD}" in gh.calls[-1]
     assert board.state("42")["workflow_state"] == "merged"
 
