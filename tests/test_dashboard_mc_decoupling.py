@@ -504,27 +504,32 @@ def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js(legacy_fil
 
 
 EVALS_TO_REPORT = frozenset({
-    "EV_STATES", "EV_DAY", "EV_TIME", "evNumber", "evObject", "evDay", "evHas", "evKeys", "evCount", "evRollup",
-    "EV_REQUIRED", "evBundleFields", "evTime", "evMetric", "evWeek", "EV_CHECKS", "evValue", "evHalfUp", "evFixed",
-    "evFormat",
+    "EV", "EVALS", "EV_STATES", "EV_DAY", "EV_TIME", "evNumber", "evObject", "evDay", "evHas", "evKeys", "evCount",
+    "evRollup", "EV_REQUIRED", "evBundleFields", "evTime", "evMetric", "evWeek", "EV_CHECKS", "evValue", "evHalfUp",
+    "evFixed", "evFormat", "evalsBundle", "loadEvals",
 })
-EVALS_STILL_SHARED = frozenset({"EV", "EVALS", "loadEvals"})
 
 
-def test_evals_validators_and_formatters_leave_evals_js() -> None:
+def test_evals_config_loader_and_helpers_leave_evals_js() -> None:
+    from lib.dashboard_pages import evals as evals_mod
+    from lib.dashboard_pages import report as report_mod
+
     legacy = _js_top_level_names(JS_DIR / "evals.js")
     report = _js_top_level_names(JS_DIR / "report.js")
     assert EVALS_TO_REPORT <= report
     assert not legacy & report, sorted(legacy & report)
-    assert legacy == EVALS_STILL_SHARED | {"evalsBundle", "evCell", "drawEvals", "renderEvals"}
+    assert legacy == {"EV_TEXTS", "evCell", "drawEvals", "renderEvals"}
+    assert not re.search(r"__[A-Z_]+__", report_mod.SCRIPT)
+    assert not re.search(r"__[A-Z_]+__", evals_mod.SCRIPT)
+    assert "texts" not in report_mod._EVALS_CONFIG
 
 
-def test_mc_scripts_reference_only_config_state_and_loader_from_evals_js() -> None:
+def test_mc_scripts_reference_no_evals_js_bindings() -> None:
     legacy = _js_top_level_names(JS_DIR / "evals.js")
     for name in MC_SCRIPTS:
         toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
         refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
-        assert refs <= EVALS_STILL_SHARED, f"{name} references evals.js bindings: {sorted(refs - EVALS_STILL_SHARED)}"
+        assert not refs, f"{name} references evals.js bindings: {sorted(refs)}"
 
 
 ROUTING_EDITOR_TO_ROUTING_MIX = frozenset({

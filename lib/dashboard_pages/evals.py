@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 
-from lib.dashboard_evals import KEEP, METRIC_KEYS, ROLLUP_SCHEMA, UNRECORDED
 from lib.dashboard_pages.common import _chip, _e, _panel, _span
 from lib.dashboard_pages.report import EVAL_ROWS, KINDS, EvalRow, Kind, _format, _half_up, _value
 from lib.dashboard_static import read_asset
@@ -48,9 +46,7 @@ def _evals(snapshot: dict) -> str:
     return _panel("evals", TITLE, inner, count=count)
 
 
-SCRIPT = read_asset("js/evals.js").replace("__EVALS__", json.dumps(
-    {"rows": [asdict(row) for row in EVAL_ROWS], "kinds": {name: asdict(kind) for name, kind in KINDS.items()},
-     "texts": {"title": TITLE, "no_dir": NO_DIR, "no_snapshots": NO_SNAPSHOTS},
-     "keep": KEEP, "metric_keys": METRIC_KEYS, "unrecorded": UNRECORDED, "rollups": ROLLUP_SCHEMA},
+SCRIPT = read_asset("js/evals.js").replace("__EVALS_TEXTS__", json.dumps(
+    {"title": TITLE, "no_dir": NO_DIR, "no_snapshots": NO_SNAPSHOTS},
     separators=(",", ":"),
 ))
