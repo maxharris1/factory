@@ -5,8 +5,10 @@ import inspect
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from datetime import date, datetime
@@ -21,6 +23,7 @@ from lib.commands import common as commands_common
 from lib.dashboard_pages import inbox
 from lib.dashboard_pages.backlog import backlog_model
 from lib.factory_md import load_factory_md
+from lib.item_owner import NOTE_LIMIT
 from lib.journeys import load_feature_map, map_ids, match_pr_surface, parse_source_paths, skill_dir
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, load_pin, verify_pin
@@ -29,6 +32,7 @@ from tests.regenerate_brief_snapshots import QA_FACTS
 from tests.test_dashboard_inbox import (
     ACT_URL,
     CLOSE_HELD,
+    LET_DRIVER,
     NOTE_BAR,
     OPEN_BULK,
     PASS_URL,
@@ -823,6 +827,65 @@ def test_verify_factory_inbox_repos_journey_drives_the_optional_note_bar_with_a_
         assert json.dumps(body, separators=(", ", ": ")) in step
 
 
+@needs_node
+def test_verify_factory_inbox_repos_journey_lets_the_driver_decide_with_the_bar_note(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
+    assert "- `inbox-repos-pass-note` " in _section(doc, "Sub-features")
+    (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
+               if line.startswith("- **Let the driver decide with the note bar.**")]
+    readme = (FEATURES_DIR / "README.md").read_text(encoding="utf-8")
+    (repos_row,) = [line for line in readme.splitlines() if "[Dashboard Inbox Repo Chips](./dashboard-inbox-repos.md)" in line]
+    assert "let the driver decide" in repos_row.lower()
+
+    session = json.loads(re.search(r"`\*\*/api/session` fulfills `200` with `([^`]*)`", step).group(1))
+    ids = re.findall(r"\bqa-pass-note-\d\b", step)
+    assert ids == ["qa-pass-note-1", "qa-pass-note-2", "qa-pass-note-3"], ids
+    typed = re.search(r"type `([^`]+)` into `input\[data-note=\"bar\"\]` and click `Let the driver decide`", step).group(1)
+    over = int(re.search(r"type (\d+) `x` characters", step).group(1))
+    assert over == NOTE_LIMIT + 1
+    shortened = re.search(r"Replace the bar's text with `([^`]+)`", step).group(1)
+
+    snapshot = {**_snapshot(tmp_path / "seed"), **json.loads((INBOX_REPOS_PACK / "status.json").read_text(encoding="utf-8"))}
+    queued = [{"status": 202, "body": {"id": request_id}} for request_id in ids]
+    other_pick = ["click", {"attr": {"data-key": "other/app#3"}}]
+    out = _flow(tmp_path / "in", snapshot, {"/api/session": {"status": 200, "body": session}, PASS_URL: queued}, [
+        _pick("1"), ["settle", None], SNAP,
+        ["button", LET_DRIVER], ["settle", None], SNAP, ["focus", NOTE_BAR], ["value", None],
+        _pick("2"), ["settle", None],
+        ["focus", NOTE_BAR], ["type", typed], ["button", LET_DRIVER], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+        other_pick, ["settle", None],
+        ["focus", NOTE_BAR], ["type", "x" * over], ["button", LET_DRIVER], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+        ["type", shortened], ["button", LET_DRIVER], ["settle", None], SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+    ])
+
+    opened, blank_sent, typed_sent, refused, shortened_sent = [snap["in-card"] for snap in _card_snaps(out)]
+    assert '<div class="in-pass">' in opened and LET_DRIVER in opened
+    assert 'data-pass="note"' not in opened and "in-pass-note" not in opened
+    queued_line = f'class="in-pass-out ok" role="status">{QUEUED}</p>'
+    refusal = (f"Your note is {over} characters; the limit is {NOTE_LIMIT}. "
+               "Shorten it, then send again. Nothing was posted.")
+    for card in (blank_sent, typed_sent, shortened_sent):
+        assert queued_line in card
+    assert f'class="in-pass-out bad" role="status">{refusal}</p>' in refused
+    assert [s["value"] for s in out["steps"] if "value" in s] == ["", "", "x" * over, ""]
+
+    def body(ticket_id: str, why: str, note: str, repo: str = "acme/app") -> dict:
+        return {"target": "owner", "op": "pass", "repo": repo, "ticket_id": ticket_id, "subject": "wait",
+                "expect": {"state": "waiting-max", "why": why, "comment_id": None}, "note": note}
+
+    bodies = [post["body"] for post in out["posts"] if post["url"] == PASS_URL]
+    assert bodies == [body("1", "question", ""), body("2", "stuck", typed),
+                      body("3", "question", shortened, repo="Other/APP")]
+    for sent in bodies:
+        assert json.dumps(sent, separators=(", ", ": ")) in step
+    for said in (QUEUED, refusal, '`input[data-pass="note"]`', "`.in-pass-note`", "`#in-card .in-pass-out.bad`",
+                 "1 `/api/settings` POST", "2 `/api/settings` POSTs", "3 `/api/settings` POSTs"):
+        assert said in step, said
+
+
 def test_verify_factory_inbox_repos_journey_presses_unblocks_others_alone_and_with_a_repo_chip(tmp_path: Path) -> None:
     doc = (FEATURES_DIR / "dashboard-inbox-repos.md").read_text(encoding="utf-8")
     (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
@@ -929,7 +992,45 @@ def _sse_block(response) -> dict[str, str]:
     return dict(line.split(": ", 1) for line in lines) if lines else _sse_block(response)
 
 
+def test_the_sign_in_lane_keeps_its_running_jobs_running_however_long_the_lane_has_been_up(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    fixture = _lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
+    monkeypatch.setattr(fixture, "DRAWER_HEARTBEAT_SECONDS", 0.05)
+    drawer = fixture.SessionDrawer(http, tmp_path / "session-drawer", time.time() - 600)
+    server = drawer.server
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        browser = _Browser(server.server_address[1])
+        running = browser.json("GET", "/status.json")[1]["running"]
+        assert {row["job_state"] for row in running} == {"running"}
+        for path in ("/floor.html", "/"):
+            connection, response = browser.request("GET", path)
+            assert response.read().decode().count('<span class="chip warn">paused</span>') == 1, path
+            connection.close()
+        with sqlite3.connect(drawer.run / "orch.db") as connection:
+            beat = connection.execute("SELECT MAX(last_activity_at) FROM jobs WHERE state = 'running'").fetchone()[0]
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            with sqlite3.connect(drawer.run / "orch.db") as connection:
+                later = connection.execute(
+                    "SELECT MIN(last_activity_at) FROM jobs WHERE state = 'running'").fetchone()[0]
+            if later > beat:
+                break
+            time.sleep(0.05)
+        assert later > beat
+    finally:
+        drawer.stop()
+        server.shutdown()
+        server.server_close()
+
+
 def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_origin(tmp_path: Path) -> None:
+    fixture = _lane()
     lane, lines = _boot_default_lane(tmp_path)
     try:
         port = int(urlsplit(lines[-1].removeprefix("ready: ")).port)
@@ -955,6 +1056,14 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         streams = {"".join(row["job_parts"]): (row.get("telemetry") or {}).get("has_stream")
                    for row in snapshot["running"]}
         assert {name: streams[job] for name, job in jobs.items()} == {"live": True, "missing": True, "none": False}
+        paused = {"".join(row["job_parts"]) for row in snapshot["running"]
+                  if ((row.get("telemetry") or {}).get("attention") or {}).get("paused")}
+        assert paused == {jobs[fixture.DRAWER_PAUSED]}
+        for path in ("/floor.html", "/"):
+            connection, response = browser.request("GET", path)
+            assert response.status == 200
+            assert response.read().decode().count('<span class="chip warn">paused</span>') == 1, path
+            connection.close()
         replay = re.search(r"\breplay: (\S+)", next(line for line in lines if line.startswith("live: "))).group(1)
         assert replay in page and replay not in streams
         visit_jobs = {
@@ -977,6 +1086,8 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
             assert [(r["seq"], r["kind"]) for r in seeded] == [
                 (1, "assistant"), (2, "plan"), (3, "tool_start"), (4, "browser"), (5, "tool_end"), (6, "subagent"),
                 (7, "tool_start"), (8, "tool_end"), (9, "steer"), (10, "error")]
+            assert {k: seeded[8][k] for k in ("op", "status", "pinned_to_pr")} == {
+                "op": "nudge", "status": "applied", "pinned_to_pr": True}
             assert "emitted seq 11" in _submit(browser, "/session-drawer/emit")
             assert json.loads(_sse_block(response)["data"]) | {"ts": 0} == {
                 "seq": 11, "ts": 0, "kind": "assistant", "text": "frame 11"}
@@ -995,7 +1106,10 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection, response = browser.request("GET", f"/api/jobs/{replay}/stream")
         try:
             assert response.status == 200
-            assert [int(_sse_block(response)["id"]) for _ in range(3)] == [1, 2, 3]
+            replayed = [json.loads(_sse_block(response)["data"]) for _ in range(4)]
+            assert [(r["seq"], r["kind"]) for r in replayed] == [
+                (1, "assistant"), (2, "assistant"), (3, "assistant"), (4, "steer")]
+            assert {k: replayed[3][k] for k in fixture.DRAWER_REPLAY_STEER} == fixture.DRAWER_REPLAY_STEER
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
             connection.close()
@@ -1036,9 +1150,11 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
         "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
         "live: <job> missing: <job> none: <job> replay: <job>", "Emit burst", "emitted seq 13-52", "Jump to live",
-        ".sd-jump", ".sd-body", "mouse wheel", "`Replay`", "button.replay[data-drawer-job=\"<replay>\"]",
+        ".sd-jump", ".sd-body", "mouse wheel", ".sd-steer-event", "`delivered`", "`pinned to PR`", "`nudge`",
+        "`pause`", "`queued`", "`PAUSED`", "`paused` chip", ".sd-badge-paused", "`Replay`",
+        "button.replay[data-drawer-job=\"<replay>\"]",
         "/ticket.html#t=maxharris1%2Ffactory%234", "/story.html?ticket=maxharris1%2Ffactory%234",
     ):
         assert token in drive, token
-    assert "- `session-drawer-autoscroll` " in _section(doc, "Sub-features")
-    assert lane.DRAWER_JOBS == ("live", "missing", "none")
+    assert all(f"- `session-drawer-{name}` " in _section(doc, "Sub-features") for name in ("autoscroll", "paused"))
+    assert lane.DRAWER_JOBS == ("live", "missing", "none") and lane.DRAWER_PAUSED == "none"
