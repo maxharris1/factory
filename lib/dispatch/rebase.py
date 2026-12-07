@@ -34,7 +34,6 @@ from lib.dispatch.shared_rules import (  # noqa: F401
     RebaseStep,
     answers_rebase_review,
     newest_rebase,
-    parent_overlap,
 )
 from lib.feeder_gates import path_matches
 from lib.handoff import parse_comment

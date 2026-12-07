@@ -21,12 +21,10 @@ from lib.dispatch.helpers import (
     _scope,
     verdict_blocking,
 )
-from lib.dispatch.shared_rules import (  # noqa: F401
+from lib.dispatch.shared_rules import (
     ACCEPTED_REVISE_OUTCOMES,
-    OVERRULE,
     STOP_OPTIONS,
     Stop,
-    StopOption,
     StopRecord,
     _held_kind,
     _held_row,

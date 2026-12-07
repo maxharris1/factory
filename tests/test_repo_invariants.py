@@ -232,6 +232,101 @@ def test_dashboard_node_harness_lint_ignores_a_single_marker(tmp_path: Path) -> 
     assert inv.check_dashboard_node_harness(tmp_path) == []
 
 
+def test_moved_helper_imports_are_read() -> None:
+    assert inv.check_moved_helper_imports(ROOT) == []
+
+
+def test_moved_helper_import_lint_catches_an_unread_shared_rules_name(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "rebase.py").write_text(
+        "from lib.dispatch.shared_rules import parent_overlap  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert errors == [
+        "lib/dispatch/rebase.py:1: unused import `parent_overlap` from `lib.dispatch.shared_rules`; "
+        "delete it and import `parent_overlap` from `lib.dispatch.shared_rules` where it is read"
+    ]
+
+
+def test_moved_helper_import_lint_allows_a_name_another_module_reads(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "rebase.py").write_text(
+        "from lib.dispatch.shared_rules import answers_rebase_review  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (dispatch / "review.py").write_text(
+        "from lib.dispatch.rebase import answers_rebase_review\n"
+        "def use(connection, ticket, n):\n"
+        "    return answers_rebase_review(connection, ticket, n)\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+def test_moved_helper_import_lint_catches_an_unread_harness_symbol(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_dashboard_layout.py").write_text(
+        "from tests.dashboard_test_support import HARNESS  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert errors == [
+        "tests/test_dashboard_layout.py:1: unused import `HARNESS` from `tests.dashboard_test_support`; "
+        "delete it and import `HARNESS` from `tests.dashboard_test_support` where it is read"
+    ]
+
+
+def test_moved_helper_import_lint_allows_a_name_read_as_an_attribute(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import px_job_strip, PX_BOT_TINTS  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (pages / "tickets.py").write_text(
+        "from lib.dashboard_pages.common import px_strip\n"
+        "def _px():\n"
+        "    from lib.dashboard_pages import shell\n"
+        "    return shell\n"
+        "def row(live):\n"
+        "    return px_strip(live) + _px().px_job_strip(live)\n",
+        encoding="utf-8",
+    )
+    (pages / "ticket_detail.py").write_text(
+        "from lib.dashboard_pages.tickets import _px\n"
+        "def tint(row):\n"
+        "    return row.get('recipient') in _px().PX_BOT_TINTS\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
+def test_moved_helper_import_lint_catches_an_unread_shell_pixel_name(tmp_path: Path) -> None:
+    pages = tmp_path / "lib" / "dashboard_pages"
+    pages.mkdir(parents=True)
+    (pages / "shell.py").write_text(
+        "from lib.dashboard_pages.common import PX_SCRIPT  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_moved_helper_imports(tmp_path)
+    assert len(errors) == 1
+    assert "unused import `PX_SCRIPT` from `lib.dashboard_pages.common`" in errors[0]
+
+
+def test_dashboard_page_facade_may_reexport_common(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "dashboard_page.py").write_text(
+        "from lib.dashboard_pages.common import PX_SCRIPT  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    assert inv.check_moved_helper_imports(tmp_path) == []
+
+
 def test_commonmark_fence_regex_lint_holds_and_catches_violation(tmp_path: Path) -> None:
     assert inv.check_commonmark_fence_regexes(ROOT) == []
     (tmp_path / "lib").mkdir()

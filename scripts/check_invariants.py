@@ -407,6 +407,267 @@ def check_dashboard_node_harness(root: Path = ROOT) -> list[str]:
     return sorted(errors, key=lambda err: (err.split(":", 1)[0], int(err.split(":", 2)[1])))
 
 
+HELPER_OWNERS = frozenset({
+    "lib.dispatch.shared_rules",
+    "lib.dashboard_pages.common",
+    "tests.dashboard_test_support",
+})
+_FACADE = "lib/dashboard_page.py"
+
+
+def _module_name(rel: str) -> str:
+    mod = rel[:-3].replace("/", ".")
+    if mod.endswith(".__init__"):
+        return mod[:-9]
+    return mod
+
+
+def _from_module(rel: str, mod: str, node: ast.ImportFrom) -> str | None:
+    if node.level == 0:
+        return node.module
+    package = mod if rel.endswith("/__init__.py") else mod.rpartition(".")[0]
+    parts = package.split(".") if package else []
+    keep = parts[: len(parts) - (node.level - 1)]
+    if node.module:
+        keep.extend(node.module.split("."))
+    return ".".join(part for part in keep if part) or None
+
+
+def _read_names(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+    return names
+
+
+def _mentions_module(text: str, mod: str) -> bool:
+    if mod in text:
+        return True
+    parent, _, name = mod.rpartition(".")
+    if not parent or f"from {parent} import" not in text:
+        return False
+    return re.search(rf"\b{re.escape(name)}\b", text) is not None
+
+
+def _bind_import(
+    rel: str, mod: str, node: ast.AST, aliases: dict[str, str], callables: dict[str, str],
+    returners: dict[tuple[str, str], str],
+) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            aliases[alias.asname or alias.name.rpartition(".")[2]] = alias.name
+        return
+    if not isinstance(node, ast.ImportFrom):
+        return
+    source = _from_module(rel, mod, node)
+    if not source:
+        return
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        bound = alias.asname or alias.name
+        returned = returners.get((source, alias.name))
+        if returned:
+            callables[bound] = returned
+        aliases[bound] = f"{source}.{alias.name}"
+
+
+def _call_returns_module(expr: ast.AST, callables: dict[str, str]) -> str | None:
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        return callables.get(expr.func.id)
+    return None
+
+
+def _returned_module(fn: ast.AST, rel: str, mod: str) -> str | None:
+    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    aliases: dict[str, str] = {}
+    returned = None
+    for stmt in fn.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _bind_import(rel, mod, stmt, aliases, {}, {})
+            continue
+        if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Name) and stmt.value.id in aliases:
+            returned = aliases[stmt.value.id]
+            continue
+        return None
+    return returned
+
+
+def _attribute_reads(
+    rel: str, tree: ast.AST, returners: dict[tuple[str, str], str],
+) -> set[tuple[str, str]]:
+    mod = _module_name(rel)
+    reads: set[tuple[str, str]] = set()
+
+    def expr_module(expr: ast.AST, aliases: dict[str, str], callables: dict[str, str]) -> str | None:
+        returned = _call_returns_module(expr, callables)
+        if returned:
+            return returned
+        if isinstance(expr, ast.Name) and expr.id in aliases and expr.id not in callables:
+            return aliases[expr.id]
+        return None
+
+    def note(node: ast.AST, aliases: dict[str, str], callables: dict[str, str]) -> None:
+        for child in ast.walk(node):
+            if not isinstance(child, ast.Attribute):
+                continue
+            module = expr_module(child.value, aliases, callables)
+            if module:
+                reads.add((module, child.attr))
+
+    def scan(stmts: list[ast.stmt], aliases: dict[str, str], callables: dict[str, str]) -> None:
+        aliases = dict(aliases)
+        callables = dict(callables)
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                _bind_import(rel, mod, stmt, aliases, callables, returners)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    returned = returners.get((mod, stmt.name))
+                    if returned:
+                        callables[stmt.name] = returned
+                note(stmt, aliases, callables)
+                scan(stmt.body, aliases, callables)
+                continue
+            value = None
+            target = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                target, value = stmt.targets[0].id, stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                target, value = stmt.target.id, stmt.value
+            note(stmt, aliases, callables)
+            if target and value is not None:
+                found = expr_module(value, aliases, callables)
+                if found:
+                    aliases[target] = found
+                    callables.pop(target, None)
+            if isinstance(stmt, ast.If):
+                scan(stmt.body, aliases, callables)
+                scan(stmt.orelse, aliases, callables)
+            elif isinstance(stmt, (ast.For, ast.While, ast.With)):
+                scan(stmt.body, aliases, callables)
+            elif isinstance(stmt, ast.Try):
+                scan(stmt.body, aliases, callables)
+                for handler in stmt.handlers:
+                    scan(handler.body, aliases, callables)
+                scan(stmt.orelse, aliases, callables)
+                scan(stmt.finalbody, aliases, callables)
+
+    scan(tree.body, {}, {})
+    return reads
+
+
+def _python_files(root: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    for folder in ("lib", "tests"):
+        base = root / folder
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            found.append((path.relative_to(root).as_posix(), path))
+    return found
+
+
+def _parse_python(rel: str, source: str) -> ast.AST | None:
+    try:
+        return ast.parse(source, filename=rel)
+    except SyntaxError:
+        return None
+
+
+def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
+    """A name taken from a moved helper's owner must be read here, or imported from here."""
+    texts: dict[str, str] = {}
+    for rel, path in _python_files(root):
+        source = _python_source(path)
+        if source is not None:
+            texts[rel] = source
+
+    parsed: dict[str, ast.AST] = {}
+    exporters: set[str] = set()
+    for rel, source in texts.items():
+        if not any(owner in source for owner in HELPER_OWNERS):
+            continue
+        tree = _parse_python(rel, source)
+        if tree is None:
+            continue
+        parsed[rel] = tree
+        mod = _module_name(rel)
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and _from_module(rel, mod, node) in HELPER_OWNERS:
+                exporters.add(mod)
+                break
+
+    for rel, source in texts.items():
+        if rel in parsed or not any(_mentions_module(source, mod) for mod in exporters):
+            continue
+        tree = _parse_python(rel, source)
+        if tree is not None:
+            parsed[rel] = tree
+
+    returners: dict[tuple[str, str], str] = {}
+    for rel, tree in parsed.items():
+        mod = _module_name(rel)
+        for node in ast.walk(tree):
+            returned = _returned_module(node, rel, mod)
+            if returned and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                returners[(mod, node.name)] = returned
+
+    imported_from: dict[tuple[str, str], list[str]] = {}
+    star_imports: set[str] = set()
+    for rel, tree in parsed.items():
+        mod = _module_name(rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            source = _from_module(rel, mod, node)
+            if not source:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    star_imports.add(source)
+                else:
+                    imported_from.setdefault((source, alias.name), []).append(rel)
+        for module, attr in _attribute_reads(rel, tree, returners):
+            imported_from.setdefault((module, attr), []).append(rel)
+
+    errors: list[str] = []
+    for rel, tree in parsed.items():
+        if rel == _FACADE:
+            continue
+        mod = _module_name(rel)
+        if mod in star_imports:
+            continue
+        read = _read_names(tree)
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            source = _from_module(rel, mod, node)
+            if source not in HELPER_OWNERS:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                if bound in read:
+                    continue
+                readers = [other for other in imported_from.get((mod, bound), ()) if other != rel]
+                if readers:
+                    continue
+                errors.append(
+                    f"{rel}:{node.lineno}: unused import `{bound}` from `{source}`; "
+                    f"delete it and import `{bound}` from `{source}` where it is read"
+                )
+    return errors
+
+
 def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
     """Prevent recurring non-CommonMark fence regexes (`^\\s*`, `^[ \\t]*`, `^ *`) in lib/."""
     errors: list[str] = []
@@ -433,6 +694,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_handoff_and_route_contract(root))
     errors.extend(check_trust_prompt_detector(root))
     errors.extend(check_dashboard_node_harness(root))
+    errors.extend(check_moved_helper_imports(root))
     errors.extend(check_commonmark_fence_regexes(root))
     if check_prose:
         errors.extend(check_prose_hygiene(root))

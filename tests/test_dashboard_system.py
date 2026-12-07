@@ -27,16 +27,12 @@ from lib.dashboard_pages.shell import _PAGE_NAMES, LIVE_PAGES
 from lib.factory_md import load_factory_md
 from lib.orch_yml import OrchConfig
 from tests.test_dashboard import NOW, make_db, seeded
-from tests.dashboard_test_support import (  # noqa: F401
+from tests.dashboard_test_support import (
     BAR,
     BOARD_HARNESS,
     CHROME,
-    NODE,
     QuietHandler,
-    TargetNavigated,
     _Chrome,
-    _ChromeHost,
-    _SHARED_HOST,
     _no_script,
     _run_page,
     _section,
@@ -44,8 +40,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     needs_node,
     publish_assets,
     run_harness,
-    shared_chrome_host,
-    shared_chrome_pid,
 )
 from tests.test_project_rules import FIXTURES, fixture_world
 
