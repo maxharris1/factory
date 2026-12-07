@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import copy
 import glob
 import http.server
 import json
@@ -271,6 +272,83 @@ def _snapshot(tmp_path: Path, **kwargs) -> dict:
     with sqlite3.connect(db) as connection:
         _history(connection)
     return collect_snapshot(db, log, now=NOW, **kwargs)
+
+
+STATES = {
+    "plan": {"job_state": "running", "action": "plan"},
+    "build": {"job_state": "running", "action": "build"},
+    "review": {"job_state": "running", "action": "review"},
+    "fix": {"job_state": "running", "action": "fix"},
+    "clarify": {"job_state": "running", "action": "clarify"},
+    "update-from-main": {"job_state": "running", "action": "update-from-main"},
+    "claimed": {"job_state": "claimed", "action": "build"},
+    "stale": {"job_state": "stale", "action": "build"},
+    "dead": {"job_state": "dead", "action": "build"},
+    "overdue": {"job_state": "running", "action": "build", "overdue": True},
+    "stuck": {"job_state": "running", "action": "review", "stuck": True},
+}
+
+
+def _base(tmp_path: Path) -> dict:
+    return collect_snapshot(*seeded(tmp_path), now=NOW)
+
+
+def _row(template: dict, name: str, **extra) -> dict:
+    row = copy.deepcopy(template)
+    row.update({"job": f"t-{name}", "overdue": False, "stuck": False, "device": "box", "round": "2/3",
+                "elapsed_seconds": 300, "timeout_seconds": 1200, "heartbeat_age_seconds": 4,
+                "recipient": "claude"})
+    row.update(STATES[name])
+    row.update(extra)
+    return row
+
+
+def _intake_item(issue: int, state: str, **extra) -> dict:
+    return {"repo": "o/factory", "issue": str(issue), "state": state, "pr": None, "reason": None,
+            "fed_age_seconds": None, "tier": None, **extra}
+
+
+DAY = 86400
+INTAKE_ITEMS = [
+    _intake_item(1, "done", pr="101", fed_age_seconds=600, tier=1, title="Funnel row"),
+    _intake_item(2, "waiting-blocked", reason="waiting on #1", title="Header line"),
+    _intake_item(3, "error"),
+    _intake_item(4, "waiting-capacity"),
+    _intake_item(5, "waiting-blocked", reason="waiting on #2"),
+    _intake_item(6, "refused-intake", reason="no acceptance criteria"),
+    _intake_item(7, "done", pr="107", fed_age_seconds=2 * DAY),
+    _intake_item(8, "waiting-blocked", reason="waiting on #5"),
+    _intake_item(9, "waiting-capacity"),
+    _intake_item(10, "fed", fed_age_seconds=3600),
+    _intake_item(11, "eligible"),
+]
+
+
+def _tiles(tmp_path: Path) -> dict:
+    snapshot = _base(tmp_path)
+    template = snapshot["running"][0]
+    snapshot["running"] = [_row(template, name) for name in STATES]
+    snapshot["slots"]["devices"] = [
+        {"name": "box", "slot_max": 9, "held": 0, "enabled": True, "placeholder": False,
+         "harnesses": ["claude", "codex"]},
+    ]
+    snapshot["poller"]["linear_webhook"] = {
+        "last_received_age_seconds": 30, "last_event": "Issue", "listener_age_seconds": 600, "dirty": 0,
+        "warning": None, "note": None,
+    }
+    snapshot["feeder"] = {"eligible": 11, "fed": 3, "waiting_capacity": 2, "waiting_blocked": 3,
+                          "items": copy.deepcopy(INTAKE_ITEMS)}
+    return snapshot
+
+
+def _shape(markup: str) -> list[str]:
+    """Tags, classes and link targets in document order; text and inline style left out."""
+    return [
+        f"{tag}.{'.'.join(sorted(cls.split()))}|{href}"
+        for tag, cls, href in re.findall(
+            r'<(\w+)(?=[^>]*?(?:class="([^"]*)")?)(?=[^>]*?(?:href="([^"]*)")?)[^>]*>', markup
+        )
+    ]
 
 
 def _no_script(html: str) -> str:
