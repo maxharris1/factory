@@ -234,9 +234,13 @@ def test_slots_and_lanes_js_bindings_are_disjoint() -> None:
     assert not slots_names & lanes_names, sorted(slots_names & lanes_names)
     assert {
         "LANES", "LANES_MQ", "lanesStill", "probeDown", "deviceChip", "verbAt", "letters",
-        "tileAnims", "tileTick", "tileFrame", "intakeGroups",
+        "tileAnims", "tileTick", "tileFrame", "slotTile", "heldTile", "idleTile", "intakeGroups",
     } <= slots_names
     assert {"queueSpeed", "queueLane", "renderLanes", "renderIntake"} <= lanes_names
+    for name in ("floor.js", "ci.js"):
+        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
+        refs = {tok for i, tok in enumerate(toks) if tok in lanes_names and (i == 0 or toks[i - 1] != ".")}
+        assert not refs, f"{name} references lanes.js bindings: {sorted(refs)}"
     assert not re.search(r"__[A-Z]+__", slots.SCRIPT)
     table = slots.slots_table()
     assert set(table) == {"tiles", "attention", "glyph", "intake_group", "fed_today"}
