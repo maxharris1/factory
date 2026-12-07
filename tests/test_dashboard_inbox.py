@@ -4053,6 +4053,88 @@ def test_a_passed_row_act_dims_and_advances_among_the_passed_rows(tmp_path: Path
     assert out["posts"] == []
 
 
+@needs_node
+def test_a_posted_dim_outlasts_a_redraw_of_the_same_snapshot(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2")
+    api = SESSION | {ACT_URL: [{"status": 201, "body": {"url": COMMENT_URL}}, {"status": 401, "body": {"error": "no-session"}}]}
+    out = _flow(tmp_path, snapshot, api, [
+        PICK, ["settle", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None], *CLOSE_HELD,
+        ["button", "Send now"], ["settle", None], SNAP, ["poll", _bumped(snapshot)], ["settle", None]])
+    (redrawn,) = _card_snaps(out)
+    assert _dim(redrawn["in-list"]) == ["W-1"] and POSTED in redrawn["in-toast"]
+    assert _dim(out["html"]["in-list"]) == []
+
+
+@needs_node
+def test_undo_of_a_second_act_keeps_the_posted_dim_on_its_row(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2")
+    out = _flow(tmp_path, snapshot, SESSION | POSTS, [
+        PICK, ["settle", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None], PICK, ["settle", None],
+        *RETRY_HELD, ["button", "Undo"], SNAP, ["poll", _bumped(snapshot)], ["settle", None]])
+    (undone,) = _card_snaps(out)
+    assert (_dim(undone["in-list"]), _current(undone["in-list"])) == (["W-1"], ["W-1"])
+    assert _dim(out["html"]["in-list"]) == []
+    assert [post["body"]["action"] for post in out["posts"] if post["url"] == ACT_URL] == ["close"]
+
+
+@needs_node
+def test_the_repeat_stop_button_follows_the_dims(tmp_path: Path, seeded: dict) -> None:
+    out = _flow(tmp_path, _with_flags(_with_rows(seeded, _repeats(seeded["tickets"][0], 2)), []), SESSION | POSTS, [
+        PICK_REPEAT, ["settle", None], *CLOSE_HELD, SNAP, ["button", "Undo"], SNAP])
+    held, undone = _card_snaps(out)
+    assert _dim(held["in-list"]) == ["R-1"]
+    assert ROUND not in _head_acts(held["in-list"])[REPEAT_HEAD]
+    assert (_dim(undone["in-list"]), _current(undone["in-list"])) == ([], ["R-1"])
+    assert ROUND in _head_acts(undone["in-list"])[REPEAT_HEAD]
+
+
+REFUSED = {ACT_URL: {"status": 409, "body": {"error": "not-applicable"}}}
+
+
+@needs_node
+def test_open_clears_a_filter_that_hides_the_refused_row(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2")
+    snapshot["tickets"][1]["repo"] = "acme/other"
+    out = _flow(tmp_path, snapshot, SESSION | REFUSED, [
+        PICK, ["settle", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None],
+        ["click", {"attr": {"data-repo": "acme/other"}}], ["settle", None], SNAP, ["button", "Open"]])
+    (filtered,) = _card_snaps(out)
+    assert "acme/app#W-1" not in filtered["in-list"]
+    assert _current(out["html"]["in-list"]) == ["W-1"]
+    assert _card_id(out["html"]["in-card"]).startswith("app#W-1")
+    assert 'aria-pressed="true"' not in out["html"]["in-list"]
+
+
+@needs_node
+def test_open_follows_a_row_that_moved_to_the_driver_tab(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _rows(seeded, "W-1", "W-2")
+    passed = _bumped(snapshot)
+    passed["tickets"][0]["owner"] = {"who": "driver", "note": "hold the merge"}
+    out = _flow(tmp_path, snapshot, SESSION | REFUSED, [
+        PICK, ["settle", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None], ["poll", passed],
+        ["settle", None], ["button", "Open"]])
+    assert out["hidden"]["in-driver"] is False and out["hidden"]["in-yours"] is True
+    assert _current(out["html"]["in-driver"]) == ["W-1"]
+    assert _card_id(out["html"]["in-card"]).startswith("app#W-1")
+
+
+@needs_node
+def test_open_waits_for_a_running_batch_on_the_yours_tab(tmp_path: Path, seeded: dict, repeats: dict) -> None:
+    api = SESSION | {ACT_URL: [{"status": 409, "body": {"error": "not-applicable"}},
+                               {"status": 201, "body": {"url": COMMENT_URL}, "hold": True},
+                               {"status": 201, "body": {"url": COMMENT_URL}},
+                               {"status": 201, "body": {"url": COMMENT_URL}}]}
+    out = _flow(tmp_path, _with_flags(repeats, []), api, [
+        PICK_REPEAT, ["settle", None], *CLOSE_HELD, ["button", "Send now"], ["settle", None], OPEN_BULK,
+        ["settle", None], ["type", "go"], ["button", "Send to all 3"], ["settle", None], ["force", "Open"], SNAP,
+        ["release", None], ["settle", None], ["button", "Open"]])
+    (running,) = _card_snaps(out)
+    assert {"force": "Open", "disabled": True} in out["steps"]
+    assert _current(running["in-list"]) == [] and "in-bulk-card" in running["in-card"]
+    assert _current(out["html"]["in-list"]) == ["R-1"]
+    assert _card_id(out["html"]["in-card"]).startswith("app#R-1")
+
+
 def test_no_self_contained_option_is_sent_through_the_words_form() -> None:
     source = Path(__file__).read_text(encoding="utf-8")
     pressed = re.findall(r'\["press", \["data-act", "([a-z-]+)"\]\], \["settle", None\], \["button", "Send"\]', source)
@@ -4302,3 +4384,4 @@ def test_a_repo_chip_clears_and_keeps_the_pick(tmp_path: Path, seeded: dict) -> 
     assert _unacted(out["html"]["in-list"]) == expected
     assert 'data-key="other/app#B1"' in out["html"]["in-list"]
     assert "title A1" in out["html"]["in-card"]
+
