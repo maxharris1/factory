@@ -33,6 +33,7 @@ from lib.feeder import (
     feeder_counts,
     feeder_items,
     go_state_for,
+    plan_mode_for,
 )
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.followups import has_marker, split_parent
@@ -645,7 +646,7 @@ def test_risk_high_label_and_more_than_three_files_route_to_planning(tmp_path: P
     ("body", "state"),
     [
         ("Fix lib/a.py.", "building"),
-        ("Touch lib/a.py, lib/b.py and lib/c.py.", "building"),
+        ("Touch lib/a.py, lib/b.py and lib/c.py.", "planning"),
         ("Touch lib/a.py, lib/b.py, lib/c.py and README.md.", "planning"),
         ("Mentions lib/a.py twice: lib/a.py, lib/a.py.", "building"),
         ("", "building"),
@@ -653,6 +654,80 @@ def test_risk_high_label_and_more_than_three_files_route_to_planning(tmp_path: P
 )
 def test_go_state_counts_distinct_files_the_issue_names(body: str, state: str) -> None:
     assert go_state_for(body) == state
+
+
+@pytest.mark.parametrize(
+    ("body", "plan_first", "risk", "expected"),
+    [
+        ("Touches: lib/a.py, lib/b.py, tests/test_a.py", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, src/x.spec.ts", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, docs/x.yml", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, README.md", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, lib/a_test.go", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, lib/conftest.py", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, pkg/test/helper.py", False, "low", "none"),
+        ("Touches: lib/attestation.py, lib/latest.py, lib/c.py", False, "low", "light"),
+        ("Touches: lib/attestation.py, lib/dispatch/verdict/latest.py, lib/c.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py\nUpdate ./lib/a.py and lib/b.py.", False, "low", "none"),
+        ("Touches: lib/a.py, lib/b.py, tests/test_a.py, docs/a.md", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py", False, "low", "light"),
+        (
+            "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, tests/test_a.py, tests/test_b.py",
+            False,
+            "low",
+            "light",
+        ),
+        ("Touches: lib/a.py, docs/a.md, docs/b.md, README.md", False, "low", "light"),
+        ("Update lib/a.py, lib/b.py and tests/test_a.py.", False, "low", "none"),
+        ("Update lib/a.py, lib/b.py, tests/test_a.py and docs/guide.md.", False, "low", "light"),
+        ("Update lib/a.py, lib/b.py and lib/c.py.", False, "low", "light"),
+        ("Update lib/a.py, lib/b.py, lib/c.py, lib/d.py and lib/e.py.", False, "low", "full"),
+        ("Touches: lib/a.py, tests/test_a.py\nAlso adjust lib/b.py.", False, "low", "none"),
+        ("Touches: lib/a.py, tests/test_a.py\nAlso adjust lib/b.py and docs/a.md.", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py", False, "low", "full"),
+        (
+            "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, "
+            + ", ".join(f"tests/test_{i}.py" for i in range(10)),
+            False,
+            "low",
+            "light",
+        ),
+        ("Touches: lib/a.py", False, "high", "full"),
+        ("Touches: lib/a.py", True, "low", "full"),
+        ("Touches: lib/a.py, lib/b.py", False, "medium", "none"),
+    ],
+    ids=[
+        "two-prod-one-test-none",
+        "two-prod-one-spec-none",
+        "two-prod-one-docs-yml-none",
+        "two-prod-one-readme-md-none",
+        "two-prod-one-go-test-none",
+        "two-prod-one-conftest-none",
+        "two-prod-one-test-segment-none",
+        "prod-names-containing-test-substring-light",
+        "real-verdict-latest-path-light",
+        "touches-and-body-union-deduplicates",
+        "two-prod-two-nonprod-four-total-light",
+        "three-prod-light",
+        "four-prod-two-tests-light",
+        "one-prod-three-docs-four-total-light",
+        "body-only-two-prod-one-test-none",
+        "body-only-two-prod-two-nonprod-light",
+        "body-only-three-prod-light",
+        "body-only-five-prod-full",
+        "mixed-touches-and-body-two-prod-one-test-none",
+        "mixed-touches-and-body-four-total-light",
+        "five-prod-full",
+        "four-prod-ten-tests-stays-light",
+        "one-prod-high-risk-full",
+        "one-prod-plan-first-full",
+        "two-prod-medium-risk-none",
+    ],
+)
+def test_plan_mode_for_separates_prod_from_test_and_doc_paths(
+    body: str, plan_first: bool, risk: str, expected: str
+) -> None:
+    assert plan_mode_for(body, plan_first, risk=risk) == expected
 
 
 # --- A. intake: Linear ------------------------------------------------------

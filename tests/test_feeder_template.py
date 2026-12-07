@@ -1205,16 +1205,17 @@ def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
     [
         ("Touches: lib/a.py", False, "low", "none"),
         ("Touches: lib/a.py\nAlso see docs/a.md and docs/b.md.", False, "low", "none"),
-        ("Touches: lib/a.py, lib/b.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py", False, "low", "none"),
         ("Touches: lib/a.py, lib/b.py, lib/c.py", False, "low", "light"),
-        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py", False, "low", "full"),
-        ("Touches: lib/a.py\nAlso see docs/a.md, docs/b.md, docs/c.md.", False, "low", "full"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py", False, "low", "light"),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py", False, "low", "full"),
+        ("Touches: lib/a.py\nAlso see docs/a.md, docs/b.md, docs/c.md.", False, "low", "light"),
         ("Touches: lib/a.py", False, "high", "full"),
         ("Touches: lib/a.py, lib/b.py", False, "high", "full"),
         ("Touches: lib/a.py", True, "low", "full"),
         ("Touches: lib/a.py, lib/b.py", True, "low", "full"),
         ("Mentions lib/a.py and lib/b.py in prose only.", False, "low", "none"),
-        ("````markdown\n```\n````\n\nTouches: lib/a.py, lib/b.py", False, "low", "light"),
+        ("````markdown\n```\n````\n\nTouches: lib/a.py, lib/b.py", False, "low", "none"),
         ("Touches: lib/a.py\n\nOld ticket example:\n\n    Touches: lib/b.py, lib/c.py", False, "low", "none"),
     ],
     ids=[
@@ -1223,6 +1224,7 @@ def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
         "two-touches-low",
         "three-touches-low",
         "four-touches-low",
+        "five-touches-low",
         "one-touch-plus-three-prose-files",
         "one-touch-high-risk",
         "two-touches-high-risk",
@@ -1263,10 +1265,13 @@ def test_feeder_starts_one_touch_low_risk_ticket_building_without_plan_mode(
 
 @pytest.mark.parametrize(
     "touches",
-    ["Touches: lib/a.py, lib/b.py", "Touches: lib/a.py, lib/b.py, lib/c.py"],
-    ids=["two-touches", "three-touches"],
+    [
+        "Touches: lib/a.py, lib/b.py, lib/c.py",
+        "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py",
+    ],
+    ids=["three-touches", "four-touches"],
 )
-def test_feeder_routes_two_or_three_touches_low_risk_ticket_to_light_plan(
+def test_feeder_routes_three_or_four_touches_low_risk_ticket_to_light_plan(
     tmp_path: Path, touches: str
 ) -> None:
     feeder, _, github, _ = make_feeder(tmp_path)
@@ -1280,9 +1285,9 @@ def test_feeder_routes_two_or_three_touches_low_risk_ticket_to_light_plan(
     assert "- Start: planning (the ticket touches 2-3 files, so it starts with a light plan)" in head
 
 
-def test_feeder_routes_four_touches_low_risk_ticket_to_full_plan(tmp_path: Path) -> None:
+def test_feeder_routes_five_touches_low_risk_ticket_to_full_plan(tmp_path: Path) -> None:
     feeder, _, github, _ = make_feeder(tmp_path)
-    text = body(extra="Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py")
+    text = body(extra="Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py")
     github.issues[HOME] = [issue(7, body=text, template=False)]
     feeder.feed_once()
     go, brief = go_and_brief(github)
@@ -1359,8 +1364,8 @@ def test_feeder_keeps_main_fix_with_two_or_three_touches_in_building(tmp_path: P
         + "`" * 3
         + "\n"
         + "`" * 4
-        + "\n\nTouches: lib/a.py, lib/b.py",
-        "Example:\n\n~~~~\n~~~\n~~~~\n\nTouches: lib/a.py, lib/b.py",
+        + "\n\nTouches: lib/a.py, lib/b.py, lib/c.py",
+        "Example:\n\n~~~~\n~~~\n~~~~\n\nTouches: lib/a.py, lib/b.py, lib/c.py",
     ],
     ids=["four-backtick-nested-fence", "four-tilde-nested-fence"],
 )
@@ -1408,9 +1413,9 @@ def test_feeder_ignores_fenced_example_touches_when_choosing_light_over_full_pla
 ) -> None:
     feeder, _, github, _ = make_feeder(tmp_path)
     extra = (
-        "Touches: lib/a.py, lib/b.py\n\nOld ticket example:\n\n"
+        "Touches: lib/a.py, lib/b.py, lib/c.py\n\nOld ticket example:\n\n"
         + "`" * 4
-        + "markdown\nTouches: lib/c.py, lib/d.py\n"
+        + "markdown\nTouches: lib/d.py, lib/e.py\n"
         + "`" * 4
     )
     github.issues[HOME] = [issue(7, body=body(extra=extra), template=False)]
@@ -1455,7 +1460,7 @@ def test_feeder_retry_after_go_failure_reconciles_state_and_labels_to_posted_bri
         first = feeder.feed_once()
         assert first.errors == 1 and first.fed == ()
 
-    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py, lib/c.py"), template=False)]
     second = feeder.feed_once()
     assert len(second.fed) == 1 and second.errors == 0
 
@@ -1473,8 +1478,8 @@ def test_feeder_retry_after_go_failure_reconciles_state_and_labels_to_posted_bri
 
 @pytest.mark.parametrize(
     "updated_touches",
-    ["Touches: lib/a.py", "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py"],
-    ids=["edited-to-one-path", "edited-to-four-paths"],
+    ["Touches: lib/a.py", "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py"],
+    ids=["edited-to-one-path", "edited-to-five-paths"],
 )
 def test_feeder_retry_after_go_failure_keeps_light_plan_brief_on_issue_edit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, updated_touches: str
@@ -1490,7 +1495,9 @@ def test_feeder_retry_after_go_failure_keeps_light_plan_brief_on_issue_edit(
 
     with monkeypatch.context() as mp:
         mp.setattr(github, "post_comment", fail_go)
-        github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+        github.issues[HOME] = [
+            issue(7, body=body(extra="Touches: lib/a.py, lib/b.py, lib/c.py"), template=False)
+        ]
         assert feeder.feed_once().errors == 1
 
     github.issues[HOME] = [issue(7, body=body(extra=updated_touches), template=False)]
@@ -1527,7 +1534,7 @@ def test_feeder_retry_after_brief_failure_posts_edited_decision_without_stale_la
         github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
         assert feeder.feed_once().errors == 1
 
-    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py, lib/c.py"), template=False)]
     assert len(feeder.feed_once().fed) == 1
 
     go, brief = go_and_brief(github)
@@ -1544,7 +1551,7 @@ def test_feeder_retry_after_labels_failure_keeps_posted_brief_state(tmp_path: Pa
     github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py"), template=False)]
     assert feeder.feed_once().errors == 1
 
-    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py"), template=False)]
+    github.issues[HOME] = [issue(7, body=body(extra="Touches: lib/a.py, lib/b.py, lib/c.py"), template=False)]
     assert len(feeder.feed_once().fed) == 1
 
     go, brief = go_and_brief(github)
@@ -1574,7 +1581,9 @@ def test_feeder_linear_retry_after_go_failure_reconciles_state_to_posted_brief(
         linear.issues = [replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py"))]
         assert feeder.feed_once().errors == 1
 
-    linear.issues = [replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py, lib/b.py"))]
+    linear.issues = [
+        replace(linear_issue("AUT-7"), body=body(extra="Touches: lib/a.py, lib/b.py, lib/c.py"))
+    ]
     assert len(feeder.feed_once().fed) == 1
 
     posted = linear.posted["uuid-AUT-7"]
