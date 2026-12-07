@@ -16,9 +16,12 @@ JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
     "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes", "cockpit",
-    "activity", "tickets",
+    "activity", "tickets", "shell", "counts", "routing", "routing_editor", "usage_chip",
 })
-DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2")
+DECOUPLED_MODULES = (
+    "machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2",
+    "mc_shell", "inbox", "common",
+)
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
@@ -63,7 +66,10 @@ TICKETS_REEXPORTS = (
     "_phase_glyph", "board_constants", "phase_table",
     "_key", "_join", "_first", "_kind", "_rank", "_closed_long_ago", "_ship_rank", "board",
 )
-SHELL_REEXPORTS = ("STATUS_LINKS", "STATUS_ABSENT_LINK", "shell_table", "_segment", "status_segments")
+SHELL_REEXPORTS = (
+    "STATUS_LINKS", "STATUS_ABSENT_LINK", "shell_table", "_segment", "status_segments",
+    "header_load", "_band", "_statusline", "document",
+)
 
 
 def _legacy_imports(path: Path) -> list[str]:
