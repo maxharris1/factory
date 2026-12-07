@@ -630,8 +630,8 @@ def test_the_heartbeat_tone_is_the_lanes_heartbeat_rule() -> None:
     from lib.dashboard_pages.lanes import TILE_STATE
     lanes = {"live": "ok", "warn": "warn", "bad": "bad", "none": ""}
     assert ticket_detail.HEARTBEAT_TONE == {name: lanes[spec["hb"]] for name, spec in TILE_STATE.items()}
-    assert ".jd-tile b.warn{color:var(--warn)}" in ticket_detail.CSS
-    assert ".jd-tile b.bad{color:var(--bad)}" in ticket_detail.CSS
+    assert ".jd-tile b.warn{color:var(--warn)}" in story.CSS
+    assert ".jd-tile b.bad{color:var(--bad)}" in story.CSS
 
 
 def _title(markup: str) -> str:
@@ -1918,6 +1918,38 @@ def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path:
         assert found["stopped", reduced]["strip"] == ["static", "#f7768e"], reduced
         assert found["stopped", reduced]["why"] == ["job-timeout"], reduced
         assert found["shipped", reduced]["why"] == [], reduced
+
+
+PANEL_DOTS = r"""
+(() => {
+  const dot = n => getComputedStyle(n, '::before').backgroundColor;
+  const tone = v => {
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.background = `var(${v})`;
+    const c = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return c;
+  };
+  return {why: dot(document.querySelector('section.jd-why h2 .t')),
+          other: [...document.querySelectorAll('.jd-panel:not(.jd-why) h2 .t')].map(dot),
+          bad: tone('--bad'), ok: tone('--ok')};
+})()"""
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
+def test_the_why_it_stopped_dot_is_bad_and_other_panel_dots_are_ok(tmp_path: Path) -> None:
+    server = _serve(tmp_path, {"ended": _with_shipped(_snapshot(tmp_path))})
+    chrome = _Chrome(tmp_path / "profile")
+    try:
+        _open(chrome, f"http://127.0.0.1:{server.server_address[1]}/ended/ticket.html#t={_quote(RECORD['stopped'])}",
+              _journey_drawn("article.ticketpage"))
+        found = chrome.run(PANEL_DOTS)
+    finally:
+        chrome.close()
+        server.shutdown()
+    assert found["bad"] != found["ok"]
+    assert found["why"] == found["bad"]
+    assert found["other"] and set(found["other"]) == {found["ok"]}
 
 
 STOPPED = RECORD["stopped"]
