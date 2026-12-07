@@ -24,7 +24,7 @@ from lib import placed_run, remote, steer_control
 from lib.device_pool import DevicePool
 from lib.machines_yml import load_machines_yml
 from lib.queue import SQLiteJobQueue
-from lib.remote_follow import EXITED, GONE, KILL_AFTER_SECONDS, LOST, STOPPED, FollowEnd
+from lib.remote_follow import EXITED, GONE, KILL_AFTER_SECONDS, LOST, STEER_UNAVAILABLE, STOPPED, FollowEnd
 from lib.waiter import HarnessCommand, Waiter
 from tests.fake_docker import Docker
 from tests.handoff_store import serve_job
@@ -509,18 +509,20 @@ def steer_calls(ssh: Ssh) -> list[dict]:
     return [call for call in ssh.calls() if remote.STEER_MARK in call["script"]]
 
 
-def test_a_pending_steer_is_relayed_to_the_device_and_acked(tmp_path: Path) -> None:
+def test_a_pending_steer_for_a_codex_job_is_rejected_without_a_relay(tmp_path: Path) -> None:
     poller, db, job_id, ssh = setup(tmp_path)
-    spool, request = steer_spool(tmp_path, job_id)
+    spool, _ = steer_spool(tmp_path, job_id)
     proc = run(poller, job_id, ssh, "--", *harness(tmp_path / "count", 20, 0.1),
                env={steer_control.SPOOL_ENV: str(spool)})
     _, err = proc.communicate(timeout=60)
     assert proc.returncode == 0, err
+    assert steer_calls(ssh) == []
     [rundir] = run_dirs(tmp_path, "codex-bot", job_id)
-    assert len(list((rundir / "steer").glob(f"*-{request.id}.json"))) == 1
+    assert not (rundir / "steer").exists()
     assert steer_control.poll_requests(spool, job_id) == []
     [entry] = spool.glob("*.json")
-    assert json.loads(entry.read_bytes())["ack"]["detail"] == "relayed to pc"
+    ack = json.loads(entry.read_bytes())["ack"]
+    assert (ack["status"], ack["detail"]) == ("rejected", STEER_UNAVAILABLE)
 
 
 def test_a_run_without_a_steer_spool_makes_no_relay_call(

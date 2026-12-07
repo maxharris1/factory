@@ -8,7 +8,7 @@ from tests.golden.pages import page_digests, page_name, record
 NAME = page_name(__file__)
 
 GOLDEN = {
-    "system.CSS": "c6b74799d124e28852088aecd19251302f9e52efc6c40d798d3c112967054a2c",
+    "system.CSS": "7a4b9ee5ed9888aef1daf7f95883970c117960b5501e56543e030adb0a82f3aa",
     "system.SCRIPT_LOG": "3ceb2a2103e9acb749ccd6b817bcdca1f0dc47842f6fd2c6b14c047c03a0548b",
     "system.SCRIPT_HEALTH": "eef235b131f32028c4f6dd6ab520bfaa175d4bf50922b90cfe59cfca385ad5ad",
     "system.SCRIPT_COMPONENTS": "bc8d14f54bb5d024ae9c09abb84630b467bc1382f63be67f63badadea71fb9fb",

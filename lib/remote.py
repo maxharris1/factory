@@ -698,6 +698,7 @@ def start_script(
     unset: Sequence[str] = (),
     cpu_cap: int = CPU_CAP,
     secret_env: tuple[str, str] | None = None,
+    runner: Sequence[str] = (),
 ) -> str:
     """The remote script that runs command as the job's tagged worker.
 
@@ -714,10 +715,14 @@ def start_script(
     On Linux (#1222) the start pins itself to cpu_cap CPUs before it execs,
     so the harness and its descendants inherit the pin; where it cannot, one
     line on stderr says so.
+    A runner's words, when given, go before the command at exec; its program
+    must be found too before the start is recorded as launched.
     """
     tag = target.require_tag()
     if not command:
         raise RemoteError("no command to run")
+    if runner and not runner[0]:
+        raise RemoteError("the runner names no program")
     if guarded_dirs and not 1 <= insert_at <= len(command):
         raise RemoteError(f"cannot add directories at argument {insert_at}")
     for name in env:
@@ -732,7 +737,10 @@ def start_script(
     assignments += ['ORCH_JOB_WORKDIR="$d"', f"{TAG_ENV}={tag}"]
     assignments += [f'{name}="$d{JOB_TMP}/{tag}"' for name in TEMP_VARIABLES]
     count = len(assignments)
-    argv = " ".join(shlex.quote(part) for part in command)
+    argv = " ".join(shlex.quote(part) for part in (*command, *runner))
+    tail = count + len(runner)
+    found = 'command -v "{0}" >/dev/null 2>&1 || {{ printf "%s: %s: not found on the login PATH\\n" "$0" "{0}" >&2; exit 127; }}; '
+    runs = f'"${{@:$#-{tail - 1}:{len(runner)}}}" ' if runner else ""
     # #94: the harness runs under the bot's login shell, so its own PATH (gh,
     # claude, codex) is loaded. #99 A6: the job's environment and directory
     # are applied after the profile ran, so a profile can change neither.
@@ -771,14 +779,14 @@ def start_script(
         + f'mkdir -m 700 -p -- "${{TMPDIR%/*}}" "$TMPDIR" || exit {START_REFUSED}; '
         + f'set -- "${{@:{count + 1}}}" "${{@:1:{count}}}"; '
         + (_GUARD_DIRS if guarded_dirs else "")
-        + 'command -v "$1" >/dev/null 2>&1 '
-        + '|| { printf "%s: %s: not found on the login PATH\\n" "$0" "$1" >&2; exit 127; }; '
+        + found.format("$1")
+        + (found.format(f"${{@:$#-{tail - 1}:1}}") if runner else "")
         + f"echo {tag} > {shlex.quote(launch_record(target))} || exit {START_REFUSED}; "
         + (_report_env(env_file, never_report) if report_env else "")
         + secret_load
         + "exec /usr/bin/env "
         + "".join(f"-u {name} " for name in dropped_exec)
-        + f'"${{@: -{count}}}" /bin/sh -c \'exec "$@"\' sh "${{@:1:$#-{count}}}"'
+        + f'"${{@: -{count}}}" /bin/sh -c \'exec "$@"\' sh {runs}"${{@:1:$#-{tail}}}"'
     )
     login = (
         f"{LOGIN_SHELL} -lc {shlex.quote(script)} {LOGIN_NAME} "

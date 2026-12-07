@@ -25,6 +25,8 @@ harness detached on the device, and a `Follower` on the box:
   live follow, relays the job's pending requests in enqueue order
   (lib/remote.py steer_relay_script) and acks each one the device took. A
   dropped relay stays pending for the next poll and never ends the follow.
+  A start that cannot be steered (`steer_relay` off) acks each request
+  `rejected` with STEER_UNAVAILABLE and relays nothing.
 
 It never touches the job's state: lib/placed_run.py maps the `FollowEnd`.
 """
@@ -68,6 +70,7 @@ FIRST_POLL_SECONDS = 0.25
 POLL_SECONDS = 1.0
 BACKOFF_FIRST_SECONDS = 2.0
 BACKOFF_MAX_SECONDS = 60.0
+STEER_UNAVAILABLE = "steer-unavailable"
 CHUNK_BYTES = 256 * 1024
 
 EXITED = "exited"
@@ -129,6 +132,7 @@ class Follower:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] | None = None,
         steer_spool: Path | None = None,
+        steer_relay: bool = True,
     ):
         self.transport = transport
         self.target = target
@@ -142,6 +146,7 @@ class Follower:
         self._env_relayed = False
         self._logged: set[bool] = set()
         self.steer_spool = steer_spool
+        self.steer_relay = steer_relay
         self._last_poll_error: str | None = None
         self._ack_failing: set[str] = set()
 
@@ -272,14 +277,18 @@ class Follower:
             self.log(f"steer relay: spool poll failed: {failure}")
         self._last_poll_error = failure
         for request in requests:
-            name = f"{min(round(request.created_at * 1e9), 10**20 - 1):020d}-{request.id}.json"
-            body = (json.dumps(dataclasses.asdict(request)) + "\n").encode()
-            result = self._call(steer_relay_script(self.target, request.id, name), body)
-            word = _marked(result.stdout.decode("utf-8", "replace"), STEER_MARK)
-            if result.code != 0 or word not in ("relayed", "already"):
-                break
+            if self.steer_relay:
+                name = f"{min(round(request.created_at * 1e9), 10**20 - 1):020d}-{request.id}.json"
+                body = (json.dumps(dataclasses.asdict(request)) + "\n").encode()
+                result = self._call(steer_relay_script(self.target, request.id, name), body)
+                word = _marked(result.stdout.decode("utf-8", "replace"), STEER_MARK)
+                if result.code != 0 or word not in ("relayed", "already"):
+                    break
+                status, detail = "applied", f"relayed to {self.target.device}"
+            else:
+                status, detail = "rejected", STEER_UNAVAILABLE
             try:
-                ack_request(spool, request.id, "applied", f"relayed to {self.target.device}")
+                ack_request(spool, request.id, status, detail)
             except (SteerError, OSError) as exc:
                 if request.id not in self._ack_failing:
                     self.log(f"steer relay: ack {request.id} failed: {exc}")
