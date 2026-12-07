@@ -77,9 +77,8 @@ QUEUE_JOB_BEFORE_ROW = frozenset(
 )
 # A transition that only an approval won in another state can take: fixing ->
 # ship ships the APPROVE a review left on red CI (T2ReadyCovered), so a path
-# that skips review never takes it. waiting-max -> ship reruns QA at a head
-# that already reached ship, so it too needs that approval.
-EARNED_IN = {("fixing", "ship"): "review", ("waiting-max", "ship"): "review"}
+# that skips review never takes it.
+EARNED_IN = {("fixing", "ship"): "review"}
 NOT_FACTORY_STEPS = frozenset({"Max hands it off (answers state=handed-off)"})
 # Plain words under a state's name. Only text: states and transitions all
 # come from the chart.

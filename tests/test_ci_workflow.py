@@ -127,6 +127,11 @@ def test_statechart_is_path_gated_in_its_own_workflow() -> None:
     assert any(step.get("run") == "bash model/check.sh" for step in job["steps"])
 
 
+def test_statechart_job_has_room_for_the_full_model_checks() -> None:
+    job = _workflow("statechart.yml")["jobs"]["statechart"]
+    assert job["timeout-minutes"] >= 45
+
+
 def test_macos_runs_only_on_nightly_schedule_and_manual_dispatch() -> None:
     workflow = _workflow("macos.yml")
     triggers = workflow[True]
