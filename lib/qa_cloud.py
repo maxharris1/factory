@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import device_pool, job_detail, lane_limit, live_settings, telemetry
+from lib import attention, device_pool, job_detail, lane_limit, live_settings, telemetry
 from lib.browser_stream import FrameStore
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
 from lib.dispatch.constants import ORCHESTRATOR
@@ -63,6 +63,8 @@ FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
 BACKOFF_SECONDS = 300
+CIRCUIT_THRESHOLD = 5
+CIRCUIT_BACKOFF_SECONDS = 3600
 BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
@@ -1419,13 +1421,9 @@ class QaWorker:
                     self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                     return "gap"
                 with self.queue.connect() as connection:
-                    connection.execute(
-                        """
-                        INSERT INTO qa_runner_backoff (runner, until) VALUES (?, ?)
-                        ON CONFLICT(runner) DO UPDATE SET until = MAX(until, excluded.until)
-                        """,
-                        (runner, self.queue.now() + BACKOFF_SECONDS),
-                    )
+                    _back_off(connection, runner, self.queue.now() + BACKOFF_SECONDS)
+                    if isinstance(exc, RunnerOutage):
+                        _runner_failed(connection, job.request.repo, runner, type(exc).__name__, self.queue.now())
                 if isinstance(exc, UsageLimit) and runner in self.shares_usage_with:
                     limited.append(runner)
                 following = self._next_runner(job, plan, runner, {self.shares_usage_with[name] for name in limited})
@@ -1778,6 +1776,11 @@ class QaWorker:
         if plan.factory.tickets == "linear":
             self._ledger(plan, rows)
         self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=str(comment_id))
+        with self.queue.connect() as connection:
+            if outcome.result == "BLOCKED":
+                _runner_failed(connection, job.request.repo, runner, _launch_error(rows), self.queue.now())
+            else:
+                _runner_recovered(connection, job.request.repo, runner)
         self._plans.pop(detail.run_id, None)
 
     def _ledger(self, plan: RunPlan, rows: Sequence[LaneRow]) -> None:
@@ -2313,6 +2316,51 @@ def _open_count(connection: sqlite3.Connection, runner: str) -> int:
     return connection.execute(
         "SELECT COUNT(*) FROM qa_lanes WHERE runner = ? AND state IN ('launching', 'running')", (runner,)
     ).fetchone()[0]
+
+
+def _back_off(connection: sqlite3.Connection, runner: str, until: float) -> None:
+    connection.execute(
+        """
+        INSERT INTO qa_runner_backoff (runner, until) VALUES (?, ?)
+        ON CONFLICT(runner) DO UPDATE SET until = MAX(until, excluded.until)
+        """,
+        (runner, until),
+    )
+
+
+def _launch_error(rows: Sequence[LaneRow]) -> str:
+    failed = [
+        row.reason for row in newest(rows).values()
+        if row.state in GAPS and row.reason and row.reason.startswith("launch-failed:")
+    ]
+    return failed[-1].removeprefix("launch-failed:") if failed else "BLOCKED"
+
+
+def _runner_failed(connection: sqlite3.Connection, repo: str, runner: str, error: str, now: float) -> None:
+    repo = repo.lower()
+    (failures,) = connection.execute(
+        """
+        INSERT INTO qa_runner_failures (repo, runner, failures, last_error) VALUES (?, ?, 1, ?)
+        ON CONFLICT(repo, runner) DO UPDATE SET failures = failures + 1, last_error = excluded.last_error
+        RETURNING failures
+        """,
+        (repo, runner, error),
+    ).fetchone()
+    if failures < CIRCUIT_THRESHOLD:
+        return
+    _back_off(connection, runner, now + CIRCUIT_BACKOFF_SECONDS)
+    attention.raise_flag(
+        connection,
+        (repo, runner, attention.QA_RUNNER_CIRCUIT_OPEN),
+        f"{runner} failed {failures} consecutive QA runs on {repo}; last error {error}; "
+        f"launches paused for {CIRCUIT_BACKOFF_SECONDS}s",
+        now,
+    )
+
+
+def _runner_recovered(connection: sqlite3.Connection, repo: str, runner: str) -> None:
+    connection.execute("DELETE FROM qa_runner_failures WHERE repo = ? AND runner = ?", (repo.lower(), runner))
+    attention.clear_flag(connection, (repo, runner, attention.QA_RUNNER_CIRCUIT_OPEN))
 
 
 def _restart_wait(connection: sqlite3.Connection, job_id: str, now: float) -> None:

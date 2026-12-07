@@ -454,7 +454,8 @@ ATTENTION_REASONS = (
     "stack-parent-closed", "deploy-conflict", "linear-reopen-failed", "linear-not-reopened",
     SLOW_CYCLE, LOCK_ERRORS, CI_INFRA_BLOCKED_REASON, CI_RERUN_REFUSED, CI_STALE_REASON, OK_WITHOUT_APPROVE,
     *FEEDER_ATTENTION_REASONS, account_doctor.REASON, attention.CLEANUP_FAILING,
-    attention.DRIVER_WAKE_UNANSWERED, disk_wake.DISK_USAGE_HIGH, maint_weekly.MAINT_WEEKLY_FAILED,
+    attention.DRIVER_WAKE_UNANSWERED, attention.QA_RUNNER_CIRCUIT_OPEN, disk_wake.DISK_USAGE_HIGH,
+    maint_weekly.MAINT_WEEKLY_FAILED,
 )
 DRIVER_INBOX_LIMIT = 200
 REPO_LIMIT = 39 + 1 + 100
