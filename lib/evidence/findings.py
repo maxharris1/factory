@@ -75,8 +75,8 @@ def findings_evidence(
     """The open earlier findings and the last reviewed head. See the module doc."""
     verdicts = _verdicts(comments, trusted_logins, reviewers, current_round)
     open_findings: dict[int, Finding] = {}
-    for number, (fields, body, comment) in sorted(verdicts.items()):
-        if fields.get("verdict") == "APPROVE":
+    for (number, is_evidence), (fields, body, comment) in sorted(verdicts.items()):
+        if fields.get("verdict") == "APPROVE" or is_evidence:
             open_findings.clear()
         for tag, n, text in _tagged_items(body):
             if tag == "closed":
@@ -92,8 +92,9 @@ def findings_evidence(
             )
     if not verdicts:
         return FindingsEvidence((), None, None, None)
-    last_round = max(verdicts)
-    fields, _, comment = verdicts[last_round]
+    last_key = max(verdicts)
+    last_round = last_key[0]
+    fields, _, comment = verdicts[last_key]
     return FindingsEvidence(
         findings=tuple(open_findings[n] for n in sorted(open_findings)),
         reviewed_head=fields.get("head"),
@@ -107,9 +108,8 @@ def _verdicts(
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
     reviewers: Collection[str],
     current: int,
-) -> dict[int, tuple[dict[str, str], str, Comment]]:
-    """The last trusted reviewer verdict of each earlier round, keyed by round."""
-    found: dict[int, tuple[dict[str, str], str, Comment]] = {}
+) -> dict[tuple[int, bool], tuple[dict[str, str], str, Comment]]:
+    found: dict[tuple[int, bool], tuple[dict[str, str], str, Comment]] = {}
     for comment in sorted(comments, key=_comment_order):
         try:
             handoff = parse_comment(comment.body)
@@ -125,7 +125,11 @@ def _verdicts(
             and number is not None
             and int(number.group(1)) < current
         ):
-            found[int(number.group(1))] = (fields, handoff.body, comment)
+            found[(int(number.group(1)), fields.get("check") == "qa-evidence")] = (
+                fields,
+                handoff.body,
+                comment,
+            )
     return found
 
 

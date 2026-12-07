@@ -93,6 +93,75 @@ def _evidence_job_owns_handoff(
     return any(_detail_field(row["detail"], "source") == "qa-evidence" for row in rows)
 
 
+def _evidence_job_mismatch(job: sqlite3.Row | None, fields: Mapping[str, str]) -> bool:
+    is_evidence_verdict = fields.get("check") == "qa-evidence"
+    is_evidence_job = job is not None and _detail_field(job["detail"], "source") == "qa-evidence"
+    if is_evidence_verdict != is_evidence_job:
+        return True
+    if not is_evidence_verdict:
+        return False
+    assert job is not None
+    job_round = _detail_round_number(job["detail"])
+    return (
+        _matching_head(fields.get("head") or "", job["head"]) is None
+        or job_round is None
+        or _round_number(fields.get("round")) != job_round
+    )
+
+
+def _retire_superseded_approves(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    revise_comment: Comment,
+    round_number: int,
+    now: float,
+) -> None:
+    repo = ticket.repo.lower()
+    revise_order = _comment_order(revise_comment)
+    revise_head = parse_comment(revise_comment.body).as_dict().get("head") or ticket.current_head or ""
+    for item in ticket.comments:
+        if _comment_order(item) >= revise_order:
+            continue
+        try:
+            fields = parse_comment(item.body).as_dict()
+        except HandoffError:
+            continue
+        if (
+            fields.get("kind") == "verdict"
+            and fields.get("verdict") == "APPROVE"
+            and fields.get("check") != "qa-evidence"
+            and _round_number(fields.get("round")) == round_number
+        ):
+            outcome = "superseded-approve"
+            connection.execute(
+                "DELETE FROM ship_holds WHERE repo = ? AND ticket_id = ? AND approve_comment_id = ?",
+                (repo, ticket.ticket_id, item.id),
+            )
+        elif (
+            fields.get("kind") == "ready"
+            and _matching_head(fields.get("head") or "", revise_head) is not None
+        ):
+            outcome = "stale-ready-verdict"
+        else:
+            continue
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO handled_comments (
+                repo, ticket_id, comment_id, outcome
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (repo, ticket.ticket_id, item.id, outcome),
+        )
+        connection.execute(
+            "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (repo, ticket.ticket_id, item.id),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO handled_times VALUES (?, ?, ?, ?)",
+            (repo, ticket.ticket_id, item.id, now),
+        )
+
+
 def grant_open(
     connection: sqlite3.Connection, ticket: TrackedTicket, grant: RoundGrant, open_stop: str | None
 ) -> bool:

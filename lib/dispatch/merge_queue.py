@@ -1626,6 +1626,7 @@ class MergeQueueMixin:
             if (
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "REVISE"
+                and fields.get("check") != "qa-evidence"
                 and round_field is not None
                 and int(round_field.split("/", 1)[0]) == reported_round
                 and _matching_head(fields.get("head") or "", ticket.current_head)

@@ -17,6 +17,7 @@ from lib.dispatch.ci_recovery import (
     resolve_ci_incidents,
 )
 from lib.dispatch.constants import (
+    APPROVE_ROUND_STATES,
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
     CI_INFRA_WAIT,
@@ -314,6 +315,10 @@ class ReadyMixin:
                 self._restart_ci(ticket, head)
         if rebase is not None and _matching_head(head, rebase.from_head) is not None:
             return self._rebase_noop(ticket, rebase)
+        if self._pending_evidence_revise(
+            ticket, comment, head, reentry if reentry is not None else review_round
+        ):
+            return False, "ready-awaiting-evidence-revise"
         answered = self._verdict_after(
             ticket,
             comment,
@@ -331,6 +336,8 @@ class ReadyMixin:
             ticket, comment, head, review_round
         ):
             return True, "stale-ready-verdict"
+        if state == "waiting-max" and self._paused_for_qa_at(ticket, head):
+            return False, "ready-waiting-max-qa"
         if state in ("fixing", "awaiting-ok") and self._held_approve_covers(ticket, head):
             return True, "held-ci-fix-ready"
         gate = self._local_gate_hold(ticket, comment.id)
@@ -1859,8 +1866,8 @@ class ReadyMixin:
                     (ticket.repo.lower(), ticket.ticket_id),
                 )
             }
-        before: set[int] = set()
-        after: set[int] = set()
+        before: set[tuple[int, bool]] = set()
+        after: set[tuple[int, bool]] = set()
         for item in ticket.comments:
             try:
                 fields = parse_comment(item.body).as_dict()
@@ -1885,11 +1892,62 @@ class ReadyMixin:
                 and self._counted_verdict(ticket, item, fields)
                 and _matching_head(fields.get("head") or "", head) is not None
             ):
+                key = (round_number, fields.get("check") == "qa-evidence")
                 if _comment_order(item) <= _comment_order(ready):
-                    before.add(round_number)
+                    before.add(key)
                 else:
-                    after.add(round_number)
-        return after - before
+                    after.add(key)
+        return {round_number for round_number, _ in after - before}
+
+    def _pending_evidence_revise(
+        self,
+        ticket: TrackedTicket,
+        ready: Comment,
+        head: str,
+        review_round: int,
+    ) -> bool:
+        state, _ = self._review_context(ticket)
+        if state not in APPROVE_ROUND_STATES:
+            return False
+        next_round = review_round + 1
+        if self._over_cap(ticket, next_round):
+            return False
+        for item in ticket.comments:
+            if (
+                _comment_order(item) <= _comment_order(ready)
+                or item.edited_at is not None
+                or self._is_handled(ticket, item.id)
+            ):
+                continue
+            try:
+                fields = parse_comment(item.body).as_dict()
+            except HandoffError:
+                continue
+            if (
+                fields.get("kind") == "verdict"
+                and fields.get("verdict") == "REVISE"
+                and fields.get("check") == "qa-evidence"
+                and _round_number(fields.get("round")) == next_round
+                and _matching_head(fields.get("head") or "", head) is not None
+                and self._counted_verdict(ticket, item, fields)
+            ):
+                return True
+        return False
+
+    def _paused_for_qa_at(self, ticket: TrackedTicket, head: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT paused_action, paused_evidence_state, paused_head FROM ticket_state
+                WHERE repo = ? AND ticket_id = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        return (
+            row is not None
+            and (row["paused_action"] == "qa" or row["paused_evidence_state"] is not None)
+            and _matching_head(str(row["paused_head"] or ""), head) is not None
+        )
 
     def _verdict_behind_question(
         self,

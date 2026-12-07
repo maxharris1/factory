@@ -7,8 +7,7 @@ from lib.approve_rule import ApproveRefusal, approve_refusal
 from lib.dispatch.constants import APPROVE_ROUND_STATES, MERGED_BEFORE_HANDOFF
 from lib.dispatch.helpers import (
     _comment_link,
-    _detail_field,
-    _detail_round_number,
+    _evidence_job_mismatch,
     _holds,
     _is_full_sha,
     _matching_head,
@@ -156,13 +155,7 @@ class T4Mixin:
             return True, "rejected-unregistered-verdict"
         if registration is Registration.PENDING or job is None:
             return False, "verdict-awaiting-registration"
-        job_round = _detail_round_number(job["detail"])
-        if (
-            _detail_field(job["detail"], "source") != "qa-evidence"
-            or _matching_head(fields.get("head") or "", job["head"]) is None
-            or job_round is None
-            or _round_number(fields.get("round")) != job_round
-        ):
+        if _evidence_job_mismatch(job, fields):
             return True, "rejected-evidence-check-job"
         refusal = self._approve_refusal(comment, fields)
         if refusal is not None:

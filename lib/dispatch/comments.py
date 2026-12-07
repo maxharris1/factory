@@ -12,6 +12,7 @@ from lib.dispatch.helpers import (
     _acted_verdict,
     _base_mismatch,
     _comment_order,
+    _evidence_job_mismatch,
     _holds,
     _is_evidence_check_approve,
     _matching_head,
@@ -20,6 +21,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.types import (
     Comment,
+    Registration,
     RetryableShipError,
     RetryableStateError,
     RouteError,
@@ -304,8 +306,13 @@ class CommentsMixin:
                         self._mark_handled(ticket, comment.id, "duplicate-verdict")
                         continue
                     elif (
-                        self._review_context(ticket)[0]
+                        (state := self._review_context(ticket)[0])
                         in ("handed-off", *WATCHED_STATES)
+                        and not (
+                            state == "merge-queue"
+                            and verdict == "REVISE"
+                            and fields.get("check") == "qa-evidence"
+                        )
                         and self.ship.intent(ticket, comment.id) is None
                     ):
                         # #108: a verdict with no re-entry behind it wakes nobody.
@@ -437,17 +444,6 @@ class CommentsMixin:
         fields: Mapping[str, str],
         comments: Sequence[Comment],
     ) -> bool:
-        """An earlier verdict that was accepted and acted on says the same thing.
-
-        Same author, `from`, `role`, head (as a prefix match, as the rows
-        compare heads), round and verdict. The first one already took its
-        action (a fix job, a ship, a wake); a repeat must take none.
-
-        Codex PR #82 r2 F2.3: only an earlier verdict whose recorded outcome
-        is in ACTED_VERDICT_OUTCOMES counts. A rejected (wrong role or
-        author), stale, refused or failed one took no action, so it never
-        suppresses a later verdict, such as its corrected repost.
-        """
         head = fields.get("head") or ""
         for earlier in comments:
             if earlier.id == comment.id:
@@ -463,6 +459,7 @@ class CommentsMixin:
                 and other.get("from") == fields.get("from")
                 and other.get("role") == fields.get("role")
                 and other.get("verdict") == fields.get("verdict")
+                and other.get("check") == fields.get("check")
                 and other.get("round") == fields.get("round")
                 and _matching_head(other.get("head") or "", head) is not None
                 and _acted_verdict(self._handled_outcome(ticket, earlier.id))
@@ -608,26 +605,32 @@ class CommentsMixin:
             except HandoffError:
                 continue
             if (
-                fields.get("kind") == "verdict"
-                and not _is_evidence_check_approve(fields)
-                and not self._is_evidence_job_handoff(ticket, comment.id)
-                and self._trusted_reviewer(ticket, comment, fields)
+                fields.get("kind") != "verdict"
+                or _is_evidence_check_approve(fields)
+                or not self._trusted_reviewer(ticket, comment, fields)
             ):
-                head = fields.get("head") or ""
-                rows.append(
-                    (
-                        ticket.repo.lower(),
-                        ticket.ticket_id,
-                        comment.id,
-                        head,
-                        _round_number(fields.get("round")),
-                        comment.created_at,
-                        ticket.changed_lines
-                        if _matching_head(head, ticket.current_head) is not None
-                        else None,
-                        fields.get("verdict"),
-                    )
+                continue
+            if fields.get("check") == "qa-evidence":
+                registration, job = self._registering_job(ticket, comment, "verdict")
+                if registration is Registration.UNREGISTERED or _evidence_job_mismatch(job, fields):
+                    continue
+            elif self._is_evidence_job_handoff(ticket, comment.id):
+                continue
+            head = fields.get("head") or ""
+            rows.append(
+                (
+                    ticket.repo.lower(),
+                    ticket.ticket_id,
+                    comment.id,
+                    head,
+                    _round_number(fields.get("round")),
+                    comment.created_at,
+                    ticket.changed_lines
+                    if _matching_head(head, ticket.current_head) is not None
+                    else None,
+                    fields.get("verdict"),
                 )
+            )
         with self._connect() as connection:
             connection.executemany(
                 """

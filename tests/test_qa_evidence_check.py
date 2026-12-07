@@ -9,8 +9,9 @@ import pytest
 import tests.regenerate_brief_snapshots as snapshots
 from lib import handoff_check, job_detail
 from lib.brief import render_brief
-from lib.dispatch.types import Comment
-from lib.factory_md import parse_factory_context
+from lib.dispatch.types import CIResult, Comment, FailedCheck
+from lib.factory_md import HoldConfig, QaLane, parse_factory_context
+from lib.handoff import parse_comment
 from lib.handoff_check import body_problems, expected_for, expected_from_brief, expected_from_db
 from lib.queue import JobRequest
 from tests.qa_support import (
@@ -20,6 +21,7 @@ from tests.qa_support import (
     TICKET,
     Harness,
     approve_evidence_check,
+    evidence_verdict,
     qa_config,
     qa_report,
     ready,
@@ -705,3 +707,636 @@ def test_question_posted_before_evidence_check_registers_keeps_waiting_approve(t
 
     assert _outcome(run, "e1") == "evidence-check-approved"
     assert run.actions.handoffs == [HEAD_A]
+
+
+EVIDENCE_REVISE_BODY = "1. [blocking] f-1. Rule: QA must prove the happy path. Missing screenshot.\n"
+
+
+def _claim_and_revise_evidence(
+    run: Harness, comment_id: str = "e1", *, body: str = EVIDENCE_REVISE_BODY
+) -> None:
+    job = run.queue.claim("codex")
+    assert job is not None
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["source"] == "qa-evidence", detail.get("source")
+    assert job.request.head is not None
+    run.post(
+        comment_id,
+        evidence_verdict(job.request.head, detail["round"], verdict_="REVISE", body=body),
+    )
+    run.queue.finish(job.id, owner="codex", handoff_comment_id=comment_id)
+
+
+def test_evidence_check_revise_starts_fix_round_and_supersedes_waiting_approve(tmp_path: Path) -> None:
+    run, _approve = _waiting_approve(tmp_path)
+    _qa_passes(run, "9001")
+    run.poll(2)
+
+    _claim_and_revise_evidence(run, "e1")
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "queued-review-fix"
+    assert _state(run) == ("fixing", 1)
+    fixes = run.rows("SELECT source_comment_id, head, detail FROM jobs WHERE action = 'fix' ORDER BY rowid")
+    assert len(fixes) == 1
+    assert fixes[0][:2] == ("e1", HEAD_A)
+    assert json.loads(fixes[0][2])["round"] == "2/3"
+    assert _outcome(run, "v1") == "superseded-approve"
+    assert run.rows("SELECT action FROM jobs WHERE recipient = 'grok'") == []
+    assert run.actions.handoffs == []
+    latest = run.dispatcher._latest_review_verdict(run.thread.snapshot())
+    assert latest is not None and latest[0].id == "e1"
+    assert run.rows("SELECT comment_id, verdict FROM verdict_heads WHERE comment_id = 'e1'") == [("e1", "REVISE")]
+
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.poll()
+
+    assert run.actions.handoffs == [HEAD_B]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v2", "completed")]
+
+
+def test_evidence_check_revise_paths_and_mismatched_job_rejection(tmp_path: Path) -> None:
+    mq, mq_approve = _waiting_approve(tmp_path / "merge-queue", ship="handoff", finish_line="merge")
+    _qa_passes(mq, "9001")
+    mq.poll(2)
+    approve_evidence_check(mq, "e0")
+    mq.poll()
+    assert _state(mq) == ("merge-queue", 0)
+    assert mq.rows("SELECT approved_head FROM ticket_state") == [(HEAD_A,)]
+    _reported_again(mq, "9002", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    assert mq.dispatcher._queue_evidence_check(
+        mq.thread.snapshot(), mq_approve, head=HEAD_A, review_round=1, report_id="9002"
+    ) == (True, None)
+    _claim_and_revise_evidence(mq, "e1")
+    mq.poll(3)
+    assert _outcome(mq, "e1") == "queued-review-fix"
+    assert _state(mq) == ("fixing", 1)
+    assert mq.rows("SELECT approved_head FROM ticket_state") == [(None,)]
+    mq_fixes = mq.rows("SELECT source_comment_id, head, detail FROM jobs WHERE action = 'fix'")
+    assert len(mq_fixes) == 1
+    assert mq_fixes[0][:2] == ("e1", HEAD_A)
+    assert json.loads(mq_fixes[0][2])["round"] == "2/3"
+
+    redrive, _redrive_approve = _waiting_approve(tmp_path / "redrive")
+    _failed_ship_to_redrive(redrive)
+    _qa_passes(redrive, "9001")
+    redrive.poll(3)
+    _claim_and_revise_evidence(redrive, "e1")
+    redrive.poll(3)
+    assert _outcome(redrive, "e1") == "queued-review-fix"
+    assert _state(redrive) == ("fixing", 1)
+    assert redrive.rows("SELECT status, redrive FROM ship_intents") == [("failed", "spent")]
+    assert redrive.actions.handoffs == []
+
+    hold_run = Harness(tmp_path / "hold", replace(qa_config(), gate="block"))
+    hold_run.thread.base = replace(
+        hold_run.thread.base,
+        factory=replace(
+            hold_run.thread.base.factory,
+            hold=HoldConfig(label="factory:hold", approver="maxharris1"),
+        ),
+        labels=("factory:hold",),
+        changed_files=(),
+        label_events=(),
+        factory_md_trust_changed=False,
+    )
+    hold_run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    hold_run.poll()
+    hold_run.finish("codex", "v1")
+    hold_run.post("v1", verdict(HEAD_A, "APPROVE"))
+    hold_run.poll()
+    _qa_passes(hold_run, "9001")
+    hold_run.poll(2)
+    approve_evidence_check(hold_run, "e0")
+    hold_run.poll(2)
+    assert _state(hold_run) == ("awaiting-ok", 0)
+    assert _outcome(hold_run, "v1") is None
+    _reported_again(hold_run, "9002", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    hold_run.poll(2)
+    _claim_and_revise_evidence(hold_run, "e1")
+    hold_run.poll(3)
+    assert _outcome(hold_run, "e1") == "queued-review-fix"
+    assert _state(hold_run) == ("fixing", 1)
+    assert _outcome(hold_run, "v1") == "superseded-approve"
+    assert hold_run.rows("SELECT action FROM jobs WHERE recipient = 'grok' AND action IN ('stale', 'rejected')") == []
+
+    mismatch, _mismatch_approve = _waiting_approve(tmp_path / "mismatch")
+    mismatch.queue.enqueue(
+        JobRequest(
+            repo=REPO,
+            ticket_id=TICKET,
+            action="review",
+            recipient="codex",
+            source_comment_id="r1",
+            timeout_seconds=600,
+            head=HEAD_A,
+            detail=json.dumps({"action": "review", "round": "1/3"}),
+        ),
+        dedupe_key="normal-review-extra",
+    )
+    normal_job = mismatch.queue.claim("codex")
+    assert normal_job is not None
+    mismatch.post("e-normal", evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY))
+    mismatch.queue.finish(normal_job.id, owner="codex", handoff_comment_id="e-normal")
+    mismatch.poll(2)
+    assert _outcome(mismatch, "e-normal") == "rejected-evidence-check-job"
+    assert _state(mismatch) == ("review", 0)
+    assert _outcome(mismatch, "v1") is None
+    assert mismatch.rows("SELECT * FROM jobs WHERE action = 'fix'") == []
+    assert mismatch.rows("SELECT comment_id FROM verdict_heads WHERE comment_id = 'e-normal'") == []
+    latest = mismatch.dispatcher._latest_review_verdict(mismatch.thread.snapshot())
+    assert latest is not None and latest[0].id == "v1"
+
+
+def test_duplicate_verdict_compares_check_key(tmp_path: Path) -> None:
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    full_approve = run.post("v-approve", verdict(HEAD_A, "APPROVE"), head=HEAD_A)
+    ev_approve = run.post("e-approve", evidence_verdict(HEAD_A, "1/3", verdict_="APPROVE"))
+    full_revise = run.post("v-revise", verdict(HEAD_A, "REVISE"))
+    ev_revise_1 = run.post("e-revise-1", evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY))
+    ev_revise_2 = run.post("e-revise-2", evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY))
+    snapshot = run.thread.snapshot()
+    comments = list(snapshot.comments)
+
+    run.dispatcher._mark_handled(snapshot, full_approve.id, "handed-off")
+    run.dispatcher._mark_handled(snapshot, full_revise.id, "queued-review-fix")
+    assert run.dispatcher._duplicate_verdict(
+        snapshot, ev_approve, parse_comment(ev_approve.body).as_dict(), comments
+    ) is False
+    assert run.dispatcher._duplicate_verdict(
+        snapshot, ev_revise_1, parse_comment(ev_revise_1.body).as_dict(), comments
+    ) is False
+
+    run.dispatcher._mark_handled(snapshot, ev_revise_1.id, "queued-review-fix")
+    assert run.dispatcher._duplicate_verdict(
+        snapshot, ev_revise_2, parse_comment(ev_revise_2.body).as_dict(), comments
+    ) is True
+
+
+def test_evidence_check_end_to_end_renders_brief_and_ships_only_after_evidence_approve(tmp_path: Path) -> None:
+    qa = replace(
+        qa_config(gate="block"),
+        lane=QaLane(
+            boot="bash scripts/qa/boot-lane.sh",
+            doctor=("bash scripts/qa/doctor.sh",),
+            base_url="http://127.0.0.1:8080",
+        ),
+        verify="verify-demo",
+    )
+    factory_md = """---
+base_branch: dev
+tickets: github
+builder:
+  harness: claude
+reviewer:
+  harness: codex
+review:
+  rounds:
+    low: 1
+    high: 3
+  verify: verify-demo
+ship: handoff
+skills:
+  - verify-demo
+qa:
+  enabled: true
+  gate: block
+  runners: [claude-cloud]
+  claude_cloud:
+    environment: qa-env
+  profile: full-stack
+  verify: verify-demo
+  lane:
+    boot: bash scripts/qa/boot-lane.sh
+    doctor: [bash scripts/qa/doctor.sh]
+    base_url: http://127.0.0.1:8080
+---
+
+## Review
+The reviewer checks verify-demo.
+
+## QA
+Boot with bash scripts/qa/boot-lane.sh and check bash scripts/qa/doctor.sh.
+"""
+    context, findings = parse_factory_context(factory_md)
+    assert context is not None and not [f for f in findings if f.severity == "error"], findings
+
+    run = Harness(tmp_path, qa)
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    report_url = "https://github.com/owner/repo/pull/812#issuecomment-9001"
+    run.post(
+        "9001",
+        qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"),
+        url=report_url,
+    )
+    run.finish("qa", "9001")
+    run.poll(3)
+
+    assert run.actions.handoffs == []
+    assert _outcome(run, "v1") is None
+
+    job = run.queue.claim("codex")
+    assert job is not None
+    brief = render_brief(
+        job, bot="codex-bot", context=context, context_ref="dev", factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+    for expected in (
+        "Mode: `evidence-check`.",
+        report_url,
+        "https://evidence.example/run/9001",
+        "check=qa-evidence",
+        "Do not boot or drive the app",
+    ):
+        assert expected in brief, expected
+    for forbidden in (
+        "The job data carries no QA report",
+        "bash scripts/qa/boot-lane.sh",
+        "Run the boot command",
+        "bash scripts/qa/doctor.sh",
+        "doctor",
+        "http://127.0.0.1:8080",
+        "base_url",
+        "- verify skill:",
+        ".claude/skills/verify-demo/SKILL.md",
+        "verify-demo",
+        "Run the verify skill",
+        "verify result",
+    ):
+        assert forbidden not in brief, forbidden
+
+    run.post("e1", evidence_verdict(HEAD_A, "1/3"))
+    run.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    run.poll()
+    assert _outcome(run, "e1") == "evidence-check-approved"
+    assert run.actions.handoffs == []
+
+    run.poll()
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
+
+
+@pytest.mark.parametrize("stop_on", ["rounds", "convergence"])
+def test_evidence_check_revise_at_round_two_reusing_f1_starts_fix_round(
+    tmp_path: Path, stop_on: str
+) -> None:
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on=stop_on),
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    _qa_passes(run, "9001")
+    run.finish("codex", "v1")
+    run.post(
+        "v1",
+        verdict(HEAD_A, "REVISE", round_="1/3")
+        + "1. [blocking] f-1. Rule: the parser must reject prose.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v1") == "queued-review-fix"
+
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.poll(2)
+
+    _claim_and_revise_evidence(run, "e2")
+    run.poll(3)
+
+    assert _outcome(run, "e2") == "queued-review-fix"
+    assert _state(run) == ("fixing", 2)
+    assert _outcome(run, "v2") == "superseded-approve"
+    assert run.rows("SELECT action, detail FROM jobs WHERE recipient = 'grok'") == []
+    fixes = run.rows(
+        "SELECT id, source_comment_id, head, detail FROM jobs WHERE action = 'fix' ORDER BY rowid"
+    )
+    assert len(fixes) == 2
+    assert fixes[1][1:3] == ("e2", HEAD_B)
+    with run.queue.connect() as connection:
+        fix_detail = json.loads(job_detail.load_row(connection, fixes[1][0], fixes[1][3]) or "{}")
+    assert fix_detail["round"] == "3/3"
+    assert [item["id"] for item in fix_detail["evidence"]["findings"]["findings"]] == ["f-1"]
+    assert fix_detail["evidence"]["findings"]["findings"][0]["rule"] == "QA must prove the happy path"
+
+
+def test_evidence_check_revise_fix_findings_drop_closed_earlier_findings(tmp_path: Path) -> None:
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    _qa_passes(run, "9001")
+    run.finish("codex", "v1")
+    run.post(
+        "v1",
+        verdict(HEAD_A, "REVISE", round_="1/3")
+        + "1. [blocking] f-1. Rule: the parser must reject prose.\n"
+        + "2. [blocking] f-2. Rule: empty input must return None.\n",
+    )
+    run.poll(2)
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.poll(2)
+
+    _claim_and_revise_evidence(run, "e2")
+    run.poll(3)
+
+    assert _outcome(run, "e2") == "queued-review-fix"
+    fixes = run.rows("SELECT id, detail FROM jobs WHERE action = 'fix' ORDER BY rowid")
+    with run.queue.connect() as connection:
+        fix_detail = json.loads(job_detail.load_row(connection, fixes[1][0], fixes[1][1]) or "{}")
+    assert [item["id"] for item in fix_detail["evidence"]["findings"]["findings"]] == ["f-1"]
+
+
+def test_evidence_check_revise_retires_covering_ready_without_extra_review_or_stale_wake(
+    tmp_path: Path,
+) -> None:
+    def _red_ci_covered_setup(name: str) -> Harness:
+        run = Harness(tmp_path / name, replace(qa_config(), gate="block"))
+        run.thread.base = replace(
+            run.thread.base,
+            factory=replace(run.thread.base.factory, start_before_ci=True),
+        )
+        run.thread.ci[HEAD_A] = CIResult("pending")
+        run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        run.thread.ci[HEAD_A] = CIResult(
+            "failure", failed=(FailedCheck("test", cause="code"),)
+        )
+        run.finish("codex", "v1")
+        run.post("v1", verdict(HEAD_A, "APPROVE", round_="1/3"))
+        run.poll(2)
+        assert _outcome(run, "v1") == "approve-ci-red-fix"
+        assert _state(run) == ("fixing", 0)
+
+        run.thread.ci[HEAD_A] = CIResult("success")
+        run.finish("claude", "r2")
+        run.post("r2", ready(HEAD_A, round_="1/3", body=scenarios("qa-1")), head=HEAD_A)
+        run.poll(2)
+        _qa_passes(run, "9001")
+        run.poll(2)
+        assert _outcome(run, "r2") is None
+        return run
+
+    run = _red_ci_covered_setup("revise")
+    job = run.queue.claim("codex")
+    assert job is not None
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["source"] == "qa-evidence"
+    run.post(
+        "e1",
+        evidence_verdict(HEAD_A, detail["round"], verdict_="REVISE", body=EVIDENCE_REVISE_BODY),
+    )
+    run.poll(2)
+    assert run.rows("SELECT action, state, source_comment_id FROM jobs WHERE state = 'queued'") == []
+    assert _outcome(run, "r2") is None
+
+    run.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    run.poll(3)
+
+    assert _outcome(run, "e1") == "queued-review-fix"
+    assert _outcome(run, "r2") == "stale-ready-verdict"
+    assert _state(run) == ("fixing", 1)
+    queued = [
+        (action, recipient, state, source, json.loads(raw)["round"])
+        for action, recipient, state, source, raw in run.rows(
+            "SELECT action, recipient, state, source_comment_id, detail FROM jobs WHERE state = 'queued' ORDER BY rowid"
+        )
+    ]
+    assert queued == [("fix", "claude", "queued", "e1", "2/3")]
+    assert run.rows("SELECT action FROM jobs WHERE recipient = 'grok'") == []
+
+    run.finish("claude", "r3")
+    run.post("r3", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.poll(2)
+    approve_evidence_check(run, "e2")
+    run.poll()
+    assert run.actions.handoffs == [HEAD_B]
+
+    paused = _red_ci_covered_setup("question-pause")
+    paused.finish("codex", "q1")
+    paused.post("q1", QUESTION)
+    paused.poll(3)
+    assert _state(paused) == ("waiting-max", 0)
+    assert paused.rows("SELECT action, source_comment_id FROM jobs WHERE state = 'queued' AND action = 'review'") == []
+    paused.post("a1", ANSWER)
+    paused.poll(2)
+    _claim_and_revise_evidence(paused, "e1")
+    paused.poll(3)
+    assert _outcome(paused, "e1") == "queued-review-fix"
+    assert _outcome(paused, "r2") == "stale-ready-verdict"
+    assert _state(paused) == ("fixing", 1)
+    assert [
+        (action, source, json.loads(raw)["round"])
+        for action, source, raw in paused.rows(
+            "SELECT action, source_comment_id, detail FROM jobs WHERE state = 'queued' ORDER BY rowid"
+        )
+    ] == [("fix", "e1", "2/3")]
+    assert paused.rows("SELECT action FROM jobs WHERE recipient = 'grok' AND action = 'stale'") == []
+
+
+def _evidence_round(
+    run: Harness,
+    *,
+    number: int,
+    head: str,
+    body: str = EVIDENCE_REVISE_BODY,
+) -> None:
+    if number > 1:
+        run.finish("claude", f"r{number}")
+    run.post(f"r{number}", ready(head, round_=f"{number}/3", body=scenarios("qa-1")), head=head)
+    run.poll()
+    run.finish("codex", f"v{number}")
+    run.post(f"v{number}", verdict(head, "APPROVE", round_=f"{number}/3"))
+    run.poll()
+    report_id = str(9000 + number)
+    run.post(
+        report_id,
+        qa_report(head, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
+    )
+    run.finish("qa", report_id)
+    run.poll(2)
+    _claim_and_revise_evidence(run, f"e{number}", body=body)
+    run.poll(3)
+
+
+@pytest.mark.parametrize("stop_on", ["rounds", "convergence"])
+def test_consecutive_evidence_check_revises_with_same_finding_park_on_repeat(
+    tmp_path: Path, stop_on: str
+) -> None:
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on=stop_on),
+    )
+
+    _evidence_round(run, number=1, head=HEAD_A)
+    assert _outcome(run, "e1") == "queued-review-fix"
+    assert _state(run) == ("fixing", 1)
+
+    _evidence_round(run, number=2, head=HEAD_B)
+    assert _outcome(run, "e2") == "waiting-max-repeat"
+    assert _state(run) == ("waiting-max", 2)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert _outcome(run, "v2") == "superseded-approve"
+    assert run.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("clarify", "e2")
+    ]
+
+
+def test_consecutive_flat_evidence_check_revises_with_fresh_ids_stall_under_convergence(
+    tmp_path: Path,
+) -> None:
+    head_c = "c" * 40
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on="convergence"),
+    )
+
+    _evidence_round(
+        run,
+        number=1,
+        head=HEAD_A,
+        body="1. [blocking] f-1. Rule: QA must prove login. Missing screenshot.\n",
+    )
+    assert _outcome(run, "e1") == "queued-review-fix"
+
+    _evidence_round(
+        run,
+        number=2,
+        head=HEAD_B,
+        body="1. [blocking] f-2. Rule: QA must prove logout. Missing screenshot.\n",
+    )
+    assert _outcome(run, "e2") == "queued-review-fix"
+    assert _state(run) == ("fixing", 2)
+
+    _evidence_round(
+        run,
+        number=3,
+        head=head_c,
+        body="1. [blocking] f-3. Rule: QA must prove settings. Missing screenshot.\n",
+    )
+    assert _outcome(run, "e3") == "capped-review"
+    assert _state(run) == ("capped", 3)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert run.rows("SELECT stop FROM review_events WHERE comment_id = 'e3'") == [("stalled",)]
+    assert _outcome(run, "v3") == "superseded-approve"
+    assert run.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("capped", "e3")
+    ]
+
+
+def test_flat_full_reviews_then_evidence_check_revise_stalls_under_convergence(
+    tmp_path: Path,
+) -> None:
+    head_c = "c" * 40
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on="convergence"),
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    _qa_passes(run, "9001")
+    run.finish("codex", "v1")
+    run.post(
+        "v1",
+        verdict(HEAD_A, "REVISE", round_="1/3")
+        + "1. [blocking] f-1. Rule: the parser must reject prose.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v1") == "queued-review-fix"
+
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+    run.post("9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n"))
+    run.finish("qa", "9002")
+    run.finish("codex", "v2")
+    run.post(
+        "v2",
+        verdict(HEAD_B, "REVISE", round_="2/3")
+        + "1. [blocking] f-2. Rule: empty input must return None.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v2") == "queued-review-fix"
+
+    _evidence_round(run, number=3, head=head_c)
+    assert _outcome(run, "e3") == "capped-review"
+    assert _state(run) == ("capped", 3)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert run.rows("SELECT stop FROM review_events WHERE comment_id = 'e3'") == [("stalled",)]
+    assert _outcome(run, "v3") == "superseded-approve"
+    assert run.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("capped", "e3")
+    ]
+
+
+def test_full_revise_then_two_evidence_check_revises_parks_and_quotes_evidence_only(
+    tmp_path: Path,
+) -> None:
+    head_c = "c" * 40
+    run = Harness(tmp_path, replace(qa_config(), gate="block"))
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(run.thread.base.factory, stop_on="convergence"),
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    _qa_passes(run, "9001")
+    run.finish("codex", "v1")
+    run.post(
+        "v1",
+        verdict(HEAD_A, "REVISE", round_="1/3")
+        + "1. [blocking] f-1. Rule: the parser must reject prose.\n",
+    )
+    run.poll(2)
+    assert _outcome(run, "v1") == "queued-review-fix"
+
+    _evidence_round(run, number=2, head=HEAD_B)
+    assert _outcome(run, "e2") == "queued-review-fix"
+    assert _state(run) == ("fixing", 2)
+
+    _evidence_round(run, number=3, head=head_c)
+    assert _outcome(run, "e3") == "waiting-max-repeat"
+    assert _state(run) == ("waiting-max", 3)
+    assert run.rows("SELECT cap_extra FROM ticket_state") == [(0,)]
+    assert _outcome(run, "v3") == "superseded-approve"
+    wakes = run.rows("SELECT action, source_comment_id, detail FROM jobs WHERE recipient = 'grok'")
+    assert len(wakes) == 1
+    assert wakes[0][:2] == ("clarify", "e3")
+    payload = json.loads(wakes[0][2])
+    assert "repeat-block: f-1" in payload["detail"]
+    assert "e2" in payload["question"]
+    assert "e3" in payload["question"]
+    assert "the parser must reject prose" not in payload["question"]

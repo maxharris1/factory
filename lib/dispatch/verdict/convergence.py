@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -7,12 +8,15 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
 
+_FINDING_ID = re.compile(r"^f-[1-9][0-9]*$")
+
 
 @dataclass(frozen=True)
 class RoundFindings:
     round: int
     blocking: frozenset[str]
     repeat: str | None
+    check: str | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,13 @@ class Stalled:
 Convergence = Continue | Repeated | Stalled
 
 
+def shared_blocking(previous: RoundFindings, current: RoundFindings) -> frozenset[str]:
+    shared = current.blocking & previous.blocking
+    if previous.check == current.check:
+        return shared
+    return frozenset(item for item in shared if _FINDING_ID.fullmatch(item) is None or item == current.repeat)
+
+
 def _new_low(earlier: Sequence[RoundFindings], current: RoundFindings) -> bool:
     return bool(current.blocking) and all(len(current.blocking) < len(e.blocking) for e in earlier)
 
@@ -44,7 +55,7 @@ def converge(earlier: Sequence[RoundFindings], current: RoundFindings) -> Conver
     if not earlier or _new_low(earlier, current):
         return Continue(reduced=True)
     previous = earlier[-1]
-    carried = current.blocking & previous.blocking
+    carried = shared_blocking(previous, current)
     if carried:
         named = current.repeat if current.repeat is not None and current.repeat in carried else None
         return Repeated(rule_id=named or min(carried), earlier_round=previous.round)
@@ -78,11 +89,14 @@ def _carried(earlier: Sequence[RoundFindings], current: RoundFindings) -> Conver
     earlier = sorted(earlier, key=lambda findings: findings.round, reverse=True)
     previous = next((item for item in earlier if item.round == current.round - 1), None)
     if current.repeat is not None:
-        holder = next((item for item in earlier if current.repeat in item.blocking), previous)
+        holder = next(
+            (item for item in earlier if item.check == current.check and current.repeat in item.blocking),
+            None,
+        ) or next((item for item in earlier if current.repeat in item.blocking), previous)
         return Repeated(current.repeat, 0 if holder is None else holder.round)
     if previous is None:
         return Continue(reduced=False)
-    shared = current.blocking & previous.blocking
+    shared = shared_blocking(previous, current)
     return Repeated(min(shared), previous.round) if shared else Continue(reduced=False)
 
 

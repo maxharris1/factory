@@ -27,6 +27,7 @@ from lib.dispatch.helpers import (
     _detail_round,
     _detail_routing,
     _disabled_harnesses,
+    _evidence_job_mismatch,
     _evidence_job_owns_handoff,
     _fallback_deprioritized,
     _family_errors,
@@ -337,9 +338,15 @@ class DispatcherBase:
         comment: Comment,
         fields: Mapping[str, str],
     ) -> bool:
+        if not self._trusted_reviewer(ticket, comment, fields):
+            return False
+        if fields.get("check") == "qa-evidence":
+            registration, job = self._registering_job(ticket, comment, "verdict")
+            return registration is not Registration.UNREGISTERED and not _evidence_job_mismatch(
+                job, fields
+            )
         return (
-            self._trusted_reviewer(ticket, comment, fields)
-            and self._registration(ticket, comment, "verdict") is not Registration.UNREGISTERED
+            self._registration(ticket, comment, "verdict") is not Registration.UNREGISTERED
             and not self._is_evidence_job_handoff(ticket, comment.id)
         )
 

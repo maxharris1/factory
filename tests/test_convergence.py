@@ -165,6 +165,83 @@ def test_review_step_under_rounds(history: list[RoundFindings], expected: Conver
     assert review_step(Rounds(auto_extra=0), list(reversed(history[:-1])), history[-1]) == expected
 
 
+def _rf(number: int, ids: str, *, check: str | None = None, repeat: str | None = None) -> RoundFindings:
+    return RoundFindings(number, frozenset(ids.split()), repeat, check=check)
+
+
+@pytest.mark.parametrize(
+    ("policy", "history", "expected"),
+    [
+        *(
+            pytest.param(
+                policy,
+                [_rf(1, "f-1"), _rf(2, "f-1", check="qa-evidence")],
+                Continue(reduced=False),
+                id=f"{type(policy).__name__}: full f-1 then qa-evidence f-1 continues",
+            )
+            for policy in (ConvergencePolicy(), Rounds(0))
+        ),
+        *(
+            pytest.param(
+                policy,
+                [_rf(1, "f-1", check="qa-evidence"), _rf(2, "f-1", check="qa-evidence")],
+                Repeated(rule_id="f-1", earlier_round=1),
+                id=f"{type(policy).__name__}: consecutive qa-evidence f-1 repeats",
+            )
+            for policy in (ConvergencePolicy(), Rounds(0))
+        ),
+        pytest.param(
+            ConvergencePolicy(),
+            [
+                _rf(1, "f-1", check="qa-evidence"),
+                _rf(2, "f-2", check="qa-evidence"),
+                _rf(3, "f-3", check="qa-evidence"),
+            ],
+            Stalled(rounds=(2, 3), ids=frozenset({"f-3"})),
+            id="convergence: three flat qa-evidence rounds stall",
+        ),
+        pytest.param(
+            ConvergencePolicy(),
+            [_rf(1, "f-1"), _rf(2, "f-2"), _rf(3, "f-1", check="qa-evidence")],
+            Stalled(rounds=(2, 3), ids=frozenset({"f-1"})),
+            id="convergence: two flat full rounds then qa-evidence f-1 stalls",
+        ),
+        *(
+            pytest.param(
+                policy,
+                [_rf(1, "ac-2"), _rf(2, "ac-2", check="qa-evidence")],
+                Repeated(rule_id="ac-2", earlier_round=1),
+                id=f"{type(policy).__name__}: full ac-2 then qa-evidence ac-2 repeats",
+            )
+            for policy in (ConvergencePolicy(), Rounds(0))
+        ),
+        *(
+            pytest.param(
+                policy,
+                [_rf(1, "f-1"), _rf(2, "f-1", check="qa-evidence", repeat="f-1")],
+                Repeated(rule_id="f-1", earlier_round=1),
+                id=f"{type(policy).__name__}: explicit repeat across full and qa-evidence repeats",
+            )
+            for policy in (ConvergencePolicy(), Rounds(0))
+        ),
+        pytest.param(
+            Rounds(0),
+            [
+                _rf(1, "f-1", check="qa-evidence"),
+                _rf(2, "f-1"),
+                _rf(3, "f-1", check="qa-evidence", repeat="f-1"),
+            ],
+            Repeated(rule_id="f-1", earlier_round=1),
+            id="rounds: explicit repeat prefers matching check round",
+        ),
+    ],
+)
+def test_review_step_scopes_finding_ids_by_check(
+    policy: Rounds | ConvergencePolicy, history: list[RoundFindings], expected: Convergence
+) -> None:
+    assert review_step(policy, history[:-1], history[-1]) == expected
+
+
 @pytest.mark.parametrize(
     ("policy", "step", "cap_extra", "stuck", "expected"),
     [
