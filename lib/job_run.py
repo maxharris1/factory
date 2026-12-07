@@ -59,7 +59,8 @@ same process that runs the command:
   heartbeat, handlers, subreaper, setup and teardown; while each command
   runs, `steer.tick()` is asked about once every `steer.poll_seconds`
   whether to keep it, stop it so another argv can follow, or cancel the
-  run as a job cancel does.
+  run as a job cancel does; between commands, a paused run starts none and
+  asks `steer.idle()` on the same cadence for the argv that resumes it.
 
 `run` never finishes the job: `orch job done` stays the bot's call.
 """
@@ -83,7 +84,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import IO, Literal, Protocol
+from typing import IO, Literal, Protocol, TypeGuard
 
 from lib import oom
 from lib.harness_env import cpu_window
@@ -124,7 +125,16 @@ class Steer(Protocol):
 
     def tick(self) -> Literal["keep", "stop", "cancel"]: ...
 
-    def after(self, by_itself: bool) -> Sequence[str] | Literal["end"]: ...
+    def after(self, by_itself: bool) -> Sequence[str] | Literal["paused", "end"]: ...
+
+    def idle(self) -> Sequence[str] | Literal["paused", "cancel"]: ...
+
+
+def _is_argv(value: object) -> TypeGuard[Sequence[str]]:
+    return (
+        not isinstance(value, str) and isinstance(value, Sequence) and bool(value)
+        and all(isinstance(arg, str) for arg in value)
+    )
 
 
 # With `started`, the command is spawned behind this gate: it waits for
@@ -526,6 +536,17 @@ def run(
     command that exited on its own, or 128 + SIGTERM if none did. A runner
     signal sent to the live command during a stop still halts the run.
     Anything else raises TypeError once the command is killed and reaped.
+
+    `steer.after` may also return "paused": no command runs, and run calls
+    `steer.idle()` about once every poll_seconds, counted from the end of
+    the previous call, until it returns the next argv, which then starts as
+    one from `after` does. "paused" keeps waiting; "cancel" ends the run as a
+    job cancel does (128 + SIGTERM). Anything else raises TypeError. The
+    pause ends without another call to `idle` on a cancel (128 + SIGTERM), a
+    runner signal (128 + that signal), a heartbeat stopped by any other
+    queue error (the last status), or a budget that ran out, which sets
+    budget.expired and returns 128 + SIGTERM. A budget paused by the steer
+    runs out once the pause outlasts its credit (max_pause_seconds).
     """
     if output is not None and duplex is not None:
         raise ValueError("run takes output or duplex, not both")
@@ -885,6 +906,38 @@ def run(
                 kept = code
             return code
 
+        def paused() -> tuple[list[str] | None, int]:
+            assert steer is not None
+            next_idle = time.monotonic() + steer.poll_seconds
+            while True:
+                if cancelled.is_set():
+                    log("not starting: the job was cancelled")
+                    return None, 128 + signal.SIGTERM
+                if late:
+                    log(f"not starting: got signal {late[0]}")
+                    return None, 128 + late[0]
+                if ended.is_set():
+                    log("not starting: the run was stopped")
+                    return None, kept
+                if budget is not None and budget.remaining() <= 0:
+                    _expire(budget, log, "stopping while paused")
+                    return None, 128 + signal.SIGTERM
+                now = time.monotonic()
+                if now < next_idle:
+                    ended.wait(min(next_idle - now, BUDGET_PAUSE_POLL_SECONDS))
+                    continue
+                decision = steer.idle()
+                next_idle = time.monotonic() + steer.poll_seconds
+                if decision == "paused":
+                    continue
+                if decision == "cancel":
+                    cancelled.set()
+                    log("job cancelled while paused")
+                    return None, 128 + signal.SIGTERM
+                if _is_argv(decision):
+                    return list(decision), kept
+                raise TypeError(f"steer.idle returned {decision!r}, not an argv, 'paused' or 'cancel'")
+
         code = kept_code(launch(argv))
         while own:
             reap()
@@ -894,11 +947,13 @@ def run(
             decision = steer.after(not by_steer)
             if decision == "end":
                 break
-            if (
-                isinstance(decision, str) or not isinstance(decision, Sequence) or not decision
-                or not all(isinstance(arg, str) for arg in decision)
-            ):
-                raise TypeError(f"steer.after returned {decision!r}, not an argv or 'end'")
+            if decision == "paused":
+                next_argv, code = paused()
+                if next_argv is None:
+                    break
+                decision = next_argv
+            elif not _is_argv(decision):
+                raise TypeError(f"steer.after returned {decision!r}, not an argv, 'paused' or 'end'")
             if late:
                 log(f"not starting {decision[0]}: got signal {late[0]}")
                 code = 128 + late[0]
