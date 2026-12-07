@@ -35,6 +35,7 @@ ATTENTION_CHIPS = [
     ("looping", "looping", "warn"),
     ("tests_failing", "tests failing", "bad"),
     ("stuck", "quiet", "warn"),
+    ("paused", "paused", "warn"),
 ]
 
 QUEUE_TINT = "#8b93b8"

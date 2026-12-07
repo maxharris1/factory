@@ -14,12 +14,18 @@ font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px
 cursor:pointer}
 .sd-badge{padding:1px 6px;font:600 11px/1.4 var(--mono);letter-spacing:.06em;border:1px solid var(--line-hi);color:var(--muted)}
 .sd-badge-live{color:var(--ok);border-color:var(--ok)}
+.sd-badge-paused{color:var(--warn);border-color:var(--warn)}
 .sd-notice{margin:0 0 10px;color:var(--text-2);font:13px/1.5 var(--mono)}
 .sd-auth{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .sd-frames{margin:0;padding:0;list-style:none;font:12px/1.5 var(--mono)}
 .sd-frame{padding:6px 0;border-bottom:1px solid var(--line)}
 .sd-say{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
 .sd-error{color:var(--bad)}
+.sd-steer-event{padding-left:8px;border-left:2px solid var(--accent)}
+.sd-steer-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.sd-steer-actor{font-weight:600;overflow-wrap:anywhere}
+.sd-steer-op{color:var(--muted)}
+.sd-steer-text{margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
 .sd-tool summary,.sd-section>summary{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;cursor:pointer}
 .sd-tool-title{font-weight:600;overflow-wrap:anywhere}
 .sd-tool-error .sd-tool-title{color:var(--bad)}

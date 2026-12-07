@@ -70,11 +70,16 @@ AUTH_TOKEN = "gho_QaLaneApproverToken"
 AUTH_USER_CODE = "QALN-0001"
 DRAWER_JOBS = ("live", "missing", "none")
 DRAWER_REPLAY = "replay"
+DRAWER_PAUSED = "none"
+DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
+DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
+                       "pinned_to_pr": False}
 DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
 DRAWER_BURST = 40
+DRAWER_HEARTBEAT_SECONDS = 15.0
 DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
 DRAWER_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Reading the drawer code."}),
@@ -88,8 +93,8 @@ DRAWER_TRANSCRIPT = (
         {"kind": "review", "description": "Read the diff", "status": "finished"}]}),
     (6.0, {"kind": "tool_start", "title": "deploy", "status": "running"}),
     (7.0, {"kind": "tool_end", "title": "deploy", "status": "error", "output_preview": "exit 1: deploy refused"}),
-    (8.0, {"kind": "steer", "actor": "qa-approver", "op": "steer", "text": DRAWER_IGNORED, "status": "sent",
-           "pinned_to_pr": False}),
+    (8.0, {"kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Run the drawer tests again.",
+           "status": "applied", "pinned_to_pr": True}),
     (9.0, {"kind": "error", "title": "Rate limited, retrying", "status": "error"}),
 )
 
@@ -179,7 +184,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             directory = replay / jobs[name]
             if name != "none":
                 directory.mkdir(parents=True)
-            insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory)
+            insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
+                             attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None)
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -191,12 +197,13 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         emit(run, {"ts": now - 30 + offset, **record})
     for _ in range(3):
         emit(run, name=DRAWER_REPLAY)
+    emit(run, DRAWER_REPLAY_STEER, name=DRAWER_REPLAY)
     return jobs
 
 
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
-    finished_at: float | None = None,
+    finished_at: float | None = None, attention: dict | None = None,
 ) -> None:
     row = {
         "job_id": job, "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
@@ -204,6 +211,7 @@ def insert_telemetry(
         "tool_calls": "{}", "files_touched": 0, "commands": 0, "test_runs": 0, "tokens_in": 0,
         "tokens_cached": 0, "tokens_out": 0, "steps": "[]",
         "replay_dir": None if directory is None else str(directory), "finished_at": finished_at,
+        "attention": None if attention is None else json.dumps(attention),
     }
     connection.execute(
         f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
@@ -228,6 +236,11 @@ def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
 def burst(run: Path) -> str:
     seqs = [emit(run) for _ in range(DRAWER_BURST)]
     return f"{seqs[0]}-{seqs[-1]}"
+
+
+def heartbeat(run: Path) -> None:
+    with sqlite3.connect(run / "orch.db") as connection:
+        connection.execute("UPDATE jobs SET last_activity_at = ? WHERE state = 'running'", (time.time(),))
 
 
 def end(run: Path) -> None:
@@ -295,6 +308,16 @@ class SessionDrawer:
         self.run = run = run.resolve()
         self.jobs = seed_drawer_jobs(seed(run, now), run, now)
         self.server = auth_server(http, run)
+        self.stopped = threading.Event()
+        heartbeat(run)
+        threading.Thread(target=self.beat, daemon=True).start()
+
+    def beat(self) -> None:
+        while not self.stopped.wait(DRAWER_HEARTBEAT_SECONDS):
+            heartbeat(self.run)
+
+    def stop(self) -> None:
+        self.stopped.set()
 
     def page(self, result: str = "") -> bytes:
         jobs = " ".join(f"{name}: {job}" for name, job in self.jobs.items())
