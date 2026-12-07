@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import copy
+import functools
 import glob
 import hashlib
 import http.server
@@ -11,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 from html import unescape
@@ -1320,3 +1322,81 @@ def _exposed(tmp_path: Path, found: Exposure | None) -> dict:
             exposure.ensure_table(connection)
             exposure.write(connection, job.id, found, NOW)
     return collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_002.0, alive=None)
+
+
+def _serve(tmp_path: Path, sites: dict[str, dict], status_delay: float = 0.0,
+           records_gate: threading.Event | None = None) -> http.server.ThreadingHTTPServer:
+    for name, snapshot in sites.items():
+        site = tmp_path / "site" / name
+        site.mkdir(parents=True)
+        for page, html in render_pages(snapshot).items():
+            (site / page).write_text(html, encoding="utf-8")
+        (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        (site / "tickets.json").write_text(tickets_json(snapshot), encoding="utf-8")
+    publish_assets(tmp_path / "site", *sites.values())
+
+    class Handler(QuietHandler):
+        def do_GET(self) -> None:
+            if self.path.endswith("/status.json"):
+                time.sleep(status_delay)
+            if records_gate is not None and self.path.endswith("/tickets.json"):
+                records_gate.wait(30)
+            super().do_GET()
+
+    handler = functools.partial(Handler, directory=str(tmp_path / "site"))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _wait(chrome: _Chrome, ready: str) -> None:
+    chrome.wait_for(f"document.readyState === 'complete' && !!({ready})", ready)
+
+
+def _open(chrome: _Chrome, url: str, ready: str) -> None:
+    chrome.send("Page.navigate", chrome.session, url=url)
+    _wait(chrome, ready)
+
+
+BOARD = ["ticket-filter", "pipeline", "shipped", "tickets"]
+BOARD_IDS = BAR + ["hud", *BOARD, "flow-template"]
+
+
+def _all(node: dict, pred) -> list[dict]:
+    found = []
+    for kid in node["kids"]:
+        if isinstance(kid, dict):
+            if pred(kid):
+                found.append(kid)
+            found += _all(kid, pred)
+    return found
+
+
+def _one(node: dict, pred) -> dict:
+    (found,) = _all(node, pred)
+    return found
+
+
+def _dom_text(node: dict) -> str:
+    return "".join(kid if isinstance(kid, str) else _dom_text(kid) for kid in node["kids"])
+
+
+def _board_server(snapshot: dict) -> dict[str, str]:
+    html = render_pages(snapshot)["job.html"]
+    return {ident: _inner(html, ident) for ident in BOARD}
+
+
+def _board_script(tmp_path: Path, snapshot: dict, actions: list | None = None, page_from: dict | None = None) -> dict:
+    assert "kind === 'press'" in BOARD_HARNESS and f"nowMs = {int(NOW * 1000)};" in BOARD_HARNESS
+    assert "windowListeners[type].push" in BOARD_HARNESS
+    assert "kind === 'keyon'" in BOARD_HARNESS and "this.tagName === 'input'" in BOARD_HARNESS
+    from lib.dashboard_page import page_script
+    src_snap = page_from or snapshot
+    html = render_pages(src_snap)["job.html"]
+    assert '<script src="/app.js" defer></script>' in html
+    script = page_script(src_snap.get("statechart"))
+    return run_harness(tmp_path, BOARD_HARNESS, script, snapshot, "job", BOARD_IDS, actions or [])
+
+
+def _card(markup: str, key: str) -> dict:
+    return _one(_dom(markup), lambda n: n["attrs"].get("data-ticket") == key)

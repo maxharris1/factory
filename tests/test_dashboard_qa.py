@@ -13,8 +13,17 @@ from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collec
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
-from tests.dashboard_test_support import BAR, _no_script, _run_page, _section
-from tests.test_dashboard_tickets_board import CHART, _card, _script, _server, _text
+from tests.dashboard_test_support import (
+    BAR,
+    CHART,
+    _board_script as _script,
+    _board_server as _server,
+    _card,
+    _dom_text as _text,
+    _no_script,
+    _run_page,
+    _section,
+)
 
 REPO = "maxharris1/factory"
 RUNNING = ("500", "run-500")
