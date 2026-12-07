@@ -79,6 +79,7 @@ DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
 DRAWER_BURST = 40
+DRAWER_HEARTBEAT_SECONDS = 15.0
 DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
 DRAWER_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Reading the drawer code."}),
@@ -237,6 +238,11 @@ def burst(run: Path) -> str:
     return f"{seqs[0]}-{seqs[-1]}"
 
 
+def heartbeat(run: Path) -> None:
+    with sqlite3.connect(run / "orch.db") as connection:
+        connection.execute("UPDATE jobs SET last_activity_at = ? WHERE state = 'running'", (time.time(),))
+
+
 def end(run: Path) -> None:
     job = json.loads((run / "drawer.json").read_text())["live"]
     with sqlite3.connect(run / "orch.db") as connection:
@@ -302,6 +308,16 @@ class SessionDrawer:
         self.run = run = run.resolve()
         self.jobs = seed_drawer_jobs(seed(run, now), run, now)
         self.server = auth_server(http, run)
+        self.stopped = threading.Event()
+        heartbeat(run)
+        threading.Thread(target=self.beat, daemon=True).start()
+
+    def beat(self) -> None:
+        while not self.stopped.wait(DRAWER_HEARTBEAT_SECONDS):
+            heartbeat(self.run)
+
+    def stop(self) -> None:
+        self.stopped.set()
 
     def page(self, result: str = "") -> bytes:
         jobs = " ".join(f"{name}: {job}" for name, job in self.jobs.items())

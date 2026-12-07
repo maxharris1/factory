@@ -5,8 +5,10 @@ import inspect
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from datetime import date, datetime
@@ -927,6 +929,43 @@ def _sse_block(response) -> dict[str, str]:
         if not line.startswith(b":"):
             lines.append(line.decode().removesuffix("\n"))
     return dict(line.split(": ", 1) for line in lines) if lines else _sse_block(response)
+
+
+def test_the_sign_in_lane_keeps_its_running_jobs_running_however_long_the_lane_has_been_up(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    fixture = _lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
+    monkeypatch.setattr(fixture, "DRAWER_HEARTBEAT_SECONDS", 0.05)
+    drawer = fixture.SessionDrawer(http, tmp_path / "session-drawer", time.time() - 600)
+    server = drawer.server
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        browser = _Browser(server.server_address[1])
+        running = browser.json("GET", "/status.json")[1]["running"]
+        assert {row["job_state"] for row in running} == {"running"}
+        for path in ("/floor.html", "/"):
+            connection, response = browser.request("GET", path)
+            assert response.read().decode().count('<span class="chip warn">paused</span>') == 1, path
+            connection.close()
+        with sqlite3.connect(drawer.run / "orch.db") as connection:
+            beat = connection.execute("SELECT MAX(last_activity_at) FROM jobs WHERE state = 'running'").fetchone()[0]
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            with sqlite3.connect(drawer.run / "orch.db") as connection:
+                later = connection.execute(
+                    "SELECT MIN(last_activity_at) FROM jobs WHERE state = 'running'").fetchone()[0]
+            if later > beat:
+                break
+            time.sleep(0.05)
+        assert later > beat
+    finally:
+        drawer.stop()
+        server.shutdown()
+        server.server_close()
 
 
 def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_origin(tmp_path: Path) -> None:
