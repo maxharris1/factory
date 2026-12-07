@@ -82,6 +82,8 @@ class T4Mixin:
             return False, "waiting-max-qa"
         if state == "waiting-max" and self._paused_evidence_check(ticket):
             return False, "waiting-max-evidence-check"
+        if state == "blocked" and self._blocked_evidence_check(ticket):
+            return False, "blocked-evidence-check"
         if state == "fixing" and self._carry_waits(ticket, approved_head):
             return False, "approve-carry-waits"
         if stale_state and self.ship.reconcile_handoff(ticket, reading_comment_id=comment.id):
@@ -172,6 +174,18 @@ class T4Mixin:
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
         return row is not None and row["paused_evidence_state"] is not None
+
+    def _blocked_evidence_check(self, ticket: TrackedTicket) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT comment_id FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND outcome = 'blocked-review'
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        return row is not None and self._is_evidence_job_handoff(ticket, str(row["comment_id"]))
 
     def _held_approval_gate(
         self, ticket: TrackedTicket, comment: Comment, head: str, *, accepted_ready: bool = False,

@@ -701,6 +701,7 @@ def test_resuming_a_blocked_qa_evidence_check_keeps_qa_evidence_and_ships_on_app
     assert _ticket(run) == [("blocked", 0)]
 
     run.post("g1", "/go\nQA passed locally; accept it.")
+    run.now[0] += 600
     run.poll()
 
     resumed = run.queue.claim("codex")
@@ -719,8 +720,7 @@ def test_overruling_a_capped_qa_evidence_revise_keeps_qa_evidence_and_ships_on_a
     run = Harness(tmp_path, blocking())
     run.thread.base = replace(
         run.thread.base,
-        risk="low",
-        factory=replace(run.thread.base.factory, stop_on="repeat"),
+        factory=replace(run.thread.base.factory, rounds_high=1, stop_on="repeat"),
     )
     run.post("r1", ready(HEAD_A, "1/1", body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
@@ -738,9 +738,10 @@ def test_overruling_a_capped_qa_evidence_revise_keeps_qa_evidence_and_ships_on_a
 
     run.post(
         "g1",
-        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=low state=building -->\n"
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
         "Overrule the finding: f-1. QA passed locally; evidence_url is not configured yet.\n",
     )
+    run.now[0] += 600
     run.poll()
 
     overruled = run.queue.claim("codex")
