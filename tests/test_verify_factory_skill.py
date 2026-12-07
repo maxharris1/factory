@@ -849,7 +849,7 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection.close()
         assert response.status == 200
         assert all(job in page for job in jobs.values())
-        assert 'action="/session-drawer/emit"' in page and 'action="/session-drawer/end"' in page
+        assert all(f'action="/session-drawer/{verb}"' in page for verb in ("emit", "plan", "end"))
         assert browser.json("GET", "/api/session")[1]["signed_in"] is False
         assert browser.json("GET", f"/api/jobs/{jobs['live']}/stream")[0] == 401
         status, snapshot = browser.json("GET", "/status.json")
@@ -865,9 +865,16 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection, response = browser.request("GET", f"/api/jobs/{jobs['live']}/stream")
         try:
             assert response.status == 200
-            assert [int(_sse_block(response)["id"]) for _ in range(3)] == [1, 2, 3]
-            assert "emitted seq 4" in _submit(browser, "/session-drawer/emit")
-            assert json.loads(_sse_block(response)["data"])["seq"] == 4
+            seeded = [json.loads(_sse_block(response)["data"]) for _ in range(10)]
+            assert [(r["seq"], r["kind"]) for r in seeded] == [
+                (1, "assistant"), (2, "plan"), (3, "tool_start"), (4, "browser"), (5, "tool_end"), (6, "subagent"),
+                (7, "tool_start"), (8, "tool_end"), (9, "steer"), (10, "error")]
+            assert "emitted seq 11" in _submit(browser, "/session-drawer/emit")
+            assert json.loads(_sse_block(response)["data"]) | {"ts": 0} == {
+                "seq": 11, "ts": 0, "kind": "assistant", "text": "frame 11"}
+            assert "emitted seq 12" in _submit(browser, "/session-drawer/plan")
+            plan = json.loads(_sse_block(response)["data"])
+            assert (plan["seq"], plan["kind"], {step["status"] for step in plan["plan"]}) == (12, "plan", {"done"})
             assert "ended" in _submit(browser, "/session-drawer/end")
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
@@ -902,7 +909,10 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
     for forbidden in ("python3 deploy/qa-dashboard-lane.py", "dispatchEvent", "QA_LANE_AUTH"):
         assert forbidden not in doc, forbidden
     for token in (
-        lane.DRAWER_PREFIX, "Emit frame", "End stream", "emitted seq 4", "`ended`", "Sign in with GitHub",
+        lane.DRAWER_PREFIX, "Emit frame", "Advance plan", "End stream", "emitted seq 11", "emitted seq 12", "`ended`",
+        "Sign in with GitHub", ".sd-say", ".sd-tool", "sd-tool-error", ".sd-error", ".sd-status", ".sd-dur",
+        ".sd-preview", "`2.5s`", "`3 passed in 0.41s`", "`exit 1: deploy refused`", "`Rate limited, retrying`",
+        "`Plan · 1 of 3 done`", "`Plan · 3 of 3 done`", "`Sub-agents · 2 spawned · 1 running`", lane.DRAWER_IGNORED,
         lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
         "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
         "live: <job> missing: <job> none: <job>",

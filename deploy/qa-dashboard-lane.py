@@ -72,7 +72,24 @@ DRAWER_JOBS = ("live", "missing", "none")
 DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-DRAWER_KINDS = ("assistant", "tool_start", "tool_end", "plan", "subagent")
+DRAWER_IGNORED = "qa-lane-ignored"
+DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
+DRAWER_TRANSCRIPT = (
+    (0.0, {"kind": "assistant", "text": "Reading the drawer code."}),
+    (1.0, {"kind": "plan", "plan": [{"text": text, "status": status} for text, status in DRAWER_PLAN]}),
+    (2.0, {"kind": "tool_start", "title": "pytest", "status": "running"}),
+    (3.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}",
+           "action": "navigate", "key_moment": False}),
+    (4.5, {"kind": "tool_end", "title": "pytest", "status": "ok", "output_preview": "3 passed in 0.41s"}),
+    (5.0, {"kind": "subagent", "subagents": [
+        {"kind": "explore", "description": "Map the stream writers", "status": "running"},
+        {"kind": "review", "description": "Read the diff", "status": "finished"}]}),
+    (6.0, {"kind": "tool_start", "title": "deploy", "status": "running"}),
+    (7.0, {"kind": "tool_end", "title": "deploy", "status": "error", "output_preview": "exit 1: deploy refused"}),
+    (8.0, {"kind": "steer", "actor": "qa-approver", "op": "steer", "text": DRAWER_IGNORED, "status": "sent",
+           "pinned_to_pr": False}),
+    (9.0, {"kind": "error", "title": "Rate limited, retrying", "status": "error"}),
+)
 
 
 def walked(states: tuple[str, ...], now: float) -> dict[str, float]:
@@ -172,17 +189,20 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
                 tuple(row.values()),
             )
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
-    for _ in range(3):
-        emit(run)
+    for offset, record in DRAWER_TRANSCRIPT:
+        emit(run, {"ts": now - 30 + offset, **record})
     return jobs
 
 
-def emit(run: Path) -> int:
+def advance_plan(run: Path) -> int:
+    return emit(run, {"kind": "plan", "plan": [{"text": text, "status": "done"} for text, _ in DRAWER_PLAN]})
+
+
+def emit(run: Path, fields: dict | None = None) -> int:
     job = json.loads((run / "drawer.json").read_text())["live"]
     stream = run / "replay" / job / "stream.jsonl"
     seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
-    record = {"seq": seq, "ts": time.time(), "kind": DRAWER_KINDS[(seq - 1) % len(DRAWER_KINDS)],
-              "text": f"frame {seq}"}
+    record = {"seq": seq, "ts": time.time(), **(fields or {"kind": "assistant", "text": f"frame {seq}"})}
     with stream.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
     return seq
@@ -263,6 +283,7 @@ class SessionDrawer:
             f'<a href="/floor.html">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
@@ -272,6 +293,8 @@ class SessionDrawer:
         cookie = f"{DRAWER_COOKIE}=1; Path=/; HttpOnly; SameSite=Strict"
         if handler.command == "POST" and path == f"{DRAWER_PREFIX}/emit":
             body = self.page(f"emitted seq {emit(self.run)}")
+        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/plan":
+            body = self.page(f"emitted seq {advance_plan(self.run)}")
         elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/end":
             end(self.run)
             body = self.page("ended")
