@@ -8,6 +8,7 @@ from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _scope, grant_open, red_checks
+from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.shared_rules import OVERRULE, _approved_round, _held_kind, _held_row
 from lib.dispatch.types import Comment, RouteError, RoundGrant, TrackedTicket
@@ -53,11 +54,7 @@ class ResumeMixin:
                 row = _held_row(connection, ticket)
                 if row is None or (row["comment_id"], _held_kind(row)) != (verdict.id, stop):
                     return "rejected-overrule-state" if is_explicit_overrule else None
-                running = connection.execute(
-                    "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                    key,
-                ).fetchone()
-                if running is not None:
+                if _has_running_job(connection, key):
                     return "rejected-overrule-state"
                 round_number = int(state["review_round"])
                 record_decisions(connection, ticket, verdict.id, [decision])

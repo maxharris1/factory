@@ -63,7 +63,7 @@ from lib.dispatch.helpers import (
     routing_after_failover,
 )
 from lib.dispatch.qa import _carried_report
-from lib.dispatch.retry import _cancelled_slot_held
+from lib.dispatch.retry import _cancelled_slot_held, _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
@@ -223,12 +223,8 @@ class JobsMixin:
             connection.execute("BEGIN IMMEDIATE")
             if is_split_stop:
                 row = _held_row(connection, ticket)
-                running = connection.execute(
-                    "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                    (ticket.repo.lower(), ticket.ticket_id),
-                ).fetchone()
                 if (
-                    running is not None
+                    _has_running_job(connection, (ticket.repo.lower(), ticket.ticket_id))
                     or row is None
                     or held is None
                     or (row["comment_id"], _held_kind(row)) != (held[1].id, held[0])
@@ -279,11 +275,7 @@ class JobsMixin:
             return "handed-off"
 
         def settle(connection: sqlite3.Connection) -> bool:
-            running = connection.execute(
-                "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                (repo, ticket_id),
-            ).fetchone()
-            job_in_flight = running is not None or _cancelled_slot_held(
+            job_in_flight = _has_running_job(connection, (repo, ticket_id)) or _cancelled_slot_held(
                 connection, (repo, ticket_id)
             )
             if not (

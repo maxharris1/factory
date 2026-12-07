@@ -19,6 +19,7 @@ from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
     _comment_order,
     _is_full_sha,
+    _is_report_evidence_job,
     _round_number,
     _ship_state,
     ship_mode,
@@ -820,9 +821,9 @@ class ShipCoordinator:
     ) -> bool:
         scope = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 f"""
-                SELECT 1 FROM jobs
+                SELECT action, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
                   AND (
                     state IN ('queued', 'running')
@@ -835,11 +836,10 @@ class ShipCoordinator:
                       )
                     )
                   )
-                LIMIT 1
                 """,
                 (*scope, reading_comment_id or "", *scope),
-            ).fetchone()
-        return row is not None
+            ).fetchall()
+        return any(not _is_report_evidence_job(str(action), detail) for action, detail in rows)
 
     def _has_completed_ship_at(
         self,

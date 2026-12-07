@@ -36,6 +36,7 @@ from lib.dispatch.helpers import (
     red_checks,
 )
 from lib.dispatch.plan import gap_of
+from lib.dispatch.retry import _has_running_job
 from lib.dispatch.shared_rules import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
@@ -512,10 +513,7 @@ class QuestionsMixin:
             ):
                 connection.commit()
                 return None
-            if criterion and connection.execute(
-                "SELECT 1 FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'running'",
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone() is not None:
+            if criterion and _has_running_job(connection, (ticket.repo.lower(), ticket.ticket_id)):
                 connection.commit()
                 return True, "rejected-criterion-state"
             resumed_state = self._resume_step(connection, fresh, comment, step, decisions, grant)

@@ -12,7 +12,9 @@ from lib.brief import render_brief
 from lib.dispatch.types import CIResult
 from lib.factory_md import QaLane, parse_factory_context
 from lib.handoff import parse_comment
-from lib.queue import JobRequest
+from lib.max_actions import ticket_wait
+from lib.queue import SLOTS_TABLE, JobRequest
+from tests.merge_queue_support import sha
 from tests.qa_support import (
     EVIDENCE_CHECK_FACTORY_MD,
     HEAD_A,
@@ -28,6 +30,9 @@ from tests.qa_support import (
     scenarios,
     verdict,
 )
+from tests.test_ci_fresh import AFTER, BEFORE
+from tests.test_ci_fresh_run import RUN, FreshRunBoard, actions_row, gated
+from tests.test_qa_hold_wake import EVIDENCED, approve as approve_held, held
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -263,12 +268,177 @@ class TestAc1:
         for _ in range(2):
             fail_run.finish("codex", None)
             fail_run.poll(3)
+        fail_run.poll(3)
         assert fail_run.rows("SELECT stuck FROM ticket_state") == [(0,)]
         assert fail_run.rows("SELECT id FROM jobs WHERE action = 'stuck'") == []
+        assert [(state, data["source"]) for _id, state, data in _evidence_check_jobs(fail_run)] == [
+            ("failed", "qa-evidence"),
+            ("failed", "qa-evidence"),
+        ]
+        assert fail_run.queue.claim("codex") is None
         fail_run.thread.ci[HEAD_A] = CIResult("success")
         fail_run.poll(3)
         assert fail_run.actions.handoffs == [HEAD_A]
         assert fail_run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+        assert len(_evidence_check_jobs(fail_run)) == 2
+
+    def test_failed_twice_and_lagging_report_checks_are_not_queued_again(
+        self, tmp_path: Path
+    ) -> None:
+        run = _approved_report_run(tmp_path / "handed-off")
+        assert run.actions.handoffs == [HEAD_A]
+        _pass_and_queue_check(run, "q1")
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
+        for _cycle in range(3):
+            for _attempt in range(2):
+                job = run.queue.claim("codex")
+                if job is None:
+                    break
+                run.queue.finish(job.id, owner="codex", handoff_comment_id=None)
+                run.poll(12)
+            run.poll(12)
+        assert run.rows("SELECT workflow_state, stuck FROM ticket_state") == [("handed-off", 0)]
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["failed", "failed"]
+
+        handled_run = _approved_report_run(tmp_path / "handled-failure")
+        _pass_and_queue_check(handled_run, "q1")
+        job = handled_run.queue.claim("codex")
+        assert job is not None
+        handled_run.queue.finish(job.id, owner="codex", handoff_comment_id=None)
+        handled_run.queue.mark_failure_handled(job.id)
+        handled_run.poll(12)
+        assert [state for _id, state, _data in _evidence_check_jobs(handled_run)] == ["failed"]
+
+    @pytest.mark.parametrize("check_state", ["queued", "running"])
+    def test_stale_green_in_merge_queue_gets_fresh_run_with_report_check(
+        self, tmp_path: Path, check_state: str
+    ) -> None:
+        board = FreshRunBoard(tmp_path)
+        board.factory = replace(board.factory, ship="merge", qa=qa_config(gate="report"))
+        pr = board.open("42", sha(1))
+        pr.mergeable, pr.mergeable_state = None, None
+        board.go(pr, "go-42")
+        board.poll()
+        board.finish("claude")
+        board.ready(pr, pr.head, body=scenarios("qa-1"))
+        board.poll()
+        board.finish("codex")
+        board.approve(pr)
+        board.poll()
+        assert board.state("42")["workflow_state"] == "merge-queue"
+
+        def checks() -> list[str]:
+            return [
+                str(r["state"])
+                for r in board.jobs("review")
+                if json.loads(r["detail"] or "{}").get("source") == "qa-evidence"
+            ]
+
+        qa = board.claim("qa")
+        assert qa is not None
+        board.post(
+            pr,
+            "q1",
+            qa_report(sha(1), "PASS", body="Evidence: https://evidence.example/run/q1\n"),
+            "grok-login",
+        )
+        board.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+        board.poll()
+        assert checks() == ["queued"]
+        if check_state == "running":
+            assert board.claim("codex") is not None
+            assert checks() == ["running"]
+
+        pr.mergeable, pr.mergeable_state = True, "clean"
+        board.raw[sha(1)] = gated(actions_row("ci-ok", BEFORE))
+        for _ in range(10):
+            board.poll()
+        assert board.full_reruns == [[RUN]], (board.full_reruns, checks())
+        board.raw[sha(1)] = gated(actions_row("ci-ok", AFTER))
+        board.poll()
+        assert board.actions.merges == [(True, sha(1))]
+
+    @pytest.mark.parametrize("check_state", ["queued", "running", "cancelled-slot"])
+    def test_max_can_hand_off_held_ticket_while_report_check_is_active(
+        self, tmp_path: Path, check_state: str
+    ) -> None:
+        run = held(tmp_path, qa_config(gate="report"))
+        run.thread.base = replace(
+            run.thread.base, factory=replace(run.thread.base.factory, ship="handoff")
+        )
+        approve_held(run, scenarios("qa-1"))
+        run.poll()
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        run.poll(3)
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+        if check_state in ("running", "cancelled-slot"):
+            claimed = run.queue.claim("codex")
+            assert claimed is not None
+            if check_state == "cancelled-slot":
+                with run.queue.connect() as connection:
+                    connection.execute(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {SLOTS_TABLE} (
+                            job_id TEXT PRIMARY KEY,
+                            device TEXT NOT NULL,
+                            harness TEXT NOT NULL,
+                            placed_at REAL NOT NULL
+                        )
+                        """
+                    )
+                    connection.execute(
+                        f"INSERT INTO {SLOTS_TABLE} (job_id, device, harness, placed_at) VALUES (?, 'pc', 'codex', 1.0)",
+                        (claimed.id,),
+                    )
+                    connection.execute(
+                        "UPDATE jobs SET state = 'cancelled' WHERE id = ?",
+                        (claimed.id,),
+                    )
+                    connection.commit()
+        with run.queue.connect() as connection:
+            wait = ticket_wait(connection, REPO, TICKET)
+        assert wait is not None and "hand-off" in wait.actions
+        run.post(
+            "h1",
+            "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state=handed-off -->\n"
+            "I'll QA it myself.\n",
+        )
+        run.poll(3)
+        assert _outcome(run, "h1") == "handed-off"
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+
+    def test_reconcile_handoff_and_open_job_guards_skip_report_check(
+        self, tmp_path: Path
+    ) -> None:
+        run = _approved_report_run(tmp_path / "report")
+        _pass_and_queue_check(run, "q1")
+        snapshot = run.thread.snapshot()
+        assert run.dispatcher._open_job_at(snapshot, HEAD_A) is False
+        assert run.dispatcher._ci_failure_carried(snapshot, HEAD_A) is False
+
+        with run.queue.connect() as connection:
+            connection.execute(
+                "UPDATE ticket_state SET workflow_state = 'building' WHERE repo = ? AND ticket_id = ?",
+                (REPO.lower(), TICKET),
+            )
+            connection.commit()
+        run.thread.base = replace(run.thread.base, draft=False)
+        assert run.dispatcher.ship.reconcile_handoff(
+            run.thread.snapshot(), reading_comment_id="v1"
+        ) is True
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+
+        block = Harness(tmp_path / "block", qa_config(gate="block"))
+        block.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        block.poll()
+        block.finish("codex", "v1")
+        block.post("v1", verdict(HEAD_A, "APPROVE"))
+        block.post("q1", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/q1\n"))
+        block.finish("qa", "q1")
+        block.poll(12)
+        assert block.dispatcher._open_job_at(block.thread.snapshot(), HEAD_A) is True
 
     def test_report_check_revise_does_not_block_ready_or_count_as_round(self, tmp_path: Path) -> None:
         run = Harness(tmp_path, qa_config(gate="report"))

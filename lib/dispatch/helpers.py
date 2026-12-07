@@ -89,6 +89,14 @@ def _is_nonblocking_evidence_verdict(
     )
 
 
+def _is_report_evidence_job(action: str, detail: str | None) -> bool:
+    return (
+        action == "review"
+        and _detail_field(detail, "source") == "qa-evidence"
+        and _detail_field(detail, "qa_gate") == "report"
+    )
+
+
 def _evidence_job_owns_handoff(
     connection: sqlite3.Connection, repo: str, ticket_id: str, comment_id: str
 ) -> bool:

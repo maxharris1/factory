@@ -52,8 +52,9 @@ from lib.dispatch.helpers import (
     _evidence_check_dedupe_key,
     _has_questions,
     _is_evidence_check_approve,
-    _is_nonblocking_evidence_verdict,
     _is_full_sha,
+    _is_nonblocking_evidence_verdict,
+    _is_report_evidence_job,
     _matching_head,
     _pull_matches,
     _round_number,
@@ -1376,7 +1377,9 @@ class ReadyMixin:
         reviews = [
             row
             for row in jobs
-            if row["action"] == "review" and _matching_head(str(row["head"] or ""), head)
+            if row["action"] == "review"
+            and not _is_report_evidence_job(str(row["action"]), row["detail"])
+            and _matching_head(str(row["head"] or ""), head)
         ]
         if reviews:
             return
@@ -1509,13 +1512,17 @@ class ReadyMixin:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT head FROM jobs
+                SELECT action, head, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action IN ('review', 'fix')
                   AND (state IN ('queued', 'running') OR (state = 'failed' AND failure_handled = 0))
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchall()
-        return any(_matching_head(str(row["head"] or ""), head) is not None for row in rows)
+        return any(
+            not _is_report_evidence_job(str(row["action"]), row["detail"])
+            and _matching_head(str(row["head"] or ""), head) is not None
+            for row in rows
+        )
 
     def _mark_stuck_on_third_red(
         self, ticket: TrackedTicket, comment: Comment, head: str, count: int,
@@ -2112,12 +2119,18 @@ class ReadyMixin:
         key = _evidence_check_dedupe_key(
             ticket.repo, ticket.ticket_id, head, review_round, report_id
         )
+        report_gate = ticket.factory.qa is not None and ticket.factory.qa.gate == "report"
+        state_clause = (
+            "state != 'cancelled'"
+            if report_gate
+            else "state != 'cancelled' AND NOT (state = 'failed' AND failure_handled = 1)"
+        )
         with self._connect() as connection:
             checks = connection.execute(
-                """
+                f"""
                 SELECT id, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action = 'review' AND head = ?
-                  AND state != 'cancelled' AND NOT (state = 'failed' AND failure_handled = 1)
+                  AND {state_clause}
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, head),
             ).fetchall()
@@ -2153,11 +2166,7 @@ class ReadyMixin:
                     head=head,
                     round_number=review_round,
                     source="qa-evidence",
-                    qa_gate=(
-                        "report"
-                        if ticket.factory.qa is not None and ticket.factory.qa.gate == "report"
-                        else None
-                    ),
+                    qa_gate="report" if report_gate else None,
                 ),
             ),
             dedupe_key=key,
@@ -2231,7 +2240,7 @@ class ReadyMixin:
 
     def _ci_failure_carried(self, ticket: TrackedTicket, head: str) -> bool | object:
         with self._connect() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 """
                 SELECT id, action, state, source_comment_id, detail, created_at,
                        handoff_comment_id, state IN ('queued', 'running')
@@ -2240,10 +2249,17 @@ class ReadyMixin:
                 WHERE lower(repo) = ? AND ticket_id = ? AND head = ?
                   AND action IN ('review', 'fix') AND state != 'cancelled'
                 ORDER BY open DESC, rowid DESC
-                LIMIT 1
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, head),
-            ).fetchone()
+            ).fetchall()
+        row = next(
+            (
+                candidate
+                for candidate in rows
+                if not _is_report_evidence_job(str(candidate["action"]), candidate["detail"])
+            ),
+            None,
+        )
         if row is None:
             return False
         if (row["action"], row["state"]) == ("fix", "failed") and row["open"]:

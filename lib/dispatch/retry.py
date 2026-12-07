@@ -20,6 +20,7 @@ from lib.dispatch.constants import (
 from lib.dispatch.helpers import (
     _comment_link,
     _detail_field,
+    _is_report_evidence_job,
     _matching_head,
     _planner_harness,
     _queue_state,
@@ -164,35 +165,48 @@ def _cancelled_slot_held(
     if not _has_table(connection, SLOTS_TABLE):
         return False
     scope = f" AND jobs.{HARNESS_WORK}" if harness_only else ""
-    return (
-        connection.execute(
-            f"""
-            SELECT 1 FROM jobs
-            JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
-            WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ?{scope}
-              AND jobs.state = 'cancelled'
-            LIMIT 1
-            """,
-            key,
-        ).fetchone()
-        is not None
-    )
+    rows = connection.execute(
+        f"""
+        SELECT jobs.action, jobs.detail FROM jobs
+        JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
+        WHERE lower(jobs.repo) = ? AND jobs.ticket_id = ?{scope}
+          AND jobs.state = 'cancelled'
+        """,
+        key,
+    ).fetchall()
+    return any(not _is_report_evidence_job(str(action), detail) for action, detail in rows)
+
+
+def _has_running_job(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    *,
+    harness_only: bool = False,
+) -> bool:
+    scope = f" AND {HARNESS_WORK}" if harness_only else ""
+    rows = connection.execute(
+        f"""
+        SELECT action, detail FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ?{scope}
+          AND state = 'running'
+        """,
+        key,
+    ).fetchall()
+    return any(not _is_report_evidence_job(str(action), detail) for action, detail in rows)
 
 
 def _harness_job_active(connection: sqlite3.Connection, key: tuple[str, str]) -> bool:
-    return (
-        connection.execute(
-            f"""
-            SELECT 1 FROM jobs
-            WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
-              AND state IN ('queued', 'running')
-            LIMIT 1
-            """,
-            key,
-        ).fetchone()
-        is not None
-        or _cancelled_slot_held(connection, key, harness_only=True)
-    )
+    rows = connection.execute(
+        f"""
+        SELECT action, detail FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
+          AND state IN ('queued', 'running')
+        """,
+        key,
+    ).fetchall()
+    return any(
+        not _is_report_evidence_job(str(action), detail) for action, detail in rows
+    ) or _cancelled_slot_held(connection, key, harness_only=True)
 
 
 def _newest_harness_job(
