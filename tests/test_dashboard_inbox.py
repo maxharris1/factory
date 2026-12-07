@@ -512,7 +512,7 @@ def _sole(seeded: dict, row: dict) -> dict:
 def test_every_action_has_one_option_with_its_label() -> None:
     assert set(inbox.OPTIONS) == set(ACTIONS)
     assert {name: option.label for name, option in inbox.OPTIONS.items()} == {
-        name: spec.label for name, spec in ACTIONS.items()}
+        name: spec.label for name, spec in ACTIONS.items()} | {"answer": "Custom reply"}
     assert all(option.consequence.endswith(".") for option in inbox.OPTIONS.values())
     assert inbox.OPTION_FOR_WHY[("another-round", "unsat")].label == "Fix round"
 
@@ -643,7 +643,7 @@ def test_a_question_handoff_lists_each_question_its_choices_and_default(tmp_path
     for shown in ("Which store?", "sqlite", "postgres", "Default: sqlite", "Ship behind a flag?"):
         assert shown in card, shown
     assert card.count("Default:") == 1
-    assert out["tiles"][0] == ("Answer", inbox.OPTIONS["answer"].consequence)
+    assert out["tiles"][0] == ("Custom reply", inbox.OPTIONS["answer"].consequence)
 
 
 @needs_node
@@ -1448,6 +1448,31 @@ def test_every_words_action_has_an_ask() -> None:
     }
 
 
+FORM_NAMES = ["inForm", "inOpen", "inDraw", "inCanSend", "inSaid", "inSend", "inSent", "inEnded"]
+
+
+def test_the_inbox_script_has_no_per_option_form() -> None:
+    script = read_asset("js/inbox.js")
+    assert [name for name in FORM_NAMES if re.search(rf"\b{name}\b", script)] == []
+    assert "IN.forms" not in script and not re.search(r"\bforms:", script)
+    css = re.sub(r"\s+", "", inbox.CSS)
+    assert [rule for rule in (".in-act{", ".in-act-form", ".in-act-out") if rule in css] == []
+
+
+@needs_node
+@pytest.mark.parametrize("name", WORDS_ACTIONS)
+@pytest.mark.parametrize("draft", ["", "Use sqlite."])
+def test_no_words_tile_opens_a_form_in_the_card(tmp_path: Path, seeded: dict, name: str, draft: str) -> None:
+    undo = [["button", "Undo"], ["settle", None]] if draft else []
+    out = _card(tmp_path, _words_row(seeded, name), SESSION | HEAD_OK | POSTS, [
+        ["focus", NOTE_BAR], ["type", draft], ["press", ["data-act", name]], ["settle", None],
+        ["snap", ["in-card"]], *undo, ["timers", None]])
+    (snap,) = _snaps(out)
+    card = snap["in-card"]
+    assert [part for part in ("<textarea", ">Send</button>", "in-act-form", "in-act-out") if part in card] == []
+    assert ACT_URL not in out["api"]
+
+
 @needs_node
 @pytest.mark.parametrize("name", WORDS_ACTIONS)
 @pytest.mark.parametrize("draft", ["", "   ", "\n\t "])
@@ -1672,6 +1697,7 @@ def test_other_refusals_do_not_reload(tmp_path: Path, seeded: dict) -> None:
 
 SIGNED_OUT_ACT = "Sign in with GitHub to act on this row."
 SIGN_IN_BUTTON = ">Sign in with GitHub</button>"
+ENDED = "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted."
 
 
 @needs_node
@@ -1691,8 +1717,27 @@ def test_an_ended_head_read_offers_the_sign_in(tmp_path: Path, seeded: dict, com
     snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", comment_id=comment_id, actions=("ok",)))
     api = SESSION | _ask(QUESTION) | {"/api/head": {"status": 401, "body": {"error": "no-session"}}}
     out = _card(tmp_path, snapshot, api)
-    assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in out["text"]["in-card"]
-    assert SIGN_IN_BUTTON in out["html"]["in-card"]
+    card = out["html"]["in-card"]
+    assert card.count(f'<p class="in-ask-note" role="status">{ENDED}</p>') == 1
+    assert card.count(ENDED) == 1
+    assert "in-act-out" not in card
+    assert SIGN_IN_BUTTON in card
+
+
+@needs_node
+def test_signing_in_after_an_ended_head_read_reads_the_head_again(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "awaiting-ok", actions=("ok",)))
+    api = SESSION | _ask(QUESTION) | {HEAD_URL: {"status": 401, "body": {"error": "no-session"}}}
+    back = HEAD_OK | {
+        "/api/signin": {"status": 200, "body": {"user_code": "AB-12",
+                                                "verification_uri": "https://github.com/login/device", "interval": 5}},
+        "/api/signin/poll": {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "c2"}}}
+    out = _card(tmp_path, snapshot, api, [["answer", back], ["button", "Sign in with GitHub"], ["timers", None],
+                                          ["settle", None]])
+    assert out["api"].count(HEAD_URL) == 2
+    card = out["html"]["in-card"]
+    assert ENDED not in card and SIGN_IN_BUTTON not in card
+    assert ("ok", inbox.OPTIONS["ok"].label) in _acts(card)
 
 
 @needs_node

@@ -81,7 +81,7 @@ OPTIONS: dict[ActionName, Option] = {
     "overrule": Option(_STOP_OPTION["Overrule the finding"].name, _STOP_OPTION["Overrule the finding"].consequence),
     "split-stop": Option(_STOP_OPTION["Split"].name, _STOP_OPTION["Split"].consequence),
     "answer": Option(
-        "Answer",
+        "Custom reply",
         "Posts your answer on the ticket's PR or issue. The builder continues.",
         "Your answer, in your words. It is posted on the PR for the builder.",
     ),
