@@ -2618,8 +2618,12 @@ def test_cli_job_run_follows_a_remote_resume_harness_without_a_local_steer(tmp_p
     enqueue_request(spool, request)
     relay = tmp_path / "relay.jsonl"
     _fake(tmp_path / "factory" / "bin", "orch", (
-        "import json, os, sys\n"
+        "import glob, json, os, sys, time\n"
         f"open({str(relay)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "spool = sys.argv[sys.argv.index('--spool') + 1]\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not glob.glob(os.path.join(spool, '*.json')) and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
         "argv = sys.argv[sys.argv.index('--') + 1:]\n"
         "os.execvp(argv[0], argv)\n"
     ))
