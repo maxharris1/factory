@@ -20,7 +20,7 @@ from lib.dispatcher import Dispatcher
 from lib.handoff import parse_comment
 from lib.dashboard_pages.common import github_comment_href
 from lib.max_actions import (
-    ACTIONS, Wait, applicable, may_hand_off, public_comment_id, ticket_wait, wait_facts, wait_of,
+    ACTIONS, Wait, applicable, may_hand_off, public_comment_id, ticket_wait, ticket_waits, wait_facts, wait_of,
 )
 from lib.orch_yml import Approvals
 from lib.queue import SLOTS_TABLE, STOPPED_BY_APPROVER, JobRequest, SQLiteJobQueue
@@ -1217,3 +1217,46 @@ def test_ticket_wait_ends_its_read_so_the_next_call_sees_a_later_commit(
     assert second is not None
     assert (second.state, second.wait, second.actions) == (row["state"], None, row["actions"])
     assert row["state"] == "building"
+
+
+def test_ticket_waits_batches_wait_facts_into_one_call(tmp_path: Path, monkeypatch) -> None:
+    import lib.max_actions as max_actions
+
+    queue = make_db(tmp_path / "orch.db")
+    with queue.connect() as connection:
+        add_ticket(connection, "owner/repo", "5", state="capped")
+        connection.execute(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) "
+            "VALUES ('owner/repo', '5', '7005', 'capped-review')"
+        )
+        add_ticket(connection, "owner/repo", "6", state="waiting-max", paused_action="build")
+        connection.execute(
+            "UPDATE ticket_state SET paused_question_id = '9006' WHERE repo = 'owner/repo' AND ticket_id = '6'"
+        )
+        add_ticket(connection, "owner/repo", "7", state="building")
+        connection.commit()
+
+        calls = 0
+        real_wait_facts = max_actions.wait_facts
+
+        def spy(conn):
+            nonlocal calls
+            calls += 1
+            return real_wait_facts(conn)
+
+        monkeypatch.setattr(max_actions, "wait_facts", spy)
+
+        assert ticket_waits(connection, ()) == {}
+        assert calls == 0
+
+        assert ticket_waits(connection, {("owner/repo", "999")}) == {}
+        assert calls == 0
+
+        found = ticket_waits(connection, [("OWNER/Repo", "5"), ("owner/repo", "6"), ("owner/repo", "999")])
+        assert calls == 1
+        assert not connection.in_transaction
+        assert set(found) == {("owner/repo", "5"), ("owner/repo", "6")}
+        assert found[("owner/repo", "5")].wait == Wait("capped", "7005")
+        assert found[("owner/repo", "6")].wait == Wait("question", "9006")
+        assert found[("owner/repo", "5")] == ticket_wait(connection, "owner/repo", "5")
+        assert found[("owner/repo", "6")] == ticket_wait(connection, "owner/repo", "6")

@@ -362,6 +362,18 @@ class StateSchema:
                 """
             )
             _add_missing_columns(connection, "review_events", {"stop": "TEXT", "finding_ids": "TEXT"})
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS qa_evidence_approvals (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    report_id TEXT NOT NULL,
+                    PRIMARY KEY (repo, ticket_id, comment_id)
+                )
+                """
+            )
             ensure_followup_filings(connection)
             connection.execute(
                 """

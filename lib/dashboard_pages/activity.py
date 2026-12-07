@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import re
 
+from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import (
-    _BOTS, _JOB_STATE, _chip, _e, github_comment_href, github_links, _panel, _span, _thread_key, _ticket, duration,
+    _BOTS, _JOB_STATE, _chip, _e, github_comment_href, github_links, _panel, _span, _ticket, duration,
     ticket_page_href,
 )
+from lib.dashboard_pages.tickets2 import _NEEDS_ME, _VERDICT, RELAY_WINDOW, _ending_kind  # noqa: F401
 from lib.max_actions import ACTIONS, Why
 from lib.dashboard_static import read_asset
 
@@ -27,15 +29,9 @@ _ATTENTION = {
 }
 
 
-_VERDICT = {"routed": "accent", "shipped": "ok", "stale": "muted", "rejected": "warn",
-            "stuck": "bad", "blocked": "bad", "waiting": "warn", "unstuck": "accent", "other": "muted"}
-
-
 _TONE_TINT = {"warn": "#ff9e64", "bad": "#f7768e", "muted": "#8b93b8"}
 _RELAY_FILTERS = (("all", "all"), ("needs", "needs me"), ("shipped", "shipped"), ("wakes", "grok wakes"))
-RELAY_WINDOW = 6
 RELAY_PHONE_WINDOW = 4
-_NEEDS_ME = {"waiting", "stopped", "stale"}
 _RELAY_NOTE = "The relay shows the 12 tickets that moved most recently. A stopped ticket stays listed until it moves again."
 
 
@@ -45,15 +41,6 @@ _HEALTH_LINK = re.compile(r"health\.html#[A-Za-z0-9_-]+")
 def _health_link(href: object) -> str:
     """Only a link into the Health tab (#92); anything else is the tab itself."""
     return str(href) if isinstance(href, str) and _HEALTH_LINK.fullmatch(href) else "health.html"
-
-
-def _place_untimed(ordered: list[dict], verdicts: list[dict]) -> None:
-    for index, step in enumerate(verdicts):
-        if step["at"] is not None:
-            continue
-        previous = verdicts[index - 1] if index else None
-        at = next(i for i, s in enumerate(ordered) if s is previous) + 1 if previous else 0
-        ordered.insert(at, step)
 
 
 _NOW_TITLE = ' title="where the ticket is now"'
@@ -139,62 +126,19 @@ def _now_idle(at: dict) -> str:
     return f'<span class="rl-now"{_NOW_TITLE}>' + _lasting("rl-when", f"in {now['state']}", now["age_seconds"]) + "</span>"
 
 
-def _live_state(at: dict) -> object:
-    return at["running"]["job_state"] if at["running"] else None
-
-
-def _rests(at: dict) -> object:
-    return at["now"]["kind"] if at["now"] else None
-
-
-_ENDINGS = (
-    ("running", lambda at: _live_state(at) == "running", _now_running),
-    ("stale", lambda at: _live_state(at) in ("stale", "dead"), _now_stale),
-    ("queued", lambda at: at["queued"] is not None, _now_queued),
-    ("stopped", lambda at: _rests(at) == "stopped", _now_stopped),
-    ("shipped", lambda at: _rests(at) == "shipped" and not at["said"], _now_shipped),
-    ("waiting", lambda at: _rests(at) == "idle" and bool(at["now"]["waiting_on"]), _now_waiting),
-    ("idle", lambda at: _rests(at) == "idle", _now_idle),
-)
-
-
-def _live_rows(snapshot: dict) -> tuple[dict[str, dict], dict[str, dict]]:
-    running: dict[str, dict] = {}
-    for row in snapshot["running"]:
-        key = _thread_key(row)
-        if key not in running or (row.get("elapsed_seconds") or 0) < (running[key].get("elapsed_seconds") or 0):
-            running[key] = row
-    queued: dict[str, dict] = {}
-    for row in snapshot["queued"]:
-        queued.setdefault(_thread_key(row), row)
-    return running, queued
+_DRAW = {
+    "running": _now_running,
+    "stale": _now_stale,
+    "queued": _now_queued,
+    "stopped": _now_stopped,
+    "shipped": _now_shipped,
+    "waiting": _now_waiting,
+    "idle": _now_idle,
+}
 
 
 def relay_threads(snapshot: dict) -> list[dict]:
-    running, queued = _live_rows(snapshot)
-    found = []
-    for item in snapshot["relay"]["threads"]:
-        handoffs = [{"type": "handoff", "row": row, "at": row["age_seconds"], "tie": -index}
-                    for index, row in enumerate(item["handoffs"])]
-        verdicts = sorted(({"type": "verdict", "row": row, "at": row.get("age_seconds"), "tie": row["seq"]}
-                           for row in item["verdicts"]), key=lambda s: s["row"]["seq"])
-        ordered = sorted(
-            (step for step in [*handoffs, *verdicts] if step["at"] is not None),
-            key=lambda step: (-step["at"], step["type"] == "verdict", step["tie"]),
-        )
-        _place_untimed(ordered, verdicts)
-        kinds = {(step["type"], step["row"]["kind"]) for step in ordered}
-        key = _thread_key(item)
-        at = {"running": running.get(key), "queued": queued.get(key), "now": item.get("now"),
-              "said": bool(ordered) and (ordered[-1]["type"], ordered[-1]["row"]["kind"]) == ("verdict", "shipped")}
-        name, ending = next(((name, draw) for name, when, draw in _ENDINGS if when(at)), (None, None))
-        found.append({
-            "key": key, "ref": item, "steps": ordered, "at": at, "ending": ending,
-            "needs": name in _NEEDS_ME,
-            "wakes": ("handoff", "bot_to_bot") in kinds,
-            "shipped": name == "shipped" or ("verdict", "shipped") in kinds,
-        })
-    return found
+    return [{**t, "ending": _DRAW.get(_ending_kind(t["at"]))} for t in tickets2.relay_threads(snapshot)]
 
 
 def _relay_step(step: dict) -> str:

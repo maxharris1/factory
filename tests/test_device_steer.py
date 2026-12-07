@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -89,6 +90,13 @@ from pathlib import Path
 state = Path(os.environ["FAKE_STATE"])
 if os.environ.get("FAKE_IGNORE_TERM"):
     signal.signal(signal.SIGTERM, lambda *_: (state / "term").write_text("SIGTERM"))
+if os.environ.get("FAKE_RECORD_SIGNALS"):
+    def _record(sig, _):
+        with (state / "signals").open("a") as log:
+            log.write(f"{{signal.Signals(sig).name}}\\n")
+        os._exit(128 + sig)
+    for _sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_sig, _record)
 name = os.path.basename(sys.argv[0])
 with (state / "argv.log").open("a") as log:
     log.write(json.dumps([name, *sys.argv[1:]]) + "\\n")
@@ -670,3 +678,82 @@ def test_steer_run_keeps_a_stopped_childs_shutdown_output_while_its_reader_reads
     assert result == [143]
     assert _outcomes(spool, [stop]) == [("applied", "")]
     assert payload in received
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_forwards_a_signal_to_the_harness_and_exits(tmp_path: Path, signum: signal.Signals) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "cursor", HARNESSES["cursor"][0], FAKE_RECORD_SIGNALS="1")
+    reader = _Reader(proc.stdout)
+    try:
+        _wait(lambda: MARKER in reader.data, "launch output")
+        [child_pid] = [int(pid) for pid in _lines(state / "pids")]
+        proc.send_signal(signum)
+        assert proc.wait(10) == 128 + signum
+        assert _lines(state / "signals")[:1] == [signum.name]
+        assert _gone(child_pid)
+        assert len(_lines(state / "argv.log")) == 1
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_exits_on_signal_while_paused(tmp_path: Path, signum: signal.Signals) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "cursor", HARNESSES["cursor"][0])
+    reader = _Reader(proc.stdout)
+    try:
+        _wait(lambda: MARKER in reader.data, "launch output")
+        _steer(spool, "pause")
+        proc.send_signal(signum)
+        assert proc.wait(10) == 128 + signum
+        assert len(_lines(state / "argv.log")) == 1
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+
+
+def test_steer_run_runs_an_unsupported_argv_unchanged_and_rejects_steering(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    argv = ["cursor-agent", "--output-format", "stream-json", "--force"]
+    proc = _steer_run(bin_dir, state, spool, "cursor", argv)
+    reader = _Reader(proc.stdout)
+    try:
+        _wait(lambda: MARKER in reader.data, "launch output")
+        nudge = enqueue_request(spool, new_request(JOB, "nudge", "max", text="rebase"))
+        pause = enqueue_request(spool, new_request(JOB, "pause", "max"))
+        resume = enqueue_request(spool, new_request(JOB, "resume", "max"))
+        _wait(lambda: all(_ack(p) for p in (nudge, pause, resume)), "unsupported steer acks")
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        assert proc.wait(10) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+    assert _outcomes(spool, [nudge, pause, resume, stop]) == [
+        ("rejected", "steer-unsupported"),
+        ("rejected", "steer-unsupported"),
+        ("rejected", "steer-unsupported"),
+        ("applied", ""),
+    ]
+    assert [json.loads(line) for line in _lines(state / "argv.log")] == [argv]
+    stdout = reader.join()
+    stripped = b"".join(
+        line for line in stdout.splitlines(keepends=True) if not line.startswith(b'{"type":"orch_steer"')
+    )
+    assert stripped == (state / "out-1").read_bytes()

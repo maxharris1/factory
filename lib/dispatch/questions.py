@@ -64,6 +64,7 @@ _PAUSE_CLEARS = {
     "paused_question_id": None,
     "paused_question_text": None,
     "paused_plan_text": None,
+    "paused_evidence_state": None,
 }
 
 
@@ -229,10 +230,11 @@ class QuestionsMixin:
             recipient = "grok"
             head = ticket.current_head
             generation = self._generation(ticket.repo, ticket.ticket_id)
+            evidence_check = False
         else:
-            action, recipient, head, generation = step
+            action, recipient, head, generation, evidence_check = step
         outcome = self._pause_for_questions(
-            ticket, comment, action, recipient, head, generation
+            ticket, comment, action, recipient, head, generation, evidence_check=evidence_check
         )
         if outcome == "waiting-max":
             self._write_state_label(ticket, "waiting-max")
@@ -246,6 +248,8 @@ class QuestionsMixin:
         recipient: str,
         head: str | None,
         generation: int,
+        *,
+        evidence_check: bool = False,
     ) -> str:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -271,6 +275,11 @@ class QuestionsMixin:
             )
             paused = {
                 "paused_ci_state": ci_state,
+                "paused_evidence_state": (
+                    (waiting is not None and waiting["workflow_state"]) or "review"
+                    if evidence_check and ci_state is None
+                    else None
+                ),
                 "paused_action": action,
                 "paused_recipient": recipient,
                 "paused_head": head,
@@ -628,7 +637,11 @@ class QuestionsMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, grant.key, f"resumed-{step.action}"),
             )
-        resumed_state = _state_for_action(step.action)
+        evidence_state = connection.execute(
+            "SELECT paused_evidence_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchone()["paused_evidence_state"]
+        resumed_state = evidence_state or _state_for_action(step.action)
         write_workflow_state(
             connection,
             ticket.repo,

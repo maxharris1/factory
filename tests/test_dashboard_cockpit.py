@@ -31,6 +31,7 @@ from tests.qa_support import (
     REPO,
     TICKET,
     Harness,
+    approve_evidence_check,
     qa_config,
     qa_report,
     ready,
@@ -309,6 +310,8 @@ def test_dispatcher_request_changes_and_rerun_qa_end_to_end(tmp_path: Path) -> N
     run.post("q1", qa_report(HEAD_A, "PASS", body="| qa-1 | Verified | ok |\n"))
     run.post("v1", verdict(HEAD_A, "APPROVE"))
     run.finish("codex", "v1")
+    run.poll()
+    approve_evidence_check(run)
     run.poll()
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     assert run.rows("SELECT reasons FROM ship_holds") == [("visual-qa-review",)]
