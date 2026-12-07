@@ -16,8 +16,9 @@ JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
     "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes", "cockpit",
+    "activity", "tickets",
 })
-DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog")
+DECOUPLED_MODULES = ("machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2")
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
@@ -30,6 +31,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
     "lib.dashboard_pages.activity", "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
+    "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
 SYSTEM_REEXPORTS = (
@@ -59,6 +61,7 @@ TICKETS_REEXPORTS = (
     "GLYPH_TINT", "PHASE_GLYPH", "WAITING", "CARD_KINDS", "CAP", "SHELF_NEWEST", "SHELF_PHONE", "SHELF_PAGE",
     "STOPPED_WINDOW_SECONDS", "FIND_MAX", "JOB_CHIPS", "_WAIT_TINT", "_EMPTY", "COLUMNS", "COLUMN_NAMES",
     "_phase_glyph", "board_constants", "phase_table",
+    "_key", "_join", "_first", "_kind", "_rank", "_closed_long_ago", "_ship_rank", "board",
 )
 
 
