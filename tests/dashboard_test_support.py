@@ -617,8 +617,6 @@ def _place_harness() -> str:
     ).replace("const steps = [];", "const steps = [];\nlet kept = null;")
 
 
-# The harness clock starts 3 s after the snapshot; this puts it back, so
-# every ticking age reads as the server wrote it.
 AT_SNAPSHOT = [["advance", -3]]
 SET_ACTION = (
     "    } else if (kind === 'set') {\n"
