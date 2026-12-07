@@ -1318,8 +1318,9 @@ class ReadyMixin:
             return
         with self._connect() as connection:
             rows = connection.execute(
-                f"""
-                SELECT review.head, review.detail FROM jobs AS review
+                """
+                SELECT review.id, review.head, review.detail, review.created_at
+                FROM jobs AS review
                 WHERE lower(review.repo) = ? AND review.ticket_id = ?
                   AND review.action = 'review'
                   AND review.state IN ('queued', 'running', 'done')
@@ -1327,19 +1328,36 @@ class ReadyMixin:
                       SELECT 1 FROM ticket_transitions
                       WHERE repo = ? AND ticket_id = ? AND at >= review.created_at
                   )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM jobs
-                      WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
-                        AND id != review.id AND created_at >= review.created_at
-                  )
                 """,
-                key * 3,
+                key * 2,
             ).fetchall()
+            matched = [
+                row
+                for row in rows
+                if _matching_head(str(row["head"] or ""), head)
+                and _detail_field(row["detail"], "source") == _UNANNOUNCED_GREEN_SOURCE
+                and _detail_round_number(row["detail"]) == completed + 1
+            ]
+            if not matched:
+                return
+            harness_jobs = connection.execute(
+                f"""
+                SELECT id, action, detail, created_at FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
+                """,
+                key,
+            ).fetchall()
+        non_report = [
+            job
+            for job in harness_jobs
+            if not _is_report_evidence_job(str(job["action"]), job["detail"])
+        ]
         if any(
-            _matching_head(str(row["head"] or ""), head)
-            and _detail_field(row["detail"], "source") == _UNANNOUNCED_GREEN_SOURCE
-            and _detail_round_number(row["detail"]) == completed + 1
-            for row in rows
+            not any(
+                other["id"] != row["id"] and other["created_at"] >= row["created_at"]
+                for other in non_report
+            )
+            for row in matched
         ):
             self._set_workflow_state(ticket, "review")
 
@@ -2218,25 +2236,36 @@ class ReadyMixin:
         with self._connect() as connection:
             latest = connection.execute(
                 """
-                SELECT keyed.dedupe_key, (
-                    SELECT later.id FROM jobs AS later
-                    WHERE lower(later.repo) = lower(keyed.repo)
-                      AND later.ticket_id = keyed.ticket_id
-                      AND later.action IN ('review', 'fix') AND later.state != 'cancelled'
-                      AND later.rowid > keyed.rowid
-                    ORDER BY later.rowid DESC LIMIT 1
-                ) AS later_id
+                SELECT keyed.rowid AS keyed_rowid, keyed.repo, keyed.ticket_id, keyed.dedupe_key
                 FROM jobs AS keyed
                 WHERE keyed.dedupe_key = ? OR substr(keyed.dedupe_key, 1, ?) = ?
                 ORDER BY keyed.rowid DESC LIMIT 1
                 """,
                 (key, len(repeat), repeat),
             ).fetchone()
-        if latest is None:
-            return key
-        if latest["later_id"] is None:
+            if latest is None:
+                return key
+            later_rows = connection.execute(
+                """
+                SELECT id, action, detail FROM jobs
+                WHERE lower(repo) = lower(?) AND ticket_id = ?
+                  AND action IN ('review', 'fix') AND state != 'cancelled'
+                  AND rowid > ?
+                ORDER BY rowid DESC
+                """,
+                (latest["repo"], latest["ticket_id"], latest["keyed_rowid"]),
+            ).fetchall()
+        later = next(
+            (
+                row
+                for row in later_rows
+                if not _is_report_evidence_job(str(row["action"]), row["detail"])
+            ),
+            None,
+        )
+        if later is None:
             return str(latest["dedupe_key"])
-        return f"{repeat}{latest['later_id']}"
+        return f"{repeat}{later['id']}"
 
     def _ci_failure_carried(self, ticket: TrackedTicket, head: str) -> bool | object:
         with self._connect() as connection:

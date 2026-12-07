@@ -212,17 +212,19 @@ def _harness_job_active(connection: sqlite3.Connection, key: tuple[str, str]) ->
 def _newest_harness_job(
     connection: sqlite3.Connection, key: tuple[str, str]
 ) -> Job | None:
-    row = connection.execute(
+    rows = connection.execute(
         f"""
         SELECT * FROM jobs
         WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
           AND action IN ({", ".join("?" for _ in HARNESS_ACTIONS)})
         ORDER BY created_at DESC, rowid DESC
-        LIMIT 1
         """,
         (*key, *HARNESS_ACTIONS),
-    ).fetchone()
-    return None if row is None else _job(row, connection)
+    ).fetchall()
+    for row in rows:
+        if not _is_report_evidence_job(str(row["action"]), row["detail"]):
+            return _job(row, connection)
+    return None
 
 
 def _predates_stop(
@@ -266,7 +268,7 @@ def _stopped_harness_job(
         if prefix is not None:
             params.extend((prefix, prefix))
         params.extend((stuck_since, stuck_since))
-        row = connection.execute(
+        rows = connection.execute(
             f"""
             SELECT jobs.* FROM job_events
             JOIN jobs ON jobs.id = job_events.job_id
@@ -277,15 +279,15 @@ def _stopped_harness_job(
               AND job_events.detail LIKE ?{prefix_clause}
             ORDER BY CASE WHEN ? IS NOT NULL AND job_events.recorded_at = ? THEN 0 ELSE 1 END,
                      job_events.recorded_at DESC, job_events.id DESC
-            LIMIT 1
             """,
             params,
-        ).fetchone()
-        if row is not None:
-            return _job(row, connection)
+        ).fetchall()
+        for row in rows:
+            if not _is_report_evidence_job(str(row["action"]), row["detail"]):
+                return _job(row, connection)
     if prefix is None:
         return None
-    row = connection.execute(
+    rows = connection.execute(
         f"""
         SELECT * FROM jobs
         WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
@@ -293,11 +295,13 @@ def _stopped_harness_job(
           AND state = 'cancelled'
           AND substr(id, 1, length(?)) = ?
         ORDER BY finished_at DESC, created_at DESC, rowid DESC
-        LIMIT 1
         """,
         (*key, *HARNESS_ACTIONS, prefix, prefix),
-    ).fetchone()
-    return None if row is None else _job(row, connection)
+    ).fetchall()
+    for row in rows:
+        if not _is_report_evidence_job(str(row["action"]), row["detail"]):
+            return _job(row, connection)
+    return None
 
 
 def _clear_stuck(
@@ -635,14 +639,18 @@ class RetryCoordinator:
     def _supersede_stuck(
         self, connection: sqlite3.Connection, key: tuple[str, str], keep: str | None = None
     ) -> None:
-        connection.execute(
+        failed = connection.execute(
             f"""
-            UPDATE jobs SET failure_handled = 1
+            SELECT id, action, detail FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
               AND state = 'failed' AND failure_handled = 0 AND id IS NOT ?
             """,
             (*key, keep),
-        )
+        ).fetchall()
+        for row in failed:
+            if _is_report_evidence_job(str(row["action"]), row["detail"]):
+                continue
+            connection.execute("UPDATE jobs SET failure_handled = 1 WHERE id = ?", (row["id"],))
         for wake in connection.execute(
             """
             SELECT id FROM jobs
@@ -659,9 +667,9 @@ class RetryCoordinator:
         config = getattr(self.devices, "config", None)
         if config is None:
             return None
-        row = connection.execute(
+        rows = connection.execute(
             f"""
-            SELECT jobs.id, slots.device, health.failing_since
+            SELECT jobs.id, jobs.action, jobs.detail, slots.device, health.failing_since
             FROM jobs
             JOIN {SLOTS_TABLE} AS slots ON slots.job_id = jobs.id
             LEFT JOIN {HEALTH_TABLE} AS health ON health.device = slots.device
@@ -669,10 +677,17 @@ class RetryCoordinator:
               AND jobs.action IN ({", ".join("?" for _ in HARNESS_ACTIONS)})
               AND jobs.state = 'running'
             ORDER BY jobs.created_at, jobs.rowid
-            LIMIT 1
             """,
             (*key, *HARNESS_ACTIONS),
-        ).fetchone()
+        ).fetchall()
+        row = next(
+            (
+                candidate
+                for candidate in rows
+                if not _is_report_evidence_job(str(candidate["action"]), candidate["detail"])
+            ),
+            None,
+        )
         device = None if row is None else config.device(str(row["device"]))
         if device is None or device.local:
             return None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,12 +10,17 @@ import pytest
 import tests.regenerate_brief_snapshots as snapshots
 from lib import job_detail
 from lib.brief import render_brief
+from lib.cli import _retry_refusal
+from lib.device_pool import DevicePool
+from lib.dispatch.constants import STOPPED_POLL_SECONDS
+from lib.dispatch.retry import _stopped_harness_job
 from lib.dispatch.types import CIResult
+from lib.dispatcher import ShipError
 from lib.factory_md import QaLane, parse_factory_context
 from lib.handoff import parse_comment
 from lib.max_actions import ticket_wait
 from lib.queue import SLOTS_TABLE, JobRequest
-from tests.merge_queue_support import sha
+from tests.merge_queue_support import Board, sha
 from tests.qa_support import (
     EVIDENCE_CHECK_FACTORY_MD,
     HEAD_A,
@@ -32,11 +38,50 @@ from tests.qa_support import (
 )
 from tests.test_ci_fresh import AFTER, BEFORE
 from tests.test_ci_fresh_run import RUN, FreshRunBoard, actions_row, gated
+from tests.test_dispatcher import RETRY as BOARD_RETRY
 from tests.test_qa_hold_wake import EVIDENCED, approve as approve_held, held
+from tests.test_remote_start import config_of, machines_file
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
 EVIDENCE_REVISE_BODY = "1. [blocking] f-1. Rule: QA must prove the happy path. Missing screenshot.\n"
+RETRY_COMMENT = "<!-- orch:v1 kind=retry from=grok-bot role=orchestrator -->\nMax: try once more.\n"
+REBASE_COMMENT = "<!-- orch:v1 kind=rebase from=grok-bot role=orchestrator -->\nRebase onto the base.\n"
+
+
+def _slow_poll(run: Harness, cycles: int = 3) -> None:
+    for _ in range(cycles):
+        run.now[0] += STOPPED_POLL_SECONDS + 1
+        run.poll()
+
+
+def _approved_on_red_start_before_ci(tmp_path: Path) -> Harness:
+    run = Harness(tmp_path, qa_config(gate="report"))
+    run.thread.base = replace(
+        run.thread.base, factory=replace(run.thread.base.factory, start_before_ci=True)
+    )
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.thread.ci[HEAD_A] = CIResult("failure")
+    approve = run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll(2)
+    run.dispatcher.qa.enqueue(
+        run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
+    )
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("fixing",)]
+    return run
+
+
+def _fail_fix_twice(run: Harness) -> None:
+    for _ in range(2):
+        job = run.queue.claim("claude")
+        assert job is not None and job.request.action == "fix"
+        run.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        run.poll(2)
+    assert run.rows("SELECT workflow_state, stuck, stuck_reason FROM ticket_state") == [
+        ("fixing", 1, "job-failed-2")
+    ]
 
 
 def _outcome(run: Harness, comment_id: str) -> str | None:
@@ -592,6 +637,228 @@ class TestAc1:
                 "SELECT arm, state, result FROM qa_runs WHERE arm = 'primary' AND state = 'reported' AND result = 'PASS'"
             ) == [("primary", "reported", "PASS")]
         assert _evidence_check_jobs(run) == []
+
+    def test_retry_after_merge_failed_ignores_twice_failed_report_check_and_merges(
+        self, tmp_path: Path
+    ) -> None:
+        board = Board(tmp_path)
+        board.factory = replace(board.factory, ship="merge", qa=qa_config(gate="report"))
+        pr = board.open("42", sha(1))
+        pr.mergeable, pr.mergeable_state = None, None
+        board.go(pr, "go-42")
+        board.poll()
+        board.finish("claude")
+        board.ready(pr, pr.head, body=scenarios("qa-1"))
+        board.poll()
+        board.finish("codex")
+        board.approve(pr)
+        board.poll()
+        assert board.state("42")["workflow_state"] == "merge-queue"
+
+        qa = board.claim("qa")
+        assert qa is not None
+        board.post(pr, "q1", qa_report(sha(1), "PASS", body=EVIDENCED), "grok-login")
+        board.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+        board.poll()
+        for _ in range(2):
+            board.fail("codex")
+            for _ in range(3):
+                board.poll()
+
+        pr.mergeable, pr.mergeable_state = True, "clean"
+        board.actions.merge_error = ShipError("merge refused: 422")
+        board.poll()
+        assert (board.state("42")["stuck"], board.state("42")["stuck_reason"]) == (
+            1,
+            "merge-failed",
+        )
+
+        board.actions.merge_error = None
+        board.post(
+            pr,
+            "retry-1",
+            BOARD_RETRY.format(reason="Max: branch protection fixed.\n"),
+            "grok-login",
+        )
+        for _ in range(6):
+            board.now[0] += STOPPED_POLL_SECONDS + 1
+            board.poll()
+
+        with board.queue.connect() as connection:
+            retries = [
+                tuple(r)
+                for r in connection.execute("SELECT resumed_action, outcome FROM ticket_retries")
+            ]
+            checks = [
+                (r["state"], r["attempt"])
+                for r in connection.execute(
+                    "SELECT state, attempt, detail FROM jobs WHERE action = 'review' ORDER BY rowid"
+                )
+                if json.loads(r["detail"] or "{}").get("source") == "qa-evidence"
+            ]
+        assert retries == [(None, "retried-no-job")]
+        assert len(checks) == 2
+        assert board.state("42")["workflow_state"] == "merged"
+        assert board.actions.merges == [(True, sha(1))]
+
+    @pytest.mark.parametrize("check_state", ["queued", "running"])
+    def test_retry_replays_stuck_fix_and_cli_preflight_allows_it_with_active_report_check(
+        self, tmp_path: Path, check_state: str
+    ) -> None:
+        run = _approved_on_red_start_before_ci(tmp_path)
+        _fail_fix_twice(run)
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run)
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
+        if check_state == "running":
+            claimed = run.queue.claim("codex")
+            assert claimed is not None
+
+        assert (
+            _retry_refusal(
+                run.queue.path, REPO, int(TICKET), "orch retry", tmp_path / "no-machines.yml"
+            )
+            is None
+        )
+        run.post("retry-1", RETRY_COMMENT)
+        _slow_poll(run)
+
+        assert run.rows("SELECT resumed_action, outcome FROM ticket_retries") == [
+            ("fix", "queued-retry-fix")
+        ]
+        assert run.rows("SELECT workflow_state, stuck FROM ticket_state") == [("fixing", 0)]
+        assert len(_evidence_check_jobs(run)) == 1
+
+    def test_retry_and_cli_preflight_ignore_stranded_report_check_on_failing_device(
+        self, tmp_path: Path
+    ) -> None:
+        run = _approved_on_red_start_before_ci(tmp_path / "stuck")
+        _fail_fix_twice(run)
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run)
+
+        machines = machines_file(tmp_path / "stuck", box_enabled=False)
+        pool = DevicePool(run.queue, config_of(machines))
+        claimed = pool.claim("codex")
+        assert claimed is not None
+        claimed_job, _placement = claimed
+        assert json.loads(claimed_job.request.detail or "{}")["source"] == "qa-evidence"
+        pool.attach_runner(
+            claimed_job.id,
+            owner="codex",
+            pid=os.getpid(),
+            start=None,
+            alive=lambda _pid, _start: True,
+        )
+        pool.attach_worker(claimed_job.id, owner="codex", remote=True)
+        pool.record_contact("pc", ok=False, at=100.0)
+        run.dispatcher.devices = pool
+
+        assert _retry_refusal(run.queue.path, REPO, int(TICKET), "orch retry", machines) is None
+        run.post("retry-1", RETRY_COMMENT)
+        _slow_poll(run)
+
+        assert run.rows("SELECT resumed_action, outcome FROM ticket_retries") == [
+            ("fix", "queued-retry-fix")
+        ]
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["running"]
+
+        unstuck = _approved_report_run(tmp_path / "unstuck")
+        _pass_and_queue_check(unstuck, "q1")
+        unstuck_machines = machines_file(tmp_path / "unstuck", box_enabled=False)
+        unstuck_pool = DevicePool(unstuck.queue, config_of(unstuck_machines))
+        assert unstuck_pool.claim("codex") is not None
+        unstuck_pool.record_contact("pc", ok=False, at=100.0)
+        refusal = _retry_refusal(
+            unstuck.queue.path, REPO, int(TICKET), "orch retry", unstuck_machines
+        )
+        assert refusal is not None and "not stuck" in refusal
+
+    def test_post_rebase_review_keeps_source_rebase_with_report_check(
+        self, tmp_path: Path
+    ) -> None:
+        run = Harness(tmp_path, qa_config(gate="report"))
+        run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        run.finish("codex", "v1")
+        run.thread.ci[HEAD_A] = CIResult("pending")
+        approve = run.post("v1", verdict(HEAD_A, "APPROVE"))
+        run.poll(2)
+        run.dispatcher.qa.enqueue(
+            run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
+        )
+        run.post("rebase-1", REBASE_COMMENT)
+        run.poll(2)
+        assert _outcome(run, "rebase-1") == "queued-rebase"
+
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        run.poll(3)
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
+
+        fix = run.queue.claim("claude")
+        assert fix is not None and json.loads(fix.request.detail)["kind"] == "rebase"
+        run.thread.ci[HEAD_B] = CIResult("success")
+        run.post("r2", ready(HEAD_B, "1/3", body=scenarios("qa-1")), head=HEAD_B)
+        run.queue.finish(fix.id, owner="claude", handoff_comment_id="r2")
+        run.poll(3)
+
+        with run.queue.connect() as connection:
+            [row] = connection.execute(
+                "SELECT id, detail FROM jobs WHERE action = 'review' AND source_comment_id = 'r2'"
+            ).fetchall()
+            source = json.loads(job_detail.load_row(connection, row["id"], row["detail"])).get(
+                "source"
+            )
+        assert source == "rebase"
+
+    def test_stopped_resumed_and_ci_fix_dedupe_helpers_skip_report_check(
+        self, tmp_path: Path
+    ) -> None:
+        run = _approved_on_red_start_before_ci(tmp_path)
+        snapshot = run.thread.snapshot()
+        key = (REPO.lower(), TICKET)
+
+        fix = run.queue.claim("claude")
+        assert fix is not None
+        run.queue.stop(fix.id, actor="max")
+
+        before_key = run.dispatcher._ci_fix_dedupe_key(snapshot, HEAD_A, 1)
+        run.queue.enqueue(
+            JobRequest(
+                repo=REPO,
+                ticket_id=TICKET,
+                action="fix",
+                recipient="claude",
+                source_comment_id="r1",
+                timeout_seconds=600,
+                head=HEAD_A,
+                generation=1,
+            ),
+            dedupe_key=before_key,
+        )
+        t2_fix = run.queue.claim("claude")
+        assert t2_fix is not None
+        run.queue.finish(t2_fix.id, owner="claude", handoff_comment_id="r1")
+        assert run.dispatcher._ci_fix_dedupe_key(snapshot, HEAD_A, 1) == before_key
+
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run)
+        [(check_id, _state, _data)] = _evidence_check_jobs(run)
+
+        assert run.dispatcher._ci_fix_dedupe_key(snapshot, HEAD_A, 1) == before_key
+
+        run.queue.stop(check_id, actor="max")
+        with run.queue.connect() as connection:
+            stopped = _stopped_harness_job(connection, key, None, None)
+            resumed = run.dispatcher._resumed_step_detail(
+                connection, snapshot, run.thread.comments[-1], "review", None
+            )
+        assert stopped is not None and stopped.id == fix.id
+        assert resumed is not None and resumed.get("source") != "qa-evidence"
 
 
 class TestAc2:
