@@ -85,6 +85,46 @@ ACCOUNTS_CONFIG = {
     "harnessClasses": _HARNESS_CLASSES,
 }
 
+ROUTING_REASONS = {
+    "bad-shape": "the change was not a set of harness settings",
+    "unknown-role": "a share setting or pool names an unsupported role",
+    "unknown-difficulty": "a difficulty is not hard, any or easy",
+    "bad-share": "a share is not a whole number from 0 to 100",
+    "unknown-harness": "a harness is unknown or has no seat for a role it was given",
+    "empty-pool": "a routing pool would have no harness on",
+    "build-total": "the build shares do not total 100",
+    "review-total": "the review shares do not total 100",
+    "plan-total": "the plan shares do not total 100",
+    "orchestrate-total": "the orchestrate shares do not total 100",
+    "qa-total": "the qa shares do not total 100",
+    "no-cross-family-reviewer": "a builder would have no reviewer from another model family",
+    "bad-model": "a model name is invalid",
+    "model-family-mismatch": "a model family cannot be resolved for its harness or conflicts with it",
+    "bad-effort": "an effort must be low, medium, high, xhigh or max",
+    "bad-name": "a mix name must be text of at most 120 characters without control characters",
+    "duplicate-harness": "a role pool lists a harness more than once",
+    "model-in-use": "that model is currently selected in an active routing role",
+    "changed": "another change was saved first",
+}
+ROUTING_ERRORS = {
+    "not-approver": "only the approver can change routing shares",
+    "no-routing-config": "config/routing.yml could not be loaded",
+    "no-orch-db": "the orchestrator database is not available",
+    "routing-db": "the routing database could not be updated",
+    "no-session": "your sign-in session expired; sign in again",
+    "csrf": "session token did not match; reload and try again",
+    "origin": "request origin was not allowed",
+    "busy": "too many pending requests; wait a moment and try again",
+    "not-found": "settings endpoint is not enabled here",
+    "not-in-snapshot": "routing editor data was missing from the snapshot",
+    "spool": "could not queue the request on the dashboard host",
+    "bad-op": "unknown routing action",
+    "bad-keys": "request fields were rejected",
+    "bad-value": "request values were rejected",
+    "network": "could not reach the dashboard server",
+}
+ROUTING_QUEUED = "queued (applies within ~2 min)"
+
 ROUTING_CONFIG = {
     "title": "Routing: which model does which job",
     "roles": ROLES,
@@ -96,6 +136,9 @@ ROUTING_CONFIG = {
     "harnessClasses": _HARNESS_CLASSES,
     "leanOrder": ("hard", "any", "easy"),
     "lean": {"hard": "hard tickets", "any": "any ticket", "easy": "easy tickets"},
+    "reasons": ROUTING_REASONS,
+    "errors": ROUTING_ERRORS,
+    "queued": ROUTING_QUEUED,
     "rules": {
         "build": (
             "Lean sends a harness the hard tickets, the easy ones, or any. A share of 0 is a fallback "

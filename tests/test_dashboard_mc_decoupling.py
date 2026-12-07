@@ -466,3 +466,37 @@ def test_mc_scripts_reference_only_board_of_from_tickets_js() -> None:
         toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
         refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
         assert refs <= {"boardOf"}, f"{name} references tickets.js bindings: {sorted(refs - {'boardOf'})}"
+
+
+ROUTING_EDITOR_TO_ROUTING_MIX = frozenset({
+    "RE", "RE_WORDS", "reReason", "reOut", "reResultOf", "reAppliedText", "reReconciled", "reTrack", "reButton",
+})
+
+
+def test_routing_helpers_leave_routing_editor_js() -> None:
+    legacy = _js_top_level_names(JS_DIR / "routing_editor.js")
+    mix = _js_top_level_names(JS_DIR / "routing_mix.js")
+    assert not legacy & mix, sorted(legacy & mix)
+    assert ROUTING_EDITOR_TO_ROUTING_MIX <= mix
+    legacy_js = (JS_DIR / "routing_editor.js").read_text(encoding="utf-8")
+    assert "Object.assign(RE, __ROUTING_EDITOR__);" in legacy_js
+    assert "var RE" not in legacy_js
+
+
+def test_mc_scripts_reference_no_routing_editor_js_bindings() -> None:
+    legacy = _js_top_level_names(JS_DIR / "routing_editor.js")
+    for name in MC_SCRIPTS:
+        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
+        refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
+        assert not refs, f"{name} references routing_editor.js bindings: {sorted(refs)}"
+
+
+def test_accounts_routing_words_match_routing_editor() -> None:
+    from lib.dashboard_pages import accounts, routing_editor, settings
+
+    assert accounts.ROUTING_CONFIG["reasons"] is accounts.ROUTING_REASONS
+    assert accounts.ROUTING_CONFIG["errors"] is accounts.ROUTING_ERRORS
+    assert accounts.ROUTING_CONFIG["queued"] is accounts.ROUTING_QUEUED
+    assert accounts.ROUTING_REASONS == routing_editor.REASONS
+    assert accounts.ROUTING_ERRORS == routing_editor.ERRORS
+    assert accounts.ROUTING_QUEUED == settings.QUEUED
