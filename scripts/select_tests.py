@@ -222,19 +222,22 @@ def select_tests(
             selected.update(_glob_tests(root, "test_wsl_prune*.py"))
             selected.update(_glob_tests(root, "test_self_heal*.py"))
             selected.update(_glob_tests(root, "test_runner_pool_sync*.py"))
+            selected.add("tests/test_dashboard_static.py")
+            selected.add("tests/test_694_trail.py")
             stem = Path(rel).stem.replace("-", "_")
             if stem:
                 selected.update(_glob_tests(root, f"test_*{stem}*.py"))
             continue
 
         if rel.startswith("skills/") or rel.startswith("bots/") or rel in ("factory.md", "orch.yml", "machines.yml", "README.md") or rel.startswith("config/"):
-            for pat in ("test_brief*.py", "test_grok_skill*.py", "test_pstack*.py", "test_*skill*.py", "test_verify*.py", "test_factory_md.py", "test_orch_yml.py", "test_machines_yml.py"):
+            for pat in ("test_brief*.py", "test_grok_skill*.py", "test_pstack*.py", "test_*skill*.py", "test_verify*.py", "test_factory_md.py", "test_orch_yml.py", "test_machines_yml.py", "test_journeys.py", "test_gemini_driver.py", "test_block_on.py"):
                 selected.update(_glob_tests(root, pat))
             continue
 
         if rel.startswith("model/"):
             selected.update(_glob_tests(root, "test_statechart*.py"))
             selected.update(_glob_tests(root, "test_dashboard_flow*.py"))
+            selected.add("tests/test_dashboard_golden.py")
             continue
 
         if rel.startswith("bin/"):
