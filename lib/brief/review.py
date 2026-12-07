@@ -230,9 +230,9 @@ def review_mode(facts: dict) -> tuple[str, str]:
             "A retarget after the stack parent merged rebases this PR's own commits, and pstack's "
             f'`autopilot-full.md` step 4 says: "{PSTACK_FIX_ROUND}".'
         )
-    if facts.get("rebase") or facts.get("rebased"):
-        return "full", "The branch was force-pushed without a stack retarget, so review the whole PR."
     if round_number == 1:
+        if facts.get("rebase") or facts.get("rebased"):
+            return "full", "The branch was force-pushed without a stack retarget, so review the whole PR."
         return "full", "Round 1 reviews the whole PR."
     if facts.get("block_on") == "user-impact":
         return "fix-check", (
@@ -241,6 +241,8 @@ def review_mode(facts: dict) -> tuple[str, str]:
         )
     if facts.get("prior_findings"):
         return "fix-check", f"Round {round_number} checks fixes for open findings from the prior verdict."
+    if facts.get("rebase") or facts.get("rebased"):
+        return "full", "The branch was force-pushed without a stack retarget, so review the whole PR."
     return "full", "factory.md `review.block_on` is `any-failure`, so every round reviews the whole PR."
 
 
@@ -487,8 +489,9 @@ def _fix_check_step(
     return (
         "Fix-check: check the fix, not the whole PR again. (a) For each `f-<n>` in **Earlier rounds** "
         "below, and each earlier unmet `ac-<n>`, say whether this head closes it. List each finding it closes as "
-        "a `[closed]` item in the form below. (b) Rerun the gates on this head: the tests for the files the fix "
-        "touched, in a throwaway copy, and the CI result. (c) Read the fix delta for a bug the fix introduced. "
+        "a `[closed]` item in the form below. (b) Rerun only targeted tests for the files the fix "
+        "touched, in a throwaway copy, and read the CI result (do not rerun unrelated passing suites when CI on "
+        "this head is green). (c) Read the fix delta for a bug the fix introduced. "
         + _delta_line(rebase, head)
         + unchanged_rule
         + (_retarget_overlap(rebase, overlap_base) if overlap_base is not None else "")

@@ -49,22 +49,6 @@ Read the router (the first path) and the pstack files it names, at these absolut
 Helper models, one `<role>: <value>` line per pstack role:
 
 ```
-feature, refactoring: gpt-6.2-astra high
-bug-fix: gpt-6.2-astra high
-perf-issue: gpt-6.2-astra high
-hillclimb: gpt-6.2-astra high
-judgment and prose: gpt-6.2-astra high
-hardest tasks: gpt-6.2-astra high
-how explorer: gpt-6.2-astra high
-how explainer: gpt-6.2-astra high
-why investigators: gpt-6.2-astra high
-why synthesizer: gpt-6.2-astra high
-reflect tooling: gpt-6.2-astra high
-reflect judgment, divergent, synthesizer: gpt-6.2-astra high
-arena runners: gpt-6.2-astra high, gpt-6.2-astra high
-arena cross-judge pool: gpt-6.2-astra high, gpt-6.2-astra high
-swarm workers: gpt-6.2-astra high
-architect runners: gpt-6.2-astra high, gpt-6.2-astra high
 interrogate reviewers: gpt-6.2-astra high, gpt-6.2-astra high
 ```
 
@@ -80,10 +64,6 @@ The acceptance criteria below are from https://github.com/owner/repo/pull/42#iss
 ## Acceptance criteria
 - ac-1: The pricing page shows a `Start free` button above the plans.
 - ac-2: The button opens sign-up with no card field.
-````
-````ticket
-ac-1: The pricing page shows a `Start free` button above the plans.
-ac-2: The button opens sign-up with no card field.
 ````
 
 ## Handoff comment
@@ -201,22 +181,6 @@ Read the router (the first path) and the pstack files it names, at these absolut
 Helper models, one `<role>: <value>` line per pstack role:
 
 ```
-feature, refactoring: gpt-6.2-astra high
-bug-fix: gpt-6.2-astra high
-perf-issue: gpt-6.2-astra high
-hillclimb: gpt-6.2-astra high
-judgment and prose: gpt-6.2-astra high
-hardest tasks: gpt-6.2-astra high
-how explorer: gpt-6.2-astra high
-how explainer: gpt-6.2-astra high
-why investigators: gpt-6.2-astra high
-why synthesizer: gpt-6.2-astra high
-reflect tooling: gpt-6.2-astra high
-reflect judgment, divergent, synthesizer: gpt-6.2-astra high
-arena runners: gpt-6.2-astra high, gpt-6.2-astra high
-arena cross-judge pool: gpt-6.2-astra high, gpt-6.2-astra high
-swarm workers: gpt-6.2-astra high
-architect runners: gpt-6.2-astra high, gpt-6.2-astra high
 interrogate reviewers: gpt-6.2-astra high, gpt-6.2-astra high
 ```
 
@@ -232,10 +196,6 @@ The acceptance criteria below are from https://github.com/owner/repo/pull/42#iss
 ## Acceptance criteria
 - ac-1: The pricing page shows a `Start free` button above the plans.
 - ac-2: The button opens sign-up with no card field.
-````
-````ticket
-ac-1: The pricing page shows a `Start free` button above the plans.
-ac-2: The button opens sign-up with no card field.
 ````
 
 ## Handoff comment

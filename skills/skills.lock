@@ -577,7 +577,7 @@ files:
   skills/why/references/sources/slack.md: 3bc6309f5c7b26ace3b919dbd7f7b048861dd2020f910fe24f656cc74b3b661c
   skills/why/references/synthesizer-prompt.md: 11c62671aa7b7a6e3d36929ffe2b59bf95e6ca664eee4d93e6ee527dd3390ddb
 factory:
-  factory-builder/SKILL.md: 025ad86365a9b101165b922bf998fd1f9085a15a695ece8b1e05eefbee749fa1
+  factory-builder/SKILL.md: e9a154428866b183b10d0b59efd37665b8f38bfa0b139cc248749ba2fd23d05d
   factory-qa/SKILL.md: bc70be0c88525f7bc55585c13479b7322f07aca1a860341d3f41d3a9fcb3572c
   factory-reviewer/SKILL.md: 21a185aed0d3dfd670e160a407d7f32d8da4c55301b607da776714e36a1c8f89
   feed-ticket/SKILL.md: 87c8d7fdc517be192d20740006302034ae28dd427c23ce00f488e6d15ed0dfb4

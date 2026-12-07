@@ -67,7 +67,6 @@ BUILDER_CORE_FILES = (
     _pstack("skills/figure-it-out/SKILL.md"),
 )
 BUILD_ONLY_FILES = (
-    _pstack("skills/poteto-mode/playbooks/opening-a-pr.md"),
     _kit("deslop/SKILL.md"),
     _pstack("skills/principle-prove-it-works/SKILL.md"),
     _pstack("skills/no-comments/SKILL.md"),
@@ -88,9 +87,11 @@ FIX_FILES = (
     _pstack("skills/tdd/SKILL.md"),
     _kit("deslop/SKILL.md"),
     _pstack("skills/principle-prove-it-works/SKILL.md"),
-    _pstack("skills/no-comments/SKILL.md"),
-    *AGENT_FILES,
 )
+
+PLAN_HELPER_ROLES = ("how explorer", "how explainer", "architect runners")
+BUILD_HELPER_ROLES = ("feature, refactoring", "bug-fix", "perf-issue", "hardest tasks", "judgment and prose")
+REVIEW_HELPER_ROLES = ("interrogate reviewers",)
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,11 @@ class SkillScope:
     before_playbook: tuple[Pinned, ...]
     with_playbook: bool
     after_playbook: tuple[Pinned, ...]
-    with_helpers: bool = True
+    helper_roles: tuple[str, ...] = ()
+
+    @property
+    def with_helpers(self) -> bool:
+        return bool(self.helper_roles)
 
     def files(self, ticket_type: str | None) -> tuple[Pinned, ...]:
         playbook = (PLAYBOOKS[ticket_type or "feature"],) if self.with_playbook else ()
@@ -106,18 +111,29 @@ class SkillScope:
 
 
 SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
-    ("plan", None): SkillScope(BUILDER_CORE_FILES, with_playbook=True, after_playbook=ACTION_FILES["plan"]),
-    ("plan", "light"): SkillScope((BUILDER_ROUTER,), with_playbook=False, after_playbook=(), with_helpers=False),
+    ("plan", None): SkillScope(
+        BUILDER_CORE_FILES,
+        with_playbook=True,
+        after_playbook=ACTION_FILES["plan"],
+        helper_roles=PLAN_HELPER_ROLES,
+    ),
+    ("plan", "light"): SkillScope((BUILDER_ROUTER,), with_playbook=False, after_playbook=()),
     ("build", None): SkillScope(
-        BUILDER_CORE_FILES, with_playbook=True, after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES)
+        BUILDER_CORE_FILES,
+        with_playbook=True,
+        after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES),
+        helper_roles=BUILD_HELPER_ROLES,
     ),
     ("fix", None): SkillScope(FIX_FILES, with_playbook=False, after_playbook=()),
-    ("review", "full"): SkillScope(REVIEWER_FULL_FILES, with_playbook=False, after_playbook=()),
+    ("review", "full"): SkillScope(
+        REVIEWER_FULL_FILES,
+        with_playbook=False,
+        after_playbook=(),
+        helper_roles=REVIEW_HELPER_ROLES,
+    ),
     ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
     ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
-    ("review", "evidence-check"): SkillScope(
-        (REVIEWER_ROUTER,), with_playbook=False, after_playbook=(), with_helpers=False
-    ),
+    ("review", "evidence-check"): SkillScope((REVIEWER_ROUTER,), with_playbook=False, after_playbook=()),
 }
 ADAPTERS = {
     "claude-bot": _pstack("docs/harness/claude-code.md"),
@@ -211,7 +227,11 @@ def resolve(
     if missing:
         return "not in skills/skills.lock: " + ", ".join(f"`{path}`" for path in missing)
     try:
-        models = brief_lines(bot.removesuffix("-bot"), pin_root) if scope.with_helpers else None
+        models = (
+            brief_lines(bot.removesuffix("-bot"), pin_root, roles=scope.helper_roles)
+            if scope.helper_roles
+            else None
+        )
     except _UNREADABLE as exc:
         return f"the helper model map cannot be read ({exc})"
     return Router(role, bot, tuple(item.under(factory_root) for item in files), models)
@@ -229,7 +249,7 @@ def _root_problem(factory_root: str) -> str | None:
 def section(router: Router) -> str:
     reading = (
         f"Read the {router.role} router and your harness adapter"
-        if router.models is None
+        if len(router.paths) <= 2
         else "Read the router (the first path) and the pstack files it names"
     )
     lines = [
