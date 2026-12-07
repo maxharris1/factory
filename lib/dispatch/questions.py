@@ -214,6 +214,25 @@ def _resume_answer_ids(prior: Mapping[str, object], comment_id: str) -> tuple[st
 
 
 class QuestionsMixin:
+    def _is_advisory_evidence_question(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+    ) -> bool:
+        if ticket.factory.qa is None or ticket.factory.qa.gate != "report":
+            return False
+        if self._is_evidence_job_handoff(ticket, comment.id):
+            return True
+        if fields.get("role") != "reviewer":
+            return False
+        latest = self._latest_step(ticket, include_advisory_evidence=True)
+        return (
+            latest is not None
+            and latest[4]
+            and fields.get("from") == f"{latest[1]}-bot"
+        )
+
     def _t5_questions(
         self,
         ticket: TrackedTicket,
@@ -224,6 +243,8 @@ class QuestionsMixin:
             return True, "rejected-questions-author"
         if not _asks_questions(fields, parse_comment(comment.body).body):
             return True, "no-questions"
+        if self._is_advisory_evidence_question(ticket, comment, fields):
+            return True, "evidence-check-questions-ignored"
         step = self._latest_step(ticket)
         if step is None:
             action = "clarify"

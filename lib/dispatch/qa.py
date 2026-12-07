@@ -356,8 +356,6 @@ class QaPort(Protocol):
 
     def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
 
-    def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None: ...
-
     def _trusted(
         self,
         ticket: TrackedTicket,
@@ -1341,8 +1339,8 @@ class QaCoordinator:
                     review_round=review_round,
                     report_id=row["comment_id"],
                 )
-            except RouteError as error:
-                self.port._reject_route(ticket, error)
+            except RouteError:
+                continue
 
     def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
         for comment in sorted(ticket.comments, key=_comment_order, reverse=True):

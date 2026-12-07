@@ -95,9 +95,13 @@ class TestAc1:
 
         assert len(_evidence_check_jobs(run)) == 1
 
-    def test_report_check_never_holds_ship(self, tmp_path: Path) -> None:
-        with_pass = Harness(tmp_path / "with-pass", qa_config(gate="report"))
-        without_pass = Harness(tmp_path / "without-pass", qa_config(gate="report"))
+    @pytest.mark.parametrize("ship", ["handoff", "merge"])
+    @pytest.mark.parametrize("check_verdict", ["queued", "REVISE", "BLOCKED"])
+    def test_report_check_never_holds_ship(
+        self, tmp_path: Path, ship: str, check_verdict: str
+    ) -> None:
+        with_pass = Harness(tmp_path / "with-pass", qa_config(gate="report"), ship=ship)
+        without_pass = Harness(tmp_path / "without-pass", qa_config(gate="report"), ship=ship)
         for run in (with_pass, without_pass):
             run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
             run.poll()
@@ -105,7 +109,7 @@ class TestAc1:
             run.thread.ci[HEAD_A] = CIResult("pending")
             approve = run.post("v1", verdict(HEAD_A, "APPROVE"))
             run.poll()
-            assert run.actions.handoffs == []
+            assert run.actions.handoffs == [] and run.actions.merges == []
             if run is with_pass:
                 run.dispatcher.qa.enqueue(
                     run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
@@ -115,37 +119,180 @@ class TestAc1:
                 run.poll()
                 checks = _evidence_check_jobs(run)
                 assert len(checks) == 1 and checks[0][1] == "queued"
-                assert run.actions.handoffs == []
+                assert run.actions.handoffs == [] and run.actions.merges == []
 
+        if check_verdict != "queued":
+            job = with_pass.queue.claim("codex")
+            assert job is not None
+            body = EVIDENCE_REVISE_BODY if check_verdict == "REVISE" else "Evidence link unreachable.\n"
+            with_pass.post(
+                "e1",
+                evidence_verdict(HEAD_A, "1/3", verdict_=check_verdict, body=body),
+            )
+            with_pass.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+            with_pass.poll(12)
+
+        def shipped(target: Harness) -> list:
+            return target.actions.handoffs if ship == "handoff" else target.actions.merges
+        expected_shipped = [HEAD_A] if ship == "handoff" else [(True, HEAD_A)]
         polls = {}
         for name, run in (("with-pass", with_pass), ("without-pass", without_pass)):
             run.thread.ci[HEAD_A] = CIResult("success")
             count = 0
-            while not run.actions.handoffs and count < 10:
+            while not shipped(run) and count < 12:
                 run.poll()
                 count += 1
             polls[name] = count
 
         assert polls["with-pass"] == polls["without-pass"] == 1
-        assert with_pass.actions.handoffs == [HEAD_A]
-        assert without_pass.actions.handoffs == [HEAD_A]
-        assert [(state, data["evidence"]["qa"]["report_id"]) for _id, state, data in _evidence_check_jobs(with_pass)] == [
-            ("queued", "q1")
-        ]
-
-        job = with_pass.queue.claim("codex")
-        assert job is not None
-        with_pass.post(
-            "e1",
-            evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY),
-        )
-        with_pass.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
-        with_pass.poll(12)
-
+        assert shipped(with_pass) == expected_shipped
+        assert shipped(without_pass) == expected_shipped
+        expected_state = "handed-off" if ship == "handoff" else "merged"
+        assert with_pass.rows("SELECT workflow_state FROM ticket_state") == [(expected_state,)]
+        assert _outcome(with_pass, "v1") == expected_state
+        if check_verdict == "queued":
+            if ship == "handoff":
+                assert [(state, data["evidence"]["qa"]["report_id"]) for _id, state, data in _evidence_check_jobs(with_pass)] == [
+                    ("queued", "q1")
+                ]
+                job = with_pass.queue.claim("codex")
+                assert job is not None
+                with_pass.post(
+                    "e1",
+                    evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY),
+                )
+                with_pass.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+                with_pass.poll(12)
+                assert _outcome(with_pass, "e1") == "evidence-check-revise-reported"
+            else:
+                assert [(state, data["evidence"]["qa"]["report_id"]) for _id, state, data in _evidence_check_jobs(with_pass)] == [
+                    ("cancelled", "q1")
+                ]
+        else:
+            assert _outcome(with_pass, "e1") == (
+                "evidence-check-revise-reported" if check_verdict == "REVISE" else "evidence-check-blocked"
+            )
         latest = with_pass.dispatcher._latest_review_verdict(with_pass.thread.snapshot())
         assert latest is not None and latest[0].id == "v1"
         assert with_pass.rows("SELECT comment_id, status FROM ship_intents") == [("v1", "completed")]
         assert with_pass.rows("SELECT comment_id FROM verdict_heads WHERE comment_id = 'e1'") == []
+        assert with_pass.rows("SELECT id FROM jobs WHERE action = 'blocked'") == []
+
+    def test_report_check_blocked_guards(self, tmp_path: Path) -> None:
+        guards = _approved_report_run(tmp_path / "guards")
+        _pass_and_queue_check(guards, "q1")
+        guards.post(
+            "e-unreg",
+            evidence_verdict(HEAD_A, "1/3", verdict_="BLOCKED", body="Blocked.\n"),
+        )
+        guards.post(
+            "e-untrusted",
+            evidence_verdict(HEAD_A, "1/3", verdict_="BLOCKED", body="Blocked.\n"),
+            author="stranger",
+        )
+        guards.poll(12)
+        assert _outcome(guards, "e-unreg") == "rejected-unregistered-verdict"
+        assert _outcome(guards, "e-untrusted") == "rejected-blocked-author"
+
+        mismatch_job = guards.queue.claim("codex")
+        assert mismatch_job is not None
+        guards.post(
+            "e-wrong-round",
+            evidence_verdict(HEAD_A, "2/3", verdict_="BLOCKED", body="Blocked.\n"),
+        )
+        guards.queue.finish(mismatch_job.id, owner="codex", handoff_comment_id="e-wrong-round")
+        guards.poll(12)
+        assert _outcome(guards, "e-wrong-round") == "rejected-evidence-check-job"
+
+        stale_run = _approved_report_run(tmp_path / "stale")
+        _pass_and_queue_check(stale_run, "q1")
+        stale_job = stale_run.queue.claim("codex")
+        assert stale_job is not None
+        stale_run.post(
+            "e-stale",
+            evidence_verdict(HEAD_A, "1/3", verdict_="BLOCKED", body="Blocked.\n"),
+        )
+        stale_run.queue.finish(stale_job.id, owner="codex", handoff_comment_id="e-stale")
+        stale_run.thread.head = HEAD_B
+        stale_run.poll(12)
+        assert _outcome(stale_run, "e-stale") == "stale-blocked"
+        assert guards.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+        assert stale_run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+        assert guards.rows("SELECT id FROM jobs WHERE action = 'blocked'") == []
+        assert stale_run.rows("SELECT id FROM jobs WHERE action = 'blocked'") == []
+
+    def test_report_check_questions_and_failures_never_hold_ship(self, tmp_path: Path) -> None:
+        question_body = (
+            "<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
+            "## Questions\n1. Does the evidence cover the empty state?\n"
+        )
+        q_run = Harness(tmp_path / "questions", qa_config(gate="report"))
+        q_run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        q_run.poll()
+        q_run.finish("codex", "v1")
+        q_run.thread.ci[HEAD_A] = CIResult("pending")
+        approve = q_run.post("v1", verdict(HEAD_A, "APPROVE"))
+        q_run.poll()
+        q_run.dispatcher.qa.enqueue(
+            q_run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
+        )
+        _pass_and_queue_check(q_run, "q1")
+        check = q_run.queue.claim("codex")
+        assert check is not None
+        q_run.post("eq1", question_body)
+        q_run.poll(3)
+        assert _outcome(q_run, "eq1") == "evidence-check-questions-ignored"
+        assert q_run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+        q_run.queue.finish(check.id, owner="codex", handoff_comment_id="eq1")
+        q_run.thread.ci[HEAD_A] = CIResult("success")
+        q_run.poll(3)
+        assert q_run.actions.handoffs == [HEAD_A]
+        assert q_run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+
+        fail_run = Harness(tmp_path / "failed-twice", qa_config(gate="report"))
+        fail_run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        fail_run.poll()
+        fail_run.finish("codex", "v1")
+        fail_run.thread.ci[HEAD_A] = CIResult("pending")
+        approve = fail_run.post("v1", verdict(HEAD_A, "APPROVE"))
+        fail_run.poll()
+        fail_run.dispatcher.qa.enqueue(
+            fail_run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
+        )
+        _pass_and_queue_check(fail_run, "q1")
+        for _ in range(2):
+            fail_run.finish("codex", None)
+            fail_run.poll(3)
+        assert fail_run.rows("SELECT stuck FROM ticket_state") == [(0,)]
+        assert fail_run.rows("SELECT id FROM jobs WHERE action = 'stuck'") == []
+        fail_run.thread.ci[HEAD_A] = CIResult("success")
+        fail_run.poll(3)
+        assert fail_run.actions.handoffs == [HEAD_A]
+        assert fail_run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+
+    def test_report_check_revise_does_not_block_ready_or_count_as_round(self, tmp_path: Path) -> None:
+        run = Harness(tmp_path, qa_config(gate="report"))
+        ready_comment = run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        run.finish("codex", "v1")
+        run.thread.ci[HEAD_A] = CIResult("pending")
+        approve = run.post("v1", verdict(HEAD_A, "APPROVE"))
+        run.poll()
+        run.dispatcher.qa.enqueue(
+            run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
+        )
+        _pass_and_queue_check(run, "q1")
+        later_ready = run.post("r2", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        check = run.queue.claim("codex")
+        assert check is not None
+        run.post(
+            "e1",
+            evidence_verdict(HEAD_A, "1/3", verdict_="REVISE", body=EVIDENCE_REVISE_BODY),
+        )
+        run.queue.finish(check.id, owner="codex", handoff_comment_id="e1")
+        snapshot = run.thread.snapshot()
+        assert run.dispatcher._pending_evidence_revise(snapshot, ready_comment, HEAD_A, 0) is False
+        assert run.dispatcher._verdict_after(snapshot, later_ready, HEAD_A, 0) == set()
 
     @pytest.mark.parametrize(
         "case",

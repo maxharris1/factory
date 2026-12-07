@@ -1470,6 +1470,14 @@ class JobsMixin:
                 ),
             )
             return
+        if self._is_advisory_evidence_job(job, polled):
+            self._record_job_event_once(
+                job,
+                "advisory-failed",
+                "report-gate qa-evidence check failed twice; ticket stays unblocked",
+            )
+            self.queue.mark_failure_handled(job.id)
+            return
         self._mark_stuck_and_wake(
             repo=job.request.repo,
             ticket_id=job.request.ticket_id,
@@ -1506,6 +1514,14 @@ class JobsMixin:
             lagging.past_wait(now, since=paused)
             and job.request.recipient in self._lag_blocked_recipients()
         ):
+            if self._is_advisory_evidence_job(job):
+                self._record_job_event_once(
+                    job,
+                    "advisory-lagging",
+                    "report-gate qa-evidence check lagging past wait; ticket stays unblocked",
+                )
+                self.queue.mark_failure_handled(job.id)
+                return True
             self._mark_stuck_and_wake(
                 repo=job.request.repo,
                 ticket_id=job.request.ticket_id,
@@ -2078,6 +2094,17 @@ class JobsMixin:
             self._record_job_event(connection, job, "retry-skipped", detail, now)
             connection.commit()
         self._log_job_event(job, "retry-skipped", detail)
+
+    def _is_advisory_evidence_job(
+        self, job: Job, ticket: TrackedTicket | None = None
+    ) -> bool:
+        if _detail_field(job.request.detail, "source") != "qa-evidence":
+            return False
+        if _detail_field(job.request.detail, "qa_gate") == "report":
+            return True
+        if ticket is None:
+            ticket = self._polled.get((job.request.repo.lower(), job.request.ticket_id))
+        return ticket is not None and ticket.factory.qa is not None and ticket.factory.qa.gate == "report"
 
     def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None:
         """A restored same-family pair (#206): the ticket goes stuck and no

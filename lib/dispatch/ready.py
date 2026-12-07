@@ -52,6 +52,7 @@ from lib.dispatch.helpers import (
     _evidence_check_dedupe_key,
     _has_questions,
     _is_evidence_check_approve,
+    _is_nonblocking_evidence_verdict,
     _is_full_sha,
     _matching_head,
     _pull_matches,
@@ -1873,7 +1874,7 @@ class ReadyMixin:
                 fields = parse_comment(item.body).as_dict()
             except HandoffError:
                 continue
-            if _is_evidence_check_approve(fields):
+            if _is_evidence_check_approve(fields) or _is_nonblocking_evidence_verdict(ticket, fields):
                 continue
             round_number = _round_number(fields.get("round"))
             if (
@@ -1906,6 +1907,8 @@ class ReadyMixin:
         head: str,
         review_round: int,
     ) -> bool:
+        if ticket.factory.qa is None or ticket.factory.qa.gate != "block":
+            return False
         state, _ = self._review_context(ticket)
         if state not in APPROVE_ROUND_STATES:
             return False
@@ -1985,7 +1988,7 @@ class ReadyMixin:
                 fields = parse_comment(item.body).as_dict()
             except HandoffError:
                 continue
-            if _is_evidence_check_approve(fields):
+            if _is_evidence_check_approve(fields) or _is_nonblocking_evidence_verdict(ticket, fields):
                 continue
             round_number = _round_number(fields.get("round"))
             if (
@@ -2150,6 +2153,11 @@ class ReadyMixin:
                     head=head,
                     round_number=review_round,
                     source="qa-evidence",
+                    qa_gate=(
+                        "report"
+                        if ticket.factory.qa is not None and ticket.factory.qa.gate == "report"
+                        else None
+                    ),
                 ),
             ),
             dedupe_key=key,

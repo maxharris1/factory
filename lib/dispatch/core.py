@@ -430,9 +430,16 @@ class DispatcherBase:
     def _latest_step(
         self,
         ticket: TrackedTicket,
+        *,
+        include_advisory_evidence: bool = False,
     ) -> tuple[str, str, str | None, int, bool] | None:
+        skip_advisory = (
+            not include_advisory_evidence
+            and ticket.factory.qa is not None
+            and ticket.factory.qa.gate == "report"
+        )
         with self._connect() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 """
                 SELECT id, action, recipient, head, generation, detail
                 FROM jobs
@@ -442,20 +449,22 @@ class DispatcherBase:
                   )
                   AND attempt = 1
                 ORDER BY created_at DESC, rowid DESC
-                LIMIT 1
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-            detail = None if row is None else job_detail.load_row(connection, row["id"], row["detail"])
-        if row is None:
-            return None
-        return (
-            str(row["action"]),
-            str(row["recipient"]),
-            str(row["head"]) if row["head"] is not None else None,
-            int(row["generation"]),
-            _detail_field(detail, "source") == "qa-evidence",
-        )
+            ).fetchall()
+            for row in rows:
+                detail = job_detail.load_row(connection, row["id"], row["detail"])
+                evidence_check = _detail_field(detail, "source") == "qa-evidence"
+                if skip_advisory and evidence_check:
+                    continue
+                return (
+                    str(row["action"]),
+                    str(row["recipient"]),
+                    str(row["head"]) if row["head"] is not None else None,
+                    int(row["generation"]),
+                    evidence_check,
+                )
+        return None
 
     def _open_pull_confirmed(self, ticket: TrackedTicket, head: str) -> bool:
         reader = self._fresh_reader

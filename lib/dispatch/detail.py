@@ -835,6 +835,7 @@ class DetailMixin:
         unmapped: str | None = None,
         qa_findings: QaFix | None = None,
         source: str | None = None,
+        qa_gate: str | None = None,
         size_flag: dict[str, int | float] | None = None,
         resume_answer_ids: tuple[str, ...] = (),
         workflow_state: str | None = None,
@@ -870,6 +871,8 @@ class DetailMixin:
             context["instruction"] = instruction
         if source is not None:
             context["source"] = source
+        if qa_gate is not None:
+            context["qa_gate"] = qa_gate
         if action == "build" and ticket.current_head is not None:
             context["start_head"] = ticket.current_head
         if action in ("plan", "build") and ticket.brief_text:
