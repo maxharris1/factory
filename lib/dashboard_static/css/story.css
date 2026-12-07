@@ -78,6 +78,34 @@
 .lr-tile{padding:8px 10px;background:var(--dim);box-shadow:var(--elev)}
 .lr-tile b{display:block;font-size:16px;line-height:1.25;font-weight:600;font-variant-numeric:tabular-nums;color:var(--text)}
 .lr-tile span{color:var(--muted)}
+.jd-box{position:relative;overflow-x:auto;box-shadow:var(--elev)}
+.jd-box canvas{display:block;width:1000px;max-width:none}
+.journey{position:absolute;inset:0;margin:0;padding:0;list-style:none;width:1000px}
+.journey li{display:contents}
+.journey button{position:absolute;padding:0;border:0;background:transparent;cursor:pointer}
+.journey button:focus-visible{outline:2px solid var(--accent)}
+.journey .step{display:none}
+.jd-cap{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 12px;padding:10px 12px;border-top:1px solid var(--line);font:12px/1.5 var(--mono)}
+.jd-cap .idx{color:var(--muted)}
+.jd-cap .st{font-size:13px;font-weight:600;color:var(--text)}
+.jd-cap.now .st{color:var(--accent)}
+.jd-cap.shipped .st{color:#9ece6a}
+.jd-cap.stopped .st{color:#f7768e}
+.jd-cap .end{font-size:13px;font-weight:600;white-space:nowrap;color:var(--m)}
+.jd-cap .who{padding:0 6px;border:1px solid var(--m);color:var(--m);font-size:11px;line-height:1.6;white-space:nowrap}
+.jd-cap .dur{color:var(--text);white-space:nowrap}
+.jd-cap .note{flex:1 1 240px;min-width:0;font:13px/1.5 var(--sans);color:var(--text-2)}
+.jd-ctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 12px 12px;font:12px/1.5 var(--mono);color:#8b93b8}
+.jd-ctl .axis{display:flex;gap:0}
+.jd-ctl button{height:44px;padding:0 12px;font:inherit;font-size:12px;cursor:pointer;background:#1f2230;color:#c0caf5;border:1px solid #414868}
+.jd-ctl button[aria-pressed="true"]{background:rgba(158,206,106,0.09);color:#9ece6a;border-color:#9ece6a}
+.jd-ctl .gap{flex:1 1 0}
+.jd-ctl .key{display:flex;align-items:center;gap:6px}
+.jd-ctl .key i{width:12px;height:8px;background:var(--m)}
+.jd-ctl .key i.off{width:4px;height:12px;background:repeating-linear-gradient(180deg,var(--m) 0 4px,transparent 4px 8px)}
+.jd-ctl .endnote{display:none;font-weight:600;color:var(--m)}
+.jd-panel .count .tap{display:none}
+@media (scripting:none){.jd-box canvas,.journey button,.jd-ctl .axis,.jd-ctl [data-replay]{display:none}.journey{position:static;width:auto;padding:8px 12px 8px 36px;list-style:decimal;font:12px/1.6 var(--mono);color:var(--text-2)}.journey li{display:list-item}.journey .step{display:inline}}
 @media (max-width:699.98px){
 .ticketpage{gap:12px}
 .ticketpage .jd-hero .body{flex-direction:column;align-items:stretch;gap:12px;padding:12px}
@@ -97,6 +125,15 @@
 .ticketpage .lr-cols{gap:12px}
 .ticketpage .lr-col{flex:1 0 100%}
 .lr-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+.ticketpage canvas.jd-journey{width:auto;max-width:100%}
+.ticketpage .journey{width:auto}
+.ticketpage .jd-cap{padding:8px 12px}
+.ticketpage .jd-cap .idx,.ticketpage .jd-cap .note,.ticketpage .jd-cap .end{display:none}
+.ticketpage .jd-ctl{gap:6px 10px;padding:0 12px 8px}
+.ticketpage .jd-ctl .axis,.ticketpage .jd-ctl .gap,.ticketpage .jd-ctl .key.stop,.ticketpage .jd-ctl .key.hop,.ticketpage .jd-ctl .endnote~.key{display:none}
+.ticketpage .jd-ctl .endnote{display:inline}
+.ticketpage .count .desk{display:none}
+.ticketpage .count .tap{display:inline}
 }
 #storyview{grid-column:1/-1;min-width:0}
 .st-say{display:flex;flex-direction:column;gap:4px}

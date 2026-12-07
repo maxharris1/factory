@@ -114,7 +114,7 @@ def test_chart_colours_come_from_who_never_from_the_phase() -> None:
     assert set(TINT) == set(FLOWMAP_TINT) == WHO
     assert TINT == FLOWMAP_TINT
     assert STOP_RED == ticket_detail.STOP_TINT
-    css = ticket_detail.CSS
+    css = ticket_detail.CSS + story.CSS
     assert not re.search(r"\.g-[a-z]+", css)
     assert not re.search(r"--g:var\(--(?:codex|cursor|claude|gemini|grok)\)", css)
 
@@ -750,12 +750,12 @@ def test_the_script_names_each_journey_step_the_same_way(tmp_path: Path) -> None
 
 
 def test_no_script_css_shows_the_step_list_and_hides_canvases_and_dead_controls() -> None:
-    css = ticket_detail.CSS
-    assert ".journey .step{display:none}" in css
-    block = re.search(r"@media \(scripting:none\)\{(.*)\}\n", css).group(1)
+    assert ".journey .step{display:none}" in story.CSS
+    block = re.search(r"@media \(scripting:none\)\{(.*)\}\n", story.CSS).group(1)
     hidden = re.search(r"^([^{]*)\{display:none\}", block).group(1).split(",")
-    assert set(hidden) == {".jd-box canvas", ".journey button", ".jd-ctl .axis", ".jd-ctl [data-replay]", ".jd-chart .jd-box"}
+    assert set(hidden) == {".jd-box canvas", ".journey button", ".jd-ctl .axis", ".jd-ctl [data-replay]"}
     assert ".journey .step{display:inline}" in block
+    assert "@media (scripting:none){.jd-chart .jd-box{display:none}}\n" in ticket_detail.CSS
 
 
 def test_a_queued_job_s_live_run_says_not_started_yet(tmp_path: Path) -> None:
@@ -2971,7 +2971,7 @@ def test_the_ticket_css_lays_the_sections_out_as_one_column_at_every_width() -> 
 
 
 def test_the_ticket_css_keeps_the_journey_canvas_1000px_wide_and_fits_it_on_a_phone() -> None:
-    wide, phone_media, phone = ticket_detail.CSS.partition(f"@media {ticket_detail.PHONE}{{")
+    wide, phone_media, phone = story.CSS.partition(f"@media {story.PHONE}{{")
     assert phone_media
     assert ".jd-box canvas{display:block;width:1000px;max-width:none}" in wide
     assert ".jd-box canvas{display:block;width:1000px;max-width:none}" not in phone
