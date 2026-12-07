@@ -357,6 +357,22 @@ def test_qa_park_is_charted_from_review() -> None:
     assert ("waiting-max", "ship") not in CHART_TRANSITIONS
 
 
+def test_qa_fail_labels_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, want in (
+        ("APPROVE with QA FAIL, fix round", [("review", "fixing")]),
+        ("APPROVE with QA FAIL at the cap", [("review", "capped")]),
+        ("QA drift FAIL", [("review", "waiting-max")]),
+    ):
+        drawn = [
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        ]
+        assert drawn == want
+
+
 @pytest.mark.parametrize(
     ("bad", "message"),
     [
