@@ -148,6 +148,24 @@ INBOX_BRIEFS_POLLED = {
     },
     "confidence": "medium",
 }
+STUCK_BRIEF = {
+    "tldr": "Build #6 never went green, and the last run stopped with the suite still red.",
+    "decision_prompt": "Requeue the build, hand it off, or close #6.",
+    "why_it_matters": "Nothing downstream moves until #6 has a green build.",
+    "recommended": {
+        "kind": "action",
+        "id": "retry",
+        "reason": "The last run's transcript shows one flaky suite; a fresh run is cheap.",
+    },
+    "choices": [],
+    "action_context": {"retry": "Requeues the build of #6 on a fresh worker."},
+    "confidence": "medium",
+}
+STUCK_TRANSCRIPT = (
+    {"kind": "assistant", "text": "Running the suite for #6."},
+    {"kind": "tool_start", "title": "pytest", "status": "running"},
+    {"kind": "tool_end", "title": "pytest", "status": "error", "output_preview": "2 failed, 41 passed"},
+)
 TICKET_QA_TICKETS = (
     ("101", "review", 1, None, ("intake", "building", "review")),
     ("102", "fixing", 1, None, ("intake", "building", "review", "fixing")),
@@ -301,6 +319,35 @@ def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: 
              json.dumps({"scenarios": [{"id": "s-" + k.removeprefix("qa-"), "result": v} for k, v in QA_SCENARIOS.items()]}),
              at + 10, at + 75),
         )
+
+
+def seed_stuck_run(queue: SQLiteJobQueue, clock: list[float], run: Path, now: float) -> None:
+    ticket, state, _, reason, states = TICKETS[2]
+    at = walked(states, now)["building"]
+    clock[0] = at + 5
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id=ticket, action="build", recipient="claude", source_comment_id="qa-6-build",
+        timeout_seconds=600,
+    ), dedupe_key="qa-lane-6-build")
+    job = queue.claim("claude")
+    clock[0] = at + 80
+    queue.finish(job.id, owner="claude", handoff_comment_id=None)
+    replay = run / "replay" / job.id
+    replay.mkdir(parents=True)
+    (replay / "stream.jsonl").write_text("".join(
+        json.dumps({"seq": seq, "ts": at + 5 + seq, **record}) + "\n" for seq, record in enumerate(STUCK_TRANSCRIPT, 1)
+    ), encoding="utf-8")
+    with queue.connect() as connection:
+        telemetry.ensure_table(connection)
+        insert_telemetry(connection, job.id, "claude", at + 80, replay, finished_at=at + 80)
+        wait_brief.ensure_table(connection)
+        connection.execute(
+            "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, brief_json, created_at, "
+            "updated_at) VALUES (?, ?, ?, 'ready', '{}', ?, ?, ?)",
+            (REPO, ticket, wait_key(state, {"why": "stuck", "comment_id": None, "detail": reason}),
+             json.dumps(STUCK_BRIEF), now - 60, now - 30),
+        )
+    clock[0] = now
 
 
 def seed_usage(queue: SQLiteJobQueue, now: float) -> None:
@@ -879,6 +926,7 @@ def seed(run: Path, now: float) -> SQLiteJobQueue:
     clock = [now]
     queue = SQLiteJobQueue(run / "orch.db", clock=lambda: clock[0])
     seed_tickets(queue, clock, now, write_qa_evidence(evidence_root(run)))
+    seed_stuck_run(queue, clock, run, now)
     seed_usage(queue, now)
     for ticket, action, recipient in JOBS:
         request = JobRequest(
