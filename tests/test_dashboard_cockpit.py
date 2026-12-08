@@ -13,7 +13,7 @@ import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
 from lib.dashboard_page import render_static_assets
-from lib.dashboard_pages.cockpit import _needs_max, inbox_tickets, ticket_cockpit_html
+from lib.dashboard_pages import inbox
 from lib.dashboard_pages.qa_evidence import visual_media
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatch.questions import extract_open_questions
@@ -23,7 +23,8 @@ from lib.max_actions import ACTIONS, applicable, wait_facts, wait_of
 from lib.orch_yml import Approvals
 from lib.qa_evidence import record_evidence_dir
 from lib.queue import SQLiteJobQueue
-from tests.dashboard_test_support import RUN_ID, _body, _make_lane_evidence
+from tests import test_dashboard
+from tests.dashboard_test_support import RUN_ID, _body, _make_lane_evidence, needs_node, run_harness
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -46,6 +47,7 @@ from tests.test_dashboard_http import (
     serve_actions,
     site,
 )
+from tests.test_dashboard_inbox import INBOX_HARNESS, SESSION, _groups
 from tests.test_dispatcher import (
     TRUSTED_LOGINS,
     FakeGrokDelivery,
@@ -64,6 +66,12 @@ MAX_TRUST = {
     **TRUSTED_LOGINS,
     "github": {**TRUSTED_LOGINS["github"], "maxharris1": frozenset({"grok-bot"})},
 }
+WAITING_FOR_OK = "Waiting for your OK"
+KEY_42 = f"{REPO}#42"
+
+
+def _inbox_groups(html: str) -> dict[str, list[str]]:
+    return {label: keys for label, _, keys in _groups(html)}
 
 
 def test_visual_qa_review_wait_offers_approve_changes_and_rerun_actions() -> None:
@@ -240,9 +248,11 @@ def test_snapshot_carries_redact_proof_visual_qa_media_and_redacted_questions(tm
     assert "ghp_123456" not in t43["questions"][0]["text"]
     assert t43["questions"][0]["options"] == ["OAuth", "Key"]
 
-    # Server-rendered pages contain Needs Max panel, inline <img>/<video>, and zero inline scripts
+    # Server-rendered pages list each waiting ticket in the inbox, inline <img>/<video>, and zero inline scripts
     pages = render_pages(snap)
-    assert 'id="needs-max"' in pages["index.html"]
+    groups = _inbox_groups(pages["inbox.html"])
+    assert groups[WAITING_FOR_OK] == [KEY_42]
+    assert groups["A question for you"] == [f"{REPO}#43"]
     assert f'/qa/runs/{RUN_ID}/lane-1/qa-1/01-landing-desktop-1440x900.png' in pages["index.html"]
     assert f'/qa/runs/{RUN_ID}/lane-1/qa-1/walkthrough.webm' in pages["index.html"]
     assert "<script>" not in pages["index.html"]
@@ -591,10 +601,17 @@ def _assert_no_report(snap: dict, run_id: str) -> None:
     assert "visual_qa" not in t42
     index = render_pages(snap)["index.html"]
     detail = ticket_view(snap, f"{REPO}#42")
-    assert 'id="needs-max"' in index and 'id="ticket-cockpit"' in detail
+    assert 'id="ticket-cockpit"' in detail
     for page in (index, detail):
         assert "full QA report" not in page
         assert f"/qa/runs/{run_id}" not in page
+
+
+def _assert_no_inbox_report(snap: dict, run_id: str) -> None:
+    page = render_pages(snap)["inbox.html"]
+    assert _inbox_groups(page)[WAITING_FOR_OK] == [KEY_42]
+    assert "full QA report" not in page
+    assert f"/qa/runs/{run_id}" not in page
 
 
 def test_a_pruned_held_run_keeps_the_hold_but_offers_no_report_or_gallery(tmp_path: Path) -> None:
@@ -603,7 +620,9 @@ def test_a_pruned_held_run_keeps_the_hold_but_offers_no_report_or_gallery(tmp_pa
     _prune(db, RUN_ID)
 
     assert (evidence_dir / "lane-1" / "qa-1" / "walkthrough.webm").is_file()
-    _assert_no_report(collect_snapshot(db, log, now=NOW), RUN_ID)
+    snap = collect_snapshot(db, log, now=NOW)
+    _assert_no_report(snap, RUN_ID)
+    _assert_no_inbox_report(snap, RUN_ID)
 
 
 def test_a_carried_hold_whose_source_run_is_pruned_offers_no_report(tmp_path: Path) -> None:
@@ -615,7 +634,9 @@ def test_a_carried_hold_whose_source_run_is_pruned_offers_no_report(tmp_path: Pa
     )
     _prune(db, RUN_ID)
 
-    _assert_no_report(collect_snapshot(db, log, now=NOW), RUN_ID)
+    snap = collect_snapshot(db, log, now=NOW)
+    _assert_no_report(snap, RUN_ID)
+    _assert_no_inbox_report(snap, RUN_ID)
 
 
 def test_carried_gallery_survives_rerun_qa_while_replacement_runs(tmp_path: Path) -> None:
@@ -650,7 +671,7 @@ def test_carried_gallery_survives_rerun_qa_while_replacement_runs(tmp_path: Path
     assert ["".join(m["path_parts"]) for m in ticket_after["visual_qa"]["media"]] == ["qa-1/screen.png"]
 
 
-def test_held_merge_queue_ticket_surfaces_in_needs_max_and_accepts_ok_endpoints(
+def test_held_merge_queue_ticket_waits_for_your_ok_in_the_inbox_and_accepts_ok_endpoints(
     serve_actions, fake_github, actions_site: Path, tmp_path: Path
 ) -> None:
     held_row = {
@@ -675,11 +696,10 @@ def test_held_merge_queue_ticket_surfaces_in_needs_max_and_accepts_ok_endpoints(
         "state_age_seconds": 60,
     }
     snap = {"schema": "factory-dashboard/v1", "tickets": [held_row, unheld_row]}
-    assert [row["ticket_id"] for row in inbox_tickets(snap)] == ["42"]
-    html = _needs_max(snap)
-    assert 'data-ck-group="merge-ok"' in html
-    assert "maxharris1/factory#42" in html
-    assert "maxharris1/factory#43" not in html
+    assert [row["ticket_id"] for row in inbox.waiting_rows(snap)] == ["42"]
+    html = inbox.inbox_main(snap)
+    assert _inbox_groups(html) == {WAITING_FOR_OK: [KEY_42]}
+    assert f"{REPO}#43" not in html
 
     (actions_site / "status.json").write_text(json.dumps(snap), encoding="utf-8")
     fake_github.heads[("maxharris1/factory", 42)] = HEAD_A
@@ -758,9 +778,22 @@ def _run_cockpit_js(tmp_path: Path, body: str) -> dict:
     return json.loads(run.stdout.strip())
 
 
+@needs_node
 def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
     tmp_path: Path,
 ) -> None:
+    db, log = test_dashboard.seeded(tmp_path / "db")
+    held = {"repo": REPO, "ticket_id": "42", "pr": "42", "source": "#42", "state": "merge-queue",
+            "wait": {"why": "awaiting-ok", "comment_id": "55", "detail": None}, "actions": ["ok", "close"]}
+    snap = {**collect_snapshot(db, log, now=NOW), "tickets": [held]}
+    expired = {"/api/head": {"status": 502, "body": {"error": "github", "github_status": 401}}}
+    out = run_harness(tmp_path / "inbox", INBOX_HARNESS, render_static_assets(snap)["app.js"], snap, "inbox",
+                      ["in-list", "in-card", "in-toast"],
+                      [["settle", None], ["click", {"attr": {"data-key": KEY_42}}], ["settle", None]],
+                      evals=SESSION | expired)
+    assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in out["text"]["in-card"]
+    assert '<button type="button">Sign in with GitHub</button>' in out["html"]["in-card"]
+
     result = _run_cockpit_js(
         tmp_path,
         "async function run() {\n"
@@ -771,9 +804,6 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         "  ckOpenAction(stPlain, 'ok');\n"
         "  var prefillPlain = stPlain.text.value;\n"
         "  await Promise.resolve(); await Promise.resolve();\n"
-        "  var expiredTexts = stPlain.out.children.map(function (c) { return c.textContent; });\n"
-        "  var expiredClass = stPlain.out.className;\n"
-        "  stPlain.out.children[1].listeners.click();\n"
         "\n"
         "  var st403 = ckEnsureState('index:403');\n"
         "  st403.ticket = stPlain.ticket;\n"
@@ -799,17 +829,13 @@ def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
         "  var visBtn = stVis.send.textContent;\n"
         "\n"
         "  console.log(JSON.stringify({\n"
-        "    prefillPlain: prefillPlain, expiredTexts: expiredTexts, expiredClass: expiredClass,\n"
-        "    reloaded: reloaded, text403: text403, plainBtn: plainBtn,\n"
+        "    prefillPlain: prefillPlain, text403: text403, plainBtn: plainBtn,\n"
         "    prefillVis: prefillVis, visBtn: visBtn\n"
         "  }));\n"
         "}\n"
     )
     assert result == {
         "prefillPlain": "Merge OK from Mission Control.",
-        "expiredTexts": ["GitHub session expired — ", "Sign in again"],
-        "expiredClass": "ck-status ck-conflict",
-        "reloaded": 1,
         "text403": "error: github 403 (SSO required)",
         "plainBtn": "Merge OK aaaaaaa",
         "prefillVis": "Visual QA approved from Mission Control.",
