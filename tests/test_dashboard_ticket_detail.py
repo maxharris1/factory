@@ -4395,9 +4395,9 @@ BROWSER_PAGES = {"floor": ("fl-work", ""), **DRAWER_PAGES}
 FRAMES = f"/api/jobs/{DRAWER_JOB}/browser/frames/"
 
 
-def _shot(seq: int, frame: str, url: str, action: str) -> list:
+def _shot(seq: int, frame: str, url: str, action: str, key_moment: bool = False) -> list:
     return ["frame", [-1, {"seq": seq, "ts": 1800000000.0 + seq, "kind": "browser", "frame_id": frame, "url": url,
-                           "action": action, "key_moment": False}]]
+                           "action": action, "key_moment": key_moment}]]
 
 
 def _browser(tmp_path: Path, page: str, actions: list, has_browser: bool = False) -> dict:
@@ -4430,7 +4430,9 @@ def test_a_browser_record_renders_the_latest_frame_and_its_overlay(tmp_path: Pat
     at = time.strftime("%H:%M:%S", time.localtime(1800000002.0))
     assert seen["browser"] == {"hidden": False, "open": True, "summary": "Browser", "src": FRAMES + "000002.jpg",
                                "img": True, "url": "http://a/two", "action": "click #save", "ts": at, "mode": "LIVE",
-                               "pressed": "false", "expired": False}
+                               "pressed": "false", "expired": False, "timeline": True, "min": "0", "max": "1",
+                               "value": "1", "scrubDisabled": False, "prevDisabled": True, "nextDisabled": True,
+                               "ticks": []}
     assert seen["frames"] == []
 
 
@@ -4451,3 +4453,132 @@ def test_an_expired_frame_shows_a_placeholder_and_the_transcript_keeps_streaming
     nxt = snap["next"]["browser"]
     assert (nxt["expired"], nxt["img"], nxt["src"]) == (False, True, FRAMES + "000004.jpg")
     assert snap["closed"]["hidden"] is True
+
+
+@needs_node
+@pytest.mark.parametrize("page", BROWSER_PAGES)
+def test_live_mode_follows_the_latest_frame_and_scrubbing_holds(tmp_path: Path, page: str) -> None:
+    snap = _browser(tmp_path, page, [
+        _shot(1, "000001", "http://a/one", "navigate"),
+        _shot(2, "000002", "http://a/two", "frame"),
+        _shot(3, "000003", "http://a/three", "frame"),
+        ["snap", "live"],
+        ["slide", 0], ["snap", "scrubbed"],
+        _shot(4, "000004", "http://a/four", "click", key_moment=True), ["snap", "held"],
+        ["img", ["error", -1]],
+        _shot(5, "000005", "http://a/five", "frame"), ["snap", "held_expired"],
+        ["click", {"cls": "sd-browser-mode"}], ["snap", "resumed"],
+        _shot(6, "000006", "http://a/six", "frame"), ["snap", "following"],
+        ["click", {"cls": "sd-browser-mode"}],
+        _shot(7, "000007", "http://a/seven", "frame"), ["snap", "paused_by_toggle"],
+    ])
+    live = snap["live"]["browser"]
+    assert (live["mode"], live["pressed"], live["src"], live["value"], live["max"]) == (
+        "LIVE", "false", FRAMES + "000003.jpg", "2", "2")
+    scrubbed = snap["scrubbed"]["browser"]
+    assert (scrubbed["mode"], scrubbed["pressed"], scrubbed["src"], scrubbed["url"], scrubbed["value"],
+            scrubbed["max"]) == ("Scrubbing", "true", FRAMES + "000001.jpg", "http://a/one", "0", "2")
+    held = snap["held"]["browser"]
+    assert (held["mode"], held["pressed"], held["src"], held["url"], held["value"], held["max"],
+            held["nextDisabled"]) == ("Scrubbing", "true", FRAMES + "000001.jpg", "http://a/one", "0", "3", False)
+    held_exp = snap["held_expired"]["browser"]
+    assert (held_exp["src"], held_exp["max"], held_exp["expired"]) == (FRAMES + "000001.jpg", "4", True)
+    resumed = snap["resumed"]["browser"]
+    assert (resumed["mode"], resumed["pressed"], resumed["src"], resumed["value"], resumed["max"],
+            resumed["expired"]) == ("LIVE", "false", FRAMES + "000005.jpg", "4", "4", False)
+    following = snap["following"]["browser"]
+    assert (following["mode"], following["src"], following["value"], following["max"]) == (
+        "LIVE", FRAMES + "000006.jpg", "5", "5")
+    paused = snap["paused_by_toggle"]["browser"]
+    assert (paused["mode"], paused["pressed"], paused["src"], paused["value"], paused["max"]) == (
+        "Scrubbing", "true", FRAMES + "000006.jpg", "5", "6")
+
+
+@needs_node
+@pytest.mark.parametrize("page", BROWSER_PAGES)
+def test_key_moment_ticks_and_jump_navigation(tmp_path: Path, page: str) -> None:
+    snap = _browser(tmp_path / "single", page, [
+        _shot(1, "000001", "http://a/0", "navigation", key_moment=True), ["snap", "single"],
+    ])
+    single = snap["single"]["browser"]
+    assert single["ticks"] == [{"index": 0, "kind": "navigation", "left": "0%", "title": "navigation"}]
+    assert (single["scrubDisabled"], single["prevDisabled"], single["nextDisabled"]) == (True, True, True)
+
+    nav = _browser(tmp_path / "nav", page, [
+        _shot(1, "000001", "http://a/0", "frame"),
+        _shot(2, "000002", "http://a/1", "navigation", key_moment=True),
+        _shot(3, "000003", "http://a/2", "click", key_moment=True),
+        _shot(4, "000004", "http://a/3", "error", key_moment=True),
+        _shot(5, "000005", "http://a/4", "frame"),
+        ["snap", "end"],
+        ["click", {"cls": "sd-browser-prev"}], ["snap", "at3"],
+        ["click", {"cls": "sd-browser-prev"}], ["snap", "at2"],
+        ["click", {"cls": "sd-browser-prev"}], ["snap", "at1"],
+        ["click", {"cls": "sd-browser-next"}], ["snap", "next2"],
+        ["click", {"cls": "sd-browser-next"}], ["snap", "next3"],
+        ["slide", 0], ["snap", "at0"],
+        ["click", {"cls": "sd-browser-next"}], ["snap", "from0"],
+    ])
+    end = nav["end"]["browser"]
+    assert end["ticks"] == [
+        {"index": 1, "kind": "navigation", "left": "25%", "title": "navigation"},
+        {"index": 2, "kind": "click", "left": "50%", "title": "click"},
+        {"index": 3, "kind": "error", "left": "75%", "title": "error"},
+    ]
+    assert (end["value"], end["prevDisabled"], end["nextDisabled"]) == ("4", False, True)
+    assert (nav["at3"]["browser"]["value"], nav["at3"]["browser"]["src"], nav["at3"]["browser"]["mode"],
+            nav["at3"]["browser"]["prevDisabled"], nav["at3"]["browser"]["nextDisabled"]) == (
+        "3", FRAMES + "000004.jpg", "Scrubbing", False, True)
+    assert (nav["at2"]["browser"]["value"], nav["at2"]["browser"]["src"],
+            nav["at2"]["browser"]["prevDisabled"], nav["at2"]["browser"]["nextDisabled"]) == (
+        "2", FRAMES + "000003.jpg", False, False)
+    assert (nav["at1"]["browser"]["value"], nav["at1"]["browser"]["src"],
+            nav["at1"]["browser"]["prevDisabled"], nav["at1"]["browser"]["nextDisabled"]) == (
+        "1", FRAMES + "000002.jpg", True, False)
+    assert (nav["next2"]["browser"]["value"], nav["next2"]["browser"]["prevDisabled"],
+            nav["next2"]["browser"]["nextDisabled"]) == ("2", False, False)
+    assert (nav["next3"]["browser"]["value"], nav["next3"]["browser"]["prevDisabled"],
+            nav["next3"]["browser"]["nextDisabled"]) == ("3", False, True)
+    assert (nav["at0"]["browser"]["value"], nav["at0"]["browser"]["prevDisabled"],
+            nav["at0"]["browser"]["nextDisabled"]) == ("0", True, False)
+    assert nav["from0"]["browser"]["value"] == "1"
+
+
+@needs_node
+@pytest.mark.parametrize("page", REPLAY_PAGES)
+def test_replay_renders_the_full_timeline_and_allows_scrubbing(tmp_path: Path, page: str) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    root, hash_ = REPLAY_PAGES[page]
+    snap = _run_drawer(tmp_path, _replayable(_snapshot(tmp_path)), [
+        ["click", {"attr": {"data-drawer-job": DRAWER_JOB}}],
+        _shot(1, "000001", "http://a/start", "frame"),
+        _shot(2, "000002", "http://a/login", "navigation", key_moment=True),
+        ["frame", [-1, {"seq": 3, "ts": 1800000003.0, "kind": "assistant", "text": "checking login"}]],
+        _shot(4, "000003", "http://a/submit", "click", key_moment=True),
+        _shot(5, "000004", "http://a/fail", "error", key_moment=True),
+        ["end", -1], ["snap", "replayed"],
+        ["slide", 0], ["snap", "scrub0"],
+        ["slide", 1], ["img", ["error", -2]], ["snap", "stale_ok"],
+        ["img", ["error", -1]], ["snap", "expired1"],
+        ["click", {"cls": "sd-browser-next"}], ["snap", "jumped"],
+        ["click", {"cls": "sd-browser-mode"}], ["snap", "latest"],
+    ], page=page, root=root, hash_=hash_)
+    replayed = snap["replayed"]
+    assert replayed["badge"] == "REPLAY"
+    b = replayed["browser"]
+    assert (b["hidden"], b["timeline"], b["min"], b["max"], b["value"], b["scrubDisabled"], b["src"]) == (
+        False, True, "0", "3", "3", False, FRAMES + "000004.jpg")
+    assert b["ticks"] == [
+        {"index": 1, "kind": "navigation", "left": "33.33%", "title": "navigation"},
+        {"index": 2, "kind": "click", "left": "66.67%", "title": "click"},
+        {"index": 3, "kind": "error", "left": "100%", "title": "error"},
+    ]
+    assert (snap["scrub0"]["badge"], snap["scrub0"]["browser"]["src"], snap["scrub0"]["browser"]["mode"]) == (
+        "REPLAY", FRAMES + "000001.jpg", "Scrubbing")
+    assert (snap["stale_ok"]["browser"]["src"], snap["stale_ok"]["browser"]["expired"]) == (
+        FRAMES + "000002.jpg", False)
+    assert (snap["expired1"]["browser"]["expired"], snap["expired1"]["browser"]["img"]) == (True, False)
+    assert (snap["jumped"]["browser"]["value"], snap["jumped"]["browser"]["src"],
+            snap["jumped"]["browser"]["expired"]) == ("2", FRAMES + "000003.jpg", False)
+    assert (snap["latest"]["browser"]["value"], snap["latest"]["browser"]["src"],
+            snap["latest"]["browser"]["mode"]) == ("3", FRAMES + "000004.jpg", "LIVE")

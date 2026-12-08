@@ -1173,7 +1173,7 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection.close()
         assert response.status == 200
         assert all(job in page for job in jobs.values())
-        assert all(f'action="/session-drawer/{verb}"' in page for verb in ("emit", "burst", "plan", "end"))
+        assert all(f'action="/session-drawer/{verb}"' in page for verb in ("emit", "browser", "burst", "plan", "end"))
         assert browser.json("GET", "/api/session")[1]["signed_in"] is False
         assert browser.json("GET", f"/api/jobs/{jobs['live']}/stream")[0] == 401
         status, snapshot = browser.json("GET", "/status.json")
@@ -1206,22 +1206,30 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection, response = browser.request("GET", f"/api/jobs/{jobs['live']}/stream")
         try:
             assert response.status == 200
-            seeded = [json.loads(_sse_block(response)["data"]) for _ in range(10)]
+            seeded = [json.loads(_sse_block(response)["data"]) for _ in range(13)]
             assert [(r["seq"], r["kind"]) for r in seeded] == [
                 (1, "assistant"), (2, "plan"), (3, "tool_start"), (4, "browser"), (5, "tool_end"), (6, "subagent"),
-                (7, "tool_start"), (8, "tool_end"), (9, "steer"), (10, "error")]
+                (7, "tool_start"), (8, "tool_end"), (9, "steer"), (10, "error"),
+                (11, "browser"), (12, "browser"), (13, "browser")]
             assert {k: seeded[8][k] for k in ("op", "status", "pinned_to_pr")} == {
                 "op": "nudge", "status": "applied", "pinned_to_pr": True}
-            assert "emitted seq 11" in _submit(browser, "/session-drawer/emit")
+            for frame_id in ("000001", "000002", "000003", "000004"):
+                assert browser.status(f"/api/jobs/{jobs['live']}/browser/frames/{frame_id}.jpg") == 200
+            assert "emitted seq 14" in _submit(browser, "/session-drawer/emit")
             assert json.loads(_sse_block(response)["data"]) | {"ts": 0} == {
-                "seq": 11, "ts": 0, "kind": "assistant", "text": "frame 11"}
-            assert "emitted seq 12" in _submit(browser, "/session-drawer/plan")
+                "seq": 14, "ts": 0, "kind": "assistant", "text": "frame 14"}
+            assert "emitted seq 15" in _submit(browser, "/session-drawer/plan")
             plan = json.loads(_sse_block(response)["data"])
-            assert (plan["seq"], plan["kind"], {step["status"] for step in plan["plan"]}) == (12, "plan", {"done"})
-            assert "emitted seq 13-52" in _submit(browser, "/session-drawer/burst")
+            assert (plan["seq"], plan["kind"], {step["status"] for step in plan["plan"]}) == (15, "plan", {"done"})
+            assert "emitted seq 16 (frame 000005)" in _submit(browser, "/session-drawer/browser")
+            shot = json.loads(_sse_block(response)["data"])
+            assert (shot["seq"], shot["kind"], shot["frame_id"], shot["action"], shot["key_moment"]) == (
+                16, "browser", "000005", "navigate", False)
+            assert browser.status(f"/api/jobs/{jobs['live']}/browser/frames/000005.jpg") == 200
+            assert "emitted seq 17-56" in _submit(browser, "/session-drawer/burst")
             burst = [json.loads(_sse_block(response)["data"]) for _ in range(40)]
             assert [(r["seq"], r["kind"], r["text"]) for r in burst] == [
-                (seq, "assistant", f"frame {seq}") for seq in range(13, 53)]
+                (seq, "assistant", f"frame {seq}") for seq in range(17, 57)]
             assert "ended" in _submit(browser, "/session-drawer/end")
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
@@ -1230,10 +1238,12 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         connection, response = browser.request("GET", f"/api/jobs/{replay}/stream")
         try:
             assert response.status == 200
-            replayed = [json.loads(_sse_block(response)["data"]) for _ in range(4)]
+            replayed = [json.loads(_sse_block(response)["data"]) for _ in range(6)]
             assert [(r["seq"], r["kind"]) for r in replayed] == [
-                (1, "assistant"), (2, "assistant"), (3, "assistant"), (4, "steer")]
+                (1, "assistant"), (2, "assistant"), (3, "assistant"), (4, "steer"), (5, "browser"), (6, "browser")]
             assert {k: replayed[3][k] for k in fixture.DRAWER_REPLAY_STEER} == fixture.DRAWER_REPLAY_STEER
+            for frame_id in ("000001", "000002"):
+                assert browser.status(f"/api/jobs/{replay}/browser/frames/{frame_id}.jpg") == 200
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
             connection.close()
@@ -1267,13 +1277,14 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
     for forbidden in ("python3 deploy/qa-dashboard-lane.py", "dispatchEvent", "QA_LANE_AUTH"):
         assert forbidden not in doc, forbidden
     for token in (
-        lane.DRAWER_PREFIX, "Emit frame", "Advance plan", "End stream", "emitted seq 11", "emitted seq 12", "`ended`",
+        lane.DRAWER_PREFIX, "Emit frame", "Emit browser frame", "Advance plan", "End stream", "emitted seq 14",
+        "emitted seq 15", "emitted seq 16 (frame 000005)", "`ended`",
         "Sign in with GitHub", ".sd-say", ".sd-tool", "sd-tool-error", ".sd-error", ".sd-status", ".sd-dur",
         ".sd-preview", "`2.5s`", "`3 passed in 0.41s`", "`exit 1: deploy refused`", "`Rate limited, retrying`",
         "`Plan · 1 of 3 done`", "`Plan · 3 of 3 done`", "`Sub-agents · 2 spawned · 1 running`", lane.DRAWER_IGNORED,
         lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
         "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
-        "live: <job> missing: <job> none: <job> replay: <job>", "Emit burst", "emitted seq 13-52", "Jump to live",
+        "live: <job> missing: <job> none: <job> replay: <job>", "Emit burst", "emitted seq 17-56", "Jump to live",
         ".sd-jump", ".sd-body", "mouse wheel", ".sd-steer-event", "`delivered`", "`pinned to PR`", "`nudge`",
         "`pause`", "`queued`", "`PAUSED`", "`paused` chip", ".sd-badge-paused", "`Replay`",
         "button.replay[data-drawer-job=\"<replay>\"]",
@@ -1303,32 +1314,75 @@ def _journey_step(drive: str, name: str) -> str:
 def test_session_drawer_tab_order_steps_match_where_the_pin_is_enabled_and_the_browser_panel_shows() -> None:
     drive = _section((FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8"),
                      "Driving it with verify-factory")
-    browser_no_pin = ("confirm focus visits `.sd-browser-mode`, `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` "
-                      "and `.sd-steer-stop` in that order")
+    browser_no_pin = ("confirm focus visits `.sd-browser-mode`, `.sd-browser-prev`, `.sd-browser-scrub`, "
+                      "`.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` and `.sd-steer-stop` in that order")
     pin_no_browser = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-pin input`, "
                       "`.sd-steer-toggle` and `.sd-steer-stop` in that order")
     steer, pin = _journey_step(drive, "Steer"), _journey_step(drive, "Pin to PR")
     assert any(record["kind"] == "browser" for _, record in _lane().DRAWER_TRANSCRIPT)
     assert browser_no_pin in steer and pin_no_browser not in steer
-    assert "disabled `.sd-steer-pin input` is skipped" in steer
+    assert "disabled `.sd-browser-next` and `.sd-steer-pin input` are skipped" in steer
     assert ("Click the `.sd-browser` summary to collapse the panel, focus `Close` and press Tab: confirm focus lands on "
-            "`.sd-steer-input`, because the collapsed panel's `.sd-browser-mode` is skipped") in steer
+            "`.sd-steer-input`, because the collapsed panel's `.sd-browser-mode`, `.sd-browser-prev` and "
+            "`.sd-browser-scrub` are skipped") in steer
     assert pin_no_browser in pin and browser_no_pin not in pin and "`.sd-browser` is hidden" in pin
 
 
 def test_session_drawer_journey_drives_an_expired_frame_live() -> None:
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
-    route = '`page.route("**/api/jobs/<live>/browser/frames/000001.jpg", lambda route: route.fulfill(status=404), times=1)`'
+    route = '`page.route("**/api/jobs/<live>/browser/frames/000005.jpg", lambda route: route.fulfill(status=404), times=1)`'
     expired = _journey_step(drive, "Expired frame")
-    for token in (route, "`GET /api/jobs/<live>/browser/frames/000001.jpg` answers 404", "`img.sd-browser-img` is hidden",
-                  "`.sd-browser-expired` is visible and reads `Frame expired`", "`emitted seq 55`", "`frame 55`",
+    for token in (route, "`GET /api/jobs/<live>/browser/frames/000005.jpg` answers 404", "`img.sd-browser-img` is hidden",
+                  "`.sd-browser-expired` is visible and reads `Frame expired`", "`emitted seq 59`", "`frame 59`",
                   "no pageerror", "frame-expired.png"):
         assert token in expired, token
     proof = _journey_step(drive, "Proof")
-    assert "routed `GET /api/jobs/<live>/browser/frames/000001.jpg -> 404`" in proof and "frame-expired.png" in proof
+    assert "routed `GET /api/jobs/<live>/browser/frames/000005.jpg -> 404`" in proof and "frame-expired.png" in proof
     assert "49 frames" in _journey_step(drive, "End turns LIVE into REPLAY")
     assert "404 cases are covered by the Node harness" not in _section(doc, "Sub-features")
+
+
+def test_session_drawer_journey_drives_browser_timeline_ticks_jumps_and_scrubbing() -> None:
+    lane = _lane()
+    browsers = [record for _, record in lane.DRAWER_TRANSCRIPT if record["kind"] == "browser"]
+    assert len(browsers) >= 4
+    key_actions = {record["action"] for record in browsers if record.get("key_moment") is True}
+    assert {"navigate", "click", "error"} <= key_actions
+    assert any(record.get("key_moment") is False for record in browsers)
+    replay_browsers = [record for record in getattr(lane, "DRAWER_REPLAY_BROWSER", ())]
+    assert len(replay_browsers) >= 2 and all(record.get("key_moment") is True for record in replay_browsers)
+
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    sub = _section(doc, "Sub-features")
+    browser_sub = next(line for line in sub.splitlines() if line.startswith("- `session-drawer-browser` "))
+    for token in (".sd-browser-timeline", ".sd-browser-scrub", ".sd-browser-tick", ".sd-browser-prev",
+                  ".sd-browser-next", "`Scrubbing`", '`aria-pressed="true"`'):
+        assert token in browser_sub, token
+
+    drive = _section(doc, "Driving it with verify-factory")
+    panel = _journey_step(drive, "Browser panel")
+    for token in ("000004.jpg", ".sd-browser-timeline", ".sd-browser-scrub", '`max="3"`', '`value="3"`',
+                  ".sd-browser-tick", ".sd-browser-tick-navigation", ".sd-browser-tick-click",
+                  ".sd-browser-tick-error", "`.sd-browser-prev`", "`.sd-browser-next`"):
+        assert token in panel, token
+
+    timeline = _journey_step(drive, "Browser timeline")
+    for token in ("◀ key", "key ▶", ".sd-browser-prev", ".sd-browser-next", ".sd-browser-scrub",
+                  ".sd-browser-mode", "`Scrubbing`", '`aria-pressed="true"`', "`LIVE`", '`aria-pressed="false"`',
+                  "Emit browser frame", "emitted seq 16 (frame 000005)", "000003.jpg", "000005.jpg",
+                  '`max="4"`', "browser-timeline.png"):
+        assert token in timeline, token
+
+    replay_step = _journey_step(drive, "Replay on the ticket page, signed in")
+    for token in (".sd-browser-scrub", '`max="1"`', ".sd-browser-tick", "◀ key", "000001.jpg", "000002.jpg"):
+        assert token in replay_step, token
+
+    end_step = _journey_step(drive, "End turns LIVE into REPLAY")
+    assert ".sd-browser-scrub" in end_step and "◀ key" in end_step
+
+    proof = _journey_step(drive, "Proof")
+    assert "browser-timeline.png" in proof
 
 
 def test_session_drawer_journey_drives_pin_to_pr_and_the_steering_reviewer_badge() -> None:
