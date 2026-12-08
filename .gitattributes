@@ -1,3 +1,5 @@
+*.py text eol=lf
+*.md text eol=lf
 skills/pstack/** -text linguist-vendored
 skills/factory/** -text
 skills/cursor-team-kit/** -text
