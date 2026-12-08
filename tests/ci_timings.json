@@ -141,7 +141,6 @@
   "tests/test_dashboard_routing_editor.py": 11.36,
   "tests/test_dashboard_routing_panel.py": 4.17,
   "tests/test_dashboard_settings.py": 3.12,
-  "tests/test_dashboard_settings_accounts.py": 7.91,
   "tests/test_dashboard_shell.py": 19.95,
   "tests/test_dashboard_static.py": 0.5,
   "tests/test_dashboard_story.py": 12.18,
