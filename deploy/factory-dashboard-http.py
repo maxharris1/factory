@@ -2331,7 +2331,7 @@ ROUTING_FAMILY_PATTERNS = (
 )
 ROUTING_OTHER_MODEL_LINES = ("opus-mt", "gpt-j", "gpt-neo")
 ROUTING_HARNESS_FAMILIES = {"claude": "anthropic", "codex": "openai", "gemini": "google"}
-RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|waiter:[a-z0-9-]{1,39}")
+RESTART_COMPONENT = re.compile(r"waiters|poller|linear-webhook|signin-broker|qa-worker|waiter:[a-z0-9-]{1,39}")
 MAX_ROUTING_HARNESSES = 8
 
 

@@ -234,6 +234,43 @@ def test_a_busy_sign_in_broker_is_refused_in_heals_words(tmp_path: Path) -> None
     assert r.box.runner.calls == []
 
 
+@pytest.mark.parametrize("busy", ["heartbeat", "job", "lane"])
+def test_a_busy_qa_worker_is_refused_in_heals_words(tmp_path: Path, busy: str) -> None:
+    r = Restarts(tmp_path, owned=frozenset({"qa-worker"}))
+    r.use(slots=(*r.host.slots, health.Slot(health.QA_WORKER, ("box",))))
+    db = tmp_path / "orch.db"
+    health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(
+        health.QA_WORKER, "box", pid=1, active=busy == "heartbeat")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE jobs (recipient TEXT, state TEXT)")
+        connection.execute("CREATE TABLE qa_lanes (state TEXT)")
+        if busy == "job":
+            connection.execute("INSERT INTO jobs VALUES ('qa', 'running')")
+        if busy == "lane":
+            connection.execute("INSERT INTO qa_lanes VALUES ('launching')")
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "qa-worker-autostart").touch()
+    host = device_requests.host_for(r.box.machines, None, config, r.box.state, db, NOW)
+    assert host.busy == {"qa-worker": heal.QA_BUSY}
+    r.use(busy=host.busy)
+    r.request("qa-worker")
+
+    line = r.only()
+
+    assert (line["result"], line["error"]) == ("refused", f"qa-worker {heal.QA_BUSY}")
+    assert r.box.runner.calls == []
+
+
+def test_an_idle_qa_worker_is_not_busy(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    db = tmp_path / "orch.db"
+    health.HealthStore(db, devices={"box"}, clock=lambda: NOW).beat(
+        health.QA_WORKER, "box", pid=1, active=False)
+    host = device_requests.host_for(box.machines, None, tmp_path / "config", box.state, db, NOW)
+    assert host.busy == {}
+
+
 def test_a_restart_that_exits_non_zero_is_failed_and_counted(tmp_path: Path) -> None:
     r = Restarts(tmp_path, codes=[1])
     r.request("waiter:claude-bot")

@@ -149,13 +149,17 @@ def host_for(machines: Path, orch_config: OrchConfig | None, config_dir: Path, s
         rows = health.read_heartbeats(db)
     except (sqlite3.Error, OSError):
         rows = None
+    components = health.build_report(rows, now, expected=expected).components
     away = {c.device: c.reason or "no answer"
-            for c in health.build_report(rows, now, expected=expected).components
+            for c in components
             if c.component == health.DEVICE_PROBE and c.configured and c.device != device
             and health.probe_unanswered(c)}
     busy = {heal.SIGNIN_BROKER_SERVICE: heal.SIGNIN_HELD} if facts.signin_busy else {}
     if facts.listener_busy:
         busy[heal.LISTENER_SERVICE] = heal.LISTENER_BUSY
+    if facts.qa_busy or any(c.component == health.QA_WORKER and c.device == device
+                            and c.state != health.DOWN and c.active for c in components):
+        busy[heal.QA_WORKER_SERVICE] = heal.QA_BUSY
     return Host(
         device=device,
         devices=frozenset(d.name for d in config.devices) if config is not None else frozenset(),
