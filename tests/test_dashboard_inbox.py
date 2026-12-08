@@ -5068,6 +5068,278 @@ def test_summary_reports_qa_failure_only_when_qa_failed_lists_findings(
     assert htmllib.unescape(shown) == summary
 
 
+ACTION_REC_BRIEF = {
+    "tldr": "Build job lost its lease on pc after tests passed.",
+    "decision_prompt": "Requeue the build or close PR #7.",
+    "why_it_matters": "Two downstream tickets wait on this branch.",
+    "recommended": {"kind": "action", "id": "retry", "reason": "Lease loss is transient; requeue recovers cleanly."},
+    "choices": [],
+    "action_context": {
+        "retry": "Starts a fresh build run on PR #7.",
+        "close": "Closes PR #7 without merging.",
+    },
+    "confidence": "high",
+    "status": "ready",
+    "updated_at": 2,
+}
+
+CHOICE_REC_BRIEF = {
+    "tldr": "The builder asks which store to use for local dev.",
+    "decision_prompt": "Pick SQLite or Postgres.",
+    "why_it_matters": "The migration layout depends on the choice.",
+    "recommended": {"kind": "choice", "id": "Use SQLite", "reason": "Avoids adding a database service."},
+    "choices": [
+        {
+            "label": "Use SQLite",
+            "detail": "Single-file local DB with zero setup.",
+            "reply_text": "Use SQLite for local storage.",
+            "is_default": True,
+        },
+        {
+            "label": "Use Postgres",
+            "detail": "",
+            "reply_text": "Use Postgres for production parity.",
+            "is_default": False,
+        },
+    ],
+    "action_context": {"answer": "Posts your custom reply instead of a preset."},
+    "confidence": "medium",
+    "status": "ready",
+    "updated_at": 2,
+}
+
+NEUTRAL_BRIEF = {
+    **CHOICE_REC_BRIEF,
+    "recommended": None,
+    "choices": [{**choice, "is_default": False} for choice in CHOICE_REC_BRIEF["choices"]],
+}
+
+
+@needs_node
+@pytest.mark.parametrize("session", [SESSION, SIGNED_OUT], ids=["signed-in", "signed-out"])
+def test_brief_recommended_renders_badge_rationale_and_highlights_action(
+        tmp_path: Path, seeded: dict, session: dict) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    out = _card(tmp_path, _sole(seeded, row),
+                session | _inbox_json(row, substance={"stuck_reason": "lease lost"}, brief=ACTION_REC_BRIEF))
+    html = out["html"]["in-card"]
+    assert 'class="in-packet" data-recommended="action"' in html
+    assert ('<p class="in-rec" data-rec-kind="action" data-rec-id="retry">'
+            '<span class="in-rec-badge">Recommended</span>'
+            '<span class="in-rec-reason">Lease loss is transient; requeue recovers cleanly.</span></p>') in html
+    assert out["tiles"] == [
+        ("Requeue", "Starts a fresh build run on PR #7."),
+        ("Close", "Closes PR #7 without merging."),
+    ]
+    rec_tiles = re.findall(r'<(?:button|div) class="in-opt"[^>]*data-recommended="true"[^>]*>(.*?)</(?:button|div)>', html)
+    assert len(rec_tiles) == 1
+    assert '<b class="in-opt-name">Requeue</b>' in rec_tiles[0]
+    assert '<span class="in-rec-badge">Recommended</span>' in rec_tiles[0]
+
+
+@needs_node
+def test_brief_action_context_resolves_underscored_keys_and_falls_back_when_blank(
+        tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "repeat-stop", ("another-round", "overrule", "close"))
+    brief = {
+        **ACTION_REC_BRIEF,
+        "recommended": {"kind": "action", "id": "another-round", "reason": "One focused fix clears F1."},
+        "action_context": {"another_round": "Runs round 3 focusing on F1.", "close": ""},
+    }
+    out = _card(tmp_path, _sole(seeded, row),
+                SESSION | _inbox_json(row, substance={"stop": "repeat", "finding_ids": ["F1"]}, brief=brief))
+    assert out["tiles"] == [
+        ("Another round", "Runs round 3 focusing on F1."),
+        ("Overrule the finding", inbox.OPTIONS["overrule"].consequence),
+        ("Close", inbox.OPTIONS["close"].consequence),
+    ]
+    assert 'data-act="another-round" data-recommended="true"' in out["html"]["in-card"]
+
+
+@needs_node
+def test_brief_without_recommended_renders_neutral_without_badge(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "question", ("answer", "close"))
+    out = _card(tmp_path, _sole(seeded, row), SESSION | _inbox_json(row, brief=NEUTRAL_BRIEF))
+    html = out["html"]["in-card"]
+    assert 'class="in-packet" data-recommended="none"' in html
+    assert 'class="in-rec"' not in html
+    assert 'class="in-rec-badge"' not in html
+    assert 'data-recommended="true"' not in html
+
+
+@needs_node
+def test_brief_synthesized_choices_render_preview_and_highlight_recommended_choice(
+        tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "question", ("answer", "close"))
+    out = _card(tmp_path, _sole(seeded, row), SESSION | _inbox_json(row, brief=CHOICE_REC_BRIEF))
+    html = out["html"]["in-card"]
+    assert 'class="in-packet" data-recommended="choice"' in html
+    assert 'Avoids adding a database service.' in out["text"]["in-card"]
+    previews = [htmllib.unescape(p) for p in re.findall(r'<code class="in-choice-preview">([^<]*)</code>', html)]
+    assert previews == ["Use SQLite for local storage.", "Use Postgres for production parity."]
+    details = [htmllib.unescape(d) for d in re.findall(r'<span class="in-choice-detail">([^<]*)</span>', html)]
+    assert details == ["Single-file local DB with zero setup."]
+    rec_choices = re.findall(r'<button class="in-choice"[^>]*data-recommended="true"[^>]*>(.*?)</button>', html)
+    assert len(rec_choices) == 1
+    assert '<b class="in-choice-label">Use SQLite</b>' in rec_choices[0]
+    assert '<span class="in-rec-badge">Recommended</span>' in rec_choices[0]
+    assert 'class="in-opt"' in html
+    assert not re.search(r'<button class="in-opt"[^>]*data-recommended="true"', html)
+
+
+@needs_node
+@pytest.mark.parametrize("note", ["", "Keep migrations backwards-compatible."], ids=["plain", "with-note"])
+def test_clicking_synthesized_choice_queues_undo_toast_and_posts_reply(
+        tmp_path: Path, seeded: dict, note: str) -> None:
+    row = _packet_row(seeded, "question", ("answer", "close"))
+    api = SESSION | _inbox_json(row, brief=CHOICE_REC_BRIEF) | {
+        ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}},
+    }
+    draft = [["focus", NOTE_BAR], ["type", note]] if note else []
+    out = _card(tmp_path / "send", _sole(seeded, row), api, [
+        *draft,
+        ["press", ["data-choice", "0"]],
+        ["settle", None],
+        ["acted", None],
+        ["snap", ["in-toast"]],
+        ["button", "Send now"],
+        ["settle", None],
+    ])
+    assert {"acted": 0} in out["steps"]
+    (toast_snap,) = [step["snap"]["in-toast"] for step in out["steps"] if "snap" in step]
+    assert "Answer on app#W-1 (PR #7) sends in 5 seconds." in htmllib.unescape(toast_snap)
+    assert "Undo" in toast_snap
+    expected_words = "Use SQLite for local storage." + (f"\n\n{note}" if note else "")
+    assert out["posts"] == [{
+        "url": ACT_URL,
+        "body": {
+            "repo": "acme/app",
+            "ticket_id": "W-1",
+            "action": "answer",
+            "expect_state": "waiting-max",
+            "expect_why": "question",
+            "words": expected_words,
+            "expect_comment_id": "C1",
+        },
+    }]
+
+    undone = _card(tmp_path / "undo", _sole(seeded, row), api, [
+        *draft,
+        ["press", ["data-choice", "0"]],
+        ["settle", None],
+        ["button", "Undo"],
+        ["settle", None],
+        ["focus", NOTE_BAR],
+        ["value", None],
+        ["timers", None],
+    ])
+    assert undone["posts"] == []
+    assert {"value": note} in undone["steps"]
+
+
+@needs_node
+def test_live_brief_swap_preserves_drafted_note_and_note_focus(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    snapshot = _sole(seeded, row)
+    pending = _inbox_json(row, substance={"stuck_reason": "The lease was lost twice."}, brief=None)
+    ready = _inbox_json(row, substance={"stuck_reason": "The lease was lost twice."}, brief=ACTION_REC_BRIEF)
+    out = _card(tmp_path, snapshot, SESSION | pending, [
+        ["snap", ["in-card"]],
+        ["focus", NOTE_BAR],
+        ["type", "Check CI logs first."],
+        ["answer", ready],
+        ["poll", _bumped(snapshot)],
+        ["settle", None],
+        ["focused", "data-note"],
+        ["value", None],
+    ])
+    (before,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert 'class="in-summarizing"' in before
+    assert ACTION_REC_BRIEF["tldr"] not in before
+    after_html, after_text = out["html"]["in-card"], out["text"]["in-card"]
+    assert "summarizing" not in after_text
+    assert ACTION_REC_BRIEF["tldr"] in after_text
+    assert 'class="in-rec"' in after_html
+    assert out["tiles"] == [
+        ("Requeue", "Starts a fresh build run on PR #7."),
+        ("Close", "Closes PR #7 without merging."),
+    ]
+    assert {"focused": ["input", "bar"]} in out["steps"]
+    assert {"value": "Check CI logs first."} in out["steps"]
+
+
+@needs_node
+@pytest.mark.parametrize(("target", "attr", "expected"), [
+    (["data-act", "retry"], "data-act", ["button", "retry"]),
+    (["data-key", "acme/app#W-1"], "data-key", ["li", "acme/app#W-1"]),
+], ids=["option-button", "list-row"])
+def test_live_brief_swap_preserves_non_note_focus_and_draft(
+        tmp_path: Path, seeded: dict, target: list[str], attr: str, expected: list[str]) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    snapshot = _sole(seeded, row)
+    pending = _inbox_json(row, substance={"stuck_reason": "The lease was lost twice."}, brief=None)
+    ready = _inbox_json(row, substance={"stuck_reason": "The lease was lost twice."}, brief=ACTION_REC_BRIEF)
+    out = _card(tmp_path, snapshot, SESSION | pending, [
+        ["focus", NOTE_BAR],
+        ["type", "Keep this draft."],
+        ["focus", target],
+        ["answer", ready],
+        ["poll", _bumped(snapshot)],
+        ["settle", None],
+        ["focused", attr],
+        ["focus", NOTE_BAR],
+        ["value", None],
+    ])
+    assert "summarizing" not in out["text"]["in-card"]
+    assert ACTION_REC_BRIEF["tldr"] in out["text"]["in-card"]
+    assert {"focused": expected} in out["steps"]
+    assert {"value": "Keep this draft."} in out["steps"]
+
+
+@needs_node
+def test_live_brief_swap_inserts_synthesized_choices_and_posts_with_preserved_draft(
+        tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "question", ("answer", "close"))
+    snapshot = _sole(seeded, row)
+    pending = _inbox_json(row, brief=None)
+    ready = _inbox_json(row, brief=CHOICE_REC_BRIEF)
+    api = SESSION | pending | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}}}
+    out = _card(tmp_path, snapshot, api, [
+        ["focus", NOTE_BAR],
+        ["type", "Keep indexes minimal."],
+        ["answer", ready],
+        ["poll", _bumped(snapshot)],
+        ["settle", None],
+        ["focused", "data-note"],
+        ["press", ["data-choice", "0"]],
+        ["settle", None],
+        ["button", "Send now"],
+        ["settle", None],
+    ])
+    assert {"focused": ["input", "bar"]} in out["steps"]
+    assert out["posts"] == [{
+        "url": ACT_URL,
+        "body": {
+            "repo": "acme/app",
+            "ticket_id": "W-1",
+            "action": "answer",
+            "expect_state": "waiting-max",
+            "expect_why": "question",
+            "words": "Use SQLite for local storage.\n\nKeep indexes minimal.",
+            "expect_comment_id": "C1",
+        },
+    }]
+
+
+def test_inbox_css_styles_recommendation_and_choices_on_desktop_and_phone() -> None:
+    css = inbox.CSS
+    phone = css.index("@media (max-width:600px){", css.index(".in-summarizing"))
+    for name in (".in-rec", ".in-rec-badge", ".in-rec-reason", '.in-opt[data-recommended="true"]',
+                 ".in-choices", ".in-choice", ".in-choice-preview"):
+        assert name in css[:phone], name
+    assert ".in-choice" in css[phone:]
+
+
 ACT_AT = "2026-01-15T20:04:00Z"
 HINT = {"repo": "owner/repo", "ticket_id": "42", "at": "2026-12-07T12:00:00Z"}
 
