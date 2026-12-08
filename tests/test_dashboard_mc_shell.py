@@ -12,9 +12,11 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets, 
 from lib.dashboard_page import render_page
 from lib.dashboard_pages import inbox, mc_shell
 from tests.test_dashboard import NOW, make_db
-from tests.dashboard_test_support import POLL_HARNESS, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import POLL_HARNESS, _run_page, _snapshot, needs_node, run_harness
+from tests.test_dashboard_activity import activity_snapshot
 from tests.test_dashboard_machine import account_recovery
 from tests.test_dashboard_static import _serve
+from tests.test_dashboard_story import RUNNING, _query, _story
 
 CURRENT = {
     "floor.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
@@ -563,3 +565,18 @@ def test_current_entry_style_is_the_artboards() -> None:
         assert css in _rule(selector), selector
     assert '<span aria-hidden="true" style="display: block; width: 8px; height: 14px">' in boards["TopBar"]
     assert _rule(".mc-brand .caret .px") == "height:14px!important"
+
+
+@needs_node
+def test_no_mc_page_links_to_an_old_job_address(tmp_path: Path) -> None:
+    for name, snapshot in (("layout", _snapshot(tmp_path / "a")), ("activity", activity_snapshot(tmp_path / "b"))):
+        pages = render_pages(snapshot)
+        for mc in mc_shell.MC_PAGES:
+            markup = pages[mc.name]
+            page = mc.name.removesuffix(".html")
+            out = _run_page(tmp_path / name / page, snapshot, page, re.findall(r'\bid="([^"]+)"', markup))
+            for render, text in (("server", markup), ("script", "".join(out["html"].values()))):
+                assert "job.html#job-" not in text, (name, mc.name, render)
+    story = _story(tmp_path / "story-ticket", _snapshot(tmp_path / "c"), _query(RUNNING))
+    assert f'data-ticket="{RUNNING}"' in story
+    assert "job.html#job-" not in story

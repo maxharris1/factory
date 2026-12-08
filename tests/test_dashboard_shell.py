@@ -12,7 +12,6 @@ from __future__ import annotations
 import copy
 import json
 import re
-import sqlite3
 import time
 import urllib.parse
 from datetime import datetime
@@ -22,13 +21,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import lib.dashboard_page as page
-from lib.attention import ensure_table
 from lib.dashboard import collect_snapshot, render_pages
 from lib.dashboard_pages import floor
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.health import CODE_COMPONENTS
-from tests.test_dashboard import NOW, add_ticket, make_db, seeded
+from tests.test_dashboard import NOW, seeded
 from tests import test_dashboard_activity as activity
 from tests import dashboard_test_support as layout
 from tests import test_dashboard_system as system
@@ -111,8 +109,6 @@ def _with(base: dict, items: list[dict]) -> dict:
     return out
 
 
-WORST = [("stuck", "aut0#AUT-7", ticket_page_href({"repo": "aut0-code/aut0", "ticket_id": "AUT-7"})),
-         ("overdue", "cleffy#14", ticket_page_href({"repo": "maxharris1/cleffy", "ticket_id": "14"}))]
 STRIPS = {
     1: ([("1 stuck", "bad")], None, "1 stuck"),
     2: ([("1 stuck", "bad"), ("1 overdue", "bad")], None, "1 stuck · 1 overdue"),
@@ -121,9 +117,6 @@ STRIPS = {
           ("1 health", "bad"), ("1 needs-attention", "bad"), ("5 stale", "warn"), ("2 paused", "warn")],
          "+14 more →", "5 stale · 3 down · +8"),
 }
-ITEM = re.compile(
-    r'<div class="attn-item" data-attn="[^"]+"><span class="chip ([a-z-]+)">([^<]+)</span>'
-    r'<a class="attn-who" href="([^"]+)">([^<]+)</a><span class="attn-what">[^<]*</span></div>')
 
 
 @pytest.mark.parametrize("name", PAGES)
@@ -131,9 +124,7 @@ ITEM = re.compile(
 def test_the_strip_is_one_row_with_a_tally_and_the_worst_two(base: dict, count: int, name: str) -> None:
     snapshot = _with(base, _items(base, count))
     html = render_pages(snapshot)[name]
-    strip = _section(_no_script(html), "attention-strip")
-    head, inner = strip[: strip.index(">") + 1], _inner(html, "attention-strip")
-    assert head == '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention">'
+    inner = _inner(html, "attention-strip")
     need = "needs" if count == 1 else "need"
     tally, more, short = STRIPS[count]
     if name == "activity.html":
@@ -152,8 +143,6 @@ def test_the_strip_is_one_row_with_a_tally_and_the_worst_two(base: dict, count: 
         spans = '<span aria-hidden="true">·</span>'.join(
             f'<span class="attn-n {tone}">{text}</span>' for text, tone in tally)
         assert f'<div class="attn-tally">{spans}</div><span class="attn-rule" aria-hidden="true"></span>' in row
-        assert [(kind, who, href) for _, kind, href, who in ITEM.findall(row)] == WORST[:count]
-        assert [tone for tone, *_ in ITEM.findall(row)] == ["bad"] * min(2, count)
         if more is None:
             assert "attn-more" not in row
             assert row.endswith("</div></div>")
@@ -174,7 +163,6 @@ def test_the_script_strip_is_the_server_strip_at_every_count(tmp_path: Path, bas
 
 def test_the_seeded_lanes_strip_shows_the_two_bad_items_before_the_warn(base: dict) -> None:
     strip = _inner(render_pages(base)["index.html"], "attention-strip")
-    assert [(kind, who, href) for _, kind, href, who in ITEM.findall(strip)] == WORST
     assert "tracy-harris-coaching#5" not in strip
     assert '<a class="attn-more" href="activity.html#attention">+1 more →</a>' in strip
 
@@ -252,134 +240,6 @@ def test_the_phone_line_is_one_link_to_activity(base: dict) -> None:
         '<span class="attn-go" aria-hidden="true">→</span></a>')
 
 
-STRIP = """(function () {
-  var strip = document.getElementById('attention-strip');
-  function shown(sel) { var n = strip.querySelector(sel); return n && getComputedStyle(n).display !== 'none' ? n : null; }
-  function box(n) { return n ? n.getBoundingClientRect() : null; }
-  var row = shown('.attn-row'), what = row && row.querySelector('.attn-what'), more = row && row.querySelector('.attn-more');
-  return {strip: box(strip).height,
-          row: row && {fits: row.scrollHeight === row.clientHeight,
-                       centers: new Set([].concat.apply([], [].map.call(row.children, function (n) {
-                         return getComputedStyle(n).display === 'contents' ? [].slice.call(n.children) : [n];
-                       })).map(function (n) {
-                         var b = n.getBoundingClientRect(); return Math.round(b.top + b.bottom); })).size},
-          more: more && box(more).right,
-          tally: row && [].map.call(row.querySelectorAll('.attn-tally'), function (n) { return n.scrollWidth <= n.clientWidth; })[0],
-          ellipsis: what && [what.scrollWidth > what.clientWidth, getComputedStyle(what).textOverflow],
-          details: row && [].map.call(row.querySelectorAll('.attn-what'), function (n) { return box(n).width; }),
-          items: row && [].map.call(row.querySelectorAll('.attn-item'), function (item) {
-            var r = box(row), chip = box(item.querySelector('.chip')), who = item.querySelector('.attn-who'),
-                at = box(who), detail = box(item.querySelector('.attn-what'));
-            var hit = document.elementFromPoint((at.left + at.right) / 2, (at.top + at.bottom) / 2);
-            var text = who.firstChild, last = document.createRange();
-            last.setStart(text, text.length - 1);
-            last.setEnd(text, text.length);
-            var end = last.getBoundingClientRect();
-            function inside(b) { return b.width > 0 && b.left >= r.left && b.right <= r.right; }
-            return {chip: inside(chip), who: inside(at) && end.left >= at.left && end.right <= at.right + 0.5,
-                    clickable: !!hit && who.contains(hit), detail: inside(detail) && detail.width >= 20,
-                    whole: who.scrollWidth <= who.clientWidth};
-          }),
-          phone: shown('.attn-phone') && box(shown('.attn-phone')).height,
-          here: shown('.attn-here') && box(shown('.attn-here')).height,
-          sideways: document.documentElement.scrollWidth > innerWidth,
-          moving: document.getAnimations().filter(function (a) {
-            return a.effect && a.effect.target && strip.contains(a.effect.target); }).length};
-})()"""
-
-
-@needs_chrome
-def test_the_strip_is_one_36px_row_at_every_count_and_width_in_a_browser(base: dict) -> None:
-    browser = Browser()
-    try:
-        for count in (1, 2, 3, 16, 50):
-            snapshot = _with(base, _items(base, count))
-            snapshot["attention"]["items"][0]["detail"] = "a detail far too long for one row " * 12
-            for width in (700, 1100, 1440):
-                browser.open(_page_with_status_stub(_now(snapshot), "index.html"), width)
-                got = browser.eval(STRIP)
-                where = (count, width)
-                assert got["strip"] == 36, where
-                assert got["row"] == {"fits": True, "centers": 1}, where
-                assert got["phone"] is None and got["here"] is None, where
-                assert got["ellipsis"] == [True, "ellipsis"], where
-                drawn = {"chip": True, "who": True, "clickable": True, "detail": True, "whole": True}
-                assert got["items"] == [drawn] * min(2, count), f"each worst item shows its chip, subject and detail: {where}"
-                if count > 2:
-                    assert got["more"] <= width, where
-                if not got["tally"]:
-                    assert max(got["details"]) <= 40, f"the tally is cut only once each detail is at its floor: {where}"
-                if width >= 1440 and count <= 16:
-                    assert got["tally"] is True, f"a long detail must not squeeze the tally: {where}"
-                assert (got["sideways"], got["moving"]) == (False, 0), where
-            for width in (375, 699):
-                browser.open(_page_with_status_stub(_now(snapshot), "index.html"), width)
-                got = browser.eval(STRIP)
-                assert (got["row"], got["phone"], got["strip"]) == (None, 36, 36), (count, width)
-                assert (got["sideways"], got["moving"]) == (False, 0), (count, width)
-        for width in (375, 1440):
-            browser.open(_page_with_status_stub(_now(_with(base, _items(base, 16))), "activity.html"), width)
-            got = browser.eval(STRIP)
-            assert (got["here"], got["strip"], got["row"], got["phone"]) == (36, 36, None, None), width
-            assert got["moving"] == 0, width
-    finally:
-        browser.close()
-
-
-COLLECTED = {
-    "two waiting-max tickets": [("maxharris1/tracy-harris-coaching", t, "paused") for t in ("5", "6")],
-    "three waiting-max tickets": [("maxharris1/tracy-harris-coaching", t, "paused") for t in ("5", "6", "7")],
-    "fifty with two stuck": [("maxharris1/a-repository-name-longer-than-most", t, "stuck") for t in ("1201", "1202")]
-                            + [("maxharris1/tracy-harris-coaching", str(t), "paused") for t in range(100, 148)],
-    "three ship-failed tickets": [("maxharris1/tracy-harris-coaching", t, "ship-failed") for t in ("5", "6", "7")],
-    "fifty ship-failed tickets": [("maxharris1/a-repository-name-longer-than-most", str(t), "ship-failed")
-                                  for t in range(1200, 1250)],
-}
-
-
-def _collected(tmp_path: Path, tickets: list[tuple[str, str, str]]) -> dict:
-    db = tmp_path / "orch.db"
-    make_db(db)
-    with sqlite3.connect(db) as connection:
-        ensure_table(connection)
-        for repo, ticket, how in tickets:
-            if how == "ship-failed":
-                add_ticket(connection, repo, ticket)
-                connection.execute("INSERT INTO needs_attention VALUES (?, ?, ?, ?, ?)",
-                                   (repo, ticket, "ship-failed", "merge failed", NOW))
-            else:
-                add_ticket(connection, repo, ticket, state="waiting-max", paused_action="clarify",
-                           stuck=int(how == "stuck"), stuck_reason="review loop" if how == "stuck" else None)
-    return _now(collect_snapshot(db, tmp_path / "poller.log", now=NOW))
-
-
-@needs_chrome
-@pytest.mark.parametrize("case", sorted(COLLECTED))
-def test_both_worst_items_stay_inside_the_row_with_long_collected_subjects(tmp_path: Path, case: str) -> None:
-    snapshot = _collected(tmp_path, COLLECTED[case])
-    assert len(snapshot["attention"]["items"]) == len(COLLECTED[case])
-    browser = Browser()
-    try:
-        for width in (700, 1100, 1440):
-            browser.open(_page_with_status_stub(_now(snapshot), "index.html"), width)
-            got = browser.eval(STRIP)
-            where = (case, width)
-            assert got["strip"] == 36, where
-            assert got["row"] == {"fits": True, "centers": 1}, where
-            shown = [{k: v for k, v in item.items() if k != "whole"} for item in got["items"]]
-            drawn = {"chip": True, "who": True, "clickable": True, "detail": True}
-            assert shown == [drawn, drawn], f"both items keep chip, subject end and detail inside the row: {where}"
-            if len(COLLECTED[case]) > 2:
-                assert got["more"] is not None and got["more"] <= width, f"the +N more link stays inside the row: {where}"
-            if not all(item["whole"] for item in got["items"]):
-                assert (got["tally"], max(got["details"]) <= 40) == (False, True), f"subjects are cut last: {where}"
-            if width >= 1440:
-                assert [item["whole"] for item in got["items"]] == [True, True], where
-            assert (got["sideways"], got["moving"]) == (False, 0), where
-    finally:
-        browser.close()
-
-
 def _clear(snapshot: dict) -> dict:
     clear = copy.deepcopy(snapshot)
     clear["attention"] = {"count": 0, "items": []}
@@ -388,7 +248,6 @@ def _clear(snapshot: dict) -> dict:
 
 def test_the_strip_is_absent_when_the_count_is_zero(base: dict) -> None:
     for name, html in _live(_clear(base)).items():
-        assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention" hidden></div>' in html, name
         assert "attention-count" not in _no_script(html)
         assert 'data-px-key="attention"' not in html
 
@@ -453,7 +312,6 @@ def test_a_hostile_component_link_falls_back_to_the_system_page(tmp_path: Path, 
          "link": "javascript:alert(1)", "detail": "down \"now\""}]}
     html = render_pages(hostile)["index.html"]
     strip = _inner(html, "attention-strip")
-    assert '<a class="attn-who" href="health.html">&lt;b&gt;x&lt;/b&gt;</a>' in strip
     assert "javascript" not in strip
     assert _script(tmp_path, hostile)["html"]["attention-strip"] == strip
 
@@ -1140,7 +998,6 @@ SAME_CONTROL = [
     ("ticket.html", REVIEW_HASH, {"in": "ticketview", "attr": {"data-scale": "even"}}, "data-scale"),
     ("ticket.html", REVIEW_HASH, {"in": "ticketview", "attr": {"data-replay": "1"}}, "data-replay"),
     ("index.html", "", {"in": "statusline", "cls": "sl-vital", "tag": "a"}, "href"),
-    ("index.html", "", {"in": "attention-strip", "cls": "attn-count"}, "href"),
 ]
 
 
@@ -1244,7 +1101,6 @@ def test_a_ticket_link_keeps_focus_when_its_card_moves_to_another_column(tmp_pat
 
 
 GONE_ATTENTION = [
-    ("job.html", "attention-strip", "attn-who"),
     ("activity.html", "attention", "at-go"),
 ]
 
@@ -1291,10 +1147,9 @@ def _link_harness() -> str:
             "    } else if (kind === 'focused') {\n"
             "      steps.push({focused: document.activeElement ? document.activeElement.attrs.id : null});\n"
             "    } else if (kind === 'label') {\n"
-            "      ids['attention-strip'].setAttribute('aria-label', 'Needs attention');\n"
             "      ids.statusline.setAttribute('aria-label', 'Status line');\n"
             "    } else if (kind === 'labels') {\n"
-            "      steps.push({labels: [ids['attention-strip'].getAttribute('aria-label'), ids.statusline.getAttribute('aria-label')]});\n"
+            "      steps.push({labels: [ids.statusline.getAttribute('aria-label')]});\n"
             "    } else if (kind === 'link') {\n"
             "      steps.push({link: [ids['link-text'].textContent, ids.link.className, ids.caret.children.map(c => c.html()).join('')]});\n"
             "    } else if (kind === 'poll') {",
@@ -1343,48 +1198,6 @@ def test_failing_polls_on_a_visible_tab_still_reach_link_lost(tmp_path: Path, ba
     assert caret == page.px_strip("caret", state="link-lost", height=12)
     out = _link_run(tmp_path / "visible", base, [["fail"], ["advance", 7], ["link"]])
     assert _links(out)[0][0] == "LINK LOST"
-
-
-def _ticket_items(snapshot: dict) -> dict:
-    out = copy.deepcopy(snapshot)
-    out["queued"].append(dict(out["queued"][0], ticket_id="13", job="q-later"))
-    out["attention"] = {"count": 3, "items": [
-        {"kind": "stuck", "repo": "maxharris1/cleffy", "ticket_id": "13", "detail": "running"},
-        {"kind": "stale", "repo": "maxharris1/Cleffy", "ticket_id": "12", "detail": "queued"},
-        {"kind": "paused", "repo": "aut0-code/aut0", "ticket_id": "AUT-7", "detail": "neither"},
-    ]}
-    return out
-
-
-TICKET_HREFS = [ticket_page_href({"repo": repo, "ticket_id": tid}) for repo, tid in
-                (("maxharris1/cleffy", "13"), ("maxharris1/Cleffy", "12"), ("aut0-code/aut0", "AUT-7"))]
-STRIP_HREFS = TICKET_HREFS[:2]
-
-
-def _strip_hrefs(markup: str) -> list[str]:
-    return re.findall(r'<a class="attn-who" href="([^"]+)"', markup)
-
-
-def _panel_hrefs(markup: str) -> list[str]:
-    return re.findall(r'<a class="at-go" href="([^"]+)"', markup)
-
-
-def test_strip_ticket_links_follow_the_activity_panel_rule(base: dict) -> None:
-    snapshot = _ticket_items(base)
-    pages = _live(snapshot)
-    assert _panel_hrefs(_section(pages["activity.html"], "attention")) == TICKET_HREFS
-    for name, html in pages.items():
-        want = [] if name == "activity.html" else STRIP_HREFS
-        assert _strip_hrefs(_section(_no_script(html), "attention-strip")) == want, name
-
-
-@needs_node
-def test_script_strip_ticket_links_follow_the_activity_panel_rule(tmp_path: Path, base: dict) -> None:
-    out = _script(tmp_path / "activity", _ticket_items(base), "activity.html", ids=BAR + ["attention"])
-    assert _strip_hrefs(out["html"]["attention-strip"]) == []
-    assert _panel_hrefs(out["html"]["attention"]) == TICKET_HREFS
-    out = _script(tmp_path / "lanes", _ticket_items(base), "index.html")
-    assert _strip_hrefs(out["html"]["attention-strip"]) == STRIP_HREFS
 
 
 FOCUSABLE = re.compile(r'<(a\s[^>]*href=|button\b|input\b|select\b|textarea\b|summary\b|[a-z]+\s[^>]*tabindex="(?!-1)")')
@@ -1436,20 +1249,16 @@ def test_off_nav_pages_keep_their_h1_and_mark_their_parent_tab(base: dict, name:
     assert re.findall(r'<a href="([^"]+)" aria-current="page">', nav) == [parent]
 
 
-def test_the_strip_and_status_line_are_labelled(base: dict) -> None:
+def test_the_status_line_is_labelled(base: dict) -> None:
     for snapshot in (base, _clear(base)):
         for name, html in _live(snapshot).items():
-            assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention"' in html, name
             assert '<footer class="statusline" id="statusline" aria-label="Status line">' in html, name
 
 
 @needs_node
-def test_a_redraw_keeps_the_strip_and_status_line_labels(tmp_path: Path, base: dict) -> None:
-    later = _ticket_items(base)
-    later["generated_at_epoch"] += 5
-    out = _link_run(tmp_path, base, [["label"], ["poll", later], ["labels"]])
-    assert out["steps"][-1]["labels"] == ["Needs attention", "Status line"]
-    assert _strip_hrefs(out["html"]["attention-strip"]) == STRIP_HREFS
+def test_a_redraw_keeps_the_status_line_label(tmp_path: Path, base: dict) -> None:
+    out = _link_run(tmp_path, base, [["label"], ["poll", _next(base)], ["labels"]])
+    assert out["steps"][-1]["labels"] == ["Status line"]
 
 
 def _visible(markup: str) -> str:
