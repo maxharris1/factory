@@ -4,13 +4,14 @@ import re
 import sqlite3
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 import lib.dashboard as dashboard
 from lib import account_doctor, lane_limit, usage_readings
 from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_pages import report
+from lib.dashboard_pages import accounts, floor, report
 from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_ticket, make_db, seeded
@@ -164,6 +165,55 @@ def _pan(row: str, cls: str) -> str:
     return found.group(0)
 
 
+class _FlRoom(NamedTuple):
+    harness: str
+    name: str
+    tint: str
+    lit: int
+    slots: int
+    tone: str
+    left: str
+    note: str
+
+
+FL_ROOM = re.compile(
+    r'<div class="fl-room">'
+    r'<span class="bot ([^"]+)">([^<]*)</span>'
+    r'<span class="fl-hname">([^<]*)</span>'
+    r'<span class="fl-hmeter" aria-hidden="true">'
+    r'<canvas class="px" data-px="meter" data-tint="([^"]+)" data-seed="\d+" data-used="(\d+)" data-slots="(\d+)"[^>]*></canvas>'
+    r'</span>'
+    r'<span class="fl-left ([^"]+)">([^<]*)</span>'
+    r'<span class="fl-hnote">([^<]*)</span></div>'
+)
+
+
+def _fl_headroom(tmp_path: Path, snapshot: dict, render: str) -> str:
+    if render == "server":
+        return _inner(render_pages(snapshot)["floor.html"], "fl-headroom")
+    return _run_page(tmp_path, snapshot, "floor", ["fl-headroom"])["html"]["fl-headroom"]
+
+
+def _fl_rooms(headroom: str) -> dict[str, _FlRoom]:
+    found: dict[str, _FlRoom] = {}
+    for harness_cls, harness, name, tint, lit, slots, tone, left, note in FL_ROOM.findall(headroom):
+        assert harness_cls == harness, (harness_cls, harness)
+        room = _FlRoom(
+            html.unescape(harness),
+            html.unescape(name),
+            html.unescape(tint),
+            int(lit),
+            int(slots),
+            html.unescape(tone),
+            html.unescape(left),
+            html.unescape(note),
+        )
+        assert room.name not in found, room.name
+        found[room.name] = room
+    assert len(found) == headroom.count('<div class="fl-room">'), headroom
+    return found
+
+
 def _rows(headroom: str) -> dict[str, list[str]]:
     body = headroom[headroom.index("<tbody>") : headroom.index("</tbody>")]
     rows = {}
@@ -199,10 +249,6 @@ def _usage_snapshot(tmp_path: Path, machines: str = MACHINES, **used: float | No
 
 CLAUDE = "claude claude-default via get_usage · read 1m 00s ago"
 CODEX = "codex codex-default via rollout · read 1m 00s ago"
-CLAUDE_UNREAD = "claude claude-default via get_usage · never read"
-CODEX_UNREAD = "codex codex-default via rollout · never read"
-CLAUDE_LOAD = ["0 running · no max", "box unchecked, pc unchecked"]
-CODEX_LOAD = ["0 running · no max", "box unchecked"]
 UNTRACKED_REASON = "no automatic usage probe"
 UNTRACKED = f"not tracked: {UNTRACKED_REASON}"
 CURSOR = "cursor cursor-default"
@@ -228,23 +274,38 @@ def _mark_untracked(snapshot: dict, *accounts: str, reason: str = UNTRACKED_REAS
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_has_one_row_per_account(tmp_path: Path, render: str) -> None:
-    rows = _rows(_render(tmp_path, _snapshot(tmp_path), render, "headroom"))
-    assert list(rows) == [CLAUDE, CODEX, CURSOR_UNREAD]
-    assert rows[CLAUDE] == ["41% used", "26% used", "in 2h 05m", "59%", *CLAUDE_LOAD]
-    assert rows[CODEX] == ["10% used", "stale", "in 1h 00m", "90% (5-hour only)", *CODEX_LOAD]
+    snapshot = _snapshot(tmp_path)
+    rooms = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))
+    assert list(rooms) == ["claude-default", "codex-default", "cursor-default"]
+    assert {
+        name: (room.harness, room.left, room.tone, room.lit, room.note)
+        for name, room in rooms.items()
+    } == {
+        "claude-default": ("claude", "59%", "ok", 12, "resets in 2h 05m · 0 running · 0 recent placements"),
+        "codex-default": (
+            "codex", "90%", "neutral", 18, "5-hour only · resets in 1h 00m · 0 running · 0 recent placements",
+        ),
+        "cursor-default": ("cursor", "unknown", "muted", 0, "no reading · never read"),
+    }
+    entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
+    assert accounts._view(entries["claude-default"], NOW)["windows"] == [("41% used", None), ("26% used", None)]
+    assert accounts._view(entries["codex-default"], NOW)["windows"] == [("10% used", None), ("stale", "muted")]
+    model = {row.id: row for row in accounts.accounts_model(snapshot)}
+    assert model["claude-default"].squares == (
+        accounts.Square("box", "unchecked"), accounts.Square("pc", "unchecked"),
+    )
+    assert model["codex-default"].squares == (accounts.Square("box", "unchecked"),)
+    assert model["cursor-default"].squares == (accounts.Square("box", "unchecked"),)
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_meter_lights_5_percent_per_cell(tmp_path: Path, render: str) -> None:
-    table = _render(tmp_path, _snapshot(tmp_path), render, "headroom").split("</table>")[0]
-    assert _meters(table) == [
-        ("claude-default headroom 59 percent: 12 of 20 cells lit", ["ok"] * 12 + [None] * 8),
-        ("codex-default headroom 90 percent, from the 5-hour window only: 18 of 20 cells lit",
-         ["neutral"] * 18 + [None] * 2),
-        ("cursor-default headroom: no reading", [None] * 20),
+    rooms = _fl_rooms(_fl_headroom(tmp_path, _snapshot(tmp_path), render))
+    assert [(r.name, r.tone, r.tint, r.lit, r.slots, r.left) for r in rooms.values()] == [
+        ("claude-default", "ok", floor.TONE_TINT["ok"], 12, 20, "59%"),
+        ("codex-default", "neutral", floor.TONE_TINT["neutral"], 18, 20, "90%"),
+        ("cursor-default", "muted", floor.TONE_TINT["muted"], 0, 20, "unknown"),
     ]
-    assert '<span class="ef-hn ok">59%</span>' in table
-    assert '<span class="ef-hn neutral">90%</span><span class="ef-meter"' in table
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -254,13 +315,12 @@ def test_headroom_meter_lights_5_percent_per_cell(tmp_path: Path, render: str) -
 def test_headroom_colours_follow_the_page_thresholds(
     tmp_path: Path, render: str, five_hour: float, tone: str, lit: int
 ) -> None:
-    table = _render(tmp_path, _usage_snapshot(tmp_path, five_hour=five_hour, seven_day=0.1),
-                    render, "headroom").split("</table>")[0]
+    snapshot = _usage_snapshot(tmp_path, five_hour=five_hour, seven_day=0.1)
+    room = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))["claude-default"]
     pct = round((1 - five_hour) * 100)
-    assert f'<span class="ef-hn {tone}">{pct}%</span>' in table
-    label, cells = _meters(table)[0]
-    assert cells == [tone] * lit + [None] * (20 - lit)
-    assert label == f"claude-default headroom {pct} percent: {lit} of 20 cells lit"
+    assert (room.left, room.tone, room.tint, room.lit, room.slots) == (
+        f"{pct}%", tone, floor.TONE_TINT[tone], lit, 20,
+    )
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -282,23 +342,17 @@ def test_headroom_notes_replace_the_lede(tmp_path: Path, render: str) -> None:
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-@pytest.mark.parametrize(("used", "cells", "number", "label"), [
-    ({"seven_day": 0.26}, ["no reading", "26% used", "in 1d 0h", "74% (7-day only)"], "74%",
-     "claude-default headroom 74 percent, from the 7-day window only: 15 of 20 cells lit"),
-    ({"five_hour": 0.41}, ["41% used", "no reading", "in 2h 05m", "59% (5-hour only)"], "59%",
-     "claude-default headroom 59 percent, from the 5-hour window only: 12 of 20 cells lit"),
+@pytest.mark.parametrize(("used", "left", "lit", "note"), [
+    ({"seven_day": 0.26}, "74%", 15, "7-day only · resets in 1d 0h · 0 running · 0 recent placements"),
+    ({"five_hour": 0.41}, "59%", 12, "5-hour only · resets in 2h 05m · 0 running · 0 recent placements"),
 ])
 def test_headroom_on_one_window_is_neutral_and_names_it(
-    tmp_path: Path, render: str, used: dict, cells: list[str], number: str, label: str
+    tmp_path: Path, render: str, used: dict, left: str, lit: int, note: str
 ) -> None:
-    headroom = _render(tmp_path, _usage_snapshot(tmp_path, **used), render, "headroom")
-    table = headroom.split("</table>")[0]
-    assert _rows(headroom)[CLAUDE] == [*cells, *CLAUDE_LOAD]
-    only = cells[3].split(" ", 1)[1]
-    assert (f'<span class="ef-hn neutral">{number}</span>' in table
-            and f'<span class="ef-tag">{only}</span>' in table)
-    lit = int(label.split(": ")[1].split()[0])
-    assert _meters(table)[0] == (label, ["neutral"] * lit + [None] * (20 - lit))
+    room = _fl_rooms(_fl_headroom(tmp_path, _usage_snapshot(tmp_path, **used), render))["claude-default"]
+    assert (room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+        left, "neutral", floor.TONE_TINT["neutral"], lit, 20, note,
+    )
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -314,8 +368,13 @@ def test_a_claude_window_null_in_three_replies_shows_no_reading(tmp_path: Path, 
             parsed = usage_readings.parse_get_usage(json.dumps(reply).encode(), NOW - offset)
             _store(connection, "claude", "claude-bot", "box", *parsed)
     snapshot = collect_snapshot(db, log, now=NOW, machines_path=_machines(tmp_path))
-    assert _rows(_render(tmp_path, snapshot, render, "headroom"))[CLAUDE] == [
-        "no reading", "26% used", "in 1d 0h", "74% (7-day only)", *CLAUDE_LOAD]
+    assert accounts._view(snapshot["usage"]["accounts"][0], NOW)["windows"] == [
+        ("no reading", "muted"), ("26% used", None),
+    ]
+    room = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))["claude-default"]
+    assert (room.left, room.tone, room.lit, room.note) == (
+        "74%", "neutral", 15, "7-day only · resets in 1d 0h · 0 running · 0 recent placements",
+    )
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -327,23 +386,23 @@ def test_a_window_not_on_the_plan_leaves_the_other_as_the_whole_plan(tmp_path: P
         seven_day={"used": 0.68, "resets_at": int(NOW + 86400), "observed_at": NOW - 60, "state": "ok"},
         headroom=0.32, state="ok",
     )
-    headroom = _render(tmp_path, snapshot, render, "headroom")
-    table = headroom.split("</table>")[0]
-    assert _rows(headroom)[CODEX] == ["not on this plan", "68% used", "in 1d 0h", "32%", *CODEX_LOAD]
-    assert '<td class="ef-v muted">not on this plan</td>' in table
-    assert '<span class="ef-hn warn">32%</span>' in table
-    assert _meters(table)[1] == ("codex-default headroom 32 percent: 6 of 20 cells lit", ["warn"] * 6 + [None] * 14)
+    assert accounts._view(codex, NOW)["windows"] == [("not on this plan", "muted"), ("68% used", None)]
+    headroom = _fl_headroom(tmp_path, snapshot, render)
+    room = _fl_rooms(headroom)["codex-default"]
+    assert (room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+        "32%", "warn", floor.TONE_TINT["warn"], 6, 20, "resets in 1d 0h · 0 running · 0 recent placements",
+    )
     assert "7-day only" not in headroom
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_with_no_window_shows_no_number(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _usage_snapshot(tmp_path), render, "headroom")
-    table = headroom.split("</table>")[0]
-    assert _rows(headroom)[CLAUDE_UNREAD] == ["no reading"] * 3 + ["", *CLAUDE_LOAD]
-    assert _meters(table)[0] == ("claude-default headroom: no reading", [None] * 20)
-    room = re.findall(r'<td><div class="ef-room">(.*?)</div></td>', table)
-    assert room and not any("%" in cell for cell in room)
+    rooms = _fl_rooms(_fl_headroom(tmp_path, _usage_snapshot(tmp_path), render))
+    claude = rooms["claude-default"]
+    assert (claude.left, claude.tone, claude.tint, claude.lit, claude.slots, claude.note) == (
+        "unknown", "muted", floor.TONE_TINT["muted"], 0, 20, "no reading · never read",
+    )
+    assert rooms and all(r.left == "unknown" and "%" not in r.left and r.lit == 0 for r in rooms.values())
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -351,44 +410,41 @@ def test_a_lane_limit_replaces_the_number_and_leaves_the_meter_unlit(tmp_path: P
     limit = "usage limit until 2026-11-17 03:00 UTC"
     snapshot = _snapshot(tmp_path)
     snapshot["usage"]["accounts"][0]["limit_label"] = limit
-    headroom = _render(tmp_path, snapshot, render, "headroom")
-    table = headroom.split("</table>")[0]
-    assert _rows(headroom)[CLAUDE][3] == limit
-    assert f'<span class="ef-lim bad">{limit}</span>' in table
-    assert _meters(table)[0] == (f"claude-default headroom: {limit}", [None] * 20)
-    assert f'<span class="ef-lim bad">{limit}</span>' in _blocks(headroom)[0]
+    room = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))["claude-default"]
+    assert (room.left, room.tone, room.tint, room.lit, room.slots) == (
+        limit, "bad", floor.TONE_TINT["bad"], 0, 20,
+    )
+    assert "%" not in room.left
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_each_untracked_account_is_one_muted_row_with_its_reason(tmp_path: Path, render: str) -> None:
     snapshot = _mark_untracked(_accounts_snapshot(tmp_path, CURSOR_ULTRA), "cursor-default", "cursor-ultra")
-    headroom = _render(tmp_path, snapshot, render, "headroom")
-    table = headroom.split("</table>")[0]
-    muted = f'<td class="ef-v muted" colspan="4">{html.escape(UNTRACKED)}</td>'
-    assert re.findall(r'<tr class="ef-un">(.*?)</tr>', table) == [
-        '<td><div class="ef-who"><span class="bot cursor">cursor</span><span class="ef-name">cursor-default</span>'
-        f'</div></td>{muted}<td class="ef-v muted">0 running · no max</td>'
-        '<td class="ef-v muted">box unchecked</td>',
-        '<td><div class="ef-who"><span class="bot cursor">cursor</span><span class="ef-name">cursor-ultra</span>'
-        f'</div><div class="ef-dev">ultra</div></td>{muted}<td class="ef-v muted">0 running · no max</td>'
-        '<td class="ef-v muted">pc unchecked</td>',
-    ]
-    blocks = [_text(block) for block in _blocks(headroom) if block.startswith('<div class="ef-un">')]
-    assert blocks == [
-        f"cursor cursor-default {UNTRACKED} 0 running · no max · box unchecked",
-        f"cursor cursor-ultra ultra {UNTRACKED} 0 running · no max · pc unchecked",
-    ]
-    assert "never read" not in " ".join(blocks) and "never read" not in "".join(
-        re.findall(r'<tr class="ef-un">.*?</tr>', table))
+    headroom = _fl_headroom(tmp_path, snapshot, render)
+    rooms = _fl_rooms(headroom)
+    expected_note = f"{UNTRACKED} · never read"
+    for name in ("cursor-default", "cursor-ultra"):
+        room = rooms[name]
+        assert (room.harness, room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+            "cursor", "unknown", "muted", floor.TONE_TINT["muted"], 0, 20, expected_note,
+        )
     assert "cursor-bot" not in headroom
+    model = {row.id: row for row in accounts.accounts_model(snapshot)}
+    assert (model["cursor-default"].plan, model["cursor-default"].windows, model["cursor-default"].squares) == (
+        None, expected_note, (accounts.Square("box", "unchecked"), accounts.Square("pc", "absent")),
+    )
+    assert (model["cursor-ultra"].plan, model["cursor-ultra"].windows, model["cursor-ultra"].squares) == (
+        "ultra", f"ultra · {expected_note}",
+        (accounts.Square("box", "absent"), accounts.Square("pc", "unchecked")),
+    )
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_harness_without_account_is_not_listed(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _usage_snapshot(tmp_path, CLAUDE_ONLY, five_hour=0.4, seven_day=0.2),
-                       render, "headroom")
-    assert list(_rows(headroom)) == ["claude claude-default via get_usage · read 1m 00s ago"]
-    assert [_text(block).split()[0] for block in _blocks(headroom)] == ["claude"]
+    headroom = _fl_headroom(tmp_path, _usage_snapshot(tmp_path, CLAUDE_ONLY, five_hour=0.4, seven_day=0.2), render)
+    rooms = _fl_rooms(headroom)
+    assert list(rooms) == ["claude-default"]
+    assert (rooms["claude-default"].harness, rooms["claude-default"].left) == ("claude", "60%")
     assert "codex" not in headroom and "cursor" not in headroom
 
 
@@ -413,14 +469,13 @@ def test_headroom_phone_block_per_account(tmp_path: Path, render: str) -> None:
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_without_the_table_says_no_telemetry(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _snapshot(tmp_path, readings=False), render, "headroom")
-    rows = _rows(headroom)
-    assert rows[CLAUDE_UNREAD] == ["no telemetry"] * 3 + ["", *CLAUDE_LOAD]
-    assert rows[CODEX_UNREAD] == ["no telemetry"] * 3 + ["", *CODEX_LOAD]
-    assert rows[CURSOR_UNREAD] == ["no telemetry"] * 3 + ["", *CURSOR_LOAD]
-    assert _meters(headroom.split("</table>")[0]) == [
-        (f"{h}-default headroom: no telemetry", [None] * 20) for h in ("claude", "codex", "cursor")
-    ]
+    headroom = _fl_headroom(tmp_path, _snapshot(tmp_path, readings=False), render)
+    rooms = _fl_rooms(headroom)
+    assert list(rooms) == ["claude-default", "codex-default", "cursor-default"]
+    for room in rooms.values():
+        assert (room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+            "unknown", "muted", floor.TONE_TINT["muted"], 0, 20, "no telemetry · never read",
+        )
     assert "%" not in _text(headroom)
 
 
