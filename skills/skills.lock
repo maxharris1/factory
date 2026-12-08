@@ -593,7 +593,7 @@ factory:
   verify-factory/features/README.md: f24c9f6cb2ca54d3361f9a37d2c80729d04ad41c026027764daaead21e8c9c58
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
   verify-factory/features/dashboard-backlog-gates.md: f8a5d632ffb9e688fc43ca84b1ad768d08e722bb315d36cdd527e6e6882dca4c
-  verify-factory/features/dashboard-inbox-order.md: ae4cc9599114e1599704f51321ce5b790f0d1690d571bc0deccc9bd6d35f1de3
+  verify-factory/features/dashboard-inbox-order.md: 0d75de1fb6b70595ac8f424563fd198a30d94f6da5b085e300e2db171b2ffe5d
   verify-factory/features/dashboard-inbox-repos.md: 2f01b4eedd1de5715ecb68626b35afffba55d9acf2463637c323cf64957fd6d2
   verify-factory/features/dashboard-mission-control.md: e7698629678e724d6d082ed37398e1d650f5b75444e58dde7291afe6e1b1f2bd
   verify-factory/features/dashboard-session-drawer.md: 2e483c6dd6e65514d1e26699cecc1d6270b2f01ec6ede181249c22cb091a36f8

@@ -696,6 +696,9 @@ def test_verify_factory_inbox_order_keys_steps_match_the_pack(tmp_path: Path) ->
     card = snaps[0]["in-card"]
     assert re.findall(r'<button class="in-q-choice"[^>]*>([^<]*)', card) == ["sqlite", "postgres"]
     assert card.index('class="in-q-choice"') < card.index('data-act="answer"') < card.index('data-act="close"')
+    options = re.search(r"before the `([^`]+)`, `([^`]+)` and `([^`]+)` options", digits)
+    assert options, digits
+    assert re.findall(r'<b class="in-opt-name"[^>]*>([^<]*)', card) == list(options.groups())
     assert _currents(out) == ["acme/app#4"]
     shown = [_text(snap["in-toast"]) for snap in snaps[1:5]]
     documented = re.findall(r"`((?:Answer|Close) on app#4 sends in 5 seconds\.)`", digits)
