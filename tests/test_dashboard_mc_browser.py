@@ -971,9 +971,9 @@ def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING) -> None:
     chrome.run("document.fonts.ready.then(() => true)")
 
 
-def _story_chrome(tmp_path: Path, **opts):
+def _story_chrome(tmp_path: Path, edit=lambda snapshot: snapshot, **opts):
     (tmp_path / "fixture").mkdir()
-    return _chrome(tmp_path, snapshot=_fixture(tmp_path / "fixture"), **opts)
+    return _chrome(tmp_path, snapshot=edit(_fixture(tmp_path / "fixture")), **opts)
 
 
 def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
