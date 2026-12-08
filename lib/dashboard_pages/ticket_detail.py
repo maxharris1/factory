@@ -12,10 +12,10 @@ from zoneinfo import ZoneInfo
 
 from lib.dashboard_flow import FLOWMAP_SCRIPT, flowmap_layout, ticket_phases
 from lib.dashboard_telemetry import NO_DATA
-from lib.dashboard_pages.cockpit import ticket_cockpit_html
+from lib.dashboard_pages.cockpit import _media_gallery_html, _media_url_of, ticket_cockpit_html
 from lib.dashboard_pages.common import (
-    anchor, _bot, _chip, duration, _e, model_effort, qa_comment_href, qa_href, qa_run_line, qa_tone, _span,
-    _state_chip, _thread_key, ticket_address, _tile_label,
+    anchor, _bot, _chip, duration, _e, model_effort, qa_comment_href, qa_href, qa_run_line, qa_tone,
+    SCENARIO_TONES, _span, _state_chip, _thread_key, ticket_address, _tile_label,
 )
 from lib.dashboard_pages.journey_canvas import TINT
 from lib.dashboard_pages.session_drawer import drawer_button, replay_button
@@ -434,12 +434,32 @@ def _runlog_qa(qa: dict | None, github: dict) -> str:
         return ""
     label = f'QA {qa["result"] or qa["state"]}'
     href = qa_href(qa["run"])
-    evidence = f'<a href="{href}">evidence</a>' if qa["evidence"] == "present" and href else ""
+    if qa["evidence"] == "present" and href:
+        evidence = f'<a href="{href}">evidence</a>'
+    elif qa["state"] != "stale" and qa.get("evidence_label"):
+        evidence = _span(None, qa["evidence_label"])
+    else:
+        evidence = ""
     comment_href = qa_comment_href(github, qa)
     comment = (
         f'<a href="{_e(comment_href)}" rel="noopener noreferrer" target="_blank">QA comment</a>' if comment_href else ""
     )
-    return f'<span class="exp-qa">{_chip(label, qa_tone(qa))}{evidence}{comment}</span>'
+    badges = "".join(
+        _chip(f'{sc["id"]} {sc["result"]}', f'{SCENARIO_TONES.get(sc["result"], "muted")} exp-sc')
+        for sc in qa.get("scenarios") or []
+    )
+    return f'<span class="exp-qa">{_chip(label, qa_tone(qa))}{evidence}{comment}{badges}</span>'
+
+
+def _runlog_media(key: str, qa: dict | None) -> str:
+    if qa is None:
+        return ""
+    vqa = {"run": qa["run"], "media": qa.get("media") or []}
+    vqa["media"] = [m for m in vqa["media"] if isinstance(m, dict) and _media_url_of(vqa, m)]
+    if not vqa["media"]:
+        return ""
+    return (f'<details class="exp-media" data-key="{_e(key)}"><summary>{len(vqa["media"])} evidence media</summary>'
+            f'{_media_gallery_html(vqa)}</details>')
 
 
 def _runlog_job(job: dict, github: dict) -> str:
@@ -464,8 +484,10 @@ def _runlog_jobs(key: str, visit: dict, github: dict) -> str:
         for job in jobs
     )
     line = "".join(_runlog_job(job, github) for job in jobs)
+    media = "".join(_runlog_media(f'runlog-media:{key}:{visit["index"]}:{job["job"]}', job.get("qa")) for job in jobs)
     label = f'{len(jobs)} job{"" if len(jobs) == 1 else "s"} · metadata'
-    return f'<div class="exp-jobs">{line}</div><details class="exp-more" data-key="runlog-jobs:{_e(key)}:{visit["index"]}"><summary>{label}</summary>{tables}</details>'
+    return (f'<div class="exp-jobs">{line}</div>{media}<details class="exp-more" '
+            f'data-key="runlog-jobs:{_e(key)}:{visit["index"]}"><summary>{label}</summary>{tables}</details>')
 
 
 def _runlog(key: str, model: dict) -> str:

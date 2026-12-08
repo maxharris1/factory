@@ -667,7 +667,7 @@ def test_hand_edited_base_merge_needs_a_fresh_visual_ok(tmp_path: Path, ship: st
 
 
 def test_rerun_qa_keeps_visual_hold_and_never_merges_without_ok(tmp_path: Path) -> None:
-    from tests.test_dashboard_cockpit import _body
+    from tests.dashboard_test_support import _body
 
     run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
     folder = _make_evidence(tmp_path / "ev_rerun", "lane-1/qa-1/home.png")
@@ -692,7 +692,7 @@ def test_rerun_qa_keeps_visual_hold_and_never_merges_without_ok(tmp_path: Path) 
 
 
 def test_rerun_qa_carries_the_live_scenarios_of_a_spilled_run(tmp_path: Path) -> None:
-    from tests.test_dashboard_cockpit import _body
+    from tests.dashboard_test_support import _body
 
     run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_rerun", "lane-1/qa-1/home.png"))
@@ -715,7 +715,7 @@ def test_rerun_qa_carries_the_live_scenarios_of_a_spilled_run(tmp_path: Path) ->
 
 
 def test_an_evidence_approve_of_one_report_does_not_release_a_rerun_report(tmp_path: Path) -> None:
-    from tests.test_dashboard_cockpit import _body
+    from tests.dashboard_test_support import _body
 
     run = _setup_approved(tmp_path, ship="merge", gate="block", hold=None)
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_a", "lane-1/qa-1/home.png"))

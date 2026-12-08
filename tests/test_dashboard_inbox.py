@@ -4688,3 +4688,252 @@ def test_a_new_wait_on_the_same_ticket_starts_with_a_blank_bar(tmp_path: Path, s
         ["focus", NOTE_BAR], ["value", None],
     ])
     assert [step["value"] for step in out["steps"] if "value" in step] == [""]
+
+
+SINGLE_CHOICE_Q = {"kind": "questions", "questions": [
+    {"text": "Which store?", "options": ["sqlite", "postgres"], "default": "sqlite", "tag": "product"},
+]}
+MULTI_NO_DEFAULT_QS = {"kind": "questions", "questions": [
+    {"text": "Which store?", "options": ["sqlite", "postgres"], "default": None, "tag": "product"},
+    {"text": "Ship behind a flag?", "options": ["yes", "no"], "default": None, "tag": "product"},
+    {"text": "Which region?", "options": ["us-east", "eu-west"], "default": None, "tag": "product"},
+]}
+MULTI_DEFAULT_QS = {"kind": "questions", "questions": [
+    {"text": "Which store?", "options": ["sqlite", "postgres"], "default": "sqlite", "tag": "product"},
+    {"text": "Ship behind a flag?", "options": ["yes", "no"], "default": "no", "tag": "product"},
+]}
+MULTI_PARTIAL_DEFAULT_QS = {"kind": "questions", "questions": [
+    {"text": "Which store?", "options": ["sqlite", "postgres"], "default": "sqlite", "tag": "product"},
+    {"text": "Ship behind a flag?", "options": ["yes", "no"], "default": None, "tag": "product"},
+]}
+
+
+CARD_SNAP = ["snap", ["in-card", "in-toast"]]
+
+
+def _choice_buttons(html: str) -> list[tuple[str, str]]:
+    return [(attrs, htmllib.unescape(text)) for attrs, text in re.findall(
+        r'<button class="in-q-choice"([^>]*)>([^<]*)</button>', html)]
+
+
+@needs_node
+def test_each_choice_is_a_button_with_the_default_marked(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    out = _card(tmp_path / "in", snapshot, SESSION | _ask(SINGLE_CHOICE_Q))
+    buttons = _choice_buttons(out["html"]["in-card"])
+    assert [text for _, text in buttons] == ["sqlite", "postgres"]
+    assert all('data-q="0"' in attrs for attrs, _ in buttons)
+    assert "data-default" in buttons[0][0] and "data-default" not in buttons[1][0]
+    assert "(default)" in out["text"]["in-card"]
+
+    extra_default = {"kind": "questions", "questions": [
+        {"text": "Which store?", "options": ["postgres"], "default": "sqlite", "tag": "product"},
+    ]}
+    out_extra = _card(tmp_path / "extra", snapshot, SESSION | _ask(extra_default))
+    extra_buttons = _choice_buttons(out_extra["html"]["in-card"])
+    assert [text for _, text in extra_buttons] == ["postgres", "sqlite"]
+    assert "data-default" not in extra_buttons[0][0] and "data-default" in extra_buttons[1][0]
+
+    signed_out = _card(tmp_path / "out", snapshot, SIGNED_OUT | _ask(SINGLE_CHOICE_Q))
+    assert _choice_buttons(signed_out["html"]["in-card"]) == []
+
+    no_answer = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("close",)))
+    non_answerable = _card(tmp_path / "no-ans", no_answer, SESSION | _ask(SINGLE_CHOICE_Q))
+    assert _choice_buttons(non_answerable["html"]["in-card"]) == []
+
+
+@needs_node
+def test_a_single_question_choice_queues_an_answer_through_undo(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(SINGLE_CHOICE_Q) | {ACT_URL: {"status": 201, "body": {"url": COMMENT_URL}, "hold": True}}
+    out = _card(tmp_path, snapshot, api, [
+        ["button", "postgres"], ["acted", None], CARD_SNAP,
+        ["button", "Send now"], ["acted", None], ["force", "sqlite"],
+        ["release", None],
+    ])
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 1]
+    assert [step["disabled"] for step in out["steps"] if step.get("force") == "sqlite"] == [True]
+    assert "Answer on app#W-1 (PR #7) sends in 5 seconds." in _card_snaps(out)[0]["in-toast"]
+    assert [post for post in out["posts"] if post["url"] == ACT_URL] == [{"url": ACT_URL, "body": {
+        "repo": "acme/app", "ticket_id": "W-1", "action": "answer", "expect_state": "waiting-max",
+        "expect_why": "question", "expect_comment_id": "C1",
+        "words": "**Question**\nWhich store?\n\n**Answer**\npostgres",
+    }}]
+
+
+@needs_node
+def test_the_note_bar_is_the_answers_last_paragraph_and_undo_restores_only_the_note(
+    tmp_path: Path, seeded: dict
+) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(SINGLE_CHOICE_Q) | POSTS
+    sent = _card(tmp_path / "send", snapshot, api, [
+        ["focus", NOTE_BAR], ["type", "Keep migrations small."],
+        ["button", "postgres"], ["button", "Send now"],
+    ])
+    (post,) = [post for post in sent["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == "**Question**\nWhich store?\n\n**Answer**\npostgres\n\nKeep migrations small."
+
+    undone = _card(tmp_path / "undo", snapshot, api, [
+        ["focus", NOTE_BAR], ["type", "Keep migrations small."],
+        ["button", "postgres"], ["button", "Undo"],
+        ["focus", NOTE_BAR], ["value", None], ["timers", None],
+    ])
+    assert [post for post in undone["posts"] if post["url"] == ACT_URL] == []
+    assert [step["value"] for step in undone["steps"] if "value" in step] == ["Keep migrations small."]
+
+    blank_undone = _card(tmp_path / "blank", snapshot, api, [
+        ["button", "postgres"], ["button", "Undo"],
+        ["focus", NOTE_BAR], ["value", None], ["timers", None],
+    ])
+    assert [post for post in blank_undone["posts"] if post["url"] == ACT_URL] == []
+    assert [step["value"] for step in blank_undone["steps"] if "value" in step] == [""]
+
+
+@needs_node
+def test_multi_question_picks_post_one_consolidated_answer(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(MULTI_NO_DEFAULT_QS) | POSTS
+    out = _card(tmp_path, snapshot, api, [
+        CARD_SNAP, ["force", "Post answers"], ["acted", None],
+        ["focus", NOTE_BAR], ["type", "Keep it small."],
+        ["button", "sqlite"], ["button", "us-east"], ["button", "eu-west"],
+        ["button", "Post answers"], ["acted", None], CARD_SNAP,
+        ["button", "Send now"], ["acted", None],
+    ])
+    initial, held = _card_snaps(out)
+    assert "Accept all defaults" not in initial["in-card"]
+    assert [step["disabled"] for step in out["steps"] if step.get("force") == "Post answers"] == [True]
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 0, 1]
+    assert "Answer on app#W-1 (PR #7) sends in 5 seconds." in held["in-toast"]
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["action"] == "answer"
+    assert post["body"]["words"] == (
+        "**Question**\nWhich store?\n\n**Answer**\nsqlite\n\n"
+        "**Question**\nWhich region?\n\n**Answer**\neu-west\n\nKeep it small."
+    )
+
+
+@needs_node
+def test_accept_all_defaults_fills_unpicked_and_queues(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(MULTI_DEFAULT_QS) | POSTS
+    out = _card(tmp_path, snapshot, api, [
+        ["button", "yes"],
+        ["focus", NOTE_BAR], ["type", "Keep it small."],
+        ["button", "Accept all defaults"], ["acted", None], CARD_SNAP,
+        ["button", "Send now"], ["acted", None],
+    ])
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 1]
+    assert "Answer on app#W-1 (PR #7) sends in 5 seconds." in _card_snaps(out)[0]["in-toast"]
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == (
+        "**Question**\nWhich store?\n\n**Answer**\nsqlite\n\n"
+        "**Question**\nShip behind a flag?\n\n**Answer**\nyes\n\nKeep it small."
+    )
+
+
+@needs_node
+def test_accept_all_defaults_waits_while_a_question_has_no_default(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    api = SESSION | _ask(MULTI_PARTIAL_DEFAULT_QS) | POSTS
+    out = _card(tmp_path, snapshot, api, [
+        ["button", "Accept all defaults"], ["acted", None], CARD_SNAP,
+        ["button", "yes"], ["button", "Post answers"], ["button", "Send now"], ["acted", None],
+    ])
+    filled = _card_snaps(out)[0]
+    assert [step["acted"] for step in out["steps"] if "acted" in step] == [0, 1]
+    assert filled["in-toast"] == ""
+    buttons = _choice_buttons(filled["in-card"])
+    assert dict((text, 'aria-pressed="true"' in attrs) for attrs, text in buttons) == {
+        "sqlite": True, "postgres": False, "yes": False, "no": False,
+    }
+    (post,) = [post for post in out["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == (
+        "**Question**\nWhich store?\n\n**Answer**\nsqlite\n\n"
+        "**Question**\nShip behind a flag?\n\n**Answer**\nyes"
+    )
+
+
+def _pressed_choices(html: str) -> list[str]:
+    return [text for attrs, text in _choice_buttons(html) if 'aria-pressed="true"' in attrs]
+
+
+@needs_node
+def test_choices_and_answer_buttons_lock_while_held_and_unlock_on_undo(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+
+    repro = _card(tmp_path / "repro", snapshot, SESSION | _ask(MULTI_NO_DEFAULT_QS) | POSTS, [
+        ["button", "sqlite"], ["button", "Post answers"], CARD_SNAP,
+        ["force", "postgres"], ["force", "Post answers"], CARD_SNAP,
+        ["button", "Send now"], ["acted", None], CARD_SNAP,
+    ])
+    assert [step["disabled"] for step in repro["steps"] if "force" in step] == [True, True]
+    assert [_pressed_choices(snap["in-card"]) for snap in _card_snaps(repro)] == [["sqlite"], ["sqlite"], ["sqlite"]]
+    (post,) = [post for post in repro["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == "**Question**\nWhich store?\n\n**Answer**\nsqlite"
+
+    undone = _card(tmp_path / "undo", snapshot, SESSION | _ask(MULTI_DEFAULT_QS) | POSTS, [
+        ["button", "sqlite"], ["button", "Post answers"],
+        ["force", "postgres"], ["force", "Post answers"], ["force", "Accept all defaults"], CARD_SNAP,
+        ["button", "Undo"],
+        ["button", "postgres"], ["button", "Post answers"], ["button", "Send now"], ["acted", None],
+    ])
+    assert [step["disabled"] for step in undone["steps"] if "force" in step] == [True, True, True]
+    assert _pressed_choices(_card_snaps(undone)[0]["in-card"]) == ["sqlite"]
+    (post,) = [post for post in undone["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == "**Question**\nWhich store?\n\n**Answer**\npostgres"
+
+    single = _card(tmp_path / "single", snapshot, SESSION | _ask(SINGLE_CHOICE_Q) | POSTS, [
+        ["button", "postgres"],
+        ["force", "sqlite"], ["force", "postgres"],
+        ["button", "Undo"],
+        ["button", "sqlite"], ["button", "Send now"], ["acted", None],
+    ])
+    assert [step["disabled"] for step in single["steps"] if "force" in step] == [True, True]
+    (post,) = [post for post in single["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == "**Question**\nWhich store?\n\n**Answer**\nsqlite"
+
+
+@needs_node
+def test_custom_reply_while_picks_exist_hides_unposted_picks_and_locks_choices(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", actions=("answer", "close")))
+    out = _card(tmp_path / "undo", snapshot, SESSION | _ask(MULTI_NO_DEFAULT_QS) | POSTS, [
+        ["button", "sqlite"], CARD_SNAP,
+        ["focus", NOTE_BAR], ["type", "Pause for now."],
+        ["press", ["data-act", "answer"]], CARD_SNAP,
+        ["force", "postgres"], ["force", "Post answers"],
+        ["button", "Undo"], CARD_SNAP,
+        ["focus", NOTE_BAR], ["value", None],
+    ])
+    before, held, after_undo = _card_snaps(out)
+    assert _pressed_choices(before["in-card"]) == ["sqlite"]
+    assert _pressed_choices(held["in-card"]) == []
+    assert [step["disabled"] for step in out["steps"] if "force" in step] == [True, True]
+    assert _pressed_choices(after_undo["in-card"]) == ["sqlite"]
+    assert [step["value"] for step in out["steps"] if "value" in step] == ["Pause for now."]
+
+    sent = _card(tmp_path / "send", snapshot, SESSION | _ask(MULTI_NO_DEFAULT_QS) | POSTS, [
+        ["button", "sqlite"],
+        ["focus", NOTE_BAR], ["type", "Pause for now."],
+        ["press", ["data-act", "answer"]], ["button", "Send now"], ["acted", None], CARD_SNAP,
+    ])
+    assert _pressed_choices(_card_snaps(sent)[0]["in-card"]) == []
+    (post,) = [post for post in sent["posts"] if post["url"] == ACT_URL]
+    assert post["body"]["words"] == "Pause for now."
+
+
+@needs_node
+def test_stale_held_answer_dropped_on_poll_unlocks_new_wait_choices(tmp_path: Path, seeded: dict) -> None:
+    snapshot = _sole(seeded, _waiting(seeded["tickets"][0], "question", comment_id="C1", actions=("answer", "close")))
+    moved = _bumped(snapshot)
+    moved["tickets"][0]["wait"] = {"why": "question", "comment_id": "C1", "detail": "updated"}
+    out = _card(tmp_path, snapshot, SESSION | _ask(MULTI_NO_DEFAULT_QS) | POSTS, [
+        ["button", "sqlite"], ["button", "Post answers"],
+        ["poll", moved], ["settle", None], CARD_SNAP,
+        ["button", "postgres"], CARD_SNAP,
+    ])
+    after_poll, after_pick = _card_snaps(out)
+    assert after_poll["in-toast"] == ""
+    assert _pressed_choices(after_poll["in-card"]) == []
+    assert _pressed_choices(after_pick["in-card"]) == ["postgres"]

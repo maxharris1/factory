@@ -5,6 +5,7 @@ import functools
 import glob
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -23,6 +25,7 @@ import pytest
 
 import lib.dashboard as dashboard
 from lib import usage_readings
+from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
@@ -1400,3 +1403,172 @@ def _board_script(tmp_path: Path, snapshot: dict, actions: list | None = None, p
 
 def _card(markup: str, key: str) -> dict:
     return _one(_dom(markup), lambda n: n["attrs"].get("data-ticket") == key)
+
+
+CI_REPO = "maxharris1/cleffy"
+CI_HEAD_A = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+CI_HEAD_B = "b2c3d4e5f60718293a4b5c6d7e8f901234567890"
+CI_HEAD_C = "c3d4e5f60718293a4b5c6d7e8f90123456789012"
+CI_HEAD_D = "d4e5f60718293a4b5c6d7e8f9012345678901234"
+
+
+def add_ci(
+    connection: sqlite3.Connection, ticket: str, head: str, name: str, status: str,
+    conclusion: str | None = None, **columns: object,
+) -> None:
+    row = {"repo": CI_REPO, "ticket_id": ticket, "head": head, "workflow": "actions-run:1",
+           "check_name": name, "status": status, "conclusion": conclusion, "created_at": NOW - 600, "seen_at": NOW - 5, **columns}
+    connection.execute(
+        f"INSERT INTO ci_jobs ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values())
+    )
+
+
+def snapshot_with(tmp_path: Path, seed) -> dict:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        seed(connection)
+    return collect_snapshot(db, log, now=NOW)
+
+
+def ci_fixture(connection: sqlite3.Connection) -> None:
+    for shard, runner, kind in ((1, None, "github-hosted"), (2, "pc-wsl-bots-1", "self-hosted"),
+                                (3, "pc-wsl-bots-2", "self-hosted")):
+        add_ci(connection, "13", CI_HEAD_B, f"pytest ({shard}/4)", "in_progress", pr="113", run_id="9100",
+               job_id=f"910{shard}", created_at=NOW - 300, started_at=NOW - 300 + 20 * shard,
+               runner_name=runner, runner_kind=kind)
+    add_ci(connection, "13", CI_HEAD_B, "pytest (4/4)", "queued", pr="113", run_id="9100", job_id="9104",
+           created_at=NOW - 300)
+    add_ci(connection, "13", CI_HEAD_B, "lint", "completed", "success", pr="113", run_id="9100", job_id="9105",
+           created_at=NOW - 300, started_at=NOW - 290, completed_at=NOW - 250, runner_kind="github-hosted")
+    add_ci(connection, "12", CI_HEAD_A, "pytest", "queued", pr="112", run_id="9200", job_id="9201",
+           created_at=NOW - 60)
+    add_ci(connection, "14", CI_HEAD_C, "pytest", "completed", "success", pr="114", created_at=NOW - 900,
+           started_at=NOW - 880, completed_at=NOW - 700, runner_kind="github-hosted")
+    add_ci(connection, "13", CI_HEAD_D, "pytest (2/4)", "completed", "failure", pr="113", run_id="8800",
+           job_id="8802", created_at=NOW - 4000, started_at=NOW - 3990, completed_at=NOW - 3600,
+           runner_name="pc-wsl-bots-1", runner_kind="self-hosted", seen_at=NOW - 3500,
+           failing_tests=json.dumps(["tests/test_dashboard_lanes.py::test_queue_belt_moves",
+                                     "tests/test_feeder.py::test_waiting_on_capacity"]))
+    add_ci(connection, "12", CI_HEAD_C, "lint", "completed", "timed_out", pr="112", run_id="8700", job_id="8701",
+           created_at=NOW - 8000, started_at=NOW - 7990, completed_at=NOW - 7200, runner_kind="github-hosted",
+           seen_at=NOW - 7000)
+
+
+def _pooled(connection: sqlite3.Connection) -> None:
+    ci_fixture(connection)
+    for name in ("pc-wsl-bots-1", "pc-wsl-bots-2", "pc-wsl-bots-3"):
+        connection.execute("INSERT INTO ci_runners VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (CI_REPO, name, "Linux", "online", 0, '["self-hosted","factory-linux"]', NOW))
+
+
+def compact_snapshot(tmp_path: Path) -> dict:
+    snapshot = snapshot_with(tmp_path, _pooled)
+    (ticket,) = [t for t in snapshot["tickets"] if t["repo"] == CI_REPO and str(t["ticket_id"]) == "13"]
+    ticket["ci_wait"] = {"reason": "ci-pending", "checks": ["pytest"], "waiting_seconds": 125, "round": 3}
+    snapshot["ci_lane"] = ci_lane(snapshot)
+    return snapshot
+
+
+def crowded_snapshot(tmp_path: Path, *conclusions: str) -> dict:
+    snapshot = compact_snapshot(tmp_path)
+    (run,) = [r for r in snapshot["ci_runs"]["runs"] if r["ticket_id"] == "13"]
+    (ticket,) = [t for t in snapshot["tickets"] if t["repo"] == CI_REPO and str(t["ticket_id"]) == "13"]
+    lint = next(job for job in run["jobs"] if job["name"] == "lint")
+    run["jobs"] += [{**lint, "name": f"extra ({c})", "conclusion": c} for c in conclusions]
+    for row in (run, ticket):
+        row.update(repo="maxharris1/factory", ticket_id="855")
+    run["pr"] = "856"
+    snapshot["ci_lane"] = ci_lane(snapshot)
+    return snapshot
+
+
+@functools.cache
+def dashboard_server():
+    spec = importlib.util.spec_from_file_location(
+        "factory_dashboard_http_support", ROOT / "deploy" / "factory-dashboard-http.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+RUN_ID = "0123456789abcdef0123456789abcdef"
+AT = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+
+
+def _make_lane_evidence(root: Path, run_id: str = RUN_ID) -> Path:
+    run_folder = root / run_id
+    lane = run_folder / "lane-1"
+    shot = lane / "qa-1" / "01-landing-desktop-1440x900.png"
+    clip = lane / "qa-1" / "walkthrough.webm"
+    shot.parent.mkdir(parents=True, exist_ok=True)
+    shot.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+    clip.write_bytes(b"\x1aE\xdf\xa3fake-webm")
+    (lane / "result.json").write_text(
+        json.dumps({"scenarios": [{"id": "qa-1", "result": "verified"}]}),
+        encoding="utf-8",
+    )
+    (lane / "manifest.json").write_text(
+        json.dumps({
+            "files": [
+                {"path": "qa-1/01-landing-desktop-1440x900.png"},
+                {"path": "qa-1/walkthrough.webm"},
+                {"path": "../escape.png"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    return run_folder
+
+
+def _body(action: str, words: str = "Looks good.", *, head: str | None) -> str:
+    from tests.qa_support import REPO, TICKET
+
+    server = dashboard_server()
+    facts = server.ActFacts(REPO, TICKET, int(TICKET), head, None, server.words_block(words, AT))
+    return server.ACTIONS[action].body(facts)
+
+
+QA_REPO = "maxharris1/factory"
+EVIDENCE_ROOT = "/srv/qa-evidence-private"
+AGENT_URL = "https://agent.example.invalid/a"
+
+
+def _run(connection, run_id: str, ticket_id: str, *, repo: str = QA_REPO, head: str = "h2", scope: str = "full",
+         runner: str = "claude-cloud", arm: str = "primary", state: str = "reported", result: str | None = None,
+         reason: str | None = None, started_at: float = NOW - 900, finished_at: float | None = None,
+         evidence_dir: str | None = None, bucket_deleted_at: float | None = None,
+         comment_id: str | None = None) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+        "reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id) "
+        "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (run_id, repo, ticket_id, head, scope, runner, arm, None if scope == "none" else f"j-{run_id[:8]}",
+         state, result, reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id),
+    )
+
+
+def _lane(connection, run_id: str, slice_: int, asked: list[str], *, kind: str = "head", attempt: int = 1,
+          state: str = "reported", runner: str = "claude-cloud", results: dict[str, str] | None = None,
+          lane_id: str | None = None, agent_url: str | None = AGENT_URL, started_at: float = NOW - 600,
+          finished_at: float | None = None) -> None:
+    result = None if results is None else json.dumps(
+        {"scenarios": [{"id": "s-" + item.removeprefix("qa-"), "result": word} for item, word in results.items()]}
+    )
+    connection.execute(
+        "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+        "runner, agent_url, state, attempt, result, started_at, finished_at) "
+        "VALUES (?, ?, 'j', ?, ?, 1, ?, 'c', 'b', ?, ?, ?, ?, ?, ?, ?)",
+        (lane_id or f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, json.dumps(asked), runner, agent_url,
+         state, attempt, result, started_at, finished_at),
+    )
+
+
+def _legacy_run(connection, run_id: str, ticket_id: str) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+        "comment_id, started_at, finished_at) "
+        "VALUES (?, ?, ?, 'h2', 1, 'full', 'claude-cloud', 'primary', 'j-1', 'reported', 'PASS', '77', ?, ?)",
+        (run_id, QA_REPO, ticket_id, NOW - 900, NOW - 300),
+    )

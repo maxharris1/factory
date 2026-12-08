@@ -30,9 +30,14 @@ CSS_TAIL = read_asset("css/common_tail.css")
 
 
 QA_TONES = {"queued": "muted", "running": "accent", "PASS": "ok", "FAIL": "bad", "BLOCKED": "warn"}
+SCENARIO_TONES = {"verified": "ok", "failed": "bad", "needs-human": "warn", "inconclusive": "muted"}
 
 
-SCRIPT_HEAD = read_asset("js/common_head.js").replace("__QA_TONES__", json.dumps(QA_TONES, separators=(",", ":")))
+SCRIPT_HEAD = (
+    read_asset("js/common_head.js")
+    .replace("__QA_TONES__", json.dumps(QA_TONES, separators=(",", ":")))
+    .replace("__SCENARIO_TONES__", json.dumps(SCENARIO_TONES, separators=(",", ":")))
+)
 
 
 SCRIPT_GITHUB = read_asset("js/common_github.js")

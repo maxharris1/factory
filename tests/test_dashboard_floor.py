@@ -21,9 +21,10 @@ from lib.dashboard_pages.common import _e, ticket_page_href
 from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
-from tests.test_dashboard_ci import HEAD_A, REPO, add_ci, crowded_snapshot, snapshot_with
 from tests.dashboard_test_support import (
     BAR,
+    CI_HEAD_A as HEAD_A,
+    CI_REPO as REPO,
     HARNESS,
     POLL_HARNESS,
     _assert_slot_telemetry,
@@ -36,10 +37,13 @@ from tests.dashboard_test_support import (
     _shape,
     _snapshot,
     _tiles,
+    add_ci,
+    crowded_snapshot,
     efficiency_snapshot as _usage_world,
     feeder,
     needs_node,
     run_harness,
+    snapshot_with,
 )
 from tests.test_dashboard_mc_shell import _with
 from tests.test_dashboard_pixelstrip import _node as _pixel_node

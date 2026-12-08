@@ -41,10 +41,8 @@ from lib.dashboard import (
 from tests.test_dashboard import NOW, _fail_replacing, add_job, add_ticket, seeded
 from tests import test_ask_parse as ask_parse
 from tests.test_ci_board import check
-from tests.test_dashboard_ci import add_ci
-from tests.test_dashboard_cockpit import _make_lane_evidence
+from tests.dashboard_test_support import _lane, _make_lane_evidence, _run, add_ci
 from tests.test_dashboard_direct import direct, state
-from tests.test_dashboard_qa import _lane, _run
 from tests.test_dispatcher import factory
 from tests.test_wait_brief import BASE as BRIEF, action, brief_text, edited
 

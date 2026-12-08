@@ -30,6 +30,11 @@
 .runlog .exp-job .model{color:var(--text)}
 .runlog .exp-qa{display:flex;align-items:center;gap:6px}
 .runlog .exp-qa a{color:var(--accent)}
+.runlog .exp-qa .exp-sc{font-size:10px;padding:0 5px}
+.runlog .exp-media>summary{margin:0 8px 6px 38px;cursor:pointer;font:11px/1.5 var(--mono);color:var(--muted)}
+.runlog .exp-media .ck-gallery{display:flex;flex-wrap:wrap;gap:6px;margin:0 8px 8px 38px}
+.runlog .exp-media .ck-media{flex:0 0 auto}
+.runlog .exp-media .ck-media img,.runlog .exp-media .ck-media video{height:96px;width:auto;max-width:none}
 .runlog .exp{width:calc(100% - 46px);table-layout:fixed;margin:0 8px 8px 38px;border-collapse:collapse;font:11px/1.5 var(--mono);color:var(--text-2)}
 .runlog .exp caption{text-align:left;color:var(--muted);padding:0 0 2px}
 .runlog .exp-more>summary{margin:0 8px 8px 38px;cursor:pointer;font:11px/1.5 var(--mono);color:var(--muted)}

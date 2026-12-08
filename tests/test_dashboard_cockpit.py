@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import http.client
-import importlib.util
 import json
 import shutil
 import subprocess
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -25,6 +23,7 @@ from lib.max_actions import ACTIONS, applicable, wait_facts, wait_of
 from lib.orch_yml import Approvals
 from lib.qa_evidence import record_evidence_dir
 from lib.queue import SQLiteJobQueue
+from tests.dashboard_test_support import RUN_ID, _body, _make_lane_evidence
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -60,51 +59,11 @@ from tests.test_dispatcher import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER_PATH = ROOT / "deploy" / "factory-dashboard-http.py"
-_spec = importlib.util.spec_from_file_location("factory_dashboard_http_cockpit", SERVER_PATH)
-assert _spec is not None and _spec.loader is not None
-server_module = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(server_module)
-
-RUN_ID = "0123456789abcdef0123456789abcdef"
 NOW = 1763500000.0
-AT = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
 MAX_TRUST = {
     **TRUSTED_LOGINS,
     "github": {**TRUSTED_LOGINS["github"], "maxharris1": frozenset({"grok-bot"})},
 }
-
-
-def _make_lane_evidence(root: Path, run_id: str = RUN_ID) -> Path:
-    run_folder = root / run_id
-    lane = run_folder / "lane-1"
-    shot = lane / "qa-1" / "01-landing-desktop-1440x900.png"
-    clip = lane / "qa-1" / "walkthrough.webm"
-    shot.parent.mkdir(parents=True, exist_ok=True)
-    shot.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
-    clip.write_bytes(b"\x1aE\xdf\xa3fake-webm")
-    (lane / "result.json").write_text(
-        json.dumps({"scenarios": [{"id": "qa-1", "result": "verified"}]}),
-        encoding="utf-8",
-    )
-    (lane / "manifest.json").write_text(
-        json.dumps({
-            "files": [
-                {"path": "qa-1/01-landing-desktop-1440x900.png"},
-                {"path": "qa-1/walkthrough.webm"},
-                {"path": "../escape.png"},
-            ]
-        }),
-        encoding="utf-8",
-    )
-    return run_folder
-
-
-def _body(action: str, words: str = "Looks good.", *, head: str | None = HEAD_A) -> str:
-    facts = server_module.ActFacts(
-        REPO, TICKET, int(TICKET), head, None, server_module.words_block(words, AT)
-    )
-    return server_module.ACTIONS[action].body(facts)
 
 
 def test_visual_qa_review_wait_offers_approve_changes_and_rerun_actions() -> None:
