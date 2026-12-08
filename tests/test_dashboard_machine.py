@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import dashboard, health, settings_apply
+from lib import dashboard, heal, health, settings_apply
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
 from tests.pool_helpers import TARGET_MACHINES_YML
@@ -749,7 +749,7 @@ def test_devices_panel_draws_each_device_card_with_components_and_latest_result(
 @needs_node
 @pytest.mark.parametrize("case", [
     "rich", "empty", "unknown", "overrides", "pending-wait", "pending-restart", "superseded",
-    "constructor", "__proto__", "toString", "hasOwnProperty", "odd-components",
+    "constructor", "__proto__", "toString", "hasOwnProperty", "odd-components", "every-component",
 ])
 def test_the_script_devices_panel_is_the_server_devices_panel(tmp_path: Path, base: dict, case: str) -> None:
     if case == "rich":
@@ -788,6 +788,12 @@ def test_the_script_devices_panel_is_the_server_devices_panel(tmp_path: Path, ba
                               ("linear-listener", None), ("tunnel", None), ("waiter", "claude-bot"))]
         assert '<option value="linear-webhook">linear-webhook</option><option value="waiter:claude-bot">' in (
             _page_devices(snapshot))
+    elif case == "every-component":
+        snapshot = _rich_snapshot(base)
+        snapshot["health"]["components"] += [_row(name, "up", device="pc") for name in health.COMPONENTS]
+        offered = re.findall(r'<option value="([^"]+)">', _card(_page_devices(snapshot), "pc"))
+        services = {heal.service_of(name, "claude-bot") for name in health.COMPONENTS} - {None}
+        assert services <= set(offered)
     else:
         snapshot = _rich_snapshot(base)
         snapshot["slots"]["devices"][0]["name"] = case
