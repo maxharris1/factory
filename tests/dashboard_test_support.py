@@ -179,6 +179,7 @@ global.location = {hash, reload: () => { console.log('RELOAD'); }, replace: (url
 let fetches = 0;
 let ticketFetches = 0;
 let evalsFetches = 0;
+let inboxFetches = 0;
 const evalsAnswer = JSON.parse(evalsText);
 const heldTickets = [];
 const holdTickets = JSON.parse(actionsText).some(([kind]) => kind === 'hold');
@@ -196,6 +197,12 @@ global.fetch = (url, opts) => {
     return Promise.resolve({ok: answer.status === 200, status: answer.status,
       json: () => Promise.resolve(answer.body)});
   }
+  if (url === 'inbox.json') {
+    if (opts.cache !== 'no-store' || opts.credentials !== 'same-origin') throw new Error('bad fetch ' + url);
+    inboxFetches += 1;
+    const answer = (evalsAnswer || {})['inbox.json'] || {status: 404, body: null};
+    return Promise.resolve({ok: answer.status === 200, status: answer.status, json: () => Promise.resolve(answer.body)});
+  }
   fetches += 1;
   if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);
   return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(status)}); };
@@ -206,7 +213,7 @@ global.setInterval = (fn) => { intervals.push(fn); return intervals.length; };
 eval(script);
 setTimeout(() => {
   act(JSON.parse(actionsText));
-  process.stdout.write(JSON.stringify({fetches, steps, tickets: ticketFetches, evals: evalsFetches, replaced,
+  process.stdout.write(JSON.stringify({fetches, steps, tickets: ticketFetches, evals: evalsFetches, replaced, inbox: inboxFetches,
     text: Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, v.textContent])),
     html: Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, v.children.map(c => c.html()).join('')])),
     hidden: Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, !!v.hidden])),

@@ -4937,3 +4937,104 @@ def test_stale_held_answer_dropped_on_poll_unlocks_new_wait_choices(tmp_path: Pa
     assert after_poll["in-toast"] == ""
     assert _pressed_choices(after_poll["in-card"]) == []
     assert _pressed_choices(after_pick["in-card"]) == ["postgres"]
+
+
+PACKET_KEY = "acme/app#W-1"
+HISTORY = {"state": "waiting-max", "round": 2, "round_cap": 3, "hops": 4, "retries": 1,
+           "ci": {"check": "pytest", "status": "completed", "conclusion": "failure"},
+           "qa": {"result": "fail", "passed": 5, "total": 6, "evidence": None},
+           "spend": {"jobs": 7, "tokens_in": 1000, "tokens_out": 200, "cost_usd": 1.25},
+           "blocks": ["acme/app#9", "acme/app#10"], "latest_job": None}
+READY_BRIEF = {"tldr": "The builder asks which store to use.", "decision_prompt": "Pick sqlite or postgres.",
+               "why_it_matters": "The schema migration depends on it.", "recommendation": {"kind": "none"},
+               "choices": [], "status": "ready", "updated_at": 1}
+PACKET_QUESTIONS = {"questions": [{"text": "Which store?", "options": ["sqlite", "postgres"], "default": "sqlite"}],
+                    "asked_on": "github"}
+
+
+def _packet_row(seeded: dict, why: str = "question", actions: tuple[str, ...] = ("answer", "close")) -> dict:
+    return dict(_waiting(seeded["tickets"][0], why, actions=actions), record=PACKET_KEY)
+
+
+def _inbox_json(row: dict, *, substance: dict | None = None, brief: dict | None = READY_BRIEF,
+                wait_key: str | None = None) -> dict:
+    wait = row["wait"]
+    packet = {"wait_key": wait_key or "|".join([row["state"], wait["why"], wait["comment_id"] or "", wait["detail"] or ""]),
+              "repo": row["repo"], "ticket_id": row["ticket_id"], "tracker": "github", "why": wait["why"],
+              "history": HISTORY, "substance": PACKET_QUESTIONS if substance is None else substance, "brief": brief}
+    body = {"schema": 1, "generated_at_epoch": 1, "tickets": {row["record"]: packet}}
+    return {"inbox.json": {"status": 200, "body": body}}
+
+
+def _asks(out: dict) -> list[str]:
+    return [call for call in out["api"] if call.startswith("/api/ask")]
+
+
+@needs_node
+def test_inbox_fetches_inbox_json_with_status(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded)
+    snapshot = _sole(seeded, row)
+    out = _card(tmp_path, snapshot, SESSION | _inbox_json(row), [["poll", snapshot], ["poll", _bumped(snapshot)]])
+    assert out["fetches"] == 3
+    assert out["inbox"] == 2
+
+
+@needs_node
+def test_packet_renders_tldr_history_and_decision_prompt(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded)
+    out = _card(tmp_path, _sole(seeded, row), SESSION | _inbox_json(row))
+    card, html = out["text"]["in-card"], out["html"]["in-card"]
+    for shown in (READY_BRIEF["tldr"], READY_BRIEF["decision_prompt"], READY_BRIEF["why_it_matters"],
+                  "waiting-max", "2/3", "4 hops", "1 retry", "pytest failure", "QA 5/6", "$1.25", "7 jobs",
+                  "blocks 2", "Which store?"):
+        assert shown in card, shown
+    assert html.index('class="in-tldr"') < html.index('class="in-ask"')
+    assert html.index('class="in-history"') < html.index('class="in-ask"')
+    assert "summarizing" not in card
+
+
+@needs_node
+def test_packet_skips_api_ask(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    snapshot = _sole(seeded, row)
+    out = _card(tmp_path, snapshot, SESSION | _inbox_json(row, substance={"stuck_reason": "lease lost"}) | _ask({}),
+                [PICK, ["settle", None], ["poll", _bumped(snapshot)], PICK, ["settle", None]])
+    assert _asks(out) == []
+    assert READY_BRIEF["tldr"] in out["text"]["in-card"]
+    assert "Reading the ask" not in out["text"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize("case", ["no-inbox-json", "stale-wait-key"])
+def test_without_a_matching_packet_the_card_reads_the_ask(tmp_path: Path, seeded: dict, case: str) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    packets = _inbox_json(row, wait_key="waiting-max|stuck|C0|") if case == "stale-wait-key" else {}
+    text = "<!-- orch:v1 kind=stuck from=grok-bot -->\nThe build step failed twice."
+    out = _card(tmp_path, _sole(seeded, row), SESSION | packets | _ask({}, text))
+    assert _asks(out) == [ASK_URL]
+    assert "The build step failed twice." in out["text"]["in-card"]
+    assert 'class="in-tldr"' not in out["html"]["in-card"]
+    assert 'class="in-history"' not in out["html"]["in-card"]
+
+
+@needs_node
+@pytest.mark.parametrize("brief", [None, dict(READY_BRIEF, status="pending")])
+def test_packet_without_brief_shows_deterministic_summary(tmp_path: Path, seeded: dict, brief: dict | None) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    out = _card(tmp_path, _sole(seeded, row),
+                SESSION | _inbox_json(row, substance={"stuck_reason": "The lease was lost twice."}, brief=brief))
+    card, html = out["text"]["in-card"], out["html"]["in-card"]
+    assert "The lease was lost twice." in card
+    assert '<span class="in-summarizing" role="status">summarizing…</span>' in html
+    assert "2/3" in card
+    assert 'class="in-tldr"' not in html and READY_BRIEF["tldr"] not in card
+    assert _asks(out) == []
+
+
+def test_inbox_css_styles_summarizing_on_desktop_and_phone() -> None:
+    css = inbox.CSS
+    phone = css.index("@media (max-width:600px){", css.index(".in-summarizing"))
+    assert ".in-summarizing" in css[:phone]
+    assert ".in-summarizing" in css[phone:]
+    for name in (".in-tldr", ".in-decide", ".in-why", ".in-history"):
+        assert name in css, name
