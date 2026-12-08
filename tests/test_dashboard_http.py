@@ -1333,13 +1333,13 @@ def test_no_credential_reaches_a_response_page_or_log(
         text = reply.decode()
         assert not any(secret in text for secret in secrets) and not GITHUB_CREDENTIAL.search(text)
 
-    written = [path.read_text(encoding="utf-8") for path in spool.iterdir()]
+    written = {path.name: path.read_text(encoding="utf-8") for path in spool.iterdir()}
     pages = [(actions_site / name).read_text(encoding="utf-8")
              for name in ("index.html", "activity.html", "settings.html", "status.json")]
     audited = audit.read_text(encoding="utf-8")
-    assert len(written) == 1
+    assert len(written) == 2 and ".nudge" in written
     assert len(audited.splitlines()) == 3 and "canary run" not in audited
-    for text in written + pages + [audited]:
+    for text in [*written.values(), *pages, audited]:
         assert not any(secret in text for secret in secrets), text
         assert not GITHUB_CREDENTIAL.search(text), text
 
@@ -1676,7 +1676,7 @@ def test_a_pre_pr_linear_act_is_spooled_for_the_orch_host(
     assert status == 202 and set(answer) == {"id"}
     rid = answer["id"]
     assert re.fullmatch(r"[A-Za-z0-9_-]{16,64}", rid)
-    (path,) = spool.iterdir()
+    (path,) = spool.glob("*.json")
     assert path.name == f"{rid}.json"
     assert path.stat().st_mode & 0o777 == 0o640
     text = path.read_text(encoding="utf-8")
@@ -1702,7 +1702,7 @@ def test_a_pre_pr_linear_act_is_spooled_for_the_orch_host(
 
 def test_a_spooled_act_spools_the_snapshot_spelling_of_the_repo(linear_act_client: Client, spool: Path) -> None:
     assert act(linear_act_client, "AUT-7", "close", repo=LINEAR_REPO.upper())[0] == 202
-    (path,) = spool.iterdir()
+    (path,) = spool.glob("*.json")
     assert json.loads(path.read_text(encoding="utf-8"))["repo"] == LINEAR_REPO
 
 

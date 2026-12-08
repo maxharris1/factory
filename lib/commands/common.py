@@ -186,7 +186,7 @@ class StopAtBoundary:
     end, so no handoff or ship is cut in half; during the sleep between
     cycles, or a second SIGTERM, exits at once. Either way the exit is 143."""
 
-    def __init__(self, sleep: Callable[[float], None] = sleep_on_either_clock):
+    def __init__(self, sleep: Callable[..., None] = sleep_on_either_clock):
         self._sleep = sleep
         self.cycling = True
         self.requested = False
@@ -197,11 +197,14 @@ class StopAtBoundary:
             return
         raise SystemExit(143)
 
-    def sleep(self, seconds: float) -> None:
+    def sleep(self, seconds: float, wake: Callable[[], bool] | None = None) -> None:
         self.cycling = False
         if self.requested:
             raise SystemExit(143)
-        self._sleep(seconds)
+        if wake is None:
+            self._sleep(seconds)
+        else:
+            self._sleep(seconds, wake=wake)
         self.cycling = True
 
 

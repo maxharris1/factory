@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import sqlite3
+import stat
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from itertools import islice
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lib import project_rules, queue as queue_module, verify_upkeep, wait_brief
@@ -87,21 +92,7 @@ class PollMixin:
             source.cycle_clock = self.cycle_clock
         if begin is not None:
             begin()
-        self._polled = {}
-        self._fresh_reads = {}
-        self._ci_log_failures = set()
-        self._ci_job_log_failures = set()
-        self._ci_step_failures = set()
-        self._base_checks = {}
-        self.holds.clear_moved_heads()
-        self._read_started = None
-        self._merged_repos = set()
-        self.merged_this_poll = set()
-        self._fresh_reader = getattr(source, "fresh_ticket", None)
-        self._cycle_failures: list[str] = []
-        self.lock_ledger.reset()
-        if self.feeder is not None:
-            self.feeder.ledger = self.lock_ledger
+        self._reset_cycle_state(source)
         self._send_attention(self.lock_ledger)
         tracked: tuple[TrackedTicket, ...] = ()
         read_from = self.queue.now()
@@ -146,30 +137,9 @@ class PollMixin:
                 self.record_poll_exception("tracked", "-", exc)
                 self._cycle_failures.append(f"tracked: {type(exc).__name__}")
                 tracked = ()
-            read = {(ticket.repo.lower(), ticket.ticket_id) for ticket in tracked}
-            self._record_reads(read, read_at)
-            for ref in refs:
-                identity = (ref.repo.lower(), ref.ticket_id)
-                error = self._source_errors.get(identity)
-                if error is not None and identity not in read:
-                    self._advance_poll_error_streak(*identity, error)
+            self._settle_reads(refs, tracked, read_at)
         with self._phase("process"):
-            self._ticket_pass, self._deferred_ships = True, {}
-            try:
-                for ticket in tracked:
-                    try:
-                        self.process(ticket)
-                    except Exception as exc:
-                        self._record_poll_error(ticket, exc)
-                    else:
-                        self._clear_poll_error_streak(ticket)
-            finally:
-                self._ticket_pass = False
-            for key, ticket in self._deferred_ships.items():
-                try:
-                    self.process(self._polled.get(key, ticket))
-                except Exception as exc:
-                    self._record_poll_error(ticket, exc)
+            self._process_tickets(tracked)
         with self._phase("linear-moves"):
             self.linear_states.apply_moves(only=self._polled)
         with self._phase("merge-queue"):
@@ -229,6 +199,78 @@ class PollMixin:
             raise
         if self._cycle_failures:
             raise PollCycleFailed(failed)
+
+    def poll_nudged(self, source: PollSource, keys: Collection[tuple[str, str]]) -> None:
+        """Fresh reads, because the source's per-cycle cache still holds the
+        pre-act ticket. Stopped tickets are read too: the act is what un-stops them."""
+        self._reset_cycle_state(source)
+        tracked: list[TrackedTicket] = []
+        with self._phase("tracked-read"):
+            read_at = self._read_started = self.queue.now()
+            self._source_errors = {}
+            refs = tuple(ref for ref in self._tracked_refs() if (ref.repo.lower(), ref.ticket_id) in keys)
+            for ref in refs:
+                try:
+                    ticket = source.fresh_ticket(ref)
+                except Exception as exc:
+                    self.record_poll_exception(ref.repo, ref.ticket_id, exc, prefix="nudge:")
+                    continue
+                if ticket is not None:
+                    tracked.append(ticket)
+            self._settle_reads(refs, tracked, read_at)
+        try:
+            with self._phase("process"):
+                self._process_tickets(tracked)
+            with self._phase("linear-moves"):
+                self.linear_states.apply_moves(only=self._polled)
+        finally:
+            self._read_started = None
+
+    def _reset_cycle_state(self, source: PollSource) -> None:
+        self._polled = {}
+        self._fresh_reads = {}
+        self._ci_log_failures = set()
+        self._ci_job_log_failures = set()
+        self._ci_step_failures = set()
+        self._base_checks = {}
+        self.holds.clear_moved_heads()
+        self._read_started = None
+        self._merged_repos = set()
+        self.merged_this_poll = set()
+        self._fresh_reader = getattr(source, "fresh_ticket", None)
+        self._cycle_failures: list[str] = []
+        self.lock_ledger.reset()
+        if self.feeder is not None:
+            self.feeder.ledger = self.lock_ledger
+
+    def _settle_reads(
+        self, refs: Sequence[TicketRef], tracked: Sequence[TrackedTicket], read_at: float
+    ) -> None:
+        read = {(ticket.repo.lower(), ticket.ticket_id) for ticket in tracked}
+        self._record_reads(read, read_at)
+        for ref in refs:
+            identity = (ref.repo.lower(), ref.ticket_id)
+            error = self._source_errors.get(identity)
+            if error is not None and identity not in read:
+                self._advance_poll_error_streak(*identity, error)
+
+    def _process_tickets(self, tracked: Sequence[TrackedTicket]) -> None:
+        self._ticket_pass, self._deferred_ships = True, {}
+        try:
+            for ticket in tracked:
+                try:
+                    self.process(ticket)
+                except Exception as exc:
+                    self._record_poll_error(ticket, exc)
+                else:
+                    self._clear_poll_error_streak(ticket)
+        finally:
+            self._ticket_pass = False
+        for key, ticket in self._deferred_ships.items():
+            try:
+                self.process(self._polled.get(key, ticket))
+            except Exception as exc:
+                self._record_poll_error(ticket, exc)
 
     def _request_upkeep(self, source: PollSource, reads: tuple[project_rules.FactoryRead, ...]) -> None:
         read_surface = getattr(source, "upkeep_surface", None)
@@ -837,18 +879,81 @@ class PollMixin:
         return True
 
 
+NUDGE_FILE = ".nudge"
+NUDGE_BYTES = 8192
+NUDGE_SEEN = 64
+NUDGE_KEYS = 10
+NUDGE_GAP_SECONDS = 5.0
+_NUDGE_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+NudgeKey = tuple[str, str]
+
+
+class NudgeReader:
+    """The dashboard's `.nudge` hints (#3906). The poller has only group read
+    on the settings spool and cannot unlink a hint, so it remembers the
+    (repo, ticket_id, at) hints it has taken. The first take only fills that
+    memory: hints from before a restart start no re-read.
+    """
+
+    def __init__(self, spool: Path):
+        self.path = spool / NUDGE_FILE
+        self._seen: dict[tuple[str, str, str], None] = {}
+        self._primed = False
+
+    def take(self) -> tuple[NudgeKey, ...]:
+        fresh = [hint for hint in self._read() if hint not in self._seen]
+        self._seen.update(dict.fromkeys(fresh))
+        for old in list(self._seen)[: max(0, len(self._seen) - NUDGE_SEEN)]:
+            del self._seen[old]
+        if not self._primed:
+            self._primed = True
+            return ()
+        return tuple(dict.fromkeys((repo.lower(), ticket_id) for repo, ticket_id, _ in fresh))
+
+    def _read(self) -> list[tuple[str, str, str]]:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return []
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return []
+            data = os.read(fd, NUDGE_BYTES + 1)
+        except OSError:
+            return []
+        finally:
+            os.close(fd)
+        try:
+            hints = json.loads(data) if len(data) <= NUDGE_BYTES else None
+        except ValueError:
+            return []
+        if not isinstance(hints, list):
+            return []
+        return [
+            (hint["repo"], hint["ticket_id"], hint["at"])
+            for hint in hints
+            if isinstance(hint, dict)
+            and isinstance(hint.get("repo"), str) and _NUDGE_REPO.fullmatch(hint["repo"])
+            and isinstance(hint.get("ticket_id"), str) and 0 < len(hint["ticket_id"]) <= 64
+            and isinstance(hint.get("at"), str)
+        ]
+
+
 class PollLoop:
     def __init__(
         self,
         dispatcher: Dispatcher,
         source: PollSource,
         *,
-        sleep: Callable[[float], None] | None = None,
+        sleep: Callable[..., None] | None = None,
         interval_seconds: float | None = None,
+        nudges: NudgeReader | None = None,
     ):
         self.dispatcher = dispatcher
         self.source = source
         self.sleep = sleep_on_either_clock if sleep is None else sleep
+        self.nudges = nudges
         if interval_seconds is None:
             # orch.yml poll_seconds (30 or 60) when the source carries it.
             config = getattr(source, "config", None)
@@ -919,7 +1024,33 @@ class PollLoop:
                 asked = paced.interval_seconds
                 if paced.reason != "normal":
                     print(f"orch poll: pacing {paced.reason}, next cycle in {asked:g}s", flush=True)
-            self.sleep(asked)
+            if self.nudges is None:
+                self.sleep(asked)
+            else:
+                self._rest(self.nudges, asked, after_poll)
+
+    def _rest(self, reader: NudgeReader, seconds: float, after_poll: Callable[[], None] | None) -> None:
+        deadline = time.monotonic() + seconds
+        pending: list[NudgeKey] = []
+
+        def woken() -> bool:
+            pending.extend(key for key in reader.take() if key not in pending)
+            return bool(pending)
+
+        while (left := deadline - time.monotonic()) > 0:
+            if not woken():
+                self.sleep(left, wake=woken)
+                if not pending:
+                    return
+            keys, pending[:] = pending[:NUDGE_KEYS], pending[NUDGE_KEYS:]
+            print(f"orch poll: nudge re-read {', '.join(f'{repo}#{ticket}' for repo, ticket in keys)}", flush=True)
+            try:
+                self.dispatcher.poll_nudged(self.source, keys)
+            except Exception as exc:
+                self.dispatcher.record_poll_exception("nudge", "-", exc)
+            if after_poll is not None:
+                _after_poll(after_poll)
+            self.sleep(min(NUDGE_GAP_SECONDS, max(0.0, deadline - time.monotonic())))
 
 
 class _RepoFollowupReadClient:
@@ -998,11 +1129,14 @@ def sleep_on_either_clock(
     wall: Callable[[], float] = time.time,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    wake: Callable[[], bool] | None = None,
 ) -> None:
     wall_deadline = wall() + seconds
     monotonic_deadline = monotonic() + seconds
     while (left := min(wall_deadline - wall(), monotonic_deadline - monotonic())) > 0:
         sleep(min(1.0, left))
+        if wake is not None and wake():
+            return
 
 
 def _after_poll(hook: Callable[[], None]) -> None:
