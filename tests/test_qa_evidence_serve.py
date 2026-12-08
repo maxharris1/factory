@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -50,8 +51,50 @@ def _touches_evidence(path: object, root: Path) -> bool:
     return shown is None or not os.path.isabs(shown) or Path(shown).is_relative_to(root)
 
 
-def _open_fds() -> set[str]:
-    return set(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+ROOT = Path(__file__).resolve().parent.parent
+_SINGLE_THREADED_FD_CHECK = """
+import os, sys, threading
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from lib.qa_evidence import QaFile, QaMissing, QaPage, QaUnavailable, serve_qa
+
+tmp_path, db_path, root = map(Path, sys.argv[2:5])
+run_id, *shot = sys.argv[5:]
+shot = tuple(shot)
+fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+
+def open_fds():
+    return set(os.listdir(fd_dir))
+
+requests = [
+    (db_path, root, run_id, (), QaPage),
+    (db_path, root, run_id, shot, QaFile),
+    (db_path, root, "run-9", (), QaMissing),
+    (db_path, root, run_id, ("lane-1", "login", "absent.png"), QaMissing),
+    (tmp_path / "absent.db", root, run_id, (), QaUnavailable),
+    (db_path, tmp_path / "gone", run_id, (), QaUnavailable),
+]
+for *request, variant in requests:
+    before = open_fds()
+    with serve_qa(*request) as result:
+        assert isinstance(result, variant), (request, result)
+    after = open_fds()
+    assert after == before, (request, after - before, before - after)
+
+before = open_fds()
+try:
+    with serve_qa(db_path, root, run_id, shot) as result:
+        assert isinstance(result, QaFile), result
+        raise RuntimeError("caller failed mid-send")
+except RuntimeError as exc:
+    assert str(exc) == "caller failed mid-send"
+else:
+    raise AssertionError("expected RuntimeError")
+after = open_fds()
+assert after == before, (after - before, before - after)
+assert threading.active_count() == 1
+""".strip()
 
 
 @pytest.fixture
@@ -264,27 +307,14 @@ def test_every_variant_releases_its_descriptors(
     tmp_path: Path, db: sqlite3.Connection, root: Path, present: Path
 ) -> None:
     db_path = _db_path(db)
-    # SQLite holds a closed connection's fd open while another connection in this process has the file.
     db.close()
-    requests = [
-        (db_path, root, RUN, (), QaPage),
-        (db_path, root, RUN, SHOT, QaFile),
-        (db_path, root, "run-9", (), QaMissing),
-        (db_path, root, RUN, ("lane-1", "login", "absent.png"), QaMissing),
-        (tmp_path / "absent.db", root, RUN, (), QaUnavailable),
-        (db_path, tmp_path / "gone", RUN, (), QaUnavailable),
-    ]
-    for *request, variant in requests:
-        before = _open_fds()
-        with serve_qa(*request) as result:
-            assert isinstance(result, variant)
-        assert _open_fds() == before, request
-
-    before = _open_fds()
-    with pytest.raises(RuntimeError), serve_qa(db_path, root, RUN, SHOT) as result:
-        assert isinstance(result, QaFile)
-        raise RuntimeError("caller failed mid-send")
-    assert _open_fds() == before
+    result = subprocess.run(
+        [sys.executable, "-c", _SINGLE_THREADED_FD_CHECK, str(ROOT), str(tmp_path), str(db_path), str(root), RUN, *SHOT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 @pytest.mark.parametrize("parts", [(), SHOT])
