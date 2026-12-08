@@ -1,9 +1,4 @@
 {
-  "tests/golden/test_activity_golden.py": 0.5,
-  "tests/golden/test_chrome_golden.py": 0.5,
-  "tests/golden/test_efficiency_golden.py": 0.5,
-  "tests/golden/test_evals_golden.py": 0.5,
-  "tests/golden/test_lanes_golden.py": 0.5,
   "tests/golden/test_settings_golden.py": 0.5,
   "tests/golden/test_shell_golden.py": 0.5,
   "tests/golden/test_system_golden.py": 0.5,
