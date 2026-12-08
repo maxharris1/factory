@@ -211,38 +211,33 @@ def _placed_in(node: dict) -> list[str]:
     return [found["attrs"]["data-ticket"] for found in _all(node, _attr("data-ticket"))]
 
 
-def _check_counts(markup: dict[str, str], rows: list[dict]) -> None:
-    pipeline, shipped = _dom(markup["pipeline"]), _wide(_dom(markup["shipped"]))
-    opened = 0
-    for column in _all(pipeline, _cls("tk-col")):
-        cards = _all(column, _cls("tk-card"))
-        assert _number(_text(_one(column, _cls("tk-count")))) == len(cards)
-        opened += len(cards)
-    tiles = _all(shipped, _cls("tk-tile"))
-    assert len(rows) == opened + len(tiles)
-    count = _text(_one(pipeline, _cls("count")))
-    assert count == f"{len(rows)} tracked · {opened} open · {len(tiles)} shipped"
-    assert _text(_one(shipped, _cls("count"))) == str(len(tiles))
-    handed = sum(row["state"] in ("handed-off", "handed-off-externally") and not row["stuck"] for row in rows)
-    if tiles:
-        assert _text(_one(shipped, _cls("tk-sub"))) == f"{len(tiles) - handed} merged · {handed} handed off"
-    else:
-        assert not _all(shipped, _cls("tk-sub"))
-        assert _text(_one(shipped, _cls("empty"))) == "nothing shipped"
-    assert sorted(_placed_in(pipeline) + _placed_in(shipped)) == sorted(_key(r) for r in rows)
+def _check_board(board: dict, rows: list[dict]) -> None:
+    columns = [_key(card["ticket"]) for col in board["columns"] for card in col["cards"]]
+    tiles = [_key(tile["ticket"]) for tile in board["shelf"]["tiles"]]
+    assert board["open"] == len(columns)
+    assert board["shipped"] == len(tiles) == board["shelf"]["merged"] + board["shelf"]["handed"]
+    assert board["tracked"] == board["open"] + board["shipped"] == len(rows)
+    assert sorted(columns + tiles) == sorted(_key(row) for row in rows)
 
 
 def test_board_counts_equal_its_cards_in_every_project(snapshot: dict) -> None:
     rows = snapshot["tickets"]
     board = tickets2.board(snapshot)
-    assert board["tracked"] == board["open"] + board["shipped"] == board["total"] == len(rows)
+    _check_board(board, rows)
+    assert board["total"] == len(rows)
     assert dict(board["projects"]) == Counter(row["repo"] for row in rows)
     counts = [count for _, count in board["projects"]]
     assert counts == sorted(counts, reverse=True)
+    assert len(counts) == len(PROJECTS)
     for repo, count in board["projects"]:
         scoped = tickets2.board(snapshot, repo)
-        assert scoped["tracked"] == scoped["open"] + scoped["shipped"] == count, repo
-    for column in _all(_mc(snapshot)["mc-tk-open"], _cls("mc-tk-col")):
+        mine = [row for row in rows if row["repo"] == repo]
+        assert len(mine) == count, repo
+        _check_board(scoped, mine)
+        assert scoped["total"] == len(rows), repo
+    columns = _all(_mc(snapshot)["mc-tk-open"], _cls("mc-tk-col"))
+    assert [column["attrs"]["data-phase"] for column in columns] == COLUMNS
+    for column in columns:
         cards = _all(column, _cls("mc-tk-card"))
         assert _number(_text(_one(column, _cls("mc-tk-count")))) == len(cards), column["attrs"]["data-phase"]
 
