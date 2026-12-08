@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "model/**"
+      - "lib/dispatch/**"
       - "skills/pstack/skills/statechart/**"
       - ".github/workflows/statechart.yml"
   pull_request:
     paths:
       - "model/**"
+      - "lib/dispatch/**"
       - "skills/pstack/skills/statechart/**"
       - ".github/workflows/statechart.yml"
   workflow_dispatch:
