@@ -531,7 +531,9 @@ def test_each_child_carries_the_criteria_intake_reads_from_the_plan(tmp_path: Pa
     assert "Estimate: 100" in flow.actions.issues[300][1]
 
 
-def test_a_split_whose_child_intake_would_drop_a_criterion_parks_instead(tmp_path: Path) -> None:
+def test_a_split_whose_child_intake_would_drop_a_criterion_parks_instead(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     plan = (
         "## Proposed split\n### Restart\n- ac-1: The operator restarts the service on the box.\nEstimate: 100\n"
         "### Integration\n" + SECOND + "Estimate: 100\n"
@@ -543,3 +545,50 @@ def test_a_split_whose_child_intake_would_drop_a_criterion_parks_instead(tmp_pat
     assert flow.actions.issues == {}
     assert flow.state()["workflow_state"] == "waiting-max"
     assert len(size_wakes(flow)) == 1
+    assert "auto-split part 1 rejected: no-criteria: " in capsys.readouterr().err
+
+
+def test_a_split_whose_child_intake_reads_fewer_criteria_says_how_many(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = (
+        "## Proposed split\n### Restart\n- ac-1: The operator restarts the service on the box.\n"
+        "- ac-2: The service reports healthy.\nEstimate: 100\n### Integration\n" + SECOND + "Estimate: 100\n"
+    )
+    flow = SplitFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", estimated(600, plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert "auto-split part 1 rejected: criteria-mismatch: expected 2 criteria, intake read 1" in (
+        capsys.readouterr().err
+    )
+
+
+def test_a_split_citing_the_parent_plan_url_auto_files(tmp_path: Path) -> None:
+    criterion = f"- ac-1: The brief follows the plan at {PR}500.\n"
+    plan = (
+        "## Proposed split\n### Brief\n" + criterion + "Estimate: 100\n"
+        "### Integration\n" + SECOND + "Estimate: 100\n"
+    )
+    flow = SplitFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", estimated(600, plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    assert criterion in flow.actions.issues[300][1]
+
+
+def test_a_split_whose_child_cites_another_pr_parks_and_says_why(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = (
+        "## Proposed split\n### Brief\n- ac-1: Lands after https://github.com/owner/app/pull/12 does.\n"
+        "Estimate: 100\n### Integration\n" + SECOND + "Estimate: 100\n"
+    )
+    flow = SplitFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", estimated(600, plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert "auto-split part 1 rejected: other-prs-criterion: criterion about other PRs" in capsys.readouterr().err

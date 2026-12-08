@@ -436,6 +436,7 @@ _OTHER_PRS = (
     re.compile(r"\b(?:PRs?|pull\s+requests?)\s*(?:#|number\s+|no\.\s*)?\d+\b", re.IGNORECASE),
     re.compile(r"/pull/\d+\b"),
 )
+_COMMENT_PERMALINK = re.compile(r"https?://[^\s\"'<>()]+?#issuecomment-\d+", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
 _OPS_TAG = re.compile(r"^(?:ops\s*:|\(ops\)|\[ops\])\s*", re.IGNORECASE)
 _OPS_ACTION = re.compile(
@@ -622,7 +623,7 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
     warnings: list[str] = []
     for item in criteria:
         texts = _prose_and_link_targets(item, document)
-        if any(pattern.search(text) for text in texts for pattern in _OTHER_PRS):
+        if any(pattern.search(_COMMENT_PERMALINK.sub(" ", text)) for text in texts for pattern in _OTHER_PRS):
             defects.append(Defect(
                 "other-prs-criterion",
                 f"criterion about other PRs' state ({item!r}): move PR order into "

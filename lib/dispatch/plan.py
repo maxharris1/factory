@@ -45,8 +45,20 @@ def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...
     for number, part in enumerate(parts, 1):
         _, body = split_issue(_split_issue_number(ticket), "", "", number, part, ticket.risk, ())
         child = parse_intake(body, (ticket.intake_label,))
-        if child.defects or child.criteria != part.criteria:
-            return ()
+        if child.defects:
+            codes = ", ".join(defect.code for defect in child.defects)
+            reasons = "; ".join(defect.reason for defect in child.defects)
+        elif child.criteria != part.criteria:
+            codes = "criteria-mismatch"
+            reasons = f"expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
+        else:
+            continue
+        print(
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: {codes}: {reasons}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ()
     return parts
 
 

@@ -102,6 +102,7 @@ def test_a_fenced_template_does_not_count() -> None:
         "Waits for pull requests #3 and #4.",
         "Lands after PR 12.",
         "Lands after https://github.com/owner/app/pull/12 does.",
+        "Lands after PR #12; plan at https://github.com/owner/app/pull/12#issuecomment-5.",
     ],
 )
 def test_an_other_prs_criterion_is_refused(criterion: str) -> None:
@@ -109,6 +110,22 @@ def test_an_other_prs_criterion_is_refused(criterion: str) -> None:
     assert {defect.code for defect in parsed.defects} == {"other-prs-criterion"}
     assert criterion in parsed.defects[0].reason
     assert "Blocked by" in parsed.defects[0].reason
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "Follows the plan at https://github.com/owner/app/pull/3925#issuecomment-123.",
+        "Follows the [plan](https://github.com/owner/app/pull/3925#issuecomment-123).",
+        "Follows the plan at <https://github.com/owner/app/pull/3925#issuecomment-123>.",
+        "Follows the plan at https://github.com/owner/app/issues/3978#issuecomment-123.",
+    ],
+    ids=["bare", "link", "autolink", "issue"],
+)
+def test_a_comment_permalink_criterion_is_accepted(criterion: str) -> None:
+    parsed = parse_intake(body(criteria=(f"- [ ] {criterion}",)), ())
+    assert parsed.defects == ()
+    assert parsed.criteria == (criterion,)
 
 
 @pytest.mark.parametrize(
