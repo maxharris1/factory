@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from types import MappingProxyType
@@ -14,7 +15,8 @@ import pytest
 
 from lib import dashboard_usage, usage_readings
 from lib.dashboard_pages import backlog, inbox, story
-from tests.dashboard_test_support import _snapshot
+from tests import test_dashboard_inbox as inbox_test
+from tests.dashboard_test_support import _snapshot, needs_node, run_harness
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
@@ -500,3 +502,57 @@ def test_the_default_boot_serves_the_inbox_briefs_site_with_ready_neutral_and_po
     finally:
         process.kill()
         process.wait(timeout=10)
+
+
+def _get(url: str) -> object:
+    with urllib.request.urlopen(url, timeout=5) as response:
+        return json.load(response)
+
+
+@needs_node
+def test_the_default_boot_seeds_factory_6_with_a_brief_history_drill_down_and_session_drawer_trigger(
+        tmp_path: Path) -> None:
+    process = boot(tmp_path, free_port())
+    try:
+        url = ready_url(process)
+        site = {name: _get(url + name) for name in ("status.json", "inbox.json", "tickets.json")}
+        with urllib.request.urlopen(url + "inbox.html", timeout=5) as response:
+            assert response.status == 200
+        with urllib.request.urlopen(url + "app.js", timeout=5) as response:
+            script = response.read().decode()
+        with pytest.raises(urllib.error.HTTPError) as read_only:
+            urllib.request.urlopen(url + "api/session", timeout=5)
+        assert read_only.value.code == 404
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    lane = _load_lane()
+    key = "maxharris1/factory#6"
+    packet = site["inbox.json"]["tickets"][key]
+    assert packet["substance"]["stuck_reason"] == "the build never went green"
+    assert packet["wait_key"] == "stuck|stuck||the build never went green"
+    assert packet["brief"]["status"] == "ready"
+    assert packet["brief"]["tldr"] == lane.STUCK_BRIEF["tldr"]
+    latest = packet["history"]["latest_job"]
+    assert latest["has_stream"] is True
+    (job,) = (job for visit in site["tickets.json"]["tickets"][key]["visits"] for job in visit["jobs"])
+    assert (job["action"], job["finished"], job["has_stream"]) == ("build", True, True)
+    full = "".join(job["job_parts"])
+    assert full.startswith(latest["job_id"]) and len(full) == 32
+    status = site["status.json"]
+    (row,) = (row for row in status["tickets"] if row["record"] == key)
+    assert all("".join(r.get("job_parts") or []) != full for r in status["running"])
+    out = run_harness(
+        tmp_path / "page", inbox_test.DRILL_HARNESS, script, status, "inbox", ["in-list", "in-card", "in-toast"],
+        [["settle", None], ["click", {"attr": {"data-key": inbox.row_key(row)}}], ["settle", None]],
+        tickets=json.dumps(site["tickets.json"]),
+        evals={"/api/session": {"status": 404, "body": None},
+               "inbox.json": {"status": 200, "body": site["inbox.json"]}},
+    )
+    card, html = out["text"]["in-card"], out["html"]["in-card"]
+    assert lane.STUCK_BRIEF["tldr"] in card
+    assert '<ul class="in-history" aria-label="History"><li>stuck</li>' in html
+    assert '<details class="in-drill"><summary class="in-drill-sum">' in html
+    assert f'data-drawer-job="{full}"' in html and "Inspect last run" in card
+    assert [call for call in out["api"] if call.startswith("/api/ask")] == []
+    assert out["tickets"] == 1

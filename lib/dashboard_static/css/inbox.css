@@ -152,6 +152,19 @@ button.in-opt[aria-expanded="true"]{background:#292e42;box-shadow:inset 0 0 0 1p
 @media (prefers-reduced-motion:reduce){.in-summarizing{animation:none}}
 .in-history{display:flex;flex-wrap:wrap;gap:4px 6px;margin:2px 0 0;padding:0;list-style:none}
 .in-history li{padding:2px 8px;background:#24283b;font:12px/1.5 var(--mono);color:#c0caf5;font-variant-numeric:tabular-nums}
+.in-history li.in-inspect-item{padding:0;background:none}
+.in-inspect{padding:2px 8px;font:600 12px/1.5 var(--mono);color:#1a1b26;background:#7dcfff;border:0;cursor:pointer}
+.in-inspect:focus-visible{outline:2px solid #7dcfff;outline-offset:2px}
+.in-drill{border-top:1px solid #24283b;padding-top:10px;font-size:13px;color:#c0caf5}
+.in-drill-sum{cursor:pointer;font:600 12px var(--mono);color:#8b93b8}
+.in-drill[open]>.in-drill-sum{margin-bottom:8px}
+.in-drill>.lab{display:block;margin:8px 0 4px}
+.in-raw{margin:0;max-height:320px;overflow:auto;padding:8px 10px;background:#0e0e14;font:12px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.in-quotes{margin:8px 0 0;padding:0 0 0 20px;display:flex;flex-direction:column;gap:8px}
+.in-quote-who{font:600 12px var(--mono)}
+.in-quote{margin:2px 0;padding-left:8px;border-left:2px solid #3b4261;overflow-wrap:anywhere}
+.in-quotes a,.in-drill-evidence{margin-left:8px;color:#7dcfff;font:12px var(--mono)}
+.in-drill-qa{margin:0;font:12px/1.5 var(--mono)}
 .in-rec{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 8px;margin:2px 0 0;padding:8px 10px;background:#24283b;box-shadow:inset 3px 0 0 #7dcfff}
 .in-rec-badge{display:inline-block;padding:1px 6px;background:#7dcfff;color:#1a1b26;font:600 11px/1.4 var(--mono);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
 .in-rec-reason{flex:1 1 200px;min-width:0;font-size:13px;line-height:1.4;color:var(--text);overflow-wrap:anywhere}
@@ -176,6 +189,10 @@ button.in-choice:focus-visible{outline:2px solid #7dcfff;outline-offset:2px}
 .in-summarizing{margin-left:6px;font-size:10px}
 .in-history{gap:4px}
 .in-history li{padding:1px 6px;font-size:11px}
+.in-inspect{min-height:44px;padding:0 12px}
+.in-drill-sum{display:flex;align-items:center;min-height:44px}
+.in-raw{max-height:240px;font-size:11px}
+.in-quotes{padding-left:16px}
 .in-rec{padding:6px 8px}
 .in-choice{flex:1 1 100%;min-height:44px;box-sizing:border-box}
 .in-lede,.in-own[data-owner="another"],.in-own[data-owner="machine"],.in-own-note,.in-opt-does,.in-facts{display:none}

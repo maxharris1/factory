@@ -5340,6 +5340,179 @@ def test_inbox_css_styles_recommendation_and_choices_on_desktop_and_phone() -> N
     assert ".in-choice" in css[phone:]
 
 
+DRILL_HARNESS = INBOX_HARNESS.replace(
+    "eval(script);",
+    "const store = Object.assign({}, (evalsAnswer || {}).storage);\n"
+    "global.localStorage = {getItem: k => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};\n"
+    "eval(script);",
+).replace(
+    "    } else if (kind === 'poll') {",
+    "    } else if (kind === 'toggle') {\n"
+    "      const node = find(body, n => n.tagName === 'details');\n"
+    "      if (arg) node.attrs.open = ''; else delete node.attrs.open;\n"
+    "      fire(node, 'toggle');\n"
+    "      await new Promise(resolve => realSetTimeout(resolve, 50));\n"
+    "    } else if (kind === 'poll') {",
+    1,
+).replace("process.stdout.write(JSON.stringify({api: apiCalls,", "process.stdout.write(JSON.stringify({storage: store, api: apiCalls,")
+DRILL_OPEN = "in-drill-open"
+DRILL_TEXT = "<!-- orch:v1 kind=stop from=grok-bot -->\nThe reviewer blocked F1 again in round 3.\nFull reasoning follows."
+DRILL_QUOTES = [{"speaker": "The reviewer, round 2", "link": VERDICT_URL, "text": "F1 still blocks."},
+                {"speaker": "The builder, round 3", "link": COMMENT_URL, "text": "F1 is fixed at the new head."}]
+JOB_ID = "0123abcd" + "e" * 24
+RUN_HALVES = ["a" * 16, "b" * 16]
+
+
+def _drill(tmp_path: Path, snapshot: dict, api: dict, actions: list | None = None, tickets: dict | None = None) -> dict:
+    return run_harness(tmp_path, DRILL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "inbox",
+                       ["in-list", "in-card", "in-toast"], [["settle", None], PICK, ["settle", None]] + (actions or []),
+                       tickets=json.dumps(tickets), evals=api)
+
+
+def _drill_html(card: str) -> str:
+    return card[card.index('<details class="in-drill"'):card.index("</details>") + len("</details>")]
+
+
+def _drill_wait(row: dict) -> str:
+    wait = row["wait"]
+    return "|".join([f"{row['repo'].lower()}#{row['ticket_id']}", row["state"], wait["why"], wait["comment_id"] or "",
+                     wait["detail"] or ""])
+
+
+def _drill_store(*rows: dict) -> dict:
+    return {DRILL_OPEN: json.dumps({_drill_wait(row): 1 for row in rows}, separators=(",", ":"))}
+
+
+def _with_history(api: dict, **history: object) -> dict:
+    api = copy.deepcopy(api)
+    (packet,) = api["inbox.json"]["body"]["tickets"].values()
+    packet["history"] = dict(packet["history"], **history)
+    return api
+
+
+@needs_node
+def test_drill_down_is_collapsed_below_the_options_and_reads_the_ask_only_when_opened(
+        tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "repeat-stop", ("another-round", "close"))
+    api = SESSION | _inbox_json(row, substance={"stop": "repeat", "finding_ids": ["F1"]}) | _ask(
+        {"kind": "stop", "opening": OPENING, "quotes": DRILL_QUOTES, "options": []}, DRILL_TEXT)
+    out = _drill(tmp_path, _sole(seeded, row), api, [["snap", ["in-card"]], ["toggle", True], ["settle", None]])
+    (closed,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert '<details class="in-drill">' in closed
+    assert closed.index('class="in-opt') < closed.index('class="in-drill"')
+    assert 'class="in-raw"' not in closed
+    assert _asks(out) == [ASK_URL]
+    drill = _drill_html(out["html"]["in-card"])
+    assert drill.startswith('<details class="in-drill" open="">')
+    assert '<pre class="in-raw">' + htmllib.escape(DRILL_TEXT) in drill
+    text = out["text"]["in-card"]
+    for quote in DRILL_QUOTES:
+        assert quote["speaker"] in text and quote["text"] in text
+    assert f'href="{VERDICT_URL}"' in drill
+    assert out["storage"] == _drill_store(row)
+
+
+@needs_node
+def test_drill_down_open_state_persists_across_refreshes(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "repeat-stop", ("another-round", "close"))
+    snapshot = _sole(seeded, row)
+    api = SESSION | _inbox_json(row, substance={"stop": "repeat"}) | _ask({}, DRILL_TEXT) | {
+        "storage": _drill_store(row)}
+    out = _drill(tmp_path, snapshot, api, [["poll", _bumped(snapshot)], ["settle", None]])
+    assert _drill_html(out["html"]["in-card"]).startswith('<details class="in-drill" open="">')
+    assert "Full reasoning follows." in out["text"]["in-card"]
+    assert _asks(out) == [ASK_URL]
+    closed = _drill(tmp_path / "closed", snapshot, api, [["toggle", False], ["poll", _bumped(snapshot)],
+                                                         ["settle", None]])
+    assert closed["storage"] == _drill_store()
+    assert _drill_html(closed["html"]["in-card"]).startswith('<details class="in-drill">')
+
+
+@needs_node
+def test_drill_down_open_state_is_per_wait_and_reads_only_the_opened_wait(tmp_path: Path, seeded: dict) -> None:
+    rows = [dict(_waiting(seeded["tickets"][0], "repeat-stop", comment_id=f"C{n}", ticket_id=f"W-{n}",
+                          actions=("another-round", "close")), record=f"acme/app#W-{n}") for n in (1, 2)]
+    packets = {}
+    for row in rows:
+        packets |= _inbox_json(row, substance={"stop": "repeat"})["inbox.json"]["body"]["tickets"]
+    asks = {f"/api/ask?repo=acme%2Fapp&id=C{n}": {"status": 200, "body": {
+        "id": f"C{n}", "author": "grok-bot", "created_at": "2026-11-30T10:00:00Z", "url": COMMENT_URL,
+        "text": f"raw text of W-{n}", "truncated": False, "parsed": {}}} for n in (1, 2)}
+    api = SESSION | asks | {"inbox.json": {"status": 200, "body": {
+        "schema": 1, "generated_at_epoch": 1, "tickets": packets}}}
+    snapshot = _with_rows(seeded, rows)
+    out = _drill(tmp_path, snapshot, api, [["toggle", True], ["settle", None], PICK_W2, ["settle", None],
+                                           ["snap", ["in-card"]], PICK, ["settle", None]])
+    assert _asks(out) == ["/api/ask?repo=acme%2Fapp&id=C1"]
+    assert out["storage"] == _drill_store(rows[0])
+    (second,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert _drill_html(second).startswith('<details class="in-drill">')
+    assert "raw text of W-2" not in second
+    assert _drill_html(out["html"]["in-card"]).startswith('<details class="in-drill" open="">')
+    assert "raw text of W-1" in out["text"]["in-card"]
+    reopened = _drill(tmp_path / "reopened", snapshot, api | {"storage": _drill_store(rows[1])},
+                      [PICK_W2, ["settle", None]])
+    assert _asks(reopened) == ["/api/ask?repo=acme%2Fapp&id=C2"]
+    assert _drill_html(reopened["html"]["in-card"]).startswith('<details class="in-drill" open="">')
+
+
+@needs_node
+def test_drill_down_shows_the_visual_qa_result_media_count_and_run_link(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "visual-qa-review", ("ok", "close"))
+    api = _with_history(
+        SESSION | _inbox_json(row, substance={"hold_reasons": ["visual-qa"], "approver": "max", "qa": None,
+                                              "media_count": 3}),
+        qa={"result": "pass", "passed": 5, "total": 6, "evidence": ["/qa/runs/", *RUN_HALVES]})
+    out = _drill(tmp_path, _sole(seeded, row), api)
+    drill = _drill_html(out["html"]["in-card"])
+    assert "QA pass · 5/6 scenarios · 3 evidence media" in drill
+    assert f'<a class="in-drill-evidence" href="/qa/runs/{"".join(RUN_HALVES)}">evidence</a>' in drill
+    assert _asks(out) == []
+
+
+def _running(seeded: dict) -> dict:
+    return dict(seeded["running"][0], job_parts=[JOB_ID[:16], JOB_ID[16:]])
+
+
+def _record(row: dict) -> dict:
+    job = {"job": JOB_ID[:8], "job_parts": [JOB_ID[:16], JOB_ID[16:]], "has_stream": True, "finished": True}
+    return {"schema": 1, "generated_at_epoch": 1, "tickets": {row["record"]: {"visits": [{"jobs": [job]}]}}}
+
+
+@needs_node
+@pytest.mark.parametrize("source", ["running", "records"])
+def test_inspect_last_run_opens_the_session_drawer_for_the_full_job_id(
+        tmp_path: Path, seeded: dict, source: str) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    snapshot = _sole(seeded, row)
+    snapshot["running"] = [_running(seeded)] if source == "running" else []
+    api = _with_history(SESSION | _inbox_json(row, substance={"stuck_reason": "lease lost"}),
+                        latest_job={"job_id": JOB_ID[:8], "has_stream": True})
+    out = _drill(tmp_path, snapshot, api, tickets=_record(row))
+    assert (f'<button class="in-inspect" type="button" data-drawer-job="{JOB_ID}" aria-haspopup="dialog" '
+            f'aria-label="Inspect the last run of job {JOB_ID[:8]}">Inspect last run</button>') in out["html"]["in-card"]
+    assert out["tickets"] == (1 if source == "records" else 0)
+
+
+@needs_node
+def test_no_inspect_button_or_records_read_without_a_streamed_run(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "stuck", ("retry", "close"))
+    api = _with_history(SESSION | _inbox_json(row, substance={"stuck_reason": "lease lost"}),
+                        latest_job={"job_id": JOB_ID[:8], "has_stream": False})
+    out = _drill(tmp_path, _sole(seeded, row), api, tickets=_record(row))
+    assert "data-drawer-job" not in out["html"]["in-card"]
+    assert out["tickets"] == 0
+
+
+def test_inbox_css_styles_drill_down_and_inspect_on_desktop_and_phone() -> None:
+    css = inbox.CSS
+    phone = css.index("@media (max-width:600px){", css.index(".in-summarizing"))
+    for name in (".in-inspect", ".in-drill", ".in-drill-sum", ".in-raw", ".in-quotes", ".in-drill-qa"):
+        assert name in css[:phone], name
+    for name in (".in-inspect", ".in-drill-sum", ".in-raw"):
+        assert name in css[phone:], name
+
+
 ACT_AT = "2026-01-15T20:04:00Z"
 HINT = {"repo": "owner/repo", "ticket_id": "42", "at": "2026-12-07T12:00:00Z"}
 
