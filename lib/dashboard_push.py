@@ -68,7 +68,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Protocol
 
-from lib.dashboard import redact
+from lib.redact import redact
 from lib.dashboard_config import (
     METHODS,
     PushConfig,

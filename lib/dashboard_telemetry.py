@@ -128,7 +128,7 @@ def _money(amount: float | None) -> float | None:
 
 
 def _text(value: object, limit: int = TEXT_LIMIT, *, hide_paths: bool = False) -> str:
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     text = " ".join(_CONTROL.sub(" ", redact(str(value))).split())
     if hide_paths:

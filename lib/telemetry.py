@@ -750,7 +750,7 @@ class Scrubber:
     (a remote worker's, until `learn`), so it hides every text whole."""
 
     def __init__(self, environ: Mapping[str, str], *, blind: bool = False):
-        from lib.dashboard import redact  # late: lib.dashboard imports the dashboard side of this
+        from lib.redact import redact
 
         self._redact = redact
         self._values: list[str] = []

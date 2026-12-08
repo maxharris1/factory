@@ -428,7 +428,8 @@ def _maint_weekly(argv: list[str]) -> int:
 
 
 def _wait_brief(argv: list[str]) -> int:
-    from lib.dashboard import DashboardError, redact
+    from lib.dashboard import DashboardError
+    from lib.redact import redact
 
     parser = _Parser(prog="orch wait-brief", add_help=True, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)

@@ -46,6 +46,24 @@ def test_dispatch_isolation_catches_cross_mixin_and_subprocess(tmp_path: Path) -
     assert "sibling mixin" in joined
 
 
+def test_dispatch_isolation_catches_dashboard_imports(tmp_path: Path) -> None:
+    dispatch = tmp_path / "lib" / "dispatch"
+    dispatch.mkdir(parents=True)
+    (dispatch / "errors_text.py").write_text(
+        "from lib.dashboard import redact\nfrom lib.dashboard_page import PAGES\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_dispatch_isolation(tmp_path)
+    joined = "\n".join(errors)
+    assert "lib.dashboard" in joined
+    assert "lib.dashboard_page" in joined
+
+
+def test_redact_is_a_zero_internal_dependency_leaf() -> None:
+    imports = inv._runtime_imports(ROOT / "lib" / "redact.py")
+    assert not any(mod == "lib" or mod.startswith("lib.") for mod in imports), sorted(imports)
+
+
 def test_no_secret_literals_in_tracked_configs() -> None:
     assert inv.check_no_secret_literals(ROOT) == []
 

@@ -87,7 +87,7 @@ def plain_fragment(text: str) -> str:
 def redacted_fragment(text: str) -> str:
     """`text` cut as plain_fragment cuts it, with URLs, host paths, token
     shapes and dashboard-redacted spans replaced."""
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     return redact(_redact(plain_fragment(text)))
 
@@ -96,7 +96,7 @@ def kept_name(name: str) -> str:
     """A repo or ticket name as written when it is a plain identifier with
     nothing a redactor replaces but a credential-like word; otherwise the
     name as redacted_fragment cuts it."""
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     if _NAME.fullmatch(name) and redact(name) == name and _redact_spans(name) == name:
         return name
@@ -123,7 +123,7 @@ def poll_error_detail(exc: BaseException) -> str:
     redacted fragments, stands in for its message and skips the
     redactors, which would cut a name such as acme/token-service.
     """
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     blocks: list[str | tuple[str]] = []
     seen: set[int] = set()

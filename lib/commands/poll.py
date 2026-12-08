@@ -13,7 +13,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, wait_brief, worktrees
-from lib.dashboard import redact
+from lib.redact import redact
 from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, Spawn, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from lib import epoch
-from lib.dashboard import redact
+from lib.redact import redact
 from lib.dashboard_config import valid_remote_dir
 from lib.dashboard_pages.qa_evidence import run_page
 from lib.dashboard_push import SEND_TIMEOUT_SECONDS, TEMP_SUFFIX, PushError, SshTransport

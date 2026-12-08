@@ -1697,23 +1697,25 @@ def test_redacting_a_multi_thousand_row_snapshot_uses_the_fast_cached_path(
     strings = _redacted_strings(db, log, monkeypatch)
     assert len(strings) > 50_000
 
-    monkeypatch.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
-    uncached = dashboard.redact.__wrapped__
+    import lib.redact as redact_mod
+
+    monkeypatch.setattr(redact_mod, "_redact_pass", redact_mod._decoded_pass)
+    uncached = redact_mod.redact.__wrapped__
     before = [uncached(text) for text in strings]
     monkeypatch.undo()
 
     decoded_calls = 0
-    real_decoded = dashboard._decoded_pass
+    real_decoded = redact_mod._decoded_pass
 
     def counted_decoded(text: str) -> str:
         nonlocal decoded_calls
         decoded_calls += 1
         return real_decoded(text)
 
-    monkeypatch.setattr(dashboard, "_decoded_pass", counted_decoded)
-    dashboard.redact.cache_clear()
-    after = [dashboard.redact(text) for text in strings]
-    info = dashboard.redact.cache_info()
+    monkeypatch.setattr(redact_mod, "_decoded_pass", counted_decoded)
+    redact_mod.redact.cache_clear()
+    after = [redact_mod.redact(text) for text in strings]
+    info = redact_mod.redact.cache_info()
 
     assert after == before
     assert info.hits > len(strings) * 0.8, info
@@ -1726,8 +1728,11 @@ def test_a_multi_thousand_row_snapshot_reuses_redaction_and_chart_caches(
     db, log = _many_rows(tmp_path, 2000)
     cached = dashboard.redact
 
+    import lib.redact as redact_mod
+
     with monkeypatch.context() as slow:
-        slow.setattr(dashboard, "_redact_pass", dashboard._decoded_pass)
+        slow.setattr(redact_mod, "_redact_pass", redact_mod._decoded_pass)
+        slow.setattr(redact_mod, "redact", cached.__wrapped__)
         slow.setattr(dashboard, "redact", cached.__wrapped__)
         slow.setattr(dashboard_flow, "chart_facts", dashboard_flow.ChartFacts)
         expected = collect_snapshot(db, log, now=NOW)
@@ -1958,6 +1963,10 @@ def test_leak_check_goes_red_when_redaction_is_disabled(
     tmp_path: Path, monkeypatch
 ) -> None:
     db, log = _plant_secrets(tmp_path, monkeypatch)
+    import lib.redact as redact_mod
+
+    monkeypatch.setattr(redact_mod, "redact", lambda text: text)
+    monkeypatch.setattr(redact_mod, "redact_key_blocks", lambda lines: list(lines))
     monkeypatch.setattr(dashboard, "redact", lambda text: text)
     monkeypatch.setattr(dashboard, "redact_key_blocks", lambda lines: list(lines))
     text = _written(tmp_path, db, log)

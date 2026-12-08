@@ -731,7 +731,7 @@ def _apply_pass_tx(
         ).fetchone()
         if state_row is not None:
             state = str(state_row["workflow_state"])
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     cleaned_note = redact(request.note.strip())[:NOTE_LIMIT]
     dedupe = pass_dedupe_key(request.id)
@@ -806,7 +806,7 @@ def apply_pass(
 
 
 def apply_take(db: Path, request: OwnerTakeRequest, *, approver: str, now: float) -> OwnerOutcome:
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     db_uri = db.resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(db_uri, uri=True, timeout=30)) as connection, connection:

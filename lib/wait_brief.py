@@ -671,7 +671,7 @@ def _literal(value: object, allowed: frozenset[T]) -> T:
 
 
 def _redact(text: str) -> str:
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     return redact(text)
 
