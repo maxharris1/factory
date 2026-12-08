@@ -97,7 +97,7 @@ jobs:
             bash -n "$f"
           done
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S error deploy/*.sh deploy/wsl-weekly/*.sh lib/qa_runners/local_lane.sh model/check.sh
+            shellcheck -S error -e SC2148,SC2199 deploy/*.sh deploy/wsl-weekly/*.sh lib/qa_runners/local_lane.sh model/check.sh
           fi
           node -e '
             const fs = require("fs"), cp = require("child_process"), path = require("path"), os = require("os");

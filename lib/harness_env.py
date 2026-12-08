@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from lib import harnesses
 from lib.github_app_token import TOKEN_VARIABLES
 from lib.harnesses import AccountIsolation
+from lib.harnesses.claude import CLAUDE_BG_WAIT_ENV, CLAUDE_SECURE_STORAGE_ENV  # noqa: F401
 
 if TYPE_CHECKING:
     from lib.orch_yml import Approvals

@@ -185,7 +185,13 @@ from lib.harnesses import StreamFlags
 from lib.job_state import SIGNED_OUT, USAGE_LIMIT, record_job_event
 from lib.machines_yml import DEFAULT_ORCH_HOST, default_account
 from lib.usage_readings import parse_codex, parse_rate_limit_event, store
-from lib.pricing import reported_cost, resolve_cost
+from lib.pricing import (  # noqa: F401
+    DEFAULT_PRICING,
+    effective_cost_usd,
+    estimate_cost_usd,
+    reported_cost,
+    resolve_cost,
+)
 from lib.pstack_pin import ROOT as FACTORY_CHECKOUT
 from lib.pstack_pin import Pin, load_pin
 
