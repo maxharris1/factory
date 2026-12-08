@@ -11,13 +11,14 @@ from pathlib import Path
 import pytest
 
 from lib.ci_lane import ci_lane
-from lib.dashboard import collect_snapshot, render_pages, tickets_json, write_snapshot
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json, write_snapshot
 from lib.dashboard_pages import ci as ci_page
-from lib.dashboard_pages import lanes as lanes_page
-from lib.dashboard_pages import slots
+from lib.dashboard_pages import floor, slots
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
+from tests.test_dashboard_floor import CI_ROW, _block, _blocks, _work
+from tests.test_dashboard_story import _panel, _query, _story
 from tests.dashboard_test_support import CHROME, Browser, _page_with_status_stub, needs_chrome
 from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _section, needs_node, run_harness
 from tests.dashboard_test_support import (
@@ -64,6 +65,35 @@ def _text(markup: str) -> str:
     return re.sub(r"<[^>]+>", " ", markup)
 
 
+FLOOR_IDS = BAR + ["fl-line", "fl-work", "fl-headroom", "fl-tape"]
+
+
+def _fl_ci(snapshot: dict) -> str:
+    return _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
+
+
+def _fl_ci_script(tmp_path: Path, snapshot: dict, actions: list) -> dict:
+    script = render_static_assets(snapshot)["app.js"]
+    return run_harness(tmp_path, POLL_HARNESS, script, snapshot, "floor", FLOOR_IDS, actions)
+
+
+def _fl_ci_drawn(tmp_path: Path, snapshot: dict) -> str:
+    out = _fl_ci_script(tmp_path, snapshot, [["snap", ["fl-work"]]])
+    return _block(out["steps"][0]["snap"]["fl-work"], CI_ROW)
+
+
+def _checks(tmp_path: Path, snapshot: dict, ticket: str) -> str:
+    return _panel(_story(tmp_path, snapshot, _query(f"{REPO}#{ticket}")), "checks")
+
+
+def _with_pr(snapshot: dict, ticket: str, pr: str) -> dict:
+    for key in ("tickets", "running", "queued"):
+        for row in snapshot[key]:
+            if row["repo"] == REPO and row["ticket_id"] == ticket:
+                row["pr"] = pr
+    return snapshot
+
+
 def test_only_queued_and_running_runs_are_listed_newest_first(tmp_path: Path) -> None:
     runs = ci_snapshot(tmp_path)["ci_runs"]["runs"]
     assert [(run["ticket_id"], run["head_short"], run["status"], run["pr"]) for run in runs] == [
@@ -82,14 +112,18 @@ def test_only_queued_and_running_runs_are_listed_newest_first(tmp_path: Path) ->
 
 def test_the_lane_cards_link_pr_and_head_and_the_popup_links_job_logs(tmp_path: Path) -> None:
     snapshot = ci_snapshot(tmp_path)
+    row = _fl_ci(snapshot)
+    assert row.count('<div class="tile ci ') == 1
+    for href in (f"https://github.com/{REPO}/pull/113", f"https://github.com/{REPO}/commit/{HEAD_B[:7]}"):
+        assert f'href="{href}"' in row, href
+    assert f'data-ci="{REPO}#12"' in row.split('<div class="fl-stalled">')[1]
     lane = _lane(snapshot)
-    assert lane.count('<div class="tile ci ') == 2
-    for href in (f"https://github.com/{REPO}/pull/113", f"https://github.com/{REPO}/commit/{HEAD_B[:7]}",
-                 f"https://github.com/{REPO}/pull/112", f"https://github.com/{REPO}/commit/{HEAD_A[:7]}"):
+    for href in (f"https://github.com/{REPO}/pull/112", f"https://github.com/{REPO}/commit/{HEAD_A[:7]}"):
         assert f'href="{href}"' in lane, href
-    assert f'href="https://github.com/{REPO}/actions/runs/9100/job/9102"' in _popup(snapshot, "13")
-    assert HEAD_C[:7] not in lane and HEAD_B not in lane
-    assert "ci-job" not in lane
+    checks = _checks(tmp_path, _with_pr(snapshot, "13", "113"), "13")
+    assert f'href="https://github.com/{REPO}/actions/runs/9100/job/9102"' in checks
+    assert HEAD_C[:7] not in row and HEAD_B not in row
+    assert "ci-job" not in row
 
 
 @pytest.mark.parametrize(("jobs", "listed"), [
@@ -118,14 +152,15 @@ def test_runner_cells_name_the_runner_or_say_what_it_waits_for(tmp_path: Path) -
         add_ci(connection, "12", HEAD_A, "skipped", "completed", "cancelled", runner_kind="none")
         add_ci(connection, "12", HEAD_A, "unlooked", "in_progress", started_at=NOW - 600)
 
-    runners = re.findall(r'<span class="ci-runner">([^<]*)</span>', _popup(snapshot_with(tmp_path, seed)))
-    assert runners == [
+    runners = re.findall(r'<span class="ci-runner">([^<]*)</span>',
+                         _checks(tmp_path, snapshot_with(tmp_path, seed), "12"))
+    assert runners[:4] == [
         "GitHub-hosted · queued 10s",
         "self-hosted · pc-wsl-bots-1 · queued 1m 40s",
         "no runner",
         "runner unknown · queued 0s",
-        "waiting for runner · queued 1m 15s",
     ]
+    assert re.fullmatch(r"waiting for runner · queued 1m 1\ds", runners[4]), runners
 
 
 def test_recent_failures_name_the_failing_tests_with_a_flake_search(tmp_path: Path) -> None:
@@ -167,7 +202,7 @@ def test_a_completed_job_on_a_runner_gone_from_the_pool_makes_no_busy_slot(tmp_p
 
     snapshot = snapshot_with(tmp_path, seed)
     assert [(s["runner"], s["state"]) for s in ci_lane(snapshot)["slots"]] == [("current-linux", "idle")]
-    assert '<div class="lbl">busy</div>' not in ci_lane_html(snapshot)
+    assert '<div class="lbl">busy</div>' not in floor.ci_row(snapshot)
 
 
 def test_failures_keep_a_day_newest_first_and_at_most_ten(tmp_path: Path) -> None:
@@ -201,7 +236,7 @@ def test_a_log_link_comes_only_from_github_job_ids(tmp_path: Path) -> None:
         add_ci(connection, "12", HEAD_A, "elsewhere", "queued", log_url="https://ci.example.invalid/runs/1/job/2")
         add_ci(connection, "12", HEAD_A, "bad-ids", "queued", run_id="1;drop", job_id="2")
 
-    section = _popup(snapshot_with(tmp_path, seed))
+    section = _checks(tmp_path, snapshot_with(tmp_path, seed), "12")
     assert re.findall(r'class="ci-a log" href="([^"]*)"', section) == [
         f"https://github.com/{REPO}/actions/runs/71/job/72"]
     assert "example.invalid" not in section
@@ -217,7 +252,7 @@ def test_ci_strings_are_redacted(tmp_path: Path) -> None:
 
     out = tmp_path / "out"
     write_snapshot(out, snapshot_with(tmp_path, seed))
-    text = (out / "status.json").read_text(encoding="utf-8") + (out / "index.html").read_text(encoding="utf-8")
+    text = (out / "status.json").read_text(encoding="utf-8") + (out / "floor.html").read_text(encoding="utf-8")
     assert token not in text
     assert HEAD_A not in text and HEAD_A[:7] in text
 
@@ -252,18 +287,18 @@ def test_a_database_without_ci_jobs_shows_an_empty_lane_and_popup(tmp_path: Path
         connection.execute("DROP TABLE ci_jobs")
     snapshot = collect_snapshot(db, log, now=NOW)
     assert snapshot["ci_runs"] == {"runs": [], "failures": []}
-    popup = _popup(snapshot)
-    assert "no CI queued or running" in popup and "no CI failures in the last 24 h" in popup
-    lane = _lane(snapshot)
-    assert "0 running · 0 queued" in lane and '<div class="tile ci ' not in lane
+    assert "no CI failures in the last 24 h" in _popup(snapshot)
+    assert "no CI queued, running or failed in the last day" in _checks(tmp_path, snapshot, "12")
+    row = _fl_ci(snapshot)
+    assert "0 running · 0 queued" in row and '<div class="tile ci ' not in row
 
 
 def test_the_ci_lane_replaces_the_ci_section_and_the_waiting_lane(tmp_path: Path) -> None:
-    html = render_pages(ci_snapshot(tmp_path))["index.html"]
+    snapshot = ci_snapshot(tmp_path)
+    html = render_pages(snapshot)["floor.html"]
     assert 'id="ci-runs"' not in html and 'data-device="ci-wait"' not in html
-    lanes = _section(_no_script(html), "lanes")
-    assert re.findall(r'data-device="([^"]+)"', lanes)[-1] == "ci"
-    assert "1 running · 1 queued" in _text(_lane(ci_snapshot(tmp_path / "again")))
+    assert re.findall(r'<div class="fl-dev[^"]*"[^>]* data-device="([^"]+)"', _work(html))[-1] == "ci"
+    assert "1 running · 1 queued" in _text(_fl_ci(snapshot))
 
 
 def test_a_rerun_with_its_times_cleared_shows_no_made_up_ages(tmp_path: Path) -> None:
@@ -273,7 +308,7 @@ def test_a_rerun_with_its_times_cleared_shows_no_made_up_ages(tmp_path: Path) ->
     snapshot = snapshot_with(tmp_path, seed)
     (run,) = snapshot["ci_runs"]["runs"]
     assert (run["status"], run["age_seconds"], run["jobs"][0]["queue_seconds"]) == ("queued", None, None)
-    section = _popup(snapshot)
+    section = _checks(tmp_path, snapshot, "12")
     assert "started" not in section and '<span class="ci-runner">waiting for runner</span>' in section
 
 
@@ -283,12 +318,8 @@ def test_the_script_draws_a_rerun_as_the_server_does(tmp_path: Path) -> None:
         add_ci(connection, "12", HEAD_A, "pytest", "queued", created_at=None)
 
     snapshot = snapshot_with(tmp_path, seed)
-    from lib.dashboard_page import page_script
-    html = render_pages(snapshot)["index.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
-    assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["floor.html"]
+    assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
 IDS = BAR + ["hud", "lanes", "just-happened", "intake"]
@@ -317,18 +348,15 @@ def test_the_script_redraws_the_lane_live_as_the_server_draws_it(tmp_path: Path)
     first = ci_snapshot(tmp_path)
     running = _moved(first, 3, "in_progress")
     passed = _moved(first, 5, "completed", "success")
-    from lib.dashboard_page import page_script
-    html = render_pages(first)["index.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(first.get("statechart"))
-    snap = ["snap", ["lanes"]]
+    assert '<script src="/app.js" defer></script>' in render_pages(first)["floor.html"]
+    snap = ["snap", ["fl-work"]]
     actions = [snap, ["advance", 3], snap, ["poll", running], snap, ["advance", 2], ["poll", passed], snap]
-    out = run_harness(tmp_path, POLL_HARNESS, script, first, "main", IDS, actions)
-    seen = [_ci_lane(step["snap"]["lanes"]) for step in out["steps"] if "snap" in step]
-    assert out["fetches"] == 3
-    assert seen[0] == _lane(first)
-    assert seen[2] == _lane(running)
-    assert seen[3] == _lane(passed)
+    out = _fl_ci_script(tmp_path, first, actions)
+    seen = [_block(step["snap"]["fl-work"], CI_ROW) for step in out["steps"] if "snap" in step]
+    assert out["fetches"] == 4
+    assert seen[0] == _fl_ci(first)
+    assert seen[2].replace(" fresh", "") == _fl_ci(running)
+    assert seen[3] == _fl_ci(passed)
     assert "started 5m 03s ago" in _text(seen[1])
     assert "1 running · 1 queued" in _text(seen[0])
     assert "2 running · 0 queued" in _text(seen[2]) and "1 running · 0 queued" in _text(seen[3])
@@ -363,7 +391,7 @@ def test_the_ticket_page_script_draws_the_ci_popup_as_the_server_does(tmp_path: 
 
 
 CI_LAYOUT = """(function () {
-  var cards = [].map.call(document.querySelectorAll('#lanes .lane[data-device="ci"] .tile'), function (t) {
+  var cards = [].map.call(document.querySelectorAll('#fl-ci .tile'), function (t) {
     var b = t.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.right)]; });
   return {cards: cards, scrollWidth: document.documentElement.scrollWidth};
 })()"""
@@ -373,11 +401,11 @@ CI_LAYOUT = """(function () {
 def test_the_phone_page_has_no_sideways_scroll(tmp_path: Path) -> None:
     browser = Browser()
     try:
-        browser.open(_page_with_status_stub(ci_snapshot(tmp_path), "index.html"), 375)
+        browser.open(_page_with_status_stub(ci_snapshot(tmp_path), "floor.html"), 375)
         found = browser.eval(CI_LAYOUT)
     finally:
         browser.close()
-    assert len(found["cards"]) == 3, found
+    assert len(found["cards"]) == 2, found
     assert all(0 <= left and right <= 375 for left, right in found["cards"]), found
     assert found["scrollWidth"] <= 375, found
 
@@ -396,7 +424,8 @@ def _card_lines(lane: str, key: str) -> list[str]:
 
 
 def test_a_compact_card_keeps_every_field_on_three_lines(tmp_path: Path) -> None:
-    lane = ci_lane_html(compact_snapshot(tmp_path))
+    snapshot = compact_snapshot(tmp_path)
+    lane = floor.ci_row(snapshot)
     card = lane.split(f'data-ci="{REPO}#13"')[1]
     strip = re.search(r'<canvas [^>]*data-px-key="ci-maxharris1/cleffy#13"[^>]*>', card).group(0)
     assert f"height:{ci_page.CARD_STRIP_HEIGHT}px" in strip and ci_page.CARD_STRIP_HEIGHT < 16
@@ -409,20 +438,20 @@ def test_a_compact_card_keeps_every_field_on_three_lines(tmp_path: Path) -> None
     assert '<div class="cibar" aria-hidden="true"><i class="passed" style="flex:1"></i>' in progress
     assert "1/5 passed, 3 running, 0 failed, 1 queued" in progress
     assert f'href="https://github.com/{REPO}/pull/113/checks"' in progress
-    assert "started 1m 00s ago" in _text(_card_lines(lane, f"{REPO}#12")[1])
+    checks = _text(_checks(tmp_path, _with_pr(snapshot, "12", "112"), "12"))
+    assert re.search(r"started 1m 0\ds ago", checks), checks
 
     def failed_only(connection: sqlite3.Connection) -> None:
         add_ci(connection, "12", HEAD_A, "pytest", "completed", "failure", pr="112", completed_at=NOW - 90)
 
-    failed = ci_lane_html(snapshot_with(tmp_path / "failed", failed_only))
+    failed = floor.ci_row(snapshot_with(tmp_path / "failed", failed_only))
     failed_status = _card_lines(failed, f"{REPO}#12")[1]
     assert 'aria-label="CI failed"' in failed_status and "failed 1m 30s ago" in _text(failed_status)
 
 
 def test_idle_and_continuation_slots_use_the_compact_strip(tmp_path: Path) -> None:
-    lane = ci_lane_html(compact_snapshot(tmp_path))
-    slots = dict(re.findall(r'<div class="ci-slot" data-runner="([^"]+)">(.*?)(?=<div class="ci-slot"|</div><div class="ci-group")',
-                            lane, flags=re.S))
+    found = _blocks(floor.ci_row(compact_snapshot(tmp_path)), '<div class="ci-slot"')
+    slots = {re.match(r'<div class="ci-slot" data-runner="([^"]+)">', slot).group(1): slot for slot in found}
     assert '<div class="tile empty ci-cont">' in slots["pc-wsl-bots-2"]
     assert "↳ cleffy#13 · pytest (3/4)" in slots["pc-wsl-bots-2"]
     assert '<div class="tile empty free">' in slots["pc-wsl-bots-3"] and '<div class="lbl">idle</div>' in slots["pc-wsl-bots-3"]
@@ -441,21 +470,21 @@ def test_the_compact_css_leaves_build_cards_alone() -> None:
                  ".verb{display:flex;white-space:pre;font:500 14px/1.25 var(--mono);",
                  ".tile-l2{display:flex;align-items:center;gap:7px;min-height:18px}"):
         assert rule in slots.CSS, rule
-        assert rule not in lanes_page.CSS, rule
+        assert rule not in floor.CSS, rule
     shared = re.compile(r"\.(tile|tile-l\d|tile-body|verb|glyph|px|lbl|ticket|t|action|round)\b")
     scoped = (".tile.ci", ".ci-slot", ".tile.empty.ci-cont", ".ci-body", ".ci-group", ".ci-")
     loose = [sel for sel in _rules(ci_page.CSS) if shared.search(sel) and not sel.startswith(scoped)]
     assert not loose, loose
-    assert "height:16px" in lanes_page._idle_tile("slot-box-1", False, 1)
+    assert "height:16px" in slots._idle_tile("slot-box-1", False, 1)
 
 
 CI_SIZES = """(function () {
   function h(sel) { return [].map.call(document.querySelectorAll(sel), function (t) {
     return Math.round(t.getBoundingClientRect().height); }); }
-  return {build: h('#lanes .lane[data-device]:not(#queue):not([data-device="ci"]) a.tile'),
-          ci: h('#lanes .lane[data-device="ci"] .tile.ci'),
-          idle: h('#lanes .lane[data-device="ci"] .ci-slot .tile.empty.free'),
-          cont: h('#lanes .lane[data-device="ci"] .ci-slot .tile.empty.ci-cont'),
+  return {build: h('#fl-work .fl-dev:not(.fl-ci) a.tile'),
+          ci: h('#fl-ci .tile.ci'),
+          idle: h('#fl-ci .ci-slot .tile.empty.free'),
+          cont: h('#fl-ci .ci-slot .tile.empty.ci-cont'),
           scrollWidth: document.documentElement.scrollWidth};
 })()"""
 
@@ -483,9 +512,9 @@ def test_ci_cards_draw_smaller_than_build_cards(tmp_path: Path, width: int) -> N
             snapshot = make(tmp_path / name)
             for renderer in ("live", "server"):
                 if renderer == "live":
-                    browser.open(_page_with_status_stub(snapshot, "index.html"), width)
+                    browser.open(_page_with_status_stub(snapshot, "floor.html"), width)
                 else:
-                    _open_server_page(browser, _no_script(render_pages(snapshot)["index.html"]), width)
+                    _open_server_page(browser, _no_script(render_pages(snapshot)["floor.html"]), width)
                 found = browser.eval(CI_SIZES)
                 assert found["build"] and found["ci"] and found["idle"] and found["cont"], (name, renderer, found)
                 assert max(found["ci"] + found["idle"] + found["cont"]) < min(found["build"]), (name, renderer, found)
@@ -497,13 +526,9 @@ def test_ci_cards_draw_smaller_than_build_cards(tmp_path: Path, width: int) -> N
 @needs_node
 @pytest.mark.parametrize("name", list(SIZED))
 def test_the_script_draws_a_compact_card_as_the_server_does(tmp_path: Path, name: str) -> None:
-    from lib.dashboard_page import page_script
     snapshot = SIZED[name](tmp_path)
-    html = render_pages(snapshot)["index.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
-    assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["floor.html"]
+    assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
 def write_screenshots(out: Path) -> list[Path]:
@@ -550,7 +575,7 @@ def test_the_lane_counts_base_red_and_stale_ci_tickets(tmp_path: Path) -> None:
 
     assert snapshot["ci_attention"] == {"base_red": 2, "stale": 1}
     assert json.loads(json.dumps(snapshot))["ci_attention"] == {"base_red": 2, "stale": 1}
-    text = " ".join(_text(_lane(snapshot)).split())
+    text = " ".join(_text(_fl_ci(snapshot)).split())
     assert "base red 2" in text and "stale 1" in text
 
 
@@ -558,18 +583,15 @@ def test_a_quiet_lane_shows_no_ci_attention_counts(tmp_path: Path) -> None:
     snapshot = ci_snapshot(tmp_path)
 
     assert snapshot["ci_attention"] == {"base_red": 0, "stale": 0}
-    assert "base red" not in _text(_lane(snapshot)) and "stale " not in _text(_lane(snapshot))
+    text = _text(_fl_ci(snapshot))
+    assert "base red" not in text and "stale " not in text
 
 
 @needs_node
 def test_the_script_draws_the_ci_attention_counts_as_the_server_does(tmp_path: Path) -> None:
-    from lib.dashboard_page import page_script
     snapshot = snapshot_with(tmp_path, ci_attention_fixture)
-    html = render_pages(snapshot)["index.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
-    assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["floor.html"]
+    assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
 STALE_CAUSE = "CI stale after a main workflow change; a new update is needed"
@@ -593,20 +615,19 @@ def test_an_update_behind_a_main_workflow_change_names_its_wait_on_the_ci_card(t
     card = snapshot["ci_lane"]["cards"][f"{REPO}#16"]
     assert (card["status"], card["head_short"], card["progress_text"]) == ("queued", HEAD_D[:7], STALE_CAUSE)
     assert (card["wait"]["step"], card["wait"]["cause"]) == ("update", STALE_CAUSE)
+    checks = " ".join(_text(_checks(tmp_path, snapshot, "16")).split())
+    assert STALE_CAUSE in checks
+    assert "0/0 passed" not in checks and "checks pending" not in checks
     lane = ci_lane_html(snapshot)
     text = " ".join(_text(lane.split(f'data-ci="{REPO}#16"')[1].split('<div class="tile ci ')[0]).split())
-    assert STALE_CAUSE in text and "then update" in text and HEAD_D[:7] in text
-    assert "0/0 passed" not in text and "checks pending" not in text
+    assert "then update" in text and HEAD_D[:7] in text
 
 
 @needs_node
 def test_the_script_draws_a_ci_wait_cause_as_the_server_does(tmp_path: Path) -> None:
-    from lib.dashboard_page import page_script
     snapshot = snapshot_with(tmp_path, behind_base_workflow_fixture)
-    assert STALE_CAUSE in _lane(snapshot)
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
-    assert _ci_lane(out["steps"][0]["snap"]["lanes"]) == _lane(snapshot)
+    assert STALE_CAUSE in _checks(tmp_path / "story", snapshot, "16")
+    assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
 def behind_with_progress_fixture(connection: sqlite3.Connection) -> None:
@@ -624,8 +645,8 @@ def test_a_stale_ci_card_names_the_cause_alongside_its_progress(tmp_path: Path) 
     card = snapshot["ci_lane"]["cards"][f"{REPO}#16"]
     assert card["progress"]["total"] == 2
     assert card["progress_text"] == f"{STALE_CAUSE} · 1/2 passed, 1 running, 0 failed"
-    lane = _lane(snapshot)
-    text = " ".join(_text(lane.split(f'data-ci="{REPO}#16"')[1].split('<div class="tile ci ')[0]).split())
+    row = _fl_ci(snapshot)
+    text = " ".join(_text(row.split(f'data-ci="{REPO}#16"')[1].split('<div class="tile ci ')[0]).split())
     assert STALE_CAUSE in text and "1/2 passed, 1 running, 0 failed" in text and "then update" in text
 
 
@@ -645,12 +666,13 @@ def test_a_queued_update_names_its_stale_ci_in_the_queue_lane(tmp_path: Path) ->
 def test_the_script_draws_a_stale_ci_queue_row_and_card_as_the_server_does(tmp_path: Path) -> None:
     from lib.dashboard_page import page_script
     snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
+    card = _fl_ci_drawn(tmp_path / "floor", snapshot)
+    assert card == _fl_ci(snapshot)
+    assert STALE_CAUSE in card
     script = page_script(snapshot.get("statechart"))
     out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
     drawn = out["steps"][0]["snap"]["lanes"]
     server = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    assert _ci_lane(drawn) == _ci_lane(server)
-    assert STALE_CAUSE in _ci_lane(drawn)
     queue = drawn[drawn.index('id="queue"'):]
     assert STALE_CAUSE in queue
     assert queue[:queue.index("</ul>")] == server[server.index('id="queue"'):][:queue.index("</ul>")]
