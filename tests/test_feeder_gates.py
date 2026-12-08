@@ -7,6 +7,7 @@ use the fakes from tests/test_feeder.py; nothing reaches a real tracker.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -883,18 +884,22 @@ def test_dashboard_snapshot_shows_waiting_reasons(tmp_path: Path) -> None:
 
 def test_dashboard_page_renders_the_feeder_reason(tmp_path: Path) -> None:
     from lib.dashboard import collect_snapshot, render_pages
-    from lib.dashboard_page import SCRIPT
 
     waiting_chain(tmp_path)
     page = render_pages(
         collect_snapshot(tmp_path / "orch.db", tmp_path / "none.log", now=20_000.0)
-    )["index.html"]
-    assert ('<div class="iblock"><div class="ihead"><span class="ticket">app#1</span><span class="what">2 waiting</span>'
-            '</div><div class="ichips"><span class="chip muted" title="Issue 3 · waiting on file lib/dashboard.py held by #1">app#3</span>'
-            '<span class="chip muted" title="Issue 2 · waiting on #1">app#2</span>'
-            '</div></div>') in page
-    assert "4 on a blocker or files" in page
-    assert "x.reason || FEEDER_STATE[x.state]" in SCRIPT
+    )["backlog.html"]
+    assert '<ul class="gates">' in page
+    assert 'data-counter="gated"><span class="bl-n">4</span>' in page
+    dep_row = re.search(r'<li class="gate" data-gate="owner/app#1">.*?</li>', page, re.S)
+    assert dep_row
+    assert ">app#1</a>" in dep_row.group(0)
+    assert '<b class="gate-n">1</b><span class="tk">app#2</span>' in dep_row.group(0)
+    file_row = re.search(r'<li class="gate" data-gate="owner/app#1 lib/dashboard\.py">.*?</li>', page, re.S)
+    assert file_row
+    assert '<b class="m">lib/dashboard.py</b>' in file_row.group(0)
+    assert "app#1 · lib/dashboard.py" in file_row.group(0)
+    assert '<b class="gate-n">1</b><span class="tk">app#3</span>' in file_row.group(0)
 
 
 def test_a_released_blocker_still_counts_through_its_merged_pr(tmp_path: Path) -> None:

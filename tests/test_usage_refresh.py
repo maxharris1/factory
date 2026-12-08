@@ -27,7 +27,7 @@ from lib import (
     usage_refresh,
 )
 from lib.commands import ops as ops_command
-from lib.dashboard_pages import system
+from lib.dashboard_pages import machine
 from lib.device_pool import DevicePool
 from lib.queue import JobRequest, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, Exchanged
@@ -1145,7 +1145,7 @@ def test_missing_numeric_usage_readings_never_count_as_fresh(world, tmp_path: Pa
 
     expected_pairs = {("claude-default", "far"), ("claude-b", "far"), ("codex-default", "far"), ("gemini-default", "far")}
     assert {(item.account, item.device) for item in usage_refresh.stale_accounts(connection, config, NOW)} == expected_pairs
-    broken = system.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
+    broken = machine.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
     assert {(item["what"], item["device"]) for item in broken} >= {
         (f"{health.ACCOUNT_USAGE} · {account}", "far")
         for account in ("claude-default", "claude-b", "codex-default", "gemini-default")
@@ -1417,7 +1417,7 @@ def test_failed_refresh_preserves_recent_job_reading_freshness_until_staleness_c
     assert ("claude-default", "far") not in {
         (item.account, item.device) for item in usage_refresh.stale_accounts(connection, config, NOW)
     }
-    broken_before = system.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
+    broken_before = machine.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
     assert (f"{health.ACCOUNT_USAGE} · claude-default", "far") not in {
         (item["what"], item["device"]) for item in broken_before
     }
@@ -1443,7 +1443,7 @@ def test_failed_refresh_preserves_recent_job_reading_freshness_until_staleness_c
     assert ("claude-default", "far") not in {
         (item.account, item.device) for item in usage_refresh.stale_accounts(connection, config, NOW)
     }
-    broken_at_now = system.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
+    broken_at_now = machine.broken_items(health.report_json(health.load_report(queue.path, NOW, machines=config), NOW))
     assert (f"{health.ACCOUNT_USAGE} · claude-default", "far") not in {
         (item["what"], item["device"]) for item in broken_at_now
     }
@@ -1475,7 +1475,7 @@ def test_failed_refresh_preserves_recent_job_reading_freshness_until_staleness_c
         outcome="probe failed",
         failure_reason=usage_refresh.NO_READING,
     )
-    broken_after = system.broken_items(
+    broken_after = machine.broken_items(
         health.report_json(health.load_report(queue.path, NOW + 3600, machines=config), NOW + 3600)
     )
     assert (f"{health.ACCOUNT_USAGE} · claude-default", "far") in {

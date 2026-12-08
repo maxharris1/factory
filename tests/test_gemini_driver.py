@@ -619,7 +619,8 @@ skills: []
 def test_gemini_is_tracked_in_efficiency_and_settings(tmp_path: Path) -> None:
     import sqlite3
     from lib import dashboard_accounts, dashboard_usage
-    from lib.dashboard_pages import efficiency, settings
+    from lib.dashboard_pages import accounts as accounts_page
+    from lib.dashboard_pages import floor
     from lib.machines_yml import Account, Device, MachinesConfig
 
     config = MachinesConfig(
@@ -632,16 +633,17 @@ def test_gemini_is_tracked_in_efficiency_and_settings(tmp_path: Path) -> None:
         entry = next(e for e in usage["accounts"] if e["account"] == "gemini-ultra")
         assert entry["state"] == "no reading"
         assert entry["not_tracked"] is None
-        html = efficiency._headroom({"usage": usage, "generated_at_epoch": NOW})
+        html = floor.headroom({"usage": usage, "generated_at_epoch": NOW})
         assert "not tracked" not in html
 
         accounts = dashboard_accounts.read_accounts(db, NOW, config)
         acct = next(a for a in accounts if a["id"] == "gemini-ultra")
         assert acct["plan"] == "ultra"
         assert acct["not_tracked"] is None
-        facts = dict((k, v) for k, v, _ in settings.account_facts(acct))
-        assert facts["plan"] == "ultra"
-        assert "usage" not in facts and "5h used" in facts
+        rows = accounts_page.accounts_model({"accounts": accounts, "usage": usage, "generated_at_epoch": NOW})
+        row = next(r for r in rows if r.id == "gemini-ultra")
+        assert row.plan == "ultra"
+        assert "not tracked" not in row.windows
 
 
 GEMINI_STATUS = Path(__file__).parent / "fixtures" / "gemini_status"

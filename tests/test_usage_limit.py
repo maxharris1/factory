@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sqlite3
 from dataclasses import replace
 from datetime import datetime
@@ -542,8 +543,10 @@ def test_the_dashboard_shows_a_limit_before_any_reading(tmp_path: Path) -> None:
     snapshot = collect_snapshot(db, log, now=now[0], machines_path=ROOT / "machines.yml")
     entry = next(e for e in snapshot["usage"]["accounts"] if e["harness"] == "claude")
     assert entry["state"] == "no telemetry"
-    page = render_pages(snapshot)["efficiency.html"]
-    assert entry["limit_label"] in page.split("<script>")[0]
+    page = render_pages(snapshot)["floor.html"].split("<script>")[0]
+    headroom = re.search(r'<section\b[^>]*\bid="fl-headroom"[^>]*>.*?</section>', page, re.S)
+    assert headroom
+    assert f'<span class="fl-left bad">{entry["limit_label"]}</span>' in headroom.group(0)
 
 
 TWO_CLAUDE_ACCOUNTS = """

@@ -172,8 +172,8 @@ def test_the_dashboard_row_shows_the_factory_pr_and_rebinds_a_stale_one(tmp_path
     snapshot = collect_snapshot(database, log, now=100.0)
     (queued,) = [item for item in snapshot["queued"] if item["ticket_id"] == "AUT-2233"]
     assert (queued["source"], queued["pr"]) == ("AUT-2233", "1462")
-    page = render_pages(snapshot)["index.html"]
-    assert "(PR #1462)" in page
+    page = render_pages(snapshot)["tickets.html"]
+    assert 'widgets#AUT-2233 <span class="mc-tk-pr">PR #1462</span>' in page
     assert "1338" not in page
     with sqlite3.connect(database) as connection:
         assert connection.execute(f"SELECT pr_number FROM {SOURCES_TABLE}").fetchall() == [
@@ -314,6 +314,8 @@ def test_the_dashboard_drops_the_pr_when_the_ticket_has_none(tmp_path: Path) -> 
 
     log = tmp_path / "poller.log"
     log.write_text("", encoding="utf-8")
-    assert "(PR #1338)" not in render_pages(collect_snapshot(database, log, now=100.0))["index.html"]
+    page = render_pages(collect_snapshot(database, log, now=100.0))["tickets.html"]
+    assert ">widgets#AUT-2233</a>" in page
+    assert "1338" not in page
     with sqlite3.connect(database) as connection:
         assert connection.execute(f"SELECT pr_number FROM {SOURCES_TABLE}").fetchall() == [(None,)]
