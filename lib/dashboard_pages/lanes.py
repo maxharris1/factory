@@ -142,14 +142,13 @@ def _qa_lane(snapshot: dict) -> str:
         items.append(f'<li>{_span("ticket", row["repo"])}{_span("what", waiting)}</li>')
     for lane in lanes:
         if lane.get("repo") and lane.get("ticket_id"):
-            ref = (
-                f'<a href="{_e(ticket_page_href(lane))}">'
-                f'{_span("ticket", f"{_short(lane["repo"])}#{lane["ticket_id"]}")}</a>'
-            )
+            ticket_label = f"{_short(lane['repo'])}#{lane['ticket_id']}"
+            ref = f'<a href="{_e(ticket_page_href(lane))}">{_span("ticket", ticket_label)}</a>'
         else:
             ref = _span("ticket", f"lane {lane['lane_no']}")
+        what = f"{lane['runner']} · lane {lane['lane_no']}"
         items.append(
-            f'<li>{ref}{_span("what", f"{lane["runner"]} · lane {lane["lane_no"]}")}'
+            f'<li>{ref}{_span("what", what)}'
             f'{_chip(lane["state"], qa_lane_tone(lane))}{qa_drawer_button(lane)}</li>'
         )
     return (
