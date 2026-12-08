@@ -9,6 +9,7 @@ from lib.dashboard_pages.common import (
     _bot, checks_link, checks_named, _chip, duration, _e, github_links, _panel, qa_run_line, _short,
     _span, _td, _ticket, ticket_page_href,
 )
+from lib.dashboard_pages.session_drawer import qa_drawer_button, qa_lane_id
 from lib.dashboard_pages.tickets2 import (  # noqa: F401
     CAP, CARD_KINDS, COLUMN_NAMES, COLUMNS, FIND_MAX, GLYPH_TINT, JOB_CHIPS, PHASE_GLYPH, SHELF_NEWEST, SHELF_PAGE,
     SHELF_PHONE, STOPPED_WINDOW_SECONDS, WAITING, _EMPTY, _WAIT_TINT, _closed_long_ago, _first, _join, _key, _kind,
@@ -80,7 +81,15 @@ def _ci_line(ticket: dict, ci: dict) -> str:
     )
 
 
-def _card(card: dict) -> str:
+def _qa_lanes_by_ticket(snapshot: dict) -> dict[str, list[dict]]:
+    lanes: dict[str, list[dict]] = {}
+    for lane in snapshot.get("qa", {}).get("lanes", []):
+        if qa_lane_id(lane) and lane.get("repo") and lane.get("ticket_id"):
+            lanes.setdefault(_join(lane), []).append(lane)
+    return lanes
+
+
+def _card(card: dict, qa_lanes: list[dict] | None = None) -> str:
     ticket, live, kind = card["ticket"], card["live"], card["kind"]
     job = live or card["queued"]
     stop = card["phase"] == "Stop"
@@ -147,6 +156,13 @@ def _card(card: dict) -> str:
     if stale:
         lines += _ci_line(ticket, stale)
     lines += "".join(qa_run_line(ticket, run) for run in card["qa"])
+    if qa_lanes:
+        buttons = "".join(
+            qa_drawer_button(lane, f"Lane {lane['lane_no']} · {lane['state']}")
+            for lane in qa_lanes
+        )
+        if buttons:
+            lines += f'<div class="tk-qa-lanes">{buttons}</div>'
     cls = "tk-card tk-stop" if stop else "tk-card tk-stale" if kind == "stale" else "tk-card"
     return (
         f'<div class="{cls}" data-ticket="{_e(_key(ticket))}"'
@@ -171,15 +187,16 @@ def _phases(columns: list[dict], picked: str) -> str:
     return f'<div class="tk-phases" role="group" aria-label="Phase">{buttons}</div>'
 
 
-def _column(col: dict, picked: bool) -> str:
+def _column(col: dict, picked: bool, qa_lanes: dict[str, list[dict]] | None = None) -> str:
     phase = col["phase"]
-    cards = "".join(_card(card) for card in col["shown"]) or (
+    by_ticket = qa_lanes or {}
+    cards = "".join(_card(card, by_ticket.get(_join(card["ticket"]))) for card in col["shown"]) or (
         f'<div class="tk-empty">{_e(_EMPTY.get(phase, f"nothing in {phase.lower()}"))}</div>'
     )
     if col["more"]:
         cards += (
             f'<details class="tk-more"><summary>+{len(col["more"])} more</summary>'
-            f'<div class="tk-more-list">{"".join(_card(card) for card in col["more"])}</div></details>'
+            f'<div class="tk-more-list">{"".join(_card(card, by_ticket.get(_join(card["ticket"]))) for card in col["more"])}</div></details>'
         )
     count = "tk-count tk-stopped" if phase == "Stop" and col["cards"] else "tk-count"
     return (
@@ -245,7 +262,8 @@ def _board(snapshot: dict) -> str:
     )
     views = _button("board", "data-view", "board", True) + _button("table", "data-view", "table", False)
     unavailable = '<p class="empty">statechart unavailable</p>'
-    columns = "".join(_column(col, col["phase"] == found["start"]) for col in found["columns"])
+    qa_lanes = _qa_lanes_by_ticket(snapshot)
+    columns = "".join(_column(col, col["phase"] == found["start"], qa_lanes) for col in found["columns"])
     return (
         '<div class="tk-filter" id="ticket-filter"><div class="tk-tools">'
         f'<div class="tk-group" role="group" aria-label="Project">{buttons}</div><span class="tk-grow"></span>'

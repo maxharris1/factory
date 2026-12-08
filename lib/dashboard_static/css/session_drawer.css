@@ -89,3 +89,9 @@ border:1px solid var(--line-hi);cursor:pointer}
 .sd-browser-tick-navigation{background:var(--ok)}
 .sd-browser-tick-click{background:var(--accent)}
 .sd-browser-tick-error{background:var(--bad)}
+.qa-drawer{padding:1px 7px;font:500 11px/1.4 var(--mono);color:var(--text);background:var(--dim);
+border:1px solid var(--line-hi);cursor:pointer}
+.qa-drawer:hover,.qa-drawer:focus-visible{border-color:var(--accent);color:var(--accent)}
+.tk-qa-lanes{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.sd-qa-ticket{font:600 12px/1.4 var(--mono);color:var(--text-2)}
+.sd-qa-runner{padding:1px 6px;font:500 11px/1.4 var(--mono);color:var(--muted);border:1px solid var(--line-hi)}

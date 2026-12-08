@@ -1257,6 +1257,77 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         lane.wait(timeout=10)
 
 
+def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_browser_frames(tmp_path: Path) -> None:
+    fixture = _lane()
+    lane, lines = _boot_default_lane(tmp_path)
+    try:
+        port = int(urlsplit(lines[-1].removeprefix("ready: ")).port)
+        default = _Browser(port)
+        assert [row["lane"] for row in default.json("GET", "/status.json")[1]["qa"]["lanes"]] == [None]
+
+        browser = _Browser(port)
+        connection, response = browser.request("GET", "/session-drawer/")
+        connection.close()
+        assert response.status == 200
+
+        status, snapshot = browser.json("GET", "/status.json")
+        assert status == 200
+        qa_lanes = {
+            "".join(row["lane"]): row
+            for row in snapshot["qa"]["lanes"]
+            if isinstance(row.get("lane"), list) and len(row["lane"]) == 2
+        }
+        live_lane = fixture.DRAWER_QA_LANES["live"]
+        done_lane = fixture.DRAWER_QA_LANES["done"]
+        assert set(qa_lanes) == {live_lane, done_lane}
+        assert (qa_lanes[live_lane]["lane_no"], qa_lanes[live_lane]["runner"],
+                qa_lanes[live_lane]["state"], qa_lanes[live_lane]["has_stream"]) == (2, "local-docker", "running", True)
+        assert (qa_lanes[done_lane]["lane_no"], qa_lanes[done_lane]["runner"],
+                qa_lanes[done_lane]["state"], qa_lanes[done_lane]["has_stream"]) == (1, "cursor-cloud", "reported", True)
+
+        connection, response = browser.request("GET", "/")
+        lanes_html = response.read().decode()
+        connection.close()
+        assert response.status == 200
+        assert f'data-drawer-job="{live_lane}"' in lanes_html
+        assert f'data-drawer-job="{done_lane}"' in lanes_html
+        assert 'href="ticket.html#t=maxharris1%2Ffactory%234"' in lanes_html
+
+        connection, response = browser.request("GET", "/job.html")
+        tickets_html = response.read().decode()
+        connection.close()
+        assert response.status == 200
+        assert f'data-drawer-job="{live_lane}"' in tickets_html
+        assert f'data-drawer-job="{done_lane}"' in tickets_html
+        assert f'href="/qa/runs/{fixture.DRAWER_QA_RUN}"' in tickets_html
+        assert f'href="https://github.com/maxharris1/factory/issues/4#issuecomment-{fixture.DRAWER_QA_COMMENT}"' in tickets_html
+        assert browser.status(f"/qa/runs/{fixture.DRAWER_QA_RUN}") == 200
+
+        assert browser.sign_in() == "signed-in"
+        connection, response = browser.request("GET", f"/api/jobs/{live_lane}/stream")
+        try:
+            assert response.status == 200
+            frames = [json.loads(_sse_block(response)["data"]) for _ in range(3)]
+            assert [(r["seq"], r["kind"]) for r in frames] == [(1, "assistant"), (2, "browser"), (3, "browser")]
+            for frame_id in ("000001", "000002"):
+                assert browser.status(f"/api/jobs/{live_lane}/browser/frames/{frame_id}.jpg") == 200
+        finally:
+            connection.close()
+
+        connection, response = browser.request("GET", f"/api/jobs/{done_lane}/stream")
+        try:
+            assert response.status == 200
+            replayed = [json.loads(_sse_block(response)["data"]) for _ in range(2)]
+            assert [(r["seq"], r["kind"]) for r in replayed] == [(1, "assistant"), (2, "browser")]
+            assert browser.status(f"/api/jobs/{done_lane}/browser/frames/000001.jpg") == 200
+            assert _sse_block(response) == {"event": "end", "data": "{}"}
+        finally:
+            connection.close()
+    finally:
+        lane.terminate()
+        lane.wait(timeout=10)
+
+
 def _submit(browser: _Browser, action: str) -> str:
     connection, response = browser.request("POST", action, b"")
     try:
