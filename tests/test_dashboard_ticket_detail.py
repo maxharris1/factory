@@ -952,12 +952,9 @@ def _story_view(tmp_path: Path, snapshot: dict, address: str) -> str:
 @needs_node
 def test_a_started_job_s_live_run_panel_opens_its_live_transcript(tmp_path: Path) -> None:
     snapshot = _with_parts(_snapshot(tmp_path))
-    views = _both(tmp_path, snapshot, LIVE["running"][0])
-    assert views["script"] == views["server"]
-    views["story"] = _story_view(tmp_path, snapshot, LIVE["running"][0])
-    for render, markup in views.items():
-        assert OPEN_TRANSCRIPT.findall(_liverun_panel(markup, "h-review")) == [DRAWER_JOB], render
-        assert markup.count("data-drawer-job") == 1, render
+    markup = _story_view(tmp_path, snapshot, LIVE["running"][0])
+    assert OPEN_TRANSCRIPT.findall(_liverun_panel(markup, "h-review")) == [DRAWER_JOB]
+    assert markup.count("data-drawer-job") == 1
 
 
 @needs_node
@@ -967,13 +964,10 @@ def test_a_live_run_panel_without_a_started_full_job_id_offers_no_transcript(tmp
                                                                            parts: object) -> None:
     address, job = LIVE[kind]
     snapshot = _with_parts(_snapshot(tmp_path), job, parts)
-    views = _both(tmp_path, snapshot, address) | {"story": _story_view(tmp_path, snapshot, address)}
-    for render, markup in views.items():
-        assert "data-drawer-job" not in _liverun_panel(markup, job), render
+    assert "data-drawer-job" not in _liverun_panel(_story_view(tmp_path, snapshot, address), job)
 
 
-DRAWER_PAGES = {"ticket": ("ticketview", "#t=" + _quote(LIVE["running"][0])),
-                "story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["running"][0], safe="/"))}
+DRAWER_PAGES = {"story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["running"][0], safe="/"))}
 
 
 @needs_node
@@ -4259,18 +4253,12 @@ def _replayable(snapshot: dict, finished: object = True, has_stream: object = Tr
     return snapshot
 
 
-def _replay_views(tmp_path: Path, snapshot: dict) -> dict[str, str]:
-    return _both(tmp_path, snapshot, SHIPPED) | {"story": _story_view(tmp_path, snapshot, SHIPPED)}
-
-
 @needs_node
 def test_a_finished_job_with_a_stream_offers_replay(tmp_path: Path) -> None:
-    views = _replay_views(tmp_path, _replayable(_snapshot(tmp_path)))
-    assert views["script"] == views["server"]
-    for render, markup in views.items():
-        assert REPLAY_BUTTON.findall(markup) == [DRAWER_JOB], render
-        assert markup.count("data-drawer-job") == 1, render
-        assert f'aria-label="Replay the session of job {DRAWER_JOB[:8]}"' in markup, render
+    markup = _story_view(tmp_path, _replayable(_snapshot(tmp_path)), SHIPPED)
+    assert REPLAY_BUTTON.findall(markup) == [DRAWER_JOB]
+    assert markup.count("data-drawer-job") == 1
+    assert f'aria-label="Replay the session of job {DRAWER_JOB[:8]}"' in markup
 
 
 HIDDEN = {"no-stream": {"has_stream": False}, "unfinished": {"finished": False},
@@ -4281,14 +4269,11 @@ HIDDEN = {"no-stream": {"has_stream": False}, "unfinished": {"finished": False},
 @pytest.mark.parametrize("case", HIDDEN)
 def test_replay_is_hidden_without_a_stream_before_the_job_finishes_or_without_job_parts(tmp_path: Path,
                                                                                          case: str) -> None:
-    views = _replay_views(tmp_path, _replayable(_snapshot(tmp_path), **HIDDEN[case]))
-    assert views["script"] == views["server"]
-    for render, markup in views.items():
-        assert "data-drawer-job" not in markup and ">Replay<" not in markup, render
+    markup = _story_view(tmp_path, _replayable(_snapshot(tmp_path), **HIDDEN[case]), SHIPPED)
+    assert "data-drawer-job" not in markup and ">Replay<" not in markup
 
 
-REPLAY_PAGES = {"ticket": ("ticketview", "#t=" + _quote(SHIPPED)),
-                "story": ("storyview", "?ticket=" + urllib.parse.quote(SHIPPED, safe="/"))}
+REPLAY_PAGES = {"story": ("storyview", "?ticket=" + urllib.parse.quote(SHIPPED, safe="/"))}
 
 
 @needs_node
@@ -4321,7 +4306,7 @@ def _stoppable(snapshot: dict) -> dict:
 
 @needs_node
 @pytest.mark.parametrize("page", DRAWER_PAGES)
-def test_a_live_stoppable_job_shows_the_steering_bar_on_ticket_and_story_pages(tmp_path: Path, page: str) -> None:
+def test_a_live_stoppable_job_shows_the_steering_bar_on_the_story_page(tmp_path: Path, page: str) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
     root, hash_ = DRAWER_PAGES[page]
     opened = _run_drawer(tmp_path, _stoppable(_snapshot(tmp_path)),
@@ -4341,9 +4326,9 @@ STEER_HIDDEN = {
 
 
 @needs_node
-@pytest.mark.parametrize("page", ["ticket", "story"])
+@pytest.mark.parametrize("page", ["story"])
 @pytest.mark.parametrize("case", STEER_HIDDEN)
-def test_the_steering_bar_is_hidden_on_ticket_and_story_pages_when_finished_replayed_or_read_only(
+def test_the_steering_bar_is_hidden_on_the_story_page_when_finished_replayed_or_read_only(
         tmp_path: Path, case: str, page: str) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
     pages, prepare, session, then = STEER_HIDDEN[case]
@@ -4369,8 +4354,7 @@ def test_a_signed_out_viewer_s_replay_shows_the_read_only_notice(tmp_path: Path,
     assert snap["streams"] == []
 
 
-QUEUED_PAGES = {"ticket": ("ticketview", "#t=" + _quote(LIVE["queued"][0])),
-                "story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["queued"][0], safe="/"))}
+QUEUED_PAGES = {"story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["queued"][0], safe="/"))}
 
 
 @needs_node
