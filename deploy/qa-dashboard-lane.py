@@ -20,8 +20,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli, telemetry, usage_readings  # noqa: E402
-from lib.dashboard import write_snapshot_pages  # noqa: E402
+from lib import dashboard_cli, telemetry, usage_readings, wait_brief  # noqa: E402
+from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
@@ -60,7 +60,94 @@ ORDER_PREFIX = "/inbox-order"
 REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos" / "status.json"
 REPOS_PREFIX = "/inbox-repos"
 REPOS_EMPTY_PREFIX = "/inbox-repos-empty"
+INBOX_BRIEFS_PREFIX = "/inbox-briefs"
 TICKET_QA_PREFIX = "/ticket-qa"
+INBOX_BRIEFS_READY = {
+    "201": {
+        "tldr": "Build #201 hit a transient CI migration flake after passing unit checks.",
+        "decision_prompt": "Requeue the build on a fresh worker or close the branch.",
+        "why_it_matters": "Requeueing unblocks downstream schema work without losing the PR.",
+        "recommended": {
+            "kind": "action",
+            "id": "retry",
+            "reason": "Runner timed out once; requeueing on a fresh worker is low-risk.",
+        },
+        "choices": [],
+        "action_context": {
+            "retry": "Requeues the failed build on a fresh worker.",
+            "close": "Closes PR #201 and drops the migration branch.",
+            "hand_off": "Moves #201 out of automation for manual review.",
+        },
+        "confidence": "high",
+    },
+    "202": {
+        "tldr": "Builder #202 asks whether wait briefs should live in SQLite or Redis.",
+        "decision_prompt": "Pick the storage backend for wait briefs.",
+        "why_it_matters": "The choice determines deployment dependencies and cache lifetime.",
+        "recommended": {
+            "kind": "choice",
+            "id": "SQLite local",
+            "reason": "Keeps wait briefs zero-dependency inside orch.db.",
+        },
+        "choices": [
+            {
+                "label": "SQLite local",
+                "detail": "Stores wait briefs inside orch.db alongside queue state.",
+                "reply_text": "Use SQLite in orch.db for wait briefs.",
+                "is_default": True,
+            },
+            {
+                "label": "Redis cache",
+                "detail": "Adds an external Redis store with a 24-hour TTL.",
+                "reply_text": "Use Redis for wait briefs with a 24h TTL.",
+                "is_default": False,
+            },
+        ],
+        "action_context": {
+            "answer": "Posts a custom answer to resume the builder.",
+            "close": "Closes #202 without answering the question.",
+            "hand_off": "Hands #202 off to a human owner.",
+        },
+        "confidence": "high",
+    },
+    "203": {
+        "tldr": "Ticket #203 paused after an ambiguous schema migration warning.",
+        "decision_prompt": "Decide whether to retry, hand off, or close #203.",
+        "why_it_matters": "Both retrying and handing off carry trade-offs without clear evidence.",
+        "recommended": None,
+        "choices": [],
+        "action_context": {},
+        "confidence": "low",
+    },
+}
+INBOX_BRIEFS_POLLED = {
+    "tldr": "Builder #204 asks whether retry backoff should cap at 60s or 300s.",
+    "decision_prompt": "Pick the retry backoff ceiling for transient worker errors.",
+    "why_it_matters": "A 60s cap recovers faster while 300s reduces API pressure during outages.",
+    "recommended": {
+        "kind": "choice",
+        "id": "Cap at 60s",
+        "reason": "Keeps short flakes fast without stalling the queue.",
+    },
+    "choices": [
+        {
+            "label": "Cap at 60s",
+            "detail": "Bounds exponential retry backoff at 60 seconds.",
+            "reply_text": "Cap retry backoff at 60 seconds.",
+            "is_default": True,
+        },
+        {
+            "label": "Cap at 300s",
+            "detail": "Allows longer backoff up to 5 minutes during rate limits.",
+            "reply_text": "Cap retry backoff at 300 seconds.",
+            "is_default": False,
+        },
+    ],
+    "action_context": {
+        "answer": "Posts a custom backoff policy to resume #204.",
+    },
+    "confidence": "medium",
+}
 TICKET_QA_TICKETS = (
     ("101", "review", 1, None, ("intake", "building", "review")),
     ("102", "fixing", 1, None, ("intake", "building", "review", "fixing")),
@@ -700,6 +787,70 @@ def seed_ticket_qa(db: Path, evals: Path, now: float) -> dict:
     )
 
 
+def seed_inbox_briefs(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
+    queue = SQLiteJobQueue(db, clock=lambda: now)
+    StateSchema(state_path=db, connect=queue.connect).initialize()
+    tickets = (
+        ("201", "stuck", 1, "CI migration check failed twice", None, None, None, ("intake", "building", "stuck")),
+        ("202", "waiting-max", 0, None, "build", "9202",
+         "## Questions\n1. Which storage engine should cache wait briefs?\n",
+         ("intake", "building", "waiting-max")),
+        ("203", "stuck", 1, "Schema migration needs manual check", None, None, None, ("intake", "building", "stuck")),
+        ("204", "waiting-max", 0, None, "build", "9204",
+         "## Questions\n1. Should retry backoff cap at 60s or 300s?\n",
+         ("intake", "building", "waiting-max")),
+    )
+    with queue.connect() as connection:
+        wait_brief.ensure_table(connection)
+        for ticket, state, stuck, reason, paused_action, question_id, question_text, states in tickets:
+            at = walked(states, now)
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+                (REPO, ticket, at["intake"]),
+            )
+            connection.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round, "
+                "stuck_reason, paused_action, paused_question_id, paused_question_text) "
+                "VALUES (?, ?, 0, ?, ?, 1, ?, ?, ?, ?)",
+                (REPO, ticket, stuck, state, reason, paused_action, question_id, question_text),
+            )
+            connection.executemany(
+                "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                "VALUES (?, ?, ?, ?, ?, 'poller')",
+                [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
+            )
+            wkey = wait_key(
+                state,
+                {"why": "stuck", "comment_id": None, "detail": reason}
+                if stuck
+                else {"why": "question", "comment_id": question_id, "detail": None},
+            )
+            brief = INBOX_BRIEFS_READY.get(ticket)
+            connection.execute(
+                "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, brief_json, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, '{}', ?, ?, ?)",
+                (REPO, ticket, wkey, "ready" if brief else "pending",
+                 None if brief is None else json.dumps(brief), now - 60, now - 30),
+            )
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    initial = dashboard_cli.collect(
+        db, now=now, evals_dir=evals, refresh_seconds=config.refresh_seconds,
+        job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+    )
+    wkey_204 = wait_key("waiting-max", {"why": "question", "comment_id": "9204", "detail": None})
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE wait_briefs SET status = 'ready', brief_json = ?, updated_at = ? "
+            "WHERE repo = ? AND ticket_id = '204' AND wait_key = ?",
+            (json.dumps(INBOX_BRIEFS_POLLED), now - 10, REPO, wkey_204),
+        )
+    polled = dashboard_cli.collect(
+        db, now=now, evals_dir=evals, refresh_seconds=config.refresh_seconds,
+        job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+    )
+    return initial, polled
+
+
 class _Mounted:
     def __init__(self, server, source):
         self.server, self.source = server, source
@@ -763,6 +914,10 @@ def main() -> int:
     repos = packed(db, evals, REPOS_PACK)
     MountedSite(run / "inbox-repos", repos, REPOS_PREFIX).mount(http, server)
     MountedSite(run / "inbox-repos-empty", repos, REPOS_EMPTY_PREFIX, poll, repos_empty_poll).mount(http, server)
+    briefs_initial, briefs_polled = seed_inbox_briefs(run / "inbox-briefs.db", evals, now)
+    MountedSite(run / "inbox-briefs", briefs_initial, INBOX_BRIEFS_PREFIX, poll, lambda _s: briefs_polled).mount(
+        http, server
+    )
     drawer = SessionDrawer(http, run / "session-drawer", now)
     drawer.mount(server)
     ticket_qa = seed_ticket_qa(run / "ticket-qa.db", evals, now)
@@ -773,6 +928,7 @@ def main() -> int:
     print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos: http://127.0.0.1:{actual_port}{REPOS_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos empty: http://127.0.0.1:{actual_port}{REPOS_EMPTY_PREFIX}/inbox.html", flush=True)
+    print(f"inbox briefs: http://127.0.0.1:{actual_port}{INBOX_BRIEFS_PREFIX}/inbox.html", flush=True)
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
     print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
