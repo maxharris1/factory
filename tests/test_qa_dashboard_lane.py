@@ -13,7 +13,7 @@ from types import MappingProxyType
 import pytest
 
 from lib import dashboard_usage, usage_readings
-from lib.dashboard_pages import backlog, inbox
+from lib.dashboard_pages import backlog, inbox, story
 from tests.dashboard_test_support import _snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,13 +103,16 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
                     assert response.read().startswith(b"\x89PNG\r\n\x1a\n")
             with urllib.request.urlopen(run_url, timeout=5) as response:
                 assert response.status == 200
-            from lib.dashboard_pages import ticket_detail
-            with urllib.request.urlopen(url + "status.json", timeout=5) as response:
-                ticket = ticket_detail.ticket_view(json.load(response) | {"ticket_records": records},
-                                                   "maxharris1/factory#5")
-            assert '<span class="chip ok exp-sc">qa-1 verified</span>' in ticket
-            assert '<span class="chip warn exp-sc">qa-2 needs-human</span>' in ticket
-            assert '<summary>2 evidence media</summary>' in ticket
+            qa_run = records["maxharris1/factory#5"]["qa"][0]
+            assert [(s["id"], s["result"]) for s in qa_run["scenarios"]] == [
+                ("qa-1", "verified"), ("qa-2", "needs-human"),
+            ]
+            assert len(qa_run["media"]) == 2
+            with urllib.request.urlopen(url + "tickets.html", timeout=5) as response:
+                assert response.status == 200
+                tickets_html = response.read().decode()
+            assert 'data-card="maxharris1/factory#4"' in tickets_html
+            assert 'data-ticket="maxharris1/factory#5"' in tickets_html
             assert all(record["qa"] == [] for key, record in records.items() if key != "maxharris1/factory#5")
             assert stopped["stopped"] is not None
             with urllib.request.urlopen(url + "evals.json", timeout=5) as response:
@@ -361,9 +364,16 @@ def test_the_lane_seeds_stale_cursor_weekly_usage_for_efficiency_and_chip(
         process.wait(timeout=10)
 
 
-def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidden_cases(tmp_path: Path) -> None:
-    from lib.dashboard_pages import ticket_detail
+def _kind_and_qa(status: dict, records: dict, addr: str) -> tuple[str, list[dict]]:
+    for kind in story.LIVE_KINDS:
+        if any(f"{row['repo']}#{row['ticket_id']}" == addr for row in status[kind]):
+            return kind, records[addr]["qa"]
+    record = records[addr]
+    kind = next((flag for flag in story.RECORD_FLAGS if record[flag]), "idle")
+    return kind, record["qa"]
 
+
+def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidden_cases(tmp_path: Path) -> None:
     process = boot(tmp_path, free_port())
     try:
         before: list[str] = []
@@ -394,9 +404,9 @@ def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidde
         }
         for tid, (kind, qa_count) in expected_kinds.items():
             addr = f"maxharris1/factory#{tid}"
-            found = ticket_detail.resolve_ticket(status, addr, records)
-            assert found is not None and found["kind"] == kind, (tid, found)
-            assert len(found["qa"]) == qa_count, (tid, found["qa"])
+            got_kind, got_qa = _kind_and_qa(status, records, addr)
+            assert got_kind == kind, (tid, got_kind)
+            assert len(got_qa) == qa_count, (tid, got_qa)
 
         shipped = records["maxharris1/factory#105"]
         (ship_visit,) = (visit for visit in shipped["visits"] if visit["state"] == "ship")
@@ -404,11 +414,15 @@ def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidde
             ("qa", "cursor-cloud", "PASS"),
         ]
 
-        with urllib.request.urlopen(f"{base}/job.html", timeout=5) as response:
+        with urllib.request.urlopen(f"{base}/tickets.html", timeout=5) as response:
+            assert response.status == 200
             board_html = response.read().decode()
-        assert 'class="tk-run"' in board_html
-        assert '<span class="tk-dev">claude-cloud</span>' in board_html
-        assert '<span class="chip ok">QA PASS</span>' in board_html
+        assert 'data-card="maxharris1/factory#101"' in board_html
+        row_101 = board_html.split('data-row="maxharris1/factory#101"', 1)[1].split("</tr>", 1)[0]
+        assert re.search(r'<td class="mc-tk-td-where">.*?<span>review · codex\b', row_101)
+        qa_runs = {(run["ticket_id"], run["runner"]): (run["state"], run["result"]) for run in status["qa"]["runs"]}
+        assert qa_runs[("101", "claude-cloud")] == ("running", None)
+        assert qa_runs[("103", "claude-cloud")] == ("reported", "PASS")
     finally:
         process.kill()
         process.wait(timeout=10)
