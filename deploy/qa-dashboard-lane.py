@@ -92,6 +92,12 @@ DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
+DRAWER_REPLAY_BROWSER = (
+    {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/replay-1",
+     "action": "navigate", "key_moment": True},
+    {"kind": "browser", "frame_id": "000002", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/replay-2",
+     "action": "click", "key_moment": True},
+)
 DRAWER_FRAME = base64.b64decode(
     "/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAg+Pkk+SVVVVVVVVWRdZGhoaGRkZGRoaGhwcHCDg4NwcHBoaHBwfHyDg4+Tj4eH"
     "g4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgQQAQAAAAAAAAAAAAAA"
@@ -105,7 +111,7 @@ DRAWER_TRANSCRIPT = (
     (1.0, {"kind": "plan", "plan": [{"text": text, "status": status} for text, status in DRAWER_PLAN]}),
     (2.0, {"kind": "tool_start", "title": "pytest", "status": "running"}),
     (3.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}",
-           "action": "navigate", "key_moment": False}),
+           "action": "navigate", "key_moment": True}),
     (4.5, {"kind": "tool_end", "title": "pytest", "status": "ok", "output_preview": "3 passed in 0.41s"}),
     (5.0, {"kind": "subagent", "subagents": [
         {"kind": "explore", "description": "Map the stream writers", "status": "running"},
@@ -115,6 +121,12 @@ DRAWER_TRANSCRIPT = (
     (8.0, {"kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Run the drawer tests again.",
            "status": "applied", "pinned_to_pr": True}),
     (9.0, {"kind": "error", "title": "Rate limited, retrying", "status": "error"}),
+    (10.0, {"kind": "browser", "frame_id": "000002", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/form",
+            "action": "click", "key_moment": True}),
+    (11.0, {"kind": "browser", "frame_id": "000003", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/form",
+            "action": "scroll", "key_moment": False}),
+    (12.0, {"kind": "browser", "frame_id": "000004", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/err",
+            "action": "error", "key_moment": True}),
 )
 
 
@@ -236,14 +248,19 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             if name == "live":
                 frames = directory / "browser" / "frames"
                 frames.mkdir(parents=True)
-                (frames / "000001.jpg").write_bytes(DRAWER_FRAME)
+                for _, record in DRAWER_TRANSCRIPT:
+                    if record["kind"] == "browser":
+                        (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
                              attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None)
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
         directory = replay / jobs[DRAWER_REPLAY]
-        directory.mkdir(parents=True)
+        frames = directory / "browser" / "frames"
+        frames.mkdir(parents=True)
+        for record in DRAWER_REPLAY_BROWSER:
+            (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
         insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
@@ -251,6 +268,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     for _ in range(3):
         emit(run, name=DRAWER_REPLAY)
     emit(run, DRAWER_REPLAY_STEER, name=DRAWER_REPLAY)
+    for offset, record in enumerate(DRAWER_REPLAY_BROWSER, 1):
+        emit(run, {"ts": now - 40 + offset, **record}, name=DRAWER_REPLAY)
     return jobs
 
 
@@ -274,6 +293,23 @@ def insert_telemetry(
 
 def advance_plan(run: Path) -> int:
     return emit(run, {"kind": "plan", "plan": [{"text": text, "status": "done"} for text, _ in DRAWER_PLAN]})
+
+
+def emit_browser(run: Path) -> tuple[int, str]:
+    job = json.loads((run / "drawer.json").read_text())["live"]
+    frames = run / "replay" / job / "browser" / "frames"
+    frames.mkdir(parents=True, exist_ok=True)
+    next_id = max((int(path.stem) for path in frames.glob("*.jpg") if path.stem.isdigit()), default=0) + 1
+    frame_id = f"{next_id:06d}"
+    (frames / f"{frame_id}.jpg").write_bytes(DRAWER_FRAME)
+    seq = emit(run, {
+        "kind": "browser",
+        "frame_id": frame_id,
+        "url": f"http://127.0.0.1/{DRAWER_IGNORED}/live-{next_id}",
+        "action": "navigate",
+        "key_moment": False,
+    })
+    return seq, frame_id
 
 
 def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
@@ -383,6 +419,7 @@ class SessionDrawer:
             f'<a href="/floor.html">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/browser"><button>Emit browser frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/burst"><button>Emit burst</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
@@ -394,6 +431,9 @@ class SessionDrawer:
         cookie = f"{DRAWER_COOKIE}=1; Path=/; HttpOnly; SameSite=Strict"
         if handler.command == "POST" and path == f"{DRAWER_PREFIX}/emit":
             body = self.page(f"emitted seq {emit(self.run)}")
+        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/browser":
+            seq, frame_id = emit_browser(self.run)
+            body = self.page(f"emitted seq {seq} (frame {frame_id})")
         elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/burst":
             body = self.page(f"emitted seq {burst(self.run)}")
         elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/plan":

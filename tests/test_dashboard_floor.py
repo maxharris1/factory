@@ -1640,6 +1640,10 @@ def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_the_browser_f
         ["sd-agent sd-agent-running", "exploreMap the stream writersrunning"],
         ["sd-agent sd-agent-finished", "reviewRead the difffinished"]]}
     assert lane.DRAWER_IGNORED in seen["browser"]["url"] and seen["browser"]["hidden"] is False
+    assert (seen["browser"]["max"], seen["browser"]["value"], seen["browser"]["scrubDisabled"],
+            seen["browser"]["prevDisabled"], seen["browser"]["nextDisabled"]) == ("3", "3", False, False, True)
+    assert [(t["index"], t["kind"], t["left"]) for t in seen["browser"]["ticks"]] == [
+        (0, "navigation", "0%"), (1, "click", "33.33%"), (3, "error", "100%")]
     assert not any(lane.DRAWER_IGNORED in text for text in texts)
 
 
@@ -1844,6 +1848,23 @@ def test_tab_from_close_skips_the_browser_toggle_only_while_its_panel_is_collaps
     assert snap["first"]["browser"]["open"] is opened
     assert [snap[name]["focus"]["cls"] for name in ("first", "second", "back")] == [*order, "sd-close"]
     assert snap["tabs"] == [True] * 4
+
+
+@needs_node
+def test_tab_from_close_visits_enabled_browser_timeline_controls_and_skips_them_when_collapsed(
+        tmp_path: Path, steerable: dict) -> None:
+    lane = _load_lane()
+    steerable["running"][0].update(source=None, pr=None)
+    frames = [["frame", [-1, {"seq": seq, "ts": 1800000000.0 + offset, **record}]]
+              for seq, (offset, record) in enumerate(lane.DRAWER_TRANSCRIPT, 1)]
+    open_stops = ("mode", "prev", "scrub", "input", "send", "toggle", "stop", "wrapped")
+    steps = [OPEN_A, *frames, *(step for name in open_stops for step in (["tab", False], ["snap", name])),
+             ["fold", ["sd-browser", False]], ["tab", False], ["snap", "collapsed"]]
+    snap = _run_drawer(tmp_path, steerable, steps, session=STEERER)
+    assert [snap[name]["focus"]["cls"] for name in open_stops] == [
+        "sd-browser-mode", "sd-browser-prev", "sd-browser-scrub",
+        "sd-steer-input", "sd-steer-send", "sd-steer-toggle", "sd-steer-stop", "sd-close"]
+    assert snap["collapsed"]["focus"]["cls"] == "sd-steer-input"
 
 
 def _paused(snapshot: dict, paused: bool | None) -> dict:
