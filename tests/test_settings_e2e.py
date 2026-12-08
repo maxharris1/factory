@@ -1,10 +1,11 @@
 """Mission Control device settings (#777) end to end: the real snapshot and
-health.html, the real dashboard server's POST /api/settings into a spool
+machine.html, the real dashboard server's POST /api/settings into a spool
 directory, and the real `settings_apply.run_pass` reading that spool."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -16,8 +17,7 @@ from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.settings_apply import Applier, LocalSpool, claim_lock, run_pass
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_http import MAX_TOKEN, Client, fake_github, serve_actions
-from tests.dashboard_test_support import _facts, _no_script, _section
-from tests.dashboard_test_support import settings_card as _card
+from tests.dashboard_test_support import _no_script
 from tests.test_settings_apply import NOW as APPLY_NOW
 from tests.test_settings_apply import OWNER, Runner
 
@@ -79,7 +79,10 @@ class Mission:
         return json.loads((self.site / "status.json").read_text(encoding="utf-8"))
 
     def page(self) -> str:
-        return _section(_no_script((self.site / "health.html").read_text(encoding="utf-8")), "settings")
+        html = _no_script((self.site / "machine.html").read_text(encoding="utf-8"))
+        match = re.search(r'<section\b[^>]*\bid="mc-devices"[^>]*>.*?</section>', html, re.S)
+        assert match, "missing #mc-devices section"
+        return match.group(0)
 
     def apply(self) -> list:
         self.remember_spool()
@@ -124,6 +127,16 @@ def max_on_settings(serve_actions, fake_github, mission: Mission) -> Client:
     return client
 
 
+def _device(html: str, name: str) -> str:
+    match = re.search(
+        rf'<article class="mc-m-card(?: bad)?" data-device="{re.escape(name)}">.*?</article>',
+        html,
+        re.S,
+    )
+    assert match, f"missing device card {name!r}"
+    return match.group(0)
+
+
 def change(client: Client, **fields) -> tuple[int, dict]:
     return client.post("/api/settings", {"device": "box", **fields})
 
@@ -134,7 +147,7 @@ def assert_no_secret(mission: Mission, client: Client) -> None:
     mission.remember_spool()
     texts = {f"spool/{name}": text for name, text in mission.seen_spool.items()}
     texts["audit"] = (mission.state / settings_apply.AUDIT_NAME).read_text(encoding="utf-8")
-    for name in ("status.json", "health.html"):
+    for name in ("status.json", "machine.html"):
         texts[name] = (mission.site / name).read_text(encoding="utf-8")
     assert len(texts) > 3
     for name, text in texts.items():
@@ -146,7 +159,7 @@ def test_drain_from_the_page_is_applied_audited_and_shown(mission: Mission, max_
     before = mission.publish()
     box_row = next(row for row in before["slots"]["devices"] if row["name"] == "box")
     assert (box_row["drain"], box_row["slot_max"], box_row["enabled"]) == (False, 6, True)
-    assert _facts(_card(mission.page(), "box"))["drain"] == "off"
+    assert 'data-field="drain" aria-pressed="false"' in _device(mission.page(), "box")
 
     status, answer = change(max_on_settings, field="drain", expect=False, value=True)
     assert status == 202, answer
@@ -182,8 +195,8 @@ def test_drain_from_the_page_is_applied_audited_and_shown(mission: Mission, max_
     assert {k: result[k] for k in ("id", "actor", "device", "field", "previous", "new", "result")} == {
         "id": first, "actor": "maxharris1", "device": "box", "field": "drain", "previous": False,
         "new": True, "result": "pending"}
-    card = _card(mission.page(), "box")
-    assert '<span class="chip warn">pending</span>' in card
+    card = _device(mission.page(), "box")
+    assert "last change pending: drain false → true" in card
     assert "waiting for the poller&#x27;s next cycle" in card, "pending until the poller adopts it"
 
     mission.poller_adopts()
@@ -192,11 +205,12 @@ def test_drain_from_the_page_is_applied_audited_and_shown(mission: Mission, max_
     assert (result["id"], result["result"]) == (first, "applied")
     rows = {row["name"]: row for row in published["slots"]["devices"]}
     assert (rows["box"]["drain"], rows["pc"]["drain"]) == (True, False)
-    card = _card(mission.page(), "box")
-    assert _facts(card)["drain"] == "draining, 3 running"
-    assert '<span class="chip ok">applied</span>' in card
-    assert "drain false → true" in card
-    assert "applied" not in _card(mission.page(), "pc")
+    card = _device(mission.page(), "box")
+    assert '<span class="chip warn">draining</span>' in card
+    assert 'data-field="drain" aria-pressed="true"' in card
+    assert "3 of 6 slots held" in card
+    assert "last change applied: drain false → true" in card
+    assert "applied" not in _device(mission.page(), "pc")
 
     status, answer = change(max_on_settings, field="slot_max", expect=6, value=4)
     assert status == 202, answer
@@ -228,11 +242,10 @@ def test_a_stale_request_after_a_hand_edit_is_refused_and_shown(
         "new": 4, "result": "refused", "error": "changed"}
 
     mission.publish()
-    card = _card(mission.page(), "box")
-    assert '<span class="chip warn">refused</span>' in card
-    assert '<span class="st-err">changed</span>' in card
-    assert _facts(card)["slot_max"] == "5"
-    assert "refused" not in _card(mission.page(), "pc")
+    card = _device(mission.page(), "box")
+    assert re.search(r"last change refused: slot_max 5 → 4 · .*? · changed", card)
+    assert re.search(r'data-field="slot_max"[^>]*value="5"', card)
+    assert "refused" not in _device(mission.page(), "pc")
 
     assert_no_secret(mission, max_on_settings)
 

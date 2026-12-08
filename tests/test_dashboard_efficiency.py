@@ -10,7 +10,7 @@ import pytest
 import lib.dashboard as dashboard
 from lib import account_doctor, lane_limit, usage_readings
 from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_pages import efficiency
+from lib.dashboard_pages import report
 from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
 from tests.test_dashboard import NOW, add_ticket, make_db, seeded
@@ -34,7 +34,6 @@ from tests.dashboard_test_support import (
 )
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 
-PANELS = ["headroom", "balance", "tokens", "rounds", "savings", "jobs-lifetime"]
 ORDER = ["headroom", "balance", "evals", "tokens", "rounds", "savings", "jobs-lifetime"]
 
 CLAUDE_ONLY = "devices:\n  - name: box\n    local: true\n    slot_max: 3\n    harnesses:\n      claude: claude-bot\n"
@@ -59,27 +58,28 @@ SHARES = [(0, 10, 0), (65, 35, 65), (100, 0, 100), (129, 71, 65), (0, 0, None)]
 def test_waffle_lights_the_scripted_share_rounded_to_a_whole_percent(
     tmp_path: Path, scripted: int, grok: int, lit: int | None
 ) -> None:
-    savings = _inner(_page(_with_share(_snapshot(tmp_path), scripted, grok)), "savings")
-    waffle = re.search(r'<div class="(waffle[^"]*)" role="img" aria-label="([^"]*)">(.*?)</div>', savings)
-    assert waffle, savings
-    cls, label, cells = waffle.groups()
+    snapshot = _with_share(_snapshot(tmp_path), scripted, grok)
+    hands = _pan(_mc(tmp_path, snapshot, "server", "mc-rp-ship"), "mc-rp-hands")
+    waffle = re.search(r'<div class="(mc-rp-waffle[^"]*)" aria-hidden="true">(.*?)</div>', hands)
+    assert waffle, hands
+    cls, cells = waffle.groups()
     assert cells.count("<span") == 100
-    assert cells.count('<span class="s">') == (lit or 0)
+    assert cells.count('<span class="mc-rp-s">') == (lit or 0)
+    said = re.search(r'<span class="mc-rp-big">(.*?)</span><span class="mc-rp-cap">(.*?)</span>', hands)
+    assert said, hands
     if lit is None:
-        assert cls == "waffle none" and label == "no handoffs yet"
-        assert "—" in _text(savings)
+        assert cls == "mc-rp-waffle mc-rp-none"
+        assert said.groups() == ("—", "no handoffs yet")
     else:
-        assert cls == "waffle"
-        assert label == f"{lit} of 100 squares are scripted handoffs, {100 - lit} are grok wakes"
-        assert f"{lit}%" in _text(savings)
+        assert cls == "mc-rp-waffle"
+        assert said.groups() == (f"{lit}%", "handed on by a script, no bot woken")
 
 
 @needs_node
 @pytest.mark.parametrize(("scripted", "grok", "lit"), SHARES)
 def test_script_draws_the_same_waffle(tmp_path: Path, scripted: int, grok: int, lit: int | None) -> None:
     snapshot = _with_share(_snapshot(tmp_path), scripted, grok)
-    out = _run_page(tmp_path, snapshot, "efficiency", ["savings"])
-    assert out["html"]["savings"] == _inner(_page(snapshot), "savings")
+    assert _mc(tmp_path, snapshot, "script", "mc-rp-ship") == _inner(_report(snapshot), "mc-rp-ship")
 
 
 def test_definition_texts_are_unchanged(tmp_path: Path) -> None:
@@ -126,10 +126,9 @@ def test_engine_counts_are_zero_without_the_table(tmp_path: Path) -> None:
     assert (savings["engine_handled"], savings["engine_escalated"]) == (0, 0)
 
 
-def _counts(savings: str) -> dict[str, str]:
-    counts = savings[savings.index('<div class="ef-counts">') :]
+def _counts(hands: str) -> dict[str, str]:
     return {_text(label): _text(value)
-            for value, label in re.findall(r"<div>(<b[^>]*>.*?</b>)(<span>.*?</span>)</div>", counts)}
+            for label, value in re.findall(r'<div class="mc-rp-kv"[^>]*><span>(.*?)</span><b>(.*?)</b></div>', hands)}
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -138,15 +137,31 @@ def test_savings_renders_engine_handled_and_escalated(
     tmp_path: Path, render: str, table: bool, handled: str, escalated: str
 ) -> None:
     snapshot = _engine_snapshot(tmp_path, ENGINE_OUTCOMES if table else (), table=table)
-    counts = _counts(_render(tmp_path, snapshot, render, "savings"))
-    assert counts["engine handled"] == handled
-    assert counts["engine escalated"] == escalated
+    counts = _counts(_pan(_mc(tmp_path, snapshot, render, "mc-rp-ship"), "mc-rp-hands"))
+    assert counts["Handled by the rule engine"] == handled
+    assert counts["Escalated by the rule engine"] == escalated
 
 
 def _render(tmp_path: Path, snapshot: dict, render: str, ident: str) -> str:
     if render == "server":
         return _inner(_page(snapshot), ident)
     return _run_page(tmp_path, snapshot, "efficiency", [ident])["html"][ident]
+
+
+def _report(snapshot: dict) -> str:
+    return render_pages(snapshot)["report.html"]
+
+
+def _mc(tmp_path: Path, snapshot: dict, render: str, ident: str) -> str:
+    if render == "server":
+        return _inner(_report(snapshot), ident)
+    return _run_page(tmp_path, snapshot, "report", list(dict.fromkeys(["mc-rp-tiles", ident])))["html"][ident]
+
+
+def _pan(row: str, cls: str) -> str:
+    found = re.search(rf'<section class="mc-rp-pan {cls}">.*?</section>', row)
+    assert found, (cls, row)
+    return found.group(0)
 
 
 def _rows(headroom: str) -> dict[str, list[str]]:
@@ -559,21 +574,19 @@ def test_an_account_limit_shows_only_on_its_own_row(tmp_path: Path, render: str)
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-@pytest.mark.parametrize(("done", "failed", "lines"), [
-    (174, 74, ["174 jobs done", "74 failed", "70% of 248 finished jobs succeeded"]),
-    (0, 0, ["0 jobs done", "0 failed", "no finished jobs yet"]),
+@pytest.mark.parametrize(("done", "failed", "line"), [
+    (174, 74, "174 jobs done · 74 failed · 70% of 248 finished"),
+    (0, 0, "0 jobs done · 0 failed · no finished jobs yet"),
 ])
 def test_lifetime_is_one_line_of_done_failed_and_success_rate(
-    tmp_path: Path, render: str, done: int, failed: int, lines: list[str]
+    tmp_path: Path, render: str, done: int, failed: int, line: str
 ) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["queue"]["totals"].update(done=done, failed=failed)
-    panel = _render(tmp_path, snapshot, render, "jobs-lifetime")
-    assert panel.startswith("<h2><span>Lifetime</span></h2>"), panel[:80]
-    assert 'class="count"' not in panel
-    parts = [_text(m) for m in re.findall(r'<span class="ef-(?:life|pct)">(.*?)</span>(?=<span|$)', panel)]
-    assert parts == lines, panel
-    assert f'<b class="ok">{done}</b>' in panel and f'<b class="bad">{failed}</b>' in panel
+    rounds = _pan(_mc(tmp_path, snapshot, render, "mc-rp-ship"), "mc-rp-rounds")
+    life = re.findall(r'<span class="mc-rp-life">(.*?)</span>', rounds)
+    assert [_text(m) for m in life] == [line], rounds
+    assert f'<b class="mc-rp-ok">{done}</b>' in life[0] and f'<b class="mc-rp-bad">{failed}</b>' in life[0]
 
 
 def _shipped(snapshot: dict, rounds: list[int]) -> dict:
@@ -589,9 +602,9 @@ def _bars(panel: str) -> list[tuple[str, str, str]]:
     return [
         (label, width, _text(n))
         for label, width, n in re.findall(
-            r'<div class="ef-rb"><span class="ef-k">(.*?)</span><span class="ef-track" aria-hidden="true">'
-            r'<span class="ef-fill(?: zero)?" style="width:([\d.]+%)"></span></span>'
-            r'<span class="ef-n">(.*?)</span></div>',
+            r'<div class="mc-rp-bar"><span class="mc-rp-bk">(.*?)</span><span class="mc-rp-track" aria-hidden="true">'
+            r'<span class="mc-rp-fill(?: mc-rp-zero)?" style="width:([\d.]+%)"></span></span>'
+            r'<span class="mc-rp-bn">(.*?)</span></div>',
             panel,
         )
     ]
@@ -599,8 +612,8 @@ def _bars(panel: str) -> list[tuple[str, str, str]]:
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_revise_rounds_draw_five_bars_on_the_fixture(tmp_path: Path, render: str) -> None:
-    panel = _render(tmp_path, _snapshot(tmp_path), render, "rounds")
-    assert '<span class="count">4 shipped tickets</span>' in panel
+    panel = _pan(_mc(tmp_path, _snapshot(tmp_path), render, "mc-rp-ship"), "mc-rp-rounds")
+    assert '<span class="mc-rp-sub">4 shipped tickets</span>' in panel
     assert _bars(panel) == [
         ("0 rounds", "100.0%", "2 · 50%"),
         ("1 round", "50.0%", "1 · 25%"),
@@ -608,14 +621,13 @@ def test_revise_rounds_draw_five_bars_on_the_fixture(tmp_path: Path, render: str
         ("3 rounds", "0.0%", "0 · 0%"),
         ("4 or more", "0.0%", "0 · 0%"),
     ]
-    assert "2 of 4 shipped with no revise round" in _text(panel)
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_revise_rounds_bars_are_proportional_to_the_largest_bucket(tmp_path: Path, render: str) -> None:
     snapshot = _shipped(_snapshot(tmp_path), [0] * 88 + [1] * 71 + [2] * 31 + [3] * 12 + [4, 5, 7, 7])
-    panel = _render(tmp_path, snapshot, render, "rounds")
-    assert '<span class="count">206 shipped tickets</span>' in panel
+    panel = _pan(_mc(tmp_path, snapshot, render, "mc-rp-ship"), "mc-rp-rounds")
+    assert '<span class="mc-rp-sub">206 shipped tickets</span>' in panel
     assert _bars(panel) == [
         ("0 rounds", "100.0%", "88 · 43%"),
         ("1 round", "80.7%", "71 · 34%"),
@@ -623,18 +635,19 @@ def test_revise_rounds_bars_are_proportional_to_the_largest_bucket(tmp_path: Pat
         ("3 rounds", "13.6%", "12 · 6%"),
         ("4 or more", "4.5%", "4 · 2%"),
     ]
-    assert panel.count('class="ef-fill zero"') == 1
-    assert '<span class="ef-fill zero" style="width:100.0%"></span>' in panel
-    assert re.findall(r"<b[^>]*>", panel) == ['<b class="ok">'] + ["<b>"] * 4
+    assert panel.count('class="mc-rp-fill mc-rp-zero"') == 1
+    assert '<span class="mc-rp-fill mc-rp-zero" style="width:100.0%"></span>' in panel
+    bars = panel[panel.index('<div class="mc-rp-bars">') : panel.index('<div class="mc-rp-kvs">')]
+    assert re.findall(r"<b[^>]*>", bars) == ['<b class="mc-rp-ok">'] + ["<b>"] * 4
     assert re.search(r"[\w-]+#\d+", panel) is None
-    assert ('<div class="ef-foot"><p class="ef-note">88 of 206 shipped with no revise round</p>'
-            '<a href="job.html">see shipped tickets</a></div>') in panel
 
 
 def test_revise_rounds_with_no_shipped_ticket(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["tickets"] = [t for t in snapshot["tickets"] if t["state"] == "building"]
-    assert "no shipped tickets yet" in _text(_inner(_page(snapshot), "rounds"))
+    rounds = _pan(_inner(_report(snapshot), "mc-rp-ship"), "mc-rp-rounds")
+    assert "no shipped tickets yet" in _text(rounds)
+    assert "mc-rp-bar" not in rounds
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -653,10 +666,11 @@ def test_who_is_working_is_gone(tmp_path: Path, render: str) -> None:
 @pytest.mark.parametrize(("readings", "telemetry"), [(True, ()), (False, ()), (True, "WIDE")])
 def test_script_twins_match_the_server_render(tmp_path: Path, readings: bool, telemetry: object) -> None:
     snapshot = _snapshot(tmp_path, readings=readings, telemetry=WIDE if telemetry else ())
-    page = _page(snapshot)
-    out = _run_page(tmp_path, snapshot, "efficiency", PANELS)
-    for ident in PANELS:
-        assert out["html"][ident] == _inner(page, ident), ident
+    pages = render_pages(snapshot)
+    for page, idents in (("report", ["mc-rp-tiles", "mc-rp-ship", "mc-rp-usage"]), ("floor", ["fl-headroom"])):
+        out = _run_page(tmp_path, snapshot, page, idents)
+        for ident in idents:
+            assert out["html"][ident] == _inner(pages[f"{page}.html"], ident), ident
 
 
 LONG_REPO = "maxharris1/the-factory-dashboard-efficiency-page-on-a-phone"
@@ -790,21 +804,35 @@ def test_cached_share_rounds_half_up_and_is_absent_without_tokens_in(
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_a_harness_without_cost_says_no_cost_reported(tmp_path: Path, render: str) -> None:
-    panel = _render(tmp_path, _snapshot(tmp_path, telemetry=COST_ROWS), render, "tokens")
-    harness = panel[panel.index("per harness</h3>"):panel.index("</table>")]
-    assert ('<tr><td><span class="bot codex">codex</span></td><td class="num">1</td><td class="num">635,600,591</td>'
-            '<td class="num">510,000,000</td><td class="num">1,800,000</td>'
-            '<td class="num muted">no cost reported</td></tr>') in harness, harness
-    assert '<td class="num">$1,057.64</td>' in harness
-    repo = _rows(panel[panel.index("<details>"):])
-    assert repo["maxharris1/factory"][-1] == "no cost reported" and repo["maxharris1/cleffy"][-1] == "$1,057.64"
-    assert '<td class="num muted">no cost reported</td>' in panel[panel.index("<details>"):]
+    tokens = _pan(_mc(tmp_path, _snapshot(tmp_path, telemetry=COST_ROWS), render, "mc-rp-usage"), "mc-rp-tokens")
+    assert _costs(tokens) == {"claude": '<b class="mc-rp-v">$1,057.64</b>',
+                              "codex": '<b class="mc-rp-v">$459.50 estimated</b>',
+                              "all": '<b class="mc-rp-v">$1,517.14 estimated</b>'}, tokens
+    assert '<p class="mc-rp-foot">0 jobs with unknown cost</p>' in tokens
 
     (tmp_path / "unpriced").mkdir()
     unpriced = _snapshot(tmp_path / "unpriced", telemetry=({"harness": "codex"}, {"harness": "cursor"}))
-    panel = _render(tmp_path, unpriced, render, "tokens")
-    assert '<div class="stat"><b class="none">no cost reported</b><span>cost</span></div>' in panel, panel
-    assert "$0.00" not in panel
+    tiles = _mc(tmp_path, unpriced, render, "mc-rp-tiles")
+    cost = re.search(r'<span class="mc-rp-lab">What did it cost\?</span><span class="mc-rp-big">(.*?)</span>'
+                     r'<span class="mc-rp-cap">(.*?)</span>', tiles)
+    assert cost, tiles
+    assert cost.group(1) == "unknown" and cost.group(2).endswith("no harness reports cost"), cost.groups()
+    assert "$0.00" not in tiles + _mc(tmp_path, unpriced, render, "mc-rp-usage")
+
+    (tmp_path / "untokened").mkdir()
+    untokened = _snapshot(tmp_path / "untokened", telemetry=(
+        {"harness": "codex", "tokens_in": 0, "tokens_cached": 0, "tokens_out": 0},))
+    tokens = _pan(_mc(tmp_path, untokened, render, "mc-rp-usage"), "mc-rp-tokens")
+    unknown = '<span class="mc-rp-v mc-rp-muted">unknown</span>'
+    assert _costs(tokens) == {"codex": unknown, "all": unknown}, tokens
+    assert '<p class="mc-rp-foot">1 job with unknown cost (codex 1) · 1 report no token usage</p>' in tokens
+
+
+def _costs(tokens: str) -> dict[str, str]:
+    return dict(re.findall(
+        r'<div class="mc-rp-g6 mc-rp-tr"><span class="mc-rp-td mc-rp-l"><span class="mc-rp-cl">harness</span>'
+        r'<span class="mc-rp-v[^"]*">([^<]*)</span></span>.*?'
+        r'<span class="mc-rp-cl">cost</span>(.*?)</span></div>', tokens))
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -932,8 +960,8 @@ def test_efficiency_rows_at_1440_in_a_browser(tmp_path: Path) -> None:
 
 
 def test_efficiency_parts_carry_no_motion_of_their_own() -> None:
-    assert "@keyframes" not in efficiency.CSS and "animation" not in efficiency.CSS
-    assert "transition" not in efficiency.CSS
+    assert "@keyframes" not in report.CSS and "animation" not in report.CSS
+    assert "transition" not in report.CSS
 
 
 def test_panels_are_in_the_artboard_order(tmp_path: Path) -> None:
@@ -951,10 +979,12 @@ def test_an_empty_factory_renders_every_panel(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     make_db(db)
     snapshot = collect_snapshot(db, tmp_path / "poll.log", now=NOW)
-    page = _page(snapshot)
-    for ident in PANELS:
-        assert f'id="{ident}"' in page, ident
+    pages = render_pages(snapshot)
+    page = pages["report.html"]
+    for ident in ("week", "tiles", "ship", "usage", "models", "digest", "scorecard", "measures"):
+        assert f'id="mc-rp-{ident}"' in page, ident
     assert "no shipped tickets yet" in page and "no finished jobs yet" in page
+    assert 'id="fl-headroom"' in pages["floor.html"]
 
 
 SHARED = (

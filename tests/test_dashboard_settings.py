@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard, health, live_settings, self_deploy
-from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
+from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot_pages
 from lib.dashboard_page import LIVE_PAGES
 from lib.fault_wake import hand_fault
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
@@ -20,7 +20,7 @@ from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, c
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
 from tests.dashboard_test_support import (
-    AUDIT, PENDING, PLANTED, SIGNED_IN, _facts, _no_script, _section, _text, needs_node,
+    AUDIT, PENDING, PLANTED, SIGNED_IN, _no_script, _section, needs_node,
 )
 from tests.dashboard_test_support import settings_card as _card
 from tests.dashboard_test_support import settings_harness as _harness
@@ -214,44 +214,69 @@ def test_settings_span_the_audit_bytes_their_results_came_from(tmp_path: Path, e
     assert [row["id"] for row in settings["results"]] == [f"{n:016x}" for n in range(5, len(lines))]
 
 
+def _devices(snapshot: dict) -> str:
+    return _section(_no_script(render_page(snapshot, "machine.html")), "mc-devices")
+
+
+def _mc_card(markup: str, device: str) -> str:
+    found = re.search(rf'<article class="mc-m-card[^"]*" data-device="{re.escape(device)}">.*?</article>', markup)
+    assert found, device
+    return found.group(0)
+
+
+def _mc_note(card: str) -> str:
+    found = re.search(r'<p class="mc-m-card-note">.*?</p>', card)
+    assert found, card
+    return found.group(0)
+
+
+def _pc_note(snapshot: dict) -> str:
+    return _mc_note(_mc_card(_devices(snapshot), "pc"))
+
+
 def test_each_card_shows_its_device(tmp_path: Path) -> None:
-    page = _section(_no_script(render_pages(_snapshot(tmp_path))["health.html"]), "settings")
+    page = _devices(_snapshot(tmp_path))
     assert "3 devices" in page
     expect = {
-        "box": {"enabled": "yes", "slot_max": "3", "harnesses": "claude, codex", "slots": "3 of 3 held",
-                "drain": "draining, 3 running"},
-        "pc": {"enabled": "yes", "slot_max": "2", "harnesses": "codex", "slots": "0 of 2 held", "drain": "off"},
-        "mac": {"enabled": "no", "slot_max": "2", "harnesses": "claude", "slots": "0 of 2 held", "drain": "off"},
+        "box": ("local · orch host", "3 of 3", "3", "true", ("draining",), ("disabled", "drained")),
+        "pc": ("remote", "0 of 2", "2", "true", (), ("disabled", "draining", "drained")),
+        "mac": ("remote", "0 of 2", "2", "false", ("disabled",), ("draining", "drained")),
     }
-    for device, facts in expect.items():
-        assert _facts(_card(page, device)) == facts, device
-    assert "local · orch host" in _card(page, "box")
-    assert "remote" in _text(_card(page, "pc")) and "orch host" not in _card(page, "pc")
+    for device, (role, held, slot_max, enabled, warns, absent) in expect.items():
+        card = _mc_card(page, device)
+        assert f'<span class="chip muted">{role}</span>' in card, device
+        assert f'<span class="mc-m-held">{held} slots held</span>' in card, device
+        assert f'data-field="slot_max" aria-label="slot_max for {device}" value="{slot_max}"' in card, device
+        assert f'data-field="enabled" aria-pressed="{enabled}"' in card, device
+        for chip in warns:
+            assert f'<span class="chip warn">{chip}</span>' in card, (device, chip)
+        for chip in absent:
+            assert f'">{chip}</span>' not in card, (device, chip)
+    assert "orch host" not in _mc_card(page, "pc")
 
 
 def test_a_drained_device_reads_drained(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["slots"]["devices"][0]["held"] = 0
-    page = render_pages(snapshot)["health.html"]
-    assert _facts(_card(page, "box"))["drain"] == "drained"
+    box = _mc_card(_devices(snapshot), "box")
+    assert '<span class="chip ok">drained</span>' in box
+    assert '<span class="mc-m-held">0 of 3 slots held</span>' in box
+    assert '<span class="chip warn">draining</span>' not in box
 
 
 def test_each_result_sits_on_its_own_card(tmp_path: Path) -> None:
-    page = _section(_no_script(render_pages(_snapshot(tmp_path))["health.html"]), "settings")
-    mac = _card(page, "mac")
-    assert '<span class="chip warn">refused</span>' in mac
-    assert '<span class="st-err">expect does not match</span>' in mac
-    assert "enabled false → true" in mac
-    assert '<span class="chip ok">applied</span>' in _card(page, "pc")
-    assert '<span class="chip bad">failed</span>' in _card(page, "box")
-    assert "refused" not in _card(page, "pc")
+    page = _devices(_snapshot(tmp_path))
+    mac = _mc_note(_mc_card(page, "mac"))
+    assert "last change refused: enabled false → true" in mac and "expect does not match" in mac
+    pc = _mc_note(_mc_card(page, "pc"))
+    assert "last change applied: slot_max 1 → 2" in pc and "refused" not in pc
+    assert "last change failed: drain false → true" in _mc_note(_mc_card(page, "box"))
 
 
 def test_a_pending_result_names_the_waiter_left_to_restart(tmp_path: Path) -> None:
-    page = _section(_no_script(render_pages(_snapshot(tmp_path, [PENDING]))["health.html"]), "settings")
-    pc = _card(page, "pc")
-    assert '<span class="chip warn">pending</span>' in pc
-    assert '<span class="st-err">restart pending: waiter-codex-bot</span>' in pc
+    note = _pc_note(_snapshot(tmp_path, [PENDING]))
+    assert "last change pending:" in note
+    assert "restart pending: waiter-codex-bot" in note
 
 
 VERSIONED = {**AUDIT[0], "id": "e" * 16, "result": "applied", "version": 1}
@@ -263,18 +288,18 @@ def test_a_versioned_change_is_pending_until_the_poller_adopts_it(tmp_path: Path
     old, versioned = snapshot["settings"]["results"]
     assert (old["result"], "waiting" in old) == ("applied", False), "a line with no version keeps its result"
     assert (versioned["result"], versioned["waiting"]) == ("pending", True)
-    pc = _card(_section(_no_script(render_pages(snapshot)["health.html"]), "settings"), "pc")
-    assert '<span class="chip warn">pending</span>' in pc
-    assert "<span class=\"st-err\">waiting for the poller&#x27;s next cycle</span>" in pc
+    note = _pc_note(snapshot)
+    assert "last change pending:" in note
+    assert "waiting for the poller&#x27;s next cycle" in note
 
 
 def test_a_versioned_change_is_applied_once_the_poller_adopts_it(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path, [VERSIONED], "adopted")
     (versioned,) = snapshot["settings"]["results"]
     assert (versioned["result"], versioned["waiting"]) == ("applied", False)
-    pc = _card(_section(_no_script(render_pages(snapshot)["health.html"]), "settings"), "pc")
-    assert '<span class="chip ok">applied</span>' in pc
-    assert "waiting" not in pc and "pending" not in pc
+    note = _pc_note(snapshot)
+    assert "last change applied:" in note
+    assert "waiting" not in note and "pending" not in note
 
 
 @pytest.mark.parametrize("entry", [VERSIONED, {**PENDING, "pending": ["poller"], "version": 1}],
@@ -288,9 +313,9 @@ def test_a_pending_change_stays_pending_once_the_poller_adopts_it(tmp_path: Path
     snapshot = _snapshot(tmp_path, [{**PENDING, "version": 1}], "adopted")
     (row,) = snapshot["settings"]["results"]
     assert (row["result"], row.get("waiting")) == ("pending", None)
-    pc = _card(_section(_no_script(render_pages(snapshot)["health.html"]), "settings"), "pc")
-    assert '<span class="chip warn">pending</span>' in pc
-    assert '<span class="st-err">restart pending: waiter-codex-bot</span>' in pc
+    note = _pc_note(snapshot)
+    assert "last change pending:" in note
+    assert "restart pending: waiter-codex-bot" in note
 
 
 @pytest.mark.parametrize("seen", [{"codex": 1}, {"codex": 2}])
@@ -298,9 +323,9 @@ def test_a_pending_change_is_applied_once_the_waiter_places_by_it(tmp_path: Path
     snapshot = _snapshot(tmp_path, [{**PENDING, "version": 1}], "adopted", seen)
     (row,) = snapshot["settings"]["results"]
     assert row["result"] == "applied"
-    pc = _card(_section(_no_script(render_pages(snapshot)["health.html"]), "settings"), "pc")
-    assert '<span class="chip ok">applied</span>' in pc
-    assert "pending" not in pc
+    note = _pc_note(snapshot)
+    assert "last change applied:" in note
+    assert "pending" not in note
 
 
 @pytest.mark.parametrize("live,seen", [("adopted", {"codex": 0}), ("adopted", {"claude": 1}),
@@ -338,7 +363,7 @@ def test_settings_is_off_the_nav_and_marks_system_current(tmp_path: Path) -> Non
 def test_no_credential_reaches_the_page_or_status_json(tmp_path: Path) -> None:
     out = tmp_path / "out"
     write_snapshot_pages(out, _snapshot(tmp_path))
-    for name in ("health.html", "status.json"):
+    for name in ("machine.html", "status.json"):
         text = (out / name).read_text(encoding="utf-8")
         for secret in (PLANTED, GH_OAUTH, GH_CLASSIC, GH_PAT, "gho_", "ghp_", "github_pat_"):
             assert secret not in text, (name, secret)
@@ -431,9 +456,9 @@ def test_target_and_account_reach_the_results(tmp_path: Path) -> None:
 def test_a_device_card_drops_account_lines(tmp_path: Path) -> None:
     entry = {**AUDIT[0], "id": "f" * 16, "target": "account", "account": "claude-max-2", "field": "doctor"}
     snapshot = _snapshot(tmp_path, [entry])
-    pc = _card(_section(_no_script(render_pages(snapshot)["health.html"]), "settings"), "pc")
+    pc = _mc_card(_devices(snapshot), "pc")
     assert "doctor" not in pc
-    assert '<p class="empty">no changes yet</p>' in pc
+    assert "no changes yet" in _mc_note(pc)
 
 
 def _landed(id_: str, version: int | None, **extra: object) -> dict:
@@ -543,12 +568,12 @@ def test_a_superseded_slot_max_never_keeps_restart_pending(tmp_path: Path) -> No
     for snapshot in (second_adopted, waiter_restarted):
         first, second = snapshot["settings"]["results"]
         assert (first["result"], first["superseded_by"]) == ("superseded", "2" * 16)
-        pc = _card(_section(_no_script(render_pages(snapshot)["health.html"]), "settings"), "pc")
-        assert f'<span class="st-sup">superseded by {"2" * 16}</span>' in pc
-        assert pc.count("restart pending") == (1 if second["result"] == "pending" else 0)
+        note = _pc_note(snapshot)
+        assert f"last change {second['result']}: slot_max 1 → 4" in note
+        assert note.count("restart pending") == (1 if second["result"] == "pending" else 0)
+    assert second_adopted["settings"]["results"][1]["result"] == "pending"
     assert waiter_restarted["settings"]["results"][1]["result"] == "applied"
-    pc = _card(_section(_no_script(render_pages(waiter_restarted)["health.html"]), "settings"), "pc")
-    assert "restart pending" not in pc
+    assert "restart pending" not in _pc_note(waiter_restarted)
 
 
 @needs_node

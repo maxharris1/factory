@@ -4582,3 +4582,205 @@ def test_replay_renders_the_full_timeline_and_allows_scrubbing(tmp_path: Path, p
             snap["jumped"]["browser"]["expired"]) == ("2", FRAMES + "000003.jpg", False)
     assert (snap["latest"]["browser"]["value"], snap["latest"]["browser"]["src"],
             snap["latest"]["browser"]["mode"]) == ("3", FRAMES + "000004.jpg", "LIVE")
+
+
+QA_LANE_LIVE = "11223344556677889900aabbccddeeff"
+QA_LANE_DONE = "ffeeddccbbaa00998877665544332211"
+QA_LANE_NO_STREAM = "00112233445566778899aabbccddeeff"
+QA_LANE_ORPHAN = "abcdef0123456789abcdef0123456789"
+QA_RUN_ID = "0123456789abcdef0123456789abcdef"
+QA_LANE_PAGES = {"main": ("lanes", ""), "job": ("pipeline", "")}
+
+
+def _qa_lane_snapshot(tmp_path: Path) -> dict:
+    snapshot = _snapshot(tmp_path)
+    repo, ticket_id = "maxharris1/cleffy", "40"
+    snapshot["qa"] = {
+        "cap": 2,
+        "runners": [
+            {"runner": "claude-cloud", "open": 0},
+            {"runner": "cursor-cloud", "open": 0},
+            {"runner": "local-docker", "open": 1},
+        ],
+        "queued": [],
+        "runs": [{
+            "repo": repo, "ticket_id": ticket_id, "runner": "local-docker", "arm": "primary",
+            "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 2, "total": 2,
+            "elapsed_seconds": 120, "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]], "evidence": "present",
+            "evidence_label": None, "comment": "9012", "pr": 40, "scenarios": [], "media": [],
+        }],
+        "lanes": [
+            {
+                "repo": repo.upper(), "ticket_id": ticket_id,
+                "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+                "lane": [QA_LANE_LIVE[:16], QA_LANE_LIVE[16:]],
+                "lane_no": 1, "runner": "local-docker", "state": "running",
+                "agent_url": None, "has_stream": True,
+            },
+            {
+                "repo": repo, "ticket_id": ticket_id,
+                "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+                "lane": [QA_LANE_DONE[:16], QA_LANE_DONE[16:]],
+                "lane_no": 2, "runner": "cursor-cloud", "state": "reported",
+                "agent_url": None, "has_stream": True,
+            },
+            {
+                "repo": repo, "ticket_id": ticket_id,
+                "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+                "lane": [QA_LANE_NO_STREAM[:16], QA_LANE_NO_STREAM[16:]],
+                "lane_no": 3, "runner": "claude-cloud", "state": "reported",
+                "agent_url": None, "has_stream": False,
+            },
+            {
+                "repo": None, "ticket_id": None,
+                "run": None,
+                "lane": [QA_LANE_ORPHAN[:16], QA_LANE_ORPHAN[16:]],
+                "lane_no": 6, "runner": "local-docker", "state": "gap",
+                "agent_url": None, "has_stream": False,
+            },
+            {
+                "repo": repo, "ticket_id": ticket_id,
+                "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+                "lane": None,
+                "lane_no": 4, "runner": "local-docker", "state": "running",
+                "agent_url": None, "has_stream": True,
+            },
+            {
+                "repo": repo, "ticket_id": ticket_id,
+                "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
+                "lane": ["BADHEX0000000000", "0123456789abcdef"],
+                "lane_no": 5, "runner": "local-docker", "state": "running",
+                "agent_url": None, "has_stream": True,
+            },
+        ],
+    }
+    return snapshot
+
+
+def _qa_lane_block(lanes_html: str) -> str:
+    start = lanes_html.index('<div class="lane" data-device="qa">')
+    return lanes_html[start:re.compile(r'<div class="lane[" ]').search(lanes_html, start + 1).start()]
+
+
+@needs_node
+def test_qa_lane_triggers_on_lanes_and_tickets_match_server_and_preserve_links(tmp_path: Path) -> None:
+    from tests.dashboard_test_support import _board_script, _board_server
+    snapshot = _qa_lane_snapshot(tmp_path)
+    server_qa = _qa_lane_block(_section(_no_script(render_pages(snapshot)["index.html"]), "lanes"))
+    script_qa = _qa_lane_block(_run_page(tmp_path / "lanes", snapshot, "main", ["lanes"])["html"]["lanes"])
+    server_pipeline = _board_server(snapshot)["pipeline"]
+    script_pipeline = _board_script(tmp_path / "tickets", snapshot)["html"]["pipeline"]
+
+    assert script_qa == server_qa
+    assert script_pipeline == server_pipeline
+    for html_out in (server_qa, server_pipeline):
+        assert f'data-drawer-job="{QA_LANE_LIVE}"' in html_out
+        assert f'data-drawer-job="{QA_LANE_DONE}"' in html_out
+        assert f'data-drawer-job="{QA_LANE_NO_STREAM}"' in html_out
+        assert "BADHEX0000000000" not in html_out
+        assert "lane 4" not in html_out and "Lane 4" not in html_out
+    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' in server_qa
+    assert '<span class="ticket">lane 6</span>' in server_qa
+    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' not in server_pipeline
+    assert f'href="/qa/runs/{QA_RUN_ID}"' in server_pipeline
+    assert "https://github.com/maxharris1/cleffy/issues/40#issuecomment-9012" in server_pipeline
+    assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_pipeline
+    assert 'href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340"' in server_qa
+    assert '<div class="tk-qa-lanes">' in server_pipeline
+
+
+@needs_node
+@pytest.mark.parametrize("page", QA_LANE_PAGES)
+def test_qa_lane_drawer_opens_syncs_across_poll_and_returns_focus(tmp_path: Path, page: str) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _qa_lane_snapshot(tmp_path)
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    later["qa"]["lanes"][0]["state"] = "reported"
+    root, hash_ = QA_LANE_PAGES[page]
+    open_live = ["click", {"attr": {"data-drawer-job": QA_LANE_LIVE}}]
+    snap = _run_drawer(
+        tmp_path, snapshot,
+        [open_live, ["snap", "open"], ["poll", later], ["snap", "polled"],
+         ["key", "Escape"], ["snap", "closed"]],
+        session=STEERER, page=page, root=root, hash_=hash_,
+    )
+    opened = snap["open"]
+    assert opened["hidden"] is False and opened["mounted"] == 1
+    assert "QA lane 1" in opened["head"]
+    assert "CLEFFY#40" in opened["head"]
+    assert "local-docker" in opened["head"]
+    assert "running" in opened["head"]
+    assert opened["focus"] == {"cls": "sd-close", "job": None, "connected": True}
+    assert opened["steer"]["hidden"] is True
+    polled = snap["polled"]
+    assert polled["hidden"] is False and "reported" in polled["head"] and "ended" not in polled["head"]
+    assert polled["steer"]["hidden"] is True
+    closed = snap["closed"]
+    assert closed["hidden"] is True
+    assert closed["focus"] == {"cls": "qa-drawer", "job": QA_LANE_LIVE, "connected": True}
+
+
+@needs_node
+@pytest.mark.parametrize("page", QA_LANE_PAGES)
+@pytest.mark.parametrize(("lane_id", "runner"), [
+    (QA_LANE_LIVE, "local-docker"),
+    (QA_LANE_DONE, "cursor-cloud"),
+], ids=["local-docker", "cursor-cloud"])
+def test_qa_lane_drawer_streams_transcript_and_watch_only_browser_and_hides_steer(
+    tmp_path: Path, page: str, lane_id: str, runner: str,
+) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _qa_lane_snapshot(tmp_path)
+    root, hash_ = QA_LANE_PAGES[page]
+    stream = f"/api/jobs/{lane_id}/stream"
+    snap = _run_drawer(
+        tmp_path, snapshot,
+        [
+            ["click", {"attr": {"data-drawer-job": lane_id}}],
+            ["frame", [-1, {"seq": 1, "ts": 1800000001.0, "kind": "assistant", "text": f"checking {runner}"}]],
+            _shot(2, "000001", "http://qa.local/app", "navigation", key_moment=True),
+            ["snap", "live"],
+            ["end", -1],
+            ["snap", "ended"],
+        ],
+        session=STEERER, page=page, root=root, hash_=hash_,
+    )
+    assert snap["streams"] == [("open", stream), ("close", stream)]
+    live = snap["live"]
+    assert live["badge"] == "LIVE"
+    assert runner in live["head"]
+    assert [(r["seq"], r["text"]) for r in live["transcript"]] == [(1, f"checking {runner}")]
+    assert live["browser"]["hidden"] is False
+    assert live["browser"]["src"] == f"/api/jobs/{lane_id}/browser/frames/000001.jpg"
+    assert live["browser"]["url"] == "http://qa.local/app"
+    assert live["steer"]["hidden"] is True
+    ended = snap["ended"]
+    assert ended["badge"] == "REPLAY"
+    assert ended["browser"]["hidden"] is False
+    assert ended["steer"]["hidden"] is True
+
+
+@needs_node
+@pytest.mark.parametrize("page", QA_LANE_PAGES)
+@pytest.mark.parametrize(("lane_id", "session", "notice"), [
+    (QA_LANE_NO_STREAM, "steerer", "No live transcript recorded for this run"),
+    (QA_LANE_LIVE, {"signed_in": False}, "read-only"),
+    (QA_LANE_LIVE, None, "read-only"),
+], ids=["no-stream", "signed-out", "readonly"])
+def test_qa_lane_drawer_gates_non_streaming_and_signed_out_viewers(
+    tmp_path: Path, page: str, lane_id: str, session: object, notice: str,
+) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _qa_lane_snapshot(tmp_path)
+    root, hash_ = QA_LANE_PAGES[page]
+    snap = _run_drawer(
+        tmp_path, snapshot,
+        [["click", {"attr": {"data-drawer-job": lane_id}}], ["snap", "open"]],
+        session=STEERER if session == "steerer" else session,
+        page=page, root=root, hash_=hash_,
+    )
+    assert snap["open"]["hidden"] is False
+    assert notice.lower() in snap["open"]["body"].lower(), snap["open"]["body"]
+    assert snap["open"]["steer"]["hidden"] is True
+    assert snap["streams"] == []

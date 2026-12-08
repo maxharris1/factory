@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import ast
 import copy
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
+import tokenize
 from pathlib import Path
 
 import pytest
@@ -1303,6 +1306,59 @@ def test_ac7_no_artboard_sample_placeholder_or_new_tag_is_rendered(
     assert not re.search(r"\bNEW\b", script_text), case
     for sample in ARTBOARD_SAMPLES:
         assert sample not in script_text, (case, sample)
+
+
+def _python311_syntax_errors(source: str, label: str) -> list[str]:
+    errors: list[str] = []
+    try:
+        ast.parse(source, filename=label, feature_version=(3, 11))
+    except SyntaxError as exc:
+        return [f"{label}:{exc.lineno}: {exc.msg}"]
+    fstart = getattr(tokenize, "FSTRING_START", None)
+    fmiddle = getattr(tokenize, "FSTRING_MIDDLE", None)
+    fend = getattr(tokenize, "FSTRING_END", None)
+    if fstart is None:
+        return errors
+    fstack: list[tuple[str, int, int]] = []
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        ttype, tstr, (sline, _), _, _ = tok
+        if ttype == fstart:
+            quote = tstr.lstrip("fFrRuUbB")
+            for pq, pline, pdepth in fstack:
+                if pdepth > 0 and pq in tstr:
+                    errors.append(f"{label}:{sline}: nested f-string {tstr!r} reuses {pq!r} from line {pline}")
+            fstack.append((quote, sline, 0))
+        elif ttype == fend:
+            if fstack:
+                fstack.pop()
+        elif fstack:
+            quote, fline, depth = fstack[-1]
+            if ttype == tokenize.OP and tstr == "{":
+                fstack[-1] = (quote, fline, depth + 1)
+            elif ttype == tokenize.OP and tstr == "}":
+                fstack[-1] = (quote, fline, max(0, depth - 1))
+            elif depth > 0:
+                if ttype == tokenize.COMMENT:
+                    errors.append(f"{label}:{sline}: comment inside f-string expression")
+                elif ttype == tokenize.NL and len(quote) == 1:
+                    errors.append(f"{label}:{sline}: newline inside single-quoted f-string expression")
+                elif ttype == tokenize.STRING:
+                    for pq, pline, pdepth in fstack:
+                        if pdepth > 0 and pq in tstr:
+                            errors.append(f"{label}:{sline}: string {tstr!r} reuses f-string quote {pq!r} from line {pline}")
+                if "\\" in tstr and ttype != fmiddle:
+                    errors.append(f"{label}:{sline}: backslash inside f-string expression: {tstr!r}")
+    return errors
+
+
+def test_lib_and_bin_are_python_311_syntax_compatible() -> None:
+    root = Path(__file__).resolve().parents[1]
+    targets = sorted((root / "lib").rglob("*.py")) + [root / "bin" / "orch", root / "bin" / "skill-probe"]
+    assert targets
+    errors: list[str] = []
+    for path in targets:
+        errors.extend(_python311_syntax_errors(path.read_text(encoding="utf-8"), str(path.relative_to(root))))
+    assert not errors, "\n".join(errors)
 
 
 def test_dashboard_pages_compile_on_python_311() -> None:

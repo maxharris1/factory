@@ -399,7 +399,7 @@ def test_require_auth_reads_protects_html_and_qa_routes_without_exposing_snapsho
     handler._send = lambda code, data, *a, **kw: out.append((code, data))
     handler._json = lambda code, data: out.append((code, json.dumps(data).encode()))
     try:
-        for route in ("/status.json", "/health.html", "/qa/runs/r1"):
+        for route in ("/status.json", "/machine.html", "/qa/runs/r1"):
             handler.path = route
             handler._serve(body=True)
         assert [code for code, _ in out] == [401, 401, 401]

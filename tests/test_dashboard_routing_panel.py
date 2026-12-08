@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard, exposure, project_rules, routing_settings
-from lib.dashboard import render_pages
+from lib.dashboard import render_page, render_pages
 from lib.factory_md import parse_factory_md
 from lib.role_router import (
     BUDGETS, BUILD_ROLES, KNOWN_HARNESSES, ROLE_SLOTS, ROUTING_PATH, WAITER_BOTS, RepoRouting, RoutingError,
@@ -238,6 +238,16 @@ def _panel(tmp_path: Path, snapshot: dict, render: str) -> str:
     return _run_page(tmp_path, snapshot, "health", ["routing"])["html"]["routing"]
 
 
+def _accounts_routing(tmp_path: Path, snapshot: dict, render: str) -> str:
+    if render == "server":
+        return _inner(render_page(snapshot, "accounts.html"), "routing")
+    return _run_page(tmp_path, snapshot, "accounts", ["routing"])["html"]["routing"]
+
+
+def _accounts_head(subtitle: str) -> str:
+    return f'<h2><span>Routing: which model does which job</span><span class="count">{subtitle}</span></h2>'
+
+
 def _role(panel: str, role: str) -> str:
     match = re.search(rf'<tr><th scope="row">{re.escape(role)}</th>(.*?)</tr>', panel)
     assert match, role
@@ -341,9 +351,8 @@ def test_server_and_script_draw_the_same_panel(
 
 @pytest.mark.parametrize("render", BOTH)
 def test_panel_heads_with_the_budget_and_its_ceiling(tmp_path: Path, base: dict, render: str) -> None:
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
-    assert panel.startswith(
-        '<h2><span>Role routing</span><span class="count">medium budget · effort up to high</span></h2>')
+    panel = _accounts_routing(tmp_path, _with(base, _matrix(tmp_path)), render)
+    assert panel.startswith(_accounts_head("medium budget · effort up to high"))
 
 
 @pytest.mark.parametrize("render", BOTH)
@@ -428,16 +437,19 @@ def test_panel_names_the_source_and_the_fallback_of_an_empty_slot(tmp_path: Path
 
 @pytest.mark.parametrize("render", BOTH)
 def test_panel_says_the_file_is_missing(tmp_path: Path, base: dict, render: str) -> None:
-    panel = _panel(tmp_path, _with(base, role_matrix(tmp_path / "absent.yml")), render)
-    assert panel == '<h2><span>Role routing</span></h2><p class="empty">config/routing.yml not found</p>'
+    panel = _accounts_routing(tmp_path, _with(base, role_matrix(tmp_path / "absent.yml")), render)
+    assert panel.startswith(_accounts_head("config/routing.yml not found"))
+    assert "mc-a-rt-errors" not in panel
 
 
 @pytest.mark.parametrize("render", BOTH)
 def test_panel_lists_the_errors_of_a_broken_file_escaped(tmp_path: Path, base: dict, render: str) -> None:
     matrix = _matrix(tmp_path, "<script>x()</script>: 1\n" + ROUTING.replace("harness: gemini", "harness: grok"))
-    panel = _panel(tmp_path, _with(base, matrix), render)
-    assert panel.startswith('<h2><span>Role routing</span></h2><p class="empty">config/routing.yml is invalid:</p>')
-    errors = re.findall(r"<li>(.*?)</li>", panel)
+    panel = _accounts_routing(tmp_path, _with(base, matrix), render)
+    assert panel.startswith(_accounts_head("config/routing.yml is invalid"))
+    listed = re.search(r'<ul class="mc-a-rt-errors">(.*?)</ul>', panel)
+    assert listed
+    errors = re.findall(r"<li>(.*?)</li>", listed.group(1))
     assert "unknown field &#x27;&lt;script&gt;x()&lt;/script&gt;&#x27;" in errors
     assert [e for e in errors if e.startswith("roles.build[2].harness")]
     assert "<script>" not in panel
@@ -445,8 +457,11 @@ def test_panel_lists_the_errors_of_a_broken_file_escaped(tmp_path: Path, base: d
 
 def test_panel_holds_no_control(tmp_path: Path, base: dict) -> None:
     for matrix in (_matrix(tmp_path), role_matrix(tmp_path / "absent.yml")):
-        panel = _inner(render_pages(_with(base, matrix))["health.html"], "routing")
-        assert not re.search(r"<(form|button|input|select|textarea)\b", panel)
+        panel = _accounts_routing(tmp_path, _with(base, matrix), "server")
+        assert not re.search(r"<(form|input|select|textarea)\b", panel)
+        buttons = re.findall(r"<button\b[^>]*>", panel)
+        assert buttons
+        assert all(re.match(r'<button class="mc-a-rt-role[^"]*" type="button"', b) for b in buttons)
 
 
 

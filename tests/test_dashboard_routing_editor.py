@@ -9,9 +9,10 @@ import pytest
 import yaml
 
 from lib import harness_report
-from lib.dashboard import collect_snapshot, render_pages, write_snapshot
+from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot
 from lib.dashboard_page import app_css, page_script
-from lib.dashboard_pages import routing_editor
+from lib.dashboard_pages import accounts, routing_editor
+from lib.dashboard_pages.mc_shell import MC_PAGES
 from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_static import read_asset
 from lib.role_router import role_matrix
@@ -848,8 +849,8 @@ def test_the_panel_says_when_no_change_has_been_recorded(tmp_path):
 
 
 def test_the_reason_words_cover_the_collector_codes():
-    assert set(routing_editor.REASONS) == {*CODES, "changed"}
-    assert all(isinstance(words, str) and words for words in routing_editor.REASONS.values())
+    assert set(accounts.ROUTING_REASONS) == {*CODES, "changed"}
+    assert all(isinstance(words, str) and words for words in accounts.ROUTING_REASONS.values())
 
 
 def test_an_unknown_reason_is_drawn_as_written_and_escaped(tmp_path):
@@ -1346,12 +1347,13 @@ def test_no_count_cell_prints_a_zero_percent(tmp_path, case):
     assert not [cell for cell in re.findall(r"<td>(.*?)</td>", live) if ">0%<" in cell]
 
 
-def test_the_system_page_mounts_the_panel_directly_after_role_routing(tmp_path):
-    pages = render_pages(_defaults(tmp_path))
-    html = re.sub(r"<script>.*?</script>", "", pages["health.html"], flags=re.S)
-    mounts = re.findall(r'<section class="panel[^"]*" id="([^"]+)"', html)
-    assert mounts[mounts.index("routing"):][:3] == ["routing", "routing-editor", "rules"]
-    assert [name for name, page in pages.items() if 'id="routing-editor"' in page] == ["health.html"]
+def test_the_accounts_page_mounts_routing_between_accounts_and_the_scorecard(tmp_path):
+    snapshot = _defaults(tmp_path)
+    html = re.sub(r"<script>.*?</script>", "", render_page(snapshot, "accounts.html"), flags=re.S)
+    assert re.findall(r'<section class="panel[^"]*" id="([^"]+)"', html) == [
+        "mc-accounts", "routing", "mc-a-scorecard", "rules"]
+    pages = [page.name for page in MC_PAGES if 'id="routing"' in render_page(snapshot, page.name)]
+    assert pages == ["accounts.html"]
 
 
 @needs_node
@@ -1569,9 +1571,9 @@ def test_error_words_are_non_empty_plain_strings():
         "not-approver", "no-routing-config", "no-orch-db", "routing-db", "no-session", "csrf", "origin",
         "busy", "not-found", "not-in-snapshot", "spool", "bad-op", "bad-keys", "bad-value", "network",
     }
-    assert set(routing_editor.REASONS) == {*CODES, "changed"}
-    assert expected <= set(routing_editor.ERRORS)
-    for code, words in routing_editor.ERRORS.items():
+    assert set(accounts.ROUTING_REASONS) == {*CODES, "changed"}
+    assert expected <= set(accounts.ROUTING_ERRORS)
+    for code, words in accounts.ROUTING_ERRORS.items():
         assert isinstance(words, str) and words and words != code
 
 

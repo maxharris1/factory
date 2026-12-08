@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot
-from lib.dashboard_pages.cockpit import inbox_tickets
+from lib.dashboard_pages.inbox import waiting_rows
 from lib.dispatcher import LabelEvent, TrackedTicket
 from lib.factory_md import HoldConfig
 from lib.github_actions import GitHubReviewActions
@@ -275,7 +275,7 @@ def test_moved_head_hold_after_update_from_main_wakes_surfaces_and_unblocks_behi
     assert t1["waiting_on"] == APPROVER
     assert t1["wait"]["why"] == "awaiting-ok"
     assert t1["actions"] == ["ok", "close"]
-    assert [row["ticket_id"] for row in inbox_tickets(snap)] == ["1"]
+    assert [row["ticket_id"] for row in waiting_rows(snap)] == ["1"]
 
     source = SQLiteStatusReader(tmp_path / "d.db")
     rendered = render(build_status(source, source, clock=lambda: board.now[0]))
