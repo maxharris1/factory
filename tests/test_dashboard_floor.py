@@ -1168,13 +1168,25 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "            actor: part(n, 'sd-steer-actor'), op: part(n, 'sd-steer-op'), said: part(n, 'sd-steer-text'),\n"
               "            chips: all(n, 'span').filter(c => c.classList.contains('chip')).map(c => [c.className, c.textContent])}; }),\n"
               "        plan: section('sd-plan'), agents: section('sd-agents'),\n"
-              "        browser: (d => d && {hidden: !!d.hidden, open: !!d.open, summary: part(d, 'sd-sum'),\n"
-              "          src: (i => i ? i.attrs.src : null)(find(d, n => n.tagName === 'img')),\n"
-              "          img: (i => i ? !i.hidden : null)(find(d, n => n.tagName === 'img')),\n"
-              "          url: part(d, 'sd-browser-url'), action: part(d, 'sd-browser-action'),\n"
-              "          ts: part(d, 'sd-browser-ts'), mode: part(d, 'sd-browser-mode'),\n"
-              "          pressed: find(d, n => n.classList.contains('sd-browser-mode')).attrs['aria-pressed'],\n"
-              "          expired: !find(d, n => n.classList.contains('sd-browser-expired')).hidden})\n"
+              "        browser: (d => { if (!d) return null;\n"
+              "          const img = find(d, n => n.tagName === 'img');\n"
+              "          const mode = find(d, n => n.classList.contains('sd-browser-mode'));\n"
+              "          const scrub = find(d, n => n.classList.contains('sd-browser-scrub'));\n"
+              "          const prev = find(d, n => n.classList.contains('sd-browser-prev'));\n"
+              "          const next = find(d, n => n.classList.contains('sd-browser-next'));\n"
+              "          const ctl = find(d, n => n.classList.contains('sd-browser-timeline'));\n"
+              "          const ticks = all(d, 'span').filter(n => n.classList.contains('sd-browser-tick')).map(t => ({\n"
+              "            index: Number(t.attrs['data-index']), kind: t.attrs['data-kind'] || null, left: t.style.left,\n"
+              "            title: t.title}));\n"
+              "          return {hidden: !!d.hidden, open: !!d.open, summary: part(d, 'sd-sum'),\n"
+              "            src: img ? img.attrs.src : null, img: img ? !img.hidden : null,\n"
+              "            url: part(d, 'sd-browser-url'), action: part(d, 'sd-browser-action'),\n"
+              "            ts: part(d, 'sd-browser-ts'), mode: mode.textContent, pressed: mode.attrs['aria-pressed'],\n"
+              "            expired: !find(d, n => n.classList.contains('sd-browser-expired')).hidden,\n"
+              "            timeline: ctl ? !ctl.hidden : false, min: scrub ? scrub.attrs.min : null,\n"
+              "            max: scrub ? scrub.attrs.max : null, value: scrub ? scrub.value : null,\n"
+              "            scrubDisabled: scrub ? !!scrub.disabled : null, prevDisabled: prev ? !!prev.disabled : null,\n"
+              "            nextDisabled: next ? !!next.disabled : null, ticks}; })\n"
               "          (sdBody && find(sdBody, n => n.classList.contains('sd-browser'))),\n"
               "        scroll: sdBody ? {top: sdBody.scrollTop, max: sdBody.scrollHeight - sdBody.clientHeight} : null,\n"
               "        jump: !!(sd && find(sd, n => n.tagName === 'button' && n.textContent === 'Jump to live' && !n.hidden)),\n"
@@ -1229,6 +1241,10 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
                "    } else if (kind === 'img') {\n"
                "      const img = imgs[arg[1] < 0 ? imgs.length + arg[1] : arg[1]];\n"
                "      if (!img) throw new Error('no img at ' + arg[1]); fire(img, arg[0]);\n"
+               "    } else if (kind === 'slide') {\n"
+               "      const s = find(ids['session-drawer'], n => n.classList.contains('sd-browser-scrub'));\n"
+               "      if (!s) throw new Error('no browser slider');\n"
+               "      if (!s.disabled) { s.value = String(arg); fire(s, 'input'); }\n"
                "    } else if (kind === 'end') {\n"
                "      source(arg).emit('end', {data: ''});\n"
                "    } else if (kind === 'error') {\n"
@@ -1269,7 +1285,7 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
     for needle in ("sessionAnswers[", "steerReplies.shift", "timers.push(fn)", "polls = [], timers", "kind === 'tap'",
                    "steer: bar", "search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "kind === 'fold'", "heldStatus.push",
                    "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
-                   "kind === 'frame'", "kind === 'scroll'", "kind === 'img'", "scrollHeight: {get"):
+                   "kind === 'frame'", "kind === 'scroll'", "kind === 'img'", "kind === 'slide'", "scrollHeight: {get"):
         assert needle in harness, needle
     return harness
 
@@ -1624,6 +1640,10 @@ def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_the_browser_f
         ["sd-agent sd-agent-running", "exploreMap the stream writersrunning"],
         ["sd-agent sd-agent-finished", "reviewRead the difffinished"]]}
     assert lane.DRAWER_IGNORED in seen["browser"]["url"] and seen["browser"]["hidden"] is False
+    assert (seen["browser"]["max"], seen["browser"]["value"], seen["browser"]["scrubDisabled"],
+            seen["browser"]["prevDisabled"], seen["browser"]["nextDisabled"]) == ("3", "3", False, False, True)
+    assert [(t["index"], t["kind"], t["left"]) for t in seen["browser"]["ticks"]] == [
+        (0, "navigation", "0%"), (1, "click", "33.33%"), (3, "error", "100%")]
     assert not any(lane.DRAWER_IGNORED in text for text in texts)
 
 
@@ -1828,6 +1848,23 @@ def test_tab_from_close_skips_the_browser_toggle_only_while_its_panel_is_collaps
     assert snap["first"]["browser"]["open"] is opened
     assert [snap[name]["focus"]["cls"] for name in ("first", "second", "back")] == [*order, "sd-close"]
     assert snap["tabs"] == [True] * 4
+
+
+@needs_node
+def test_tab_from_close_visits_enabled_browser_timeline_controls_and_skips_them_when_collapsed(
+        tmp_path: Path, steerable: dict) -> None:
+    lane = _load_lane()
+    steerable["running"][0].update(source=None, pr=None)
+    frames = [["frame", [-1, {"seq": seq, "ts": 1800000000.0 + offset, **record}]]
+              for seq, (offset, record) in enumerate(lane.DRAWER_TRANSCRIPT, 1)]
+    open_stops = ("mode", "prev", "scrub", "input", "send", "toggle", "stop", "wrapped")
+    steps = [OPEN_A, *frames, *(step for name in open_stops for step in (["tab", False], ["snap", name])),
+             ["fold", ["sd-browser", False]], ["tab", False], ["snap", "collapsed"]]
+    snap = _run_drawer(tmp_path, steerable, steps, session=STEERER)
+    assert [snap[name]["focus"]["cls"] for name in open_stops] == [
+        "sd-browser-mode", "sd-browser-prev", "sd-browser-scrub",
+        "sd-steer-input", "sd-steer-send", "sd-steer-toggle", "sd-steer-stop", "sd-close"]
+    assert snap["collapsed"]["focus"]["cls"] == "sd-steer-input"
 
 
 def _paused(snapshot: dict, paused: bool | None) -> dict:

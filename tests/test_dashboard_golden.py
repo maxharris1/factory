@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import copy
 import os
 import re
@@ -196,6 +197,31 @@ def test_the_reproduce_steps_keep_inserted_paths_intact_when_they_contain_the_re
     assert lines[-2][1] == f"{scratch}/golden-$sha"
     assert lines[-2][4] == str(python)
     assert lines[-1][-1] == f"{scratch}/golden-$sha/tests/golden/dashboard"
+
+
+@pytest.mark.parametrize("sha", [SOURCE, EXTENDED])
+def test_the_copied_harness_imports_only_modules_each_cited_commit_has_at_load_time(sha: str) -> None:
+    root = Path(__file__).parent.parent
+    if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=root, capture_output=True).returncode:
+        pytest.skip(f"{sha} is not in this clone")
+    loaded = set()
+    for harness in ("tests/test_dashboard_golden.py", *(path for path in COPIED if path.endswith(".py"))):
+        for node in ast.parse((root / harness).read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Import):
+                loaded |= {alias.name for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                loaded |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+    files = {
+        path
+        for name in loaded if name.split(".")[0] in ("lib", "tests")
+        for path in (f"{name.replace('.', '/')}.py", f"{name.replace('.', '/')}/__init__.py")
+        if (root / path).is_file()
+    }
+    absent = {
+        path for path in files - set(COPIED)
+        if subprocess.run(["git", "cat-file", "-e", f"{sha}:{path}"], cwd=root, capture_output=True).returncode
+    }
+    assert absent == set()
 
 
 @pytest.mark.parametrize("sha", [SOURCE, EXTENDED])
