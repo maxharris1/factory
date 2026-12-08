@@ -7,7 +7,7 @@ from functools import cache
 
 
 def redact_output(text: str) -> str:
-    from lib.dashboard import redact, redact_key_blocks
+    from lib.redact import redact, redact_key_blocks
     from lib.dispatch.errors_text import _redact
 
     spanned = _spanning_secret().sub(r"\1[redacted]", text)
@@ -21,7 +21,7 @@ def _spanning_secret() -> re.Pattern[str]:
     through its closing quote, newlines included, or to the end when it
     never closes, a dangling escape included, and a bare value through
     backslash-newline continuations."""
-    from lib.dashboard import SECRET_NAME
+    from lib.redact import SECRET_NAME
 
     return re.compile(
         rf"(?i)\b({SECRET_NAME}[\"']?\s*[:=]\s*)"

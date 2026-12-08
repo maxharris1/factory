@@ -277,7 +277,7 @@ def test_every_accepted_string_passes_through_redact(monkeypatch):
         seen.append(text)
         return real_redact(text)
 
-    monkeypatch.setattr("lib.dashboard.redact", spy)
+    monkeypatch.setattr("lib.redact.redact", spy)
 
     for kind, confidence in [("choice", "low"), ("action", "medium"), ("action", "high")]:
         seen.clear()
@@ -301,13 +301,13 @@ def test_every_accepted_string_passes_through_redact(monkeypatch):
 
 @pytest.mark.parametrize("target", ["choice", "medium"], ids=["kind", "confidence"])
 def test_a_literal_redact_changes_outside_its_allowed_set_is_rejected(monkeypatch, target):
-    monkeypatch.setattr("lib.dashboard.redact", lambda text: "[redacted]" if text == target else text)
+    monkeypatch.setattr("lib.redact.redact", lambda text: "[redacted]" if text == target else text)
 
     assert parse_brief(json.dumps(BASE), WHY) == Rejected("wrong-type")
 
 
 def test_a_context_key_redact_would_change_is_rejected(monkeypatch):
-    monkeypatch.setattr("lib.dashboard.redact", lambda text: "[redacted]" if text == "question_id" else text)
+    monkeypatch.setattr("lib.redact.redact", lambda text: "[redacted]" if text == "question_id" else text)
 
     assert parse_brief(json.dumps(BASE), WHY) == Rejected("context-key")
 
@@ -871,7 +871,7 @@ def test_build_messages_redacts_every_string_in_input_and_packet(monkeypatch):
         seen.append(text)
         return real_redact(text)
 
-    monkeypatch.setattr("lib.dashboard.redact", spy)
+    monkeypatch.setattr("lib.redact.redact", spy)
 
     sys_msg, user_msg = build_messages(raw_input, packet)
     combined = sys_msg["content"] + "\n" + user_msg["content"]

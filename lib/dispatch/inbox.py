@@ -218,7 +218,7 @@ def _posted_before_a_crash(poster: IssueComments, row: sqlite3.Row) -> bool:
 
 
 def _detail_text(parsed: object) -> str:
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     if isinstance(parsed, dict):
         text = parsed.get("detail")

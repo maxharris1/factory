@@ -218,7 +218,7 @@ def _project(shape: object, value: object) -> object:
     if isinstance(shape, list) and isinstance(value, list):
         return [_project(shape[0], row) for row in value]
     if shape == "text" and isinstance(value, str):
-        from lib.dashboard import redact
+        from lib.redact import redact
 
         return redact(value)
     if shape == "count" and type(value) is int and 0 <= value < 2**53:

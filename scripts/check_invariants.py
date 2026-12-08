@@ -23,6 +23,7 @@ DISPATCH_MIXIN_MODULES = frozenset({
 })
 DISPATCH_FORBIDDEN_IMPORTS = frozenset({
     "subprocess", "lib.waiter", "lib.job_run", "lib.brief", "lib.placed_run",
+    "lib.dashboard",
 })
 DISPATCH_FORBIDDEN_OS_ATTRS = frozenset({
     "system", "popen", "execl", "execle", "execlp", "execlpe",
@@ -159,7 +160,14 @@ def check_dispatch_isolation(root: Path = ROOT, *, cache: _RepoCache | None = No
         if "lib.dispatcher" in imports:
             errors.append(f"{rel}: runtime import of `lib.dispatcher` is forbidden")
 
-        bad_mods = sorted(m for m in imports if m in DISPATCH_FORBIDDEN_IMPORTS or m.startswith("subprocess."))
+        bad_mods = sorted(
+            m
+            for m in imports
+            if m in DISPATCH_FORBIDDEN_IMPORTS
+            or m.startswith("subprocess.")
+            or m.startswith("lib.dashboard.")
+            or m.startswith("lib.dashboard_")
+        )
         for mod in bad_mods:
             errors.append(f"{rel}: forbidden runtime import `{mod}` in dispatcher package")
 

@@ -1087,7 +1087,7 @@ def _after_poll(hook: Callable[[], None]) -> None:
 
 def _wait_brief_error(exc: Exception) -> str:
     try:
-        from lib.dashboard import redact
+        from lib.redact import redact
 
         text = " ".join(redact(poll_error_text(exc)).split())
         return text or type(exc).__name__

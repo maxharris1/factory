@@ -469,7 +469,7 @@ class SettingsApplyStatus:
 def _settings_apply_reason(reason: str) -> str:
     if not reason:
         return ""
-    from lib.dashboard import redact
+    from lib.redact import redact
 
     redacted = redact(reason)
     collapsed = " ".join(redacted.split())
