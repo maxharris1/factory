@@ -1053,8 +1053,11 @@ def test_dashboard_snapshot_shows_feeder_state(tmp_path: Path) -> None:
     assert {(item["issue"], item["state"]) for item in snapshot["feeder"]["items"]} == {
         ("1", "fed"), ("2", "waiting-capacity"),
     }
-    pages = render_pages(snapshot)
-    assert pages["index.html"].count('id="feeder"') == 1
+    page = render_pages(snapshot)["backlog.html"]
+    assert page.count('id="backlog"') == 1
+    assert 'data-counter="ready"><span class="bl-n">2</span>' in page
+    assert 'data-counter="fed"><span class="bl-n">1</span>' in page
+    assert 'data-counter="can_start"><span class="bl-n">1</span>' in page
 
 
 # --- the poller: fed issues become queued jobs within one poll --------------

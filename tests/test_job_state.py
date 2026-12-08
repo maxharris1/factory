@@ -38,11 +38,12 @@ from lib.job_state import (
 )
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
-from tests.dashboard_test_support import BAR, _run_page, attention_count, needs_node
+from tests.dashboard_test_support import _run_page, needs_node
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, TRUSTED_LOGINS
 from tests.test_remote_start import FakeTransport, config_of, machines_file
 
 REVIEW_72 = "ticket.html#t=maxharris1%2Ffactory%2372"
+FLOOR_IDS = ["statusline", "fl-work"]
 
 ROOT = Path(__file__).resolve().parents[1]
 ET = timezone(timedelta(hours=-5))
@@ -710,20 +711,23 @@ def test_the_dashboard_shows_each_state_and_the_real_round(tmp_path: Path) -> No
     assert snapshot["attention"]["count"] == 3
 
     pages = render_pages(snapshot)
-    index = re.sub(r"<script>.*?</script>", "", pages["index.html"], flags=re.S)
+    floor_html = re.sub(r"<script>.*?</script>", "", pages["floor.html"], flags=re.S)
+    work_match = re.search(r'<section\b[^>]*\bid="fl-work"[^>]*>.*?</section>', floor_html, re.S)
+    assert work_match, floor_html
+    work = work_match.group(0)
     card = re.search(
         rf'<a class="tile [^"]*" href="{REVIEW_72}"[^>]*>.*?</a>',
-        index,
+        work,
         re.S,
     )
-    assert card, index
+    assert card, work
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", card.group(0)))
     assert "claimed" in text and 'aria-label="waiting to start"' in card.group(0)
     assert 'title="round 1/1"' in card.group(0) and "round 0" not in text
     assert "hb —" in text and '<i style="width:0%">' in card.group(0)
-    assert "no heartbeat" in index and "runner dead" in index
-    assert "runner gone, worker alive" in _tile_of(index, ids["stale"])
-    assert "runner gone, worker alive" not in _tile_of(index, ids["quiet"])
+    assert "no heartbeat" in work and "runner dead" in work
+    assert "runner gone, worker alive" in _tile_of(work, ids["stale"])
+    assert "runner gone, worker alive" not in _tile_of(work, ids["quiet"])
 
 
 def _tile_of(html: str, job_id: str) -> str:
@@ -740,16 +744,15 @@ def test_the_page_script_draws_the_same_states(tmp_path: Path) -> None:
     snapshot = collect_snapshot(
         db, log, now=CLAIMED_AT + 12 * 60, alive=lambda pid, _start: pid in live
     )
-    out = _run_page(tmp_path, snapshot, "main", BAR + ["lanes"])
-    lanes = out["text"]["lanes"]
+    out = _run_page(tmp_path, snapshot, "floor", FLOOR_IDS)
+    work = out["text"]["fl-work"]
     for needle in ("claimed", "waiting to start", "1/1", "no heartbeat", "runner dead", "running",
                    "runner gone, worker alive"):
-        assert needle in lanes, (needle, lanes)
-    assert "round 0" not in lanes
-    assert attention_count(out) == "3"
-    assert "runner gone, worker alive" in _tile_of(out["html"]["lanes"], ids["stale"])
-    assert "runner gone, worker alive" not in _tile_of(out["html"]["lanes"], ids["quiet"])
-    dump = out["dump"]["lanes"]
+        assert needle in work, (needle, work)
+    assert "round 0" not in work
+    assert "runner gone, worker alive" in _tile_of(out["html"]["fl-work"], ids["stale"])
+    assert "runner gone, worker alive" not in _tile_of(out["html"]["fl-work"], ids["quiet"])
+    dump = out["dump"]["fl-work"]
     card = dump[dump.index(REVIEW_72) :]
     card = card[: card.index("a.tile", 1)] if "a.tile" in card[1:] else card
     assert 'span.hbt "hb —"' in card and "span.chip.warn \"claimed\"" in card

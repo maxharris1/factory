@@ -46,7 +46,7 @@ from lib.commands import poll as poll_command
 from lib.dashboard import collect_snapshot
 from lib.dashboard_config import PushConfig, SettingsConfig
 from lib.dashboard_page import render_pages
-from lib.dashboard_pages import inbox, machine, mc_shell, shell, system
+from lib.dashboard_pages import inbox, machine, mc_shell
 from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -3588,7 +3588,7 @@ def test_two_failed_passes_in_a_row_put_settings_apply_down_until_one_passes(
     assert "spool unreadable" in down.reason
 
     snapshot = snap()
-    broken = system.broken_items(snapshot["health"])
+    broken = machine.broken_items(snapshot["health"])
     assert [(item["kind"], item["what"], item["device"]) for item in broken] == [
         ("down", "settings-apply", "box")
     ]
@@ -3613,7 +3613,7 @@ def test_two_failed_passes_in_a_row_put_settings_apply_down_until_one_passes(
     assert recovered.down == ()
     assert not any(c.component == health.SETTINGS_APPLY for c in recovered.components)
     snapshot = snap()
-    assert system.broken_items(snapshot["health"]) == []
+    assert machine.broken_items(snapshot["health"]) == []
     assert machine.needs_model(snapshot).faults == ()
     assert inbox.machine_down(snapshot) == 0
     assert mc_shell.pulse_model(snapshot).down == 0
@@ -4102,7 +4102,7 @@ def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
     snapshot = collect_snapshot(
         db, tmp_path / "poller.log", now=clock[0], machines_path=machines_path, alive=None, orch=orch_config
     )
-    assert [(item["kind"], item["what"], item["device"]) for item in system.broken_items(snapshot["health"])] == [
+    assert [(item["kind"], item["what"], item["device"]) for item in machine.broken_items(snapshot["health"])] == [
         ("down", "settings-apply", "box")
     ]
     fix_html = machine.needs_fixing(machine.needs_model(snapshot))
@@ -4115,11 +4115,8 @@ def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
     box_card = machine.devices_model(snapshot).cards[0]
     assert box_card.comps == ()
     assert box_card.note.startswith("health unknown · ")
-    comp_seg = next(seg for seg in shell.status_segments(snapshot) if seg["key"] == "components")
+    comp_seg = next(seg for seg in mc_shell.status_segments(snapshot) if seg["key"] == "components")
     assert (comp_seg["text"], comp_seg["state"]) == ("components unknown", "bad")
-    comp_html = system._components(snapshot)
-    assert "unknown" in comp_html
-    assert "no heartbeats recorded yet" in comp_html
     assert any(
         item["kind"] == "down" and item["component"] == "settings-apply @ box"
         for item in snapshot["attention"]["items"]
@@ -4136,7 +4133,7 @@ def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
         alive=None,
         orch=unconfigured_orch,
     )
-    assert system.broken_items(unconfigured_snap["health"]) == []
+    assert machine.broken_items(unconfigured_snap["health"]) == []
     assert inbox.machine_down(unconfigured_snap) is None
     assert mc_shell.pulse_model(unconfigured_snap).down is None
     unconfigured_fix = machine.needs_fixing(machine.needs_model(unconfigured_snap))
@@ -4144,7 +4141,7 @@ def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
     assert "count bad" not in unconfigured_fix
     assert "settings-apply" not in unconfigured_fix
     unconfigured_seg = next(
-        seg for seg in shell.status_segments(unconfigured_snap) if seg["key"] == "components"
+        seg for seg in mc_shell.status_segments(unconfigured_snap) if seg["key"] == "components"
     )
     assert (unconfigured_seg["text"], unconfigured_seg["state"]) == ("components unknown", "muted")
 
