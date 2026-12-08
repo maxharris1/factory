@@ -10,6 +10,7 @@ import pytest
 
 from lib import telemetry
 from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_pages
+from lib.dashboard_pages import common
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
@@ -21,7 +22,7 @@ from tests.dashboard_test_support import (
     QA_REPO as REPO,
     _board_script as _script,
     _board_server as _server,
-    _card,
+    _dom,
     _dom_text as _text,
     _lane,
     _legacy_run,
@@ -166,6 +167,16 @@ def _comment_href(number: str, comment: str) -> str:
     return f"https://github.com/{REPO}/issues/{number}#issuecomment-{comment}"
 
 
+def _key(repo: str, ticket_id: str) -> str:
+    return f"{repo}#{ticket_id}".casefold()
+
+
+def _qa_card(snapshot: dict, key: str) -> dict:
+    [row] = [row for row in snapshot["tickets"] if _key(row["repo"], row["ticket_id"]) == key.casefold()]
+    runs = [run for run in snapshot["qa"]["runs"] if _key(run["repo"], run["ticket_id"]) == key.casefold()]
+    return _dom('<div class="tk-body">' + "".join(common.qa_run_line(row, run) for run in runs) + "</div>")
+
+
 def _links(card: dict) -> list[str]:
     found = []
 
@@ -181,14 +192,14 @@ def _links(card: dict) -> list[str]:
 
 
 def test_ac1_a_running_run_shows_runner_state_scope_lanes_and_elapsed(snapshot: dict) -> None:
-    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{RUNNING[0]}")
+    card = _qa_card(snapshot, f"{REPO}#{RUNNING[0]}")
     assert _qa_lines(card) == ["QAclaude-cloudrunning · full · 2 lanesno evidence2m 05s"]
     assert _marks(card) == [[("span", "no evidence", None)]]
     assert _links(card) == []
 
 
 def test_ac1_ac2_a_reported_head_shows_scenarios_evidence_and_primary_before_shootout(snapshot: dict) -> None:
-    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{REPORTED[0]}")
+    card = _qa_card(snapshot, f"{REPO}#{REPORTED[0]}")
     assert _qa_lines(card) == [
         "QA PASSclaude-cloudreported · full · 2 lanes · 3/4 scenariosevidenceQA comment10m 00s",
         "QA FAILcursor-cloudshootoutreported · full · 1 lane · 0/1 scenariosevidence prunedQA comment8m 20s",
@@ -210,12 +221,12 @@ def _with_ticket_refs(snapshot: dict, ticket_id: str, **refs) -> dict:
 
 def test_the_qa_comment_falls_back_to_the_source_issue_and_needs_github_refs(snapshot: dict) -> None:
     key = f"{REPO}#{REPORTED[0]}"
-    issue = _card(_server(_with_ticket_refs(snapshot, REPORTED[0], pr=None, source="#77"))["pipeline"], key)
+    issue = _qa_card(_with_ticket_refs(snapshot, REPORTED[0], pr=None, source="#77"), key)
     assert [marks[-1] for marks in _marks(issue)] == [
         ("a", "QA comment", _comment_href("77", REPORT_COMMENT)),
         ("a", "QA comment", _comment_href("77", SHOOTOUT_COMMENT)),
     ]
-    bare = _card(_server(_with_ticket_refs(snapshot, REPORTED[0], pr=None, source=None))["pipeline"], key)
+    bare = _qa_card(_with_ticket_refs(snapshot, REPORTED[0], pr=None, source=None), key)
     assert _marks(bare) == [[("a", "evidence", f"/qa/runs/{REPORTED[1]}")], [("span", "evidence pruned", None)]]
 
 
@@ -239,13 +250,15 @@ def _malformed(snapshot: dict) -> dict:
 
 
 def test_a_present_run_links_only_when_its_halves_are_two_lowercase_hex_strings(snapshot: dict) -> None:
-    card = _card(_server(_malformed(snapshot))["pipeline"], f"{REPO}#{REPORTED[0]}")
+    card = _qa_card(_malformed(snapshot), f"{REPO}#{REPORTED[0]}")
     assert _marks(card) == [[("a", "evidence", f"/qa/runs/{REPORTED[1]}")]] + [[("span", "", None)]] * 7
 
 
 def test_ac1_the_chip_tone_follows_state_and_result(snapshot: dict) -> None:
-    pipeline = _server(snapshot)["pipeline"]
-    tones = re.findall(r'<span class="chip (\w+)">(QA[^<]*)</span>', pipeline)
+    rows = {_key(row["repo"], row["ticket_id"]): row for row in snapshot["tickets"]}
+    lines = "".join(common.qa_run_line(rows[_key(run["repo"], run["ticket_id"])], run)
+                    for run in snapshot["qa"]["runs"])
+    tones = re.findall(r'<span class="chip (\w+)">(QA[^<]*)</span>', lines)
     assert tones == [("accent", "QA"), ("ok", "QA PASS"), ("bad", "QA FAIL")]
 
 
@@ -348,7 +361,7 @@ def test_ac1_scenarios_count_only_the_head_slices_and_lanes_count_every_launched
     snapshot = _one_ticket(tmp_path, build)
     [run] = snapshot["qa"]["runs"]
     assert (run["lanes"], run["passed"], run["total"]) == (3, 2, 2)
-    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{RUNNING[0]}")
+    card = _qa_card(snapshot, f"{REPO}#{RUNNING[0]}")
     assert _qa_lines(card) == ["QA PASSclaude-cloudreported · full · 3 lanes · 2/2 scenariosno evidence10m 00s"]
     assert _marks(card) == [[("span", "no evidence", None)]]
 
@@ -391,47 +404,52 @@ def test_a_hidden_run_at_the_newest_head_never_brings_back_an_older_heads_result
 
     snapshot = _one_ticket(tmp_path, build)
     assert snapshot["qa"]["runs"] == []
-    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{RUNNING[0]}")
+    card = _qa_card(snapshot, f"{REPO}#{RUNNING[0]}")
     assert _qa_lines(card) == []
     assert _links(card) == []
 
 
-@layout.needs_node
-def test_qa_no_scenarios_renders_clean_card_and_classifies_rejected_rerun(tmp_path: Path) -> None:
-    def build(connection) -> None:
-        _run(
-            connection,
-            "f" * 32,
-            RUNNING[0],
-            scope="none",
-            state="reported",
-            result=None,
-            reason="qa-no-scenarios",
-            finished_at=NOW - 10,
-        )
-        connection.execute(
-            "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
-            (REPO, RUNNING[0], "c-qa-no-scen", "rejected-qa-no-scenarios"),
-        )
+def _no_scenarios(connection) -> None:
+    _run(
+        connection,
+        "f" * 32,
+        RUNNING[0],
+        scope="none",
+        state="reported",
+        result=None,
+        reason="qa-no-scenarios",
+        finished_at=NOW - 10,
+    )
+    connection.execute(
+        "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+        (REPO, RUNNING[0], "c-qa-no-scen", "rejected-qa-no-scenarios"),
+    )
 
-    snapshot = _one_ticket(tmp_path, build)
+
+def test_qa_no_scenarios_renders_clean_card_and_classifies_rejected_rerun(tmp_path: Path) -> None:
+    snapshot = _one_ticket(tmp_path, _no_scenarios)
     assert snapshot["qa"]["runs"] == []
     assert [
         (row["outcome"], row["kind"]) for row in snapshot["poller"]["verdicts"]
     ] == [("rejected-qa-no-scenarios", "rejected")]
 
-    bare = copy.deepcopy(snapshot)
-    del bare["qa"]
-    assert render_pages(snapshot)["job.html"] == render_pages(bare)["job.html"]
-
-    pipeline = _server(snapshot)["pipeline"]
-    card = _card(pipeline, f"{REPO}#{RUNNING[0]}")
+    card = _qa_card(snapshot, f"{REPO}#{RUNNING[0]}")
     card_text = _text(card)
     assert _qa_lines(card) == []
     assert _links(card) == []
     assert "QA" not in card_text
     assert "BLOCKED" not in card_text
     assert "error" not in card_text.lower()
+
+
+@layout.needs_node
+def test_qa_no_scenarios_leaves_the_old_board_card_unchanged(tmp_path: Path) -> None:
+    snapshot = _one_ticket(tmp_path, _no_scenarios)
+    bare = copy.deepcopy(snapshot)
+    del bare["qa"]
+    assert render_pages(snapshot)["job.html"] == render_pages(bare)["job.html"]
+
+    pipeline = _server(snapshot)["pipeline"]
     assert _script(tmp_path, snapshot)["html"]["pipeline"] == pipeline
 
 
@@ -455,7 +473,7 @@ def test_the_qa_comment_link_uses_the_qa_runs_comment_not_the_wait_comment(tmp_p
     [ticket] = [row for row in snapshot["tickets"] if row["ticket_id"] == held]
     [run] = snapshot["qa"]["runs"]
     assert (ticket["wait"]["comment_id"], run["comment"]) == ("55", REPORT_COMMENT)
-    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{held}")
+    card = _qa_card(snapshot, f"{REPO}#{held}")
     assert _marks(card) == [[("span", "evidence pruned", None), ("a", "QA comment", _comment_href(held, REPORT_COMMENT))]]
 
 
@@ -473,7 +491,7 @@ def test_a_run_s_qa_comment_names_the_pr_its_job_reported_on(tmp_path: Path) -> 
                 state="done", detail=json.dumps({"pr_number": "1338"}))
     snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW, chart_path=CHART)
     assert [run["pr"] for run in snapshot["qa"]["runs"]] == ["1338"]
-    card = _card(_server(snapshot)["pipeline"], f"{REPO}#{REPORTED[0]}")
+    card = _qa_card(snapshot, f"{REPO}#{REPORTED[0]}")
     assert [marks[-1] for marks in _marks(card)] == [("a", "QA comment", _comment_href("1338", REPORT_COMMENT))]
 
 
