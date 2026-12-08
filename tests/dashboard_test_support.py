@@ -22,6 +22,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+import yaml
 
 import lib.dashboard as dashboard
 from lib import live_settings, telemetry, usage_readings
@@ -30,6 +31,7 @@ from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import page_script, render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
 from lib.exposure import Exposure
+from lib.role_router import load_routing_yml
 from lib.schema import EFFORTS
 from lib.usage_readings import Reading
 from tests.test_dashboard import GH_OAUTH, NOW, add_job, add_ticket, make_db, seeded  # noqa: F401
@@ -1825,3 +1827,71 @@ def _set(spec, **props):
 
 def _reads(out) -> list[dict]:
     return [step["read"] for step in out["steps"] if "read" in step]
+
+
+SHIPPED_YML = ROOT / "config" / "routing.yml"
+OVERRIDE = {
+    "claude": {"difficulty": "hard", "build": 50, "review": 50},
+    "codex": {"difficulty": "any", "build": 25, "review": 50},
+    "gemini": {"difficulty": "easy", "build": 25, "review": 0},
+}
+
+
+def _yml(tmp_path: Path, *, drop: tuple[tuple[str, str], ...] = (), name: str = "routing.yml") -> Path:
+    table = yaml.safe_load(SHIPPED_YML.read_text(encoding="utf-8"))
+    for harness, role in drop:
+        for slot, pool in table["roles"].items():
+            if slot.split(":")[0] == role:
+                table["roles"][slot] = [c for c in pool if c["harness"] != harness]
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(table), encoding="utf-8")
+    return path
+
+
+def _config(path: Path):
+    config, _ = load_routing_yml(path)
+    assert config is not None
+    return config
+
+
+def _save(db, yml, request_id, value, *, expect, actor="max", now=NOW - 300):
+    from lib.routing_settings import change
+
+    return change(
+        db,
+        _config(yml),
+        request_id=request_id,
+        actor=actor,
+        approver=actor,
+        action="save",
+        expect=expect,
+        value=value,
+        now=now,
+    )
+
+
+def _reset(db, yml, request_id, *, expect, actor="max", now=NOW - 100):
+    from lib.routing_settings import change
+
+    return change(
+        db, _config(yml), request_id=request_id, actor=actor, approver=actor, action="reset", expect=expect, now=now
+    )
+
+
+POLLED_AT = NOW + 3
+
+
+def routing_snapshot(db, log, yml=None, *, at=POLLED_AT) -> dict:
+    kwargs = {} if yml is None else {"routing_path": yml}
+    return collect_snapshot(db, log, now=at, **kwargs)
+
+
+def _defaults(tmp_path):
+    return routing_snapshot(*seeded(tmp_path))
+
+
+def _saved(tmp_path):
+    db, log = seeded(tmp_path)
+    yml = _yml(tmp_path)
+    _save(db, yml, "req-1", OVERRIDE, expect=None)
+    return routing_snapshot(db, log, yml)
