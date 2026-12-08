@@ -10,9 +10,8 @@ from lib.dashboard_pages import lanes
 from lib.dashboard_page import intake_groups
 from lib.dashboard_pages.lanes import FUNNEL, lanes_table
 from tests.dashboard_test_support import (
-    BAR, Browser, NODE, _intake_item, _no_script, _page_with_status_stub, _run_page, _section, _tiles, needs_chrome,
+    BAR, Browser, FOLD, NODE, _intake_item, _no_script, _page_with_status_stub, _run_page, _section, _tiles, needs_chrome,
 )
-from tests.test_dashboard_lanes import FOLD
 
 LABELS = ["Labelled ready", "Waiting", "Next in line", "Fed today", "Into the factory"]
 RENDERS = ["server", "script"]

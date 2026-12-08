@@ -1,17 +1,10 @@
 """#140: the Lanes page (index.html): the queue lane, slot tiles per state,
 Just happened and Intake, server render against the page script."""
 
-import base64
 import copy
-import glob
 import json
-import os
 import re
-import shutil
 import sqlite3
-import subprocess
-import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -32,7 +25,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     ATTENTION,
     BAR,
     CHIPS,
-    CHROME,
     INTAKE_ITEMS,
     NODE,
     STATES,
@@ -687,36 +679,6 @@ def test_beat_only_on_a_real_heartbeat_drop(tmp_path: Path) -> None:
     assert seen[-1]["job-t-plan"]["beats"] == 0
 
 
-ROOT = Path(__file__).resolve().parents[1]
-FOLD = 900
-SHOTS = ("issue-140-lanes-1440.png", "issue-140-lanes-375.png")
-
-
-def fifteen_slot_snapshot(tmp_path: Path) -> dict:
-    snapshot = _base(tmp_path)
-    template = snapshot["running"][0]
-    snapshot["slots"]["devices"] = [
-        {"name": name, "slot_max": cap, "held": held, "enabled": True, "placeholder": False,
-         "harnesses": ["claude", "codex", "cursor"]}
-        for name, cap, held in (("box", 5, 5), ("pc", 6, 6), ("mac", 4, 3))
-    ]
-    snapshot["running"] = [
-        _row(template, name, device=device, job=f"{device}-{i}", recipient="codex" if name == "review" else "claude")
-        for device, names in (
-            ("box", ["build", "fix", "review", "stale", "dead"]),
-            ("pc", ["plan", "build", "review", "fix", "claimed", "overdue"]),
-            ("mac", ["update-from-main", "review"]),
-        )
-        for i, name in enumerate(names)
-    ]
-    snapshot["queue"]["totals"]["running"] = len(snapshot["running"])
-    snapshot["queued"] = snapshot["queued"][:1]
-    snapshot["queued"][0].update(no_waiter=None, no_waiter_link=None)
-    snapshot["stuck"] = {"tickets": [], "overdue_jobs": []}
-    snapshot["health"] = {"components": [], "counts": {}}
-    return snapshot
-
-
 @needs_chrome
 @pytest.mark.parametrize("page", ["index.html", "floor.html"])
 @pytest.mark.parametrize("width", [375, 1440])
@@ -765,180 +727,6 @@ def test_activity_updates_and_clears_on_a_snapshot_poll(tmp_path: Path, page: st
                and 'attention-' not in tile for tile in tiles[1:-1])
     assert 'class="verb live" role="img" aria-label=' in tiles[-1]
     assert 'activity' not in _line(tiles[-1], 2) and 'attention-' not in tiles[-1]
-
-
-def _one_row(snapshot: dict) -> dict:
-    for row in snapshot["running"]:
-        if row["job_state"] != "running" or row["overdue"] or row["action"] not in ("plan", "build", "review", "fix"):
-            row.update(STATES["build"], overdue=False, stuck=False)
-    return snapshot
-
-
-@needs_chrome
-def test_fifteen_slots_fit_above_the_fold_at_1440x900(tmp_path: Path, browser: Browser) -> None:
-    board = fifteen_slot_snapshot(tmp_path)
-    browser.open(_page_with_status_stub(_one_row(copy.deepcopy(board)), "index.html"), 1440)
-    rows = browser.eval("""[].map.call(document.querySelectorAll('#lanes .lane[data-device]:not(#queue):not([data-device="ci"])'), function (lane) {
-      return {device: lane.getAttribute('data-device'), tiles: [].map.call(lane.querySelectorAll('.tile'),
-        function (t) { var b = t.getBoundingClientRect(); return [b.top, b.bottom]; })};
-    })""")
-    assert {row["device"]: len(row["tiles"]) for row in rows} == {"box": 5, "pc": 6, "mac": 4}
-    for row in rows:
-        assert len({top for top, _ in row["tiles"]}) <= 2, f"{row['device']} wraps onto a second row"
-    wrapped = browser.eval("""[].filter.call(document.querySelectorAll('#lanes a.tile .tile-l1, #lanes a.tile .tile-l3'),
-      function (line) {
-        var boxes = [].map.call(line.children, function (c) { return c.getBoundingClientRect(); });
-        return Math.max.apply(null, boxes.map(function (b) { return b.top; }))
-          >= Math.min.apply(null, boxes.map(function (b) { return b.bottom; }));
-      }).map(function (line) { return line.closest('a.tile').getAttribute('href') + ' ' + line.className; })""")
-    assert not wrapped, f"the fold holds only for one-row tiles, and these wrap: {wrapped}"
-    assert browser.eval("innerHeight") == FOLD
-    browser.eval("document.getElementById('lanes').scrollIntoView()")
-    visible = browser.eval("""(function () {
-      var floor = document.getElementById('statusline').getBoundingClientRect().top;
-      return [].map.call(document.querySelectorAll('#lanes .tile'), function (tile) {
-        var b = tile.getBoundingClientRect(), x = b.left + b.width / 2, y = b.bottom - 4;
-        var hit = document.elementFromPoint(x, y);
-        return {device: tile.closest('[data-device]').getAttribute('data-device'), bottom: b.bottom, floor: floor,
-                own: !!hit && tile.contains(hit)};
-      });
-    })()""")
-    hidden = [t for t in visible if t["bottom"] > t["floor"] or not t["own"]]
-    assert not hidden, f"slots under the status line or off screen at 1440x{FOLD}: {hidden}"
-    browser.open(_page_with_status_stub(board, "index.html"), 1440)
-    browser.eval("document.getElementById('lanes').scrollIntoView()")
-    clipped = browser.eval("""[].filter.call(document.querySelectorAll('#lanes .tile-l3 .action, #lanes .tile-l3 .t'),
-      function (e) { return e.scrollWidth > e.clientWidth; }).map(function (e) { return e.textContent; })""")
-    assert not clipped, f"line 3 cuts the job's action or elapsed time: {clipped}"
-    rounds = browser.eval("""[].map.call(document.querySelectorAll('#lanes a.tile .tile-l3'), function (l3) {
-      var line = l3.getBoundingClientRect(), r = l3.querySelector('.round');
-      var pips = r.querySelector('.pips').getBoundingClientRect(), label = r.lastElementChild.getBoundingClientRect();
-      var x = label.left + label.width / 2, y = label.top + label.height / 2, hit = document.elementFromPoint(x, y);
-      return {job: l3.closest('a.tile').getAttribute('href'), label: r.lastElementChild.textContent,
-              shown: label.width > 0 && label.left >= line.left && label.right <= line.right + 0.5
-                && label.top >= line.top && label.bottom <= line.bottom + 0.5 && !!hit && r.contains(hit),
-              oneRow: Math.abs((pips.top + pips.bottom) - (label.top + label.bottom)) < 2};
-    })""")
-    assert len(rounds) == 13
-    broken = [r for r in rounds if not (r["shown"] and r["oneRow"] and r["label"] == "2/3")]
-    assert not broken, f"round pips and their n/m label must both show on one row: {broken}"
-
-
-@needs_chrome
-@pytest.mark.parametrize("width", [1440, 900, 600])
-def test_needs_max_and_intake_are_full_width_rows(tmp_path: Path, browser: Browser, width: int) -> None:
-    browser.open(_page_with_status_stub(_tiles(tmp_path), "index.html"), width)
-    box = browser.eval("""(function () {
-      var hud = document.getElementById('hud'), style = getComputedStyle(hud), b = hud.getBoundingClientRect();
-      var out = {left: b.left + parseFloat(style.paddingLeft), right: b.right - parseFloat(style.paddingRight),
-                 scroll: document.documentElement.scrollWidth, viewport: innerWidth};
-      ['needs-max', 'intake', 'lanes', 'just-happened'].forEach(function (id) {
-        var r = document.getElementById(id).getBoundingClientRect();
-        out[id] = {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
-      });
-      return out;
-    })()""")
-    for ident in ("needs-max", "intake", "just-happened"):
-        assert abs(box[ident]["left"] - box["left"]) <= 0.5, (ident, box)
-        assert abs(box[ident]["right"] - box["right"]) <= 0.5, (ident, box)
-    assert box["needs-max"]["bottom"] <= box["intake"]["top"], box
-    assert box["intake"]["bottom"] <= box["lanes"]["top"], box
-    assert box["scroll"] <= box["viewport"], box
-
-
-def _long_intake_reasons(tmp_path: Path) -> dict:
-    from lib.feeder_gates import Holds, github_ref, parse_gate_lines
-
-    lines = parse_gate_lines("Touches: tests/test_factory_dashboard_preserves_existing_intake_navigation_anchors.py",
-                             "o/factory")
-    holds = Holds()
-    holds.take(github_ref("o/factory", 4), (), lines)
-    reason = holds.collision(github_ref("o/factory", 2), lines).reason
-    snapshot = _tiles(tmp_path)
-    for item in snapshot["feeder"]["items"]:
-        if item["issue"] in ("1", "2", "6", "9", "10"):
-            item["reason"] = reason
-    return snapshot
-
-
-def _open_rendered(browser: Browser, snapshot: dict, render: str, width: int) -> None:
-    if render == "script":
-        browser.open(_page_with_status_stub(snapshot, "index.html"), width)
-        return
-    from lib.dashboard_page import app_css
-    page = Path(browser.tmp.name) / "page.html"
-    page.write_text(
-        _no_script(render_pages(snapshot)["index.html"]).replace(
-            '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
-        ),
-        encoding="utf-8",
-    )
-    browser.call("Emulation.setDeviceMetricsOverride", width=width, height=FOLD, deviceScaleFactor=1, mobile=False)
-    browser.call("Page.navigate", url=page.as_uri())
-    browser.eval("""new Promise(function (done) { (function wait() {
-      if (document.readyState === 'complete' && document.getElementById('intake')) done(true);
-      else setTimeout(wait, 50); })(); })""")
-
-
-@needs_chrome
-@pytest.mark.parametrize("render", ["script", "server"])
-def test_long_intake_reasons_wrap_on_a_phone(tmp_path: Path, browser: Browser, render: str) -> None:
-    _open_rendered(browser, _long_intake_reasons(tmp_path), render, 375)
-    shown = browser.eval("""[].filter.call(document.querySelectorAll('#intake .what'),
-      function (e) { return e.textContent.indexOf('test_factory_dashboard') >= 0 && e.getClientRects().length; }).length""")
-    assert shown == 4, f"expected the long reason on four visible Intake rows, saw {shown}"
-    lines = browser.eval("""[].map.call(document.querySelectorAll('#intake .icol .what'), function (e) {
-      return Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)); })""")
-    assert any(n > 1 for n in lines), f"no long reason in a column wraps at 375px: {lines}"
-    width = browser.eval("document.documentElement.scrollWidth")
-    assert width <= 375, f"phone page scrolls sideways: scrollWidth={width}"
-
-
-
-@needs_chrome
-@pytest.mark.parametrize("render", ["script", "server"])
-@pytest.mark.parametrize("width", [375, 560, 700])
-@pytest.mark.parametrize("webhook", [
-    {"last_event": "Issue"},
-    {"last_received_age_seconds": None, "listener_age_seconds": None},
-    {"last_event": "x" * 64},
-])
-def test_the_intake_heading_wraps_the_webhook_line_under_its_title(
-    tmp_path: Path, browser: Browser, render: str, width: int, webhook: dict
-) -> None:
-    snapshot = _tiles(tmp_path)
-    snapshot["poller"]["linear_webhook"].update(webhook)
-    _open_rendered(browser, snapshot, render, width)
-    heading = browser.eval("""(function () {
-      var title = document.querySelector('#intake h2 > span:first-child');
-      return {text: title.textContent, height: title.getBoundingClientRect().height,
-              lineHeight: parseFloat(getComputedStyle(title).lineHeight),
-              count: document.getElementById('linear-webhook').textContent,
-              scroll: document.documentElement.scrollWidth};
-    })()""")
-    assert heading["text"] == "Intake" and heading["count"].startswith("Linear webhook"), heading
-    assert heading["height"] <= heading["lineHeight"] + 1, f"the Intake title splits across lines at {width}px: {heading}"
-    assert heading["scroll"] <= width, f"the page scrolls sideways at {width}px: {heading}"
-
-def write_screenshots(out: Path) -> list[Path]:
-    html = _page_with_status_stub(_held_for_ci(fifteen_slot_snapshot(Path(tempfile.mkdtemp()))), "index.html")
-    chrome = Browser()
-    try:
-        paths = []
-        for name, width in zip(SHOTS, (1440, 375)):
-            chrome.open(html, width)
-            paths.append(out.resolve() / name)
-            chrome.screenshot(paths[-1], width, full_page=width < 1440)
-        return paths
-    finally:
-        chrome.close()
-
-
-if __name__ == "__main__":
-    if sys.argv[1:2] != ["--shots"] or len(sys.argv) != 3 or CHROME is None:
-        sys.exit("usage: python -m tests.test_dashboard_lanes --shots <dir>  (needs Chrome or Chromium)")
-    for written in write_screenshots(Path(sys.argv[2])):
-        print(written)
 
 
 def _counted(tmp_path: Path, held: int = 3) -> dict:

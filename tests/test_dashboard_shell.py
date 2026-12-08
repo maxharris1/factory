@@ -37,8 +37,7 @@ from tests.dashboard_test_support import (
 )
 from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_pixelstrip import _node
-from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
-from tests.test_dashboard_lanes import FOLD
+from tests.dashboard_test_support import Browser, FOLD, _page_with_status_stub, needs_chrome
 
 PAGES = ("index.html", "job.html", "activity.html", "efficiency.html", "health.html", "evals.html", "settings.html",
          "ticket.html")
