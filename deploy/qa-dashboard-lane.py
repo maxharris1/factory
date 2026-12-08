@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import contextlib
 import importlib.util
 import json
@@ -91,6 +92,11 @@ DRAWER_PREFIX = "/session-drawer"
 DRAWER_COOKIE = "qa_lane_drawer"
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
+DRAWER_FRAME = base64.b64decode(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAg+Pkk+SVVVVVVVVWRdZGhoaGRkZGRoaGhwcHCDg4NwcHBoaHBwfHyDg4+Tj4eH"
+    "g4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgQQAQAAAAAAAAAAAAAA"
+    "AAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAKABADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCQgKBf/9k="
+)
 DRAWER_BURST = 40
 DRAWER_HEARTBEAT_SECONDS = 15.0
 DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
@@ -227,6 +233,10 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
             directory = replay / jobs[name]
             if name != "none":
                 directory.mkdir(parents=True)
+            if name == "live":
+                frames = directory / "browser" / "frames"
+                frames.mkdir(parents=True)
+                (frames / "000001.jpg").write_bytes(DRAWER_FRAME)
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
                              attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None)
         jobs[DRAWER_REPLAY] = connection.execute(
