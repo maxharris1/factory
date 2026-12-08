@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import html as htmllib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -18,7 +19,18 @@ from lib.item_owner import NOTE_LIMIT
 from lib.dashboard_static import read_asset
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.max_actions import ACTIONS, WHYS, Wait, applicable
-from tests import test_dashboard_machine as machine_test
+from lib.dispatch.poll import NudgeReader, PollLoop, sleep_on_either_clock
+from lib.settings_apply import LocalSpool
+from tests import test_dashboard_http as http_test, test_dashboard_machine as machine_test, test_dispatcher
+from tests.test_dashboard_http import (  # noqa: F401  (fixtures for the #3906 act tests)
+    actions_site,
+    audit,
+    fake_github,
+    linear_act_client,
+    serve_actions,
+    site,
+    spool,
+)
 from tests.dashboard_test_support import POLL_HARNESS, _section, _snapshot, needs_node, run_harness
 
 HEADING = {
@@ -4937,3 +4949,188 @@ def test_stale_held_answer_dropped_on_poll_unlocks_new_wait_choices(tmp_path: Pa
     assert after_poll["in-toast"] == ""
     assert _pressed_choices(after_poll["in-card"]) == []
     assert _pressed_choices(after_pick["in-card"]) == ["postgres"]
+
+
+ACT_AT = "2026-01-15T20:04:00Z"
+HINT = {"repo": "owner/repo", "ticket_id": "42", "at": "2026-12-07T12:00:00Z"}
+
+
+def _hints(spool: Path) -> list[dict]:
+    return json.loads((spool / ".nudge").read_text(encoding="utf-8"))
+
+
+def _write_hints(spool: Path, hints: object) -> None:
+    (spool / ".nudge").write_text(json.dumps(hints), encoding="utf-8")
+
+
+def _primed(spool: Path) -> NudgeReader:
+    reader = NudgeReader(spool)
+    assert reader.take() == ()
+    return reader
+
+
+def test_posted_acts_leave_nudge_hints_newest_last(linear_act_client, fake_github, spool: Path) -> None:
+    assert http_test.act(linear_act_client, "40", "approve-plan")[0] == 201
+    assert http_test.act(linear_act_client, "43", "answer")[0] == 201
+    assert len(fake_github.posts) == 2
+    assert _hints(spool) == [
+        {"repo": http_test.REPO, "ticket_id": "40", "at": ACT_AT},
+        {"repo": http_test.REPO, "ticket_id": "43", "at": ACT_AT},
+    ]
+    assert (spool / ".nudge").stat().st_mode & 0o777 == 0o640
+    assert [path.name for path in spool.iterdir()] == [".nudge"]
+
+
+def test_a_spooled_linear_act_leaves_a_hint_that_settings_apply_never_lists(
+    linear_act_client, spool: Path
+) -> None:
+    status, answer = http_test.act(linear_act_client, "AUT-7", "close")
+    assert status == 202
+    assert _hints(spool) == [{"repo": http_test.LINEAR_REPO, "ticket_id": "AUT-7", "at": ACT_AT}]
+    assert [item.name for item in LocalSpool(spool).read().files] == [f"{answer['id']}.json"]
+
+
+def test_a_nudge_hint_does_not_count_toward_the_pending_cap(linear_act_client, spool: Path) -> None:
+    for _ in range(http_test.server_module.MAX_PENDING):
+        assert http_test.act(linear_act_client, "AUT-7", "close")[0] == 202
+    assert (spool / ".nudge").exists()
+    assert http_test.act(linear_act_client, "AUT-7", "close") == (429, {"error": "busy"})
+
+
+def test_a_refused_act_leaves_no_nudge_hint(linear_act_client, spool: Path) -> None:
+    assert http_test.act(linear_act_client, "AUT-7", "answer") == (409, {"error": "not-applicable"})
+    assert list(spool.iterdir()) == []
+
+
+def test_a_nudge_hint_is_taken_once(tmp_path: Path) -> None:
+    reader = _primed(tmp_path)
+    _write_hints(tmp_path, [HINT, {**HINT, "repo": "Owner/Repo", "at": "later"}])
+    assert reader.take() == (("owner/repo", "42"),)
+    assert reader.take() == ()
+    _write_hints(tmp_path, [HINT, {**HINT, "at": "again"}])
+    assert reader.take() == (("owner/repo", "42"),)
+
+
+def test_hints_from_before_the_poller_started_start_no_reread(tmp_path: Path) -> None:
+    _write_hints(tmp_path, [HINT])
+    reader = NudgeReader(tmp_path)
+    assert reader.take() == ()
+    assert reader.take() == ()
+
+
+def _symlink(spool: Path) -> None:
+    target = spool.parent / "elsewhere.json"
+    target.write_text(json.dumps([HINT]), encoding="utf-8")
+    (spool / ".nudge").symlink_to(target)
+
+
+@pytest.mark.parametrize("plant", [
+    _symlink,
+    lambda spool: (spool / ".nudge").mkdir(),
+    lambda spool: os.mkfifo(spool / ".nudge"),
+    lambda spool: (spool / ".nudge").write_text("[{", encoding="utf-8"),
+    lambda spool: _write_hints(spool, HINT),
+    lambda spool: _write_hints(spool, [HINT] * 200),
+    lambda spool: _write_hints(spool, [{**HINT, "repo": "owner repo"}]),
+    lambda spool: _write_hints(spool, [{**HINT, "ticket_id": ""}]),
+    lambda spool: _write_hints(spool, [{**HINT, "ticket_id": "1" * 65}]),
+    lambda spool: _write_hints(spool, [{"repo": "owner/repo", "ticket_id": "42"}]),
+    lambda spool: _write_hints(spool, [{**HINT, "at": 7}]),
+    lambda spool: _write_hints(spool, ["owner/repo#42"]),
+], ids=["symlink", "directory", "fifo", "bad-json", "not-a-list", "oversized", "bad-repo",
+        "empty-ticket", "long-ticket", "no-at", "number-at", "not-an-object"])
+def test_a_malformed_or_planted_nudge_is_ignored(tmp_path: Path, plant) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    reader = _primed(spool)
+    plant(spool)
+    assert reader.take() == ()
+
+
+def test_the_sleep_between_cycles_ends_at_the_tick_a_hint_lands() -> None:
+    now = [0.0]
+    ticks: list[float] = []
+
+    def tick(seconds: float) -> None:
+        ticks.append(seconds)
+        now[0] += seconds
+
+    sleep_on_either_clock(60, wall=lambda: now[0], monotonic=lambda: now[0], sleep=tick,
+                          wake=lambda: now[0] >= 3)
+    assert ticks == [1.0, 1.0, 1.0]
+
+
+class _NudgedDispatcher:
+    def __init__(self) -> None:
+        self.cycle_clock = None
+        self.events: list[object] = []
+
+    def poll_once(self, source: object) -> None:
+        self.events.append("cycle")
+
+    def poll_nudged(self, source: object, keys) -> None:
+        self.events.append(("nudge", tuple(keys)))
+
+
+def test_a_hint_wakes_the_poll_loop_before_the_next_full_cycle(tmp_path: Path) -> None:
+    dispatcher = _NudgedDispatcher()
+    reader = NudgeReader(tmp_path)
+
+    def sleep(seconds: float, wake=None) -> None:
+        if wake is not None and "nudge" not in str(dispatcher.events):
+            _write_hints(tmp_path, [HINT])
+        if wake is not None:
+            wake()
+
+    PollLoop(dispatcher, object(), sleep=sleep, interval_seconds=60, nudges=reader).run(
+        max_polls=2, after_poll=lambda: dispatcher.events.append("push"))
+    assert dispatcher.events == [
+        "cycle", "push", ("nudge", (("owner/repo", "42"),)), "push", "cycle", "push",
+    ]
+
+
+class _StaleSource(test_dispatcher.FakeSource):
+    def __init__(self, stale, fresh) -> None:
+        super().__init__(stale)
+        self.fresh = fresh
+        self.fresh_reads: list[tuple[str, str]] = []
+
+    def fresh_ticket(self, ref):
+        self.fresh_reads.append((ref.repo, ref.ticket_id))
+        return self.fresh if (ref.repo, ref.ticket_id) == ("owner/repo", "42") else None
+
+
+def test_a_nudge_rereads_only_the_acted_on_ticket_and_moves_it_out_of_waiting_max(tmp_path: Path) -> None:
+    helpers = test_dispatcher
+    dispatcher, queue = helpers.setup(tmp_path)
+    head = "a" * 40
+    helpers.seed_review_job(dispatcher, queue, head)
+    question = helpers.comment("questions-1", helpers.QUESTIONS, author="claude-login", created_at=1)
+    answer = helpers.comment("answers-1", helpers.ANSWERS, author="grok-login", created_at=2)
+    dispatcher.process(helpers.ticket(question, head=head))
+    helpers.track(queue)
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES ('owner/repo', '43', 'github', 0)"
+        )
+    source = _StaleSource(helpers.ticket(question, head=head), helpers.ticket(question, answer, head=head))
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    reader = _primed(spool)
+    _write_hints(spool, [HINT])
+    seen: list[tuple[str | None, list[tuple[str, str]]]] = []
+
+    def push() -> None:
+        seen.append((helpers.workflow_state(queue), list(source.fresh_reads)))
+        source.fresh_reads.clear()
+
+    def sleep(seconds: float, wake=None) -> None:
+        if wake is not None:
+            wake()
+
+    PollLoop(dispatcher, source, sleep=sleep, interval_seconds=60, nudges=reader).run(
+        max_polls=2, after_poll=push)
+    assert [state for state, _ in seen[:2]] == ["waiting-max", "review"]
+    assert seen[1][1] == [("owner/repo", "42")]
+    assert len(seen) == 3
+    assert helpers.handled_outcome(queue, "answers-1") == "resumed-review"

@@ -28,7 +28,7 @@ from lib import cli
 from lib.commands import poll as poll_command
 
 class Loop:
-    def __init__(self, dispatcher, source, sleep=time.sleep):
+    def __init__(self, dispatcher, source, sleep=time.sleep, nudges=None):
         self.sleep = sleep
     def cycle_state(self):
         return None, None
