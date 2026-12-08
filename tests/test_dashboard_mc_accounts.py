@@ -20,7 +20,7 @@ from lib.dashboard_pages import accounts, system
 from lib.dashboard_pages.shell import LIVE_PAGES
 from lib.dashboard_static import read_asset
 from lib.dispatch.helpers import _router_picks
-from tests import test_dashboard_routing_editor as live_editor
+from tests import dashboard_test_support as live_editor
 from tests import dashboard_test_support as legacy
 from tests.test_dashboard import add_job, make_db
 from tests.dashboard_test_support import (
@@ -749,12 +749,12 @@ def test_saved_ordered_pool_ssr(tmp_path: Path) -> None:
         ],
         "qa": [{"harness": "claude", "model": "claude-haiku-5-5", "effort": "medium"}],
     }
-    baseline = accounts.routing_model(live_editor._snapshot(db, log, yml))
+    baseline = accounts.routing_model(live_editor.routing_snapshot(db, log, yml))
     saved = live_editor._save(
         db, yml, "saved-ordered", {"shares": live_editor.OVERRIDE, "pools": pools}, expect=None,
     )
     assert saved.result == "applied"
-    view = accounts.routing_model(live_editor._snapshot(db, log, yml))
+    view = accounts.routing_model(live_editor.routing_snapshot(db, log, yml))
     for role, pool in pools.items():
         panel = accounts.routing_panel(view, selected=role)
         rows = _routing_rows(panel)
@@ -767,7 +767,7 @@ def test_saved_ordered_pool_ssr(tmp_path: Path) -> None:
         assert _parse_role_buttons(panel)[role]["summary"] == f"{first['harness']} 100"
         assert "<select" not in panel and "data-op=" not in panel and "data-move=" not in panel
     assert live_editor._reset(db, yml, "reset-ordered", expect=saved.row).result == "applied"
-    reset = accounts.routing_model(live_editor._snapshot(db, log, yml))
+    reset = accounts.routing_model(live_editor.routing_snapshot(db, log, yml))
     for role in pools:
         panel = accounts.routing_panel(reset, selected=role)
         default_panel = accounts.routing_panel(baseline, selected=role)
@@ -2689,7 +2689,7 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     yml = live_editor._yml(tmp_path)
     if saved:
         assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     model = _ordered_ctl(role, "gemini", **{"data-field": "model"})
     out = _drive_mix(tmp_path / "edit", snapshot, [
         _ordered_role(role), live_editor._set(model, value="gemini-4-hydrogen"), SAVE_MIX, SETTLE,
@@ -2718,7 +2718,7 @@ def test_pool_only_request_preserves_shares_after_apply(tmp_path, saved, role):
     assert isinstance(request, settings_apply.RoutingRequest)
     outcome = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert outcome.result == "applied"
-    updated = live_editor._snapshot(db, log, yml)
+    updated = live_editor.routing_snapshot(db, log, yml)
     editor = updated["routing_editor"]
     rows = copy.deepcopy(snapshot["routing_editor"]["rows"])
     if role in ("review", "build", "plan"):
@@ -2820,7 +2820,7 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
                  {"harness": "codex", "model": "gpt-6.2-astra", "effort": "low"}],
     }, "name": "Monday mix", "shares": live_editor.OVERRIDE}
     live_editor._save(db, yml, "req-1", saved, expect=None)
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     assert snapshot["routing_editor"]["pools"] == saved["pools"]
     model = _ordered_ctl("plan", "claude", **{"data-field": "model"})
     effort = _ordered_ctl("plan", "claude", **{"data-field": "effort"})
@@ -2851,7 +2851,7 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
     assert isinstance(request, settings_apply.RoutingRequest)
     applied = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert applied.result == "applied"
-    editor = live_editor._snapshot(db, log, yml)["routing_editor"]
+    editor = live_editor.routing_snapshot(db, log, yml)["routing_editor"]
     assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, saved["name"])
 
 
@@ -2860,9 +2860,9 @@ def test_ordered_pool_save_preserves_overlay_and_name(tmp_path):
                                                        ("plan", "gemini", True)])
 def test_pool_edit_rebases_onto_changed_membership_before_save(tmp_path, role, dropped, moves):
     db, log = live_editor.seeded(tmp_path / "db")
-    snapshot = live_editor._snapshot(db, log, live_editor._yml(tmp_path))
+    snapshot = live_editor.routing_snapshot(db, log, live_editor._yml(tmp_path))
     after_yml = live_editor._yml(tmp_path, drop=((dropped, role),), name="after.yml")
-    after = live_editor._snapshot(db, log, after_yml)
+    after = live_editor.routing_snapshot(db, log, after_yml)
     after["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     assert dropped in [c["harness"] for c in _pool_of(snapshot, role)]
     assert snapshot["routing_editor"]["version"] is after["routing_editor"]["version"] is None
@@ -2885,7 +2885,7 @@ def test_pool_edit_rebases_onto_changed_membership_before_save(tmp_path, role, d
     }).encode(), "req-2")
     applied = live_editor._save(db, after_yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert applied.result == "applied"
-    assert _pool_of(live_editor._snapshot(db, log, after_yml), role) == rebased
+    assert _pool_of(live_editor.routing_snapshot(db, log, after_yml), role) == rebased
 
 
 @needs_node
@@ -2898,7 +2898,7 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
                  {"harness": "codex", "model": "gpt-6.2-astra", "effort": "low"}],
     }, "name": "Monday mix", "shares": live_editor.OVERRIDE}
     assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     model = _ordered_ctl("review", "claude", **{"data-field": "model"})
     effort = _ordered_ctl("review", "claude", **{"data-field": "effort"})
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -2931,7 +2931,7 @@ def test_review_model_and_effort_save_with_shares_and_read_back(tmp_path):
     assert isinstance(request, settings_apply.RoutingRequest)
     applied = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert applied.result == "applied"
-    updated = live_editor._snapshot(db, log, yml)
+    updated = live_editor.routing_snapshot(db, log, yml)
     editor = updated["routing_editor"]
     assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, saved["name"])
     assert _pool_of(updated, "review") == review
@@ -2985,7 +2985,7 @@ def _build_fixture(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     assert live_editor._save(db, live_editor._yml(tmp_path), "req-1", BUILD_SAVED, expect=None).result == "applied"
     yml = _after_yml(tmp_path, _subtype_cursor_no_gemini_build)
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     seats = {row["harness"]: row["build"] for row in snapshot["routing_editor"]["rows"]}
     assert (seats["codex"]["listed"], seats["codex"]["on"]) == (True, False)
     assert (seats["gemini"]["listed"], seats["gemini"]["flag"]) == (False, "unlisted")
@@ -3047,7 +3047,7 @@ def test_build_model_and_effort_save_with_shares_and_read_back(tmp_path):
                  "value": shares, "pools": pools, "name": BUILD_SAVED["name"]},
     }]
     assert _apply(db, yml, live_editor._posts(out)[0]["body"]).result == "applied"
-    updated = live_editor._snapshot(db, log, yml)
+    updated = live_editor.routing_snapshot(db, log, yml)
     editor = updated["routing_editor"]
     assert (editor["version"], editor["pools"], editor["name"]) == (2, pools, BUILD_SAVED["name"])
     for slot in ("build", "build:feature", "build:bug", "build:refactor", "build:perf"):
@@ -3088,7 +3088,7 @@ def test_build_pool_only_save_sends_saved_shares_without_the_unlisted_row(tmp_pa
     refused = _apply(db, yml, {**post["body"], "value": None}, "req-null")
     assert (refused.result, refused.error) == ("refused", "unknown-harness")
     assert _apply(db, yml, post["body"]).result == "applied"
-    assert _pool_of(live_editor._snapshot(db, log, yml), "build:perf") == build
+    assert _pool_of(live_editor.routing_snapshot(db, log, yml), "build:perf") == build
 
 
 def _review_inherits(roles):
@@ -3102,7 +3102,7 @@ def test_build_save_skips_the_total_of_a_role_with_no_seats(tmp_path, edit):
     yml = _after_yml(tmp_path, _review_inherits)
     shares = {h: {k: v for k, v in s.items() if k != "review"} for h, s in live_editor.OVERRIDE.items()}
     assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     assert not any(row["review"]["listed"] for row in snapshot["routing_editor"]["rows"])
     change = (live_editor._set(_ordered_ctl("build", "codex", **{"data-field": "effort"}), value="max")
               if edit == "pool" else ["click", MORE_CODEX])
@@ -3129,9 +3129,9 @@ def _drop_gemini_review_effort(roles):
 @needs_node
 def test_review_pool_edit_rebases_onto_reordered_tracked_pool(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
-    snapshot = live_editor._snapshot(db, log, live_editor._yml(tmp_path))
+    snapshot = live_editor.routing_snapshot(db, log, live_editor._yml(tmp_path))
     after_yml = _after_yml(tmp_path, _swap_first_two("review"))
-    after = live_editor._snapshot(db, log, after_yml)
+    after = live_editor.routing_snapshot(db, log, after_yml)
     after["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     assert [c["harness"] for c in _pool_of(after, "review")][:2] == [
         c["harness"] for c in _pool_of(snapshot, "review")][1::-1]
@@ -3149,7 +3149,7 @@ def test_review_pool_edit_rebases_onto_reordered_tracked_pool(tmp_path):
     }).encode(), "req-2")
     applied = live_editor._save(db, after_yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert applied.result == "applied"
-    assert _pool_of(live_editor._snapshot(db, log, after_yml), "review") == rebased
+    assert _pool_of(live_editor.routing_snapshot(db, log, after_yml), "review") == rebased
 
 
 def _feed(db, yml, body, request_id):
@@ -3164,11 +3164,11 @@ def test_review_pool_edit_survives_newer_version_and_conflict_then_discard_loads
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path)
     assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     newer = [{**c, "effort": "max"} if c["harness"] == "codex" else c for c in _pool_of(snapshot, "review")]
     assert live_editor._save(db, yml, "req-2", {"shares": live_editor.OVERRIDE, "pools": {"review": newer}},
                              expect=1).result == "applied"
-    later = live_editor._snapshot(db, log, yml)
+    later = live_editor.routing_snapshot(db, log, yml)
     later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     assert (snapshot["routing_editor"]["version"], later["routing_editor"]["version"]) == (1, 2)
     assert _pool_of(later, "review") == newer
@@ -3210,7 +3210,7 @@ def test_review_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp
     }
     assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
     routing_settings.add_model(db, "cursor", "claude-opus-5-5")
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     saved_model = next(c["model"] for c in _pool_of(snapshot, "review") if c["harness"] == "cursor")
     edited = [{**c, "model": "claude-opus-5-5"} for c in _pool_of(snapshot, "review") if c["harness"] == "cursor"]
     expected = {"target": "routing", "op": "save", "expect": 1, "value": None, "pools": {"review": edited}}
@@ -3219,7 +3219,7 @@ def test_review_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp
     refused = live_editor._with_results(snapshot, live_editor._result_row(
         "mix-request", result="refused", new=None, error=refusal.error))
     assert live_editor._reset(db, yml, "reset-request", expect=1).result == "applied"
-    defaults = live_editor._snapshot(db, log, yml)
+    defaults = live_editor.routing_snapshot(db, log, yml)
     defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
     defaults = live_editor._with_results(defaults, live_editor._result_row(
         "reset-request", op="reset", previous="v1", new="defaults"))
@@ -3256,7 +3256,7 @@ def test_build_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp_
     }
     assert live_editor._save(db, yml, "req-1", shares, expect=None).result == "applied"
     routing_settings.add_model(db, "cursor", "gpt-6.2-astra")
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     saved_model = next(c["model"] for c in _pool_of(snapshot, "build") if c["harness"] == "cursor")
     edited = [{**c, "model": "gpt-6.2-astra"} if c["harness"] == "cursor" else c
               for c in _pool_of(snapshot, "build") if c["harness"] != "codex"]
@@ -3272,7 +3272,7 @@ def test_build_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp_
     refused = live_editor._with_results(snapshot, live_editor._result_row(
         "mix-request", result="refused", new=None, error=refusal.error))
     assert live_editor._reset(db, yml, "reset-request", expect=1).result == "applied"
-    defaults = live_editor._snapshot(db, log, yml)
+    defaults = live_editor.routing_snapshot(db, log, yml)
     defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
     defaults = live_editor._with_results(defaults, live_editor._result_row(
         "reset-request", op="reset", previous="v1", new="defaults"))
@@ -3304,8 +3304,8 @@ def test_build_model_cross_family_refusal_keeps_edit_then_discard_and_reset(tmp_
 ], ids=["review-default-effort", "plan-both-reordered"])
 def test_pool_edit_that_cannot_rebase_is_discarded_not_saved(tmp_path, role, mutate, drop, move):
     db, log = live_editor.seeded(tmp_path / "db")
-    snapshot = live_editor._snapshot(db, log, live_editor._yml(tmp_path))
-    after = live_editor._snapshot(db, log, _after_yml(tmp_path, mutate, drop=drop))
+    snapshot = live_editor.routing_snapshot(db, log, live_editor._yml(tmp_path))
+    after = live_editor.routing_snapshot(db, log, _after_yml(tmp_path, mutate, drop=drop))
     after["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     assert after["routing_editor"]["state"] == "ok"
     assert snapshot["routing_editor"]["version"] is after["routing_editor"]["version"] is None
@@ -3651,9 +3651,9 @@ def test_ordered_add_the_catalog_drops_before_save_is_removed_not_saved(tmp_path
     qa = [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}]
     saved = {"pools": {"qa": qa}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
     assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
-    first = live_editor._snapshot(db, log, yml)
+    first = live_editor.routing_snapshot(db, log, yml)
     after_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="after.yml")
-    later = live_editor._snapshot(db, log, after_yml)
+    later = live_editor.routing_snapshot(db, log, after_yml)
     later["generated_at_epoch"] = first["generated_at_epoch"] + 5
     assert later["routing_editor"]["state"] == "ok" and not later["routing_editor"]["catalog"].get("cursor")
     assert _pool_of(later, "plan") == _pool_of(first, "plan")
@@ -3690,7 +3690,7 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
     qa = [{"harness": "claude", "model": "claude-opus-5-5", "effort": "max"}]
     saved = {"pools": {"qa": qa}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
     assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("plan"), ["click", _add_btn("plan", "cursor")],
         ["click", _ordered_ctl("plan", "cursor", **{"data-move": "up"})],
@@ -3721,7 +3721,7 @@ def test_ordered_add_save_matches_request_and_reads_back(tmp_path):
     assert isinstance(request, settings_apply.RoutingRequest)
     applied = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert applied.result == "applied"
-    updated = live_editor._snapshot(db, log, yml)
+    updated = live_editor.routing_snapshot(db, log, yml)
     assert updated["routing_editor"]["pools"]["plan"] == plan
     assert _pool_of(updated, "plan") == plan
     reloaded = _drive_mix(tmp_path / "reload", updated, [
@@ -3748,7 +3748,7 @@ def _review_add_fixture(tmp_path, saved):
     if saved:
         mix = {"pools": {"qa": REVIEW_ADD_QA}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
         assert live_editor._save(db, yml, "req-1", mix, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     assert "cursor" not in [c["harness"] for c in _pool_of(snapshot, "review")]
     assert snapshot["routing_editor"]["catalog"]["cursor"]
     return db, log, yml, snapshot
@@ -3869,7 +3869,7 @@ def test_review_add_save_matches_request_and_reads_back(tmp_path, saved, bump):
     (post,) = live_editor._posts(out)
     assert post == {"url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"], "body": body}
     assert _apply(db, yml, post["body"]).result == "applied"
-    updated = live_editor._snapshot(db, log, yml)
+    updated = live_editor.routing_snapshot(db, log, yml)
     editor = updated["routing_editor"]
     assert editor["pools"]["review"] == review and _pool_of(updated, "review") == review
     seats = {row["harness"]: row["review"] for row in editor["rows"]}
@@ -3903,7 +3903,7 @@ def _lone_review_fixture(tmp_path):
 @needs_node
 def test_review_add_never_takes_traffic_without_an_eligible_incumbent(tmp_path):
     db, log, _, orphaned = _lone_review_fixture(tmp_path)
-    snapshot = live_editor._snapshot(db, log, orphaned)
+    snapshot = live_editor.routing_snapshot(db, log, orphaned)
     seats = {row["harness"]: row["review"] for row in snapshot["routing_editor"]["rows"]}
     assert (seats["cursor"]["listed"], seats["cursor"]["on"]) == (True, False)
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -3924,8 +3924,8 @@ def test_review_add_never_takes_traffic_without_an_eligible_incumbent(tmp_path):
 @needs_node
 def test_review_add_stays_at_zero_when_a_poll_removes_every_incumbent(tmp_path):
     db, log, held, orphaned = _lone_review_fixture(tmp_path)
-    snapshot = live_editor._snapshot(db, log, held)
-    later = live_editor._snapshot(db, log, orphaned, at=live_editor.POLLED_AT + 5)
+    snapshot = live_editor.routing_snapshot(db, log, held)
+    later = live_editor.routing_snapshot(db, log, orphaned, at=live_editor.POLLED_AT + 5)
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("review"), ["click", _add_btn("review", "claude")], ["grab", "routing"],
         ["poll", later], ["grab", "routing"], ["read", live_editor.SAVE], SAVE_MIX,
@@ -3944,8 +3944,8 @@ def test_review_add_preview_keeps_the_rebased_pool_order(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     narrow = live_editor._yml(tmp_path, drop=(("cursor", "review"), ("gemini", "review")), name="narrow.yml")
     wider = live_editor._yml(tmp_path, drop=(("cursor", "review"),), name="wider.yml")
-    snapshot = live_editor._snapshot(db, log, narrow)
-    later = live_editor._snapshot(db, log, wider, at=live_editor.POLLED_AT + 5)
+    snapshot = live_editor.routing_snapshot(db, log, narrow)
+    later = live_editor.routing_snapshot(db, log, wider, at=live_editor.POLLED_AT + 5)
     assert [c["harness"] for c in _pool_of(later, "review")] == ["codex", "claude", "gemini"]
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("review"), ["click", _add_btn("review", "cursor")], ["poll", later],
@@ -3957,7 +3957,7 @@ def test_review_add_preview_keeps_the_rebased_pool_order(tmp_path):
     sent = [c["harness"] for c in post["body"]["pools"]["review"]]
     assert shown == sent == ["codex", "claude", "cursor", "gemini"]
     assert _apply(db, wider, post["body"]).result == "applied"
-    updated = live_editor._snapshot(db, log, wider)
+    updated = live_editor.routing_snapshot(db, log, wider)
     reloaded = _drive_mix(tmp_path / "reload", updated, [_ordered_role("review"), ["grab", "routing"]])
     (html,) = _grabs(reloaded)
     assert [r["harness"] for r in _parse_routing_detail(html)["rows"]] == sent
@@ -3981,7 +3981,7 @@ def _build_add_fixture(tmp_path, saved):
     if saved:
         mix = {"pools": {"qa": REVIEW_ADD_QA}, "name": "Monday mix", "shares": BUILD_ADD_SHARES}
         assert live_editor._save(db, yml, "req-1", mix, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     assert "gemini" not in [c["harness"] for c in _pool_of(snapshot, "build")]
     gemini = next(row for row in snapshot["routing_editor"]["rows"] if row["harness"] == "gemini")
     assert (gemini["difficulty"], gemini["build"]["listed"]) == ("easy" if saved else "hard", False)
@@ -4033,7 +4033,7 @@ def test_build_add_lean_any_without_a_row_and_kept(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")))
     routing_settings.add_model(db, "cursor", "grok-4.7-xhigh")
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     assert "cursor" not in [row["harness"] for row in snapshot["routing_editor"]["rows"]]
     assert snapshot["routing_editor"]["catalog"]["cursor"]
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -4048,7 +4048,7 @@ def test_build_add_lean_any_without_a_row_and_kept(tmp_path):
     assert post["body"]["value"]["cursor"] == {"difficulty": "hard", "build": 0}
     assert post["body"]["pools"]["build"][-1]["harness"] == "cursor"
     assert _apply(db, yml, post["body"]).result == "applied"
-    rows = live_editor._snapshot(db, log, yml)["routing_editor"]["rows"]
+    rows = live_editor.routing_snapshot(db, log, yml)["routing_editor"]["rows"]
     row = next(r for r in rows if r["harness"] == "cursor")
     assert (row["difficulty"], row["build"]["listed"], row["build"]["on"], row["build"]["share"]) == (
         "hard", True, True, 0)
@@ -4130,7 +4130,7 @@ def test_build_add_save_matches_request_and_reads_back(tmp_path, saved, bump):
         body["name"] = "Monday mix"
     assert post == {"url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"], "body": body}
     assert _apply(db, yml, post["body"]).result == "applied"
-    updated = live_editor._snapshot(db, log, yml)
+    updated = live_editor.routing_snapshot(db, log, yml)
     editor = updated["routing_editor"]
     assert editor["pools"]["build"] == build and _pool_of(updated, "build") == build
     seats = {row["harness"]: row["build"] for row in editor["rows"]}
@@ -4168,8 +4168,8 @@ def test_build_add_lost_to_a_poll_keeps_no_share_edit(tmp_path, saved, other):
     later_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="later.yml")
     if saved:
         assert live_editor._save(db, yml, "req-1", {"shares": CURSOR_REVIEW_SHARES}, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
-    later = live_editor._snapshot(db, log, later_yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
+    later = live_editor.routing_snapshot(db, log, later_yml)
     later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     assert snapshot["routing_editor"]["catalog"]["cursor"] and not later["routing_editor"]["catalog"]["cursor"]
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -4214,10 +4214,10 @@ def test_build_add_lost_to_a_poll_returns_its_shares(tmp_path, saved, edits):
     later_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), ("cursor", "review")), name="later.yml")
     if saved:
         assert live_editor._save(db, yml, "req-1", {"shares": DONOR_SHARES}, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     unchanged = copy.deepcopy(snapshot)
     unchanged["generated_at_epoch"] += 2
-    later = live_editor._snapshot(db, log, later_yml)
+    later = live_editor.routing_snapshot(db, log, later_yml)
     later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     lean = "easy" if saved else "any"
     steps = {
@@ -4272,8 +4272,8 @@ def test_build_add_lost_to_a_poll_refunds_its_own_donor(tmp_path, case):
     if case.startswith("saved"):
         shares = GEMINI_ADD_SHARES if chain else SPLIT_SHARES
         assert live_editor._save(db, yml, "req-1", {"shares": shares}, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
-    later = live_editor._snapshot(db, log, later_yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
+    later = live_editor.routing_snapshot(db, log, later_yml)
     later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     gemini_edits = [["click", _add_btn("build", "gemini")], *[["click", GEMINI_BUILD_MORE]] * 11]
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -4290,7 +4290,7 @@ def test_build_add_lost_to_a_poll_refunds_its_own_donor(tmp_path, case):
     (post,) = live_editor._posts(out)
     assert {h: f"{v['build']}%" for h, v in post["body"]["value"].items() if "build" in v} == expected
     assert _apply(db, later_yml, post["body"]).result == "applied"
-    seats = {row["harness"]: row["build"] for row in live_editor._snapshot(db, log, later_yml)["routing_editor"]["rows"]}
+    seats = {row["harness"]: row["build"] for row in live_editor.routing_snapshot(db, log, later_yml)["routing_editor"]["rows"]}
     assert {h: f"{seats[h]['share'] or 0}%" for h in expected} == expected
 
 
@@ -4303,8 +4303,8 @@ def test_build_add_keeps_its_share_when_its_donor_leaves(tmp_path, saved):
     later_yml = live_editor._yml(tmp_path, drop=(("cursor", "build"), (donor, "build")), name="later.yml")
     if saved:
         assert live_editor._save(db, yml, "req-1", {"shares": DONOR_SHARES}, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
-    later = live_editor._snapshot(db, log, later_yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
+    later = live_editor.routing_snapshot(db, log, later_yml)
     later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5
     out = _drive_mix(tmp_path / "node", snapshot, [
         _ordered_role("build"), ["click", _add_btn("build", "cursor")], ["click", CURSOR_BUILD_MORE],
@@ -4341,7 +4341,7 @@ def _refused_then_defaults(db, log, yml, snapshot, refusal, *, expect):
     refused = live_editor._with_results(snapshot, live_editor._result_row(
         "mix-request", result="refused", new=None, error=refusal.error))
     assert live_editor._reset(db, yml, "reset-request", expect=expect).result == "applied"
-    defaults = live_editor._snapshot(db, log, yml)
+    defaults = live_editor.routing_snapshot(db, log, yml)
     defaults["generated_at_epoch"] = refused["generated_at_epoch"] + 5
     return refused, live_editor._with_results(defaults, live_editor._result_row(
         "reset-request", op="reset", previous=f"v{expect}", new="defaults"))
@@ -4352,7 +4352,7 @@ def test_build_add_cross_family_refusal_keeps_addition_then_discard_and_reset(tm
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path, drop=(("codex", "build"),))
     assert live_editor._save(db, yml, "req-1", ADD_REFUSAL_SHARES, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     build = _pool_of(snapshot, "build")
     assert "codex" not in [c["harness"] for c in build]
     value = {
@@ -4402,7 +4402,7 @@ def test_plan_add_changed_refusal_keeps_addition_then_discard_and_reset(tmp_path
     yml = live_editor._yml(tmp_path)
     mix = {"pools": {"qa": REVIEW_ADD_QA}, "name": "Monday mix", "shares": live_editor.OVERRIDE}
     assert live_editor._save(db, yml, "req-1", mix, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     plan = _pool_of(snapshot, "plan")
     assert [c["harness"] for c in plan] == ["claude", "codex", "gemini"]
     added = {"harness": "cursor", "model": "grok-4.7-xhigh", "effort": plan[-1]["effort"]}
@@ -4417,7 +4417,7 @@ def test_plan_add_changed_refusal_keeps_addition_then_discard_and_reset(tmp_path
     assert live_editor._save(db, yml, "req-2", {**mix, "name": "Tuesday mix"}, expect=1).result == "applied"
     refusal = _feed(db, yml, expected, "mix-request")
     assert (refusal.result, refusal.error) == ("refused", "changed")
-    later = live_editor._snapshot(db, log, yml)
+    later = live_editor.routing_snapshot(db, log, yml)
     assert later["routing_editor"]["version"] == 2 and _pool_of(later, "plan") == plan
     refused, defaults = _refused_then_defaults(db, log, yml, later, refusal, expect=2)
     add = _add_btn("plan", "cursor")
@@ -6453,7 +6453,7 @@ def test_legacy_omitted_gemini_appears_in_add_and_clamping_steppers_work(tmp_pat
         "gemini": {"difficulty": "hard"},
     }
     assert live_editor._save(db, yml, "req-v22", live_v22, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     out = _drive_mix(tmp_path / "node", snapshot, [
         ["grab", "routing"],
         ["click", {"attr": {"aria-label": "5 fewer in 100 for cursor build"}}],
@@ -6480,7 +6480,7 @@ def test_remove_harness_auto_rebalances_and_disables_last_row(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path)
     assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     remove_gemini = {"attr": {"data-ctl": "remove", "data-role": "build", "data-harness": "gemini"}}
     remove_codex = {"attr": {"data-ctl": "remove", "data-role": "build", "data-harness": "codex"}}
     remove_claude = {"attr": {"data-ctl": "remove", "data-role": "build", "data-harness": "claude"}}
@@ -6507,7 +6507,7 @@ def test_direct_share_input_validates_total_100_and_saves_plan_split(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path)
     assert live_editor._save(db, yml, "req-1", live_editor.OVERRIDE, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     claude_plan = {"attr": {"data-field": "share", "data-role": "plan", "data-harness": "claude"}}
     codex_plan = {"attr": {"data-field": "share", "data-role": "plan", "data-harness": "codex"}}
     out = _drive_mix(tmp_path / "node", snapshot, [
@@ -6536,7 +6536,7 @@ def test_catalog_model_removal_blocks_in_use_and_removes_unused(tmp_path):
     db, log = live_editor.seeded(tmp_path / "db")
     yml = live_editor._yml(tmp_path)
     routing_settings.add_model(db, "claude", "claude-unused-test")
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     in_use_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-opus-5-5"}}
     unused_btn = {"attr": {"data-op": "remove-model", "data-harness": "claude", "data-model": "claude-unused-test"}}
     applied = live_editor._with_results(snapshot, live_editor._result_row(
@@ -6587,7 +6587,7 @@ def _apply_post(db, log, yml, body):
     assert isinstance(request, settings_apply.RoutingRequest)
     outcome = live_editor._save(db, yml, request.id, {"shares": request.value, **request.mix}, expect=request.expect)
     assert outcome.result == "applied"
-    return live_editor._snapshot(db, log, yml)["routing_editor"]
+    return live_editor.routing_snapshot(db, log, yml)["routing_editor"]
 
 
 @needs_node
@@ -6601,7 +6601,7 @@ def test_mix_name_save_bodies(tmp_path, case):
         "cleared": {"shares": live_editor.OVERRIDE, "pools": NAME_POOLS, "name": "Monday mix"},
     }[case]
     assert live_editor._save(db, yml, "req-1", saved, expect=None).result == "applied"
-    snapshot = live_editor._snapshot(db, log, yml)
+    snapshot = live_editor.routing_snapshot(db, log, yml)
     out = _drive_mix(tmp_path / "node", snapshot, [
         _type_name("" if case == "cleared" else "  canary  "), SAVE_MIX, SETTLE,
     ])
@@ -6638,7 +6638,7 @@ def test_mix_rename_keeps_the_saved_shares_and_dispatch_picks(tmp_path):
     config = live_editor._config(yml)
     assert live_editor._save(db, yml, "req-1", {"shares": NAME_SHARES, "name": "Canary"}, expect=None).result == "applied"
     before = _stored_mix_and_picks(db, config)
-    out = _drive_mix(tmp_path / "node", live_editor._snapshot(db, log, yml), [
+    out = _drive_mix(tmp_path / "node", live_editor.routing_snapshot(db, log, yml), [
         ["append", {"pick": MIX_NAME, "value": " 2"}], SAVE_MIX, SETTLE,
     ])
     (post,) = live_editor._posts(out)
