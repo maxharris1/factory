@@ -32,7 +32,6 @@ from lib.dashboard_page import page_script, render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
 from lib.exposure import Exposure
 from lib.role_router import load_routing_yml
-from lib.routing_settings import change
 from lib.schema import EFFORTS
 from lib.usage_readings import Reading
 from tests.test_dashboard import GH_OAUTH, NOW, add_job, add_ticket, make_db, seeded  # noqa: F401
@@ -1856,6 +1855,8 @@ def _config(path: Path):
 
 
 def _save(db, yml, request_id, value, *, expect, actor="max", now=NOW - 300):
+    from lib.routing_settings import change
+
     return change(
         db,
         _config(yml),
@@ -1870,6 +1871,8 @@ def _save(db, yml, request_id, value, *, expect, actor="max", now=NOW - 300):
 
 
 def _reset(db, yml, request_id, *, expect, actor="max", now=NOW - 100):
+    from lib.routing_settings import change
+
     return change(
         db, _config(yml), request_id=request_id, actor=actor, approver=actor, action="reset", expect=expect, now=now
     )
