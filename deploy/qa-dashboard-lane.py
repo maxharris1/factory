@@ -98,6 +98,22 @@ DRAWER_REPLAY_BROWSER = (
     {"kind": "browser", "frame_id": "000002", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/replay-2",
      "action": "click", "key_moment": True},
 )
+DRAWER_QA_RUN = "4444444444444444" * 2
+DRAWER_QA_LIVE_RUN = "4444444444444445" * 2
+DRAWER_QA_COMMENT = "9000000044"
+DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2}
+DRAWER_QA_LIVE_TRANSCRIPT = (
+    (0.0, {"kind": "assistant", "text": "Checking QA lane live stream."}),
+    (1.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-1",
+           "action": "navigate", "key_moment": True}),
+    (2.0, {"kind": "browser", "frame_id": "000002", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-2",
+           "action": "click", "key_moment": True}),
+)
+DRAWER_QA_DONE_TRANSCRIPT = (
+    (0.0, {"kind": "assistant", "text": "Finished QA lane replay stream."}),
+    (1.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-done-1",
+           "action": "navigate", "key_moment": True}),
+)
 DRAWER_FRAME = base64.b64decode(
     "/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAg+Pkk+SVVVVVVVVWRdZGhoaGRkZGRoaGhwcHCDg4NwcHBoaHBwfHyDg4+Tj4eH"
     "g4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgQQAQAAAAAAAAAAAAAA"
@@ -143,9 +159,9 @@ def png(rgb: tuple[int, int, int], width: int = 64, height: int = 40) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def write_qa_evidence(root: Path) -> Path:
-    """factory#5's run folder at <root>/<owner>/<name>/<ticket>/<run_id>, as DirectEvidence serves it."""
-    folder = root / REPO / "5" / QA_RUN["run_id"]
+def write_qa_evidence(root: Path, ticket: str = "5", run_id: str = QA_RUN["run_id"]) -> Path:
+    """Write a run folder at <root>/<owner>/<name>/<ticket>/<run_id>, as DirectEvidence serves it."""
+    folder = root / REPO / ticket / run_id
     lane = folder / "lane-1"
     for sid, rgb in zip(QA_SCENARIOS, ((158, 206, 106), (224, 175, 104))):
         (lane / sid).mkdir(parents=True)
@@ -262,6 +278,7 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         for record in DRAWER_REPLAY_BROWSER:
             (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
         insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30)
+        seed_drawer_qa_lanes(connection, run, replay, now)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
         emit(run, {"ts": now - 30 + offset, **record})
@@ -271,6 +288,56 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     for offset, record in enumerate(DRAWER_REPLAY_BROWSER, 1):
         emit(run, {"ts": now - 40 + offset, **record}, name=DRAWER_REPLAY)
     return jobs
+
+
+def _write_lane_stream(directory: Path, start_ts: float, records: tuple[tuple[float, dict], ...]) -> None:
+    frames = directory / "browser" / "frames"
+    frames.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for seq, (offset, record) in enumerate(records, 1):
+        if record["kind"] == "browser":
+            frame_id = record["frame_id"]
+            (frames / f"{frame_id}.jpg").write_bytes(DRAWER_FRAME)
+        lines.append(json.dumps({"seq": seq, "ts": start_ts + offset, **record}))
+    (directory / "stream.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def seed_drawer_qa_lanes(connection: sqlite3.Connection, run: Path, replay: Path, now: float) -> None:
+    qa_ev = write_qa_evidence(evidence_root(run), ticket="4", run_id=DRAWER_QA_RUN)
+    scenario_list = json.dumps(list(QA_SCENARIOS))
+    scenario_result = json.dumps(
+        {"scenarios": [{"id": "s-" + k.removeprefix("qa-"), "result": v} for k, v in QA_SCENARIOS.items()]}
+    )
+    connection.executemany(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+        "comment_id, started_at, finished_at, evidence_dir) "
+        "VALUES (?, ?, '4', ?, 1, 'full', ?, 'primary', ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (DRAWER_QA_RUN, REPO, "qa-drawer-head", "cursor-cloud", "qa-drawer-job-4-done", "reported", "PASS",
+             DRAWER_QA_COMMENT, now - 90, now - 15, str(qa_ev)),
+            (DRAWER_QA_LIVE_RUN, REPO, "qa-drawer-head", "local-docker", "qa-drawer-job-4-live", "running", None,
+             None, now - 50, None, None),
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+        "runner, agent_url, state, attempt, result, started_at, finished_at) "
+        "VALUES (?, ?, ?, 0, 'head', ?, ?, 'c', 'b', ?, NULL, ?, 1, ?, ?, ?)",
+        [
+            (DRAWER_QA_LANES["done"], DRAWER_QA_RUN, "qa-drawer-job-4-done", 1, scenario_list, "cursor-cloud",
+             "reported", scenario_result, now - 85, now - 20),
+            (DRAWER_QA_LANES["live"], DRAWER_QA_LIVE_RUN, "qa-drawer-job-4-live", 2, scenario_list, "local-docker",
+             "running", None, now - 45, None),
+        ],
+    )
+    for key, runner, finished_at, records in (
+        ("done", "cursor-cloud", now - 20, DRAWER_QA_DONE_TRANSCRIPT),
+        ("live", "local-docker", None, DRAWER_QA_LIVE_TRANSCRIPT),
+    ):
+        lane_id = DRAWER_QA_LANES[key]
+        directory = replay / lane_id
+        _write_lane_stream(directory, now - 30, records)
+        insert_telemetry(connection, lane_id, runner, now, directory, finished_at=finished_at)
 
 
 def insert_telemetry(
@@ -388,7 +455,7 @@ def auth_server(http, run: Path):
         api_base=github.base, web_base=github.base,
         audit=run / "audit.jsonl", steer_spool=run / "steer",
     )
-    direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay")
+    direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay", evidence_root(run))
     (run / "site").mkdir(exist_ok=True)
     (run / "steer").mkdir(mode=0o700, exist_ok=True)
     return http.make_server("127.0.0.1", 0, run / "site", actions, direct)
