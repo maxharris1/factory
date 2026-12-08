@@ -19,7 +19,8 @@ from lib.item_owner import NOTE_LIMIT
 from lib.dashboard_static import read_asset
 from lib.dispatch.verdict.repeat import STOP_OPTIONS
 from lib.max_actions import ACTIONS, WHYS, Wait, applicable
-from lib.dispatch.poll import NudgeReader, PollLoop, sleep_on_either_clock
+from lib.dispatch.poll import PollLoop, sleep_on_either_clock
+from lib.poll_nudge import NudgeReader
 from lib.settings_apply import LocalSpool
 from tests import test_dashboard_http as http_test, test_dashboard_machine as machine_test, test_dispatcher
 from tests.test_dashboard_http import (  # noqa: F401  (fixtures for the #3906 act tests)
