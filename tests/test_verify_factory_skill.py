@@ -49,6 +49,10 @@ from tests.test_dashboard_inbox import (
     _results,
 )
 from tests.dashboard_test_support import _snapshot, needs_node
+from tests.test_dashboard_inbox_keys import CURRENT as KEYS_CURRENT
+from tests.test_dashboard_inbox_keys import SETTLE as KEYS_SETTLE
+from tests.test_dashboard_inbox_keys import _currents
+from tests.test_dashboard_inbox_keys import _run as _keys_run
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
 SKILL_MD = SKILL_ROOT / "SKILL.md"
@@ -633,6 +637,88 @@ def test_verify_factory_inbox_order_pack_keeps_passed_longest_first_and_bulk_in_
     doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
     assert "`acme/app#21`, `acme/app#20`" in doc
     assert "`app#R-3`, `app#R-1`, `app#R-2`" in doc
+
+
+def _driving_step(doc: str, title: str) -> str:
+    (step,) = [line for line in _section(doc, "Driving it with verify-factory").splitlines()
+               if line.startswith(f"- **{title}")]
+    return step
+
+
+def _row_click(key: str) -> list:
+    return ["click", {"attr": {"data-key": key}}]
+
+
+def _text(html: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+
+
+@needs_node
+def test_verify_factory_inbox_order_keys_steps_match_the_pack(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
+    snapshot = _inbox_pack(tmp_path / "seed")
+
+    keys = _driving_step(doc, "Keys.")
+    walk = re.search(r"press `j`, `j`, `k`, `s` on the page body\. [^:]*: ((?:`[^`]+`(?:, )?)+)\.", keys)
+    assert walk, keys
+    walked = _keys_run(tmp_path / "walk", snapshot, SIGNED_OUT,
+                       [step for key in "jjks" for step in (["key", key], KEYS_SETTLE, KEYS_CURRENT)])
+    assert _quoted(_currents(walked)) == walk.group(1)
+    assert walked["posts"] == []
+    cross = re.search(r"Click `([^`]+)` and press `j`: `([^`]+)`", keys)
+    assert cross, keys
+    crossed = _keys_run(tmp_path / "cross", snapshot, SIGNED_OUT,
+                        [_row_click(cross.group(1)), KEYS_SETTLE, ["key", "j"], KEYS_SETTLE, KEYS_CURRENT])
+    assert _currents(crossed) == [cross.group(2)]
+
+    digits = _driving_step(doc, "Digit keys, `d` and the text-field guard")
+    for route in ("`**/api/session`", "`**/api/act`", "`**/api/settings`", "`**/api/ask*`", "`**/inbox-order/status.json`"):
+        assert route in digits, route
+    assert '`actions` set to `["answer", "close", "hand-off"]`, its `wait.comment_id` set to `"C4"`' in digits
+    ask = json.loads(re.search(r"`\*\*/api/ask\*` fulfills `200` with `([^`]+)`", digits).group(1))
+    edited = json.loads(json.dumps(snapshot))
+    (four,) = [t for t in edited["tickets"] if t["repo"] == "acme/app" and t["ticket_id"] == "4"]
+    four["actions"], four["wait"]["comment_id"] = ["answer", "close", "hand-off"], "C4"
+    api = SESSION | {"/api/ask?repo=acme%2Fapp&id=C4": {"status": 200, "body": ask},
+                     ACT_URL: {"status": 201, "body": {"url": ask["url"]}},
+                     PASS_URL: {"status": 202, "body": {"id": "qa-keys-1"}}}
+    toast = ["snap", ["in-toast"]]
+    out = _keys_run(tmp_path / "digits", edited, api, [
+        _row_click("acme/app#4"), KEYS_SETTLE, ["snap", ["in-card"]],
+        ["focus", NOTE_BAR], ["keyon", "j"], ["keyon", "2"], KEYS_SETTLE, KEYS_CURRENT, toast,
+        ["key", "2"], KEYS_SETTLE, toast, ["button", "Undo"], KEYS_SETTLE,
+        ["key", "4"], KEYS_SETTLE, toast, ["button", "Undo"], KEYS_SETTLE,
+        ["key", "9"], KEYS_SETTLE, toast,
+        ["key", "1"], KEYS_SETTLE, ["button", "Send now"], KEYS_SETTLE,
+        _row_click("acme/app#78"), KEYS_SETTLE, ["focus", NOTE_BAR], ["type", "qa key note"], ["key", "d"], KEYS_SETTLE,
+        ["snap", ["in-card"]]])
+    snaps = [step["snap"] for step in out["steps"] if "snap" in step]
+    card = snaps[0]["in-card"]
+    assert re.findall(r'<button class="in-q-choice"[^>]*>([^<]*)', card) == ["sqlite", "postgres"]
+    assert card.index('class="in-q-choice"') < card.index('data-act="answer"') < card.index('data-act="close"')
+    options = re.search(r"before the `([^`]+)`, `([^`]+)` and `([^`]+)` options", digits)
+    assert options, digits
+    assert re.findall(r'<b class="in-opt-name"[^>]*>([^<]*)', card) == list(options.groups())
+    assert _currents(out) == ["acme/app#4"]
+    shown = [_text(snap["in-toast"]) for snap in snaps[1:5]]
+    documented = re.findall(r"`((?:Answer|Close) on app#4 sends in 5 seconds\.)`", digits)
+    assert shown[0] == "" and shown[3] == "" and len(documented) == 2
+    for text, said in zip(shown[1:3], documented):
+        assert text.startswith(said), (text, said)
+    act_body, pass_body = (json.loads(body) for body in re.findall(r"recorded `/api/[a-z]+` body, `([^`]+)`", digits))
+    assert [post["body"] for post in out["posts"] if post["url"] == ACT_URL] == [act_body]
+    assert [post["body"] for post in out["posts"] if post["url"] == PASS_URL] == [pass_body]
+    assert "Queued. Applies within about 2 minutes." in snaps[-1]["in-card"]
+
+    skip = _driving_step(doc, "Phone Skip.")
+    assert "reload `/inbox-order/inbox.html`" in skip and "Within 20 s of the load" in skip
+    tap = re.search(r"tap `([^`]+)`, confirm the card shows a `Skip` button .* moves to `([^`]+)` with no `POST`", skip)
+    assert tap, skip
+    tapped = [["phone", None], _row_click(tap.group(1)), KEYS_SETTLE, ["button", "Skip"], KEYS_SETTLE, KEYS_CURRENT]
+    on_load = _keys_run(tmp_path / "phone", snapshot, SIGNED_OUT, tapped)
+    assert _currents(on_load) == [tap.group(2)] and on_load["posts"] == []
+    late = _keys_run(tmp_path / "late", _lane().order_poll(snapshot), SIGNED_OUT, tapped)
+    assert _currents(late) != [tap.group(2)]
 
 
 INBOX_REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos"
