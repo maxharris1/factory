@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from pathlib import Path
@@ -17,7 +16,7 @@ from lib.dashboard_pages import (
     usage_chip,
 )
 from tests.golden.pages import (
-    PAGE_FILES, render, sha, snapshots, split, substitutions,
+    render, sha, snapshots, split, substitutions,
 )
 
 FACADE = Path(__file__).resolve().parents[2] / "lib" / "dashboard_page.py"
@@ -56,7 +55,6 @@ SCRIPT_ORDER = (
     (floor, "SCRIPT"),
     (common, "SCRIPT_TAIL"),
 )
-SHELL_SUBSTITUTIONS = ("__PIXELSTRIP__", "__SHELL__", "__POLL_MS__", "__FONTS__")
 
 NAMES = (
     "POLL_MS", "FONT_DIR", "FONTS", "CSS", "SCRIPT", "PX_SCRIPT", "font_faces", "px_script",
@@ -122,32 +120,23 @@ def _mc_shell_split() -> dict[str, dict[str, str]]:
     return parts
 
 
-def _page_golden_keys() -> set[str]:
-    keys: set[str] = set()
-    for stem in PAGE_FILES.values():
-        keys |= set(importlib.import_module(f"tests.golden.{stem}").GOLDEN)
-    return keys
-
-
 def shell_parts() -> dict[str, dict[str, str]]:
-    page_keys = _page_golden_keys()
     parts: dict[str, dict[str, str]] = {}
     seen: set[str] = set()
     order_keys = [key(module, attr) for module, attr in CSS_ORDER + SCRIPT_ORDER]
     assert len(set(order_keys)) == len(order_keys), "duplicate entry in CSS_ORDER / SCRIPT_ORDER"
     for module, attr in CSS_ORDER + SCRIPT_ORDER:
-        part_key = key(module, attr)
-        if module is mc_shell or part_key in page_keys:
+        if module is mc_shell:
             continue
         owner = module.__name__.rsplit(".", 1)[1]
-        _put(parts, owner, part_key, sha(getattr(module, attr)), seen)
+        _put(parts, owner, key(module, attr), sha(getattr(module, attr)), seen)
     for owner, digests in _mc_shell_split().items():
         for part_key, digest in digests.items():
             _put(parts, owner, part_key, digest, seen)
     _put(parts, "shell", "PX_SCRIPT", sha(page.PX_SCRIPT), seen)
-    values = substitutions(None)
-    for name in SHELL_SUBSTITUTIONS:
-        _put(parts, "shell", name, sha(values[name]), seen)
+    _put(parts, "shell", "TELEMETRY_CSS", sha(page.TELEMETRY_CSS), seen)
+    for name, value in substitutions(load_chart()).items():
+        _put(parts, "shell", name, sha(value), seen)
     return parts
 
 
@@ -213,29 +202,15 @@ def test_css_and_script_join_the_parts_in_served_order() -> None:
 
 
 def test_every_part_and_substitution_is_pinned_by_a_golden_file() -> None:
-    shell_keys = set(all_shell_golden())
-    page_keys = _page_golden_keys()
-    assert not (shell_keys & page_keys), (
-        f"overlapping shell and page golden keys: {sorted(shell_keys & page_keys)}"
-    )
-    pinned = shell_keys | page_keys
+    pinned = set(all_shell_golden())
     owned = {key(module, attr) for module, attr in CSS_ORDER + SCRIPT_ORDER}
     for mc_page in mc_shell.MC_PAGES:
         if mc_page.css:
             owned.add(mc_page_key(mc_page, "css"))
         if mc_page.script:
             owned.add(mc_page_key(mc_page, "script"))
-    owned |= set(substitutions(None)) | {"TELEMETRY_CSS", "PX_SCRIPT"}
+    owned |= set(substitutions(load_chart())) | {"TELEMETRY_CSS", "PX_SCRIPT"}
     assert owned <= pinned
-
-
-def test_each_page_pins_its_rendered_digests_in_its_own_file(site) -> None:
-    shell_golden = all_shell_golden()
-    assert not [k for k in shell_golden for case in site if k.startswith(f"{case}/")]
-    for stem in PAGE_FILES.values():
-        golden = importlib.import_module(f"tests.golden.{stem}").GOLDEN
-        for case in site:
-            assert {f"{case}/main", f"{case}/chrome"} <= set(golden), (stem, case)
 
 
 def test_each_placeholder_occurs_in_the_script_once() -> None:
@@ -299,14 +274,6 @@ def test_served_app_contains_pinned_mc_page_assets(asset: str, kind: str) -> Non
         start = served.index(fragment)
         part_key = mc_page_key(mc_page, kind)
         assert sha(served[start:start + len(fragment)]) == golden[part_key], part_key
-
-
-
-def test_every_page_has_one_golden_file() -> None:
-    assert set(PAGE_FILES) == set(page.LIVE_PAGES)
-    assert len(set(PAGE_FILES.values())) == len(PAGE_FILES)
-    for stem in PAGE_FILES.values():
-        assert (Path(__file__).parent / f"{stem}.py").is_file(), stem
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -374,15 +341,6 @@ def test_duplicate_entry_in_script_order_is_rejected(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(sys.modules[__name__], "SCRIPT_ORDER", SCRIPT_ORDER + ((machine, "SCRIPT"),))
     with pytest.raises(AssertionError):
         shell_parts()
-
-
-def test_shell_and_page_golden_keys_must_be_disjoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    overlap_key = sorted(_page_golden_keys())[0]
-    fixtures = load_fixtures()
-    fixtures["shell"] = {**fixtures["shell"], overlap_key: "0" * 64}
-    monkeypatch.setattr(sys.modules[__name__], "load_fixtures", lambda: fixtures)
-    with pytest.raises(AssertionError):
-        test_every_part_and_substitution_is_pinned_by_a_golden_file()
 
 
 def main(argv: list[str] | None = None) -> int:
