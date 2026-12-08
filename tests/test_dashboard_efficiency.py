@@ -214,6 +214,10 @@ def _fl_rooms(headroom: str) -> dict[str, _FlRoom]:
     return found
 
 
+def _model(snapshot: dict) -> dict[str, accounts.AccountRow]:
+    return {row.id: row for row in accounts.accounts_model(snapshot)}
+
+
 def _rows(headroom: str) -> dict[str, list[str]]:
     body = headroom[headroom.index("<tbody>") : headroom.index("</tbody>")]
     rows = {}
@@ -252,8 +256,6 @@ CODEX = "codex codex-default via rollout · read 1m 00s ago"
 UNTRACKED_REASON = "no automatic usage probe"
 UNTRACKED = f"not tracked: {UNTRACKED_REASON}"
 CURSOR = "cursor cursor-default"
-CURSOR_UNREAD = "cursor cursor-default via usage record · never read"
-CURSOR_LOAD = ["0 running · no max", "box unchecked"]
 
 
 def _mark_untracked(snapshot: dict, *accounts: str, reason: str = UNTRACKED_REASON) -> dict:
@@ -290,7 +292,7 @@ def test_headroom_has_one_row_per_account(tmp_path: Path, render: str) -> None:
     entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
     assert accounts._view(entries["claude-default"], NOW)["windows"] == [("41% used", None), ("26% used", None)]
     assert accounts._view(entries["codex-default"], NOW)["windows"] == [("10% used", None), ("stale", "muted")]
-    model = {row.id: row for row in accounts.accounts_model(snapshot)}
+    model = _model(snapshot)
     assert model["claude-default"].squares == (
         accounts.Square("box", "unchecked"), accounts.Square("pc", "unchecked"),
     )
@@ -493,9 +495,6 @@ ACCOUNTS = (
 )
 CODEX_A_RESET = int(NOW + 1800)
 CODEX_B_RESET = int(NOW + 9000)
-CODEX_A = "codex codex-a pro · via rollout · read 2m 00s ago"
-CODEX_B = "codex codex-b via rollout · read 5m 00s ago"
-GROK = "external Cursor Grok Ultra ultra · via external · never read"
 CURSOR_ULTRA = (
     ACCOUNTS.replace("accounts:\n", "accounts:\n  - {id: cursor-ultra, harness: cursor, plan: ultra}\n")
     .replace("    ssh_alias: pc-{bot}\n    harnesses:\n",
@@ -554,26 +553,59 @@ def test_two_accounts_on_one_bot_never_mix_readings(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_two_accounts_on_one_bot_render_their_own_rows(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _accounts_snapshot(tmp_path), render, "headroom")
-    rows = _rows(headroom)
-    assert rows[CODEX_A] == ["90% used", "30% used", "in 30m 00s", "10%", "0 running · no max", "box unchecked"]
-    assert rows[CODEX_B] == ["20% used", "15% used", "in 2h 30m", "80%", "0 running · no max", "pc unchecked"]
-    a, b = " ".join([CODEX_A, *rows[CODEX_A]]), " ".join([CODEX_B, *rows[CODEX_B]])
-    assert not [text for text in ("90%", "30m 00s", "10%") if text in b]
-    assert not [text for text in ("20%", "2h 30m", "80%") if text in a]
+    snapshot = _accounts_snapshot(tmp_path)
+    rooms = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))
+    a, b = rooms["codex-a"], rooms["codex-b"]
+    assert (a.harness, a.left, a.tone, a.tint, a.lit, a.slots, a.note) == (
+        "codex", "10%", "bad", floor.TONE_TINT["bad"], 2, 20, "resets in 30m 00s · 0 running · 0 recent placements",
+    )
+    assert (b.harness, b.left, b.tone, b.tint, b.lit, b.slots, b.note) == (
+        "codex", "80%", "ok", floor.TONE_TINT["ok"], 16, 20, "resets in 2h 30m · 0 running · 0 recent placements",
+    )
+    assert not [text for text in ("10%", "30m 00s") if text in b.left + b.note]
+    assert not [text for text in ("80%", "2h 30m") if text in a.left + a.note]
+    entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
+    assert accounts._view(entries["codex-a"], NOW)["windows"] == [("90% used", None), ("30% used", None)]
+    assert accounts._view(entries["codex-b"], NOW)["windows"] == [("20% used", None), ("15% used", None)]
+    model = _model(snapshot)
+    assert model["codex-a"].squares == (accounts.Square("box", "unchecked"), accounts.Square("pc", "absent"))
+    assert model["codex-b"].squares == (accounts.Square("box", "absent"), accounts.Square("pc", "unchecked"))
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_headroom_has_one_row_per_account_with_plan_source_age_and_devices(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _accounts_snapshot(tmp_path), render, "headroom")
-    rows = _rows(headroom)
-    assert list(rows) == ["claude claude-default via get_usage · never read",
-                          CODEX_A, CURSOR_UNREAD, CODEX_B, GROK]
-    assert rows[GROK] == ["no reading"] * 3 + ["", "0 running · no max", "none"]
-    assert rows[CURSOR_UNREAD] == ["no reading"] * 3 + ["", *CURSOR_LOAD]
+    snapshot = _accounts_snapshot(tmp_path)
+    headroom = _fl_headroom(tmp_path, snapshot, render)
+    rooms = _fl_rooms(headroom)
+    assert list(rooms) == ["claude-default", "codex-a", "cursor-default", "codex-b", "Cursor Grok Ultra"]
     assert "One account is shared" not in headroom and "bot grok" not in headroom
-    blocks = _blocks(headroom)
-    assert len(blocks) == len(rows) and all(_text(block).startswith(key) for block, key in zip(blocks, rows))
+    assert {name: (rooms[name].harness, rooms[name].left, rooms[name].tone, rooms[name].lit, rooms[name].note)
+            for name in ("cursor-default", "Cursor Grok Ultra")} == {
+        "cursor-default": ("cursor", "unknown", "muted", 0, "no reading · never read"),
+        "Cursor Grok Ultra": ("external", "unknown", "muted", 0, "no reading · never read"),
+    }
+    assert [(e["account"], e["source"], e["age_seconds"]) for e in snapshot["usage"]["accounts"]] == [
+        ("claude-default", "get_usage", None),
+        ("codex-a", "rollout", 120),
+        ("cursor-default", "usage record", None),
+        ("codex-b", "rollout", 300),
+        ("cursor-grok-ultra", "external", None),
+    ]
+    model = _model(snapshot)
+    assert list(model) == ["claude-default", "codex-a", "cursor-default", "codex-b", "cursor-grok-ultra"]
+    assert {acc: (row.harness, row.plan, row.windows, row.squares) for acc, row in model.items()} == {
+        "claude-default": ("claude", None, "no reading · never read", (accounts.Square("box", "unchecked"),)),
+        "codex-a": (
+            "codex", "pro", "pro · resets in 30m 00s · 0 running · 0 recent placements",
+            (accounts.Square("box", "unchecked"), accounts.Square("pc", "absent")),
+        ),
+        "cursor-default": ("cursor", None, "no reading · never read", (accounts.Square("box", "unchecked"),)),
+        "codex-b": (
+            "codex", None, "resets in 2h 30m · 0 running · 0 recent placements",
+            (accounts.Square("box", "absent"), accounts.Square("pc", "unchecked")),
+        ),
+        "cursor-grok-ultra": ("external", "ultra", "ultra · no reading · never read", ()),
+    }
 
 
 @pytest.mark.parametrize(("usage_tables", "unread"), [(False, "no telemetry"), (True, "no reading")],
@@ -596,11 +628,14 @@ def test_a_declared_cursor_account_row_shows_its_plan_doctor_status_and_why_it_i
     tmp_path: Path, render: str
 ) -> None:
     snapshot = _mark_untracked(cursor_snapshot(tmp_path), "cursor-ultra")
-    headroom = _render(tmp_path, snapshot, render, "headroom")
-    devices = "box ok, mac signed-out, pc unreachable"
-    assert _rows(headroom)["cursor cursor-ultra ultra"] == [UNTRACKED, "0 running · no max", devices]
-    assert f"cursor cursor-ultra ultra {UNTRACKED} 0 running · no max · {devices}" in [
-        _text(block) for block in _blocks(headroom)]
+    room = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))["Cursor Ultra"]
+    assert (room.harness, room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+        "cursor", "unknown", "muted", floor.TONE_TINT["muted"], 0, 20, f"{UNTRACKED} · never read",
+    )
+    row = _model(snapshot)["cursor-ultra"]
+    assert (row.plan, row.windows, row.squares) == ("ultra", f"ultra · {UNTRACKED} · never read", (
+        accounts.Square("box", "ok"), accounts.Square("mac", "signed-out"), accounts.Square("pc", "unreachable"),
+    ))
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -610,9 +645,17 @@ def test_a_declared_unread_cursor_account_is_tracked_without_a_reason(tmp_path: 
     for account in ("cursor-default", "cursor-ultra"):
         assert (entries[account]["state"], entries[account]["not_tracked"]) == ("no reading", None)
     assert {entries[a]["not_tracked"] for a in ("claude-default", "codex-a", "cursor-grok-ultra")} == {None}
-    rows = _rows(_render(tmp_path, snapshot, render, "headroom"))
-    assert rows["cursor cursor-ultra ultra · via usage record · never read"] == [
-        "no reading", "no reading", "no reading", "", "0 running · no max", "pc unchecked"]
+    headroom = _fl_headroom(tmp_path, snapshot, render)
+    assert "not tracked" not in headroom
+    room = _fl_rooms(headroom)["cursor-ultra"]
+    assert (room.harness, room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+        "cursor", "unknown", "muted", floor.TONE_TINT["muted"], 0, 20, "no reading · never read",
+    )
+    assert accounts._view(entries["cursor-ultra"], NOW)["windows"] == [("no reading", "muted")] * 2
+    row = _model(snapshot)["cursor-ultra"]
+    assert (row.plan, row.windows, row.squares) == (
+        "ultra", "ultra · no reading · never read", (accounts.Square("box", "absent"), accounts.Square("pc", "unchecked")),
+    )
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -621,11 +664,14 @@ def test_an_account_limit_shows_only_on_its_own_row(tmp_path: Path, render: str)
     entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
     assert entries["codex-a"]["limited_until"] == int(NOW + 3600)
     assert entries["codex-b"]["limited_until"] is None and entries["codex-b"]["limit_label"] is None
-    rows = _rows(_render(tmp_path, snapshot, render, "headroom"))
-    assert rows[CODEX_A][3] == entries["codex-a"]["limit_label"]
-    assert rows[CODEX_A][3].startswith("usage limit until ")
-    assert rows[CODEX_B][3] == "80%"
-    assert [cells[3] for cells in rows.values() if "usage limit" in " ".join(cells)] == [rows[CODEX_A][3]]
+    rooms = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))
+    a, b = rooms["codex-a"], rooms["codex-b"]
+    assert (a.left, a.tone, a.tint, a.lit, a.slots) == (
+        entries["codex-a"]["limit_label"], "bad", floor.TONE_TINT["bad"], 0, 20,
+    )
+    assert a.left.startswith("usage limit until ")
+    assert (b.left, b.tone, b.lit) == ("80%", "ok", 16)
+    assert [r.name for r in rooms.values() if "usage limit" in r.left + r.note] == ["codex-a"]
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -1053,8 +1099,6 @@ SHARED = (
     "  - name: pc\n    slot_max: 2\n    tailscale_name: pc\n    workdir_root: /w\n    factory_root: /f\n"
     "    ssh_alias: pc-{bot}\n    home: /home/{bot}\n    harnesses:\n      claude: {bot: claude-bot, account: claude-a}\n"
 )
-SHARED_A = "claude claude-a via get_usage · read 1m 00s ago"
-SHARED_B = "claude claude-b max · via get_usage · read 1m 00s ago"
 
 
 def _shared_snapshot(tmp_path: Path) -> dict:
@@ -1092,20 +1136,25 @@ def test_each_account_carries_its_running_jobs_cap_and_devices_from_the_placemen
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_two_claude_accounts_on_shared_devices_render_one_row_each(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _shared_snapshot(tmp_path), render, "headroom")
-    assert re.findall(r"<th>(.*?)</th>", headroom) == [
-        "account", "5-hour window", "7-day window", "resets", "headroom", "jobs", "devices"]
-    assert _rows(headroom) == {
-        SHARED_A: ["40% used", "20% used", "in 2h 05m", "60%", "2 running · no max",
-                   "box unchecked, pc unchecked · running on box, pc"],
-        SHARED_B: ["70% used", "10% used", "in 2h 05m", "30%", "1 running · max 2",
-                   "box ok, pc signed-out · running on box"],
+    snapshot = _shared_snapshot(tmp_path)
+    rooms = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))
+    assert list(rooms) == ["claude-a", "claude-b"]
+    assert {name: (r.harness, r.left, r.tone, r.tint, r.lit, r.slots, r.note) for name, r in rooms.items()} == {
+        "claude-a": ("claude", "60%", "ok", floor.TONE_TINT["ok"], 12, 20,
+                     "resets in 2h 05m · 2 running · 0 recent placements"),
+        "claude-b": ("claude", "30%", "warn", floor.TONE_TINT["warn"], 6, 20,
+                     "resets in 2h 05m · 1 running · 0 recent placements"),
     }
-    blocks = [_text(block) for block in _blocks(headroom)]
-    assert blocks[0].startswith(SHARED_A) and blocks[0].endswith(
-        "2 running · no max · box unchecked, pc unchecked · running on box, pc")
-    assert blocks[1].startswith(SHARED_B) and blocks[1].endswith(
-        "1 running · max 2 · box ok, pc signed-out · running on box")
+    entries = {e["account"]: e for e in snapshot["usage"]["accounts"]}
+    assert accounts._view(entries["claude-a"], NOW)["windows"] == [("40% used", None), ("20% used", None)]
+    assert accounts._view(entries["claude-b"], NOW)["windows"] == [("70% used", None), ("10% used", None)]
+    model = _model(snapshot)
+    assert {acc: (row.plan, row.windows, row.squares) for acc, row in model.items()} == {
+        "claude-a": (None, "resets in 2h 05m · 2 running · 0 recent placements",
+                     (accounts.Square("box", "unchecked"), accounts.Square("pc", "unchecked"))),
+        "claude-b": ("max", "max · resets in 2h 05m · 1 running · 0 recent placements",
+                     (accounts.Square("box", "ok"), accounts.Square("pc", "signed-out"))),
+    }
 
 
 def test_a_recorded_cursor_reading_makes_the_cursor_row_tracked(tmp_path: Path) -> None:
@@ -1162,9 +1211,15 @@ def test_a_fresh_cursor_window_beside_a_stale_one_is_the_headroom(tmp_path: Path
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_a_stale_recorded_cursor_row_shows_its_percent_muted_with_its_age(tmp_path: Path, render: str) -> None:
     snapshot = recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT)
-    rows = _rows(_render(tmp_path, snapshot, render, "headroom"))
-    (key,) = [key for key in rows if key.startswith("cursor Cursor Ultra ultra")]
-    assert rows[key][:2] == ["no reading", "31% used · stale, read 1d 1h ago"]
+    assert accounts._view(_cursor_entry(snapshot), NOW)["windows"] == [
+        ("no reading", "muted"), ("31% used · stale, read 1d 1h ago", "muted"),
+    ]
+    room = _fl_rooms(_fl_headroom(tmp_path, snapshot, render))["Cursor Ultra"]
+    assert (room.harness, room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+        "cursor", "unknown", "muted", floor.TONE_TINT["muted"], 0, 20, "no reading · read 1d 1h ago",
+    )
+    row = _model(snapshot)["cursor-ultra"]
+    assert (row.plan, row.windows) == ("ultra", "ultra · no reading · read 1d 1h ago")
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -1177,11 +1232,17 @@ def test_a_stale_recorded_cursor_window_shows_no_live_room_in_the_balance_table(
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_a_recorded_cursor_row_shows_its_meter_not_the_muted_row(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, recorded_cursor_snapshot(tmp_path), render, "headroom")
+    snapshot = recorded_cursor_snapshot(tmp_path)
+    headroom = _fl_headroom(tmp_path, snapshot, render)
     assert "not tracked" not in headroom
-    rows = _rows(headroom)
-    (key,) = [key for key in rows if key.startswith("cursor Cursor Ultra ultra")]
-    assert key == "cursor Cursor Ultra ultra · via usage record · read 1m 00s ago"
-    assert rows[key][:4] == ["no reading", "1% used", "in 3d 0h", "99% (7-day only)"]
-    assert rows[key][-1] == "box ok, mac signed-out, pc unreachable"
-    assert "external" not in rows[key][-1]
+    room = _fl_rooms(headroom)["Cursor Ultra"]
+    assert (room.harness, room.left, room.tone, room.tint, room.lit, room.slots, room.note) == (
+        "cursor", "99%", "neutral", floor.TONE_TINT["neutral"], 20, 20,
+        "7-day only · resets in 3d 0h · 0 running · 0 recent placements",
+    )
+    assert accounts._view(_cursor_entry(snapshot), NOW)["windows"] == [("no reading", "muted"), ("1% used", None)]
+    row = _model(snapshot)["cursor-ultra"]
+    assert (row.plan, row.windows, row.squares) == (
+        "ultra", "ultra · 7-day only · resets in 3d 0h · 0 running · 0 recent placements",
+        (accounts.Square("box", "ok"), accounts.Square("mac", "signed-out"), accounts.Square("pc", "unreachable")),
+    )
