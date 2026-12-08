@@ -653,7 +653,7 @@ def resolves(loaded: object, module: str, name: str, child_ok: bool) -> bool:
         return False
 
 
-def check_exports(root: Path, module: str) -> bool:
+def _collect_module_uses(root: Path, module: str) -> list[tuple[str, int, str, bool]]:
     uses: list[tuple[str, int, str, bool]] = []
     listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")
     for path in map(os.fsdecode, filter(None, listed)):
@@ -670,6 +670,61 @@ def check_exports(root: Path, module: str) -> bool:
             (path, line, name, imported)
             for (line, _, name), imported in sorted(visitor.uses.items())
         )
+    return uses
+
+
+def _reexported_names(root: Path, module: str) -> tuple[str | None, list[str]]:
+    rel_file = Path(*module.split(".")).with_suffix(".py")
+    rel_pkg = Path(*module.split(".")) / "__init__.py"
+    target = rel_file if (root / rel_file).is_file() else (rel_pkg if (root / rel_pkg).is_file() else None)
+    if target is None:
+        return None, []
+    tree = ast.parse((root / target).read_bytes())
+    names: list[str] = []
+    seen: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                if bound not in seen:
+                    seen.add(bound)
+                    names.append(bound)
+    return target.as_posix(), names
+
+
+def report_unused_exports(root: Path, module: str) -> bool:
+    """List top-level re-exported names in `module` with zero production callers outside tests/."""
+    rel, reexports = _reexported_names(root, module)
+    if rel is None:
+        print(f"module source not found for {module}")
+        return False
+    uses = _collect_module_uses(root, module)
+    prod_used: set[str] = set()
+    test_used: set[str] = set()
+    for path, _line, name, _child_ok in uses:
+        if path == rel:
+            continue
+        if path.startswith("tests/"):
+            test_used.add(name)
+        else:
+            prod_used.add(name)
+    zero_anywhere = sorted(name for name in reexports if name not in prod_used and name not in test_used)
+    test_only = sorted(name for name in reexports if name not in prod_used and name in test_used)
+    for name in zero_anywhere:
+        print(f"unused-export (no callers): {module}.{name}")
+    for name in test_only:
+        print(f"unused-export (tests only): {module}.{name}")
+    print(
+        f"unused-exports: {len(reexports)} re-exports, "
+        f"{len(zero_anywhere)} unreferenced, {len(test_only)} test-only"
+    )
+    return True
+
+
+def check_exports(root: Path, module: str) -> bool:
+    uses = _collect_module_uses(root, module)
     sys.path.insert(0, str(root))
     try:
         loaded = importlib.import_module(module)
@@ -690,12 +745,13 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--to", nargs="+", default=[])
     parser.add_argument("--allow", nargs="+", action="extend", default=[])
     parser.add_argument("--exports")
+    parser.add_argument("--unused-exports", dest="unused_exports")
     args = parser.parse_args(argv)
     move_args = [args.base, args.source, args.to]
     if any(move_args) and not all(move_args):
         parser.error("--base, --from and --to are required together")
-    if not any(move_args) and not args.exports:
-        parser.error("give --base/--from/--to, --exports, or both")
+    if not any(move_args) and not args.exports and not args.unused_exports:
+        parser.error("give --base/--from/--to, --exports, --unused-exports, or a combination")
     cwd = Path.cwd().resolve()
     root = Path(os.fsdecode(git(cwd, "rev-parse", "--show-toplevel").strip())).resolve()
     ok = True
@@ -709,6 +765,8 @@ def main(argv: Sequence[str]) -> int:
             ok &= check_python(base_data, root, dests, set(args.allow))
     if args.exports:
         ok &= check_exports(root, args.exports)
+    if args.unused_exports:
+        ok &= report_unused_exports(root, args.unused_exports)
     return 0 if ok else 1
 
 
