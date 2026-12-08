@@ -10,7 +10,8 @@ service script with a fixed argv:
 * poller: deploy/poller-service.sh restart (which runs deploy/run-poller.sh);
 * waiter: deploy/waiter-service.sh <bot> restart;
 * Linear listener and tunnel: deploy/linear-webhook-service.sh restart;
-* sign-in broker: deploy/signin-broker-service.sh restart.
+* sign-in broker: deploy/signin-broker-service.sh restart;
+* QA worker: deploy/qa-worker-service.sh restart.
 
 Self-heal never sends a signal itself. The waiter service stops only its
 supervisor and that bot's `orch wait --autostart`, and each job's
@@ -23,7 +24,7 @@ Per component (its health label), in order:
 1. Only a component on this device that the registry expects and whose
    service this account owns (an autostart flag in ~/.config/factory:
    poller-autostart, waiter-autostart-<bot>, linear-webhook-autostart,
-   signin-broker-autostart) is
+   signin-broker-autostart, qa-worker-autostart) is
    considered, so one account never acts on another user's services.
 2. A component held stopped (its *.stopped marker) is skipped: self-heal
    never overrides an operator's stop.
@@ -37,7 +38,9 @@ Per component (its health label), in order:
    delivery is under REQUEST_DEADLINE_SECONDS old, and the sign-in broker
    while a signout_locks row is under its lease (rechecked as it restarts,
    when heal reserves every machines.yml sign-in pair so that no broker,
-   old code or new, admits a sign-in meanwhile);
+   old code or new, admits a sign-in meanwhile), and the QA worker while
+   its heartbeat is `active` or orch.db has a running `qa` job or a
+   launching or running QA lane (rechecked as it restarts);
    the poller (at its cycle boundary) and a waiter (outside a claim) stop
    at a safe point themselves.
 5. Backoff: a successful stale-code restart is a version update. It does
@@ -121,6 +124,7 @@ from lib import account_doctor, health
 from lib.grok_delivery import GrokDeliveryError, WebhookResult, authorization, send_webhook
 from lib.linear_webhook import REQUEST_DEADLINE_SECONDS
 from lib.machines_yml import orch_host
+from lib.queue import QA_RECIPIENT
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -136,7 +140,8 @@ STATE_NAME = "self-heal.state.json"
 POLLER_SERVICE = "poller"
 LISTENER_SERVICE = "linear-webhook"
 SIGNIN_BROKER_SERVICE = "signin-broker"
-HOST_SERVICES = (POLLER_SERVICE, LISTENER_SERVICE, SIGNIN_BROKER_SERVICE)
+QA_WORKER_SERVICE = "qa-worker"
+HOST_SERVICES = (POLLER_SERVICE, LISTENER_SERVICE, SIGNIN_BROKER_SERVICE, QA_WORKER_SERVICE)
 
 RESTART = "restart"
 SKIP = "skip"
@@ -145,6 +150,7 @@ DRAIN = "drain"
 ESCALATE = "escalate"
 SIGNIN_HELD = "stale code, a sign-in or sign-out holds a pair"
 LISTENER_BUSY = "stale code, busy with a delivery"
+QA_BUSY = "stale code, a QA run is active"
 HELD_STOPPED = "held stopped"
 NOT_RESTARTING = "not restarting: "
 SHARED_BACKOFF = "shared with a component in backoff"
@@ -161,14 +167,15 @@ Poster = Callable[[str, str, bytes, float], WebhookResult]
 class Facts:
     """This host: its device, the services this account owns and holds
     stopped, whether the Linear listener is mid-delivery, whether a
-    sign-in or sign-out holds an account pair, and the orch DB and
-    machines.yml that say so."""
+    sign-in or sign-out holds an account pair, whether a QA run or lane
+    is active, and the orch DB and machines.yml that say so."""
 
     device: str
     owned: frozenset[str] = frozenset()
     held: frozenset[str] = frozenset()
     listener_busy: bool = False
     signin_busy: bool = False
+    qa_busy: bool = False
     db: Path | None = None
     machines: Path | None = None
     # When each bot's drain marker was written (its mtime).
@@ -213,6 +220,7 @@ _CODES: dict[str, tuple[str, str]] = {
     "backoff-shared": (SKIP, f"restart {SHARED_BACKOFF}"),
     "listener-busy": (DEFER, LISTENER_BUSY),
     "signin-held": (DEFER, SIGNIN_HELD),
+    "qa-busy": (DEFER, QA_BUSY),
     "draining": (DRAIN, DRAINING),
     "settling": ("settling", "restarted recently, waiting for it to come up"),
     "ok": ("none", "nothing to do"),
@@ -244,6 +252,7 @@ def service_of(component: str, bot: str) -> str | None:
         health.LISTENER: LISTENER_SERVICE,
         health.TUNNEL: LISTENER_SERVICE,
         health.SIGNIN_BROKER: SIGNIN_BROKER_SERVICE,
+        health.QA_WORKER: QA_WORKER_SERVICE,
     }.get(component)
 
 
@@ -347,6 +356,10 @@ def decide(
         if item.get("state") != health.DOWN and service == SIGNIN_BROKER_SERVICE and facts.signin_busy:
             actions.append(act(DEFER, SIGNIN_HELD))
             continue
+        if (item.get("state") != health.DOWN and service == QA_WORKER_SERVICE
+                and (facts.qa_busy or bool(item.get("active")))):
+            actions.append(act(DEFER, QA_BUSY))
+            continue
         if item.get("state") != health.DOWN and service.startswith("waiter:"):
             bot = service.split(":", 1)[1]
             acked = bool(report.get("code_version")) and (
@@ -414,7 +427,7 @@ def _code(action: Action, exit_code: int | None) -> str:
     if action.kind == DRAIN:
         return "draining"
     if action.kind == DEFER:
-        return "signin-held" if action.reason == SIGNIN_HELD else "listener-busy"
+        return {SIGNIN_HELD: "signin-held", QA_BUSY: "qa-busy"}.get(action.reason, "listener-busy")
     if action.reason == HELD_STOPPED:
         return "held-stopped"
     if action.reason.startswith(NOT_RESTARTING):
@@ -754,6 +767,11 @@ def heal(
             key.last = None
             log(f"would restart {action.label} ({action.reason})")
             continue
+        if (action.service == QA_WORKER_SERVICE and action.state != health.DOWN
+                and qa_busy(facts.db)):
+            actions[index] = replace(action, kind=DEFER, reason=QA_BUSY)
+            note(actions[index], key)
+            continue
         if action.service not in done:
             env = dict(child_env)
             if action.service == POLLER_SERVICE:
@@ -870,6 +888,7 @@ def facts_for(device: str, config_dir: Path, state_dir: Path, db: Path | None,
         listener_busy=bool(delivery and delivery[0] is not None
                            and now - float(delivery[0]) < REQUEST_DEADLINE_SECONDS),
         signin_busy=pair is not None,
+        qa_busy=qa_busy(db),
         db=db,
         machines=machines,
         drain_since=drains, drain_acked=acked,
@@ -882,6 +901,14 @@ def _login() -> str | None:
         return pwd.getpwuid(os.geteuid()).pw_name
     except KeyError:
         return None
+
+
+def qa_busy(db: Path | None) -> bool:
+    """Two reads, so an orch.db without qa_lanes still sees a running qa job."""
+    return (_read_row(db, "SELECT 1 FROM jobs WHERE recipient = ? AND state = 'running' LIMIT 1",
+                      (QA_RECIPIENT,)) is not None
+            or _read_row(db, "SELECT 1 FROM qa_lanes WHERE state IN ('launching', 'running') "
+                             "LIMIT 1") is not None)
 
 
 def _read_row(db: Path | None, sql: str, args: Sequence = ()) -> tuple | None:

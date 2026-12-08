@@ -20,7 +20,7 @@ from tests.test_health import orch as orch_config
 
 NOW = 1_800_000_000.0
 CHECKOUT = "ba9876543210"
-OWNED = frozenset({"poller", "waiter:codex-bot", "linear-webhook", "signin-broker"})
+OWNED = frozenset({"poller", "waiter:codex-bot", "linear-webhook", "signin-broker", "qa-worker"})
 SECRETS = {
     "FACTORY_WEBHOOK_URL": "https://hooks.example.test/secret-path",
     "FACTORY_WEBHOOK_AUTH": "Bearer secret-auth-value",
@@ -31,12 +31,14 @@ WEBHOOK = Webhook(config_secret_envs=("LINEAR_API_KEY",))
 
 def component(name: str = "waiter", *, bot: str = "codex-bot", device: str = "box",
               state: str = "up", pid: int | None = 4242, started_at: float = NOW - 600,
-              version: str = CHECKOUT, configured: bool = True, reason: str = "") -> dict:
+              version: str = CHECKOUT, configured: bool = True, reason: str = "",
+              active: bool | None = None) -> dict:
     who = f"{name} {bot}" if bot else name
     return {
         "component": name, "bot": bot, "device": device, "state": state, "reason": reason,
         "pid": pid, "started_at": started_at, "version": version, "configured": configured,
         "stale_code": version not in (CHECKOUT, "unknown"), "label": f"{who} @ {device}",
+        "active": active,
     }
 
 
@@ -75,6 +77,7 @@ def test_a_healthy_component_is_left_alone() -> None:
     ("waiter", "codex-bot", "waiter:codex-bot"),
     ("linear-listener", "", "linear-webhook"),
     ("signin-broker", "", "signin-broker"),
+    ("qa-worker", "", "qa-worker"),
 ])
 def test_stale_code_restarts_an_idle_component(name: str, bot: str, service: str) -> None:
     (action,) = heal.decide(report(component(name, bot=bot, version="0123456789ab")), {},
@@ -532,6 +535,137 @@ def test_the_listener_is_busy_while_a_delivery_is_fresh(tmp_path: Path) -> None:
         connection.execute("INSERT INTO linear_webhook_health VALUES (1, 0, ?, '-')", (NOW - 3,))
     assert heal.facts_for("box", tmp_path, tmp_path, db, NOW).listener_busy is True
     assert heal.facts_for("box", tmp_path, tmp_path, db, NOW + 60).listener_busy is False
+
+
+STALE_QA = component("qa-worker", bot="", version="0123456789ab")
+
+
+def qa_db(tmp_path: Path, *, job: str | None = None, lane: str | None = None,
+          lanes: bool = True) -> Path:
+    db = tmp_path / "orch.db"
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS jobs (recipient TEXT, state TEXT)")
+        if lanes:
+            connection.execute("CREATE TABLE IF NOT EXISTS qa_lanes (state TEXT)")
+        if job is not None:
+            connection.execute("INSERT INTO jobs VALUES ('qa', ?)", (job,))
+        if lane is not None:
+            connection.execute("INSERT INTO qa_lanes VALUES (?)", (lane,))
+    return db
+
+
+def test_the_qa_worker_restarts_with_its_own_service_script(tmp_path: Path) -> None:
+    assert heal.service_of(health.QA_WORKER, "") == "qa-worker"
+    _, runs, _ = run_heal(tmp_path, report(component("qa-worker", bot="", state="down")))
+    ((argv, env, log_path),) = runs.calls
+    assert argv == ["/srv/factory/deploy/qa-worker-service.sh", "restart"]
+    assert log_path.name == "qa-worker-service.log"
+    assert not set(SECRETS) & set(env)
+
+
+def test_the_qa_worker_facts_come_from_its_autostart_flag_and_stop_marker(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    state = tmp_path / "state"
+    config.mkdir()
+    state.mkdir()
+    assert "qa-worker" not in heal.facts_for("box", config, state, None, NOW).owned
+    assert heal.decide(report(STALE_QA), {}, facts(owned=frozenset()), NOW) == []
+    (config / "qa-worker-autostart").touch()
+    (state / "qa-worker.stopped").touch()
+    host = heal.facts_for("box", config, state, None, NOW)
+    assert (host.owned, host.held, host.qa_busy) == (
+        frozenset({"qa-worker"}), frozenset({"qa-worker"}), False)
+
+
+@pytest.mark.parametrize("item", [STALE_QA, component("qa-worker", bot="", state="down")])
+def test_a_qa_worker_held_stopped_is_skipped(item: dict) -> None:
+    (action,) = heal.decide(report(item), {}, facts(held=frozenset({"qa-worker"}), qa_busy=True), NOW)
+    assert (action.kind, action.reason) == (SKIP, heal.HELD_STOPPED)
+
+
+@pytest.mark.parametrize("busy", [{"qa_busy": True}, {}])
+def test_a_down_qa_worker_restarts_even_while_active(busy: dict) -> None:
+    item = component("qa-worker", bot="", state="down", active=True)
+    (action,) = heal.decide(report(item), {}, facts(**busy), NOW)
+    assert (action.kind, action.service) == (RESTART, "qa-worker")
+
+
+@pytest.mark.parametrize("item, host", [
+    (component("qa-worker", bot="", version="0123456789ab", active=True), facts()),
+    (STALE_QA, facts(qa_busy=True)),
+])
+def test_a_stale_qa_worker_waits_while_a_qa_run_is_active(item: dict, host: Facts) -> None:
+    (action,) = heal.decide(report(item), {}, host, NOW)
+    assert (action.kind, action.service, action.reason) == (DEFER, "qa-worker", heal.QA_BUSY)
+    assert heal._code(action, None) == "qa-busy"
+
+
+@pytest.mark.parametrize("rows, busy", [
+    ({"job": "running"}, True),
+    ({"job": "running", "lanes": False}, True),
+    ({"lane": "launching"}, True),
+    ({"lane": "running"}, True),
+    ({"job": "queued", "lane": "done"}, False),
+    ({}, False),
+])
+def test_qa_busy_reads_running_qa_jobs_and_open_lanes(tmp_path: Path, rows: dict, busy: bool) -> None:
+    assert heal.facts_for("box", tmp_path, tmp_path, qa_db(tmp_path, **rows), NOW).qa_busy is busy
+
+
+def test_a_bare_or_missing_orch_db_is_not_qa_busy(tmp_path: Path) -> None:
+    bare = tmp_path / "bare.db"
+    sqlite3.connect(bare).close()
+    assert heal.qa_busy(bare) is False
+    assert heal.qa_busy(tmp_path / "absent.db") is False
+    assert heal.qa_busy(None) is False
+    with closing(sqlite3.connect(bare)) as connection:
+        assert connection.execute("SELECT name FROM sqlite_master").fetchall() == []
+
+
+@pytest.mark.parametrize("rows", [{"job": "running"}, {"lane": "running"}])
+def test_a_qa_run_started_during_an_earlier_restart_defers_the_stale_qa_worker(
+        tmp_path: Path, rows: dict) -> None:
+    from tests.test_heal_publish import health_db
+
+    db = health_db(tmp_path)
+    qa_db(tmp_path)
+    calls = []
+
+    def run(argv, env, log_path):
+        calls.append(Path(argv[0]).name)
+        qa_db(tmp_path, **rows)
+        return 0
+
+    data = report(component("poller", bot="", version="0123456789ab"), STALE_QA)
+    actions, _, _ = run_heal(tmp_path, data, runs=run, host=facts(db=db))
+
+    assert calls == ["poller-service.sh"]
+    assert [(a.kind, a.label, a.reason) for a in actions][1] == (DEFER, "qa-worker @ box", heal.QA_BUSY)
+    assert log_lines(tmp_path)[-1].endswith(f"defer qa-worker @ box ({heal.QA_BUSY})")
+    with closing(sqlite3.connect(health.health_path(db))) as connection:
+        recorded = connection.execute(
+            f"SELECT component, decision, code FROM {health.HEAL_TABLE} ORDER BY component").fetchall()
+    assert recorded == [("poller", "restart", "restarted"), ("qa-worker", "defer", "qa-busy")]
+
+
+@pytest.mark.parametrize("item, host, recorded", [
+    (component("qa-worker", bot="", state="down"), {}, ("restart", "restarted")),
+    (STALE_QA, {}, ("restart", "restarted")),
+    (STALE_QA, {"held": frozenset({"qa-worker"})}, ("skip", "held-stopped")),
+    (STALE_QA, {"qa_busy": True}, ("defer", "qa-busy")),
+    (component("qa-worker", bot="", version="0123456789ab", active=True), {}, ("defer", "qa-busy")),
+])
+def test_qa_worker_decisions_are_recorded_and_published(
+        tmp_path: Path, item: dict, host: dict, recorded: tuple[str, str]) -> None:
+    from tests.test_heal_publish import health_db
+
+    db = health_db(tmp_path)
+    run_heal(tmp_path, report(item), host=facts(db=db, **host))
+    row = heal.read_decisions(db)[("qa-worker", "box", "")]
+    assert row[4:6] == recorded
+    shown = heal.published(item, row, None, NOW)
+    assert (shown["decision"], shown["code"], shown["reason"]) == (
+        *recorded, heal.HEAL_REASONS[recorded[1]])
 
 
 def test_orch_heal_reads_the_report_from_stdin(tmp_path: Path, monkeypatch) -> None:

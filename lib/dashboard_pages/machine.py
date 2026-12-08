@@ -6,7 +6,7 @@ from typing import Callable, NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
-from lib.health import CODE_COMPONENTS, DASHBOARD, DASHBOARD_PUSH, LISTENER, OWNING_BOTS, POLLER, SIGNIN_BROKER, TUNNEL
+from lib.health import CODE_COMPONENTS, COMPONENTS, DASHBOARD, DASHBOARD_PUSH, OWNING_BOTS, WAITER
 from lib.dashboard_static import read_asset
 
 QUEUED = "Queued. Applies within about 2 minutes."
@@ -23,7 +23,8 @@ SCRIPT = read_asset("js/machine.js").replace("__MC_MACHINE__", json.dumps({
     "waiting": WAITING,
     "noChanges": NO_CHANGES,
     "localFile": LOCAL_FILE,
-    "services": {component: heal.service_of(component, "") for component in (POLLER, LISTENER, TUNNEL, SIGNIN_BROKER)},
+    "services": {component: service for component in COMPONENTS
+                 if component != WAITER and (service := heal.service_of(component, "")) is not None},
     "bots": sorted(OWNING_BOTS),
 }, separators=(",", ":")).replace("<", "\\u003c"))
 
