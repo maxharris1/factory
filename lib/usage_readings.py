@@ -86,7 +86,7 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from lib import epoch, lane_limit, state_backup
+from lib import epoch, lane_limit_tables, state_backup
 from lib.machines_yml import default_account
 
 if TYPE_CHECKING:
@@ -351,7 +351,7 @@ def tables(connection: sqlite3.Connection) -> set[str]:
 
 
 def _migrated(connection: sqlite3.Connection) -> bool:
-    successors = {ACCOUNT_READINGS, ACCOUNT_OBSERVATIONS, lane_limit.ACCOUNT_EVIDENCE_TABLE, lane_limit.ACCOUNT_TABLE}
+    successors = {ACCOUNT_READINGS, ACCOUNT_OBSERVATIONS, lane_limit_tables.ACCOUNT_EVIDENCE_TABLE, lane_limit_tables.ACCOUNT_TABLE}
     return (
         "account" in _columns(connection)
         and successors <= tables(connection)
@@ -397,8 +397,8 @@ def migrate(
             for ddl in (
                 ACCOUNT_READINGS_DDL,
                 ACCOUNT_OBSERVATIONS_DDL,
-                lane_limit.ACCOUNT_EVIDENCE_DDL,
-                lane_limit.ACCOUNT_DDL,
+                lane_limit_tables.ACCOUNT_EVIDENCE_DDL,
+                lane_limit_tables.ACCOUNT_DDL,
             ):
                 connection.execute(ddl)
             connection.execute(f"UPDATE {TABLE} SET account = {DEFAULT_ACCOUNT_SQL} WHERE account IS NULL")
@@ -409,11 +409,11 @@ def migrate(
                 SELECT {DEFAULT_ACCOUNT_SQL}, window, source_at, absent FROM {OBSERVATIONS}
                 """
             )
-            if lane_limit.EVIDENCE_TABLE in tables(connection):
+            if lane_limit_tables.EVIDENCE_TABLE in tables(connection):
                 connection.execute(
                     f"""
-                    INSERT OR IGNORE INTO {lane_limit.ACCOUNT_EVIDENCE_TABLE} (account, window, observed_at, free_at)
-                    SELECT {DEFAULT_ACCOUNT_SQL}, window, observed_at, free_at FROM {lane_limit.EVIDENCE_TABLE}
+                    INSERT OR IGNORE INTO {lane_limit_tables.ACCOUNT_EVIDENCE_TABLE} (account, window, observed_at, free_at)
+                    SELECT {DEFAULT_ACCOUNT_SQL}, window, observed_at, free_at FROM {lane_limit_tables.EVIDENCE_TABLE}
                     """
                 )
     return True
@@ -724,6 +724,8 @@ def store(
         connection.execute(statements.mark, (run, *scope))
         if by_account:
             connection.execute(_MARK_READINGS, (run, account, r.window))
+    from lib import lane_limit
+
     lane_limit.reevaluate(connection, account, readings)
 
 
