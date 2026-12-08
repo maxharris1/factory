@@ -98,6 +98,10 @@ export const step = (action, from, to) => {
   }
   if (action === "ApproverOverrule") return "approver's go names Overrule the finding, review at the same round";
   if (action === "RepeatAnotherRound") return "approver's go at a repeat stop, the paused fix resumes";
+  if (action === "EngineCapGrant") return "rule engine grants one more round at the cap";
+  if (action === "EngineCapEscalate") return "rule engine escalates the cap stop to Max";
+  if (action === "EngineRepeatGrant") return "rule engine grants one more round at a repeat stop";
+  if (action === "EngineRepeatEscalate") return "rule engine escalates the repeat stop to Max";
   if (action === "T1UnsatFix") return "approver's building go on an unsat= REVISE, fix round";
   if (action === "ReenterAfterHandoff") return "trusted ready at a new head, within the effective cap";
   if (action === "ReopenAfterHandoff") return "approver's building go within the cap, reopen";
@@ -132,6 +136,7 @@ export const step = (action, from, to) => {
   if (action === "LinearDone") return "Linear Done, PR not merged";
   if (action === "LinearCanceled") return "Linear Canceled";
   if (action === "QaEnvFailPark") return "QA environment fails twice at one head";
+  if (action === "QaBlockedPark") return "QA blocked twice at one head";
   if (action === "QaDriftPark") return "QA drift FAIL";
   if (action === "QaParkAnswered") return "answer, QA runs again at the same head";
   return action;
