@@ -29,7 +29,7 @@ from lib import health, live_settings, usage_readings, usage_refresh
 from lib.cli import main as cli_main
 from lib.dashboard import collect_snapshot
 from lib.dashboard_page import NAV_PAGES, render_pages
-from lib.dashboard_pages import system
+from lib.dashboard_pages import machine
 from lib.linear_webhook import WebhookApp, make_server
 from lib.machines_yml import load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -585,7 +585,7 @@ def test_health_follows_efficiency(tmp_path: Path) -> None:
     assert ">System</a>" in nav  # #139
 
 
-def test_the_health_page_lists_components_with_state_et_pid_and_device(tmp_path: Path) -> None:
+def test_the_machine_page_lists_components_with_their_state_per_device(tmp_path: Path) -> None:
     db, _ = make_db(tmp_path)
     store(db, NOW - 5).beat("poller", "box", pid=101, started_at=NOW - 900, version="0123456789ab")
     store(db, NOW - 60).beat("waiter", "box", bot="codex-bot", pid=202, started_at=NOW - 900, version="unknown")
@@ -601,13 +601,15 @@ def test_the_health_page_lists_components_with_state_et_pid_and_device(tmp_path:
     # Also down: the claude and cursor waiters and pc's probe, which
     # machines.yml expects and which never beat.
     assert data["health"]["down"] == 4
-    page = render_pages(data)["health.html"]
-    assert 'id="components"' in page
-    assert health.et(NOW - 5).removesuffix(" ET") in page
-    assert ">101<" in page and ">stale<" in page.lower()
+    page = render_pages(data)["machine.html"]
+    assert 'id="mc-devices"' in page
+    box_chips = _page_chips(page, "box")
+    assert box_chips["poller"] == "UP"
+    assert box_chips["waiter · codex-bot"] == "STALE"
+    assert box_chips["linear-listener"] == "DOWN"
 
 
-def test_a_down_component_shows_on_the_needs_attention_line(tmp_path: Path) -> None:
+def test_a_down_component_shows_as_a_down_fault_on_the_machine_page(tmp_path: Path) -> None:
     db, _ = make_db(tmp_path)
     store(db, NOW - 5).beat("poller", "box", pid=101, started_at=NOW - 900, version="unknown")
     store(db, NOW - 900).beat("waiter", "box", bot="codex-bot", pid=202, started_at=NOW - 990, version="unknown")
@@ -615,12 +617,10 @@ def test_a_down_component_shows_on_the_needs_attention_line(tmp_path: Path) -> N
     items = [i for i in data["attention"]["items"] if i["kind"] == "down"]
     assert len(items) == 1
     assert items[0]["component"] == "waiter codex-bot @ box"
-    assert items[0]["link"] == "health.html#health-waiter-codex-bot-box"
     assert data["attention"]["count"] >= 1
-    index = render_pages(data)["index.html"]
-    assert 'id="attention-count">1<' in index
-    activity = render_pages(data)["activity.html"]
-    assert "waiter codex-bot @ box" in activity
+    fix = _mc_fix(render_pages(data)["machine.html"])
+    assert "1 component down" in fix
+    assert "waiter · codex-bot on box" in fix
 
 
 def test_a_queued_job_with_no_waiter_is_flagged_on_the_dashboard(tmp_path: Path) -> None:
@@ -630,24 +630,23 @@ def test_a_queued_job_with_no_waiter_is_flagged_on_the_dashboard(tmp_path: Path)
     store(db, NOW - 5).beat("poller", "box", pid=101, started_at=NOW - 900, version="unknown")
     data = snapshot(tmp_path, db)
     flagged = [q for q in data["queued"] if q.get("no_waiter")]
-    assert [(q["job"], q["no_waiter"], q["no_waiter_link"]) for q in flagged] == [
-        (job.id[:8], "codex", "health.html#health-waiter-codex-bot"),
-    ]
+    assert [(q["job"], q["no_waiter"]) for q in flagged] == [(job.id[:8], "codex")]
     assert data["health"]["no_waiter"] == [
         {"harness": "codex", "bot": "codex-bot", "jobs": [job.id[:8]], "count": 1,
          "anchor": "health-waiter-codex-bot"},
     ]
     attention = [i for i in data["attention"]["items"] if i["kind"] == "no-waiter"]
     assert attention[0]["detail"] == "no waiter for codex (1 queued job)"
-    pages = render_pages(data)
-    assert "no waiter for codex" in pages["index.html"]
-    assert 'href="health.html#health-waiter-codex-bot"' in pages["index.html"]
-    assert 'id="health-waiter-codex-bot"' in pages["health.html"]
+    no_waiter = [i for i in machine.broken_items(data["health"]) if i["kind"] == "no-waiter"]
+    assert [(i["reason"], i["anchor"]) for i in no_waiter] == [
+        (f"no waiter for codex: 1 queued job ({job.id[:8]})", "broken-health-waiter-codex-bot"),
+    ]
 
     store(db, NOW - 5).beat("waiter", "box", bot="codex-bot", pid=7, started_at=NOW - 60, version="unknown")
     data = snapshot(tmp_path, db)
     assert not any(q.get("no_waiter") for q in data["queued"])
     assert data["health"]["no_waiter"] == []
+    assert [i for i in machine.broken_items(data["health"]) if i["kind"] == "no-waiter"] == []
 
 
 def test_without_heartbeats_the_dashboard_attention_is_unchanged(tmp_path: Path) -> None:
@@ -1331,11 +1330,11 @@ def test_the_dashboard_push_records_the_dashboard_writer(tmp_path: Path, monkeyp
                                "--orch", str(Path(__file__).resolve().parents[1] / "config" / "orch.example.yml")])
     assert code == 0
     assert [(b[0], b[1]) for b in beats] == [(db, "dashboard")]
-    assert (tmp_path / "out" / "health.html").is_file()
+    assert (tmp_path / "out" / "machine.html").is_file()
 
 
-def test_the_page_script_renders_the_health_tab_and_the_queue_flag(tmp_path: Path) -> None:
-    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
+def test_the_machine_script_renders_component_states_and_the_no_waiter_item(tmp_path: Path) -> None:
+    from tests.dashboard_test_support import NODE, _run_page
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1345,20 +1344,17 @@ def test_the_page_script_renders_the_health_tab_and_the_queue_flag(tmp_path: Pat
     store(db, PAGE_NOW - 900).beat("linear-listener", "box", pid=303, started_at=PAGE_NOW - 990,
                                    version="unknown")
     data = snapshot(tmp_path, db, PAGE_NOW, machines=ONLY_CODEX)
-    (tmp_path / "health").mkdir()
-    page = _run_page(tmp_path / "health", data, "health", BAR + ["hud", "broken", "components", "waiters"])
-    text = page["text"]
-    assert "poller" in text["components"] and "UP" in text["components"]
-    assert "linear-listener" in text["components"] and "DOWN" in text["components"]
-    assert health.et(PAGE_NOW - 5).removesuffix(" ET") in text["components"]
-    assert "no waiter for codex: 1 queued job" in text["waiters"]
-    assert "no waiter for codex: 1 queued job" in text["broken"]
-    # Down: the listener and the codex waiter; codex has no waiter.
-    assert attention_count(page) == "3"
-    (tmp_path / "main").mkdir()
-    main = _run_page(tmp_path / "main", data, "main", BAR + ["hud", "lanes", "queue"])
-    assert "no waiter for codex" in main["text"]["queue"]
-    assert "a.chip.bad[href=health.html#health-waiter-codex-bot]" in main["dump"]["queue"]
+    (tmp_path / "machine").mkdir()
+    page = _run_page(tmp_path / "machine", data, "machine", MC_IDS)
+    assert "article.mc-m-card[data-device=box]" in page["dump"]["mc-devices"]
+    chips = dict(_chip_pairs(page))
+    assert chips["poller"] == "UP"
+    assert chips["linear-listener"] == "DOWN"
+    assert _components(page) == "1 / 3 up, bad"
+    no_waiter = [i for i in machine.broken_items(data["health"]) if i["kind"] == "no-waiter"]
+    assert len(no_waiter) == 1
+    assert no_waiter[0]["reason"].startswith("no waiter for codex: 1 queued job")
+    assert no_waiter[0]["anchor"] == "broken-health-waiter-codex-bot"
 
 
 # --- review round 1 (PR #98): each class the review named ------------------------------------
@@ -1439,11 +1435,10 @@ def test_unreadable_health_storage_needs_attention(tmp_path: Path, capsys, damag
 
         data = snapshot(tmp_path, db)
         items = [i for i in data["attention"]["items"] if i["kind"] == "health"]
-        assert [(i["component"], i["link"]) for i in items] == [("health storage", "health.html#components")]
+        assert [i["component"] for i in items] == ["health storage"]
         assert items[0]["detail"].startswith("unknown: cannot read orch.health.db")
-        pages = render_pages(data)
-        assert 'id="attention-count">1<' in pages["index.html"]
-        assert "health storage" in pages["activity.html"]
+        fix = _mc_fix(render_pages(data)["machine.html"])
+        assert "Health is unknown: cannot read orch.health.db" in fix
     finally:
         path.chmod(0o600)
 
@@ -1456,37 +1451,28 @@ def _page_with_fresh_rows(tmp_path: Path) -> dict:
 
 
 def test_the_page_ages_component_states_with_an_unchanged_snapshot(tmp_path: Path) -> None:
-    """A3: a snapshot that stops changing never keeps showing UP. A one-off
-    snapshot (no writer, no publication interval) vouches for nothing: a
-    component past its thresholds is unknown, and the old snapshot is one
-    needs-attention item."""
-    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import NODE, _run_page
 
     if NODE is None:
         pytest.skip("node is not installed")
     data = _page_with_fresh_rows(tmp_path)
     assert data["health"]["publish_seconds"] is None
-    ids = BAR + ["hud", "broken", "components", "waiters"]
     (tmp_path / "now").mkdir()
-    fresh_out = _run_page(tmp_path / "now", data, "health", ids)
-    fresh = fresh_out["text"]
-    assert _states(fresh["components"]) == ["UP", "UP"]
-    assert attention_count(fresh_out) == "0"
+    fresh_out = _run_page(tmp_path / "now", data, "machine", MC_IDS)
+    assert _chips(fresh_out) == ["UP", "UP"]
+    assert _components(fresh_out) == "2 / 2 up, ok"
 
     for advance in (50, 121):
         (tmp_path / str(advance)).mkdir()
-        later_out = _run_page(tmp_path / str(advance), data, "health", ids, actions=[["advance", advance]])
-        later = later_out["text"]
-        assert _states(later["components"]) == ["UNKNOWN", "UNKNOWN"]
-        assert "no snapshot for " in later["components"]
-        assert "2 configured · 0 up · " in later["components"]
-        assert attention_count(later_out) == "1"
+        later_out = _run_page(tmp_path / str(advance), data, "machine", MC_IDS, actions=[["advance", advance]])
+        assert _chips(later_out) == ["UNKNOWN", "UNKNOWN"]
+        assert _components(later_out) == "0 / 2 up, warn"
 
 
 def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path) -> None:
     """#2313: with push off, the leftover dashboard and dashboard-push rows are
     retired, so an old snapshot of them asks for no attention on the page."""
-    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import NODE, _run_page
 
     if NODE is None:
         pytest.skip("node is not installed")
@@ -1500,9 +1486,11 @@ def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path
                if c["component"].startswith("dashboard")}
     assert retired == {"dashboard": ("stale", False), "dashboard-push": ("stale", False)}
     assert data["attention"]["items"] == []
-    page = _run_page(tmp_path, data, "health", BAR + ["hud", "broken", "components"])
-    assert "2 configured · 2 up · " in page["text"]["components"]
-    assert attention_count(page) == "0"
+    page = _run_page(tmp_path, data, "machine", MC_IDS)
+    assert _chips(page) == ["UP", "UP"]
+    assert not any(label.startswith("dashboard") for label, _ in _chip_pairs(page))
+    assert _components(page) == "2 / 2 up, ok"
+    assert "Nothing needs fixing." in page["text"]["mc-fix"]
 
 
 def test_the_activity_page_lists_an_old_snapshot_once(tmp_path: Path) -> None:
@@ -1851,6 +1839,49 @@ def _states(text: str) -> list[str]:
     return re.findall(r"UNKNOWN|STALE|DOWN|UP", text.partition("process details")[2])
 
 
+MC_IDS = ["statusline", "mc-fix", "mc-devices"]
+_TONE_STATE = {"ok": "UP", "warn": "STALE", "bad": "DOWN", "muted": "UNKNOWN"}
+
+
+def _chip_pairs(out: dict) -> list[tuple[str, str]]:
+    return [
+        (label, _TONE_STATE[tone])
+        for tone, label in re.findall(
+            r'span\.mc-m-comp\.(ok|warn|bad|muted)\n\s+span\.mc-m-sq\n\s+"([^"]+)"',
+            out["dump"]["mc-devices"],
+        )
+    ]
+
+
+def _chips(out: dict) -> list[str]:
+    return [state for _, state in _chip_pairs(out)]
+
+
+def _components(out: dict) -> str:
+    match = re.search(r"\d+ / \d+ up, (?:ok|warn|bad|muted)", out["text"]["statusline"])
+    assert match is not None, out["text"]["statusline"]
+    return match.group(0)
+
+
+def _page_chips(html: str, device: str) -> dict[str, str]:
+    start = html.index('id="mc-devices"')
+    section = html[start:html.index("</section>", start)]
+    match = re.search(rf'<article[^>]*data-device="{re.escape(device)}"[^>]*>(.*?)</article>', section, re.S)
+    assert match is not None, f"no device card for {device}"
+    return {
+        label: _TONE_STATE[tone]
+        for tone, label in re.findall(
+            r'<span class="mc-m-comp (ok|warn|bad|muted)"><span class="mc-m-sq" aria-hidden="true"></span>([^<]+)</span>',
+            match.group(1),
+        )
+    }
+
+
+def _mc_fix(html: str) -> str:
+    start = html.index('id="mc-fix"')
+    return html[start:html.index("</section>", start)]
+
+
 @pytest.mark.parametrize("every, live, seconds", [(5, False, 300), (1440, False, 86400),
                                                   (None, False, 30), (5, True, 30)])
 def test_a_push_publishes_its_own_cadence_and_its_own_heartbeat(
@@ -1869,22 +1900,16 @@ def test_a_push_publishes_its_own_cadence_and_its_own_heartbeat(
 
 @pytest.mark.parametrize("advance", [0, 121, 299, 600, 897])  # the clock starts 3 s in
 def test_healthy_components_stay_up_between_scheduled_pushes(tmp_path: Path, monkeypatch, advance) -> None:
-    """R2-1/R2-2: within its publication window a snapshot keeps every
-    state it observed, and nothing on the page is broken: no Broken now, no
-    no-waiter panel, and the no-waiter anchor lands on Components."""
-    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
+    from tests.dashboard_test_support import NODE, _run_page
 
     if NODE is None:
         pytest.skip("node is not installed")
     data = _published(tmp_path / "push", monkeypatch, every=5)
     (tmp_path / "page").mkdir()
-    out = _run_page(tmp_path / "page", data, "health", BAR + ["hud", "broken", "components", "waiters"],
-                    actions=[["advance", advance]])
-    page = out["text"]
-    assert _states(page["components"]) == ["UP", "UP", "UP"]
-    assert attention_count(out) == "0"
-    assert out["hidden"]["broken"] and out["hidden"]["waiters"]
-    assert page["no-waiter"].startswith("Components")
+    out = _run_page(tmp_path / "page", data, "machine", MC_IDS, actions=[["advance", advance]])
+    assert _chips(out) == ["UP", "UP", "UP"]
+    assert _components(out) == "3 / 3 up, ok"
+    assert "Nothing needs fixing." in out["text"]["mc-fix"]
 
 
 def test_an_overdue_snapshot_shows_unknown_and_only_its_writer_alerts(tmp_path: Path, monkeypatch) -> None:
@@ -1916,9 +1941,26 @@ def test_an_overdue_snapshot_shows_unknown_and_only_its_writer_alerts(tmp_path: 
     assert "poller" not in down["text"]["attention"] and "waiter" not in down["text"]["attention"]
 
 
+def test_an_overdue_snapshot_shows_its_writer_stale_and_the_rest_unknown_on_the_machine_page(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from tests.dashboard_test_support import NODE, _run_page
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    data = _published(tmp_path / "push", monkeypatch, every=5)
+    (tmp_path / "stale").mkdir()
+    stale_out = _run_page(tmp_path / "stale", data, "machine", MC_IDS, actions=[["advance", 901]])
+    chips = _chips(stale_out)
+    assert chips == ["UNKNOWN", "UNKNOWN", "STALE"]
+    assert "DOWN" not in chips
+    assert dict(_chip_pairs(stale_out))["dashboard"] == "STALE"
+    assert _components(stale_out) == "0 / 3 up, warn"
+
+
 def _overdue_page(tmp_path: Path, *, waiter_seen: float, writer_interval: int,
                   publish_seconds: int | None, push: bool, advance: int) -> dict:
-    from tests.dashboard_test_support import BAR, _run_page
+    from tests.dashboard_test_support import _run_page
 
     db, queue = make_db(tmp_path, PAGE_NOW)
     queue.enqueue(request("codex"), dedupe_key="queued")
@@ -1929,46 +1971,38 @@ def _overdue_page(tmp_path: Path, *, waiter_seen: float, writer_interval: int,
                             machines_path=machines_file(tmp_path, ONLY_CODEX), alive=None,
                             orch=orch(push=push), publish_seconds=publish_seconds)
     (tmp_path / "page").mkdir()
-    return _run_page(tmp_path / "page", data, "health", BAR + ["hud", "broken", "components", "waiters"],
-                     actions=[["advance", advance]])
+    return _run_page(tmp_path / "page", data, "machine", MC_IDS, actions=[["advance", advance]])
 
 
 @pytest.mark.parametrize("waiter_seen, expected", [
-    (0, ["STALE", "UNKNOWN", "UNKNOWN"]),
-    (-60, ["STALE", "UNKNOWN", "UNKNOWN"]),
-    (-100, ["STALE", "UNKNOWN", "UNKNOWN"]),
+    (0, ["UNKNOWN", "UNKNOWN", "STALE"]),
+    (-60, ["UNKNOWN", "UNKNOWN", "STALE"]),
+    (-100, ["UNKNOWN", "UNKNOWN", "STALE"]),
 ])
 def test_an_overdue_snapshot_vouches_for_no_state_past_its_up_window(
     tmp_path: Path, waiter_seen, expected,
 ) -> None:
-    """R3-2: once the next push is overdue, a component the snapshot already
-    showed stale is as unseen as one it showed up: it is unknown, says how
-    long the snapshot is overdue, and no panel vouches for its waiter."""
     from tests.dashboard_test_support import NODE
 
     if NODE is None:
         pytest.skip("node is not installed")
     out = _overdue_page(tmp_path, waiter_seen=waiter_seen, writer_interval=15,
                         publish_seconds=15, push=True, advance=46)
-    page = out["text"]
-    assert _states(page["components"]) == expected
-    assert out["hidden"]["waiters"]
-    assert "no snapshot for " in page["components"]
-    assert "waiter" not in page["broken"]
+    assert _chips(out) == expected
+    assert dict(_chip_pairs(out))["dashboard"] == "STALE"
+    assert _components(out) == "0 / 3 up, warn"
 
 
 def test_a_retired_writer_row_does_not_hide_an_old_one_off_snapshot(tmp_path: Path) -> None:
-    """R3-3: only a dashboard row that can alert stands in for the old
-    snapshot; a retired (not configured) one still leaves the one
-    needs-attention item."""
-    from tests.dashboard_test_support import NODE, attention_count
+    from tests.dashboard_test_support import NODE
 
     if NODE is None:
         pytest.skip("node is not installed")
     out = _overdue_page(tmp_path, waiter_seen=0, writer_interval=300,
                         publish_seconds=None, push=False, advance=3000)
-    assert _states(out["text"]["components"]) == ["DOWN", "UNKNOWN", "UNKNOWN"]
-    assert attention_count(out) == "1"
+    assert "dashboard" not in {label for label, _ in _chip_pairs(out)}
+    assert _chips(out) == ["UNKNOWN", "UNKNOWN"]
+    assert _components(out) == "0 / 2 up, warn"
 
 
 @pytest.mark.parametrize(
@@ -2105,8 +2139,8 @@ def test_orch_status_shows_stale_code(tmp_path: Path, monkeypatch) -> None:
     assert "stale code (running 0123456789ab, checkout ba9876543210)" in out.getvalue()
 
 
-def test_the_health_tab_marks_stale_code_without_raising_attention(tmp_path: Path, monkeypatch) -> None:
-    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
+def test_the_machine_page_shows_stale_code_as_an_old_code_fault(tmp_path: Path, monkeypatch) -> None:
+    from tests.dashboard_test_support import NODE, _run_page
 
     monkeypatch.setattr(health, "factory_version", lambda root=health.ROOT: "ba9876543210")
     db, _ = make_db(tmp_path, PAGE_NOW)
@@ -2119,14 +2153,16 @@ def test_the_health_tab_marks_stale_code_without_raising_attention(tmp_path: Pat
     assert components["poller"]["stale_code"] is True
     assert components["waiter"]["stale_code"] is False
     assert data["attention"]["count"] == 0
-    page = render_pages(data)["health.html"]
-    assert "0123456789ab<span class=\"warn\"> stale code</span>" in page
+    fix = _mc_fix(render_pages(data)["machine.html"])
+    assert "1 component on old code" in fix
+    assert "poller on box runs 0123456789ab" in fix
     if NODE is None:
         return
-    (tmp_path / "health").mkdir()
-    rendered = _run_page(tmp_path / "health", data, "health", BAR + ["hud", "components"])
-    assert "0123456789ab stale code" in rendered["text"]["components"]
-    assert attention_count(rendered) == "0"
+    (tmp_path / "machine").mkdir()
+    rendered = _run_page(tmp_path / "machine", data, "machine", MC_IDS)
+    assert "1 component on old code" in rendered["text"]["mc-fix"]
+    assert "poller on box runs 0123456789ab" in rendered["text"]["mc-fix"]
+    assert "· 1 behind" in rendered["text"]["statusline"]
 # --- #106: dashboard push failures -------------------------------------------------------
 
 
@@ -2902,7 +2938,7 @@ def test_settings_apply_is_not_configured_without_a_settings_block(clean) -> Non
     item = next(c for c in report.components if c.component == health.SETTINGS_APPLY)
     assert (item.state, item.configured) == (health.DOWN, False)
     assert report.down == ()
-    assert system.broken_items(health.report_json(report, NOW)) == []
+    assert machine.broken_items(health.report_json(report, NOW)) == []
 
     code, text = run_health(args)
     assert code == 0, text
@@ -3430,7 +3466,7 @@ def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices
 
     dashboard_machines = health.load_machines(dashboard_path)
     report = health.load_report(db, NOW, machines=dashboard_machines)
-    broken = system.broken_items(health.report_json(report, NOW))
+    broken = machine.broken_items(health.report_json(report, NOW))
     assert [c.bot for c in report.components if c.component == health.ACCOUNT_USAGE] == ["claude-missing"]
     assert [item["what"] for item in broken] == [f"{health.ACCOUNT_USAGE} · claude-missing"]
 
@@ -3457,7 +3493,7 @@ def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices
         connection.commit()
 
     implicit_report = health.load_report(db, NOW, machines=dashboard_machines)
-    implicit_broken = system.broken_items(health.report_json(implicit_report, NOW))
+    implicit_broken = machine.broken_items(health.report_json(implicit_report, NOW))
     assert [c.bot for c in implicit_report.components if c.component == health.ACCOUNT_USAGE] == ["claude-missing"]
     assert [item["what"] for item in implicit_broken] == [f"{health.ACCOUNT_USAGE} · claude-missing"]
 
@@ -3475,7 +3511,7 @@ def test_load_report_respects_live_settings_paused_accounts_and_disabled_devices
         connection.commit()
 
     disabled_report = health.load_report(db, NOW, machines=dashboard_machines)
-    disabled_broken = system.broken_items(health.report_json(disabled_report, NOW))
+    disabled_broken = machine.broken_items(health.report_json(disabled_report, NOW))
     assert [c for c in disabled_report.components if c.component == health.ACCOUNT_USAGE] == []
     assert disabled_broken == []
 
@@ -3516,7 +3552,7 @@ def test_load_report_and_broken_items_avoid_torn_usage_refresh_read(
         writer.commit()
 
     target = (f"{health.ACCOUNT_USAGE} · claude-default", "far")
-    broken_before = system.broken_items(
+    broken_before = machine.broken_items(
         health.report_json(health.load_report(queue.path, REFRESH_NOW, machines=config), REFRESH_NOW)
     )
     assert target not in {(item["what"], item["device"]) for item in broken_before}
@@ -3540,13 +3576,13 @@ def test_load_report_and_broken_items_avoid_torn_usage_refresh_read(
 
     monkeypatch.setattr(usage_refresh, "read_statuses", read_statuses_then_commit_failed_refresh)
     report_during = health.load_report(queue.path, REFRESH_NOW, machines=config)
-    broken_during = system.broken_items(health.report_json(report_during, REFRESH_NOW))
+    broken_during = machine.broken_items(health.report_json(report_during, REFRESH_NOW))
     assert interleaved is True
     assert target not in {(item["what"], item["device"]) for item in broken_during}
 
     monkeypatch.setattr(usage_refresh, "read_statuses", real_read_statuses)
     report_after = health.load_report(queue.path, REFRESH_NOW, machines=config)
-    broken_after = system.broken_items(health.report_json(report_after, REFRESH_NOW))
+    broken_after = machine.broken_items(health.report_json(report_after, REFRESH_NOW))
     assert target not in {(item["what"], item["device"]) for item in broken_after}
 
 
@@ -3594,7 +3630,7 @@ def test_load_report_and_broken_items_avoid_torn_usage_refresh_read_on_idle_db(
     _, config, queue, refresh_now, transport_cls, unavailable = _seed_idle_usage_refresh_db(tmp_path)
 
     target = (f"{health.ACCOUNT_USAGE} · claude-default", "far")
-    broken_before = system.broken_items(
+    broken_before = machine.broken_items(
         health.report_json(health.load_report(queue.path, refresh_now, machines=config), refresh_now)
     )
     assert target not in {(item["what"], item["device"]) for item in broken_before}
@@ -3617,7 +3653,7 @@ def test_load_report_and_broken_items_avoid_torn_usage_refresh_read_on_idle_db(
 
     monkeypatch.setattr(usage_refresh, "read_statuses", read_statuses_then_commit_failed_refresh)
     report_during = health.load_report(queue.path, refresh_now, machines=config)
-    broken_during = system.broken_items(health.report_json(report_during, refresh_now))
+    broken_during = machine.broken_items(health.report_json(report_during, refresh_now))
     assert interleaved is True
     assert target not in {(item["what"], item["device"]) for item in broken_during}
     assert not Path(f"{queue.path}-wal").exists()
@@ -3625,7 +3661,7 @@ def test_load_report_and_broken_items_avoid_torn_usage_refresh_read_on_idle_db(
 
     monkeypatch.setattr(usage_refresh, "read_statuses", real_read_statuses)
     report_after = health.load_report(queue.path, refresh_now, machines=config)
-    broken_after = system.broken_items(health.report_json(report_after, refresh_now))
+    broken_after = machine.broken_items(health.report_json(report_after, refresh_now))
     assert target not in {(item["what"], item["device"]) for item in broken_after}
     assert not Path(f"{queue.path}-wal").exists()
     assert not Path(f"{queue.path}-shm").exists()
@@ -3728,7 +3764,7 @@ def test_load_report_avoids_torn_live_settings_pause_commit_on_idle_db(
     monkeypatch.setattr(live_settings, "peek", peek_then_commit_pause_and_stale_status)
     dashboard_machines = health.load_machines(dashboard_path)
     report = health.load_report(db, NOW, machines=dashboard_machines)
-    broken = system.broken_items(health.report_json(report, NOW))
+    broken = machine.broken_items(health.report_json(report, NOW))
     assert interleaved is True
     assert [c for c in report.components if c.component == health.ACCOUNT_USAGE] == []
     assert broken == []
@@ -3758,7 +3794,7 @@ def test_load_report_handles_writer_opening_mid_read_and_staying_open(
     monkeypatch.setattr(usage_refresh, "read_statuses", read_statuses_then_open_and_keep_writer)
     try:
         report = health.load_report(queue.path, refresh_now, machines=config)
-        broken = system.broken_items(health.report_json(report, refresh_now))
+        broken = machine.broken_items(health.report_json(report, refresh_now))
         assert held_writer is not None
         assert Path(f"{queue.path}-wal").exists()
         assert (f"{health.ACCOUNT_USAGE} · claude-default", "far") not in {
@@ -3803,7 +3839,7 @@ def test_load_report_falls_back_cleanly_under_continuous_idle_writer_contention(
 
     monkeypatch.setattr(usage_refresh, "read_statuses", read_statuses_under_repeated_writer_cycles)
     report = health.load_report(queue.path, refresh_now, machines=config)
-    broken = system.broken_items(health.report_json(report, refresh_now))
+    broken = machine.broken_items(health.report_json(report, refresh_now))
     assert writes == 5
     assert (f"{health.ACCOUNT_USAGE} · claude-default", "far") not in {
         (item["what"], item["device"]) for item in broken
