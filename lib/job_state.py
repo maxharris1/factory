@@ -55,6 +55,7 @@ import signal
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 from lib import account_doctor, epoch
 from lib.device_pool import (
@@ -68,11 +69,12 @@ from lib.device_sync import SYNC_GRACE_SECONDS
 from lib.queue import SLOTS_TABLE, retire_requeued
 from lib.remote_follow import LAUNCH_TTL_SECONDS
 
-CLAIMED = "claimed"
-RUNNING = "running"
-STALE = "stale"
-DEAD = "dead"
-JOB_STATES = (CLAIMED, RUNNING, STALE, DEAD)
+JobState = Literal["claimed", "running", "stale", "dead"]
+CLAIMED: JobState = "claimed"
+RUNNING: JobState = "running"
+STALE: JobState = "stale"
+DEAD: JobState = "dead"
+JOB_STATES: tuple[JobState, ...] = (CLAIMED, RUNNING, STALE, DEAD)
 RUNNER_GONE = "runner-gone"
 
 DEFAULT_STALE_MINUTES = 2
@@ -119,7 +121,7 @@ def derive(
     placement: Placement | None,
     stale_seconds: float,
     liveness: Liveness = Liveness(),
-) -> str:
+) -> JobState:
     """The state of a job the queue holds as running. See the module doc."""
     if placement is not None and placement.runner_pid is not None:
         if liveness.runner_alive is False and liveness.worker_gone is True:
@@ -133,7 +135,7 @@ def derive(
     return RUNNING
 
 
-def stale_cause(state: str, facts: Liveness) -> str | None:
+def stale_cause(state: JobState, facts: Liveness) -> str | None:
     """#1211, display only: RUNNER_GONE for a stale job whose recorded runner
     is gone while its worker is not confirmed gone, else None."""
     return RUNNER_GONE if state == STALE and facts.runner_alive is False else None
