@@ -210,6 +210,17 @@ def live_section_refusal(body: str, created_at: float) -> str | None:
     )
 
 
+def live_section_problem(body: str, created_at: float) -> str | None:
+    """Why a plan or ready's live section is refused or does not parse; None when it is fine."""
+    refusal = live_section_refusal(body, created_at)
+    if refusal is not None:
+        return refusal
+    found = _parse_live(body)
+    if isinstance(found, InvalidSection):
+        return f"has a `{HEADING}` section QA cannot read, at line {found.line} `{found.text.strip()}`: {found.reason}"
+    return None
+
+
 def qa_scenarios(
     brief: Comment | None,
     criteria: Sequence[Criterion] | None,

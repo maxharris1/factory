@@ -22,7 +22,9 @@ job names one. A plan needs an `Estimate: <n>` body line (#1021). A ready
 for a job whose detail lists `proof` needs a `## Proof` entry for each
 criterion it names (lib/proof.py, #1032). A plan or ready posted, by its
 GitHub created_at, from 2026-12-15 on may not carry a `## Verify, live`
-section (lib/evidence/scenarios.py live_section_refusal). body_problems
+section (lib/evidence/scenarios.py live_section_refusal), and one posted
+before then needs that section, when it has one, to parse as QA reads it
+(live_section_problem). body_problems
 runs the header and body checks alone, with no comment to read.
 """
 
@@ -46,7 +48,7 @@ from markdown_it.token import Token
 from lib.approve_rule import approve_refusal
 from lib.brief import brief_kind
 from lib.brief.common import BOTS, BriefError, detail_of, facts_of
-from lib.evidence.scenarios import live_section_refusal
+from lib.evidence.scenarios import live_section_problem
 from lib.github_actions import GH
 from lib.handoff import HandoffError, parse_comment, plan_estimate, plan_estimate_text
 from lib.proof import Required, from_detail, missing
@@ -616,7 +618,7 @@ def _check_body(
     if kind == "ready" and expected.proof is not None:
         found.extend(missing(expected.proof, handoff.body))
     if kind in ("plan", "ready") and posted_at is not None:
-        live = live_section_refusal(handoff.body, posted_at)
+        live = live_section_problem(handoff.body, posted_at)
         if live is not None:
             found.append(f"{kind} {live}")
     refusal = approve_refusal(fields, handoff.body)
