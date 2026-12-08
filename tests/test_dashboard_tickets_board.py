@@ -13,6 +13,7 @@ import pytest
 import lib.dashboard_flow as flow
 import lib.dashboard_page as page
 from lib.dashboard_pages import tickets as tickets_page
+from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import _ticket, ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
 from tests import dashboard_test_support as layout
@@ -28,6 +29,7 @@ from tests.dashboard_test_support import (
     _card,
     _dom,
     _dom_text as _text,
+    _inner,
     _one,
 )
 from tests.test_dashboard_layout import _slots_table
@@ -96,6 +98,19 @@ def _cls(name: str):
 
 def _attr(name: str, value: str | None = None):
     return lambda node: name in node["attrs"] and (value is None or node["attrs"][name] == value)
+
+
+def _mc(snapshot: dict) -> dict[str, dict]:
+    html = render_pages(snapshot)["tickets.html"]
+    return {ident: _dom(_inner(html, ident)) for ident in ("mc-tk-open", "mc-tk-shipped")}
+
+
+def _cards(board: dict) -> list[dict]:
+    return [card for col in board["columns"] for card in col["cards"]] + board["shelf"]["tiles"]
+
+
+def _tickets(node: dict, cls: str) -> list[str]:
+    return [found["attrs"]["data-ticket"] for found in _all(node, _cls(cls))]
 
 
 def _wide(node: dict) -> dict:
@@ -179,30 +194,21 @@ def test_the_fixture_covers_every_chart_state(snapshot: dict) -> None:
     assert len(snapshot["queued"]) == 1
 
 
-def test_server_board_places_every_ticket_once(snapshot: dict) -> None:
-    server = _server(snapshot)
-    placed = _placed(server["pipeline"] + server["shipped"])
+def test_board_places_every_ticket_once(snapshot: dict) -> None:
+    board = tickets2.board(snapshot)
+    placed = [_key(card["ticket"]) for card in _cards(board)]
     assert sorted(placed) == sorted(_key(row) for row in snapshot["tickets"])
     assert len(placed) == len(set(placed))
+    phases = {col["phase"]: [_key(card["ticket"]) for card in col["cards"]] for col in board["columns"]}
     stuck = "#".join(STUCK)
-    stopped = _one(_dom(server["pipeline"]), _attr("data-phase", "Stop"))
-    build = _one(_dom(server["pipeline"]), _attr("data-phase", "Build"))
-    assert stuck in _placed_in(stopped) and stuck not in _placed_in(build)
+    assert stuck in phases["Stop"] and stuck not in phases["Build"]
+    mc = _mc(snapshot)
+    rendered = _tickets(mc["mc-tk-open"], "mc-tk-card") + _tickets(mc["mc-tk-shipped"], "mc-tk-tile")
+    assert sorted(rendered) == sorted(placed)
 
 
 def _placed_in(node: dict) -> list[str]:
     return [found["attrs"]["data-ticket"] for found in _all(node, _attr("data-ticket"))]
-
-
-@layout.needs_node
-def test_script_board_places_every_ticket_once_and_matches_the_server(tmp_path: Path, snapshot: dict) -> None:
-    out = _script(tmp_path, snapshot)
-    placed = _placed(out["html"]["pipeline"] + out["html"]["shipped"])
-    assert sorted(placed) == sorted(_key(row) for row in snapshot["tickets"])
-    server = _server(snapshot)
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
-    assert out["hidden"]["tickets"] and not out["hidden"]["pipeline"]
 
 
 def _check_counts(markup: dict[str, str], rows: list[dict]) -> None:
@@ -226,45 +232,19 @@ def _check_counts(markup: dict[str, str], rows: list[dict]) -> None:
     assert sorted(_placed_in(pipeline) + _placed_in(shipped)) == sorted(_key(r) for r in rows)
 
 
-def _check_buttons(markup: str, rows: list[dict], pressed: str) -> None:
-    buttons = _all(_dom(markup), _attr("data-project"))
-    counts = Counter(row["repo"] for row in rows)
-    assert _text(buttons[0]) == f"all {len(rows)}" and buttons[0]["attrs"]["data-project"] == ""
-    assert {b["attrs"]["data-project"]: _text(b) for b in buttons[1:]} == {
-        repo: f"{repo.rsplit('/', 1)[-1]} {n}" for repo, n in counts.items()}
-    assert [b["attrs"]["data-project"] for b in buttons if b["attrs"]["aria-pressed"] == "true"] == [pressed]
-
-
-def test_server_counts_equal_the_rendered_cards(snapshot: dict) -> None:
-    server = _server(snapshot)
-    _check_counts(server, snapshot["tickets"])
-    _check_buttons(server["ticket-filter"], snapshot["tickets"], "")
-    buttons = _all(_dom(server["ticket-filter"]), _attr("data-project"))
-    counts = [_number(_text(b)) for b in buttons[1:]]
-    assert counts == sorted(counts, reverse=True)
-
-
-@layout.needs_node
-def test_script_project_filter_recomputes_every_count(tmp_path: Path, snapshot: dict) -> None:
+def test_board_counts_equal_its_cards_in_every_project(snapshot: dict) -> None:
     rows = snapshot["tickets"]
-    repos = sorted({row["repo"] for row in rows})
-    actions: list = [["snap", BOARD]]
-    for repo in repos:
-        actions += [["press", ["data-project", repo]], ["snap", BOARD]]
-    actions += [["press", ["data-view", "table"]], ["snap", BOARD], ["press", ["data-project", ""]],
-                ["snap", BOARD]]
-    snaps = [step for step in _script(tmp_path, snapshot, actions)["steps"] if "snap" in step]
-    _check_counts(snaps[0]["snap"], rows)
-    for repo, step in zip(repos, snaps[1:]):
-        _check_counts(step["snap"], [row for row in rows if row["repo"] == repo])
-        _check_buttons(step["snap"]["ticket-filter"], rows, repo)
-    table, cleared = snaps[-2], snaps[-1]
-    assert table["hidden"] == {"ticket-filter": False, "pipeline": True, "shipped": True, "tickets": False}
-    last = [row for row in rows if row["repo"] == repos[-1]]
-    assert _text(_one(_dom(table["snap"]["tickets"]), _cls("count"))) == f"{len(last)} tracked"
-    assert len(_all(_dom(table["snap"]["tickets"]), lambda n: n["tag"] == "tr")) == len(last) + 1
-    assert cleared["hidden"]["tickets"] is False
-    assert len(_all(_dom(cleared["snap"]["tickets"]), lambda n: n["tag"] == "tr")) == len(rows) + 1
+    board = tickets2.board(snapshot)
+    assert board["tracked"] == board["open"] + board["shipped"] == board["total"] == len(rows)
+    assert dict(board["projects"]) == Counter(row["repo"] for row in rows)
+    counts = [count for _, count in board["projects"]]
+    assert counts == sorted(counts, reverse=True)
+    for repo, count in board["projects"]:
+        scoped = tickets2.board(snapshot, repo)
+        assert scoped["tracked"] == scoped["open"] + scoped["shipped"] == count, repo
+    for column in _all(_mc(snapshot)["mc-tk-open"], _cls("mc-tk-col")):
+        cards = _all(column, _cls("mc-tk-card"))
+        assert _number(_text(_one(column, _cls("mc-tk-count")))) == len(cards), column["attrs"]["data-phase"]
 
 
 def _canvas(node: dict) -> dict:
@@ -379,25 +359,6 @@ def test_script_empty_columns_match_the_server(tmp_path: Path) -> None:
         assert out["html"][ident] == _server(snapshot)[ident], ident
 
 
-def _check_stopped_column(markup: dict[str, str], rows: list[dict]) -> None:
-    pipeline = _dom(markup["pipeline"])
-    columns = _all(pipeline, _cls("tk-col"))
-    assert [c["attrs"]["data-phase"] for c in columns] == COLUMNS
-    assert [_text(_one(c, _cls("tk-name"))) for c in columns] == [*COLUMNS[:-1], "Stopped"]
-    states = {c["attrs"]["data-phase"]: _text(_one(c, _cls("tk-states"))).split(" · ") for c in columns}
-    assert states["Review"] == ["review"]
-    assert "capped" in states["Stop"]
-    stop = _one(pipeline, _attr("data-phase", "Stop"))
-    stopped = {_key(r) for r in rows if r["stuck"] or r["state"] in states["Stop"]}
-    assert {_key(r) for r in rows if r["state"] == "capped"} <= stopped
-    assert sorted(_placed_in(stop)) == sorted(stopped)
-    count = _one(stop, _cls("tk-count"))
-    assert count["attrs"]["class"].split() == (["tk-count", "tk-stopped"] if stopped else ["tk-count"])
-    for column in columns[:-1]:
-        assert _one(column, _cls("tk-count"))["attrs"]["class"] == "tk-count"
-    assert not _all(_dom(markup["shipped"]), _attr("data-phase"))
-
-
 def _check_id_links(markup: str, rows: list[dict]) -> None:
     by_key = {_key(row): row for row in rows}
     cards = _all(_dom(markup), _cls("tk-card"))
@@ -410,16 +371,19 @@ def _check_id_links(markup: str, rows: list[dict]) -> None:
 
 
 def test_stopped_is_the_sixth_column_with_every_stuck_and_capped_ticket(snapshot: dict) -> None:
-    assert any(r["state"] == "capped" for r in snapshot["tickets"])
-    _check_stopped_column(_server(snapshot), snapshot["tickets"])
-    assert ".tk-count.tk-stopped{font-weight:600;color:var(--bad)}" in page.CSS
-
-
-@layout.needs_node
-def test_script_stopped_column_matches_the_server(tmp_path: Path, snapshot: dict) -> None:
-    out = _script(tmp_path, snapshot)
-    _check_stopped_column(out["html"], snapshot["tickets"])
-    assert out["html"]["pipeline"] == _server(snapshot)["pipeline"]
+    rows = snapshot["tickets"]
+    assert any(row["state"] == "capped" for row in rows)
+    columns = tickets2.board(snapshot)["columns"]
+    assert [col["phase"] for col in columns] == COLUMNS
+    assert [col["name"] for col in columns] == [*COLUMNS[:-1], "Stopped"]
+    states = {col["phase"]: col["states"] for col in columns}
+    assert states["Review"] == ["review"]
+    assert "capped" in states["Stop"]
+    stopped = {_key(row) for row in rows if row["stuck"] or row["state"] in states["Stop"]}
+    assert sorted(_key(card["ticket"]) for card in columns[-1]["cards"]) == sorted(stopped)
+    counts = {col["attrs"]["data-phase"]: _one(col, _cls("mc-tk-count"))["attrs"]["class"]
+              for col in _all(_mc(snapshot)["mc-tk-open"], _cls("mc-tk-col"))}
+    assert counts == {phase: "mc-tk-count mc-tk-stopped" if phase == "Stop" else "mc-tk-count" for phase in COLUMNS}
 
 
 HOUR = 3600
@@ -457,31 +421,18 @@ def closed_snapshot(tmp_path: Path) -> dict:
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
 
 
-def _check_closed(markup: dict[str, str]) -> None:
-    stopped = _placed_in(_column(markup["pipeline"], "Stop"))
-    assert sorted(stopped) == sorted(
-        "#".join(key) for key in (CLOSED_RECENTLY, RECORDED_RECENTLY, OLD_CAPPED, OLD_STUCK))
-    assert _placed_in(_dom(markup["shipped"])) == ["#".join(OLD_MERGED)]
-    assert _text(_one(_dom(markup["pipeline"]), _cls("count"))) == "7 tracked · 4 open · 1 shipped"
-    recent = _card(markup["pipeline"], "#".join(CLOSED_RECENTLY))
-    assert _text(_one(recent, _cls("tk-in"))) == "in abandoned 23h 00m"
-
-
 def test_an_abandoned_card_leaves_stopped_a_day_after_its_close(tmp_path: Path) -> None:
     snapshot = closed_snapshot(tmp_path)
     ages = {_key(row): row["state_age_seconds"] for row in snapshot["tickets"]}
     assert ages["#".join(CLOSED_RECENTLY)] == 23 * HOUR
     assert ages["#".join(CLOSED_LONG_AGO)] == 25 * HOUR
-    _check_closed(_server(snapshot))
-
-
-@layout.needs_node
-def test_script_drops_closed_abandoned_cards_like_the_server(tmp_path: Path) -> None:
-    snapshot = closed_snapshot(tmp_path)
-    out = _script(tmp_path, snapshot)
-    _check_closed(out["html"])
-    for ident in BOARD:
-        assert out["html"][ident] == _server(snapshot)[ident], ident
+    board = tickets2.board(snapshot)
+    stopped = sorted("#".join(key) for key in (CLOSED_RECENTLY, RECORDED_RECENTLY, OLD_CAPPED, OLD_STUCK))
+    assert sorted(_key(card["ticket"]) for card in board["columns"][-1]["cards"]) == stopped
+    assert [_key(tile["ticket"]) for tile in board["shelf"]["tiles"]] == ["#".join(OLD_MERGED)]
+    assert (board["tracked"], board["open"], board["shipped"]) == (7, 4, 1)
+    stop = _one(_mc(snapshot)["mc-tk-open"], _attr("data-phase", "Stop"))
+    assert sorted(_tickets(stop, "mc-tk-card")) == stopped
 
 
 def test_every_card_id_links_its_ticket_page(snapshot: dict) -> None:
@@ -561,18 +512,22 @@ def _recased(snapshot: dict) -> dict:
     }
 
 
-def test_server_cards_join_jobs_whatever_the_repo_case(snapshot: dict) -> None:
-    recased, server = _server(_recased(snapshot)), _server(snapshot)
-    assert "no job running" not in _text(_card(server["pipeline"], _key(snapshot["running"][0])))
-    for ident in ("pipeline", "shipped"):
-        assert recased[ident] == server[ident], ident
+def _joins(snapshot: dict) -> dict[str, tuple]:
+    def unrepo(row: dict | None) -> dict | None:
+        return None if row is None else {k: v for k, v in row.items() if k != "repo"}
+
+    return {_key(card["ticket"]): (*(unrepo(card[kind]) for kind in ("live", "queued", "verdict")), card["reason"])
+            for card in _cards(tickets2.board(snapshot))}
 
 
-@layout.needs_node
-def test_script_cards_join_jobs_whatever_the_repo_case(tmp_path: Path, snapshot: dict) -> None:
-    out, server = _script(tmp_path, _recased(snapshot)), _server(snapshot)
-    for ident in ("pipeline", "shipped"):
-        assert out["html"][ident] == server[ident], ident
+def test_cards_join_jobs_whatever_the_repo_case(snapshot: dict) -> None:
+    running = snapshot["running"][0]
+    live = {_key(card["ticket"]): card["live"] for card in _cards(tickets2.board(snapshot))}
+    assert live[_key(running)] == running
+    joins = _joins(snapshot)
+    assert all(any(join[kind] is not None for join in joins.values()) for kind in range(4))
+    assert _joins(_recased(snapshot)) == joins
+    assert _mc(_recased(snapshot)) == _mc(snapshot)
 
 
 @layout.needs_node
