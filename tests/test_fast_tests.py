@@ -38,3 +38,18 @@ def test_pre_ready_runs_the_fast_tests_alongside_the_eval_report_check() -> None
     assert "scripts/check_invariants.py --check-prose" in command
     assert "tests/test_eval_report.py" in command
     assert '"$ORCH_PYTHON" -m pytest -q -p no:cacheprovider -m fast' in command
+
+
+def test_run_fast_tests_script_collects_only_fast_test_files() -> None:
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "run_fast_tests.py"), "--collect-only"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    collected = [line for line in result.stdout.splitlines() if "::" in line]
+    assert collected
+    files = {line.split("::", 1)[0] for line in collected}
+    assert files == {f"tests/{name}" for name in FAST_TEST_FILES}

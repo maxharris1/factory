@@ -121,6 +121,16 @@ def test_prose_hygiene_holds_for_repo() -> None:
     assert inv.check_prose_hygiene(ROOT) == []
 
 
+def test_prose_hygiene_normalizes_crlf_byte_ceilings(tmp_path: Path) -> None:
+    readme_lf = ("x" * 79 + "\n") * 25  # 2000 LF bytes, 2025 CRLF bytes
+    (tmp_path / "README.md").write_bytes(readme_lf.replace("\n", "\r\n").encode("utf-8"))
+    assert inv.check_prose_hygiene(tmp_path) == []
+
+
+def test_cached_run_all_matches_direct_checks() -> None:
+    assert inv.run_all(ROOT, check_prose=True) == []
+
+
 def test_trust_prompt_detector_is_defined_once() -> None:
     assert inv.check_trust_prompt_detector(ROOT) == []
 

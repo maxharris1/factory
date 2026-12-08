@@ -57,9 +57,8 @@ MAX_BOT_SKILL_BYTES = 600
 _BAD_FENCE_REGEX = re.compile(r"""['"]\^(?:\\s\*|\(\?:?\\s\*\)|\[ \\t\]\*| \*)\(?[^'"]*(?:`\{3|```|~~~)""")
 
 
-def _runtime_imports(path: Path) -> set[str]:
+def _runtime_imports_from_tree(tree: ast.AST) -> set[str]:
     """Return dotted module names imported outside `if TYPE_CHECKING:` blocks."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     imports: set[str] = set()
 
     def _is_type_checking(test: ast.expr) -> bool:
@@ -86,8 +85,13 @@ def _runtime_imports(path: Path) -> set[str]:
     return imports
 
 
-def _forbidden_exec_calls(path: Path) -> list[str]:
+def _runtime_imports(path: Path) -> set[str]:
+    """Return dotted module names imported outside `if TYPE_CHECKING:` blocks."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return _runtime_imports_from_tree(tree)
+
+
+def _forbidden_exec_calls_from_tree(tree: ast.AST) -> list[str]:
     hits: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -102,21 +106,28 @@ def _forbidden_exec_calls(path: Path) -> list[str]:
     return hits
 
 
-def check_dashboard_facade_boundary(root: Path = ROOT) -> list[str]:
+def _forbidden_exec_calls(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return _forbidden_exec_calls_from_tree(tree)
+
+
+def check_dashboard_facade_boundary(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     """lib/dashboard.py and lib/dashboard_telemetry.py must import pages via lib.dashboard_page."""
     errors: list[str] = []
     for rel in ("lib/dashboard.py", "lib/dashboard_telemetry.py"):
         path = root / rel
         if not path.is_file():
             continue
-        for mod in sorted(_runtime_imports(path)):
+        tree = cache.tree(path, rel) if cache is not None else ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if tree is None:
+            continue
+        for mod in sorted(_runtime_imports_from_tree(tree)):
             if mod == "lib.dashboard_pages" or mod.startswith("lib.dashboard_pages."):
                 errors.append(f"{rel}: direct import of `{mod}`; import from `lib.dashboard_page` facade instead")
     return errors
 
 
-def _imported_mixin_names(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _imported_mixin_names_from_tree(tree: ast.AST) -> list[str]:
     found: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("lib.dispatch"):
@@ -126,7 +137,12 @@ def _imported_mixin_names(path: Path) -> list[str]:
     return found
 
 
-def check_dispatch_isolation(root: Path = ROOT) -> list[str]:
+def _imported_mixin_names(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return _imported_mixin_names_from_tree(tree)
+
+
+def check_dispatch_isolation(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     """Enforce import & zero-exec invariants across all lib/dispatch/**/*.py modules."""
     errors: list[str] = []
     dispatch_dir = root / "lib" / "dispatch"
@@ -135,7 +151,10 @@ def check_dispatch_isolation(root: Path = ROOT) -> list[str]:
 
     for path in sorted(dispatch_dir.rglob("*.py")):
         rel = path.relative_to(root).as_posix()
-        imports = _runtime_imports(path)
+        tree = cache.tree(path, rel) if cache is not None else ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if tree is None:
+            continue
+        imports = _runtime_imports_from_tree(tree)
 
         if "lib.dispatcher" in imports:
             errors.append(f"{rel}: runtime import of `lib.dispatcher` is forbidden")
@@ -144,12 +163,12 @@ def check_dispatch_isolation(root: Path = ROOT) -> list[str]:
         for mod in bad_mods:
             errors.append(f"{rel}: forbidden runtime import `{mod}` in dispatcher package")
 
-        for call in _forbidden_exec_calls(path):
+        for call in _forbidden_exec_calls_from_tree(tree):
             errors.append(f"{rel}: forbidden exec call `{call}` in dispatcher package")
 
         rel_parts = path.relative_to(dispatch_dir).parts
         if path.name != "__init__.py":
-            for mixin_ref in _imported_mixin_names(path):
+            for mixin_ref in _imported_mixin_names_from_tree(tree):
                 errors.append(f"{rel}: importing sibling mixin class `{mixin_ref}` is forbidden")
 
         # Mixin modules must not import sibling mixin modules
@@ -260,6 +279,10 @@ def check_handoff_and_route_contract(root: Path = ROOT) -> list[str]:
     return errors
 
 
+def _lf_bytes(text: str) -> int:
+    return len(text.replace("\r\n", "\n").encode("utf-8"))
+
+
 def check_prose_hygiene(root: Path = ROOT) -> list[str]:
     """Enforce root prose ceilings, ban dead omitted factory.md sections, and prevent bot SKILL drift."""
     errors: list[str] = []
@@ -269,7 +292,7 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
         raw = fmd.read_text(encoding="utf-8")
         parts = raw.split("---", 2)
         body = parts[2].strip() if len(parts) >= 3 else raw
-        body_bytes = len(body.encode("utf-8"))
+        body_bytes = _lf_bytes(body)
         if body_bytes > MAX_FACTORY_BODY_BYTES:
             errors.append(f"factory.md: prose body is {body_bytes} bytes (max {MAX_FACTORY_BODY_BYTES})")
         for m in re.finditer(r"^##\s+(.+?)\s*$", body, re.M):
@@ -281,7 +304,7 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
 
     readme = root / "README.md"
     if readme.is_file():
-        sz = readme.stat().st_size
+        sz = _lf_bytes(readme.read_text(encoding="utf-8"))
         if sz > MAX_README_BYTES:
             errors.append(f"README.md: {sz} bytes exceeds ceiling of {MAX_README_BYTES} bytes")
 
@@ -290,11 +313,11 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
         normalized: dict[str, str] = {}
         for skill in sorted(bots_dir.glob("*-bot/SKILL.md")):
             bot = skill.parent.name
-            sz = skill.stat().st_size
+            text = skill.read_text(encoding="utf-8")
+            sz = _lf_bytes(text)
             if sz > MAX_BOT_SKILL_BYTES:
                 errors.append(f"bots/{bot}/SKILL.md: {sz} bytes exceeds ceiling of {MAX_BOT_SKILL_BYTES} bytes")
-            text = skill.read_text(encoding="utf-8")
-            norm = re.sub(r"(?:Claude|Codex|Cursor|Gemini) Bot", "<BOT>", text)
+            norm = re.sub(r"(?:Claude|Codex|Cursor|Gemini) Bot", "<BOT>", text.replace("\r\n", "\n"))
             norm = re.sub(r"(?:claude|codex|cursor|gemini)-bot", "<bot>", norm)
             norm = re.sub(r"(?:claude -p|codex exec|cursor-agent -p|agy -p)", "<harness>", norm)
             normalized[bot] = norm
@@ -317,13 +340,45 @@ def _python_source(path: Path) -> str | None:
         return None
 
 
-def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str, bool]]:
-    source = _python_source(path)
-    if source is None:
+class _RepoCache:
+    """Shared per-run source and AST cache across invariant checks."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._files: dict[tuple[str, ...], list[tuple[str, Path]]] = {}
+        self._sources: dict[Path, str | None] = {}
+        self._trees: dict[Path, ast.AST | None] = {}
+
+    def files(self, *folders: str) -> list[tuple[str, Path]]:
+        if folders not in self._files:
+            found: list[tuple[str, Path]] = []
+            for folder in folders:
+                base = self.root / folder
+                if not base.is_dir():
+                    continue
+                for path in sorted(base.rglob("*.py")):
+                    found.append((path.relative_to(self.root).as_posix(), path))
+            self._files[folders] = found
+        return self._files[folders]
+
+    def source(self, path: Path) -> str | None:
+        if path not in self._sources:
+            self._sources[path] = _python_source(path)
+        return self._sources[path]
+
+    def tree(self, path: Path, rel: str | None = None) -> ast.AST | None:
+        if path not in self._trees:
+            src = self.source(path)
+            self._trees[path] = None if src is None else _parse_python(rel or str(path), src)
+        return self._trees[path]
+
+
+def _trust_prompt_defs(path: Path, rel: str, *, cache: _RepoCache | None = None) -> list[tuple[str, int, str, bool]]:
+    source = cache.source(path) if cache is not None else _python_source(path)
+    if source is None or "looks_like_trust_prompt" not in source:
         return []
-    try:
-        tree = ast.parse(source, filename=str(path))
-    except SyntaxError:
+    tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, source)
+    if tree is None:
         return []
     module_level = {
         id(node)
@@ -337,15 +392,18 @@ def _trust_prompt_defs(path: Path, rel: str) -> list[tuple[str, int, str, bool]]
     return found
 
 
-def check_trust_prompt_detector(root: Path = ROOT) -> list[str]:
+def check_trust_prompt_detector(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     """One packed-PTY trust-prompt detector, the copy the SSH helper ships."""
     errors: list[str] = []
     lib_dir = root / "lib"
     if not lib_dir.is_dir():
         return errors
     hits: list[tuple[str, int, str, bool]] = []
-    for path in sorted(lib_dir.rglob("*.py")):
-        hits.extend(_trust_prompt_defs(path, path.relative_to(root).as_posix()))
+    lib_files = cache.files("lib") if cache is not None else [
+        (path.relative_to(root).as_posix(), path) for path in sorted(lib_dir.rglob("*.py"))
+    ]
+    for rel, path in lib_files:
+        hits.extend(_trust_prompt_defs(path, rel, cache=cache))
     owner_hits = [
         hit for hit in hits
         if hit[0] == TRUST_PROMPT_OWNER and hit[2] == "_looks_like_trust_prompt" and hit[3]
@@ -372,38 +430,34 @@ def check_trust_prompt_detector(root: Path = ROOT) -> list[str]:
 NODE_HARNESS_OWNER = "tests/dashboard_test_support.py"
 _NODE_HARNESS_MARKERS = ("class Node {", "nothing to click")
 _NODE_HARNESS_FUNCS = frozenset({"run_harness", "_run_page"})
+_NODE_HARNESS_HINTS = ("nothing to click", "run_harness", "_run_page")
 
 
-def check_dashboard_node_harness(root: Path = ROOT) -> list[str]:
+def check_dashboard_node_harness(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     errors: list[str] = []
-    for folder in ("lib", "tests"):
-        base = root / folder
-        if not base.is_dir():
+    py_files = cache.files("lib", "tests") if cache is not None else _python_files(root)
+    for rel, path in py_files:
+        if rel == NODE_HARNESS_OWNER:
             continue
-        for path in sorted(base.rglob("*.py")):
-            rel = path.relative_to(root).as_posix()
-            if rel == NODE_HARNESS_OWNER:
-                continue
-            source = _python_source(path)
-            if source is None:
-                continue
-            try:
-                tree = ast.parse(source, filename=rel)
-            except SyntaxError:
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) and all(
-                    marker in node.value for marker in _NODE_HARNESS_MARKERS
-                ):
-                    errors.append(
-                        f"{rel}:{node.lineno}: Node page harness copied here; "
-                        "import HARNESS from tests.dashboard_test_support"
-                    )
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _NODE_HARNESS_FUNCS:
-                    errors.append(
-                        f"{rel}:{node.lineno}: def {node.name} copies the Node page harness; "
-                        f"import {node.name} from tests.dashboard_test_support"
-                    )
+        source = cache.source(path) if cache is not None else _python_source(path)
+        if source is None or not any(hint in source for hint in _NODE_HARNESS_HINTS):
+            continue
+        tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, source)
+        if tree is None:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and all(
+                marker in node.value for marker in _NODE_HARNESS_MARKERS
+            ):
+                errors.append(
+                    f"{rel}:{node.lineno}: Node page harness copied here; "
+                    "import HARNESS from tests.dashboard_test_support"
+                )
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _NODE_HARNESS_FUNCS:
+                errors.append(
+                    f"{rel}:{node.lineno}: def {node.name} copies the Node page harness; "
+                    f"import {node.name} from tests.dashboard_test_support"
+                )
     return sorted(errors, key=lambda err: (err.split(":", 1)[0], int(err.split(":", 2)[1])))
 
 
@@ -553,6 +607,8 @@ def _attribute_reads(
     def note(
         node: ast.AST, aliases: dict[str, str], callables: dict[str, str], constants: dict[str, set[str]],
     ) -> None:
+        if not aliases and not callables:
+            return
         bound = dict(constants)
         for child in ast.walk(node):
             if isinstance(child, ast.For) and isinstance(child.target, ast.Name):
@@ -575,6 +631,47 @@ def _attribute_reads(
             if module:
                 reads.update((module, name) for name in names)
 
+    def note_exprs(
+        stmt: ast.stmt, aliases: dict[str, str], callables: dict[str, str], constants: dict[str, set[str]],
+    ) -> None:
+        if not aliases and not callables:
+            return
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                note(dec, aliases, callables, constants)
+            for default in (*stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
+                note(default, aliases, callables, constants)
+            if stmt.returns is not None:
+                note(stmt.returns, aliases, callables, constants)
+            return
+        if isinstance(stmt, ast.ClassDef):
+            for dec in stmt.decorator_list:
+                note(dec, aliases, callables, constants)
+            for base in stmt.bases:
+                note(base, aliases, callables, constants)
+            for kw in stmt.keywords:
+                note(kw, aliases, callables, constants)
+            return
+        if isinstance(stmt, ast.If):
+            note(stmt.test, aliases, callables, constants)
+            return
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            note(stmt.iter, aliases, callables, constants)
+            return
+        if isinstance(stmt, ast.While):
+            note(stmt.test, aliases, callables, constants)
+            return
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                note(item, aliases, callables, constants)
+            return
+        if isinstance(stmt, ast.Try):
+            for handler in stmt.handlers:
+                if handler.type is not None:
+                    note(handler.type, aliases, callables, constants)
+            return
+        note(stmt, aliases, callables, constants)
+
     def scan(
         stmts: list[ast.stmt], aliases: dict[str, str], callables: dict[str, str], constants: dict[str, set[str]],
     ) -> None:
@@ -589,7 +686,7 @@ def _attribute_reads(
                 _bind_import(rel, mod, stmt, aliases, callables, returners)
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                note(stmt, aliases, callables, constants)
+                note_exprs(stmt, aliases, callables, constants)
                 scan(stmt.body, aliases, callables, constants)
                 continue
             value = None
@@ -604,7 +701,7 @@ def _attribute_reads(
                 if values is not None:
                     loop_constants = dict(constants)
                     loop_constants[stmt.target.id] = values
-            note(stmt, aliases, callables, loop_constants)
+            note_exprs(stmt, aliases, callables, loop_constants)
             if target and value is not None:
                 strings = _string_set(value, constants)
                 if strings is not None:
@@ -632,17 +729,48 @@ def _attribute_reads(
     return reads
 
 
+def _walk_defs(stmts: list[ast.stmt]) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    stack: list[list[ast.stmt]] = [stmts]
+    while stack:
+        for stmt in stack.pop():
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found.append(stmt)
+                stack.append(stmt.body)
+            elif isinstance(stmt, ast.ClassDef):
+                stack.append(stmt.body)
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                stack.append(stmt.body)
+                if stmt.orelse:
+                    stack.append(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                stack.append(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                stack.append(stmt.body)
+                for handler in stmt.handlers:
+                    stack.append(handler.body)
+                if stmt.orelse:
+                    stack.append(stmt.orelse)
+                if stmt.finalbody:
+                    stack.append(stmt.finalbody)
+    return found
+
+
 def _module_returners(parsed: dict[str, ast.AST], targets: set[str]) -> dict[tuple[str, str], str]:
     found: dict[tuple[str, str], str] = {}
     for rel, tree in parsed.items():
+        if not isinstance(tree, ast.Module):
+            continue
         mod = _module_name(rel)
-        for node in ast.walk(tree):
+        for node in _walk_defs(tree.body):
             returned = _returned_module(node, rel, mod)
-            if returned in targets and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if returned in targets:
                 found[(mod, node.name)] = returned
     while True:
         grown = False
         for rel, tree in parsed.items():
+            if not isinstance(tree, ast.Module):
+                continue
             mod = _module_name(rel)
             for node in tree.body:
                 if not isinstance(node, ast.ImportFrom):
@@ -676,20 +804,28 @@ def _parse_python(rel: str, source: str) -> ast.AST | None:
         return None
 
 
-def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
+def check_moved_helper_imports(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     """A name taken from a moved helper's owner must be read here, or imported from here."""
+    py_files = cache.files("lib", "tests") if cache is not None else _python_files(root)
+    paths: dict[str, Path] = {}
     texts: dict[str, str] = {}
-    for rel, path in _python_files(root):
-        source = _python_source(path)
+    for rel, path in py_files:
+        source = cache.source(path) if cache is not None else _python_source(path)
         if source is not None:
+            paths[rel] = path
             texts[rel] = source
+
+    def _get_tree(rel: str, source: str) -> ast.AST | None:
+        if cache is not None:
+            return cache.tree(paths[rel], rel)
+        return _parse_python(rel, source)
 
     parsed: dict[str, ast.AST] = {}
     exporters: set[str] = set()
     for rel, source in texts.items():
         if not any(owner in source for owner in HELPER_OWNERS):
             continue
-        tree = _parse_python(rel, source)
+        tree = _get_tree(rel, source)
         if tree is None:
             continue
         parsed[rel] = tree
@@ -705,7 +841,7 @@ def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
         for rel, source in texts.items():
             if rel in parsed or not any(_mentions_module(source, mod) for mod in reached):
                 continue
-            tree = _parse_python(rel, source)
+            tree = _get_tree(rel, source)
             if tree is not None:
                 parsed[rel] = tree
         found = _module_returners(parsed, reached)
@@ -739,13 +875,17 @@ def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
         mod = _module_name(rel)
         if mod in star_imports:
             continue
+        owner_imports = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and _from_module(rel, mod, node) in HELPER_OWNERS
+        ]
+        if not owner_imports:
+            continue
         read = _read_names(tree)
-        for node in tree.body:
-            if not isinstance(node, ast.ImportFrom):
-                continue
+        for node in owner_imports:
             source = _from_module(rel, mod, node)
-            if source not in HELPER_OWNERS:
-                continue
+            assert source is not None
             for alias in node.names:
                 if alias.name == "*":
                     continue
@@ -762,15 +902,19 @@ def check_moved_helper_imports(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
+def check_commonmark_fence_regexes(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
     """Prevent recurring non-CommonMark fence regexes (`^\\s*`, `^[ \\t]*`, `^ *`) in lib/."""
     errors: list[str] = []
     lib_dir = root / "lib"
     if not lib_dir.is_dir():
         return errors
-    for path in sorted(lib_dir.rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="ignore")
+    lib_files = cache.files("lib") if cache is not None else [
+        (path.relative_to(root).as_posix(), path) for path in sorted(lib_dir.rglob("*.py"))
+    ]
+    for rel, path in lib_files:
+        text = cache.source(path) if cache is not None else path.read_text(encoding="utf-8", errors="ignore")
+        if text is None or "FENCE" not in text.upper():
+            continue
         for lineno, line in enumerate(text.splitlines(), 1):
             if "FENCE" in line.upper() and _BAD_FENCE_REGEX.search(line):
                 errors.append(
@@ -780,16 +924,17 @@ def check_commonmark_fence_regexes(root: Path = ROOT) -> list[str]:
 
 
 def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
+    cache = _RepoCache(root)
     errors: list[str] = []
-    errors.extend(check_dashboard_facade_boundary(root))
-    errors.extend(check_dispatch_isolation(root))
+    errors.extend(check_dashboard_facade_boundary(root, cache=cache))
+    errors.extend(check_dispatch_isolation(root, cache=cache))
     errors.extend(check_no_secret_literals(root))
     errors.extend(check_test_isolation(root))
     errors.extend(check_handoff_and_route_contract(root))
-    errors.extend(check_trust_prompt_detector(root))
-    errors.extend(check_dashboard_node_harness(root))
-    errors.extend(check_moved_helper_imports(root))
-    errors.extend(check_commonmark_fence_regexes(root))
+    errors.extend(check_trust_prompt_detector(root, cache=cache))
+    errors.extend(check_dashboard_node_harness(root, cache=cache))
+    errors.extend(check_moved_helper_imports(root, cache=cache))
+    errors.extend(check_commonmark_fence_regexes(root, cache=cache))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors
