@@ -1075,9 +1075,13 @@ def test_while_paused_the_button_reads_resume_intake_and_confirming_resumes(tmp_
 DRAWER_DOM = (
     "function matches(n, sel) { return sel.split(',').some(one => { const m = /^\\s*(\\w+)(?:\\[([\\w-]+)\\])?\\s*$/.exec(one);\n"
     "  return n.tagName === m[1] && (!m[2] || m[2] in n.attrs); }); }\n"
+    "const folded = (n, kid) => n.tagName === 'details' && !n.open && kid.tagName !== 'summary';\n"
     "function stops(root) { const out = []; const walk = (n, off) => { off = off || n.hidden || n.inert;\n"
-    "  if (!off && matches(n, 'button, a[href], input, textarea') && !n.disabled) out.push(n); n.children.forEach(c => walk(c, off)); };\n"
+    "  if (!off && matches(n, 'button, a[href], input, textarea') && !n.disabled) out.push(n);\n"
+    "  n.children.forEach(c => walk(c, off || folded(n, c))); };\n"
     "  walk(root, false); return out; }\n"
+    "function rendered(n) { for (; n.parentNode; n = n.parentNode) if (n.hidden || folded(n.parentNode, n)) return false;\n"
+    "  return true; }\n"
     "function all(root, sel) { return root.children.flatMap(c => (matches(c, sel) ? [c] : []).concat(all(c, sel))); }\n"
     "class Node {"
 )
@@ -1086,6 +1090,9 @@ SCROLL_DOM = (
     "  scrollHeight: {get() { return Math.max(100, 20 * all(this, 'li').length); }},\n"
     "  scrollTop: {get() { return this._top || 0; },\n"
     "    set(v) { this._top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)); }}});\n"
+    "const focusAny = Node.prototype.focus;\n"
+    "Node.prototype.focus = function () { const sd = ids['session-drawer'];\n"
+    "  if (!sd || !sd.contains(this) || rendered(this)) focusAny.call(this); };\n"
     "function esc(v) {"
 )
 
@@ -1209,6 +1216,8 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
                "      if (!box.disabled) { box.checked = !box.checked; fire(box, 'change'); }\n"
                "    } else if (kind === 'keyon') {\n"
                "      fire(arg[0] === 'body' ? body : focusedNode, 'keydown', {key: arg[1]});\n"
+               "    } else if (kind === 'fold') {\n"
+               "      find(body, n => n.classList.contains(arg[0])).open = arg[1];\n"
                "    } else if (kind === 'tab') {\n"
                "      steps.push({tab: arg, prevented: fire(focusedNode, 'keydown', {key: 'Tab', shiftKey: arg}).defaultPrevented});\n"
                "    } else if (kind === 'seed') {\n"
@@ -1258,7 +1267,7 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
                .replace("const replaced = [];", "const replaced = [], query = hash.startsWith('?') ? hash : '';", 1)
                .replace("ids['fl-work']", f"ids[{json.dumps(root)}]"))
     for needle in ("sessionAnswers[", "steerReplies.shift", "timers.push(fn)", "polls = [], timers", "kind === 'tap'",
-                   "steer: bar", "search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "heldStatus.push",
+                   "steer: bar", "search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "kind === 'fold'", "heldStatus.push",
                    "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
                    "kind === 'frame'", "kind === 'scroll'", "kind === 'img'", "scrollHeight: {get"):
         assert needle in harness, needle
@@ -1804,6 +1813,21 @@ def test_the_open_drawer_keeps_keyboard_focus_inside_it_including_the_steering_b
     assert [snap[name]["focus"]["cls"] for name in (*names, "back")] == [
         "sd-steer-input", "sd-steer-send", "", "sd-steer-toggle", "sd-steer-stop", "sd-close", "sd-steer-stop"]
     assert snap["tabs"] == [True] * 7 and snap["back"]["outside"] == []
+
+
+@needs_node
+@pytest.mark.parametrize(("opened", "order"), [(True, ["sd-browser-mode", "sd-steer-input"]),
+                                               (False, ["sd-steer-input", "sd-steer-send"])],
+                         ids=["browser-open", "browser-collapsed"])
+def test_tab_from_close_skips_the_browser_toggle_only_while_its_panel_is_collapsed(tmp_path: Path, steerable: dict,
+                                                                                    opened: bool, order: list) -> None:
+    browser = _frame(1, "browser", frame_id="000001", url="http://a/", action="navigate", key_moment=False)
+    snap = _run_drawer(tmp_path, steerable, [OPEN_A, browser, ["fold", ["sd-browser", opened]], ["tab", False],
+                                             ["snap", "first"], ["tab", False], ["snap", "second"], ["tab", True],
+                                             ["tab", True], ["snap", "back"]], session=STEERER)
+    assert snap["first"]["browser"]["open"] is opened
+    assert [snap[name]["focus"]["cls"] for name in ("first", "second", "back")] == [*order, "sd-close"]
+    assert snap["tabs"] == [True] * 4
 
 
 def _paused(snapshot: dict, paused: bool | None) -> dict:
