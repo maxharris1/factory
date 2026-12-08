@@ -68,6 +68,7 @@ def test_pr_ci_plans_diff_aware_or_sharded_all_on_hosted_runners() -> None:
     assert "--dist worksteal" in runs
     assert '-m "not serial and not browser"' in runs
     assert "scripts/check_invariants.py --check-prose" in runs
+    assert "\nmypy\n" in f"\n{runs}\n"
     assert "pytest -m serial -p no:xdist tests/test_wait.py" in runs
     assert "scripts/shard_files.py --emit-timings" in runs
 
@@ -117,9 +118,10 @@ def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> No
 def test_statechart_is_path_gated_in_its_own_workflow() -> None:
     workflow = _workflow("statechart.yml")
     triggers = workflow[True]
-    expected_paths = ["model/**", "skills/pstack/skills/statechart/**", ".github/workflows/statechart.yml"]
-    assert triggers["pull_request"]["paths"] == expected_paths
-    assert triggers["push"] == {"branches": ["main"], "paths": expected_paths}
+    expected_pr_paths = ["model/**", "skills/pstack/skills/statechart/**", ".github/workflows/statechart.yml"]
+    expected_push_paths = ["model/**", "lib/dispatch/**", "skills/pstack/skills/statechart/**", ".github/workflows/statechart.yml"]
+    assert triggers["pull_request"]["paths"] == expected_pr_paths
+    assert triggers["push"] == {"branches": ["main"], "paths": expected_push_paths}
     assert "workflow_dispatch" in triggers
     job = workflow["jobs"]["statechart"]
     assert job["runs-on"] == "ubuntu-latest"

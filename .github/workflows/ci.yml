@@ -88,11 +88,12 @@ jobs:
           python3.11 -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
           python3.11 -m compileall -q lib bin scripts deploy
           python3.11 -m py_compile bin/orch bin/skill-probe
-      - name: Static analysis (ruff, shell, dashboard JS, pip-audit)
+      - name: Static analysis (ruff, mypy, shell, dashboard JS, pip-audit)
         if: matrix.shard == 1
         run: |
           set -euo pipefail
           ruff check lib scripts deploy bin
+          mypy
           for f in deploy/*.sh deploy/wsl-weekly/*.sh lib/qa_runners/local_lane.sh model/check.sh; do
             bash -n "$f"
           done

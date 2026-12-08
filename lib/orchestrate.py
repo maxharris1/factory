@@ -954,9 +954,10 @@ def _paragraph(title: str, text: str) -> str:
 
 def _inside_inline_markup(before: str, after: Sequence[str]) -> bool:
     rest = "\n".join(after).split("\n\n", 1)[0]
-    env: dict[str, object] = {"base": 0, "spans": []}
+    spans: list[range] = []
+    env: dict[str, object] = {"base": 0, "spans": spans}
     _INLINE_SPANS.parseInline(f"{before}\n{rest}", env)
-    return any(len(before) in span for span in env["spans"])
+    return any(len(before) in span for span in spans)
 
 
 def _recording(rule: Callable[[StateInline, bool], bool], kind: str) -> Callable[[StateInline, bool], bool]:
