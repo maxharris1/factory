@@ -14,28 +14,23 @@ from lib.dashboard_page import app_css, page_script
 from lib.dashboard_pages import routing_editor
 from lib.dashboard_pages.routing_editor import _routing_editor
 from lib.dashboard_static import read_asset
-from lib.pstack_pin import ROOT
-from lib.role_router import load_routing_yml, role_matrix
+from lib.role_router import role_matrix
 from lib.routing_settings import REASONS as CODES
 from lib.routing_settings import (
-    _observed_roles, add_model, catalog, change, ensure_table, live_override, observed, refresh_observed,
+    _observed_roles, add_model, catalog, ensure_table, live_override, observed, refresh_observed,
 )
 from lib.schema import EFFORTS
 from tests.test_dashboard import NOW, seeded
 from tests.dashboard_test_support import (
-    CANCEL_RESET, CONFIRM_RESET, DISCARD, RESET, ROUTING_EDITOR, SAVE, SIGNED_IN, _ctl, _diff, _drive, _exists,
-    _grab_harness, _inner, _posts, _reads, _result_row, _run_page, _set, _with_results, needs_node, run_harness,
+    CANCEL_RESET, CONFIRM_RESET, DISCARD, OVERRIDE, POLLED_AT, RESET, ROUTING_EDITOR, SAVE, SIGNED_IN, _config, _ctl,
+    _defaults, _diff, _drive, _exists, _grab_harness, _inner, _posts, _reads, _reset, _result_row, _run_page, _save,
+    _saved, _set, _with_results, _yml, needs_node, run_harness,
 )
+from tests.dashboard_test_support import routing_snapshot as _snapshot
 from tests.dashboard_test_support import browser, needs_chrome  # noqa: F401
 from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
 
-SHIPPED_YML = ROOT / "config" / "routing.yml"
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-OVERRIDE = {
-    "claude": {"difficulty": "hard", "build": 50, "review": 50},
-    "codex": {"difficulty": "any", "build": 25, "review": 50},
-    "gemini": {"difficulty": "easy", "build": 25, "review": 0},
-}
 OVERRIDE_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
 
 
@@ -76,43 +71,6 @@ def _row(harness, difficulty, build, review, plan=None, orchestrate=None, qa=Non
         "orchestrate": d_orch if orchestrate is None else orchestrate,
         "qa": d_qa if qa is None else qa,
     }
-
-
-def _yml(tmp_path: Path, *, drop: tuple[tuple[str, str], ...] = (), name: str = "routing.yml") -> Path:
-    table = yaml.safe_load(SHIPPED_YML.read_text(encoding="utf-8"))
-    for harness, role in drop:
-        for slot, pool in table["roles"].items():
-            if slot.split(":")[0] == role:
-                table["roles"][slot] = [c for c in pool if c["harness"] != harness]
-    path = tmp_path / name
-    path.write_text(yaml.safe_dump(table), encoding="utf-8")
-    return path
-
-
-def _config(path: Path):
-    config, _ = load_routing_yml(path)
-    assert config is not None
-    return config
-
-
-def _save(db, yml, request_id, value, *, expect, actor="max", now=NOW - 300):
-    return change(
-        db,
-        _config(yml),
-        request_id=request_id,
-        actor=actor,
-        approver=actor,
-        action="save",
-        expect=expect,
-        value=value,
-        now=now,
-    )
-
-
-def _reset(db, yml, request_id, *, expect, actor="max", now=NOW - 100):
-    return change(
-        db, _config(yml), request_id=request_id, actor=actor, approver=actor, action="reset", expect=expect, now=now
-    )
 
 
 def _editor(db, log, yml=None) -> dict:
@@ -1252,29 +1210,12 @@ def test_a_missing_invalid_or_stale_live_row_draws_no_table(tmp_path, case, bloc
 
 
 BOTH = ["server", pytest.param("script", marks=needs_node)]
-POLLED_AT = NOW + 3
-
-
-def _snapshot(db, log, yml=None, *, at=POLLED_AT) -> dict:
-    kwargs = {} if yml is None else {"routing_path": yml}
-    return collect_snapshot(db, log, now=at, **kwargs)
 
 
 def _panel(tmp_path, snapshot, render) -> str:
     if render == "server":
         return _inner(render_pages(snapshot)["health.html"], "routing-editor")
     return _run_page(tmp_path, snapshot, "health", ["routing-editor"])["html"]["routing-editor"]
-
-
-def _defaults(tmp_path):
-    return _snapshot(*seeded(tmp_path))
-
-
-def _saved(tmp_path):
-    db, log = seeded(tmp_path)
-    yml = _yml(tmp_path)
-    _save(db, yml, "req-1", OVERRIDE, expect=None)
-    return _snapshot(db, log, yml)
 
 
 def _flagged(tmp_path):
