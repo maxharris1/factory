@@ -18,8 +18,7 @@ from lib import dashboard, dashboard_cli, dashboard_evals
 from lib.dashboard import EVALS, write_snapshot_pages
 from lib.dashboard_evals import KEEP, METRIC_KEYS, collect_weekly, evals_json
 from lib.dashboard_page import render_pages, render_static_assets
-from lib.dashboard_pages.evals import EVAL_ROWS, _evals
-from lib.dashboard_pages.shell import _PAGE_NAMES
+from lib.dashboard_pages import report as report_page
 from lib.dashboard_static import read_asset
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import (
@@ -34,6 +33,7 @@ from tests.dashboard_test_support import (
     write_week,
 )
 from tests.test_dashboard import run_orch, seeded, snapshot_for
+from tests.test_dashboard_report import _tiles, _week_line
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -270,10 +270,14 @@ def test_the_written_evals_page_shows_the_bundle_weeks(tmp_path: Path) -> None:
     write_week(evals, BAD, report(MIDDLE))
     write_week(evals, GOOD, report(NEWEST))
     out = tmp_path / "out"
-    write_snapshot_pages(out, {**snapshot_for(tmp_path), EVALS: collect_weekly(evals)})
-    main = MAIN.search((out / "evals.html").read_text(encoding="utf-8")).group(1)
-    assert "<table" in main
-    assert headers(main) == ["2026-11-23", "2026-11-16"]
+    snapshot = {**snapshot_for(tmp_path), EVALS: collect_weekly(evals)}
+    write_snapshot_pages(out, snapshot)
+    html = (out / "report.html").read_text(encoding="utf-8")
+    assert _week_line(html) == "week of 2026-11-23"
+    tiles = _tiles(html)
+    assert len(tiles) == 5
+    assert tiles[0] == ("Does it ship without me?", "2", "times Max stepped in · week of 2026-11-23")
+    assert _week_line(report_page.render_main(snapshot, report_page.WINDOWS[2])) == "2 weeks · 2026-11-16 to 2026-11-23"
 
 
 def test_evals_json_is_written_without_a_bundle(tmp_path: Path) -> None:
@@ -342,6 +346,8 @@ CELL = re.compile(r'<td><span class="ev-v">([^<]*)</span> <span class="chip (\w+
 
 
 def panel(bundle: dict | None) -> str:
+    from lib.dashboard_pages.evals import _evals
+
     return _evals({} if bundle is None else {EVALS: bundle})
 
 
@@ -356,14 +362,14 @@ def headers(html: str) -> list[str]:
 
 
 def test_every_metric_key_is_read_by_exactly_one_row() -> None:
-    labels = [row.label for row in EVAL_ROWS]
+    labels = [row.label for row in report_page.EVAL_ROWS]
     assert len(set(labels)) == len(labels)
     for key in METRIC_KEYS:
-        bundle = {"state": "ok", "skipped": 0, "weeks": [
+        two_weeks = [
             {"week": "2026-11-23", "metrics": {key: 2}},
             {"week": "2026-11-16", "metrics": {key: 1}},
-        ]}
-        read = [label for label, cells in table(panel(bundle)).items() if cells[0][0] != "n/a"]
+        ]
+        read = [row.label for row in report_page.EVAL_ROWS if report_page._value(row, two_weeks, 0) is not None]
         assert len(read) == 1, (key, read)
 
 
@@ -397,7 +403,7 @@ def test_one_week_has_one_column_and_no_deltas(tmp_path: Path) -> None:
     html = panel(collect_weekly(tmp_path))
     assert headers(html) == ["2026-11-23"]
     rows = table(html)
-    assert [row.label for row in EVAL_ROWS] == list(rows)
+    assert [row.label for row in report_page.EVAL_ROWS] == list(rows)
     assert rows["Throughput (tickets shipped)"] == [("n/a", "n/a", "muted")]
     assert rows["Poll errors"] == [("4", "n/a", "muted")]
     assert all(cell[1:] == ("n/a", "muted") for cells in rows.values() for cell in cells)
@@ -466,73 +472,78 @@ def test_the_skipped_count_is_shown_under_the_table(tmp_path: Path, bad_files: i
     assert html.index("</table>") < html.index(words)
 
 
-def test_hostile_text_is_escaped() -> None:
+def test_hostile_text_is_escaped(tmp_path: Path) -> None:
     hostile = '<img src=x onerror="y">'
     bundle = {"state": "ok", "skipped": 0, "weeks": [
         {"week": hostile, "metrics": {"poll-errors": hostile, "stuck-jobs": True}},
         {"week": "2026-11-16", "metrics": {"poll-errors": 1, "stuck-jobs": 1}},
     ]}
-    html = panel(bundle)
+    html = report_page.render_main({**snapshot_for(tmp_path), EVALS: bundle})
     assert "<img" not in html
-    assert headers(html) == [html_escape(hostile), "2026-11-16"]
-    rows = table(html)
-    assert rows["Poll errors"][0] == ("n/a", "n/a", "muted")
-    assert rows["Stuck jobs"][0] == ("n/a", "n/a", "muted")
+    assert _week_line(html) == html_escape("week of " + hostile)
+    assert report_page._value(report_page._ROWS["poll-errors"], bundle["weeks"], 0) is None
+    assert report_page._value(report_page._ROWS["stuck-jobs"], bundle["weeks"], 0) is None
 
 
-NAV = re.compile(r'<nav class="nav" id="nav" aria-label="Pages">(.*?)</nav>')
-MAIN = re.compile(r'<main id="hud" tabindex="-1">(.*)</main>', re.S)
-
-
-def evals_page(tmp_path: Path, evals_dir: Path | None) -> str:
-    (tmp_path / "db").mkdir()
-    snapshot = snapshot_for(tmp_path / "db")
-    if evals_dir is not None:
-        snapshot[EVALS] = collect_weekly(evals_dir)
-    html = render_pages(snapshot)["evals.html"]
-    nav = NAV.search(html).group(1)
-    assert re.findall(r'href="([^"]+)" aria-current="page"', nav) == ["efficiency.html"]
-    assert '<a href="efficiency.html" aria-current="page">Efficiency</a>' in nav
-    assert '<body data-page="evals" ' in html
-    main = MAIN.search(html).group(1)
-    assert main.startswith('<h1 class="vh">Evals</h1>')
-    return main
-
-
-@pytest.mark.parametrize(
-    ("where", "words"),
-    [
-        (None, "No evals dir on this host."),
-        ("missing", "No evals dir on this host."),
-        ("empty", "No weekly evals yet."),
-    ],
-    ids=["no key", "missing dir", "empty dir"],
-)
-def test_the_page_with_no_weeks_shows_the_state(tmp_path: Path, where: str | None, words: str) -> None:
-    evals = None if where is None else tmp_path / "evals"
-    if where == "empty":
-        evals.mkdir()
-    main = evals_page(tmp_path, evals)
-    assert words in main
-    assert "<table" not in main
+@pytest.mark.parametrize("where", [None, "missing", "empty"], ids=["no key", "missing dir", "empty dir"])
+def test_the_page_with_no_weeks_shows_the_state(tmp_path: Path, where: str | None) -> None:
+    snapshot = snapshot_for(tmp_path)
+    if where is not None:
+        evals = tmp_path / "evals"
+        if where == "empty":
+            evals.mkdir()
+        snapshot[EVALS] = collect_weekly(evals)
+    html = render_pages(snapshot)["report.html"]
+    assert _week_line(html) == "No weekly report yet."
+    tiles = {question: big for question, big, _ in _tiles(html)}
+    for question in ("Does it ship without me?", "Right the first time?", "How fast?", "How much was wasted?"):
+        assert tiles[question] == "unknown"
 
 
 def test_the_page_with_one_week_has_one_column_and_no_deltas(tmp_path: Path) -> None:
-    (tmp_path / "evals").mkdir()
-    write_week(tmp_path / "evals", GOOD, report(NEWEST))
-    main = evals_page(tmp_path, tmp_path / "evals")
-    assert headers(main) == ["2026-11-23"]
-    assert {delta for cells in table(main).values() for _, delta, _ in cells} == {"n/a"}
+    evals = tmp_path / "evals"
+    evals.mkdir()
+    write_week(evals, GOOD, report(NEWEST))
+    bundle = collect_weekly(evals)
+    snapshot = {**snapshot_for(tmp_path), EVALS: bundle}
+    html = render_pages(snapshot)["report.html"]
+    assert _week_line(html) == "week of 2026-11-23"
+    assert _week_line(report_page.render_main(snapshot, report_page.WINDOWS[2])) == "week of 2026-11-23"
+    tiles = _tiles(html)
+    assert tiles[0] == ("Does it ship without me?", "2", "times Max stepped in · week of 2026-11-23")
+    assert tiles[1] == ("Right the first time?", "85%", "approved on the first review · lifetime")
+    assert tiles[2] == ("How fast?", "6.5 h", "median intake to ship · 20.0 h at the 90th")
+    assert report_page._value(report_page._ROWS["tickets-succeeded"], bundle["weeks"], 0) is None
 
 
 def test_the_page_with_several_weeks_shows_every_row_newest_first(tmp_path: Path) -> None:
-    (tmp_path / "evals").mkdir()
+    evals = tmp_path / "evals"
+    evals.mkdir()
     for name, metrics in (("weekly-2026-11-09.json", OLDEST), ("weekly-2026-11-16.json", MIDDLE),
                           (GOOD, NEWEST)):
-        write_week(tmp_path / "evals", name, report(metrics))
-    main = evals_page(tmp_path, tmp_path / "evals")
-    assert headers(main) == ["2026-11-23", "2026-11-16", "2026-11-09"]
-    assert list(table(main)) == [row.label for row in EVAL_ROWS]
+        write_week(evals, name, report(metrics))
+    bundle = collect_weekly(evals)
+    snapshot = {**snapshot_for(tmp_path), EVALS: bundle}
+    html = render_pages(snapshot)["report.html"]
+    assert _week_line(html) == "week of 2026-11-23"
+    assert _week_line(report_page.render_main(snapshot, report_page.WINDOWS[2])) == "3 weeks · 2026-11-09 to 2026-11-23"
+    assert {
+        row.label: [report_page._shown(row.kind, report_page._value(row, bundle["weeks"], i)) for i in range(3)]
+        for row in report_page.EVAL_ROWS
+    } == {
+        "Throughput (tickets shipped)": ["3", "2", None],
+        "First-pass approve rate (lifetime)": ["85%", "80%", "90%"],
+        "Cap rate (lifetime)": ["10%", "10%", None],
+        "Poll errors": ["5", "3", "3"],
+        "Stuck jobs": ["1", "1", None],
+        "Failed jobs": ["0", "1", None],
+        "Cycle time p50": ["6.5 h", "7.7 h", None],
+        "Cycle time p90": ["20.0 h", None, None],
+        "Max interventions": ["2", None, None],
+        "Wasted wakes": [None, "4", None],
+        "Productive spend": ["$41.20", "$38.10", None],
+        "Wasted spend": ["$3.10", "$5.00", None],
+    }
 
 
 def flat(text: str) -> str:
@@ -557,7 +568,7 @@ BUNDLE_TEXT = '{"schema":1,"skipped":0,"state":"no dir","weeks":[]}\n'
 def site(tmp_path: Path) -> Path:
     root = tmp_path / "site"
     root.mkdir()
-    (root / "evals.html").write_text("<!doctype html><title>evals</title>", encoding="utf-8")
+    (root / "report.html").write_text("<!doctype html><title>report</title>", encoding="utf-8")
     (root / "evals.json").write_text(BUNDLE_TEXT, encoding="utf-8")
     (tmp_path / "outside.json").write_text('{"secret": "outside"}', encoding="utf-8")
     return root
@@ -586,7 +597,7 @@ def get(site: Path):
 
 
 @pytest.mark.parametrize(("name", "content_type"), [
-    ("evals.html", "text/html; charset=utf-8"), ("evals.json", "application/json"),
+    ("report.html", "text/html; charset=utf-8"), ("evals.json", "application/json"),
 ])
 def test_the_server_serves_the_evals_page_and_bundle(site: Path, get, name: str, content_type: str) -> None:
     status, headers, body = get(f"/{name}")
@@ -640,7 +651,7 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
     handler._send = lambda code, data, content_type, **_: out.append((code, content_type, data))
     handler._json = lambda code, data: out.append((code, "application/json", json.dumps(data).encode()))
     try:
-        for path in ("/status.json", "/tickets.json", "/evals.json", "/evals.html"):
+        for path in ("/status.json", "/tickets.json", "/evals.json", "/report.html"):
             handler.path = path
             handler._serve(body=True)
     finally:
@@ -724,17 +735,21 @@ def test_the_script_draws_the_same_table_as_the_server(tmp_path: Path, bundle: d
 
 
 def test_values_and_deltas_round_half_up_with_thousands_separators() -> None:
-    rows = table(panel(PARITY["rounding and thousands"]))
-    assert {label: cells[0] for label, cells in rows.items() if cells[0][0] != "n/a"} == {
-        "Throughput (tickets shipped)": ("1,233,567", "n/a", "muted"),
-        "First-pass approve rate (lifetime)": ("13%", "-1 pts", "bad"),
-        "Cap rate (lifetime)": ("1%", "0 pts", "muted"),
-        "Poll errors": ("2", "0", "muted"),
-        "Cycle time p50": ("0.3 h", "0.0 h", "muted"),
-        "Cycle time p90": ("1,234.1 h", "0.0 h", "muted"),
-        "Max interventions": ("0", "n/a", "muted"),
-        "Productive spend": ("$12,345.68", "-$0.01", "bad"),
-        "Wasted spend": ("$0.13", "-$0.01", "ok"),
+    rounding_weeks = PARITY["rounding and thousands"]["weeks"]
+    shown = {
+        row.label: report_page._shown(row.kind, report_page._value(row, rounding_weeks, 0))
+        for row in report_page.EVAL_ROWS
+    }
+    assert {label: value for label, value in shown.items() if value is not None} == {
+        "Throughput (tickets shipped)": "1,233,567",
+        "First-pass approve rate (lifetime)": "13%",
+        "Cap rate (lifetime)": "1%",
+        "Poll errors": "2",
+        "Cycle time p50": "0.3 h",
+        "Cycle time p90": "1,234.1 h",
+        "Max interventions": "0",
+        "Productive spend": "$12,345.68",
+        "Wasted spend": "$0.13",
     }
 
 
@@ -870,20 +885,23 @@ def test_a_bundle_as_new_as_the_snapshot_is_fetched_once_when_the_page_is_newer(
 
 
 def test_numbers_past_float_precision_and_range_render_as_a_float_would() -> None:
-    rows = table(panel(PARITY["past float precision and range"]))
-    assert {label: cells[0] for label, cells in rows.items()} == {
-        "Throughput (tickets shipped)": ("10,000,000,000,000,000,000,000", "n/a", "muted"),
-        "First-pass approve rate (lifetime)": (f"{1e302:,.0f}%", "n/a", "muted"),
-        "Cap rate (lifetime)": ("n/a", "n/a", "muted"),
-        "Poll errors": ("1,000,000,000,000,000,000,000", "+1,000,000,000,000,000,000,000", "bad"),
-        "Stuck jobs": ("9,007,199,254,740,992", "+9,007,199,254,740,991", "bad"),
-        "Failed jobs": (f"{1.5e300:,.0f}", f"+{3e300:,.0f}", "bad"),
-        "Cycle time p50": ("n/a", "n/a", "muted"),
-        "Cycle time p90": ("98,765,432,099,999,996,838,936,576.0 h", "n/a", "muted"),
-        "Max interventions": ("n/a", "n/a", "muted"),
-        "Wasted wakes": ("n/a", "n/a", "muted"),
-        "Productive spend": ("n/a", "n/a", "muted"),
-        "Wasted spend": ("$123,456,789,012,345,669,025,792.00", "+$123,456,789,012,345,669,025,792.00", "bad"),
+    huge_weeks = PARITY["past float precision and range"]["weeks"]
+    assert {
+        row.label: report_page._shown(row.kind, report_page._value(row, huge_weeks, 0))
+        for row in report_page.EVAL_ROWS
+    } == {
+        "Throughput (tickets shipped)": "10,000,000,000,000,000,000,000",
+        "First-pass approve rate (lifetime)": f"{1e302:,.0f}%",
+        "Cap rate (lifetime)": None,
+        "Poll errors": "1,000,000,000,000,000,000,000",
+        "Stuck jobs": "9,007,199,254,740,992",
+        "Failed jobs": f"{1.5e300:,.0f}",
+        "Cycle time p50": None,
+        "Cycle time p90": "98,765,432,099,999,996,838,936,576.0 h",
+        "Max interventions": None,
+        "Wasted wakes": None,
+        "Productive spend": None,
+        "Wasted spend": "$123,456,789,012,345,669,025,792.00",
     }
 
 
