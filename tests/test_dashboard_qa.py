@@ -14,58 +14,29 @@ from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.dashboard_test_support import (
+    AGENT_URL,
     BAR,
     CHART,
+    EVIDENCE_ROOT,
+    QA_REPO as REPO,
     _board_script as _script,
     _board_server as _server,
     _card,
     _dom_text as _text,
+    _lane,
+    _legacy_run,
     _no_script,
+    _run,
     _run_page,
     _section,
 )
 
-REPO = "maxharris1/factory"
 RUNNING = ("500", "run-500")
 REPORTED = ("501", "0123456789abcdef" * 2)
 SHOOTOUT = ("501", "fedcba9876543210" * 2)
 NO_QA = "502"
 CAP = 2
-EVIDENCE_ROOT = "/srv/qa-evidence-private"
 REPORT_COMMENT, SHOOTOUT_COMMENT = "9001", "9002"
-
-
-def _run(connection, run_id: str, ticket_id: str, *, repo: str = REPO, head: str = "h2", scope: str = "full",
-         runner: str = "claude-cloud", arm: str = "primary", state: str = "reported", result: str | None = None,
-         reason: str | None = None, started_at: float = NOW - 900, finished_at: float | None = None,
-         evidence_dir: str | None = None, bucket_deleted_at: float | None = None,
-         comment_id: str | None = None) -> None:
-    connection.execute(
-        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
-        "reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id) "
-        "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (run_id, repo, ticket_id, head, scope, runner, arm, None if scope == "none" else f"j-{run_id[:8]}",
-         state, result, reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id),
-    )
-
-
-AGENT_URL = "https://agent.example.invalid/a"
-
-
-def _lane(connection, run_id: str, slice_: int, asked: list[str], *, kind: str = "head", attempt: int = 1,
-          state: str = "reported", runner: str = "claude-cloud", results: dict[str, str] | None = None,
-          lane_id: str | None = None, agent_url: str | None = AGENT_URL, started_at: float = NOW - 600,
-          finished_at: float | None = None) -> None:
-    result = None if results is None else json.dumps(
-        {"scenarios": [{"id": "s-" + item.removeprefix("qa-"), "result": word} for item, word in results.items()]}
-    )
-    connection.execute(
-        "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
-        "runner, agent_url, state, attempt, result, started_at, finished_at) "
-        "VALUES (?, ?, 'j', ?, ?, 1, ?, 'c', 'b', ?, ?, ?, ?, ?, ?, ?)",
-        (lane_id or f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, json.dumps(asked), runner, agent_url,
-         state, attempt, result, started_at, finished_at),
-    )
 
 
 def qa_snapshot(tmp_path: Path) -> dict:
@@ -157,15 +128,6 @@ def test_a_database_without_the_evidence_columns_reads_as_no_evidence(tmp_path: 
 
     [run] = _one_ticket(tmp_path, build)["qa"]["runs"]
     assert (run["evidence"], run["evidence_label"], run["comment"]) == ("none", "no evidence", "77")
-
-
-def _legacy_run(connection, run_id: str, ticket_id: str) -> None:
-    connection.execute(
-        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
-        "comment_id, started_at, finished_at) "
-        "VALUES (?, ?, ?, 'h2', 1, 'full', 'claude-cloud', 'primary', 'j-1', 'reported', 'PASS', '77', ?, ?)",
-        (run_id, REPO, ticket_id, NOW - 900, NOW - 300),
-    )
 
 
 def test_a_database_without_qa_tables_reads_as_no_qa(tmp_path: Path) -> None:

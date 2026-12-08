@@ -5,6 +5,7 @@ import functools
 import glob
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1478,3 +1480,95 @@ def crowded_snapshot(tmp_path: Path, *conclusions: str) -> dict:
     run["pr"] = "856"
     snapshot["ci_lane"] = ci_lane(snapshot)
     return snapshot
+
+
+@functools.cache
+def dashboard_server():
+    spec = importlib.util.spec_from_file_location(
+        "factory_dashboard_http_support", ROOT / "deploy" / "factory-dashboard-http.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+RUN_ID = "0123456789abcdef0123456789abcdef"
+AT = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+
+
+def _make_lane_evidence(root: Path, run_id: str = RUN_ID) -> Path:
+    run_folder = root / run_id
+    lane = run_folder / "lane-1"
+    shot = lane / "qa-1" / "01-landing-desktop-1440x900.png"
+    clip = lane / "qa-1" / "walkthrough.webm"
+    shot.parent.mkdir(parents=True, exist_ok=True)
+    shot.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+    clip.write_bytes(b"\x1aE\xdf\xa3fake-webm")
+    (lane / "result.json").write_text(
+        json.dumps({"scenarios": [{"id": "qa-1", "result": "verified"}]}),
+        encoding="utf-8",
+    )
+    (lane / "manifest.json").write_text(
+        json.dumps({
+            "files": [
+                {"path": "qa-1/01-landing-desktop-1440x900.png"},
+                {"path": "qa-1/walkthrough.webm"},
+                {"path": "../escape.png"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    return run_folder
+
+
+def _body(action: str, words: str = "Looks good.", *, head: str | None) -> str:
+    from tests.qa_support import REPO, TICKET
+
+    server = dashboard_server()
+    facts = server.ActFacts(REPO, TICKET, int(TICKET), head, None, server.words_block(words, AT))
+    return server.ACTIONS[action].body(facts)
+
+
+QA_REPO = "maxharris1/factory"
+EVIDENCE_ROOT = "/srv/qa-evidence-private"
+AGENT_URL = "https://agent.example.invalid/a"
+
+
+def _run(connection, run_id: str, ticket_id: str, *, repo: str = QA_REPO, head: str = "h2", scope: str = "full",
+         runner: str = "claude-cloud", arm: str = "primary", state: str = "reported", result: str | None = None,
+         reason: str | None = None, started_at: float = NOW - 900, finished_at: float | None = None,
+         evidence_dir: str | None = None, bucket_deleted_at: float | None = None,
+         comment_id: str | None = None) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+        "reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id) "
+        "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (run_id, repo, ticket_id, head, scope, runner, arm, None if scope == "none" else f"j-{run_id[:8]}",
+         state, result, reason, started_at, finished_at, evidence_dir, bucket_deleted_at, comment_id),
+    )
+
+
+def _lane(connection, run_id: str, slice_: int, asked: list[str], *, kind: str = "head", attempt: int = 1,
+          state: str = "reported", runner: str = "claude-cloud", results: dict[str, str] | None = None,
+          lane_id: str | None = None, agent_url: str | None = AGENT_URL, started_at: float = NOW - 600,
+          finished_at: float | None = None) -> None:
+    result = None if results is None else json.dumps(
+        {"scenarios": [{"id": "s-" + item.removeprefix("qa-"), "result": word} for item, word in results.items()]}
+    )
+    connection.execute(
+        "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+        "runner, agent_url, state, attempt, result, started_at, finished_at) "
+        "VALUES (?, ?, 'j', ?, ?, 1, ?, 'c', 'b', ?, ?, ?, ?, ?, ?, ?)",
+        (lane_id or f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, json.dumps(asked), runner, agent_url,
+         state, attempt, result, started_at, finished_at),
+    )
+
+
+def _legacy_run(connection, run_id: str, ticket_id: str) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+        "comment_id, started_at, finished_at) "
+        "VALUES (?, ?, ?, 'h2', 1, 'full', 'claude-cloud', 'primary', 'j-1', 'reported', 'PASS', '77', ?, ?)",
+        (run_id, QA_REPO, ticket_id, NOW - 900, NOW - 300),
+    )
