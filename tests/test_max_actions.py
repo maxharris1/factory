@@ -1260,3 +1260,43 @@ def test_ticket_waits_batches_wait_facts_into_one_call(tmp_path: Path, monkeypat
         assert found[("owner/repo", "6")].wait == Wait("question", "9006")
         assert found[("owner/repo", "5")] == ticket_wait(connection, "owner/repo", "5")
         assert found[("owner/repo", "6")] == ticket_wait(connection, "owner/repo", "6")
+
+
+def test_dashboard_answer_words_give_back_each_question_and_choice() -> None:
+    from lib.dispatch.questions import decisions_of
+
+    multi_words = (
+        "**Question**\nWhich store?\n\n**Answer**\nsqlite\n\n"
+        "**Question**\nShip behind a flag?\n\n**Answer**\nyes\n\nKeep it small."
+    )
+    multi_comment = body("answer", multi_words)
+    assert dispatch_decisions.answer_blocks(dispatch_decisions.answer_text(multi_comment)) == [
+        ("Which store?", "sqlite"),
+        ("Ship behind a flag?", "yes\n\nKeep it small."),
+    ]
+
+    single_comment = body("answer", "**Question**\nWhich store?\n\n**Answer**\npostgres")
+    assert dispatch_decisions.answer_blocks(dispatch_decisions.answer_text(single_comment)) == [
+        ("Which store?", "postgres"),
+    ]
+
+    asked = comment(
+        "q-1",
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n\n"
+        "1. [product] Which store?\n"
+        "   - sqlite\n"
+        "   - postgres\n"
+        "   Default: sqlite\n"
+        "2. [product] Ship behind a flag?\n"
+        "   - yes\n"
+        "   - no\n"
+        "   Default: no\n",
+        author="claude-bot",
+        created_at=1,
+    )
+    answered = comment("a-1", multi_comment, author="maxharris1", created_at=9)
+    recorded = decisions_of(asked, answered)
+    assert [(d.question, set(d.options), d.choice) for d in recorded] == [
+        ("Which store?", {"sqlite", "postgres"}, "sqlite"),
+        ("Ship behind a flag?", {"yes", "no"}, "yes\n\nKeep it small."),
+    ]
