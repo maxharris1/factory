@@ -1300,17 +1300,35 @@ def _journey_step(drive: str, name: str) -> str:
     return next(line for line in drive.splitlines() if line.startswith(f"- **{name}.**"))
 
 
-def test_session_drawer_tab_order_steps_match_where_the_pin_is_enabled() -> None:
+def test_session_drawer_tab_order_steps_match_where_the_pin_is_enabled_and_the_browser_panel_shows() -> None:
     drive = _section((FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8"),
                      "Driving it with verify-factory")
-    without_pin = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` and `.sd-steer-stop` "
-                   "in that order")
-    with_pin = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-pin input`, `.sd-steer-toggle` "
-                "and `.sd-steer-stop` in that order")
+    browser_no_pin = ("confirm focus visits `.sd-browser-mode`, `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` "
+                      "and `.sd-steer-stop` in that order")
+    pin_no_browser = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-pin input`, "
+                      "`.sd-steer-toggle` and `.sd-steer-stop` in that order")
     steer, pin = _journey_step(drive, "Steer"), _journey_step(drive, "Pin to PR")
-    assert without_pin in steer and with_pin not in steer
+    assert any(record["kind"] == "browser" for _, record in _lane().DRAWER_TRANSCRIPT)
+    assert browser_no_pin in steer and pin_no_browser not in steer
     assert "disabled `.sd-steer-pin input` is skipped" in steer
-    assert with_pin in pin and without_pin not in pin
+    assert ("Click the `.sd-browser` summary to collapse the panel, focus `Close` and press Tab: confirm focus lands on "
+            "`.sd-steer-input`, because the collapsed panel's `.sd-browser-mode` is skipped") in steer
+    assert pin_no_browser in pin and browser_no_pin not in pin and "`.sd-browser` is hidden" in pin
+
+
+def test_session_drawer_journey_drives_an_expired_frame_live() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    route = '`page.route("**/api/jobs/<live>/browser/frames/000001.jpg", lambda route: route.fulfill(status=404), times=1)`'
+    expired = _journey_step(drive, "Expired frame")
+    for token in (route, "`GET /api/jobs/<live>/browser/frames/000001.jpg` answers 404", "`img.sd-browser-img` is hidden",
+                  "`.sd-browser-expired` is visible and reads `Frame expired`", "`emitted seq 55`", "`frame 55`",
+                  "no pageerror", "frame-expired.png"):
+        assert token in expired, token
+    proof = _journey_step(drive, "Proof")
+    assert "routed `GET /api/jobs/<live>/browser/frames/000001.jpg -> 404`" in proof and "frame-expired.png" in proof
+    assert "49 frames" in _journey_step(drive, "End turns LIVE into REPLAY")
+    assert "404 cases are covered by the Node harness" not in _section(doc, "Sub-features")
 
 
 def test_session_drawer_journey_drives_pin_to_pr_and_the_steering_reviewer_badge() -> None:
