@@ -1168,13 +1168,25 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "            actor: part(n, 'sd-steer-actor'), op: part(n, 'sd-steer-op'), said: part(n, 'sd-steer-text'),\n"
               "            chips: all(n, 'span').filter(c => c.classList.contains('chip')).map(c => [c.className, c.textContent])}; }),\n"
               "        plan: section('sd-plan'), agents: section('sd-agents'),\n"
-              "        browser: (d => d && {hidden: !!d.hidden, open: !!d.open, summary: part(d, 'sd-sum'),\n"
-              "          src: (i => i ? i.attrs.src : null)(find(d, n => n.tagName === 'img')),\n"
-              "          img: (i => i ? !i.hidden : null)(find(d, n => n.tagName === 'img')),\n"
-              "          url: part(d, 'sd-browser-url'), action: part(d, 'sd-browser-action'),\n"
-              "          ts: part(d, 'sd-browser-ts'), mode: part(d, 'sd-browser-mode'),\n"
-              "          pressed: find(d, n => n.classList.contains('sd-browser-mode')).attrs['aria-pressed'],\n"
-              "          expired: !find(d, n => n.classList.contains('sd-browser-expired')).hidden})\n"
+              "        browser: (d => { if (!d) return null;\n"
+              "          const img = find(d, n => n.tagName === 'img');\n"
+              "          const mode = find(d, n => n.classList.contains('sd-browser-mode'));\n"
+              "          const scrub = find(d, n => n.classList.contains('sd-browser-scrub'));\n"
+              "          const prev = find(d, n => n.classList.contains('sd-browser-prev'));\n"
+              "          const next = find(d, n => n.classList.contains('sd-browser-next'));\n"
+              "          const ctl = find(d, n => n.classList.contains('sd-browser-timeline'));\n"
+              "          const ticks = all(d, 'span').filter(n => n.classList.contains('sd-browser-tick')).map(t => ({\n"
+              "            index: Number(t.attrs['data-index']), kind: t.attrs['data-kind'] || null, left: t.style.left,\n"
+              "            title: t.title}));\n"
+              "          return {hidden: !!d.hidden, open: !!d.open, summary: part(d, 'sd-sum'),\n"
+              "            src: img ? img.attrs.src : null, img: img ? !img.hidden : null,\n"
+              "            url: part(d, 'sd-browser-url'), action: part(d, 'sd-browser-action'),\n"
+              "            ts: part(d, 'sd-browser-ts'), mode: mode.textContent, pressed: mode.attrs['aria-pressed'],\n"
+              "            expired: !find(d, n => n.classList.contains('sd-browser-expired')).hidden,\n"
+              "            timeline: ctl ? !ctl.hidden : false, min: scrub ? scrub.attrs.min : null,\n"
+              "            max: scrub ? scrub.attrs.max : null, value: scrub ? scrub.value : null,\n"
+              "            scrubDisabled: scrub ? !!scrub.disabled : null, prevDisabled: prev ? !!prev.disabled : null,\n"
+              "            nextDisabled: next ? !!next.disabled : null, ticks}; })\n"
               "          (sdBody && find(sdBody, n => n.classList.contains('sd-browser'))),\n"
               "        scroll: sdBody ? {top: sdBody.scrollTop, max: sdBody.scrollHeight - sdBody.clientHeight} : null,\n"
               "        jump: !!(sd && find(sd, n => n.tagName === 'button' && n.textContent === 'Jump to live' && !n.hidden)),\n"
@@ -1229,6 +1241,10 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
                "    } else if (kind === 'img') {\n"
                "      const img = imgs[arg[1] < 0 ? imgs.length + arg[1] : arg[1]];\n"
                "      if (!img) throw new Error('no img at ' + arg[1]); fire(img, arg[0]);\n"
+               "    } else if (kind === 'slide') {\n"
+               "      const s = find(ids['session-drawer'], n => n.classList.contains('sd-browser-scrub'));\n"
+               "      if (!s) throw new Error('no browser slider');\n"
+               "      if (!s.disabled) { s.value = String(arg); fire(s, 'input'); }\n"
                "    } else if (kind === 'end') {\n"
                "      source(arg).emit('end', {data: ''});\n"
                "    } else if (kind === 'error') {\n"
@@ -1269,7 +1285,7 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
     for needle in ("sessionAnswers[", "steerReplies.shift", "timers.push(fn)", "polls = [], timers", "kind === 'tap'",
                    "steer: bar", "search: query", "query = hash", f"ids[{json.dumps(root)}]", "drawer: arg", "querySelector =", "function matches", "kind === 'tab'", "kind === 'fold'", "heldStatus.push",
                    "closest(sel)", "winCapture[type] || []", "stopped = true", "global.EventSource",
-                   "kind === 'frame'", "kind === 'scroll'", "kind === 'img'", "scrollHeight: {get"):
+                   "kind === 'frame'", "kind === 'scroll'", "kind === 'img'", "kind === 'slide'", "scrollHeight: {get"):
         assert needle in harness, needle
     return harness
 
