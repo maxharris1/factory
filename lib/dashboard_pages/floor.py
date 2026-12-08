@@ -1,6 +1,6 @@
 """floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
 and Working now, every slot of every device as its Lanes tile, then the CI lane's runners and runs with the
-PRs that wait for a runner folded into chips; Headroom, what is left in each account's fullest window, and the
+PRs that wait for a runner folded into chips, then the QA lanes with their session buttons; Headroom, what is left in each account's fullest window, and the
 Tape, the newest finished handoffs."""
 
 from __future__ import annotations
@@ -11,10 +11,11 @@ from typing import NamedTuple
 from lib.ci_lane import ci_lane
 from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets2
 from lib.dashboard_pages.common import (
-    PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip, ticket_page_href,
+    PX_STATE, _bot, _chip, _e, _panel, _short, _span, _ticket, _tile_label, _when, duration, px_strip,
+    ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
-from lib.dashboard_pages.session_drawer import drawer_button
+from lib.dashboard_pages.session_drawer import drawer_button, qa_drawer_button, qa_lane_id, qa_lane_tone
 from lib.dashboard_static import read_asset
 
 
@@ -260,6 +261,27 @@ def ci_row(snapshot: dict) -> str:
     )
 
 
+def _qa_item(lane: dict) -> str:
+    if lane.get("repo") and lane.get("ticket_id"):
+        label = f"{_short(lane['repo'])}#{lane['ticket_id']}"
+        ref = f'<a href="{_e(ticket_page_href(lane))}">{_span("ticket", label)}</a>'
+    else:
+        ref = _span("ticket", f"lane {lane['lane_no']}")
+    what = f"{lane['runner']} · lane {lane['lane_no']}"
+    return f'<li>{ref}{_span("what", what)}{_chip(lane["state"], qa_lane_tone(lane))}{qa_drawer_button(lane)}</li>'
+
+
+def qa_row(snapshot: dict) -> str:
+    lanes = [lane for lane in snapshot.get("qa", {}).get("lanes", []) if qa_lane_id(lane)]
+    if not lanes:
+        return ""
+    return (
+        '<div class="fl-dev fl-qa" id="fl-qa" data-device="qa"><div class="fl-dhead"><span class="fl-dname"><b>QA</b>'
+        f'</span><span>{len(lanes)} lane{"" if len(lanes) == 1 else "s"}</span></div>'
+        f'<ul class="fl-feed">{"".join(_qa_item(lane) for lane in lanes)}</ul></div>'
+    )
+
+
 def working_now(snapshot: dict) -> str:
     devices, wakes = slots.lane_devices(snapshot)
     rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
@@ -270,6 +292,7 @@ def working_now(snapshot: dict) -> str:
             f'<div class="fl-tgrid">{"".join(slots._slot(row, i) for i, row in enumerate(wakes, 1))}</div></div>'
         )
     rows.append(ci_row(snapshot))
+    rows.append(qa_row(snapshot))
     held = sum(device["used"] - len(device["jobs"]) for device in devices)
     idle = sum(_free(device) for device in devices
                if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
