@@ -8,18 +8,17 @@ import re
 import threading
 from collections.abc import Callable
 from datetime import date, timedelta
-from html import escape as html_escape
+from html import escape as html_escape, unescape as html_unescape
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lib import dashboard, dashboard_cli, dashboard_evals
+from lib import dashboard_cli, dashboard_evals
 from lib.dashboard import EVALS, write_snapshot_pages
 from lib.dashboard_evals import KEEP, METRIC_KEYS, collect_weekly, evals_json
 from lib.dashboard_page import render_pages, render_static_assets
 from lib.dashboard_pages import report as report_page
-from lib.dashboard_static import read_asset
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import (
     BAR,
@@ -33,7 +32,15 @@ from tests.dashboard_test_support import (
     write_week,
 )
 from tests.test_dashboard import run_orch, seeded, snapshot_for
-from tests.test_dashboard_report import _tiles, _week_line
+from tests.test_dashboard_report import (
+    _digest_html,
+    _scorecard_html,
+    _server_drawn,
+    _ship_html,
+    _tiles,
+    _tiles_html,
+    _week_line,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -546,14 +553,6 @@ def test_the_page_with_several_weeks_shows_every_row_newest_first(tmp_path: Path
     }
 
 
-def flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-
-
-
-
 spec = importlib.util.spec_from_file_location(
     "factory_dashboard_http_evals", ROOT / "deploy" / "factory-dashboard-http.py"
 )
@@ -666,6 +665,7 @@ def test_evals_json_is_401_json_when_signed_out_like_the_other_snapshot_json(sit
 
 
 EVALS_IDS = [*BAR, "hud", "evals"]
+REPORT_IDS = ["mc-rp-week", "mc-rp-tiles", "mc-rp-ship", "mc-rp-digest", "mc-rp-scorecard"]
 ROUNDING = {
     "tickets-succeeded": 1_234_567, "first-pass-approve-rate": 0.125, "cap-rate": 0.005, "poll-errors": 2,
     "cycle-time-p50-hours": 0.25, "cycle-time-p90-hours": 1234.05, "productive-cost-usd": 12_345.675,
@@ -717,6 +717,15 @@ def served(bundle: dict, epoch: float) -> dict:
     return {"status": 200, "body": {**json.loads(evals_json(bundle)), "generated_at_epoch": epoch}}
 
 
+def _assert_report_matches(out: dict, snapshot: dict, bundle: dict) -> None:
+    server = report_page.render_main({**snapshot, EVALS: bundle})
+    assert out["text"]["mc-rp-week"] == html_unescape(_week_line(server))
+    assert out["html"]["mc-rp-tiles"] == _tiles_html(server)
+    assert out["html"]["mc-rp-ship"] == _ship_html(server)
+    assert out["html"]["mc-rp-digest"] == _digest_html(server)
+    assert out["html"]["mc-rp-scorecard"] == _scorecard_html(server)
+
+
 def section_inner(bundle: dict) -> str:
     html = panel(bundle)
     head = '<section class="panel" id="evals" aria-label="Weekly evals">'
@@ -728,10 +737,10 @@ def section_inner(bundle: dict) -> str:
 @pytest.mark.parametrize("bundle", PARITY.values(), ids=PARITY)
 def test_the_script_draws_the_same_table_as_the_server(tmp_path: Path, bundle: dict) -> None:
     snapshot = snapshot_for(tmp_path / "db")
-    out = _run_page(tmp_path / "page", snapshot, "evals", EVALS_IDS,
+    out = _run_page(tmp_path / "page", snapshot, "report", REPORT_IDS,
                     evals=served(bundle, snapshot["generated_at_epoch"]))
     assert out["evals"] == 1
-    assert out["html"]["evals"] == section_inner(bundle)
+    _assert_report_matches(out, snapshot, bundle)
 
 
 def test_values_and_deltas_round_half_up_with_thousands_separators() -> None:
@@ -758,20 +767,20 @@ BOTH_WEEKS = {"schema": 1, "state": "ok", "skipped": 0, "weeks": [
     week("2026-11-23", NEWEST, SINCE, UNTIL), week("2026-11-16", MIDDLE)]}
 
 
-def polled(tmp_path: Path, actions: list, first: dict) -> tuple[dict, float]:
+def polled(tmp_path: Path, actions: list, first: dict) -> tuple[dict, dict]:
     snapshot = snapshot_for(tmp_path / "db")
     epoch = snapshot["generated_at_epoch"]
     assert all(fragment in POLLING for fragment in ("heldEvals.push", "evalsServed = arg", "await act("))
     out = layout.run_harness(
-        tmp_path / "page", POLLING, render_static_assets(snapshot)["app.js"], snapshot, "evals", EVALS_IDS,
+        tmp_path / "page", POLLING, render_static_assets(snapshot)["app.js"], snapshot, "report", REPORT_IDS,
         actions(epoch) if callable(actions) else actions, evals=first(epoch) if callable(first) else first,
     )
-    return out, epoch
+    return out, snapshot
 
 
 @needs_node
 def test_the_script_fetches_evals_json_once_per_new_snapshot(tmp_path: Path) -> None:
-    out, _ = polled(tmp_path, lambda epoch: [
+    out, snapshot = polled(tmp_path, lambda epoch: [
         ["advance", 1], ["poll", {}], ["serve", served(NOV_16, epoch + 30)],
         ["poll", {"generated_at_epoch": epoch + 30}], ["advance", 1], ["poll", {}],
         ["serve", served(PARITY["one week"], epoch + 60)], ["poll", {"generated_at_epoch": epoch + 60}],
@@ -779,7 +788,7 @@ def test_the_script_fetches_evals_json_once_per_new_snapshot(tmp_path: Path) -> 
     ], lambda epoch: served(NOV_16, epoch))
     assert out["fetches"] == 6
     assert out["evals"] == 3
-    assert out["html"]["evals"] == section_inner(PARITY["one week"])
+    _assert_report_matches(out, snapshot, PARITY["one week"])
 
 
 @needs_node
@@ -789,26 +798,26 @@ def test_the_script_fetches_evals_json_once_per_new_snapshot(tmp_path: Path) -> 
 ], ids=["legacy", "digest", "scorecard", "both"])
 def test_the_script_draws_a_newer_week_with_optional_sections(tmp_path: Path, sections: dict) -> None:
     newer = {**BOTH_WEEKS, **sections}
-    out, _ = polled(tmp_path, lambda epoch: [
+    out, snapshot = polled(tmp_path, lambda epoch: [
         ["serve", served(newer, epoch + 30)], ["poll", {"generated_at_epoch": epoch + 30}],
     ], lambda epoch: served(NOV_16, epoch))
-    assert out["html"]["evals"] == section_inner(newer)
+    _assert_report_matches(out, snapshot, newer)
 
 
 @needs_node
 def test_a_bundle_older_than_the_snapshot_is_fetched_again_until_the_publish_lands(tmp_path: Path) -> None:
-    out, _ = polled(tmp_path, lambda epoch: [
+    out, snapshot = polled(tmp_path, lambda epoch: [
         ["poll", {"generated_at_epoch": epoch + 30}],
         ["serve", served(BOTH_WEEKS, epoch + 30)], ["poll", {}], ["poll", {}],
     ], lambda epoch: served(NOV_16, epoch))
-    assert out["html"]["evals"] == section_inner(BOTH_WEEKS)
+    _assert_report_matches(out, snapshot, BOTH_WEEKS)
     assert out["evals"] == 3
 
 
 @needs_node
 def test_a_bundle_newer_than_the_snapshot_is_drawn_and_not_fetched_again(tmp_path: Path) -> None:
-    out, _ = polled(tmp_path, [["poll", {}], ["poll", {}]], lambda epoch: served(BOTH_WEEKS, epoch + 30))
-    assert out["html"]["evals"] == section_inner(BOTH_WEEKS)
+    out, snapshot = polled(tmp_path, [["poll", {}], ["poll", {}]], lambda epoch: served(BOTH_WEEKS, epoch + 30))
+    _assert_report_matches(out, snapshot, BOTH_WEEKS)
     assert out["evals"] == 1
 
 
@@ -823,26 +832,26 @@ def test_the_efficiency_page_draws_a_newer_bundle(tmp_path: Path) -> None:
 
 @needs_node
 def test_a_published_bundle_is_drawn_when_a_status_only_push_lands_before_the_next_poll(tmp_path: Path) -> None:
-    out, _ = polled(tmp_path, lambda epoch: [
+    out, snapshot = polled(tmp_path, lambda epoch: [
         ["serve", served(BOTH_WEEKS, epoch + 30)], ["poll", {"generated_at_epoch": epoch + 31}],
         ["poll", {}], ["poll", {}], ["poll", {}],
     ], lambda epoch: served(NOV_16, epoch))
-    assert out["html"]["evals"] == section_inner(BOTH_WEEKS)
+    _assert_report_matches(out, snapshot, BOTH_WEEKS)
 
 
 @needs_node
 @pytest.mark.parametrize("end", ["drop", "release"], ids=["failed", "answered with the older bundle"])
 def test_a_held_fetch_for_an_older_snapshot_leaves_the_newer_one_to_load(tmp_path: Path, end: str) -> None:
-    out, _ = polled(tmp_path, lambda epoch: [
+    out, snapshot = polled(tmp_path, lambda epoch: [
         ["poll", {"generated_at_epoch": epoch + 30}], [end, None],
         ["serve", served(BOTH_WEEKS, epoch + 30)], ["poll", {}], ["poll", {}],
     ], lambda epoch: {**served(NOV_16, epoch), "hold": True})
-    assert out["html"]["evals"] == section_inner(BOTH_WEEKS)
+    _assert_report_matches(out, snapshot, BOTH_WEEKS)
     assert out["evals"] == 2
 
 
 PRECISE = 1800000001.1238
-GENERATED = re.compile(r'<body data-page="evals" data-generated="([^"]*)"')
+GENERATED = re.compile(r'<body data-page="report" data-generated="([^"]*)"')
 
 
 def published(tmp_path: Path, epoch: float) -> tuple[Path, dict]:
@@ -856,31 +865,32 @@ def published(tmp_path: Path, epoch: float) -> tuple[Path, dict]:
     return root / "site", bundle
 
 
-def polled_published(tmp_path: Path, page: Path, site: Path) -> dict:
-    attribute = GENERATED.search((page / "evals.html").read_text(encoding="utf-8")).group(1)
+def polled_published(tmp_path: Path, page: Path, site: Path) -> tuple[dict, dict]:
+    attribute = GENERATED.search((page / "report.html").read_text(encoding="utf-8")).group(1)
     stock = "body.attrs['data-generated'] = '1800000000.000';"
     assert stock in POLLING
     harness = POLLING.replace(stock, f"body.attrs['data-generated'] = {json.dumps(attribute)};", 1)
     status, bundle = (json.loads((site / name).read_text(encoding="utf-8")) for name in ("status.json", "evals.json"))
-    return layout.run_harness(
-        tmp_path / "page", harness, (site / "app.js").read_text(encoding="utf-8"), status, "evals", EVALS_IDS,
+    out = layout.run_harness(
+        tmp_path / "page", harness, (site / "app.js").read_text(encoding="utf-8"), status, "report", REPORT_IDS,
         [["poll", {}]] * 4, evals={"status": 200, "body": bundle},
     )
+    return out, status
 
 
 @needs_node
 def test_a_bundle_published_at_a_sub_millisecond_epoch_is_fetched_once_and_drawn(tmp_path: Path) -> None:
     site, bundle = published(tmp_path, PRECISE)
-    out = polled_published(tmp_path, site, site)
+    out, status = polled_published(tmp_path, site, site)
     assert out["evals"] == 1
-    assert out["html"]["evals"] == section_inner(bundle)
+    _assert_report_matches(out, status, bundle)
 
 
 @needs_node
 def test_a_bundle_as_new_as_the_snapshot_is_fetched_once_when_the_page_is_newer(tmp_path: Path) -> None:
     site, _ = published(tmp_path, PRECISE)
     page, _ = published(tmp_path, PRECISE + 30)
-    out = polled_published(tmp_path, page, site)
+    out, _ = polled_published(tmp_path, page, site)
     assert out["evals"] == 1
 
 
@@ -963,10 +973,10 @@ def test_a_malformed_bundle_keeps_the_drawn_table(tmp_path: Path, change: dict |
         body = {k: v for k, v in {**served(BOTH_WEEKS, epoch + 30)["body"], **(change or {})}.items() if v is not DROP}
         return {"status": 200, "body": [body] if change is None else body}
 
-    out, _ = polled(tmp_path, lambda epoch: [
+    out, snapshot = polled(tmp_path, lambda epoch: [
         ["serve", bad(epoch)], ["poll", {"generated_at_epoch": epoch + 30}], ["poll", {}], ["poll", {}],
     ], lambda epoch: served(NOV_16, epoch))
-    assert out["html"]["evals"] == section_inner(NOV_16)
+    _assert_report_matches(out, snapshot, NOV_16)
     assert out["evals"] == 2
 
 
@@ -980,6 +990,17 @@ def test_a_malformed_bundle_keeps_the_drawn_table(tmp_path: Path, change: dict |
 ], ids=["signed out", "missing", "null", "weeks not a list", "week without metrics"])
 def test_a_failed_evals_fetch_leaves_the_server_render(tmp_path: Path, answer: dict) -> None:
     snapshot = snapshot_for(tmp_path / "db")
-    out = _run_page(tmp_path / "page", snapshot, "evals", EVALS_IDS, evals=answer, actions=[["advance", 1]])
+    server_html = report_page.render_main({**snapshot, EVALS: NOV_16})
+    if answer["status"] != 200:
+        answer = {**answer, "body": {**answer["body"], "generated_at_epoch": snapshot["generated_at_epoch"]}}
+    out = layout.run_harness(
+        tmp_path / "page", _server_drawn(server_html), render_static_assets(snapshot)["app.js"], snapshot,
+        "report", REPORT_IDS, [["advance", 1]], evals=answer,
+    )
     assert out["evals"] == 1
-    assert out["html"]["evals"] == ""
+    assert out["text"]["mc-rp-week"] == html_unescape(_week_line(server_html)) == "week of 2026-11-16"
+    assert out["html"]["mc-rp-tiles"] == _tiles_html(server_html)
+    assert "server mc-rp-weekly" in out["html"]["mc-rp-ship"]
+    assert "server mc-rp-wakes" in out["html"]["mc-rp-ship"]
+    assert out["html"]["mc-rp-digest"] == "<p>server mc-rp-digest</p>"
+    assert out["html"]["mc-rp-scorecard"] == "<p>server mc-rp-scorecard</p>"
