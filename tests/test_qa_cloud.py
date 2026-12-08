@@ -576,6 +576,20 @@ def test_five_scenarios_open_at_most_qa_lanes(tmp_path: Path, lanes: int) -> Non
     assert lab.header()["lanes"] == str(lanes)
 
 
+
+def test_has_active_work_while_a_run_is_claimed_until_it_finishes(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    lab.enqueue(ids=3)
+    assert lab.worker.has_active_work() is False
+
+    lab.tick()
+    assert lab.worker.has_active_work() is True
+
+    lab.tick(4)
+    assert lab.header()["result"] == "PASS"
+    assert lab.worker.has_active_work() is False
+
+
 def test_each_brief_names_only_its_own_slice(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=3)
     lab.enqueue(ids=5)

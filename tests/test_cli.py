@@ -1185,6 +1185,9 @@ class SweepingWorker:
         self.calls.append("sweep")
         self.swept.set()
 
+    def has_active_work(self) -> bool:
+        return False
+
 
 def qa_worker_with(monkeypatch: pytest.MonkeyPatch, worker: SweepingWorker) -> None:
     monkeypatch.setattr(qa_command, "_runtime_config", lambda path: None)
