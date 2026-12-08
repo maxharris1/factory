@@ -730,7 +730,7 @@ def test_pages_have_no_external_assets_or_markup_sinks(tmp_path: Path) -> None:
         for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
             assert sink not in script, (name, sink)
         assert re.findall(r"fetch\(([^,)]+)", script) == [
-            "path", "'/api/session'", "'evals.json'", "'tickets.json'", "STATUS_URL"], name
+            "path", "'/api/session'", "'evals.json'", "'tickets.json'", "'inbox.json'", "STATUS_URL"], name
         assert all(path.startswith("/api/") for path in re.findall(r"ghPost\('([^']*)'", script)), name
 
 

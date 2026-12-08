@@ -5038,3 +5038,18 @@ def test_inbox_css_styles_summarizing_on_desktop_and_phone() -> None:
     assert ".in-summarizing" in css[phone:]
     for name in (".in-tldr", ".in-decide", ".in-why", ".in-history"):
         assert name in css, name
+
+
+@needs_node
+@pytest.mark.parametrize(("why", "substance", "summary"), [
+    ("capped", {"finding_ids": [], "qa_failed": [], "engine_outcome": None}, "title capped"),
+    ("repeat-stop", {"stop": "repeat", "finding_ids": ["f-1"], "qa_failed": []}, "repeat · findings f-1"),
+    ("blocked", {"finding_ids": [], "qa_failed": ["f-2"], "engine_outcome": None}, "QA failed f-2"),
+])
+def test_summary_reports_qa_failure_only_when_qa_failed_lists_findings(
+        tmp_path: Path, seeded: dict, why: str, substance: dict, summary: str) -> None:
+    row = _packet_row(seeded, why, ("retry", "close"))
+    row["wait"]["detail"] = row["title"]
+    out = _card(tmp_path, _sole(seeded, row), SESSION | _inbox_json(row, substance=substance, brief=None))
+    shown = re.search(r'<p class="in-tldr-plain">([^<]*)<span', out["html"]["in-card"]).group(1)
+    assert htmllib.unescape(shown) == summary
