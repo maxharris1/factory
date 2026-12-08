@@ -17,60 +17,16 @@ from lib.fault_wake import hand_fault
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
 from lib.queue import SQLiteJobQueue
 from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, claim_lock
-from tests import dashboard_test_support as layout
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
-from tests.dashboard_test_support import BAR, HARNESS, _no_script, _section, _text, needs_node
-from tests.test_fault_wake import deliver
-
-PLANTED = "planted-" + "Kq7Vt2Lm9Wx4" * 2
-MACHINES = (
-    "devices:\n"
-    "  - {name: box, local: true, drain: true, slot_max: 3, harnesses: [claude, codex]}\n"
-    f"  - {{name: pc, slot_max: 2, harnesses: [codex], api_key: {PLANTED}}}\n"
-    "  - {name: mac, enabled: false, slot_max: 2, harnesses: [claude]}\n"
+from tests.dashboard_test_support import (
+    AUDIT, PENDING, PLANTED, SIGNED_IN, _facts, _no_script, _section, _text, needs_node,
 )
-AUDIT = [
-    {"id": "a" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
-     "applied_at": "2026-11-17T10:01:00Z", "device": "pc", "field": "slot_max", "previous": 1, "new": 2,
-     "result": "applied", "error": None, "backup": "machines.yml.bak-settings-20261117T100100Z",
-     "restarted": ["poller", "waiter-codex"], "pending": [], "token": PLANTED},
-    {"id": "b" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T11:00:00Z",
-     "applied_at": "2026-11-17T11:01:00Z", "device": "mac", "field": "enabled", "previous": False, "new": True,
-     "result": "refused", "error": "expect does not match", "backup": None, "restarted": [], "pending": [],
-     "cookie": PLANTED},
-    {"id": "c" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T12:00:00Z",
-     "applied_at": "2026-11-17T12:01:00Z", "device": "box", "field": "drain", "previous": False, "new": True,
-     "result": "failed", "error": f"restart failed {GH_OAUTH}", "backup": None, "restarted": [], "pending": []},
-]
-IDS = BAR + ["hud", "settings"]
-
-
-def _snapshot(tmp_path: Path, audit: list | None = AUDIT, live: str | None = None,
-              seen: dict[str, int] | None = None, pc_slots: int = 2, machines_yml: str = MACHINES) -> dict:
-    db = tmp_path / "orch.db"
-    make_db(db)
-    with sqlite3.connect(db) as connection:
-        connection.execute("CREATE TABLE IF NOT EXISTS device_slots (job_id TEXT PRIMARY KEY, device TEXT)")
-        connection.executemany("INSERT INTO device_slots VALUES (?, 'box')", [("j1",), ("j2",), ("j3",)])
-    machines = tmp_path / "machines.yml"
-    machines.write_text(machines_yml, encoding="utf-8")
-    if live is not None:
-        _settings_row(db, tmp_path / "live" / "machines.yml", adopt=live == "adopted", seen=seen or {},
-                      pc_slots=pc_slots)
-    if audit is not None:
-        lines = [json.dumps(entry) for entry in audit]
-        (tmp_path / "settings-audit.jsonl").write_text("\n".join([*lines, "not json"]) + "\n", encoding="utf-8")
-    return collect_snapshot(db, tmp_path / "poller.log", now=NOW, machines_path=machines)
-
-
-def _card(markup: str, device: str) -> str:
-    start = markup.index(f'<article class="st-card" data-device="{device}">')
-    return markup[start:markup.index("</article>", start)]
-
-
-def _facts(card: str) -> dict[str, str]:
-    return dict(re.findall(r"<dt>([^<]*)</dt><dd[^>]*>([^<]*)</dd>", card))
+from tests.dashboard_test_support import settings_card as _card
+from tests.dashboard_test_support import settings_harness as _harness
+from tests.dashboard_test_support import settings_run as _run
+from tests.dashboard_test_support import settings_snapshot as _snapshot
+from tests.test_fault_wake import deliver
 
 
 def test_device_rows_carry_local_and_drain(tmp_path: Path) -> None:
@@ -272,23 +228,6 @@ def test_each_card_shows_its_device(tmp_path: Path) -> None:
     assert "local · orch host" in _card(page, "box")
     assert "remote" in _text(_card(page, "pc")) and "orch host" not in _card(page, "pc")
 
-def _settings_row(db: Path, machines: Path, *, adopt: bool, seen: dict[str, int], pc_slots: int) -> None:
-    machines.parent.mkdir()
-    machines.write_text(
-        "devices:\n"
-        "  - {name: box, local: true, slot_max: 3, harnesses: {claude: claude-bot}}\n"
-        f"  - {{name: pc, tailscale_name: pc.example.ts.net, slot_max: {pc_slots}, harnesses: {{codex: codex-bot}},"
-        " workdir_root: '/srv/work/{bot}', ssh_alias: 'pc-{bot}', factory_root: /srv/factory}\n",
-        encoding="utf-8")
-    with sqlite3.connect(db, isolation_level=None) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        assert live_settings.recorded(connection, machines).written == 1
-        if adopt:
-            live_settings.adopted(connection, machines)
-        for harness, version in seen.items():
-            live_settings.record_seen(connection, harness, version)
-        connection.execute("COMMIT")
-
 
 def test_a_drained_device_reads_drained(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
@@ -306,9 +245,6 @@ def test_each_result_sits_on_its_own_card(tmp_path: Path) -> None:
     assert '<span class="chip ok">applied</span>' in _card(page, "pc")
     assert '<span class="chip bad">failed</span>' in _card(page, "box")
     assert "refused" not in _card(page, "pc")
-
-
-PENDING = {**AUDIT[0], "id": "d" * 16, "result": "pending", "pending": ["waiter-codex-bot"]}
 
 
 def test_a_pending_result_names_the_waiter_left_to_restart(tmp_path: Path) -> None:
@@ -407,36 +343,6 @@ def test_no_credential_reaches_the_page_or_status_json(tmp_path: Path) -> None:
         for secret in (PLANTED, GH_OAUTH, GH_CLASSIC, GH_PAT, "gho_", "ghp_", "github_pat_"):
             assert secret not in text, (name, secret)
     assert "restart failed" in (out / "status.json").read_text(encoding="utf-8")
-
-
-
-def _harness(session: dict | None, reply: dict | None = None) -> str:
-    stubs = ""
-    if session is not None:
-        stubs += ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
-                  f"    Promise.resolve({json.dumps(session)})}});\n")
-    if reply is not None:
-        stubs += ("  if (url === '/api/settings') { steps.push({post: url, method: opts.method, body: JSON.parse(opts.body),\n"
-                  "    csrf: opts.headers['X-Factory-CSRF']});\n"
-                  f"    return Promise.resolve({{ok: {json.dumps(reply['status'] < 300)}, status: {reply['status']},\n"
-                  f"      json: () => Promise.resolve({json.dumps(reply['body'])})}}); }}\n")
-    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
-    # The clicks' POST settles between two timers, before the page is read.
-    settle = "  act(JSON.parse(actionsText));\n"
-    harness = HARNESS.replace(marker, stubs + marker).replace(settle, settle + "}, 200);\nsetTimeout(() => {\n")
-    assert marker in harness and harness.count("setTimeout(() => {\n") == 2
-    return harness
-
-
-def _run(tmp_path: Path, snapshot: dict, harness: str, actions: list | None = None) -> dict:
-    from lib.dashboard_page import page_script
-    html = render_pages(snapshot)["health.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path, harness, script, snapshot, "health", IDS, actions or [])
-
-
-SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
 
 
 @needs_node

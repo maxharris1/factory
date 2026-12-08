@@ -24,15 +24,15 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard as dashboard
-from lib import telemetry, usage_readings
+from lib import live_settings, telemetry, usage_readings
 from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
-from lib.dashboard_page import render_static_assets
+from lib.dashboard_page import page_script, render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
 from lib.exposure import Exposure
 from lib.schema import EFFORTS
 from lib.usage_readings import Reading
-from tests.test_dashboard import NOW, add_job, add_ticket, seeded  # noqa: F401
+from tests.test_dashboard import GH_OAUTH, NOW, add_job, add_ticket, make_db, seeded  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "model" / "chart.mmd"
@@ -804,7 +804,6 @@ def _readings(connection: sqlite3.Connection) -> None:
 
 def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None,
                 capture_panel: str | None = None) -> list[dict]:
-    from lib.dashboard_page import page_script
     html = render_pages(snapshots[0])["index.html" if page == "main" else f"{page}.html"]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshots[0].get("statechart"))
@@ -1146,7 +1145,7 @@ class _Chrome:
 
 
 def _page_with_status_stub(snapshot: dict, page: str) -> str:
-    from lib.dashboard_page import app_css, page_script
+    from lib.dashboard_page import app_css
     shim = (
         "<script>window.fetch = function () { return Promise.resolve({ok: true, status: 200,"
         f" json: function () {{ return Promise.resolve({json.dumps(snapshot)}); }}}}); }};</script>"
@@ -1309,7 +1308,6 @@ REAL = Exposure("gpt-5.5-codex", "codex-cli 0.98.0", hashlib.sha256(b"brief").he
 def _exposed(tmp_path: Path, found: Exposure | None) -> dict:
     from lib import exposure
     from lib.queue import JobRequest
-    from tests.test_dashboard import make_db
 
     db = tmp_path / "orch.db"
     queue = make_db(db)
@@ -1390,7 +1388,6 @@ def _board_script(tmp_path: Path, snapshot: dict, actions: list | None = None, p
     assert "kind === 'press'" in BOARD_HARNESS and f"nowMs = {int(NOW * 1000)};" in BOARD_HARNESS
     assert "windowListeners[type].push" in BOARD_HARNESS
     assert "kind === 'keyon'" in BOARD_HARNESS and "this.tagName === 'input'" in BOARD_HARNESS
-    from lib.dashboard_page import page_script
     src_snap = page_from or snapshot
     html = render_pages(src_snap)["job.html"]
     assert '<script src="/app.js" defer></script>' in html
@@ -1624,3 +1621,102 @@ def _strict(text: str) -> object:
         raise ValueError(f"nonstandard JSON number {name}")
 
     return json.loads(text, parse_constant=refuse)
+
+
+PLANTED = "planted-" + "Kq7Vt2Lm9Wx4" * 2
+SETTINGS_MACHINES = (
+    "devices:\n"
+    "  - {name: box, local: true, drain: true, slot_max: 3, harnesses: [claude, codex]}\n"
+    f"  - {{name: pc, slot_max: 2, harnesses: [codex], api_key: {PLANTED}}}\n"
+    "  - {name: mac, enabled: false, slot_max: 2, harnesses: [claude]}\n"
+)
+AUDIT = [
+    {"id": "a" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T10:00:00Z",
+     "applied_at": "2026-11-17T10:01:00Z", "device": "pc", "field": "slot_max", "previous": 1, "new": 2,
+     "result": "applied", "error": None, "backup": "machines.yml.bak-settings-20261117T100100Z",
+     "restarted": ["poller", "waiter-codex"], "pending": [], "token": PLANTED},
+    {"id": "b" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T11:00:00Z",
+     "applied_at": "2026-11-17T11:01:00Z", "device": "mac", "field": "enabled", "previous": False, "new": True,
+     "result": "refused", "error": "expect does not match", "backup": None, "restarted": [], "pending": [],
+     "cookie": PLANTED},
+    {"id": "c" * 16, "actor": "maxharris1", "requested_at": "2026-11-17T12:00:00Z",
+     "applied_at": "2026-11-17T12:01:00Z", "device": "box", "field": "drain", "previous": False, "new": True,
+     "result": "failed", "error": f"restart failed {GH_OAUTH}", "backup": None, "restarted": [], "pending": []},
+]
+IDS = BAR + ["hud", "settings"]
+
+
+def settings_snapshot(tmp_path: Path, audit: list | None = AUDIT, live: str | None = None,
+              seen: dict[str, int] | None = None, pc_slots: int = 2, machines_yml: str = SETTINGS_MACHINES) -> dict:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS device_slots (job_id TEXT PRIMARY KEY, device TEXT)")
+        connection.executemany("INSERT INTO device_slots VALUES (?, 'box')", [("j1",), ("j2",), ("j3",)])
+    machines = tmp_path / "machines.yml"
+    machines.write_text(machines_yml, encoding="utf-8")
+    if live is not None:
+        _settings_row(db, tmp_path / "live" / "machines.yml", adopt=live == "adopted", seen=seen or {},
+                      pc_slots=pc_slots)
+    if audit is not None:
+        lines = [json.dumps(entry) for entry in audit]
+        (tmp_path / "settings-audit.jsonl").write_text("\n".join([*lines, "not json"]) + "\n", encoding="utf-8")
+    return collect_snapshot(db, tmp_path / "poller.log", now=NOW, machines_path=machines)
+
+
+def settings_card(markup: str, device: str) -> str:
+    start = markup.index(f'<article class="st-card" data-device="{device}">')
+    return markup[start:markup.index("</article>", start)]
+
+
+def _facts(card: str) -> dict[str, str]:
+    return dict(re.findall(r"<dt>([^<]*)</dt><dd[^>]*>([^<]*)</dd>", card))
+
+
+def _settings_row(db: Path, machines: Path, *, adopt: bool, seen: dict[str, int], pc_slots: int) -> None:
+    machines.parent.mkdir()
+    machines.write_text(
+        "devices:\n"
+        "  - {name: box, local: true, slot_max: 3, harnesses: {claude: claude-bot}}\n"
+        f"  - {{name: pc, tailscale_name: pc.example.ts.net, slot_max: {pc_slots}, harnesses: {{codex: codex-bot}},"
+        " workdir_root: '/srv/work/{bot}', ssh_alias: 'pc-{bot}', factory_root: /srv/factory}\n",
+        encoding="utf-8")
+    with sqlite3.connect(db, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        assert live_settings.recorded(connection, machines).written == 1
+        if adopt:
+            live_settings.adopted(connection, machines)
+        for harness, version in seen.items():
+            live_settings.record_seen(connection, harness, version)
+        connection.execute("COMMIT")
+
+
+PENDING = {**AUDIT[0], "id": "d" * 16, "result": "pending", "pending": ["waiter-codex-bot"]}
+
+
+def settings_harness(session: dict | None, reply: dict | None = None) -> str:
+    stubs = ""
+    if session is not None:
+        stubs += ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
+                  f"    Promise.resolve({json.dumps(session)})}});\n")
+    if reply is not None:
+        stubs += ("  if (url === '/api/settings') { steps.push({post: url, method: opts.method, body: JSON.parse(opts.body),\n"
+                  "    csrf: opts.headers['X-Factory-CSRF']});\n"
+                  f"    return Promise.resolve({{ok: {json.dumps(reply['status'] < 300)}, status: {reply['status']},\n"
+                  f"      json: () => Promise.resolve({json.dumps(reply['body'])})}}); }}\n")
+    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
+    # The clicks' POST settles between two timers, before the page is read.
+    settle = "  act(JSON.parse(actionsText));\n"
+    harness = HARNESS.replace(marker, stubs + marker).replace(settle, settle + "}, 200);\nsetTimeout(() => {\n")
+    assert marker in harness and harness.count("setTimeout(() => {\n") == 2
+    return harness
+
+
+def settings_run(tmp_path: Path, snapshot: dict, harness: str, actions: list | None = None) -> dict:
+    html = render_pages(snapshot)["health.html"]
+    assert '<script src="/app.js" defer></script>' in html
+    script = page_script(snapshot.get("statechart"))
+    return run_harness(tmp_path, harness, script, snapshot, "health", IDS, actions or [])
+
+
+SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}

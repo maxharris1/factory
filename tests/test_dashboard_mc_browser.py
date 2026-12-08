@@ -28,9 +28,9 @@ from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.dashboard_test_support import _snapshot
+from tests.dashboard_test_support import settings_snapshot as _settings_snapshot
 from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_report import _distinct, _shipping
-from tests.test_dashboard_settings import _snapshot as _settings_snapshot
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import RUNNING, _fixture, _query, _stop_fixture, _with_ci
 from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets

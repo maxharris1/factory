@@ -15,9 +15,11 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import machine, mc_shell
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
-from tests.dashboard_test_support import POLL_HARNESS, _no_script, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import (
+    PENDING, POLL_HARNESS, _no_script, _snapshot, needs_node, run_harness, settings_harness, settings_run,
+    settings_snapshot,
+)
 from tests.test_device_requests import Restarts
-from tests import test_dashboard_settings as settings_test
 
 
 def _row(component: str, state: str, device: str = "mac", **extra) -> dict:
@@ -800,11 +802,11 @@ def test_the_script_devices_panel_is_the_server_devices_panel(tmp_path: Path, ba
 
 @needs_node
 def test_apply_posts_the_settings_body_and_shows_queued(tmp_path: Path, base: dict) -> None:
-    snapshot = settings_test._snapshot(tmp_path / "settings")
+    snapshot = settings_snapshot(tmp_path / "settings")
     reply = {"status": 202, "body": {"id": "q" * 22}}
 
-    settings_out = settings_test._run(
-        tmp_path / "live", snapshot, settings_test._harness(SIGNED_IN, reply),
+    settings_out = settings_run(
+        tmp_path / "live", snapshot, settings_harness(SIGNED_IN, reply),
         [["click", {"attr": {"data-field": "apply"}}]],
     )
     live_post = next(step for step in settings_out["steps"] if "post" in step)
@@ -915,9 +917,9 @@ def test_the_result_replaces_queued_when_its_id_lands(tmp_path: Path, base: dict
 
 @needs_node
 def test_an_adopted_slot_change_reads_plain_applied_once_its_waiter_restarts(tmp_path: Path, base: dict) -> None:
-    entry = {**settings_test.PENDING, "version": 1, "previous": 3}
-    (waiting,) = settings_test._snapshot(tmp_path / "waiting", [entry], "adopted")["settings"]["results"]
-    (adopted,) = settings_test._snapshot(
+    entry = {**PENDING, "version": 1, "previous": 3}
+    (waiting,) = settings_snapshot(tmp_path / "waiting", [entry], "adopted")["settings"]["results"]
+    (adopted,) = settings_snapshot(
         tmp_path / "adopted", [entry], "adopted", seen={"codex": 1})["settings"]["results"]
     assert [(row["result"], row["pending"]) for row in (waiting, adopted)] == [
         ("pending", ["waiter-codex-bot"]), ("applied", ["waiter-codex-bot"])]
