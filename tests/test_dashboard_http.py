@@ -6580,7 +6580,7 @@ def _handles(replay) -> list:
 
 
 def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
-    from tests.test_dashboard_telemetry import add_telemetry
+    from tests.dashboard_test_support import add_telemetry
 
     where, site = _direct_state(tmp_path, monkeypatch)
     directory = replay_root / "job"
@@ -6791,7 +6791,7 @@ def test_replay_confined_generations(tmp_path, replay_root, kind, expected):
 
 
 def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
-    from tests.test_dashboard_telemetry import add_telemetry
+    from tests.dashboard_test_support import add_telemetry
 
     where, site = _direct_state(tmp_path, monkeypatch)
     directory = replay_root / "job"
@@ -6824,7 +6824,7 @@ def _jsonl(*records: object) -> bytes:
 @pytest.fixture
 def job_stream(tmp_path, monkeypatch, replay_root, actions_site, serve_actions, fake_github):
     from tests.test_dashboard_direct import state
-    from tests.test_dashboard_telemetry import add_telemetry
+    from tests.dashboard_test_support import add_telemetry
 
     where = state(tmp_path)
     monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))

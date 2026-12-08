@@ -139,7 +139,7 @@ def test_session_id_never_reaches_the_row_status_json_or_stream_jsonl(
 ) -> None:
     from lib.dashboard import collect_snapshot, write_snapshot_pages
     from tests.test_dashboard import NOW, seeded
-    from tests.test_dashboard_telemetry import _running, _strict
+    from tests.dashboard_test_support import _running, _strict
 
     db, log = seeded(tmp_path)
     session, _, _, _ = _session(tmp_path, harness=harness, job_id=job_id, clock=lambda: NOW)
