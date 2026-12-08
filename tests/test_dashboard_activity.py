@@ -606,16 +606,15 @@ def test_filter_buttons_show_only_the_matching_threads(tmp_path: Path, snapshot:
     snap["relay"]["threads"][8]["handoffs"].append(_handoff("j-wake209", "209", 500, "bot_to_bot", "grok", "done"))
     actions: list = []
     for name in ("needs", "shipped", "wakes", "all"):
-        actions += [["press", ["data-relay", name]], ["snap", ["relay"]]]
-    snaps = [step["snap"]["relay"] for step in _script(tmp_path, snap, actions)["steps"] if "snap" in step]
-    assert _tickets(snaps[0]) == ["203", "204", "206", "210"]
-    assert _tickets(snaps[1]) == ["207", "208"]
-    assert _tickets(snaps[2]) == ["209"]
-    assert _tickets(snaps[3]) == [str(n) for n in range(201, 212)]
-    assert 'aria-pressed="true" data-relay="needs"' in snaps[0]
-    assert '<span class="count">4 of 11 tickets · newest activity first</span>' in snaps[0]
-    assert snaps[3] == _server(snap)["relay"]
-    flags = {t["key"].split("#")[1]: (t["needs"], t["shipped"], t["wakes"]) for t in page.relay_threads(snap)}
+        actions += [["press", ["data-tk-log", name]], ["snap", ["mc-tk-log-filters", "mc-tk-log-body"]]]
+    snaps = [step["snap"] for step in _log_script(tmp_path, snap, actions)["steps"] if "snap" in step]
+    assert _tickets(snaps[0]["mc-tk-log-body"]) == ["203", "204", "206", "210"]
+    assert _tickets(snaps[1]["mc-tk-log-body"]) == ["207", "208"]
+    assert _tickets(snaps[2]["mc-tk-log-body"]) == ["209"]
+    assert _tickets(snaps[3]["mc-tk-log-body"]) == [str(n) for n in range(201, 212)]
+    assert 'aria-pressed="true" data-tk-log="needs"' in snaps[0]["mc-tk-log-filters"]
+    assert snaps[3]["mc-tk-log-body"] == _log(snap)
+    flags = {t["key"].split("#")[1]: (t["needs"], t["shipped"], t["wakes"]) for t in tickets2.relay_threads(snap)}
     assert [ticket for ticket, flag in flags.items() if flag[0]] == ["203", "204", "206", "210"]
     assert [ticket for ticket, flag in flags.items() if flag[1]] == ["207", "208"]
     assert [ticket for ticket, flag in flags.items() if flag[2]] == ["209"]
@@ -688,8 +687,8 @@ def test_attention_rows_are_full_rows_with_a_still_block_in_the_chip_tone_and_a_
 
 @layout.needs_node
 def test_a_relay_filter_keeps_focus_when_pressed(tmp_path: Path, snapshot: dict) -> None:
-    actions = [["focus", ["data-relay", "shipped"]], ["press", ["data-relay", "shipped"]], ["focused", "data-relay"]]
-    steps = _script(tmp_path, _rich(snapshot), actions)["steps"]
+    actions = [["focus", ["data-tk-log", "shipped"]], ["press", ["data-tk-log", "shipped"]], ["focused", "data-tk-log"]]
+    steps = _log_script(tmp_path, _rich(snapshot), actions)["steps"]
     assert [step["focused"] for step in steps if "focused" in step] == [["button", "shipped"]]
 
 
@@ -724,11 +723,13 @@ def _row(relay: str, ticket: str = "1") -> str:
 
 
 def _early(row: str) -> list[str]:
-    return re.findall(r'<span class="rl-early">(.*?<span class="rl-sep" aria-hidden="true">→</span>)</span>', row)
+    return re.findall(r'<span class="mc-tk-log-early">(.*?<span class="mc-tk-sep" aria-hidden="true">→</span>)</span>',
+                      row)
 
 
 def _shown(row: str) -> list[str]:
-    return re.findall(r'class="rl-when">([^<]*)<', re.sub(r'<span class="rl-early">.*?→</span></span>', "", row))
+    return re.findall(r'class="mc-tk-when">([^<]*)<',
+                      re.sub(r'<span class="mc-tk-log-early">.*?→</span></span>', "", row))
 
 
 @layout.needs_node
@@ -737,25 +738,24 @@ def test_a_thread_shows_its_six_newest_steps_and_folds_the_rest_behind_a_button(
     tmp_path: Path, snapshot: dict, count: int, hidden: int,
 ) -> None:
     snap = _only(snapshot, _steps(count))
-    relay = _server(snap)["relay"]
-    assert _script(tmp_path, snap)["html"]["relay"] == relay
-    row = _row(relay)
-    assert len(_early(row)) == hidden == row.count('class="rl-early"')
+    log = _log(snap)
+    assert _log_script(tmp_path, snap)["html"]["mc-tk-log-body"] == log
+    row = _row(log)
+    assert len(_early(row)) == hidden == row.count('class="mc-tk-log-early"')
     assert _shown(row) == _ages(count)[hidden:] and len(_shown(row)) == 6
     if not hidden:
-        assert 'class="rl-more"' not in row
+        assert 'class="mc-tk-log-more"' not in row
         return
-    noun = "step" if hidden == 1 else "steps"
-    assert row.split('<span class="rl-steps">')[1].startswith(
-        '<button class="rl-more" type="button" aria-expanded="false" data-more="maxharris1/factory#1" '
-        f'title="show {hidden} earlier {noun}">+{hidden} earlier</button><span class="rl-early">')
+    assert row.split('<span class="mc-tk-log-steps">')[1].startswith(
+        '<button class="mc-tk-log-more" type="button" aria-expanded="false" data-tk-log-more="maxharris1/factory#1">'
+        f'+{hidden} earlier</button><span class="mc-tk-log-early">')
 
 
-def _open(relay: str, ticket: str) -> bool | None:
-    row = _row(relay, ticket)
-    found = re.findall(r'class="rl-more" type="button" aria-expanded="(true|false)"', row)
+def _open(log: str, ticket: str) -> bool | None:
+    row = _row(log, ticket)
+    found = re.findall(r'class="mc-tk-log-more" type="button" aria-expanded="(true|false)"', row)
     assert len(found) == 1
-    assert (found[0] == "true") == ("rl-early" not in row)
+    assert (found[0] == "true") == ("mc-tk-log-early" not in row)
     return found[0] == "true"
 
 
@@ -767,21 +767,22 @@ def test_the_earlier_button_opens_one_thread_in_place_and_it_stays_open_across_p
     later = copy.deepcopy(snap)
     later["generated_at_epoch"] += 2
     later["relay"]["threads"][0]["handoffs"].insert(0, _handoff("j-1-99", "1", 5))
-    press = ["press", ["data-more", "maxharris1/factory#1"]]
-    actions = [press, ["snap", ["relay"]], ["poll", later], ["snap", ["relay"]], press, ["snap", ["relay"]]]
-    snaps = [step["snap"]["relay"] for step in _script(tmp_path, snap, actions)["steps"] if "snap" in step]
-    assert [(_open(relay, "1"), _open(relay, "2")) for relay in snaps] == [
+    press = ["press", ["data-tk-log-more", "maxharris1/factory#1"]]
+    snap_log = ["snap", ["mc-tk-log-body"]]
+    actions = [press, snap_log, ["poll", later], snap_log, press, snap_log]
+    snaps = [step["snap"]["mc-tk-log-body"] for step in _log_script(tmp_path, snap, actions)["steps"] if "snap" in step]
+    assert [(_open(log, "1"), _open(log, "2")) for log in snaps] == [
         (True, False), (True, False), (False, False)]
     assert "+4 earlier" in snaps[1] and "+4 earlier" in snaps[2]
-    assert snaps[2] == _server(later)["relay"]
+    assert snaps[2] == _log(later)
 
 
 @layout.needs_node
 def test_the_earlier_button_keeps_focus_when_pressed(tmp_path: Path, snapshot: dict) -> None:
     key = "maxharris1/factory#1"
-    actions = [["focus", ["data-more", key]], ["press", ["data-more", key]], ["focused", "data-more"],
-               ["press", ["data-more", key]], ["focused", "data-more"]]
-    steps = _script(tmp_path, _only(snapshot, _steps(9)), actions)["steps"]
+    actions = [["focus", ["data-tk-log-more", key]], ["press", ["data-tk-log-more", key]], ["focused", "data-tk-log-more"],
+               ["press", ["data-tk-log-more", key]], ["focused", "data-tk-log-more"]]
+    steps = _log_script(tmp_path, _only(snapshot, _steps(9)), actions)["steps"]
     assert [step["focused"] for step in steps if "focused" in step] == [["button", key]] * 2
 
 
@@ -854,56 +855,60 @@ def _now(relay: str, ticket: str) -> str:
     return row[row.index('<span class="rl-now'):] if "rl-now" in row else ""
 
 
-NOW_TITLE = 'title="where the ticket is now"'
-ENDINGS = {
-    "201": ['class="rl-now rl-claude live" ' + NOW_TITLE, 'data-px="fill"', 'data-px-key="relay-now-run-201"',
-            '<span class="rl-px" aria-hidden="true"><canvas', '<span class="rl-run">running 6m 12s</span>'],
-    "202": ['class="rl-now rl-codex live" ' + NOW_TITLE, 'data-px="scan"', '<span class="rl-run">running 3m 40s</span>'],
-    "203": ['class="rl-now stale" ' + NOW_TITLE, '<span class="rl-blk rl-claude">', 'data-px="decay"',
-            'data-still="true"', '<span class="chip warn">stale</span>',
-            '<span class="rl-late">no heartbeat for 4m 10s</span>'],
-    "204": ['<span class="rl-blk rl-cursor">', 'data-px="decay"', 'data-still="true"', '<span class="chip bad">dead</span>',
-            '<span class="rl-late">no heartbeat for 15m 00s</span>'],
-    "205": ['class="rl-now queued rl-codex" ' + NOW_TITLE, '<span class="rl-bot">codex</span><span class="rl-what">update-from-main</span>',
-            '<span class="rl-wait">queued 1m 30s</span>'],
-    "206": [NOW_TITLE + '><span class="chip bad">stuck</span><span class="rl-say">in planning for 3d 2h</span></span>'],
-    "208": [NOW_TITLE + '><span class="chip ok">shipped</span><span class="rl-out">merged</span>'
-            '<span class="rl-when">2h 00m ago</span></span>'],
-    "209": [NOW_TITLE + '><span class="rl-when">in review for 1h 00m</span></span>'],
-    "210": [NOW_TITLE + '><span class="chip warn">waiting</span><span class="rl-say">on max for 1h 00m</span></span>'],
+LOG_SEP = '<span class="mc-tk-sep" aria-hidden="true">→</span>'
+
+
+def _log_end(row: str) -> str:
+    return row.rsplit(LOG_SEP, 1)[1].removesuffix("</span>")
+
+
+def _hop(bot: str, what: str, tail: str = "", live: str = "") -> str:
+    return (f'<span class="mc-tk-hop {live}mc-tk-bot-{bot}"><span class="mc-tk-bot">{bot}</span>'
+            f'<span class="mc-tk-what">{what}</span>{tail}</span>')
+
+
+LOG_ENDINGS = {
+    "201": _hop("claude", "build", '<span class="mc-tk-live-run">· running 6m 12s</span>', "mc-tk-hop-live "),
+    "202": _hop("codex", "review", '<span class="mc-tk-live-run">· running 3m 40s</span>', "mc-tk-hop-live "),
+    "203": ('<span class="mc-tk-log-end">' + _hop("claude", "update-from-main") + '<span class="chip warn">stale</span>'
+            '<span class="mc-tk-when">no heartbeat for 4m 10s</span></span>'),
+    "204": ('<span class="mc-tk-log-end">' + _hop("cursor", "update-from-main") + '<span class="chip bad">dead</span>'
+            '<span class="mc-tk-when">no heartbeat for 15m 00s</span></span>'),
+    "205": _hop("codex", "update-from-main", '<span class="mc-tk-when">queued 1m 30s</span>'),
+    "206": ('<span class="mc-tk-log-end"><span class="chip bad">stuck</span>'
+            '<span class="mc-tk-log-out">in planning for 3d 2h</span></span>'),
+    "208": ('<span class="mc-tk-log-end"><span class="chip ok">shipped</span><span class="mc-tk-log-out">merged</span>'
+            '<span class="mc-tk-when">2h 00m ago</span></span>'),
+    "209": '<span class="mc-tk-log-end"><span class="mc-tk-when">in review for 1h 00m</span></span>',
+    "210": ('<span class="mc-tk-log-end"><span class="chip warn">waiting</span>'
+            '<span class="mc-tk-log-out">on max for 1h 00m</span></span>'),
 }
 
 
 @layout.needs_node
 def test_each_thread_ends_on_where_its_ticket_is_now_in_both_renders(tmp_path: Path, snapshot: dict) -> None:
     snap = _endings(snapshot)
-    relay = _server(snap)["relay"]
-    assert _script(tmp_path, snap)["html"]["relay"] == relay
-    for ticket, parts in ENDINGS.items():
-        ending = _now(relay, ticket)
-        assert _row(relay, ticket).endswith('<span class="rl-sep" aria-hidden="true">→</span>' + ending), ticket
-        for part in parts:
-            assert part in ending, (ticket, part)
-        assert ending.count("rl-now") == 1 and ending.count("<canvas") == (1 if ticket < "205" else 0), ticket
-        if ticket in ("201", "202"):
-            assert "data-still" not in ending
-        else:
-            assert re.findall(r"<canvas [^>]*>", ending) == re.findall(r'<canvas [^>]*data-still="true"[^>]*>', ending)
-    assert "rl-now" not in _row(relay, "207")
-    assert _row(relay, "207").endswith('<span class="rl-out">merged</span><span class="rl-when">5m 00s ago</span></span></span>')
-    assert "rl-now" not in _row(relay, "211")
+    log = _log(snap)
+    assert _log_script(tmp_path, snap)["html"]["mc-tk-log-body"] == log
+    for ticket, ending in LOG_ENDINGS.items():
+        assert _log_end(_row(log, ticket)) == ending, ticket
+    assert _log_end(_row(log, "207")) == (
+        '<span class="mc-tk-verdict" title="merged"><span class="chip ok">shipped</span>'
+        '<span class="mc-tk-log-out">merged</span><span class="mc-tk-when">5m 00s ago</span></span>')
+    assert LOG_SEP not in _row(log, "211")
 
 
 def test_a_stale_ending_whose_runner_is_gone_says_so(tmp_path: Path, snapshot: dict) -> None:
     snap = _endings(snapshot)
     next(row for row in snap["running"] if row["job"] == "run-203")["stale_cause"] = "runner-gone"
-    relays = [_server(snap)["relay"]]
+    logs = [_log(snap)]
     if layout.NODE:
-        relays.append(_script(tmp_path, snap)["html"]["relay"])
-    for relay in relays:
-        ending = _now(relay, "203")
+        logs.append(_log_script(tmp_path, snap)["html"]["mc-tk-log-body"])
+        assert logs[1] == logs[0]
+    for log in logs:
+        ending = _log_end(_row(log, "203"))
         assert re.findall(r'<span class="chip (\w+)">([^<]*)</span>', ending) == [("warn", "runner gone, worker alive")]
-        assert '<span class="rl-late">no heartbeat for 4m 10s</span>' in ending
+        assert ending.endswith('<span class="mc-tk-when">no heartbeat for 4m 10s</span></span>')
 
 
 @layout.needs_node
@@ -911,11 +916,11 @@ def test_the_ending_counts_toward_the_six(tmp_path: Path, snapshot: dict) -> Non
     for steps, button in ((5, None), (6, "+1 earlier")):
         snap = _only(snapshot, _steps(steps))
         snap["queued"] = [_job("q-1", "1", age_seconds=90)]
-        relay = _server(snap)["relay"]
-        assert _script(tmp_path / str(steps), snap)["html"]["relay"] == relay
-        row = _row(relay)
-        assert row.endswith('<span class="rl-wait">queued 1m 30s</span></span></span>')
-        assert re.findall(r'class="rl-more" [^>]*>(\+\d+ earlier)</button>', row) == ([button] if button else [])
+        log = _log(snap)
+        assert _log_script(tmp_path / str(steps), snap)["html"]["mc-tk-log-body"] == log
+        row = _row(log)
+        assert _log_end(row) == _hop("claude", "build", '<span class="mc-tk-when">queued 1m 30s</span>')
+        assert re.findall(r'class="mc-tk-log-more" [^>]*>(\+\d+ earlier)</button>', row) == ([button] if button else [])
 
 
 @layout.needs_node
