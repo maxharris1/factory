@@ -46,8 +46,8 @@ from lib.lane_limit_tables import (
     ACCOUNT_EVIDENCE_DDL,
     ACCOUNT_EVIDENCE_TABLE,
     ACCOUNT_TABLE,
-    DDL,
-    EVIDENCE_DDL,
+    DDL as DDL,
+    EVIDENCE_DDL as EVIDENCE_DDL,
     EVIDENCE_TABLE,
     TABLE,
 )
