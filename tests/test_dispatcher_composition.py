@@ -484,6 +484,7 @@ def test_dispatcher_public_names_match_the_snapshot() -> None:
         "gate_count",
         "grok_wake_skip",
         "is_stuck",
+        "poll_nudged",
         "poll_once",
         "process",
         "reconcile_jobs",

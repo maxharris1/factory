@@ -17,7 +17,6 @@ from lib.dashboard import redact
 from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, Spawn, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
-from lib.dispatch.poll import NudgeReader
 from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
 from lib.feeder import Feeder
 from lib.grok_delivery import GrokDeliveryError, wake_delivery
@@ -27,6 +26,7 @@ from lib.hook_t8 import T8Hook
 from lib.intake_live import GitHubIntakeClient, LinearIntakeClient
 from lib.machines_yml import MachinesConfig
 from lib.orch_yml import OrchConfig, approvals, load_orch_yml
+from lib.poll_nudge import NudgeReader
 from lib.poll_source import (
     FedPulls,
     GhCacheExpiries,
