@@ -29,7 +29,7 @@ import pytest
 import lib.dashboard as dashboard
 import lib.dashboard_flow as flow
 from lib.dashboard import collect_snapshot, render_pages, write_snapshot, write_snapshot_pages
-from lib.dashboard_pages import cockpit, common, lanes, shell
+from lib.dashboard_pages import cockpit, common, lanes, report, shell
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
@@ -238,9 +238,9 @@ def test_script_renderer_order_matches_the_server_page(tmp_path: Path) -> None:
 
 def test_main_page_slot_shows_ticket_bot_step_round_and_elapsed(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    lanes = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    card = _tile(lanes, snapshot, "h-review")
-    assert card, lanes
+    work = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    card = _tile(work, snapshot, "h-review")
+    assert card, work
     text = _text(card.group(0))
     assert "cleffy#40" in text and "PR" not in text.split()
     assert "codex" in text  # bot
@@ -255,7 +255,7 @@ def test_a_linear_slot_shows_its_ticket_not_a_pr(tmp_path: Path) -> None:
         add_job(connection, "lin-build", state="running", repo="aut0-code/aut0",
                 ticket_id="AUT-7", created_at=NOW - 30)
     snapshot = collect_snapshot(db, log, now=NOW)
-    card = _tile(_no_script(render_pages(snapshot)["index.html"]), snapshot, "lin-buil")
+    card = _tile(_section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work"), snapshot, "lin-buil")
     assert card
     text = _text(card.group(0))
     assert "AUT-7" in text and "ticket" not in text.split() and "PR" not in text.split()
@@ -263,10 +263,10 @@ def test_a_linear_slot_shows_its_ticket_not_a_pr(tmp_path: Path) -> None:
 
 def test_queue_items_open_their_ticket_page(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    queue = _section(_no_script(render_pages(snapshot)["index.html"]), "queue")
-    assert sorted(re.findall(r'<li><a href="([^"]*)"', queue)) == sorted(
-        ticket_page_href(_job_row(snapshot, job)) for job in ("q-claude", "g-grok-c"))
-    assert "cleffy#12" in _text(queue)
+    board = _section(_no_script(render_pages(snapshot)["tickets.html"]), "mc-tk-body")
+    hrefs = set(re.findall(r'<a class="mc-tk-card [^"]*" href="([^"]*)"', board))
+    assert {ticket_page_href(_job_row(snapshot, job)) for job in ("q-claude", "g-grok-c")} <= hrefs
+    assert "cleffy#12" in _text(board)
 
 
 def test_attention_items_are_listed_once_each(tmp_path: Path) -> None:
@@ -280,17 +280,14 @@ def test_attention_items_are_listed_once_each(tmp_path: Path) -> None:
     assert attention["count"] == 3
 
 
-def test_attention_strip_counts_and_links_to_activity(tmp_path: Path) -> None:
-    """#139: the strip under the band replaces the badge."""
+def test_inbox_badge_counts_and_links_to_inbox(tmp_path: Path) -> None:
     pages = _pages(tmp_path)
-    for name in PAGES:
-        html = pages[name]
-        strip = _section(_no_script(html), "attention-strip")
-        href = "#attention" if name == "activity.html" else "activity.html#attention"
-        assert f'<a class="attn-count" href="{href}">' in strip, name
-        assert re.search(r'<b id="attention-count">3</b>', strip), (name, strip)
-        assert "3 need attention" in _text(strip)
-        assert "attention-badge" not in html
+    for name in MC_PAGES:
+        html = _no_script(pages[name])
+        nav = _section(html, "mc-nav")
+        assert 'href="inbox.html"' in nav, name
+        assert re.search(r'<span class="mc-n" id="mc-inbox-n" aria-hidden="true">2</span>', nav), (name, nav)
+        assert '<span class="vh" id="mc-inbox-say">, 2 waiting on you</span>' in nav, name
 
 
 def test_attention_strip_is_absent_when_all_clear(tmp_path: Path) -> None:
@@ -331,9 +328,9 @@ def test_lane_uses_held_slots_when_more_than_running(tmp_path: Path) -> None:
     snapshot = _held_more_than_running(tmp_path)
     pc = next(row for row in snapshot["slots"]["devices"] if row["name"] == "pc")
     assert pc["held"] == 2
-    lanes = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    card = re.search(r'<div class="lane[^"]*" data-device="pc">.*?(?=<div class="lane[ "]|$)', lanes, re.S)
-    assert card, lanes
+    work = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    card = re.search(r'<div class="fl-dev[^"]*" data-device="pc">.*?(?=<div class="fl-dev[ "]|$)', work, re.S)
+    assert card, work
     text = _text(card.group(0))
     assert "2 / 2 slots" in text
     assert "idle" not in text  # the held slot is not shown as free
@@ -343,12 +340,13 @@ def test_lane_uses_held_slots_when_more_than_running(tmp_path: Path) -> None:
 def test_lane_uses_running_when_more_than_held(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     snapshot = collect_snapshot(db, log, now=NOW, machines_path=_machines(tmp_path))
-    lanes = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    card = re.search(r'<div class="lane[^"]*" data-device="box">.*?(?=<div class="lane[ "]|$)', lanes, re.S)
+    work = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    card = re.search(r'<div class="fl-dev[^"]*" data-device="box">.*?(?=<div class="fl-dev[ "]|$)', work, re.S)
     text = _text(card.group(0))
     # Two running box jobs, no device_slots rows: 2 used, 1 idle.
     assert "2 / 3 slots" in text
-    assert text.count("idle") == 1
+    assert "· 1 idle" in text
+    assert card.group(0).count('<div class="tile empty free">') == 1
 
 
 # --- activity page -------------------------------------------------------------------------
@@ -362,40 +360,43 @@ def test_activity_page_has_attention_and_relay_only(tmp_path: Path) -> None:
             "VALUES ('maxharris1/cleffy', '13', 'c2', 'queued-review-fix')"
         )
         connection.execute("UPDATE jobs SET finished_at = ? WHERE id = 'd-codex-review-1'", (NOW - 100,))
-    html = _no_script(render_pages(collect_snapshot(db, log, now=NOW))["activity.html"])
-    for panel in ("attention", "relay"):
-        assert f'id="{panel}"' in html, panel
-    relay = _text(_section(html, "relay"))
+    pages = render_pages(collect_snapshot(db, log, now=NOW))
+    inbox = _no_script(pages["inbox.html"])
+    waiting = _text(_section(inbox, "in-list"))
+    assert "AUT-7" in waiting and "tracy-harris-coaching#5" in waiting
+    for panel in ("fl-work", "mc-tk-body", "mc-plumb", "mc-log", "mc-rp-ship"):
+        assert f'id="{panel}"' not in inbox, panel
+    assert "poller.log" not in _text(inbox)
+    relay = _text(_section(_no_script(pages["tickets.html"]), "mc-tk-log-body"))
     assert "queued-review-fix" in relay and "codex" in relay
-    attention = _text(_section(html, "attention"))
-    assert "AUT-7" in attention and "job-timeout" in attention
-    assert "cleffy#14" in attention and "tracy-harris-coaching#5" in attention
-    for panel in ("lanes", "queue", "health", "savings", "tickets", "handoffs", "verdicts", "log"):
-        assert f'id="{panel}"' not in html, panel
-    assert "poller.log" not in _text(html)
 
 
 def test_job_page_has_the_board_and_the_tickets_table(tmp_path: Path) -> None:
-    html = _no_script(render_pages(collect_snapshot(*seeded(tmp_path), now=NOW))["job.html"])
-    for panel in ("ticket-filter", "pipeline", "shipped", "tickets"):
+    html = _no_script(render_pages(collect_snapshot(*seeded(tmp_path), now=NOW))["tickets.html"])
+    for panel in ("mc-tk-states", "mc-tk-body", "mc-tk-shipped-body", "mc-tk-log-body"):
         assert f'id="{panel}"' in html, panel
     assert 'id="jobs"' not in html
-    tickets = _text(_section(html, "tickets"))
-    assert "AUT-7" in tickets and "waiting-max" in tickets
-    assert "AUT-7" not in _text(_section(html, "shipped"))
-    assert "AUT-7" in _text(_section(html, "pipeline"))
-    assert "tracy-harris-coaching#5" in _text(_section(html, "pipeline"))
+    body = _section(html, "mc-tk-body")
+    board = re.search(r'<div class="mc-tk-board" data-pane="board">.*?(?=<div class="mc-tk-table-pane")', body, re.S)
+    table = re.search(r'<div class="mc-tk-table-pane" data-pane="table">.*', body, re.S)
+    assert board and table, body
+    assert "AUT-7" in _text(board.group(0)) and "tracy-harris-coaching#5" in _text(board.group(0))
+    assert "AUT-7" in _text(table.group(0)) and "waiting-max" in _text(table.group(0))
+    assert "AUT-7" not in _text(_section(html, "mc-tk-shipped-body"))
 
 
 # --- efficiency page --------------------------------------------------------------------------
 
 
 def test_efficiency_page_has_savings_and_a_one_line_definition(tmp_path: Path) -> None:
-    pages = _pages(tmp_path, last_cycle_at=NOW - 4)
+    snapshot = _snapshot(tmp_path, last_cycle_at=NOW - 4)
+    pages = render_pages(snapshot)
     html = _no_script(pages["efficiency.html"])
-    assert 'id="savings"' in html
-    health = _text(_section(_no_script(pages["health.html"]), "health"))
-    assert "OK" in health and "1,250 req/h" in health
+    plumbing = _section(_no_script(pages["machine.html"]), "mc-plumb")
+    assert '<span class="chip ok">' in plumbing and "1,250 req/h" in _text(plumbing)
+    assert report.handoffs_view(snapshot).lit == 50
+    ship = _text(_section(_no_script(pages["report.html"]), "mc-rp-ship"))
+    assert "50%" in ship and report.TEXT["share_def"] in ship
     savings = _section(html, "savings")
     line = re.search(r'<p class="definition" id="share-definition">(.*?)</p>', savings, re.S)
     assert line, savings
@@ -404,9 +405,8 @@ def test_efficiency_page_has_savings_and_a_one_line_definition(tmp_path: Path) -
     assert "\n" not in dashboard.SCRIPTED_SHARE_DEFINITION
     assert definition.lower().startswith("scripted share")
     assert len(definition) <= 200
-    assert "50%" in _text(savings)
-    for panel in ("lanes", "queue", "handoffs", "verdicts", "tickets", "log", "health"):
-        assert f'id="{panel}"' not in html, panel
+    for panel in ("fl-work", "mc-tk-body", "mc-tk-log", "mc-log", "mc-plumb"):
+        assert f'id="{panel}"' not in _no_script(pages["report.html"]), panel
 
 
 def _main_children(html: str) -> list:
@@ -489,8 +489,8 @@ def test_missing_or_broken_chart_degrades(tmp_path: Path) -> None:
     assert flow.load_chart(bad) is None
     snapshot = _snapshot(tmp_path, chart_path=bad)
     assert snapshot["statechart"] is None
-    job = _no_script(render_pages(snapshot)["job.html"])
-    assert "statechart unavailable" in job
+    tickets = _no_script(render_pages(snapshot)["tickets.html"])
+    assert _text(_section(tickets, "mc-tk-body")) == "statechart unavailable"
 
 
 def _layout_of(chart_path: Path) -> tuple[set[str], set[tuple[str, str]]]:
@@ -701,7 +701,8 @@ def test_a_job_with_no_ticket_state_still_gets_a_run_log(tmp_path: Path) -> None
 
 def test_every_page_reads_without_script(tmp_path: Path) -> None:
     pages = _pages(tmp_path)
-    for name, html in pages.items():
+    for name in MC_PAGES:
+        html = pages[name]
         assert '<noscript><meta http-equiv="refresh" content="20"></noscript>' in html, name
         bare = _no_script(html)
         main = _section(bare, "hud")
@@ -712,8 +713,8 @@ def test_every_page_reads_without_script(tmp_path: Path) -> None:
             if re.fullmatch(r"<section [^>]*\bhidden></section>", section):
                 continue
             assert re.search(r"<h2[ >]", section), (name, panel)
-    lanes = _text(_section(_no_script(pages["index.html"]), "lanes"))
-    assert "cleffy#13" in lanes and "cleffy#14" in lanes
+    work = _text(_section(_no_script(pages["floor.html"]), "fl-work"))
+    assert "cleffy#13" in work and "cleffy#14" in work
 
 
 def test_pages_have_no_external_assets_or_markup_sinks(tmp_path: Path) -> None:
