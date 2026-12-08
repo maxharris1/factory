@@ -4784,3 +4784,148 @@ def test_qa_lane_drawer_gates_non_streaming_and_signed_out_viewers(
     assert notice.lower() in snap["open"]["body"].lower(), snap["open"]["body"]
     assert snap["open"]["steer"]["hidden"] is True
     assert snap["streams"] == []
+
+
+def _cloud_lane(snapshot: dict, runner: str, agent_url: object, state: str = "running",
+                has_stream: bool = False) -> dict:
+    lane = snapshot["qa"]["lanes"][2]
+    lane.update(runner=runner, agent_url=agent_url, state=state, has_stream=has_stream)
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize("page", QA_LANE_PAGES)
+@pytest.mark.parametrize(("runner", "url", "has_stream"), [
+    ("claude-cloud", "https://claude.ai/code/session_abc", False),
+    ("cursor-cloud", "https://cursor.com/agents?id=bc-1", True),
+], ids=["claude-cloud", "cursor-cloud"])
+def test_qa_lane_drawer_shows_validated_cloud_link(
+    tmp_path: Path, page: str, runner: str, url: str, has_stream: bool,
+) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), runner, url, has_stream=has_stream)
+    root, hash_ = QA_LANE_PAGES[page]
+    snap = _run_drawer(tmp_path, snapshot,
+                       [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"]],
+                       session=STEERER, page=page, root=root, hash_=hash_)
+    assert snap["open"]["cloud"] == {"href": url, "target": "_blank", "rel": "noopener noreferrer",
+                                     "text": f"Open cloud session ({runner}) ↗"}
+    stream = f"/api/jobs/{QA_LANE_NO_STREAM}/stream"
+    assert snap["streams"] == ([("open", stream)] if has_stream else [])
+    assert snap["open"]["steer"]["hidden"] is True
+
+
+@needs_node
+@pytest.mark.parametrize("url", [
+    "http://x.test/a", "javascript:alert(1)", "https://user:pw@x.test/", "https://x.test/a b",
+    'https://x.test/"onmouseover', "https://", "https:///path", None, 42,
+])
+def test_qa_lane_drawer_rejects_unsafe_cloud_urls(tmp_path: Path, url: object) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), "claude-cloud", url)
+    root, hash_ = QA_LANE_PAGES["job"]
+    snap = _run_drawer(tmp_path, snapshot,
+                       [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"]],
+                       session=STEERER, page="job", root=root, hash_=hash_)
+    assert snap["open"]["cloud"] is None
+    assert "No live transcript recorded for this run" in snap["open"]["body"]
+
+
+@needs_node
+@pytest.mark.parametrize("page", QA_LANE_PAGES)
+@pytest.mark.parametrize("session", ["steerer", {"signed_in": False}, None], ids=["steerer", "signed-out", "readonly"])
+def test_claude_cloud_lane_without_stream_shows_cloud_notice_and_opens_no_stream(
+    tmp_path: Path, page: str, session: object,
+) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    url = "https://claude.ai/code/session_abc"
+    snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), "claude-cloud", url)
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    later["qa"]["lanes"][2]["state"] = "reported"
+    root, hash_ = QA_LANE_PAGES[page]
+    snap = _run_drawer(tmp_path, snapshot,
+                       [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"],
+                        ["poll", later], ["snap", "done"]],
+                       session=STEERER if session == "steerer" else session, page=page, root=root, hash_=hash_)
+    opened = snap["open"]
+    assert "Cloud session running — open external link to watch live" in opened["body"]
+    assert opened["signin"] is False
+    assert opened["steer"]["hidden"] is True
+    assert opened["cloud"]["href"] == url
+    assert snap["streams"] == []
+    if session == "steerer":
+        assert "No live transcript recorded for this run" in snap["done"]["body"]
+        assert snap["done"]["cloud"]["href"] == url
+
+
+@needs_node
+def test_claude_cloud_lane_without_url_keeps_no_stream_notice(tmp_path: Path) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), "claude-cloud", None)
+    root, hash_ = QA_LANE_PAGES["main"]
+    snap = _run_drawer(tmp_path, snapshot,
+                       [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"]],
+                       session=STEERER, page="main", root=root, hash_=hash_)
+    assert "No live transcript recorded for this run" in snap["open"]["body"]
+    assert snap["open"]["cloud"] is None
+    assert snap["streams"] == []
+
+
+QA_MEDIA = [
+    {"kind": "image", "lane": 1, "path_parts": ["shots/", "home.png"], "scenario": "home"},
+    {"kind": "video", "lane": 1, "path_parts": ["video/", "run.webm"], "scenario": "run"},
+]
+
+
+def _evidence_snapshot(tmp_path: Path, where: str, evidence: str = "present") -> dict:
+    snapshot = _qa_lane_snapshot(tmp_path)
+    run = snapshot["qa"]["runs"][0]
+    run["evidence"] = evidence
+    if where == "runs":
+        run["media"] = copy.deepcopy(QA_MEDIA)
+    else:
+        record = snapshot[RECORDS]["maxharris1/cleffy#40"]
+        record["visits"][-1]["jobs"].append({
+            "job": "qa-job", "action": "qa", "recipient": "qa", "exposure": None, "suite_wait_seconds": None,
+            "verdict": None, "job_parts": None, "has_stream": False, "finished": True,
+            "qa": dict(run, media=copy.deepcopy(QA_MEDIA))})
+    return snapshot
+
+
+QA_EVIDENCE_PAGES = {**QA_LANE_PAGES, "story": ("storyview", "?ticket=maxharris1/cleffy%2340")}
+
+
+@needs_node
+@pytest.mark.parametrize(("page", "where"), [("main", "runs"), ("job", "runs"), ("story", "records")])
+def test_qa_lane_drawer_renders_inline_qa_evidence_gallery_once_across_polls(
+    tmp_path: Path, page: str, where: str,
+) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _evidence_snapshot(tmp_path, where)
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    root, hash_ = QA_EVIDENCE_PAGES[page]
+    snap = _run_drawer(tmp_path, snapshot,
+                       [["seed", {"data-drawer-job": QA_LANE_DONE, "class": "qa-drawer"}],
+                        ["click", {"attr": {"data-drawer-job": QA_LANE_DONE}}], ["snap", "open"],
+                        ["poll", later], ["snap", "poll1"], ["poll", later], ["snap", "poll2"]],
+                       session=STEERER, page=page, root=root, hash_=hash_)
+    base = f"/qa/runs/{QA_RUN_ID}/lane-1/"
+    expected = {"summary": "QA Evidence · 2", "imgs": [base + "shots/home.png"],
+                "videos": [base + "video/run.webm"]}
+    assert snap["open"]["evidence"] == dict(expected, rebuilt=True)
+    assert snap["poll1"]["evidence"] == dict(expected, rebuilt=False)
+    assert snap["poll2"]["evidence"] == dict(expected, rebuilt=False)
+    assert snap["open"]["cloud"] is None
+
+
+@needs_node
+def test_qa_lane_drawer_shows_no_gallery_for_pruned_evidence(tmp_path: Path) -> None:
+    from tests.test_dashboard_floor import STEERER, _run_drawer
+    snapshot = _evidence_snapshot(tmp_path, "runs", evidence="pruned")
+    root, hash_ = QA_LANE_PAGES["job"]
+    snap = _run_drawer(tmp_path, snapshot,
+                       [["click", {"attr": {"data-drawer-job": QA_LANE_DONE}}], ["snap", "open"]],
+                       session=STEERER, page="job", root=root, hash_=hash_)
+    assert snap["open"]["evidence"] is None
