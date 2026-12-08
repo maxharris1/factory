@@ -33,7 +33,6 @@ from tests.dashboard_test_support import (
     needs_node,
 )
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
-from tests.test_dashboard_telemetry import add_telemetry
 
 PANELS = ["headroom", "balance", "tokens", "rounds", "savings", "jobs-lifetime"]
 ORDER = ["headroom", "balance", "evals", "tokens", "rounds", "savings", "jobs-lifetime"]

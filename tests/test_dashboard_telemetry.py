@@ -21,64 +21,21 @@ from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
 from tests.dashboard_test_support import (
     BAR,
+    STEPS,
     TICKET_IDS,
     _no_script,
     _quote,
     _run_page,
+    _running,
     _section,
+    _strict,
     _ticket_server,
+    add_telemetry,
     needs_node,
 )
 from tests.test_telemetry import _todos, _use, readable
 
 CODEX = "maxharris1/cleffy#13"
-
-STEPS = [
-    {"at": NOW - 50, "kind": "tool", "status": "ok", "label": "edit 2 files"},
-    {"at": NOW - 40, "kind": "command", "status": "error", "label": "command"},
-    {"at": NOW - 5, "kind": "tool", "status": "running", "label": "mcp:github.get_pr"},
-]
-
-
-def add_telemetry(db: Path, job_id: str, **values) -> None:
-    row = {
-        "job_id": job_id,
-        "bot": "codex-bot",
-        "harness": "codex",
-        "repo": "maxharris1/cleffy",
-        "started_at": NOW - 300,
-        "updated_at": NOW - 10,
-        "last_event_at": NOW - 5,
-        "finished_at": None,
-        "elapsed_seconds": 290.4,
-        "events": 42,
-        "turns": 3,
-        "tool_calls": json.dumps({"shell": 7, "file_change": 2}),
-        "files_touched": 2,
-        "commands": 7,
-        "test_runs": 2,
-        "tests_passed": 40,
-        "tests_failed": 1,
-        "tokens_in": 24763,
-        "tokens_cached": 24448,
-        "tokens_out": 1220,
-        "cost_usd": None,
-        "exit_code": None,
-        "exit_reason": None,
-        "steps": json.dumps(STEPS),
-    }
-    row.update(values)
-    with sqlite3.connect(db) as connection:
-        telemetry.ensure_table(connection)
-        connection.execute(
-            f"INSERT OR REPLACE INTO job_telemetry ({', '.join(row)}) "
-            f"VALUES ({', '.join('?' for _ in row)})",
-            tuple(row.values()),
-        )
-
-
-def _running(snapshot: dict) -> dict:
-    return {row["ticket_id"]: row for row in snapshot["running"]}
 
 
 def test_a_database_without_the_table_shows_no_telemetry(tmp_path: Path) -> None:
@@ -171,13 +128,6 @@ def test_secrets_and_bad_values_in_the_table_never_reach_the_snapshot(tmp_path: 
     assert GH_CLASSIC not in html and "<script>" not in _no_script(html).split("<body", 1)[1]
     article = _ticket_server(snapshot, CODEX)
     assert GH_CLASSIC not in article and "<script>" not in article
-
-
-def _strict(text: str) -> object:
-    def refuse(name: str) -> object:
-        raise ValueError(f"nonstandard JSON number {name}")
-
-    return json.loads(text, parse_constant=refuse)
 
 
 @pytest.mark.parametrize("bad", [float("inf"), float("-inf")])

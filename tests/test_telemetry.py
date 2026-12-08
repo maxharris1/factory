@@ -4936,7 +4936,7 @@ def test_a_timer_blocked_on_sqlite_keeps_event_writes_two_seconds_apart(tmp_path
 def test_a_delayed_event_write_keeps_the_heartbeat_time_and_attention(tmp_path: Path) -> None:
     from lib.dashboard import collect_snapshot, write_snapshot_pages
     from tests.test_dashboard import seeded
-    from tests.test_dashboard_telemetry import _running, _strict
+    from tests.dashboard_test_support import _running, _strict
 
     db, log = seeded(tmp_path)
     started = threading.Event()

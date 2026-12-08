@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard as dashboard
-from lib import usage_readings
+from lib import telemetry, usage_readings
 from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import render_static_assets
@@ -910,8 +910,6 @@ ROUTING_EDITOR = {
 def efficiency_snapshot(tmp_path: Path, *, readings: bool = True, telemetry: tuple[dict, ...] = ()) -> dict:
     db, log = seeded(tmp_path)
     if telemetry:
-        from tests.test_dashboard_telemetry import add_telemetry
-
         for n, row in enumerate(telemetry):
             add_telemetry(db, f"d-job-{n:03d}", **{"finished_at": NOW - 100 - n, "exit_code": 0,
                                                    "exit_reason": "success; exit 0", **row})
@@ -1263,7 +1261,6 @@ def _requeued_after_a_run(tmp_path: Path) -> dict:
     from lib.job_state import requeue_link_drop
     from lib.machines_yml import MachinesConfig
     from lib.queue import SQLiteJobQueue
-    from tests.test_dashboard_telemetry import add_telemetry
 
     db, log = seeded(tmp_path)
     DevicePool(SQLiteJobQueue(db, clock=lambda: NOW), MachinesConfig(devices=()))
@@ -1572,3 +1569,58 @@ def _legacy_run(connection, run_id: str, ticket_id: str) -> None:
         "VALUES (?, ?, ?, 'h2', 1, 'full', 'claude-cloud', 'primary', 'j-1', 'reported', 'PASS', '77', ?, ?)",
         (run_id, QA_REPO, ticket_id, NOW - 900, NOW - 300),
     )
+
+
+STEPS = [
+    {"at": NOW - 50, "kind": "tool", "status": "ok", "label": "edit 2 files"},
+    {"at": NOW - 40, "kind": "command", "status": "error", "label": "command"},
+    {"at": NOW - 5, "kind": "tool", "status": "running", "label": "mcp:github.get_pr"},
+]
+
+
+def add_telemetry(db: Path, job_id: str, **values) -> None:
+    row = {
+        "job_id": job_id,
+        "bot": "codex-bot",
+        "harness": "codex",
+        "repo": "maxharris1/cleffy",
+        "started_at": NOW - 300,
+        "updated_at": NOW - 10,
+        "last_event_at": NOW - 5,
+        "finished_at": None,
+        "elapsed_seconds": 290.4,
+        "events": 42,
+        "turns": 3,
+        "tool_calls": json.dumps({"shell": 7, "file_change": 2}),
+        "files_touched": 2,
+        "commands": 7,
+        "test_runs": 2,
+        "tests_passed": 40,
+        "tests_failed": 1,
+        "tokens_in": 24763,
+        "tokens_cached": 24448,
+        "tokens_out": 1220,
+        "cost_usd": None,
+        "exit_code": None,
+        "exit_reason": None,
+        "steps": json.dumps(STEPS),
+    }
+    row.update(values)
+    with sqlite3.connect(db) as connection:
+        telemetry.ensure_table(connection)
+        connection.execute(
+            f"INSERT OR REPLACE INTO job_telemetry ({', '.join(row)}) "
+            f"VALUES ({', '.join('?' for _ in row)})",
+            tuple(row.values()),
+        )
+
+
+def _running(snapshot: dict) -> dict:
+    return {row["ticket_id"]: row for row in snapshot["running"]}
+
+
+def _strict(text: str) -> object:
+    def refuse(name: str) -> object:
+        raise ValueError(f"nonstandard JSON number {name}")
+
+    return json.loads(text, parse_constant=refuse)

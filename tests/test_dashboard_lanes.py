@@ -52,6 +52,7 @@ from tests.dashboard_test_support import (  # noqa: F401
     _telemetry_tiles,
     _tile,
     _tiles,
+    add_telemetry,
     browser,
     needs_chrome,
     needs_node,
@@ -318,8 +319,6 @@ def test_slot_telemetry_text_and_attention(tmp_path: Path) -> None:
 
 
 def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Path) -> None:
-    from tests.test_dashboard_telemetry import add_telemetry
-
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review", live_activity="Reading test results", attention=json.dumps(ATTENTION))
     snapshot = collect_snapshot(db, log, now=NOW)

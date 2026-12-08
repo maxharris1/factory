@@ -19,8 +19,7 @@ from lib.dashboard import collect_snapshot
 from lib.dashboard_pages.ticket_detail import compact
 from tests.test_dashboard import NOW, seeded
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
-from tests.dashboard_test_support import _history, _quote, _section, _ticket_server, needs_node
-from tests.test_dashboard_telemetry import add_telemetry
+from tests.dashboard_test_support import _history, _quote, _section, _ticket_server, add_telemetry, needs_node
 from tests.test_dashboard_ticket_detail import _ticket_script
 
 PANEL = "liverun-job-h-review"

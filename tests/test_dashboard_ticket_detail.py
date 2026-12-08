@@ -4222,7 +4222,7 @@ RECORD_JOB_KEYS = {"action", "device", "elapsed_from", "elapsed_seconds", "expos
 def test_each_visit_job_carries_its_id_halves_whether_it_streamed_and_whether_it_finished(tmp_path: Path) -> None:
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_job, add_ticket, seeded
-    from tests.test_dashboard_telemetry import add_telemetry
+    from tests.dashboard_test_support import add_telemetry
     done, failed, running = "a1" * 16, "b2" * 16, "c3" * 16
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
