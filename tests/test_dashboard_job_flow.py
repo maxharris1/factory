@@ -1,15 +1,11 @@
-"""Issue #78: nav order and a job modal on the lanes page. #146 moved the
-job view to the ticket detail page; tests/test_dashboard_ticket_detail.py
-covers its panels.
+"""Issue #78: nav order, job links and a ticket's path and next steps.
 
 - Every page's nav reads Lanes, Tickets, Activity, Efficiency, System.
-- On the lanes page (index.html), clicking a job in a lane slot or the queue
-  rail opens a modal with that job's ticket page; Esc, the close button and a
-  backdrop click close it. Without script the link goes to
-  ticket.html#t=<repo#ticket>.
-- The Run log lists the path the ticket took, oldest first (a revisited
-  state appears again, in sequence), and Can come next lists the chart's
-  direct successors of the current state. Everything comes from
+- Without script, the floor's Working now panel and the tickets board link
+  each job to ticket.html#t=<repo#ticket>.
+- The Story's journey lists the path the ticket took, oldest first (a
+  revisited state appears again, in sequence), and its next panel lists the
+  chart's direct successors of the current state. Everything comes from
   model/chart.mmd.
 """
 
@@ -24,12 +20,10 @@ from tests.test_dashboard import NOW, add_job, add_ticket
 from tests.dashboard_test_support import (
     CHART,
     MINI,
-    TICKET_IDS,
     _chart_source,
     _history,
     _no_script,
     _quote,
-    _run_page,
     _section,
     _snapshot,
     _text,
@@ -37,6 +31,7 @@ from tests.dashboard_test_support import (
     needs_node,
     seeded,
 )
+from tests.test_dashboard_story import _query, _story
 
 NAV = [
     ("index.html", "Lanes"),
@@ -101,23 +96,24 @@ def test_nav_order_is_lanes_jobs_activity_efficiency_on_every_page(tmp_path: Pat
 # --- 3. the path and the next steps on the job view ------------------------------------
 
 
+@needs_node
 def test_run_log_is_the_chronological_path_with_the_revisit_repeated(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     job = next(row for row in snapshot["running"] if row["ticket_id"] == "40")
     assert job["flow"]["path"] == TICKET_40_PATH
-    article = _ticket_server(snapshot, TICKET_40)
-    assert _visits(article, "runlog") == TICKET_40_PATH
-    assert re.findall(r'<button class="visit now"[^>]*data-visit="(\d+)"', article) == ["4"]
+    markup = _story(tmp_path, snapshot, _query(TICKET_40))
+    assert _visits(markup, "journey") == TICKET_40_PATH
+    assert re.findall(r'<li class="st-row[^"]*\bnow\b[^"]*" data-visit="(\d+)"', markup) == ["4"]
 
 
+@needs_node
 def test_next_steps_are_the_charts_direct_successors_of_the_current_state(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     job = next(row for row in snapshot["running"] if row["ticket_id"] == "40")
     expected = _successors(CHART, "review")
     assert expected == {"blocked", "ship", "stuck", "fixing", "capped", "waiting-max"}
     assert set(job["flow"]["next"]) == expected
-    article = _ticket_server(snapshot, TICKET_40)
-    assert set(_next_cards(article)) == expected
+    assert set(_next_cards(_story(tmp_path, snapshot, _query(TICKET_40)))) == expected
 
 
 def test_successors_and_finished_states_come_from_the_chart() -> None:
@@ -142,6 +138,7 @@ def test_successors_and_finished_states_come_from_the_chart() -> None:
     assert flow.successors(mini, "review") == ["fixing", "handed-off"]
 
 
+@needs_node
 def test_a_chart_change_changes_the_next_steps(tmp_path: Path) -> None:
     changed = tmp_path / "changed.mmd"
     text = MINI.read_text(encoding="utf-8")
@@ -151,24 +148,25 @@ def test_a_chart_change_changes_the_next_steps(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path, chart_path=changed)
     job = next(row for row in snapshot["running"] if row["ticket_id"] == "40")
     assert set(job["flow"]["next"]) == _successors(changed, "review") == {"fixing", "waiting-max"}
-    article = _ticket_server(snapshot, TICKET_40)
-    assert set(_next_cards(article)) == {"fixing", "waiting-max"}
+    assert set(_next_cards(_story(tmp_path, snapshot, _query(TICKET_40)))) == {"fixing", "waiting-max"}
 
 
+@needs_node
 def test_a_finished_ticket_has_no_way_out(tmp_path: Path) -> None:
     snapshot = _with_finished_tickets(tmp_path)
     jobs = {row["ticket_id"]: row for row in snapshot["running"] + snapshot["queued"]}
     assert (jobs["50"]["flow"]["state"], jobs["50"]["flow"]["terminal"]) == ("done", True)
     assert (jobs["40"]["flow"]["state"], jobs["40"]["flow"]["terminal"]) == ("review", False)
-    done = _ticket_server(snapshot, "maxharris1/cleffy#50")
+    done = _story(tmp_path, snapshot, _query("maxharris1/cleffy#50"))
     assert _next_cards(done) == [] and "no way out: this ticket is finished" in done
-    assert _next_cards(_ticket_server(snapshot, TICKET_40))
+    assert _next_cards(_story(tmp_path, snapshot, _query(TICKET_40)))
 
 
+@needs_node
 def test_the_ticket_page_draws_no_ring_or_breathing(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    assert "breathe" not in render_pages(snapshot)["ticket.html"]
-    assert not re.search(r"\bring\b", _ticket_server(snapshot, TICKET_40))
+    assert "breathe" not in render_pages(snapshot)["story.html"]
+    assert not re.search(r"\bring\b", _story(tmp_path, snapshot, _query(TICKET_40)))
 
 
 def test_hero_keeps_the_round_and_time_in_state(tmp_path: Path) -> None:
@@ -186,31 +184,31 @@ def test_full_chart_is_behind_a_collapsed_toggle(tmp_path: Path) -> None:
     assert '<canvas class="jd-flowmap" width="1000" height="416"' in toggle.group(1)
 
 
-def test_lanes_page_links_jobs_to_the_ticket_page_without_script(tmp_path: Path) -> None:
-    html = _no_script(render_pages(_snapshot(tmp_path))["index.html"])
-    assert f'href="ticket.html#t={_quote(TICKET_40)}"' in _section(html, "lanes")
-    assert f'href="ticket.html#t={_quote("maxharris1/cleffy#12")}"' in _section(html, "queue")
+def test_floor_and_tickets_link_jobs_to_the_ticket_page_without_script(tmp_path: Path) -> None:
+    pages = render_pages(_snapshot(tmp_path))
+    floor = _no_script(pages["floor.html"])
+    tickets = _section(_no_script(pages["tickets.html"]), "mc-tk-body")
+    assert f'href="ticket.html#t={_quote(TICKET_40)}"' in _section(floor, "fl-work")
+    for address in (TICKET_40, "maxharris1/cleffy#12"):
+        assert f'href="ticket.html#t={_quote(address)}"' in tickets, address
     # #140: the Lanes job modal is dropped (STATUS.md decision 1), and with it the chart template.
     for needle in ('id="job-modal"', "modal-box", 'role="dialog"', 'id="flow-template"'):
-        assert needle not in html, needle
+        assert needle not in floor, needle
 
 
-# --- 3, live: the job page script draws the same path and next steps -------------------------
+# --- 3, live: the Story script draws the same path and next steps -------------------------
 
 
 @needs_node
 def test_script_draws_the_same_path_and_next_steps(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _snapshot(tmp_path), "ticket", TICKET_IDS, hash_="#t=" + _quote(TICKET_40))
-    view = out["html"]["ticketview"]
-    assert _visits(view, "runlog") == TICKET_40_PATH
+    view = _story(tmp_path, _snapshot(tmp_path), _query(TICKET_40))
+    assert _visits(view, "journey") == TICKET_40_PATH
     assert set(_next_cards(view)) == _successors(CHART, "review")
-    assert "round 2 of 3" in out["text"]["ticketview"]
+    assert "round 2 of 3" in _text(view)
 
 
 @needs_node
 def test_script_shows_no_way_out_for_a_finished_ticket(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _with_finished_tickets(tmp_path), "ticket", TICKET_IDS,
-                    hash_="#t=" + _quote("maxharris1/cleffy#50"))
-    view = out["html"]["ticketview"]
+    view = _story(tmp_path, _with_finished_tickets(tmp_path), _query("maxharris1/cleffy#50"))
     assert _next_cards(view) == [] and "no way out: this ticket is finished" in view
     assert "breathe" not in view
