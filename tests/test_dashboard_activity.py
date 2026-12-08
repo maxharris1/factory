@@ -785,30 +785,36 @@ def test_the_earlier_button_keeps_focus_when_pressed(tmp_path: Path, snapshot: d
     assert [step["focused"] for step in steps if "focused" in step] == [["button", key]] * 2
 
 
-RELAY_WINDOWED = """[].map.call(document.querySelectorAll('#relay .rl-row'), function (row) {
+LOG_WINDOWED = """[].map.call(document.querySelectorAll('#mc-tk-log-body .mc-tk-log-row'), function (row) {
   function seen(n) { var b = n.getBoundingClientRect(); return b.width > 0 && b.height > 0; }
+  var btn = row.querySelector('.mc-tk-log-more');
   return {
-    shown: [].filter.call(row.querySelectorAll('.rl-step'), seen).map(function (n) {
-      return n.querySelector('.rl-when').textContent; }),
-    early: [].map.call(row.querySelectorAll('.rl-early, .rl-early *'), seen),
-    more: [].filter.call(row.querySelectorAll('.rl-more'), seen).map(function (n) { return n.textContent; })
+    shown: [].filter.call(row.querySelectorAll('.mc-tk-hop'), seen).map(function (n) {
+      return n.querySelector('.mc-tk-when').textContent; }),
+    early: [].map.call(row.querySelectorAll('.mc-tk-log-early, .mc-tk-log-early *'), seen),
+    more: [].filter.call(row.querySelectorAll('.mc-tk-log-more'), seen).map(function (n) { return n.textContent; }),
+    expanded: btn && btn.getAttribute('aria-expanded')
   };
 })"""
 
 
 @needs_chrome
-def test_the_earlier_steps_fold_only_with_script_in_a_browser(snapshot: dict) -> None:
+def test_the_earlier_steps_fold_behind_the_button_in_a_browser(snapshot: dict) -> None:
     snap = _only(snapshot, _steps(9))
     ages = _ages(9)
     browser = Browser()
     try:
-        _load(browser, snap, 1440, True)
-        (row,) = browser.eval(RELAY_WINDOWED)
-        assert row["shown"] == ages[3:] and row["more"] == ["+3 earlier"]
-        assert row["early"] and not any(row["early"])
-        _load(browser, snap, 1440, False)
-        (row,) = browser.eval(RELAY_WINDOWED)
-        assert row["shown"] == ages and row["more"] == []
+        for script in (True, False):
+            _log_load(browser, snap, 1440, script)
+            (row,) = browser.eval(LOG_WINDOWED)
+            assert row["shown"] == ages[3:] and row["more"] == ["+3 earlier"], script
+            assert row["early"] and not any(row["early"]), script
+            assert row["expanded"] == "false", script
+            if script:
+                browser.eval("document.querySelector('#mc-tk-log-body [data-tk-log-more]').click()")
+                (row,) = browser.eval(LOG_WINDOWED)
+                assert row["shown"] == ages and row["expanded"] == "true"
+                assert row["early"] == []
     finally:
         browser.close()
 
@@ -959,11 +965,33 @@ def _load(browser: Browser, snapshot: dict, width: int, script: bool) -> None:
         time.sleep(0.05)
 
 
-RELAY_ROWS = """[].map.call(document.querySelectorAll('#relay .rl-row'), function (row) {
-  var box = row.getBoundingClientRect(), tk = row.querySelector('.rl-tk').getBoundingClientRect();
+def _log_load(browser: Browser, snapshot: dict, width: int, script: bool) -> None:
+    browser.call("Emulation.setScriptExecutionDisabled", value=not script)
+    if script:
+        browser.open(_page_with_status_stub(snapshot, "tickets.html"), width)
+        return
+    from lib.dashboard_page import app_css
+    bare = Path(browser.tmp.name) / f"bare-{width}.html"
+    bare.write_text(
+        render_pages(snapshot)["tickets.html"].replace(
+            '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
+        ),
+        encoding="utf-8",
+    )
+    browser.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=False)
+    browser.call("Page.navigate", url=bare.as_uri())
+    deadline = time.monotonic() + 30
+    while not browser.eval(f"location.href === {json.dumps(bare.as_uri())} && document.readyState === 'complete' "
+                           "&& document.fonts.status === 'loaded'"):
+        assert time.monotonic() < deadline, f"{bare.name} never loaded"
+        time.sleep(0.05)
+
+
+LOG_ROWS = """[].map.call(document.querySelectorAll('#mc-tk-log-body .mc-tk-log-row'), function (row) {
+  var box = row.getBoundingClientRect(), tk = row.querySelector('.mc-tk-log-id').getBoundingClientRect();
   var block = innerWidth < 700;
   var parts = [].filter.call(row.querySelectorAll('*'), function (n) {
-    return !n.closest('.rl-id') && n.getClientRects().length > 0;
+    return !n.closest('.mc-tk-log-id') && n.getClientRects().length > 0;
   });
   return {
     thread: row.getAttribute('data-thread'),
@@ -972,7 +1000,7 @@ RELAY_ROWS = """[].map.call(document.querySelectorAll('#relay .rl-row'), functio
       var start = block ? b.top < tk.bottom || b.left < box.left - 0.5 : b.left < tk.right;
       return start || b.right > box.right + 0.5;
     }).map(function (n) { return n.className + ': ' + n.textContent; }),
-    lines: new Set(parts.filter(function (n) { return n.matches('.rl-step, .rl-verdict'); }).map(function (n) {
+    lines: new Set(parts.filter(function (n) { return n.matches('.mc-tk-hop, .mc-tk-verdict'); }).map(function (n) {
       return Math.round(n.getBoundingClientRect().top);
     })).size
   };
@@ -986,8 +1014,8 @@ def test_wrapped_relay_steps_start_in_the_second_column_or_below_the_id_on_a_pho
     try:
         for script in (True, False):
             for width in (1440, 375):
-                _load(browser, long, width, script)
-                rows = {row["thread"]: row for row in browser.eval(RELAY_ROWS)}
+                _log_load(browser, long, width, script)
+                rows = {row["thread"]: row for row in browser.eval(LOG_ROWS)}
                 assert len(rows) == 5, (script, width)
                 assert rows["maxharris1/factory#131"]["lines"] > 1, (script, width)
                 for row in rows.values():
@@ -1025,8 +1053,8 @@ def test_every_ending_stays_inside_its_row_in_a_browser(snapshot: dict) -> None:
     try:
         for script in (True, False):
             for width in (1440, 375):
-                _load(browser, snap, width, script)
-                rows = browser.eval(RELAY_ROWS)
+                _log_load(browser, snap, width, script)
+                rows = browser.eval(LOG_ROWS)
                 assert len(rows) == 11, (script, width)
                 for row in rows:
                     assert not row["outside"], (script, width, row)
@@ -1034,23 +1062,26 @@ def test_every_ending_stays_inside_its_row_in_a_browser(snapshot: dict) -> None:
         browser.close()
 
 
-FILTER_BOX = """[].map.call(document.querySelectorAll('#relay .rl-btn'), function (n) {
+LOG_FILTER_BOX = """[].map.call(document.querySelectorAll('#mc-tk-log-filters [data-tk-log]'), function (n) {
   var b = n.getBoundingClientRect();
   return [n.textContent, Math.round(b.top), b.height];
 })"""
 
 
 @needs_chrome
-def test_the_relay_filter_is_one_row_of_28px_buttons_at_every_width_in_a_browser(snapshot: dict) -> None:
+def test_the_log_filter_is_one_row_of_equal_height_buttons_at_every_width_in_a_browser(snapshot: dict) -> None:
+    rich = _rich(snapshot)
     browser = Browser()
     try:
-        for width in (1440, 375):
-            _load(browser, _rich(snapshot), width, True)
-            buttons = browser.eval(FILTER_BOX)
-            assert [text for text, _, _ in buttons] == ["all", "needs me", "shipped", "grok wakes"], width
-            assert len({top for _, top, _ in buttons}) == 1, (width, buttons)
-            assert {height for _, _, height in buttons} == {28}, (width, buttons)
-            assert browser.eval("document.documentElement.scrollWidth") <= width
+        for script in (True, False):
+            for width in (1440, 375):
+                _log_load(browser, rich, width, script)
+                buttons = browser.eval(LOG_FILTER_BOX)
+                assert [text for text, _, _ in buttons] == ["all", "needs me", "shipped", "grok wakes"], (script, width)
+                assert len({top for _, top, _ in buttons}) == 1, (script, width, buttons)
+                heights = {height for _, _, height in buttons}
+                assert len(heights) == 1 and next(iter(heights)) > 0, (script, width, buttons)
+                assert browser.eval("document.documentElement.scrollWidth") <= width, (script, width)
     finally:
         browser.close()
 
