@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import builtins
 import copy
+import dis
 import json
 import re
 import sqlite3
@@ -144,6 +146,19 @@ def _page_of(repo_ticket: tuple[str, str]) -> str:
     return "ticket.html#t=" + "%23".join(repo_ticket).replace("/", "%2F")
 
 
+def _global_reads(code) -> set[str]:
+    reads = {ins.argval for ins in dis.get_instructions(code) if ins.opname == "LOAD_GLOBAL"}
+    for const in code.co_consts:
+        if hasattr(const, "co_code"):
+            reads |= _global_reads(const)
+    return reads
+
+
+def test_every_name_this_module_reads_is_defined() -> None:
+    code = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec")
+    assert sorted(_global_reads(code) - set(globals()) - set(dir(builtins))) == []
+
+
 @pytest.fixture(scope="module")
 def snapshot(tmp_path_factory) -> dict:
     return board_snapshot(tmp_path_factory.mktemp("board"))
@@ -209,6 +224,27 @@ def test_board_places_every_ticket_once(snapshot: dict) -> None:
 
 def _placed_in(node: dict) -> list[str]:
     return [found["attrs"]["data-ticket"] for found in _all(node, _attr("data-ticket"))]
+
+
+def _check_counts(markup: dict[str, str], rows: list[dict]) -> None:
+    pipeline, shipped = _dom(markup["pipeline"]), _wide(_dom(markup["shipped"]))
+    opened = 0
+    for column in _all(pipeline, _cls("tk-col")):
+        cards = _all(column, _cls("tk-card"))
+        assert _number(_text(_one(column, _cls("tk-count")))) == len(cards)
+        opened += len(cards)
+    tiles = _all(shipped, _cls("tk-tile"))
+    assert len(rows) == opened + len(tiles)
+    count = _text(_one(pipeline, _cls("count")))
+    assert count == f"{len(rows)} tracked · {opened} open · {len(tiles)} shipped"
+    assert _text(_one(shipped, _cls("count"))) == str(len(tiles))
+    handed = sum(row["state"] in ("handed-off", "handed-off-externally") and not row["stuck"] for row in rows)
+    if tiles:
+        assert _text(_one(shipped, _cls("tk-sub"))) == f"{len(tiles) - handed} merged · {handed} handed off"
+    else:
+        assert not _all(shipped, _cls("tk-sub"))
+        assert _text(_one(shipped, _cls("empty"))) == "nothing shipped"
+    assert sorted(_placed_in(pipeline) + _placed_in(shipped)) == sorted(_key(r) for r in rows)
 
 
 def _check_board(board: dict, rows: list[dict]) -> None:
