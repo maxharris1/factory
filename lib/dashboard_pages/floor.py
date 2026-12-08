@@ -1,7 +1,7 @@
 """floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
 and Working now, every slot of every device as its Lanes tile, then the CI lane's runners and runs with the
-PRs that wait for a runner folded into chips, then the QA lanes with their session buttons; Headroom, what is left in each account's fullest window, and the
-Tape, the newest finished handoffs."""
+PRs that wait for a runner folded into chips, then the QA lanes with their session buttons; Headroom, what is
+left in each account's fullest window, and the Tape, the newest finished handoffs."""
 
 from __future__ import annotations
 
