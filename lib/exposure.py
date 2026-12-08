@@ -22,6 +22,7 @@ import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from lib import harnesses
 from lib.job_token import PROOF_ENV
@@ -44,10 +45,17 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     factory_revision TEXT NOT NULL,
     recorded_at REAL NOT NULL,
     effort TEXT NOT NULL DEFAULT 'unknown',
-    harness TEXT NOT NULL DEFAULT 'unknown'
+    harness TEXT NOT NULL DEFAULT 'unknown',
+    skills_lock_sha TEXT NOT NULL DEFAULT 'unknown',
+    brief_template_hash TEXT NOT NULL DEFAULT 'unknown'
 )
 """
-ADDED_COLUMNS = {"effort": "TEXT NOT NULL DEFAULT 'unknown'", "harness": "TEXT NOT NULL DEFAULT 'unknown'"}
+ADDED_COLUMNS = {
+    "effort": "TEXT NOT NULL DEFAULT 'unknown'",
+    "harness": "TEXT NOT NULL DEFAULT 'unknown'",
+    "skills_lock_sha": "TEXT NOT NULL DEFAULT 'unknown'",
+    "brief_template_hash": "TEXT NOT NULL DEFAULT 'unknown'",
+}
 
 _REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # A binary that ignores --version may print anything, a secret included.
@@ -66,6 +74,8 @@ class Exposure:
     factory_revision: str
     effort: str
     harness: str
+    skills_lock_sha: str = UNKNOWN
+    brief_template_hash: str = UNKNOWN
 
 
 Shell = Callable[[str, Sequence[str]], str | None]
@@ -88,13 +98,37 @@ def write(connection: sqlite3.Connection, job_id: str, exposure: Exposure, at: f
     skills = UNKNOWN if exposure.skill_paths is None else json.dumps(list(exposure.skill_paths))
     connection.execute(
         f"INSERT OR REPLACE INTO {TABLE} (job_id, model, cli_version, brief_sha256, skill_paths, "
-        "host, factory_revision, recorded_at, effort, harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (job_id, exposure.model, exposure.cli_version, exposure.brief_sha256, skills,
-         exposure.host, exposure.factory_revision, at, exposure.effort, exposure.harness),
+        "host, factory_revision, recorded_at, effort, harness, skills_lock_sha, brief_template_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            job_id,
+            exposure.model,
+            exposure.cli_version,
+            exposure.brief_sha256,
+            skills,
+            exposure.host,
+            exposure.factory_revision,
+            at,
+            exposure.effort,
+            exposure.harness,
+            exposure.skills_lock_sha,
+            exposure.brief_template_hash,
+        ),
     )
 
 
-_COLUMNS = ("model", "cli_version", "brief_sha256", "skill_paths", "host", "factory_revision", "effort", "harness")
+_COLUMNS = (
+    "model",
+    "cli_version",
+    "brief_sha256",
+    "skill_paths",
+    "host",
+    "factory_revision",
+    "effort",
+    "harness",
+    "skills_lock_sha",
+    "brief_template_hash",
+)
 
 
 def _unmigrated_columns_as_unknown(present: set[str]) -> str:
@@ -110,9 +144,9 @@ def _rows(connection: sqlite3.Connection, where: str = "", args: tuple = ()) -> 
 
 
 def _parsed(row: Sequence[str]) -> Exposure:
-    model, cli, brief, skills, host, revision, effort, harness = row
+    model, cli, brief, skills, host, revision, effort, harness, lock_sha, template_hash = row
     paths = None if skills == UNKNOWN else tuple(json.loads(skills))
-    return Exposure(model, cli, brief, paths, host, revision, effort, harness)
+    return Exposure(model, cli, brief, paths, host, revision, effort, harness, lock_sha, template_hash)
 
 
 def reported_model(value: object) -> str | None:
@@ -543,6 +577,42 @@ def brief_sha256(brief: bytes | None) -> str:
     return hashlib.sha256(brief).hexdigest() if brief else UNKNOWN
 
 
+def skills_lock_sha(factory_root: str | Path | None) -> str:
+    """SHA-256 of skills/skills.lock under factory_root, or UNKNOWN when unreadable."""
+    if not factory_root:
+        return UNKNOWN
+    lock = Path(factory_root) / "skills" / "skills.lock"
+    try:
+        data = lock.read_bytes()
+    except OSError:
+        return UNKNOWN
+    return hashlib.sha256(data).hexdigest() if data else UNKNOWN
+
+
+def brief_template_hash(factory_root: str | Path | None) -> str:
+    """Deterministic SHA-256 over lib/brief/**/*.py template sources under factory_root."""
+    if not factory_root:
+        return UNKNOWN
+    brief_dir = Path(factory_root) / "lib" / "brief"
+    if not brief_dir.is_dir():
+        return UNKNOWN
+    files = sorted(path for path in brief_dir.rglob("*.py") if path.is_file())
+    if not files:
+        return UNKNOWN
+    digest = hashlib.sha256()
+    for path in files:
+        rel = path.relative_to(brief_dir).as_posix().encode("utf-8")
+        try:
+            content = path.read_bytes()
+        except OSError:
+            return UNKNOWN
+        digest.update(rel)
+        digest.update(b"\0")
+        digest.update(content)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def brief_file(path: str | None) -> bytes | None:
     if path is None:
         return None
@@ -584,6 +654,8 @@ def gather(
         factory_revision=probed.revision,
         effort=found.effort,
         harness=harness or UNKNOWN,
+        skills_lock_sha=skills_lock_sha(factory_root),
+        brief_template_hash=brief_template_hash(factory_root),
     )
 
 

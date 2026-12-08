@@ -33,6 +33,7 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 EXPECTED_COLUMNS = [
     "job_id", "model", "cli_version", "brief_sha256", "skill_paths", "host",
     "factory_revision", "recorded_at", "effort", "harness",
+    "skills_lock_sha", "brief_template_hash",
 ]
 
 
@@ -1238,3 +1239,93 @@ def test_the_telemetry_row_is_written_on_a_database_without_job_exposure(tmp_pat
     with closing(sqlite3.connect(tmp_path / "bare.db")) as connection:
         assert connection.execute("SELECT exit_code FROM job_telemetry").fetchall() == [(0,)]
     assert not [line for line in lines if "not written" in line]
+
+
+def test_exposure_stamps_skills_lock_sha_and_brief_template_hash(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    lock_sha = exposure.skills_lock_sha(repo_root)
+    template_hash = exposure.brief_template_hash(repo_root)
+    assert len(lock_sha) == 64
+    assert len(template_hash) == 64
+    assert exposure.skills_lock_sha(None) == exposure.UNKNOWN
+    assert exposure.brief_template_hash(None) == exposure.UNKNOWN
+    assert exposure.skills_lock_sha(tmp_path) == exposure.UNKNOWN
+    assert exposure.brief_template_hash(tmp_path) == exposure.UNKNOWN
+
+    db = tmp_path / "exp.db"
+    with closing(sqlite3.connect(db)) as connection:
+        # Simulate an older pre-migration job_exposure table without the two new columns.
+        connection.execute(
+            "CREATE TABLE job_exposure (job_id TEXT PRIMARY KEY, model TEXT NOT NULL, "
+            "cli_version TEXT NOT NULL, brief_sha256 TEXT NOT NULL, skill_paths TEXT NOT NULL, "
+            "host TEXT NOT NULL, factory_revision TEXT NOT NULL, recorded_at REAL NOT NULL, "
+            "effort TEXT NOT NULL DEFAULT 'unknown', harness TEXT NOT NULL DEFAULT 'unknown')"
+        )
+        connection.execute(
+            "INSERT INTO job_exposure VALUES ('old', 'm', '1.0', 'b', 'unknown', 'h', 'rev', 1.0, 'high', 'claude')"
+        )
+        old = exposure.read(connection, "old")
+        assert old is not None
+        assert old.skills_lock_sha == exposure.UNKNOWN
+        assert old.brief_template_hash == exposure.UNKNOWN
+
+        exposure.ensure_table(connection)
+        stamped = _exposure(skills_lock_sha=lock_sha, brief_template_hash=template_hash)
+        exposure.write(connection, "new", stamped, 2.0)
+        got = exposure.read(connection, "new")
+        assert got == stamped
+
+
+def test_eval_report_skill_cohorts_stratify_by_lock_and_compliance(tmp_path: Path) -> None:
+    from lib import eval_report
+
+    db = tmp_path / "cohorts.db"
+    with closing(sqlite3.connect(db)) as connection:
+        exposure.ensure_table(connection)
+        connection.execute(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, "
+            "state TEXT, recipient TEXT, detail TEXT, created_at REAL)"
+        )
+        connection.execute(
+            "CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, harness TEXT, skill_reads TEXT, "
+            "elapsed_seconds REAL, cost_usd REAL, cost_estimated INTEGER, tokens_unknown INTEGER, "
+            "tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER, exit_code INTEGER)"
+        )
+        connection.execute(
+            "CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, "
+            "review_round INTEGER, verdict TEXT, posted_at REAL)"
+        )
+        connection.execute(
+            "CREATE TABLE verdict_acceptances (repo TEXT, ticket_id TEXT, comment_id TEXT)"
+        )
+        for jid, tid, reads, verdict in (
+            ("j1", "1", '["factory/factory-builder/SKILL.md"]', "APPROVE"),
+            ("j2", "2", '["other/SKILL.md"]', "REVISE"),
+            ("j3", "3", None, "APPROVE"),
+        ):
+            connection.execute(
+                "INSERT INTO jobs VALUES (?, 'o/r', ?, 'build', 'done', 'claude', '{}', 100.0)",
+                (jid, tid),
+            )
+            exposure.write(connection, jid, _exposure(skills_lock_sha="lockA"), 100.0)
+            connection.execute(
+                "INSERT INTO job_telemetry VALUES (?, 'claude', ?, 10.0, 1.5, 0, 0, 100, 0, 50, 0)",
+                (jid, reads),
+            )
+            connection.execute(
+                "INSERT INTO verdict_heads VALUES ('o/r', ?, ?, 1, ?, 120.0)",
+                (tid, f"c-{tid}", verdict),
+            )
+            if verdict == "APPROVE":
+                connection.execute(
+                    "INSERT INTO verdict_acceptances VALUES ('o/r', ?, ?)",
+                    (tid, f"c-{tid}"),
+                )
+        tables = {"jobs", "job_exposure", "job_telemetry", "verdict_heads", "verdict_acceptances"}
+        rows = eval_report.skill_cohorts(connection, tables)
+        by_comp = {row.compliance: row for row in rows}
+        assert set(by_comp) == {"router-read", "skipped", "unrecorded"}
+        assert by_comp["router-read"].skills_lock_sha == "lockA"
+        assert by_comp["router-read"].r1_approve_pct == 100.0
+        assert by_comp["skipped"].r1_approve_pct == 0.0
+        assert by_comp["router-read"].avg_total_tokens == 150.0
