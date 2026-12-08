@@ -245,16 +245,6 @@ class JobQueue(Protocol):
     ) -> Job: ...
 
 
-class DispatcherQueue(JobQueue, Protocol):
-    def outstanding(self) -> tuple[Job, ...]: ...
-
-    def mark_timed_out(self, job: Job) -> bool: ...
-
-    def unhandled_failures(self) -> tuple[Job, ...]: ...
-
-    def mark_failure_handled(self, job_id: str) -> None: ...
-
-
 class _ClosingConnection(sqlite3.Connection):
     """sqlite3.Connection whose context manager commits/rolls back AND closes."""
 

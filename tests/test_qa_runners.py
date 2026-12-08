@@ -27,7 +27,7 @@ from lib.qa_runners import (
     pools,
 )
 from lib.qa_runners.claude_cloud import ENVIRONMENTS_ENV, WORK_ROOT_ENV
-from lib.qa_runners.fake import FakeRunner
+from tests.qa_fakes import FakeRunner
 
 LANE = Lane("lane-1", "brief", "acme/widgets", "main", "full-stack", None)
 

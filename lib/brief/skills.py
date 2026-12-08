@@ -180,10 +180,6 @@ def builder_files(action: str, ticket_type: str | None) -> tuple[Pinned, ...]:
     return files_for(action, None, ticket_type)
 
 
-def reviewer_files(mode: str = "full") -> tuple[Pinned, ...]:
-    return files_for("review", mode, None)
-
-
 def skill_paths(value: object) -> list[str]:
     if not isinstance(value, list):
         return []

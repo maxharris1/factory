@@ -367,7 +367,6 @@ def deployed_refused_harnesses(path: Path = ROOT / "orch.yml") -> tuple[str, ...
 
 def choose_route(
     request: RouteRequest,
-    usage: object | None = None,
     *,
     routing: object | None = None,
     ticket_type: str | None = None,
@@ -385,7 +384,6 @@ def choose_route(
     On that routing path, `refused_harnesses` of None reads the deployed
     orch.yml refusals; the legacy path ignores refusals.
     """
-    del usage  # dead cross-harness reserve removed; kept as optional kwarg for caller compatibility
     _check_request(request)
     config = request.config
     assert_cross_family(
