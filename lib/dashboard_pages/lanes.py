@@ -12,6 +12,7 @@ from lib.dashboard_pages.common import (
     _bot, _chip, duration, _e, github_links, _job_label, _panel,
     _short, _span, _ticket, _when, ticket_page_href,
 )
+from lib.dashboard_pages.session_drawer import qa_drawer_button, qa_lane_id, qa_lane_tone
 from lib.dashboard_pages.slots import (
     ATTENTION_CHIPS, FED_TODAY_SECONDS, GLYPH_ORDER, INTAKE_GROUP, IntakeGroups, QUEUE_TINT, TILE_STATE,
     _device_chip, _held_tile, _idle_tile, _letters, _slot, _tone, intake_groups, lane_devices, probe_down, verb_at,
@@ -124,7 +125,8 @@ def _qa_lane(snapshot: dict) -> str:
     qa = snapshot.get("qa", {})
     runners, queued, cap = qa.get("runners", []), qa.get("queued", []), qa.get("cap")
     jobs = [row for row in snapshot["running"] if row["recipient"] == "qa"]
-    if not any(row["open"] for row in runners) and not queued and not jobs:
+    lanes = [lane for lane in qa.get("lanes", []) if qa_lane_id(lane)]
+    if not any(row["open"] for row in runners) and not queued and not jobs and not lanes:
         return ""
     items = [
         f'<li><a href="{_e(ticket_page_href(row))}">{_span("ticket", _job_label(row))}</a>'
@@ -132,12 +134,24 @@ def _qa_lane(snapshot: dict) -> str:
         for row in jobs
     ]
     for row in runners:
-        lanes = f"{row['open']} / {'?' if cap is None else cap} lanes"
+        lane_counts = f"{row['open']} / {'?' if cap is None else cap} lanes"
         full = _chip("at cap", "warn") if cap is not None and row["open"] >= cap else ""
-        items.append(f'<li>{_span("ticket", row["runner"])}{_span("what", lanes)}{full}</li>')
+        items.append(f'<li>{_span("ticket", row["runner"])}{_span("what", lane_counts)}{full}</li>')
     for row in queued:
         waiting = f"{row['count']} waiting"
         items.append(f'<li>{_span("ticket", row["repo"])}{_span("what", waiting)}</li>')
+    for lane in lanes:
+        if lane.get("repo") and lane.get("ticket_id"):
+            ref = (
+                f'<a href="{_e(ticket_page_href(lane))}">'
+                f'{_span("ticket", f"{_short(lane["repo"])}#{lane["ticket_id"]}")}</a>'
+            )
+        else:
+            ref = _span("ticket", f"lane {lane['lane_no']}")
+        items.append(
+            f'<li>{ref}{_span("what", f"{lane["runner"]} · lane {lane["lane_no"]}")}'
+            f'{_chip(lane["state"], qa_lane_tone(lane))}{qa_drawer_button(lane)}</li>'
+        )
     return (
         '<div class="lane" data-device="qa"><div class="lane-head"><div class="name">qa</div>'
         f'<div class="sub">{sum(row["count"] for row in queued)} waiting</div></div>'
