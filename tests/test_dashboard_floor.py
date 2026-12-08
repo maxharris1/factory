@@ -1938,6 +1938,19 @@ def test_pin_to_pr_is_disabled_and_unchecked_for_a_non_github_ticket(tmp_path: P
     assert [post["body"] for post in snap["posts"]] == [{"op": "nudge", "text": NUDGE}]
 
 
+@needs_node
+@pytest.mark.parametrize("case", NOT_GITHUB)
+def test_tab_skips_the_disabled_pin_on_a_non_github_ticket(tmp_path: Path, steerable: dict, case: str) -> None:
+    without_refs = copy.deepcopy(steerable)
+    without_refs["running"][0].update(NOT_GITHUB[case])
+    names = ("input", "send", "toggle", "stop", "wrapped")
+    tabs = [step for name in names for step in (["tab", False], ["snap", name])]
+    snap = _run_drawer(tmp_path, without_refs, [OPEN_A, *tabs], session=STEERER)
+    assert snap["wrapped"]["steer"]["pin"] == {"checked": False, "disabled": True}
+    assert [snap[name]["focus"]["cls"] for name in names] == [
+        "sd-steer-input", "sd-steer-send", "sd-steer-toggle", "sd-steer-stop", "sd-close"]
+
+
 PIN_ERRORS = {"no-target": ({"pin_error": "no-target"}, "no-target"),
               "github-422": ({"pin_error": "github", "github_status": 422}, "github (github 422)"),
               "github-401": ({"pin_error": "github", "github_status": 401}, "github (github 401)")}

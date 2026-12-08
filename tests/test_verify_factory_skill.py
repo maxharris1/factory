@@ -1210,6 +1210,23 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
     assert lane.DRAWER_JOBS == ("live", "missing", "none") and lane.DRAWER_PAUSED == "none"
 
 
+def _journey_step(drive: str, name: str) -> str:
+    return next(line for line in drive.splitlines() if line.startswith(f"- **{name}.**"))
+
+
+def test_session_drawer_tab_order_steps_match_where_the_pin_is_enabled() -> None:
+    drive = _section((FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8"),
+                     "Driving it with verify-factory")
+    without_pin = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` and `.sd-steer-stop` "
+                   "in that order")
+    with_pin = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-pin input`, `.sd-steer-toggle` "
+                "and `.sd-steer-stop` in that order")
+    steer, pin = _journey_step(drive, "Steer"), _journey_step(drive, "Pin to PR")
+    assert without_pin in steer and with_pin not in steer
+    assert "disabled `.sd-steer-pin input` is skipped" in steer
+    assert with_pin in pin and without_pin not in pin
+
+
 def test_session_drawer_journey_drives_pin_to_pr_and_the_steering_reviewer_badge() -> None:
     lane = _lane()
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
@@ -1220,11 +1237,8 @@ def test_session_drawer_journey_drives_pin_to_pr_and_the_steering_reviewer_badge
         "`queued · pinned`", "`pin_url`", '`target="_blank"`', '"github_status": 401',
         "`queued · pin failed: github (github 401)`", "GET /api/session", ".sd-steer-role", "`Steering reviewer`",
         "`action` to `review`", "pin.png", "steer-reviewer.png",
-        "confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-pin input`, `.sd-steer-toggle` and "
-        "`.sd-steer-stop` in that order",
     ):
         assert token in drive, token
-    assert "`.sd-steer-send`, `.sd-steer-toggle`" not in drive
     sub = _section(doc, "Sub-features")
     assert all(f"- `session-drawer-{name}` " in sub for name in ("pin", "reviewer"))
     assert [job[:2] for job in lane.JOBS] == [("1", "build"), ("2", "review"), ("3", "plan")]
