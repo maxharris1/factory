@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_page as page
-from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_pages
+from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_pages, render_static_assets
+from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import duration, ticket_page_href
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner
@@ -83,12 +84,11 @@ def test_verdicts_on_a_database_without_jobs_have_no_time(tmp_path: Path) -> Non
     snapshot = collect_snapshot(db, log, now=NOW)
     assert [(row["outcome"], row["age_seconds"]) for row in snapshot["poller"]["verdicts"]] == [
         ("merged", None), ("queued-review", None)]
-    (thread,) = [t for t in page.relay_threads(snapshot) if t["key"] == "maxharris1/cleffy#12"]
+    (thread,) = [t for t in tickets2.relay_threads(snapshot) if t["key"] == "maxharris1/cleffy#12"]
     assert [step["row"]["outcome"] for step in thread["steps"]] == ["queued-review", "merged"]
     assert [t["handoffs"] for t in snapshot["relay"]["threads"]] == [[]] * 4
-    relay = layout._section(render_pages(snapshot)["activity.html"], "relay")
-    assert relay.index('title="queued-review"') < relay.index('title="merged"')
-    assert '<span class="count">4 of 4 tickets · newest activity first</span>' in relay
+    log = _log(snapshot)
+    assert log.index('title="queued-review"') < log.index('title="merged"')
 
 
 def test_a_verdict_carries_the_approval_time_recorded_for_its_comment(tmp_path: Path) -> None:
@@ -131,7 +131,7 @@ def test_a_retry_with_no_job_carries_the_time_the_dispatcher_recorded(tmp_path: 
     snapshot = collect_snapshot(tmp_path / "d.db", tmp_path / "poller.log", now=NOW)
     (verdict,) = [v for v in snapshot["poller"]["verdicts"] if v["outcome"] == "retried-no-job"]
     assert verdict["age_seconds"] == 5
-    (thread,) = [t for t in page.relay_threads(snapshot) if t["ref"]["ticket_id"] == "42"]
+    (thread,) = [t for t in tickets2.relay_threads(snapshot) if t["ref"]["ticket_id"] == "42"]
     assert [(step["type"], step["at"]) for step in thread["steps"]] == [
         ("handoff", 100), ("verdict", 5)]
 
@@ -209,11 +209,9 @@ def test_the_relay_holds_the_twelve_tickets_that_moved_last_newest_first(tmp_pat
     snapshot = _moved(tmp_path, 15)
     assert _relay_ids(snapshot) == list(range(1, 13))
     assert snapshot["relay"]["tracked"] == 15
-    relay = _server(snapshot)["relay"]
-    assert '<span class="count">12 of 15 tickets · newest activity first</span>' in relay
-    assert relay.endswith('<p class="rl-note">The relay shows the 12 tickets that moved most recently. '
-                          "A stopped ticket stays listed until it moves again.</p>")
-    assert _relay_links(relay)["owner/repo#1"] == "ticket.html#t=owner%2Frepo%231"
+    links = _log_links(_log(snapshot))
+    assert len(links) == 12
+    assert links["owner/repo#1"] == "ticket.html#t=owner%2Frepo%231"
 
 
 def test_stopped_tickets_keep_their_places_and_the_oldest_movers_drop_out(tmp_path: Path) -> None:
@@ -303,26 +301,22 @@ def test_each_thread_says_where_its_ticket_stopped_shipped_or_waits(tmp_path: Pa
     assert threads["14"]["now"] is None
 
 
-def _relay_links(relay: str) -> dict[str, str]:
-    return dict(re.findall(r'data-thread="([^"]*)"><span class="rl-id"><a class="rl-tk" href="([^"]*)"', relay))
-
-
-def _assert_relay_links_open(snapshot: dict, relay: str) -> None:
-    links = _relay_links(relay)
+def _assert_relay_links_open(snapshot: dict, log: str) -> None:
+    links = _log_links(log)
     assert len(links) == len(snapshot["relay"]["threads"])
     assert links["aut0-code/aut0#AUT-7"] == "ticket.html#t=aut0-code%2Faut0%23AUT-7"
-    assert links["maxharris1/cleffy#20"] == "ticket.html#t=MaxHarris1%2FCleffy%2320"
+    assert links["MaxHarris1/Cleffy#20"] == "ticket.html#t=MaxHarris1%2FCleffy%2320"
     assert links["maxharris1/cleffy#13"] == "ticket.html#t=maxharris1%2Fcleffy%2313"
     assert all(href.startswith("ticket.html#t=") for href in links.values()), links
 
 
 def test_a_relay_ticket_opens_its_ticket_page_with_or_without_a_job(snapshot: dict) -> None:
-    _assert_relay_links_open(snapshot, _server(snapshot)["relay"])
+    _assert_relay_links_open(snapshot, _log(snapshot))
 
 
 @layout.needs_node
 def test_the_script_links_relay_tickets_like_the_server(tmp_path: Path, snapshot: dict) -> None:
-    _assert_relay_links_open(snapshot, _script(tmp_path, snapshot)["html"]["relay"])
+    _assert_relay_links_open(snapshot, _log_script(tmp_path, snapshot)["html"]["mc-tk-log-body"])
 
 
 def test_a_thread_carries_every_step_up_to_the_cap(tmp_path: Path) -> None:
@@ -336,7 +330,7 @@ def test_a_thread_carries_every_step_up_to_the_cap(tmp_path: Path) -> None:
     threads = {t["ticket_id"]: t for t in collect_snapshot(db, log, now=NOW)["relay"]["threads"]}
     assert [row["job"] for row in threads["12"]["handoffs"]] == [f"h-12-{n:02}" for n in range(RELAY_STEPS + 1, 1, -1)]
     assert len(threads["13"]["handoffs"]) == 15 and len(threads["13"]["verdicts"]) == 15
-    (thread,) = page.relay_threads({"relay": {"threads": [threads["13"]]}, "running": [], "queued": []})
+    (thread,) = tickets2.relay_threads({"relay": {"threads": [threads["13"]]}, "running": [], "queued": []})
     assert len(thread["steps"]) == 30
 
 
@@ -369,30 +363,27 @@ def worded(tmp_path_factory) -> dict:
     return collect_snapshot(db, log, now=NOW)
 
 
-def _said(relay: str, outcome: str) -> str:
-    return re.search(rf'<span class="rl-verdict" title="{outcome}">((?:<span[^>]*>[^<]*</span>)*)</span>', relay).group(1)
+def _said(log: str, outcome: str) -> str:
+    return re.search(rf'<span class="mc-tk-verdict" title="{outcome}">((?:<span[^>]*>[^<]*</span>)*)</span>', log).group(1)
 
 
 @pytest.mark.parametrize("outcome", list(WORDS))
 def test_a_verdict_reads_as_one_chip_and_plain_words(worded: dict, outcome: str) -> None:
     chip, tone, words = WORDS[outcome]
-    assert _said(_server(worded)["relay"], outcome) == f'<span class="chip {tone}">{chip}</span><span class="rl-out">{words}</span>'
+    assert _said(_log(worded), outcome) == f'<span class="chip {tone}">{chip}</span><span class="mc-tk-log-out">{words}</span>'
 
 
 def test_an_unmapped_verdict_shows_its_raw_text_once_with_a_muted_chip(worded: dict) -> None:
-    relay = _server(worded)["relay"]
-    assert _said(relay, UNMAPPED) == f'<span class="chip muted">blocked</span><span class="rl-out">{UNMAPPED}</span>'
-    assert re.sub(r' title="[^"]*"', "", relay).count(UNMAPPED) == 1
+    log = _log(worded)
+    assert _said(log, UNMAPPED) == f'<span class="chip muted">blocked</span><span class="mc-tk-log-out">{UNMAPPED}</span>'
+    assert re.sub(r' title="[^"]*"', "", log).count(UNMAPPED) == 1
 
 
 @layout.needs_node
 def test_the_script_draws_the_window_and_the_words_like_the_server(tmp_path: Path, worded: dict) -> None:
     window = _moved(tmp_path / "db", 15, {13: 5})
     for case, snap in (("window", window), ("worded", worded)):
-        assert _script(tmp_path / case, snap)["html"]["relay"] == _server(snap)["relay"], case
-    relay = _server(window)["relay"]
-    assert '<span class="count">12 of 15 tickets · newest activity first</span>' in relay
-    assert 'class="rl-note"' in relay
+        assert _log_script(tmp_path / case, snap)["html"]["mc-tk-log-body"] == _log(snap), case
 
 
 def test_a_new_approval_leads_the_relay_ahead_of_an_older_handoff(tmp_path: Path) -> None:
@@ -405,7 +396,7 @@ def test_a_new_approval_leads_the_relay_ahead_of_an_older_handoff(tmp_path: Path
             "approved_at, approve_comment_id) VALUES ('maxharris1/cleffy', '42', 0, 0, 'h', ?, 'a-42')",
             (NOW - 5,))
         _handled(connection, ("maxharris1/cleffy", "42", "a-42", "waiting-external"))
-    order = [t["ref"]["ticket_id"] for t in page.relay_threads(collect_snapshot(db, log, now=NOW))]
+    order = [t["ref"]["ticket_id"] for t in tickets2.relay_threads(collect_snapshot(db, log, now=NOW))]
     assert order.index("42") < order.index("43")
 
 
@@ -417,7 +408,7 @@ def _keys(threads: list[dict]) -> Counter:
 
 
 def test_every_handoff_and_verdict_is_in_exactly_one_thread(snapshot: dict) -> None:
-    threads = page.relay_threads(snapshot)
+    threads = tickets2.relay_threads(snapshot)
     rows = Counter([("handoff", row["job"]) for row in snapshot["handoff_savings"]["recent"]]
                    + [("verdict", row["seq"]) for row in snapshot["poller"]["verdicts"]])
     assert _keys(threads) == rows and len(rows) == 8
@@ -427,7 +418,7 @@ def test_every_handoff_and_verdict_is_in_exactly_one_thread(snapshot: dict) -> N
 
 
 def test_mixed_case_repos_share_one_thread(snapshot: dict) -> None:
-    threads = {thread["key"]: thread for thread in page.relay_threads(snapshot)}
+    threads = {thread["key"]: thread for thread in tickets2.relay_threads(snapshot)}
     steps = threads["maxharris1/cleffy#20"]["steps"]
     assert [(s["type"], s["at"]) for s in steps] == [("verdict", 700), ("handoff", 300)]
 
@@ -453,9 +444,9 @@ def _threaded(handoffs: list[dict], verdicts: list[dict]) -> list[dict]:
     return list(threads.values())
 
 
-def _snap(handoffs: list[dict], verdicts: list[dict], tracked: int | None = None) -> dict:
+def _snap(handoffs: list[dict], verdicts: list[dict]) -> dict:
     threads = _threaded(handoffs, verdicts)
-    return {"relay": {"tracked": len(threads) if tracked is None else tracked, "threads": threads},
+    return {"relay": {"tracked": len(threads), "threads": threads},
             "running": [], "queued": []}
 
 
@@ -464,7 +455,7 @@ def _order(thread: dict) -> list[str]:
 
 
 def test_timed_steps_go_oldest_first_and_a_handoff_wins_a_tie() -> None:
-    (thread,) = page.relay_threads(_snap(
+    (thread,) = tickets2.relay_threads(_snap(
         [_handoff("review", "1", 30, recipient="codex", action="review"), _handoff("build", "1", 90)],
         [_verdict(2, "1", "handed-off", 30, "shipped"), _verdict(1, "1", "queued-review", 90)],
     ))
@@ -472,12 +463,12 @@ def test_timed_steps_go_oldest_first_and_a_handoff_wins_a_tie() -> None:
 
 
 def test_two_verdicts_on_one_time_keep_handled_order() -> None:
-    (thread,) = page.relay_threads(_snap([], [_verdict(7, "1", "second", 40), _verdict(3, "1", "first", 40)]))
+    (thread,) = tickets2.relay_threads(_snap([], [_verdict(7, "1", "second", 40), _verdict(3, "1", "first", 40)]))
     assert _order(thread) == ["first", "second"]
 
 
 def test_an_untimed_verdict_follows_the_verdict_handled_before_it() -> None:
-    (thread,) = page.relay_threads(_snap(
+    (thread,) = tickets2.relay_threads(_snap(
         [_handoff("build", "1", 200), _handoff("fix", "1", 20, action="fix")],
         [_verdict(1, "1", "authorized-unstick-build", None, "other"), _verdict(2, "1", "queued-review", 100),
          _verdict(3, "1", "approve-untimed", None, "other"), _verdict(4, "1", "also-untimed", None, "other")],
@@ -486,15 +477,13 @@ def test_an_untimed_verdict_follows_the_verdict_handled_before_it() -> None:
         "authorized-unstick-build", "build", "queued-review", "approve-untimed", "also-untimed", "fix"]
 
 
-def test_threads_keep_the_snapshot_order_and_the_count_reads_shown_of_tracked() -> None:
+def test_threads_keep_the_snapshot_order() -> None:
     snap = _snap(
         [_handoff("old", "1", 900), _handoff("new", "2", 5)],
         [_verdict(1, "4", "first-untimed", None, "other"), _verdict(3, "1", "queued-review", 30)],
-        tracked=222,
     )
-    assert [t["key"] for t in page.relay_threads(snap)] == [
+    assert [t["key"] for t in tickets2.relay_threads(snap)] == [
         "maxharris1/factory#1", "maxharris1/factory#2", "maxharris1/factory#4"]
-    assert '<span class="count">3 of 222 tickets · newest activity first</span>' in page._relay(snap)
 
 
 def _server(snapshot: dict) -> dict[str, str]:
@@ -508,6 +497,22 @@ def _script(tmp_path: Path, snapshot: dict, actions: list | None = None, harness
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
     return layout.run_harness(tmp_path, harness, script, snapshot, "activity", IDS, actions or [])
+
+
+LOG_IDS = ["mc-tk-body", "mc-tk-log-filters", "mc-tk-log-body"]
+
+
+def _log(snapshot: dict) -> str:
+    return _inner(render_pages(snapshot)["tickets.html"], "mc-tk-log-body")
+
+
+def _log_script(tmp_path: Path, snapshot: dict, actions: list | None = None) -> dict:
+    return layout.run_harness(tmp_path, HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                              LOG_IDS, actions or [])
+
+
+def _log_links(markup: str) -> dict[str, str]:
+    return {ticket: href for href, ticket in re.findall(r'href="([^"]*)" data-ticket="([^"]*)"', markup)}
 
 
 def _rich(snapshot: dict, handoffs: tuple | list = (), verdicts: tuple | list = ()) -> dict:
@@ -537,61 +542,54 @@ def test_script_relay_and_attention_match_the_server(tmp_path: Path, snapshot: d
     assert {page._ATTENTION[row["kind"]] for row in snapshot["attention"]["items"]} == {"warn", "bad"}
     for case, snap in (("seeded", snapshot), ("rich", _rich(snapshot))):
         (tmp_path / case).mkdir()
-        out = _script(tmp_path / case, snap)
-        server = _server(snap)
-        for ident in PANELS:
-            assert out["html"][ident] == server[ident], (case, ident)
+        assert _script(tmp_path / case, snap)["html"]["attention"] == _server(snap)["attention"], case
+        (tmp_path / case / "log").mkdir()
+        assert _log_script(tmp_path / case / "log", snap)["html"]["mc-tk-log-body"] == _log(snap), case
 
 
 def test_relay_rows_follow_the_rule_and_dash_bot_to_bot_steps(snapshot: dict) -> None:
-    relay = _server(_rich(snapshot))["relay"]
-    rows = re.findall(r'<div class="rl-row" data-thread="([^"]+)">(.*?)</div>', relay)
+    rich = _rich(snapshot)
+    log = _log(rich)
+    rows = re.findall(r'<div class="mc-tk-log-row" data-thread="([^"]+)">(.*?)</div>', log)
     assert [key for key, _ in rows] == [
         "maxharris1/factory#114", "maxharris1/factory#124", "maxharris1/factory#100", "maxharris1/factory#107"]
     for key, row in rows:
         repo, _, ticket_id = key.rpartition("#")
         href = ticket_page_href({"repo": repo, "ticket_id": ticket_id})
-        assert re.fullmatch(rf'<span class="rl-id"><a class="rl-tk" href="{re.escape(href)}">[^<]*</a>'
-                            r'(<button class="rl-more rl-more-phone" [^>]*>\+\d+ earlier</button>)?</span>'
-                            r'<span class="rl-steps">.*</span>', row), key
+        assert re.fullmatch(rf'<a class="mc-tk-log-id" href="{re.escape(href)}" data-ticket="{re.escape(key)}">.*?</a>'
+                            r'<span class="mc-tk-log-steps">.*</span>', row), key
     row124 = dict(rows)["maxharris1/factory#124"]
-    assert re.findall(r'class="(rl-step [^"]*|rl-verdict)"', row124) == [
-        "rl-verdict", "rl-step rl-claude", "rl-verdict", "rl-step rl-codex", "rl-step rl-grok b2b", "rl-verdict"]
-    assert row124.count('<span class="rl-sep" aria-hidden="true">→</span>') == 5
-    assert ('<span class="rl-verdict" title="handed-off"><span class="chip ok">shipped</span>'
-            '<span class="rl-out">handed off</span>') in row124
+    assert re.findall(r'class="(mc-tk-hop [^"]*|mc-tk-verdict)"', row124) == [
+        "mc-tk-verdict", "mc-tk-hop mc-tk-bot-claude", "mc-tk-verdict", "mc-tk-hop mc-tk-bot-codex",
+        "mc-tk-hop mc-tk-bot-grok mc-tk-b2b", "mc-tk-verdict"]
+    assert row124.count('<span class="mc-tk-sep" aria-hidden="true">→</span>') == 5
+    assert ('<span class="mc-tk-verdict" title="handed-off"><span class="chip ok">shipped</span>'
+            '<span class="mc-tk-log-out">handed off</span>') in row124
     assert '<span class="chip bad">failed</span>' in dict(rows)["maxharris1/factory#100"]
-    assert '<span class="count">4 of 9 tickets · newest activity first</span>' in relay
-    assert ".rl-step.b2b{border-style:dashed}" in page.CSS
-    assert re.search(r"\.rl-step\{[^}]*border:1px solid", page.CSS)
-    buttons = re.findall(r'<button class="rl-btn" type="button" aria-pressed="(true|false)" data-relay="(\w+)">'
-                         r"([^<]+)</button>", relay)
+    assert re.search(r"\.mc-tk-hop\.mc-tk-b2b\{[^}]*border:1px dashed", tickets2.CSS)
+    assert re.search(r"\.mc-tk-hop\{[^}]*box-shadow:0 0 0 1px", tickets2.CSS)
+    filters = _inner(render_pages(rich)["tickets.html"], "mc-tk-log-filters")
+    buttons = re.findall(r'<button class="mc-tk-btn" type="button" aria-pressed="(true|false)" data-tk-log="(\w+)">'
+                         r"([^<]+)</button>", filters)
     assert buttons == [("true", "all", "all"), ("false", "needs", "needs me"),
                        ("false", "shipped", "shipped"), ("false", "wakes", "grok wakes")]
-    assert '<div class="rl-filter" role="group" aria-label="Filter the relay"><button class="rl-btn"' in relay
-    (legend,) = re.findall(r'<div class="rl-legend">(.*?)</div>', relay)
-    keys = re.findall(r'<span class="rl-key"><span class="([^"]+)" aria-hidden="true">([^<]*)</span>'
-                      r"<span>([^<]+)</span></span>", legend)
-    assert keys == [("rl-sw", "", "handoff"), ("rl-sw b2b", "", "bot-to-bot (grok wake)"),
-                    ("chip accent", "routed", "verdict"), ("chip bad", "failed", "failed handoff"),
-                    ("rl-sw now", "", "where the ticket is now")]
-    assert legend.count('class="rl-key"') == 5
-    assert legend.endswith('</span></span><a class="rl-find" href="job.html">find any of the 9 tickets</a>')
-    for drawn in ('class="rl-step rl-claude"', 'class="rl-step rl-grok b2b"',
-                  'class="rl-verdict" title="queued-review"><span class="chip accent">routed</span>',
+    assert ('<div class="mc-tk-log-filters" id="mc-tk-log-filters" role="group" aria-label="Log filter">'
+            '<button class="mc-tk-btn"') in render_pages(rich)["tickets.html"]
+    for drawn in ('class="mc-tk-hop mc-tk-bot-claude"', 'class="mc-tk-hop mc-tk-bot-grok mc-tk-b2b"',
+                  'class="mc-tk-verdict" title="queued-review"><span class="chip accent">routed</span>',
                   '<span class="chip bad">failed</span>'):
-        assert drawn in relay
+        assert drawn in log
 
 
-def test_a_verdict_shows_its_age_like_a_handoff_and_no_time_when_it_has_none() -> None:
-    relay = page._relay(_snap([_handoff("build", "1", 400)],
-                              [_verdict(2, "1", "queued-review", 380), _verdict(1, "1", "authorized-unstick-build", None)]))
-    assert ('<span class="rl-verdict" title="queued-review"><span class="chip accent">routed</span>'
-            '<span class="rl-out">sent to review</span><span class="rl-when">6m 20s ago</span></span>') in relay
-    assert '<span class="rl-what">build</span><span class="rl-when">6m 40s ago</span>' in relay
-    assert ('<span class="rl-verdict" title="authorized-unstick-build"><span class="chip accent">unstuck</span>'
-            '<span class="rl-out">Max unstuck it</span></span>') in relay
-    assert relay.count('class="rl-when"') == 2
+def test_a_verdict_shows_its_age_like_a_handoff_and_no_time_when_it_has_none(snapshot: dict) -> None:
+    log = _log(_only(snapshot, [_handoff("build", "1", 400)],
+                     [_verdict(2, "1", "queued-review", 380), _verdict(1, "1", "authorized-unstick-build", None)]))
+    assert ('<span class="mc-tk-verdict" title="queued-review"><span class="chip accent">routed</span>'
+            '<span class="mc-tk-log-out">sent to review</span><span class="mc-tk-when">6m 20s ago</span></span>') in log
+    assert '<span class="mc-tk-what">build</span><span class="mc-tk-when">6m 40s ago</span>' in log
+    assert ('<span class="mc-tk-verdict" title="authorized-unstick-build"><span class="chip accent">unstuck</span>'
+            '<span class="mc-tk-log-out">Max unstuck it</span></span>') in log
+    assert log.count('class="mc-tk-when"') == 2
 
 
 def _threads(markup: str) -> list[str]:
