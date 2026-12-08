@@ -3219,3 +3219,127 @@ def _model_scorecard(
         )
     rows.sort(key=lambda row: (_SCORECARD_ROLE_ORDER.get(row.role, 99), row.harness, row.model, row.effort))
     return tuple(rows)
+
+
+@dataclass(frozen=True)
+class SkillCohortRow:
+    """Outcome summary stratified by action, skills_lock_sha, and router-skill read compliance."""
+
+    action: str
+    skills_lock_sha: str
+    compliance: str  # "router-read" | "skipped" | "unrecorded"
+    jobs: int
+    tickets: int
+    r1_approve_pct: float | None
+    avg_review_rounds: float | None
+    fail_pct: float
+    shadow_usd_per_ticket: float | None
+    avg_total_tokens: float | None
+
+
+def skill_cohorts(
+    connection: sqlite3.Connection,
+    tables: set[str],
+    window: MetricWindow = MetricWindow(),
+) -> tuple[SkillCohortRow, ...]:
+    """Stratify job outcomes by (action, skills_lock_sha, skill_reads compliance)."""
+    epoch.register(connection)
+    job_cols = _columns(connection, "jobs") if "jobs" in tables else set()
+    if not {"id", "repo", "ticket_id", "action", "state", "created_at"} <= job_cols:
+        return ()
+
+    detail_col = "j.detail" if "detail" in job_cols else "NULL"
+    recipient_col = "j.recipient" if "recipient" in job_cols else "NULL"
+
+    exp_cols = _columns(connection, "job_exposure") if "job_exposure" in tables else set()
+    exp_join = "LEFT JOIN job_exposure e ON e.job_id = j.id" if "job_id" in exp_cols else ""
+    lock_col = "e.skills_lock_sha" if exp_join and "skills_lock_sha" in exp_cols else "NULL"
+    exp_harness_col = "e.harness" if exp_join and "harness" in exp_cols else "NULL"
+
+    tel_cols = _columns(connection, "job_telemetry") if "job_telemetry" in tables else set()
+    tel_join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in tel_cols else ""
+    tel_present = "t.job_id IS NOT NULL" if tel_join else "0"
+    skill_reads_col = "t.skill_reads" if tel_join and "skill_reads" in tel_cols else "NULL"
+    tel_fields = ", ".join(
+        f"t.{c}" if tel_join and c in tel_cols else "NULL"
+        for c in ("harness", "elapsed_seconds", "cost_usd", "cost_estimated",
+                  "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out", "exit_code")
+    )
+
+    clause, bounds = window.sql(epoch.sql("j.created_at"))
+    marks = ", ".join("?" for _ in SKILL_KINDS)
+    query = (
+        f"SELECT lower(j.repo), j.ticket_id, j.action, j.state, {recipient_col}, {detail_col}, "
+        f"{lock_col}, {exp_harness_col}, {tel_present}, {skill_reads_col}, {tel_fields} "
+        f"FROM jobs j {exp_join} {tel_join} "
+        f"WHERE j.state IN ('done', 'failed') AND j.action IN ({marks}) AND {clause}"
+    )
+
+    groups: dict[tuple[str, str, str], list[_ScorecardJob]] = defaultdict(list)
+    for (
+        repo, ticket_id, action, state, recipient, raw_detail,
+        raw_lock, exp_harness, has_telemetry, raw_skill_reads,
+        tel_harness, elapsed_seconds, cost_usd, cost_estimated,
+        tokens_unknown, t_in, cached, t_out, exit_code,
+    ) in connection.execute(query, (*SKILL_KINDS, *bounds)):
+        if _merge_only(raw_detail):
+            continue
+        lock = _known_text(raw_lock) or "unknown"
+        files = _skill_files(raw_skill_reads)
+        if files is None:
+            compliance = "unrecorded"
+        elif files & ROUTER_SKILLS:
+            compliance = "router-read"
+        else:
+            compliance = "skipped"
+        eff_harness = _known_text(tel_harness) or _known_text(exp_harness) or _known_text(recipient) or "unknown"
+        norm_in, _, norm_cached, norm_out = _normalize_tokens(eff_harness, t_in, cached, t_out)
+        shadow_usd: float | None = None
+        if has_telemetry:
+            c_in, c_cached, c_out = (0, 0, 0) if tokens_unknown else (norm_in, norm_cached, norm_out)
+            shadow_usd = resolve_cost(
+                eff_harness, cost_usd, cost_estimated=cost_estimated,
+                tokens_unknown=tokens_unknown, tokens_in=c_in, tokens_cached=c_cached, tokens_out=c_out,
+            ).cost_usd
+        known_total = (
+            norm_in + norm_out
+            if type(tokens_unknown) is int and tokens_unknown == 0
+            else None
+        )
+        groups[(str(action), lock, compliance)].append(
+            _ScorecardJob(
+                (str(repo).lower(), str(ticket_id)), str(state), _finite_elapsed(elapsed_seconds), shadow_usd,
+                known_total, exit_code if type(exit_code) is int else None,
+            )
+        )
+
+    if not groups:
+        return ()
+    verdicts = _scorecard_verdicts(connection, tables)
+    compliance_order = {"router-read": 0, "skipped": 1, "unrecorded": 2}
+    rows: list[SkillCohortRow] = []
+    for (action, lock, compliance), members in groups.items():
+        tickets = {job.ticket for job in members}
+        reviewed = [ticket for ticket in tickets if verdicts.get(ticket)]
+        r1_approve_pct = (
+            round(100.0 * sum(any(v.approved and v.round <= 1 for v in verdicts[t]) for t in reviewed) / len(reviewed), 4)
+            if reviewed else None
+        )
+        avg_review_rounds = (
+            round(sum(max(v.round for v in verdicts[t]) for t in reviewed) / len(reviewed), 4)
+            if reviewed else None
+        )
+        fail_pct = round(100.0 * sum(job.state == "failed" for job in members) / len(members), 4)
+        known = [job.known_total for job in members if job.known_total is not None]
+        avg_total_tokens = round(sum(known) / len(known), 4) if known else None
+        priced_usd = [job.shadow_usd for job in members if job.shadow_usd is not None]
+        priced_tickets = {job.ticket for job in members if job.shadow_usd is not None}
+        shadow_usd_per_ticket = round(sum(priced_usd) / len(priced_tickets), 4) if priced_tickets else None
+        rows.append(
+            SkillCohortRow(
+                action, lock, compliance, len(members), len(tickets),
+                r1_approve_pct, avg_review_rounds, fail_pct, shadow_usd_per_ticket, avg_total_tokens,
+            )
+        )
+    rows.sort(key=lambda row: (row.action, row.skills_lock_sha, compliance_order.get(row.compliance, 9)))
+    return tuple(rows)
