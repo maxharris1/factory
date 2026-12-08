@@ -41,6 +41,9 @@ from tests.test_waiter_remote import remote_machines
 REPO = Path(__file__).resolve().parents[1]
 
 PSTACK = {
+    "skills/poteto-mode/SKILL.md": "poteto-mode\n",
+    "skills/poteto-mode/playbooks/orchestrate.md": "**token**\n",
+    "skills/tdd/SKILL.md": "tdd\n",
     "skills/interrogate/SKILL.md": "interrogate: run arena\n",
     "skills/arena/SKILL.md": "arena\n",
     "skills/arena/references/rounds.md": "rounds\n",
@@ -58,9 +61,9 @@ KIT = {
     "deslop/SKILL.md": "deslop\n",
 }
 INSTALLED = {
-    "interrogate/SKILL.md": PSTACK["skills/interrogate/SKILL.md"],
-    "arena/SKILL.md": PSTACK["skills/arena/SKILL.md"],
-    "arena/references/rounds.md": PSTACK["skills/arena/references/rounds.md"],
+    "poteto-mode/SKILL.md": PSTACK["skills/poteto-mode/SKILL.md"],
+    "poteto-mode/playbooks/orchestrate.md": PSTACK["skills/poteto-mode/playbooks/orchestrate.md"],
+    "tdd/SKILL.md": PSTACK["skills/tdd/SKILL.md"],
     "factory-builder/SKILL.md": FACTORY["factory-builder/SKILL.md"],
     "deslop/SKILL.md": KIT["deslop/SKILL.md"],
 }
@@ -219,12 +222,15 @@ def test_the_pinned_set_is_exactly_what_a_real_install_places(tmp_path: Path) ->
 
 def test_the_pinned_set_covers_the_real_lock() -> None:
     pinned = skill_preflight.pinned_files(REPO)
-    for rel in ("interrogate/SKILL.md", "arena/SKILL.md", "figure-it-out/SKILL.md",
-                "show-me-your-work/SKILL.md", "architect/SKILL.md", "factory-builder/SKILL.md"):
+    for rel in ("poteto-mode/SKILL.md", "principle-prove-it-works/SKILL.md", "tdd/SKILL.md",
+                "factory-builder/SKILL.md", "deslop/SKILL.md"):
         assert rel in pinned.installed
+    for excluded in ("arena/SKILL.md", "interrogate/SKILL.md", "figure-it-out/SKILL.md"):
+        assert excluded not in pinned.installed
     assert not any(rel.startswith("harness/") for rel in pinned.installed)
     for rel in ("skills/pstack/docs/harness/claude-code.md", "skills/pstack/agents/poteto-agent.md",
-                "skills/factory/harness/codex.md", "skills/pstack/skills/poteto-mode/SKILL.md"):
+                "skills/factory/harness/codex.md", "skills/pstack/skills/poteto-mode/SKILL.md",
+                "skills/pstack/skills/arena/SKILL.md"):
         assert rel in pinned.checkout
 
 
@@ -257,7 +263,7 @@ def test_a_real_install_with_a_router_dependency_missing_or_changed_fails(
     assert report.error == f"preflight-{defect}: {root.resolve()}/{rel}"
 
 
-@pytest.mark.parametrize("rel", ["arena/SKILL.md", "deslop/SKILL.md"])
+@pytest.mark.parametrize("rel", ["tdd/SKILL.md", "deslop/SKILL.md"])
 def test_a_remote_missing_a_referenced_skill_starts_no_harness_and_fails_with_the_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path, rel: str
 ) -> None:
@@ -281,7 +287,7 @@ def test_a_remote_hash_mismatch_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path
 ) -> None:
     device = Device(tmp_path, monkeypatch, remote=True)
-    install(device.home, change="arena/references/rounds.md")
+    install(device.home, change="poteto-mode/playbooks/orchestrate.md")
     deploy(device.checkout)
 
     job_id, started = device.run_one()
@@ -289,7 +295,7 @@ def test_a_remote_hash_mismatch_fails(
     assert started is None
     assert device.spawn.calls == []
     assert state(device.db, job_id) == "failed"
-    error = "preflight-hash: ~/.claude/skills/arena/references/rounds.md"
+    error = "preflight-hash: ~/.claude/skills/poteto-mode/playbooks/orchestrate.md"
     assert any(error in line for line in device.log)
     assert detail_of(device.db, job_id)["skill_preflight"]["error"] == error
 
@@ -322,7 +328,7 @@ def test_a_failing_job_detail_lists_only_the_bad_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path
 ) -> None:
     device = Device(tmp_path, monkeypatch, remote=True)
-    install(device.home, change="arena/references/rounds.md")
+    install(device.home, change="poteto-mode/playbooks/orchestrate.md")
     deploy(device.checkout, skip="skills/pstack/docs/harness/claude-code.md")
 
     job_id, started = device.run_one()
@@ -337,7 +343,7 @@ def test_a_failing_job_detail_lists_only_the_bad_paths(
         "error": f"preflight-missing: {device.checkout}/skills/pstack/docs/harness/claude-code.md",
         "checked_count": len(INSTALLED) + len(checkout_files(device.checkout)),
         "missing": [f"{device.checkout}/skills/pstack/docs/harness/claude-code.md"],
-        "mismatched": ["~/.claude/skills/arena/references/rounds.md"],
+        "mismatched": ["~/.claude/skills/poteto-mode/playbooks/orchestrate.md"],
     }
 
 
@@ -649,7 +655,7 @@ def test_the_box_is_checked_in_place_without_ssh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path
 ) -> None:
     device = Device(tmp_path, monkeypatch, remote=False)
-    install(device.home, skip="interrogate/SKILL.md")
+    install(device.home, skip="tdd/SKILL.md")
     deploy(lock_root)
 
     job_id, started = device.run_one()
@@ -657,7 +663,7 @@ def test_the_box_is_checked_in_place_without_ssh(
     assert started is None
     assert device.ssh.calls() == []
     assert detail_of(device.db, job_id)["skill_preflight"]["error"].startswith(
-        "preflight-missing: ~/.claude/skills/interrogate/SKILL.md (install-skills: "
+        "preflight-missing: ~/.claude/skills/tdd/SKILL.md (install-skills: "
     )
 
 
@@ -701,7 +707,7 @@ def test_a_symlinked_skill_dir_counts(tmp_path: Path, lock_root: Path) -> None:
     install(source)
     skills = tmp_path / "home" / ".claude" / "skills"
     skills.mkdir(parents=True)
-    for name in ("interrogate", "arena", "factory-builder", "deslop"):
+    for name in ("poteto-mode", "tdd", "factory-builder", "deslop"):
         (skills / name).symlink_to(source / ".claude" / "skills" / name)
     deploy(lock_root)
     expected = skill_preflight.wanted(".claude/skills", str(lock_root), skill_preflight.pinned_files(lock_root))

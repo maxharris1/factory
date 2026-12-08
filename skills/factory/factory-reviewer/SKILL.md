@@ -7,7 +7,7 @@ description: Route a factory review job through curated headless pstack verifica
 
 In a `full` review, read `<pstack>/skills/principle-prove-it-works/SKILL.md` and `skills/factory/headless-review/SKILL.md`, then run the steps below at the absolute paths the brief gives. In a `light`, `fix-check` or `update-check` review, skip `headless-review` and verify the delta and proof with `<pstack>/skills/principle-prove-it-works/SKILL.md` and the steps below. An `evidence-check` reads only this router and the steps below. `<pstack>` is the deployed factory checkout's `skills/pstack`, never the job's worktree. Then read your harness adapter. Codex reads `skills/factory/harness/codex.md`. Claude reads `<pstack>/docs/harness/claude-code.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
 
-In headless factory mode, the brief, this router, and `skills/factory/headless-review/SKILL.md` take precedence over interactive IDE triggers in vendored pstack skills: never invoke `arena` bakeoffs, `shipping.md`, `in-your-own-words`, or `AskQuestion` when operating as a factory worker. The brief wins over this skill where the two differ.
+In headless factory mode, the brief, this router, and `skills/factory/headless-review/SKILL.md` take precedence over interactive IDE triggers in vendored pstack skills: never invoke a vendored pstack skill this router does not name, `shipping.md`, or `AskQuestion` when operating as a factory worker. The brief wins over this skill where the two differ.
 
 ## Role
 
@@ -47,9 +47,5 @@ Each row is an interactive pstack step a headless verifier overrides.
 
 | pstack says | factory job does | why |
 | --- | --- | --- |
-| `<pstack>/skills/poteto-mode/SKILL.md`, "Contested design → the **interrogate** skill (multi-model adversarial) before shipping." | Run `headless-review` blast-radius on `full` reviews and spawn adversarial helpers only on `risk: high` / hold-path PRs. | Keeps deep verification on high-risk work without burning multi-agent review on routine low-risk PRs or fix-checks. |
-| `<pstack>/skills/interrogate/SKILL.md`, "Ask the user when the intent is unclear." | Read the criteria first. If the intent is still unclear, post a `questions` handoff. | No live user. The handoff is the only channel. |
-| `<pstack>/skills/interrogate/SKILL.md`, "Spawn each adversary as `generalPurpose`." | Helpers write only in a throwaway copy, never the branch | Research only. One writer per branch. |
 | `<pstack>/skills/poteto-mode/playbooks/shipping.md`, "posts `PASS`, `PASS+NOTES`, or `FAIL` on that PR." | Post the brief's verdict handoff | The dispatcher reads only the orch:v1 verdict header. |
-| `<pstack>/skills/poteto-mode/SKILL.md`, "Use **arena** for design or code bakeoffs with base selection and grafting." | Never run `arena` bakeoffs; audit the PR diff and write one verdict. | Headless reviewers inspect one PR head without an interactive IDE operator or code-writing branches. |
 | `<pstack>/skills/poteto-mode/SKILL.md`, "The Principles section below grounds every trigger." | Apply three triggers: restate the intent, prove it with a run, unslop the verdict | A reviewer writes no code, so the build triggers do not apply. These three keep the verdict tied to the criteria and to a run. |

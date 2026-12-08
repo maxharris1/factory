@@ -6,7 +6,9 @@ import pytest
 
 from lib.pstack_models import rules_text
 from lib.pstack_pin import (
+    HEADLESS_PSTACK_SKILLS,
     ROOT,
+    SKILL_DIRS as ALL_SKILL_DIRS,
     bump_pin,
     canary_prompt,
     doctor,
@@ -152,16 +154,18 @@ def test_install_relinks_a_stale_home_missing_poteto_mode(tmp_path: Path) -> Non
     skills.mkdir(parents=True)
     gone = tmp_path / "old-checkout" / "skills"
     (skills / "factory-builder").symlink_to(gone / "factory" / "factory-builder")
+    (skills / "tdd").symlink_to(gone / "pstack" / "skills" / "tdd")
     (skills / "statechart").symlink_to(gone / "pstack" / "skills" / "statechart")
     other = tmp_path / "other-checkout" / "skills" / "factory" / "factory-reviewer"
     other.mkdir(parents=True)
     (skills / "factory-reviewer").symlink_to(other)
     assert not (skills / "poteto-mode").exists()
     assert install_skills(ROOT, home, "local") == []
-    for name in (*ROUTERS, "poteto-mode", "statechart"):
+    for name in (*ROUTERS, "poteto-mode", "tdd"):
         link = skills / name
         source = FACTORY / name if name in ROUTERS else PSTACK_SKILLS / name
         assert link.is_symlink() and link.resolve() == source.resolve(), name
+    assert not (skills / "statechart").exists() and not (skills / "statechart").is_symlink()
 
 
 def test_install_refuses_an_unowned_router_folder(tmp_path: Path) -> None:
@@ -241,3 +245,115 @@ def test_doctor_checks_the_installed_routers(tmp_path: Path, mode: str) -> None:
     code, _prompt, errors = doctor(ROOT, home, mode, replies, print_canary=False)
     assert code == 1
     assert f"codex: did not load the pinned version ({router} is missing)" in errors
+
+
+def _expected_installed_names() -> list[str]:
+    factory_names = {
+        path.name for path in FACTORY.iterdir() if path.is_dir() and (path / "SKILL.md").is_file()
+    }
+    kit_root = ROOT / "skills" / "cursor-team-kit"
+    kit_names = {
+        path.name for path in kit_root.iterdir() if path.is_dir() and (path / "SKILL.md").is_file()
+    }
+    return sorted(HEADLESS_PSTACK_SKILLS | factory_names | kit_names)
+
+
+@pytest.mark.parametrize("mode", ["local", "cloud"])
+def test_install_places_only_allowlisted_pstack_skills_plus_factory_and_kit(
+    tmp_path: Path, mode: str
+) -> None:
+    anchor = tmp_path / "anchor"
+    assert install_skills(ROOT, anchor, mode) == []
+    expected = _expected_installed_names()
+    for rel in ALL_SKILL_DIRS:
+        skills_dir = anchor / rel
+        assert sorted(path.name for path in skills_dir.iterdir()) == expected
+        for excluded in ("arena", "how", "setup-pstack"):
+            entry = skills_dir / excluded
+            assert not entry.exists() and not entry.is_symlink(), (rel, excluded)
+
+
+def test_reinstall_removes_owned_non_allowlisted_symlinks_and_keeps_allowlisted(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    gone = tmp_path / "gone-checkout" / "skills" / "pstack" / "skills"
+    for rel in ALL_SKILL_DIRS:
+        skills_dir = home / rel
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "arena").symlink_to((PSTACK_SKILLS / "arena").resolve(), target_is_directory=True)
+        (skills_dir / "how").symlink_to(gone / "how", target_is_directory=True)
+        (skills_dir / "poteto-mode").symlink_to((PSTACK_SKILLS / "poteto-mode").resolve(), target_is_directory=True)
+    assert install_skills(ROOT, home, "local", rules=rules_text(ROOT)) == []
+    for rel in ALL_SKILL_DIRS:
+        skills_dir = home / rel
+        for removed in ("arena", "how"):
+            entry = skills_dir / removed
+            assert not entry.exists() and not entry.is_symlink(), (rel, removed)
+        for kept in HEADLESS_PSTACK_SKILLS:
+            link = skills_dir / kept
+            assert link.is_symlink() and link.resolve() == (PSTACK_SKILLS / kept).resolve()
+    replies = tmp_path / "replies"
+    write_replies(replies)
+    assert doctor(ROOT, home, "local", replies, print_canary=False)[::2] == (0, [])
+
+
+def test_cloud_reinstall_removes_marker_owned_non_allowlisted_copies(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    pin = load_pin(ROOT)
+    arena_files = {
+        rel.removeprefix("skills/arena/"): digest
+        for rel, digest in pin.files
+        if rel.startswith("skills/arena/")
+    }
+    marker_lines = ["installer: orch-install-skills", f"commit: {pin.commit}"]
+    marker_lines.extend(f"file: {digest} {rel}" for rel, digest in sorted(arena_files.items()))
+    for rel in ALL_SKILL_DIRS:
+        copy = project / rel / "arena"
+        shutil.copytree(PSTACK_SKILLS / "arena", copy)
+        (copy / ".orch-owned").write_text("\n".join(marker_lines) + "\n", encoding="utf-8")
+    assert install_skills(ROOT, project, "cloud") == []
+    for rel in ALL_SKILL_DIRS:
+        assert not (project / rel / "arena").exists()
+        for kept in HEADLESS_PSTACK_SKILLS:
+            assert (project / rel / kept / "SKILL.md").is_file()
+    replies = tmp_path / "replies"
+    write_replies(replies)
+    assert doctor(ROOT, project, "cloud", replies, print_canary=False)[::2] == (0, [])
+
+
+@pytest.mark.parametrize("mode", ["local", "cloud"])
+def test_reinstall_preserves_unowned_non_allowlisted_entries(tmp_path: Path, mode: str) -> None:
+    anchor = tmp_path / "anchor"
+    elsewhere = tmp_path / "elsewhere" / "setup-pstack"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "SKILL.md").write_text("custom\n", encoding="utf-8")
+    user_arena = anchor / ".claude" / "skills" / "arena"
+    user_arena.mkdir(parents=True)
+    (user_arena / "SKILL.md").write_text("my arena\n", encoding="utf-8")
+    user_link = anchor / ".agents" / "skills" / "setup-pstack"
+    user_link.parent.mkdir(parents=True)
+    user_link.symlink_to(elsewhere, target_is_directory=True)
+    assert install_skills(ROOT, anchor, mode) == []
+    assert (user_arena / "SKILL.md").read_text(encoding="utf-8") == "my arena\n"
+    assert user_link.is_symlink() and user_link.resolve() == elsewhere.resolve()
+
+
+def test_refused_install_removes_no_stale_owned_entries(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    skills = home / ".claude" / "skills"
+    skills.mkdir(parents=True)
+    stale = skills / "arena"
+    stale.symlink_to((PSTACK_SKILLS / "arena").resolve(), target_is_directory=True)
+    mine = home / ".agents" / "skills" / "factory-builder"
+    mine.mkdir(parents=True)
+    (mine / "SKILL.md").write_text("my own\n", encoding="utf-8")
+    assert install_skills(ROOT, home, "local") == [f"refusing to replace unowned path {mine}"]
+    assert stale.is_symlink() and stale.resolve() == (PSTACK_SKILLS / "arena").resolve()
+
+
+def test_missing_allowlisted_skill_in_vendored_tree_is_refused(tmp_path: Path) -> None:
+    root = tiny_tree(tmp_path)
+    shutil.rmtree(root / "skills" / "pstack" / "skills" / "tdd")
+    bump_pin(root, "a" * 40, "0.15.36")
+    assert install_skills(root, tmp_path / "home", "local") == [
+        "pinned pstack lacks headless skill tdd"
+    ]
