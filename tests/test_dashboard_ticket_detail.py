@@ -893,7 +893,7 @@ def test_the_ticket_page_href_is_the_script_s_and_names_any_ticket(tmp_path: Pat
     rows = [{"repo": "maxharris1/cleffy", "ticket_id": tid} for tid in AWKWARD]
     from lib.dashboard_page import page_script
     snap = _snapshot(tmp_path)
-    assert '<script src="/app.js" defer></script>' in render_pages(snap)["ticket.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(snap)["story.html"]
     script = page_script(snap.get("statechart"))
     defs = re.findall(r"^  (function (?:ticketAddress|ticketPageHref)\(.*\}$)", script, re.M)
     assert len(defs) == 2
@@ -915,16 +915,10 @@ def test_the_script_opens_the_ticket_its_href_names(tmp_path: Path, tid: str) ->
     snapshot = _snapshot(tmp_path)
     _review(snapshot)["ticket_id"] = tid
     href = ticket_page_href(_review(snapshot))
-    view = _ticket_script(tmp_path, snapshot, href.removeprefix("ticket.html"))
+    from tests.test_dashboard_story import _story
+    view = _story(tmp_path, snapshot, href.removeprefix("ticket.html"))
     assert f'data-ticket="{html.escape("maxharris1/cleffy#" + tid)}"' in view
     assert 'id="liverun-job-h-review"' in view
-
-
-@needs_node
-@pytest.mark.parametrize("kind", LIVE)
-def test_the_script_draws_the_server_s_ticket(tmp_path: Path, kind: str) -> None:
-    views = _both(tmp_path, _snapshot(tmp_path), LIVE[kind][0])
-    assert views["script"] == views["server"]
 
 
 DRAWER_JOB = "d4" * 16
@@ -1096,35 +1090,15 @@ def test_a_hash_that_names_no_live_ticket_draws_a_panel(tmp_path: Path, hash_: s
     assert _h1s(view) == [expected]
 
 
-def test_the_resolver_prefers_running_then_the_freshest_run_and_an_exact_repo(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    older = {**_review(snapshot), "job": "h-old", "elapsed_seconds": 9000}
-    snapshot["running"].insert(0, older)
-    snapshot["queued"].append({**_row(snapshot, "q-claude"), "job": "q-40", "ticket_id": "40"})
-    found = ticket_detail.resolve_ticket(snapshot, "maxharris1/cleffy#40")
-    assert (found["kind"], found["row"]["job"], found["address"]) == ("running", "h-review", "maxharris1/cleffy#40")
-    assert found["ticket"]["state"] == "review"
-    queued = ticket_detail.resolve_ticket(snapshot, "maxharris1/cleffy#12")
-    assert (queued["kind"], queued["row"]["job"]) == ("queued", "g-grok-c")
-    loose = ticket_detail.resolve_ticket(snapshot, "MaxHarris1/Cleffy#40")
-    assert (loose["kind"], loose["row"]["job"], loose["address"]) == ("running", "h-review", "maxharris1/cleffy#40")
-    snapshot["queued"].append({**_row(snapshot, "q-claude"), "job": "q-caps", "repo": "MaxHarris1/Cleffy", "ticket_id": "40"})
-    exact = ticket_detail.resolve_ticket(snapshot, "MaxHarris1/Cleffy#40")
-    assert (exact["kind"], exact["row"]["job"]) == ("queued", "q-caps")
-    assert ticket_detail.resolve_ticket(snapshot, "maxharris1/cleffy#40x") is None
-    assert ticket_detail.resolve_ticket(snapshot, "maxharris1/cleffy#4") is None
-
-
 @needs_node
 def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["running"].insert(0, {**_review(snapshot), "job": "h-old", "elapsed_seconds": 9000})
-    loose = _ticket_script(tmp_path, snapshot, "#t=" + _quote("MaxHarris1/Cleffy#40"))
-    assert loose == _ticket_server(snapshot, "MaxHarris1/Cleffy#40")
+    loose = _story_view(tmp_path, snapshot, "MaxHarris1/Cleffy#40")
     assert 'data-ticket="maxharris1/cleffy#40"' in loose and 'id="liverun-job-h-review"' in loose
     snapshot["queued"].append({**_row(snapshot, "q-claude"), "job": "q-caps", "repo": "MaxHarris1/Cleffy", "ticket_id": "40"})
-    exact = _ticket_script(tmp_path, snapshot, "#t=" + _quote("MaxHarris1/Cleffy#40"))
-    assert 'id="liverun-job-q-caps"' in exact
+    exact = _story_view(tmp_path, snapshot, "MaxHarris1/Cleffy#40")
+    assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'id="liverun-job-q-caps"' in exact
 
 
 def _emptied(snapshot: dict) -> dict:
