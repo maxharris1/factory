@@ -1,8 +1,9 @@
 """Job telemetry on the dashboard (issue #93, lib/dashboard_telemetry.py).
 
-The job modal's feed and counters, "no telemetry" for a job without a row
-(or a database without the table), the Efficiency rollup per harness, repo
-and job, value checks and redaction, and the page script drawing the same.
+The Story live-run counters, "no telemetry" for a job without a row (or a
+database without the table), the rollup per harness, repo and job with the
+report's usage panel, value checks and redaction, and the page script
+drawing the same.
 """
 
 from __future__ import annotations
@@ -18,40 +19,53 @@ import pytest
 
 from lib import dashboard_telemetry, telemetry
 from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot_pages
+from lib.dashboard_pages import report
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
 from tests.dashboard_test_support import (
-    BAR,
     STEPS,
-    TICKET_IDS,
+    _inner,
     _no_script,
-    _quote,
     _run_page,
     _running,
     _section,
     _strict,
-    _ticket_server,
     add_telemetry,
     needs_node,
 )
+from tests.test_dashboard_report import IDS as REPORT_IDS
+from tests.test_dashboard_story import _panel, _query, _run as _story_run
 from tests.test_telemetry import _todos, _use, readable
 
 CODEX = "maxharris1/cleffy#13"
 
 
+def _liverun(tmp_path: Path, snapshot: dict) -> str:
+    return _panel(_story_run(tmp_path, snapshot, _query(CODEX))["html"]["storyview"], "liverun")
+
+
+def _usage(snapshot: dict) -> str:
+    return _inner(render_pages(snapshot)["report.html"], "mc-rp-usage")
+
+
+def _usage_script(tmp_path: Path, snapshot: dict) -> str:
+    return _run_page(tmp_path, snapshot, "report", REPORT_IDS)["html"]["mc-rp-usage"]
+
+
+@needs_node
 def test_a_database_without_the_table_shows_no_telemetry(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     snapshot = collect_snapshot(db, log, now=NOW)
     assert all(row["telemetry"] is None for row in snapshot["running"] + snapshot["queued"])
     assert snapshot["telemetry"]["state"] == "none"
     assert snapshot["telemetry"]["totals"]["jobs"] == 0
-    pages = render_pages(snapshot)
-    article = _ticket_server(snapshot, CODEX)
-    assert '<span class="t">Live run</span>' in article and '<p class="empty">no telemetry</p>' in article
-    assert "lr-tile" not in article
-    tokens = _section(_no_script(pages["efficiency.html"]), "tokens")
-    assert "Cost, last 7 days" in tokens and "no telemetry" in tokens
+    liverun = _liverun(tmp_path, snapshot)
+    assert "Live run" in liverun and '<p class="empty">no telemetry</p>' in liverun
+    assert "lr-tile" not in liverun
+    usage = _usage(snapshot)
+    assert "Where the tokens went" in usage and '<p class="mc-rp-empty">no telemetry</p>' in usage
 
 
+@needs_node
 def test_a_running_job_gets_its_counters_and_no_step_feed(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review")
@@ -73,7 +87,7 @@ def test_a_running_job_gets_its_counters_and_no_step_feed(tmp_path: Path) -> Non
         ("error", "command", 40),
         ("running", "mcp:github.get_pr", 5),
     ]
-    article = _ticket_server(snapshot, CODEX)
+    article = _liverun(tmp_path, snapshot)
     for needle in ("<b>25k</b><span>tokens in · 99% cached</span>", "<b>1.2k</b><span>tokens out</span>",
                    "<b>no data</b><span>cost so far</span>", "<b>2 files · 7 commands</b><span>touched and run</span>"):
         assert needle in article, needle
@@ -82,13 +96,14 @@ def test_a_running_job_gets_its_counters_and_no_step_feed(tmp_path: Path) -> Non
         assert gone not in article, gone
 
 
+@needs_node
 def test_a_job_with_a_row_but_no_events_shows_its_tiles(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review", events=0, last_event_at=None, steps="[]", tokens_in=0, tokens_cached=0,
                   tokens_out=0, files_touched=0, commands=0)
     snapshot = collect_snapshot(db, log, now=NOW)
     assert _running(snapshot)["13"]["telemetry"]["events"] == 0
-    article = _ticket_server(snapshot, CODEX)
+    article = _liverun(tmp_path, snapshot)
     assert "<b>no data</b><span>tokens in</span>" in article
     assert "<b>0 files · 0 commands</b><span>touched and run</span>" in article
 
@@ -124,10 +139,9 @@ def test_secrets_and_bad_values_in_the_table_never_reach_the_snapshot(tmp_path: 
     ]
     assert item["exit_reason"] == "finished"
     assert "walr" not in text
-    html = render_pages(snapshot)["job.html"]
-    assert GH_CLASSIC not in html and "<script>" not in _no_script(html).split("<body", 1)[1]
-    article = _ticket_server(snapshot, CODEX)
-    assert GH_CLASSIC not in article and "<script>" not in article
+    pages = render_pages(snapshot)
+    for name in ("tickets.html", "story.html"):
+        assert GH_CLASSIC not in pages[name] and "<script>" not in _no_script(pages[name]).split("<body", 1)[1]
 
 
 @pytest.mark.parametrize("bad", [float("inf"), float("-inf")])
@@ -186,10 +200,10 @@ def test_efficiency_rolls_up_tokens_and_cost_per_harness_repo_and_job(tmp_path: 
     assert repo["maxharris1/cleffy"]["jobs"] == 2 and repo["maxharris1/factory"]["jobs"] == 1
     assert [row["job"] for row in rollup["recent"]] == ["f-claude", "d-claude"]  # newest first
     assert rollup["recent"][0]["exit_reason"] == "max turns reached; exit 1"
-    page = _section(_no_script(render_pages(collect_snapshot(db, log, now=NOW))["efficiency.html"]), "tokens")
-    for needle in ("last 7 days", "$0.47", "1 jobs report no cost: codex 1", "per harness", "per repo",
-                   "maxharris1/factory"):
-        assert needle in page, needle
+    snapshot = collect_snapshot(db, log, now=NOW)
+    usage = _usage(snapshot)
+    for needle in ("last 7 days", "$0.47", report.tokens_view(snapshot).foot):
+        assert needle in usage, needle
 
 
 def test_by_harness_tracks_effective_cost_estimated_and_unknown_cost_jobs(tmp_path: Path) -> None:
@@ -549,7 +563,7 @@ def test_a_secret_is_redacted_whole_before_any_later_transform(tmp_path: Path, s
     out = tmp_path / "out"
     write_snapshot_pages(out, snapshot)
     pages = [page for page in out.rglob("*") if page.is_file()]
-    assert {"status.json", "efficiency.html"} <= {page.name for page in pages}
+    assert {"status.json", "report.html"} <= {page.name for page in pages}
     for page in pages:
         assert "ghp_A1" not in page.read_text(errors="replace"), page.name
 
@@ -566,29 +580,24 @@ def test_script_draws_the_counters_on_the_ticket_page_and_the_rollup(tmp_path: P
         updated_at=NOW - 100, exit_code=0, exit_reason="success; exit 0",
     )
     snapshot = collect_snapshot(db, log, now=NOW)
-    out = _run_page(tmp_path, snapshot, "ticket", TICKET_IDS, hash_="#t=" + _quote(CODEX))
-    view = out["text"]["ticketview"]
+    liverun = _liverun(tmp_path / "story", snapshot)
     for needle in ("Live run", "25k", "tokens in · 99% cached", "1.2k", "2 files · 7 commands"):
-        assert needle in view, needle
-    assert re.search(r'div\.lr\n', out["dump"]["ticketview"])
-    html = out["html"]["ticketview"]
+        assert needle in liverun, needle
+    assert '<div class="lr"' in liverun
     for gone in ("shell ×7", "file_change", "mcp:github.get_pr", "edit 2 files", "tele-steps", "tele-tools"):
-        assert gone not in html, gone
-    eff = _run_page(tmp_path, snapshot, "efficiency", BAR + ["hud", "health", "savings", "tokens"])
-    tokens = eff["text"]["tokens"]
-    for needle in ("Cost, last 7 days", "as reported by each harness", "per harness", "per repo",
-                   "$0.42", "1 jobs report no cost: codex 1"):
-        assert needle in tokens, needle
+        assert gone not in liverun, gone
+    usage = _usage_script(tmp_path / "report", snapshot)
+    assert usage == _usage(snapshot)
+    for needle in ("Where the tokens went", "$0.42", report.tokens_view(snapshot).foot):
+        assert needle in usage, needle
 
 
 @needs_node
 def test_script_shows_no_telemetry_for_a_job_without_a_row(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     snapshot = collect_snapshot(db, log, now=NOW)
-    out = _run_page(tmp_path, snapshot, "ticket", TICKET_IDS, hash_="#t=" + _quote(CODEX))
-    assert "no telemetry" in out["text"]["ticketview"]
-    eff = _run_page(tmp_path, snapshot, "efficiency", BAR + ["hud", "health", "savings", "tokens"])
-    assert "no telemetry" in eff["text"]["tokens"]
+    assert "no telemetry" in _liverun(tmp_path / "story", snapshot)
+    assert "no telemetry" in _usage_script(tmp_path / "report", snapshot)
 
 
 # --- the Tokens and cost panel: phone width, costs, compact tiles, no-cost note (#485) ---------
@@ -621,19 +630,16 @@ def test_tokens_tables_each_scroll_on_their_own(tmp_path: Path) -> None:
     assert ".ef-scroll{overflow-x:auto}" in app_css()
 
 
-COSTS = [1057.64, 0.4213, 0.005, 12345.675]
+COSTS = {"claude": 1057.64, "codex": 0.4213, "cursor": 0.005, "gemini": 12345.675}
 
 
 @needs_node
 def test_costs_print_the_same_in_both_renders(tmp_path: Path) -> None:
-    snapshot = _rollup(tmp_path, *({"harness": "claude", "repo": f"acme/r{n}", "cost_usd": cost}
-                                   for n, cost in enumerate(COSTS)))
-    server = _tokens(snapshot)
-    script = _run_page(tmp_path, snapshot, "efficiency", ["tokens"])["html"]["tokens"]
+    snapshot = _rollup(tmp_path, *({"harness": harness, "cost_usd": cost} for harness, cost in COSTS.items()))
+    server = _usage(snapshot)
     costs = re.findall(r"\$[\d,.]+", server)
     assert "$1,057.64" in costs and "$0.42" in costs and "$0.01" in costs
-    assert costs == re.findall(r"\$[\d,.]+", script)
-    assert script == server
+    assert _usage_script(tmp_path, snapshot) == server
 
 
 COMPACT = [
@@ -655,39 +661,38 @@ def test_compact_token_counts(tmp_path: Path, render: str, count: int, shown: st
         return
     snapshot = _rollup(tmp_path, {"harness": "claude"})
     snapshot["telemetry"]["totals"]["tokens_out"] = count
-    html = _run_page(tmp_path, snapshot, "efficiency", ["tokens"])["html"]["tokens"]
-    assert f'<div class="stat" title="{count:,}"><b>{shown}</b><span>tokens out</span></div>' in html
+    usage = _usage(snapshot)
+    assert _usage_script(tmp_path, snapshot) == usage
+    assert report.tokens_view(snapshot).total.tokens_out == shown
+    assert f'<span class="mc-rp-v">{shown}</span>' in usage
 
 
-def test_token_tiles_are_compact_with_the_exact_count_in_title(tmp_path: Path) -> None:
+def test_token_totals_are_compact_and_the_harness_row_keeps_the_exact_count(tmp_path: Path) -> None:
     snapshot = _rollup(tmp_path, {
         "harness": "claude", "tokens_in": 2_635_600_591, "tokens_cached": 812_400_000, "tokens_out": 45_200,
         "cost_usd": 3.0,
     })
     snapshot["telemetry"]["totals"]["jobs"] = 1234
-    panel = _tokens(snapshot)
-    for tile in (
-        '<div class="stat"><b>1,234</b><span>jobs</span></div>',
-        '<div class="stat" title="2,635,600,591"><b>2.636B</b><span>tokens in</span>',
-        '<div class="stat" title="45,200"><b>45.2K</b><span>tokens out</span></div>',
-        '<div class="stat"><b>$3.00</b><span>cost</span></div>',
-    ):
-        assert tile in panel, tile
-    harness = re.search(r'<tr><td><span class="bot claude">claude</span></td>(.*?)</tr>', panel).group(1)
-    assert '<td class="num">2,635,600,591</td>' in harness
+    rows = [re.findall(r'class="mc-rp-v[^"]*">([^<]*)<', row)
+            for row in re.findall(r'<div class="mc-rp-g6 mc-rp-tr">(.*?)</div>', _usage(snapshot))]
+    assert rows == [
+        ["claude", "1", "2,635,600,591", "812,400,000", "45,200", "$3.00"],
+        ["all", "1,234", "2.636B", "45.2K", "$3.00"],
+    ]
 
 
+UNPRICED = {"cost_usd": None, "tokens_unknown": 1}
 NO_COST = [
-    {"harness": "codex"}, {"harness": "codex"}, {"harness": "claude"}, {"harness": "claude", "cost_usd": 0.5},
+    {"harness": "codex", **UNPRICED}, {"harness": "codex", **UNPRICED}, {"harness": "claude", **UNPRICED},
+    {"harness": "claude", "cost_usd": 0.5},
 ]
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
 def test_no_cost_note_counts_per_harness(tmp_path: Path, render: str) -> None:
     snapshot = _rollup(tmp_path, *NO_COST)
-    panel = (_tokens(snapshot) if render == "server"
-             else _run_page(tmp_path, snapshot, "efficiency", ["tokens"])["html"]["tokens"])
-    assert '<p class="muted">3 jobs report no cost: codex 2, claude 1</p>' in panel
+    panel = _usage(snapshot) if render == "server" else _usage_script(tmp_path, snapshot)
+    assert '<p class="mc-rp-foot">3 jobs with unknown cost (codex 2, claude 1) · 3 report no token usage</p>' in panel
     assert "Codex does not" not in panel
 
 
@@ -825,7 +830,8 @@ def test_no_command_or_argument_text_reaches_the_row_status_json_or_the_job_moda
     assert reason == EXIT_REASONS[harness]
 
     own = [json.dumps(row), json.dumps(item), reason]
-    published = [status.read_text(), render_pages(snapshot)["job.html"], _ticket_server(snapshot, CODEX)]
+    pages = render_pages(snapshot)
+    published = [status.read_text(), pages["tickets.html"], pages["story.html"]]
     for text in own:
         assert not any(piece in text for piece in _fragments(secret)), text
     for text in own + published:
