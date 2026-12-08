@@ -242,7 +242,7 @@ def test_every_mounted_site_refreshes_snapshot_timestamp_on_inbox_load(tmp_path:
     process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="60")
     try:
         url = ready_url(process)
-        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty"):
+        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty", "/inbox-briefs"):
             base = f"{url}{prefix.lstrip('/')}"
             with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
                 boot_epoch = json.load(response)["generated_at_epoch"]
@@ -409,6 +409,80 @@ def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidde
         assert 'class="tk-run"' in board_html
         assert '<span class="tk-dev">claude-cloud</span>' in board_html
         assert '<span class="chip ok">QA PASS</span>' in board_html
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_the_default_boot_serves_the_inbox_briefs_site_with_ready_neutral_and_polled_briefs(tmp_path: Path) -> None:
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        base = f"{url}inbox-briefs"
+        page = f"{base}/inbox.html"
+        assert f"inbox briefs: {page}" in before
+
+        for _load in range(2):
+            with urllib.request.urlopen(page, timeout=5) as response:
+                assert response.status == 200
+            with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                loaded_status = json.load(response)
+            with urllib.request.urlopen(f"{base}/inbox.json", timeout=5) as response:
+                loaded_inbox = json.load(response)
+
+            rows = {row["record"]: row for row in loaded_status["tickets"]}
+            packets = loaded_inbox["tickets"]
+            assert set(packets) == {
+                "maxharris1/factory#201",
+                "maxharris1/factory#202",
+                "maxharris1/factory#203",
+                "maxharris1/factory#204",
+            }
+
+            rec_action = packets["maxharris1/factory#201"]["brief"]
+            assert rec_action is not None and rec_action["status"] == "ready"
+            assert rec_action["recommended"]["kind"] == "action"
+            assert rec_action["recommended"]["id"] == "retry"
+            assert rec_action["recommended"]["reason"]
+            assert {"retry", "close", "hand_off"} <= set(rec_action["action_context"])
+            assert "retry" in rows["maxharris1/factory#201"]["actions"]
+
+            rec_choice = packets["maxharris1/factory#202"]["brief"]
+            assert rec_choice is not None and rec_choice["status"] == "ready"
+            assert rec_choice["recommended"]["kind"] == "choice"
+            assert rec_choice["recommended"]["id"] == "SQLite local"
+            assert len(rec_choice["choices"]) == 2
+            assert [choice["label"] for choice in rec_choice["choices"]] == ["SQLite local", "Redis cache"]
+            assert all(choice["detail"] and choice["reply_text"] for choice in rec_choice["choices"])
+            assert [choice["is_default"] for choice in rec_choice["choices"]] == [True, False]
+            assert "answer" in rows["maxharris1/factory#202"]["actions"]
+
+            neutral = packets["maxharris1/factory#203"]["brief"]
+            assert neutral is not None and neutral["status"] == "ready"
+            assert neutral["recommended"] is None
+            assert neutral["choices"] == []
+
+            assert packets["maxharris1/factory#204"]["brief"] is None
+
+            deadline = time.monotonic() + 10
+            polled_status = loaded_status
+            polled_inbox = loaded_inbox
+            while polled_inbox["tickets"]["maxharris1/factory#204"]["brief"] is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+                with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                    polled_status = json.load(response)
+                with urllib.request.urlopen(f"{base}/inbox.json", timeout=5) as response:
+                    polled_inbox = json.load(response)
+
+            assert polled_status["generated_at_epoch"] > loaded_status["generated_at_epoch"]
+            swapped = polled_inbox["tickets"]["maxharris1/factory#204"]["brief"]
+            assert swapped is not None and swapped["status"] == "ready"
+            assert swapped["recommended"]["kind"] == "choice"
+            assert len(swapped["choices"]) == 2
+            assert polled_inbox["tickets"]["maxharris1/factory#201"]["brief"]["recommended"] == rec_action["recommended"]
+            assert polled_inbox["tickets"]["maxharris1/factory#202"]["brief"]["recommended"] == rec_choice["recommended"]
+            assert polled_inbox["tickets"]["maxharris1/factory#203"]["brief"]["recommended"] is None
     finally:
         process.kill()
         process.wait(timeout=10)
