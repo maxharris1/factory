@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import json
 import os
+import signal
 import sqlite3
 import sys
 import threading
@@ -15,18 +16,21 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lib import worktrees
+from lib import health, worktrees
 from lib import qa_runners, qa_smoke, verify_upkeep
 from lib.factory_md import QA_RUNNERS, FactoryConfig
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
+from lib.machines_yml import orch_host
 from lib.qa_cloud import QaWorker, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
 from lib.qa_storage import S3Storage, StorageError, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
 from lib.wait import WaitError, open_queue
-from lib.commands.common import _Parser, _db_path, _device_pool, _machines_config, _machines_path, _runtime_config
+from lib.commands.common import (
+    _Parser, _db_path, _device_pool, _exit_on_term, _machines_config, _machines_path, _runtime_config,
+)
 
 
 def _qa_worker(argv: list[str]) -> int:
@@ -46,16 +50,22 @@ def _qa_worker(argv: list[str]) -> int:
                 print("orch qa-worker: another qa worker holds this database", file=sys.stderr)
                 return 1
             worker = _qa_runtime(path, config, args.orch)
-            if args.once:
-                worker.tick()
-                worker.stream_activity()
-                worker.sweep_bucket()
-                return 0
-            for task in (worker.sweep_bucket, worker.stream_activity):
-                threading.Thread(target=_forever, args=(task, args.tick_seconds), daemon=True).start()
-            while True:
-                worker.tick()
-                time.sleep(args.tick_seconds)
+            machines = health.load_machines(None)
+            signal.signal(signal.SIGTERM, _exit_on_term)
+            with health.Beater(path, health.QA_WORKER, devices=[orch_host(machines)],
+                               store=health.HealthStore(path, devices=health.known_devices(machines)),
+                               active=worker.has_active_work) as beater:
+                if args.once:
+                    beater.beat_now()
+                    worker.tick()
+                    worker.stream_activity()
+                    worker.sweep_bucket()
+                    return 0
+                for task in (worker.sweep_bucket, worker.stream_activity):
+                    threading.Thread(target=_forever, args=(task, args.tick_seconds), daemon=True).start()
+                while True:
+                    worker.tick()
+                    time.sleep(args.tick_seconds)
     except (QueueError, WaitError, OSError, sqlite3.Error, ValueError) as exc:
         print(f"orch qa-worker: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1

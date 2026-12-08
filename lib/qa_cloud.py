@@ -1175,6 +1175,12 @@ class LaneStream:
     recorded: bool = False
 
 
+_ACTIVE_QA_JOB = (
+    "recipient = ? AND (state = 'running' "
+    "OR id IN (SELECT job_id FROM qa_lanes WHERE state IN ('launching', 'running')))"
+)
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -2279,16 +2285,16 @@ class QaWorker:
             return [
                 job_from_row(row, connection)
                 for row in connection.execute(
-                    """
-                    SELECT * FROM jobs WHERE recipient = ? AND (
-                        state = 'running'
-                        OR id IN (SELECT job_id FROM qa_lanes WHERE state IN ('launching', 'running'))
-                    )
-                    ORDER BY created_at, id
-                    """,
-                    (QA_RECIPIENT,),
+                    f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY created_at, id", (QA_RECIPIENT,)
                 )
             ]
+
+    def has_active_work(self) -> bool:
+        """Whether a QA job is running or has a lane launching or running."""
+        with self.queue.connect() as connection:
+            return connection.execute(
+                f"SELECT 1 FROM jobs WHERE {_ACTIVE_QA_JOB} LIMIT 1", (QA_RECIPIENT,)
+            ).fetchone() is not None
 
     def _fail_old(self, job: Job) -> None:
         with self.queue.connect() as connection:

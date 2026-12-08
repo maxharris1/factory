@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -264,14 +265,16 @@ def test_no_secrets_in_heartbeat_rows(tmp_path: Path, monkeypatch: pytest.Monkey
         "component", "device", "bot", "pid", "started_at", "last_seen",
         "version", "interval_seconds", "stopped_at", "checked_at",
         "cycle_started_at", "last_cycle_seconds", "seen_boot", "seen_monotonic",
-        "checked_boot", "down_since",
+        "checked_boot", "down_since", "active",
     ]
     for record in values:
         (component, device, bot, pid, started, seen, version, interval, stopped, checked,
-         cycle_started, last_cycle, seen_boot, seen_monotonic, checked_boot, down_since) = record
+         cycle_started, last_cycle, seen_boot, seen_monotonic, checked_boot, down_since,
+         active) = record
         assert seen_boot is None or health._BOOT.fullmatch(seen_boot)
         assert checked_boot is None or health._BOOT.fullmatch(checked_boot)
         assert seen_monotonic is None or isinstance(seen_monotonic, float)
+        assert active in (None, 0, 1)
         assert component in health.COMPONENTS
         assert health.TOKEN.fullmatch(device)
         assert bot in ("", "claude-bot", "codex-bot", "cursor-bot")
@@ -2073,6 +2076,160 @@ def test_signin_broker_expected_only_with_a_relay(
     (broker,) = [c for c in report.components if c.component == "signin-broker"]
     assert (broker.device, broker.state, broker.configured) == ("box", "up", expected)
     assert broker not in report.down
+
+
+
+class ActiveWorker:
+    """A QaWorker stand-in for `orch qa-worker`: `tick` runs `on_tick`."""
+
+    def __init__(self, active: bool, on_tick=lambda: None):
+        self.active = active
+        self.on_tick = on_tick
+
+    def has_active_work(self) -> bool:
+        return self.active
+
+    def tick(self) -> None:
+        self.on_tick()
+
+    def stream_activity(self) -> None:
+        pass
+
+    def sweep_bucket(self) -> None:
+        pass
+
+
+@pytest.fixture
+def qa_worker(monkeypatch: pytest.MonkeyPatch):
+    """Runs `orch qa-worker` against a fake worker; restores SIGTERM after."""
+    from lib.commands import qa as qa_command
+
+    def run(db: Path, worker: ActiveWorker, *argv: str) -> int:
+        monkeypatch.setattr(qa_command, "_runtime_config", lambda path: None)
+        monkeypatch.setattr(qa_command, "_qa_runtime", lambda path, config, orch=None: worker)
+        return qa_command._qa_worker(["--db", str(db), *argv])
+
+    previous = signal.getsignal(signal.SIGTERM)
+    yield run
+    signal.signal(signal.SIGTERM, previous)
+
+
+def qa_worker_rows(db: Path) -> list[health.Heartbeat]:
+    return [r for r in health.read_heartbeats(db) or () if r.component == "qa-worker"]
+
+
+def test_qa_worker_beats_with_pid_device_version_and_active(tmp_path: Path, qa_worker) -> None:
+    db, _ = make_db(tmp_path)
+    worker = ActiveWorker(True)
+
+    assert qa_worker(db, worker, "--once") == 0
+
+    (beat,) = qa_worker_rows(db)
+    host = health.orch_host(health.load_machines(None))
+    assert (beat.device, beat.bot, beat.pid, beat.active) == (host, "", os.getpid(), 1)
+    assert beat.version == health.LOADED_VERSION
+    assert health.VERSION.fullmatch(beat.version)
+    assert beat.stopped_at is not None
+
+    worker.active = False
+    beater = health.Beater(db, "qa-worker", devices=[host], store=store(db), pid=beat.pid,
+                           active=worker.has_active_work, log=lambda line: None)
+    beater.beat_now()
+    assert [r.active for r in qa_worker_rows(db)] == [0]
+
+
+def test_the_active_column_migrates_on_an_old_health_db(tmp_path: Path) -> None:
+    db, _ = make_db(tmp_path)
+    old_schema = health._SCHEMA.replace("    active INTEGER,\n", "")
+    assert "active" not in old_schema
+    with sqlite3.connect(health.health_path(db)) as connection:
+        connection.execute(old_schema)
+        connection.execute(
+            f"INSERT INTO {health.TABLE} (component, device, bot, pid, last_seen, interval_seconds) "
+            "VALUES ('poller', 'box', '', 7, ?, 15.0)", (NOW,))
+    connection.close()
+
+    (old,) = health.read_heartbeats(db) or ()
+    assert old.active is None
+
+    store(db).beat("qa-worker", "box", pid=8, active=True)
+    rows = {r.component: r for r in health.read_heartbeats(db) or ()}
+    assert (rows["poller"].active, rows["qa-worker"].active) == (None, 1)
+
+
+@pytest.mark.parametrize("how", ["interrupt", "sigterm"])
+def test_qa_worker_marks_stopped_on_keyboard_interrupt_and_sigterm(
+    tmp_path: Path, qa_worker, how: str,
+) -> None:
+    db, _ = make_db(tmp_path)
+
+    def tick() -> None:
+        if how == "interrupt":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+
+    worker = ActiveWorker(True, on_tick=tick)
+    if how == "interrupt":
+        assert qa_worker(db, worker) == 130
+    else:
+        with pytest.raises(SystemExit) as exit_:
+            qa_worker(db, worker)
+        assert exit_.value.code == 143
+
+    (beat,) = qa_worker_rows(db)
+    assert beat.stopped_at is not None
+    assert health.classify(beat, time.time()) == ("down", "stopped")
+
+
+@pytest.mark.parametrize(
+    "last_seen, version, state, stale_code",
+    [
+        (NOW - 10, "0123456789ab", "up", False),
+        (NOW - 60, "0123456789ab", "stale", False),
+        (NOW - 600, "0123456789ab", "down", False),
+        (NOW - 10, "ba9876543210", "up", True),
+    ],
+)
+def test_build_report_classifies_qa_worker_and_flags_stale_code(
+    last_seen: float, version: str, state: str, stale_code: bool,
+) -> None:
+    beat = row(component="qa-worker", bot="", last_seen=last_seen, version=version, active=1)
+    report = health.build_report((beat,), NOW, checkout_version="0123456789ab")
+
+    (worker,) = [c for c in report.components if c.component == "qa-worker"]
+    assert (worker.state, worker.stale_code, worker.active) == (state, stale_code, True)
+    (data,) = [c for c in health.report_json(report, NOW)["components"]
+               if c["component"] == "qa-worker"]
+    assert (data["active"], data["stale_code"]) == (True, stale_code)
+
+
+@pytest.mark.parametrize("qa_storage", [True, False])
+def test_qa_worker_expected_only_when_a_project_sets_qa_storage(
+    tmp_path: Path, qa_storage: bool,
+) -> None:
+    machines = machines_config(tmp_path)
+    config = orch()
+    config.projects = (SimpleNamespace(qa_storage=SimpleNamespace() if qa_storage else None),)
+    registry = health.expected_components(machines, config)
+    slots = [s for s in registry.slots if s.component == "qa-worker"]
+    assert slots == ([health.Slot("qa-worker", ("box",))] if qa_storage else [])
+
+    db, _ = make_db(tmp_path)
+    store(db).beat("poller", "box", pid=1)
+    report = health.build_report(health.read_heartbeats(db) or (), NOW, expected=registry)
+    missing = [c for c in report.components if c.component == "qa-worker"]
+    if qa_storage:
+        assert [(c.state, c.reason) for c in missing] == [("down", health._never("qa-worker"))]
+        assert missing[0] in report.down
+    else:
+        assert missing == []
+
+    store(db).beat("qa-worker", "box", pid=2, active=False)
+    report = health.build_report(health.read_heartbeats(db) or (), NOW, expected=registry)
+    (worker,) = [c for c in report.components if c.component == "qa-worker"]
+    assert (worker.state, worker.configured, worker.active) == ("up", qa_storage, False)
+    assert worker not in report.down
 
 
 def test_heartbeats_record_the_commit_the_process_loaded(tmp_path: Path) -> None:
