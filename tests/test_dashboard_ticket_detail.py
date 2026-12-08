@@ -26,6 +26,7 @@ from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_
 from lib.dashboard_pages import story, ticket_detail
 from lib.exposure import Exposure
 from lib.dashboard_pages.common import duration, ticket_page_href
+from lib.dashboard_static import read_asset
 from lib.dashboard_pages.shell import PX_ACTIONS, PX_STATE
 from lib.dashboard_pages.journey_canvas import TINT
 from tests import test_dashboard_attention_actions as attention
@@ -4388,3 +4389,65 @@ def test_a_queued_ticket_s_replay_opens_the_finished_job_s_stream_without_a_reco
     assert snap["open"]["hidden"] is False and f"job {DRAWER_JOB[:8]}" in snap["open"]["head"]
     assert snap["streams"] == [("open", stream), ("close", stream)], snap["open"]["body"]
     assert snap["ended"]["badge"] == "REPLAY"
+
+
+BROWSER_PAGES = {"floor": ("fl-work", ""), **DRAWER_PAGES}
+FRAMES = f"/api/jobs/{DRAWER_JOB}/browser/frames/"
+
+
+def _shot(seq: int, frame: str, url: str, action: str) -> list:
+    return ["frame", [-1, {"seq": seq, "ts": 1800000000.0 + seq, "kind": "browser", "frame_id": frame, "url": url,
+                           "action": action, "key_moment": False}]]
+
+
+def _browser(tmp_path: Path, page: str, actions: list, has_browser: bool = False) -> dict:
+    from tests.test_dashboard_floor import _run_drawer
+    snapshot = _stoppable(_snapshot(tmp_path))
+    _review(snapshot)["telemetry"]["has_browser"] = has_browser
+    root, hash_ = BROWSER_PAGES[page]
+    return _run_drawer(tmp_path, snapshot, [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], *actions],
+                       page=page, root=root, hash_=hash_)
+
+
+@needs_node
+@pytest.mark.parametrize("page", BROWSER_PAGES)
+@pytest.mark.parametrize(("has_browser", "frames", "shown"), [
+    (False, [], False), (True, [], True), (False, [_shot(1, "000001", "http://a/", "click")], True),
+], ids=["no-browser", "has-browser", "browser-record"])
+def test_the_browser_panel_shows_only_for_jobs_with_browser_activity(tmp_path: Path, page: str, has_browser: bool,
+                                                                     frames: list, shown: bool) -> None:
+    seen = _browser(tmp_path, page, [*frames, ["snap", "seen"]], has_browser)["seen"]
+    assert seen["browser"]["hidden"] is not shown and seen["browser"]["summary"] == "Browser"
+    assert (seen["browser"]["src"] is not None) is bool(frames)
+    assert "innerHTML" not in read_asset("js/session_drawer.js")
+
+
+@needs_node
+@pytest.mark.parametrize("page", BROWSER_PAGES)
+def test_a_browser_record_renders_the_latest_frame_and_its_overlay(tmp_path: Path, page: str) -> None:
+    seen = _browser(tmp_path, page, [_shot(1, "000001", "http://a/one", "navigate"),
+                                     _shot(2, "000002", "http://a/two", "click #save"), ["snap", "seen"]])["seen"]
+    at = time.strftime("%H:%M:%S", time.localtime(1800000002.0))
+    assert seen["browser"] == {"hidden": False, "open": True, "summary": "Browser", "src": FRAMES + "000002.jpg",
+                               "img": True, "url": "http://a/two", "action": "click #save", "ts": at, "mode": "LIVE",
+                               "pressed": "false", "expired": False}
+    assert seen["frames"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("page", BROWSER_PAGES)
+def test_an_expired_frame_shows_a_placeholder_and_the_transcript_keeps_streaming(tmp_path: Path, page: str) -> None:
+    snap = _browser(tmp_path, page, [
+        _shot(1, "000001", "http://a/one", "navigate"), _shot(2, "000002", "http://a/two", "click"),
+        ["img", ["error", 0]], ["snap", "stale"], ["img", ["error", -1]], ["snap", "expired"],
+        ["frame", [-1, {"seq": 3, "ts": 1800000003.0, "kind": "assistant", "text": "still here"}]], ["snap", "said"],
+        _shot(4, "000004", "http://a/four", "type"), ["snap", "next"],
+        ["key", "Escape"], ["img", ["error", -1]], ["snap", "closed"]])
+    assert snap["stale"]["browser"]["expired"] is False and snap["stale"]["browser"]["img"] is True
+    expired = snap["expired"]["browser"]
+    assert expired["expired"] is True and expired["img"] is False and expired["url"] == "http://a/two"
+    assert [(r["seq"], r["text"]) for r in snap["said"]["transcript"]] == [(3, "still here")]
+    assert snap["said"]["browser"]["expired"] is True
+    nxt = snap["next"]["browser"]
+    assert (nxt["expired"], nxt["img"], nxt["src"]) == (False, True, FRAMES + "000004.jpg")
+    assert snap["closed"]["hidden"] is True

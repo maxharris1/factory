@@ -65,3 +65,13 @@ background:var(--dim);color:var(--text-2);font:11px/1.45 var(--mono)}
 .sd-agent-desc{flex:1;min-width:0;overflow-wrap:anywhere;color:var(--text-2)}
 @keyframes sd-in{from{transform:translateX(100%)}}
 @media (prefers-reduced-motion:reduce){.sd-panel{animation:none}}
+.sd-browser-stage{position:relative;margin-top:6px;min-height:2.5em}
+.sd-browser-img{display:block;max-width:100%;height:auto}
+.sd-browser-img[hidden],.sd-browser-expired[hidden]{display:none}
+.sd-browser-bar{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:8px;padding:2px 6px;
+background:color-mix(in srgb,var(--panel) 85%,transparent);font:11px/1.4 var(--mono)}
+.sd-browser-url{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sd-browser-action,.sd-browser-ts{flex:none;color:var(--muted)}
+.sd-browser-mode{flex:none;padding:0 6px;font:600 11px/1.4 var(--mono);color:var(--ok);background:var(--dim);
+border:1px solid var(--ok);cursor:pointer}
+.sd-browser-expired{margin:0;padding:2.5em 8px 1em;color:var(--muted);text-align:center}

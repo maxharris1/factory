@@ -17,6 +17,7 @@ from lib.dashboard import redact
 from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, Spawn, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
 from lib.dispatch.cycle_clock import CycleClock
+from lib.dispatch.poll import NudgeReader
 from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
 from lib.feeder import Feeder
 from lib.grok_delivery import GrokDeliveryError, wake_delivery
@@ -204,6 +205,18 @@ def _settings_watcher(
         log=_log_stderr,
         linear_key_env=config.linear.api_key_env if config.linear else None,
     )
+
+
+def _nudge_reader(orch_path: Path | None) -> NudgeReader | None:
+    """None under an ssh push: the dashboard and its hints live on another host."""
+    config, findings = load_orch_yml(orch_path if orch_path is not None else ROOT / "orch.yml",
+                                     allow_placeholders=True)
+    if config is None or any(item.severity == "error" for item in findings):
+        return None
+    settings = config.dashboard.settings
+    if settings is None or config.dashboard.push.transport == "ssh":
+        return None
+    return NudgeReader(Path(settings.spool))
 
 
 def _migrate_usage(path: Path) -> bool:
@@ -474,7 +487,9 @@ def _poll(argv: list[str]) -> int:
                     PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)
                 else:
                     stopper = StopAtBoundary()
-                    loop = PollLoop(dispatcher, source, sleep=stopper.sleep)
+                    loop = PollLoop(
+                        dispatcher, source, sleep=stopper.sleep, nudges=_nudge_reader(args.orch)
+                    )
                     # dashboard.push.live: watch orch.db for changes between and
                     # during cycles; stopped on the way out, so a stop starts no push.
                     watcher = pusher if isinstance(pusher, LivePusher) else None

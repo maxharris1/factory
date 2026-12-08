@@ -259,6 +259,7 @@ is cached 60 seconds, and a session past 30 GitHub reads in a minute gets
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import hashlib
 import hmac
@@ -1248,6 +1249,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 REFUSED_FIRST_LINE = re.compile(r"\s*(?:<!--\s*orch:v1\b|`orch:v1\b|/ok\b)")
 OAUTH_APP_TOKEN = re.compile(r"gho_[A-Za-z0-9]+")
 MAX_PENDING = 20
+NUDGE_FILE = ".nudge"
+MAX_NUDGES = 20
 MAX_REQUEST_BYTES = 80 * 1024
 REQUEST_FILE = re.compile(r"([A-Za-z0-9_-]{16,64})\.json")
 DEVICE_ERRORS = {
@@ -2510,6 +2513,7 @@ class ActOutcome(NamedTuple):
     result: Literal["posted", "spooled"]
     status: int
     body: dict
+    key: tuple[str, str]
 
 
 def _act_body(spec: ActionSpec, row: dict, wait: dict, words: str, head: str | None, number: int | None) -> str:
@@ -3510,6 +3514,7 @@ class Spool:
         self.fd = open_root(path)
         self.lock = threading.Lock()
         self.stamped = ""
+        self.nudges: collections.deque[dict] = collections.deque(maxlen=MAX_NUDGES)
 
     def submit(self, request: dict, applied: set[str], limit: int | None = None) -> None:
         with self.lock:
@@ -3547,6 +3552,26 @@ class Spool:
             with contextlib.suppress(OSError):
                 os.unlink(temp, dir_fd=self.fd)
             raise ApiError(500, "spool") from None
+
+    def nudge(self, repo: str, ticket_id: str, at: str) -> None:
+        """Best effort hint that wakes the poller (#3906). The dot name never
+        matches REQUEST_FILE, so settings apply and the pending cap ignore it."""
+        temp = f"{NUDGE_FILE}.tmp"
+        with self.lock:
+            self.nudges.append({"repo": repo, "ticket_id": ticket_id, "at": at})
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temp, dir_fd=self.fd)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW
+                with os.fdopen(os.open(temp, flags, 0o640, dir_fd=self.fd), "wb") as handle:
+                    os.fchmod(handle.fileno(), 0o640)
+                    handle.write(json.dumps(list(self.nudges)).encode())
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.rename(temp, NUDGE_FILE, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp, dir_fd=self.fd)
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -4129,6 +4154,8 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             audit.append({**entry, "result": "spooled", "url": None, "request_id": outcome.body["id"]})
         else:
             audit.append({**entry, "result": "posted", "url": outcome.body["url"]})
+        if (spool := self.server.spool) is not None:
+            spool.nudge(*outcome.key, at)
         return outcome.status, outcome.body, []
 
     def _steer(self, actions: Actions, session: Session | None, payload: dict):
@@ -4256,7 +4283,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
             spool.submit(request, applied_ids(status), MAX_REQUEST_BYTES)
-            return ActOutcome("spooled", 202, {"id": request["id"]})
+            return ActOutcome("spooled", 202, {"id": request["id"]}, (row["repo"], row["ticket_id"]))
         if target is None or (spec.head_bound and target.kind != "pull"):
             raise ApiError(409, "no-target")
         if spec.head_bound:
@@ -4264,7 +4291,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             if current != head:
                 raise ApiError(409, "head-changed", head=current)
         url = actions.post_as_approver(session, target, _act_body(spec, row, wait, words, head, target.number))
-        return ActOutcome("posted", 201, {"url": url})
+        return ActOutcome("posted", 201, {"url": url}, (row["repo"], row["ticket_id"]))
 
     def _label(self, actions: Actions, session: Session | None, payload: dict):
         assert session is not None
