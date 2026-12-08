@@ -23,7 +23,8 @@ from lib.routing_settings import (
 from lib.schema import EFFORTS
 from tests.test_dashboard import NOW, seeded
 from tests.dashboard_test_support import (
-    ROUTING_EDITOR, SCOPED_PICK, SET_ACTION, SIGNED_IN, _inner, _place_harness, _run_page, needs_node, run_harness,
+    CANCEL_RESET, CONFIRM_RESET, DISCARD, RESET, ROUTING_EDITOR, SAVE, SIGNED_IN, _ctl, _diff, _drive, _exists,
+    _grab_harness, _inner, _posts, _reads, _result_row, _run_page, _set, _with_results, needs_node, run_harness,
 )
 from tests.dashboard_test_support import browser, needs_chrome  # noqa: F401
 from tests.test_harness_report import Db, _seed_claude_codex_and_gemini
@@ -1412,15 +1413,6 @@ def test_the_system_page_mounts_the_panel_directly_after_role_routing(tmp_path):
     assert [name for name, page in pages.items() if 'id="routing-editor"' in page] == ["health.html"]
 
 
-def _grab_harness() -> str:
-    return _place_harness().replace(
-        "    } else if (kind === 'put') {",
-        "    } else if (kind === 'grab') {\n"
-        "      steps.push({grab: ids[arg].children.map(c => c.html()).join('')});\n"
-        "    } else if (kind === 'put') {",
-    )
-
-
 @needs_node
 def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_path):
     db, log = seeded(tmp_path / "db")
@@ -1442,111 +1434,17 @@ def test_a_poll_redraws_the_panel_in_place_and_keeps_the_scroll_position(tmp_pat
         assert not re.search(r"<(form|button|input|select|textarea)\b", html)
 
 
-FETCH = "global.fetch = (url, opts) => {\n"
-STATUS_FETCH = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
-ACT_KEY = "    } else if (kind === 'key') {\n"
-READ_ACTION = (
-    "    } else if (kind === 'read') {\n"
-    "      const node = pick(arg);\n"
-    "      if (!node) throw new Error('nothing to read: ' + JSON.stringify(arg));\n"
-    "      steps.push({read: {value: node.value, checked: node.checked, disabled: node.disabled,\n"
-    "        text: node.textContent, cls: node.className, connected: node.isConnected}});\n"
-    "    } else if (kind === 'exists') {\n"
-    "      steps.push({exists: !!pick(arg)});\n"
-    "    } else if (kind === 'settle') {\n"
-    "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
-    "    } else if (kind === 'fetched') {\n"
-    "      steps.push({fetched: fetched.slice()});\n"
-    "    } else if (kind === 'page') {\n"
-    "      steps.push({page: body.children.map(c => c.attrs.id ? '#' + c.attrs.id : c.html())});\n"
-)
 KEPT = re.compile(
     r'<span class="re-edit">.*?</span>|<select[^>]*>.*?</select>|<span class="re-sum[^"]*">[^<]*</span>'
     r'|<div class="re-form">.*?</div>'
 )
-SAVE = {"attr": {"data-op": "save"}}
 READ_ONLY_NOTE = '<p class="re-readonly">read-only: sign-in is not available here</p>'
-DISCARD = {"attr": {"data-op": "discard"}}
-RESET = {"attr": {"data-op": "reset"}}
-CONFIRM_RESET = {"attr": {"data-op": "confirm-reset"}}
-CANCEL_RESET = {"attr": {"data-op": "cancel-reset"}}
 CONFIRM_BOX = {"cls": "re-confirm"}
 OUT = {"cls": "re-out"}
 
 
-def _editor_harness(session: dict | None, replies: list[dict] | None = None) -> str:
-    harness = _grab_harness()
-    for needle in (FETCH, STATUS_FETCH, ACT_KEY, SCOPED_PICK[0]):
-        assert needle in harness
-    stub = "" if session is None else (
-        "  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
-        f"    Promise.resolve({json.dumps(session)})}});\n"
-    )
-    stub += (
-        "  if (url === '/api/settings') {\n"
-        "    const post = {url, method: opts.method, csrf: opts.headers && opts.headers['X-Factory-CSRF'],\n"
-        "      body: opts.body === undefined ? null : JSON.parse(opts.body)};\n"
-        "    steps.push({post});\n"
-        "    const reply = replies.length ? replies.shift() : {status: 500, body: {error: 'unexpected'}};\n"
-        "    if (reply.network) return Promise.reject(new Error('offline'));\n"
-        "    return Promise.resolve({ok: reply.status >= 200 && reply.status < 300, status: reply.status,\n"
-        "      json: () => Promise.resolve(reply.body)});\n"
-        "  }\n"
-    )
-    init = f"const fetched = [];\nconst replies = {json.dumps(list(replies or []))};\n"
-    return (harness.replace(FETCH, init + FETCH + "  fetched.push(url);\n")
-            .replace(STATUS_FETCH, stub + STATUS_FETCH)
-            .replace(ACT_KEY, SET_ACTION + READ_ACTION + ACT_KEY).replace(*SCOPED_PICK))
-
-
-def _drive(tmp_path, snapshot, actions=(), *, session=SIGNED_IN, ids=("routing-editor",), replies=()) -> dict:
-    return run_harness(tmp_path / "run", _editor_harness(session, replies), page_script(snapshot.get("statechart")),
-                       snapshot, "health", list(ids), list(actions))
-
-
-def _posts(out) -> list[dict]:
-    return [step["post"] for step in out["steps"] if "post" in step]
-
-
-def _exists(out) -> list[bool]:
-    return [step["exists"] for step in out["steps"] if "exists" in step]
-
-
-def _result_row(request_id, *, op="save", result="applied", new="v2", previous="v1", error=None, target="routing"):
-    return {
-        "id": request_id, "actor": "maxharris1", "requested_at": "2027-01-15T07:59:00Z",
-        "applied_at": "2027-01-15T08:00:00Z", "device": None, "field": op,
-        "previous": previous, "new": new, "result": result, "error": error,
-        "backup": None, "restarted": [], "pending": [], "version": None,
-        "target": target, "account": None,
-    }
-
-
-def _with_results(snapshot, *rows, at=None):
-    copied = json.loads(json.dumps(snapshot))
-    copied["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5 if at is None else at
-    copied["settings"] = {"results": list(rows)}
-    return copied
-
-
-def _ctl(harness, role, what="percent"):
-    return {"attr": {"aria-label": f"{harness} {role} {what}"}}
-
-
-def _diff(harness):
-    return {"attr": {"aria-label": f"{harness} difficulty"}}
-
-
-def _set(spec, **props):
-    return ["set", {"pick": spec, "props": props}]
-
-
 def _total_of(role):
     return {"within": {"cls": "re-total", "attr": {"data-role": role}}, "cls": "re-sum"}
-
-
-def _reads(out) -> list[dict]:
-    return [step["read"] for step in out["steps"] if "read" in step]
 
 
 def _two_polls(tmp_path):

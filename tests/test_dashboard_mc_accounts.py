@@ -2563,9 +2563,9 @@ APPEND_ACTION = (
 
 
 def _drive_mix(tmp_path, snapshot, actions, *, replies=(QUEUED_REPLY,), session=SIGNED_IN):
-    harness = live_editor._editor_harness(session, replies)
+    harness = legacy._editor_harness(session, replies)
     return run_harness(
-        tmp_path, harness.replace(live_editor.ACT_KEY, DOUBLE_CLICK + TYPE_ACTION + APPEND_ACTION + live_editor.ACT_KEY),
+        tmp_path, harness.replace(legacy.ACT_KEY, DOUBLE_CLICK + TYPE_ACTION + APPEND_ACTION + legacy.ACT_KEY),
         render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], actions,
     )
 
@@ -4797,11 +4797,11 @@ def test_add_model_keeps_focus_value_and_caret_across_polls(tmp_path, base):
     snapshot = _ordered_catalog_snapshot(base, version=7)
     newer = copy.deepcopy(snapshot)
     newer["generated_at_epoch"] += 5
-    harness = live_editor._editor_harness(SIGNED_IN, [])
+    harness = legacy._editor_harness(SIGNED_IN, [])
     for needle in (legacy.DETACH_BLURS[0], legacy.FOCUS_MOVES_CARET[0]):
         assert needle in harness
     harness = ("let slugNode = null;\n" + harness.replace(*legacy.DETACH_BLURS).replace(*legacy.FOCUS_MOVES_CARET)
-               .replace(live_editor.ACT_KEY, TYPE_ACTION + CARET_ACTIONS + live_editor.ACT_KEY))
+               .replace(legacy.ACT_KEY, TYPE_ACTION + CARET_ACTIONS + legacy.ACT_KEY))
     out = run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], [
         ["type", {"pick": SLUG_INPUT, "value": "gem-new"}],
         ["select", {"pick": SLUG_INPUT, "start": 2, "end": 5}], ["caret", None],
@@ -4831,7 +4831,7 @@ RELEASE_ACTION = (
 def _drive_qa_fixture(tmp_path, base, actions, *, stubbed=True, browser_focus=False, stub=QA_STUB):
     snapshot = _ordered_catalog_snapshot(base)
     assert snapshot["routing_editor"]["version"] is None
-    harness = live_editor._editor_harness(None, [])
+    harness = legacy._editor_harness(None, [])
     assert harness.count("\neval(script);\n") == 1
     if stubbed:
         harness = harness.replace(
@@ -4842,7 +4842,7 @@ def _drive_qa_fixture(tmp_path, base, actions, *, stubbed=True, browser_focus=Fa
         actions_js += CARET_ACTIONS + RELEASE_ACTION
     lane = [["poll", snapshot] if action == LANE_POLL else action for action in actions]
     return run_harness(
-        tmp_path, harness.replace(live_editor.ACT_KEY, actions_js + live_editor.ACT_KEY),
+        tmp_path, harness.replace(legacy.ACT_KEY, actions_js + legacy.ACT_KEY),
         render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], lane,
     )
 
@@ -5628,7 +5628,7 @@ def test_check_sign_in_checks_declared_devices_and_tracks_each_receipt(tmp_path,
         first, result("request-box", "box", "refused", error="not-approver"),
         result("request-pc", "pc", "failed", error="doctor-db"),
     )
-    out = run_harness(tmp_path, live_editor._editor_harness(SIGNED_IN, replies), render_static_assets(snap)["app.js"],
+    out = run_harness(tmp_path, legacy._editor_harness(SIGNED_IN, replies), render_static_assets(snap)["app.js"],
                       snap, "accounts", ["mc-accounts", "routing"], [
                           ["read", button], ["click", button], ["click", button], SETTLE, ["read", status],
                           ["poll", first], ["read", status], ["poll", second], ["read", status], ["read", button],
@@ -5660,7 +5660,7 @@ def test_check_sign_in_respects_read_only_rows_and_signed_out_server_markup(tmp_
         {"name": "display-only", "harness": "codex", "signed_in_on": declarations},
     ])
     button = {"attr": {"data-op": "doctor"}, "within": {"attr": {"data-account": "team"}}}
-    out = run_harness(tmp_path, live_editor._editor_harness({"signed_in": False}), render_static_assets(snap)["app.js"],
+    out = run_harness(tmp_path, legacy._editor_harness({"signed_in": False}), render_static_assets(snap)["app.js"],
                       snap, "accounts", ["mc-accounts"], [["click", button], SETTLE, ["read", button]])
     html = out["html"]["mc-accounts"]
     assert "Sign in with GitHub" in html
@@ -5684,7 +5684,7 @@ def test_check_sign_in_keeps_successful_receipts_alongside_submission_failures(t
     ]
     settled = live_editor._with_results(snap, {"id": "mac-request", "target": "account", "field": "doctor",
                                                "account": "team", "device": "mac", "result": "applied", "new": "ok"})
-    out = run_harness(tmp_path, live_editor._editor_harness(SIGNED_IN, replies), render_static_assets(snap)["app.js"],
+    out = run_harness(tmp_path, legacy._editor_harness(SIGNED_IN, replies), render_static_assets(snap)["app.js"],
                       snap, "accounts", ["mc-accounts"], [
                           ["click", button], SETTLE, ["read", button], ["poll", settled],
                           ["read", status], ["read", button],
@@ -6078,7 +6078,7 @@ def _add_ctl(**attrs):
 
 
 def _drive_add(tmp_path, snapshot, steps, replies=(), *, session=SIGNED_IN):
-    return run_harness(tmp_path, live_editor._editor_harness(session, replies),
+    return run_harness(tmp_path, legacy._editor_harness(session, replies),
                        render_static_assets(snapshot)["app.js"], snapshot, "accounts",
                        ["mc-accounts"], steps)
 
@@ -6781,9 +6781,9 @@ def test_mix_name_keeps_focus_value_and_caret_across_polls(tmp_path, base):
     snapshot = _named_snapshot(base, "")
     newer = copy.deepcopy(snapshot)
     newer["generated_at_epoch"] += 5
-    harness = live_editor._editor_harness(SIGNED_IN, [])
+    harness = legacy._editor_harness(SIGNED_IN, [])
     harness = ("let slugNode = null;\n" + harness.replace(*legacy.DETACH_BLURS).replace(*legacy.FOCUS_MOVES_CARET)
-               .replace(live_editor.ACT_KEY, TYPE_ACTION + CARET_ACTIONS + live_editor.ACT_KEY))
+               .replace(legacy.ACT_KEY, TYPE_ACTION + CARET_ACTIONS + legacy.ACT_KEY))
     out = run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "accounts", ["routing"], [
         _type_name("canary"), ["select", {"pick": MIX_NAME, "start": 2, "end": 5}], ["caret", None],
         ["poll", newer], ["caret", None],
