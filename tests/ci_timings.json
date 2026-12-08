@@ -108,7 +108,6 @@
   "tests/test_dashboard_evals_view.py": 9.38,
   "tests/test_dashboard_floor.py": 8.07,
   "tests/test_dashboard_flowmap.py": 0.5,
-  "tests/test_dashboard_golden.py": 2.62,
   "tests/test_dashboard_harness_report.py": 0.5,
   "tests/test_dashboard_heal.py": 0.5,
   "tests/test_dashboard_http.py": 222.9,
