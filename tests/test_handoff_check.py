@@ -92,6 +92,26 @@ def test_an_inline_triple_backtick_span_before_the_live_section_is_still_refused
     assert "Features:" in found[0]
 
 
+@pytest.mark.parametrize("kind", ["plan", "ready"])
+@pytest.mark.parametrize(
+    ("section", "line", "reason"),
+    [
+        ("I booted a scratch lane.\n", "I booted a scratch lane.",
+         "not a `- ` entry or an indented line continuing one"),
+        ("- **ac-1, desktop.** The card renders.\n", "- **ac-1, desktop.** The card renders.",
+         "not a scenario, regression lane or not-live entry"),
+        ("- qa-1 (ac-1): Open the card.\n", "- qa-1 (ac-1): Open the card.", "qa-1 has no Pass: line"),
+    ],
+)
+def test_a_live_section_that_does_not_parse_is_refused(kind: str, section: str, line: str, reason: str) -> None:
+    action, body = LIVE_JOBS[kind]
+    body = body.replace(LIVE, f"## Verify, live\n{section}")
+    found = _check(_job(action), body, "2026-12-14T23:59:59Z")
+    assert len(found) == 1
+    assert line in found[0]
+    assert reason in found[0]
+
+
 def test_a_ready_whose_fenced_output_starts_at_column_zero_passes() -> None:
     body = (
         f"{HEADER}\nWhat changed.\n\n## Proof\n"
