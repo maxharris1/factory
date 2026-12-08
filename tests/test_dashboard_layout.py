@@ -45,7 +45,6 @@ from tests.dashboard_test_support import (
     _section,
     _snapshot,
     _text,
-    attention_count,
     needs_node,
     seeded,
 )
@@ -58,6 +57,7 @@ from tests.test_dashboard import (
     add_job,
     add_ticket,
 )
+from tests.test_dashboard_story import _query, _story
 
 NAV = (  # nav order (#78, #92, #777)
     "index.html", "job.html", "activity.html", "efficiency.html", "health.html",
@@ -654,27 +654,36 @@ def test_running_job_carries_its_flow(tmp_path: Path) -> None:
     }
 
 
+def _journey(article: str) -> str:
+    return re.search(r'<ol class="journey">.*?</ol>', article, re.S).group(0)
+
+
+@needs_node
 def test_ticket_page_shows_the_path_and_current_state(tmp_path: Path) -> None:
-    article = _ticket_page(_snapshot(tmp_path), "h-review")
-    runlog = re.search(r'<ol class="runlog">(.*?)</ol>', article, re.S).group(1)
-    assert re.findall(r'data-state="([^"]+)"', runlog) == [
-        "intake", "building", "review", "fixing", "review"]
-    assert re.findall(r'class="[^"]*\bnow\b[^"]*"[^>]*data-state="([^"]+)"', runlog) == ["review"]
+    snapshot = _snapshot(tmp_path)
+    article = _story(tmp_path, snapshot, _query(ticket_address(_job_row(snapshot, "h-review"))))
+    journey = _journey(article)
+    assert re.findall(r'data-state="([^"]+)"', journey) == ["intake", "building", "review", "fixing", "review"]
+    assert re.findall(r'data-state="([^"]+)" [^>]*aria-pressed="true"', journey) == ["review"]
+    now = re.search(r'<li class="st-row now review".*?</li>', article, re.S)
+    assert now and "review · now" in _text(now.group(0)), article
     text = _text(article)
     assert "round 2 of 3" in text
-    assert "33m 20s in review" in text
+    assert "33m 2" in text  # time in state, ticking from 33m 20s
     assert "intake → building → review → fixing → review" in article
     assert "codex" in text and "cleffy#40" in text
 
 
+@needs_node
 def test_every_running_and_queued_job_opens_on_its_ticket_page(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    html = _no_script(render_pages(snapshot)["job.html"])
+    html = _no_script(render_pages(snapshot)["tickets.html"])
     for row in snapshot["running"] + snapshot["queued"]:
-        article = _ticket_page(snapshot, row["job"])
-        assert f'<article class="jobpage ticketpage" data-ticket="{ticket_address(row)}">' in article, row["job"]
+        article = _story(tmp_path / row["job"], snapshot, _query(ticket_address(row)))
+        assert article.startswith(
+            f'<article class="jobpage ticketpage st-page" data-ticket="{ticket_address(row)}">'), row["job"]
         assert 'id="liverun-job-' in article, row["job"]
-    board = _section(html, "pipeline") + _section(html, "shipped")
+    board = _section(html, "mc-tk-body") + _section(html, "mc-tk-shipped-body")
     for row in snapshot["tickets"]:
         assert f'href="{ticket_page_href(row)}"' in board, ticket_address(row)
     for job in ("h-review", "r-codex-"):
@@ -682,6 +691,7 @@ def test_every_running_and_queued_job_opens_on_its_ticket_page(tmp_path: Path) -
     assert 'href="job.html#job-' not in board
 
 
+@needs_node
 def test_a_job_with_no_ticket_state_still_gets_a_run_log(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
@@ -691,9 +701,10 @@ def test_a_job_with_no_ticket_state_still_gets_a_run_log(tmp_path: Path) -> None
     assert job["round"] is None
     assert job["flow"]["state"] is None
     assert job["flow"]["path"] == ["intake", "building"]
-    article = _ticket_page(snapshot, "orphan-b")
-    (runlog,) = re.findall(r'<ol class="runlog">.*?</ol>', article, re.S)
-    assert not re.search(r'class="[^"]*\bnow\b', runlog)
+    article = _story(tmp_path / "story", snapshot, _query(ticket_address(_job_row(snapshot, "orphan-b"))))
+    assert re.findall(r'data-state="([^"]+)"', _journey(article)) == ["intake", "building"]
+    assert not re.search(r'<div class="jd-cap[^"]*\bnow\b', article)
+    assert "state not recorded" in _text(article)
 
 
 # --- no-JS rendering ---------------------------------------------------------------------
@@ -768,80 +779,83 @@ def test_no_device_checkout_path_reaches_any_page(tmp_path: Path, monkeypatch: p
 @needs_node
 def test_the_harness_takes_an_action_list_past_the_linux_argument_cap(tmp_path: Path) -> None:
     padding = "x" * 200_000
-    out = _run_page(tmp_path, _snapshot(tmp_path), "main", ["link"], actions=[["pad", padding]])
+    out = _run_page(tmp_path, _snapshot(tmp_path), "floor", ["link"], actions=[["pad", padding]])
     assert len(json.dumps([["pad", padding]]).encode()) > 131072
     assert out["steps"] == []
 
 
 JOB = BAR + ["hud", "ticket-filter", "pipeline", "shipped", "tickets", "flow-template"]
+MC_FLOOR_IDS = BAR + ["hud", "fl-line", "fl-work", "fl-headroom", "fl-tape", "mc-inbox-n", "mc-inbox-say",
+                      "mc-tab-machine"]
+MC_TICKETS_IDS = BAR + ["hud", "mc-tk-search", "mc-tk-projects", "mc-tk-states", "mc-tk-open", "mc-tk-count",
+                        "mc-tk-views", "mc-tk-body", "mc-tk-shipped", "mc-tk-shipped-count", "mc-tk-shipped-body",
+                        "mc-tk-log", "mc-tk-log-count", "mc-tk-log-filters", "mc-tk-log-body"]
 
 
 @needs_node
 def test_script_renders_the_main_page_live(tmp_path: Path) -> None:
     snapshot = _held_more_than_running(tmp_path)
-    panels = ["needs-max", "intake", "lanes", "just-happened"]
-    out = _run_page(tmp_path, snapshot, "main", BAR + ["hud"] + panels, actions=[["record", "after"]])
+    out = _run_page(tmp_path, snapshot, "floor", MC_FLOOR_IDS, actions=[["record", "after"]])
     assert "LIVE" in out["text"]["link-text"]
-    for panel in panels:
+    for panel in ("fl-work", "fl-headroom", "fl-tape"):
         assert out["dump"][panel].count("\n h2") == 1, (panel, out["dump"][panel])
-    kids = out["steps"][0]["kids"]
-    assert [kids.index(panel) for panel in panels] == sorted(kids.index(panel) for panel in panels), kids
-    assert attention_count(out) == "3"
-    lanes = out["dump"]["lanes"]
-    assert f"a.tile.codex[href={ticket_page_href(_job_row(snapshot, 'r-codex-'))}]" in lanes
+    assert "Queue" in out["text"]["fl-line"] and "waits on" in out["text"]["fl-line"]
+    assert out["text"]["mc-inbox-n"] == "2"
+    work = out["dump"]["fl-work"]
+    assert f"a.tile.codex[href={ticket_page_href(_job_row(snapshot, 'r-codex-'))}]" in work
     for needle in ("cleffy#13", "codex", "review", "3/3", "T+ ", "overdue", "DISABLED",
                    "stale"):
-        assert needle in out["text"]["lanes"], (needle, lanes)
+        assert needle in out["text"]["fl-work"], (needle, work)
     # #63 FU-1: pc holds 2 slots with 1 job running; the lane is full.
-    pc = lanes[lanes.index("[data-device=pc]") :]
+    pc = work[work.index("[data-device=pc]") :]
     pc = pc[: pc.index("[data-device=", 1)] if "[data-device=" in pc[1:] else pc
     assert '"2 / 2 slots"' in pc and '"held"' in pc and '"idle"' not in pc
-    queue = lanes[lanes.index("[data-device=queue]") : lanes.index("[data-device=", lanes.index("[data-device=queue]") + 1)]
-    assert f"a[href={ticket_page_href(_job_row(snapshot, 'q-claude'))}]" in queue
-    assert "cleffy#12" in queue
 
 
 @needs_node
 def test_script_renders_the_activity_and_efficiency_pages(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path, last_cycle_at=NOW - 4)
-    activity = _run_page(tmp_path, snapshot, "activity", BAR + ["hud", "attention", "relay"])
-    text = activity["text"]
-    assert "AUT-7" in text["attention"] and "tracy-harris-coaching#5" in text["attention"]
-    assert text["attention"].count("AUT-7") == 1
-    system = _run_page(tmp_path, snapshot, "health", BAR + ["hud", "health", "log"])
-    assert "cycle line 79" in system["text"]["log"]
-    assert "OK" in system["text"]["health"]
-    efficiency = _run_page(tmp_path, snapshot, "efficiency", BAR + ["hud", "savings"])
-    text = efficiency["text"]
-    assert dashboard.SCRIPTED_SHARE_DEFINITION in text["savings"]
-    assert "50%" in text["savings"]
+    waiting = _run_page(tmp_path / "inbox", snapshot, "inbox", BAR + ["hud", "in-list"])["text"]["in-list"]
+    assert "tracy-harris-coaching#5" in waiting
+    assert waiting.count("AUT-7") == 1
+    relay = _run_page(tmp_path / "tickets", snapshot, "tickets", MC_TICKETS_IDS)["text"]["mc-tk-log-body"]
+    assert "cleffy#40" in relay and "codex" in relay
+    machine = _run_page(tmp_path / "machine", snapshot, "machine", BAR + ["hud", "mc-plumb", "mc-log"])
+    assert "cycle line 79" in machine["text"]["mc-log"]
+    assert "span.chip.ok" in machine["dump"]["mc-plumb"] and "1,250 req/h" in machine["text"]["mc-plumb"]
+    ship = _run_page(tmp_path / "report", snapshot, "report", BAR + ["hud", "mc-rp-tiles", "mc-rp-ship"])
+    assert report.TEXT["share_def"] in ship["text"]["mc-rp-ship"]
+    assert "50%" in ship["text"]["mc-rp-ship"]
 
 
 @needs_node
 def test_script_shows_the_selected_jobs_path(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    out = _run_page(tmp_path / "job", snapshot, "job", JOB, hash_="#job-h-review")
-    assert out["replaced"] == [ticket_page_href(_job_row(snapshot, "h-review"))]
-    assert f"a[href={ticket_page_href(_job_row(snapshot, 'r-codex-'))}]" in out["dump"]["pipeline"]
-    assert "AUT-7" in out["text"]["tickets"]
-    page = _run_page(tmp_path / "ticket", snapshot, "ticket", BAR + ["hud", "ticketview"],
-                     hash_=out["replaced"][0].removeprefix("ticket.html"))
-    view = page["dump"]["ticketview"]
-    assert "cleffy#40" in page["text"]["ticketview"]
-    assert "round 2 of 3" in page["text"]["ticketview"]
-    assert "33m 2" in page["text"]["ticketview"]  # time in state, ticking from 33m 20s
-    runlog = view[view.index("ol.runlog"):view.index("section.jd-panel.jd-exp")]
-    assert re.findall(r"button[.a-z]*\[data-state=([^\]]+)\]", runlog) == [
-        "intake", "building", "review", "fixing", "review"]
-    assert re.findall(r"button\.visit\.now\[data-state=([^\]]+)\]", runlog) == ["review"]
-    assert "cleffy#13" not in page["text"]["ticketview"]
+    out = _run_page(tmp_path / "tickets", snapshot, "tickets", MC_TICKETS_IDS)
+    board = out["dump"]["mc-tk-body"]
+    for job in ("r-codex-", "h-review"):
+        assert re.search(rf"a\.mc-tk-card[.a-z-]*\[href={re.escape(ticket_page_href(_job_row(snapshot, job)))}\]",
+                         board), job
+    assert "AUT-7" in out["text"]["mc-tk-body"]
+    article = _story(tmp_path / "story", snapshot, _query(ticket_address(_job_row(snapshot, "h-review"))))
+    text = _text(article)
+    assert "cleffy#40" in text
+    assert "round 2 of 3" in text
+    assert "33m 2" in text  # time in state, ticking from 33m 20s
+    journey = _journey(article)
+    assert re.findall(r'data-state="([^"]+)"', journey) == ["intake", "building", "review", "fixing", "review"]
+    assert re.findall(r'data-state="([^"]+)" [^>]*aria-pressed="true"', journey) == ["review"]
+    assert "cleffy#13" not in text
 
 
 @needs_node
 def test_script_stays_on_the_board_when_the_selected_job_is_gone(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _snapshot(tmp_path), "job", JOB, hash_="#job-finished")
+    snapshot = _snapshot(tmp_path)
+    out = _run_page(tmp_path / "tickets", snapshot, "tickets", MC_TICKETS_IDS, hash_="#job-finished")
     assert out["replaced"] == []
-    assert "AUT-7" in out["text"]["tickets"]
+    assert "AUT-7" in out["text"]["mc-tk-body"]
+    gone = _story(tmp_path / "story", snapshot, _query("maxharris1/cleffy#999"))
+    assert "Ticket not found" in _text(gone) and 'href="tickets.html"' in gone
 
 
 # --- the full push carries every page ------------------------------------------------------
@@ -889,6 +903,7 @@ def test_cli_full_push_publishes_every_page_in_one_rename(tmp_path: Path) -> Non
         assert (site / name).read_text(encoding="utf-8") == (out / name).read_text(encoding="utf-8")
 
 
+@needs_node
 def test_jobs_on_a_database_without_ticket_tables_still_render(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
@@ -902,5 +917,7 @@ def test_jobs_on_a_database_without_ticket_tables_still_render(tmp_path: Path) -
     # bridge, so it stays a jump.
     assert job["flow"]["path"] == ["intake", "review"]
     pages = render_pages(snapshot)
-    assert 'id="liverun-job-r-codex-"' in _ticket_page(snapshot, "r-codex-")
-    assert "3/3" in _text(_section(_no_script(pages["index.html"]), "lanes"))
+    assert 'id="liverun-job-r-codex-"' in _story(
+        tmp_path / "story", snapshot, _query(ticket_address(_job_row(snapshot, "r-codex-")))
+    )
+    assert "3/3" in _text(_section(_no_script(pages["floor.html"]), "fl-work"))
