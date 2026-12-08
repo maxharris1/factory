@@ -5373,6 +5373,16 @@ def _drill_html(card: str) -> str:
     return card[card.index('<details class="in-drill"'):card.index("</details>") + len("</details>")]
 
 
+def _drill_wait(row: dict) -> str:
+    wait = row["wait"]
+    return "|".join([f"{row['repo'].lower()}#{row['ticket_id']}", row["state"], wait["why"], wait["comment_id"] or "",
+                     wait["detail"] or ""])
+
+
+def _drill_store(*rows: dict) -> dict:
+    return {DRILL_OPEN: json.dumps({_drill_wait(row): 1 for row in rows}, separators=(",", ":"))}
+
+
 def _with_history(api: dict, **history: object) -> dict:
     api = copy.deepcopy(api)
     (packet,) = api["inbox.json"]["body"]["tickets"].values()
@@ -5399,7 +5409,7 @@ def test_drill_down_is_collapsed_below_the_options_and_reads_the_ask_only_when_o
     for quote in DRILL_QUOTES:
         assert quote["speaker"] in text and quote["text"] in text
     assert f'href="{VERDICT_URL}"' in drill
-    assert out["storage"] == {DRILL_OPEN: "1"}
+    assert out["storage"] == _drill_store(row)
 
 
 @needs_node
@@ -5407,15 +5417,43 @@ def test_drill_down_open_state_persists_across_refreshes(tmp_path: Path, seeded:
     row = _packet_row(seeded, "repeat-stop", ("another-round", "close"))
     snapshot = _sole(seeded, row)
     api = SESSION | _inbox_json(row, substance={"stop": "repeat"}) | _ask({}, DRILL_TEXT) | {
-        "storage": {DRILL_OPEN: "1"}}
+        "storage": _drill_store(row)}
     out = _drill(tmp_path, snapshot, api, [["poll", _bumped(snapshot)], ["settle", None]])
     assert _drill_html(out["html"]["in-card"]).startswith('<details class="in-drill" open="">')
     assert "Full reasoning follows." in out["text"]["in-card"]
     assert _asks(out) == [ASK_URL]
     closed = _drill(tmp_path / "closed", snapshot, api, [["toggle", False], ["poll", _bumped(snapshot)],
                                                          ["settle", None]])
-    assert closed["storage"] == {DRILL_OPEN: "0"}
+    assert closed["storage"] == _drill_store()
     assert _drill_html(closed["html"]["in-card"]).startswith('<details class="in-drill">')
+
+
+@needs_node
+def test_drill_down_open_state_is_per_wait_and_reads_only_the_opened_wait(tmp_path: Path, seeded: dict) -> None:
+    rows = [dict(_waiting(seeded["tickets"][0], "repeat-stop", comment_id=f"C{n}", ticket_id=f"W-{n}",
+                          actions=("another-round", "close")), record=f"acme/app#W-{n}") for n in (1, 2)]
+    packets = {}
+    for row in rows:
+        packets |= _inbox_json(row, substance={"stop": "repeat"})["inbox.json"]["body"]["tickets"]
+    asks = {f"/api/ask?repo=acme%2Fapp&id=C{n}": {"status": 200, "body": {
+        "id": f"C{n}", "author": "grok-bot", "created_at": "2026-11-30T10:00:00Z", "url": COMMENT_URL,
+        "text": f"raw text of W-{n}", "truncated": False, "parsed": {}}} for n in (1, 2)}
+    api = SESSION | asks | {"inbox.json": {"status": 200, "body": {
+        "schema": 1, "generated_at_epoch": 1, "tickets": packets}}}
+    snapshot = _with_rows(seeded, rows)
+    out = _drill(tmp_path, snapshot, api, [["toggle", True], ["settle", None], PICK_W2, ["settle", None],
+                                           ["snap", ["in-card"]], PICK, ["settle", None]])
+    assert _asks(out) == ["/api/ask?repo=acme%2Fapp&id=C1"]
+    assert out["storage"] == _drill_store(rows[0])
+    (second,) = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert _drill_html(second).startswith('<details class="in-drill">')
+    assert "raw text of W-2" not in second
+    assert _drill_html(out["html"]["in-card"]).startswith('<details class="in-drill" open="">')
+    assert "raw text of W-1" in out["text"]["in-card"]
+    reopened = _drill(tmp_path / "reopened", snapshot, api | {"storage": _drill_store(rows[1])},
+                      [PICK_W2, ["settle", None]])
+    assert _asks(reopened) == ["/api/ask?repo=acme%2Fapp&id=C2"]
+    assert _drill_html(reopened["html"]["in-card"]).startswith('<details class="in-drill" open="">')
 
 
 @needs_node
