@@ -14,7 +14,6 @@ from lib import account_doctor
 from lib.account_requests import ADD_REFUSED
 from lib.dashboard import collect_snapshot, render_pages
 from tests import dashboard_test_support as layout
-from tests import test_dashboard_settings as test_settings
 from tests.test_dashboard_accounts import (
     MACHINES,
     NOW,
@@ -418,7 +417,7 @@ QUEUED = "queued (applies within ~2 min)"
 
 
 def _session_harness(session: dict, reply: dict | None = None) -> str:
-    harness = test_settings._harness(session, reply)
+    harness = layout.settings_harness(session, reply)
     marker = "    } else if (kind === 'key') {\n"
     assert marker in harness and SCOPED_PICK[0] in harness
     return harness.replace(marker, SET_ACTION + marker).replace(*SCOPED_PICK)

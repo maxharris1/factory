@@ -16,8 +16,8 @@ from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.settings_apply import Applier, LocalSpool, claim_lock, run_pass
 from tests.test_dashboard import NOW, make_db
 from tests.test_dashboard_http import MAX_TOKEN, Client, fake_github, serve_actions
-from tests.dashboard_test_support import _no_script, _section
-from tests.test_dashboard_settings import _card, _facts
+from tests.dashboard_test_support import _facts, _no_script, _section
+from tests.dashboard_test_support import settings_card as _card
 from tests.test_settings_apply import NOW as APPLY_NOW
 from tests.test_settings_apply import OWNER, Runner
 
