@@ -187,8 +187,11 @@ DRAWER_REPLAY_BROWSER = (
 )
 DRAWER_QA_RUN = "4444444444444444" * 2
 DRAWER_QA_LIVE_RUN = "4444444444444445" * 2
+DRAWER_QA_CLOUD_RUN = "4444444444444446" * 2
 DRAWER_QA_COMMENT = "9000000044"
-DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2}
+DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2, "cloud": "eeee4444ffff4444" * 2}
+DRAWER_QA_AGENT_URLS = {"done": "https://cursor.com/agents?id=bc-qa-drawer-done",
+                        "cloud": "https://claude.ai/code/session_qa-drawer-cloud"}
 DRAWER_QA_LIVE_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Checking QA lane live stream."}),
     (1.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-1",
@@ -404,17 +407,21 @@ def seed_drawer_qa_lanes(connection: sqlite3.Connection, run: Path, replay: Path
              DRAWER_QA_COMMENT, now - 90, now - 15, str(qa_ev)),
             (DRAWER_QA_LIVE_RUN, REPO, "qa-drawer-head", "local-docker", "qa-drawer-job-4-live", "running", None,
              None, now - 50, None, None),
+            (DRAWER_QA_CLOUD_RUN, REPO, "qa-drawer-head", "claude-cloud", "qa-drawer-job-4-cloud", "running", None,
+             None, now - 40, None, None),
         ],
     )
     connection.executemany(
         "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
         "runner, agent_url, state, attempt, result, started_at, finished_at) "
-        "VALUES (?, ?, ?, 0, 'head', ?, ?, 'c', 'b', ?, NULL, ?, 1, ?, ?, ?)",
+        "VALUES (?, ?, ?, 0, 'head', ?, ?, 'c', 'b', ?, ?, ?, 1, ?, ?, ?)",
         [
             (DRAWER_QA_LANES["done"], DRAWER_QA_RUN, "qa-drawer-job-4-done", 1, scenario_list, "cursor-cloud",
-             "reported", scenario_result, now - 85, now - 20),
+             DRAWER_QA_AGENT_URLS["done"], "reported", scenario_result, now - 85, now - 20),
             (DRAWER_QA_LANES["live"], DRAWER_QA_LIVE_RUN, "qa-drawer-job-4-live", 2, scenario_list, "local-docker",
-             "running", None, now - 45, None),
+             None, "running", None, now - 45, None),
+            (DRAWER_QA_LANES["cloud"], DRAWER_QA_CLOUD_RUN, "qa-drawer-job-4-cloud", 3, scenario_list, "claude-cloud",
+             DRAWER_QA_AGENT_URLS["cloud"], "running", None, now - 35, None),
         ],
     )
     for key, runner, finished_at, records in (

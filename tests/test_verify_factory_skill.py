@@ -1279,26 +1279,29 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         }
         live_lane = fixture.DRAWER_QA_LANES["live"]
         done_lane = fixture.DRAWER_QA_LANES["done"]
-        assert set(qa_lanes) == {live_lane, done_lane}
-        assert (qa_lanes[live_lane]["lane_no"], qa_lanes[live_lane]["runner"],
-                qa_lanes[live_lane]["state"], qa_lanes[live_lane]["has_stream"]) == (2, "local-docker", "running", True)
-        assert (qa_lanes[done_lane]["lane_no"], qa_lanes[done_lane]["runner"],
-                qa_lanes[done_lane]["state"], qa_lanes[done_lane]["has_stream"]) == (1, "cursor-cloud", "reported", True)
+        cloud_lane = fixture.DRAWER_QA_LANES["cloud"]
+        assert set(qa_lanes) == {live_lane, done_lane, cloud_lane}
+        assert {lane: (row["lane_no"], row["runner"], row["state"], row["has_stream"], row["agent_url"])
+                for lane, row in qa_lanes.items()} == {
+            live_lane: (2, "local-docker", "running", True, None),
+            done_lane: (1, "cursor-cloud", "reported", True, "https://cursor.com/agents?id=bc-qa-drawer-done"),
+            cloud_lane: (3, "claude-cloud", "running", False, "https://claude.ai/code/session_qa-drawer-cloud"),
+        }
 
         connection, response = browser.request("GET", "/")
         lanes_html = response.read().decode()
         connection.close()
         assert response.status == 200
-        assert f'data-drawer-job="{live_lane}"' in lanes_html
-        assert f'data-drawer-job="{done_lane}"' in lanes_html
+        for lane_id in (live_lane, done_lane, cloud_lane):
+            assert f'data-drawer-job="{lane_id}"' in lanes_html
         assert 'href="ticket.html#t=maxharris1%2Ffactory%234"' in lanes_html
 
         connection, response = browser.request("GET", "/job.html")
         tickets_html = response.read().decode()
         connection.close()
         assert response.status == 200
-        assert f'data-drawer-job="{live_lane}"' in tickets_html
-        assert f'data-drawer-job="{done_lane}"' in tickets_html
+        for lane_id in (live_lane, done_lane, cloud_lane):
+            assert f'data-drawer-job="{lane_id}"' in tickets_html
         assert f'href="/qa/runs/{fixture.DRAWER_QA_RUN}"' in tickets_html
         assert f'href="https://github.com/maxharris1/factory/issues/4#issuecomment-{fixture.DRAWER_QA_COMMENT}"' in tickets_html
         assert browser.status(f"/qa/runs/{fixture.DRAWER_QA_RUN}") == 200
@@ -1323,6 +1326,7 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
             assert _sse_block(response) == {"event": "end", "data": "{}"}
         finally:
             connection.close()
+        assert browser.json("GET", f"/api/jobs/{cloud_lane}/stream")[0] == 404
     finally:
         lane.terminate()
         lane.wait(timeout=10)
