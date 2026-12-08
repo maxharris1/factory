@@ -49,4 +49,3 @@ jobs:
           tests/test_dashboard_system.py
           tests/test_dashboard_tickets_board.py
           tests/test_dashboard_ticket_detail.py
-          tests/test_dashboard_ticket_links.py

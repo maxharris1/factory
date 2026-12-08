@@ -146,12 +146,16 @@ record_host_pidns() {
 }
 KEEP_VENV=0
 [[ "$UPDATE" == 1 && -x "${VENV}/bin/python" ]] && KEEP_VENV=1
+REQ_FLAGS=(-r "${ROOT}/requirements.txt")
+if [[ -f "${ROOT}/requirements.lock" ]]; then
+    REQ_FLAGS=(--require-hashes -r "${ROOT}/requirements.lock")
+fi
 if command -v uv >/dev/null 2>&1; then
     [[ "$KEEP_VENV" == 1 ]] || UV_VENV_CLEAR=1 uv venv "$VENV"
-    uv pip install --python "${VENV}/bin/python" -r "${ROOT}/requirements.txt"
+    uv pip install --python "${VENV}/bin/python" "${REQ_FLAGS[@]}"
 else
     [[ "$KEEP_VENV" == 1 ]] || python3 -m venv --clear "$VENV"
-    "${VENV}/bin/python" -m pip install -r "${ROOT}/requirements.txt"
+    "${VENV}/bin/python" -m pip install "${REQ_FLAGS[@]}"
 fi
 cat >"$WRAPPER" <<EOF
 #!/usr/bin/env bash

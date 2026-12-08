@@ -41,59 +41,19 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from lib import epoch, harnesses, usage_readings
+from lib.lane_limit_tables import (
+    ACCOUNT_DDL,
+    ACCOUNT_EVIDENCE_DDL,
+    ACCOUNT_EVIDENCE_TABLE,
+    ACCOUNT_TABLE,
+    DDL,
+    EVIDENCE_DDL,
+    EVIDENCE_TABLE,
+    TABLE,
+)
 
-TABLE = "lane_limits"
 DEFAULT_LIMIT_SECONDS = 3600
 USAGE_LIMIT_REASON = "usage limit"
-
-DDL = f"""
-CREATE TABLE IF NOT EXISTS {TABLE} (
-    recipient TEXT PRIMARY KEY,
-    harness TEXT NOT NULL,
-    bot TEXT NOT NULL,
-    limited_at REAL NOT NULL,
-    until INTEGER NOT NULL,
-    source TEXT NOT NULL,
-    job_id TEXT NOT NULL
-)
-"""
-
-EVIDENCE_TABLE = "lane_limit_evidence"
-EVIDENCE_DDL = f"""
-CREATE TABLE IF NOT EXISTS {EVIDENCE_TABLE} (
-    harness TEXT NOT NULL,
-    bot TEXT NOT NULL,
-    window TEXT NOT NULL,
-    observed_at REAL NOT NULL,
-    free_at REAL NOT NULL,
-    PRIMARY KEY (harness, bot, window)
-)
-"""
-
-ACCOUNT_TABLE = "lane_account_limits"
-ACCOUNT_DDL = f"""
-CREATE TABLE IF NOT EXISTS {ACCOUNT_TABLE} (
-    account TEXT PRIMARY KEY,
-    harness TEXT NOT NULL,
-    bot TEXT NOT NULL,
-    recipient TEXT NOT NULL,
-    limited_at REAL NOT NULL,
-    until INTEGER NOT NULL,
-    source TEXT NOT NULL,
-    job_id TEXT NOT NULL
-)
-"""
-
-ACCOUNT_EVIDENCE_TABLE = "lane_account_evidence"
-ACCOUNT_EVIDENCE_DDL = f"""
-CREATE TABLE IF NOT EXISTS {ACCOUNT_EVIDENCE_TABLE} (
-    account TEXT NOT NULL,
-    window TEXT NOT NULL,
-    observed_at REAL NOT NULL,
-    free_at REAL NOT NULL,
-    PRIMARY KEY (account, window)
-)
-"""
 
 _PHRASE = re.compile(r"usage limit|limit reached|hit your limit|resource_exhausted", re.IGNORECASE)
 _CURSOR_RESOURCE_EXHAUSTED = re.compile(r"^RetriableError:\s*\[resource_exhausted\]", re.IGNORECASE)
