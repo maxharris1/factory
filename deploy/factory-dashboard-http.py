@@ -3554,7 +3554,7 @@ class Spool:
             raise ApiError(500, "spool") from None
 
     def nudge(self, repo: str, ticket_id: str, at: str) -> None:
-        """Best effort hint that wakes `orch poll` (#3906). The dot name never
+        """Best effort hint that wakes the poller (#3906). The dot name never
         matches REQUEST_FILE, so settings apply and the pending cap ignore it."""
         temp = f"{NUDGE_FILE}.tmp"
         with self.lock:
