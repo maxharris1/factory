@@ -51,6 +51,7 @@ from lib.brief.common import BOTS, BriefError, detail_of, facts_of
 from lib.evidence.scenarios import live_section_problem
 from lib.github_actions import GH
 from lib.handoff import HandoffError, parse_comment, plan_estimate, plan_estimate_text
+from lib.pr_title import validate_factory_pr_title
 from lib.proof import Required, from_detail, missing
 from lib.queue import Job, JobRequest, job_from_row
 
@@ -550,6 +551,10 @@ def problems(
         found.append(
             f"head={check.ready_head} is not the head of #{number} ({pull.sha or 'unknown'})"
         )
+    if pull is not None and pull.title is not None:
+        title_error = validate_factory_pr_title(pull.title)
+        if title_error is not None:
+            found.append(f"PR #{number} title {pull.title!r}: {title_error}")
     return found
 
 
@@ -639,6 +644,7 @@ class _Pull:
     sha: str
     ref: str
     base: str | None = None
+    title: str | None = None
 
 
 def _pull(repo: str, number: int, read: Read) -> _Pull | None:
@@ -648,12 +654,14 @@ def _pull(repo: str, number: int, read: Read) -> _Pull | None:
         return None
     head, base = pull.get("head"), pull.get("base")
     base_ref = (str(base.get("ref") or "") or None) if isinstance(base, Mapping) else None
+    raw_title = pull.get("title")
+    title = raw_title if isinstance(raw_title, str) else None
     if not isinstance(head, Mapping):
-        return _Pull(sha="", ref="", base=base_ref)
+        return _Pull(sha="", ref="", base=base_ref, title=title)
     sha, ref = str(head.get("sha") or ""), str(head.get("ref") or "")
     if ref and pull.get("state") == "closed" and not pull.get("merged"):
         sha = _branch_tip(repo, ref, read) or sha
-    return _Pull(sha=sha, ref=ref, base=base_ref)
+    return _Pull(sha=sha, ref=ref, base=base_ref, title=title)
 
 
 def _branch_tip(repo: str, ref: str, read: Read) -> str | None:

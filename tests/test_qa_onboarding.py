@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-import lib.qa_runners.fake
+import tests.qa_fakes
 import lib.qa_smoke
 from lib import cli, github_actions, qa_evidence, qa_runners, qa_storage
 from lib.factory_md import EXAMPLE_PATHS, QaRunner, parse_factory_md
@@ -284,7 +284,7 @@ def test_qa_smoke_without_qa_storage_fails_project_and_skips_the_rest(
 def test_qa_smoke_reports_a_runner_outage_and_an_unknown_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    down = lib.qa_runners.fake.FakeRunner()
+    down = tests.qa_fakes.FakeRunner()
     down.ping_error = qa_runners.RunnerOutage("docker daemon unavailable")
     monkeypatch.setitem(qa_runners._REGISTRY, "fake-down", lambda: down)
     root = tmp_path / "evidence"

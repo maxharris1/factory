@@ -132,11 +132,6 @@ def push_secret_script(account_home: str) -> str:
     return _login(inner, "orch-account-secret-push", ())
 
 
-def remove_secret_script(account_home: str) -> str:
-    target = remote_secret_path(account_home)
-    return _login(f"{_UNTRACE}rm -f -- {shlex.quote(target)}", "orch-account-secret-rm", ())
-
-
 def reset_auth_script(account_home: str) -> str:
     """Safely wipe auth state inside an isolated account folder without touching symlinks or bot home."""
     # Only removes known auth files/dirs inside <account_home>; never follows symlinks.

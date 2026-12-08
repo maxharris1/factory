@@ -34,7 +34,10 @@ def _job(action: str = "build", **extra: object) -> Job:
     return Job("job1", "key", request, "running", 0.0, 0.0, None, None)
 
 
-def _check(job: Job, body: str, created_at: str | None = None) -> list[str]:
+def _check(job: Job, body: str, created_at: str | None = None, *, pr_title: str | None = None) -> list[str]:
+    pull: dict[str, object] = {"head": {"sha": HEAD, "ref": "factory/issue-42"}, "state": "open"}
+    if pr_title is not None:
+        pull["title"] = pr_title
     answers = {
         "repos/owner/repo/issues/comments/1001": {
             "issue_url": "https://api.github.com/repos/owner/repo/issues/7",
@@ -42,7 +45,7 @@ def _check(job: Job, body: str, created_at: str | None = None) -> list[str]:
             "body": body,
             **({"created_at": created_at} if created_at is not None else {}),
         },
-        "repos/owner/repo/pulls/7": {"head": {"sha": HEAD, "ref": "factory/issue-42"}, "state": "open"},
+        "repos/owner/repo/pulls/7": pull,
     }
     return problems(expected_for(job, "claude-bot"), "1001", answers.__getitem__, TRUSTED)
 
@@ -56,6 +59,24 @@ def test_a_ready_missing_proof_entries_names_them(action: str) -> None:
 def test_a_ready_with_every_proof_entry_passes() -> None:
     body = f"{HEADER}\nWhat changed.\n\n## Proof\n{AC_1}{REST}"
     assert _check(_job(proof=PROOF), body) == []
+
+
+def test_a_ready_with_valid_factory_pr_title_passes() -> None:
+    assert _check(_job(), f"{HEADER}\nWhat changed.\n", pr_title="#42: feat(handoff): validate PR title") == []
+
+
+@pytest.mark.parametrize(
+    "bad_title",
+    [
+        "",
+        "feat(handoff): missing issue prefix",
+        "#42: badtype(handoff): unknown type",
+    ],
+)
+def test_a_ready_with_invalid_factory_pr_title_is_refused(bad_title: str) -> None:
+    found = _check(_job(), f"{HEADER}\nWhat changed.\n", pr_title=bad_title)
+    assert len(found) == 1
+    assert "PR #7 title" in found[0]
 
 
 def test_a_job_without_proof_in_its_detail_asks_for_none() -> None:
@@ -120,3 +141,21 @@ def test_a_ready_whose_fenced_output_starts_at_column_zero_passes() -> None:
         "- ac-3 (qa): `verify run search`\n  ```\nsearch PASS\n  ```\n"
     )
     assert _check(_job(proof=PROOF), body) == []
+
+
+def test_a_ready_with_valid_factory_pr_title_passes() -> None:
+    assert _check(_job(), f"{HEADER}\nWhat changed.\n", pr_title="#42: feat(handoff): validate PR title") == []
+
+
+@pytest.mark.parametrize(
+    "bad_title",
+    [
+        "",
+        "feat(handoff): missing issue prefix",
+        "#42: badtype(handoff): unknown type",
+    ],
+)
+def test_a_ready_with_invalid_factory_pr_title_is_refused(bad_title: str) -> None:
+    found = _check(_job(), f"{HEADER}\nWhat changed.\n", pr_title=bad_title)
+    assert len(found) == 1
+    assert "PR #7 title" in found[0]

@@ -713,10 +713,6 @@ def _notices(root: Path, pin: Pin, skills: tuple[tuple[str, Path], ...]) -> dict
     return notices
 
 
-def _skill_dir(root: Path, name: str) -> Path:
-    return root / SKILL_ROOT / name
-
-
 def _destinations(anchor: Path, name: str, mode: Mode) -> tuple[Path, ...]:
     if mode != "local" and mode != "cloud":
         _exhaustive(mode)
