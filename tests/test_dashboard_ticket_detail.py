@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, tickets_json
+from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, render_static_assets, tickets_json
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_flow, load_chart
 from lib.dashboard_pages import story, ticket_detail
 from lib.exposure import Exposure
@@ -31,6 +31,7 @@ from lib.dashboard_pages.shell import PX_ACTIONS, PX_STATE
 from lib.dashboard_pages.journey_canvas import TINT
 from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
+from tests.test_dashboard_story import STORY_IDS, _says
 from tests.dashboard_test_support import (
     EXPOSURE_ADDRESS,
     HARNESS,
@@ -48,7 +49,6 @@ from tests.dashboard_test_support import (
     _visit,
     _wait,
     _with_shipped,
-    _dom,
     _no_script,
     _run_page,
     _section,
@@ -1225,9 +1225,14 @@ def test_the_ticket_page_never_scrolls_sideways_on_a_phone(tmp_path: Path, kind:
 NO_JOB_SECTIONS = {"idle": ["Journey", "Can come next", "Run log", "Full state chart"],
                    "shipped": ["Run summary", "Journey", "Run log", "Ended", "Full state chart"],
                    "stopped": ["Why it stopped", "Journey", "Run log", "Full state chart"]}
-OPENS = {"maxharris1/cleffy#12": SECTIONS, "maxharris1/cleffy#13": RUNNING_SECTIONS,
-         "maxharris1/cleffy#40": RUNNING_SECTIONS,
-         **{address: NO_JOB_SECTIONS[kind] for kind, address in RECORD.items()}}
+STORY_LIVE = ["journey", "story", "liverun", "checks", "next"]
+STORY_NO_JOB = ["journey", "story", "checks", "next"]
+STORY_ARTICLE = '<article class="jobpage ticketpage st-page" data-ticket="{}">'
+STORY_LOADING = ('<section class="panel"><h1><span>Loading ticket</span></h1><p class="empty">Loading ticket {}… '
+                 'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>')
+ELAPSED_TILE = '<div class="jd-tile"><b>{}</b><span>T+ on box</span></div>'
+OPENS = {"maxharris1/cleffy#12": STORY_LIVE, "maxharris1/cleffy#13": STORY_LIVE, "maxharris1/cleffy#40": STORY_LIVE,
+         **{address: STORY_NO_JOB for address in RECORD.values()}}
 POLLED = POLLING.replace(
     "    } else if (kind === 'poll') {",
     "    } else if (kind === 'release') {\n"
@@ -1237,18 +1242,25 @@ POLLED = POLLING.replace(
     "      steps.push({tickets: ticketFetches});\n"
     "    } else if (kind === 'poll') {",
 )
+SKEWED = (POLLED.replace("JSON.parse(ticketsText)", "JSON.parse(publishedTickets)")
+          .replace("let ticketFetches = 0;", "let ticketFetches = 0;\nlet publishedTickets = ticketsText;")
+          .replace("    } else if (kind === 'poll') {",
+                   "    } else if (kind === 'publish') {\n      publishedTickets = arg;\n    } else if (kind === 'poll') {"))
 
 
 def _unloaded(snapshot: dict) -> dict:
     return {key: value for key, value in snapshot.items() if key != RECORDS}
 
 
-def _polled(tmp_path: Path, snapshot: dict, address: str, actions: list) -> dict:
-    from lib.dashboard_page import page_script
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["ticket.html"]
-    script = page_script(snapshot.get("statechart"))
-    return run_harness(tmp_path, POLLED, script, snapshot, "ticket", TICKET_IDS, actions, "#t=" + _quote(address),
-                       tickets_json(snapshot))
+def _story_sections(markup: str) -> list[str]:
+    return re.findall(r'data-sec="([^"]+)"', markup)
+
+
+def _polled(tmp_path: Path, snapshot: dict, address: str, actions: list, harness: str = POLLED,
+            tickets: str | None = None) -> dict:
+    assert 'data-page="story"' in render_pages(snapshot)["story.html"]
+    return run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
+                       actions, "#t=" + _quote(address), tickets or tickets_json(snapshot))
 
 
 def test_the_fixture_tracks_the_tickets_these_tests_open(tmp_path: Path) -> None:
@@ -1257,48 +1269,10 @@ def test_the_fixture_tracks_the_tickets_these_tests_open(tmp_path: Path) -> None
 
 @needs_node
 @pytest.mark.parametrize("address", OPENS)
-def test_every_tracked_ticket_opens_in_both_renders(tmp_path: Path, address: str) -> None:
-    views = _both(tmp_path, _with_shipped(_snapshot(tmp_path)), address)
-    assert views["script"] == views["server"]
-    assert views["server"].startswith(f'<article class="jobpage ticketpage" data-ticket="{html.escape(address)}">')
-    assert _sections(views["server"]) == OPENS[address]
-
-
-def _board_links(markup: dict[str, str]) -> dict[str, str]:
-    cards = {card["attrs"]["data-ticket"]: board._id_link(card)["attrs"].get("href")
-             for card in board._all(_dom(markup["pipeline"]), board._cls("tk-card"))}
-    tiles = {tile["attrs"]["data-ticket"]: tile["attrs"].get("href")
-             for tile in board._all(_dom(markup["shipped"]), board._cls("tk-tile"))}
-    assert cards and tiles
-    return {**cards, **tiles}
-
-
-def _check_board_links_open(links: dict[str, str], rows: list[dict], open_page) -> None:
-    keys = {board._key(row): row for row in rows}
-    assert sorted(links) == sorted(keys)
-    assert {row["state"] for row in rows} >= {"capped", "post-merge", "merged", "intake"}, \
-        "a capped card, a post-merge card, a shipped tile and an idle card with no job"
-    for key, row in keys.items():
-        href = links[key]
-        assert href and href.startswith("ticket.html#t="), key
-        hash_ = href[len("ticket.html"):]
-        markup = open_page(urllib.parse.unquote(hash_[len("#t="):]), hash_)
-        assert markup.startswith(f'<article class="jobpage ticketpage" data-ticket="{html.escape(key)}">'), href
-        (title,) = _h1s(markup)
-        assert title != "Ticket not found" and str(row["ticket_id"]) in title, href
-
-
-def test_every_board_card_and_shelf_tile_opens_its_ticket(tmp_path: Path) -> None:
-    snapshot = board.board_snapshot(tmp_path)
-    _check_board_links_open(_board_links(board._server(snapshot)), snapshot["tickets"],
-                            lambda address, hash_: _ticket_server(snapshot, address))
-
-
-@needs_node
-def test_script_board_cards_and_shelf_tiles_open_their_ticket(tmp_path: Path) -> None:
-    snapshot = board.board_snapshot(tmp_path)
-    _check_board_links_open(_board_links(board._script(tmp_path, snapshot)["html"]), snapshot["tickets"],
-                            lambda address, hash_: _ticket_script(tmp_path, snapshot, hash_))
+def test_every_tracked_ticket_opens_on_the_story_page(tmp_path: Path, address: str) -> None:
+    view = _story_view(tmp_path, _with_shipped(_snapshot(tmp_path)), address)
+    assert view.startswith(STORY_ARTICLE.format(html.escape(address)))
+    assert _story_sections(view) == OPENS[address]
 
 
 @needs_node
@@ -1308,12 +1282,12 @@ def test_a_record_opens_by_its_own_key_and_a_shared_address_by_the_first_key(tmp
     twin = idle + "~2"
     snapshot[RECORDS][twin] = {**copy.deepcopy(snapshot[RECORDS][RECORD["stopped"]]),
                                "repo": "maxharris1/tracy-harris-coaching", "ticket_id": "5"}
-    for address, key, kind in ((twin, twin, "stopped"), (idle, idle, "idle"),
-                               ("MaxHarris1/Tracy-Harris-Coaching#5", idle, "idle")):
-        views = _both(tmp_path, snapshot, address)
-        assert views["script"] == views["server"], address
-        assert f'data-ticket="{key}"' in views["server"], address
-        assert _sections(views["server"]) == NO_JOB_SECTIONS[kind], address
+    for address, key, where in ((twin, twin, "It stopped as stuck in intake."),
+                                (idle, idle, "No job runs. It waits in waiting-max."),
+                                ("MaxHarris1/Tracy-Harris-Coaching#5", idle, "No job runs. It waits in waiting-max.")):
+        view = _story_view(tmp_path, snapshot, address)
+        assert f'data-ticket="{key}"' in view, address
+        assert _says(view)["Where it is."] == where, address
 
 
 @needs_node
@@ -1329,11 +1303,9 @@ def test_a_running_ticket_opened_by_its_record_key_stays_live_when_its_repo_is_c
     snapshot = collect_snapshot(db, log, now=NOW)
     key = f"{repo}#7"
     assert key in snapshot[RECORDS] and _row(snapshot, "r-long")["repo"] != repo
-    views = _both(tmp_path, snapshot, key)
-    assert views["script"] == views["server"]
-    assert ticket_detail.resolve_ticket(snapshot, key, snapshot[RECORDS])["kind"] == "running"
-    assert views["server"].startswith(f'<article class="jobpage ticketpage" data-ticket="{key}">')
-    assert _sections(views["server"]) == RUNNING_SECTIONS
+    view = _story_view(tmp_path, snapshot, key)
+    assert view.startswith(STORY_ARTICLE.format(key))
+    assert _story_sections(view) == STORY_LIVE
 
 
 @needs_node
@@ -1350,30 +1322,23 @@ def test_two_live_jobs_whose_shown_ids_collide_open_their_own_records(tmp_path: 
             add_job(connection, f"1234567800004000800000000000000{index}", state="running", repo=repo,
                     ticket_id="7", action=action, created_at=NOW - age)
     snapshot = collect_snapshot(db, log, now=NOW)
-    for repo, action, elapsed, other in ((repos[0], "build", 600, "review"), (repos[1], "review", 20, "build")):
+    for repo, action, elapsed, other in ((repos[0], "build", "10m 03s", "review"), (repos[1], "review", "23s", "build")):
         key = f"{repo}#7"
-        found = ticket_detail.resolve_ticket(snapshot, key, snapshot[RECORDS])
-        assert (found["row"]["action"], found["row"]["elapsed_seconds"]) == (action, elapsed), key
-        views = _both(tmp_path, snapshot, key)
-        assert views["script"] == views["server"], key
-        assert f'<span class="phase">{action.upper()}</span>' in views["server"], key
-        assert f'<span class="phase">{other.upper()}</span>' not in views["server"], key
-    found = ticket_detail.resolve_ticket(snapshot, f"{repos[0]}#7", None)
-    assert (found["row"]["action"], found["row"]["elapsed_seconds"]) == ("build", 600)
+        view = _story_view(tmp_path, snapshot, key)
+        assert f'<span class="phase">{action.upper()}</span>' in view, key
+        assert f'<span class="phase">{other.upper()}</span>' not in view, key
+        assert ELAPSED_TILE.format(elapsed) in view, key
 
 
 @needs_node
 def test_a_no_job_ticket_shows_a_loading_panel_until_its_record_arrives(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     address = RECORD["idle"]
-    out = _polled(tmp_path, snapshot, address, [["hold"], ["snap", ["ticketview"]], ["release"]])
-    loading = out["steps"][0]["snap"]["ticketview"]
-    assert loading == _ticket_server(_unloaded(snapshot), address)
-    assert loading.startswith('<section class="panel">')
+    out = _polled(tmp_path, snapshot, address, [["hold"], ["snap", ["storyview"]], ["release"]])
+    loading = out["steps"][0]["snap"]["storyview"]
+    assert loading == STORY_LOADING.format(address)
     assert _h1s(loading) == ["Loading ticket"]
-    assert f"Loading ticket {address}… " in loading
-    assert out["html"]["ticketview"] == _ticket_server(snapshot, address)
-    assert out["html"]["ticketview"].startswith(f'<article class="jobpage ticketpage" data-ticket="{address}">')
+    assert out["html"]["storyview"].startswith(STORY_ARTICLE.format(address))
 
 
 @needs_node
@@ -1382,11 +1347,12 @@ def test_a_live_ticket_draws_at_once_while_the_records_load(tmp_path: Path) -> N
     address = LIVE["running"][0]
     out = _polled(tmp_path, snapshot, address, [["hold"], ["count"]])
     assert out["steps"] == [{"tickets": 1}]
-    assert out["html"]["ticketview"] == _ticket_server(_unloaded(snapshot), address) == _ticket_server(snapshot, address)
+    assert out["html"]["storyview"].startswith(STORY_ARTICLE.format(address))
+    assert 'data-sec="liverun"' in out["html"]["storyview"]
 
 
 @needs_node
-def test_the_ticket_page_fetches_tickets_json_once_per_snapshot(tmp_path: Path) -> None:
+def test_the_story_page_fetches_tickets_json_once_per_snapshot(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     later = {**snapshot, "generated_at_epoch": snapshot["generated_at_epoch"] + 5}
     polls = [["count"], ["poll", snapshot], ["count"], ["poll", later], ["count"]]
@@ -1397,22 +1363,19 @@ def test_the_ticket_page_fetches_tickets_json_once_per_snapshot(tmp_path: Path) 
 
 
 @needs_node
-@pytest.mark.parametrize("address", [RECORD["idle"], "maxharris1/cleffy#404"])
-def test_records_behind_a_status_only_push_are_fetched_once_per_snapshot(tmp_path: Path, address: str) -> None:
+@pytest.mark.parametrize(("address", "found"), [(RECORD["idle"], True), ("maxharris1/cleffy#404", False)])
+def test_records_behind_a_status_only_push_are_fetched_once_per_snapshot(tmp_path: Path, address: str,
+                                                                        found: bool) -> None:
     snapshot = _snapshot(tmp_path)
     ahead = {**_unloaded(snapshot), "generated_at_epoch": snapshot["generated_at_epoch"] + 5}
-    from lib.dashboard_page import page_script
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["ticket.html"]
-    script = page_script(snapshot.get("statechart"))
     actions = [["poll", ahead], ["poll", ahead], ["poll", ahead], ["count"]]
-    out = run_harness(tmp_path, POLLED, script, ahead, "ticket", TICKET_IDS, actions, "#t=" + _quote(address),
-                      tickets_json(snapshot))
+    out = _polled(tmp_path, ahead, address, actions, tickets=tickets_json(snapshot))
     assert out["steps"] == [{"tickets": 1}]
-    assert out["html"]["ticketview"] == _ticket_server(snapshot, address)
-SKEWED = (POLLED.replace("JSON.parse(ticketsText)", "JSON.parse(publishedTickets)")
-          .replace("let ticketFetches = 0;", "let ticketFetches = 0;\nlet publishedTickets = ticketsText;")
-          .replace("    } else if (kind === 'poll') {",
-                   "    } else if (kind === 'publish') {\n      publishedTickets = arg;\n    } else if (kind === 'poll') {"))
+    view = out["html"]["storyview"]
+    if found:
+        assert view.startswith(STORY_ARTICLE.format(address))
+    else:
+        assert _h1s(view) == ["Ticket not found"]
 
 
 @needs_node
@@ -1422,27 +1385,20 @@ def test_records_older_than_the_status_load_again_on_each_poll_until_the_ticket_
     status = _unloaded(snapshot)
     older = {**snapshot, "generated_at_epoch": snapshot["generated_at_epoch"] - 5,
              RECORDS: {key: record for key, record in snapshot[RECORDS].items() if key != address}}
-    from lib.dashboard_page import page_script
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["ticket.html"]
-    script = page_script(snapshot.get("statechart"))
 
     def run(target: str, actions: list) -> dict:
-        return run_harness(tmp_path / str(len(actions)), SKEWED, script, status, "ticket", TICKET_IDS, actions,
-                           "#t=" + _quote(target), tickets_json(older))
+        return _polled(tmp_path / str(len(actions)), status, target, actions, SKEWED, tickets_json(older))
 
-    out = run(address, [["snap", ["ticketview"]], ["count"], ["poll", status], ["snap", ["ticketview"]], ["count"],
+    out = run(address, [["snap", ["storyview"]], ["count"], ["poll", status], ["snap", ["storyview"]], ["count"],
                         ["publish", tickets_json(snapshot)], ["poll", status], ["count"], ["poll", status], ["count"]])
-    loading = _ticket_server(status, address)
-    assert _h1s(loading) == ["Loading ticket"]
-    assert [step["snap"]["ticketview"] for step in out["steps"] if "snap" in step] == [loading, loading]
+    loading = STORY_LOADING.format(address)
+    assert [step["snap"]["storyview"] for step in out["steps"] if "snap" in step] == [loading, loading]
     assert [step["tickets"] for step in out["steps"] if "tickets" in step] == [1, 2, 3, 3]
-    assert out["html"]["ticketview"] == _ticket_server(snapshot, address)
+    assert out["html"]["storyview"].startswith(STORY_ARTICLE.format(address))
 
-    untracked = "owner/nowhere#1"
-    out = run(untracked, [["poll", status], ["poll", status], ["count"]])
+    out = run("owner/nowhere#1", [["poll", status], ["poll", status], ["count"]])
     assert out["steps"] == [{"tickets": 1}]
-    assert _h1s(out["html"]["ticketview"]) == ["Ticket not found"]
-    assert out["html"]["ticketview"] == _ticket_server(snapshot, untracked)
+    assert _h1s(out["html"]["storyview"]) == ["Ticket not found"]
 
 
 NO_JOB = {
