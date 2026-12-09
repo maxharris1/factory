@@ -113,15 +113,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 A `capped`, `stuck`, or `blocked` wake, or a `repeat-block` marked `for=factory`, is Factory's to clear. pstack: "Retry by cause: a smaller scope after a context or memory limit, the same kickoff after a dropped connection, and a different model after a tool error. After two retries, drop the unit and replan around it." Never ask Max whether to keep going, and never ask for his words merely to continue.
 
 1. **Pick one retry by cause:** narrower instruction for one fixable gap; challenge to the premise when a finding repeats or a criterion looks wrong (write and test the premise); split into smaller tickets when the PR is large (`changed_lines`) or mixes units.
-2. **Dispatch via authorized non-Max sender only:**
-
-   | Stop | GitHub | Linear |
-   | --- | --- | --- |
-   | `stuck` (fix cause first) | `orch retry` from trusted `grok-bot` in `trusted_logins` (also in `approver_logins` if `github_app.enabled` is on) | `orch retry` exits 2; post `kind=retry` (`from=grok-bot`, `role=orchestrator`, `lib.handoff.format_comment(..., visible=True)`, non-empty reason) from non-Max `trusted_linear_users` (no `approver_linear_users` needed) |
-   | `blocked` / `for=factory` under cap | `/go` with `Factory: <cause + instruction>` from non-Max `approver_logins`; or if `github_app.enabled` is off and `grok-bot` is not in `approver_logins`, post `kind=go` (`state=building`, `lib.handoff.format_comment`) | `/go` never works; post `kind=go` (`state=building`, `from=grok-bot`, `role=orchestrator`, `visible=True`) with `Factory:` line only from a non-Max author in BOTH `trusted_linear_users` and `approver_linear_users` |
-   | `capped` / any go that adds a round | Never post a go — split. | Never post a go — split. |
-
-   **No authorized non-Max sender** (e.g. `github_app.enabled` on with Max as sole `approver_logins`, or Linear with `approver_linear_users` unset/Max-only): never post `/go`, `kind=go`, `kind=retry`, or `orch retry` as Max without his exact words — record the stop + missing autonomous sender on the PR (or Linear ticket) (step 3) and replan (step 4).
+2. **Resolve the action via CLI (`orch orchestrator stop-action`):** run `orch orchestrator stop-action --stop <stop> --tickets <github|linear> --retries <n>` (with `--repeat-for`, `--github-app-enabled`, `--adds-round`, `--survived-replan`, and `--trusted-sender` / `--approver-sender` / `--max-sender` from config) and follow its JSON decision (`action`, `command`, `sender`, `visible`). Never post `/go`, `kind=go`, `kind=retry`, or `orch retry` as Max without his exact words: when it returns `replan` (e.g. `capped`, adds a round, retry cap reached, or no authorized non-Max sender), record the stop on the PR (or Linear ticket) (step 3) and replan (step 4).
 3. **Record on the PR (or Linear ticket):** one comment naming stop, cause, retry/replan, and unit retry count (a `/go`, `Factory:` `kind=go`, `kind=retry`, or `orch retry` containing all four satisfies this).
 4. **Replan after 2 retries of the same unit** (or when no authorized non-Max sender exists): drop the unit and file smaller intake tickets. Never post a plan go on a stopped ticket (it resumes the stop, not a plan).
 
