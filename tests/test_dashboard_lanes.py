@@ -30,7 +30,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     STATES,
     Browser,
     _base,
-    _intake_item,
     _job_tile,
     _line,
     _no_script,
@@ -55,81 +54,6 @@ EFFECT = {"plan": "field", "build": "fill", "review": "scan", "fix": "patch", "c
           "update-from-main": "patch", "claimed": "spin3",
           "stale": "decay", "dead": "static", "overdue": "static", "stuck": "static"}
 BROKEN = ("dead", "overdue", "stuck")
-
-
-NEXT_ITEMS = [_intake_item(21, "waiting-capacity", tier=2, own_tier=2, title="Next row")] + [
-    _intake_item(issue, "waiting-capacity") for issue in range(22, 27)]
-FED_AGES = {31: 900, 32: 300, 33: 1500, 34: 300, 36: 2400, 37: 1200, 38: 3000, 39: 1800}
-FED_ITEMS = [_intake_item(35, "done", pr="135", fed_age_seconds=60, tier=1, own_tier=1, title="Fed row")] + [
-    _intake_item(issue, "fed", fed_age_seconds=age) for issue, age in FED_AGES.items()]
-
-
-def _six_and_nine(tmp_path: Path) -> dict:
-    snapshot = _tiles(tmp_path)
-    kept = [x for x in INTAKE_ITEMS if x["state"] in ("waiting-blocked", "error", "refused-intake")]
-    snapshot["feeder"].update(waiting_capacity=6, items=copy.deepcopy(
-        FED_ITEMS[1:5] + NEXT_ITEMS[:3] + kept + FED_ITEMS[:1] + FED_ITEMS[5:] + NEXT_ITEMS[3:]))
-    return snapshot
-
-
-def _blocked_item(issue: int, *refs: str, **extra) -> dict:
-    entries = [{"kind": "file", "ref": ref[5:], "path": "lib/x.py"} if ref.startswith("file:")
-               else {"kind": "ticket", "ref": ref, "path": None} for ref in refs]
-    return _intake_item(issue, "waiting-blocked", blocked_by=entries, **extra)
-
-
-BLOCKER_ITEMS = [
-    *(_blocked_item(issue, "o/factory#50", reason="waiting on #50") for issue in range(101, 109)),
-    _blocked_item(109, "o/factory#51", title="Blocker row", reason="waiting on #51"),
-    _blocked_item(110, "o/factory#52", "o/factory#51", title="Two blockers"),
-    _blocked_item(111, "file:o/factory#52", reason="waiting on file lib/x.py held by #52"),
-    _blocked_item(112),
-    _blocked_item(113, "o/factory#53"),
-    _blocked_item(114, "AUT-7"),
-    _blocked_item(115, "o/factory#51", "file:o/factory#51"),
-    _blocked_item(116, "o/factory#52", "o/factory#55"),
-    _blocked_item(117),
-    _blocked_item(118, "o/factory#54"),
-]
-
-
-def _blockers(tmp_path: Path, items: list[dict] = BLOCKER_ITEMS) -> dict:
-    snapshot = _tiles(tmp_path)
-    kept = [x for x in INTAKE_ITEMS if x["state"] != "waiting-blocked"]
-    snapshot["feeder"].update(waiting_blocked=len(items), items=copy.deepcopy(kept + items))
-    return snapshot
-
-
-COLUMNS = ["Next in line", "Waiting on a blocker or files", "Fed today"]
-EMPTY = ["no ticket is waiting for capacity", "no ticket is waiting on a blocker or files", "no ticket was fed today"]
-
-
-def _assert_columns(intake: str, rows: list[list[str]], more: list[str | None]) -> None:
-    assert "<details" not in intake and "fed-more" not in intake and "<button" not in intake, intake
-    assert intake.count("<a ") == 1, intake
-    assert intake.count('<div class="icols">') == 1, intake
-    cols = intake[intake.index('<div class="icols">') :]
-    assert intake.index('<div class="intake">') < intake.index('<div class="icols">')
-    if "itrouble" in intake:
-        assert intake.index('<ul class="itrouble">') < intake.index('<div class="icols">')
-    parts = cols.split('<div class="icol">')[1:]
-    assert len(parts) == 3, cols
-    for part, label, issues, last, empty in zip(parts, COLUMNS, rows, more, EMPTY):
-        assert part.startswith(f'<div class="igroup">{label}</div>'), part
-        ticket = r'<span class="chip muted"[^>]*>factory#(\d+)</span>' if label == COLUMNS[1] else (
-            r'<span class="ticket">factory#(\d+)</span>')
-        assert re.findall(ticket, part) == issues, (label, part)
-        if not issues:
-            assert f'<div class="igroup">{label}</div><p class="empty">{empty}</p></div>' in part, part
-            continue
-        if label == COLUMNS[1]:
-            assert "<li>" not in part and "feed" not in part, part
-            assert part.endswith(f'<p class="more">{last}</p></div>' if last else "</div></div></div>"), part
-            assert last or 'class="more"' not in part, part
-            continue
-        assert part.count("<li>") == len(issues) and part.count('<ul class="feed">') == 1, part
-        tail = part[part.index("</ul>") + len("</ul>") :]
-        assert tail.startswith(f'<p class="more">{last}</p></div>' if last else "</div>"), (label, tail)
 
 
 @pytest.mark.parametrize("name", list(STATES))
