@@ -588,11 +588,12 @@ factory:
   headless-plan/SKILL.md: 513b4208ce252e3dfe89bbd22334e5435857a2f0d7387218fc7d8fa974bf1d7e
   headless-review/SKILL.md: d2b5780faea43a069b215be648b7bda2e97423aa612affcae07d4a4ef4c336c3
   orchestrator/SKILL.md: d90c1b44cb0f63a090b9d315d10e949aee376b61dafad6dc368dc10ace8f4a38
-  verify-factory/SKILL.md: adc466894be71a5abfb37c93bd23e238c43d5e5fce9343a8316b26639c3f67c5
+  verify-factory/SKILL.md: 58a31239f633e8edf3097d43750f827d1b23936365bc71093bfd05a53eba71c7
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
-  verify-factory/features/README.md: 9b4908d842750d6b88403cfd14913451ba1b27e7dd579d58dd54fd74e6949a67
+  verify-factory/features/README.md: a96526269ff8ca89431717fe0492250e12fb9f00fb9ed6ca4d587d67ef3ec1b6
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
   verify-factory/features/dashboard-backlog-gates.md: f8a5d632ffb9e688fc43ca84b1ad768d08e722bb315d36cdd527e6e6882dca4c
+  verify-factory/features/dashboard-inbox-acts.md: 3d566d148bc602b4155b3b57c032a87e11f3aaa2a7afbeca4cbfc97d5b2f5259
   verify-factory/features/dashboard-inbox-order.md: 0d75de1fb6b70595ac8f424563fd198a30d94f6da5b085e300e2db171b2ffe5d
   verify-factory/features/dashboard-inbox-repos.md: 2f01b4eedd1de5715ecb68626b35afffba55d9acf2463637c323cf64957fd6d2
   verify-factory/features/dashboard-mission-control.md: e7698629678e724d6d082ed37398e1d650f5b75444e58dde7291afe6e1b1f2bd

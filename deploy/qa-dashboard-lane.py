@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli, telemetry, usage_readings, wait_brief  # noqa: E402
+from lib import dashboard_cli, item_owner, telemetry, usage_readings, wait_brief  # noqa: E402
 from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
@@ -194,7 +195,11 @@ DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False,
 DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
                        "pinned_to_pr": False}
 DRAWER_PREFIX = "/session-drawer"
-DRAWER_COOKIE = "qa_lane_drawer"
+LANE_COOKIE = "qa_lane"
+COMMENT_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments")
+INBOX_ACTS_PREFIX = "/inbox-acts"
+INBOX_ACTS_PASSED = "203"
+INBOX_ACTS_PASS_NOTE = "Driver: check the schema migration before retrying."
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
 DRAWER_REPLAY_BROWSER = (
@@ -549,12 +554,23 @@ def end(run: Path) -> None:
 class FakeGitHub(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self) -> None:
+    def __init__(self, comments: Path | None = None) -> None:
         super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
+        self.comments = comments
+        self.lock = threading.Lock()
 
     @property
     def base(self) -> str:
         return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def record(self, repo: str, number: int, body: str) -> dict:
+        with self.lock:
+            seen = self.comments.read_text(encoding="utf-8").count("\n") if self.comments.exists() else 0
+            comment_id = 9300000001 + seen
+            with self.comments.open("a", encoding="utf-8") as sink:
+                sink.write(json.dumps({"id": comment_id, "repo": repo, "number": number, "body": body}) + "\n")
+        return {"id": comment_id, "html_url": f"{self.base}/{repo}/issues/{number}#issuecomment-{comment_id}",
+                "user": {"login": AUTH_LOGIN, "type": "User"}, "performed_via_github_app": None}
 
 
 class FakeGitHubHandler(BaseHTTPRequestHandler):
@@ -570,8 +586,11 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self) -> None:
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if self.path == "/login/device/code":
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        comment = COMMENT_PATH.fullmatch(self.path)
+        if comment and self.server.comments and self.headers.get("Authorization") == f"Bearer {AUTH_TOKEN}":
+            self._reply(self.server.record(comment[1], int(comment[2]), json.loads(raw)["body"]), 201)
+        elif self.path == "/login/device/code":
             self._reply({"device_code": "qa-lane-device", "user_code": AUTH_USER_CODE,
                          "verification_uri": "https://github.com/login/device", "interval": 1,
                          "expires_in": 900})
@@ -587,8 +606,8 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             self._reply({"message": "Bad credentials"}, 401)
 
 
-def auth_server(http, run: Path):
-    github = FakeGitHub()
+def auth_server(http, run: Path, comments: Path | None = None):
+    github = FakeGitHub(comments)
     threading.Thread(target=github.serve_forever, daemon=True).start()
     actions = http.ActionsConfig(
         client_id="Ov23liQALANE", approver=AUTH_LOGIN,
@@ -597,16 +616,91 @@ def auth_server(http, run: Path):
         audit=run / "audit.jsonl", steer_spool=run / "steer",
     )
     direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay", evidence_root(run))
-    (run / "site").mkdir(exist_ok=True)
+    for name in ("site", "replay"):
+        (run / name).mkdir(exist_ok=True)
     (run / "steer").mkdir(mode=0o700, exist_ok=True)
     return http.make_server("127.0.0.1", 0, run / "site", actions, direct)
 
 
-class SessionDrawer:
+class SignInLane:
+    name = prefix = ""
+
+    def __init__(self, server):
+        self.server = server
+
+    def post(self, path: str) -> str | None:
+        return None
+
+    def control(self, handler: BaseHTTPRequestHandler, path: str) -> None:
+        handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+        if handler.command == "GET" and path == f"{self.prefix}/leave":
+            handler.send_response(303)
+            handler.send_header("Location", "/floor.html")
+            handler.send_header("Set-Cookie", f"{LANE_COOKIE}=; Path=/; Max-Age=0")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        if handler.command == "GET" and path in (self.prefix, f"{self.prefix}/"):
+            body = self.page()
+        elif handler.command == "POST" and (result := self.post(path)) is not None:
+            body = self.page(result)
+        else:
+            handler.send_error(404)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Content-Security-Policy", DRAWER_CSP)
+        handler.send_header("Set-Cookie", f"{LANE_COOKIE}={self.name}; Path=/; HttpOnly; SameSite=Strict")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    @contextlib.contextmanager
+    def tracked(self, request):
+        server = self.server
+        with server._request_condition:
+            server._reads.add(request)
+        try:
+            yield
+        finally:
+            with server._request_condition:
+                server._reads.discard(request)
+                server._mutations.discard(request)
+                server._request_condition.notify_all()
+
+    def mount(self, server) -> None:
+        lane = self
+        base = server.RequestHandlerClass
+
+        def route(handler, method: str) -> None:
+            path = urlsplit(handler.path).path
+            if path == lane.prefix or path.startswith(f"{lane.prefix}/"):
+                lane.control(handler, path)
+                return
+            if handler._cookie(LANE_COOKIE) != lane.name:
+                getattr(base, method)(handler)
+                return
+            real, handler.server = handler.server, lane.server
+            try:
+                with lane.tracked(handler.connection):
+                    getattr(base, method)(handler)
+            finally:
+                handler.server = real
+
+        server.RequestHandlerClass = type("Handler", (base,), {
+            method: lambda handler, method=method: route(handler, method)
+            for method in ("do_GET", "do_HEAD", "do_POST")
+        })
+
+
+class SessionDrawer(SignInLane):
+    name, prefix = "drawer", DRAWER_PREFIX
+
     def __init__(self, http, run: Path, now: float):
         self.run = run = run.resolve()
         self.jobs = seed_drawer_jobs(seed(run, now), run, now)
-        self.server = auth_server(http, run)
+        super().__init__(auth_server(http, run))
         self.stopped = threading.Event()
         heartbeat(run)
         threading.Thread(target=self.beat, daemon=True).start()
@@ -634,84 +728,46 @@ class SessionDrawer:
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
 
-    def control(self, handler: BaseHTTPRequestHandler, path: str) -> None:
-        handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
-        cookie = f"{DRAWER_COOKIE}=1; Path=/; HttpOnly; SameSite=Strict"
-        if handler.command == "POST" and path == f"{DRAWER_PREFIX}/emit":
-            body = self.page(f"emitted seq {emit(self.run)}")
-        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/browser":
+    def post(self, path: str) -> str | None:
+        if path == f"{DRAWER_PREFIX}/emit":
+            return f"emitted seq {emit(self.run)}"
+        if path == f"{DRAWER_PREFIX}/browser":
             seq, frame_id = emit_browser(self.run)
-            body = self.page(f"emitted seq {seq} (frame {frame_id})")
-        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/burst":
-            body = self.page(f"emitted seq {burst(self.run)}")
-        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/plan":
-            body = self.page(f"emitted seq {advance_plan(self.run)}")
-        elif handler.command == "POST" and path == f"{DRAWER_PREFIX}/end":
+            return f"emitted seq {seq} (frame {frame_id})"
+        if path == f"{DRAWER_PREFIX}/burst":
+            return f"emitted seq {burst(self.run)}"
+        if path == f"{DRAWER_PREFIX}/plan":
+            return f"emitted seq {advance_plan(self.run)}"
+        if path == f"{DRAWER_PREFIX}/end":
             end(self.run)
-            body = self.page("ended")
-        elif handler.command == "GET" and path == f"{DRAWER_PREFIX}/leave":
-            handler.send_response(303)
-            handler.send_header("Location", "/floor.html")
-            handler.send_header("Set-Cookie", f"{DRAWER_COOKIE}=; Path=/; Max-Age=0")
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-            return
-        elif handler.command == "GET" and path in (DRAWER_PREFIX, f"{DRAWER_PREFIX}/"):
-            body = self.page()
-        else:
-            handler.send_error(404)
-            return
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/html; charset=utf-8")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.send_header("Cache-Control", "no-store")
-        handler.send_header("Content-Security-Policy", DRAWER_CSP)
-        handler.send_header("Set-Cookie", cookie)
-        handler.end_headers()
-        handler.wfile.write(body)
+            return "ended"
+        return None
 
-    @contextlib.contextmanager
-    def tracked(self, request):
-        server = self.server
-        with server._request_condition:
-            server._reads.add(request)
-        try:
-            yield
-        finally:
-            with server._request_condition:
-                server._reads.discard(request)
-                server._mutations.discard(request)
-                server._request_condition.notify_all()
 
-    def mount(self, server) -> None:
-        drawer = self
+class InboxActs(SignInLane):
+    name, prefix = "inbox-acts", INBOX_ACTS_PREFIX
 
-        class Handler(server.RequestHandlerClass):
-            def _route(self, method: str) -> None:
-                path = urlsplit(self.path).path
-                if path == DRAWER_PREFIX or path.startswith(f"{DRAWER_PREFIX}/"):
-                    drawer.control(self, path)
-                    return
-                if self._cookie(DRAWER_COOKIE) != "1":
-                    getattr(super(), method)()
-                    return
-                real, self.server = self.server, drawer.server
-                try:
-                    with drawer.tracked(self.connection):
-                        getattr(super(), method)()
-                finally:
-                    self.server = real
+    def __init__(self, http, run: Path, evals: Path, now: float):
+        self.run = run = run.resolve()
+        run.mkdir(parents=True)
+        seed_inbox_acts(run / "orch.db", evals, now)
+        super().__init__(auth_server(http, run, self.comments))
 
-            def do_GET(self) -> None:
-                self._route("do_GET")
+    @property
+    def comments(self) -> Path:
+        return self.run / "comments.jsonl"
 
-            def do_HEAD(self) -> None:
-                self._route("do_HEAD")
-
-            def do_POST(self) -> None:
-                self._route("do_POST")
-
-        server.RequestHandlerClass = Handler
+    def page(self, result: str = "") -> bytes:
+        audit, comments = (path.read_text(encoding="utf-8") if path.exists() else ""
+                           for path in (self.run / "audit.jsonl", self.comments))
+        return (
+            "<!doctype html><meta charset=utf-8><title>Inbox acts fixture</title>"
+            "<h1>Inbox acts fixture</h1>"
+            "<p>This browser now sees the signed-in inbox lane. "
+            f'<a href="/inbox.html">Open the inbox</a> or <a href="{INBOX_ACTS_PREFIX}/leave">leave</a>.</p>'
+            f'<h2>Audit</h2><pre id="inbox-acts-audit">{escape(audit)}</pre>'
+            f'<h2>Comments</h2><pre id="inbox-acts-comments">{escape(comments)}</pre>'
+        ).encode()
 
 
 def write_weeks(evals: Path, today: date) -> None:
@@ -972,6 +1028,17 @@ def seed_inbox_briefs(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
     return initial, polled
 
 
+def seed_inbox_acts(db: Path, evals: Path, now: float) -> None:
+    seed_inbox_briefs(db, evals, now)
+    with sqlite3.connect(db) as connection:
+        item_owner.ensure_table(connection)
+        item_owner.record_owner(
+            connection, repo=REPO, ticket_id=INBOX_ACTS_PASSED, subject=item_owner.WAIT_SUBJECT, owner="driver",
+            note=INBOX_ACTS_PASS_NOTE, set_by=AUTH_LOGIN, set_at=now - 20, request_id="qa-lane-pass",
+            wake_job_id="qa-lane-pass-wake",
+        )
+
+
 class _Mounted:
     def __init__(self, server, source):
         self.server, self.source = server, source
@@ -1042,6 +1109,7 @@ def main() -> int:
     )
     drawer = SessionDrawer(http, run / "session-drawer", now)
     drawer.mount(server)
+    InboxActs(http, run / "inbox-acts", evals, now).mount(server)
     ticket_qa = seed_ticket_qa(run / "ticket-qa.db", evals, now)
     MountedSite(
         run / "ticket-qa", ticket_qa, TICKET_QA_PREFIX, refresh_paths=("ticket.html", "job.html")
@@ -1052,6 +1120,7 @@ def main() -> int:
     print(f"inbox repos empty: http://127.0.0.1:{actual_port}{REPOS_EMPTY_PREFIX}/inbox.html", flush=True)
     print(f"inbox briefs: http://127.0.0.1:{actual_port}{INBOX_BRIEFS_PREFIX}/inbox.html", flush=True)
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
+    print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
     print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
     print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
