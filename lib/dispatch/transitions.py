@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from types import MappingProxyType
 
 from lib.attention import DEDUPE_DROPPED
 from lib.dispatch.ci_recovery import (
@@ -22,6 +26,207 @@ from lib.dispatch.constants import (
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
 )
+
+
+TRANSITIONS_JSON = Path(__file__).resolve().parents[2] / "model" / "transitions.json"
+
+
+@functools.lru_cache(maxsize=1)
+def load_model_states() -> frozenset[str]:
+    data = json.loads(TRANSITIONS_JSON.read_text(encoding="utf-8"))
+    return frozenset(data["states"])
+
+
+@functools.lru_cache(maxsize=1)
+def load_model_transitions() -> frozenset[tuple[str, str]]:
+    data = json.loads(TRANSITIONS_JSON.read_text(encoding="utf-8"))
+    return frozenset((pair[0], pair[1]) for pair in data["transitions"])
+
+
+# Option B supplement (#4233#issuecomment-7556211109): edges emitted by live
+# dispatcher callers not yet exported in model/transitions.json.
+_UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    # lib/dispatch/holds.py:474
+    (("awaiting-ok",), ("building",), ("hold-changes",)),
+    # lib/dispatch/holds.py:284
+    (("review", "fixing", "merge-queue", "waiting-external"), ("awaiting-ok",), ("hold-gate",)),
+    # lib/dispatch/holds.py:369
+    (("building", "ship"), ("fixing",), ("held-base-update",)),
+    # lib/dispatch/verdict/carry.py:76 and lib/dispatch/ready.py:1751
+    (
+        ("fixing",),
+        ("awaiting-ok", "capped", "handed-off", "merge-queue", "waiting-external"),
+        ("retarget-carry", "rebase-noop"),
+    ),
+    # lib/dispatch/ship.py:279,305
+    (("awaiting-ok", "building", "merge-queue", "waiting-external"), ("ship",), ("ship-intent", "ship-hold")),
+    # lib/dispatch/ship.py:672
+    (("building",), ("handed-off",), ("handoff-reconcile",)),
+    # lib/dispatch/ship.py:683
+    (("building", "fixing", "review"), ("merge-queue", "waiting-external", "handed-off"), ("ship-state",)),
+    (("awaiting-ok", "merge-queue"), ("waiting-external",), ("ship-state",)),
+    (("merge-queue",), ("handed-off",), ("ship-state",)),
+    (("waiting-external",), ("merge-queue",), ("ship-state",)),
+    # lib/dispatch/ship.py:896
+    (("ship",), ("fixing",), ("ship-discard",)),
+    # lib/dispatch/plan.py:372,403 (enters stuck) and lib/dispatch/retry.py:325,511,596
+    (("stuck",), ("plan-check", "waiting-max"), ("retry",)),
+    (
+        (
+            "building", "review", "fixing", "updating", "awaiting-ok", "waiting-external",
+            "ship", "capped", "blocked", "handed-off", "waiting-max", "stuck",
+        ),
+        ("planning",),
+        ("retry",),
+    ),
+    (
+        (
+            "planning", "review", "fixing", "updating", "awaiting-ok", "waiting-external",
+            "ship", "capped", "blocked", "handed-off", "stuck",
+        ),
+        ("building",),
+        ("retry",),
+    ),
+    (("planning", "plan-check", "waiting-external", "stuck"), ("review",), ("retry",)),
+    (("planning", "plan-check", "building", "updating", "ship", "blocked", "stuck"), ("fixing",), ("retry",)),
+    (
+        (
+            "planning", "plan-check", "building", "review", "fixing",
+            "updating", "merge-queue", "waiting-external",
+            "capped", "blocked", "handed-off", "waiting-max", "stuck",
+        ),
+        ("awaiting-ok",),
+        ("retry",),
+    ),
+    (
+        (
+            "planning", "plan-check", "building", "review", "fixing",
+            "awaiting-ok", "waiting-external", "ship",
+            "capped", "blocked", "handed-off", "waiting-max", "stuck",
+        ),
+        ("updating",),
+        ("retry",),
+    ),
+    (
+        (
+            "planning", "plan-check", "building", "review", "fixing", "waiting-external",
+            "capped", "blocked", "handed-off", "waiting-max", "stuck",
+        ),
+        ("merge-queue",),
+        ("retry",),
+    ),
+    (
+        (
+            "planning", "plan-check", "building", "review", "fixing",
+            "updating", "awaiting-ok", "merge-queue",
+            "capped", "blocked", "handed-off", "waiting-max", "stuck",
+        ),
+        ("waiting-external",),
+        ("retry",),
+    ),
+    # lib/dispatch/questions.py:313
+    (
+        (
+            "intake", "refused", "planning", "updating", "merge-queue", "waiting-external",
+            "ship", "capped", "handed-off", "post-merge", "stuck",
+        ),
+        ("waiting-max",),
+        ("t5-questions",),
+    ),
+    # lib/dispatch/questions.py:543,664
+    (
+        ("waiting-max",),
+        (
+            "intake", "planning", "plan-check", "awaiting-ok", "merge-queue",
+            "waiting-external", "updating", "ship", "capped", "blocked", "stuck",
+        ),
+        ("t5-ci-handoff-answers", "t5-answers"),
+    ),
+    # lib/dispatch/qa.py:1174
+    (("merge-queue", "waiting-external"), ("waiting-max",), ("waiting-max-qa",)),
+    # lib/dispatch/merge_queue.py:1409
+    (("waiting-external",), ("updating",), ("update-queued",)),
+    # lib/dispatch/merge_queue.py:304,378,400,1477
+    (
+        ("updating",),
+        ("waiting-external",),
+        ("update-settled", "update-conflicts-anew", "update-base-workflow-anew", "update-failed"),
+    ),
+    (("merge-queue",), ("waiting-external",), ("update-settled",)),
+    (("waiting-external",), ("merge-queue",), ("update-settled",)),
+    # lib/dispatch/merge_queue.py:1313
+    (("intake", "questions", "refused", "post-merge"), ("abandoned",), ("closed-unmerged",)),
+    # lib/dispatch/core.py:560
+    (
+        (
+            "intake", "refused", "review", "fixing", "updating",
+            "waiting-external", "awaiting-ok", "ship", "capped", "blocked", "post-merge", "stuck",
+        ),
+        ("planning", "building"),
+        ("set-state",),
+    ),
+    (("building", "waiting-max"), ("planning",), ("set-state",)),
+    (("planning",), ("building",), ("set-state",)),
+    (("intake", "questions", "refused", "waiting-external", "post-merge"), ("review",), ("set-state",)),
+    (("building", "updating", "ship"), ("fixing",), ("set-state",)),
+    (("building", "stuck"), ("plan-check",), ("set-state",)),
+    # lib/dispatch/tracking.py:106
+    (("intake", "questions", "refused", "abandoned"), ("done",), ("terminal",)),
+    (
+        (
+            "intake", "questions", "refused", "abandoned", "planning", "plan-check",
+            "building", "review", "fixing", "updating", "merge-queue",
+            "handed-off-externally", "post-merge",
+        ),
+        ("handed-off",),
+        ("terminal",),
+    ),
+    # lib/dispatch/tracking.py:223
+    (("intake", "questions", "refused", "abandoned", "done", "post-merge"), ("merged",), ("enter-merged",)),
+    # lib/dispatch/jobs.py:235
+    (("intake", "questions", "refused", "post-merge"), ("abandoned",), ("t5-abandoned",)),
+    # lib/dispatch/jobs.py:283
+    (
+        ("planning", "plan-check", "building", "review", "fixing", "updating", "merge-queue", "post-merge"),
+        ("handed-off",),
+        ("answers-handoff",),
+    ),
+    # lib/dispatch/linear_states.py:367
+    (("post-merge",), ("abandoned",), ("linear-canceled",)),
+    # lib/dispatch/verdict/t3.py:297,394 and lib/dispatch/verdict/repeat.py:497
+    (("fixing", "merge-queue", "waiting-external", "ship"), ("capped",), ("t3",)),
+    (("ship",), ("fixing",), ("t3",)),
+    (("merge-queue", "waiting-external", "ship"), ("waiting-max",), ("t3-unsat", "t3-repeat")),
+)
+
+
+def _build_unmodeled_transitions() -> Mapping[tuple[str, str], frozenset[str]]:
+    merged: dict[tuple[str, str], set[str]] = {}
+    for from_states, to_states, sources in _UNMODELED_RULES:
+        for from_state in from_states:
+            for to_state in to_states:
+                merged.setdefault((from_state, to_state), set()).update(sources)
+    return MappingProxyType({edge: frozenset(sources) for edge, sources in merged.items()})
+
+
+UNMODELED_DISPATCH_TRANSITIONS: Mapping[tuple[str, str], frozenset[str]] = (
+    _build_unmodeled_transitions()
+)
+
+
+def is_allowed_transition(
+    from_state: str,
+    to_state: str,
+    *,
+    source: str | None = None,
+) -> bool:
+    """Return whether (from_state, to_state) is allowed by the TLC model or source supplement."""
+    edge = (from_state, to_state)
+    if edge in load_model_transitions():
+        return True
+    if source is None:
+        return False
+    return source in UNMODELED_DISPATCH_TRANSITIONS.get(edge, ())
 
 
 def record_handoff_approval(
@@ -59,7 +264,8 @@ def write_workflow_state(
     guard_args: Sequence[object] = (),
     insert: Mapping[str, object] | None = None,
 ) -> bool:
-    if not connection.in_transaction:
+    started_tx = not connection.in_transaction
+    if started_tx:
         connection.execute("BEGIN IMMEDIATE")
     key = (repo.lower(), ticket_id)
     row = connection.execute(
@@ -68,19 +274,34 @@ def write_workflow_state(
     ).fetchone()
     if row is None and insert is None:
         return False
-    cleared_stop = False
-    if state in INACTIVE_CI_STATES:
-        if row is not None and guard is not None and connection.execute(
+    if (
+        row is not None
+        and guard is not None
+        and connection.execute(
             f"SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND ({guard})",
             (*key, *guard_args),
-        ).fetchone() is None:
-            return False
+        ).fetchone()
+        is None
+    ):
+        return False
+    prior = None if row is None else row[0]
+    if (
+        prior is not None
+        and prior != state
+        and not is_allowed_transition(prior, state, source=source)
+    ):
+        if started_tx:
+            connection.rollback()
+        raise ValueError(
+            f"disallowed workflow transition {prior!r} -> {state!r} (source={source!r})"
+        )
+    cleared_stop = False
+    if state in INACTIVE_CI_STATES:
         incidents = [
             incident for incident in active_ci_incidents(connection, key)
             if ci_incident_ends_in_state(incident, state)
         ]
         cleared_stop = resolve_ci_incidents(connection, key, incidents, at)
-        guard, guard_args = None, ()
     if row is None:
         assert insert is not None
         columns = {**insert, "workflow_state": state}
@@ -91,7 +312,6 @@ def write_workflow_state(
             """,
             (*key, *columns.values()),
         )
-        prior = None
     else:
         updates = {"workflow_state": state, **(also or {})}
         if "paused_question_id" in updates:
@@ -102,13 +322,12 @@ def write_workflow_state(
         written = connection.execute(
             f"""
             UPDATE ticket_state SET {", ".join(f"{name} = ?" for name in updates)}
-            WHERE repo = ? AND ticket_id = ?{f" AND ({guard})" if guard else ""}
+            WHERE repo = ? AND ticket_id = ?
             """,
-            (*updates.values(), *key, *guard_args),
+            (*updates.values(), *key),
         ).rowcount
         if not written:
             return False
-        prior = row[0]
     if (
         connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handoff_approvals'"
