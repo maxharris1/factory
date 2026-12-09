@@ -169,7 +169,53 @@ class _Unused:
     pass
 
 
-def make_db(path: Path) -> SQLiteJobQueue:
+def _create_legacy_pre_check_tables(path: Path) -> None:
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                source_comment_id TEXT NOT NULL,
+                timeout_seconds INTEGER NOT NULL,
+                generation INTEGER NOT NULL,
+                attempt INTEGER NOT NULL,
+                head TEXT,
+                detail TEXT,
+                state TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                last_activity_at REAL NOT NULL,
+                finished_at REAL,
+                handoff_comment_id TEXT,
+                failure_handled INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE ticket_state (
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                gate_count INTEGER NOT NULL DEFAULT 0,
+                stuck INTEGER NOT NULL DEFAULT 0,
+                stuck_reason TEXT,
+                stuck_source_comment_id TEXT,
+                timeout_seconds INTEGER,
+                generation INTEGER NOT NULL DEFAULT 1,
+                workflow_state TEXT,
+                PRIMARY KEY (repo, ticket_id)
+            )
+            """
+        )
+
+
+def make_db(path: Path, *, legacy_pre_check: bool = False) -> SQLiteJobQueue:
+    if legacy_pre_check:
+        _create_legacy_pre_check_tables(path)
     queue = SQLiteJobQueue(path, clock=lambda: NOW)
     Dispatcher(
         path,
@@ -296,9 +342,9 @@ def add_feeder_item(
     )
 
 
-def seeded(tmp_path: Path) -> tuple[Path, Path]:
+def seeded(tmp_path: Path, *, legacy_pre_check: bool = False) -> tuple[Path, Path]:
     db = tmp_path / "orch.db"
-    make_db(db)
+    make_db(db, legacy_pre_check=legacy_pre_check)
     with sqlite3.connect(db) as connection:
         add_job(connection, "q-claude-build", state="queued", created_at=NOW - 120)
         add_job(
@@ -1854,7 +1900,7 @@ def _plant_secrets(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
         "GH_TOKEN": ENV_ONLY,
     }.items():
         monkeypatch.setenv(name, value)
-    db, log = seeded(tmp_path)
+    db, log = seeded(tmp_path, legacy_pre_check=True)
     with sqlite3.connect(db) as connection:
         add_poll_error(connection, f"grok-delivery:HTTPError posting {WEBHOOK_URL}")
         add_poll_error(connection, f"grok-delivery:URLError {CRED_URL}")
@@ -1987,7 +2033,7 @@ def test_html_escapes_markup_from_the_database(tmp_path: Path) -> None:
 
 
 def test_unknown_enum_values_are_not_echoed(tmp_path: Path) -> None:
-    db, log = seeded(tmp_path)
+    db, log = seeded(tmp_path, legacy_pre_check=True)
     with sqlite3.connect(db) as connection:
         add_job(connection, "weird", action="exfil-action", recipient="mallory", state="queued")
     snapshot = collect_snapshot(db, log, now=NOW)
@@ -1997,7 +2043,7 @@ def test_unknown_enum_values_are_not_echoed(tmp_path: Path) -> None:
 
 
 def test_unknown_workflow_state_shows_as_other(tmp_path: Path) -> None:
-    db, log = seeded(tmp_path)
+    db, log = seeded(tmp_path, legacy_pre_check=True)
     with sqlite3.connect(db) as connection:
         add_ticket(connection, "maxharris1/cleffy", "77", state="exfil-state")
         add_ticket(connection, "maxharris1/cleffy", "78", state="plan-check")

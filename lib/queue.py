@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Callable, Literal, Protocol
 
 from lib import attention, exposure, job_detail, job_times, job_token, lane_limit
+from lib.handoff import STATES as WORKFLOW_STATES
 from lib.state_backup import (
     RESTORED,
     RESTORED_CLAIM,
@@ -92,6 +93,17 @@ STOPPED_BY_APPROVER = "stopped-by-approver"
 QA_RECIPIENT = "qa"
 RECIPIENTS = ("claude", "codex", "cursor", "gemini", "grok", QA_RECIPIENT)
 STATES = ("queued", "running", "done", "failed", "cancelled")
+
+
+def _sql_in_list(values: tuple[str, ...]) -> str:
+    return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+
+
+_JOB_ACTION_CHECK = f"CHECK (action IN ({_sql_in_list(ACTIONS)}))"
+_JOB_STATE_CHECK = f"CHECK (state IN ({_sql_in_list(STATES)}))"
+_WORKFLOW_STATE_COLUMN = (
+    f"TEXT CHECK (workflow_state IS NULL OR workflow_state IN ({_sql_in_list(WORKFLOW_STATES)}))"
+)
 BUSY_TIMEOUT_SECONDS = 30
 # Device-pool placements (lib/device_pool.py). The table exists once a
 # DevicePool has opened this database; a queued job never holds a row.
@@ -106,7 +118,7 @@ _PRIORITY_COLUMNS = (
 _TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("stuck_wake_job_id", "TEXT"),
     ("stuck_since", "REAL"),
-    ("workflow_state", "TEXT"),
+    ("workflow_state", _WORKFLOW_STATE_COLUMN),
     ("review_round", "INTEGER NOT NULL DEFAULT 0"),
     ("plan_gap_count", "INTEGER NOT NULL DEFAULT 0"),
     ("plan_check_comment_id", "TEXT"),
@@ -967,13 +979,13 @@ class SQLiteJobQueue:
             with self._connect() as connection:
                 connection.execute("PRAGMA journal_mode = WAL")
                 connection.execute(
-                    """
+                    f"""
                     CREATE TABLE IF NOT EXISTS jobs (
                         id TEXT PRIMARY KEY,
                         dedupe_key TEXT NOT NULL UNIQUE,
                         repo TEXT NOT NULL,
                         ticket_id TEXT NOT NULL,
-                        action TEXT NOT NULL,
+                        action TEXT NOT NULL {_JOB_ACTION_CHECK},
                         recipient TEXT NOT NULL,
                         source_comment_id TEXT NOT NULL,
                         timeout_seconds INTEGER NOT NULL,
@@ -981,7 +993,7 @@ class SQLiteJobQueue:
                         attempt INTEGER NOT NULL,
                         head TEXT,
                         detail TEXT,
-                        state TEXT NOT NULL,
+                        state TEXT NOT NULL {_JOB_STATE_CHECK},
                         created_at REAL NOT NULL,
                         last_activity_at REAL NOT NULL,
                         finished_at REAL,
@@ -1410,13 +1422,13 @@ def restored_claim(connection: sqlite3.Connection, job_id: str) -> bool:
 def ensure_ticket_state_table(connection: sqlite3.Connection) -> None:
     """Create ticket_state and add any missing columns, inside the caller's transaction."""
     connection.execute(
-        """
+        f"""
         CREATE TABLE IF NOT EXISTS ticket_state (
             repo TEXT NOT NULL,
             ticket_id TEXT NOT NULL,
             gate_count INTEGER NOT NULL DEFAULT 0,
             stuck INTEGER NOT NULL DEFAULT 0,
-            workflow_state TEXT,
+            workflow_state {_WORKFLOW_STATE_COLUMN},
             review_round INTEGER NOT NULL DEFAULT 0,
             plan_gap_count INTEGER NOT NULL DEFAULT 0,
             plan_check_comment_id TEXT,

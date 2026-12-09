@@ -14,6 +14,7 @@ import pytest
 from lib import cli, dashboard, job_detail
 from lib.device_pool import DevicePool
 from lib.dispatcher import Dispatcher
+from lib.handoff import STATES as WORKFLOW_STATES
 from lib.machines_yml import Device, MachinesConfig
 from lib import queue as queue_module
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
@@ -1432,3 +1433,86 @@ def test_stop_cancels_running_stuck_wake_immediately(tmp_path: Path) -> None:
         ).fetchall()
     assert wake_state == "cancelled"
     assert [tuple(row) for row in events] == [("cancelled", "stopped-by-approver: max")]
+
+
+def _insert_job(connection: sqlite3.Connection, job_id: str, *, action: str, state: str) -> None:
+    connection.execute(
+        """
+        INSERT INTO jobs (
+            id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
+            timeout_seconds, generation, attempt, state, created_at, last_activity_at
+        ) VALUES (?, ?, 'owner/repo', '42', ?, 'claude', 'comment-1', 60, 1, 1, ?, 1.0, 1.0)
+        """,
+        (job_id, job_id, action, state),
+    )
+
+
+def test_jobs_check_constraints_accept_valid_and_reject_invalid_enums(tmp_path: Path) -> None:
+    queue = make_queue(tmp_path / "queue.sqlite3", [1.0])
+    with queue.connect() as connection:
+        for state in queue_module.STATES:
+            _insert_job(connection, f"state-{state}", action="build", state=state)
+        for action in queue_module.ACTIONS:
+            _insert_job(connection, f"action-{action}", action=action, state="queued")
+
+        for action, state in (("update", "queued"), ("build", "paused")):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                _insert_job(connection, "invalid", action=action, state=state)
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            connection.execute("UPDATE jobs SET action = 'update' WHERE id = 'state-queued'")
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            connection.execute("UPDATE jobs SET state = 'paused' WHERE id = 'state-queued'")
+
+        count = connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    assert count == len(queue_module.STATES) + len(queue_module.ACTIONS)
+
+
+def _assert_workflow_state_check(connection: sqlite3.Connection) -> None:
+    for workflow_state in (*WORKFLOW_STATES, None):
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES ('owner/repo', ?, ?)",
+            (f"ticket-{workflow_state}", workflow_state),
+        )
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = ? WHERE ticket_id = '1'",
+            (workflow_state,),
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) "
+            "VALUES ('owner/repo', 'bad', 'mystery-state')"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'mystery-state' WHERE ticket_id = '1'"
+        )
+
+
+def test_ticket_state_workflow_state_check_constraint() -> None:
+    connection = sqlite3.connect(":memory:")
+    queue_module.ensure_ticket_state_table(connection)
+    connection.execute("INSERT INTO ticket_state (repo, ticket_id) VALUES ('owner/repo', '1')")
+    _assert_workflow_state_check(connection)
+
+
+def test_migrated_ticket_state_table_enforces_workflow_state_check() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        """
+        CREATE TABLE ticket_state (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            gate_count INTEGER NOT NULL DEFAULT 0,
+            stuck INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (repo, ticket_id)
+        )
+        """
+    )
+    connection.execute("INSERT INTO ticket_state (repo, ticket_id) VALUES ('owner/repo', '1')")
+
+    queue_module.ensure_ticket_state_table(connection)
+
+    assert connection.execute(
+        "SELECT workflow_state FROM ticket_state WHERE ticket_id = '1'"
+    ).fetchone() == (None,)
+    _assert_workflow_state_check(connection)
