@@ -7,10 +7,13 @@ claim paths hold the lane until the reset or a fresh reading below 1.0.
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import re
 import sqlite3
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -812,3 +815,42 @@ def test_a_cursor_session_fed_non_json_resource_exhausted_limits_the_cursor_lane
         ).fetchone()[0]
     assert reason == f"{lane_limit.USAGE_LIMIT_REASON}; exit 1"
 
+
+def _lib_imports(module: str) -> set[str]:
+    tree = ast.parse((ROOT / "lib" / f"{module}.py").read_text())
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "lib":
+            names |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("lib."):
+            names.add(node.module.removeprefix("lib."))
+        elif isinstance(node, ast.Import):
+            names |= {alias.name.removeprefix("lib.") for alias in node.names if alias.name.startswith("lib.")}
+    return names
+
+
+def test_lane_limit_and_usage_readings_form_no_top_level_import_cycle() -> None:
+    assert "usage_readings" in _lib_imports("lane_limit")
+    assert "lane_limit" not in _lib_imports("usage_readings")
+    assert _lib_imports("lane_limit_tables") == set()
+
+
+@pytest.mark.parametrize("order", [("lane_limit", "usage_readings"), ("usage_readings", "lane_limit")])
+def test_both_modules_import_in_either_order_in_a_fresh_process(order: tuple[str, str]) -> None:
+    code = "".join(f"import lib.{module}\n" for module in order)
+    subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True)
+
+
+def test_store_loads_lane_limit_on_first_use_and_records_the_evidence() -> None:
+    code = f"""
+import sqlite3, sys
+from lib import usage_readings
+assert "lib.lane_limit" not in sys.modules
+connection = sqlite3.connect(":memory:")
+connection.execute(usage_readings.DDL)
+usage_readings.store(connection, harness="claude", bot="claude-bot", device="box", job_id="j",
+                     readings=[usage_readings.Reading("five_hour", 1.0, {RESET}, {START})])
+print(connection.execute("SELECT * FROM lane_account_evidence").fetchall())
+"""
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True, capture_output=True, text=True)
+    assert result.stdout.strip() == f"[('claude-default', 'five_hour', {START}, {float(RESET)})]"

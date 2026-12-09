@@ -180,7 +180,7 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Literal, NamedTuple, Protocol, TypeVar
 
 from markdown_it import MarkdownIt

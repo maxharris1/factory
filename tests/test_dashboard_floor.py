@@ -18,6 +18,7 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets, 
 from lib import health
 from lib.dashboard_pages import efficiency, floor, lanes, machine, mc_shell, tickets
 from lib.dashboard_pages.common import _e, ticket_page_href
+from lib.dashboard_pages.slots import intake_groups
 from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
@@ -29,6 +30,7 @@ from tests.dashboard_test_support import (
     POLL_HARNESS,
     _assert_slot_telemetry,
     _base,
+    _intake_item,
     _no_script,
     _row,
     _run_page,
@@ -167,6 +169,31 @@ def test_a_snapshot_without_a_feeder_reads_unknown(seeded: dict) -> None:
         assert (backlog.stage.key, backlog.count, backlog.note, backlog.tone) == ("backlog", None, "", "quiet")
         assert re.search(r'data-stage="backlog"><span class="fl-head"><span class="fl-lab">Backlog</span>'
                          r"<b>unknown</b></span>", floor.line_bar(blind))
+
+
+GROUP_ITEMS = [
+    _intake_item(1, "done", fed_age_seconds=900),
+    _intake_item(2, "done", fed_age_seconds=300),
+    _intake_item(3, "fed", fed_age_seconds=900),
+    _intake_item(4, "done", fed_age_seconds=86400),
+    _intake_item(5, "done"),
+    _intake_item(6, "error", fed_age_seconds=60),
+    _intake_item(7, "waiting-capacity"),
+    _intake_item(8, "waiting-blocked", reason="waiting on #7"),
+    _intake_item(9, "waiting-capacity"),
+    _intake_item(10, "refused-intake", reason="no acceptance criteria"),
+    _intake_item(11, "fed", fed_age_seconds=86399),
+    _intake_item(12, "eligible"),
+]
+GROUPS = [["6", "10"], ["7", "9"], ["8"], ["2", "1", "3", "11"]]
+
+
+def test_intake_groups_returns_four_lists() -> None:
+    groups = intake_groups(GROUP_ITEMS)
+    assert [[x["issue"] for x in group] for group in groups] == GROUPS
+    trouble, next_, blocked, fed = groups
+    assert [len(trouble), len(next_), len(blocked), len(fed)] == [2, 2, 1, 4]
+    assert groups.fed is fed and groups.next is next_
 
 
 def _line_html(html: str) -> str:
@@ -625,6 +652,42 @@ def test_the_ci_meter_draws_every_runner_and_its_occupancy(tmp_path: Path) -> No
     script = _block(_run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
     for row in (server, script):
         assert _meter_blocks(tmp_path / "px", row) == (6, 2)
+
+
+QA_ROW = '<div class="fl-dev fl-qa" id="fl-qa" data-device="qa">'
+
+
+def _qa_lane(lane_no: int, lane: list[str], repo: str | None = REPO, ticket_id: str | None = "12") -> dict:
+    return {"repo": repo, "ticket_id": ticket_id, "lane": lane, "lane_no": lane_no, "runner": "local-docker",
+            "state": "running", "agent_url": None, "has_stream": True}
+
+
+QA_TICKET, QA_ORPHAN = _qa_lane(1, [JOB_A[:16], JOB_A[16:]]), _qa_lane(6, [JOB_B[:16], JOB_B[16:]], None, None)
+QA_BAD = _qa_lane(5, ["BADHEX0000000000", JOB_W[16:]])
+
+
+@needs_node
+@pytest.mark.parametrize(("lanes", "row"), [
+    ([QA_TICKET, QA_ORPHAN, QA_BAD], True),
+    ([], False),
+    ([QA_BAD], False),
+], ids=["lanes", "none", "bad-only"])
+def test_the_script_qa_lane_row_is_the_server_qa_lane_row(tmp_path: Path, seeded: dict, lanes: list[dict],
+                                                           row: bool) -> None:
+    snapshot = copy.deepcopy(seeded)
+    snapshot["qa"] = {"lanes": lanes}
+    server = _work(render_pages(snapshot)["floor.html"])
+    script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    for work in (server, script):
+        assert ('data-device="qa"' in work) is row
+        assert "BADHEX0000000000" not in work
+    if not row:
+        return
+    assert server.index(QA_ROW) > server.index(CI_ROW) and script.index(QA_ROW) > script.index(CI_ROW)
+    qa = _block(server, QA_ROW)
+    assert _block(script, QA_ROW) == qa
+    assert '<span class="ticket">lane 6</span>' in qa
+    assert re.findall(r'<button class="qa-drawer"[^>]*data-drawer-job="([0-9a-f]{32})"', qa) == [JOB_A, JOB_B]
 
 
 @pytest.fixture

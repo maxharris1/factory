@@ -24,7 +24,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if args[:3] == ["-m", "pip", "install"]:
-    if args[3:] != ["-r", os.environ["EXPECTED_REQUIREMENTS"]]:
+    if args[3:] != ["--require-hashes", "-r", os.environ["EXPECTED_REQUIREMENTS"]]:
         raise SystemExit(f"unexpected pip arguments: {args}")
     (Path(os.environ["HOME"]) / "requirements-installed").touch()
 elif len(args) >= 2 and args[0].endswith("/bin/orch") and args[1] == "init-db":
@@ -64,6 +64,7 @@ elif sys.argv[1:3] == ["pip", "install"]:
         "install",
         "--python",
         str(Path(os.environ["HOME"]) / ".local/share/factory/venv/bin/python"),
+        "--require-hashes",
         "-r",
         os.environ["EXPECTED_REQUIREMENTS"],
     ]
@@ -102,7 +103,7 @@ python.chmod(0o755)
     )
     return sandbox_env(
         tmp_path,
-        EXPECTED_REQUIREMENTS=str(ROOT / "requirements.txt"),
+        EXPECTED_REQUIREMENTS=str(ROOT / "requirements.lock"),
         FAKE_VENV_PYTHON=FAKE_VENV_PYTHON,
         ORCH_CONFIG=str(orch_config),
         PATH=f"{fake_bin}:/usr/bin:/bin",

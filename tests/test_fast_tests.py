@@ -37,7 +37,7 @@ def test_pre_ready_runs_the_fast_tests_alongside_the_eval_report_check() -> None
     command = config.pre_ready.command
     assert "scripts/check_invariants.py --check-prose" in command
     assert "tests/test_eval_report.py" in command
-    assert '"$ORCH_PYTHON" -m pytest -q -p no:cacheprovider -m fast' in command
+    assert '"$ORCH_PYTHON" scripts/run_fast_tests.py' in command
 
 
 def test_run_fast_tests_script_collects_only_fast_test_files() -> None:
