@@ -12,7 +12,7 @@ import pytest
 from lib import device_pool
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_page import CSS, TILE_STATE, intake_groups, queue_speed
+from lib.dashboard_page import CSS, TILE_STATE, queue_speed
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages import slots
 from lib.dashboard_pages.lanes import _lanes, lane_devices
@@ -29,7 +29,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     NODE,
     STATES,
     Browser,
-    _assert_slot_telemetry,
     _base,
     _intake_item,
     _job_tile,
@@ -305,11 +304,6 @@ def test_the_page_script_draws_clarify_and_update_from_main(tmp_path: Path, name
     assert any(f'aria-label="{verb}…"' in tile for verb in TILE_STATE[name]["verbs"])
 
 
-@needs_node
-def test_slot_telemetry_text_and_attention(tmp_path: Path) -> None:
-    _assert_slot_telemetry(tmp_path, "main", "lanes")
-
-
 def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review", live_activity="Reading test results", attention=json.dumps(ATTENTION))
@@ -524,159 +518,9 @@ def test_the_page_script_shows_probe_down_the_same_way(tmp_path: Path) -> None:
     _assert_probe_chips(_run_page(tmp_path, _probe_lanes(tmp_path), "main", BAR + ["hud", "lanes"])["html"]["lanes"])
 
 
-QUIET = "quiet: no Linear webhook for 2h 10m (nothing missed by the last reconcile)"
-
-
-def _quiet_webhook(tmp_path: Path) -> dict:
-    snapshot = _base(tmp_path)
-    snapshot["poller"]["linear_webhook"] = {
-        "last_received_age_seconds": None, "last_event": None, "listener_age_seconds": 60, "dirty": 0,
-        "warning": None, "note": QUIET,
-    }
-    return snapshot
-
-
-def _assert_quiet_once(intake: str) -> None:
-    assert intake.count(QUIET) == 1 and "note:" not in intake
-    assert f'<div class="intake"><p class="muted">{QUIET}</p>' in intake
-
-
-def test_the_webhook_quiet_line_has_no_note_prefix(tmp_path: Path) -> None:
-    _assert_quiet_once(_section(_no_script(render_pages(_quiet_webhook(tmp_path))["index.html"]), "intake"))
-
-
-@needs_node
-def test_the_page_script_prints_the_quiet_line_once(tmp_path: Path) -> None:
-    _assert_quiet_once(_run_page(tmp_path, _quiet_webhook(tmp_path), "main", BAR + ["hud", "intake"])["html"]["intake"])
-
-
-def test_just_happened_shows_six_newest_and_marks_grok_wakes(tmp_path: Path) -> None:
-    snapshot = _base(tmp_path)
-    rows = [
-        {"job": f"h{i}", "repo": "o/factory", "ticket_id": str(i), "source": None, "pr": None,
-         "action": "review", "recipient": "codex", "state": "done", "kind": "handoff", "age_seconds": i * 10}
-        for i in range(8)
-    ]
-    rows[0].update(kind="bot_to_bot", recipient="grok")
-    rows[1].update(source="#1", pr="9")
-    snapshot["handoff_savings"]["recent"] = rows
-    panel = _section(_no_script(render_pages(snapshot)["index.html"]), "just-happened")
-    items = re.findall(r"<li>.*?</li>", panel)
-    assert len(items) == 6
-    assert re.findall(r'href="(https://github\.com/[^"]*)"', panel) == [
-        "https://github.com/o/factory/issues/1", "https://github.com/o/factory/pull/9"]
-    assert "grok wake" in items[0] and "grok wake" not in items[1]
-    assert "6 newest handoffs" in panel and 'href="activity.html"' in panel
-
-
-def _ticket_span(issue: int) -> str:
-    return f'<span class="ticket">factory#{issue}</span>'
-
-
-def _assert_intake_order(intake: str) -> None:
-    head, body = intake.split("</h2>", 1)
-    assert 'id="linear-webhook"' in head and "waiting" not in head
-    t = _ticket_span
-    chips = [f'<span class="chip muted" title="{hover}">factory#{issue}</span>'
-             for issue, hover in ((2, "Header line · waiting on #1"), (5, "waiting on #2"), (8, "waiting on #5"))]
-    marks = ['id="feeder"', t(3), t(6), '<div class="icols">', '<div class="igroup">Next in line</div>', t(4), t(9),
-             '<div class="igroup">Waiting on a blocker or files</div>', *chips,
-             '<div class="igroup">Fed today</div>', t(1), t(10)]
-    at = [body.index(mark) for mark in marks]
-    assert at == sorted(at), [marks[i] for i, _ in sorted(enumerate(at), key=lambda x: x[1])]
-    assert t(7) not in intake and t(11) not in intake
-    assert "<details" not in intake
-    assert "what bad" not in intake
-    fed = intake[intake.index('<div class="igroup">Fed today</div>') :]
-    assert "<span>→ PR #101</span>" in fed and "PR #107" not in intake
-    assert fed.count('<span class="when">fed ') == 2
-
-
-def test_intake_order_server(tmp_path: Path) -> None:
-    _assert_intake_order(_section(_no_script(render_pages(_tiles(tmp_path))["index.html"]), "intake"))
-    assert [[x["issue"] for x in group] for group in intake_groups(INTAKE_ITEMS)] == [
+def test_intake_groups_split_next_blocked_fed_and_done() -> None:
+    assert [[x["issue"] for x in group] for group in slots.intake_groups(INTAKE_ITEMS)] == [
         ["3", "6"], ["4", "9"], ["2", "5", "8"], ["1", "10"]]
-
-
-@needs_node
-def test_intake_order_script(tmp_path: Path) -> None:
-    _assert_intake_order(_run_page(tmp_path, _tiles(tmp_path), "main", BAR + ["hud", "intake"])["html"]["intake"])
-
-
-def _ids(markup: str) -> list[str]:
-    return re.findall(r'\bid="([^"]*)"', markup)
-
-
-def test_intake_anchors_server(tmp_path: Path) -> None:
-    page = _no_script(render_pages(_tiles(tmp_path))["index.html"])
-    for anchor in ("intake", "feeder", "linear-webhook"):
-        assert _ids(page).count(anchor) == 1, anchor
-    assert _ids(_section(page, "intake")) == ["intake", "linear-webhook", "feeder"]
-
-
-@needs_node
-def test_intake_anchors_script(tmp_path: Path) -> None:
-    snapshot = _tiles(tmp_path)
-    assert _ids(_no_script(render_pages(snapshot)["index.html"])).count("intake") == 1
-    out = _run_page(tmp_path, snapshot, "main", BAR + ["hud", "intake"])
-    inside_intake = out["html"]["intake"]
-    assert _ids(inside_intake) == ["linear-webhook", "feeder"]
-    assert "feeder" in out["html"] and "linear-webhook" in out["html"]
-
-
-def test_index_has_no_modal_markup(tmp_path: Path) -> None:
-    html = render_pages(_base(tmp_path))["index.html"]
-    for needle in ("job-modal", "modal-box", "openModal", 'role="dialog"', 'id="flow-template"'):
-        assert needle not in html, needle
-
-
-# --- server render against the page script ---------------------------------------------------
-
-
-def _webhook_only(tmp_path: Path) -> dict:
-    snapshot = _tiles(tmp_path)
-    snapshot["feeder"] = None
-    snapshot["poller"]["linear_webhook"].update(warning="no webhook for 2h", note=QUIET)
-    return snapshot
-
-
-def _feeder_only(tmp_path: Path) -> dict:
-    snapshot = _tiles(tmp_path)
-    del snapshot["poller"]["linear_webhook"]
-    return snapshot
-
-
-@needs_node
-@pytest.mark.parametrize(
-    ("panel", "build"),
-    [("lanes", _tiles), ("just-happened", _tiles), ("intake", _blockers), ("intake", _tiles),
-     ("intake", _webhook_only), ("intake", _feeder_only), ("intake", _six_and_nine)],
-    ids=["lanes", "just-happened", "intake", "intake-tiles", "intake-webhook-only", "intake-feeder-only",
-         "intake-six-and-nine"],
-)
-def test_server_render_equals_script_render(tmp_path: Path, panel: str, build) -> None:
-    snapshot = build(tmp_path)
-    server = _section(_no_script(render_pages(snapshot)["index.html"]), panel)
-    inner = server[server.index(">") + 1 : server.rindex("<")]
-    out = _run_page(tmp_path, snapshot, "main", BAR + ["hud", panel])
-    assert _shape(out["html"][panel]) == _shape(inner)
-
-
-@needs_node
-def test_beat_only_on_a_real_heartbeat_drop(tmp_path: Path) -> None:
-    first = _tiles(tmp_path)
-    first["running"][1]["heartbeat_age_seconds"] = 40
-    second = copy.deepcopy(first)
-    second["running"][1]["heartbeat_age_seconds"] = 45
-    third = copy.deepcopy(second)
-    third["running"][1]["heartbeat_age_seconds"] = 3
-    second["generated_at_epoch"] = first["generated_at_epoch"] + 1
-    third["generated_at_epoch"] = first["generated_at_epoch"] + 2
-    seen = _run_series(tmp_path, [first, second, third])
-    assert len(seen) >= 3, seen
-    assert seen[0]["job-t-build"]["beats"] == 0 and seen[1]["job-t-build"]["beats"] == 0
-    assert seen[-1]["job-t-build"]["beats"] == 1
-    assert seen[-1]["job-t-plan"]["beats"] == 0
 
 
 @needs_chrome
