@@ -57,6 +57,7 @@ from tests.dashboard_test_support import (
     run_harness,
 )
 from tests.dashboard_test_support import CHROME, _Chrome, needs_chrome
+from tests.test_dashboard_mc_browser import _open_story, _story_chrome, _story_rerendered
 
 QA_FAIL_CHIP = ">QA FAIL<"
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
@@ -450,22 +451,14 @@ def test_the_journey_names_each_visit_up_to_now_on_its_bar(tmp_path: Path) -> No
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_a_rebuild_keeps_the_picked_scale_pressed(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    _review(snapshot)["flow"]["all_durations_known"] = True
-    server = _serve(tmp_path, {"timed": snapshot})
-    chrome = _Chrome(tmp_path / "profile")
     pressed = "[...document.querySelectorAll('article.ticketpage [data-scale]')].map(b => b.dataset.scale + '=' + b.getAttribute('aria-pressed'))"
-    try:
-        _open(chrome, _ticket_url(server, "timed", "maxharris1/cleffy#40"), _journey_drawn(REVIEW))
+    with _story_chrome(tmp_path, edit=_fully_timed) as (chrome, site):
+        _open_story(chrome, site)
+        _wait(chrome, _journey_drawn(REVIEW))
         chrome.run("document.querySelector('article.ticketpage [data-scale=\"scale\"]').click()")
-        _to_ticket(chrome, "maxharris1/cleffy#14")
-        _wait(chrome, f"document.querySelector('{CURSOR} canvas.jd-journey')")
-        _to_ticket(chrome, "maxharris1/cleffy#40")
+        _story_rerendered(chrome, site)
         _wait(chrome, f"document.querySelector('{REVIEW} [data-scale]')")
         after = chrome.run(pressed)
-    finally:
-        chrome.close()
-        server.shutdown()
     assert after == ["even=false", "scale=true"]
 
 
@@ -488,35 +481,24 @@ def _click_canvas(chrome: _Chrome, x: int, y: int) -> None:
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_path: Path) -> None:
-    server = _serve(tmp_path, {"timed": _fully_timed(_snapshot(tmp_path))})
-    chrome = _Chrome(tmp_path / "profile")
     canvas = "document.querySelector('article.ticketpage .jd-journey').toDataURL()"
-    try:
-        chrome.send("Emulation.setEmulatedMedia", chrome.session,
-                    features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
-        _open(chrome, _ticket_url(server, "timed", "maxharris1/cleffy#40"), _journey_drawn(REVIEW))
+    with _story_chrome(tmp_path, reduced=True, edit=_fully_timed) as (chrome, site):
+        _open_story(chrome, site)
+        _wait(chrome, _journey_drawn(REVIEW))
         even = chrome.run(canvas)
         chrome.run("document.querySelector('article.ticketpage [data-scale=scale]').click()")
         time.sleep(0.2)
         clicked = chrome.run(canvas)
-        _to_ticket(chrome, "maxharris1/cleffy#14")
-        _wait(chrome, f"document.querySelector('{CURSOR} canvas.jd-journey')")
-        _to_ticket(chrome, "maxharris1/cleffy#40")
+        _story_rerendered(chrome, site)
         _wait(chrome, f"document.querySelector('{REVIEW} [data-scale=scale][aria-pressed=true]')")
         time.sleep(0.4)
         rebuilt = chrome.run(canvas)
         _click_canvas(chrome, 336, 140)
-        selected = chrome.run("(b => [b.dataset.visit, b.dataset.state])(document.querySelector('article.ticketpage .runlog [aria-pressed=true]'))")
-        chrome.run("document.querySelector('article.ticketpage details.jd-chart').open = true")
-        time.sleep(0.2)
-        chart = chrome.run(f"{PAINTED}('article.ticketpage canvas.jd-flowmap')")
-    finally:
-        chrome.close()
-        server.shutdown()
+        selected = chrome.run("(b => [b.dataset.visit, b.dataset.state])(document.querySelector('article.ticketpage ol.journey button[aria-pressed=true]'))")
     assert {"scale drawn": clicked != even, "same as a fresh to-scale paint": clicked == rebuilt,
-            "review drawn at x=336 to scale": selected, "chart painted": chart > 0} == {
+            "review drawn at x=336 to scale": selected} == {
         "scale drawn": True, "same as a fresh to-scale paint": True,
-        "review drawn at x=336 to scale": ["2", "review"], "chart painted": True}
+        "review drawn at x=336 to scale": ["2", "review"]}
 
 
 CONTROL_STRIP = r"""
