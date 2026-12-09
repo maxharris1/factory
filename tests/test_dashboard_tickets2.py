@@ -1669,3 +1669,73 @@ def test_f2_handoff_kind_and_stale_job_state_do_not_fold_together(tmp_path: Path
     ]
     out = run_harness(tmp_path, POLL_HARNESS, script, snap, "tickets", ids, [])
     assert out["html"]["mc-tk-log-body"] == server_log
+
+
+@needs_node
+def test_qa_lanes_render_after_card_link_on_shown_and_overflow_cards_and_match_script(
+    tmp_path: Path, seeded: dict,
+) -> None:
+    snap = _overflow_snapshot(seeded)
+    lane_1 = "11223344556677889900aabbccddeeff"
+    lane_2 = "ffeeddccbbaa00998877665544332211"
+    lane_more = "00112233445566778899aabbccddeeff"
+    lane_orphan = "abcdef0123456789abcdef0123456789"
+    snap["qa"] = {
+        "runs": [],
+        "lanes": [
+            {"repo": "MAXHARRIS1/CLEFFY", "ticket_id": "1", "lane": [lane_1[:16], lane_1[16:]],
+             "lane_no": 1, "runner": "local-docker", "state": "running", "agent_url": None, "has_stream": True},
+            {"repo": "maxharris1/cleffy", "ticket_id": "1", "lane": [lane_2[:16], lane_2[16:]],
+             "lane_no": 2, "runner": "cursor-cloud", "state": "reported", "agent_url": None, "has_stream": True},
+            {"repo": "maxharris1/cleffy", "ticket_id": "4", "lane": [lane_more[:16], lane_more[16:]],
+             "lane_no": 3, "runner": "claude-cloud", "state": "reported", "agent_url": None, "has_stream": False},
+            {"repo": None, "ticket_id": None, "lane": [lane_orphan[:16], lane_orphan[16:]],
+             "lane_no": 6, "runner": "local-docker", "state": "gap", "agent_url": None, "has_stream": False},
+            {"repo": "maxharris1/cleffy", "ticket_id": "1", "lane": None,
+             "lane_no": 4, "runner": "local-docker", "state": "running", "agent_url": None, "has_stream": True},
+            {"repo": "maxharris1/cleffy", "ticket_id": "1", "lane": ["BADHEX0000000000", "0123456789abcdef"],
+             "lane_no": 5, "runner": "local-docker", "state": "running", "agent_url": None, "has_stream": True},
+        ],
+    }
+
+    build = {col.phase: col for col in tickets2.view_model(snap).columns}["Build"]
+    shown_by_key = {card.key: card for card in build.shown}
+    more_by_key = {card.key: card for card in build.more}
+    assert [lane["lane_no"] for lane in shown_by_key["maxharris1/cleffy#1"].qa_lanes] == [1, 2]
+    assert shown_by_key["maxharris1/cleffy#2"].qa_lanes == ()
+    assert [lane["lane_no"] for lane in more_by_key["maxharris1/cleffy#4"].qa_lanes] == [3]
+
+    server_body = _panel_body(render_page(snap, "tickets.html"))
+    script = render_static_assets(snap)["app.js"]
+    out = run_harness(tmp_path, POLL_HARNESS, script, snap, "tickets", ["mc-tk-body"], [])
+    assert out["html"]["mc-tk-body"] == server_body
+
+    assert server_body.count('class="mc-tk-qa"') == 2
+    assert lane_orphan not in server_body
+    assert "BADHEX0000000000" not in server_body
+    assert "Lane 4" not in server_body
+    assert re.search(
+        r'<div class="mc-tk-item" data-card="maxharris1/cleffy#1">'
+        r'<a [^>]*>(?:(?!<button).)*?</a>'
+        rf'<div class="mc-tk-qa">'
+        rf'<button class="qa-drawer"[^>]*data-drawer-job="{lane_1}"[^>]*>Lane 1 · running</button>'
+        rf'<button class="qa-drawer"[^>]*data-drawer-job="{lane_2}"[^>]*>Lane 2 · reported</button>'
+        r'</div></div>',
+        server_body,
+        flags=re.S,
+    )
+    assert re.search(
+        r'<div class="mc-tk-more-list">.*?'
+        r'<div class="mc-tk-item" data-card="maxharris1/cleffy#4">'
+        r'<a [^>]*>(?:(?!<button).)*?</a>'
+        rf'<div class="mc-tk-qa">'
+        rf'<button class="qa-drawer"[^>]*data-drawer-job="{lane_more}"[^>]*>Lane 3 · reported</button>'
+        r'</div></div>',
+        server_body,
+        flags=re.S,
+    )
+    assert re.search(
+        r'<div class="mc-tk-item" data-card="maxharris1/cleffy#2"><a [^>]*>(?:(?!mc-tk-qa).)*?</a></div>',
+        server_body,
+        flags=re.S,
+    )

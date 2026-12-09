@@ -4568,7 +4568,7 @@ QA_LANE_DONE = "ffeeddccbbaa00998877665544332211"
 QA_LANE_NO_STREAM = "00112233445566778899aabbccddeeff"
 QA_LANE_ORPHAN = "abcdef0123456789abcdef0123456789"
 QA_RUN_ID = "0123456789abcdef0123456789abcdef"
-QA_LANE_PAGES = {"floor": ("fl-work", ""), "job": ("pipeline", "")}
+QA_LANE_PAGES = {"floor": ("fl-work", ""), "tickets": ("mc-tk-open", "")}
 
 
 def _qa_lane_snapshot(tmp_path: Path) -> dict:
@@ -4636,36 +4636,40 @@ def _qa_lane_snapshot(tmp_path: Path) -> dict:
     return snapshot
 
 
-def _qa_lane_block(lanes_html: str) -> str:
-    start = lanes_html.index('<div class="lane" data-device="qa">')
-    return lanes_html[start:re.compile(r'<div class="lane[" ]').search(lanes_html, start + 1).start()]
-
-
 @needs_node
-def test_qa_lane_triggers_on_lanes_and_tickets_match_server_and_preserve_links(tmp_path: Path) -> None:
-    from tests.dashboard_test_support import _board_script, _board_server
+def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(tmp_path: Path) -> None:
+    from lib.dashboard import render_static_assets
+    from tests.test_dashboard_floor import QA_ROW, _block, _work
+    from tests.test_dashboard_tickets2 import _panel_body
     snapshot = _qa_lane_snapshot(tmp_path)
-    server_qa = _qa_lane_block(_section(_no_script(render_pages(snapshot)["index.html"]), "lanes"))
-    script_qa = _qa_lane_block(_run_page(tmp_path / "lanes", snapshot, "main", ["lanes"])["html"]["lanes"])
-    server_pipeline = _board_server(snapshot)["pipeline"]
-    script_pipeline = _board_script(tmp_path / "tickets", snapshot)["html"]["pipeline"]
+    server_floor = _block(_work(render_pages(snapshot)["floor.html"]), QA_ROW)
+    script_floor = _block(_run_page(tmp_path / "floor", snapshot, "floor", ["fl-work"])["html"]["fl-work"], QA_ROW)
+    server_tickets = _panel_body(render_pages(snapshot)["tickets.html"])
+    script_tickets = run_harness(
+        tmp_path / "tickets", POLLING, render_static_assets(snapshot)["app.js"],
+        snapshot, "tickets", ["mc-tk-body"], [],
+    )["html"]["mc-tk-body"]
 
-    assert script_qa == server_qa
-    assert script_pipeline == server_pipeline
-    for html_out in (server_qa, server_pipeline):
+    assert script_floor == server_floor
+    assert script_tickets == server_tickets
+    for html_out in (server_floor, server_tickets):
         assert f'data-drawer-job="{QA_LANE_LIVE}"' in html_out
         assert f'data-drawer-job="{QA_LANE_DONE}"' in html_out
         assert f'data-drawer-job="{QA_LANE_NO_STREAM}"' in html_out
         assert "BADHEX0000000000" not in html_out
         assert "lane 4" not in html_out and "Lane 4" not in html_out
-    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' in server_qa
-    assert '<span class="ticket">lane 6</span>' in server_qa
-    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' not in server_pipeline
-    assert f'href="/qa/runs/{QA_RUN_ID}"' in server_pipeline
-    assert "https://github.com/maxharris1/cleffy/issues/40#issuecomment-9012" in server_pipeline
-    assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_pipeline
-    assert 'href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340"' in server_qa
-    assert '<div class="tk-qa-lanes">' in server_pipeline
+    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' in server_floor
+    assert '<span class="ticket">lane 6</span>' in server_floor
+    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' not in server_tickets
+    assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_tickets
+    assert 'href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340"' in server_floor
+    assert re.search(
+        r'<div class="mc-tk-item" data-card="maxharris1/cleffy#40">'
+        r'<a [^>]*href="ticket\.html#t=maxharris1%2Fcleffy%2340"[^>]*>(?:(?!<button).)*?</a>'
+        r'<div class="mc-tk-qa">(?:<button class="qa-drawer"[^>]*>.*?</button>){3}</div></div>',
+        server_tickets,
+        flags=re.S,
+    )
 
 
 @needs_node
@@ -4802,10 +4806,10 @@ def test_qa_lane_drawer_shows_validated_cloud_link(
 def test_qa_lane_drawer_rejects_unsafe_cloud_urls(tmp_path: Path, url: object) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
     snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), "claude-cloud", url)
-    root, hash_ = QA_LANE_PAGES["job"]
+    root, hash_ = QA_LANE_PAGES["tickets"]
     snap = _run_drawer(tmp_path, snapshot,
                        [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"]],
-                       session=STEERER, page="job", root=root, hash_=hash_)
+                       session=STEERER, page="tickets", root=root, hash_=hash_)
     assert snap["open"]["cloud"] is None
     assert "No live transcript recorded for this run" in snap["open"]["body"]
 
@@ -4876,7 +4880,7 @@ QA_EVIDENCE_PAGES = {**QA_LANE_PAGES, "story": ("storyview", "?ticket=maxharris1
 
 
 @needs_node
-@pytest.mark.parametrize(("page", "where"), [("floor", "runs"), ("job", "runs"), ("story", "records")])
+@pytest.mark.parametrize(("page", "where"), [("floor", "runs"), ("tickets", "runs"), ("story", "records")])
 def test_qa_lane_drawer_renders_inline_qa_evidence_gallery_once_across_polls(
     tmp_path: Path, page: str, where: str,
 ) -> None:
@@ -4903,8 +4907,8 @@ def test_qa_lane_drawer_renders_inline_qa_evidence_gallery_once_across_polls(
 def test_qa_lane_drawer_shows_no_gallery_for_pruned_evidence(tmp_path: Path) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
     snapshot = _evidence_snapshot(tmp_path, "runs", evidence="pruned")
-    root, hash_ = QA_LANE_PAGES["job"]
+    root, hash_ = QA_LANE_PAGES["tickets"]
     snap = _run_drawer(tmp_path, snapshot,
                        [["click", {"attr": {"data-drawer-job": QA_LANE_DONE}}], ["snap", "open"]],
-                       session=STEERER, page="job", root=root, hash_=hash_)
+                       session=STEERER, page="tickets", root=root, hash_=hash_)
     assert snap["open"]["evidence"] is None
