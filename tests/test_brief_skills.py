@@ -13,12 +13,12 @@ from lib.brief.skills import (
     ACTION_FILES,
     BUILD_HELPER_ROLES,
     PLAN_HELPER_ROLES,
-    PLAYBOOKS,
     REVIEW_HELPER_ROLES,
     REVIEWER_FULL_FILES,
     REVIEWER_SCOPED_FILES,
     SKILL_SCOPES,
     builder_files,
+    files_for,
     resolve,
 )
 from lib.factory_md import parse_factory_context
@@ -83,7 +83,7 @@ def test_the_router_comes_first_and_the_adapter_follows_the_harness() -> None:
     assert f"{FACTORY_ROOT}/skills/pstack/docs/harness/claude-code.md" in claude
     assert f"{FACTORY_ROOT}/skills/factory/harness/codex.md" in codex
     assert f"{FACTORY_ROOT}/skills/factory/harness/codex.md" not in claude
-    assert len(claude) == len(builder_files("build", None)) + 1
+    assert len(claude) == len(builder_files("build")) + 1
     assert len(review) == len(REVIEWER_FULL_FILES) + 1
 
 
@@ -424,9 +424,8 @@ def test_every_playbook_and_action_file_is_pinned() -> None:
         "kit": ROOT / "skills" / "cursor-team-kit",
     }
     for item in (
-        *PLAYBOOKS.values(),
         *(entry for row in ACTION_FILES.values() for entry in row),
-        *(entry for scope in SKILL_SCOPES.values() for entry in (*scope.before_playbook, *scope.after_playbook)),
+        *(entry for scope in SKILL_SCOPES.values() for entry in scope.files),
     ):
         assert item.rel in pinned[item.section], (item.section, item.rel)
         assert (dirs[item.section] / item.rel).is_file(), item.path
@@ -483,7 +482,7 @@ def test_direct_resolve_defaults_to_full_reviewer_files_and_filters_when_non_ful
         assert HEADLESS_REVIEW not in scoped.paths and INTERROGATE not in scoped.paths and BLAST_RADIUS not in scoped.paths
 
     light_scope = SKILL_SCOPES[("review", "light")]
-    assert light_scope.before_playbook == REVIEWER_SCOPED_FILES and light_scope.helper_roles == ()
+    assert light_scope.files == REVIEWER_SCOPED_FILES and light_scope.helper_roles == ()
     light = resolve("reviewer", "codex-bot", FACTORY_ROOT, mode="light")
     assert not isinstance(light, str) and light.models is None
 
@@ -567,3 +566,55 @@ def test_review_skills_omit_interrogate_and_blast_radius_for_non_full_modes() ->
     )
     assert POTETO_MODE not in rebased_r1
     assert PROVE_IT_WORKS in rebased_r1 and HEADLESS_REVIEW in rebased_r1
+
+
+EXPECTED_SCOPE_PATHS: dict[tuple[str, str | None], list[str]] = {
+    ("plan", None): [
+        "skills/factory/factory-builder/SKILL.md",
+        "skills/factory/headless-engineering/SKILL.md",
+        "skills/factory/headless-plan/SKILL.md",
+    ],
+    ("plan", "light"): [
+        "skills/factory/factory-builder/SKILL.md",
+    ],
+    ("build", None): [
+        "skills/factory/factory-builder/SKILL.md",
+        "skills/factory/headless-engineering/SKILL.md",
+        "skills/pstack/skills/tdd/SKILL.md",
+        "skills/cursor-team-kit/deslop/SKILL.md",
+        "skills/pstack/skills/principle-prove-it-works/SKILL.md",
+        "skills/pstack/agents/comment-sicko.md",
+    ],
+    ("fix", None): [
+        "skills/factory/factory-builder/SKILL.md",
+        "skills/pstack/skills/tdd/SKILL.md",
+        "skills/cursor-team-kit/deslop/SKILL.md",
+        "skills/pstack/skills/principle-prove-it-works/SKILL.md",
+    ],
+    ("review", "full"): [
+        "skills/factory/factory-reviewer/SKILL.md",
+        "skills/pstack/skills/principle-prove-it-works/SKILL.md",
+        "skills/factory/headless-review/SKILL.md",
+    ],
+    ("review", "light"): [
+        "skills/factory/factory-reviewer/SKILL.md",
+        "skills/pstack/skills/principle-prove-it-works/SKILL.md",
+    ],
+    ("review", "fix-check"): [
+        "skills/factory/factory-reviewer/SKILL.md",
+        "skills/pstack/skills/principle-prove-it-works/SKILL.md",
+    ],
+    ("review", "update-check"): [
+        "skills/factory/factory-reviewer/SKILL.md",
+        "skills/pstack/skills/principle-prove-it-works/SKILL.md",
+    ],
+    ("review", "evidence-check"): [
+        "skills/factory/factory-reviewer/SKILL.md",
+    ],
+}
+
+
+def test_every_skill_scope_resolves_the_exact_golden_file_list() -> None:
+    assert set(SKILL_SCOPES) == set(EXPECTED_SCOPE_PATHS)
+    for (action, mode), expected in EXPECTED_SCOPE_PATHS.items():
+        assert [item.path for item in files_for(action, mode)] == expected, (action, mode)

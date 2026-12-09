@@ -30,7 +30,7 @@ from tests.test_skill_preflight import (
 from tests.test_waiter import FakeChild, FakeContext, FakeSpawn
 
 REPO = Path(__file__).resolve().parents[1]
-NEW_SKILL = "skills/pstack/skills/review-retry-skill/SKILL.md"
+NEW_SKILL = "skills/factory/review-retry-skill/SKILL.md"
 
 
 def git(root: Path, *args: str) -> str:

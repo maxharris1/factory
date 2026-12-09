@@ -149,7 +149,6 @@ def render_brief(
             factory_root,
             pin_root,
             action=job.request.action,
-            ticket_type=facts["ticket_type"],
             mode=mode,
         )
     )
