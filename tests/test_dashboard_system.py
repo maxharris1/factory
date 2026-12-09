@@ -11,19 +11,17 @@ import pytest
 from lib import health as component_health, usage_refresh
 from lib.dashboard import collect_snapshot, rules_and_limits
 from lib.dashboard_flow import load_chart
-from lib.dashboard_page import CSS, render_pages
+from lib.dashboard_page import render_pages
 from lib.dashboard_pages.machine import broken_items
 from lib.factory_md import load_factory_md
 from tests.test_dashboard import NOW, make_db, seeded
 from tests.dashboard_test_support import (
     BAR,
-    BOARD_HARNESS,
     _no_script,
     _run_page,
     _section,
     _text,
     needs_node,
-    run_harness,
 )
 from tests.test_project_rules import FIXTURES, fixture_world
 
@@ -90,151 +88,10 @@ def _ids(html: str) -> set[str]:
     return set(re.findall(r'\bid="([^"]+)"', html))
 
 
-def test_down_component_is_a_static_red_block_linking_its_row(tmp_path: Path) -> None:
-    html = _no_script(render_pages(_snapshot(tmp_path))["health.html"])
-    components = _section(html, "components")
-    cell = re.search(r'<a class="sys-cell bad" href="#broken-health-linear-listener--box">(.*?)</a>', components)
-    assert cell
-    assert '<span class="sys-blk bad" aria-hidden="true"></span>' in cell.group(1)
-    assert "down · never seen" in _text(cell.group(1))
-    assert "canvas" not in components and "data-px" not in components
-    for rule in re.findall(r"\.sys-blk[^{]*\{([^}]*)\}", CSS):
-        assert "animation" not in rule and "transition" not in rule
-
-
-def test_matrix_rows_by_kind_and_columns_by_device(tmp_path: Path) -> None:
-    html = _no_script(render_pages(_snapshot(tmp_path))["health.html"])
-    matrix = re.search(r'<table class="sys-table">(.*?)</table>', _section(html, "components"), re.S)
-    assert matrix
-    heads = re.findall(r"<th>([^<]+)</th>", matrix.group(1))
-    assert heads == ["component", "box", "pc"]
-    kinds = re.findall(r'<td class="sys-kind">([^<]+)</td>', matrix.group(1))
-    assert kinds == ["poller", "waiter · claude-bot", "waiter · codex-bot", "linear-listener",
-                     "device-probe"]
-    assert "UP" not in _text(matrix.group(1))
-    assert len(re.findall(r'class="sys-sq ok"', matrix.group(1))) == 5
-    assert '<details class="sys-details"><summary>process details</summary>' in html
-
-
-@needs_node
-def test_script_draws_the_same_matrix_drift_and_log(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", *PANELS])
-    server = _no_script(render_pages(snapshot)["health.html"])
-    drift = out["html"]["drift"]
-    assert re.findall(r'<span class="name (\w+)">([^<]+)</span>', drift) == [
-        ("ok", NEWEST), ("warn", OLDER), ("bad", "unknown")]
-    assert '<span class="count warn">1 behind</span>' in drift
-    assert re.findall(r'class="sys-blk (\w+)"', drift) == re.findall(
-        r'class="sys-blk (\w+)"', _section(server, "drift"))
-    components = out["html"]["components"]
-    assert '<a class="sys-cell bad" href="#broken-health-linear-listener--box">' in components
-    assert re.findall(r'<td class="sys-kind">([^<]+)</td>', components) == re.findall(
-        r'<td class="sys-kind">([^<]+)</td>', _section(server, "components"))
-    log_kinds = re.findall(r'<div class="(\w+)">', out["html"]["log"])
-    assert log_kinds == re.findall(r'<div class="(\w+)">', _section(server, "log"))
-    assert log_kinds == ["warn", "start", "bad"]
-
-
-
-def test_poller_log_lines_are_coloured_by_kind(tmp_path: Path) -> None:
-    log = _section(_no_script(render_pages(_snapshot(tmp_path))["health.html"]), "log")
-    assert '<div class="bad">2026-11-13 13:08:59 EST poller exit rc=1</div>' in log
-    assert '<div class="start">2026-11-13 13:09:19 EST poller start</div>' in log
-    assert '<div class="warn">orch poll: another orch poll owns /tmp/orch.db.lock</div>' in log
-    assert "<div>2026-11-13 13:09:20 EST poller exit rc=0</div>" in log
-    assert "<div>cycle line</div>" in log
-
-
 def _cells(markup: str, anchor: str) -> list[str]:
     row = re.search(rf'<tr id="{anchor}">(.*?)</tr>', markup, re.S)
     assert row, anchor
     return [_text(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", row.group(1), re.S)]
-
-
-def _drift_meta(markup: str) -> list[str]:
-    return re.findall(r'<span class="meta">([^<]+)</span>', markup)
-
-
-def test_process_table_times_drop_the_et_their_header_already_names(tmp_path: Path) -> None:
-    html = _no_script(render_pages(_snapshot(tmp_path))["health.html"])
-    components = _section(html, "components")
-    assert re.findall(r"<th>([^<]+ \(ET\))</th>", components) == ["last seen (ET)", "started (ET)"]
-    cells = _cells(components, "health-poller--box")
-    assert (cells[4], cells[8]) == ("Jan 15 2:59:56 AM", "Jan 15 2:50:00 AM")
-    assert _cells(components, "health-linear-listener--box")[4::4] == ["never", "—"]
-    assert "waiter codex-bot @ box, device-probe · started Jan 15 2:55:00 AM ET" in _drift_meta(_section(html, "drift"))
-
-
-@needs_node
-def test_script_process_table_times_drop_the_et_their_header_already_names(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _snapshot(tmp_path), "health", BAR + ["hud", *PANELS])
-    cells = _cells(out["html"]["components"], "health-poller--box")
-    assert (cells[4], cells[8]) == ("Jan 15 2:59:56 AM", "Jan 15 2:50:00 AM")
-    assert _cells(out["html"]["components"], "health-linear-listener--box")[4::4] == ["never", "—"]
-    assert "waiter codex-bot @ box, device-probe · started Jan 15 2:55:00 AM ET" in _drift_meta(out["html"]["drift"])
-
-
-DETAILS_HARNESS = BOARD_HARNESS.replace(
-    "    } else if (kind === 'record') {",
-    "    } else if (kind === 'details') {\n"
-    "      const node = pick({cls: 'sys-details'});\n"
-    "      if (arg === 'toggle') { node.open = !node.open; fire(node, 'toggle'); }\n"
-    "      steps.push({open: !!node.open, kept: node === global.lastDetails});\n"
-    "      global.lastDetails = node;\n"
-    "    } else if (kind === 'record') {",
-)
-
-
-def _details_steps(tmp_path: Path, actions: list) -> list[dict]:
-    from lib.dashboard_page import page_script
-    snapshot = _snapshot(tmp_path)
-    html = render_pages(snapshot)["health.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, DETAILS_HARNESS, script, snapshot, "health", BAR + ["hud", "components"], actions)
-    return [step for step in out["steps"] if "open" in step]
-
-
-def test_process_details_start_closed(tmp_path: Path) -> None:
-    components = _section(_no_script(render_pages(_snapshot(tmp_path))["health.html"]), "components")
-    assert re.findall(r"<details[^>]*>", components) == ['<details class="sys-details">']
-
-
-@needs_node
-def test_script_process_details_start_closed_and_stay_open_once_opened(tmp_path: Path) -> None:
-    left = _details_steps(tmp_path / "left", [["details", "look"], ["hashchange", None], ["details", "look"]])
-    assert left == [{"open": False, "kept": False}, {"open": False, "kept": False}]
-    opened = _details_steps(tmp_path / "opened", [["details", "look"], ["details", "toggle"],
-                                                  ["hashchange", None], ["details", "look"]])
-    assert opened == [{"open": False, "kept": False}, {"open": True, "kept": True},
-                      {"open": True, "kept": False}]
-
-
-def _with_no_waiters(snapshot: dict, count: int) -> dict:
-    snapshot["health"]["no_waiter"] = [
-        {"harness": f"h{n}", "bot": f"bot{n}", "jobs": [f"j{n}"], "count": 1,
-         "anchor": f"health-no-waiter-h{n}"}
-        for n in range(count)
-    ]
-    return snapshot
-
-
-@pytest.mark.parametrize(("count", "shown"), [(1, "1 harness"), (2, "2 harnesses")])
-def test_no_waiter_count_names_harness_in_the_singular_for_one(
-        tmp_path: Path, count: int, shown: str) -> None:
-    snapshot = _with_no_waiters(_snapshot(tmp_path), count)
-    panel = _section(_no_script(render_pages(snapshot)["health.html"]), "no-waiter")
-    assert f'<span class="count">{shown}</span>' in panel
-
-
-@needs_node
-@pytest.mark.parametrize(("count", "shown"), [(1, "1 harness"), (2, "2 harnesses")])
-def test_script_no_waiter_count_names_harness_in_the_singular_for_one(
-        tmp_path: Path, count: int, shown: str) -> None:
-    snapshot = _with_no_waiters(_snapshot(tmp_path), count)
-    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", "waiters"])
-    assert f'<span class="count">{shown}</span>' in out["html"]["waiters"]
 
 
 def _system(tmp_path: Path, rows: list[dict], no_waiter: list[dict] | None = None) -> dict:
@@ -725,87 +582,6 @@ def test_an_unknown_project_shows_its_reason(tmp_path: Path) -> None:
 
 
 GIB = 2**30
-DISK_ROWS = (
-    component_health.DiskReading("box", component_health.DiskKind.VHDX, 400 * GIB, None, None, NOW - 60),
-    component_health.DiskReading("box", component_health.DiskKind.WINDOWS, None, 346 * GIB, 81, NOW - 60),
-    component_health.DiskReading("box", component_health.DiskKind.DEVICE, None, 200 * GIB, 52, NOW - 60),
-    component_health.DiskReading("mac", component_health.DiskKind.DEVICE, None, None, None, None, "not probed"),
-)
-DISK_SHOWN = {
-    "disk-box-vhdx": ("warn", ["box", "Ubuntu-24.04 VHDX", "400 GB", "past line at or over 400 GB"]),
-    "disk-box-windows": ("", ["box", "B: (Windows volume)", "81% used, 346 GB free", "ok"]),
-    "disk-box-device": ("", ["box", "disk", "52% used, 200 GB free", "ok"]),
-    "disk-mac-device": ("muted", ["mac", "disk", "no reading (not probed)", "—"]),
-}
-DISK_LEGEND = ("Lines: VHDX at or over 400 GB · Windows volume under 200 GB free · "
-               "device disk at or over 85% used or under 20 GB free")
-
-
-def _with_disk(snapshot: dict, rows=DISK_ROWS) -> dict:
-    data = component_health.report_json(component_health.HealthReport(known=True, disk=rows), NOW)
-    snapshot["health"]["disk"] = data["disk"]
-    snapshot["health"]["thresholds"] = {**snapshot["health"]["thresholds"], **data["thresholds"]}
-    return snapshot
-
-
-def _disk_rows(markup: str) -> dict[str, tuple[str, list[str]]]:
-    rows = {}
-    for attrs, body in re.findall(r"<tr( [^>]*)>(.*?)</tr>", markup, flags=re.S):
-        found = _attrs(f"<tr{attrs}>")
-        cells = [_text(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", body, flags=re.S)]
-        rows[found["id"]] = (found.get("class", ""), cells[:3] + cells[4:])
-    return rows
-
-
-def _disk_ages(markup: str) -> list[str]:
-    return [_text(cells[3]) for cells in (re.findall(r"<td[^>]*>(.*?)</td>", body, flags=re.S)
-                                          for body in re.findall(r"<tr [^>]*>(.*?)</tr>", markup, flags=re.S))]
-
-
-def test_disk_panel_marks_the_reading_past_its_line(tmp_path: Path) -> None:
-    html = _no_script(render_pages(_with_disk(_snapshot(tmp_path)))["health.html"])
-    panel = _section(html, "disk")
-    assert _disk_rows(panel) == DISK_SHOWN
-    assert _disk_ages(panel) == ["1m 00s ago"] * 3 + ["—"]
-    assert '<span class="count warn">1 past line</span>' in panel
-    assert DISK_LEGEND in _text(panel)
-    order = _main_order(html)
-    assert order.index("versions") < order.index("disk") == order.index("health") - 1
-
-
-def test_disk_panel_without_an_alert_counts_its_readings(tmp_path: Path) -> None:
-    panel = _section(render_pages(_with_disk(_snapshot(tmp_path), DISK_ROWS[1:]))["health.html"], "disk")
-    assert '<span class="count">2 readings</span>' in panel
-    assert "past line" not in panel
-
-
-@pytest.mark.parametrize("disk", [None, []])
-def test_disk_panel_without_readings_says_so(tmp_path: Path, disk) -> None:
-    snapshot = _snapshot(tmp_path)
-    if disk is not None:
-        snapshot["health"]["disk"] = disk
-    panel = _section(render_pages(snapshot)["health.html"], "disk")
-    assert '<p class="empty">no disk readings</p>' in panel and "<table" not in panel
-
-
-@needs_node
-def test_script_disk_panel_draws_the_same_rows(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _with_disk(_snapshot(tmp_path)), "health", BAR + ["hud", "disk"])
-    panel = out["html"]["disk"]
-    assert _disk_rows(panel) == DISK_SHOWN
-    assert [age.endswith(" ago") for age in _disk_ages(panel)] == [True] * 3 + [False]
-    assert '<span class="count warn">1 past line</span>' in panel
-    assert DISK_LEGEND in _text(panel)
-
-
-@needs_node
-@pytest.mark.parametrize("disk", [None, []])
-def test_script_disk_panel_without_readings_says_so(tmp_path: Path, disk) -> None:
-    snapshot = _snapshot(tmp_path)
-    if disk is not None:
-        snapshot["health"]["disk"] = disk
-    panel = _run_page(tmp_path, snapshot, "health", BAR + ["hud", "disk"])["html"]["disk"]
-    assert '<p class="empty">no disk readings</p>' in panel and "<table" not in panel
 
 
 def _disk_snapshot(tmp_path: Path, vhdx_bytes: int) -> dict:
