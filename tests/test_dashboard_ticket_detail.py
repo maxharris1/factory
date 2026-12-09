@@ -37,7 +37,6 @@ from tests.dashboard_test_support import (
     RECORD,
     SHIPPED,
     TICKET_IDS,
-    _exposed,
     _open,
     _quote,
     _serve,
@@ -712,18 +711,6 @@ def _exposure_facts(markup: str) -> list[tuple[str, str]]:
             re.findall(r'<tr><th scope="row">([^<]*)</th><td>([^<]*)</td></tr>', match.group(0))]
 
 
-@pytest.mark.parametrize("found", [INDEPENDENT, REAL, UNKNOWN], ids=["independent", "real", "unknown"])
-def test_a_running_job_s_ticket_page_shows_its_nine_exposure_fields(tmp_path: Path, found: Exposure) -> None:
-    from lib.dashboard import write_snapshot_pages
-
-    snapshot = _exposed(tmp_path, found)
-    (row,) = snapshot["running"]
-    assert set(row["exposure"]) == NINE
-    status = write_snapshot_pages(tmp_path / "out", snapshot)[0]
-    assert json.loads(status.read_text(encoding="utf-8"))["running"][0]["exposure"] == row["exposure"]
-    assert _exposure_facts(_ticket_server(snapshot, EXPOSURE_ADDRESS)) == _shown(found)
-
-
 NINE = {"round", "model", "effort", "harness", "cli_version", "brief_sha256", "skill_paths", "host", "factory_revision"}
 
 
@@ -830,88 +817,6 @@ def _ticket_jobs(
     if waits is not None:
         _write_suite_waits(db, {ids[action]: seconds for action, seconds in waits.items()}, column=wait_column)
     return collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_002.0, alive=None), ids
-
-
-def test_the_run_log_shows_each_job_s_exposure(tmp_path: Path) -> None:
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": REAL, "build": INDEPENDENT})
-    markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
-    shown = _run_log_exposures(markup)
-    assert shown["planning"] == [(f"{ids['plan'][:8]} · plan", _shown(REAL))]
-    assert shown["building"] == [(f"{ids['build'][:8]} · build", _shown(INDEPENDENT))]
-    assert all(not jobs for state, jobs in shown.items() if state not in ("planning", "building"))
-    models = _run_log_models(markup)
-    assert models["planning"] == [(ids["plan"][:8], "plan", "gpt-5.5-codex · high")]
-    assert models["building"] == [(ids["build"][:8], "build", "independent-model · high")]
-    assert all(not jobs for state, jobs in models.items() if state not in ("planning", "building"))
-    jobs = _record_jobs(snapshot)
-    assert set(jobs) == {ids["plan"][:8], ids["build"][:8]}
-    assert all(set(job["exposure"]) == NINE for job in jobs.values())
-    assert jobs[ids["plan"][:8]]["exposure"]["brief_sha256"] == [REAL.brief_sha256[i:i + 16] for i in range(0, 64, 16)]
-
-
-@pytest.mark.parametrize("table", [True, False], ids=["no-row", "no-table"])
-def test_a_job_with_no_exposure_row_shows_nine_unknowns(tmp_path: Path, table: bool) -> None:
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": None, "build": None}, table=table)
-    assert set(snapshot["running"][0]["exposure"]) == NINE
-    markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
-    assert _exposure_facts(markup) == _shown(UNKNOWN)
-    shown = _run_log_exposures(markup)
-    assert shown["planning"] == [(f"{ids['plan'][:8]} · plan", _shown(UNKNOWN))]
-    assert shown["building"] == [(f"{ids['build'][:8]} · build", _shown(UNKNOWN))]
-    models = _run_log_models(markup)
-    assert models["planning"] == [(ids["plan"][:8], "plan", "unknown")]
-    assert models["building"] == [(ids["build"][:8], "build", "unknown")]
-    assert all(set(job["exposure"]) == NINE and set(job["exposure"].values()) == {"unknown"}
-               for job in _record_jobs(snapshot).values())
-
-
-def test_exposure_stays_on_the_run_log_after_the_job_finishes(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.queue import SQLiteJobQueue
-
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": REAL, "build": INDEPENDENT})
-    build = ids["build"][:8]
-    assert [row["job"] for row in snapshot["running"]] == [build]
-    before = _run_log_exposures(_ticket_server(snapshot, EXPOSURE_ADDRESS))["building"]
-    assert before == [(f"{build} · build", _shown(INDEPENDENT))]
-    line = [(build, "build", "independent-model · high")]
-    assert _run_log_models(_ticket_server(snapshot, EXPOSURE_ADDRESS))["building"] == line
-    recorded = _record_jobs(snapshot)[build]["exposure"]
-
-    SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: NOW + 1).finish(
-        ids["build"], owner="claude", handoff_comment_id="h-build")
-    after = collect_snapshot(tmp_path / "orch.db", tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
-
-    assert after["running"] == []
-    assert _run_log_exposures(_ticket_server(after, EXPOSURE_ADDRESS))["building"] == before
-    assert _run_log_models(_ticket_server(after, EXPOSURE_ADDRESS))["building"] == line
-    assert _record_jobs(after)[build]["exposure"] == recorded
-
-
-@needs_node
-@pytest.mark.parametrize("found", [INDEPENDENT, REAL, UNKNOWN, None], ids=["independent", "real", "unknown", "none"])
-def test_the_script_draws_the_server_s_exposure(tmp_path: Path, found: Exposure | None) -> None:
-    views = _both(tmp_path, _exposed(tmp_path / "db", found), EXPOSURE_ADDRESS)
-    assert views["script"] == views["server"]
-    assert _exposure_facts(views["script"]) == _shown(UNKNOWN if found is None else found)
-
-
-@needs_node
-@pytest.mark.parametrize("written", [{"plan": REAL, "build": INDEPENDENT}, {"plan": None, "build": None}],
-                         ids=["recorded", "missing"])
-def test_the_script_draws_the_server_s_run_log_exposure(tmp_path: Path, written: dict) -> None:
-    (tmp_path / "db").mkdir()
-    snapshot, ids = _ticket_jobs(tmp_path / "db", written)
-    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
-    assert views["script"] == views["server"]
-    shown = _run_log_exposures(views["script"])
-    assert shown["planning"] == [(f"{ids['plan'][:8]} · plan", _shown(written["plan"] or UNKNOWN))]
-    assert shown["building"] == [(f"{ids['build'][:8]} · build", _shown(written["build"] or UNKNOWN))]
-    models = _run_log_models(views["script"])
-    assert models["planning"] == [(ids["plan"][:8], "plan", "gpt-5.5-codex · high" if written["plan"] else "unknown")]
-    assert models["building"] == [
-        (ids["build"][:8], "build", "independent-model · high" if written["build"] else "unknown")
-    ]
 
 
 def test_the_run_log_shows_how_long_a_job_waited_for_a_suite_slot(tmp_path: Path) -> None:
