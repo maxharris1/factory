@@ -1481,10 +1481,13 @@ def _imports(path: Path) -> set[str]:
 
 
 def test_dispatcher_and_poller_modules_do_not_import_the_waiter_or_job_run() -> None:
-    for name in ("dispatcher.py", "poll_source.py", "device_monitor.py", "job_state.py",
-                 "grok_delivery.py", "linear_webhook.py"):
-        imports = _imports(ROOT / "lib" / name)
-        assert not {"lib.waiter", "lib.job_run", "lib.brief", "lib.placed_run"} & imports, name
+    names = ("dispatcher.py", "poll_source.py", "device_monitor.py", "job_state.py",
+             "grok_delivery.py", "linear_webhook.py")
+    poll_package = sorted((ROOT / "lib" / "poll").glob("*.py"))
+    assert poll_package
+    for path in [*(ROOT / "lib" / name for name in names), *poll_package]:
+        imports = _imports(path)
+        assert not {"lib.waiter", "lib.job_run", "lib.brief", "lib.placed_run"} & imports, path
         assert "lib.waiter" not in imports
     dispatcher_imports = _imports(ROOT / "lib" / "dispatcher.py")
     assert "subprocess" not in dispatcher_imports
