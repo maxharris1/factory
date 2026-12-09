@@ -1,9 +1,9 @@
-"""#146: the ticket detail page at ticket.html#t=<repo>#<ticket>.
+"""Story, Floor, and tickets.html journey, resolution, and session-drawer tests.
 
-The Run log and the Journey render from one visit list and share one
-selection; the Journey names nothing ahead of now and offers "to scale" only
-when every duration is known; chart colours come from who did each step;
-Can come next lists normal ways on, then human waits, then stops.
+Covers the Story page journey canvas (unit and Chrome browser tests), ticket
+address/record resolution and polling, the live/replay session drawer with
+steering and watch-only browser playback, and Floor / tickets.html / Story
+QA-lane triggers, drawers, and inline evidence galleries.
 """
 
 import copy
@@ -20,16 +20,17 @@ import pytest
 from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, render_static_assets, tickets_json
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_flow, load_chart
 from lib.dashboard_pages import slots, story
-from lib.dashboard_pages.common import duration, ticket_page_href
+from lib.dashboard_pages.common import duration, ticket_address, ticket_page_href
 from lib.dashboard_static import read_asset
 from lib.dashboard_pages.journey_canvas import TINT
-from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
 from tests.test_dashboard_story import STORY_IDS, _says
 from tests.dashboard_test_support import (
+    CHROME,
     POLL_HARNESS as POLLING,
     RECORD,
     SHIPPED,
+    _Chrome,
     _quote,
     _wait,
     _with_shipped,
@@ -38,30 +39,13 @@ from tests.dashboard_test_support import (
     needs_node,
     run_harness,
 )
-from tests.dashboard_test_support import CHROME, _Chrome
 from tests.test_dashboard_mc_browser import _open_story, _story_chrome, _story_rerendered
 
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
 
 
-def _rows(markup: str, cls: str) -> list[tuple[str, str, str]]:
-    """(data-visit, data-state, selected) of each visit in `<ol class="{cls}">`, a button or a plain row."""
-    match = re.search(rf'<ol class="{cls}">(.*?)</ol>', markup, flags=re.S)
-    assert match, f"no {cls} list"
-    found = []
-    for tag in re.findall(r'<[a-z]+[^>]*\bdata-visit="[^>]*>', match.group(1)):
-        attrs = dict(re.findall(r'([a-z-]+)="([^"]*)"', tag))
-        selected = "true" in (attrs.get("aria-pressed"), attrs.get("aria-current"))
-        found.append((attrs["data-visit"], attrs["data-state"], "true" if selected else "false"))
-    return found
-
-
 def _review(snapshot: dict) -> dict:
     return next(row for row in snapshot["running"] if row["job"] == "h-review")
-
-
-def _journey(article: str) -> str:
-    return re.search(r'<section class="jd-panel"[^>]*><h2><span class="t">Journey</span>.*?</section>', article, re.S).group(0)
 
 
 def test_chart_colours_come_from_who_never_from_the_phase() -> None:
@@ -71,11 +55,6 @@ def test_chart_colours_come_from_who_never_from_the_phase() -> None:
     css = story.CSS
     assert not re.search(r"\.g-[a-z]+", css)
     assert not re.search(r"--g:var\(--(?:codex|cursor|claude|gemini|grok)\)", css)
-
-
-def _hero_px(markup: str) -> dict[str, str]:
-    tag = re.search(r'<section class="jd-hero"><canvas[^>]*>', markup).group(0)
-    return dict(re.findall(r'([a-z-]+)="([^"]*)"', tag))
 
 
 def _human_wait(row: dict) -> None:
@@ -92,7 +71,7 @@ def _hero_case(snapshot: dict, change) -> None:
     change(_review(snapshot))
 
 
-REVIEW = 'article.ticketpage[data-ticket="maxharris1/cleffy#40"]'
+REVIEW = 'article.st-page[data-ticket="maxharris1/cleffy#40"]'
 
 
 PAINTED = r"""
@@ -114,7 +93,7 @@ STILL_PIXELS = r"""
 (async () => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   await sleep(3300);
-  const shot = () => document.querySelector('article.ticketpage canvas.jd-journey').toDataURL();
+  const shot = () => document.querySelector('article.st-page canvas.jd-journey').toDataURL();
   const a = shot();
   await sleep(400);
   return a === shot();
@@ -134,17 +113,13 @@ def test_broken_jobs_and_human_waits_hold_the_journey_still(tmp_path: Path) -> N
     assert still == {"working": False, "stale": True, "dead": True, "human": True}
 
 
-def _caption(markup: str) -> str:
-    return re.sub(r"<[^>]+>", "|", re.search(r'<div class="jd-cap[^"]*"[^>]*>.*?</div>', markup, re.S).group(0))
-
-
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_a_rebuild_keeps_the_picked_scale_pressed(tmp_path: Path) -> None:
-    pressed = "[...document.querySelectorAll('article.ticketpage [data-scale]')].map(b => b.dataset.scale + '=' + b.getAttribute('aria-pressed'))"
+    pressed = "[...document.querySelectorAll('article.st-page [data-scale]')].map(b => b.dataset.scale + '=' + b.getAttribute('aria-pressed'))"
     with _story_chrome(tmp_path, edit=_fully_timed) as (chrome, site):
         _open_story(chrome, site)
         _wait(chrome, _journey_drawn(REVIEW))
-        chrome.run("document.querySelector('article.ticketpage [data-scale=\"scale\"]').click()")
+        chrome.run("document.querySelector('article.st-page [data-scale=\"scale\"]').click()")
         _story_rerendered(chrome, site)
         _wait(chrome, f"document.querySelector('{REVIEW} [data-scale]')")
         after = chrome.run(pressed)
@@ -161,7 +136,7 @@ def _fully_timed(snapshot: dict) -> dict:
 
 def _click_canvas(chrome: _Chrome, x: int, y: int) -> None:
     point = chrome.run(
-        f"(() => {{const r = document.querySelector('article.ticketpage .jd-journey').getBoundingClientRect();"
+        f"(() => {{const r = document.querySelector('article.st-page .jd-journey').getBoundingClientRect();"
         f"return {{x: r.x + {x}, y: r.y + {y}}}}})()"
     )
     for kind in ("mousePressed", "mouseReleased"):
@@ -170,12 +145,12 @@ def _click_canvas(chrome: _Chrome, x: int, y: int) -> None:
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_path: Path) -> None:
-    canvas = "document.querySelector('article.ticketpage .jd-journey').toDataURL()"
+    canvas = "document.querySelector('article.st-page .jd-journey').toDataURL()"
     with _story_chrome(tmp_path, reduced=True, edit=_fully_timed) as (chrome, site):
         _open_story(chrome, site)
         _wait(chrome, _journey_drawn(REVIEW))
         even = chrome.run(canvas)
-        chrome.run("document.querySelector('article.ticketpage [data-scale=scale]').click()")
+        chrome.run("document.querySelector('article.st-page [data-scale=scale]').click()")
         time.sleep(0.2)
         clicked = chrome.run(canvas)
         _story_rerendered(chrome, site)
@@ -183,7 +158,7 @@ def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_
         time.sleep(0.4)
         rebuilt = chrome.run(canvas)
         _click_canvas(chrome, 336, 140)
-        selected = chrome.run("(b => [b.dataset.visit, b.dataset.state])(document.querySelector('article.ticketpage ol.journey button[aria-pressed=true]'))")
+        selected = chrome.run("(b => [b.dataset.visit, b.dataset.state])(document.querySelector('article.st-page ol.journey button[aria-pressed=true]'))")
     assert {"scale drawn": clicked != even, "same as a fresh to-scale paint": clicked == rebuilt,
             "review drawn at x=336 to scale": selected} == {
         "scale drawn": True, "same as a fresh to-scale paint": True,
@@ -197,16 +172,6 @@ def test_the_heartbeat_tone_is_the_lanes_heartbeat_rule() -> None:
     assert ".jd-tile b.bad{color:var(--bad)}" in story.CSS
 
 
-def _title(markup: str) -> str:
-    return re.search(r'<div class="title">(.*?)</div>', markup, re.S).group(1)
-
-
-def _chips(title: str) -> list[str]:
-    return re.findall(r'<span class="chip [a-z]+">([^<]*)</span>', title)
-
-
-# --- #531a: ticket.html#t=<repo>#<ticket>, one live ticket keyed by ticket ------------------------
-
 LIVE = {"running": ("maxharris1/cleffy#40", "h-review"), "queued": ("maxharris1/cleffy#12", "g-grok-c")}
 AWKWARD = ["a/b", "a#b", "50%", "a b", "!*'()", "Ünï-çødé", "~2"]
 
@@ -219,15 +184,9 @@ def _h1s(markup: str) -> list[str]:
     return [re.sub(r"<[^>]+>", "", h) for h in re.findall(r"<h1\b[^>]*>(.*?)</h1>", markup, re.S)]
 
 
-def _ticket_tiles(markup: str) -> list[tuple[str, str]]:
-    return [(re.sub(r"<span[^>]*>.*$", "", value), label) for value, label in
-            re.findall(r'<div class="jd-tile"><b[^>]*>(.*?)</b><span>([^<]*)</span></div>', markup)]
-
-
 @needs_node
 def test_the_ticket_page_href_is_the_script_s_and_names_any_ticket(tmp_path: Path) -> None:
     import subprocess
-    from lib.dashboard_pages.common import ticket_address, ticket_page_href
     from tests.dashboard_test_support import NODE
     rows = [{"repo": "maxharris1/cleffy", "ticket_id": tid} for tid in AWKWARD]
     from lib.dashboard_page import page_script
@@ -250,7 +209,6 @@ def test_the_ticket_page_href_is_the_script_s_and_names_any_ticket(tmp_path: Pat
 @needs_node
 @pytest.mark.parametrize("tid", AWKWARD)
 def test_the_script_opens_the_ticket_its_href_names(tmp_path: Path, tid: str) -> None:
-    from lib.dashboard_pages.common import ticket_page_href
     snapshot = _snapshot(tmp_path)
     _review(snapshot)["ticket_id"] = tid
     href = ticket_page_href(_review(snapshot))
@@ -338,7 +296,6 @@ def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
 
 STORY_LIVE = ["journey", "story", "liverun", "checks", "next"]
 STORY_NO_JOB = ["journey", "story", "checks", "next"]
-STORY_ARTICLE = '<article class="jobpage ticketpage st-page" data-ticket="{}">'
 STORY_LOADING = ('<section class="panel"><h1><span>Loading ticket</span></h1><p class="empty">Loading ticket {}… '
                  'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>')
 ELAPSED_TILE = '<div class="jd-tile"><b>{}</b><span>T+ on box</span></div>'
@@ -357,6 +314,15 @@ SKEWED = (POLLED.replace("JSON.parse(ticketsText)", "JSON.parse(publishedTickets
           .replace("let ticketFetches = 0;", "let ticketFetches = 0;\nlet publishedTickets = ticketsText;")
           .replace("    } else if (kind === 'poll') {",
                    "    } else if (kind === 'publish') {\n      publishedTickets = arg;\n    } else if (kind === 'poll') {"))
+
+
+def _opens_story(markup: str, address: str) -> bool:
+    return bool(
+        re.match(
+            rf'<article class="[^"]*\bst-page\b[^"]*" data-ticket="{re.escape(html.escape(address))}">',
+            markup,
+        )
+    )
 
 
 def _unloaded(snapshot: dict) -> dict:
@@ -382,7 +348,7 @@ def test_the_fixture_tracks_the_tickets_these_tests_open(tmp_path: Path) -> None
 @pytest.mark.parametrize("address", OPENS)
 def test_every_tracked_ticket_opens_on_the_story_page(tmp_path: Path, address: str) -> None:
     view = _story_view(tmp_path, _with_shipped(_snapshot(tmp_path)), address)
-    assert view.startswith(STORY_ARTICLE.format(html.escape(address)))
+    assert _opens_story(view, address)
     assert _story_sections(view) == OPENS[address]
 
 
@@ -403,7 +369,6 @@ def test_a_record_opens_by_its_own_key_and_a_shared_address_by_the_first_key(tmp
 
 @needs_node
 def test_a_running_ticket_opened_by_its_record_key_stays_live_when_its_repo_is_cut_short(tmp_path: Path) -> None:
-    import sqlite3
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_job, add_ticket, seeded
     db, log = seeded(tmp_path / "db")
@@ -415,13 +380,12 @@ def test_a_running_ticket_opened_by_its_record_key_stays_live_when_its_repo_is_c
     key = f"{repo}#7"
     assert key in snapshot[RECORDS] and _row(snapshot, "r-long")["repo"] != repo
     view = _story_view(tmp_path, snapshot, key)
-    assert view.startswith(STORY_ARTICLE.format(key))
+    assert _opens_story(view, key)
     assert _story_sections(view) == STORY_LIVE
 
 
 @needs_node
 def test_two_live_jobs_whose_shown_ids_collide_open_their_own_records(tmp_path: Path) -> None:
-    import sqlite3
     from lib.dashboard import collect_snapshot
     from tests.test_dashboard import add_job, add_ticket, seeded
     db, log = seeded(tmp_path / "db")
@@ -449,7 +413,7 @@ def test_a_no_job_ticket_shows_a_loading_panel_until_its_record_arrives(tmp_path
     loading = out["steps"][0]["snap"]["storyview"]
     assert loading == STORY_LOADING.format(address)
     assert _h1s(loading) == ["Loading ticket"]
-    assert out["html"]["storyview"].startswith(STORY_ARTICLE.format(address))
+    assert _opens_story(out["html"]["storyview"], address)
 
 
 @needs_node
@@ -458,7 +422,7 @@ def test_a_live_ticket_draws_at_once_while_the_records_load(tmp_path: Path) -> N
     address = LIVE["running"][0]
     out = _polled(tmp_path, snapshot, address, [["hold"], ["count"]])
     assert out["steps"] == [{"tickets": 1}]
-    assert out["html"]["storyview"].startswith(STORY_ARTICLE.format(address))
+    assert _opens_story(out["html"]["storyview"], address)
     assert 'data-sec="liverun"' in out["html"]["storyview"]
 
 
@@ -484,7 +448,7 @@ def test_records_behind_a_status_only_push_are_fetched_once_per_snapshot(tmp_pat
     assert out["steps"] == [{"tickets": 1}]
     view = out["html"]["storyview"]
     if found:
-        assert view.startswith(STORY_ARTICLE.format(address))
+        assert _opens_story(view, address)
     else:
         assert _h1s(view) == ["Ticket not found"]
 
@@ -505,23 +469,11 @@ def test_records_older_than_the_status_load_again_on_each_poll_until_the_ticket_
     loading = STORY_LOADING.format(address)
     assert [step["snap"]["storyview"] for step in out["steps"] if "snap" in step] == [loading, loading]
     assert [step["tickets"] for step in out["steps"] if "tickets" in step] == [1, 2, 3, 3]
-    assert out["html"]["storyview"].startswith(STORY_ARTICLE.format(address))
+    assert _opens_story(out["html"]["storyview"], address)
 
     out = run("owner/nowhere#1", [["poll", status], ["poll", status], ["count"]])
     assert out["steps"] == [{"tickets": 1}]
     assert _h1s(out["html"]["storyview"]) == ["Ticket not found"]
-
-
-def _text(fragment: str) -> str:
-    return html.unescape(re.sub(r"<[^>]+>", "", fragment))
-
-
-def _panel(markup: str, title: str) -> str:
-    return re.search(rf'<section class="jd-panel[^"]*"(?: data-sec="[a-z]+")?><h2><span class="t">{title}</span>.*?</section>', markup, re.S).group(0)
-
-
-def _count(panel: str) -> str:
-    return _text(re.search(r'<span class="count">(.*?)</span>', panel, re.S).group(1))
 
 
 ENDED_STILL = r"""
@@ -546,7 +498,7 @@ def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path:
                         features=[{"name": "prefers-reduced-motion", "value": "reduce" if reduced else "no-preference"}])
             for kind, wait in (("stopped", 50), ("shipped", 4800)):
                 _open_story(chrome, site, RECORD[kind])
-                _wait(chrome, _journey_drawn("article.ticketpage"))
+                _wait(chrome, _journey_drawn("article.st-page"))
                 found[kind, reduced] = chrome.run(ENDED_STILL.replace("__WAIT__", str(wait)))
     for kind in ("stopped", "shipped"):
         assert found[kind, False]["still"] and found[kind, True]["still"], kind
@@ -562,12 +514,9 @@ def _fit(box_width: int) -> int:
     return min(max(box_width // 4, 56), 250) * 4
 
 
-REPLAY = '<button type="button" data-replay="1">replay</button>'
-
-
 TAP_AT = r"""
 (i => {
-  const b = document.querySelector(`article.ticketpage ol.journey button[data-visit="${i}"]`);
+  const b = document.querySelector(`article.st-page ol.journey button[data-visit="${i}"]`);
   b.closest('.jd-box').scrollIntoView({block: 'center'});
   const r = b.getBoundingClientRect();
   return {x: r.x + r.width / 2, y: r.y + r.height / 2, scrollY: window.scrollY};
@@ -576,7 +525,7 @@ TAP_AT = r"""
 TAPPED = r"""
 (async () => {
   await new Promise(r => setTimeout(r, 300));
-  const art = document.querySelector('article.ticketpage');
+  const art = document.querySelector('article.st-page');
   const sec = art.querySelector('[data-sec=journey]');
   const canvas = sec.querySelector('canvas.jd-journey');
   const text = s => (n => n && n.textContent)(sec.querySelector('.jd-cap ' + s));
@@ -609,11 +558,11 @@ def test_on_a_phone_a_tap_picks_a_step_in_place_before_and_after_a_rebuild(tmp_p
         visits = (_review(site.snapshot)["flow"] if kind in LIVE else site.snapshot[RECORDS][ADDRESS[kind]])["visits"]
         chrome.send("Emulation.setTouchEmulationEnabled", chrome.session, enabled=True, maxTouchPoints=1)
         _open_story(chrome, site, ADDRESS[kind])
-        _wait(chrome, _journey_drawn("article.ticketpage"))
+        _wait(chrome, _journey_drawn("article.st-page"))
         for n, visit in enumerate(TAPS[kind]):
             if n:
                 _story_rerendered(chrome, site)
-                _wait(chrome, _journey_drawn("article.ticketpage"))
+                _wait(chrome, _journey_drawn("article.st-page"))
             before = _tap(chrome, visit)
             taps.append((visit, before, chrome.run(TAPPED)))
     assert len(taps) == len(TAPS[kind])
@@ -631,7 +580,7 @@ REFIT = r"""
 (async phone => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const read = () => {
-    const c = document.querySelector('article.ticketpage canvas.jd-journey');
+    const c = document.querySelector('article.st-page canvas.jd-journey');
     const box = c.closest('.jd-box').clientWidth;
     const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
     let drawn = 0;
@@ -658,7 +607,7 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
                             deviceScaleFactor=1, mobile=mobile)
                 if width == 375:
                     _open_story(chrome, site, ADDRESS[kind])
-                    _wait(chrome, _journey_drawn("article.ticketpage"))
+                    _wait(chrome, _journey_drawn("article.st-page"))
                 found[kind, width, height] = chrome.run(f"{REFIT}({json.dumps(width < 700)})")
     for (kind, width, height), got in found.items():
         want = [_fit(got["box"]), 240] if width < 700 else [1000, 336]
@@ -1133,7 +1082,6 @@ def _qa_lane_snapshot(tmp_path: Path) -> dict:
 
 @needs_node
 def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(tmp_path: Path) -> None:
-    from lib.dashboard import render_static_assets
     from tests.test_dashboard_floor import QA_ROW, _block, _work
     from tests.test_dashboard_tickets2 import _panel_body
     snapshot = _qa_lane_snapshot(tmp_path)
@@ -1154,7 +1102,7 @@ def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(t
         assert "BADHEX0000000000" not in html_out
         assert "lane 4" not in html_out and "Lane 4" not in html_out
     assert f'data-drawer-job="{QA_LANE_ORPHAN}"' in server_floor
-    assert '<span class="ticket">lane 6</span>' in server_floor
+    assert re.search(r'<li><span class="[^"]+">lane 6</span><span class="what">local-docker · lane 6</span>', server_floor)
     assert f'data-drawer-job="{QA_LANE_ORPHAN}"' not in server_tickets
     assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_tickets
     assert 'href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340"' in server_floor
