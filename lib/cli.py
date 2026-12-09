@@ -165,6 +165,7 @@ from lib.commands.db import (
     _init_db,
     _move_db,
     _restore_db,
+    db_command,
 )
 from lib.commands.poll import (
     _AfterPoll,
@@ -235,6 +236,7 @@ commands:
   restore-db       restore a missing dispatcher database from its backup
   move-db          check a dispatcher database moving to another host
   db-spill-detail  move bulky job detail out of the database (#653)
+  db               read-only database checks: check-invariants
   wait             block until the dispatcher queues a job for a bot
   job              run, heartbeat, finish or cancel a job
   gc               remove stale job worktrees with no changes
@@ -409,6 +411,15 @@ move-db merge-detail --from DIR --to DIR
   merge-detail copies each job-detail file in --from into --to and exits
   1, copying nothing, when a file already in --to differs from its --from
   copy by more than keys the --from copy adds.
+
+db check-invariants [--db PATH]
+  Opens the database read-only (--db or $ORCH_DB) and reports rows the
+  current schema forbids: jobs with an unknown state or action,
+  ticket_state with an unknown workflow_state, ticket_transitions with an
+  unknown state or an edge that is_allowed_transition refuses for its
+  source, and device_slots rows without a running job. Exits 0 printing
+  ok, 1 printing one line per violation, 2 when the database is missing
+  or unreadable.
 
 db-backup <label> [--db PATH] [--dir PATH]
   Run this before any manual write to orch.db (#654). Copies the database
@@ -850,6 +861,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_move_db, argv[1:])
     if argv[0] == "db-spill-detail":
         return _call(_db_spill_detail, argv[1:])
+    if argv[0] == "db":
+        return _call(db_command, argv[1:])
     if argv[0] == "wait":
         return _call(_wait, argv[1:])
     if argv[0] == "job":

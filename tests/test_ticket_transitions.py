@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 import pytest
 
+from lib import cli
 from lib.dashboard_flow import QUEUE_JOB_BEFORE_ROW, JobStep, Transition, job_flow, load_chart
 from lib.dispatch.ci_recovery import INACTIVE_CI_STATES
 from lib.dispatch.transitions import (
@@ -700,3 +701,60 @@ def test_live_caller_priors_are_permitted_and_unscoped_sources_remain_blocked() 
     assert not is_allowed_transition("ship", "building", source="t3")
     assert not is_allowed_transition("done", "building", source="set-state")
     assert not is_allowed_transition("handed-off", "building", source="set-state")
+
+
+def _check_invariants(board: Board, capsys: pytest.CaptureFixture[str]) -> tuple[int, list[str]]:
+    code = cli.main(["db", "check-invariants", "--db", str(board.queue.path)])
+    return code, capsys.readouterr().out.splitlines()
+
+
+def test_db_check_invariants_accepts_modeled_and_unmodeled_history(
+    board: Board, capsys: pytest.CaptureFixture[str]
+) -> None:
+    modeled = min(edge for edge in load_model_transitions() if edge[0] == "intake")
+    assert ("awaiting-ok", "building") not in load_model_transitions()
+    assert "hold-changes" in UNMODELED_DISPATCH_TRANSITIONS[("awaiting-ok", "building")]
+    with board.queue.connect() as connection:
+        assert write_workflow_state(
+            connection, "owner/repo", "7", "intake", source="test", at=1.0, insert={}
+        )
+        assert write_workflow_state(
+            connection, "owner/repo", "7", modeled[1], source="test", at=2.0
+        )
+        assert write_workflow_state(
+            connection, "owner/repo", "8", "awaiting-ok", source="test", at=3.0, insert={}
+        )
+        assert write_workflow_state(
+            connection, "owner/repo", "8", "building", source="hold-changes", at=4.0
+        )
+    assert len(_ledger(board)) == 4
+
+    assert _check_invariants(board, capsys) == (0, ["ok"])
+
+
+def test_db_check_invariants_flags_illegal_and_unknown_transitions(
+    board: Board, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert not is_allowed_transition("handed-off", "building", source="set-state")
+    assert not is_allowed_transition("merged", "building", source="set-state")
+    with board.queue.connect() as connection:
+        connection.executemany(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES ('owner/repo', '7', ?, ?, 1.0, 'set-state')",
+            [("handed-off", "building"), ("merged", "building"), ("review", "limbo")],
+        )
+        ids = [row[0] for row in connection.execute("SELECT id FROM ticket_transitions ORDER BY id")]
+
+    code, lines = _check_invariants(board, capsys)
+
+    suffix = "not in model/transitions.json or UNMODELED_DISPATCH_TRANSITIONS for that source"
+    assert code == 1
+    assert lines == [
+        f"ticket_transitions id={ids[0]} owner/repo#7: illegal edge "
+        f"'handed-off' -> 'building' (source=set-state); {suffix}",
+        f"ticket_transitions id={ids[1]} owner/repo#7: illegal edge "
+        f"'merged' -> 'building' (source=set-state); {suffix}",
+        f"ticket_transitions id={ids[2]} owner/repo#7: unknown state 'limbo' in "
+        "'review' -> 'limbo' (source=set-state)",
+        "3 violation(s)",
+    ]

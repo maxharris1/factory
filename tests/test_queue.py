@@ -1516,3 +1516,92 @@ def test_migrated_ticket_state_table_enforces_workflow_state_check() -> None:
         "SELECT workflow_state FROM ticket_state WHERE ticket_id = '1'"
     ).fetchone() == (None,)
     _assert_workflow_state_check(connection)
+
+
+def _db_snapshot(path: Path) -> tuple[bytes, bytes]:
+    wal = path.with_name(path.name + "-wal")
+    return path.read_bytes(), wal.read_bytes() if wal.exists() else b""
+
+
+def _invariant_db(tmp_path: Path) -> tuple[Path, SQLiteJobQueue]:
+    path = tmp_path / "orch.db"
+    now = [10.0]
+    queue = make_queue(path, now)
+    _dispatcher(path, queue)
+    pool = _box_pool(queue)
+    done = queue.enqueue(request(), dedupe_key="done")
+    assert pool.claim("claude") is not None
+    queue.finish(done.id, owner="claude", handoff_comment_id="c-done")
+    assert pool.release(done.id, owner="claude")
+    queue.enqueue(request(action="review", recipient="codex"), dedupe_key="running")
+    assert pool.claim("codex") is not None
+    queue.enqueue(request(action="fix"), dedupe_key="queued")
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES ('owner/repo', '42', 'review')"
+        )
+    return path, queue
+
+
+def test_db_check_invariants_clean_db_is_read_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, queue = _invariant_db(tmp_path)
+    with queue.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM device_slots").fetchone()[0] == 1
+    before = _db_snapshot(path)
+
+    assert cli.main(["db", "check-invariants", "--db", str(path)]) == 0
+
+    assert capsys.readouterr().out == "ok\n"
+    assert _db_snapshot(path) == before
+
+
+def test_db_check_invariants_missing_db_is_not_created(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "missing.db"
+
+    assert cli.main(["db", "check-invariants", "--db", str(path)]) == 2
+
+    assert "orch db check-invariants:" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_db_check_invariants_reports_each_violation_class(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, queue = _invariant_db(tmp_path)
+    with queue.connect() as connection:
+        connection.execute("PRAGMA ignore_check_constraints = ON")
+        (done_id,) = connection.execute("SELECT id FROM jobs WHERE state = 'done'").fetchone()
+        (queued_id,) = connection.execute("SELECT id FROM jobs WHERE state = 'queued'").fetchone()
+        connection.execute("UPDATE jobs SET state = 'paused' WHERE id = ?", (queued_id,))
+        connection.execute("UPDATE jobs SET action = 'update' WHERE id = ?", (done_id,))
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'mystery-state' WHERE ticket_id = '42'"
+        )
+        connection.execute(
+            "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at) "
+            "VALUES (?, 'box', 'claude', 'claude-bot', 1.0), ('gone', 'box', 'claude', 'claude-bot', 1.0)",
+            (done_id,),
+        )
+    before = _db_snapshot(path)
+
+    assert cli.main(["db", "check-invariants", "--db", str(path)]) == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    expected = [
+        f"jobs {queued_id} (owner/repo#42): unknown state 'paused'; "
+        "expected one of queued, running, done, failed, cancelled",
+        f"jobs {done_id} (owner/repo#42): unknown action 'update'; "
+        f"expected one of {', '.join(queue_module.ACTIONS)}",
+        "ticket_state owner/repo#42: unknown workflow_state 'mystery-state'; "
+        f"expected NULL or one of {', '.join(WORKFLOW_STATES)}",
+        f"device_slots {done_id} on box: orphan slot; no running job {done_id} (job state: done)",
+        "device_slots gone on box: orphan slot; no running job gone (job state: missing)",
+    ]
+    for line in expected:
+        assert lines.count(line) == 1, line
+    assert lines[-1] == "5 violation(s)"
+    assert _db_snapshot(path) == before
