@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +24,7 @@ def short_waits(monkeypatch) -> list[float]:
     monkeypatch.setattr(lib.queue, "BUSY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(bookkeeping, "BOOKKEEPING_BUSY_SECONDS", 0.01)
     calls: list[float] = []
-    monkeypatch.setattr(bookkeeping.time, "sleep", calls.append)
+    monkeypatch.setattr(bookkeeping, "time", SimpleNamespace(sleep=calls.append))
     return calls
 
 
@@ -61,12 +62,17 @@ def test_an_overrule_go_is_consumed_in_the_cycle_its_lock_lifts(
         if held and held[0].in_transaction:
             held[0].execute("ROLLBACK")
 
-    monkeypatch.setattr(bookkeeping.time, "sleep", release)
+    monkeypatch.setattr(bookkeeping, "time", SimpleNamespace(sleep=release))
 
     assert overrule(flow) == "overruled-finding"
     assert work(flow) == {**before, "review": before["review"] + 1, "review_round": 2}
     assert len(short_waits) == 1
     assert flow.dispatcher.lock_ledger.misses == 0
+
+
+def test_short_waits_does_not_intercept_global_time_sleep(short_waits: list[float]) -> None:
+    time.sleep(0)
+    assert short_waits == []
 
 
 def test_an_overrule_lock_held_through_every_attempt_counts_a_miss_and_waits_for_the_next_cycle(

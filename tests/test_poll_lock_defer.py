@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,7 +50,7 @@ def slept(monkeypatch) -> list[float]:
     monkeypatch.setattr(lib.queue, "BUSY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(bookkeeping, "BOOKKEEPING_BUSY_SECONDS", 0.01)
     calls: list[float] = []
-    monkeypatch.setattr(bookkeeping.time, "sleep", calls.append)
+    monkeypatch.setattr(bookkeeping, "time", SimpleNamespace(sleep=calls.append))
     return calls
 
 
@@ -137,7 +138,7 @@ def test_a_lock_released_between_attempts_writes_the_read_markers(
         slept.append(seconds)
         holder[0].execute("ROLLBACK")
 
-    monkeypatch.setattr(bookkeeping.time, "sleep", release)
+    monkeypatch.setattr(bookkeeping, "time", SimpleNamespace(sleep=release))
 
     dispatcher.poll_once(source)
 

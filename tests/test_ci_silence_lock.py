@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +20,7 @@ def slept(monkeypatch) -> list[float]:
     monkeypatch.setattr(lib.queue, "BUSY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(bookkeeping, "BOOKKEEPING_BUSY_SECONDS", 0.01)
     calls: list[float] = []
-    monkeypatch.setattr(bookkeeping.time, "sleep", calls.append)
+    monkeypatch.setattr(bookkeeping, "time", SimpleNamespace(sleep=calls.append))
     return calls
 
 
