@@ -4568,7 +4568,7 @@ QA_LANE_DONE = "ffeeddccbbaa00998877665544332211"
 QA_LANE_NO_STREAM = "00112233445566778899aabbccddeeff"
 QA_LANE_ORPHAN = "abcdef0123456789abcdef0123456789"
 QA_RUN_ID = "0123456789abcdef0123456789abcdef"
-QA_LANE_PAGES = {"main": ("lanes", ""), "job": ("pipeline", "")}
+QA_LANE_PAGES = {"floor": ("fl-work", ""), "job": ("pipeline", "")}
 
 
 def _qa_lane_snapshot(tmp_path: Path) -> dict:
@@ -4842,10 +4842,10 @@ def test_claude_cloud_lane_without_stream_shows_cloud_notice_and_opens_no_stream
 def test_claude_cloud_lane_without_url_keeps_no_stream_notice(tmp_path: Path) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
     snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), "claude-cloud", None)
-    root, hash_ = QA_LANE_PAGES["main"]
+    root, hash_ = QA_LANE_PAGES["floor"]
     snap = _run_drawer(tmp_path, snapshot,
                        [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"]],
-                       session=STEERER, page="main", root=root, hash_=hash_)
+                       session=STEERER, page="floor", root=root, hash_=hash_)
     assert "No live transcript recorded for this run" in snap["open"]["body"]
     assert snap["open"]["cloud"] is None
     assert snap["streams"] == []
@@ -4876,7 +4876,7 @@ QA_EVIDENCE_PAGES = {**QA_LANE_PAGES, "story": ("storyview", "?ticket=maxharris1
 
 
 @needs_node
-@pytest.mark.parametrize(("page", "where"), [("main", "runs"), ("job", "runs"), ("story", "records")])
+@pytest.mark.parametrize(("page", "where"), [("floor", "runs"), ("job", "runs"), ("story", "records")])
 def test_qa_lane_drawer_renders_inline_qa_evidence_gallery_once_across_polls(
     tmp_path: Path, page: str, where: str,
 ) -> None:
