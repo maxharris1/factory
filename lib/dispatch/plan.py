@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -20,6 +21,7 @@ from lib.dispatch.helpers import (
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
+from lib.feeder_gates import FILE_PATH, matches_at_or_under
 from lib.followups import (
     SplitPart,
     proposed_split,
@@ -38,12 +40,53 @@ def _split_issue_number(ticket: TrackedTicket) -> str:
     return (ticket.source_issue or ticket.ticket_id).removeprefix("#")
 
 
+_URL = re.compile(r"https?://\S+")
+_PATH_TOKEN = re.compile(r"[\w.@*?/+~-]+")
+_LOW_RISK_ROOTS = ("tests", "docs")
+
+
+def _named_paths(text: str) -> list[str]:
+    return [
+        token
+        for token in _PATH_TOKEN.findall(_URL.sub(" ", text))
+        if "/" in token or FILE_PATH.fullmatch(token) or re.match(r"\.[A-Za-z]", token)
+    ]
+
+
+def _low_risk_path(path: str, hold_paths: Collection[str]) -> bool:
+    if ".." in path:
+        return False
+    path = path.rstrip(".").removeprefix("./")
+    if path.split("/", 1)[0] not in _LOW_RISK_ROOTS:
+        return False
+    wildcard = re.search(r"[*?]", path)
+    if wildcard:
+        path = path[: path.rindex("/", 0, wildcard.start()) + 1]
+    return not matches_at_or_under(hold_paths, path)
+
+
+def _split_child_risk(parent_risk: str, part: SplitPart, hold_paths: Collection[str]) -> str:
+    if part.risk == "high":
+        return "high"
+    if parent_risk == "low":
+        return "low"
+    paths = _named_paths(" ".join((part.title, *part.criteria)))
+    if parent_risk == "high" and paths and all(_low_risk_path(path, hold_paths) for path in paths):
+        return "low"
+    return "high"
+
+
+def _child_risk(ticket: TrackedTicket, part: SplitPart) -> str:
+    hold = ticket.factory.hold
+    return _split_child_risk(ticket.risk, part, hold.paths if hold is not None else ())
+
+
 def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...]:
     from lib.feeder import parse_intake
 
     parts = split_parts(plan_text)
     for number, part in enumerate(parts, 1):
-        _, body = split_issue(_split_issue_number(ticket), "", "", number, part, ticket.risk, ())
+        _, body = split_issue(_split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), ())
         child = parse_intake(body, (ticket.intake_label,))
         if child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
@@ -494,7 +537,7 @@ class PlanCoordinator:
                 comment_id,
                 number,
                 part,
-                ticket.risk,
+                _child_risk(ticket, part),
                 tuple(numbers[ref - 1] for ref in depends),
             )
             numbers.append(

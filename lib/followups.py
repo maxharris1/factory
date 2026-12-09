@@ -263,7 +263,8 @@ SPLIT_LIMIT = 4_000
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
-_SPLIT_FIELD = re.compile(r"^(?:estimate|depends\s+on):", re.IGNORECASE)
+_SPLIT_FIELD = re.compile(r"^(?:estimate|depends\s+on|risk):", re.IGNORECASE)
+_SPLIT_RISK = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?risk:(?:\*\*)?\s*(\S*?)\.?$", re.IGNORECASE)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 
@@ -274,6 +275,7 @@ class SplitPart:
     criteria: tuple[str, ...]
     estimate: int | None
     depends: tuple[int, ...] | None
+    risk: str | None = None
 
 
 def _split_section(plan_text: str) -> list[str]:
@@ -329,6 +331,7 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             criteria=criteria,
             estimate=plan_estimate("\n".join(lines)),
             depends=None if depends is None else tuple(renumber[number] for number in depends),
+            risk=_split_risk(lines),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -358,6 +361,15 @@ def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
             rest.append(line)
         blank = False
     return tuple(criteria), rest
+
+
+def _split_risk(lines: list[str]) -> str | None:
+    for line in lines:
+        match = _SPLIT_RISK.match(line.strip())
+        if match:
+            value = match.group(1).lower()
+            return value if value in ("low", "high") else None
+    return None
 
 
 def _split_depends(lines: list[str], number: int) -> tuple[int, ...] | None:

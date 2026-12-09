@@ -968,3 +968,30 @@ def test_a_criterion_under_any_list_marker_is_kept() -> None:
 def test_a_paragraph_after_a_blank_line_ends_the_criterion() -> None:
     plan = "## Proposed split\n### A\n- ac-1: a.\n\nSome notes.\n### B\n- ac-2: b.\n"
     assert split_parts(plan)[0].criteria == ("ac-1: a.",)
+
+
+@pytest.mark.parametrize(
+    ("line", "risk"),
+    [
+        ("Risk: low\n", "low"),
+        ("Risk: high\n", "high"),
+        ("- **Risk:** Low.\n", "low"),
+        ("Risk: medium\n", None),
+        ("", None),
+    ],
+    ids=["low", "high", "bold-item", "unrecognized", "omitted"],
+)
+def test_a_split_part_reads_its_optional_risk_line(line: str, risk: str | None) -> None:
+    plan = f"## Proposed split\n### A\n- ac-1: a.\n{line}Estimate: 100\n### B\n- ac-2: b.\n"
+    first, second = split_parts(plan)
+    assert (first.risk, first.criteria, first.estimate, second.risk) == (risk, ("ac-1: a.",), 100, None)
+
+
+def test_a_risk_line_ends_a_wrapped_criterion_unless_indented() -> None:
+    plan = (
+        "## Proposed split\n### A\n- ac-1: a\n  continued.\nRisk: low\n"
+        "### B\n- ac-2: b\n  Risk: low stays in the criterion.\n"
+    )
+    first, second = split_parts(plan)
+    assert (first.criteria, first.risk) == (("ac-1: a continued.",), "low")
+    assert (second.criteria, second.risk) == (("ac-2: b Risk: low stays in the criterion.",), None)
