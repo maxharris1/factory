@@ -32,7 +32,6 @@ from tests.test_dashboard import NOW
 from tests.test_dashboard_story import STORY_IDS, _says
 from tests.dashboard_test_support import (
     EXPOSURE_ADDRESS,
-    HARNESS,
     POLL_HARNESS as POLLING,
     REAL,
     RECORD,
