@@ -9,8 +9,10 @@ import pytest
 from lib import job_detail
 from lib.dispatch.qa import CheckEvidence, Covered, Proceed, decide_gate
 from lib.dispatch.types import CIResult
+from lib.orch_yml import Approvals
 from lib.update_check import HeadDiff
 from tests.qa_support import (
+    APPROVALS,
     HEAD_A,
     HEAD_B,
     Harness,
@@ -755,3 +757,127 @@ def test_overruling_a_capped_qa_evidence_revise_keeps_qa_evidence_and_ships_on_a
     run.poll(2)
     assert run.actions.handoffs == [HEAD_A]
     assert len(_evidence_checks(run)) == 1
+
+
+OVERRULE_GO = (
+    "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building{head} -->\n"
+    "**Option**\nOverrule the finding\n"
+)
+PROSE_OVERRULE_GO = (
+    "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+    "Overrule the finding: QA passed and the report links its evidence.\n"
+)
+SLASH_OVERRULE_GO = "/go\nOverrule the finding: QA passed and the report links its evidence."
+
+
+def _blocked_on_qa_evidence(tmp_path: Path, approvals: Approvals = APPROVALS) -> Harness:
+    run = Harness(tmp_path, blocking(), approvals=approvals)
+    _approved(run, qa_result="PASS")
+    run.poll(2)
+    check = run.queue.claim("codex")
+    assert check is not None
+    run.post("e1", evidence_verdict(HEAD_A, "1/3", verdict_="BLOCKED", body="- [blocking] f-1 no evidence link"))
+    run.queue.finish(check.id, owner="codex", handoff_comment_id="e1")
+    run.poll()
+    assert _ticket(run) == [("blocked", 0)]
+    return run
+
+
+def _go(run: Harness, comment_id: str, body: str, *, author: str = "maxharris1") -> None:
+    run.post(comment_id, body, author=author)
+    run.now[0] += 600
+    run.poll()
+
+
+def _reviews_from(run: Harness, comment_id: str) -> list[tuple]:
+    return run.rows("SELECT head, state FROM jobs WHERE action = 'review' AND source_comment_id = ?", comment_id)
+
+
+def _assert_still_blocked(run: Harness, comment_id: str) -> None:
+    assert _reviews_from(run, comment_id) == []
+    assert run.rows("SELECT 1 FROM decisions WHERE answer_id = ?", comment_id) == []
+    assert _ticket(run) == [("blocked", 0)]
+
+
+@pytest.mark.parametrize("body", [OVERRULE_GO.format(head=""), PROSE_OVERRULE_GO, SLASH_OVERRULE_GO])
+def test_overruling_a_blocked_qa_evidence_check_carries_qa_evidence_and_ships(
+    tmp_path: Path, body: str
+) -> None:
+    run = _blocked_on_qa_evidence(tmp_path)
+
+    _go(run, "g1", body)
+
+    assert _outcome(run, "g1") == ("overruled-finding",)
+    assert run.rows("SELECT outcome FROM review_events WHERE comment_id = 'g1'") == [("overruled-finding",)]
+    assert run.rows("SELECT question_id, choice FROM decisions WHERE answer_id = 'g1'")[0][1].startswith(
+        "Overrule the finding"
+    )
+    assert _ticket(run) == [("review", 0)]
+    resumed = run.queue.claim("codex")
+    assert resumed is not None and resumed.request.head == HEAD_A
+    detail = json.loads(resumed.request.detail or "{}")
+    assert (detail["round"], detail["source"]) == ("1/3", "qa-evidence")
+    assert detail["evidence"]["qa"] == {
+        "report_id": "q1",
+        "result": "PASS",
+        "report_url": "https://github.com/maxharris1/factory/pull/812#issuecomment-q1",
+        "evidence_url": "https://example.test/run/1",
+    }
+    assert any(decision["choice"].startswith("Overrule the finding") for decision in detail["decisions"])
+
+    run.post("e2", evidence_verdict(HEAD_A, detail["round"], verdict_="APPROVE"))
+    run.queue.finish(resumed.id, owner="codex", handoff_comment_id="e2")
+    run.poll(2)
+    assert run.actions.handoffs == [HEAD_A]
+
+
+def test_overrule_on_a_blocked_qa_evidence_check_from_a_non_approver_is_refused(tmp_path: Path) -> None:
+    run = _blocked_on_qa_evidence(tmp_path, Approvals(app_trust=True, logins=frozenset({"max-login"})))
+
+    _go(run, "g1", OVERRULE_GO.format(head=""))
+    _go(run, "g2", OVERRULE_GO.format(head=""), author="stranger")
+    _go(run, "g3", SLASH_OVERRULE_GO, author="stranger")
+    _go(run, "g4", SLASH_OVERRULE_GO)
+
+    assert [_outcome(run, comment_id) for comment_id in ("g1", "g2", "g3", "g4")] == [
+        ("go-not-from-approver",),
+        ("rejected-go-author",),
+        ("ignored-slash-go-author",),
+        ("go-not-from-approver",),
+    ]
+    for comment_id in ("g1", "g2", "g3", "g4"):
+        _assert_still_blocked(run, comment_id)
+
+
+def test_overrule_on_a_blocked_qa_evidence_check_for_another_head_is_refused(tmp_path: Path) -> None:
+    run = _blocked_on_qa_evidence(tmp_path)
+
+    _go(run, "g1", OVERRULE_GO.format(head=f" head={HEAD_B}"))
+    assert _outcome(run, "g1") == ("rejected-overrule-state",)
+    _assert_still_blocked(run, "g1")
+
+    run.thread.head = HEAD_B
+    _go(run, "g2", OVERRULE_GO.format(head=""))
+    assert _outcome(run, "g2") == ("rejected-overrule-state",)
+    _assert_still_blocked(run, "g2")
+
+
+def test_replayed_overrule_on_a_blocked_qa_evidence_check_queues_no_second_review(tmp_path: Path) -> None:
+    run = _blocked_on_qa_evidence(tmp_path)
+    _go(run, "g1", OVERRULE_GO.format(head=f" head={HEAD_A}"))
+    assert _outcome(run, "g1") == ("overruled-finding",)
+    reviews = _reviews_from(run, "g1")
+    assert len(reviews) == 1
+
+    run.poll()
+    with run.queue.connect() as connection:
+        connection.execute("DELETE FROM handled_comments WHERE comment_id = 'g1'")
+    run.poll()
+
+    assert _outcome(run, "g1") == ("overruled-finding",)
+    assert _reviews_from(run, "g1") == reviews
+    assert len(run.rows("SELECT 1 FROM decisions WHERE answer_id = 'g1'")) == 1
+
+    _go(run, "g2", OVERRULE_GO.format(head=""))
+    assert _outcome(run, "g2") == ("rejected-overrule-state",)
+    assert _reviews_from(run, "g2") == []

@@ -8,9 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_isolated_lib_module_selects_small_targeted_set() -> None:
-    selected = select_tests(["lib/ci_route.py"], root=ROOT)
+    selected = select_tests(["lib/approve_rule.py"], root=ROOT)
     assert selected is not None
-    assert "tests/test_ci_route.py" in selected
+    assert "tests/test_approve_rule.py" in selected
     assert len(selected) < 40
     for core in ALWAYS_INCLUDE:
         assert core in selected
@@ -78,7 +78,7 @@ def test_deploy_and_model_static_readers_are_selected() -> None:
     assert "tests/test_694_trail.py" in deploy_sel
     model_sel = select_tests(["model/chart.mmd"], root=ROOT)
     assert model_sel is not None
-    assert "tests/test_dashboard_golden.py" in model_sel
+    assert "tests/test_dashboard_flowmap.py" in model_sel
 
 
 def test_submodule_change_traverses_enclosing_package_barrel() -> None:

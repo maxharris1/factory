@@ -516,3 +516,124 @@ def test_prose_hygiene_catches_dead_factory_sections_and_bot_drift(tmp_path: Pat
     assert "dead section `## Review`" in joined
     assert "README.md" in joined
     assert "drifted apart" in joined
+
+
+def test_import_cycles_hold_for_repo() -> None:
+    assert inv.check_import_cycles(ROOT) == []
+
+
+def test_import_cycle_lint_catches_a_two_module_cycle(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "a.py").write_text("import lib.b\n", encoding="utf-8")
+    (lib / "b.py").write_text("from lib import a\n", encoding="utf-8")
+    errors = inv.check_import_cycles(tmp_path)
+    assert len(errors) == 1
+    assert "lib.a" in errors[0] and "lib.b" in errors[0]
+
+
+def test_import_cycle_lint_ignores_type_checking_function_and_ancestor_edges(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    pkg = lib / "pkg"
+    pkg.mkdir(parents=True)
+    (lib / "a.py").write_text("import lib.b\nimport lib.c\n", encoding="utf-8")
+    (lib / "b.py").write_text(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import lib.a\n",
+        encoding="utf-8",
+    )
+    (lib / "c.py").write_text("def use():\n    from lib import a\n    return a\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("from lib.pkg import sub\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("import lib.pkg\n", encoding="utf-8")
+    assert inv.check_import_cycles(tmp_path) == []
+
+
+def test_layer_boundaries_hold_for_repo() -> None:
+    assert inv.check_layer_boundaries(ROOT) == []
+
+
+def test_layer_boundary_lint_catches_forbidden_leaf_imports(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "redact.py").write_text("from lib import queue\n", encoding="utf-8")
+    (lib / "pr_title.py").write_text("import lib.dashboard_page\n", encoding="utf-8")
+    (lib / "ticket_type.py").write_text(
+        "def helper():\n    from lib.dispatch.poll import x\n    return x\n",
+        encoding="utf-8",
+    )
+    (lib / "markdown_fences.py").write_text("from lib.commands import ops\n", encoding="utf-8")
+    (lib / "types.py").write_text("import lib.dispatcher\n", encoding="utf-8")
+    errors = inv.check_layer_boundaries(tmp_path)
+    assert len(errors) == 5
+    by_file = {err.split(":", 1)[0]: err for err in errors}
+    assert "lib.queue" in by_file["lib/redact.py"]
+    assert "lib.dashboard_page" in by_file["lib/pr_title.py"]
+    assert "lib.dispatch.poll" in by_file["lib/ticket_type.py"]
+    assert "lib.commands" in by_file["lib/markdown_fences.py"]
+    assert "lib.dispatcher" in by_file["lib/types.py"]
+
+
+def test_layer_boundary_lint_allows_type_checking_and_non_forbidden_imports(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "redact.py").write_text(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from lib import queue\n",
+        encoding="utf-8",
+    )
+    (lib / "pr_title.py").write_text("from lib import handoff\n", encoding="utf-8")
+    assert inv.check_layer_boundaries(tmp_path) == []
+
+
+def test_dependency_manifest_holds_for_repo() -> None:
+    assert inv.check_dependency_manifest(ROOT) == []
+
+
+def test_dependency_manifest_lint_catches_undeclared_packages(tmp_path: Path) -> None:
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "requirements.txt").write_text("PyYAML==6.0.3\n", encoding="utf-8")
+    (tmp_path / "lib" / "render.py").write_text(
+        "import yaml\nfrom markdown_it import MarkdownIt\n", encoding="utf-8"
+    )
+    (tmp_path / "bin" / "tool").write_text("#!/usr/bin/env python3\nimport requests.adapters\n", encoding="utf-8")
+    errors = inv.check_dependency_manifest(tmp_path)
+    assert len(errors) == 2
+    joined = "\n".join(errors)
+    assert "lib/render.py" in joined and "`markdown-it-py`" in joined
+    assert "bin/tool" in joined and "`requests`" in joined
+    assert "yaml" not in joined
+
+
+def test_dependency_manifest_lint_allows_stdlib_first_party_and_canonical_names(tmp_path: Path) -> None:
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "helper.py").write_text("", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text(
+        "# runtime\npyyaml>=6\nMarkdown_It.Py[plugins]==3.0.0  # parser\n-r extra.txt\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib" / "render.py").write_text(
+        "from __future__ import annotations\nimport json\nimport yaml\n"
+        "from markdown_it.token import Token\nfrom lib import other\nfrom scripts import helper\nfrom . import sibling\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "bin" / "notes.sh").write_text("#!/bin/sh\npython3 -c 'import requests'\n", encoding="utf-8")
+    assert inv.check_dependency_manifest(tmp_path) == []
+
+
+def test_private_import_ratchet_holds_for_repo() -> None:
+    assert inv.check_private_import_ratchet(ROOT) == []
+
+
+def test_private_import_ratchet_counts_cross_module_private_names(tmp_path: Path) -> None:
+    pkg = tmp_path / "lib" / "pkg"
+    pkg.mkdir(parents=True)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "lib" / "a.py").write_text("from lib.b import _one, _two, public\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "c.py").write_text("from ._d import _three\nfrom lib.pkg.c import _self\nfrom os import _exit\n", encoding="utf-8")
+    (tmp_path / "bin" / "tool").write_text("#!/usr/bin/env python3\nfrom lib.a import _four\n", encoding="utf-8")
+    assert inv.check_private_import_ratchet(tmp_path, baseline=4) == []
+    errors = inv.check_private_import_ratchet(tmp_path, baseline=3)
+    assert len(errors) == 1
+    assert "4" in errors[0] and "baseline 3" in errors[0]

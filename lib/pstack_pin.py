@@ -4,11 +4,12 @@ skills/pstack is the vendored tree, skills/factory holds the factory's
 router skills, and skills/cursor-team-kit holds the skills vendored from
 cursor-team-kit (deslop). skills/skills.lock records the pin commit, the
 version, and the sha256 of each pstack, skills/factory and cursor-team-kit
-file. bump_pin writes them together. install-skills symlinks the pstack
-skills, the routers and the kit skills into the local harness directories, or
-copies them into the project for a cloud run. A local install also links
-pstack's agents/ and docs/ into ~/.claude and, given the rules text, writes
-~/.claude/rules/pstack-models.md (docs/decisions/178-plugin-dir-and-deslop.md).
+file. bump_pin writes them together. install-skills symlinks the allowlisted
+headless pstack skills, the routers and the kit skills into the local harness
+directories, or copies them into the project for a cloud run. A local install
+also links pstack's agents/ and docs/ into ~/.claude and, given the rules text,
+writes ~/.claude/rules/pstack-models.md
+(docs/decisions/178-plugin-dir-and-deslop.md).
 doctor prints a canary that asks Claude and Codex
 to load factory-builder and quote a token from the pinned poteto-mode.
 """
@@ -34,6 +35,11 @@ FACTORY_DIR = Path("skills") / "factory"
 KIT_DIR = Path("skills") / "cursor-team-kit"
 LOCK_PATH = Path("skills") / "skills.lock"
 SKILL_ROOT = PSTACK_DIR / "skills"
+HEADLESS_PSTACK_SKILLS: frozenset[str] = frozenset({
+    "poteto-mode",
+    "principle-prove-it-works",
+    "tdd",
+})
 POTETO_SKILL = SKILL_ROOT / "poteto-mode" / "SKILL.md"
 PLUGIN_MANIFESTS = (
     PSTACK_DIR / ".cursor-plugin" / "plugin.json",
@@ -238,12 +244,14 @@ def install_skills(root: Path, anchor: Path, mode: Mode, *, rules: str | None = 
         return errors
     try:
         skills = _skills(root)
+        excluded = _excluded_pstack_names(root)
         pin = load_pin(root)
         notices = _notices(root, pin, skills)
         pinned = _installed_hashes(pin, skills, notices)
     except (OSError, ValueError, UnicodeError) as exc:
         return [str(exc)]
     planned: list[tuple[Path, Path, Path | None]] = []
+    stale: list[Path] = []
     dir_errors: dict[Path, str] = {}
     recovered: set[Path] = set()
     for name, src in skills:
@@ -256,6 +264,12 @@ def install_skills(root: Path, anchor: Path, mode: Mode, *, rules: str | None = 
             if skills_dir not in recovered:
                 recovered.add(skills_dir)
                 _recover_leftovers(skills_dir, pinned)
+                for stale_name in excluded:
+                    candidate = skills_dir / stale_name
+                    if (candidate.exists() or candidate.is_symlink()) and _installer_owns(
+                        candidate, stale_name, pinned
+                    ):
+                        stale.append(candidate)
             refusal = _unowned_error(dest, name, pinned)
             if refusal:
                 errors.append(refusal)
@@ -272,6 +286,11 @@ def install_skills(root: Path, anchor: Path, mode: Mode, *, rules: str | None = 
         errors.extend(_rules_error(anchor, rules_dest, rules, "replace"))
     if errors:
         return errors
+    for path in stale:
+        try:
+            _discard(path)
+        except OSError as exc:
+            return [f"install interrupted at {path}: {exc}"]
     for src, dest, notice in planned:
         try:
             _place_owned(src, dest, notice, mode, pin.commit, pinned)
@@ -658,11 +677,12 @@ def _skills(root: Path) -> tuple[tuple[str, Path], ...]:
     for path in sorted(base.iterdir(), key=lambda item: item.name):
         if path.is_symlink():
             raise ValueError(f"skills/pstack: symlink is not allowed: skills/{path.name}")
-        if path.is_dir():
+        if path.is_dir() and path.name in HEADLESS_PSTACK_SKILLS:
             found.append((path.name, path))
-    if not found:
-        raise ValueError("pinned pstack has no skills")
     names = {name for name, _path in found}
+    missing = sorted(HEADLESS_PSTACK_SKILLS - names)
+    if missing:
+        raise ValueError(f"pinned pstack lacks headless skill {missing[0]}")
     extra = _skill_folders(factory_root(root), "skills/factory") + _skill_folders(
         kit_root(root), "skills/cursor-team-kit"
     )
@@ -671,6 +691,17 @@ def _skills(root: Path) -> tuple[tuple[str, Path], ...]:
             raise ValueError(f"{path.parent.name}/{name} has the same name as another skill")
         names.add(name)
     return tuple(found) + extra
+
+
+def _excluded_pstack_names(root: Path) -> tuple[str, ...]:
+    base = root / SKILL_ROOT
+    if base.is_symlink() or not base.is_dir():
+        return ()
+    return tuple(
+        path.name
+        for path in sorted(base.iterdir(), key=lambda item: item.name)
+        if not path.is_symlink() and path.is_dir() and path.name not in HEADLESS_PSTACK_SKILLS
+    )
 
 
 def _skill_folders(base: Path, label: str) -> tuple[tuple[str, Path], ...]:
@@ -692,6 +723,10 @@ def _installed_hashes(
 ) -> dict[str, str]:
     names = {name for name, _path in skills}
     hashes = {rel: digest for rel, digest in pin.files if rel.startswith("skills/")}
+    pstack_license = pin.hashes().get(_NOTICE)
+    if pstack_license is not None:
+        for name in {rel.split("/", 2)[1] for rel in hashes if rel.count("/") >= 2}:
+            hashes.setdefault(f"skills/{name}/{_NOTICE}", pstack_license)
     for rel, digest in (*pin.factory, *pin.kit):
         if rel.split("/", 1)[0] in names:
             hashes[f"skills/{rel}"] = digest
@@ -711,10 +746,6 @@ def _notices(root: Path, pin: Pin, skills: tuple[tuple[str, Path], ...]) -> dict
             if src.parent == parent and _NOTICE in hashes:
                 notices[name] = (base / _NOTICE, hashes[_NOTICE])
     return notices
-
-
-def _skill_dir(root: Path, name: str) -> Path:
-    return root / SKILL_ROOT / name
 
 
 def _destinations(anchor: Path, name: str, mode: Mode) -> tuple[Path, ...]:

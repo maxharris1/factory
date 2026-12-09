@@ -13,6 +13,7 @@ import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -20,6 +21,7 @@ from lib.dashboard import STATIC_ASSETS, render_pages, render_static_assets, wri
 from lib.dashboard_flow import load_chart
 from lib.dashboard_page import PAGES, app_css, page_script
 from lib.dashboard_static import STATIC_DIR, auth_script, read_asset
+from tests import dashboard_test_support
 from tests.test_dashboard import snapshot_for
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -286,3 +288,44 @@ def test_docs_name_every_served_and_written_page(doc: str, start: str, end: str)
     served = {path.lstrip("/") for path in _load_server().ROUTES if path.endswith(".html")}
     assert served == set(PAGES)
     assert _named_pages((ROOT / doc).read_text(), start, end) == served
+
+
+class _Served(Exception):
+    def __init__(self, handler) -> None:
+        self.handler = handler
+
+
+def _capture_server(_address, handler):
+    raise _Served(handler)
+
+
+def _handler_status(handler, path: str) -> int:
+    request = object.__new__(handler.func)
+    request.directory, request.path = handler.keywords["directory"], path
+    request.command, request.request_version, request.headers = "GET", "HTTP/1.1", {}
+    codes: list[int] = []
+    request.send_response = request.send_error = lambda code, *args: codes.append(code)
+    request.send_header = request.end_headers = lambda *args: None
+    body = request.send_head()
+    if body is not None:
+        body.close()
+    return codes[0]
+
+
+def test_dashboard_test_support_serve_serves_every_referenced_asset(tmp_path: Path) -> None:
+    sites = {"first": snapshot_for(tmp_path / "a"), "second": snapshot_for(tmp_path / "b")}
+    with patch("http.server.ThreadingHTTPServer", _capture_server), pytest.raises(_Served) as served:
+        dashboard_test_support._serve(tmp_path, sites)
+    handler = served.value.handler
+    root = Path(handler.keywords["directory"])
+    asset = re.compile(r'(?:href|src)="(/[^"]+\.(?:css|js))"')
+    urls = sorted({url for page in root.rglob("*.html") for url in asset.findall(page.read_text(encoding="utf-8"))})
+    assert urls, "the served pages load no stylesheet or script"
+    assert {url: _handler_status(handler, url) for url in urls} == dict.fromkeys(urls, 200)
+
+
+def test_sites_with_different_statecharts_cannot_share_one_root_script(tmp_path: Path) -> None:
+    other = snapshot_for(tmp_path / "b")
+    other["statechart"] = None
+    with pytest.raises(AssertionError, match="statechart"):
+        dashboard_test_support._serve(tmp_path, {"first": snapshot_for(tmp_path / "a"), "second": other})

@@ -128,9 +128,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -367,6 +367,9 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
         "GrantKeepsGate",
         "RedCountedOnce",
         "VisualHoldNeedsOk",
+        "EngineDecided",
+        "EngineEscalatesConvergence",
+        "EngineScopedToStops",
     ],
 )
 @pytest.mark.parametrize(

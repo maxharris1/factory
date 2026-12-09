@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
+from lib.brief.skills import SKILL_SCOPES
 from lib.handoff import parse_header_line
-from lib.pstack_pin import ROOT, load_pin
+from lib.pstack_pin import HEADLESS_PSTACK_SKILLS, ROOT, load_pin, verify_pin
 
 FACTORY = Path("skills") / "factory"
 BUILDER = FACTORY / "factory-builder" / "SKILL.md"
@@ -25,7 +26,6 @@ REQUIRED_PATHS = {
     },
     REVIEWER: {
         "skills/poteto-mode/SKILL.md",
-        "skills/interrogate/SKILL.md",
         "skills/principle-prove-it-works/SKILL.md",
         "skills/poteto-mode/playbooks/autopilot-full.md",
         "skills/poteto-mode/playbooks/shipping.md",
@@ -283,11 +283,29 @@ def test_routers_register_all_factory_harness_adapters_and_pin_them(rel: Path) -
 
 @pytest.mark.parametrize("rel", [BUILDER, REVIEWER], ids=str)
 def test_routers_state_headless_mode_precedence_and_forbid_interactive_ide_skills(rel: Path) -> None:
-    text = collapse(read(rel))
+    raw = read(rel)
+    text = collapse(raw)
     assert "headless" in text.lower(), f"{rel} does not state headless-mode precedence"
-    for forbidden in ("arena", "shipping.md", "in-your-own-words", "AskQuestion"):
-        assert forbidden in text, f"{rel} does not explicitly forbid {forbidden}"
-    assert any(
-        "Use **arena** for design or code bakeoffs with base selection and grafting." in row[0]
-        for row in mapping_rows(rel)
-    ), f"{rel} mapping table does not override the arena trigger"
+    assert (
+        "never invoke a vendored pstack skill this router does not name, `shipping.md`, or `AskQuestion`"
+        in text
+    ), f"{rel} does not carry the general headless skill guard"
+    for removed in ("arena", "in-your-own-words", "skills/interrogate"):
+        assert removed not in raw, f"{rel} still names uninstalled skill {removed!r}"
+
+
+def test_headless_pstack_allowlist_matches_brief_skills_and_routers() -> None:
+    referenced: set[str] = set()
+    for rel in (BUILDER, REVIEWER):
+        for ref in pstack_refs(read(rel)):
+            if ref.startswith("skills/"):
+                referenced.add(ref.split("/", 2)[1])
+    for scope in SKILL_SCOPES.values():
+        for item in scope.files:
+            if item.section == "files" and item.rel.startswith("skills/"):
+                referenced.add(item.rel.split("/", 2)[1])
+    assert HEADLESS_PSTACK_SKILLS == referenced
+
+
+def test_verify_pin_passes_with_zero_errors() -> None:
+    assert verify_pin(ROOT) == []

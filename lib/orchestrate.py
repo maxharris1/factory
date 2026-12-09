@@ -18,6 +18,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_inline import backtick, html_inline, image
@@ -38,10 +39,12 @@ from lib.schema import HARNESSES
 FROM = "grok-bot"
 ROLE = "orchestrator"
 
-QUESTION_CLASSES = ("observable", "default-able", "product")
+QuestionClass = Literal["observable", "default-able", "product"]
+QUESTION_CLASSES: tuple[QuestionClass, ...] = ("observable", "default-able", "product")
 JOBS = ("build", "plan")
 ROOT = Path(__file__).resolve().parents[1]
-STOPS = ("refused", "stuck", "blocked", "capped", "abandoned")
+StopKind = Literal["refused", "stuck", "blocked", "capped", "abandoned"]
+STOPS: tuple[StopKind, ...] = ("refused", "stuck", "blocked", "capped", "abandoned")
 _ORDERED_MARKER = re.compile(r"^\d{1,9}(?=[.)])")
 _BACKTICK_FENCE = re.compile(r"^`{3,}[^`]*$")
 _OPENER_CHARACTERS = frozenset("-+*_=#>~<[")
@@ -126,7 +129,7 @@ class RouteDecision:
 @dataclass(frozen=True)
 class ClassifiedQuestion:
     text: str
-    classification: str
+    classification: QuestionClass
     default: str | None = None
     answer: str | None = None
 
@@ -174,10 +177,26 @@ class ReadResult:
     project: Project | None
     stop: StopReport | None
 
+    def __post_init__(self) -> None:
+        if (self.project is None) == (self.stop is None):
+            raise OrchestrateError("read result needs exactly one of project or stop")
+
+    @classmethod
+    def of_project(cls, project: Project) -> ReadResult:
+        return cls(project=project, stop=None)
+
+    @classmethod
+    def of_stop(cls, stop: StopReport) -> ReadResult:
+        return cls(project=None, stop=stop)
+
+    @property
+    def is_stop(self) -> bool:
+        return self.stop is not None
+
 
 @dataclass(frozen=True)
 class StopReport:
-    stop: str
+    stop: StopKind
     evidence: str
     next_step: str
 
@@ -328,7 +347,7 @@ def read_factory(path: Path) -> ReadResult:
         raise OrchestrateError("path must be factory.md")
     config, findings = load_factory_md(path)
     if config is None:
-        return ReadResult(project=None, stop=refused_stop(findings))
+        return ReadResult.of_stop(refused_stop(findings))
     _raw, body = split_front_matter(path.read_text(encoding="utf-8"))
     sections = _sections(body)
     warnings = tuple(
@@ -341,7 +360,7 @@ def read_factory(path: Path) -> ReadResult:
         context=sections.get("Context", ""),
         warnings=warnings,
     )
-    return ReadResult(project=project, stop=None)
+    return ReadResult.of_project(project)
 
 
 def refused_stop(findings: Sequence[Finding]) -> StopReport:
@@ -367,7 +386,6 @@ def deployed_refused_harnesses(path: Path = ROOT / "orch.yml") -> tuple[str, ...
 
 def choose_route(
     request: RouteRequest,
-    usage: object | None = None,
     *,
     routing: object | None = None,
     ticket_type: str | None = None,
@@ -385,7 +403,6 @@ def choose_route(
     On that routing path, `refused_harnesses` of None reads the deployed
     orch.yml refusals; the legacy path ignores refusals.
     """
-    del usage  # dead cross-harness reserve removed; kept as optional kwarg for caller compatibility
     _check_request(request)
     config = request.config
     assert_cross_family(
@@ -937,9 +954,10 @@ def _paragraph(title: str, text: str) -> str:
 
 def _inside_inline_markup(before: str, after: Sequence[str]) -> bool:
     rest = "\n".join(after).split("\n\n", 1)[0]
-    env: dict[str, object] = {"base": 0, "spans": []}
+    spans: list[range] = []
+    env: dict[str, object] = {"base": 0, "spans": spans}
     _INLINE_SPANS.parseInline(f"{before}\n{rest}", env)
-    return any(len(before) in span for span in env["spans"])
+    return any(len(before) in span for span in spans)
 
 
 def _recording(rule: Callable[[StateInline, bool], bool], kind: str) -> Callable[[StateInline, bool], bool]:

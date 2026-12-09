@@ -33,7 +33,7 @@ from markdown_it import MarkdownIt
 
 from lib.dispatcher import Comment, _comment_order, trusted_bots
 from lib.handoff import HandoffError, parse_comment
-from lib.markdown_items import list_item_leads
+from lib.markdown_items import entries
 
 _ID_END = r"[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])"
 _TAGGED = re.compile(rf"^\[(blocking|closed)\]\s+([*_`]*f-([1-9][0-9]*)(?={_ID_END}).*)$", re.IGNORECASE)
@@ -135,7 +135,7 @@ def _verdicts(
 
 def blocking_ids(body: str) -> frozenset[str]:
     found: set[str] = set()
-    for entry in _entries(body):
+    for entry in entries(body):
         finding = _TAGGED.match(entry)
         if finding is not None and finding.group(1).lower() == "blocking":
             found.add(f"f-{finding.group(3)}")
@@ -143,27 +143,6 @@ def blocking_ids(body: str) -> frozenset[str]:
         if criterion is not None and (criterion["tag"] or criterion["status"]):
             found.add(f"ac-{criterion['n']}")
     return frozenset(found)
-
-
-def _entries(body: str) -> list[str]:
-    tokens = _MARKDOWN.parse(body)
-    entries: list[str] = []
-    quoted = 0
-    row: list[str] = []
-    for index, token in enumerate(tokens):
-        if token.type == "blockquote_open":
-            quoted += 1
-        elif token.type == "blockquote_close":
-            quoted -= 1
-        elif quoted:
-            continue
-        elif token.type == "tr_open":
-            row = []
-        elif token.type == "inline" and tokens[index - 1].type == "td_open":
-            row.append(token.content.strip())
-        elif token.type == "tr_close" and row:
-            entries.append(" | ".join(row))
-    return entries + list_item_leads(body)
 
 
 def _tagged_items(body: str) -> list[tuple[str, int, str]]:

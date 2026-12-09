@@ -18,7 +18,11 @@ the job has one. A qa job's handoff is a `kind=qa` from grok-bot at exactly
 the job's 40-character head (#763). With no PR number on the job (a Linear
 ticket before its PR is known) the PR is the comment's own: every handoff
 kind, questions included, must be on a PR, and on the job's branch when the
-job names one. A plan needs an `Estimate: <n>` body line (#1021). A ready
+job names one. A verdict body opens with `**Review round N of CAP: VERDICT**`
+for its header's verdict, names each `ac-<n>` the ticket lists in a list item
+or table row, lists a `[blocking]` item when it is a REVISE, and accounts for
+each earlier open `f-<n>` as `[blocking] f-<n>` or `[closed] f-<n>` (#4123).
+A plan needs an `Estimate: <n>` body line (#1021). A ready
 for a job whose detail lists `proof` needs a `## Proof` entry for each
 criterion it names (lib/proof.py, #1032). A plan or ready posted, by its
 GitHub created_at, from 2026-12-15 on may not carry a `## Verify, live`
@@ -36,7 +40,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -45,12 +49,14 @@ from urllib.parse import quote
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
-from lib.approve_rule import approve_refusal
+from lib.approve_rule import approve_refusal, open_blocking
 from lib.brief import brief_kind
 from lib.brief.common import BOTS, BriefError, detail_of, facts_of
 from lib.evidence.scenarios import live_section_problem
 from lib.github_actions import GH
 from lib.handoff import HandoffError, parse_comment, plan_estimate, plan_estimate_text
+from lib.markdown_items import MARKDOWN, entries, list_item_leads
+from lib.pr_title import validate_factory_pr_title
 from lib.proof import Required, from_detail, missing
 from lib.queue import Job, JobRequest, job_from_row
 
@@ -66,6 +72,13 @@ _METADATA_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError,
 _COMMENT_ID = re.compile(r"^[1-9][0-9]{0,19}$")
 SERVER_ERROR = re.compile(r"HTTP 5\d\d")
 _ISSUE_URL = re.compile(r"^https://api\.github\.com/repos/([^/]+/[^/]+)/issues/([1-9][0-9]*)$")
+_VERDICT_HEADING = re.compile(
+    r"^[*_]*Review round [1-9][0-9]*(?: of |/)[1-9][0-9]*:\s*[*_]*(APPROVE|REVISE|BLOCKED)\b", re.IGNORECASE
+)
+_CRITERION_ID = re.compile(r"^ac-[1-9][0-9]*$")
+_FINDING_ID = re.compile(r"^f-[1-9][0-9]*$")
+_CRITERION_ENTRY = re.compile(r"^(?:\[blocking\]\s+)?[*_`]*(ac-[1-9][0-9]*)(?![0-9])", re.IGNORECASE)
+_FINDING_ITEM = re.compile(r"^\[(?:blocking|closed)\]\s+[*_`]*(f-[1-9][0-9]*)(?![0-9])", re.IGNORECASE)
 
 
 class NotFound(Exception):
@@ -99,6 +112,8 @@ class Expected:
     round: str | None
     proof: tuple[Required, ...] | None = None
     check: str | None = None
+    criteria: tuple[str, ...] = ()
+    prior_findings: tuple[str, ...] = ()
 
 
 def expected_for(job: Job, bot: str) -> Expected:
@@ -128,7 +143,17 @@ def expected_for(job: Job, bot: str) -> Expected:
         round=round_text,
         proof=from_detail(detail.get("proof")) if handoff == "ready" else None,
         check="qa-evidence" if facts.get("qa_evidence_check") else None,
+        criteria=_ids((ac for ac, _ in facts["ticket_text"].criteria), _CRITERION_ID) if handoff == "verdict" else (),
+        prior_findings=(
+            _ids((item["id"] for item in facts["prior_findings"]), _FINDING_ID)
+            if handoff == "verdict" and not facts.get("qa_evidence_check") and not facts.get("update")
+            else ()
+        ),
     )
+
+
+def _ids(found: Iterable[str], shape: re.Pattern[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(item for item in found if shape.fullmatch(item)))
 
 
 def bot_for_job(job: Job) -> str:
@@ -550,6 +575,10 @@ def problems(
         found.append(
             f"head={check.ready_head} is not the head of #{number} ({pull.sha or 'unknown'})"
         )
+    if pull is not None and pull.title is not None:
+        title_error = validate_factory_pr_title(pull.title)
+        if title_error is not None:
+            found.append(f"PR #{number} title {pull.title!r}: {title_error}")
     return found
 
 
@@ -607,6 +636,7 @@ def _check_body(
                 found.append(f"check={fields.get('check')} is not {expected.check}")
         elif fields.get("check") is not None:
             found.append(f"unexpected check={fields.get('check')} on a full review")
+        found.extend(_verdict_body_problems(expected, fields.get("verdict"), handoff.body))
     if kind == "qa" and fields["head"] != expected.head:
         found.append(f"head={fields['head']} is not the job's head {expected.head}")
     if kind == "plan" and plan_estimate(handoff.body) is None:
@@ -627,6 +657,45 @@ def _check_body(
     return _BodyCheck(found, fields["head"] if kind == "ready" else None)
 
 
+def _verdict_body_problems(expected: Expected, verdict: str | None, body: str) -> list[str]:
+    found: list[str] = []
+    said = _verdict_heading(body)
+    if said is None:
+        found.append(f"verdict body has no `**Review round N of CAP: {verdict}**` line")
+    elif said != verdict:
+        found.append(f"verdict body says {said}, not verdict={verdict}")
+    named = {match[1].lower() for entry in entries(body) if (match := _CRITERION_ENTRY.match(entry))}
+    unnamed = [ac for ac in expected.criteria if ac not in named]
+    if unnamed:
+        found.append(
+            f"verdict names no {', '.join(unnamed)}: give each as "
+            "`- ac-<n>: <state>. Owner: <review|qa>. <evidence>.`"
+        )
+    if verdict == "REVISE" and not open_blocking(body):
+        found.append("verdict=REVISE lists no `[blocking]` finding")
+    accounted = {match[1].lower() for lead in list_item_leads(body) if (match := _FINDING_ITEM.match(lead))}
+    dropped = [finding for finding in expected.prior_findings if finding not in accounted]
+    if dropped:
+        found.append(
+            f"verdict drops earlier finding {', '.join(dropped)}: carry each as `[blocking] f-<n>` "
+            "or close it as `[closed] f-<n>`"
+        )
+    return found
+
+
+def _verdict_heading(body: str) -> str | None:
+    """The verdict a top-level heading or paragraph opens with, outside lists, quotes and code."""
+    tokens = MARKDOWN.parse(body)
+    for opener, token in zip(tokens, tokens[1:]):
+        if (
+            opener.type in ("paragraph_open", "heading_open")
+            and opener.level == 0
+            and (match := _VERDICT_HEADING.match(token.content))
+        ):
+            return match[1].upper()
+    return None
+
+
 def _posted_at(created_at: object) -> float | None:
     try:
         return datetime.fromisoformat(str(created_at)).timestamp() if created_at else None
@@ -639,6 +708,7 @@ class _Pull:
     sha: str
     ref: str
     base: str | None = None
+    title: str | None = None
 
 
 def _pull(repo: str, number: int, read: Read) -> _Pull | None:
@@ -648,12 +718,14 @@ def _pull(repo: str, number: int, read: Read) -> _Pull | None:
         return None
     head, base = pull.get("head"), pull.get("base")
     base_ref = (str(base.get("ref") or "") or None) if isinstance(base, Mapping) else None
+    raw_title = pull.get("title")
+    title = raw_title if isinstance(raw_title, str) else None
     if not isinstance(head, Mapping):
-        return _Pull(sha="", ref="", base=base_ref)
+        return _Pull(sha="", ref="", base=base_ref, title=title)
     sha, ref = str(head.get("sha") or ""), str(head.get("ref") or "")
     if ref and pull.get("state") == "closed" and not pull.get("merged"):
         sha = _branch_tip(repo, ref, read) or sha
-    return _Pull(sha=sha, ref=ref, base=base_ref)
+    return _Pull(sha=sha, ref=ref, base=base_ref, title=title)
 
 
 def _branch_tip(repo: str, ref: str, read: Read) -> str | None:

@@ -33,7 +33,9 @@ from tests.qa_support import (
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
 
-def _evidence_approve(head: str, round_: str = "1/3", *, ac: str = "met", body: str = "") -> str:
+def _evidence_approve(
+    head: str, round_: str = "1/3", *, ac: str = "met", body: str = "**Review round 1 of 3: APPROVE**\n"
+) -> str:
     return (
         f"<!-- orch:v1 kind=verdict from=codex-bot role=reviewer round={round_} head={head}"
         f" ac={ac} verdict=APPROVE risk=high check=qa-evidence -->\n{body}"

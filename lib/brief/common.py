@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
-from lib.brief.skills import PLAYBOOKS, skill_paths
+from lib.brief.skills import skill_paths
 from lib.factory_md import (
     CHECK_LABEL,
     CheckCommand,
@@ -24,6 +24,7 @@ from lib.journeys import QaPlan
 from lib.pr_title import SOURCE
 from lib.proof import from_detail, to_detail
 from lib.queue import Job, plan_round
+from lib.ticket_type import TICKET_TYPES
 
 GH = "env " + " ".join(f"-u {name}" for name in TOKEN_VARIABLES) + " gh"
 NO_EDIT_RULE = (
@@ -195,7 +196,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "plan": plan if isinstance(plan, str) and _URL.fullmatch(plan) else None,
         "plan_text": plan_text if isinstance(plan_text, str) and plan_text else None,
         "skills": skill_paths(detail.get("repo_skill_paths")),
-        "ticket_type": ticket_type if isinstance(ticket_type, str) and ticket_type in PLAYBOOKS else None,
+        "ticket_type": ticket_type if isinstance(ticket_type, str) and ticket_type in TICKET_TYPES else None,
         "source": source,
         "plan_round": plan_round(job.request.detail),
         "plan_title": "Plan" if build else "First plan",

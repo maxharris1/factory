@@ -32,7 +32,16 @@ from tests.dashboard_test_support import settings_snapshot as _settings_snapshot
 from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_static import _load_server
-from tests.test_dashboard_story import RUNNING, _fixture, _query, _stop_fixture, _with_ci
+from tests.test_dashboard_story import (
+    LIVE_AGENTS,
+    LIVE_ROW,
+    RUNNING,
+    _fixture,
+    _live_snapshot,
+    _query,
+    _stop_fixture,
+    _with_ci,
+)
 from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -1136,6 +1145,47 @@ def test_the_story_side_column_fits_its_widgets_at_1440(tmp_path: Path) -> None:
     assert seen["overflow"] == [], seen
     assert seen["wrapped"] == [], seen
 
+
+
+LIVE_LONG = "Verify every dashboard renderer against the current snapshot schema and record the results for the next review round."
+LIVE_UNBROKEN = "x" * 120
+LIVE_LINE_HEIGHT = {"lr-task": 1.35, "lr-kind": 1.6, "lr-tile b": 1.25}
+LIVE_LAYOUT = r"""
+(() => {
+  const panel = document.querySelector('#storyview .lr'), box = panel.getBoundingClientRect();
+  return {
+    width: document.documentElement.scrollWidth,
+    spill: [...panel.querySelectorAll('*')].filter(e => {
+      const b = e.getBoundingClientRect();
+      return b.width && (b.left < box.left - 0.5 || b.right > box.right + 0.5);
+    }).map(e => e.className),
+    text: [...panel.querySelectorAll('*')]
+      .filter(e => [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim()))
+      .map(e => {
+        const s = getComputedStyle(e), owner = e.closest('[class]');
+        return [owner.className.split(' ')[0] + (owner === e ? '' : ' ' + e.localName), s.lineHeight, parseFloat(s.fontSize)];
+      }),
+  };
+})()
+"""
+
+
+def test_story_live_run_wraps_and_keeps_line_heights_at_375(tmp_path: Path) -> None:
+    assert len(LIVE_LONG) <= 120
+    row = {**LIVE_ROW, "current_task": LIVE_UNBROKEN, "last_finished": LIVE_LONG,
+           "plan": json.dumps([{"text": LIVE_UNBROKEN, "status": "in_progress"}, {"text": LIVE_LONG, "status": "pending"}]),
+           "subagents": json.dumps([{**LIVE_AGENTS[0], "kind": LIVE_UNBROKEN, "description": LIVE_UNBROKEN}])}
+    (tmp_path / "fixture").mkdir()
+    with _chrome(tmp_path, width=375, snapshot=_live_snapshot(tmp_path / "fixture", row)) as (chrome, site):
+        _open_story(chrome, site)
+        scroll = chrome.run(SCROLL)
+        seen = chrome.run(LIVE_LAYOUT)
+    assert scroll == {"page": 0, "wider": []}, scroll
+    assert seen["width"] == 375 and seen["spill"] == [], seen
+    assert {"lr-text", "lr-desc", "lr-task", "lr-kind", "lr-tile b"} <= {cls for cls, _, _ in seen["text"]}
+    wrong = [(cls, height, size) for cls, height, size in seen["text"]
+             if height == "normal" or abs(float(height[:-2]) / size - LIVE_LINE_HEIGHT.get(cls, 1.5)) > 0.01]
+    assert not wrong, wrong
 
 def _pick_view(chrome: _Chrome, view: str) -> dict:
     chrome.run(f"document.querySelector('#mc-tk-views [data-tk-view={view}]').click(); true")
