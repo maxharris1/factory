@@ -18,6 +18,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 DISPATCH_MIXIN_MODULES = frozenset({
     "caps", "comments", "detail", "jobs", "merge_queue", "poll",
@@ -55,6 +57,19 @@ OMITTED_FACTORY_SECTIONS = frozenset({"review", "ship"})
 MAX_FACTORY_BODY_BYTES = 1000
 MAX_README_BYTES = 2000
 MAX_BOT_SKILL_BYTES = 600
+FACTORY_SKILL_MAX_BYTES: dict[str, int] = {
+    "factory-builder": 7500,
+    "factory-qa": 1000,
+    "factory-reviewer": 7000,
+    "feed-ticket": 3500,
+    "headless-engineering": 4000,
+    "headless-plan": 2000,
+    "headless-review": 2500,
+    "orchestrator": 18500,
+    "verify-factory": 10800,
+}
+DEFAULT_FACTORY_SKILL_MAX_BYTES = 4000
+_ORCHESTRATOR_STOP_MATRIX_HEADER = re.compile(r"^\s*\|\s*Stop\s*\|\s*GitHub\s*\|\s*Linear\s*\|", re.M | re.I)
 
 # All fence regexes in lib/ must follow CommonMark (`^ {0,3}` or `lib/markdown_fences.py::non_fenced_lines`).
 _BAD_FENCE_REGEX = re.compile(r"""['"]\^(?:\\s\*|\(\?:?\\s\*\)|\[ \\t\]\*| \*)\(?[^'"]*(?:`\{3|```|~~~)""")
@@ -294,8 +309,32 @@ def _lf_bytes(text: str) -> int:
     return len(text.replace("\r\n", "\n").encode("utf-8"))
 
 
+def _dead_factory_sections(rel: str, raw: str) -> list[str]:
+    norm = raw.replace("\r\n", "\n")
+    parts = norm.split("---", 2)
+    body = parts[2].strip() if len(parts) >= 3 else norm
+    errors: list[str] = []
+    for m in re.finditer(r"^##\s+(.+?)\s*$", body, re.M):
+        heading = m.group(1).strip().lower()
+        if heading in OMITTED_FACTORY_SECTIONS:
+            errors.append(
+                f"{rel}: dead section `## {m.group(1).strip()}` is stripped at runtime by lib/brief/context.py"
+            )
+    return errors
+
+
+def _markdown_section(text: str, heading: str) -> str:
+    norm = text.replace("\r\n", "\n")
+    match = re.search(rf"^##\s+{re.escape(heading)}\s*$", norm, re.M)
+    if match is None:
+        return ""
+    rest = norm[match.end():]
+    nxt = re.search(r"^##\s+", rest, re.M)
+    return rest[: nxt.start()] if nxt is not None else rest
+
+
 def check_prose_hygiene(root: Path = ROOT) -> list[str]:
-    """Enforce root prose ceilings, ban dead omitted factory.md sections, and prevent bot SKILL drift."""
+    """Enforce root/skill prose ceilings, stop-matrix drift guard, factory.example.md validity, and bot parity."""
     errors: list[str] = []
 
     fmd = root / "factory.md"
@@ -306,12 +345,7 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
         body_bytes = _lf_bytes(body)
         if body_bytes > MAX_FACTORY_BODY_BYTES:
             errors.append(f"factory.md: prose body is {body_bytes} bytes (max {MAX_FACTORY_BODY_BYTES})")
-        for m in re.finditer(r"^##\s+(.+?)\s*$", body, re.M):
-            heading = m.group(1).strip().lower()
-            if heading in OMITTED_FACTORY_SECTIONS:
-                errors.append(
-                    f"factory.md: dead section `## {m.group(1).strip()}` is stripped at runtime by lib/brief/context.py"
-                )
+        errors.extend(_dead_factory_sections("factory.md", raw))
 
     readme = root / "README.md"
     if readme.is_file():
@@ -334,6 +368,40 @@ def check_prose_hygiene(root: Path = ROOT) -> list[str]:
             normalized[bot] = norm
         if len(set(normalized.values())) > 1:
             errors.append("bots/*-bot/SKILL.md: bot skill files have drifted apart; keep one shared template")
+
+    factory_skills_dir = root / "skills" / "factory"
+    if factory_skills_dir.is_dir():
+        for skill in sorted(factory_skills_dir.glob("*/SKILL.md")):
+            name = skill.parent.name
+            rel = f"skills/factory/{name}/SKILL.md"
+            text = skill.read_text(encoding="utf-8")
+            sz = _lf_bytes(text)
+            ceiling = FACTORY_SKILL_MAX_BYTES.get(name, DEFAULT_FACTORY_SKILL_MAX_BYTES)
+            if sz > ceiling:
+                errors.append(f"{rel}: {sz} bytes exceeds ceiling of {ceiling} bytes")
+            if name == "orchestrator":
+                if _ORCHESTRATOR_STOP_MATRIX_HEADER.search(text.replace("\r\n", "\n")):
+                    errors.append(
+                        f"{rel}: inline Stop/GitHub/Linear matrix table is forbidden; "
+                        "reference `orch orchestrator stop-action` instead"
+                    )
+                stalled = _markdown_section(text, "Stalled ticket")
+                if "orch orchestrator stop-action" not in stalled:
+                    errors.append(
+                        f"{rel}: `## Stalled ticket` must reference `orch orchestrator stop-action`"
+                    )
+
+    example = root / "docs" / "factory.example.md"
+    if example.is_file():
+        raw = example.read_text(encoding="utf-8")
+        errors.extend(_dead_factory_sections("docs/factory.example.md", raw))
+        from lib.factory_md import load_factory_md
+
+        cfg, findings = load_factory_md(example)
+        if findings:
+            errors.extend(finding.format("docs/factory.example.md") for finding in findings)
+        elif cfg is None:
+            errors.append("docs/factory.example.md: load_factory_md returned no FactoryConfig")
 
     return errors
 

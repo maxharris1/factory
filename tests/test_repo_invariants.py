@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ast
 import importlib
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -516,6 +519,119 @@ def test_prose_hygiene_catches_dead_factory_sections_and_bot_drift(tmp_path: Pat
     assert "dead section `## Review`" in joined
     assert "README.md" in joined
     assert "drifted apart" in joined
+
+
+def test_prose_hygiene_enforces_factory_skill_byte_ceilings(tmp_path: Path) -> None:
+    qa = tmp_path / "skills" / "factory" / "factory-qa"
+    qa.mkdir(parents=True)
+    qa_limit = inv.FACTORY_SKILL_MAX_BYTES["factory-qa"]
+    at_limit_lf = ("a" * 99 + "\n") * (qa_limit // 100) + "a" * (qa_limit % 100)
+    (qa / "SKILL.md").write_bytes(at_limit_lf.replace("\n", "\r\n").encode("utf-8"))
+
+    custom = tmp_path / "skills" / "factory" / "custom-skill"
+    custom.mkdir(parents=True)
+    default_limit = inv.DEFAULT_FACTORY_SKILL_MAX_BYTES
+    custom_lf = ("b" * 99 + "\n") * (default_limit // 100) + "b" * (default_limit % 100)
+    (custom / "SKILL.md").write_bytes(custom_lf.replace("\n", "\r\n").encode("utf-8"))
+    assert inv.check_prose_hygiene(tmp_path) == []
+
+    (qa / "SKILL.md").write_text("a" * (qa_limit + 1), encoding="utf-8")
+    (custom / "SKILL.md").write_text("b" * (default_limit + 1), encoding="utf-8")
+    errors = inv.check_prose_hygiene(tmp_path)
+    joined = "\n".join(errors)
+    assert "skills/factory/factory-qa/SKILL.md" in joined
+    assert "skills/factory/custom-skill/SKILL.md" in joined
+
+
+def test_prose_hygiene_guards_orchestrator_stop_matrix_drift(tmp_path: Path) -> None:
+    orch = tmp_path / "skills" / "factory" / "orchestrator"
+    orch.mkdir(parents=True)
+    skill = orch / "SKILL.md"
+
+    skill.write_text(
+        "# orchestrator\n\n## Stalled ticket\n\nRun `orch orchestrator stop-action`.\n",
+        encoding="utf-8",
+    )
+    assert inv.check_prose_hygiene(tmp_path) == []
+
+    skill.write_text(
+        "# orchestrator\n\n## Stalled ticket\n\nDispatch manually.\n",
+        encoding="utf-8",
+    )
+    missing_errors = inv.check_prose_hygiene(tmp_path)
+    assert any("orch orchestrator stop-action" in err for err in missing_errors)
+
+    skill.write_text(
+        "# orchestrator\n\n## Stalled ticket\n\n"
+        "Run `orch orchestrator stop-action`.\n\n"
+        "| Stop | GitHub | Linear |\n"
+        "| --- | --- | --- |\n"
+        "| `stuck` | `orch retry` | `kind=retry` |\n",
+        encoding="utf-8",
+    )
+    matrix_errors = inv.check_prose_hygiene(tmp_path)
+    assert any("matrix" in err.lower() and "orchestrator/SKILL.md" in err for err in matrix_errors)
+
+
+def test_prose_hygiene_validates_factory_example_md(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    example = docs / "factory.example.md"
+    valid_frontmatter = (
+        "---\n"
+        "base_branch: main\n"
+        "tickets: github\n"
+        "builder:\n"
+        "  harness: claude\n"
+        "reviewer:\n"
+        "  harness: codex\n"
+        "review:\n"
+        "  rounds:\n"
+        "    low: 1\n"
+        "    high: 3\n"
+        "  verify: verify-example\n"
+        "ship: merge\n"
+        "skills:\n"
+        "  - verify-example\n"
+        "---\n"
+    )
+
+    example.write_text(valid_frontmatter + "\n## Context\nPRs target `main`.\n", encoding="utf-8")
+    assert inv.check_prose_hygiene(tmp_path) == []
+
+    example.write_text(
+        valid_frontmatter + "\n## Review\nDead.\n\n## Ship\nDead.\n\n## Context\nOk.\n",
+        encoding="utf-8",
+    )
+    dead_errors = "\n".join(inv.check_prose_hygiene(tmp_path))
+    assert "docs/factory.example.md" in dead_errors
+    assert "dead section `## Review`" in dead_errors
+    assert "dead section `## Ship`" in dead_errors
+
+    example.write_text("---\nbase_branch: [\n---\n\n## Context\nBad yaml.\n", encoding="utf-8")
+    yaml_errors = inv.check_prose_hygiene(tmp_path)
+    assert any("docs/factory.example.md" in err for err in yaml_errors)
+
+    example.write_text(
+        valid_frontmatter.replace("harness: codex", "harness: claude") + "\n## Context\nSame family.\n",
+        encoding="utf-8",
+    )
+    schema_errors = inv.check_prose_hygiene(tmp_path)
+    assert any("docs/factory.example.md" in err for err in schema_errors)
+
+
+def test_check_invariants_script_runs_directly_without_pythonpath() -> None:
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check_invariants.py"), "--check-prose"],
+        cwd=ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "OK: all repo invariants passed" in proc.stdout
 
 
 def test_import_cycles_hold_for_repo() -> None:
