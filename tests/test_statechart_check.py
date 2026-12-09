@@ -50,9 +50,9 @@ def sandbox(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     return bin_dir, env
 
 
-def run_check(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def run_check(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["sh", str(CHECK)],
+        ["sh", str(CHECK), *args],
         env=env,
         capture_output=True,
         text=True,
@@ -685,3 +685,128 @@ def test_export_transitions_check_mode(tmp_path: Path) -> None:
     assert missing.returncode == 1
     assert "model/transitions.json is missing" in missing.stderr
     assert not target.exists()
+
+
+def model_states() -> set[str]:
+    text = (ROOT / "model" / "Orchestrator.tla").read_text(encoding="utf-8")
+    block = re.search(r"^States == \{(.*?)\}", text, re.MULTILINE | re.DOTALL).group(1)
+    return set(re.findall(r'"([^"]+)"', block))
+
+
+def chart_edges() -> set[tuple[str, str]]:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    labels = dict(re.findall(r"^  (s\d+): (.+)$", text, re.MULTILINE))
+    pairs = re.findall(r"^  (s\d+) --> (s\d+):", text, re.MULTILINE)
+    return {(labels[a], labels[b]) for a, b in pairs if labels[a] != labels[b]}
+
+
+def test_committed_transitions_json_matches_the_model() -> None:
+    data = json.loads((ROOT / "model" / "transitions.json").read_text(encoding="utf-8"))
+    assert list(data) == ["source", "config", "states", "transitions"]
+    assert data["source"] == "model/Orchestrator.tla"
+    assert data["config"] == "model/OrchestratorAll.cfg"
+    assert data["states"] == sorted(model_states())
+    assert len(data["states"]) == 23
+    transitions = data["transitions"]
+    for t in transitions:
+        assert len(t) == 2 and set(t) <= model_states() and t[0] != t[1], t
+    assert transitions == sorted(transitions)
+    pairs = {tuple(t) for t in transitions}
+    assert len(pairs) == len(transitions)
+    edges = chart_edges()
+    assert edges
+    assert sorted(edges - pairs) == []
+
+
+def passing_env(tmp_path: Path) -> dict[str, str]:
+    _bin_dir, env = sandbox(tmp_path)
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        FAKE_STATECHART.format(
+            chart=ROOT / "model" / "chart.mmd",
+            t1_steps="1. brief and acceptance criteria posted: questions",
+            qa_guard=QA_GUARD_BREAKS,
+            trb=TRB_BREAKS,
+            **fixture_breaks(),
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+    return env
+
+
+def test_check_sh_check_passes_when_fresh(tmp_path: Path) -> None:
+    env = passing_env(tmp_path)
+    target = tmp_path / "transitions.json"
+    assert run_check(env).returncode == 0
+    written = target.read_bytes()
+
+    result = run_check(env, "--check")
+
+    assert result.returncode == 0, result.stderr
+    assert "19/19 model transitions export" in result.stdout
+    assert "statechart ok" in result.stdout
+    assert target.read_bytes() == written
+
+
+@pytest.mark.parametrize("seed", ["stale", "missing"])
+def test_check_sh_check_fails_without_writing(tmp_path: Path, seed: str) -> None:
+    env = passing_env(tmp_path)
+    target = tmp_path / "transitions.json"
+    assert run_check(env).returncode == 0
+    if seed == "stale":
+        target.write_text(target.read_text(encoding="utf-8").replace('["intake"', '["questions"'), encoding="utf-8")
+        before = target.read_bytes()
+    else:
+        target.unlink()
+
+    result = run_check(env, "--check")
+
+    assert result.returncode == 1
+    assert f"model/transitions.json is {seed}" in result.stderr
+    assert "statechart ok" not in result.stdout
+    if seed == "stale":
+        assert target.read_bytes() == before
+    else:
+        assert not target.exists()
+
+
+def test_check_sh_write_mode_normalizes_the_file(tmp_path: Path) -> None:
+    env = passing_env(tmp_path)
+    target = tmp_path / "transitions.json"
+    assert run_check(env).returncode == 0
+    canonical = target.read_bytes()
+    data = json.loads(canonical)
+    messy = {
+        "transitions": [["intake", "planning"], ["intake", "planning"], ["review", "review"]],
+        "states": list(reversed(data["states"])),
+        "config": data["config"],
+        "source": data["source"],
+    }
+    target.write_text(json.dumps(messy, indent=4), encoding="utf-8")
+
+    result = run_check(env)
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == canonical
+    assert json.loads(canonical)["transitions"] == [["intake", "planning"]]
+    assert canonical.endswith(b"]\n}\n")
+    assert run_check(env, "--check").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["--bogus"], ["check"], ["--check", "--check"], ["--check", "extra"]],
+    ids=["bogus", "no-dashes", "twice", "extra"],
+)
+def test_check_sh_rejects_unknown_arguments(tmp_path: Path, args: list[str]) -> None:
+    env = passing_env(tmp_path)
+
+    result = run_check(env, *args)
+
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+    assert "[--check]" in result.stderr
+    assert result.stdout == ""
+    assert not (tmp_path / "transitions.json").exists()
