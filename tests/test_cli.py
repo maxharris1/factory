@@ -4,12 +4,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1238,17 +1240,42 @@ def test_qa_worker_keeps_ticking_while_an_activity_poll_hangs(
 
     worker.stream_activity = hung_stream
     worker.tick = tick
-    parked = threading.Event()
-
-    def sleep(seconds: float) -> None:
-        if threading.current_thread() is not threading.main_thread():
-            parked.wait()
-
-    monkeypatch.setattr(qa_command, "time", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(qa_command, "time", SimpleNamespace(sleep=lambda seconds: None))
     qa_worker_with(monkeypatch, worker)
 
     assert cli._qa_worker(["--db", str(tmp_path / "orch.db")]) == 130
     assert ticks == ["tick"] * 3
+
+
+@pytest.mark.parametrize("how", ["interrupt", "sigterm"])
+def test_qa_worker_stops_background_threads_on_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str,
+) -> None:
+    worker = SweepingWorker()
+
+    def tick() -> None:
+        assert worker.swept.wait(timeout=10), "the sweep never ran"
+        if how == "interrupt":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+
+    worker.tick = tick
+    qa_worker_with(monkeypatch, worker)
+    before = set(threading.enumerate())
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        if how == "interrupt":
+            assert cli._qa_worker(["--db", str(tmp_path / "orch.db")]) == 130
+        else:
+            with pytest.raises(SystemExit) as exit_:
+                cli._qa_worker(["--db", str(tmp_path / "orch.db")])
+            assert exit_.value.code == 143
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    leaked = [t.name for t in set(threading.enumerate()) - before if t.is_alive()]
+    assert leaked == []
 
 
 def test_db_spill_detail_docs_name_the_sequence_and_the_restore() -> None:

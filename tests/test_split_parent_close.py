@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import lib.queue
 from lib.dispatch import bookkeeping
@@ -388,7 +389,7 @@ def test_a_follow_up_merged_after_a_locked_first_poll_closes_the_parent(
 ) -> None:
     monkeypatch.setattr(lib.queue, "BUSY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(bookkeeping, "BOOKKEEPING_BUSY_SECONDS", 0.01)
-    monkeypatch.setattr(bookkeeping.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(bookkeeping, "time", SimpleNamespace(sleep=lambda seconds: None))
     clock = [START]
     github = FakeGitHub()
     github.clock = lambda: clock[0]

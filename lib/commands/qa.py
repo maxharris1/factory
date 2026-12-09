@@ -61,11 +61,25 @@ def _qa_worker(argv: list[str]) -> int:
                     worker.stream_activity()
                     worker.sweep_bucket()
                     return 0
-                for task in (worker.sweep_bucket, worker.stream_activity):
-                    threading.Thread(target=_forever, args=(task, args.tick_seconds), daemon=True).start()
-                while True:
-                    worker.tick()
-                    time.sleep(args.tick_seconds)
+                stop = threading.Event()
+                threads: list[threading.Thread] = []
+                try:
+                    for name, task in (("qa-sweep", worker.sweep_bucket), ("qa-stream", worker.stream_activity)):
+                        thread = threading.Thread(
+                            target=_until_stopped,
+                            args=(task, args.tick_seconds, stop),
+                            name=name,
+                            daemon=True,
+                        )
+                        thread.start()
+                        threads.append(thread)
+                    while True:
+                        worker.tick()
+                        time.sleep(args.tick_seconds)
+                finally:
+                    stop.set()
+                    for thread in threads:
+                        thread.join(timeout=5)
     except (QueueError, WaitError, OSError, sqlite3.Error, ValueError) as exc:
         print(f"orch qa-worker: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
@@ -73,10 +87,10 @@ def _qa_worker(argv: list[str]) -> int:
         return 130
 
 
-def _forever(task: Callable[[], None], seconds: int) -> None:
-    while True:
+def _until_stopped(task: Callable[[], None], seconds: int, stop: threading.Event) -> None:
+    while not stop.is_set():
         task()
-        time.sleep(seconds)
+        stop.wait(seconds)
 
 
 def _qa(argv: list[str]) -> int:

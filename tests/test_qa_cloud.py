@@ -1649,7 +1649,7 @@ def test_failover_skips_a_fallback_runner_whose_circuit_is_open(tmp_path: Path) 
 
 
 def _cancel_by_new_head(lab: Lab) -> None:
-    lab.run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
+    lab.run.thread.head = HEAD_B
     lab.run.poll()
 
 
@@ -1750,6 +1750,25 @@ def test_cancel_stops_an_agent_launched_before_a_crash_saved_its_id(tmp_path: Pa
     assert [row[3] for row in lab.lanes()] == ["cancelled"]
     assert fake.stopped == [lab.agent_id(1)]
     assert len(fake.launched) == 1
+
+
+def test_cancel_by_merge_only_ready_stops_old_lane_and_launches_new_head(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    old_run = _ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    assert [row[3] for row in lab.lanes()] == ["running"]
+
+    lab.run.post("r2", ready(HEAD_B, "2/3"), head=HEAD_B)
+    lab.run.poll()
+    lab.tick()
+
+    [(new_run,)] = lab.run.rows("SELECT run_id FROM qa_runs WHERE head = ?", HEAD_B)
+    assert lab.run.rows("SELECT state FROM qa_lanes WHERE run_id = ?", old_run) == [("cancelled",)]
+    assert lab.run.rows("SELECT state FROM qa_lanes WHERE run_id = ?", new_run) == [("running",)]
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert lab.run.rows("SELECT state FROM jobs WHERE action = 'qa' AND head = ?", HEAD_A) == [("failed",)]
+    assert lab.run.rows("SELECT state FROM jobs WHERE action = 'qa' AND head = ?", HEAD_B) == [("running",)]
 
 
 def test_a_restarted_worker_adopts_an_agent_launched_before_a_crash_saved_its_id(tmp_path: Path) -> None:
