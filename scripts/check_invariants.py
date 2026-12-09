@@ -1139,6 +1139,111 @@ def check_layer_boundaries(root: Path = ROOT, *, cache: _RepoCache | None = None
     return errors
 
 
+IMPORT_DISTRIBUTIONS = {
+    "yaml": "PyYAML",
+    "markdown_it": "markdown-it-py",
+}
+_REQUIREMENT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _canonical_distribution(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _declared_requirements(root: Path) -> set[str]:
+    path = root / "requirements.txt"
+    if not path.is_file():
+        return set()
+    declared: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = _REQUIREMENT_NAME.match(line.split("#", 1)[0].strip())
+        if match:
+            declared.add(_canonical_distribution(match.group(0)))
+    return declared
+
+
+def _bin_python_scripts(root: Path) -> list[tuple[str, Path]]:
+    base = root / "bin"
+    if not base.is_dir():
+        return []
+    found: list[tuple[str, Path]] = []
+    for path in sorted(base.iterdir()):
+        if not path.is_file():
+            continue
+        if path.suffix != ".py":
+            with path.open("rb") as handle:
+                first = handle.readline()
+            if not (first.startswith(b"#!") and b"python" in first):
+                continue
+        found.append((path.relative_to(root).as_posix(), path))
+    return found
+
+
+def _is_first_party(root: Path, top: str) -> bool:
+    return (root / top).is_dir() or (root / f"{top}.py").is_file()
+
+
+def check_dependency_manifest(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
+    repo_cache = cache if cache is not None else _RepoCache(root)
+    declared = _declared_requirements(root)
+    first_importer: dict[str, str] = {}
+    for rel, path in [*repo_cache.files("lib"), *_bin_python_scripts(root)]:
+        tree = repo_cache.tree(path, rel)
+        if tree is None:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                tops = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                tops = [node.module.split(".")[0]]
+            else:
+                continue
+            for top in tops:
+                first_importer.setdefault(top, rel)
+    errors: list[str] = []
+    for top, rel in sorted(first_importer.items()):
+        if top in sys.stdlib_module_names or _is_first_party(root, top):
+            continue
+        dist = IMPORT_DISTRIBUTIONS.get(top, top)
+        if _canonical_distribution(dist) not in declared:
+            errors.append(f"{rel}: imports `{top}` but requirements.txt does not declare `{dist}`")
+    return errors
+
+
+PRIVATE_IMPORT_BASELINE = 919
+
+
+def _count_private_lib_imports(tree: ast.AST, rel: str, mod: str) -> int:
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        base = _from_module(rel, mod, node)
+        if base is None or base == mod or not (base == "lib" or base.startswith("lib.")):
+            continue
+        count += sum(1 for alias in node.names if alias.name.startswith("_"))
+    return count
+
+
+def check_private_import_ratchet(
+    root: Path = ROOT, *, cache: _RepoCache | None = None, baseline: int = PRIVATE_IMPORT_BASELINE
+) -> list[str]:
+    repo_cache = cache if cache is not None else _RepoCache(root)
+    count = 0
+    for rel, path in [*repo_cache.files("lib"), *_bin_python_scripts(root)]:
+        tree = repo_cache.tree(path, rel)
+        if tree is None:
+            continue
+        mod = _module_name(rel) if rel.endswith(".py") else rel.replace("/", ".")
+        count += _count_private_lib_imports(tree, rel, mod)
+    if count > baseline:
+        return [
+            f"lib/ and bin/ import {count} private names across lib modules, above baseline {baseline}; "
+            "import a public name instead"
+        ]
+    return []
+
+
 def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     cache = _RepoCache(root)
     errors: list[str] = []
@@ -1153,6 +1258,8 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_commonmark_fence_regexes(root, cache=cache))
     errors.extend(check_import_cycles(root, cache=cache))
     errors.extend(check_layer_boundaries(root, cache=cache))
+    errors.extend(check_dependency_manifest(root, cache=cache))
+    errors.extend(check_private_import_ratchet(root, cache=cache))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors
