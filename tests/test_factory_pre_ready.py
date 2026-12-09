@@ -19,7 +19,7 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-FULL_FAST_SUITE = "-m fast"
+FULL_FAST_SUITE = "scripts/run_fast_tests.py"
 
 
 def gate_steps(command: str) -> list[str]:

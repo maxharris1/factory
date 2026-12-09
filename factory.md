@@ -17,7 +17,7 @@ review:
   stop_on: convergence
   start_before_ci: true
   pre_ready:
-    command: '"$ORCH_PYTHON" scripts/check_invariants.py --check-prose && "$ORCH_PYTHON" bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md --allow-placeholders && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider tests/test_eval_report.py && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider -m fast'
+    command: '"$ORCH_PYTHON" scripts/check_invariants.py --check-prose && "$ORCH_PYTHON" bin/orch check-config --orch orch.yml --machines machines.yml --factory factory.md --allow-placeholders && "$ORCH_PYTHON" -m pytest -q -p no:cacheprovider tests/test_eval_report.py && "$ORCH_PYTHON" scripts/run_fast_tests.py'
     timeout_seconds: 300
 ship: handoff
 finish_line: merge
@@ -48,7 +48,7 @@ qa:
     - lib/dashboard_static/**
   lanes: 1
   lane:
-    boot: python3 -m pip install -q --target /tmp/factory-qa-lane/pkgs -r requirements.txt && PYTHONPATH=/tmp/factory-qa-lane/pkgs python3 deploy/qa-dashboard-lane.py
+    boot: python3 -m pip install -q --require-hashes --target /tmp/factory-qa-lane/pkgs -r requirements.lock && PYTHONPATH=/tmp/factory-qa-lane/pkgs python3 deploy/qa-dashboard-lane.py
     base_url: http://127.0.0.1:8787/
     doctor:
       - curl -fsS -o /dev/null http://127.0.0.1:8787/status.json

@@ -1,0 +1,46 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F", "B006", "B018"]
+
+[tool.ruff.lint.per-file-ignores]
+# Declared re-export facades / package entrypoints
+"**/__init__.py" = ["F401"]
+"lib/dispatcher.py" = ["F401"]
+"lib/dashboard_page.py" = ["F401"]
+"lib/cli.py" = ["F401"]
+"lib/dashboard_pages/journey_canvas.py" = ["F401"]
+# Legacy dashboard pages currently being retired by the Mission Control PR train
+"lib/dashboard_pages/evals.py" = ["F401", "F811"]
+"lib/dashboard_pages/lanes.py" = ["F401", "F811"]
+"lib/dashboard_pages/shell.py" = ["F401", "F811"]
+"lib/dashboard_pages/system.py" = ["F401", "F811"]
+
+[tool.mypy]
+python_version = "3.11"
+platform = "linux"
+follow_imports = "silent"
+ignore_missing_imports = true
+files = [
+    "lib/approve_rule.py",
+    "lib/brief/rules.py",
+    "lib/config_overlay.py",
+    "lib/dispatch/constants.py",
+    "lib/dispatch/types.py",
+    "lib/exposure.py",
+    "lib/handoff.py",
+    "lib/handoff_check.py",
+    "lib/hold.py",
+    "lib/job_state.py",
+    "lib/lane_limit_tables.py",
+    "lib/markdown_fences.py",
+    "lib/orchestrate.py",
+    "lib/pr_title.py",
+    "lib/qa_audit.py",
+    "lib/redact.py",
+    "lib/rule_engine.py",
+    "lib/ticket_type.py",
+    "lib/types.py",
+]
