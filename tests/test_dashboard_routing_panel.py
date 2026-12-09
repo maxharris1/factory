@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard, exposure, project_rules, routing_settings
-from lib.dashboard import render_page, render_pages
+from lib.dashboard import render_page
 from lib.factory_md import parse_factory_md
 from lib.role_router import (
     BUDGETS, BUILD_ROLES, KNOWN_HARNESSES, ROLE_SLOTS, ROUTING_PATH, WAITER_BOTS, RepoRouting, RoutingError,
@@ -234,7 +234,7 @@ def _with(base: dict, matrix: dict) -> dict:
 
 def _panel(tmp_path: Path, snapshot: dict, render: str) -> str:
     if render == "server":
-        return _inner(render_pages(snapshot)["health.html"], "routing")
+        return _inner(render_page(snapshot, "health.html"), "routing")
     return _run_page(tmp_path, snapshot, "health", ["routing"])["html"]["routing"]
 
 

@@ -45,7 +45,7 @@ from lib import (
 from lib.commands import poll as poll_command
 from lib.dashboard import collect_snapshot
 from lib.dashboard_config import PushConfig, SettingsConfig
-from lib.dashboard_page import render_pages
+from lib.dashboard_page import render_page
 from lib.dashboard_pages import inbox, machine, mc_shell
 from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
@@ -4199,16 +4199,15 @@ def test_settings_only_down_attention_links_land_on_broken_row(
     assert len(down_items) == 1
     assert down_items[0]["link"] == "health.html#broken-health-settings-apply-box"
 
-    pages = render_pages(snapshot)
-    health_html = _no_script(pages["health.html"])
+    health_html = _no_script(render_page(snapshot, "health.html"))
     health_ids = set(re.findall(r'\bid="([^"]+)"', health_html))
     assert '<tr id="broken-health-settings-apply-box">' in health_html
     assert "no heartbeats recorded yet" in _section(health_html, "components")
 
     surfaces = (
         _section(health_html, "attention-strip"),
-        _section(_no_script(pages["activity.html"]), "attention"),
-        _section(_no_script(pages["index.html"]), "attention-strip"),
+        _section(_no_script(render_page(snapshot, "activity.html")), "attention"),
+        _section(_no_script(render_page(snapshot, "index.html")), "attention-strip"),
     )
     for surface in surfaces:
         fragments = set(re.findall(r'href="health\.html#([A-Za-z0-9_-]+)"', surface))
