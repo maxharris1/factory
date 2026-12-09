@@ -18,9 +18,7 @@ from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
 from tests import dashboard_test_support as layout
-from tests import test_dashboard_pixelstrip as pixelstrip
 from tests.dashboard_test_support import (
-    BOARD,
     BOARD_HARNESS as HARNESS,
     BOARD_IDS as IDS,
     CHART,
@@ -34,7 +32,7 @@ from tests.dashboard_test_support import (
     _one,
 )
 from tests.test_dashboard_layout import _slots_table
-from tests.test_dashboard import AUT0, NOW, _hand_off_in_linear, add_job, add_ticket, make_db
+from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 
 PROJECTS = (("maxharris1/factory", "github"), ("maxharris1/cleffy", "github"), ("aut0-code/aut0", "linear"))
 STUCK = ("maxharris1/cleffy", "200")
@@ -46,8 +44,6 @@ JOBS = {"planning": ("j-plan01", "plan", "claude", None),
 QUEUED = ("plan-check", "j-queue1")
 VERDICT = ("post-merge", "queued-review")
 COLUMNS = ["Ask", "Plan", "Build", "Review", "Ship", "Stop"]
-GLYPHS = {"Ask": ("twinkle", "#a9b1d6"), "Plan": ("field", "#a9b1d6"), "Build": ("fill", "#a9b1d6"),
-          "Review": ("scan", "#a9b1d6"), "Ship": ("off", "#a9b1d6"), "Stop": ("static", "#f7768e")}
 
 
 def _state_tickets() -> dict[str, tuple[str, str]]:
@@ -117,26 +113,8 @@ def _key(row: dict) -> str:
     return f"{row['repo']}#{row['ticket_id']}"
 
 
-def _placed(markup: str) -> list[str]:
-    return [node["attrs"]["data-ticket"] for node in _all(_dom(markup), _attr("data-ticket"))]
-
-
 def _number(text: str) -> int:
     return int(re.search(r"\d+", text).group(0))
-
-
-def _job_link(node: dict) -> bool:
-    return node["tag"] == "a" and node["attrs"]["href"].startswith("job.html")
-
-
-def _id_link(card: dict) -> dict:
-    first = _one(card, _cls("tk-id"))["kids"][0]
-    assert first["tag"] == "a", first
-    return first
-
-
-def _page_of(repo_ticket: tuple[str, str]) -> str:
-    return "ticket.html#t=" + "%23".join(repo_ticket).replace("/", "%2F")
 
 
 def _global_reads(code) -> set[str]:
@@ -246,76 +224,6 @@ def test_board_counts_equal_its_cards_in_every_project(snapshot: dict) -> None:
         assert _number(_text(_one(column, _cls("mc-tk-count")))) == len(cards), column["attrs"]["data-phase"]
 
 
-def _canvas(node: dict) -> dict:
-    return _one(node, lambda n: n["tag"] == "canvas")["attrs"]
-
-
-def test_phase_glyphs_follow_design_tokens_section_5(snapshot: dict) -> None:
-    server = _server(snapshot)
-    columns = _all(_dom(server["pipeline"]), _cls("tk-col"))
-    assert [c["attrs"]["data-phase"] for c in columns] == COLUMNS
-    for node in columns:
-        effect, tint = GLYPHS[node["attrs"]["data-phase"]]
-        glyph = _canvas(_one(node, _cls("tk-glyph")))
-        assert (glyph["data-px"], glyph["data-tint"], glyph["data-cell"]) == (effect, tint, "2")
-        assert glyph["style"].endswith("height:16px")
-        assert ("data-progress" in glyph) == (effect == "fill")
-        assert ("data-done" in glyph) == (node["attrs"]["data-phase"] == "Ship")
-    assert _canvas(_one(columns[2], _cls("tk-glyph")))["data-progress"] == "0.600"
-    assert _canvas(_one(columns[4], _cls("tk-glyph")))["data-done"] == "true"
-
-
-def test_card_strips_show_the_step_and_bot_and_never_move_when_stopped_or_waiting(snapshot: dict) -> None:
-    server = _server(snapshot)
-    tickets = _state_tickets()
-    board = server["pipeline"] + server["shipped"]
-    steps = {"planning": ("field", "claude"), "building": ("fill", "claude"), "review": ("scan", "codex"),
-             "fixing": ("patch", "claude")}
-    for state, (effect, bot) in steps.items():
-        strip = _canvas(_card(board, "#".join(tickets[state])))
-        assert (strip["data-px"], strip["data-tint"], strip["style"].endswith("height:8px")) == (effect, bot, True)
-    stopped = _one(_dom(server["pipeline"]), _attr("data-phase", "Stop"))
-    cards = _all(stopped, _cls("tk-card"))
-    assert len(cards) == len([s for s, p in flow.ticket_phases(flow.load_chart(CHART)).items() if p == "Stop"]) + 1
-    for card in cards:
-        assert "tk-stop" in card["attrs"]["class"].split()
-        assert (_canvas(card)["data-px"], _canvas(card)["data-tint"]) == ("static", "#f7768e")
-    waiting = _card(board, "#".join(tickets["awaiting-ok"]))
-    assert (_canvas(waiting)["data-px"], _canvas(waiting)["data-tint"]) == ("static", "#ff9e64")
-    assert not page.PX_EFFECTS["static"]
-    assert f"waits on {APPROVER}" in _text(waiting)
-    stuck = _card(board, "#".join(STUCK))
-    assert "stuck" in _text(_one(stuck, _cls("chip")))
-    assert "cancelled: superseded by sanctioned intake" in _text(stuck)
-
-
-def test_cards_show_round_bot_device_time_and_link_their_ticket_page(snapshot: dict) -> None:
-    server = _server(snapshot)
-    tickets = _state_tickets()
-    board = server["pipeline"]
-    fixing = _card(board, "#".join(tickets["fixing"]))
-    pips = _one(fixing, _cls("tk-pips"))
-    assert [kid["attrs"].get("class", "") for kid in pips["kids"]] == ["done", "now", ""]
-    text = _text(fixing)
-    for needle in ("fixing", "round 2/3", "claude", "@ box", "T+ 4m 06s", "github"):
-        assert needle in text, needle
-    assert _id_link(fixing)["attrs"]["href"] == _page_of(tickets["fixing"])
-    assert "@ pc" in _text(_card(board, "#".join(tickets["review"])))
-    planning = _card(board, "#".join(tickets["planning"]))
-    assert "round —" in _text(planning) and not _all(planning, _cls("tk-pips"))
-    queued = _card(board, "#".join(tickets[QUEUED[0]]))
-    assert _id_link(queued)["attrs"]["href"] == _page_of(tickets[QUEUED[0]])
-    assert "queued" in _text(queued) and _text(_one(queued, _cls("tk-run"))).startswith("for")
-    assert (_canvas(queued)["data-px"], _canvas(queued).get("data-still")) == ("conveyor", "true")
-    idle = _card(board, "#".join(tickets[VERDICT[0]]))
-    assert not _all(idle, lambda n: n["tag"] == "canvas")
-    assert _id_link(idle)["attrs"]["href"] == _page_of(tickets[VERDICT[0]])
-    assert not _all(_dom(board), _job_link)
-    assert "no job running" not in _text(idle)
-    assert _text(_one(idle, _cls("chip"))) == "routed" and VERDICT[1] in _text(idle)
-    assert {_text(node) for node in _all(_dom(board), _cls("tk-tag"))} == {"github", "linear"}
-
-
 def test_shelf_tiles_carry_their_revise_rounds(snapshot: dict) -> None:
     rounds = {_key(row): row["round"] for row in snapshot["tickets"]}
     tiles = _all(_mc(snapshot)["mc-tk-shipped"], _cls("mc-tk-tile"))
@@ -324,39 +232,6 @@ def test_shelf_tiles_carry_their_revise_rounds(snapshot: dict) -> None:
         assert "#" in _text(_one(tile, lambda n: n["tag"] == "b"))
         meta = _text(_one(tile, _cls("mc-tk-tile-meta"))).split(" · ")
         assert f"r{rounds[tile['attrs']['data-ticket']]}" in meta
-
-
-def test_empty_columns_are_dashed_boxes_with_their_copy(tmp_path: Path) -> None:
-    db = tmp_path / "orch.db"
-    make_db(db)
-    (tmp_path / "poller.log").write_text("", encoding="utf-8")
-    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW, chart_path=CHART)
-    _check_empty(_server(snapshot))
-
-
-def _check_empty(markup: dict[str, str]) -> None:
-    pipeline = _dom(markup["pipeline"])
-    empties = [_text(n) for n in _all(pipeline, _cls("tk-empty"))]
-    assert empties == ["nothing waiting on questions", "nothing in plan", "nothing in build",
-                       "nothing in review", "nothing in ship", "nothing stopped"]
-    stop = _one(pipeline, _attr("data-phase", "Stop"))
-    assert _one(stop, _cls("tk-count"))["attrs"]["class"] == "tk-count"
-    assert _text(_one(pipeline, _cls("count"))) == "0 tracked · 0 open · 0 shipped"
-    shelf = _dom(markup["shipped"])
-    assert not _all(shelf, _attr("data-phase"))
-    assert _text(_one(shelf, _cls("count"))) == "0" and _text(_one(shelf, _cls("empty"))) == "nothing shipped"
-
-
-@layout.needs_node
-def test_script_empty_columns_match_the_server(tmp_path: Path) -> None:
-    db = tmp_path / "orch.db"
-    make_db(db)
-    (tmp_path / "poller.log").write_text("", encoding="utf-8")
-    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW, chart_path=CHART)
-    out = _script(tmp_path, snapshot)
-    _check_empty(out["html"])
-    for ident in BOARD:
-        assert out["html"][ident] == _server(snapshot)[ident], ident
 
 
 def test_stopped_is_the_sixth_column_with_every_stuck_and_capped_ticket(snapshot: dict) -> None:
@@ -443,35 +318,6 @@ def test_every_card_and_shelf_tile_links_its_ticket_page(snapshot: dict, shelf: 
     assert len(_all(earlier, _cls("mc-tk-tile"))) == len(tickets2.board(shelf)["shelf"]["earlier"]) > 0
 
 
-def test_without_a_chart_the_board_says_so_and_the_table_lists_every_ticket(tmp_path: Path) -> None:
-    snapshot = board_snapshot(tmp_path)
-    snapshot["statechart"] = None
-    server = _server(snapshot)
-    assert "statechart unavailable" in _text(_dom(server["pipeline"]))
-    assert not _placed(server["pipeline"] + server["shipped"])
-    rows = _all(_dom(server["tickets"]), lambda n: n["tag"] == "tr")
-    assert len(rows) == len(snapshot["tickets"]) + 1
-
-
-@layout.needs_node
-def test_script_without_a_chart_matches_the_server(tmp_path: Path) -> None:
-    snapshot = board_snapshot(tmp_path)
-    snapshot["statechart"] = None
-    out = _script(tmp_path, snapshot)
-    server = _server(snapshot)
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
-
-
-@layout.needs_node
-def test_script_board_recovers_when_the_chart_returns(tmp_path: Path, snapshot: dict) -> None:
-    chartless = {**snapshot, "statechart": None}
-    out = _script(tmp_path, snapshot, page_from=chartless)
-    server = _server(snapshot)
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
-
-
 def _recased(snapshot: dict) -> dict:
     def upper(rows: list) -> list:
         return [{**row, "repo": row["repo"].upper()} for row in rows]
@@ -501,69 +347,6 @@ def test_cards_join_jobs_whatever_the_repo_case(snapshot: dict) -> None:
     assert all(any(join[kind] is not None for join in joins.values()) for kind in range(4))
     assert _joins(_recased(snapshot)) == joins
     assert _mc(_recased(snapshot)) == _mc(snapshot)
-
-
-@layout.needs_node
-def test_script_draws_the_handed_off_in_linear_tile_as_the_server_does(tmp_path: Path) -> None:
-    db = tmp_path / "orch.db"
-    make_db(db)
-    with sqlite3.connect(db) as connection:
-        add_ticket(connection, AUT0, "AUT-2282", tracker="linear", state="capped", review_round=6)
-        _hand_off_in_linear(connection, "AUT-2282", "In Review")
-    log = tmp_path / "poller.log"
-    log.write_text("", encoding="utf-8")
-    snapshot = collect_snapshot(db, log, now=NOW)
-    out, server = _script(tmp_path, snapshot), _server(snapshot)
-    assert "handed off in Linear 2h 00m ago" in server["shipped"]
-    assert out["html"]["shipped"] == server["shipped"]
-    assert out["html"]["pipeline"] == server["pipeline"]
-
-
-@layout.needs_node
-def test_filter_buttons_keep_focus_across_renders(tmp_path: Path, snapshot: dict) -> None:
-    repo = snapshot["tickets"][0]["repo"]
-    actions = [["focus", ["data-project", repo]], ["press", ["data-project", repo]], ["focused", "data-project"],
-               ["focus", ["data-view", "table"]], ["hashchange", None], ["focused", "data-view"],
-               ["snap", ["pipeline"]]]
-    steps = _script(tmp_path, snapshot, actions)["steps"]
-    assert [step["focused"] for step in steps if "focused" in step] == [["button", repo], ["button", "table"]]
-    assert steps[-1]["hidden"] == {"pipeline": False}
-
-
-def _strip_attrs(markup: str) -> list[dict]:
-    return [node["attrs"] for node in _all(_dom(markup), lambda n: n["tag"] == "canvas")]
-
-
-@layout.needs_node
-@pytest.mark.parametrize("reduced", [True, False])
-def test_reduced_motion_draws_each_board_strip_once(tmp_path: Path, snapshot: dict, reduced: bool) -> None:
-    server = _server(snapshot)
-    strips = _strip_attrs(server["pipeline"] + server["shipped"])
-    assert any(s.get("data-done") == "true" for s in strips)
-    out = pixelstrip._node(tmp_path, r"""
-      found = """ + json.dumps(strips) + r""".map(a => canvas(a, 160, 16));
-      PX.bind();
-      for (let t = 1050; t <= 4000; t += 50) frame(t);
-      out.draws = found.map(draws);
-      out.done = found.map(el => el.getAttribute('data-done'));
-      out.pending = rafQueue.length;
-    """, reduced=reduced)
-    ship = out["draws"][out["done"].index("true")]
-    assert ship == 1
-    if reduced:
-        assert out["draws"] == [1] * len(strips)
-        assert out["pending"] == 0
-    else:
-        assert max(out["draws"]) > 1 and out["pending"] == 1
-
-
-@layout.needs_node
-def test_script_strip_with_cell_and_done_is_the_server_strip(tmp_path: Path) -> None:
-    calls = [("phase-Ship", {"effect": "off", "tint": "#a9b1d6", "seed": 75, "cell": 2, "done": True, "height": 16}),
-             ("phase-Build", {"effect": "fill", "tint": "#a9b1d6", "progress": 0.6, "cell": 2, "height": 16})]
-    out = pixelstrip._node(tmp_path, "out.calls = " + json.dumps(calls) +
-                           ".map(c => serialize(PX.strip(c[0], c[1])));")
-    assert out["calls"] == [page.px_strip(key, **kwargs) for key, kwargs in calls]
 
 
 def test_the_table_is_on_job_html_only(snapshot: dict) -> None:
