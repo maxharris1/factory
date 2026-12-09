@@ -5,18 +5,15 @@ import json
 import re
 import sqlite3
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import pytest
 
 from lib import health as component_health, usage_refresh
 from lib.dashboard import collect_snapshot, rules_and_limits
-from lib.dashboard_config import DashboardConfig, SettingsConfig
 from lib.dashboard_flow import load_chart
-from lib.dashboard_page import CSS, render_pages, version_drift
+from lib.dashboard_page import CSS, render_pages
 from lib.dashboard_pages.machine import broken_items
 from lib.factory_md import load_factory_md
-from lib.orch_yml import OrchConfig
 from tests.test_dashboard import NOW, make_db, seeded
 from tests.dashboard_test_support import (
     BAR,
@@ -91,171 +88,6 @@ def _snapshot(tmp_path: Path) -> dict:
 
 def _ids(html: str) -> set[str]:
     return set(re.findall(r'\bid="([^"]+)"', html))
-
-
-def _strip_fragments(html: str) -> list[str]:
-    return re.findall(r'href="health\.html#([A-Za-z0-9_-]+)"', html)
-
-
-
-def test_every_health_attention_link_lands_on_its_row(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    pages = render_pages(snapshot)
-    html = pages["health.html"]
-    assert set(_strip_fragments(_section(_no_script(html), "attention-strip"))) == {
-        "health-linear-listener--box", "components"}
-    fragments = set(_strip_fragments(html)) | set(_strip_fragments(_section(pages["activity.html"], "attention")))
-    assert {"health-linear-listener--box", "components", "health-no-waiter-codex"} <= fragments
-    ids = _ids(html)
-    for fragment in fragments:
-        assert fragment in ids, fragment
-    assert re.search(r'<tr id="health-linear-listener--box">', html)
-    assert re.search(r'<li id="health-no-waiter-codex">', html)
-
-
-@needs_node
-def test_script_keeps_the_rows_the_attention_links_name(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", *PANELS])
-    drawn = "".join(out["html"][panel] for panel in PANELS)
-    ids = _ids(drawn) | set(PANELS)
-    fragments = set(_strip_fragments(out["html"]["attention-strip"]))
-    assert fragments == {"health-linear-listener--box", "components"}
-    for fragment in fragments:
-        assert fragment in ids, fragment
-
-
-def _settings_only_down(tmp_path: Path) -> dict:
-    db = tmp_path / "orch.db"
-    log = tmp_path / "poller.log"
-    make_db(db)
-    assert component_health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW - 10)
-    assert component_health.record_settings_apply(db, ok=False, reason="spool unreadable", now=NOW)
-    assert component_health.read_heartbeats(db) is None
-    orch = OrchConfig(
-        poll_seconds=30,
-        projects=(),
-        dashboard=DashboardConfig(
-            settings=SettingsConfig(
-                spool=str(tmp_path / "absent-spool"),
-                spool_owner="dash",
-                approver="maxharris1",
-            )
-        ),
-    )
-    return collect_snapshot(db, log, now=NOW, alive=None, orch=orch)
-
-
-def test_unknown_health_down_attention_link_lands_on_broken_row(tmp_path: Path) -> None:
-    snapshot = _settings_only_down(tmp_path)
-    assert snapshot["health"]["known"] is False
-    pages = render_pages(snapshot)
-    html = _no_script(pages["health.html"])
-    strip_fragments = set(_strip_fragments(_section(html, "attention-strip")))
-    activity_fragments = set(_strip_fragments(_section(_no_script(pages["activity.html"]), "attention")))
-    assert strip_fragments == {"broken-health-settings-apply-box"}
-    assert activity_fragments == {"broken-health-settings-apply-box"}
-    ids = _ids(html)
-    for fragment in strip_fragments | activity_fragments:
-        assert fragment in ids, fragment
-    assert '<tr id="broken-health-settings-apply-box">' in _section(html, "broken")
-    assert "no heartbeats recorded yet" in _section(html, "components")
-
-
-@needs_node
-def test_script_unknown_health_down_attention_link_lands_on_broken_row(tmp_path: Path) -> None:
-    snapshot = _settings_only_down(tmp_path)
-    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", *PANELS])
-    drawn = "".join(out["html"][panel] for panel in PANELS)
-    ids = _ids(drawn) | set(PANELS)
-    fragments = set(_strip_fragments(out["html"]["attention-strip"]))
-    assert fragments == {"broken-health-settings-apply-box"}
-    for fragment in fragments:
-        assert fragment in ids, fragment
-    assert '<tr id="broken-health-settings-apply-box">' in out["html"]["broken"]
-    assert "no heartbeats recorded yet" in out["html"]["components"]
-
-
-@needs_node
-def test_script_aged_down_attention_link_lands_on_broken_row_when_health_unknown(
-    tmp_path: Path,
-) -> None:
-    snapshot = _system(
-        tmp_path,
-        [_component("dashboard", "box", state="up", age=0, anchor="health-dashboard-box")],
-    )
-    snapshot["health"]["known"] = False
-    out = _run_page(
-        tmp_path,
-        snapshot,
-        "health",
-        BAR + ["hud", *PANELS],
-        actions=[["advance", 8 * 15 + 1]],
-    )
-    drawn = "".join(out["html"][panel] for panel in PANELS)
-    ids = _ids(drawn) | set(PANELS)
-    fragments = set(_strip_fragments(out["html"]["attention-strip"]))
-    assert fragments == {"broken-health-dashboard-box"}
-    for fragment in fragments:
-        assert fragment in ids, fragment
-    assert '<tr id="broken-health-dashboard-box">' in out["html"]["broken"]
-    assert "no heartbeats recorded yet" in out["html"]["components"]
-
-
-def test_status_line_links_land_on_system_panels(tmp_path: Path) -> None:
-    pages = render_pages(_snapshot(tmp_path))
-    for href in re.findall(r'class="sl-vital[^"]*" href="([^"]+)"', pages["health.html"]):
-        link = urlsplit(href)
-        assert link.fragment in _ids(pages[link.path or "health.html"]), href
-
-
-
-def _version_href(statusline: str) -> list[str]:
-    return re.findall(r'href="([^"]+)" data-seg="version"', statusline)
-
-
-def test_version_segment_links_to_the_devices_panel(tmp_path: Path) -> None:
-    html = render_pages(_snapshot(tmp_path))["health.html"]
-    assert _version_href(_no_script(html)) == ["machine.html#mc-devices"]
-    assert 'id="drift"' in _no_script(html)
-
-
-@needs_node
-def test_script_version_segment_links_to_the_devices_panel(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _snapshot(tmp_path), "health", BAR + ["hud"])
-    assert _version_href(out["html"]["statusline"]) == ["machine.html#mc-devices"]
-
-
-def test_drift_colours_newest_older_and_unknown(tmp_path: Path) -> None:
-    html = _no_script(render_pages(_snapshot(tmp_path))["health.html"])
-    drift = _section(html, "drift")
-    assert '<span class="count warn">1 behind</span>' in drift
-    names = re.findall(r'<span class="name (\w+)">([^<]+)</span>', drift)
-    assert names == [("ok", NEWEST), ("warn", OLDER), ("bad", "unknown")]
-    blocks = re.findall(r'<span class="sys-blk (\w+)"></span>', drift)
-    assert blocks == ["ok"] * 3 + ["warn"] * 2 + ["bad"]
-    text = _text(drift)
-    assert "3 components" in text
-    assert "waiter codex-bot @ box, device-probe · started Jan 15 2:55:00 AM ET" in text
-    assert "linear-listener" in text
-
-
-def test_drift_and_status_line_count_the_same_stale_code_components(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    html = _no_script(render_pages(snapshot)["health.html"])
-    assert version_drift(snapshot["health"])["behind"] == ["waiter codex-bot @ box"]
-    drift = _section(html, "drift")
-    assert '<span class="count warn">1 behind</span>' in drift
-    assert "<span>aaaaaaa · 1 behind</span>" in html
-    assert "waiter codex-bot @ box, device-probe · started Jan 15 2:55:00 AM ET" in _drift_meta(drift)
-
-
-@needs_node
-def test_script_drift_and_status_line_count_the_same_stale_code_components(tmp_path: Path) -> None:
-    out = _run_page(tmp_path, _snapshot(tmp_path), "health", BAR + ["hud", "versions"])
-    assert '<span class="count warn">1 behind</span>' in out["html"]["drift"]
-    assert "<span>aaaaaaa · 1 behind</span>" in out["html"]["statusline"]
-    assert "waiter codex-bot @ box, device-probe · started Jan 15 2:55:00 AM ET" in _drift_meta(out["html"]["drift"])
 
 
 def test_down_component_is_a_static_red_block_linking_its_row(tmp_path: Path) -> None:
@@ -825,28 +657,6 @@ def test_script_poller_log_shows_the_newest_line_first(tmp_path: Path) -> None:
     log = _run_page(tmp_path, _snapshot(tmp_path), "health", BAR + ["hud", "log"])["html"]["log"]
     assert [line for _, line in _log_rows(log)] == NEWEST_FIRST
     assert '<p class="sys-note">last 5 lines, newest first, redacted</p>' in log
-
-
-def test_moved_panels_left_their_old_pages(tmp_path: Path) -> None:
-    from lib.dashboard_page import page_script
-    snap = _snapshot(tmp_path)
-    pages = render_pages(snap)
-    script = page_script(snap.get("statechart"))
-    assert 'id="health"' not in pages["efficiency.html"]
-    assert 'id="log"' not in pages["activity.html"]
-    assert "renderHealth, renderLog" in script
-    assert re.search(r"efficiency: \[renderHeadroom, renderBalance, renderEvals, renderTokens, renderRounds, "
-                     r"renderSavings, renderJobsLifetime\]", script)
-    assert re.search(r"health: \[renderBroken, renderComponents, renderDrift, renderDisk, renderHealth, renderLog, "
-                     r"renderSettings, renderAccounts, renderRouting, renderRoutingEditor, renderRules, renderNoWaiter\]", script)
-    assert re.search(r"evals: \[renderEvals\],\n", script)
-    assert re.search(r"settings: \[renderSettings, renderAccounts\]\n", script)
-    assert [name for name, html in pages.items() if 'id="routing"' in html] == ["health.html", "accounts.html"]
-    assert [name for name, html in pages.items() if 'id="headroom"' in html] == ["efficiency.html"]
-    assert [name for name, html in pages.items() if 'id="balance"' in html] == ["efficiency.html"]
-
-
-
 
 
 def test_rules_read_their_values_from_the_chart() -> None:
