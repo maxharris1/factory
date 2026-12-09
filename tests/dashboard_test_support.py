@@ -232,7 +232,7 @@ def _run_page(
     actions: list | None = None, evals: dict | None = None,
 ) -> dict:
     name = {"main": "index.html"}.get(page, f"{page}.html")
-    html = render_pages(snapshot)[name]
+    html = render_page(snapshot, name)
     assert '<script src="/app.js" defer></script>' in html
     script = dashboard.render_static_assets(snapshot)["app.js"]
     assert f'data-page="{page}"' in html
@@ -454,8 +454,8 @@ def _assert_slot_telemetry(tmp_path: Path, page: str, panel: str) -> None:
     for row in baseline["running"]:
         row.pop("telemetry", None)
     filename = "index.html" if page == "main" else "floor.html"
-    server = _no_script(render_pages(snapshot)[filename])
-    _assert_telemetry_tiles(server, snapshot, _no_script(render_pages(baseline)[filename]))
+    server = _no_script(render_page(snapshot, filename))
+    _assert_telemetry_tiles(server, snapshot, _no_script(render_page(baseline, filename)))
     ids = BAR + ["hud", panel]
     plain = _run_page(tmp_path / "base", baseline, page, ids)["html"][panel]
     before = _run_page(tmp_path / "before", snapshot, page, ids)["html"][panel]
@@ -1723,7 +1723,7 @@ def settings_harness(session: dict | None, reply: dict | None = None) -> str:
 
 
 def settings_run(tmp_path: Path, snapshot: dict, harness: str, actions: list | None = None) -> dict:
-    html = render_pages(snapshot)["health.html"]
+    html = render_page(snapshot, "health.html")
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
     return run_harness(tmp_path, harness, script, snapshot, "health", IDS, actions or [])

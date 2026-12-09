@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from lib import harness_report
-from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot
+from lib.dashboard import collect_snapshot, render_page, write_snapshot
 from lib.dashboard_page import app_css, page_script
 from lib.dashboard_pages import accounts, routing_editor
 from lib.dashboard_pages.mc_shell import MC_PAGES
@@ -1215,7 +1215,7 @@ BOTH = ["server", pytest.param("script", marks=needs_node)]
 
 def _panel(tmp_path, snapshot, render) -> str:
     if render == "server":
-        return _inner(render_pages(snapshot)["health.html"], "routing-editor")
+        return _inner(render_page(snapshot, "health.html"), "routing-editor")
     return _run_page(tmp_path, snapshot, "health", ["routing-editor"])["html"]["routing-editor"]
 
 

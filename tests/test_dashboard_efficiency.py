@@ -10,7 +10,7 @@ import pytest
 
 import lib.dashboard as dashboard
 from lib import account_doctor, lane_limit, usage_readings
-from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard import collect_snapshot, render_page, render_pages
 from lib.dashboard_pages import accounts, floor, report
 from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
@@ -41,7 +41,7 @@ CLAUDE_ONLY = "devices:\n  - name: box\n    local: true\n    slot_max: 3\n    ha
 
 
 def _page(snapshot: dict) -> str:
-    return render_pages(snapshot)["efficiency.html"]
+    return render_page(snapshot, "efficiency.html")
 
 
 def _with_share(snapshot: dict, scripted: int, grok: int) -> dict:
@@ -790,7 +790,7 @@ def _load(browser: Browser, snapshot: dict, width: int, script: bool, page: str 
     from lib.dashboard_page import app_css
     bare = Path(browser.tmp.name) / f"bare-{width}.html"
     bare.write_text(
-        render_pages(snapshot)[page].replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1),
+        render_page(snapshot, page).replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1),
         encoding="utf-8",
     )
     browser.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=False)

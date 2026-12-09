@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard_telemetry, telemetry
-from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot_pages
+from lib.dashboard import collect_snapshot, redact, render_page, render_pages, write_snapshot_pages
 from lib.dashboard_pages import report
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
 from tests.dashboard_test_support import (
@@ -614,7 +614,7 @@ def _rollup(tmp_path: Path, *rows: dict) -> dict:
 
 
 def _tokens(snapshot: dict) -> str:
-    whole = _section(_no_script(render_pages(snapshot)["efficiency.html"]), "tokens")
+    whole = _section(_no_script(render_page(snapshot, "efficiency.html")), "tokens")
     return whole[whole.index(">") + 1 : whole.rindex("<")]
 
 
@@ -622,7 +622,7 @@ def test_tokens_tables_each_scroll_on_their_own(tmp_path: Path) -> None:
     from lib.dashboard_page import app_css
 
     snapshot = _rollup(tmp_path, {"harness": "claude", "cost_usd": 1.5})
-    page = render_pages(snapshot)["efficiency.html"]
+    page = render_page(snapshot, "efficiency.html")
     panel = _tokens(snapshot)
     assert panel.count("<table>") == 2
     assert len(re.findall(r'<div class="ef-scroll"><table>.*?</table></div>', panel)) == 2

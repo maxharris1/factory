@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard, health, live_settings, self_deploy
-from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot_pages
+from lib.dashboard import collect_snapshot, render_page, write_snapshot_pages
 from lib.dashboard_page import LIVE_PAGES
 from lib.fault_wake import hand_fault
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
@@ -354,10 +354,10 @@ def test_a_pending_change_naming_an_unknown_service_stays_pending(tmp_path: Path
 
 
 def test_settings_is_off_the_nav_and_marks_system_current(tmp_path: Path) -> None:
-    pages = render_pages(_snapshot(tmp_path))
+    snapshot = _snapshot(tmp_path)
     for name in LIVE_PAGES:
-        assert 'href="settings.html"' not in _section(pages[name], "nav"), name
-    assert '<a href="health.html" aria-current="page">System</a>' in _section(pages["settings.html"], "nav")
+        assert 'href="settings.html"' not in _section(render_page(snapshot, name), "nav"), name
+    assert '<a href="health.html" aria-current="page">System</a>' in _section(render_page(snapshot, "settings.html"), "nav")
 
 
 def test_no_credential_reaches_the_page_or_status_json(tmp_path: Path) -> None:
@@ -377,7 +377,7 @@ def test_no_credential_reaches_the_page_or_status_json(tmp_path: Path) -> None:
 def test_script_draws_the_cards_like_the_server(tmp_path: Path, audit: list, live: str | None) -> None:
     snapshot = _snapshot(tmp_path, audit, live)
     out = _run(tmp_path, snapshot, _harness(None))
-    server = _section(_no_script(render_pages(snapshot)["health.html"]), "settings")
+    server = _section(_no_script(render_page(snapshot, "health.html")), "settings")
     assert out["html"]["settings"] == server[server.index(">") + 1:server.rindex("<")]
 
 
@@ -582,7 +582,7 @@ def test_script_draws_superseded_and_drops_account_lines_like_the_server(tmp_pat
     snapshot["settings"]["results"].append(
         {**AUDIT[0], "id": "f" * 16, "target": "account", "account": "claude-max-2", "field": "doctor"})
     out = _run(tmp_path, snapshot, _harness(None))
-    server = _section(_no_script(render_pages(snapshot)["health.html"]), "settings")
+    server = _section(_no_script(render_page(snapshot, "health.html")), "settings")
     assert out["html"]["settings"] == server[server.index(">") + 1:server.rindex("<")]
     assert "superseded by " + "2" * 16 in out["text"]["settings"]
     assert "restart pending" not in out["text"]["settings"] and "doctor" not in out["text"]["settings"]

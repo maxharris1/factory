@@ -1351,18 +1351,19 @@ def test_the_accounts_renderer_leaves_live_panels_alone(tmp_path: Path, base: di
     snapshot = _with(base, projects=PROJECTS)
     ids = ["accounts", "routing", "rules"] if page == "health" else ["accounts"]
     out = _script(tmp_path, snapshot, page, ids)
-    assert out["accounts"] == _inner(render_pages(snapshot)[f"{page}.html"], "accounts")
+    assert out["accounts"] == _inner(render_page(snapshot, f"{page}.html"), "accounts")
     if page == "health":
-        assert out["routing"] == _inner(render_pages(snapshot)["health.html"], "routing")
+        assert out["routing"] == _inner(render_page(snapshot, "health.html"), "routing")
         assert "mc-a-" not in out["routing"]
         assert re.search(r'<span class="count">read-only</span>', out["rules"])
         assert "self-heal" not in out["rules"] and "mc-a-" not in out["rules"]
 
 
 def test_live_pages_carry_no_accounts_markup(base: dict) -> None:
-    pages = render_pages(_with(base, projects=PROJECTS))
+    snapshot = _with(base, projects=PROJECTS)
     for name in LIVE_PAGES:
-        assert "mc-a-" not in pages[name] and "mc-accounts" not in pages[name], name
+        page = render_page(snapshot, name)
+        assert "mc-a-" not in page and "mc-accounts" not in page, name
 
 
 def test_accounts_loads_no_external_asset(base: dict) -> None:

@@ -422,9 +422,8 @@ def test_ac10_report_css_is_scoped_and_live_pages_have_no_report_markup(full: di
     assert selectors, "report.css defines rules"
     assert all(sel.startswith(".mc-rp") for sel in selectors), selectors
 
-    pages = render_pages(full)
     for name in LIVE_PAGES:
-        assert "mc-rp-" not in pages[name], name
+        assert "mc-rp-" not in render_page(full, name), name
     assert "report.html" in mc_shell.BUILT_SCREENS
 
 
@@ -464,8 +463,7 @@ def _dollars(cells: list[str]) -> Decimal:
 
 @pytest.mark.parametrize("key", KEYS)
 def test_tiles_match_the_live_evals_and_efficiency_pages(five: dict, key: str) -> None:
-    pages = render_pages(five)
-    cells, cost = _ev_cells(pages["evals.html"]), _efficiency_cost(pages["efficiency.html"])
+    cells, cost = _ev_cells(render_page(five, "evals.html")), _efficiency_cost(render_page(five, "efficiency.html"))
     n = {"week": 1, "four_weeks": 4, "all": 5}[key]
     assert len(cells["Max interventions"]) == 5
     html = report.render_main(five, _window(key))
