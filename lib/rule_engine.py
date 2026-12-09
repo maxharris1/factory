@@ -2,51 +2,28 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, NewType, Protocol
+from typing import Literal, Protocol
 
 from lib import handoff
 from lib.hold import glob_matches
+from lib.types import (
+    CommentId as CommentId,
+    FindingId as FindingId,
+    GitPath as GitPath,
+    Sha as Sha,
+    comment_id as comment_id,
+    finding_id as finding_id,
+    git_path as git_path,
+    sha as sha,
+)
 
 Site = Literal["cap", "repeat", "moved-head"]
 StopKind = Literal["capped", "stalled", "repeat"]
 PatchState = Literal["first-round", "changed", "same-head", "same-patch"]
 ScanResult = Literal["clean", "found", "too-large"]
 CIState = Literal["success", "pending", "failure", "not-run", "unknown"]
-
-FindingId = NewType("FindingId", str)
-CommentId = NewType("CommentId", str)
-Sha = NewType("Sha", str)
-GitPath = NewType("GitPath", str)
-
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_COMMENT_ID = re.compile(r"^[A-Za-z0-9_-]+$")
-
-
-def finding_id(text: str) -> FindingId:
-    if handoff.FINDING_ID.fullmatch(text) is None:
-        raise ValueError(f"bad finding id {text!r}")
-    return FindingId(text)
-
-
-def comment_id(text: str) -> CommentId:
-    if _COMMENT_ID.fullmatch(text) is None:
-        raise ValueError(f"bad comment id {text!r}")
-    return CommentId(text)
-
-
-def sha(text: str) -> Sha:
-    if handoff.HEAD_SHA.fullmatch(text) is None:
-        raise ValueError(f"bad sha {text!r}")
-    return Sha(text)
-
-
-def git_path(text: str) -> GitPath:
-    if text == "" or text.startswith("/") or ".." in text.split("/") or _CONTROL.search(text):
-        raise ValueError(f"bad git path {text!r}")
-    return GitPath(text)
 
 
 @dataclass(frozen=True)

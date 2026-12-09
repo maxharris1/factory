@@ -174,7 +174,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import IO, Any, Literal, NamedTuple
 
-from lib.codex_sandbox import exec_index
 from lib.handoff_marker import marker_line
 from lib.job_token import PROOF_ENV
 from lib.remote import TAG_ENV, WORKER_ENV_END, WORKER_ENV_MARK
@@ -183,11 +182,16 @@ from lib.codex_rollout import latest as rollout_latest
 from lib.codex_rollout import default_home as codex_home
 from lib import account_doctor, exposure, harnesses, lane_limit, suite_slot
 from lib.harnesses import StreamFlags
-from lib.harnesses.codex import CODEX_EVENTS as _CODEX_EVENTS
 from lib.job_state import SIGNED_OUT, USAGE_LIMIT, record_job_event
 from lib.machines_yml import DEFAULT_ORCH_HOST, default_account
-from lib.usage_readings import Reading, parse_codex, parse_rate_limit_event, store
-from lib.pricing import DEFAULT_PRICING, effective_cost_usd, estimate_cost_usd, reported_cost, resolve_cost
+from lib.usage_readings import parse_codex, parse_rate_limit_event, store
+from lib.pricing import (  # noqa: F401
+    DEFAULT_PRICING,
+    effective_cost_usd,
+    estimate_cost_usd,
+    reported_cost,
+    resolve_cost,
+)
 from lib.pstack_pin import ROOT as FACTORY_CHECKOUT
 from lib.pstack_pin import Pin, load_pin
 

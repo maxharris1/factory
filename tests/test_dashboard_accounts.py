@@ -10,7 +10,7 @@ import pytest
 
 from lib import account_doctor, signin_broker, usage_readings, usage_record, usage_refresh
 from lib.account_doctor import SignIn
-from lib.dashboard import collect_snapshot
+from lib.dashboard import AUDIT_RESULTS, collect_snapshot
 from lib.dashboard_accounts import attention_count, attention_pairs, needs_pair_attention, read_accounts
 from lib.device_pool import FLOOR
 from lib.usage_readings import UNREAD, Freshness, Reading, StoredRow, freshness_by_pair
@@ -1192,3 +1192,8 @@ def test_attention_links_and_dedupes_long_account_signin_pairs_using_full_identi
     padded = [item for item in items if item["detail"].endswith("padded invalid pair")]
     assert len(padded) == 1
     assert "link" not in padded[0]
+
+
+def test_audit_results_carry_every_signin_and_signout_result() -> None:
+    assert set(AUDIT_RESULTS) >= {"ok", "signed-out", "mismatch", "expired", "cancelled", "failed", "refused",
+                                  "applied", "pending"}

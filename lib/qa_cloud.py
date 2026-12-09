@@ -38,7 +38,7 @@ from lib.job_state import record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
-from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, claim_order, job_from_row
+from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,

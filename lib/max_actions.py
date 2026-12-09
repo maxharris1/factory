@@ -310,7 +310,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
     )
     hold_reasons_col = "hold.reasons" if "reasons" in hold_columns else "NULL"
     stop = (
-        f"""(SELECT stop.comment_id FROM review_events AS stop
+        """(SELECT stop.comment_id FROM review_events AS stop
              WHERE stop.repo = state.repo AND stop.ticket_id = state.ticket_id
                AND stop.outcome = CASE state.workflow_state
                    WHEN 'capped' THEN 'capped-review' WHEN 'blocked' THEN 'blocked-review' END

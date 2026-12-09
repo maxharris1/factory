@@ -15,7 +15,7 @@ from typing import Literal, get_args
 
 from lib import account_diagnostics, attention, epoch, lane_limit
 from lib.github_app_token import TOKEN_VARIABLES as GH_TOKEN_VARIABLES, _owner_of_target
-from lib.harness_env import account_environ, account_home_env, account_tokens, harness_env
+from lib.harness_env import account_environ, account_home_env, harness_env
 from lib.harnesses.gemini import AUTH_OVERRIDES as GEMINI_AUTH_OVERRIDES, UNSET as _GEMINI_UNSET
 from lib.machines_yml import Device, MachinesConfig
 from lib.remote import (
