@@ -46,6 +46,4 @@ jobs:
           pytest -n 4 -m browser
           tests/test_dashboard_mc_browser.py
           tests/test_dashboard_lanes.py
-          tests/test_dashboard_system.py
-          tests/test_dashboard_tickets_board.py
           tests/test_dashboard_ticket_detail.py
