@@ -1030,9 +1030,9 @@ STALE_CAUSE = "CI stale after a main workflow change; a new update is needed"
 
 
 def stale_update_jobs(connection: sqlite3.Connection) -> None:
-    add_job(connection, "j-update-queued", action="update", state="queued", repo=STALE_QUEUED[0],
+    add_job(connection, "j-update-queued", action="update-from-main", state="queued", repo=STALE_QUEUED[0],
             ticket_id=STALE_QUEUED[1], created_at=NOW - 30)
-    add_job(connection, "j-update-running", action="update", state="running", repo=STALE_RUNNING[0],
+    add_job(connection, "j-update-running", action="update-from-main", state="running", repo=STALE_RUNNING[0],
             ticket_id=STALE_RUNNING[1], created_at=NOW - 40, last_activity_at=NOW - 6)
 
 

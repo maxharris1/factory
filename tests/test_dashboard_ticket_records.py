@@ -561,7 +561,7 @@ def test_status_json_is_unchanged_by_the_records(tmp_path: Path) -> None:
 
 
 def _hostile(tmp_path: Path) -> tuple[Path, Path]:
-    db, log = seeded(tmp_path)
+    db, log = seeded(tmp_path, legacy_pre_check=True)
     repo = f"evil/{MARKUP}{GH_TOKEN}"
     ticket = f"{BREAKOUT}7"
     with sqlite3.connect(db) as connection:

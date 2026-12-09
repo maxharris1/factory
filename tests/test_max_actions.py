@@ -1122,7 +1122,7 @@ def test_ticket_wait_details_a_long_stuck_reason_as_the_snapshot_does(tmp_path: 
     db = tmp_path / "orch.db"
     log = tmp_path / "poller.log"
     log.write_text("", encoding="utf-8")
-    queue = make_db(db)
+    queue = make_db(db, legacy_pre_check=True)
     with queue.connect() as connection:
         add_ticket(connection, "owner/repo", "95", state="stuck", stuck=1, stuck_reason="why\x07 " * 100)
         add_ticket(connection, "owner/repo", "96", state="no-such-state")

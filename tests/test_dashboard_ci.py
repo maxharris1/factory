@@ -632,7 +632,7 @@ def test_the_script_draws_a_ci_wait_cause_as_the_server_does(tmp_path: Path) -> 
 
 def behind_with_progress_fixture(connection: sqlite3.Connection) -> None:
     behind_base_workflow_fixture(connection)
-    add_job(connection, "j-upd-16", action="update", repo=REPO, ticket_id="16", created_at=NOW - 30)
+    add_job(connection, "j-upd-16", action="update-from-main", repo=REPO, ticket_id="16", created_at=NOW - 30)
     add_ci(connection, "16", HEAD_D, "pytest", "completed", "success", pr="116", run_id="9600", job_id="9601",
            created_at=NOW - 300, started_at=NOW - 290, completed_at=NOW - 200, runner_kind="github-hosted")
     add_ci(connection, "16", HEAD_D, "lint", "in_progress", pr="116", run_id="9600", job_id="9602",
