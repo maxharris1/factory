@@ -43,7 +43,6 @@ from tests.dashboard_test_support import (
     _quote,
     _serve,
     _ticket_server,
-    _visit,
     _wait,
     _with_shipped,
     _run_page,
