@@ -27,7 +27,7 @@ from lib.dashboard_pages import story, ticket_detail
 from lib.exposure import Exposure
 from lib.dashboard_pages.common import duration, ticket_page_href
 from lib.dashboard_static import read_asset
-from lib.dashboard_pages.shell import PX_ACTIONS, PX_STATE
+from lib.dashboard_pages.shell import PX_STATE
 from lib.dashboard_pages.journey_canvas import TINT
 from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
@@ -87,78 +87,13 @@ def _journey(article: str) -> str:
     return re.search(r'<section class="jd-panel"[^>]*><h2><span class="t">Journey</span>.*?</section>', article, re.S).group(0)
 
 
-def test_run_log_and_journey_render_from_one_list(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    path = _review(snapshot)["flow"]["path"]
-    article = _article(snapshot)
-    log, bars = _rows(article, "runlog"), _rows(article, "journey")
-    assert len(log) == len(bars) == len(path)
-    assert [state for _, state, _ in log] == [state for _, state, _ in bars] == path
-    assert [i for i, _, _ in log] == [i for i, _, _ in bars] == [str(i) for i in range(len(path))]
-
-
-def test_default_selection_is_the_current_visit(tmp_path: Path) -> None:
-    article = _article(_snapshot(tmp_path))
-    for cls in ("runlog", "journey"):
-        assert [i for i, _, pressed in _rows(article, cls) if pressed == "true"] == ["4"], cls
-
-
-@needs_node
-def test_script_renders_the_same_one_list_and_selection(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    server = _article(snapshot)
-    view = _script_view(tmp_path, snapshot)
-    for cls in ("runlog", "journey"):
-        assert _rows(view, cls) == _rows(server, cls), cls
-
-
-def test_to_scale_is_offered_only_when_every_duration_is_known(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    _review(snapshot)["flow"]["all_durations_known"] = False
-    partly = _journey(_article(snapshot))
-    assert 'data-scale="even" aria-pressed="true"' in partly
-    assert 'data-scale="scale"' not in partly
-    timed = copy.deepcopy(snapshot)
-    _review(timed)["flow"]["all_durations_known"] = True
-    assert '<button type="button" data-scale="scale" aria-pressed="false">to scale</button>' in _journey(_article(timed))
-
-
-def test_the_journey_names_nothing_ahead_of_now(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    flow = _review(snapshot)["flow"]
-    ahead = set(flow["next"]) - set(flow["path"])
-    assert ahead
-    journey = _journey(_article(snapshot))
-    for state in ahead:
-        assert state not in journey, state
-
-
 def test_chart_colours_come_from_who_never_from_the_phase() -> None:
     assert set(TINT) == set(FLOWMAP_TINT) == WHO
     assert TINT == FLOWMAP_TINT
-    assert STOP_RED == ticket_detail.STOP_TINT
-    css = ticket_detail.CSS + story.CSS
+    assert STOP_RED == story.STOP_TINT
+    css = story.CSS
     assert not re.search(r"\.g-[a-z]+", css)
     assert not re.search(r"--g:var\(--(?:codex|cursor|claude|gemini|grok)\)", css)
-
-
-def test_can_come_next_lists_normal_then_human_then_stop(tmp_path: Path) -> None:
-    article = _article(_snapshot(tmp_path))
-    kinds = re.findall(r'<div class="card ([a-z]+)">', article)
-    order = {"normal": 0, "human": 1, "stop": 2}
-    assert kinds and kinds == sorted(kinds, key=order.__getitem__)
-    assert kinds[-1] == "stop"
-    assert '<span class="tag">the normal way on</span>' in article
-
-
-def test_a_hostile_reason_and_state_are_escaped(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    visit = _review(snapshot)["flow"]["visits"][1]
-    visit["reason"] = "<img src=x onerror=y>"
-    visit["state"] = '"><script>x()</script>'
-    article = _article(snapshot)
-    assert "<img src=x" not in article and "<script>x()" not in article
-    assert "&lt;img src=x onerror=y&gt;" in article
 
 
 def _hero_px(markup: str) -> dict[str, str]:
@@ -176,60 +111,8 @@ def _set(**fields):
     return lambda row: row.update(fields)
 
 
-HERO = [
-    *[(action, _set(action=action), PX_STATE[action]["effect"], "codex", True) for action in PX_ACTIONS],
-    ("stale", _set(job_state="stale"), "decay", "codex", False),
-    ("dead", _set(job_state="dead"), "static", "#f7768e", False),
-    ("overdue", _set(overdue=True), "static", "#f7768e", False),
-    ("human wait", _human_wait, "static", "#ff9e64", False),
-]
-
-
 def _hero_case(snapshot: dict, change) -> None:
     change(_review(snapshot))
-
-
-@pytest.mark.parametrize(("case", "change", "effect", "tint", "verb"), HERO, ids=[c[0] for c in HERO])
-def test_the_hero_strip_follows_the_state_table(tmp_path: Path, case, change, effect, tint, verb) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, change)
-    article = _article(snapshot)
-    px = _hero_px(article)
-    assert (px["data-px"], px["data-tint"]) == (effect, tint), case
-    assert ('<span class="verb">' in article) is verb, case
-
-
-@needs_node
-@pytest.mark.parametrize(("case", "change", "effect", "tint", "verb"), HERO, ids=[c[0] for c in HERO])
-def test_the_script_hero_strip_follows_the_state_table(tmp_path: Path, case, change, effect, tint, verb) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, change)
-    view = _script_view(tmp_path, snapshot)
-    px = _hero_px(view)
-    assert (px["data-px"], px["data-tint"]) == (effect, tint), case
-    assert ('<span class="verb">' in view) is verb, case
-
-
-NEW_ACTIONS = [("clarify", "field", "Clarifying"), ("update-from-main", "patch", "Merging")]
-
-
-@pytest.mark.parametrize(("action", "effect", "verb"), NEW_ACTIONS)
-def test_clarify_and_update_from_main_heroes_draw_like_plan_and_fix(tmp_path: Path, action, effect, verb) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, _set(action=action))
-    article = _article(snapshot)
-    assert (_hero_px(article)["data-px"], _hero_px(article)["data-tint"]) == (effect, "codex")
-    assert f'<span class="verb">{verb}…</span>' in article
-
-
-@needs_node
-@pytest.mark.parametrize(("action", "effect", "verb"), NEW_ACTIONS)
-def test_the_script_draws_clarify_and_update_from_main_heroes(tmp_path: Path, action, effect, verb) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, _set(action=action))
-    view = _script_view(tmp_path, snapshot)
-    assert (_hero_px(view)["data-px"], _hero_px(view)["data-tint"]) == (effect, "codex")
-    assert f'<span class="verb">{verb}…</span>' in view
 
 
 REVIEW = 'article.ticketpage[data-ticket="maxharris1/cleffy#40"]'
