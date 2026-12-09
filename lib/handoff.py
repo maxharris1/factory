@@ -7,7 +7,9 @@ A go's builder and reviewer route that ticket (issue #206). A verdict may
 name repeat=<ac-n|f-n> and unsat=<ac-n>. A plan may name unsat=<ac-n>, the
 criterion it left unmapped. A verdict from an evidence-check review names
 check=qa-evidence. A plan states its expected changed lines in the
-body as an Estimate: <n> line, which plan_estimate reads.
+body as an Estimate: <n> line, which plan_estimate reads, and may name
+the pure deletions within it as a Deletions: <n> line, which plan_deletions
+reads.
 A qa reports a QA run at a full 40-character head (issue #758). It alone
 carries the QA_KEYS: result, cause, scope, lanes, env, runner, arm and attempt.
 cause (product or drift) says what a FAIL was.
@@ -133,7 +135,9 @@ _ROUND = re.compile(r"^([1-9][0-9]{0,8})(?:/([1-9][0-9]{0,8}))?$")
 HEAD_SHA = re.compile(r"^[0-9a-f]{7,40}$")
 FINDING_ID = re.compile(r"^(?:ac|f)-[1-9][0-9]*$")
 _UNSAT = re.compile(r"^ac-[1-9][0-9]*$")
-_ESTIMATE_LINE = re.compile(r"^Estimate:\s*([-+]?[0-9]\S*(?:\s+[0-9]\S*)*)")
+_NUMBER_TEXT = r"\s*([-+]?[0-9]\S*(?:\s+[0-9]\S*)*)"
+_ESTIMATE_LINE = re.compile(r"^Estimate:" + _NUMBER_TEXT)
+_DELETIONS_LINE = re.compile(r"^Deletions:" + _NUMBER_TEXT)
 _ESTIMATE = re.compile(r"0|[1-9][0-9]{0,8}")
 
 
@@ -268,17 +272,30 @@ def plan_estimate_text(body: str) -> str | None:
     """The text of the first Estimate: line that starts with a digit or a
     sign: its digit-led words, trailing periods dropped, so 1,000 and 1 000
     stay whole (issue #1021). None when no line does."""
-    for line in body.splitlines():
-        match = _ESTIMATE_LINE.match(line.strip())
-        if match is not None:
-            return match.group(1).rstrip(".")
-    return None
+    return _first_number_text(body, _ESTIMATE_LINE)
 
 
 def plan_estimate(body: str) -> int | None:
     """The changed lines a plan expects: plan_estimate_text when it is a
     whole number of at most 9 digits (issue #586). None otherwise."""
-    text = plan_estimate_text(body)
+    return _whole_number(plan_estimate_text(body))
+
+
+def plan_deletions(body: str) -> int | None:
+    """The pure deletions within the estimate, from the first Deletions:
+    line, by the plan_estimate rules (issue #4253)."""
+    return _whole_number(_first_number_text(body, _DELETIONS_LINE))
+
+
+def _first_number_text(body: str, pattern: re.Pattern[str]) -> str | None:
+    for line in body.splitlines():
+        match = pattern.match(line.strip())
+        if match is not None:
+            return match.group(1).rstrip(".")
+    return None
+
+
+def _whole_number(text: str | None) -> int | None:
     if text is None or _ESTIMATE.fullmatch(text) is None:
         return None
     return int(text)

@@ -19,7 +19,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
-from lib.factory_md import padded_estimate, padding_text
+from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.followups import (
     SplitPart,
     proposed_split,
@@ -30,7 +30,7 @@ from lib.followups import (
     split_marker,
     split_parts,
 )
-from lib.handoff import HandoffError, parse_comment, plan_estimate
+from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 
@@ -211,7 +211,7 @@ class PlanCoordinator:
         plan_text = parse_comment(comment.body).body.strip()
         estimate = plan_estimate(plan_text)
         mapped = ac == "met" and estimate is not None
-        over_size = self._plan_over_size(ticket, estimate) if mapped else None
+        over_size = self._plan_over_size(ticket, estimate, plan_deletions(plan_text)) if mapped else None
         parts = (
             self._auto_split_parts(ticket, plan_text)
             if mapped and over_size is not None
@@ -541,7 +541,9 @@ class PlanCoordinator:
         except RetryableStateError:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, "abandoned-label")
 
-    def _plan_over_size(self, ticket: TrackedTicket, estimate: int) -> str | None:
+    def _plan_over_size(
+        self, ticket: TrackedTicket, estimate: int, deletions: int | None
+    ) -> str | None:
         """Why the plan is over the line, or None when it is not."""
         from lib.evidence.criteria import criteria_evidence
 
@@ -560,11 +562,13 @@ class PlanCoordinator:
         max_lines = ticket.factory.plan_max_lines
         max_criteria = ticket.factory.plan_max_criteria
         factor = ticket.factory.plan_padding_factor
-        padded = padded_estimate(estimate, factor)
+        effective = effective_estimate(estimate, deletions)
+        padded = padded_estimate(effective, factor)
         if padded <= max_lines and criteria <= max_criteria:
             return None
+        weighed = f" deletions={deletions} effective={effective}" if effective != estimate else ""
         return (
-            f"estimate={estimate} x{padding_text(factor)}={padded} (line {max_lines}), "
+            f"estimate={estimate}{weighed} x{padding_text(factor)}={padded} (line {max_lines}), "
             f"criteria={criteria} (line {max_criteria})"
         )
 
