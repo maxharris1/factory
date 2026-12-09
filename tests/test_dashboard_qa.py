@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from lib import telemetry
-from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_pages
+from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_page, render_pages
 from lib.dashboard_pages import common
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import dashboard_test_support as layout
@@ -274,8 +274,8 @@ def test_ac4_a_card_with_no_run_is_byte_identical_to_one_without_qa(snapshot: di
 
     assert card(with_qa) == card(without)
     assert "QA" not in card(with_qa)
-    assert render_pages({**bare, "qa": {"runs": [], "cap": None, "runners": [], "queued": []}})["job.html"] == (
-        render_pages(bare)["job.html"]
+    assert render_page({**bare, "qa": {"runs": [], "cap": None, "runners": [], "queued": []}}, "job.html") == (
+        render_page(bare, "job.html")
     )
 
 
@@ -447,7 +447,7 @@ def test_qa_no_scenarios_leaves_the_old_board_card_unchanged(tmp_path: Path) -> 
     snapshot = _one_ticket(tmp_path, _no_scenarios)
     bare = copy.deepcopy(snapshot)
     del bare["qa"]
-    assert render_pages(snapshot)["job.html"] == render_pages(bare)["job.html"]
+    assert render_page(snapshot, "job.html") == render_page(bare, "job.html")
 
     pipeline = _server(snapshot)["pipeline"]
     assert _script(tmp_path, snapshot)["html"]["pipeline"] == pipeline

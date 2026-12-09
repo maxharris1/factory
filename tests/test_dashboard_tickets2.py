@@ -509,9 +509,8 @@ def test_ac10_tickets2_css_is_strictly_scoped_and_live_pages_have_no_tickets2_ma
     assert selectors, "tickets2.css defines rules"
     assert all(sel.startswith(".mc-tk") for sel in selectors), selectors
 
-    pages = render_pages(seeded)
     for name in LIVE_PAGES:
-        assert "mc-tk-" not in pages[name], name
+        assert "mc-tk-" not in render_page(seeded, name), name
     assert "tickets.html" in mc_shell.BUILT_SCREENS
 
 
