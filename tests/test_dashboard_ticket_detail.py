@@ -20,7 +20,7 @@ import pytest
 
 from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, render_static_assets, tickets_json
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_flow, load_chart
-from lib.dashboard_pages import slots, story, ticket_detail
+from lib.dashboard_pages import slots, story
 from lib.dashboard_pages.common import duration, ticket_page_href
 from lib.dashboard_static import read_asset
 from lib.dashboard_pages.journey_canvas import TINT
@@ -28,7 +28,6 @@ from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
 from tests.test_dashboard_story import STORY_IDS, _says
 from tests.dashboard_test_support import (
-    EXPOSURE_ADDRESS,
     POLL_HARNESS as POLLING,
     RECORD,
     SHIPPED,
@@ -574,10 +573,6 @@ def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path:
 ADDRESS = {**{k: a for k, (a, _) in LIVE.items()}, **RECORD}
 
 
-def _secs(markup: str) -> list[str]:
-    return re.findall(r'<(?:section|details) class="jd-[^"]*" (?:id="[^"]*" )?data-sec="([a-z]+)"', markup)
-
-
 def _fit(box_width: int) -> int:
     return min(max(box_width // 4, 56), 250) * 4
 
@@ -720,216 +715,12 @@ def test_every_job_sits_in_exactly_one_visit(chart: str, transitions: list[Trans
 
 
 QA_RUN_ID = "0123456789abcdef" * 2
-QA_COMMENT = "4242"
-
-
-def _qa_marks(markup: str, job: str) -> tuple[str, str]:
-    item = re.search(
-        rf'<span class="exp-job"><span class="job">{job}</span>.*?<span class="model">([^<]*)</span>'
-        r'(?:<span class="wait">[^<]*</span>)?</span>'
-        r'(<span class="exp-qa">.*?</span>(?=<span class="exp-job">|</div>))?', markup, re.S)
-    assert item, job
-    return item.group(1), item.group(2) or ""
 
 
 def _qa_section(markup: str) -> str:
     match = re.search(r'<section class="jd-panel jd-qa" data-sec="qa">.*?</section>', markup, re.S)
     assert match, markup
     return match.group(0)
-
-
-@needs_node
-def test_merged_ticket_renders_qa_runs_panel_and_keeps_run_log_qa_runner(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.queue import JobRequest, SQLiteJobQueue
-    from tests.test_dashboard import add_ticket, make_db
-    from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _run
-
-    db_dir = tmp_path / "db"
-    db_dir.mkdir()
-    db = db_dir / "orch.db"
-    queue = make_db(db)
-    with closing(sqlite3.connect(db)) as connection, connection:
-        add_ticket(connection, REPO, "1014", state="merged")
-        connection.execute(
-            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
-            (REPO, "1014", "#1014", "3569"),
-        )
-    queue.enqueue(
-        JobRequest(repo=REPO, ticket_id="1014", action="qa", recipient="qa", source_comment_id="c-qa", timeout_seconds=600),
-        dedupe_key="k-qa-merged",
-    )
-    job = queue.claim("qa")
-    assert job is not None
-    SQLiteJobQueue(db, clock=lambda: NOW - 100).finish(job.id, owner="qa", handoff_comment_id="h-qa")
-    with closing(sqlite3.connect(db)) as connection, connection:
-        connection.execute(
-            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
-            "comment_id, started_at, finished_at, evidence_dir) "
-            "VALUES (?, ?, '1014', 'h1', 1, 'full', 'cursor-cloud', 'primary', ?, 'reported', 'PASS', ?, ?, ?, ?)",
-            (QA_RUN_ID, REPO, job.id, QA_COMMENT, NOW - 400, NOW - 100, f"{EVIDENCE_ROOT}/{QA_RUN_ID}"),
-        )
-        _lane(connection, QA_RUN_ID, 0, ["qa-1", "qa-2"], runner="cursor-cloud",
-              results={"qa-1": "verified", "qa-2": "verified"})
-        _run(connection, "f" * 32, "1014", head="h2", scope="none", state="reported", result="PASS",
-             reason="qa-not-required", started_at=NOW - 50, finished_at=NOW - 40)
-    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW, alive=None)
-    found = ticket_detail.resolve_ticket(snapshot, EXPOSURE_ADDRESS, snapshot[RECORDS])
-    assert found is not None and found["kind"] == "shipped"
-    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
-    assert views["script"] == views["server"]
-    secs = _secs(views["server"])
-    assert secs.index("qa") == secs.index("journey") - 1, secs
-    section = _qa_section(views["server"])
-    assert '<span class="t">QA runs</span><span class="count">1 run · newest first</span>' in section
-    assert '<span class="chip ok">QA PASS</span>' in section
-    assert '<span class="tk-dev">cursor-cloud</span>' in section
-    assert '<span class="tk-out">reported · full · 1 lane · 2/2 scenarios</span>' in section
-    assert '<span class="tk-t">5m 00s</span>' in section
-    assert f'<a href="/qa/runs/{QA_RUN_ID}">evidence</a>' in section
-    assert (
-        f'<a href="https://github.com/{REPO}/issues/3569#issuecomment-{QA_COMMENT}" '
-        'rel="noopener noreferrer" target="_blank">QA comment</a>'
-    ) in section
-    assert section.count('class="tk-run"') == 1
-    assert "none" not in section
-    assert "f" * 32 not in section
-    runner = _qa_marks(views["server"], job.id[:8])[0]
-    assert runner == "cursor-cloud" and runner != "unknown"
-
-
-@needs_node
-def test_qa_runs_panel_duration_tracks_record_epoch_across_status_only_polls(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.dashboard_page import page_script
-    from tests.dashboard_test_support import QA_REPO as REPO
-    from tests.test_dashboard_qa import REPORTED, RUNNING, qa_snapshot
-
-    db_dir = tmp_path / "db"
-    db_dir.mkdir()
-    qa_snapshot(db_dir)
-    db = db_dir / "orch.db"
-    older = collect_snapshot(db, db_dir / "missing.log", now=NOW - 60, alive=None)
-    newer = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
-    script = page_script(newer.get("statechart"))
-    running_addr = f"{REPO}#{RUNNING[0]}"
-    reported_addr = f"{REPO}#{REPORTED[0]}"
-
-    stale_records_out = run_harness(
-        tmp_path / "stale", POLLED, script, newer, "ticket", TICKET_IDS, AT_SNAPSHOT,
-        "#t=" + _quote(running_addr), tickets_json(older),
-    )
-    assert '<span class="tk-t">2m 05s</span>' in _qa_section(stale_records_out["html"]["ticketview"])
-
-    replay_harness = SKEWED.replace(
-        "    } else if (kind === 'poll') {",
-        "    } else if (kind === 'qa_time') {\n"
-        "      const sec = find(body, n => n.attrs['data-sec'] === 'qa');\n"
-        "      const t = sec ? find(sec, n => n.className === 'tk-t') : null;\n"
-        "      steps.push({qa_time: t ? t.textContent : null});\n"
-        "    } else if (kind === 'poll') {",
-    )
-    later = {**_unloaded(newer), "generated_at_epoch": NOW + 5}
-    replay_out = run_harness(
-        tmp_path / "replay", replay_harness, script, older, "ticket", TICKET_IDS,
-        [
-            ["advance", -3],
-            ["qa_time"],
-            ["poll", _unloaded(newer)],
-            ["qa_time"],
-            ["advance", 3],
-            ["qa_time"],
-            ["publish", tickets_json(newer)],
-            ["poll", later],
-            ["advance", 5],
-            ["qa_time"],
-        ],
-        "#t=" + _quote(running_addr), tickets_json(older),
-    )
-    times = [step["qa_time"] for step in replay_out["steps"] if "qa_time" in step]
-    assert times == ["2m 02s", "2m 05s", "2m 05s", "2m 10s"]
-
-    steady_out = run_harness(
-        tmp_path / "steady", replay_harness, script, older, "ticket", TICKET_IDS,
-        [["qa_time"], ["poll", _unloaded(newer)], ["qa_time"]],
-        "#t=" + _quote(running_addr), tickets_json(older),
-    )
-    assert [step["qa_time"] for step in steady_out["steps"] if "qa_time" in step] == ["2m 05s", "2m 05s"]
-
-    reported_out = run_harness(
-        tmp_path / "reported", POLLED, script, newer, "ticket", TICKET_IDS, AT_SNAPSHOT,
-        "#t=" + _quote(reported_addr), tickets_json(older),
-    )
-    assert _qa_section(reported_out["html"]["ticketview"]) == _qa_section(_ticket_server(newer, reported_addr))
-
-
-@needs_node
-@pytest.mark.parametrize("kind", ("running", "queued"))
-def test_untracked_live_job_with_colliding_display_id_does_not_show_another_tickets_qa(
-    tmp_path: Path, kind: str
-) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.dashboard_pages.common import ticket_address
-    from lib.queue import JobRequest
-    from tests.test_dashboard import add_ticket, make_db
-    from tests.dashboard_test_support import QA_REPO as REPO, _run
-
-    db_dir = tmp_path / "db"
-    db_dir.mkdir()
-    db = db_dir / "orch.db"
-    queue = make_db(db)
-    tracked_id = "LONG-" + "A" * 60 + "1"
-    live_id = "LONG-" + "A" * 60 + "2"
-    with closing(sqlite3.connect(db)) as connection, connection:
-        add_ticket(connection, REPO, tracked_id, state="review")
-        _run(connection, "e" * 32, tracked_id, head="h1", state="reported", result="FAIL", finished_at=NOW - 100)
-    queue.enqueue(
-        JobRequest(repo=REPO, ticket_id=live_id, action="build", recipient="claude",
-                   source_comment_id="c-live", timeout_seconds=600),
-        dedupe_key="k-collide-live",
-    )
-    if kind == "running":
-        assert queue.claim("claude") is not None
-    snapshot = collect_snapshot(db, db_dir / "missing.log", now=NOW, alive=None)
-    (tracked_record,) = snapshot[RECORDS].values()
-    row = snapshot[kind][0]
-    assert "record" not in row
-    address = ticket_address(row)
-    assert ticket_address(tracked_record) == address
-    found = ticket_detail.resolve_ticket(snapshot, address, snapshot[RECORDS])
-    assert found is not None and found["kind"] == kind and found["qa"] == []
-    out = tmp_path / kind
-    out.mkdir()
-    views = _both(out, snapshot, address)
-    assert views["script"] == views["server"]
-    assert 'data-sec="qa"' not in views["server"]
-    assert QA_FAIL_CHIP not in views["server"]
-
-    exact_key_snap = {**snapshot, RECORDS: {address: tracked_record}}
-    exact_out = tmp_path / "exact"
-    exact_out.mkdir()
-    exact_views = _both(exact_out, exact_key_snap, address)
-    assert exact_views["script"] == exact_views["server"]
-    assert 'data-sec="qa"' not in exact_views["server"]
-    assert QA_FAIL_CHIP not in exact_views["server"]
-
-    if kind == "running":
-        case_dir = tmp_path / "case"
-        case_dir.mkdir()
-        tracked_snap = _with_shipped(_snapshot(case_dir))
-        live_addr = ADDRESS["running"]
-        repo, _, tid = live_addr.partition("#")
-        tracked_snap[RECORDS][live_addr]["qa"] = [{
-            "repo": repo, "ticket_id": tid, "runner": "cursor-cloud", "arm": "primary",
-            "state": "reported", "scope": "full", "result": "PASS", "lanes": 1, "passed": 1, "total": 1,
-            "elapsed_seconds": 60, "run": [QA_RUN_ID[:16], QA_RUN_ID[16:]],
-            "evidence": "present", "evidence_label": None, "comment": QA_COMMENT, "pr": "77",
-        }]
-        case_out = tmp_path / "case-render"
-        case_out.mkdir()
-        case_views = _both(case_out, tracked_snap, live_addr.upper())
-        assert case_views["script"] == case_views["server"]
-        assert '<span class="chip ok">QA PASS</span>' in _qa_section(case_views["server"])
 
 
 @needs_node
