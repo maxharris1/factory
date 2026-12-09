@@ -75,7 +75,7 @@ LinearFrom == HandoffFrom \cup {
 
 Guards == {"ShipGuard", "QaGuard", "StackGuard", "HoldGuard", "StackRound", "Stall", "CiGuard", "VisualGuard"}
 
-QaRuns == {"none", "running", "pass", "fail", "env-failed", "not-required"}
+QaRuns == {"none", "running", "pass", "partial", "fail", "blocked", "env-failed", "not-required"}
 
 ASSUME AllowPostMerge \in BOOLEAN
 ASSUME Omit \subseteq Decided \cup Guards
@@ -89,7 +89,7 @@ TypeOK ==
        covered: BOOLEAN, planOk: BOOLEAN, questionsDone: BOOLEAN, byHand: BOOLEAN,
        reopenHold: BOOLEAN, rebase: {"none", "capped", "other", "review"},
        stack: {"none", "parent", "held"}, stopOn: {"rounds", "convergence"},
-       startBeforeCi: BOOLEAN
+       startBeforeCi: BOOLEAN, enginePending: BOOLEAN
      ]
   /\ external \in {"none"} \cup HandoffFrom
   /\ counts \in [
@@ -117,7 +117,7 @@ Init ==
        covered: {FALSE}, planOk: {FALSE}, questionsDone: {FALSE},
        byHand: {FALSE}, reopenHold: {FALSE}, rebase: {"none"},
        stack: {"none", "parent"}, stopOn: {"rounds", "convergence"},
-       startBeforeCi: BOOLEAN
+       startBeforeCi: BOOLEAN, enginePending: {FALSE}
      ]
   /\ counts = [
        round |-> 0, gate |-> 0,
@@ -169,7 +169,7 @@ CiFollowsHead ==
 
 CiFollowsHeadOrPending == CiFollowsHead \/ (flags.startBeforeCi /\ ci' = "pending")
 
-QaCovers == ~qa.gate \/ qa.run \in {"pass", "not-required"}
+QaCovers == ~qa.gate \/ qa.run \in {"pass", "partial", "not-required"}
 
 \* Valid config: brief posted, questions step starts. Invalid config: refused.
 IntakeBrief ==
@@ -246,7 +246,7 @@ T5Abandon ==
   /\ external' = external
   /\ cap' = cap
   /\ configOk' = configOk
-  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
   /\ counts' = counts
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -512,15 +512,17 @@ T3Revise ==
   /\ ReviseReadsCi
   /\ state \in {"review", "awaiting-ok"}
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
   /\ \E low \in Lows :
        /\ ~Stalls(low)
        /\ \/ /\ ~AtCap
              /\ state' = "fixing"
+             /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none", !.enginePending = FALSE]
              /\ counts' = ReviseGate(Counted([counts EXCEPT !.round = @ + 1, !.deaths = 0], low))
           \/ /\ AtCap
              /\ ~Conv \/ flags.rebase = "review"
              /\ state' = "capped"
+             /\ \E ep \in (IF flags.rebase = "review" THEN {FALSE} ELSE BOOLEAN) :
+                  flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none", !.enginePending = ep]
              /\ counts' = ReviseGate(Counted([counts EXCEPT !.round = cap + counts.extra, !.deaths = 0], low))
   /\ QaFollowsHead
   /\ ReviseCiFollowsHead
@@ -548,7 +550,8 @@ T3Stalled ==
   /\ Conv /\ counts.flat >= 1
   /\ state' = "capped"
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
+  /\ \E ep \in BOOLEAN :
+       flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none", !.enginePending = ep]
   /\ counts' = ReviseGate(Counted([counts EXCEPT !.deaths = 0,
        !.round = IF PastCap THEN @ ELSE @ + 1], FALSE))
   /\ QaFollowsHead
@@ -563,7 +566,8 @@ T3Repeat ==
   /\ state' = "waiting-max"
   /\ paused' = "repeat"
   /\ external' = external /\ cap' = cap /\ configOk' = configOk
-  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none"]
+  /\ \E ep \in BOOLEAN :
+       flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "none", !.enginePending = ep]
   /\ counts' = Counted([counts EXCEPT !.deaths = 0,
        !.round = IF PastCap THEN @ ELSE @ + 1], FALSE)
   /\ QaFollowsHead
@@ -890,7 +894,7 @@ MaxOkAnotherRound ==
   /\ state = "capped"
   /\ state' = "fixing"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
   /\ counts' = [counts EXCEPT !.deaths = 0, !.extra = 1]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -933,7 +937,7 @@ ApproverOverrule ==
   /\ counts.round >= 1
   /\ state' = "review"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
   /\ counts' = Uncounted([counts EXCEPT !.round = @ - 1, !.deaths = 0])
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -945,11 +949,48 @@ RepeatAnotherRound ==
   /\ paused = "repeat"
   /\ state' = "fixing"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
   /\ counts' = [counts EXCEPT !.deaths = 0,
        !.extra = IF counts.round >= cap + counts.extra THEN 1 ELSE @]
   /\ QaFollowsHead
   /\ CiFollowsHead
+
+EngineCapGrant ==
+  /\ state = "capped"
+  /\ flags.enginePending
+  /\ ~Conv
+  /\ counts.extra = 0
+  /\ state' = "fixing"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
+  /\ counts' = [counts EXCEPT !.deaths = 0, !.extra = 1]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+EngineCapEscalate ==
+  /\ state = "capped"
+  /\ flags.enginePending
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
+  /\ UNCHANGED <<state, paused, cap, configOk, counts, external, qa, ci>>
+
+EngineRepeatGrant ==
+  /\ state = "waiting-max"
+  /\ paused = "repeat"
+  /\ flags.enginePending
+  /\ state' = "fixing"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
+  /\ counts' = [counts EXCEPT !.deaths = 0,
+       !.extra = IF counts.round >= cap + counts.extra THEN 1 ELSE @]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+EngineRepeatEscalate ==
+  /\ state = "waiting-max"
+  /\ paused = "repeat"
+  /\ flags.enginePending
+  /\ flags' = [flags EXCEPT !.enginePending = FALSE]
+  /\ UNCHANGED <<state, paused, cap, configOk, counts, external, qa, ci>>
 
 \* #611. TLC bounds extra at 1, so a second extra round this way is not modeled.
 T1UnsatFix ==
@@ -1003,7 +1044,7 @@ RebaseQueued ==
   /\ cap' \in HandoffCaps
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE,
-       !.rebase = IF state = "capped" THEN "capped" ELSE "other"]
+       !.rebase = IF state = "capped" THEN "capped" ELSE "other", !.enginePending = FALSE]
   /\ counts' = [counts EXCEPT !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -1050,7 +1091,7 @@ MergeObserved ==
   /\ flags' = [flags EXCEPT !.byHand = ~flags.covered \/ ~QaCovers \/ state \notin
        {"ship", "awaiting-ok", "waiting-external", "handed-off", "merge-queue",
         "updating"} \/ flags.stack # "none" \/ (qa.visual /\ state = "ship"),
-       !.reopenHold = FALSE, !.rebase = "none"]
+       !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
   /\ counts' = [counts EXCEPT !.gate = 0, !.deaths = 0, !.declines = 0,
        !.planGaps = 0, !.updates = 0]
   /\ QaFollowsHead
@@ -1178,15 +1219,25 @@ QaStep(from, to) ==
 
 QaStart ==
   \/ QaStep("none", "running")
-  \/ qa.envFails = 1 /\ QaStep("env-failed", "running")
+  \/ qa.envFails = 1 /\ (QaStep("env-failed", "running") \/ QaStep("blocked", "running"))
 
 QaPass ==
   /\ QaRunsHere
   /\ qa.run = "running"
-  /\ \E v \in {qa.visual, TRUE}: qa' = [qa EXCEPT !.run = "pass", !.visual = v]
+  /\ \E v \in {qa.visual, TRUE}: qa' = [qa EXCEPT !.run = "pass", !.visual = v, !.envFails = 0]
   /\ UNCHANGED <<state, paused, cap, configOk, flags, counts, external, ci>>
 
-QaFail == QaStep("running", "fail")
+QaPartial ==
+  /\ QaRunsHere
+  /\ qa.run = "running"
+  /\ \E v \in {qa.visual, TRUE}: qa' = [qa EXCEPT !.run = "partial", !.visual = v, !.envFails = 0]
+  /\ UNCHANGED <<state, paused, cap, configOk, flags, counts, external, ci>>
+
+QaFail ==
+  /\ QaRunsHere
+  /\ qa.run = "running"
+  /\ qa' = [qa EXCEPT !.run = "fail", !.envFails = 0]
+  /\ UNCHANGED <<state, paused, cap, configOk, flags, counts, external, ci>>
 
 QaNotRequired == QaStep("none", "not-required")
 
@@ -1206,12 +1257,28 @@ QaEnvFailPark ==
   /\ qa' = [qa EXCEPT !.run = "env-failed", !.envFails = 2]
   /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
 
+QaBlocked ==
+  /\ QaRunsHere
+  /\ qa.run = "running"
+  /\ qa.envFails = 0
+  /\ qa' = [qa EXCEPT !.run = "blocked", !.envFails = 1]
+  /\ UNCHANGED <<state, paused, cap, configOk, flags, counts, external, ci>>
+
+QaBlockedPark ==
+  /\ QaRunsHere
+  /\ qa.run = "running"
+  /\ qa.envFails = 1
+  /\ state' = "waiting-max"
+  /\ paused' = "qa"
+  /\ qa' = [qa EXCEPT !.run = "blocked", !.envFails = 2]
+  /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
+
 QaDriftPark ==
   /\ QaRunsHere
   /\ qa.run = "running"
   /\ state' = "waiting-max"
   /\ paused' = "qa"
-  /\ qa' = [qa EXCEPT !.run = "fail"]
+  /\ qa' = [qa EXCEPT !.run = "fail", !.envFails = 0]
   /\ UNCHANGED <<cap, configOk, flags, counts, external, ci>>
 
 End ==
@@ -1261,12 +1328,12 @@ LinearSettle ==
 LinearDone ==
   /\ LinearSettle
   /\ state' \in {"merged", "done"}
-  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
 
 LinearCanceled ==
   /\ LinearSettle
   /\ state' = "abandoned"
-  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
 
 \* #891. Max hands off a ticket that waits on him (answers state=handed-off,
 \* approver only). A ticket with a running job is not a source: that job's
@@ -1280,7 +1347,7 @@ T5Handoff ==
      \/ state = "waiting-max" /\ PastGo
   /\ state' = "handed-off"
   /\ keep
-  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
   /\ counts' = [counts EXCEPT !.gate = 0, !.deaths = 0, !.declines = 0,
        !.planGaps = 0, !.updates = 0]
   /\ qa' = QaReset
@@ -1304,13 +1371,14 @@ Factory ==
   \/ T9PostMerge \/ MergedDone \/ T9Pass \/ T9Fail
   \/ MaxOkAnotherRound \/ MaxGoAfterBlocked \/ ReenterAfterHandoff \/ MergeObserved
   \/ T1UnsatFix \/ ApproverOverrule \/ RepeatAnotherRound
+  \/ EngineCapGrant \/ EngineCapEscalate \/ EngineRepeatGrant \/ EngineRepeatEscalate
   \/ MaxOkAfterHandoff \/ ReopenAfterHandoff
   \/ T4ShipQueue \/ QueueMerge \/ QueueConflict \/ QueueClosed
   \/ QueueGoPlan \/ QueueGoBuild
   \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateRetry \/ UpdateStuck
   \/ RebaseQueued \/ RebaseReady
   \/ StackHold \/ StackRetarget
-  \/ QaStart \/ QaPass \/ QaFail \/ QaNotRequired \/ QaEnvFail \/ QaEnvFailPark \/ QaDriftPark
+  \/ QaStart \/ QaPass \/ QaPartial \/ QaFail \/ QaNotRequired \/ QaEnvFail \/ QaEnvFailPark \/ QaBlocked \/ QaBlockedPark \/ QaDriftPark
   \/ End
 
 Next ==
@@ -1318,6 +1386,60 @@ Next ==
   \/ LinearHandoff \/ LinearResume \/ LinearDone \/ LinearCanceled
 
 Spec == Init /\ [][Next]_vars
+
+\* The ticket waits on a person or an outside event. A held stacked child
+\* waits for its parent PR.
+Waiting ==
+  \/ state \in {"questions", "blocked", "awaiting-ok", "waiting-external",
+       "handed-off", "handed-off-externally"}
+  \/ state \in {"capped", "waiting-max"} /\ ~flags.enginePending
+  \/ state = "ship" /\ flags.stack = "held"
+
+\* The whole space is too large for a liveness pass in CI's time, so the
+\* liveness checks fix CI start mode and stacking at their defaults. A valid
+\* config also keeps intake's one way out, which statechart needs to draw a
+\* loop in intake.
+LiveInit ==
+  /\ Init
+  /\ configOk
+  /\ ~flags.startBeforeCi
+  /\ flags.stack = "none"
+
+UnfairSpec == LiveInit /\ [][Next]_vars
+
+\* Weak fairness on each of the factory's own steps: the dispatcher, bot
+\* jobs, CI, QA lanes, the merge queue and the rule engine. Steps by people,
+\* Linear and outside events are never forced.
+LiveSpec ==
+  /\ UnfairSpec
+  /\ WF_vars(IntakeBrief) /\ WF_vars(IntakeRefused) /\ WF_vars(T5Ask)
+  /\ WF_vars(T1PPlanPosted) /\ WF_vars(T1PPlanGapOnce) /\ WF_vars(T1PPlanGapStuck)
+  /\ WF_vars(T1PPlanMapped) /\ WF_vars(T1PPlanOverSize) /\ WF_vars(T1PPlanAutoSplit)
+  /\ WF_vars(T2ReadyGreen) /\ WF_vars(T2ReadyPending) /\ WF_vars(CiSettles)
+  /\ WF_vars(T2CiRed) /\ WF_vars(T2CiRedStuck) /\ WF_vars(T2ReadyCovered)
+  /\ WF_vars(T6JobRetry) /\ WF_vars(T6JobStuck) /\ WF_vars(T3Revise)
+  /\ WF_vars(T3Continue) /\ WF_vars(T3Stalled) /\ WF_vars(T3Repeat)
+  /\ WF_vars(T3Unsat) /\ WF_vars(T3ReviseCiRedStuck) /\ WF_vars(T7Blocked)
+  /\ WF_vars(T4Approve) /\ WF_vars(T4ApproveQaFail) /\ WF_vars(T4ApproveCiRed)
+  /\ WF_vars(T4ApproveCiRedStuck) /\ WF_vars(T4ShipMerge) /\ WF_vars(T4ShipHandoff)
+  /\ WF_vars(T4PatchDiffers) /\ WF_vars(T4ShipAfter) /\ WF_vars(T4Hold)
+  /\ WF_vars(T9PostMerge)
+  /\ WF_vars(MergedDone) /\ WF_vars(T9Pass) /\ WF_vars(T9Fail)
+  /\ WF_vars(EngineCapGrant) /\ WF_vars(EngineCapEscalate) /\ WF_vars(EngineRepeatGrant)
+  /\ WF_vars(EngineRepeatEscalate) /\ WF_vars(T4ShipQueue) /\ WF_vars(QueueMerge)
+  /\ WF_vars(QueueConflict) /\ WF_vars(UpdateTrivial) /\ WF_vars(UpdateNonTrivial)
+  /\ WF_vars(UpdateRetry) /\ WF_vars(UpdateStuck) /\ WF_vars(RebaseReady)
+  /\ WF_vars(StackHold) /\ WF_vars(QaStart) /\ WF_vars(QaPass)
+  /\ WF_vars(QaPartial) /\ WF_vars(QaFail) /\ WF_vars(QaNotRequired)
+  /\ WF_vars(QaEnvFail) /\ WF_vars(QaEnvFailPark) /\ WF_vars(QaBlocked)
+  /\ WF_vars(QaBlockedPark) /\ WF_vars(QaDriftPark)
+
+\* A ticket the factory owns leaves its state or hands it to a person.
+NoSilentStall ==
+  \A s \in States \ Terminal : (state = s /\ ~Waiting) ~> (state # s \/ Waiting)
+
+\* Every wait has a step out of it: an answer, a merge, Linear, an abandon.
+WaitingHasEscape == Waiting => ENABLED (Next /\ ~Waiting')
 
 \* The state a parked ticket keeps for its resume; any other ticket's own.
 Prior == IF state = "handed-off-externally" THEN external ELSE state
@@ -1353,7 +1475,7 @@ CountersBounded ==
   /\ counts.revised = 0 => counts.flat = 0
   /\ counts.round = 0 => counts.revised = 0
   /\ paused = "qa" =>
-       \/ qa.run = "env-failed" /\ qa.envFails = 2
+       \/ qa.run \in {"env-failed", "blocked"} /\ qa.envFails = 2
        \/ qa.run = "fail" /\ qa.envFails < 2
   /\ qa.envFails = 2 => Prior \in {"waiting-max", "merged", "post-merge", "done", "abandoned"}
   /\ ~qa.gate => qa.run = "none" /\ qa.envFails = 0 /\ ~qa.visual
@@ -1367,6 +1489,8 @@ ShipPinnedToCoveredHead ==
 
 QaResultFromRun ==
   [][/\ qa'.run = "pass" /\ qa.run # "pass" => qa.run = "running"
+     /\ qa'.run = "partial" /\ qa.run # "partial" => qa.run = "running"
+     /\ qa'.run = "blocked" /\ qa.run # "blocked" => qa.run = "running"
      /\ qa'.run = "not-required" /\ qa.run # "not-required" => qa.run = "none"]_vars
 
 QaRunsInReview ==
@@ -1379,7 +1503,7 @@ VisualHoldNeedsOk ==
           => flags'.byHand]_vars
 
 ShipNeedsCoveredQa ==
-  qa.gate /\ state \in Covered /\ ~flags.byHand => qa.run \in {"pass", "not-required"}
+  qa.gate /\ state \in Covered /\ ~flags.byHand => qa.run \in {"pass", "partial", "not-required"}
 
 CapAtReview ==
   /\ Prior \in {"intake", "refused", "questions", "planning", "plan-check", "building"}
@@ -1420,6 +1544,22 @@ RepeatDecided ==
        /\ ENABLED RepeatAnotherRound /\ ENABLED ApproverOverrule
        /\ ~ENABLED T5Answer /\ ~ENABLED QaParkAnswered /\ ~ENABLED T1UnsatFix
 
+EngineDecided ==
+  /\ state = "capped" /\ flags.enginePending /\ ~Conv /\ counts.extra = 0 =>
+       ENABLED EngineCapGrant
+  /\ state = "capped" /\ flags.enginePending => ENABLED EngineCapEscalate
+  /\ state = "waiting-max" /\ paused = "repeat" /\ flags.enginePending =>
+       ENABLED EngineRepeatGrant /\ ENABLED EngineRepeatEscalate
+  /\ ~flags.enginePending =>
+       /\ ~ENABLED EngineCapGrant /\ ~ENABLED EngineRepeatGrant
+       /\ ~ENABLED EngineCapEscalate /\ ~ENABLED EngineRepeatEscalate
+
+EngineEscalatesConvergence ==
+  Conv => ~ENABLED EngineCapGrant
+
+EngineScopedToStops ==
+  flags.enginePending => Prior = "capped" \/ (Prior = "waiting-max" /\ paused = "repeat")
+
 T4Decided ==
   /\ state = "review" /\ ci = "green" /\ QaCovers => ENABLED T4Approve
   /\ state = "review" /\ counts.gate < 2 /\ (~flags.startBeforeCi \/ ci = "red") => ENABLED T4ApproveCiRed
@@ -1438,10 +1578,11 @@ QaDecided ==
        /\ qa.run = "none" => ENABLED QaStart /\ ENABLED QaNotRequired
        /\ qa.run = "running" => ENABLED QaFail /\ ENABLED QaDriftPark
        /\ qa.run = "running" =>
-            ENABLED (QaPass /\ qa'.visual = qa.visual) /\ ENABLED (QaPass /\ qa'.visual)
-       /\ qa.run = "running" /\ qa.envFails = 0 => ENABLED QaEnvFail
-       /\ qa.run = "running" /\ qa.envFails = 1 => ENABLED QaEnvFailPark
-       /\ qa.run = "env-failed" => ENABLED QaStart
+            /\ ENABLED (QaPass /\ qa'.visual = qa.visual) /\ ENABLED (QaPass /\ qa'.visual)
+            /\ ENABLED (QaPartial /\ qa'.visual = qa.visual) /\ ENABLED (QaPartial /\ qa'.visual)
+       /\ qa.run = "running" /\ qa.envFails = 0 => ENABLED QaEnvFail /\ ENABLED QaBlocked
+       /\ qa.run = "running" /\ qa.envFails = 1 => ENABLED QaEnvFailPark /\ ENABLED QaBlockedPark
+       /\ qa.run \in {"env-failed", "blocked"} => ENABLED QaStart
        /\ qa.run = "fail" /\ ci = "green" => ENABLED T4ApproveQaFail
   /\ state = "waiting-max" /\ paused = "qa" => ENABLED QaParkAnswered
 
@@ -1667,6 +1808,7 @@ GatedFirstRoundToQaPark ==
   /\ ~flags.planOk
   /\ flags.stack = "none"
   /\ flags.rebase = "none"
+  /\ qa.run \notin {"partial", "blocked"}
   /\ [counts EXCEPT !.round = 0] = [c \in DOMAIN counts |-> 0]
   /\ qa.visual => qa.run = "pass" /\ state \in {"review", "ship", "awaiting-ok"}
   /\ \/ /\ counts.round = 0
@@ -1732,7 +1874,9 @@ RoundsSlice ==
         /\ counts.gate = 0
         /\ counts.deaths = 0
 
-ChartSlice == IF flags.startBeforeCi THEN StartBeforeCiToStuck ELSE IF Conv THEN ConvergenceToStall ELSE RoundsSlice
+ChartSlice ==
+  /\ ~flags.enginePending
+  /\ IF flags.startBeforeCi THEN StartBeforeCiToStuck ELSE IF Conv THEN ConvergenceToStall ELSE RoundsSlice
 
 \* Drawing bound for Linear's hand-off (TL). The chart draws the incident
 \* shapes: a capped or stuck ticket parked and resumed. Section 4.1 states the

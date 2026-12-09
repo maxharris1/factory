@@ -23,6 +23,7 @@ from lib.factory_md import parse_factory_context
 from lib.dispatch.helpers import _REGISTERING_ACTIONS
 from lib.dispatcher import Comment
 from lib.handoff import HandoffError, parse_comment
+from lib.handoff_check import body_problems, expected_for
 from lib.journeys import QaPlan
 from lib.orchestrate import APPROVAL_TOKEN_VARIABLES, answers_for, go_comment
 from lib.pstack_pin import FACTORY_DIR, KIT_DIR, PSTACK_DIR, ROOT, load_pin
@@ -727,3 +728,69 @@ def test_a_broken_id_form_fails_the_match(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(review_brief, "handoff", broken)
     with pytest.raises(StopIteration):
         test_the_rendered_blocking_form_is_read_as_a_blocking_id()
+
+
+def filled_form(form: str, number: str = "") -> str:
+    item = form.replace("<n>", number)
+    for placeholder in PLACEHOLDER.findall(item):
+        item = item.replace(placeholder, "x")
+    return item
+
+
+def verdict_from_brief(job: Job, verdict: str, carried: str, *, keep: int | None = None) -> str:
+    """A verdict on job in the forms its rendered brief asks for, with the first `keep` earlier findings."""
+    brief = brief_for(job)
+    expected = expected_for(job, "codex-bot")
+    assert "**Review round N of CAP: VERDICT**" in brief
+    row = re.search(r"`(- ac-<n>: [^`]*)`", brief)
+    assert row is not None
+    number, cap = expected.round.split("/")
+    lines = [f"**Review round {number} of {cap}: {verdict}**", ""]
+    lines += [filled_form(row[1], ac.removeprefix("ac-")) for ac in expected.criteria]
+    lines.append("")
+    findings = [filled_form(template(carried), f.removeprefix("f-")) for f in expected.prior_findings[:keep]]
+    if verdict == "REVISE":
+        findings.append(filled_form(template("blocking"), "9"))
+    lines += [item.replace("1. ", f"{index}. ", 1) for index, item in enumerate(findings, 1)]
+    header = filled(handoff_header(brief), job.request.head or "", verdict=verdict, ac="met" if verdict == "APPROVE" else "unmet")
+    return header + "\n" + "\n".join(lines) + "\n"
+
+
+EVIDENCE_REVIEWS = ("review-evidence", "review-round-2-evidence")
+
+
+@pytest.mark.parametrize("case", EVIDENCE_REVIEWS)
+@pytest.mark.parametrize(("verdict", "carried"), [("APPROVE", "closed"), ("REVISE", "blocking"), ("REVISE", "closed"), ("BLOCKED", "blocking")])
+def test_a_verdict_in_the_rendered_forms_passes_the_handoff_check(case: str, verdict: str, carried: str) -> None:
+    job = _job(*CASES[case])
+    expected = expected_for(job, "codex-bot")
+    assert expected.criteria
+    assert bool(expected.prior_findings) == (case == "review-round-2-evidence")
+    assert body_problems(expected, verdict_from_brief(job, verdict, carried)) == []
+
+
+def test_a_verdict_that_drops_an_earlier_finding_fails_the_handoff_check() -> None:
+    job = _job(*CASES["review-round-2-evidence"])
+    expected = expected_for(job, "codex-bot")
+    *kept, dropped = expected.prior_findings
+    text = verdict_from_brief(job, "APPROVE", "closed", keep=len(kept))
+    assert body_problems(expected, text) == [
+        f"verdict drops earlier finding {dropped}: carry each as `[blocking] f-<n>` or close it as `[closed] f-<n>`"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("break_it", "problem"),
+    [
+        (lambda text: text.replace("**Review round", "Round"), "has no `**Review round N of CAP: REVISE**` line"),
+        (lambda text: re.sub(r"(?m)^- ac-1: .*\n", "", text), "verdict names no ac-1"),
+        (lambda text: re.sub(r"(?m)^\d+\. \[blocking\] .*\n", "", text), "verdict=REVISE lists no `[blocking]` finding"),
+    ],
+    ids=["no-heading", "no-ac-1", "no-blocking"],
+)
+def test_a_malformed_verdict_in_the_rendered_forms_fails_the_handoff_check(
+    break_it: Callable[[str], str], problem: str
+) -> None:
+    job = _job(*CASES["review-evidence"])
+    found = body_problems(expected_for(job, "codex-bot"), break_it(verdict_from_brief(job, "REVISE", "blocking")))
+    assert len(found) == 1 and problem in found[0], found

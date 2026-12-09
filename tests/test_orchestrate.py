@@ -1,24 +1,36 @@
 import ast
+import json
 import re
+import sqlite3
 from dataclasses import fields, replace
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import yaml
 
+from lib import cli
 from lib.factory_md import EXAMPLE_PATHS, FactoryConfig, FactoryRouting
 from lib.handoff import labels_for, parse_comment
 from lib.orchestrate import (
+    QUESTION_CLASSES,
     RECOMMENDED_NEXT,
+    STOP_ACTIONS,
     STOPS,
     ClassifiedQuestion,
     FitChoice,
     GoBlocked,
+    OrchestrateError,
+    QuestionClass,
     QuestionError,
+    ReadResult,
     RouteDecision,
     RouteError,
     RouteRequest,
+    StopActionDecision,
+    StopActionKind,
     StopError,
+    StopKind,
     StopLedger,
     StopReport,
     TicketFlow,
@@ -26,6 +38,7 @@ from lib.orchestrate import (
     assert_cross_family,
     brief_comment,
     choose_route,
+    decide_stop_action,
     go_comment,
     job_for_file_count,
     read_factory,
@@ -102,6 +115,25 @@ def test_invalid_factory_md_is_refused_once(tmp_path: Path) -> None:
         ledger.report("owner/repo#1", result.stop)
     blocked = StopReport("blocked", "unparsed header", RECOMMENDED_NEXT["blocked"])
     assert ledger.report("owner/repo#1", blocked)
+
+
+def test_literals_match_runtime_tuples() -> None:
+    assert get_args(QuestionClass) == QUESTION_CLASSES
+    assert get_args(StopKind) == STOPS
+
+
+def test_read_result_needs_exactly_one_of_project_or_stop(tmp_path: Path) -> None:
+    project = read_factory(ROOT / PROJECTS[0]).project
+    assert project is not None
+    stop = read_factory(write_factory(tmp_path, {"base_branch": "main"})).stop
+    assert stop is not None
+    for project_or_none, stop_or_none in ((None, None), (project, stop)):
+        with pytest.raises(OrchestrateError, match="exactly one of project or stop"):
+            ReadResult(project=project_or_none, stop=stop_or_none)
+    accepted = ReadResult.of_project(project)
+    assert (accepted.project, accepted.stop, accepted.is_stop) == (project, None, False)
+    refused = ReadResult.of_stop(stop)
+    assert (refused.project, refused.stop, refused.is_stop) == (None, stop, True)
 
 
 def test_unknown_model_warns_and_does_not_refuse(tmp_path: Path) -> None:
@@ -522,6 +554,7 @@ def test_skill_matches_the_interface() -> None:
         "collections.abc",
         "dataclasses",
         "pathlib",
+        "typing",
         "lib.factory_md",
         "lib.handoff",
         "lib.load",
@@ -593,3 +626,158 @@ def test_skill_distinguishes_central_routing_pool_from_legacy_schema_order() -> 
         section_text = " ".join(match.group(1).split())
         for phrase in ("`routing`", "pool", "`routing.slots`", "`config/routing.yml`", "refused", "`built_by`"):
             assert phrase in section_text, f"{heading} missing {phrase!r}"
+
+
+def test_stop_action_types_and_as_dict() -> None:
+    assert get_args(StopActionKind) == STOP_ACTIONS
+    assert STOP_ACTIONS == ("retry", "go", "replan", "escalate")
+    decision = decide_stop_action(
+        stop="stuck",
+        tickets="github",
+        trusted_senders=("grok-bot",),
+    )
+    assert isinstance(decision, StopActionDecision)
+    assert decision.as_dict() == {
+        "action": "retry",
+        "command": "orch retry",
+        "sender": "grok-bot",
+        "visible": False,
+        "reason": decision.reason,
+    }
+    assert decision.reason
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (dict(stop="stuck", tickets="github", trusted_senders=("grok-bot",)), ("retry", "orch retry", "grok-bot", False)),
+        (dict(stop="stuck", tickets="github", github_app_enabled=True, trusted_senders=("grok-bot",)), ("replan", None, None, False)),
+        (dict(stop="stuck", tickets="github", github_app_enabled=True, trusted_senders=("Grok-Bot",), approver_senders=("grok-bot",)), ("retry", "orch retry", "Grok-Bot", False)),
+        (dict(stop="stuck", tickets="github", github_app_enabled=True, trusted_senders=("MaxHarris1", "factory-app[bot]"), approver_senders=("maxharris1", "factory-app[bot]"), max_senders=("maxharris1",)), ("replan", None, None, False)),
+        (dict(stop="stuck", tickets="github", trusted_senders=("MaxHarris1", "grok-bot"), max_senders=("maxharris1",)), ("retry", "orch retry", "grok-bot", False)),
+        (dict(stop="stuck", tickets="linear", github_app_enabled=True, trusted_senders=("linear:grok",)), ("retry", "kind=retry", "linear:grok", True)),
+        (dict(stop="stuck", tickets="linear", trusted_senders=("linear:max",), max_senders=("linear:max",)), ("replan", None, None, False)),
+        (dict(stop="stuck", tickets="linear", trusted_senders=("linear:Max",), max_senders=("linear:max",)), ("retry", "kind=retry", "linear:Max", True)),
+        (dict(stop="blocked", tickets="github", github_app_enabled=True, approver_senders=("factory-approver",)), ("go", "/go", "factory-approver", False)),
+        (dict(stop="blocked", tickets="github", github_app_enabled=False, approver_senders=("MaxHarris1", "factory-app[bot]", "Factory-App[BOT]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("go", "kind=go", "grok-bot", False)),
+        (dict(stop="blocked", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]", "Factory-App[BOT]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
+        (dict(stop="repeat-block", repeat_for="factory", tickets="github", github_app_enabled=False, approver_senders=("MaxHarris1", "factory-app[bot]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("go", "kind=go", "grok-bot", False)),
+        (dict(stop="repeat-block", repeat_for="factory", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]"), max_senders=("maxharris1",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
+        (dict(stop="repeat-block", repeat_for="factory", tickets="github", approver_senders=("factory-approver",)), ("go", "/go", "factory-approver", False)),
+        (dict(stop="blocked", tickets="linear", trusted_senders=("linear:max", "linear:grok"), approver_senders=("linear:max", "linear:grok"), max_senders=("linear:max",)), ("go", "kind=go", "linear:grok", True)),
+        (dict(stop="blocked", tickets="linear", trusted_senders=("linear:grok",), approver_senders=("linear:Grok",)), ("replan", None, None, False)),
+        (dict(stop="repeat-block", repeat_for="factory", tickets="linear", trusted_senders=("linear:grok",)), ("replan", None, None, False)),
+        (dict(stop="repeat-block", repeat_for="max", tickets="github", retries=5, approver_senders=("factory-approver",), trusted_senders=("grok-bot",)), ("escalate", None, None, False)),
+        (dict(stop="repeat-block", repeat_for="max", tickets="linear", trusted_senders=("linear:grok",), approver_senders=("linear:grok",)), ("escalate", None, None, False)),
+        (dict(stop="capped", tickets="github", survived_replan=True, approver_senders=("factory-approver",)), ("escalate", None, None, False)),
+        (dict(stop="capped", tickets="github", approver_senders=("factory-approver",), trusted_senders=("grok-bot",)), ("replan", None, None, False)),
+        (dict(stop="blocked", tickets="github", adds_round=True, approver_senders=("factory-approver",)), ("replan", None, None, False)),
+        (dict(stop="stuck", tickets="github", retries=1, trusted_senders=("grok-bot",)), ("retry", "orch retry", "grok-bot", False)),
+        (dict(stop="stuck", tickets="github", retries=2, trusted_senders=("grok-bot",)), ("replan", None, None, False)),
+        (dict(stop="blocked", tickets="github", retries=1, max_retries=1, approver_senders=("factory-approver",)), ("replan", None, None, False)),
+    ],
+)
+def test_decide_stop_action_matrix(
+    kwargs: dict[str, object],
+    expected: tuple[str, str | None, str | None, bool],
+) -> None:
+    decision = decide_stop_action(**kwargs)
+    assert (decision.action, decision.command, decision.sender, decision.visible) == expected
+    assert decision.reason.strip() != ""
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(stop="refused", tickets="github"),
+        dict(stop="stuck", tickets="jira"),
+        dict(stop="repeat-block", tickets="github"),
+        dict(stop="repeat-block", tickets="github", repeat_for="other"),
+        dict(stop="blocked", tickets="github", repeat_for="factory"),
+        dict(stop="stuck", tickets="github", retries=-1),
+        dict(stop="stuck", tickets="github", max_retries=-1),
+        dict(stop="stuck", tickets="github", retries=True),
+        dict(stop="stuck", tickets="github", max_retries=False),
+        dict(stop="stuck", tickets="github", github_app_enabled="yes"),
+        dict(stop="stuck", tickets="github", adds_round=1),
+        dict(stop="stuck", tickets="github", survived_replan=0),
+        dict(stop="stuck", tickets="github", trusted_senders="grok-bot"),
+        dict(stop="stuck", tickets="github", approver_senders="grok-bot"),
+        dict(stop="stuck", tickets="github", max_senders="maxharris1"),
+        dict(stop="stuck", tickets="github", trusted_senders=(123,)),
+    ],
+)
+def test_decide_stop_action_rejects_invalid_inputs(kwargs: dict[str, object]) -> None:
+    with pytest.raises(OrchestrateError):
+        decide_stop_action(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--stop", "stuck", "--tickets", "github", "--trusted-sender", "grok-bot"], ("retry", "orch retry", "grok-bot", False)),
+        (["--stop", "blocked", "--tickets", "github", "--approver-sender", "MaxHarris1", "--approver-sender", "factory-app[bot]", "--max-sender", "maxharris1", "--trusted-sender", "grok-bot"], ("go", "kind=go", "grok-bot", False)),
+        (["--stop", "blocked", "--tickets", "github", "--github-app-enabled", "--approver-sender", "MaxHarris1", "--approver-sender", "factory-app[bot]", "--max-sender", "maxharris1", "--trusted-sender", "grok-bot"], ("replan", None, None, False)),
+        (["--stop", "blocked", "--tickets", "linear", "--trusted-sender", "linear:grok", "--approver-sender", "linear:grok"], ("go", "kind=go", "linear:grok", True)),
+        (["--stop", "repeat-block", "--repeat-for", "max", "--tickets", "github"], ("escalate", None, None, False)),
+        (["--stop", "stuck", "--tickets", "github", "--retries", "2", "--trusted-sender", "grok-bot"], ("replan", None, None, False)),
+        (["--stop", "blocked", "--tickets", "github", "--adds-round", "--approver-sender", "factory-approver"], ("replan", None, None, False)),
+        (["--stop", "capped", "--tickets", "github", "--survived-replan"], ("escalate", None, None, False)),
+    ],
+)
+def test_cli_orchestrator_stop_action_outputs_json_without_db(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    expected: tuple[str, str | None, str | None, bool],
+) -> None:
+    missing_dir = tmp_path / "no-such-db-dir"
+    monkeypatch.setenv("ORCH_DB", str(missing_dir / "orch.db"))
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("stop-action must not open SQLite")),
+    )
+    rc = cli.main(["orchestrator", "stop-action", *argv])
+    out = capsys.readouterr()
+    assert rc == 0
+    assert out.err == ""
+    assert not missing_dir.exists()
+    payload = json.loads(out.out)
+    assert (payload["action"], payload["command"], payload["sender"], payload["visible"]) == expected
+    assert isinstance(payload["reason"], str) and payload["reason"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--stop", "stuck"],
+        ["--stop", "bogus", "--tickets", "github"],
+        ["--stop", "repeat-block", "--tickets", "github"],
+        ["--stop", "stuck", "--tickets", "github", "--retries", "-1"],
+        ["--stop", "stuck", "--tickets", "github", "--retries", "abc"],
+        ["--stop", "stuck", "--tickets", "github", "--unknown-flag"],
+    ],
+)
+def test_cli_orchestrator_stop_action_rejects_invalid_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    rc = cli.main(["orchestrator", "stop-action", *argv])
+    out = capsys.readouterr()
+    assert rc == 2
+    assert out.out == ""
+    assert "orch orchestrator stop-action:" in out.err
+
+
+def test_cli_orchestrator_help_mentions_stop_action(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["orchestrator", "--help"]) == 0
+    assert "stop-action" in capsys.readouterr().out
+    assert cli.main(["--help"]) == 0
+    assert "orchestrator stop-action" in capsys.readouterr().out

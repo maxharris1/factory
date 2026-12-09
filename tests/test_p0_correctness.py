@@ -694,7 +694,7 @@ def test_brief_skills_includes_kit_deslop_and_inline_avoids_duplicate_ac_prefix(
     from lib.brief.skills import builder_files
     from lib.pstack_pin import ROOT
 
-    paths = [item.path for item in builder_files("build", None)]
+    paths = [item.path for item in builder_files("build")]
     assert "skills/cursor-team-kit/deslop/SKILL.md" in paths
 
     text = TicketText(

@@ -19,8 +19,8 @@ from tests.test_rounds_and_caps import HEADS
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 PLAYBOOK = "skills/poteto-mode/playbooks/orchestrate.md"
-MAX_LINES = 161
-MAX_BYTES = 18847
+MAX_LINES = 153
+MAX_BYTES = 18100
 
 STALE = (
     r"second[^.|]*(unmet|acceptance-criterion)",
@@ -79,6 +79,7 @@ def test_every_named_orch_command_exists() -> None:
     assert "retry" in named
     assert named <= cli_commands(), sorted(named - cli_commands())
     assert cli.main(["retry", "--help"]) == 0
+    assert cli.main(["orchestrator", "stop-action", "--help"]) == 0
 
 
 def test_commands_section_names_max_and_grok_commands() -> None:
@@ -229,13 +230,16 @@ def test_factory_stop_retries_match_dispatcher_auth_without_impersonating_max(tm
     assert job_count(repeat_off.queue, "fix") == fixes_off + 1
 
     stalled = collapse(section("Stalled ticket"))
+    assert "| Stop | GitHub | Linear |" not in section("Stalled ticket")
     for phrase in (
-        "non-Max `approver_logins`",
+        "`orch orchestrator stop-action`",
+        "`--github-app-enabled`",
+        "`--trusted-sender`",
+        "`--approver-sender`",
+        "`--max-sender`",
         "`kind=go`",
-        "`github_app.enabled`",
         "Linear",
         "`orch retry`",
-        "`trusted_logins`",
         "without his exact words",
         "never ask for his words merely to continue",
         "no authorized non-Max sender",
@@ -391,10 +395,10 @@ def test_linear_stop_retries_match_dispatcher_auth_and_cli_scope(
 
     stalled = collapse(section("Stalled ticket"))
     for phrase in (
+        "`orch orchestrator stop-action`",
+        "--tickets <github|linear>",
         "`kind=retry`",
-        "`trusted_linear_users`",
-        "`approver_linear_users`",
-        "`visible=True`",
+        "`visible`",
         "or Linear ticket",
     ):
         assert phrase in stalled, f"Stalled ticket missing {phrase!r}"

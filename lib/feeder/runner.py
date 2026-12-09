@@ -1,0 +1,2824 @@
+"""The intake protocols, the run-loop types and the Feeder that runs one poll."""
+
+from __future__ import annotations
+
+import heapq
+import json
+import re
+import sqlite3
+import sys
+import uuid
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
+from typing import NamedTuple, Protocol, TypeVar
+
+from lib import attention, intake_pause, lane_limit, live_settings
+from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
+from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
+from lib.device_sync import Blocked
+from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
+from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
+from lib.dispatch.types import BaseCheck, FailedCheck, ParentFacts, ParentMerged, RetargetProof, StackParent
+from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
+from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_red, run_logs_by_job
+from lib.evidence.criteria import numbered
+from lib.factory_md import FactoryContext
+from lib.feeder.gates import (
+    PlanMode,
+    _dependents_by_blocker,
+    _factory_pull,
+    _holding,
+    _open_blockers,
+    _progress,
+    _with_dependents,
+    assignee_allowed,
+    critical_path_counts,
+    effective_tiers,
+    gate_lines,
+    github_intake_label,
+    intake_trusted,
+    plan_mode_for,
+)
+from lib.feeder.store import (
+    FED,
+    FEEDER_TABLE,
+    FEED_NOT_BEGUN,
+    FINAL,
+    HOLDING,
+    IDLE_TABLE,
+    IN_FLIGHT,
+    POLL_TABLE,
+    SPLIT_CURSOR_TABLE,
+    SPLIT_UNSETTLED_TABLE,
+    UNSTARTED,
+    _FINAL_SQL,
+    _key_order,
+    _merged_issues,
+    ensure_tables,
+    last_feeder_poll,
+)
+from lib.feeder.template import (
+    ORCHESTRATOR,
+    Defect,
+    IntakeIssue,
+    IntakeTemplate,
+    IssueRecord,
+    _bare_author,
+    _brief,
+    _existing_comment,
+    _existing_decision,
+    _go,
+    _pull_body,
+    _pull_title,
+    _stack_line,
+    _start_commit_message,
+    _ticket_name,
+    parse_intake,
+)
+from lib.feeder_gates import (
+    ATTENTION_CRITICAL_PATH,
+    ATTENTION_IDLE_BLOCKED,
+    MAIN_FIX_LABEL,
+    WAIT_REASONS,
+    GateLines,
+    Holds,
+    PathPolicy,
+    Progress,
+    Ref,
+    RefStatus,
+    Wait,
+    blocker_waits,
+    github_ref,
+    is_main_fix,
+    labels,
+    line_stop,
+    linear_status,
+    stacked_lines,
+)
+from lib.followups import has_marker, split_parent
+from lib.github_actions import TIMEOUT_SECONDS
+from lib.journeys import NO_VERIFY, map_ids, map_problems, qa_plan
+from lib.main_fix import (
+    MAIN_FIX_TABLE,
+    Close,
+    Comment as MainFixComment,
+    File,
+    MainFixRow,
+    MainRead,
+    Retire,
+    close_comment,
+    close_marker,
+    decide,
+    head_comment,
+    head_marker,
+    issue_body,
+    issue_title,
+    marked_issue_fate,
+    marker,
+)
+from lib.machines_yml import MachinesConfig
+from lib.natural_intake import INTAKE_STATE_LABEL
+from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
+from lib.pr_title import read_sources
+from lib.schema import AUT0_REPO
+from lib import routing_settings
+from lib.queue import RECIPIENTS, JobRequest, SQLiteJobQueue, _has_table, rank, set_ticket_priority
+from lib.role_router import (
+    RoutingConfig,
+    RoutingError,
+    ShareTable,
+    build_role_for_ticket_type,
+    central_routing,
+    slot_pool,
+)
+from lib.split_parent import close_split_parent, split_evidence
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+SPLIT_CURSOR_OVERLAP_SECONDS = 120  # clock skew between orch and GitHub
+SPLIT_RECHECK_SECONDS = 120  # GitHub search allows 30 reads a minute
+SPLIT_RECHECK_MAX_PER_CYCLE = 5  # cap due rechecks per repo per poll to stay well under 30 req/min
+
+FACTORY_LABEL = "factory"
+
+INTAKE_REFUSED = "intake-refused"  # needs_attention reason
+TARGET_BRANCH_MISSING = "target-branch-missing"
+
+LINEAR_PRIORITIES = (1, 2, 3, 4)  # Urgent, High, Medium, Low; 0 is no priority
+
+# A fed ticket holds room until its job is queued, at most this long: a go
+# the poller never acts on (say, an untrusted author) must not stall the
+# feeder for its harness forever.
+FED_PENDING_SECONDS = 600
+_FED_WITHOUT_JOB = f"""
+    SELECT COUNT(*) FROM {FEEDER_TABLE} AS item
+    WHERE item.state = 'fed' AND item.fed_at > ?
+      AND NOT EXISTS (
+        SELECT 1 FROM jobs
+        WHERE lower(jobs.repo) = item.repo
+          AND jobs.ticket_id = item.ticket_id
+          AND jobs.recipient != 'grok'
+      )
+"""
+
+SKILL_WALK_READS = 64
+CLAIM_SECONDS = 15 * TIMEOUT_SECONDS
+
+_FEED_BEGUN = (
+    f"FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? "
+    f"AND (branch IS NOT NULL OR state IN ({','.join('?' * len(HOLDING))}))"
+)
+_CLOSED_ON_GREEN = (
+    f"SELECT 1 FROM {MAIN_FIX_TABLE} WHERE repo = ? AND CAST(issue AS TEXT) = ? "
+    "AND state IN ('closing', 'closed-unfed')"
+)
+_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+
+Log = Callable[[str], None]
+
+
+class GitHubIntake(Protocol):
+    """GitHub reads and writes the feeder needs. Tests pass a fake."""
+
+    def github_intake(self, repo: str, label: str) -> Sequence[IntakeIssue]: ...
+
+    def branch_sha(self, repo: str, branch: str) -> str | None: ...
+
+    def create_start_commit(self, repo: str, base_sha: str, message: str) -> str: ...
+
+    def create_branch(self, repo: str, branch: str, sha: str) -> None: ...
+
+    def find_pull(self, repo: str, branch: str) -> int | None: ...
+
+    def branch_pulls(self, repo: str, branch: str) -> Sequence[int]: ...
+
+    def ahead_commits(self, repo: str, base: str, tip: str) -> Sequence[str]: ...
+
+    def open_pull_commits(self, repo: str) -> Mapping[int, OpenPull]: ...
+
+    def pull_commits(self, repo: str, base: str, head: str) -> Collection[str]: ...
+
+    def pull_state(self, repo: str, number: int) -> str: ...
+
+    def pull_base(self, repo: str, number: int) -> str: ...
+
+    def pull_landing(self, repo: str, number: int) -> ParentFacts: ...
+
+    def open_draft_pull(
+        self, repo: str, *, branch: str, base: str, title: str, body: str
+    ) -> int: ...
+
+    def pull_body(self, repo: str, number: int) -> str: ...
+
+    def set_pull_body(self, repo: str, number: int, body: str) -> None: ...
+
+    def add_labels(self, repo: str, number: int, labels: Sequence[str]) -> None: ...
+
+    def comments(self, repo: str, number: int) -> Sequence[Comment]: ...
+
+    def post_comment(self, repo: str, number: int, body: str) -> str: ...
+
+    def ref_statuses(self, refs: Collection[Ref]) -> Mapping[Ref, RefStatus]: ...
+
+    def base_checks(self, repo: str, branch: str) -> Mapping[str, BaseCheck]: ...
+
+    def tree_paths(self, repo: str, sha: str, path: str = "") -> tuple[Sequence[str], bool]: ...
+
+    def dir_names(self, repo: str, path: str, sha: str) -> Sequence[str]: ...
+
+    def file_repo_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str,
+        labels: tuple[str, ...],
+        marker: str,
+        since: float,
+        *,
+        before_post: Callable[[], None],
+    ) -> int: ...
+
+    def marked_issues(self, repo: str, marker: str, since: float) -> tuple[int, ...]: ...
+
+    def close_issue(
+        self, repo: str, number: int, comment: str | None, *, completed: bool = False
+    ) -> None: ...
+
+    def remove_issue_label(self, repo: str, number: int, label: str) -> None: ...
+
+    def closed_issues_since(self, repo: str, since: float) -> Sequence[IssueRecord]: ...
+
+    def split_children(self, repo: str, parent: int) -> Sequence[IssueRecord]: ...
+
+    def issue_record(self, repo: str, number: int) -> IssueRecord: ...
+
+    def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str: ...
+
+    def issue_state(self, repo: str, number: int) -> str: ...
+
+    def failed_run_logs(self, repo: str, run_id: str) -> Mapping[str, str]: ...
+
+
+class _ClaimLost(Exception):
+    pass
+
+
+class LinearIntake(Protocol):
+    def linear_intake(
+        self,
+        project_ids: frozenset[str],
+        state: str,
+        assignees: Mapping[str, frozenset[str]],
+    ) -> Sequence[IntakeIssue]: ...
+
+    def linear_comments(self, issue_id: str) -> Sequence[Comment]: ...
+
+    def post_linear_comment(self, issue_id: str, body: str) -> str: ...
+
+
+class FanOut(Protocol):
+    """Runs read over items, maybe in parallel. Results come back in input
+    order; an Exception a read raises is that item's result."""
+
+    def __call__(self, items: Sequence[_T], read: Callable[[_T], _R]) -> list[_R | Exception]: ...
+
+
+def inline_fan_out(items: Sequence[_T], read: Callable[[_T], _R]) -> list[_R | Exception]:
+    outcomes: list[_R | Exception] = []
+    for item in items:
+        try:
+            outcomes.append(read(item))
+        except Exception as exc:
+            outcomes.append(exc)
+    return outcomes
+
+
+@dataclass(frozen=True)
+class FeedReport:
+    fed: tuple[TicketRef, ...] = ()
+    eligible: int = 0
+    waiting: int = 0
+    blocked: int = 0
+    errors: int = 0
+    refused: int = 0
+    natural_queued: int = 0
+
+
+@dataclass(frozen=True)
+class _MainLine:
+    project: Project
+    label: str
+    required: tuple[str, ...]
+    read: MainRead
+
+
+@dataclass
+class _Candidate:
+    project: Project
+    context: FactoryContext
+    issue: IntakeIssue
+
+    lines: GateLines = GateLines()
+    template: IntakeTemplate = IntakeTemplate()
+    unblocks: int = 0
+    effective_tier: int | None = None
+
+    @property
+    def harness(self) -> str:
+        return self.context.config.builder_harness
+
+    @property
+    def base(self) -> str | None:
+        if self.template.target_branch is not None:
+            return self.template.target_branch
+        intake = self.project.intake
+        if intake is not None and intake.base_branches and self.issue.linear_project is None:
+            return None
+        return self.project.base_for(self.issue.linear_project) or self.context.config.base_branch
+
+    @property
+    def target_source(self) -> str:
+        return "project" if self.template.target_branch is None else "ticket"
+
+    @property
+    def line(self) -> tuple[str, str | None]:
+        return (self.project.repo.lower(), self.base)
+
+    @property
+    def own_tier(self) -> int | None:
+        intake = self.project.intake
+        assert intake is not None
+        labels = {label.lower() for label in self.issue.labels}
+        for index, label in enumerate(intake.priority_labels):
+            if label.lower() in labels:
+                return index
+        if intake.priority_from_linear and self.issue.priority in LINEAR_PRIORITIES:
+            return LINEAR_PRIORITIES.index(self.issue.priority)
+        return 0 if self.issue.urgent else None
+
+    @property
+    def ref(self) -> Ref:
+        return Ref(self.issue.tracker, self.issue.repo.lower(), self.issue.key)  # type: ignore[arg-type]
+
+    def order(self) -> tuple[bool, int, int, int, float, tuple[int, int, str]]:
+        return (
+            *rank(tier=self.effective_tier, urgent=self.issue.urgent, resume=False, bug=self.issue.bug,
+                  unblocks=self.unblocks),
+            self.issue.created_at,
+            _key_order(self.issue.key),
+        )
+
+
+@dataclass(frozen=True)
+class _Holder:
+    """A fed ticket's feeder row: its gate lines, PR, whether its PR ended
+    (`released`), its dispatcher ticket, whether it last held as capped and
+    whether its PR's status is still read (`watch`: unreleased, or fed or
+    done, so a later abandoned label retires it)."""
+
+    lines: GateLines
+    pull: Ref | None
+    released: bool
+    ticket: tuple[str, str] | None
+    capped_release: bool
+    watch: bool
+
+
+class _StateWrite(NamedTuple):
+    # Field order is the parameter order of the UPDATE in Feeder._set_states.
+    state: str
+    error: str | None
+    reason: str | None
+    repo: str
+    issue: str
+
+
+def _ticket_ref(repo: str, value: str) -> Ref:
+    number = value.removeprefix("#")
+    return github_ref(repo, number) if number.isdigit() else Ref("linear", repo.lower(), value)
+
+
+def _state_write(
+    candidate: _Candidate, state: str, *, error: str | None = None, reason: str | None = None
+) -> _StateWrite:
+    return _StateWrite(state, error, reason, candidate.issue.repo.lower(), candidate.issue.key)
+
+
+class _Held(Exception):
+    def __init__(self, wait: Wait):
+        super().__init__(wait.reason)
+        self.wait = wait
+
+
+class _SplitParent(Exception):
+    def __init__(self, evidence: str):
+        super().__init__(evidence)
+        self.evidence = evidence
+
+
+def resolve_verify_dir(github: GitHubIntake, repo: str, verify: str, sha: str) -> str:
+    tail = f"/{verify}/SKILL.md"
+    folders = [""]
+    best: str | None = None
+    reads = 0
+    while folders and (best is None or folders[0] < best):
+        if reads == SKILL_WALK_READS:
+            raise RuntimeError(f"verify skill {verify} not found in {SKILL_WALK_READS} tree reads")
+        prefix = heapq.heappop(folders)
+        folder = prefix.removesuffix("/")
+        tree, truncated = github.tree_paths(repo, sha, folder)
+        reads += 1
+        paths = [prefix + path for path in tree]
+        if truncated:
+            for name in github.dir_names(repo, folder, sha):
+                if name.endswith("/"):
+                    heapq.heappush(folders, prefix + name)
+                else:
+                    paths.append(prefix + name)
+        best = min((path for path in (*paths, best) if path and ("/" + path).endswith(tail)), default=None)
+    if best is None:
+        raise RuntimeError(f"verify skill {verify} not found at {sha}")
+    return best.removesuffix("/SKILL.md")
+
+
+class Feeder:
+    def __init__(
+        self,
+        queue: SQLiteJobQueue,
+        config: OrchConfig,
+        machines: MachinesConfig | None,
+        *,
+        github: GitHubIntake,
+        linear: LinearIntake | None,
+        factory_for: Callable[[Project], FactoryContext],
+        head: Callable[[], str | None],
+        log: Log | None = None,
+        fan_out: FanOut = inline_fan_out,
+    ):
+        self.queue = queue
+        self.config = config
+        self.machines = machines
+        self.head = head
+        self.github = github
+        self.linear = linear
+        self.factory_for = factory_for
+        self.fan_out = fan_out
+        self.log = log or (lambda line: None)
+        self._base_notes: set[tuple[str, int, str, str, str]] = set()
+        self.ledger: LockLedger | None = None
+        with self.queue.connect() as connection:
+            ensure_tables(connection)
+
+    @property
+    def projects(self) -> tuple[Project, ...]:
+        return tuple(project for project in self.config.projects if project.intake is not None)
+
+    # -- one poll ------------------------------------------------------------
+
+    def feed_once(self) -> FeedReport:
+        now = self.queue.now()
+        if not self._retire_abandoned():
+            self.log("feeder: abandoned rows not retired, orch.db is locked; retrying next poll")
+        contexts, context_errors = self._contexts()
+        context_errors += self._close_split_parents(contexts, now)
+        mains, main_errors = self._main_reads(contexts)
+        main_errors += self._file_main_fixes(mains, now)
+        candidates, read_repos, read_errors = self._candidates(contexts)
+        read_errors += context_errors + main_errors
+        if not self._record_seen(candidates, now):
+            self.log("feeder: intake not recorded, orch.db is locked; feeding next poll")
+            return FeedReport(eligible=len(candidates), errors=read_errors + 1)
+        self._mark_done()
+        with self.queue.connect() as connection:
+            paused = intake_pause.read(connection)
+        states = {candidate.ref: self._state(candidate) for candidate in candidates}
+        begun = {c.ref for c in candidates if self._row(c)["branch"] is not None}
+        split = {c.ref for c in candidates if states[c.ref] == "split-parent"}
+        refusable = {
+            c.ref
+            for c in candidates
+            if states[c.ref] in UNSTARTED or (states[c.ref] in IN_FLIGHT and c.ref not in begun)
+        }
+        malformed = {c.ref for c in candidates if c.ref in refusable and c.template.defects}
+        targets, target_errors = self._target_holds(candidates, begun, split | malformed, read_repos, now)
+        parent_holds, parent_errors = self._stack_parents(
+            candidates, refusable, begun, split | malformed | targets.keys()
+        )
+        targets.update(parent_holds)
+        unread, map_errors = self._add_map_defects(candidates, states, targets.keys())
+        refused = {
+            candidate.ref
+            for candidate in candidates
+            if candidate.ref in refusable
+            and candidate.template.defects
+            and candidate.ref not in split
+        }
+        skip = refused | split
+        writes = [self._refuse(candidate) for candidate in candidates if candidate.ref in refused]
+        writes += [_state_write(c, "eligible") for c in candidates if c.ref in unread - skip]
+        self._sync_intake_attention(
+            [c for c in candidates if c.ref in refused], read_repos, now
+        )
+        waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
+            candidates, states, skip
+        )
+        stops, stop_errors = self._line_stops(candidates, begun, skip | targets.keys(), mains)
+        for candidate in candidates:
+            candidate.unblocks = unblocks[candidate.ref]
+            candidate.effective_tier = tiers[candidate.ref]
+        self._record_priority(candidates, now)
+        if gate_read:
+            self._sync_attention(waits, critical, read_repos, read_errors == 0, now)
+        central, share_table = self._live_routing()
+        build_harnesses = {
+            candidate.ref: self._candidate_build_harnesses(candidate, central, share_table)
+            for candidate in candidates
+        }
+        review_harnesses = {
+            candidate.ref: self._candidate_review_harnesses(candidate, central, share_table)
+            for candidate in candidates
+        }
+        all_build = {h for hs in build_harnesses.values() for h in hs}
+        room, shared_devices = self._room_and_sharing(all_build, now)
+        share_room = self._share_room(candidates, now, harnesses_for=build_harnesses)
+        fed: list[TicketRef] = []
+        waiting = 0
+        blocked = 0
+        blocked_on: list[tuple[_Candidate, Wait]] = []
+        busy = {candidate.ref.repo for candidate in candidates} if paused else set()
+        errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + (0 if gate_read else 1)
+        order = sorted(candidates, key=lambda item: (states[item.ref] not in IN_FLIGHT, *item.order()))
+        while order:
+            candidate = next(
+                (c for c in order if states[c.ref] in IN_FLIGHT or share_room.get(c.ref.repo, 0) > 0),
+                order[0],
+            )
+            order.remove(candidate)
+            if candidate.ref in skip or candidate.ref in unread:
+                continue
+            state = self._state(candidate)
+            if state in FINAL:
+                continue
+            wait = None
+            if candidate.ref not in begun:
+                wait = targets.get(candidate.ref) or line_stop(stops.get(candidate.line), candidate.issue.labels)
+            if wait is None and state in UNSTARTED:
+                wait = waits.get(candidate.ref) or holds.collision(candidate.ref, candidate.lines)
+            if wait is not None:
+                writes.append(_state_write(candidate, "waiting-blocked", reason=wait.reason))
+                if wait.open_blockers and candidate.ref.tracker == "github":
+                    blocked_on.append((candidate, wait))
+                blocked += 1
+                continue
+            eligible_builders = build_harnesses[candidate.ref]
+            eligible_reviewers = review_harnesses[candidate.ref]
+            builder_refused = bool(eligible_builders) and all(
+                h in self.config.refused_harnesses for h in eligible_builders
+            )
+            reviewer_refused = bool(eligible_reviewers) and all(
+                h in self.config.refused_harnesses for h in eligible_reviewers
+            )
+            if builder_refused or reviewer_refused:
+                refused_role = (
+                    f"builder harness {', '.join(eligible_builders)}"
+                    if builder_refused
+                    else f"reviewer harness {', '.join(eligible_reviewers)}"
+                )
+                reason = f"{refused_role} is in refused_harnesses"
+                writes.append(_state_write(candidate, "waiting-blocked", reason=reason))
+                blocked += 1
+                self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
+                continue
+            if paused and candidate.ref not in begun:
+                writes.append(_state_write(candidate, "waiting-blocked", reason=paused.reason))
+                blocked += 1
+                continue
+            chosen = next((h for h in eligible_builders if room.get(h, 0) > 0), None)
+            if chosen is None:
+                if state not in IN_FLIGHT:
+                    writes.append(_state_write(candidate, "waiting-capacity"))
+                busy.add(candidate.ref.repo)
+                waiting += 1
+                continue
+            affected = [h for h in room if h == chosen or h in shared_devices.get(chosen, ())]
+            for h in affected:
+                room[h] -= 1
+            sharing = holds.co_holders(candidate.ref, candidate.lines)
+            holds.take(candidate.ref, (), _holding(candidate.lines, candidate.ref in capped))
+            self._go_published = False
+            try:
+                ref = self._feed(candidate, now, holds)
+            except _Held as held:
+                holds.drop(candidate.ref)
+                for h in affected:
+                    room[h] += 1
+                writes.append(_state_write(candidate, "waiting-blocked", reason=held.wait.reason))
+                blocked += 1
+                continue
+            except _SplitParent as refusal:
+                holds.drop(candidate.ref)
+                for h in affected:
+                    room[h] += 1
+                reason = f"already split into parts ({refusal.evidence})"
+                writes.append(_state_write(candidate, "split-parent", reason=reason))
+                self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
+                continue
+            except Exception as exc:  # one ticket's failure never stops the poll
+                if not self._go_published:
+                    holds.drop(candidate.ref)
+                errors += 1
+                writes.append(_state_write(candidate, "error", error=safe_ship_error(exc)))
+                self.log(
+                    f"feeder: {candidate.issue.repo}#{candidate.issue.key} "
+                    f"not fed yet: {safe_ship_error(exc)}"
+                )
+                continue
+            if ref is None:
+                holds.drop(candidate.ref)
+                for h in affected:
+                    room[h] += 1
+                self.log(
+                    f"feeder: {candidate.issue.repo}#{candidate.issue.key} not fed: "
+                    "its PR was closed or merged"
+                )
+                continue
+            fed.append(ref)
+            busy.add(candidate.ref.repo)
+            if candidate.ref.repo in share_room:
+                share_room[candidate.ref.repo] -= 1
+            self.log(f"feeder: fed {candidate.issue.repo}#{candidate.issue.key} as {ref.ticket_id}")
+            if sharing:
+                shares = "; ".join(
+                    f"{path} with {labels(holders, candidate.ref.repo)}"
+                    for path, holders in sharing.items()
+                )
+                self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} shares {shares}")
+        self._set_states(writes)
+        if gate_read:
+            self._sync_idle(blocked_on, busy, read_repos, now)
+        natural_queued, natural_errors = (0, 0) if paused else self._feed_natural_intake(contexts)
+        errors += natural_errors
+        return FeedReport(
+            fed=tuple(fed),
+            eligible=len(candidates),
+            waiting=waiting,
+            blocked=blocked,
+            errors=errors,
+            refused=len(refused),
+            natural_queued=natural_queued,
+        )
+
+    def _retire_abandoned(self) -> bool:
+        """A fed or done row whose ticket the dispatcher abandoned is abandoned, or split-parent if auto-split."""
+        with self.queue.connect() as connection:
+            if not _has_table(connection, "ticket_state"):
+                return True
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(ticket_state)")}
+            if not {"repo", "ticket_id", "workflow_state"} <= columns:
+                return True
+            split = "0"
+            if _has_table(connection, "ticket_transitions"):
+                split = """EXISTS (
+                    SELECT 1 FROM ticket_transitions AS transition
+                    WHERE lower(transition.repo) = feed.repo AND transition.ticket_id = feed.ticket_id
+                      AND transition.to_state = 'abandoned' AND transition.source = 'plan-auto-split'
+                )"""
+            found = connection.execute(
+                f"""
+                SELECT feed.repo, feed.issue, feed.pr_number, {split}
+                FROM {FEEDER_TABLE} AS feed
+                WHERE feed.state IN ({",".join("?" * len(FED))}) AND feed.ticket_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM ticket_state AS ticket
+                    WHERE lower(ticket.repo) = feed.repo AND ticket.ticket_id = feed.ticket_id
+                      AND ticket.workflow_state = 'abandoned'
+                  )
+                """,
+                FED,
+            ).fetchall()
+        if not found:
+            return True
+        retired = [
+            (repo, issue, "split-parent", f"split into parts on PR #{pull}") if is_split
+            else (repo, issue, "abandoned", "ticket abandoned")
+            for repo, issue, pull, is_split in found
+        ]
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.executemany(
+                f"UPDATE {FEEDER_TABLE} SET state = ?, waiting_reason = ?, released = 1, error = NULL "
+                f"WHERE repo = ? AND issue = ? AND state IN ({','.join('?' * len(FED))})",
+                [(state, reason, repo, issue, *FED) for repo, issue, state, reason in retired],
+            )
+
+        if not bookkeeping_write(
+            self.queue.connect, work, site="_retire_abandoned", ledger=self.ledger
+        ):
+            return False
+        for repo, issue, _, reason in retired:
+            self.log(f"feeder: retired {repo}#{issue}: {reason}")
+        return True
+
+    def _contexts(self) -> tuple[list[tuple[Project, FactoryContext]], int]:
+        found: list[tuple[Project, FactoryContext]] = []
+        errors = 0
+        projects = self.projects
+        for project, context in zip(projects, self.fan_out(projects, self.factory_for)):
+            if isinstance(context, Exception):
+                errors += 1
+                self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(context)}")
+                continue
+            found.append((project, context))
+        return found, errors
+
+    def _close_split_parents(
+        self, contexts: Sequence[tuple[Project, FactoryContext]], now: float
+    ) -> int:
+        errors = 0
+        for project, context in contexts:
+            label = github_intake_label(project, context.config.tickets)
+            if label is None:
+                continue
+            errors += self._close_repo_split_parents(project.repo, label, now)
+        return errors
+
+    def _close_repo_split_parents(self, repo: str, label: str, now: float) -> int:
+        from lib.poll_source import QuotaDeferred
+
+        key = repo.lower()
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                f"SELECT at FROM {SPLIT_CURSOR_TABLE} WHERE repo = ?", (key,)
+            ).fetchone()
+            pending = dict(connection.execute(
+                f"SELECT parent, checked_at FROM {SPLIT_UNSETTLED_TABLE} WHERE repo = ?", (key,)
+            ).fetchall())
+            fresh = {
+                int(issue) for (issue,) in connection.execute(
+                    f"SELECT issue FROM {FEEDER_TABLE} WHERE repo = ? AND tracker = 'github' "
+                    "AND state = 'split-parent' AND split_noted = 0",
+                    (key,),
+                ) if str(issue).isdigit()
+            }
+            if row is not None:
+                cursor = float(row[0])
+            else:
+                last = last_feeder_poll(connection)
+                cursor = now if last is None else last - SPLIT_CURSOR_OVERLAP_SECONDS
+        try:
+            closed = self.github.closed_issues_since(repo, cursor)
+        except Exception as exc:
+            self.log(f"feeder: cannot read closed issues for {repo}: {safe_ship_error(exc)}")
+            return 1
+        errors = 0
+        triggers: dict[int, list[IssueRecord]] = {}
+        for record in closed:
+            parent = split_parent(record.body)
+            if record.reason == "completed" and parent is not None:
+                triggers.setdefault(parent, []).append(record)
+        noted: list[int] = []
+        merged_parents: set[int] = set()
+        unnoted = sorted(self._merged_issues(repo, unnoted=True))
+        records = self.fan_out(unnoted, lambda issue: self.github.issue_record(repo, issue))
+        for issue, record in zip(unnoted, records):
+            if isinstance(record, Exception):
+                errors += 1
+                self.log(f"feeder: cannot read merged part {repo}#{issue}: {safe_ship_error(record)}")
+                continue
+            noted.append(issue)
+            parent = split_parent(record.body)
+            if parent is not None:
+                merged_parents.add(parent)
+        due_all = sorted((at, parent) for parent, at in pending.items() if now - at >= SPLIT_RECHECK_SECONDS)
+        due = {parent for _, parent in due_all[:SPLIT_RECHECK_MAX_PER_CYCLE]}
+        check = merged_parents | due | fresh | (triggers.keys() - pending.keys())
+        merged = self._merged_issues(repo) if check else frozenset()
+        unsettled = {parent: at for parent, at in pending.items() if parent not in check}
+        ordered_check = sorted(check)
+        checked_fresh: set[int] = set()
+        for idx, parent in enumerate(ordered_check):
+            try:
+                outcome = close_split_parent(
+                    self.github, repo, parent, triggers.get(parent, ()), merged, label
+                )
+            except QuotaDeferred as exc:
+                errors += 1
+                self.log(f"feeder: deferring split-parent checks for {repo} at #{parent}: {safe_ship_error(exc)}")
+                for rem in ordered_check[idx:]:
+                    if rem in pending:
+                        unsettled[rem] = pending[rem]
+                    elif rem not in fresh:
+                        unsettled[rem] = 0.0
+                break
+            except Exception as exc:
+                errors += 1
+                unsettled[parent] = now
+                self.log(f"feeder: cannot close split parent {repo}#{parent}: {safe_ship_error(exc)}")
+                continue
+            if parent in fresh:
+                checked_fresh.add(parent)
+            if outcome == "parts-open":
+                unsettled[parent] = now
+            elif outcome == "closed":
+                self.log(f"feeder: closed split parent {repo}#{parent} (all parts merged)")
+        if not closed and not check and not noted:
+            return errors
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                f"INSERT INTO {SPLIT_CURSOR_TABLE} (repo, at) VALUES (?, ?) "
+                "ON CONFLICT(repo) DO UPDATE SET at = excluded.at",
+                (key, now - SPLIT_CURSOR_OVERLAP_SECONDS),
+            )
+            connection.execute(f"DELETE FROM {SPLIT_UNSETTLED_TABLE} WHERE repo = ?", (key,))
+            connection.executemany(
+                f"INSERT INTO {SPLIT_UNSETTLED_TABLE} (repo, parent, checked_at) VALUES (?, ?, ?)",
+                [(key, parent, at) for parent, at in sorted(unsettled.items())],
+            )
+            connection.executemany(
+                f"UPDATE {FEEDER_TABLE} SET split_noted = 1 WHERE repo = ? AND issue = ?",
+                [(key, str(issue)) for issue in sorted({*noted, *checked_fresh})],
+            )
+
+        bookkeeping_write(self.queue.connect, work, site="_close_split_parents", ledger=self.ledger)
+        return errors
+
+    def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
+        with self.queue.connect() as connection:
+            return _merged_issues(connection, repo, unnoted=unnoted)
+
+    def _candidates(
+        self, contexts: Sequence[tuple[Project, FactoryContext]]
+    ) -> tuple[list[_Candidate], set[str], int]:
+        found: list[_Candidate] = []
+        read: set[str] = set()
+        errors = 0
+        started = self._started()
+        rows = self._main_fix_rows()
+        labels = {
+            index: label
+            for index, (project, context) in enumerate(contexts)
+            if not project.linear_project_ids
+            and (label := github_intake_label(project, context.config.tickets)) is not None
+        }
+        reads = [(contexts[index][0].repo, label) for index, label in labels.items()]
+        github = dict(zip(labels, self.fan_out(reads, lambda read: self.github.github_intake(*read))))
+        for index, (project, context) in enumerate(contexts):
+            intake = project.intake
+            assert intake is not None
+            issues: Sequence[IntakeIssue] | Exception
+            if project.linear_project_ids:
+                if self.linear is None or intake.linear_state is None:
+                    continue
+                try:
+                    issues = self.linear.linear_intake(
+                        project.linear_project_ids, intake.linear_state, intake.linear_assignees
+                    )
+                except Exception as exc:
+                    issues = exc
+            elif index in github:
+                issues = github[index]
+            else:
+                continue
+            if isinstance(issues, Exception):
+                errors += 1
+                self.log(f"feeder: cannot read intake for {project.repo}: {safe_ship_error(issues)}")
+                continue
+            read.add(project.repo.lower())
+            trusted = intake_trusted(self.config, project)
+            local = [active for active in rows if active.repo.lower() == project.repo.lower()]
+            for issue in issues:
+                if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
+                    continue
+                row = None
+                if issue.tracker == "github" and is_main_fix(issue.labels):
+                    row = next((active for active in local if has_marker(issue.body, active.marker)), None)
+                fate = "feed" if row is None else marked_issue_fate(row, int(issue.key))
+                if fate == "close":
+                    try:
+                        self.github.close_issue(
+                            project.repo,
+                            int(issue.key),
+                            f"Closing as a duplicate of #{row.issue}, the main-fix issue for this red streak.",
+                        )
+                    except Exception as exc:
+                        errors += 1
+                        self.log(
+                            f"feeder: cannot close main-fix duplicate {project.repo}#{issue.key}: "
+                            f"{safe_ship_error(exc)}"
+                        )
+                if fate != "feed":
+                    continue
+                if (issue.repo.lower(), issue.key) in started:
+                    continue
+                if not assignee_allowed(project, issue):
+                    continue
+                if issue.applied_by is None:
+                    self.log(f"feeder: {issue.repo}#{issue.key} skipped: no applied_by")
+                    continue
+                if issue.applied_by not in trusted:
+                    continue
+                found.append(
+                    _Candidate(
+                        project=project,
+                        context=context,
+                        issue=issue,
+                        lines=gate_lines(issue),
+                        template=parse_intake(issue.body, issue.labels, head=self._branch_for(issue)),
+                    )
+                )
+        return found, read, errors
+
+    def _feeder_started_keys(self) -> set[tuple[str, str]]:
+        """(repo, issue) already feeding, fed, done, closed or abandoned."""
+        keep = (*IN_FLIGHT, *FINAL)
+        with self.queue.connect() as connection:
+            rows = connection.execute(
+                f"SELECT repo, issue FROM {FEEDER_TABLE} "
+                f"WHERE state IN ({','.join('?' * len(keep))})",
+                keep,
+            ).fetchall()
+        return {(str(repo).lower(), str(issue)) for repo, issue in rows}
+
+    def _feed_natural_intake(
+        self, contexts: Sequence[tuple[Project, FactoryContext]]
+    ) -> tuple[int, int]:
+        """Route rough issues on natural_label / natural_linear_state to D31 intake.
+        """
+        natural_projects = [
+            (project, context)
+            for project, context in contexts
+            if project.intake is not None
+            and (
+                (
+                    bool(project.linear_project_ids)
+                    and self.linear is not None
+                    and project.intake.natural_linear_state is not None
+                )
+                or (
+                    not project.linear_project_ids
+                    and context.config.tickets == "github"
+                    and project.intake.natural_label is not None
+                )
+            )
+        ]
+        if not natural_projects:
+            return 0, 0
+        started = self._started() | self._feeder_started_keys()
+        queued = 0
+        errors = 0
+        for project, context in natural_projects:
+            intake = project.intake
+            assert intake is not None
+            try:
+                if project.linear_project_ids:
+                    assert self.linear is not None and intake.natural_linear_state is not None
+                    signal_name = intake.natural_linear_state
+                    issues = self.linear.linear_intake(
+                        project.linear_project_ids,
+                        intake.natural_linear_state,
+                        intake.linear_assignees,
+                    )
+                else:
+                    assert intake.natural_label is not None
+                    signal_name = intake.natural_label
+                    issues = self.github.github_intake(project.repo, intake.natural_label)
+            except Exception as exc:
+                errors += 1
+                self.log(
+                    f"feeder: cannot read natural intake for {project.repo}: "
+                    f"{safe_ship_error(exc)}"
+                )
+                continue
+            trusted = intake_trusted(self.config, project)
+            strict_label = intake.label.lower() if intake.label is not None else None
+            for issue in issues:
+                if issue.repo.lower() != project.repo.lower() or not _KEY.fullmatch(issue.key):
+                    continue
+                lower_labels = {label.lower() for label in issue.labels}
+                if issue.tracker == "github" and strict_label is not None and strict_label in lower_labels:
+                    continue
+                if (issue.repo.lower(), issue.key) in started:
+                    continue
+                if not assignee_allowed(project, issue):
+                    continue
+                if issue.applied_by is None:
+                    self.log(f"feeder: {issue.repo}#{issue.key} natural intake skipped: no applied_by")
+                    continue
+                if issue.applied_by not in trusted:
+                    continue
+                dedupe_key = f"intake-clarify:{project.repo.lower()}:{issue.key}"
+                with self.queue.connect() as connection:
+                    if connection.execute(
+                        "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
+                    ).fetchone():
+                        continue
+                ticket_id, link = issue.key, issue.url
+                if not project.linear_project_ids:
+                    try:
+                        number = self._open_natural_pull(project, context, issue)
+                    except Exception as exc:
+                        errors += 1
+                        self.log(
+                            f"feeder: cannot open natural intake PR for {project.repo}#{issue.key}: "
+                            f"{safe_ship_error(exc)}"
+                        )
+                        continue
+                    ticket_id = str(number)
+                    link = f"https://github.com/{project.repo}/pull/{number}"
+                payload: dict[str, object] = {
+                    "project_bot": project.grok_bot,
+                    "detail": (
+                        f"{_ticket_name(issue)} entered natural intake ({signal_name}): "
+                        "run D31 clarifying questions before posting brief and go."
+                    ),
+                    "link": link,
+                    "ticket_url": issue.url,
+                    "tracker": issue.tracker,
+                    "signal": signal_name,
+                    "natural_intake": True,
+                }
+                if project.repo.lower() != AUT0_REPO:
+                    payload["title"] = " ".join(issue.title.split())[:180]
+                request = JobRequest(
+                    repo=project.repo,
+                    ticket_id=ticket_id,
+                    action="intake-clarify",
+                    recipient="grok",
+                    source_comment_id=f"feeder-natural-intake:{issue.key}",
+                    timeout_seconds=resolve_job_timeout(self.config, project.repo) * 60,
+                    detail=json.dumps(payload, sort_keys=True),
+                )
+                with self.queue.connect() as connection:
+                    before = connection.total_changes
+                    self.queue.enqueue_in_transaction(connection, request, dedupe_key=dedupe_key)
+                    inserted = connection.total_changes > before
+                if inserted:
+                    queued += 1
+                    self.log(
+                        f"feeder: queued intake-clarify for {project.repo}#{issue.key} "
+                        f"({signal_name})"
+                    )
+        return queued, errors
+
+    def _open_natural_pull(self, project: Project, context: FactoryContext, issue: IntakeIssue) -> int:
+        repo = project.repo
+        branch = self._branch_for(issue)
+        number = self.github.find_pull(repo, branch)
+        if number is None:
+            base = project.base_for(None) or context.config.base_branch
+            if self.github.branch_sha(repo, branch) is None:
+                base_sha = self.github.branch_sha(repo, base)
+                if base_sha is None:
+                    raise ValueError(f"base branch {base} does not exist on {repo}")
+                start = self.github.create_start_commit(
+                    repo, base_sha, _start_commit_message(issue)
+                )
+                self.github.create_branch(repo, branch, start)
+            number = self.github.open_draft_pull(
+                repo, branch=branch, base=base, title=_pull_title(issue), body=_pull_body(issue)
+            )
+        self.github.add_labels(repo, number, (FACTORY_LABEL, INTAKE_STATE_LABEL))
+        return number
+
+    # -- intake template (#204) ------------------------------------------------------
+
+    def _refuse(self, candidate: _Candidate) -> _StateWrite:
+        """Wake Grok once per defect set; the refused-intake state is the
+        caller's to write."""
+        issue = candidate.issue
+        defects = candidate.template.defects
+        reason = "; ".join(defect.reason for defect in defects)
+        repo = candidate.project.repo
+        codes = sorted({defect.code for defect in defects})
+        detail = (
+            f"{_ticket_name(issue)} was not fed: its body fails the intake template "
+            f"(#204): {reason}"
+        )
+        self.queue.enqueue(
+            JobRequest(
+                repo=repo,
+                ticket_id=issue.key,
+                action="refused",
+                recipient="grok",
+                source_comment_id=f"feeder-intake:{issue.key}",
+                timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
+                detail=json.dumps(
+                    {
+                        "project_bot": candidate.project.grok_bot,
+                        "detail": detail,
+                        "ticket_url": issue.url,
+                        "link": issue.url,
+                        "defects": codes,
+                    },
+                    sort_keys=True,
+                ),
+            ),
+            dedupe_key=f"feeder-intake:{repo.lower()}:{issue.key}:{','.join(codes)}",
+        )
+        self.log(f"feeder: {issue.repo}#{issue.key} refused at intake: {reason}")
+        return _state_write(candidate, "refused-intake", reason=reason)
+
+    def _add_map_defects(
+        self, candidates: Sequence[_Candidate], states: Mapping[Ref, str], held: Collection[Ref]
+    ) -> tuple[set[Ref], int]:
+        maps: dict[tuple[str, str | None, str], frozenset[str] | None] = {}
+        unread: set[Ref] = set()
+        errors = 0
+        for candidate in candidates:
+            journeys = candidate.template.journeys
+            if not journeys or states[candidate.ref] not in UNSTARTED or candidate.ref in held:
+                continue
+            qa = candidate.context.config.qa
+            verify = qa.verify if qa else None
+            if verify is None:
+                found = [NO_VERIFY]
+            else:
+                key = (candidate.project.repo.lower(), candidate.base, verify)
+                if key not in maps:
+                    maps[key] = self._map_ids(candidate.project.repo, candidate.base, verify)
+                    errors += maps[key] is None
+                ids = maps[key]
+                if ids is None:
+                    unread.add(candidate.ref)
+                    continue
+                found = map_problems(journeys, ids)
+            if found:
+                defects = tuple(Defect(code, reason) for code, reason in found)
+                template = candidate.template
+                candidate.template = replace(template, defects=template.defects + defects)
+        return unread, errors
+
+    def _map_ids(self, repo: str, base: str | None, verify: str) -> frozenset[str] | None:
+        try:
+            sha = self.github.branch_sha(repo, base) if base else None
+            if sha is not None:
+                skill = resolve_verify_dir(self.github, repo, verify, sha)
+                return map_ids(self.github.dir_names(repo, f"{skill}/features", sha))
+            why = f"no {base or 'base'} branch"
+        except Exception as exc:
+            why = safe_ship_error(exc)
+        self.log(f"feeder: {repo}@{base} feature map unreadable: {why}")
+        return None
+
+    def _sync_intake_attention(
+        self, refused: Sequence[_Candidate], repos: set[str], now: float
+    ) -> None:
+        flags = {
+            (c.issue.repo.lower(), c.issue.key, INTAKE_REFUSED): "; ".join(
+                defect.reason for defect in c.template.defects
+            )
+            for c in refused
+        }
+        with self.queue.connect() as connection:
+            attention.sync(connection, (INTAKE_REFUSED,), repos, flags, now)
+
+    def _main_reads(
+        self, contexts: Sequence[tuple[Project, FactoryContext]]
+    ) -> tuple[dict[tuple[str, str], _MainLine], int]:
+        eligible: list[tuple[Project, str, str, tuple[str, ...]]] = []
+        for project, context in contexts:
+            intake = project.intake
+            assert intake is not None
+            config = context.config
+            label = github_intake_label(project, config.tickets)
+            if label is None or intake.base_branches or not config.required_checks:
+                continue
+            base = project.base_for(None) or config.base_branch
+            eligible.append((project, label, base, tuple(config.required_checks)))
+        reds = self.fan_out(
+            [(project.repo, base, required) for project, _, base, required in eligible], self._base_red
+        )
+        lines: dict[tuple[str, str], _MainLine] = {}
+        errors = 0
+        for (project, label, base, required), red in zip(eligible, reds):
+            if isinstance(red, Exception):
+                errors += 1
+                self.log(f"feeder: cannot read main CI for {project.repo}@{base}: {safe_ship_error(red)}")
+                read = MainRead(None, True)
+            else:
+                read = MainRead(red, False)
+            lines[(project.repo.lower(), base)] = _MainLine(project, label, required, read)
+        return lines, errors
+
+    def _base_red(self, line: tuple[str, str, Sequence[str]]) -> MainRed | None:
+        repo, base, required = line
+        return main_red(self.github.base_checks(repo, base), required)
+
+    def _file_main_fixes(self, lines: Mapping[tuple[str, str], _MainLine], now: float) -> int:
+        errors = 0
+        for (repo, base), line in lines.items():
+            row = self._main_fix_row(repo, base)
+            issue_open: bool | None = None
+            feed_begun = False
+            if row is not None and row.issue is not None and not line.read.failed:
+                feed_begun = self._main_fix_feed_begun(repo, row.issue)
+                try:
+                    issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
+                except Exception as exc:
+                    self.log(f"feeder: cannot read main-fix {repo}#{row.issue}: {safe_ship_error(exc)}")
+            try:
+                for action in decide(row, line.read, issue_open=issue_open, feed_begun=feed_begun):
+                    if isinstance(action, File):
+                        claimed = self._claim_main_fix(line, repo, base, action.red, now)
+                        if claimed is not None:
+                            self._post_main_fix(line, *claimed)
+                        continue
+                    if isinstance(action, MainFixComment):
+                        self._comment_main_fix(line, action.row, action.red)
+                        continue
+                    if isinstance(action, Close):
+                        self._close_main_fix(line, action.row)
+                        continue
+                    claim = None
+                    if action.row.state == "filing":
+                        claim = self._take_main_fix(action.row.marker, "filing")
+                        if claim is None:
+                            continue
+                    if isinstance(action, Retire):
+                        self._retire_main_fix(action.row)
+                    elif claim is not None:
+                        self._post_main_fix(line, action.row, claim)
+            except Exception as exc:
+                errors += 1
+                self.log(f"feeder: main-fix for {repo}@{base} not filed yet: {safe_ship_error(exc)}")
+        return errors
+
+    def _main_fix_feed_begun(self, repo: str, issue: int) -> bool:
+        with self.queue.connect() as connection:
+            found = connection.execute(f"SELECT 1 {_FEED_BEGUN}", (repo, str(issue), *HOLDING)).fetchone()
+        return found is not None
+
+    def _main_fix_rows(self) -> list[MainFixRow]:
+        with self.queue.connect() as connection:
+            rows = connection.execute(
+                f"SELECT {', '.join(MainFixRow.__dataclass_fields__)} FROM {MAIN_FIX_TABLE} "
+                "WHERE state IN ('filing', 'open', 'closing')"
+            ).fetchall()
+        return [MainFixRow(*row) for row in rows]
+
+    def _main_fix_row(self, repo: str, base: str) -> MainFixRow | None:
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                f"SELECT {', '.join(MainFixRow.__dataclass_fields__)} FROM {MAIN_FIX_TABLE} "
+                "WHERE repo = ? AND base = ? AND state IN ('filing', 'open', 'closing')",
+                (repo, base),
+            ).fetchone()
+        return None if row is None else MainFixRow(*row)
+
+    def _claim_main_fix(
+        self, line: _MainLine, repo: str, base: str, red: MainRed, now: float
+    ) -> tuple[MainFixRow, str] | None:
+        tag = marker(repo, base, now)
+        body = self._main_fix_body(line, base, red, tag)
+        row = MainFixRow(repo, base, tag, "filing", None, red.head, now, issue_title(red), body)
+        claim = uuid.uuid4().hex
+        try:
+            with self.queue.connect() as connection:
+                values = {**asdict(row), "claimed_by": claim, "claimed_at": self.queue.now()}
+                connection.execute(
+                    f"INSERT INTO {MAIN_FIX_TABLE} ({', '.join(values)}) "
+                    f"VALUES ({', '.join(':' + name for name in values)})",
+                    values,
+                )
+        except sqlite3.IntegrityError:
+            return None
+        return row, claim
+
+    def _take_main_fix(self, marker: str, state: str) -> str | None:
+        claim = uuid.uuid4().hex
+        now = self.queue.now()
+        with self.queue.connect() as connection:
+            taken = connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET claimed_by = ?, claimed_at = ? "
+                "WHERE marker = ? AND state = ? AND (claimed_by IS NULL OR claimed_at <= ?)",
+                (claim, now, marker, state, now - CLAIM_SECONDS),
+            ).rowcount
+        return claim if taken == 1 else None
+
+    def _renew_main_fix(self, marker: str, claim: str, state: str) -> None:
+        now = self.queue.now()
+        with self.queue.connect() as connection:
+            renewed = connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET claimed_at = ? "
+                "WHERE marker = ? AND state = ? AND claimed_by = ? AND claimed_at > ?",
+                (now, marker, state, claim, now - CLAIM_SECONDS),
+            ).rowcount
+        if renewed != 1:
+            raise _ClaimLost(marker)
+
+    def _release_main_fix(self, marker: str, claim: str) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET claimed_by = NULL WHERE marker = ? AND claimed_by = ?",
+                (marker, claim),
+            )
+
+    def _retire_main_fix(self, row: MainFixRow) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET state = 'closed' WHERE marker = ? AND state = ?",
+                (row.marker, row.state),
+            )
+
+    def _main_fix_body(self, line: _MainLine, base: str, red: MainRed, tag: str) -> str:
+        runs = self._main_fix_runs(line.project.repo, red)
+        evidence = self._main_fix_evidence(line.project.repo, red, runs)
+        return issue_body(line.project.repo, base, line.required, red, evidence, tag)
+
+    def _main_fix_runs(self, repo: str, red: MainRed) -> dict[str, Mapping[str, str] | None]:
+        runs: dict[str, Mapping[str, str] | None] = {}
+        for run_id in dict.fromkeys(check.run_id for check in red.checks):
+            try:
+                runs[run_id] = self.github.failed_run_logs(repo, run_id)
+            except Exception as exc:
+                self.log(f"feeder: {repo} run {run_id} log unavailable: {safe_ship_error(exc)}")
+                runs[run_id] = None
+        return runs
+
+    def _main_fix_evidence(
+        self, repo: str, red: MainRed, runs: Mapping[str, Mapping[str, str] | None]
+    ) -> CIEvidence:
+        logs = {
+            job_id: log
+            for run_id, run_logs in runs.items()
+            if run_logs is not None
+            for job_id, log in run_logs_by_job(
+                run_logs, [check for check in red.checks if check.run_id == run_id]
+            ).items()
+        }
+        failed = [
+            FailedCheck(check.name, check.run_id, check.job_id,
+                        f"https://github.com/{repo}/actions/runs/{check.run_id}")
+            for check in red.checks
+        ]
+        return ci_evidence(failed=failed, logs=logs, limit=sys.maxsize)
+
+    def _post_main_fix(self, line: _MainLine, row: MainFixRow, claim: str) -> None:
+        repo = line.project.repo
+        try:
+            number = self.github.file_repo_issue(
+                repo, row.title, row.body, (line.label, MAIN_FIX_LABEL), row.marker, row.filed_at,
+                before_post=lambda: self._renew_main_fix(row.marker, claim, "filing"),
+            )
+        except _ClaimLost:
+            self._release_main_fix(row.marker, claim)
+            self.log(f"feeder: main-fix for {repo}@{row.base} left to the feeder now holding it")
+            return
+        except Exception:
+            self._release_main_fix(row.marker, claim)
+            raise
+        keep = self._close_main_fix_duplicates(repo, row, number)
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET state = 'open', issue = ? "
+                "WHERE marker = ? AND state IN ('filing', 'open')",
+                (keep, row.marker),
+            )
+        self._release_main_fix(row.marker, claim)
+        self.log(f"feeder: filed main-fix {repo}#{keep} for red {row.base} at {row.last_head[:8]}")
+
+    def _comment_main_fix(self, line: _MainLine, row: MainFixRow, red: MainRed) -> None:
+        repo = line.project.repo
+        claim = self._take_main_fix(row.marker, "open")
+        if claim is None:
+            return
+        try:
+            runs = self._main_fix_runs(repo, red)
+            if None in runs.values():
+                raise RuntimeError(f"a log of red {red.head[:8]} is unreadable")
+            evidence = self._main_fix_evidence(repo, red, runs)
+            tag = head_marker(row, red.head)
+            body = head_comment(row.base, red, evidence, tag)
+            self._renew_main_fix(row.marker, claim, "open")
+            self.github.post_issue_comment_once(repo, row.issue, body, tag)
+        except _ClaimLost:
+            self._release_main_fix(row.marker, claim)
+            self.log(f"feeder: main-fix {repo}#{row.issue} left to the feeder now holding it")
+            return
+        except Exception:
+            self._release_main_fix(row.marker, claim)
+            raise
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET last_head = ?, claimed_by = NULL "
+                "WHERE marker = ? AND claimed_by = ?",
+                (red.head, row.marker, claim),
+            )
+        self.log(f"feeder: added {red.head[:8]} log to main-fix {repo}#{row.issue}")
+
+    def _close_main_fix(self, line: _MainLine, row: MainFixRow) -> None:
+        repo = line.project.repo
+        claim = self._begin_main_fix_close(row)
+        if claim is None:
+            return
+        try:
+            self.github.post_issue_comment_once(repo, row.issue, close_comment(row), close_marker(row))
+            self.github.close_issue(repo, row.issue, None)
+        except Exception:
+            self._release_main_fix(row.marker, claim)
+            raise
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET state = 'closed-unfed', claimed_by = NULL "
+                "WHERE marker = ? AND claimed_by = ?",
+                (row.marker, claim),
+            )
+        self.log(f"feeder: closed never-fed main-fix {repo}#{row.issue}: {row.base} is green")
+
+    def _begin_main_fix_close(self, row: MainFixRow) -> str | None:
+        claim = uuid.uuid4().hex
+        now = self.queue.now()
+        with self.queue.connect() as connection:
+            taken = connection.execute(
+                f"UPDATE {MAIN_FIX_TABLE} SET state = 'closing', claimed_by = ?, claimed_at = ? "
+                "WHERE marker = ? AND state IN ('open', 'closing') "
+                f"AND (claimed_by IS NULL OR claimed_at <= ?) AND NOT EXISTS (SELECT 1 {_FEED_BEGUN})",
+                (claim, now, row.marker, now - CLAIM_SECONDS, row.repo, str(row.issue), *HOLDING),
+            ).rowcount
+        return claim if taken == 1 else None
+
+    def _close_main_fix_duplicates(self, repo: str, row: MainFixRow, posted: int) -> int:
+        found = (posted, *self.github.marked_issues(repo, row.marker, row.filed_at))
+        keep = min(found)
+        for duplicate in sorted(set(found) - {keep}):
+            self.github.close_issue(
+                repo, duplicate, f"Closing as a duplicate of #{keep}, the main-fix issue for this red streak."
+            )
+        return keep
+
+    def _line_stops(
+        self,
+        candidates: Sequence[_Candidate],
+        begun: Collection[Ref],
+        refused: Collection[Ref],
+        mains: Mapping[tuple[str, str], _MainLine],
+    ) -> tuple[dict[tuple[str, str | None], Wait | None], int]:
+        """Why each base stops the line, read once per poll, and how many
+        reads failed. A failed read stops the line on that base."""
+        stops: dict[tuple[str, str | None], Wait | None] = {}
+        for key, main in mains.items():
+            if main.read.failed:
+                stops[key] = Wait(f"main CI unreadable for {key[1]}")
+            else:
+                stops[key] = None if main.read.red is None else main.read.red.wait
+        reads: dict[tuple[str, str | None], tuple[str, str, Sequence[str]]] = {}
+        for candidate in candidates:
+            required = candidate.context.config.required_checks
+            base = candidate.base
+            if (
+                base is None
+                or not required
+                or candidate.line in stops
+                or candidate.line in reads
+                or candidate.ref in begun
+                or candidate.ref in refused
+            ):
+                continue
+            reads[candidate.line] = (candidate.project.repo, base, required)
+        errors = 0
+        for (line, (repo, base, _)), red in zip(
+            reads.items(), self.fan_out(list(reads.values()), self._base_red)
+        ):
+            if isinstance(red, Exception):
+                errors += 1
+                self.log(f"feeder: cannot read main CI for {repo}@{base}: {safe_ship_error(red)}")
+                stops[line] = Wait(f"main CI unreadable for {base}")
+            else:
+                stops[line] = None if red is None else red.wait
+        return stops, errors
+
+    def _target_holds(
+        self,
+        candidates: Sequence[_Candidate],
+        begun: Collection[Ref],
+        refused: Collection[Ref],
+        repos: set[str],
+        now: float,
+    ) -> tuple[dict[Ref, Wait], int]:
+        holds: dict[Ref, Wait] = {}
+        unread: list[Ref] = []
+        errors = 0
+        targets: list[tuple[_Candidate, str]] = []
+        for candidate in candidates:
+            target = candidate.template.target_branch
+            if target is None or candidate.ref in begun or candidate.ref in refused:
+                continue
+            targets.append((candidate, target))
+        shas = self.fan_out(
+            [(candidate.project.repo, target) for candidate, target in targets],
+            lambda read: self.github.branch_sha(*read),
+        )
+        for (candidate, target), sha in zip(targets, shas):
+            repo = candidate.project.repo
+            if isinstance(sha, Exception):
+                errors += 1
+                unread.append(candidate.ref)
+                self.log(f"feeder: cannot read target branch {repo}@{target}: {safe_ship_error(sha)}")
+                holds[candidate.ref] = Wait(f"target branch {target} was not read")
+                continue
+            if sha is not None:
+                continue
+            wait = Wait(f"target branch {target} does not exist", TARGET_BRANCH_MISSING)
+            holds[candidate.ref] = wait
+            issue = candidate.issue
+            self.queue.enqueue(
+                JobRequest(
+                    repo=repo,
+                    ticket_id=issue.key,
+                    action="blocked",
+                    recipient="grok",
+                    source_comment_id=f"feeder-target:{issue.key}:{target}",
+                    timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
+                    detail=json.dumps(
+                        {
+                            "project_bot": candidate.project.grok_bot,
+                            "detail": (
+                                f"{_ticket_name(issue)} is held: {wait.reason}; "
+                                "it feeds on the first poll the branch exists."
+                            ),
+                            "link": issue.url,
+                            "ticket_url": issue.url,
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+                dedupe_key=f"feeder-target:{repo.lower()}:{issue.key}:{target}",
+            )
+            self.log(f"feeder: {issue.repo}#{issue.key} held: {wait.reason}")
+        flags = {
+            (ref.repo, ref.key, wait.attention): wait.reason
+            for ref, wait in holds.items()
+            if wait.attention is not None
+        }
+        with self.queue.connect() as connection:
+            for ref in unread:
+                row = connection.execute(
+                    "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (ref.repo, ref.key, TARGET_BRANCH_MISSING),
+                ).fetchone()
+                if row is not None:
+                    flags[(ref.repo, ref.key, TARGET_BRANCH_MISSING)] = row[0]
+            attention.sync(connection, (TARGET_BRANCH_MISSING,), repos, flags, now)
+        return holds, errors
+
+    def _stack_parents(
+        self,
+        candidates: Sequence[_Candidate],
+        refusable: Collection[Ref],
+        begun: Collection[Ref],
+        skip: Collection[Ref],
+    ) -> tuple[dict[Ref, Wait], int]:
+        holds: dict[Ref, Wait] = {}
+        errors = 0
+        aliases: dict[Ref, set[Ref]] | None = None
+        for candidate in candidates:
+            if candidate.ref not in refusable or candidate.ref in skip:
+                continue
+            if candidate.ref not in begun:
+                target = candidate.template.target_branch
+            else:
+                row = self._row(candidate)
+                target = row["base_branch"] if row["target_source"] == "ticket" else None
+            if target is None:
+                continue
+            repo = candidate.project.repo
+            try:
+                number = self.github.find_pull(repo, target)
+            except Exception as exc:
+                errors += 1
+                self.log(f"feeder: cannot read the open PR on {repo}@{target}: {safe_ship_error(exc)}")
+                holds[candidate.ref] = Wait(f"open PR on target branch {target} was not read")
+                continue
+            if number is None:
+                continue
+            pull = github_ref(repo, number)
+            if aliases is None:
+                aliases = self._tickets_by_pull()
+            parent = frozenset({pull, *aliases.get(pull, ())})
+            lines = stacked_lines(candidate.lines, parent)
+            if lines is not None:
+                candidate.lines = lines
+                continue
+            if candidate.ref in begun:
+                continue
+            defect = Defect(
+                "stack-without-depends",
+                f"`Target branch: {target}` is the head of open PR #{number}, "
+                f"but no `Depends on` line names #{number} or its ticket",
+            )
+            candidate.template = replace(candidate.template, defects=(*candidate.template.defects, defect))
+        return holds, errors
+
+    def _tickets_by_pull(self) -> dict[Ref, set[Ref]]:
+        aliases: dict[Ref, set[Ref]] = {}
+        for ref, row in self._feeder_rows().items():
+            if row.pull is not None:
+                aliases.setdefault(row.pull, set()).add(ref)
+        with self.queue.connect() as connection:
+            sources = read_sources(connection)
+        for (repo, ticket_id), (source, number) in sources.items():
+            if number is not None and number.isdigit():
+                aliases.setdefault(github_ref(repo, number), set()).update(
+                    _ticket_ref(repo, value) for value in (ticket_id, source)
+                )
+        return aliases
+
+    # -- gates (#156) ----------------------------------------------------------------
+
+    def _gates(
+        self,
+        candidates: Sequence[_Candidate],
+        states: Mapping[Ref, str],
+        refused: Collection[Ref] = frozenset(),
+    ) -> tuple[
+        dict[Ref, Wait],
+        dict[tuple[str, str, str], str],
+        Holds,
+        set[Ref],
+        bool,
+        dict[Ref, int],
+        dict[Ref, int | None],
+    ]:
+        """Blocker waits, the critical-path blocker flags, the holds of
+        tickets in flight, the holders that hold as capped, whether the
+        status read (when one was needed) succeeded, how many tickets each
+        candidate unblocks, and each candidate's effective tier. A ticket
+        refused at intake is not gated, but every candidate, fed or not,
+        passes its tier to its blockers."""
+        rows = self._feeder_rows()
+        unstarted = [
+            c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
+        ]
+        linear_refs = {ref.key: ref for ref in rows if ref.tracker == "linear"}
+        linear_refs.update({c.ref.key: c.ref for c in candidates if c.ref.tracker == "linear"})
+
+        def linear_ref(repo: str, key: str) -> Ref:
+            return linear_refs.get(key) or Ref("linear", repo.lower(), key)
+
+        lines_of = {
+            c.ref: replace(c.lines, blocked_by=frozenset(
+                linear_ref(ref.repo, ref.key) if ref.tracker == "linear" else ref
+                for ref in c.lines.blocked_by
+            ))
+            for c in candidates
+            if c.lines.blocked_by
+        }
+        gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
+        conflicts = {ref for c in unstarted for ref in c.lines.conflicts_with}
+        pull_of = {ref: row.pull for ref, row in rows.items() if row.pull is not None}
+        known = set(rows) | set(pull_of.values()) | {c.ref for c in candidates}
+        holders = {
+            ref: row
+            for ref, row in rows.items()
+            if not row.released and (row.lines or ref in conflicts or row.pull in conflicts)
+        }
+        watched = {ref: row.pull for ref, row in rows.items() if row.watch and row.pull is not None}
+        tracked = {project.repo.lower() for project in self.config.projects}
+        blockers = {ref for lines in gated.values() for ref in lines.blocked_by}
+        flaggable = {ref: lines for ref, lines in lines_of.items() if ref not in refused}
+        outside = {
+            ref
+            for lines in flaggable.values()
+            for ref in lines.blocked_by
+            if ref not in known and ref.repo in tracked
+        }
+        via = {ref: pull_of[ref] for ref in blockers if ref in pull_of}
+        linear = {
+            linear_ref(c.issue.repo, key): linear_status(state_type)
+            for c in candidates
+            for key, state_type in c.issue.blocked_by
+        }
+        external = {ref for ref in conflicts if ref not in known}
+        needed = {ref for ref in blockers | outside if ref.tracker == "github"}
+        needed |= set(via.values()) | external
+        needed |= set(watched.values())
+        statuses: dict[Ref, RefStatus] = {}
+        ok = True
+        if needed:
+            try:
+                statuses = dict(self.github.ref_statuses(needed))
+            except Exception as exc:
+                ok = False
+                self.log(f"feeder: cannot read blocker status: {safe_ship_error(exc)}")
+        statuses.update(linear)
+        for blocker, pull in via.items():
+            if _progress(statuses, pull) is Progress.DONE:
+                statuses[blocker] = statuses[pull]
+        holds = Holds(policies={
+            c.ref.repo: PathPolicy(
+                shared=c.context.config.shared_paths,
+                exclusive=c.context.config.exclusive_paths,
+                max_holders=c.context.config.max_holders_per_path,
+            )
+            for c in candidates
+        })
+        released: list[Ref] = []
+        labelled: list[Ref] = []
+        reopening = self._own_closing({rows[ref].ticket for ref in watched if rows[ref].ticket})
+        for ref, pull in sorted(watched.items()):
+            if (status := statuses.get(pull)) is not None and status.abandoned:
+                labelled.append(ref)
+            elif (
+                not rows[ref].released
+                and rows[ref].ticket not in reopening
+                and _progress(statuses, pull) in (Progress.DONE, Progress.UNFINISHED)
+            ):
+                released.append(ref)
+        ended = {*released, *labelled}
+        capped = self._capped({row.ticket for row in holders.values() if row.ticket})
+        flips: list[tuple[Ref, bool]] = []
+        capped_refs: set[Ref] = set()
+        for ref, row in sorted(holders.items()):
+            if ref in ended:
+                continue
+            pull = row.pull
+            is_capped = row.ticket in capped
+            if is_capped:
+                capped_refs.add(ref)
+            if is_capped != row.capped_release:
+                flips.append((ref, is_capped))
+            holds.take(ref, () if pull is None else (pull,), _holding(row.lines, is_capped))
+        for ref in sorted(external):
+            status = statuses.get(ref)
+            if status is None:
+                holds.take(ref, (), GateLines(), "status unreadable")
+            elif status.is_pull and status.progress is Progress.OPEN:
+                holds.take(ref, (), GateLines())
+        self._end_holds(released, labelled)
+        self._flip_capped(flips)
+        shared = {repo: policy.shared for repo, policy in holds.policies.items()}
+        blocks = _dependents_by_blocker(candidates, gated, pull_of)
+        unblocks = critical_path_counts(candidates, blocks, {c.ref for c in unstarted}, shared)
+        inherits = _dependents_by_blocker(candidates, lines_of, pull_of)
+        tiers = effective_tiers(candidates, inherits)
+        gates: dict[Ref, set[Ref]] = {}
+        for dependent, lines in flaggable.items():
+            for blocker in lines.blocked_by & outside:
+                if _progress(statuses, blocker) is Progress.OPEN:
+                    gates.setdefault(blocker, set()).add(dependent)
+        critical: dict[tuple[str, str, str], str] = {}
+        for blocker, dependents in gates.items():
+            found = _with_dependents(inherits, dependents)
+            best = min((tier for ref in found if (tier := tiers[ref]) is not None), default=None)
+            critical[(blocker.repo, blocker.key, ATTENTION_CRITICAL_PATH)] = (
+                f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
+            )
+        return blocker_waits(gated, statuses), critical, holds, capped_refs, ok, unblocks, tiers
+
+    def _feeder_rows(self) -> dict[Ref, _Holder]:
+        """Tickets fed or feeding, and whether each one's PR status is still read."""
+        with self.queue.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                f"""
+                SELECT repo, issue, tracker, pr_number, ticket_id, touches, conflicts,
+                       released, capped_release,
+                       NOT released OR state IN ({",".join("?" * len(FED))}) AS watch
+                FROM {FEEDER_TABLE} AS feed
+                WHERE state IN ({",".join("?" * len(HOLDING))})
+                """,
+                (*FED, *HOLDING),
+            ).fetchall()
+        found: dict[Ref, _Holder] = {}
+        for row in rows:
+            ref = Ref(row["tracker"], row["repo"], row["issue"])
+            pull = github_ref(row["repo"], row["pr_number"]) if row["pr_number"] else None
+            touches = frozenset(json.loads(row["touches"] or "[]"))
+            conflicts = frozenset(Ref(*item) for item in json.loads(row["conflicts"] or "[]"))
+            lines = GateLines(touches=touches, conflicts_with=conflicts)
+            found[ref] = _Holder(
+                lines=lines,
+                pull=pull,
+                released=bool(row["released"]),
+                ticket=(row["repo"], row["ticket_id"]) if row["ticket_id"] else None,
+                capped_release=bool(row["capped_release"]),
+                watch=bool(row["watch"]),
+            )
+        return found
+
+    def _started(self) -> set[tuple[str, str]]:
+        """The (repo, ticket_id) of tickets the dispatcher took past
+        questions whose feed is not in flight; read-only."""
+        with self.queue.connect() as connection:
+            if not _has_table(connection, "ticket_state"):
+                return set()
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(ticket_state)")}
+            if not {"repo", "ticket_id", "workflow_state"} <= columns:
+                return set()
+            return {
+                (str(repo).lower(), str(ticket_id))
+                for repo, ticket_id in connection.execute(
+                    f"""
+                    SELECT ticket.repo, ticket.ticket_id FROM ticket_state AS ticket
+                    WHERE COALESCE(ticket.workflow_state, 'intake') NOT IN ('intake', 'refused', 'questions')
+                      AND NOT EXISTS (
+                        SELECT 1 FROM {FEEDER_TABLE} AS feed
+                        WHERE feed.repo = lower(ticket.repo) AND feed.issue = ticket.ticket_id
+                          AND feed.state IN ({",".join("?" * len(IN_FLIGHT))})
+                      )
+                    """,
+                    IN_FLIGHT,
+                )
+            }
+
+    def _capped(self, tickets: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        """The (repo, ticket_id) of tickets whose round is capped and not
+        stuck; read-only, and empty on a database without that state."""
+        if not tickets:
+            return set()
+        with self.queue.connect() as connection:
+            if not _has_table(connection, "ticket_state"):
+                return set()
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(ticket_state)")}
+            if not {"repo", "ticket_id", "workflow_state"} <= columns:
+                return set()
+            stuck = " AND stuck = 0" if "stuck" in columns else ""
+            found = {
+                (str(repo), str(ticket_id))
+                for repo, ticket_id in connection.execute(
+                    f"SELECT repo, ticket_id FROM ticket_state WHERE workflow_state = 'capped'{stuck}"
+                )
+            }
+        return found & tickets
+
+    def _own_closing(self, tickets: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        if not tickets:
+            return set()
+        with self.queue.connect() as connection:
+            if not _has_table(connection, "ticket_state"):
+                return set()
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(ticket_state)")}
+            if not {"repo", "ticket_id", "own_close_step", "own_close_at"} <= columns:
+                return set()
+            found = {
+                (str(repo), str(ticket_id))
+                for repo, ticket_id in connection.execute(
+                    "SELECT repo, ticket_id FROM ticket_state WHERE own_close_step = 'closing' "
+                    "OR own_close_at > ?",
+                    (self.queue.now() - OWN_CLOSE_SETTLE_SECONDS,),
+                )
+            }
+        return found & tickets
+
+    def _flip_capped(self, flips: Sequence[tuple[Ref, bool]]) -> None:
+        """Record and log a holder releasing its paths (capped) or taking them back."""
+        if not flips:
+            return
+        with self.queue.connect() as connection:
+            connection.executemany(
+                f"UPDATE {FEEDER_TABLE} SET capped_release = ? WHERE repo = ? AND issue = ?",
+                [(int(capped), ref.repo, ref.key) for ref, capped in flips],
+            )
+        for ref, capped in flips:
+            name = f"{ref.repo}#{ref.key}"
+            self.log(
+                f"feeder: released locks of {name} (capped)" if capped
+                else f"feeder: re-held locks of {name}"
+            )
+
+    def _end_holds(self, released: Sequence[Ref], labelled: Sequence[Ref]) -> None:
+        """A holder whose PR merged or closed stops holding, for good; a fed or
+        done row whose PR carries orch:state/abandoned is abandoned too."""
+        if not released and not labelled:
+            return
+        retired: list[Ref] = []
+
+        def work(connection: sqlite3.Connection) -> None:
+            retired.clear()
+            connection.executemany(
+                f"UPDATE {FEEDER_TABLE} SET released = 1 WHERE repo = ? AND issue = ?",
+                [(ref.repo, ref.key) for ref in (*released, *labelled)],
+            )
+            for ref in labelled:
+                cursor = connection.execute(
+                    f"UPDATE {FEEDER_TABLE} SET state = 'abandoned', "
+                    "waiting_reason = 'PR labelled orch:state/abandoned' "
+                    f"WHERE repo = ? AND issue = ? AND state IN ({','.join('?' * len(FED))})",
+                    (ref.repo, ref.key, *FED),
+                )
+                if cursor.rowcount:
+                    retired.append(ref)
+
+        if not bookkeeping_write(self.queue.connect, work, site="_end_holds", ledger=self.ledger):
+            self.log("feeder: ended holds not recorded, orch.db is locked; retrying next poll")
+            return
+        for ref in retired:
+            self.log(f"feeder: retired {ref.repo}#{ref.key}: PR labelled orch:state/abandoned")
+
+    def _sync_attention(
+        self,
+        waits: Mapping[Ref, Wait],
+        critical: Mapping[tuple[str, str, str], str],
+        repos: set[str],
+        every_repo_read: bool,
+        now: float,
+    ) -> None:
+        flags = {
+            (ref.repo, ref.key, wait.attention): wait.reason
+            for ref, wait in waits.items()
+            if wait.attention is not None
+        }
+        tracked = {project.repo.lower() for project in self.config.projects} if every_repo_read else set()
+        with self.queue.connect() as connection:
+            attention.sync(connection, WAIT_REASONS, repos, flags, now)
+            attention.sync(connection, (ATTENTION_CRITICAL_PATH,), tracked, critical, now)
+
+    def _sync_idle(
+        self,
+        blocked: Sequence[tuple[_Candidate, Wait]],
+        busy: set[str],
+        repos: set[str],
+        now: float,
+    ) -> None:
+        """Flag each ticket waiting on open blockers in a project with nothing
+        in flight, and wake the project's Grok bot once per stall. busy holds
+        the repos that fed a ticket or had one wait on capacity this poll."""
+        stalls: dict[str, list[tuple[_Candidate, Wait]]] = {}
+        for candidate, wait in blocked:
+            if candidate.ref.repo not in busy:
+                stalls.setdefault(candidate.ref.repo, []).append((candidate, wait))
+        scope = set(repos)
+        seen: dict[str, float] = {}
+        with self.queue.connect() as connection:
+            for repo in sorted(stalls):
+                running, seen[repo] = connection.execute(
+                    "SELECT COALESCE(SUM(state IN ('queued', 'running')), 0),"
+                    " COALESCE(MAX(MAX(created_at, COALESCE(finished_at, created_at))), 0)"
+                    " FROM jobs WHERE lower(repo) = ? AND recipient != 'grok'",
+                    (repo,),
+                ).fetchone()
+                pending = connection.execute(
+                    f"{_FED_WITHOUT_JOB} AND item.repo = ?", (now - FED_PENDING_SECONDS, repo)
+                ).fetchone()[0]
+                if running or pending:
+                    del stalls[repo]
+                    continue
+                project = stalls[repo][0][0].project
+                try:
+                    open_pulls = self.github.open_pull_commits(project.repo)
+                except Exception as exc:
+                    self.log(f"feeder: cannot read open PRs of {project.repo}: {safe_ship_error(exc)}")
+                    scope.discard(repo)
+                    del stalls[repo]
+                    continue
+                if _factory_pull(connection, repo, open_pulls):
+                    del stalls[repo]
+            since: dict[str, float] = {}
+            for repo in sorted(scope):
+                if repo not in stalls:
+                    connection.execute(f"DELETE FROM {IDLE_TABLE} WHERE repo = ?", (repo,))
+                    continue
+                row = connection.execute(
+                    f"SELECT since, seen FROM {IDLE_TABLE} WHERE repo = ?", (repo,)
+                ).fetchone()
+                if row is None or seen[repo] > row[1]:
+                    connection.execute(
+                        f"INSERT INTO {IDLE_TABLE} (repo, since, seen) VALUES (?, ?, ?)"
+                        " ON CONFLICT(repo) DO UPDATE SET since = excluded.since, seen = excluded.seen",
+                        (repo, now, seen[repo]),
+                    )
+                    connection.execute(
+                        "DELETE FROM needs_attention WHERE repo = ? AND reason = ?",
+                        (repo, ATTENTION_IDLE_BLOCKED),
+                    )
+                    since[repo] = now
+                else:
+                    since[repo] = row[0]
+            flags = {
+                (repo, candidate.ref.key, ATTENTION_IDLE_BLOCKED): f"waiting on {_open_blockers(wait, repo)}"
+                for repo, waiting in stalls.items()
+                for candidate, wait in waiting
+            }
+            attention.sync(connection, (ATTENTION_IDLE_BLOCKED,), scope, flags, now)
+            for repo, waiting in sorted(stalls.items()):
+                waiting.sort(key=lambda item: _key_order(item[0].issue.key))
+                self._wake_idle(connection, waiting, since[repo])
+
+    def _wake_idle(
+        self, connection: sqlite3.Connection, waiting: Sequence[tuple[_Candidate, Wait]], stall: float
+    ) -> None:
+        """Queue the stall's Grok wake, keyed on when the stall began."""
+        first = waiting[0][0]
+        project = first.project
+        repo = project.repo
+        tickets = "; ".join(
+            f"{candidate.ref.label(repo)} waits on {_open_blockers(wait, repo)}"
+            for candidate, wait in waiting
+        )
+        detail = f"{repo} has no work in flight: {tickets}."
+        before = connection.total_changes
+        self.queue.enqueue_in_transaction(
+            connection,
+            JobRequest(
+                repo=repo,
+                ticket_id=first.issue.key,
+                action="blocked",
+                recipient="grok",
+                source_comment_id=f"feeder-idle:{repo}:{stall!r}",
+                timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
+                detail=json.dumps(
+                    {
+                        "project_bot": project.grok_bot,
+                        "detail": detail,
+                        "link": first.issue.url,
+                        "ticket_url": first.issue.url,
+                        "blocked": [candidate.issue.key for candidate, _ in waiting],
+                    },
+                    sort_keys=True,
+                ),
+            ),
+            dedupe_key=f"feeder-idle:{repo.lower()}:{stall!r}",
+        )
+        if connection.total_changes > before:
+            self.log(f"feeder: {detail} Woke {project.grok_bot}")
+
+    # -- capacity --------------------------------------------------------------
+
+    def _live_routing(self) -> tuple[RoutingConfig | None, ShareTable | None]:
+        try:
+            central = central_routing()
+        except RoutingError:
+            return None, None
+        if central is None:
+            return None, None
+        with self.queue.connect() as connection:
+            return routing_settings.live_routing(connection, central)
+
+    def _candidate_build_harnesses(
+        self,
+        candidate: _Candidate,
+        central: RoutingConfig | None,
+        table: ShareTable | None,
+    ) -> tuple[str, ...]:
+        config = candidate.context.config
+        mix_active = table is not None and table.version is not None
+        if (config.routing is None and not mix_active) or central is None:
+            return (candidate.harness,)
+        build_role = build_role_for_ticket_type(candidate.template.ticket_type)
+        pool, source = slot_pool(build_role, routing=central, factory=config)
+        pool_harnesses = tuple(dict.fromkeys(c.harness for c in pool if c.harness in RECIPIENTS))
+        if not pool_harnesses:
+            return (candidate.harness,)
+        if source == "routing.yml" and table is not None:
+            eligible_pool = tuple(h for h in pool_harnesses if h not in table.build_off)
+            if not eligible_pool:
+                return ()
+            shared_entries = [
+                entry for entry in table.build if entry.harness in eligible_pool and entry.share > 0
+            ]
+            shared = tuple(dict.fromkeys(entry.harness for entry in shared_entries))
+            shared_total = sum(entry.share for entry in shared_entries)
+            if shared and shared_total >= 1.0 - 1e-9:
+                return shared
+            return tuple(dict.fromkeys((*shared, *eligible_pool)))
+        return pool_harnesses
+
+    def _candidate_review_harnesses(
+        self,
+        candidate: _Candidate,
+        central: RoutingConfig | None,
+        table: ShareTable | None = None,
+    ) -> tuple[str, ...]:
+        config = candidate.context.config
+        mix_active = table is not None and table.version is not None
+        if (config.routing is None and not mix_active) or central is None:
+            return (config.reviewer_harness,)
+        pool, source = slot_pool("review", routing=central, factory=config)
+        pool_harnesses = tuple(dict.fromkeys(c.harness for c in pool if c.harness in RECIPIENTS))
+        if source == "routing.yml" and table is not None and table.has_share_override:
+            pool_harnesses = tuple(h for h in pool_harnesses if h not in table.review_off)
+            return pool_harnesses
+        return pool_harnesses or (config.reviewer_harness,)
+
+    def _placement(
+        self, connection: sqlite3.Connection, now: float
+    ) -> tuple[MachinesConfig | None, Blocked]:
+        machines = self.machines
+        live = live_settings.peek(connection)
+        if live is not None and machines is not None:
+            machines = live.placement_config(machines)
+        return machines, placement_blocked(connection, now, machines, self.head())
+
+    def _queued_reserves_slot(
+        self,
+        connection: sqlite3.Connection,
+        machines: MachinesConfig | None,
+        loads: object | None,
+        harness: str,
+        now: float,
+    ) -> bool:
+        if harness in self.config.refused_harnesses:
+            return False
+        serving = None if machines is None else machines.serving(harness)
+        if lane_limit.recipient_paused(connection, harness, now, serving) is not None:
+            return False
+        if (
+            machines is not None
+            and loads is not None
+            and (loads.held or loads.closed or loads.signed_out)
+        ):
+            configured = [
+                (device.name, account)
+                for device in machines.devices
+                if device.takes_new(harness)
+                for account in machines.accounts_on(device.name, harness)
+            ]
+            if configured and not any(
+                account in loads.taking_work(machines, device_name, harness)
+                and not loads.holds(account, device_name)
+                for device_name, account in configured
+            ):
+                return False
+        return True
+
+    def _room_and_sharing(
+        self, harnesses: set[str], now: float
+    ) -> tuple[dict[str, int], dict[str, set[str]]]:
+        room: dict[str, int] = {}
+        shared_devices: dict[str, set[str]] = {}
+        with self.queue.connect() as connection:
+            machines, blocked = self._placement(connection, now)
+            used = slots_in_use(connection, machines)
+            loads = account_loads(connection, machines, now) if machines is not None else None
+            placeable_cache: dict[str, bool] = {}
+            reserves_cache: dict[str, bool] = {}
+
+            def is_placeable(name: str) -> bool:
+                cached = placeable_cache.get(name)
+                if cached is None:
+                    cached = harness_placeable(
+                        connection, machines, blocked, loads, used, name, now,
+                        self.config.refused_harnesses,
+                    )
+                    placeable_cache[name] = cached
+                return cached
+
+            def reserves_slot(name: str) -> bool:
+                cached = reserves_cache.get(name)
+                if cached is None:
+                    cached = self._queued_reserves_slot(connection, machines, loads, name, now)
+                    reserves_cache[name] = cached
+                return cached
+
+            for harness in harnesses:
+                if not is_placeable(harness):
+                    room[harness] = 0
+                    shared_devices[harness] = {harness}
+                    continue
+                free = free_slots(machines, harness, used, blocked) if machines else 0
+                sharing = sorted({harness, *(
+                    other
+                    for device in (machines.devices if machines else ())
+                    if device.takes_new(harness)
+                    for other in device.harnesses
+                )})
+                shared_devices[harness] = set(sharing)
+                reserving_sharing = [other for other in sharing if reserves_slot(other)]
+                if reserving_sharing:
+                    q_marks = ",".join("?" * len(reserving_sharing))
+                    queued = connection.execute(
+                        f"SELECT COUNT(*) FROM jobs WHERE state = 'queued' AND recipient IN ({q_marks})",
+                        reserving_sharing,
+                    ).fetchone()[0]
+                else:
+                    queued = 0
+                marks = ",".join("?" * len(sharing))
+                pending = connection.execute(
+                    f"{_FED_WITHOUT_JOB} AND item.harness IN ({marks})",
+                    (now - FED_PENDING_SECONDS, *sharing),
+                ).fetchone()[0]
+                room[harness] = free - int(queued) - int(pending)
+        return room, shared_devices
+
+    def _room(self, harnesses: set[str], now: float) -> dict[str, int]:
+        room, _ = self._room_and_sharing(harnesses, now)
+        return room
+
+    def _share_room(
+        self,
+        candidates: Sequence[_Candidate],
+        now: float,
+        *,
+        harnesses_for: Mapping[TicketRef, tuple[str, ...]] | None = None,
+    ) -> dict[str, float]:
+        """For each project with a capacity_share, how many more tickets it
+        is fed before other projects' tickets: its share of the schedulable
+        slots of its active build harnesses, minus its tickets in flight."""
+        shares: dict[str, tuple[float, set[str]]] = {}
+        for c in candidates:
+            assert c.project.intake is not None
+            if c.project.intake.capacity_share is not None:
+                c_harnesses = (
+                    harnesses_for.get(c.ref, (c.harness,))
+                    if harnesses_for is not None
+                    else (c.harness,)
+                )
+                entry = shares.get(c.ref.repo)
+                if entry is None:
+                    shares[c.ref.repo] = (c.project.intake.capacity_share, set(c_harnesses))
+                else:
+                    entry[1].update(c_harnesses)
+        room: dict[str, float] = {}
+        if not shares:
+            return room
+        with self.queue.connect() as connection:
+            machines, blocked = self._placement(connection, now)
+            for repo, (share, repo_harnesses) in shares.items():
+                slots = sum(
+                    device.slot_max or 0
+                    for device in (machines.devices if machines else ())
+                    if any(
+                        device.takes_new(h) and not blocked.blocks(device.name, h)
+                        for h in repo_harnesses
+                    )
+                )
+                running = connection.execute(
+                    "SELECT COUNT(DISTINCT ticket_id) FROM jobs WHERE lower(repo) = ?"
+                    " AND state IN ('queued', 'running') AND recipient != 'grok'",
+                    (repo,),
+                ).fetchone()[0]
+                pending = connection.execute(
+                    f"{_FED_WITHOUT_JOB} AND item.repo = ?", (now - FED_PENDING_SECONDS, repo)
+                ).fetchone()[0]
+                room[repo] = share * slots - int(running) - int(pending)
+        return room
+
+    # -- bookkeeping -------------------------------------------------------------
+
+    def _record_seen(self, candidates: Sequence[_Candidate], now: float) -> bool:
+        unstarted = ", ".join(f"'{state}'" for state in UNSTARTED)
+
+        def work(connection: sqlite3.Connection) -> None:
+            for candidate in candidates:
+                issue = candidate.issue
+                connection.execute(
+                    f"""
+                    INSERT INTO {FEEDER_TABLE} (
+                        repo, issue, tracker, title, harness, state, urgent, bug, tier, own_tier,
+                        risk, issue_created_at, first_seen_at, seen_at, touches, conflicts,
+                        base_branch, target_source
+                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(repo, issue) DO UPDATE SET
+                        title = excluded.title,
+                        touches = excluded.touches,
+                        conflicts = excluded.conflicts,
+                        urgent = excluded.urgent,
+                        bug = excluded.bug,
+                        tier = excluded.tier,
+                        own_tier = excluded.own_tier,
+                        risk = CASE WHEN state IN ({unstarted}) THEN excluded.risk
+                                    ELSE risk END,
+                        base_branch = CASE WHEN {FEED_NOT_BEGUN} THEN excluded.base_branch
+                                           ELSE base_branch END,
+                        target_source = CASE WHEN {FEED_NOT_BEGUN} THEN excluded.target_source
+                                             ELSE target_source END,
+                        harness = CASE WHEN state IN ({_FINAL_SQL}) THEN harness
+                                       ELSE excluded.harness END,
+                        seen_at = excluded.seen_at
+                    """,
+                    (
+                        issue.repo.lower(),
+                        issue.key,
+                        issue.tracker,
+                        issue.title[:200],
+                        candidate.harness,
+                        int(issue.urgent),
+                        int(issue.bug),
+                        candidate.own_tier,
+                        candidate.own_tier,
+                        candidate.template.risk or "unset",
+                        issue.created_at,
+                        now,
+                        now,
+                        json.dumps(sorted(candidate.lines.touches)),
+                        json.dumps(
+                            [[ref.tracker, ref.repo, ref.key] for ref in sorted(candidate.lines.conflicts_with)]
+                        ),
+                        candidate.base,
+                        candidate.target_source,
+                    ),
+                )
+            connection.execute(
+                f"INSERT INTO {POLL_TABLE} (id, at) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET at = excluded.at",
+                (now,),
+            )
+            # A ticket that lost its signal before its feed began is forgotten;
+            # a begun one is kept forever, so it is never opened twice.
+            connection.execute(
+                f"DELETE FROM {FEEDER_TABLE} WHERE seen_at < ? AND state IN ({unstarted}) "
+                f"AND {FEED_NOT_BEGUN}",
+                (now,),
+            )
+
+        return bookkeeping_write(
+            self.queue.connect, work, site="_record_seen", ledger=self.ledger
+        )
+
+    def _record_priority(self, candidates: Sequence[_Candidate], now: float) -> None:
+        """Each ticket's unblocks count and effective tier, and the claim
+        order of every ticket with a ticket id, so a label or blocker change
+        after the feed still moves its queued job."""
+
+        def work(connection: sqlite3.Connection) -> None:
+            for candidate in candidates:
+                issue = candidate.issue
+                where = (issue.repo.lower(), issue.key)
+                connection.execute(
+                    f"UPDATE {FEEDER_TABLE} SET unblocks = ?, tier = ? WHERE repo = ? AND issue = ?",
+                    (candidate.unblocks, candidate.effective_tier, *where),
+                )
+                ticket = connection.execute(
+                    f"SELECT ticket_id FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ?", where
+                ).fetchone()[0]
+                if ticket is not None:
+                    set_ticket_priority(
+                        connection, issue.repo, ticket, urgent=issue.urgent, bug=issue.bug,
+                        tier=candidate.effective_tier, own_tier=candidate.own_tier,
+                        unblocks=candidate.unblocks, at=now,
+                    )
+
+        bookkeeping_write(self.queue.connect, work, site="_record_priority", ledger=self.ledger)
+
+    def _mark_done(self) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"""
+                UPDATE {FEEDER_TABLE} SET state = 'done'
+                WHERE state = 'fed' AND EXISTS (
+                    SELECT 1 FROM jobs
+                    WHERE lower(jobs.repo) = {FEEDER_TABLE}.repo
+                      AND jobs.ticket_id = {FEEDER_TABLE}.ticket_id
+                      AND jobs.recipient != 'grok'
+                )
+                """
+            )
+
+    def _row(self, candidate: _Candidate) -> sqlite3.Row:
+        with self.queue.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                f"SELECT * FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ?",
+                (candidate.issue.repo.lower(), candidate.issue.key),
+            ).fetchone()
+        assert row is not None
+        return row
+
+    def _state(self, candidate: _Candidate) -> str:
+        return str(self._row(candidate)["state"])
+
+    def _set_state(
+        self,
+        candidate: _Candidate,
+        state: str,
+        *,
+        error: str | None = None,
+        reason: str | None = None,
+    ) -> bool:
+        return self._set_states(
+            [_state_write(candidate, state, error=error, reason=reason)], site="_set_state"
+        )
+
+    def _set_states(self, writes: Sequence[_StateWrite], *, site: str = "_set_states") -> bool:
+        if not writes:
+            return True
+        return bookkeeping_write(
+            self.queue.connect,
+            lambda connection: connection.executemany(
+                f"""
+                UPDATE {FEEDER_TABLE} SET state = ?, error = ?, waiting_reason = ?
+                WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL})
+                """,
+                writes,
+            ),
+            site=site,
+            ledger=self.ledger,
+        )
+
+    def _start_feed(self, candidate: _Candidate) -> None:
+        write = _state_write(candidate, "feeding")
+        closing: list[bool] = []
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                f"UPDATE {FEEDER_TABLE} SET state = ?, error = ?, waiting_reason = ? "
+                f"WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL}) "
+                f"AND NOT EXISTS ({_CLOSED_ON_GREEN})",
+                (*write, write.repo, write.issue),
+            )
+            found = connection.execute(_CLOSED_ON_GREEN, (write.repo, write.issue)).fetchone()
+            closing[:] = [found is not None]
+
+        must_write(bookkeeping_write(self.queue.connect, work, site="_start_feed", ledger=self.ledger))
+        if closing[0]:
+            raise _Held(Wait(f"{_ticket_name(candidate.issue)} was closed because its base is green"))
+
+    def _record(self, candidate: _Candidate, **values: object) -> None:
+        assignments = ", ".join(f"{name} = ?" for name in values)
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {FEEDER_TABLE} SET {assignments} WHERE repo = ? AND issue = ?",
+                (*values.values(), candidate.issue.repo.lower(), candidate.issue.key),
+            )
+
+    # -- one ticket ----------------------------------------------------------------
+
+    def _feed(self, candidate: _Candidate, now: float, holds: Holds) -> TicketRef | None:
+        """Feed one ticket; None when its recorded PR is no longer open.
+
+        Raises _Held, before any write, when the open PR it would reuse is
+        one a ticket in flight conflicts with, when the branch it would
+        reuse carries another open PR's commits (#205), or when a green base
+        has begun closing its main-fix issue.
+        """
+        issue = candidate.issue
+        config = candidate.context.config
+        row = self._row(candidate)
+        evidence = self._split_evidence(candidate, row)
+        if evidence is not None:
+            raise _SplitParent(evidence)
+        branch = row["branch"] or self._branch_for(issue)
+        if not _BRANCH.fullmatch(branch) or ".." in branch:
+            raise ValueError(f"branch name {branch!r} is not safe")
+        repo = candidate.project.repo
+        base = row["base_branch"] or candidate.base
+        if base is None:
+            raise _Held(Wait(f"{_ticket_name(issue)} has no Linear project to pick its base branch"))
+        base_sha = self.github.branch_sha(repo, base)
+        if base_sha is None:
+            raise _Held(Wait(f"base branch {base} does not exist on {repo}"))
+        tips = {base: base_sha}
+        number: int | None = None
+        if row["pr_number"]:
+            number = int(row["pr_number"])
+            pull = self.github.pull_state(repo, number)
+            if pull != "open":
+                self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
+                return None
+            branch_found = True
+        else:
+            tracked = row["ticket_id"] or (issue.key if issue.tracker == "linear" else None)
+            number = self._tracked_open_pull(repo, tracked)
+            if number is None:
+                number = self.github.find_pull(repo, branch)
+            if number is not None:
+                wait = holds.collision(candidate.ref, candidate.lines, (github_ref(repo, number),))
+                if wait is not None:
+                    raise _Held(wait)
+            branch_found = number is not None or self.github.branch_sha(repo, branch) is not None
+        if number is not None:
+            tip = self.github.branch_sha(repo, branch) or branch
+            pull_base = self._pull_base(repo, issue.key, base, number, tip)
+            if pull_base != base:
+                base = pull_base
+                self._record(candidate, base_branch=base)
+        if branch_found:
+            wait = self._stack_hold(
+                repo, issue.key, base, branch, number,
+                where=f"branch {branch}", project_bot=candidate.project.grok_bot,
+                ticket_url=issue.url,
+                held=f"{_ticket_name(issue)} was not fed", until="it feeds",
+            )
+            if wait is not None:
+                raise _Held(wait)
+        self._start_feed(candidate)
+        parent = self._stack_parent(row, repo, base, tips)
+        risk = str(row["risk"])
+        if risk not in ("low", "high"):
+            raise ValueError(f"ticket risk {risk!r} is not low or high")
+        template = candidate.template
+        main_fix = is_main_fix(issue.labels)
+        plan_mode: PlanMode = (
+            "none" if main_fix else plan_mode_for(issue.body, template.plan_first, risk=risk)
+        )
+        state = "building" if plan_mode == "none" else "planning"
+        self._record(
+            candidate, branch=branch, base_branch=base,
+            stack_parent_pr=parent and parent.pr,
+            stack_parent_branch=parent and parent.branch,
+            stack_parent_head_at_feed=parent and parent.sha,
+        )
+        if number is None:
+            if not branch_found:
+                start = self.github.create_start_commit(
+                    repo, base_sha, _start_commit_message(issue)
+                )
+                self.github.create_branch(repo, branch, start)
+            number = self.github.open_draft_pull(
+                repo,
+                branch=branch,
+                base=base,
+                title=_pull_title(issue),
+                body=_pull_body(issue, parent),
+            )
+        elif parent is not None:
+            body = self.github.pull_body(repo, number)
+            line = _stack_line(parent)
+            if line not in body:
+                self.github.set_pull_body(repo, number, "\n\n".join(filter(None, (body.rstrip(), line))))
+        ticket_id = issue.key if issue.tracker == "linear" else str(number)
+        self._record(candidate, pr_number=str(number), ticket_id=ticket_id)
+        holds.alias(candidate.ref, github_ref(repo, number))
+        with self.queue.connect() as connection:
+            set_ticket_priority(
+                connection, repo, ticket_id, urgent=issue.urgent, bug=issue.bug,
+                tier=candidate.effective_tier, own_tier=candidate.own_tier,
+                unblocks=candidate.unblocks, at=now,
+            )
+        linear = issue.tracker == "linear"
+        if linear:
+            if self.linear is None or issue.linear_id is None:
+                raise ValueError("Linear issue has no id to comment on")
+            existing = list(self.linear.linear_comments(issue.linear_id))
+            linear_id = issue.linear_id
+            post: Callable[[str], str] = lambda body: self.linear.post_linear_comment(  # type: ignore[union-attr]
+                linear_id, body
+            )
+        else:
+            existing = list(self.github.comments(repo, number))
+            post = lambda body: self.github.post_comment(repo, number, body)
+        authors = self._orchestrator_authors(issue.tracker)
+        existing_brief = _existing_comment(
+            existing, "brief", authors, preferred_id=row["brief_comment_id"]
+        )
+        existing_go = _existing_comment(
+            existing, "go", authors, preferred_id=row["go_comment_id"]
+        )
+        brief_id = row["brief_comment_id"] or (
+            None if existing_brief is None else existing_brief.id
+        )
+        if brief_id is None:
+            if existing_go is not None:
+                state, risk, main_fix = _existing_decision(
+                    None, existing_go, state=state, risk=risk, main_fix=main_fix
+                )
+                plan_mode = (
+                    "none"
+                    if state == "building"
+                    else ("full" if plan_mode == "none" else plan_mode)
+                )
+            qa = None
+            verify = config.qa.verify if config.qa else None
+            if template.journeys and verify:
+                sha = tips.get(base) or self.github.branch_sha(repo, base)
+                if sha is None:
+                    raise ValueError(f"base branch {base} has no tip for the brief's QA journeys")
+                criteria = ((criterion.id, criterion.text) for criterion in numbered(issue.body))
+                qa = qa_plan(verify, sha, template.journeys, criteria)
+            brief_id = post(
+                _brief(issue, candidate.context, number=number, branch=branch, base=base,
+                       risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
+                       plan_mode=plan_mode)
+            )
+        else:
+            state, risk, main_fix = _existing_decision(
+                existing_brief, existing_go, state=state, risk=risk, main_fix=main_fix
+            )
+        self._record(candidate, brief_comment_id=brief_id)
+        if not linear and config.tickets == "github":
+            self.github.add_labels(
+                repo, number,
+                [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
+            )
+        go_id = row["go_comment_id"] or (None if existing_go is None else existing_go.id)
+        if go_id is None:
+            self._go_published = True
+            go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
+        else:
+            self._go_published = True
+        self._record(candidate, go_comment_id=go_id, state="fed", fed_at=now, error=None)
+        return TicketRef(repo, ticket_id, issue.tracker)
+
+    def _stack_parent(
+        self, row: sqlite3.Row, repo: str, base: str, tips: dict[str, str]
+    ) -> StackParent | None:
+        if row["branch"] is not None:
+            if row["stack_parent_pr"] is None:
+                return None
+            return StackParent(
+                int(row["stack_parent_pr"]), row["stack_parent_branch"], row["stack_parent_head_at_feed"]
+            )
+        if row["target_source"] != "ticket":
+            return None
+        number = self.github.find_pull(repo, base)
+        if number is None:
+            return None
+        head = tips.get(base) or self.github.branch_sha(repo, base)
+        if head is None:
+            return None
+        return StackParent(number, base, head)
+
+    def _tracked_open_pull(self, repo: str, ticket_id: str | None) -> int | None:
+        if ticket_id is None:
+            return None
+        with self.queue.connect() as connection:
+            _, recorded = read_sources(connection).get((repo.casefold(), ticket_id), ("", None))
+        if recorded is None or not recorded.isdigit():
+            return None
+        number = int(recorded)
+        return number if self.github.pull_state(repo, number) == "open" else None
+
+    def main_fix_pr(self, repo: str, ticket_id: str) -> bool:
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                f"SELECT 1 FROM {FEEDER_TABLE} AS item JOIN {MAIN_FIX_TABLE} AS fix "
+                "ON fix.repo = item.repo AND CAST(fix.issue AS TEXT) = item.issue "
+                "WHERE item.repo = ? AND item.ticket_id = ?",
+                (repo.lower(), ticket_id),
+            ).fetchone()
+        return row is not None
+
+    def review_base_unless_stacked(self, ticket: TrackedTicket, head: str) -> str | None:
+        number = int(ticket.pr_number) if ticket.pr_number else None
+        base = ticket.factory.base_branch
+        if number is not None:
+            key = (ticket.repo.lower(), ticket.ticket_id)
+            with self.queue.connect() as connection:
+                row = connection.execute(
+                    f"SELECT base_branch FROM {FEEDER_TABLE} WHERE repo = ? AND ticket_id = ?", key
+                ).fetchone()
+            recorded = row[0] if row is not None and row[0] else base
+            base = self._pull_base(ticket.repo, ticket.ticket_id, recorded, number, head)
+            if base != recorded:
+                with self.queue.connect() as connection:
+                    connection.execute(
+                        f"UPDATE {FEEDER_TABLE} SET base_branch = ? WHERE repo = ? AND ticket_id = ?",
+                        (base, *key),
+                    )
+        wait = self._stack_hold(
+            ticket.repo, ticket.ticket_id, base, head, number,
+            where=f"head {head[:7]}",
+            project_bot=ticket.grok_bot, ticket_url=ticket.ticket_url,
+            held=f"{ticket.source_issue or '#' + ticket.ticket_id} was not sent to review",
+            until="review starts",
+        )
+        return None if wait is not None else base
+
+    def stacked_parent_facts(self, ticket: TrackedTicket) -> ParentFacts | None:
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                "SELECT stack_parent_pr, stack_parent_head_at_feed, base_branch, "
+                f"stack_parent_branch FROM {FEEDER_TABLE} WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if row is None or row[0] is None or row[2] != row[3]:
+            return None
+        facts = self.github.pull_landing(ticket.repo, int(row[0]))
+        if not isinstance(facts, ParentMerged):
+            return facts
+        return replace(facts, heads=tuple(dict.fromkeys((row[1], *facts.heads))))
+
+    def move_stack_base(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        base: str,
+        proof: RetargetProof,
+    ) -> bool:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        row = connection.execute(
+            f"SELECT base_branch, stack_parent_pr FROM {FEEDER_TABLE} "
+            "WHERE repo = ? AND ticket_id = ? AND base_branch = stack_parent_branch",
+            key,
+        ).fetchone()
+        if row is None or row[1] is None:
+            return False
+        recorded = row[0]
+        connection.execute(
+            f"UPDATE {FEEDER_TABLE} SET base_branch = ?, retarget_at = ? "
+            "WHERE repo = ? AND ticket_id = ? AND base_branch = ?",
+            (base, self.queue.now(), *key, recorded),
+        )
+        self.set_pending_retarget(connection, ticket, proof)
+        self.queue.retarget_details(connection, *key, recorded, base)
+        self.log(
+            f"feeder: {ticket.repo}#{ticket.ticket_id} moved from {recorded} to {base}"
+            f" after #{row[1]} merged into it; recorded {base} as its base"
+        )
+        return True
+
+    def pending_retarget(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket
+    ) -> RetargetProof | None:
+        row = connection.execute(
+            f"SELECT pending_retarget FROM {FEEDER_TABLE} WHERE repo = ? AND ticket_id = ?",
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        proof = json.loads(row[0])
+        return RetargetProof(
+            proof["onto_from"],
+            proof["head"],
+            tuple(proof["parent_heads"]),
+            proof.get("parent_head"),
+        )
+
+    def set_pending_retarget(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, proof: RetargetProof | None
+    ) -> None:
+        connection.execute(
+            f"UPDATE {FEEDER_TABLE} SET pending_retarget = ? WHERE repo = ? AND ticket_id = ?",
+            (
+                None if proof is None else json.dumps(asdict(proof)),
+                ticket.repo.lower(),
+                ticket.ticket_id,
+            ),
+        )
+
+    def _pull_base(self, repo: str, ticket_id: str, recorded: str, number: int, head: str) -> str:
+        base = self.github.pull_base(repo, number)
+        note = (repo.lower(), number, head, recorded, base)
+        if base != recorded and note not in self._base_notes:
+            self._base_notes.add(note)
+            self.log(
+                f"feeder: {repo}#{ticket_id} recorded base {recorded} differs from PR base {base};"
+                " using the PR base"
+            )
+        return base
+
+    def _stack_hold(
+        self,
+        repo: str,
+        ticket_id: str,
+        base: str,
+        tip: str,
+        own: int | None,
+        *,
+        where: str,
+        project_bot: str,
+        ticket_url: str | None,
+        held: str,
+        until: str,
+    ) -> Wait | None:
+        pulls = stacked_pulls(self.github, repo, base, tip, own)
+        if not pulls:
+            return None
+        wait = stack_wait(repo, where, pulls)
+        stack = ",".join(map(str, pulls))
+        self.queue.enqueue(
+            JobRequest(
+                repo=repo,
+                ticket_id=ticket_id,
+                action="blocked",
+                recipient="grok",
+                source_comment_id=f"feeder-stack:{ticket_id}:{stack}",
+                timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
+                detail=json.dumps(
+                    {
+                        "project_bot": project_bot,
+                        "detail": f"{held}: {wait.reason}; {until} once that merges.",
+                        "link": ticket_url,
+                        "ticket_url": ticket_url,
+                        "pulls": list(pulls),
+                    },
+                    sort_keys=True,
+                ),
+            ),
+            dedupe_key=f"feeder-stack:{repo.lower()}:{ticket_id}:{stack}",
+        )
+        self.log(f"feeder: {repo}#{ticket_id} held: {wait.reason}")
+        return wait
+
+    def _split_evidence(self, candidate: _Candidate, row: sqlite3.Row) -> str | None:
+        issue = candidate.issue
+        if issue.tracker != "github":
+            return None
+        repo = candidate.project.repo
+        number = int(issue.key)
+        children = self.github.split_children(repo, number)
+        pulls = set(self.github.branch_pulls(repo, row["branch"] or self._branch_for(issue)))
+        if row["pr_number"]:
+            pulls.add(int(row["pr_number"]))
+        comments = list(self.github.comments(repo, number))
+        for pull in sorted(pulls):
+            comments += self.github.comments(repo, pull)
+        trusted = intake_trusted(self.config, candidate.project) | self._orchestrator_authors("github")
+        return split_evidence(issue.body, comments, trusted, children)
+
+    def _orchestrator_authors(self, tracker: str) -> frozenset[str]:
+        """Who may have posted the orchestrator's own brief or go (#87 F1.3).
+
+        The logins (GitHub) or Linear user ids that orch.yml trusts as
+        grok-bot: the same rule the dispatcher applies to a go (T1), so a
+        reused go is one the dispatcher will act on.
+        """
+        table = (
+            self.config.trusted_linear_users
+            if tracker == "linear"
+            else self.config.trusted_logins
+        )
+        return frozenset(
+            _bare_author(key) for key, bots in table.items() if ORCHESTRATOR in bots
+        )
+
+    @staticmethod
+    def _branch_for(issue: IntakeIssue) -> str:
+        if issue.tracker == "linear":
+            if issue.branch and _BRANCH.fullmatch(issue.branch):
+                return issue.branch
+            return f"factory/{issue.key.lower()}"
+        return f"factory/issue-{issue.key}"

@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import ast
 import subprocess
-import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -57,6 +56,13 @@ FULL_SUITE_PATHS: frozenset[str] = frozenset({
     "tests/fake_ssh.py",
     "tests/subreaper.py",
 })
+
+# Package dir -> facade module that re-exports it. The facade is a test hub
+# (> HUB_TEST_THRESHOLD importers), so the graph walk would skip it; an edit
+# under the package seeds the facade so its tests still run.
+FACADE_PACKAGES: dict[str, str] = {
+    "lib/poll/": "lib.poll_source",
+}
 
 
 def _module_name(rel: str) -> str | None:
@@ -238,7 +244,6 @@ def select_tests(
         if rel.startswith("model/"):
             selected.update(_glob_tests(root, "test_statechart*.py"))
             selected.update(_glob_tests(root, "test_dashboard_flow*.py"))
-            selected.add("tests/test_dashboard_golden.py")
             continue
 
         if rel.startswith("bin/"):
@@ -257,6 +262,10 @@ def select_tests(
 
         if rel.startswith("lib/commands/") or rel in ("lib/wait.py", "lib/cli.py"):
             selected.add("tests/test_wait.py")
+
+        for pkg_dir, facade in FACADE_PACKAGES.items():
+            if rel.startswith(pkg_dir):
+                seed_mods.add(facade)
 
         mod = _module_name(rel)
         if mod:

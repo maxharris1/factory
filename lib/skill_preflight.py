@@ -6,9 +6,10 @@ records, at both places the harness reads it from:
 
 * the bot's skills directory (~/.claude/skills for claude-bot,
   ~/.agents/skills for codex-bot, ~/.cursor/skills for cursor-bot) holds
-  the set install-skills places: each pstack file under skills/<name>/ and
-  each factory router and kit skill (a skills/factory/<name>/ or
-  skills/cursor-team-kit/<name>/ holding a SKILL.md);
+  the set install-skills places: each allowlisted headless pstack skill
+  under skills/<name>/ and each factory router and kit skill (a
+  skills/factory/<name>/ or skills/cursor-team-kit/<name>/ holding a
+  SKILL.md);
 * the device's deployed factory checkout holds the whole pinned tree,
   skills/pstack/, skills/factory/ and skills/cursor-team-kit/. The routers
   send the harness there for pstack's docs/ and agents/ and for
@@ -17,9 +18,9 @@ records, at both places the harness reads it from:
   (machines.yml), or on a box without one the checkout the waiter runs
   from, whose lock it reads (deploy/install.sh points the orch wrapper there).
 
-The whole tree is checked, not a list of named files: the routers reach
-other skills by reference (interrogate runs arena; figure-it-out runs
-show-me-your-work and architect).
+The installed set is the headless pstack allowlist plus the factory and
+kit skills; the deployed checkout is still checked whole because routers
+and helpers read vendored playbooks, agents and adapters directly from it.
 
 A job placed on a non-default account runs with the harness config at that
 account's folder (~/.factory-accounts/<id>), so for Claude each installed file
@@ -88,7 +89,7 @@ from lib.device_pool import Placement
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device
 from lib.pstack_models import rules_text
 from lib.pstack_pin import (
-    DIR_HARNESS, FACTORY_DIR, KIT_DIR, PSTACK_DIR, ROOT, install_skills, load_pin,
+    DIR_HARNESS, FACTORY_DIR, HEADLESS_PSTACK_SKILLS, KIT_DIR, PSTACK_DIR, ROOT, install_skills, load_pin,
 )
 from lib.queue import Job, SQLiteJobQueue
 from lib.remote import SSH_UNREACHABLE, CaptureTransport, RemoteTarget, SshTransport, ssh_argv
@@ -199,7 +200,9 @@ def pinned_files(root: Path = ROOT) -> Pinned:
     files = {
         rel.removeprefix("skills/"): digest
         for rel, digest in pin.files
-        if rel.startswith("skills/") and rel.count("/") >= 2
+        if rel.startswith("skills/")
+        and rel.count("/") >= 2
+        and rel.split("/", 2)[1] in HEADLESS_PSTACK_SKILLS
     }
     for rows in (pin.factory, pin.kit):
         skills = {rel.split("/", 1)[0] for rel, _ in rows if rel.count("/") == 1 and rel.endswith("/SKILL.md")}

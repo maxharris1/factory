@@ -10,7 +10,6 @@ from lib.dispatch.shared_rules import (
 )
 from lib.dispatch.transitions import record_handoff_approval, write_workflow_state
 from lib.dispatch.types import Comment, TrackedTicket
-from lib.update_check import RetargetDelta
 
 
 class ApprovalCarryMixin:

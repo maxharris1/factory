@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "model/**"
+      - "lib/dispatch/**"
       - "skills/pstack/skills/statechart/**"
       - ".github/workflows/statechart.yml"
   pull_request:
@@ -41,4 +42,26 @@ jobs:
             ~/.cache/factory-tlc
             ~/.cache/factory-statechart
           key: statechart-${{ hashFiles('model/check.sh') }}
-      - run: bash model/check.sh
+      - run: bash model/check.sh safety
+
+  # TLC runs the liveness check on one worker, so it gets its own job and timeout.
+  liveness:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/factory-tlc
+            ~/.cache/factory-statechart
+          key: statechart-${{ hashFiles('model/check.sh') }}
+      - run: bash model/check.sh liveness

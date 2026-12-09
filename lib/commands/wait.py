@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import signal
 import sqlite3
 import sys
@@ -200,18 +201,20 @@ def _run_orchestrator(
 
 
 def _orchestrator(argv: list[str]) -> int:
-    from lib import orchestrator_pull
-
     if not argv or argv[0] in ("-h", "--help"):
         print(
-            "usage: orch orchestrator (ack | heartbeat | finish) <job-id> --token TOKEN [--db PATH] ...",
+            "usage: orch orchestrator (ack | heartbeat | finish) <job-id> --token TOKEN [--db PATH] ...\n"
+            "       orch orchestrator stop-action --stop STOP --tickets TICKETS ...",
             file=sys.stderr if not argv else sys.stdout,
         )
         return 0 if argv else 2
     sub, rest = argv[0], argv[1:]
+    if sub == "stop-action":
+        return _orchestrator_stop_action(rest)
     if sub not in ("ack", "heartbeat", "finish"):
         print(f"orch orchestrator: unknown subcommand {sub!r}", file=sys.stderr)
         return 2
+    from lib import orchestrator_pull
     parser = _Parser(prog=f"orch orchestrator {sub}", add_help=True)
     parser.add_argument("job_id")
     parser.add_argument("--token", required=True)
@@ -284,6 +287,43 @@ def _orchestrator(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 1
+    return 0
+
+
+def _orchestrator_stop_action(argv: list[str]) -> int:
+    from lib.orchestrate import OrchestrateError, decide_stop_action
+
+    parser = _Parser(prog="orch orchestrator stop-action", add_help=True)
+    parser.add_argument("--stop", required=True)
+    parser.add_argument("--tickets", required=True)
+    parser.add_argument("--retries", type=int, default=0)
+    parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--repeat-for", default=None)
+    parser.add_argument("--github-app-enabled", action="store_true")
+    parser.add_argument("--adds-round", action="store_true")
+    parser.add_argument("--survived-replan", action="store_true")
+    parser.add_argument("--trusted-sender", action="append", default=[])
+    parser.add_argument("--approver-sender", action="append", default=[])
+    parser.add_argument("--max-sender", action="append", default=[])
+    args = parser.parse_args(argv)
+    try:
+        decision = decide_stop_action(
+            stop=args.stop,
+            tickets=args.tickets,
+            retries=args.retries,
+            max_retries=args.max_retries,
+            repeat_for=args.repeat_for,
+            github_app_enabled=args.github_app_enabled,
+            adds_round=args.adds_round,
+            survived_replan=args.survived_replan,
+            trusted_senders=args.trusted_sender,
+            approver_senders=args.approver_sender,
+            max_senders=args.max_sender,
+        )
+    except (OrchestrateError, ValueError) as exc:
+        print(f"orch orchestrator stop-action: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(decision.as_dict(), sort_keys=True))
     return 0
 
 

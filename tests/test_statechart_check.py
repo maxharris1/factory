@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -7,6 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "model" / "check.sh"
+EXPORT = ROOT / "model" / "export_transitions.py"
 FIRST_STEP = re.search(r'echo "(1/\d+ phase 1 model)', CHECK.read_text()).group(1)
 
 FLAKY = """#!/bin/sh
@@ -38,17 +40,19 @@ def sandbox(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     write_tool(bin_dir / "sleep", "#!/bin/sh\nexit 0\n")
+    write_tool(bin_dir / "java", """#!/bin/sh\necho '<<"TRANSITION", "intake", "planning">>'\n""")
     env = {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "HOME": str(tmp_path / "home"),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "TRANSITIONS_JSON": str(tmp_path / "transitions.json"),
     }
     return bin_dir, env
 
 
-def run_check(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def run_check(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["sh", str(CHECK)],
+        ["sh", str(CHECK), *args],
         env=env,
         capture_output=True,
         text=True,
@@ -128,9 +132,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -149,6 +153,8 @@ case $cfg in
   omit-visual-guard.cfg) {omit_visual_guard} ;;
   Convergence.cfg) {convergence} ;;
   CiResume.cfg) {ci_resume} ;;
+  OrchestratorLiveness.cfg) {liveness} ;;
+  no-fairness.cfg) {no_fairness} ;;
 esac
 exit 0
 """
@@ -160,6 +166,8 @@ PROBE_RULES = ("EarlierRevises", "RebaseReviewGetsNoRound")
 PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(PROBE_RULES)}\\n' > \"$out/report.md\""
 CI_PROBE_RULES = ("ShipOnlyOnGreenHead", "GateCountsRedHeads", "ThirdRedStops")
 CI_PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(CI_PROBE_RULES)}\\n' > \"$out/report.md\""
+LIVENESS_HOLDS = "printf '## Rules that hold\\nNoSilentStall, WaitingHasEscape\\n' > \"$out/report.md\""
+NO_FAIRNESS_BREAKS = "breaks NoSilentStall '1. intake'"
 BREAK_FIXTURES = {
     "omit-stack-guard": ("NoShipIntoParent", "ship = merge, QA covers the head", "merged"),
     "omit-hold-guard": (
@@ -190,6 +198,8 @@ def fixture_breaks(**override: str) -> dict[str, str]:
     }
     cases["convergence"] = PROBE_HOLDS
     cases["ci_resume"] = CI_PROBE_HOLDS
+    cases["liveness"] = LIVENESS_HOLDS
+    cases["no_fairness"] = NO_FAIRNESS_BREAKS
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -230,7 +240,9 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
 
     if passes:
         assert result.returncode == 0, result.stderr
+        assert "19/21 model transitions export" in result.stdout
         assert "statechart ok" in result.stdout
+        assert json.loads((tmp_path / "transitions.json").read_text())["transitions"] == [["intake", "planning"]]
     else:
         assert result.returncode != 0
         assert "omit-t1 counterexample did not end in questions" in result.stderr
@@ -367,6 +379,9 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
         "GrantKeepsGate",
         "RedCountedOnce",
         "VisualHoldNeedsOk",
+        "EngineDecided",
+        "EngineEscalatesConvergence",
+        "EngineScopedToStops",
     ],
 )
 @pytest.mark.parametrize(
@@ -541,3 +556,352 @@ def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(
 
     assert result.returncode != 0
     assert f"chart is missing {name}" in result.stderr
+
+
+FAKE_JAVA = """#!/bin/sh
+while [ $# -gt 0 ]; do
+  case $1 in
+    -config) cp "$2" "{cfg}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat "{out}"
+exit {code}
+"""
+
+TLC_LINES = """TLC2 Version 2.16 of 31 December 2020
+Computing initial states...
+<<"TRANSITION", "review", "fixing">>
+<<"TRANSITION", "intake", "planning">>
+<<"TRANSITION", "review", "fixing">>
+<<"TRANSITION", "review", "review">>
+<<"TRANSITION", "building", "review">>
+Model checking completed. No error has been found.
+"""
+
+
+def run_export(
+    tmp_path: Path,
+    tlc_out: str,
+    *args: str,
+    code: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    out = tmp_path / "tlc.out"
+    out.write_text(tlc_out, encoding="utf-8")
+    write_tool(bin_dir / "java", FAKE_JAVA.format(cfg=tmp_path / "seen.cfg", out=out, code=code))
+    target = tmp_path / "transitions.json"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TLA2TOOLS": str(tmp_path / "tla2tools.jar"),
+        "TRANSITIONS_JSON": str(target),
+        "TMPDIR": str(tmp_path),
+    }
+    result = subprocess.run(
+        ["python3", "-I", str(EXPORT), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result, target
+
+
+def test_export_transitions_sorts_dedupes_and_drops_self_loops(tmp_path: Path) -> None:
+    result, target = run_export(tmp_path, TLC_LINES)
+
+    assert result.returncode == 0, result.stderr
+    cfg = (tmp_path / "seen.cfg").read_text(encoding="utf-8")
+    assert "AllowPostMerge = TRUE" in cfg
+    assert "Omit = {}" in cfg
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data["states"] == sorted(data["states"])
+    assert len(data["states"]) == 23
+    assert data["transitions"] == [
+        ["building", "review"],
+        ["intake", "planning"],
+        ["review", "fixing"],
+    ]
+    first = target.read_bytes()
+    assert run_export(tmp_path, TLC_LINES)[0].returncode == 0
+    assert target.read_bytes() == first
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '<<"TRANSITION", "nowhere", "review">>',
+        '<<"TRANSITION", "review", "nowhere">>',
+        '<<"TRANSITION", "nowhere", "nowhere">>',
+    ],
+    ids=["from", "to", "self-loop"],
+)
+def test_export_transitions_rejects_unknown_state(tmp_path: Path, line: str) -> None:
+    target = tmp_path / "transitions.json"
+    target.write_text("keep\n", encoding="utf-8")
+
+    result, _ = run_export(tmp_path, TLC_LINES + line + "\n")
+
+    assert result.returncode != 0
+    assert "nowhere" in result.stderr
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize(
+    ("tlc_out", "code", "message"),
+    [
+        (TLC_LINES + "Error: parse failed\n", 12, "exited 12"),
+        ("Model checking completed. No error has been found.\n", 0, "no transitions"),
+    ],
+    ids=["tlc-exit", "empty"],
+)
+def test_export_transitions_handles_tlc_failure(
+    tmp_path: Path,
+    tlc_out: str,
+    code: int,
+    message: str,
+) -> None:
+    target = tmp_path / "transitions.json"
+    target.write_text("keep\n", encoding="utf-8")
+
+    result, _ = run_export(tmp_path, tlc_out, code=code)
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_export_transitions_check_mode(tmp_path: Path) -> None:
+    assert run_export(tmp_path, TLC_LINES)[0].returncode == 0
+
+    fresh, target = run_export(tmp_path, TLC_LINES, "--check")
+    assert fresh.returncode == 0, fresh.stderr
+    assert fresh.stderr == ""
+
+    stale_text = target.read_text(encoding="utf-8").replace('"intake"', '"questions"', 1)
+    target.write_text(stale_text, encoding="utf-8")
+    stale, _ = run_export(tmp_path, TLC_LINES, "--check")
+    assert stale.returncode == 1
+    assert "model/transitions.json is stale; run bash model/check.sh" in stale.stderr
+    assert target.read_text(encoding="utf-8") == stale_text
+
+    target.unlink()
+    missing, _ = run_export(tmp_path, TLC_LINES, "--check")
+    assert missing.returncode == 1
+    assert "model/transitions.json is missing" in missing.stderr
+    assert not target.exists()
+
+
+def model_states() -> set[str]:
+    text = (ROOT / "model" / "Orchestrator.tla").read_text(encoding="utf-8")
+    block = re.search(r"^States == \{(.*?)\}", text, re.MULTILINE | re.DOTALL).group(1)
+    return set(re.findall(r'"([^"]+)"', block))
+
+
+def chart_edges() -> set[tuple[str, str]]:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    labels = dict(re.findall(r"^  (s\d+): (.+)$", text, re.MULTILINE))
+    pairs = re.findall(r"^  (s\d+) --> (s\d+):", text, re.MULTILINE)
+    return {(labels[a], labels[b]) for a, b in pairs if labels[a] != labels[b]}
+
+
+def test_committed_transitions_json_matches_the_model() -> None:
+    data = json.loads((ROOT / "model" / "transitions.json").read_text(encoding="utf-8"))
+    assert list(data) == ["source", "config", "states", "transitions"]
+    assert data["source"] == "model/Orchestrator.tla"
+    assert data["config"] == "model/OrchestratorAll.cfg"
+    assert data["states"] == sorted(model_states())
+    assert len(data["states"]) == 23
+    transitions = data["transitions"]
+    for t in transitions:
+        assert len(t) == 2 and set(t) <= model_states() and t[0] != t[1], t
+    assert transitions == sorted(transitions)
+    pairs = {tuple(t) for t in transitions}
+    assert len(pairs) == len(transitions)
+    edges = chart_edges()
+    assert edges
+    assert sorted(edges - pairs) == []
+
+
+def passing_env(tmp_path: Path, **override: str) -> dict[str, str]:
+    _bin_dir, env = sandbox(tmp_path)
+    fake = tmp_path / "statechart"
+    write_tool(
+        fake,
+        FAKE_STATECHART.format(
+            chart=ROOT / "model" / "chart.mmd",
+            t1_steps="1. brief and acceptance criteria posted: questions",
+            qa_guard=QA_GUARD_BREAKS,
+            trb=TRB_BREAKS,
+            **fixture_breaks(**override),
+        ),
+    )
+    env["STATECHART"] = str(fake)
+    env["TLA2TOOLS"] = str(tmp_path / "tla2tools.jar")
+    return env
+
+
+def test_check_sh_check_passes_when_fresh(tmp_path: Path) -> None:
+    env = passing_env(tmp_path)
+    target = tmp_path / "transitions.json"
+    assert run_check(env).returncode == 0
+    written = target.read_bytes()
+
+    result = run_check(env, "--check")
+
+    assert result.returncode == 0, result.stderr
+    assert "19/21 model transitions export" in result.stdout
+    assert "statechart ok" in result.stdout
+    assert target.read_bytes() == written
+
+
+@pytest.mark.parametrize("seed", ["stale", "missing"])
+def test_check_sh_check_fails_without_writing(tmp_path: Path, seed: str) -> None:
+    env = passing_env(tmp_path)
+    target = tmp_path / "transitions.json"
+    assert run_check(env).returncode == 0
+    if seed == "stale":
+        target.write_text(target.read_text(encoding="utf-8").replace('["intake"', '["questions"'), encoding="utf-8")
+        before = target.read_bytes()
+    else:
+        target.unlink()
+
+    result = run_check(env, "--check")
+
+    assert result.returncode == 1
+    assert f"model/transitions.json is {seed}" in result.stderr
+    assert "statechart ok" not in result.stdout
+    if seed == "stale":
+        assert target.read_bytes() == before
+    else:
+        assert not target.exists()
+
+
+def test_check_sh_write_mode_normalizes_the_file(tmp_path: Path) -> None:
+    env = passing_env(tmp_path)
+    target = tmp_path / "transitions.json"
+    assert run_check(env).returncode == 0
+    canonical = target.read_bytes()
+    data = json.loads(canonical)
+    messy = {
+        "transitions": [["intake", "planning"], ["intake", "planning"], ["review", "review"]],
+        "states": list(reversed(data["states"])),
+        "config": data["config"],
+        "source": data["source"],
+    }
+    target.write_text(json.dumps(messy, indent=4), encoding="utf-8")
+
+    result = run_check(env)
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == canonical
+    assert json.loads(canonical)["transitions"] == [["intake", "planning"]]
+    assert canonical.endswith(b"]\n}\n")
+    assert run_check(env, "--check").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--bogus"],
+        ["check"],
+        ["--check", "--check"],
+        ["--check", "extra"],
+        ["safety", "liveness"],
+        ["liveness", "liveness"],
+    ],
+    ids=["bogus", "no-dashes", "twice", "extra", "two-parts", "part-twice"],
+)
+def test_check_sh_rejects_unknown_arguments(tmp_path: Path, args: list[str]) -> None:
+    env = passing_env(tmp_path)
+
+    result = run_check(env, *args)
+
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+    assert "[--check] [safety|liveness]" in result.stderr
+    assert result.stdout == ""
+    assert not (tmp_path / "transitions.json").exists()
+
+
+def test_check_sh_runs_the_liveness_steps(tmp_path: Path) -> None:
+    result = run_check(passing_env(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    assert "liveness under weak fairness" in result.stdout
+    assert "fixture with no fairness" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("liveness", "message"),
+    [
+        (
+            "printf '## Rules that hold\\nWaitingHasEscape\\n' > \"$out/report.md\"",
+            "liveness report did not check NoSilentStall",
+        ),
+        (
+            "printf '## Rules that hold\\nNoSilentStall, WaitingHasEscape\\n"
+            "## Rules not checked\\nNoSilentStall\\n' > \"$out/report.md\"",
+            "liveness report has rules not checked",
+        ),
+        ("breaks NoSilentStall '1. intake'", "liveness exited 1, expected 0"),
+    ],
+    ids=["left-out", "not-checked", "breaks"],
+)
+def test_check_sh_fails_when_the_liveness_check_does_not_hold(
+    tmp_path: Path,
+    liveness: str,
+    message: str,
+) -> None:
+    result = run_check(passing_env(tmp_path, liveness=liveness))
+
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+def test_check_sh_fails_when_the_no_fairness_fixture_does_not_break(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, no_fairness="printf '## Rules that hold\\nNoSilentStall\\n' > \"$out/report.md\"")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert "no-fairness exited 0, expected 1" in result.stderr
+
+
+def steps_run(stdout: str) -> list[int]:
+    return [int(n) for n in re.findall(r"^(\d+)/21 ", stdout, re.M)]
+
+
+@pytest.mark.parametrize("args", [["safety"], ["--check", "safety"], ["safety", "--check"]])
+def test_check_sh_safety_runs_steps_1_to_19(tmp_path: Path, args: list[str]) -> None:
+    env = passing_env(tmp_path, liveness="exit 1", no_fairness="exit 1")
+    if "--check" in args:
+        assert run_check(env, "safety").returncode == 0
+
+    result = run_check(env, *args)
+
+    assert result.returncode == 0, result.stderr
+    assert steps_run(result.stdout) == list(range(1, 20))
+    assert result.stdout.endswith("statechart ok\n")
+
+
+def test_check_sh_liveness_runs_steps_20_and_21(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, convergence="exit 1", ci_resume="exit 1")
+
+    result = run_check(env, "liveness")
+
+    assert result.returncode == 0, result.stderr
+    assert steps_run(result.stdout) == [20, 21]
+    assert result.stdout.endswith("statechart ok\n")
+    assert not (tmp_path / "transitions.json").exists()
+
+
+def test_check_sh_liveness_fails_when_the_liveness_check_breaks(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, liveness="breaks NoSilentStall '1. intake'")
+
+    result = run_check(env, "liveness")
+
+    assert result.returncode != 0
+    assert "liveness exited 1, expected 0" in result.stderr
+    assert "statechart ok" not in result.stdout

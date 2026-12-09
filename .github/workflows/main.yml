@@ -35,7 +35,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/py311"
           ln -sf "$(uv python find 3.11)" "$RUNNER_TEMP/py311/python3.11"
           echo "$RUNNER_TEMP/py311" >> "$GITHUB_PATH"
-      - run: uv pip install -r requirements-dev.txt
+      - run: uv pip install --require-hashes -r requirements-dev.lock
       - name: Start a lingering systemd user manager for the run scope tests
         run: |
           user=$(id -un)
@@ -79,12 +79,38 @@ jobs:
           mkdir -p "$RUNNER_TEMP/py311"
           ln -sf "$(uv python find 3.11)" "$RUNNER_TEMP/py311/python3.11"
           echo "$RUNNER_TEMP/py311" >> "$GITHUB_PATH"
-      - run: uv pip install -r requirements-dev.txt
+      - run: uv pip install --require-hashes -r requirements-dev.lock
       - name: Byte-compile on Python 3.11
         run: |
           python3.11 -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
-          python3.11 -m compileall -q lib bin
+          python3.11 -m compileall -q lib bin scripts deploy
           python3.11 -m py_compile bin/orch bin/skill-probe
+      - name: Static analysis (ruff, mypy, shell, dashboard JS, pip-audit)
+        run: |
+          set -euo pipefail
+          ruff check lib scripts deploy bin
+          mypy
+          for f in deploy/*.sh deploy/wsl-weekly/*.sh lib/qa_runners/local_lane.sh model/check.sh; do
+            bash -n "$f"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error -e SC2148,SC2199 deploy/*.sh deploy/wsl-weekly/*.sh lib/qa_runners/local_lane.sh model/check.sh
+          fi
+          node -e '
+            const fs = require("fs"), cp = require("child_process"), path = require("path"), os = require("os");
+            const dir = "lib/dashboard_static/js";
+            const parts = new Set(["common_head.js", "common_tail.js"]);
+            for (const f of fs.readdirSync(dir).filter(x => x.endsWith(".js")).sort()) {
+              if (parts.has(f)) continue;
+              const r = cp.spawnSync(process.execPath, ["--check", path.join(dir, f)], {encoding: "utf8"});
+              if (r.status !== 0) { console.error(f, r.stderr); process.exit(1); }
+            }
+            const joined = path.join(os.tmpdir(), "common_joined.js");
+            fs.writeFileSync(joined, fs.readFileSync(path.join(dir, "common_head.js"), "utf8") + "\n" + fs.readFileSync(path.join(dir, "common_tail.js"), "utf8"));
+            const r = cp.spawnSync(process.execPath, ["--check", joined], {encoding: "utf8"});
+            if (r.status !== 0) { console.error("common_head+tail.js", r.stderr); process.exit(1); }
+          '
+          uvx pip-audit==2.10.1 -r requirements.lock --no-deps --disable-pip
       - name: Quarantined tests link open issues
         env:
           GH_TOKEN: ${{ github.token }}

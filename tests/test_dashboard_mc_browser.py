@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from lib import lane_limit
-from lib.dashboard import _blocked_by, render_pages
+from lib.dashboard import _blocked_by, render_pages, tickets_json
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
@@ -980,9 +980,12 @@ def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING) -> None:
     chrome.run("document.fonts.ready.then(() => true)")
 
 
-def _story_chrome(tmp_path: Path, **opts):
+@contextlib.contextmanager
+def _story_chrome(tmp_path: Path, edit=lambda snapshot: snapshot, **opts):
     (tmp_path / "fixture").mkdir()
-    return _chrome(tmp_path, snapshot=_fixture(tmp_path / "fixture"), **opts)
+    with _chrome(tmp_path, snapshot=edit(_fixture(tmp_path / "fixture")), **opts) as (chrome, site):
+        (site.root / "tickets.json").write_text(tickets_json(site.snapshot), encoding="utf-8")
+        yield chrome, site
 
 
 def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:

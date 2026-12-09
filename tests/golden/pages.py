@@ -5,9 +5,6 @@ import hashlib
 import json
 import os
 import re
-import sys
-import tempfile
-from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -17,17 +14,6 @@ from lib.dashboard import EVALS, collect_snapshot
 from lib.dashboard_evals import collect_weekly
 from lib.dashboard_pages import lanes, tickets
 from tests.test_dashboard import NOW, make_db, seeded
-
-PAGE_FILES = {
-    "index.html": "test_lanes_golden",
-    "job.html": "test_tickets_golden",
-    "activity.html": "test_activity_golden",
-    "efficiency.html": "test_efficiency_golden",
-    "evals.html": "test_evals_golden",
-    "health.html": "test_system_golden",
-    "settings.html": "test_settings_golden",
-    "ticket.html": "test_ticket_golden",
-}
 
 MARKERS = {"main": "\0main\0"}
 
@@ -53,10 +39,6 @@ _PAGE = re.compile(
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def page_name(file: str) -> str:
-    return next(name for name, stem in PAGE_FILES.items() if stem == Path(file).stem)
 
 
 def pinned_version():
@@ -101,10 +83,6 @@ def render(snapshot: dict) -> dict[str, str]:
         return page.render_pages(snapshot)
 
 
-def served(root: Path) -> dict[str, dict[str, str]]:
-    return {case: render(snapshot) for case, snapshot in snapshots(root).items()}
-
-
 def split(html: str) -> dict[str, str]:
     match = _PAGE.fullmatch(html)
     assert match, "the page links static css/js and has a main"
@@ -126,18 +104,3 @@ def substitutions(chart: dict | None) -> dict[str, str]:
         "__BOARD__": json.dumps(tickets.board_constants(), separators=(",", ":")).replace("<", "\\u003c"),
         "__FONTS__": page.font_faces(),
     }
-
-
-def page_digests(name: str, assets: dict[str, str], root: Path) -> dict[str, str]:
-    found = {key: sha(text) for key, text in assets.items()}
-    for case, pages in served(root).items():
-        parts = split(pages[name])
-        found[f"{case}/main"] = sha(parts["main"])
-        found[f"{case}/chrome"] = sha(parts["chrome"])
-    return found
-
-
-def record(digests: Callable[[Path], dict[str, str]]) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        for key, value in digests(Path(tmp)).items():
-            sys.stdout.write(f'    "{key}": "{value}",\n')

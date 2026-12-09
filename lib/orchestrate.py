@@ -18,6 +18,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_inline import backtick, html_inline, image
@@ -38,10 +39,18 @@ from lib.schema import HARNESSES
 FROM = "grok-bot"
 ROLE = "orchestrator"
 
-QUESTION_CLASSES = ("observable", "default-able", "product")
+QuestionClass = Literal["observable", "default-able", "product"]
+QUESTION_CLASSES: tuple[QuestionClass, ...] = ("observable", "default-able", "product")
 JOBS = ("build", "plan")
 ROOT = Path(__file__).resolve().parents[1]
-STOPS = ("refused", "stuck", "blocked", "capped", "abandoned")
+StopKind = Literal["refused", "stuck", "blocked", "capped", "abandoned"]
+STOPS: tuple[StopKind, ...] = ("refused", "stuck", "blocked", "capped", "abandoned")
+StopActionKind = Literal["retry", "go", "replan", "escalate"]
+STOP_ACTIONS: tuple[StopActionKind, ...] = ("retry", "go", "replan", "escalate")
+StopTrigger = Literal["stuck", "blocked", "repeat-block", "capped"]
+STOP_TRIGGERS: tuple[StopTrigger, ...] = ("stuck", "blocked", "repeat-block", "capped")
+RepeatOwner = Literal["factory", "max"]
+StopCommand = Literal["orch retry", "kind=retry", "/go", "kind=go"]
 _ORDERED_MARKER = re.compile(r"^\d{1,9}(?=[.)])")
 _BACKTICK_FENCE = re.compile(r"^`{3,}[^`]*$")
 _OPENER_CHARACTERS = frozenset("-+*_=#>~<[")
@@ -126,7 +135,7 @@ class RouteDecision:
 @dataclass(frozen=True)
 class ClassifiedQuestion:
     text: str
-    classification: str
+    classification: QuestionClass
     default: str | None = None
     answer: str | None = None
 
@@ -174,10 +183,26 @@ class ReadResult:
     project: Project | None
     stop: StopReport | None
 
+    def __post_init__(self) -> None:
+        if (self.project is None) == (self.stop is None):
+            raise OrchestrateError("read result needs exactly one of project or stop")
+
+    @classmethod
+    def of_project(cls, project: Project) -> ReadResult:
+        return cls(project=project, stop=None)
+
+    @classmethod
+    def of_stop(cls, stop: StopReport) -> ReadResult:
+        return cls(project=None, stop=stop)
+
+    @property
+    def is_stop(self) -> bool:
+        return self.stop is not None
+
 
 @dataclass(frozen=True)
 class StopReport:
-    stop: str
+    stop: StopKind
     evidence: str
     next_step: str
 
@@ -188,6 +213,24 @@ class StopReport:
             raise StopError("stop report needs evidence")
         if not isinstance(self.next_step, str) or self.next_step.strip() == "":
             raise StopError("stop report needs a next step")
+
+
+@dataclass(frozen=True)
+class StopActionDecision:
+    action: StopActionKind
+    command: StopCommand | None
+    sender: str | None
+    visible: bool
+    reason: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "action": self.action,
+            "command": self.command,
+            "sender": self.sender,
+            "visible": self.visible,
+            "reason": self.reason,
+        }
 
 
 class StopLedger:
@@ -328,7 +371,7 @@ def read_factory(path: Path) -> ReadResult:
         raise OrchestrateError("path must be factory.md")
     config, findings = load_factory_md(path)
     if config is None:
-        return ReadResult(project=None, stop=refused_stop(findings))
+        return ReadResult.of_stop(refused_stop(findings))
     _raw, body = split_front_matter(path.read_text(encoding="utf-8"))
     sections = _sections(body)
     warnings = tuple(
@@ -341,7 +384,7 @@ def read_factory(path: Path) -> ReadResult:
         context=sections.get("Context", ""),
         warnings=warnings,
     )
-    return ReadResult(project=project, stop=None)
+    return ReadResult.of_project(project)
 
 
 def refused_stop(findings: Sequence[Finding]) -> StopReport:
@@ -823,6 +866,126 @@ def stuck_comment(report: StopReport, *, visible: bool = False) -> str:
     )
 
 
+def decide_stop_action(
+    *,
+    stop: StopTrigger,
+    tickets: Literal["github", "linear"],
+    retries: int = 0,
+    max_retries: int = 2,
+    repeat_for: RepeatOwner | None = None,
+    github_app_enabled: bool = False,
+    adds_round: bool = False,
+    survived_replan: bool = False,
+    trusted_senders: Sequence[str] = (),
+    approver_senders: Sequence[str] = (),
+    max_senders: Sequence[str] = (),
+) -> StopActionDecision:
+    if stop not in STOP_TRIGGERS:
+        raise OrchestrateError(f"unknown stop {stop!r}")
+    if tickets not in ("github", "linear"):
+        raise OrchestrateError(f"unknown tickets {tickets!r}")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise OrchestrateError("retries must be a non-negative integer")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise OrchestrateError("max_retries must be a non-negative integer")
+    if stop == "repeat-block":
+        if repeat_for not in ("factory", "max"):
+            raise OrchestrateError("repeat-block requires repeat_for of 'factory' or 'max'")
+    elif repeat_for is not None:
+        raise OrchestrateError(f"repeat_for is only valid for repeat-block, not {stop!r}")
+    for flag_name, flag_value in (
+        ("github_app_enabled", github_app_enabled),
+        ("adds_round", adds_round),
+        ("survived_replan", survived_replan),
+    ):
+        if not isinstance(flag_value, bool):
+            raise OrchestrateError(f"{flag_name} must be a boolean")
+    trusted = _sender_names(trusted_senders, "trusted_senders")
+    approvers = _sender_names(approver_senders, "approver_senders")
+    max_names = _sender_names(max_senders, "max_senders")
+
+    if stop == "repeat-block" and repeat_for == "max":
+        return StopActionDecision("escalate", None, None, False, "repeat-block is marked for=max")
+    if survived_replan:
+        return StopActionDecision("escalate", None, None, False, "stop survived a prior replan")
+    if stop == "capped":
+        return StopActionDecision("replan", None, None, False, "capped stop requires replanning")
+    if adds_round:
+        return StopActionDecision("replan", None, None, False, "resuming would add a review round")
+    if retries >= max_retries:
+        return StopActionDecision(
+            "replan", None, None, False, f"retry cap reached ({retries}/{max_retries})"
+        )
+
+    key = str.casefold if tickets == "github" else (lambda name: name)
+    excluded = {key(name) for name in max_names}
+    non_max_trusted = [name for name in trusted if key(name) not in excluded]
+    non_max_approvers = [name for name in approvers if key(name) not in excluded]
+
+    if tickets == "github":
+        gh_approvers = [name for name in non_max_approvers if not _is_bot_login(name)]
+        gh_approver_keys = {key(name) for name in gh_approvers}
+        if stop == "stuck":
+            eligible = (
+                [name for name in non_max_trusted if key(name) in gh_approver_keys]
+                if github_app_enabled
+                else non_max_trusted
+            )
+            if eligible:
+                return StopActionDecision(
+                    "retry", "orch retry", eligible[0], False, "authorized non-Max GitHub retry sender"
+                )
+            return StopActionDecision(
+                "replan", None, None, False, "no authorized non-Max sender for GitHub stuck retry"
+            )
+        if gh_approvers:
+            return StopActionDecision(
+                "go", "/go", gh_approvers[0], False, "authorized non-Max GitHub approver"
+            )
+        if not github_app_enabled and non_max_trusted:
+            return StopActionDecision(
+                "go", "kind=go", non_max_trusted[0], False, "authorized non-Max GitHub trusted sender"
+            )
+        return StopActionDecision(
+            "replan", None, None, False, "no authorized non-Max sender for GitHub go"
+        )
+
+    if stop == "stuck":
+        if non_max_trusted:
+            return StopActionDecision(
+                "retry", "kind=retry", non_max_trusted[0], True, "authorized non-Max Linear retry sender"
+            )
+        return StopActionDecision(
+            "replan", None, None, False, "no authorized non-Max sender for Linear stuck retry"
+        )
+    approver_keys = {key(name) for name in non_max_approvers}
+    eligible = [name for name in non_max_trusted if key(name) in approver_keys]
+    if eligible:
+        return StopActionDecision(
+            "go", "kind=go", eligible[0], True, "authorized non-Max Linear trusted approver"
+        )
+    return StopActionDecision(
+        "replan", None, None, False, "no authorized non-Max sender for Linear go"
+    )
+
+
+def _is_bot_login(login: str) -> bool:
+    return login.casefold().endswith("[bot]")
+
+
+def _sender_names(senders: Sequence[str], label: str) -> tuple[str, ...]:
+    if isinstance(senders, (str, bytes)) or not isinstance(senders, Sequence):
+        raise OrchestrateError(f"{label} must be a sequence of sender names")
+    cleaned: list[str] = []
+    for item in senders:
+        if not isinstance(item, str):
+            raise OrchestrateError(f"{label} entries must be strings")
+        name = item.strip()
+        if name:
+            cleaned.append(name)
+    return tuple(cleaned)
+
+
 def _check_request(request: RouteRequest) -> None:
     if not isinstance(request, RouteRequest):
         raise RouteError("request must be a RouteRequest")
@@ -935,9 +1098,10 @@ def _paragraph(title: str, text: str) -> str:
 
 def _inside_inline_markup(before: str, after: Sequence[str]) -> bool:
     rest = "\n".join(after).split("\n\n", 1)[0]
-    env: dict[str, object] = {"base": 0, "spans": []}
+    spans: list[range] = []
+    env: dict[str, object] = {"base": 0, "spans": spans}
     _INLINE_SPANS.parseInline(f"{before}\n{rest}", env)
-    return any(len(before) in span for span in env["spans"])
+    return any(len(before) in span for span in spans)
 
 
 def _recording(rule: Callable[[StateInline, bool], bool], kind: str) -> Callable[[StateInline, bool], bool]:
