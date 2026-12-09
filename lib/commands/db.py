@@ -8,10 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import job_detail, worktrees
+from lib.dispatch.transitions import is_allowed_transition, load_model_states
 from lib.dispatcher import ShipError
 from lib.grok_delivery import GrokDeliveryError
 from lib.poll_source import PollSourceError
-from lib.queue import BUSY_TIMEOUT_SECONDS, QueueError
+from lib.handoff import STATES as WORKFLOW_STATES
+from lib.queue import ACTIONS, BUSY_TIMEOUT_SECONDS, SLOTS_TABLE, STATES, QueueError
 from lib.state_backup import (
     BackupError,
     backup,
@@ -33,6 +35,92 @@ from lib.commands.common import (
     _poll_lock,
 )
 from lib.commands.poll import _runtime
+
+
+def db_command(argv: list[str]) -> int:
+    parser = _Parser(prog="orch db", add_help=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check-invariants", add_help=True)
+    check.add_argument("--db", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        path = _db_path(args.db)
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            violations = check_db_invariants(connection)
+        finally:
+            connection.close()
+    except (WaitError, OSError, sqlite3.Error) as exc:
+        print(f"orch db check-invariants: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    if not violations:
+        print("ok")
+        return 0
+    for line in violations:
+        print(line)
+    print(f"{len(violations)} violation(s)")
+    return 1
+
+
+def check_db_invariants(connection: sqlite3.Connection) -> list[str]:
+    tables = {
+        str(name)
+        for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    violations: list[str] = []
+    if "jobs" in tables:
+        for job_id, repo, ticket, state, action in connection.execute(
+            "SELECT id, repo, ticket_id, state, action FROM jobs ORDER BY id"
+        ):
+            if state not in STATES:
+                violations.append(
+                    f"jobs {job_id} ({repo}#{ticket}): unknown state {state!r}; "
+                    f"expected one of {', '.join(STATES)}"
+                )
+            if action not in ACTIONS:
+                violations.append(
+                    f"jobs {job_id} ({repo}#{ticket}): unknown action {action!r}; "
+                    f"expected one of {', '.join(ACTIONS)}"
+                )
+    if "ticket_state" in tables:
+        for repo, ticket, state in connection.execute(
+            "SELECT repo, ticket_id, workflow_state FROM ticket_state "
+            "WHERE workflow_state IS NOT NULL ORDER BY repo, ticket_id"
+        ):
+            if state not in WORKFLOW_STATES:
+                violations.append(
+                    f"ticket_state {repo}#{ticket}: unknown workflow_state {state!r}; "
+                    f"expected NULL or one of {', '.join(WORKFLOW_STATES)}"
+                )
+    if "ticket_transitions" in tables:
+        known = load_model_states()
+        for row_id, repo, ticket, from_state, to_state, source in connection.execute(
+            "SELECT id, repo, ticket_id, from_state, to_state, source "
+            "FROM ticket_transitions ORDER BY id"
+        ):
+            prefix = f"ticket_transitions id={row_id} {repo}#{ticket}"
+            edge = f"{from_state!r} -> {to_state!r} (source={source})"
+            unknown = [s for s in (from_state, to_state) if s is not None and s not in known]
+            if unknown:
+                violations.extend(f"{prefix}: unknown state {s!r} in {edge}" for s in unknown)
+            elif from_state is not None and not is_allowed_transition(
+                from_state, to_state, source=source
+            ):
+                violations.append(
+                    f"{prefix}: illegal edge {edge}; not in model/transitions.json "
+                    "or UNMODELED_DISPATCH_TRANSITIONS for that source"
+                )
+    if SLOTS_TABLE in tables:
+        for job_id, device, state in connection.execute(
+            f"SELECT job_id, device, (SELECT state FROM jobs WHERE jobs.id = slots.job_id) "
+            f"FROM {SLOTS_TABLE} AS slots ORDER BY job_id"
+        ):
+            if state != "running":
+                violations.append(
+                    f"{SLOTS_TABLE} {job_id} on {device}: orphan slot; "
+                    f"no running job {job_id} (job state: {state or 'missing'})"
+                )
+    return violations
 
 
 def _init_db(argv: list[str]) -> int:
