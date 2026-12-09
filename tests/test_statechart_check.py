@@ -40,10 +40,12 @@ def sandbox(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     write_tool(bin_dir / "sleep", "#!/bin/sh\nexit 0\n")
+    write_tool(bin_dir / "java", """#!/bin/sh\necho '<<"TRANSITION", "intake", "planning">>'\n""")
     env = {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "HOME": str(tmp_path / "home"),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "TRANSITIONS_JSON": str(tmp_path / "transitions.json"),
     }
     return bin_dir, env
 
@@ -232,7 +234,9 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
 
     if passes:
         assert result.returncode == 0, result.stderr
+        assert "19/19 model transitions export" in result.stdout
         assert "statechart ok" in result.stdout
+        assert json.loads((tmp_path / "transitions.json").read_text())["transitions"] == [["intake", "planning"]]
     else:
         assert result.returncode != 0
         assert "omit-t1 counterexample did not end in questions" in result.stderr
