@@ -1,5 +1,5 @@
 """The global shell on every page (#139, Mission Control T2): the TopBar with
-its pixel caret, the header band, the attention strip and the status line.
+its pixel caret, the header band and the status line.
 
 Artboards: docs/design/mission-control/reference/artboards/TopBar.dc.html,
 HeaderBand.dc.html and StatusLine.dc.html. Every piece has a server render and
@@ -47,7 +47,6 @@ NAV = [("index.html", "Lanes"), ("job.html", "Tickets"), ("activity.html", "Acti
        ("efficiency.html", "Efficiency"), ("health.html", "System")]
 NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html", "ticket.html": "job.html"}
 CURRENT = ' aria-current="page"'
-SHELL = ["caret", "band", "attention-strip", "statusline"]
 REVIEW_PAGE = ticket_page_href({"repo": "maxharris1/cleffy", "ticket_id": "40"})
 REVIEW_HASH = REVIEW_PAGE.removeprefix("ticket.html")
 
@@ -83,189 +82,6 @@ def _segments(snapshot: dict) -> dict[str, dict]:
     return {seg["key"]: seg for seg in page.status_segments(snapshot)}
 
 
-# --- 1. the attention strip ------------------------------------------------------------
-
-
-SYNTHETIC = ["stale", "down", "stale", "no-waiter", "down", "paused", "dead", "stale", "down", "stale", "health",
-             "needs-attention", "stale"]
-COMPONENT_KINDS = {"down", "no-waiter", "health"}
-
-
-def _synthetic(kind: str, i: int) -> dict:
-    if kind in COMPONENT_KINDS:
-        return {"kind": kind, "repo": "", "ticket_id": "", "component": f"poller @ dev{i}",
-                "link": "health.html#health-poller-box", "detail": f"{kind} for {i}m"}
-    return {"kind": kind, "repo": "maxharris1/cleffy", "ticket_id": str(100 + i), "detail": f"{kind} {i}"}
-
-
-def _items(base: dict, count: int) -> list[dict]:
-    seeded_items = copy.deepcopy(base["attention"]["items"])
-    extra = [_synthetic(SYNTHETIC[i % len(SYNTHETIC)], i) for i in range(max(0, count - len(seeded_items)))]
-    return (seeded_items + extra)[:count]
-
-
-def _with(base: dict, items: list[dict]) -> dict:
-    out = copy.deepcopy(base)
-    out["attention"] = {"count": len(items), "items": items}
-    return out
-
-
-STRIPS = {
-    1: ([("1 stuck", "bad")], None, "1 stuck"),
-    2: ([("1 stuck", "bad"), ("1 overdue", "bad")], None, "1 stuck · 1 overdue"),
-    3: ([("1 stuck", "bad"), ("1 overdue", "bad"), ("1 paused", "warn")], "+1 more →", "1 stuck · 1 overdue · +1"),
-    16: ([("3 down", "bad"), ("1 stuck", "bad"), ("1 overdue", "bad"), ("1 no-waiter", "bad"), ("1 dead", "bad"),
-          ("1 health", "bad"), ("1 needs-attention", "bad"), ("5 stale", "warn"), ("2 paused", "warn")],
-         "+14 more →", "5 stale · 3 down · +8"),
-}
-
-
-@pytest.mark.parametrize("name", PAGES)
-@pytest.mark.parametrize("count", sorted(STRIPS))
-def test_the_strip_is_one_row_with_a_tally_and_the_worst_two(base: dict, count: int, name: str) -> None:
-    snapshot = _with(base, _items(base, count))
-    html = render_pages(snapshot)[name]
-    inner = _inner(html, "attention-strip")
-    need = "needs" if count == 1 else "need"
-    tally, more, short = STRIPS[count]
-    if name == "activity.html":
-        assert inner == (
-            f'<div class="attn-here"><span class="attn-blk" aria-hidden="true">'
-            f'{page.px_strip("attention", state="attention", height=16)}</span>'
-            f'<a class="attn-count" href="#attention"><b id="attention-count">{count}</b><span> {need} attention</span></a>'
-            '<span class="attn-below">listed below</span></div>')
-    else:
-        row, phone = re.fullmatch(r'(<div class="attn-row">.*</div>)(<a class="attn-phone".*</a>)', inner).groups()
-        assert row.startswith(
-            '<div class="attn-row"><div class="attn-head"><span class="attn-blk" aria-hidden="true">'
-            f'{page.px_strip("attention", state="attention", height=16)}</span>'
-            f'<a class="attn-count" href="activity.html#attention"><b id="attention-count">{count}</b>'
-            f'<span> {need} attention</span></a></div><div class="attn-tally">')
-        spans = '<span aria-hidden="true">·</span>'.join(
-            f'<span class="attn-n {tone}">{text}</span>' for text, tone in tally)
-        assert f'<div class="attn-tally">{spans}</div><span class="attn-rule" aria-hidden="true"></span>' in row
-        if more is None:
-            assert "attn-more" not in row
-            assert row.endswith("</div></div>")
-        else:
-            assert row.endswith(f'<a class="attn-more" href="activity.html#attention">{more}</a></div>')
-        assert f'<b>{count} {need} attention</b><span class="attn-short">{short}</span>' in phone
-
-
-@needs_node
-@pytest.mark.parametrize("name", PAGES)
-@pytest.mark.parametrize("count", sorted(STRIPS))
-def test_the_script_strip_is_the_server_strip_at_every_count(tmp_path: Path, base: dict, count: int, name: str) -> None:
-    snapshot = _with(base, _items(base, count))
-    out = _script(tmp_path, snapshot, name)
-    assert out["html"]["attention-strip"] == _inner(render_pages(snapshot)[name], "attention-strip")
-    assert out["hidden"]["attention-strip"] is False
-
-
-def test_the_seeded_lanes_strip_shows_the_two_bad_items_before_the_warn(base: dict) -> None:
-    strip = _inner(render_pages(base)["index.html"], "attention-strip")
-    assert "tracy-harris-coaching#5" not in strip
-    assert '<a class="attn-more" href="activity.html#attention">+1 more →</a>' in strip
-
-
-def _kinds(*kinds: str, ages: list | None = None) -> list[dict]:
-    rows = [{"kind": kind, "repo": "o/r", "ticket_id": str(i), "detail": ""} for i, kind in enumerate(kinds)]
-    for row, age in zip(rows, ages or []):
-        if age is not None:
-            row["age_seconds"] = age
-    return rows
-
-
-def _ids_of(rows: list[dict]) -> list[str]:
-    return [row["ticket_id"] for row in rows]
-
-
-def test_the_tally_puts_bad_before_warn_then_the_larger_count_first() -> None:
-    model = page.strip_model(_kinds("stale", "stale", "stale", "stuck", "down", "down"))
-    assert model["tally"] == [("down", 2, "bad"), ("stuck", 1, "bad"), ("stale", 3, "warn")]
-    assert (model["count"], model["need"], model["more"]) == (6, " need attention", 4)
-
-
-def test_a_warn_item_listed_first_loses_to_a_later_bad_item() -> None:
-    assert _ids_of(page.strip_model(_kinds("paused", "stale", "stuck"))["worst"]) == ["2", "0"]
-
-
-def test_aged_items_order_oldest_first_within_a_tone() -> None:
-    rows = _kinds("stuck", "stuck", "stuck", "paused", ages=[60, None, 600, 9000])
-    assert _ids_of(page.strip_model(rows)["worst"]) == ["2", "0"]
-    rows = _kinds("stuck", "stuck", "stuck", ages=[True, float("nan"), 5])
-    assert _ids_of(page.strip_model(rows)["worst"]) == ["2", "0"]
-
-
-def test_without_ages_the_worst_keep_snapshot_order() -> None:
-    assert _ids_of(page.strip_model(_kinds("stale", "down", "dead", "stuck"))["worst"]) == ["1", "2"]
-    assert page.strip_model(_kinds("stale"))["need"] == " needs attention"
-
-
-def test_short_and_label_read_the_artboard_mix() -> None:
-    model = page.strip_model(_kinds("down", "stuck", "no-waiter", "stale", "down"))
-    assert model["short"] == "2 down · 1 stuck · +2"
-    assert model["label"] == "5 need attention: 2 down, 1 stuck, 1 no-waiter, 1 stale. Open Activity."
-    one = page.strip_model(_kinds("stale", "stale"))
-    assert (one["short"], one["label"]) == ("2 stale", "2 need attention: 2 stale. Open Activity.")
-
-
-@needs_node
-def test_the_phone_tally_names_the_two_largest_kinds_in_both_renders(tmp_path: Path, base: dict) -> None:
-    snapshot = _with(base, _kinds("stuck", "overdue", "paused", "paused", "paused"))
-    strip = _inner(render_pages(snapshot)["index.html"], "attention-strip")
-    assert '<span class="attn-short">3 paused · 1 stuck · +1</span>' in strip
-    assert 'aria-label="5 need attention: 1 stuck, 1 overdue, 3 paused. Open Activity."' in strip
-    assert _script(tmp_path, snapshot)["html"]["attention-strip"] == strip
-
-
-def test_activity_shows_the_count_only_and_holds_the_anchor(base: dict) -> None:
-    html = _no_script(render_pages(_with(base, _items(base, 16)))["activity.html"])
-    strip = _section(html, "attention-strip")
-    assert '<a class="attn-count" href="#attention">' in strip
-    assert "listed below" in strip
-    assert 'data-px-key="attention"' in strip
-    for gone in ("attn-n", "attn-item", "attn-more", "attn-phone", "attn-row"):
-        assert gone not in strip, gone
-    assert 'id="attention"' in html
-
-
-def test_the_phone_line_is_one_link_to_activity(base: dict) -> None:
-    html = render_pages(_with(base, _items(base, 3)))["index.html"]
-    phone = re.search(r'<a class="attn-phone".*?</a>', _inner(html, "attention-strip")).group(0)
-    assert phone == (
-        '<a class="attn-phone" href="activity.html#attention" '
-        'aria-label="3 need attention: 1 stuck, 1 overdue, 1 paused. Open Activity.">'
-        f'<span class="attn-blk" aria-hidden="true">{page.px_strip("attention-phone", state="attention", height=16)}'
-        '</span><b>3 need attention</b><span class="attn-short">1 stuck · 1 overdue · +1</span>'
-        '<span class="attn-go" aria-hidden="true">→</span></a>')
-
-
-def _clear(snapshot: dict) -> dict:
-    clear = copy.deepcopy(snapshot)
-    clear["attention"] = {"count": 0, "items": []}
-    return clear
-
-
-def test_the_strip_is_absent_when_the_count_is_zero(base: dict) -> None:
-    for name, html in _live(_clear(base)).items():
-        assert "attention-count" not in _no_script(html)
-        assert 'data-px-key="attention"' not in html
-
-
-@needs_node
-@pytest.mark.parametrize("name", PAGES)
-def test_the_script_strip_is_the_server_strip_on_every_page(tmp_path: Path, base: dict, name: str) -> None:
-    html = render_pages(base)[name]
-    out = _script(tmp_path / "busy", base, name)
-    assert out["html"]["attention-strip"] == _inner(html, "attention-strip")
-    assert out["hidden"]["attention-strip"] is False
-    clear = _clear(base)
-    out = _script(tmp_path / "clear", clear, name)
-    assert out["html"]["attention-strip"] == ""
-    assert out["hidden"]["attention-strip"] is True
-
-
 def _health_rows(*rows: dict, publish: float | None = 15) -> dict:
     return {
         "known": True, "error": None, "code_version": "abc1234def", "no_waiter": [], "down": 0,
@@ -280,41 +96,6 @@ def _row() -> dict:
             "last_seen_et": "x", "last_seen_age_seconds": 0, "interval_seconds": 15.0, "configured": True,
             "started_at_et": None, "started_at": None, "version": "abc1234def", "stale_code": False,
             "label": "poller @ box", "anchor": "health-poller-box"}
-
-
-@needs_node
-def test_the_script_strip_adds_what_an_overdue_snapshot_ages(tmp_path: Path, base: dict) -> None:
-    writer = copy.deepcopy(base)
-    writer["health"] = _health_rows(
-        {}, {"component": "dashboard", "label": "dashboard @ box", "anchor": "health-dashboard-box"})
-    out = _script(tmp_path / "writer", writer, "activity.html", actions=[["advance", 8 * 15 + 1]],
-                  ids=BAR + ["attention"])
-    assert out["text"]["attention-count"] == "4"
-    assert "dashboard @ box" in out["text"]["attention"]
-    out = _script(tmp_path / "writer-lanes", writer, "index.html", actions=[["advance", 8 * 15 + 1]])
-    strip = out["html"]["attention-strip"]
-    assert out["text"]["attention-count"] == "4"
-    assert '<span class="attn-n bad">1 down</span>' in strip
-    assert strip.count('class="attn-item"') == 2
-    assert '<a class="attn-more" href="activity.html#attention">+2 more →</a>' in strip
-
-    lone = copy.deepcopy(base)
-    lone["health"] = _health_rows({}, publish=None)
-    out = _script(tmp_path / "lone", lone, "index.html", actions=[["advance", 3 * 15 + 1]])
-    assert out["text"]["attention-count"] == "4"
-    assert '<span class="attn-n bad">1 health</span>' in out["html"]["attention-strip"]
-
-
-@needs_node
-def test_a_hostile_component_link_falls_back_to_the_system_page(tmp_path: Path, base: dict) -> None:
-    hostile = copy.deepcopy(base)
-    hostile["attention"] = {"count": 1, "items": [
-        {"kind": "down", "repo": "", "ticket_id": "", "component": "<b>x</b>",
-         "link": "javascript:alert(1)", "detail": "down \"now\""}]}
-    html = render_pages(hostile)["index.html"]
-    strip = _inner(html, "attention-strip")
-    assert "javascript" not in strip
-    assert _script(tmp_path, hostile)["html"]["attention-strip"] == strip
 
 
 # --- 2. the status line ----------------------------------------------------------------
@@ -770,7 +551,6 @@ def test_script_strips_with_rate_load_and_seed_are_the_server_strips(tmp_path: P
         ("band", {"state": "band", "load": 0.69, "height": 24}),
         ("band", {"state": "band", "load": 5 / 9, "height": 24}),
         ("band", {"state": "band", "load": 7, "height": 24}),
-        ("attention", {"state": "attention", "height": 16}),
         ("x", {"effect": "caret", "tint": "#7dcfff", "rate": 2.5, "seed": 3}),
     ]
     out = _node(tmp_path, "out.calls = " + json.dumps(calls) + ".map(c => serialize(PX.strip(c[0], c[1])));")
@@ -882,7 +662,6 @@ def test_topbar_markup_follows_the_artboard(base: dict) -> None:
     assert '<div class="brand"><span>Factory <b>Mission Control</b></span><span class="caret"' in top
     assert '<div class="link boot" id="link" role="status" aria-live="polite">' in top
     assert top.index('id="nav"') < top.index('id="link"') < top.index('class="meta"') < top.index('id="band"')
-    assert top.index('id="band"') < top.index('id="attention-strip"')
     assert "read-only, redacted" in _text(top)
     css = page.CSS
     assert ".top-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;min-height:56px;padding:8px 24px}" in css
@@ -1101,31 +880,6 @@ def test_a_ticket_link_keeps_focus_when_its_card_moves_to_another_column(tmp_pat
     assert not after["connected"], "the focused link was rebuilt, not kept"
 
 
-GONE_ATTENTION = [
-    ("activity.html", "attention", "at-go"),
-]
-
-
-@needs_node
-@pytest.mark.parametrize(("page_name", "root", "cls"), GONE_ATTENTION, ids=[g[1] for g in GONE_ATTENTION])
-def test_focus_on_a_resolved_attention_item_falls_back_to_the_panel_root(
-    tmp_path: Path, page_name: str, root: str, cls: str
-) -> None:
-    snapshot = _activity(tmp_path) if page_name == "activity.html" else _job(tmp_path)
-    first = snapshot["attention"]["items"][0]
-
-    def resolve(s: dict) -> None:
-        s["attention"]["items"] = [x for x in s["attention"]["items"] if x != first]
-        s["attention"]["count"] = len(s["attention"]["items"])
-
-    later = _next(snapshot, resolve)
-    assert later["attention"]["items"], "another attention item must remain to be wrongly focused"
-    at = {"in": root, "cls": cls, "tag": "a", "focus": True}
-    (step,) = _place(tmp_path, snapshot, page_name, _ids(page_name), [["put", at], ["poll", later], ["where", None]])
-    assert step["where"]["path"] == [root], step
-    assert step["where"]["attrs"]["tabindex"] == "-1", step
-
-
 # --- #480: link state, strip ticket links, skip link and landmarks ---------------------
 
 
@@ -1251,9 +1005,8 @@ def test_off_nav_pages_keep_their_h1_and_mark_their_parent_tab(base: dict, name:
 
 
 def test_the_status_line_is_labelled(base: dict) -> None:
-    for snapshot in (base, _clear(base)):
-        for name, html in _live(snapshot).items():
-            assert '<footer class="statusline" id="statusline" aria-label="Status line">' in html, name
+    for name, html in _live(base).items():
+        assert '<footer class="statusline" id="statusline" aria-label="Status line">' in html, name
 
 
 @needs_node
