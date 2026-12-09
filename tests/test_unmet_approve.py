@@ -24,6 +24,7 @@ from tests.test_dispatcher import (
     seed_review_job,
     ticket,
 )
+from tests.handoff_store import fitting_verdict
 from tests.test_hooks import skip_facts
 
 PR_124_HEAD = "6509f58ed23fcf8749c686c28d61f4e97a3007a2"
@@ -245,7 +246,9 @@ HEAD = "a" * 40
 
 def finish_with_edited_verdict(queue, job, comment_id: str = "101"):
     edited = replace(
-        comment(comment_id, verdict(HEAD, ac="met", round_="1/3"), author="codex-login", created_at=101),
+        comment(
+            comment_id, fitting_verdict(verdict(HEAD, ac="met", round_="1/3")), author="codex-login", created_at=101
+        ),
         edited_at=102,
     )
     data = {
@@ -456,7 +459,7 @@ def test_job_done_refuses_the_approve_with_what_to_change(
     expected: str, ac: str | None, body: str
 ) -> None:
     header = PR_124_HEADER.replace(" ac=unmet", "" if ac is None else f" ac={ac}")
-    found = check(header + "\nLooks good.\n" + body)
+    found = check(header + "\n**Review round 1 of 1: APPROVE**\n\n" + body)
     assert len(found) == 1
     assert "verdict=REVISE" in found[0]
     assert ("ac=met" if ac is None else "(f-2)") in found[0]
@@ -464,7 +467,7 @@ def test_job_done_refuses_the_approve_with_what_to_change(
 
 def test_job_done_accepts_an_ac_met_approve_with_only_closed_items() -> None:
     header = PR_124_HEADER.replace(" ac=unmet", " ac=met")
-    assert check(header + "\n1. [closed] f-2. Fixed at 6509f58.\n") == []
+    assert check(header + "\n**Review round 1 of 1: APPROVE**\n\n1. [closed] f-2. Fixed at 6509f58.\n") == []
 
 
 def test_the_floor_is_zero_on_a_fresh_database_and_now_on_one_in_use(tmp_path: Path) -> None:

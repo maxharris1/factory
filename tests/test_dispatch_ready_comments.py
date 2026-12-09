@@ -9,6 +9,7 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatcher import Dispatcher
 from lib.handoff_check import expected_for, problems
 from lib.hook_t7 import T7Hook
+from tests.handoff_store import fitting_verdict
 from tests.merge_queue_support import APPROVE, GO, READY, TRUSTED_LOGINS, VERDICT, sha
 from tests.test_dispatcher import ANSWERS, PLAN, RETRY
 from tests.test_review_before_ci import (
@@ -539,7 +540,7 @@ def test_a_stale_verdict_still_answers_its_review_after_an_upgrade(
     board.poll()
     assert board.outcome("111111") == "queued-review"
     review = board.claim("codex")
-    body = VERDICT.format(round="1/3", head=sha(1), verdict="REVISE", risk="high")
+    body = fitting_verdict(VERDICT.format(round="1/3", head=sha(1), verdict="REVISE", risk="high"))
     raw = {
         "issue_url": "https://api.github.com/repos/owner/repo/issues/42",
         "user": {"login": "codex-login"},

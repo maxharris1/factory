@@ -8,7 +8,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-from lib.handoff import format_header
+from lib.handoff import format_header, parse_comment
 from lib.handoff_check import expected_for
 from lib.queue import Job, job_from_row
 
@@ -52,8 +52,22 @@ def fitting_fields(job: Job, bot: str, head: str = HEAD) -> dict[str, str]:
     return fields
 
 
-def fitting_body(kind: str | None) -> str:
-    return "Estimate: 120\nprose\n" if kind == "plan" else "prose\n"
+def fitting_body(fields: dict[str, str]) -> str:
+    if fields.get("kind") == "verdict":
+        return verdict_body(fields.get("verdict", "APPROVE"), fields.get("round"))
+    return "Estimate: 120\nprose\n" if fields.get("kind") == "plan" else "prose\n"
+
+
+def verdict_body(verdict: str, round_text: str | None) -> str:
+    """A verdict body handoff_check accepts for a job with no listed criteria or earlier findings."""
+    number, _, cap = (round_text or "1/1").partition("/")
+    blocking = "1. [blocking] lib/x.py:1 fails.\n" if verdict == "REVISE" else ""
+    return f"**Review round {number} of {cap or number}: {verdict}**\n\n{blocking}"
+
+
+def fitting_verdict(text: str) -> str:
+    fields = parse_comment(text).as_dict()
+    return text.split("\n", 1)[0] + "\n" + verdict_body(fields["verdict"], fields.get("round"))
 
 
 def serve_handoff(
@@ -84,7 +98,7 @@ def serve_handoff(
             fields.pop(key, None)
         else:
             fields[key] = value
-    text = body if body is not None else format_header(fields) + "\n" + fitting_body(fields.get("kind"))
+    text = body if body is not None else format_header(fields) + "\n" + fitting_body(fields)
     serve(
         store,
         f"repos/{job.request.repo}/issues/comments/{comment_id}",
