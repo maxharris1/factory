@@ -32,6 +32,7 @@ from lib.handoff_check import (
 )
 from lib.proof import Required, from_detail, missing, required, to_detail
 from lib.queue import Job, JobRequest, SQLiteJobQueue
+from tests.handoff_store import verdict_body
 
 TICKET = """Goal.
 
@@ -1401,7 +1402,9 @@ LIVE_REFUSAL = (
 )
 
 
-def _handoff(fields: Mapping[str, str], body: str = "prose\n") -> str:
+def _handoff(fields: Mapping[str, str], body: str | None = None) -> str:
+    if body is None:
+        body = verdict_body(fields["verdict"], fields.get("round")) if fields["kind"] == "verdict" else "prose\n"
     return format_header(fields) + "\n" + body
 
 
