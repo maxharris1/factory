@@ -28,7 +28,7 @@ import lib.dashboard as dashboard
 from lib import live_settings, telemetry, usage_readings
 from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
-from lib.dashboard_page import page_script, render_static_assets
+from lib.dashboard_page import page_script, render_page, render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
 from lib.exposure import Exposure
 from lib.role_router import load_routing_yml
@@ -1161,7 +1161,7 @@ def _page_with_status_stub(snapshot: dict, page: str) -> str:
         f" json: function () {{ return Promise.resolve({json.dumps(snapshot)}); }}}}); }};</script>"
     )
     return (
-        render_pages(snapshot)[page]
+        render_page(snapshot, page)
         .replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1)
         .replace('<script src="/app.js" defer></script>', shim + f"<script>{page_script(snapshot.get('statechart'))}</script>", 1)
     )
@@ -1390,7 +1390,7 @@ def _dom_text(node: dict) -> str:
 
 
 def _board_server(snapshot: dict) -> dict[str, str]:
-    html = render_pages(snapshot)["job.html"]
+    html = render_page(snapshot, "job.html")
     return {ident: _inner(html, ident) for ident in BOARD}
 
 
@@ -1399,7 +1399,7 @@ def _board_script(tmp_path: Path, snapshot: dict, actions: list | None = None, p
     assert "windowListeners[type].push" in BOARD_HARNESS
     assert "kind === 'keyon'" in BOARD_HARNESS and "this.tagName === 'input'" in BOARD_HARNESS
     src_snap = page_from or snapshot
-    html = render_pages(src_snap)["job.html"]
+    html = render_page(src_snap, "job.html")
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(src_snap.get("statechart"))
     return run_harness(tmp_path, BOARD_HARNESS, script, snapshot, "job", BOARD_IDS, actions or [])

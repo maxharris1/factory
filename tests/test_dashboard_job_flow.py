@@ -15,7 +15,7 @@ from pathlib import Path
 
 import lib.dashboard_flow as flow
 import lib.dashboard_page as dashboard_page
-from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard import collect_snapshot, render_page, render_pages
 from tests.test_dashboard import NOW, add_job, add_ticket
 from tests.dashboard_test_support import (
     CHART,
@@ -82,8 +82,8 @@ def _with_finished_tickets(tmp_path: Path) -> dict:
 
 
 def test_nav_order_is_lanes_jobs_activity_efficiency_on_every_page(tmp_path: Path) -> None:
-    pages = render_pages(_snapshot(tmp_path))
-    pages = {name: pages[name] for name in dashboard_page.LIVE_PAGES}
+    snapshot = _snapshot(tmp_path)
+    pages = {name: render_page(snapshot, name) for name in dashboard_page.LIVE_PAGES}
     assert set(pages) == {name for name, _ in NAV} | set(NAV_PARENT)
     assert list(dashboard_page.NAV_PAGES) == [name for name, _ in NAV]
     for name, html in pages.items():
