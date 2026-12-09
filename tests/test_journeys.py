@@ -460,6 +460,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     assert shared_match.source_path_journeys == (
         "cli-scratch-db",
         "dashboard-backlog-gates",
+        "dashboard-inbox-acts",
         "dashboard-inbox-order",
         "dashboard-inbox-repos",
         "dashboard-mission-control",
@@ -468,6 +469,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     assert shared_match.journeys == (
         "cli-scratch-db",
         "dashboard-backlog-gates",
+        "dashboard-inbox-acts",
         "dashboard-inbox-order",
         "dashboard-inbox-repos",
         "dashboard-mission-control",
@@ -501,17 +503,16 @@ def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runt
     assert pr_2525_match.journeys == ("cli-scratch-db",)
     assert pr_2525_match.matched_paths == ("lib/status.py",)
 
-    for path in ("deploy/factory-dashboard-http.py", "lib/dashboard_static/js/common_tail.js"):
+    shared = ("dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos",
+              "dashboard-mission-control", "dashboard-session-drawer")
+    for path, journeys in (
+        ("deploy/factory-dashboard-http.py", tuple(sorted((*shared, "dashboard-inbox-acts")))),
+        ("lib/dashboard_static/js/common_tail.js", shared),
+    ):
         hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map)
         assert hit.matched is True, path
-        assert hit.source_path_journeys == (
-            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control",
-            "dashboard-session-drawer",
-        ), path
-        assert hit.journeys == (
-            "dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos", "dashboard-mission-control",
-            "dashboard-session-drawer",
-        ), path
+        assert hit.source_path_journeys == journeys, path
+        assert hit.journeys == journeys, path
 
 
 def test_match_pr_surface_path_only_match_and_empty_qa_paths() -> None:

@@ -1,5 +1,5 @@
 """The global shell on every page (#139, Mission Control T2): the TopBar with
-its pixel caret, the header band, the attention strip and the status line.
+its pixel caret, the header band and the status line.
 
 Artboards: docs/design/mission-control/reference/artboards/TopBar.dc.html,
 HeaderBand.dc.html and StatusLine.dc.html. Every piece has a server render and
@@ -22,32 +22,25 @@ import pytest
 
 import lib.dashboard_page as page
 from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_pages import floor
+from lib.dashboard_pages import common, floor, machine, mc_shell
 from lib.dashboard_pages.common import ticket_page_href
-from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.health import CODE_COMPONENTS
 from tests.test_dashboard import NOW, seeded
 from tests import test_dashboard_activity as activity
 from tests import dashboard_test_support as layout
 from tests import test_dashboard_system as system
 from tests.dashboard_test_support import (
-    AT_SNAPSHOT, BAR, POLL_HARNESS, _no_script, _place_harness, _run_page, _section, _snapshot, _text, needs_node,
+    AT_SNAPSHOT, BAR, POLL_HARNESS, _no_script, _place_harness, _run_page, _section, _snapshot, needs_node,
 )
 from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_pixelstrip import _node
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_lanes import FOLD
 
-PAGES = ("index.html", "job.html", "activity.html", "efficiency.html", "health.html", "evals.html", "settings.html",
-         "ticket.html")
-SCRIPT_PAGE = {"index.html": "main", "job.html": "job", "activity.html": "activity",
-               "efficiency.html": "efficiency", "evals.html": "evals", "health.html": "health",
-               "settings.html": "settings", "ticket.html": "ticket"}
-NAV = [("index.html", "Lanes"), ("job.html", "Tickets"), ("activity.html", "Activity"),
-       ("efficiency.html", "Efficiency"), ("health.html", "System")]
-NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html", "ticket.html": "job.html"}
-CURRENT = ' aria-current="page"'
-SHELL = ["caret", "band", "attention-strip", "statusline"]
+MC = {p.key: p.name for p in mc_shell.MC_PAGES}
+SCRIPT_PAGE = {name: key for key, name in MC.items()}
+SHELL_PAGE = MC["inbox"]
+SHELL_IDS = [i for i in BAR if i != "attention-strip"]
 REVIEW_PAGE = ticket_page_href({"repo": "maxharris1/cleffy", "ticket_id": "40"})
 REVIEW_HASH = REVIEW_PAGE.removeprefix("ticket.html")
 
@@ -62,208 +55,21 @@ def _inner(html: str, ident: str) -> str:
     return whole[whole.index(">") + 1 : whole.rindex("<")]
 
 
-def _live(snapshot: dict) -> dict[str, str]:
-    return {name: html for name, html in render_pages(snapshot).items() if name in page.LIVE_PAGES}
-
-
 def _footer(html: str) -> str:
     match = re.search(r'<footer class="statusline" id="statusline" aria-label="Status line">.*?</footer>', html, flags=re.S)
     assert match
     return match.group(0)
 
 
-def _script(tmp_path: Path, snapshot: dict, name: str = "index.html", actions: list | None = None,
+def _script(tmp_path: Path, snapshot: dict, name: str = SHELL_PAGE, actions: list | None = None,
             ids: list[str] | None = None) -> dict:
     tmp_path.mkdir(parents=True, exist_ok=True)
-    return _run_page(tmp_path, snapshot, SCRIPT_PAGE[name], ids or BAR,
+    return _run_page(tmp_path, snapshot, SCRIPT_PAGE[name], ids or SHELL_IDS,
                      actions=AT_SNAPSHOT if actions is None else actions)
 
 
 def _segments(snapshot: dict) -> dict[str, dict]:
-    return {seg["key"]: seg for seg in page.status_segments(snapshot)}
-
-
-# --- 1. the attention strip ------------------------------------------------------------
-
-
-SYNTHETIC = ["stale", "down", "stale", "no-waiter", "down", "paused", "dead", "stale", "down", "stale", "health",
-             "needs-attention", "stale"]
-COMPONENT_KINDS = {"down", "no-waiter", "health"}
-
-
-def _synthetic(kind: str, i: int) -> dict:
-    if kind in COMPONENT_KINDS:
-        return {"kind": kind, "repo": "", "ticket_id": "", "component": f"poller @ dev{i}",
-                "link": "health.html#health-poller-box", "detail": f"{kind} for {i}m"}
-    return {"kind": kind, "repo": "maxharris1/cleffy", "ticket_id": str(100 + i), "detail": f"{kind} {i}"}
-
-
-def _items(base: dict, count: int) -> list[dict]:
-    seeded_items = copy.deepcopy(base["attention"]["items"])
-    extra = [_synthetic(SYNTHETIC[i % len(SYNTHETIC)], i) for i in range(max(0, count - len(seeded_items)))]
-    return (seeded_items + extra)[:count]
-
-
-def _with(base: dict, items: list[dict]) -> dict:
-    out = copy.deepcopy(base)
-    out["attention"] = {"count": len(items), "items": items}
-    return out
-
-
-STRIPS = {
-    1: ([("1 stuck", "bad")], None, "1 stuck"),
-    2: ([("1 stuck", "bad"), ("1 overdue", "bad")], None, "1 stuck · 1 overdue"),
-    3: ([("1 stuck", "bad"), ("1 overdue", "bad"), ("1 paused", "warn")], "+1 more →", "1 stuck · 1 overdue · +1"),
-    16: ([("3 down", "bad"), ("1 stuck", "bad"), ("1 overdue", "bad"), ("1 no-waiter", "bad"), ("1 dead", "bad"),
-          ("1 health", "bad"), ("1 needs-attention", "bad"), ("5 stale", "warn"), ("2 paused", "warn")],
-         "+14 more →", "5 stale · 3 down · +8"),
-}
-
-
-@pytest.mark.parametrize("name", PAGES)
-@pytest.mark.parametrize("count", sorted(STRIPS))
-def test_the_strip_is_one_row_with_a_tally_and_the_worst_two(base: dict, count: int, name: str) -> None:
-    snapshot = _with(base, _items(base, count))
-    html = render_pages(snapshot)[name]
-    inner = _inner(html, "attention-strip")
-    need = "needs" if count == 1 else "need"
-    tally, more, short = STRIPS[count]
-    if name == "activity.html":
-        assert inner == (
-            f'<div class="attn-here"><span class="attn-blk" aria-hidden="true">'
-            f'{page.px_strip("attention", state="attention", height=16)}</span>'
-            f'<a class="attn-count" href="#attention"><b id="attention-count">{count}</b><span> {need} attention</span></a>'
-            '<span class="attn-below">listed below</span></div>')
-    else:
-        row, phone = re.fullmatch(r'(<div class="attn-row">.*</div>)(<a class="attn-phone".*</a>)', inner).groups()
-        assert row.startswith(
-            '<div class="attn-row"><div class="attn-head"><span class="attn-blk" aria-hidden="true">'
-            f'{page.px_strip("attention", state="attention", height=16)}</span>'
-            f'<a class="attn-count" href="activity.html#attention"><b id="attention-count">{count}</b>'
-            f'<span> {need} attention</span></a></div><div class="attn-tally">')
-        spans = '<span aria-hidden="true">·</span>'.join(
-            f'<span class="attn-n {tone}">{text}</span>' for text, tone in tally)
-        assert f'<div class="attn-tally">{spans}</div><span class="attn-rule" aria-hidden="true"></span>' in row
-        if more is None:
-            assert "attn-more" not in row
-            assert row.endswith("</div></div>")
-        else:
-            assert row.endswith(f'<a class="attn-more" href="activity.html#attention">{more}</a></div>')
-        assert f'<b>{count} {need} attention</b><span class="attn-short">{short}</span>' in phone
-
-
-@needs_node
-@pytest.mark.parametrize("name", PAGES)
-@pytest.mark.parametrize("count", sorted(STRIPS))
-def test_the_script_strip_is_the_server_strip_at_every_count(tmp_path: Path, base: dict, count: int, name: str) -> None:
-    snapshot = _with(base, _items(base, count))
-    out = _script(tmp_path, snapshot, name)
-    assert out["html"]["attention-strip"] == _inner(render_pages(snapshot)[name], "attention-strip")
-    assert out["hidden"]["attention-strip"] is False
-
-
-def test_the_seeded_lanes_strip_shows_the_two_bad_items_before_the_warn(base: dict) -> None:
-    strip = _inner(render_pages(base)["index.html"], "attention-strip")
-    assert "tracy-harris-coaching#5" not in strip
-    assert '<a class="attn-more" href="activity.html#attention">+1 more →</a>' in strip
-
-
-def _kinds(*kinds: str, ages: list | None = None) -> list[dict]:
-    rows = [{"kind": kind, "repo": "o/r", "ticket_id": str(i), "detail": ""} for i, kind in enumerate(kinds)]
-    for row, age in zip(rows, ages or []):
-        if age is not None:
-            row["age_seconds"] = age
-    return rows
-
-
-def _ids_of(rows: list[dict]) -> list[str]:
-    return [row["ticket_id"] for row in rows]
-
-
-def test_the_tally_puts_bad_before_warn_then_the_larger_count_first() -> None:
-    model = page.strip_model(_kinds("stale", "stale", "stale", "stuck", "down", "down"))
-    assert model["tally"] == [("down", 2, "bad"), ("stuck", 1, "bad"), ("stale", 3, "warn")]
-    assert (model["count"], model["need"], model["more"]) == (6, " need attention", 4)
-
-
-def test_a_warn_item_listed_first_loses_to_a_later_bad_item() -> None:
-    assert _ids_of(page.strip_model(_kinds("paused", "stale", "stuck"))["worst"]) == ["2", "0"]
-
-
-def test_aged_items_order_oldest_first_within_a_tone() -> None:
-    rows = _kinds("stuck", "stuck", "stuck", "paused", ages=[60, None, 600, 9000])
-    assert _ids_of(page.strip_model(rows)["worst"]) == ["2", "0"]
-    rows = _kinds("stuck", "stuck", "stuck", ages=[True, float("nan"), 5])
-    assert _ids_of(page.strip_model(rows)["worst"]) == ["2", "0"]
-
-
-def test_without_ages_the_worst_keep_snapshot_order() -> None:
-    assert _ids_of(page.strip_model(_kinds("stale", "down", "dead", "stuck"))["worst"]) == ["1", "2"]
-    assert page.strip_model(_kinds("stale"))["need"] == " needs attention"
-
-
-def test_short_and_label_read_the_artboard_mix() -> None:
-    model = page.strip_model(_kinds("down", "stuck", "no-waiter", "stale", "down"))
-    assert model["short"] == "2 down · 1 stuck · +2"
-    assert model["label"] == "5 need attention: 2 down, 1 stuck, 1 no-waiter, 1 stale. Open Activity."
-    one = page.strip_model(_kinds("stale", "stale"))
-    assert (one["short"], one["label"]) == ("2 stale", "2 need attention: 2 stale. Open Activity.")
-
-
-@needs_node
-def test_the_phone_tally_names_the_two_largest_kinds_in_both_renders(tmp_path: Path, base: dict) -> None:
-    snapshot = _with(base, _kinds("stuck", "overdue", "paused", "paused", "paused"))
-    strip = _inner(render_pages(snapshot)["index.html"], "attention-strip")
-    assert '<span class="attn-short">3 paused · 1 stuck · +1</span>' in strip
-    assert 'aria-label="5 need attention: 1 stuck, 1 overdue, 3 paused. Open Activity."' in strip
-    assert _script(tmp_path, snapshot)["html"]["attention-strip"] == strip
-
-
-def test_activity_shows_the_count_only_and_holds_the_anchor(base: dict) -> None:
-    html = _no_script(render_pages(_with(base, _items(base, 16)))["activity.html"])
-    strip = _section(html, "attention-strip")
-    assert '<a class="attn-count" href="#attention">' in strip
-    assert "listed below" in strip
-    assert 'data-px-key="attention"' in strip
-    for gone in ("attn-n", "attn-item", "attn-more", "attn-phone", "attn-row"):
-        assert gone not in strip, gone
-    assert 'id="attention"' in html
-
-
-def test_the_phone_line_is_one_link_to_activity(base: dict) -> None:
-    html = render_pages(_with(base, _items(base, 3)))["index.html"]
-    phone = re.search(r'<a class="attn-phone".*?</a>', _inner(html, "attention-strip")).group(0)
-    assert phone == (
-        '<a class="attn-phone" href="activity.html#attention" '
-        'aria-label="3 need attention: 1 stuck, 1 overdue, 1 paused. Open Activity.">'
-        f'<span class="attn-blk" aria-hidden="true">{page.px_strip("attention-phone", state="attention", height=16)}'
-        '</span><b>3 need attention</b><span class="attn-short">1 stuck · 1 overdue · +1</span>'
-        '<span class="attn-go" aria-hidden="true">→</span></a>')
-
-
-def _clear(snapshot: dict) -> dict:
-    clear = copy.deepcopy(snapshot)
-    clear["attention"] = {"count": 0, "items": []}
-    return clear
-
-
-def test_the_strip_is_absent_when_the_count_is_zero(base: dict) -> None:
-    for name, html in _live(_clear(base)).items():
-        assert "attention-count" not in _no_script(html)
-        assert 'data-px-key="attention"' not in html
-
-
-@needs_node
-@pytest.mark.parametrize("name", PAGES)
-def test_the_script_strip_is_the_server_strip_on_every_page(tmp_path: Path, base: dict, name: str) -> None:
-    html = render_pages(base)[name]
-    out = _script(tmp_path / "busy", base, name)
-    assert out["html"]["attention-strip"] == _inner(html, "attention-strip")
-    assert out["hidden"]["attention-strip"] is False
-    clear = _clear(base)
-    out = _script(tmp_path / "clear", clear, name)
-    assert out["html"]["attention-strip"] == ""
-    assert out["hidden"]["attention-strip"] is True
+    return {seg["key"]: seg for seg in mc_shell.status_segments(snapshot)}
 
 
 def _health_rows(*rows: dict, publish: float | None = 15) -> dict:
@@ -280,41 +86,6 @@ def _row() -> dict:
             "last_seen_et": "x", "last_seen_age_seconds": 0, "interval_seconds": 15.0, "configured": True,
             "started_at_et": None, "started_at": None, "version": "abc1234def", "stale_code": False,
             "label": "poller @ box", "anchor": "health-poller-box"}
-
-
-@needs_node
-def test_the_script_strip_adds_what_an_overdue_snapshot_ages(tmp_path: Path, base: dict) -> None:
-    writer = copy.deepcopy(base)
-    writer["health"] = _health_rows(
-        {}, {"component": "dashboard", "label": "dashboard @ box", "anchor": "health-dashboard-box"})
-    out = _script(tmp_path / "writer", writer, "activity.html", actions=[["advance", 8 * 15 + 1]],
-                  ids=BAR + ["attention"])
-    assert out["text"]["attention-count"] == "4"
-    assert "dashboard @ box" in out["text"]["attention"]
-    out = _script(tmp_path / "writer-lanes", writer, "index.html", actions=[["advance", 8 * 15 + 1]])
-    strip = out["html"]["attention-strip"]
-    assert out["text"]["attention-count"] == "4"
-    assert '<span class="attn-n bad">1 down</span>' in strip
-    assert strip.count('class="attn-item"') == 2
-    assert '<a class="attn-more" href="activity.html#attention">+2 more →</a>' in strip
-
-    lone = copy.deepcopy(base)
-    lone["health"] = _health_rows({}, publish=None)
-    out = _script(tmp_path / "lone", lone, "index.html", actions=[["advance", 3 * 15 + 1]])
-    assert out["text"]["attention-count"] == "4"
-    assert '<span class="attn-n bad">1 health</span>' in out["html"]["attention-strip"]
-
-
-@needs_node
-def test_a_hostile_component_link_falls_back_to_the_system_page(tmp_path: Path, base: dict) -> None:
-    hostile = copy.deepcopy(base)
-    hostile["attention"] = {"count": 1, "items": [
-        {"kind": "down", "repo": "", "ticket_id": "", "component": "<b>x</b>",
-         "link": "javascript:alert(1)", "detail": "down \"now\""}]}
-    html = render_pages(hostile)["index.html"]
-    strip = _inner(html, "attention-strip")
-    assert "javascript" not in strip
-    assert _script(tmp_path, hostile)["html"]["attention-strip"] == strip
 
 
 # --- 2. the status line ----------------------------------------------------------------
@@ -465,7 +236,7 @@ def test_each_segment_is_computed_from_the_snapshot(
     seg = _segments(snapshot)[key]
     shown = text if seg["label"] is None else f'{seg["label"]} {seg["text"]}'
     assert (shown, seg["state"], seg["href"]) == (text, state, href), case
-    footer = _footer(render_pages(snapshot)["index.html"])
+    footer = _footer(render_pages(snapshot)[SHELL_PAGE])
     if state is None:
         short = ' data-short="q"' if key == "queue" else ""
         assert f'data-seg="{key}"><span class="sl-k"{short}>{seg["label"]}</span><span class="sl-v">{seg["text"]}' in footer
@@ -480,7 +251,7 @@ def test_each_segment_is_computed_from_the_snapshot(
 def test_the_script_status_line_is_the_server_status_line(tmp_path: Path, base: dict, case: str, change) -> None:
     snapshot = change(base)
     out = _script(tmp_path, snapshot)
-    assert out["html"]["statusline"] == _inner(render_pages(snapshot)["index.html"], "statusline"), case
+    assert out["html"]["statusline"] == _inner(render_pages(snapshot)[SHELL_PAGE], "statusline"), case
 
 
 @needs_node
@@ -511,20 +282,20 @@ def _none_ok(snapshot: dict) -> dict:
     (_health({}, _waiter(1, state="down")), "2 ok"),
 ])
 def test_one_ok_count_stands_for_the_ok_vitals_and_links_to_machine(base: dict, change, count: str) -> None:
-    segments = page.status_segments(change(base))
+    segments = mc_shell.status_segments(change(base))
     *vitals, last = [seg for seg in segments if seg["state"] is not None]
     assert (last["key"], last["text"], last["state"], last["href"]) == ("ok-count", count, "ok", "machine.html#mc-plumb")
     assert last["text"] == f'{sum(seg["state"] == "ok" for seg in vitals)} ok'
 
 
 def test_no_ok_count_when_no_vital_is_ok(base: dict) -> None:
-    segments = page.status_segments(_none_ok(base))
+    segments = mc_shell.status_segments(_none_ok(base))
     assert "ok" not in [seg["state"] for seg in segments]
     assert "ok-count" not in [seg["key"] for seg in segments]
 
 
 def test_the_server_line_holds_every_width_form_with_the_age_segment_hidden(base: dict) -> None:
-    footer = _footer(render_pages(_capacity(base))["index.html"])
+    footer = _footer(render_pages(_capacity(base))[SHELL_PAGE])
     keys = re.findall(r'data-seg="([^"]+)"', footer)
     assert keys == ["device:box", "device:pc", "device:mac", "device:spare", "slots", "queue", "age",
                     "poll", "poll-errors", "linear", "webhook", "feeder", "components", "version", "ok-count"]
@@ -536,11 +307,11 @@ def test_the_server_line_holds_every_width_form_with_the_age_segment_hidden(base
 @pytest.mark.parametrize("change", [_all_ok, _none_ok, _capacity], ids=["all-ok", "none-ok", "capacity"])
 def test_the_script_line_is_the_server_line_with_and_without_ok_vitals(tmp_path: Path, base: dict, change) -> None:
     snapshot = change(base)
-    assert _script(tmp_path, snapshot)["html"]["statusline"] == _inner(render_pages(snapshot)["index.html"], "statusline")
+    assert _script(tmp_path, snapshot)["html"]["statusline"] == _inner(render_pages(snapshot)[SHELL_PAGE], "statusline")
 
 
 def test_the_line_never_wraps_and_folds_by_width_in_css() -> None:
-    css = page.CSS
+    css = mc_shell.CSS
     rule = re.search(r"\.statusline\{[^}]*\}", css).group(0)
     assert "flex-wrap:nowrap" in rule and "flex-wrap:wrap" not in rule
 
@@ -549,12 +320,18 @@ LINE = """(function () {
   var line = document.getElementById('statusline'), box = line.getBoundingClientRect();
   var shown = [].filter.call(line.children, function (n) { return n.getClientRects().length > 0; });
   var segs = shown.filter(function (n) { return n.hasAttribute('data-seg'); });
+  var bar = document.querySelector('.mc-tabs');
+  var tbox = bar && bar.getClientRects().length > 0 ? bar.getBoundingClientRect() : null;
+  var tabs = tbox ? {shown: true, top: Math.round(tbox.top), bottom: Math.round(tbox.bottom)} : null;
   return {segs: segs.map(function (n) { return n.getAttribute('data-seg'); }),
           rows: new Set(shown.map(function (n) { return Math.round(n.getBoundingClientRect().top); })).size,
           height: box.height,
+          bottom: Math.round(box.bottom),
           sideways: document.documentElement.scrollWidth > innerWidth,
           padding: getComputedStyle(segs[0]).padding,
-          floor: Math.round(box.bottom) === innerHeight};
+          floor: Math.round(box.bottom) === innerHeight,
+          innerHeight: innerHeight,
+          tabs: tabs};
 })()"""
 WIDE = ["device:box", "device:pc", "device:mac", "queue", "poll", "poll-errors", "linear", "webhook",
         "feeder", "components", "version"]
@@ -577,6 +354,16 @@ def _phone_fit(snapshot: dict) -> dict:
     return out
 
 
+def _assert_line_bottom(line: dict, width: int, ctx: object = None) -> None:
+    tag = width if ctx is None else ctx
+    if width > 600:
+        assert line["floor"] is True and line["tabs"] is None, (tag, line)
+    else:
+        assert line["tabs"] and line["tabs"]["shown"] is True, (tag, line)
+        assert line["bottom"] == line["tabs"]["top"], (tag, line)
+        assert line["tabs"]["bottom"] == line["innerHeight"], (tag, line)
+
+
 @needs_chrome
 def test_the_status_line_is_one_row_at_every_width_in_a_browser(base: dict) -> None:
     browser = Browser()
@@ -584,13 +371,15 @@ def test_the_status_line_is_one_row_at_every_width_in_a_browser(base: dict) -> N
         for width, segs, padding in (
                 (1440, WIDE, "6px 9px"), (1280, WIDE, "6px 9px"), (1100, WIDE, "6px 9px"),
                 (1099, NARROW, "6px 9px"), (800, NARROW, "6px 9px"),
-                (700, NARROW, "6px 9px"), (699, NARROW, "6px 7px"), (375, NARROW, "6px 7px")):
-            browser.open(_page_with_status_stub(_now(_phone_fit(base)), "index.html"), width)
+                (700, NARROW, "6px 9px"), (699, NARROW, "6px 7px"), (600, NARROW, "6px 7px"),
+                (375, NARROW, "6px 7px")):
+            browser.open(_page_with_status_stub(_now(_phone_fit(base)), SHELL_PAGE), width)
             browser.eval("scrollTo(0, document.documentElement.scrollHeight)")
             line = browser.eval(LINE)
             assert line["segs"] == segs, width
             assert (line["rows"], line["height"], line["sideways"]) == (1, 32, False), width
-            assert (line["padding"], line["floor"]) == (padding, True), width
+            assert line["padding"] == padding, width
+            _assert_line_bottom(line, width)
             ok = browser.eval("document.querySelector('[data-seg=ok-count]').textContent")
             assert ok == "6 ok, ok", width
     finally:
@@ -598,7 +387,9 @@ def test_the_status_line_is_one_row_at_every_width_in_a_browser(base: dict) -> N
 
 
 def test_the_status_line_is_on_every_page_after_main(base: dict) -> None:
-    for name, html in render_pages(base).items():
+    rendered = render_pages(base)
+    for name in MC.values():
+        html = rendered[name]
         assert html.index("</main>") < html.index('<footer class="statusline" id="statusline" aria-label="Status line">'), name
         footer = _footer(html)
         assert footer.count('<span class="sl-brand">factory</span>') == 1
@@ -607,9 +398,9 @@ def test_the_status_line_is_on_every_page_after_main(base: dict) -> None:
 
 
 def test_bad_and_warn_segments_are_red_or_orange_text_and_block() -> None:
-    css = page.CSS
+    css = mc_shell.CSS
     assert ".sl-vital .blk{width:8px;height:8px;background:currentColor}" in css
-    assert ".bad{color:var(--bad)}" in css and ".warn{color:var(--warn)}" in css
+    assert ".bad{color:var(--bad)}" in common.CSS_PARTS and ".warn{color:var(--warn)}" in common.CSS_PARTS
     # Only an ok segment keeps the quiet text colour with a green block.
     assert ".sl-vital.ok{color:var(--text-2)}.sl-vital.ok .blk{background:var(--ok)}" in css
     assert ".statusline{position:sticky;bottom:0;" in css
@@ -626,13 +417,13 @@ def test_behind_is_the_stale_code_rule() -> None:
         _waiter(3, stale_code=True, version="0ld", configured=False),
         {"component": "tunnel", "label": "tunnel @ box", "version": "unknown"},
     )
-    drift = page.version_drift(health)
+    drift = machine.version_drift(health)
     assert drift == {"newest": "abc1234def", "behind": ["poller @ box", "waiter bot1 @ box"],
                      "unknown": ["waiter bot2 @ box"]}
     flagged = [c["label"] for c in health["components"] if c["stale_code"] and c["configured"]]
     assert drift["behind"] == flagged
-    assert set(page.shell_table()["code"]) == set(CODE_COMPONENTS)
-    assert page.version_drift(None) == {"newest": "unknown", "behind": [], "unknown": []}
+    assert set(mc_shell.shell_table()["code"]) == set(CODE_COMPONENTS)
+    assert machine.version_drift(None) == {"newest": "unknown", "behind": [], "unknown": []}
 
 
 # --- the header band ----------------------------------------------------------------
@@ -644,7 +435,7 @@ def test_behind_is_the_stale_code_rule() -> None:
 ])
 def test_band_brightness_is_running_over_total_slots(base: dict, change, load: str) -> None:
     snapshot = change(base)
-    band = _section(render_pages(snapshot)["index.html"], "band")
+    band = _section(render_pages(snapshot)[SHELL_PAGE], "band")
     assert ('<canvas class="px" data-px="field" data-tint="#9ece6a" data-load="' + load
             + '" data-seed="21" data-px-key="band" aria-hidden="true" style="--px:#9ece6a;--l:' + load
             + ';height:24px">') in band
@@ -653,7 +444,7 @@ def test_band_brightness_is_running_over_total_slots(base: dict, change, load: s
 @needs_node
 def test_the_script_band_is_the_server_band(tmp_path: Path, base: dict) -> None:
     snapshot = _devices(base)
-    assert _script(tmp_path, snapshot)["html"]["band"] == _inner(render_pages(snapshot)["index.html"], "band")
+    assert _script(tmp_path, snapshot)["html"]["band"] == _inner(render_pages(snapshot)[SHELL_PAGE], "band")
 
 
 # --- 3. the caret per link state ------------------------------------------------------
@@ -673,7 +464,9 @@ def test_caret_effect_and_rate_per_link_state_are_in_the_table() -> None:
 
 
 def test_the_page_starts_on_the_still_boot_caret(base: dict) -> None:
-    for name, html in render_pages(base).items():
+    rendered = render_pages(base)
+    for name in MC.values():
+        html = rendered[name]
         caret = re.search(r'<span class="caret" id="caret" aria-hidden="true">(.*?)</span>', html).group(1)
         assert caret == ('<canvas class="px" data-px="caret" data-tint="#8b93b8" data-rate="0" '
                          'data-px-key="caret" aria-hidden="true" style="--px:#8b93b8;height:12px"></canvas>'), name
@@ -770,52 +563,26 @@ def test_script_strips_with_rate_load_and_seed_are_the_server_strips(tmp_path: P
         ("band", {"state": "band", "load": 0.69, "height": 24}),
         ("band", {"state": "band", "load": 5 / 9, "height": 24}),
         ("band", {"state": "band", "load": 7, "height": 24}),
-        ("attention", {"state": "attention", "height": 16}),
         ("x", {"effect": "caret", "tint": "#7dcfff", "rate": 2.5, "seed": 3}),
     ]
     out = _node(tmp_path, "out.calls = " + json.dumps(calls) + ".map(c => serialize(PX.strip(c[0], c[1])));")
     assert out["calls"] == [page.px_strip(key, **kwargs) for key, kwargs in calls]
 
 
-# --- 4. nav labels, the current item and the file names ----------------------------------
-
-
-def test_nav_labels_current_item_and_file_names_on_every_page(base: dict) -> None:
-    pages = _live(base)
-    assert tuple(pages) == PAGES == page.LIVE_PAGES
-    assert page.NAV_PAGES == tuple(name for name, _ in NAV)
-    for name, html in pages.items():
-        nav = _section(html, "nav")
-        links = re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav)
-        assert [(href, label) for href, _, label in links] == NAV, name
-        parent = NAV_PARENT.get(name, name)
-        assert [href for href, current, _ in links if current] == [parent], name
-        body = "".join(f'<a href="{href}"{CURRENT if href == parent else ""}>{label}</a>' for href, label in NAV)
-        assert re.fullmatch(r"<nav\b[^>]*>(.*)</nav>", nav, re.S).group(1) == body, name
-        label = {**dict(NAV), "evals.html": "Evals", "settings.html": "Settings", "ticket.html": "Ticket"}[name].lower()
-        assert f"<title>factory mission control · {label}</title>" in html
-
-
-def test_current_item_style_is_the_artboards() -> None:
-    css = page.CSS
-    rule = re.search(r"\.nav a\[aria-current=page\]\{([^}]*)\}", css).group(1)
-    assert "background:var(--panel-hi)" in rule and "box-shadow:inset 0 -2px 0 var(--brand)" in rule
-    assert "color:var(--hdr-text)" in rule
-    assert "--panel-hi:#24283b" in css and "--brand:#9ece6a" in css and "--hdr-text:#ced8ff" in css
-    assert ".nav a{padding:6px 12px;color:var(--hdr-text-2);text-decoration:none;font:500 14px/1.2 var(--sans)}" in css
+# --- 4. shell links --------------------------------------------------------------------
 
 
 def test_slots_open_the_ticket_page(base: dict) -> None:
     codex = next(row for row in base["running"] if row["job"] == "r-codex-")
-    assert f'href="{ticket_page_href(codex)}"' in page.render_page(base, "index.html")
+    assert f'href="{ticket_page_href(codex)}"' in page.render_page(base, MC["floor"])
 
 
-@pytest.mark.parametrize("name", page.PAGES)
+@pytest.mark.parametrize("name", MC.values())
 def test_shell_links_only_name_dashboard_pages(base: dict, name: str) -> None:
     html = page.render_page(base, name)
     shell = html[html.index('<header class="topbar"') : html.index("</header>")] + _footer(html)
-    status_pages = {urllib.parse.urlsplit(h).path for h in (*page.STATUS_LINKS.values(), page.STATUS_ABSENT_LINK)}
-    allowed = set(PAGES) | status_pages if name in PAGES else page.PAGES
+    status_pages = {urllib.parse.urlsplit(h).path for h in (*mc_shell.STATUS_LINKS.values(), mc_shell.STATUS_ABSENT_LINK)}
+    allowed = set(MC.values()) | status_pages
     for target in re.findall(r'href="([^"?#]+)', shell):
         assert target in allowed, (name, target)
 
@@ -845,24 +612,20 @@ def test_main_grows_past_1600px_only_on_wide_screens_in_a_browser(base: dict) ->
         const main = document.querySelector('main'), box = main.getBoundingClientRect();
         const width = sel => document.querySelector(sel).getBoundingClientRect().width;
         return {left: box.left, width: box.width, topbar: width('.topbar'), statusline: width('#statusline'),
-                padding: getComputedStyle(main).padding, lane: width('.lane'), tile: width('.tiles > .tile')};
+                padding: getComputedStyle(main).padding};
     })()"""
     browser = Browser()
-    lanes, tiles = {}, {}
     try:
         for width in (375, 699, 1440, 1600, 1700, 1920, 2560, 3840):
-            browser.open(_page_with_status_stub(_now(_phone_fit(base)), "index.html"), width)
+            browser.open(_page_with_status_stub(_now(_phone_fit(base)), MC["floor"]), width)
             got = browser.eval(probe)
             expected = width if width <= 1600 else min(2400, max(1600, round(0.9 * width)))
             assert round(got["width"]) == expected, (width, got)
             assert round(got["left"]) == round((width - got["width"]) / 2), (width, got)
             assert (got["topbar"], got["statusline"]) == (width, width), (width, got)
             assert got["padding"] == ("14px 12px 24px" if width < 641 else "20px 24px 32px"), (width, got)
-            lanes[width], tiles[width] = got["lane"], got["tile"]
     finally:
         browser.close()
-    assert lanes[2560] > lanes[1600], lanes
-    assert tiles[2560] > tiles[1600] and tiles[1920] > tiles[1600], tiles
 
 
 @needs_chrome
@@ -871,20 +634,18 @@ def test_opening_a_page_that_settles_stale_fails_at_once_naming_the_link_state(b
     browser = Browser()
     try:
         with pytest.raises(AssertionError, match="link stale"):
-            browser.open(_page_with_status_stub(_now(_phone_fit(base), 60), "index.html"), 1440)
+            browser.open(_page_with_status_stub(_now(_phone_fit(base), 60), SHELL_PAGE), 1440)
     finally:
         browser.close()
 
 
 def test_topbar_markup_follows_the_artboard(base: dict) -> None:
-    html = render_pages(base)["index.html"]
+    html = render_pages(base)[SHELL_PAGE]
     top = html[html.index('<header class="topbar"') : html.index("</header>")]
-    assert '<div class="brand"><span>Factory <b>Mission Control</b></span><span class="caret"' in top
+    assert '<a class="brand mc-brand" href="floor.html"><span>Factory <b>Mission Control</b></span><span class="caret"' in top
     assert '<div class="link boot" id="link" role="status" aria-live="polite">' in top
-    assert top.index('id="nav"') < top.index('id="link"') < top.index('class="meta"') < top.index('id="band"')
-    assert top.index('id="band"') < top.index('id="attention-strip"')
-    assert "read-only, redacted" in _text(top)
-    css = page.CSS
+    assert top.index('id="mc-nav"') < top.index('id="link"') < top.index('class="meta"') < top.index('id="band"')
+    css = mc_shell.CSS
     assert ".top-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;min-height:56px;padding:8px 24px}" in css
     assert "min-height:36px;padding:6px 24px;" in css  # 56 + 24 + 36 = the artboard's 116 px
 
@@ -902,20 +663,18 @@ def _without_webhook_or_feeder(snapshot: dict) -> dict:
 @pytest.mark.parametrize("change", [lambda s: s, _without_webhook_or_feeder], ids=["full", "bare"])
 def test_every_shell_link_lands_on_an_anchor_its_page_renders(base: dict, change) -> None:
     snapshot = change(base)
-    pages = render_pages(snapshot)
+    rendered = render_pages(snapshot)
+    pages = {name: rendered[name] for name in MC.values()}
     ids = {name: set(re.findall(r'\sid="([^"]+)"', _no_script(html))) for name, html in pages.items()}
-    targets = {seg["key"]: seg["href"] for seg in page.status_segments(snapshot) if seg["href"]}
-    assert set(targets) == set(page.STATUS_LINKS)
+    targets = {seg["key"]: seg["href"] for seg in mc_shell.status_segments(snapshot) if seg["href"]}
+    assert set(targets) == set(mc_shell.STATUS_LINKS)
     for name, html in pages.items():
         shell = (html[html.index('<header class="topbar"') : html.index("</header>")]
                  + _footer(html))
         for href in re.findall(r'href="([^"]*#[^"]+)"', shell) + list(targets.values()):
             link = urllib.parse.urlsplit(href)
             target, anchor = link.path or name, link.fragment
-            if target == "ticket.html":
-                address = urllib.parse.unquote(anchor.removeprefix("t="))
-                assert 'class="jobpage ticketpage"' in ticket_view(snapshot, address), (name, href)
-            elif anchor.startswith("phase="):
+            if anchor.startswith("phase="):
                 assert target == "tickets.html" and target in pages, (name, href)
                 assert anchor.removeprefix("phase=") in {stage.key for stage in floor.STAGES}, (name, href)
             else:
@@ -926,12 +685,12 @@ def test_every_shell_link_lands_on_an_anchor_its_page_renders(base: dict, change
 def test_the_script_status_line_links_where_the_server_links_without_webhook_or_feeder(
         tmp_path: Path, base: dict) -> None:
     bare = _without_webhook_or_feeder(base)
-    assert _script(tmp_path, bare)["html"]["statusline"] == _inner(render_pages(bare)["index.html"], "statusline")
+    assert _script(tmp_path, bare)["html"]["statusline"] == _inner(render_pages(bare)[SHELL_PAGE], "statusline")
 
 
 def test_the_status_line_stays_stuck_to_the_bottom_at_every_width() -> None:
     positions = [(scope.strip(), position) for scope, position
-                 in re.findall(r"([^{}]*?)\.statusline\{[^}]*?position:([a-z]+)", page.CSS)]
+                 in re.findall(r"([^{}]*?)\.statusline\{[^}]*?position:([a-z]+)", mc_shell.CSS)]
     assert positions == [("", "sticky"), ("body:has(.mc-tabs)", "relative")]
 
 
@@ -941,11 +700,11 @@ def test_the_no_script_band_reflects_load(base: dict) -> None:
         snapshot["running"] = []
         snapshot["slots"]["devices"] = [{"name": "box", "slot_max": 3, "held": held, "enabled": True,
                                          "placeholder": False, "harnesses": []}]
-        return _section(render_pages(snapshot)["index.html"], "band")
+        return _section(render_pages(snapshot)[SHELL_PAGE], "band")
     idle, full = band(0), band(3)
     assert 'data-load="0.000"' in idle and 'data-load="1.000"' in full
     assert "--l:0.000;" in idle and "--l:1.000;" in full
-    rule = re.search(r"\n\.px\[data-load\]\{([^}]*)\}", page.CSS)
+    rule = re.search(r"\n\.px\[data-load\]\{([^}]*)\}", mc_shell.CSS)
     assert rule and "var(--l" in rule.group(1)
 
 
@@ -954,7 +713,7 @@ def _place(tmp_path: Path, snapshot: dict, page_name: str, ids: list[str], actio
     html = render_pages(snapshot)[page_name]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    out = layout.run_harness(tmp_path, _place_harness(), script, snapshot, SCRIPT_PAGE[page_name], ids, actions, hash_)
+    out = layout.run_harness(tmp_path, _place_harness(), script, snapshot, page_name.removesuffix(".html"), ids, actions, hash_)
     return [step for step in out["steps"] if "where" in step]
 
 
@@ -975,6 +734,8 @@ def _job(tmp_path: Path) -> dict:
 
 
 def _ids(page_name: str) -> list[str]:
+    if page_name in SCRIPT_PAGE:
+        return SHELL_IDS
     return {"activity.html": activity.IDS, "job.html": JOB, "ticket.html": BAR + ["hud", "ticketview"]}.get(page_name, BAR)
 
 
@@ -998,7 +759,7 @@ SAME_CONTROL = [
     ("ticket.html", REVIEW_HASH, {"in": "journey", "attr": {"data-visit": "3"}}, "data-visit"),
     ("ticket.html", REVIEW_HASH, {"in": "ticketview", "attr": {"data-scale": "even"}}, "data-scale"),
     ("ticket.html", REVIEW_HASH, {"in": "ticketview", "attr": {"data-replay": "1"}}, "data-replay"),
-    ("index.html", "", {"in": "statusline", "cls": "sl-vital", "tag": "a"}, "href"),
+    (SHELL_PAGE, "", {"in": "statusline", "cls": "sl-vital", "tag": "a"}, "href"),
 ]
 
 
@@ -1101,31 +862,6 @@ def test_a_ticket_link_keeps_focus_when_its_card_moves_to_another_column(tmp_pat
     assert not after["connected"], "the focused link was rebuilt, not kept"
 
 
-GONE_ATTENTION = [
-    ("activity.html", "attention", "at-go"),
-]
-
-
-@needs_node
-@pytest.mark.parametrize(("page_name", "root", "cls"), GONE_ATTENTION, ids=[g[1] for g in GONE_ATTENTION])
-def test_focus_on_a_resolved_attention_item_falls_back_to_the_panel_root(
-    tmp_path: Path, page_name: str, root: str, cls: str
-) -> None:
-    snapshot = _activity(tmp_path) if page_name == "activity.html" else _job(tmp_path)
-    first = snapshot["attention"]["items"][0]
-
-    def resolve(s: dict) -> None:
-        s["attention"]["items"] = [x for x in s["attention"]["items"] if x != first]
-        s["attention"]["count"] = len(s["attention"]["items"])
-
-    later = _next(snapshot, resolve)
-    assert later["attention"]["items"], "another attention item must remain to be wrongly focused"
-    at = {"in": root, "cls": cls, "tag": "a", "focus": True}
-    (step,) = _place(tmp_path, snapshot, page_name, _ids(page_name), [["put", at], ["poll", later], ["where", None]])
-    assert step["where"]["path"] == [root], step
-    assert step["where"]["attrs"]["tabindex"] == "-1", step
-
-
 # --- #480: link state, strip ticket links, skip link and landmarks ---------------------
 
 
@@ -1158,7 +894,7 @@ def _link_harness() -> str:
     )
 
 
-def _link_run(tmp_path: Path, snapshot: dict, actions: list, name: str = "index.html",
+def _link_run(tmp_path: Path, snapshot: dict, actions: list, name: str = SHELL_PAGE,
               ids: list[str] | None = None, harness: str | None = None) -> dict:
     harness = harness or _link_harness()
     assert "kind === 'hide'" in harness and "if (failing)" in harness
@@ -1166,7 +902,7 @@ def _link_run(tmp_path: Path, snapshot: dict, actions: list, name: str = "index.
     html = render_pages(snapshot)[name]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path, harness, script, snapshot, SCRIPT_PAGE[name], ids or BAR, actions)
+    return layout.run_harness(tmp_path, harness, script, snapshot, SCRIPT_PAGE[name], ids or SHELL_IDS, actions)
 
 
 def _links(out: dict) -> list[list[str]]:
@@ -1205,55 +941,52 @@ FOCUSABLE = re.compile(r'<(a\s[^>]*href=|button\b|input\b|select\b|textarea\b|su
 
 
 def test_skip_to_content_is_the_first_focusable_element_on_every_page(base: dict) -> None:
-    for name, html in render_pages(base).items():
+    rendered = render_pages(base)
+    for name in MC.values():
+        html = rendered[name]
         body = _no_script(html)[html.index("<body"):]
         body = body[body.index(">") + 1:]
         first = FOCUSABLE.search(body)
         assert first and body[first.start():].startswith(
             '<a class="skip" id="skip" href="#hud">Skip to content</a>'), name
         assert '<main id="hud" tabindex="-1">' in html, name
-    css = page.CSS
-    assert ".vh,.skip:not(:focus){position:absolute;width:1px;height:1px;" in css
-    assert "clip:rect(0 0 0 0)" in css
-    assert re.search(r"\.skip:focus\{position:fixed;[^}]*background:var\(--panel\);[^}]*color:var\(--text\)", css)
-    assert "a:focus-visible{outline:2px solid var(--brand)" in css
+    assert ".vh,.skip:not(:focus){position:absolute;width:1px;height:1px;" in common.CSS_MISC
+    assert "clip:rect(0 0 0 0)" in common.CSS_MISC
+    assert re.search(r"\.skip:focus\{position:fixed;[^}]*background:var\(--panel\);[^}]*color:var\(--text\)",
+                     common.CSS_MISC)
+    assert "a:focus-visible{outline:2px solid var(--brand)" in common.CSS_PARTS
 
 
 @needs_node
-@pytest.mark.parametrize("name", PAGES)
+@pytest.mark.parametrize("name", MC.values())
 def test_the_skip_link_moves_focus_to_main_without_a_hash(tmp_path: Path, base: dict, name: str) -> None:
     out = _link_run(tmp_path, base, [["focused"], ["click", {"id": "skip"}], ["focused"]], name=name,
-                    ids=JOB + ["skip"] if name == "job.html" else BAR + ["skip", "hud"])
+                    ids=SHELL_IDS + ["skip", "hud"])
     before, click, after = out["steps"]
     assert (before["focused"], click["prevented"], after["focused"]) == (None, True, "hud")
 
 
-@pytest.mark.parametrize(("name", "label"), [
-    ("index.html", "Lanes"), ("activity.html", "Activity"), ("efficiency.html", "Efficiency"),
-    ("health.html", "System"), ("job.html", "Tickets"),
-])
-def test_five_pages_have_one_hidden_h1_with_the_nav_label(base: dict, name: str, label: str) -> None:
+@pytest.mark.parametrize("name", MC.values())
+def test_every_screen_has_one_h1(base: dict, name: str) -> None:
+    html = render_pages(base)[name]
+    assert len(re.findall(r"<h1\b", html)) == 1, name
+
+
+@pytest.mark.parametrize(
+    ("name", "label"),
+    [(p.name, p.label) for p in mc_shell.MC_PAGES if p.key in ("floor", "tickets", "report")],
+)
+def test_floor_tickets_and_report_have_a_hidden_h1_with_the_nav_label(base: dict, name: str, label: str) -> None:
     html = render_pages(base)[name]
     assert re.findall(r"<h1\b[^>]*>.*?</h1>", html) == [f'<h1 class="vh">{label}</h1>']
     assert f'<a href="{name}" aria-current="page">{label}</a>' in html
     assert '<main id="hud" tabindex="-1"><h1 class="vh">' in html
 
 
-@pytest.mark.parametrize(("name", "label", "parent"), [
-    ("evals.html", "Evals", "efficiency.html"), ("settings.html", "Settings", "health.html"),
-])
-def test_off_nav_pages_keep_their_h1_and_mark_their_parent_tab(base: dict, name: str, label: str, parent: str) -> None:
-    html = render_pages(base)[name]
-    assert re.findall(r"<h1\b[^>]*>.*?</h1>", html) == [f'<h1 class="vh">{label}</h1>']
-    nav = _section(html, "nav")
-    assert f'href="{name}"' not in nav
-    assert re.findall(r'<a href="([^"]+)" aria-current="page">', nav) == [parent]
-
-
 def test_the_status_line_is_labelled(base: dict) -> None:
-    for snapshot in (base, _clear(base)):
-        for name, html in _live(snapshot).items():
-            assert '<footer class="statusline" id="statusline" aria-label="Status line">' in html, name
+    rendered = render_pages(base)
+    for name in MC.values():
+        assert '<footer class="statusline" id="statusline" aria-label="Status line">' in rendered[name], name
 
 
 @needs_node
@@ -1270,7 +1003,7 @@ def _visible(markup: str) -> str:
                          ids=[row[0] for row in SEGMENTS])
 def test_every_stated_segment_says_its_state_in_hidden_text(base: dict, case: str, change) -> None:
     snapshot = change(base)
-    footer = _footer(render_pages(snapshot)["index.html"])
+    footer = _footer(render_pages(snapshot)[SHELL_PAGE])
     vitals = re.findall(r'<a class="sl-vital ([a-z]+)"[^>]*>(.*?)</a>', footer)
     assert vitals, case
     for state, inner in vitals:
@@ -1280,7 +1013,7 @@ def test_every_stated_segment_says_its_state_in_hidden_text(base: dict, case: st
     assert '<span class="vh">' not in "".join(re.findall(r'<span class="sl-seg[^"]*".*?</span></span>', footer))
 
 
-FRESH_IDS = BAR + ["fresh-bar", "fresh-head", "fresh-text", "fresh-say"]
+FRESH_IDS = SHELL_IDS + ["fresh-bar", "fresh-head", "fresh-text", "fresh-say"]
 FRESH_BAR = ('<div class="fresh-bar" id="fresh-bar" hidden><span class="fresh-blk" aria-hidden="true"></span>'
              '<b id="fresh-head" aria-hidden="true"></b><span id="fresh-text" aria-hidden="true"></span>'
              '<span class="vh" id="fresh-say" role="alert"></span></div>')
@@ -1395,7 +1128,9 @@ def _showing(epoch: float) -> str:
 
 def test_the_server_render_has_the_hidden_bar_and_age_segment_and_no_freshness(base: dict) -> None:
     for snapshot in (base, _aged(base, STALE_AGE)):
-        for name, html in render_pages(snapshot).items():
+        rendered = render_pages(snapshot)
+        for name in MC.values():
+            html = rendered[name]
             static = _no_script(html)
             band = _section(static, "band")
             assert static[static.index(band) + len(band):].startswith(FRESH_BAR), name
@@ -1612,7 +1347,7 @@ def test_a_fresh_snapshot_clears_every_state_on_that_redraw(tmp_path: Path, base
     assert (after["state"], after["link"], after["text"]) == ("live", "link live", "LIVE")
     assert (after["bar"]["hidden"], after["bar"]["say"]) == (True, "")
     assert after["age"] == {"hidden": True, "cls": "sl-age", "text": "", "short": ""}
-    html = render_pages(fresh)["index.html"]
+    html = render_pages(fresh)[SHELL_PAGE]
     assert after["band"] == _inner(html, "band")
     assert (_tint(after["band"]), _still(after["band"])) == (GREEN, None)
     assert after["line"] == _inner(html, "statusline")
@@ -1635,7 +1370,7 @@ def test_the_bar_is_announced_again_only_on_a_new_entry(tmp_path: Path, base: di
     assert again_ticked["bar"]["head"] == "Snapshot is 47s old."
 
 
-def _fresh_page(snapshot: dict, name: str = "index.html") -> str:
+def _fresh_page(snapshot: dict, name: str = SHELL_PAGE) -> str:
     from lib.dashboard_page import app_css, page_script
     shim = (
         "<script>(function () { var real = Date.now.bind(Date); window.__skew = 0; window.__fail = false;"
@@ -1717,7 +1452,8 @@ def test_each_width_form_per_freshness_state_in_a_browser(base: dict, fresh: str
         for width, padding in ((1440, "6px 9px"), (1100, "6px 9px"), (1099, "6px 9px"), (699, "6px 7px"), (375, "6px 7px")):
             _open(browser, _fresh_page(_stale_fit(base, STALE_AGE if fresh == "stale" else 0)), width, fresh)
             line, form = browser.eval(LINE), browser.eval(FORM)
-            assert (line["rows"], line["height"], line["sideways"], line["floor"]) == (1, 32, False, True), (fresh, width)
+            assert (line["rows"], line["height"], line["sideways"]) == (1, 32, False), (fresh, width)
+            _assert_line_bottom(line, width, (fresh, width))
             assert line["padding"] == padding, (fresh, width)
             assert form["vitals"] == VITALS
             ok_count = ["ok-count"] if len(form["notOk"]) < len(VITALS) else []
