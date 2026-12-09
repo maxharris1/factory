@@ -20,6 +20,7 @@ from lib.handoff import (
     labels_for,
     parse_comment,
     parse_header_line,
+    plan_deletions,
     plan_estimate,
 )
 from lib.schema import AUT0_REPO
@@ -239,6 +240,25 @@ def test_plan_carries_unsat_and_an_estimate_line() -> None:
 )
 def test_plan_estimate_reads_the_first_estimate_line(body: str, estimate: int | None) -> None:
     assert plan_estimate(body) == estimate
+
+
+@pytest.mark.parametrize(
+    ("body", "deletions"),
+    [
+        ("Estimate: 1000\nDeletions: 900\n", 900),
+        ("Deletions: 900 lines.\nDeletions: 5\n", 900),
+        ("Deletions: 0\n", 0),
+        ("Estimate: 1000\n", None),
+        ("Deletions: -5\n", None),
+        ("Deletions: 1,000\n", None),
+        ("Deletions: 1.5\n", None),
+        ("Deletions: 1k\n", None),
+        ("Deletions: 1234567890\n", None),
+        ("We deletions: 5\n", None),
+    ],
+)
+def test_plan_deletions_reads_the_first_deletions_line(body: str, deletions: int | None) -> None:
+    assert plan_deletions(body) == deletions
 
 
 def test_decline_without_a_head_parses() -> None:

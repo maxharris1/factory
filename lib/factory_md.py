@@ -452,6 +452,13 @@ def padded_estimate(estimate: int, factor: float) -> int:
     return math.ceil(estimate * Fraction(padding_text(factor)))
 
 
+def effective_estimate(estimate: int, deletions: int | None) -> int:
+    """The estimate with its pure deletions weighed at a tenth (issue #4253)."""
+    if deletions is None or deletions <= 0 or deletions > estimate:
+        return estimate
+    return max(1, estimate - deletions + math.ceil(deletions * Fraction(1, 10)))
+
+
 def default_finish_line(ship: str) -> str:
     return "merge" if ship == "merge" else "ready-for-review"
 

@@ -8,7 +8,7 @@ import pytest
 
 from lib.brief import render_brief
 from lib.evidence import TEXT_LIMIT
-from lib.factory_md import padded_estimate, parse_factory_context
+from lib.factory_md import effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
 from lib.dispatch.types import TrackedTicket
 from lib.followups import has_marker, proposed_split, split_link_marker
@@ -87,6 +87,24 @@ def size_wakes(flow: SizeFlow) -> list[dict]:
 )
 def test_the_estimate_is_padded_exactly_and_rounded_up(estimate: int, factor: float, padded: int) -> None:
     assert padded_estimate(estimate, factor) == padded
+
+
+@pytest.mark.parametrize(
+    ("estimate", "deletions", "effective"),
+    [
+        (1000, None, 1000),
+        (1000, 0, 1000),
+        (1000, -3, 1000),
+        (100, 101, 100),
+        (1000, 900, 190),
+        (1000, 1000, 100),
+        (5, 5, 1),
+        (11, 1, 11),
+        (0, 0, 0),
+    ],
+)
+def test_deletions_count_a_tenth_rounded_up(estimate: int, deletions: int | None, effective: int) -> None:
+    assert effective_estimate(estimate, deletions) == effective
 
 
 @pytest.mark.parametrize(
@@ -592,3 +610,34 @@ def test_a_split_whose_child_cites_another_pr_parks_and_says_why(
 
     assert flow.actions.issues == {}
     assert "auto-split part 1 rejected: other-prs-criterion: criterion about other PRs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("deletions", "outcome", "padding"),
+    [
+        (900, "queued-plan-build", ""),
+        (500, "waiting-max-size", "estimate=1000 deletions=500 effective=550 x1.6=880 (line 400)"),
+    ],
+)
+def test_pure_deletions_weigh_a_tenth_against_the_line(
+    tmp_path: Path, deletions: int, outcome: str, padding: str
+) -> None:
+    flow = SizeFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", f"Estimate: 1000\nDeletions: {deletions}\n\n{PLAN_BODY}") == outcome
+
+    if outcome == "queued-plan-build":
+        assert flow.state()["workflow_state"] == "building"
+        return
+    [wake] = size_wakes(flow)
+    assert wake["detail"].startswith(f"plan-over-size: {padding}, criteria=2 (line 5), ")
+
+
+@pytest.mark.parametrize("deletions", [0, 300])
+def test_zero_or_out_of_range_deletions_keep_the_plain_estimate(tmp_path: Path, deletions: int) -> None:
+    flow = SizeFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", f"Estimate: 251\nDeletions: {deletions}\n\n{PLAN_BODY}") == "waiting-max-size"
+
+    [wake] = size_wakes(flow)
+    assert wake["detail"].startswith("plan-over-size: estimate=251 x1.6=402 (line 400), criteria=2 (line 5), ")
