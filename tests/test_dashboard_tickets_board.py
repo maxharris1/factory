@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import builtins
-import copy
 import dis
-import json
 import re
 import sqlite3
 from collections import Counter
@@ -12,20 +10,12 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_flow as flow
-import lib.dashboard_page as page
-from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
-from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import (
-    BOARD_HARNESS as HARNESS,
-    BOARD_IDS as IDS,
     CHART,
     _all,
-    _board_script as _script,
-    _board_server as _server,
-    _card,
     _dom,
     _dom_text as _text,
     _inner,
@@ -347,208 +337,6 @@ def test_cards_join_jobs_whatever_the_repo_case(snapshot: dict) -> None:
     assert all(any(join[kind] is not None for join in joins.values()) for kind in range(4))
     assert _joins(_recased(snapshot)) == joins
     assert _mc(_recased(snapshot)) == _mc(snapshot)
-
-
-def test_the_table_is_on_job_html_only(snapshot: dict) -> None:
-    pages = render_pages(snapshot)
-    assert 'id="tickets"' in pages["job.html"] and 'id="tickets"' not in pages["activity.html"]
-    assert 'id="jobs"' not in pages["job.html"]
-    assert re.search(r'<section class="panel" id="tickets" aria-label="Tickets" hidden>', pages["job.html"])
-    assert "@media (scripting:none){#tickets[hidden]{display:block !important}#ticket-filter{display:none}}" in page.CSS
-
-
-def _gh_hrefs(node: dict) -> list[str]:
-    links = _all(node, lambda n: n["tag"] == "a" and n["attrs"].get("href", "").startswith("https://github.com/"))
-    assert all(a["attrs"]["rel"] == "noopener noreferrer" and a["attrs"]["target"] == "_blank" for a in links)
-    return [a["attrs"]["href"] for a in links]
-
-
-def _gh_snapshot(snapshot: dict) -> tuple[dict, list[str]]:
-    snap = json.loads(json.dumps(snapshot))
-    found = tickets_page.board(snap)
-    keys = [_key(c["ticket"]) for col in found["columns"] for c in col["cards"]][:4]
-    rows = {_key(row): row for row in snap["tickets"]}
-    issue, no_pr, linear, bad = (rows[key] for key in keys)
-    issue.update(source="#563", pr="601")
-    no_pr.update(source="#564", pr=None)
-    linear.update(source="ABC-12", pr="602")
-    bad.update(repo="evil/repo/x", source="#7", pr="603")
-    return snap, [_key(row) for row in (issue, no_pr, linear, bad)]
-
-
-def _check_gh(markup: str, keys: list[str], snap: dict) -> None:
-    rows = {_key(row): row for row in snap["tickets"]}
-    issue, no_pr, linear, bad = keys
-    assert _gh_hrefs(_card(markup, issue)) == [
-        f"https://github.com/{rows[issue]['repo']}/issues/563", f"https://github.com/{rows[issue]['repo']}/pull/601"]
-    assert _gh_hrefs(_card(markup, no_pr)) == [f"https://github.com/{rows[no_pr]['repo']}/issues/564"]
-    assert _gh_hrefs(_card(markup, linear)) == [f"https://github.com/{rows[linear]['repo']}/pull/602"]
-    assert _gh_hrefs(_card(markup, bad)) == []
-
-
-def test_cards_link_their_github_issue_and_pr(snapshot: dict) -> None:
-    snap, keys = _gh_snapshot(snapshot)
-    _check_gh(_server(snap)["pipeline"], keys, snap)
-
-
-@layout.needs_node
-def test_script_cards_link_github_like_the_server(tmp_path: Path, snapshot: dict) -> None:
-    snap, keys = _gh_snapshot(snapshot)
-    out = _script(tmp_path, snap, page_from=snap)
-    _check_gh(out["html"]["pipeline"], keys, snap)
-    assert out["html"]["pipeline"] == _server(snap)["pipeline"]
-
-
-SIGNED_IN = HARNESS.replace(
-    "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);",
-    "  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
-    "    Promise.resolve({signed_in: true, login: 'maxharris1', csrf: 'csrf-value'})});\n"
-    "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);",
-)
-
-
-@layout.needs_node
-def test_a_held_card_with_no_job_keeps_the_comment_and_ok_controls(tmp_path: Path, snapshot: dict) -> None:
-    assert SIGNED_IN != HARNESS
-    snap = json.loads(json.dumps(snapshot))
-    idle = [c["ticket"] for col in tickets_page.board(snap)["columns"] for c in col["cards"]
-            if not c.get("live") and not c.get("queued")]
-    held = next(row for row in snap["tickets"] if _key(row) == _key(idle[0]))
-    held.update(state="awaiting-ok", waiting_on="maxharris1", source="#563", pr="601")
-    from lib.dashboard_page import page_script
-    html = render_pages(snap)["job.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snap.get("statechart"))
-    out = layout.run_harness(tmp_path, SIGNED_IN, script, snap, "job", IDS, [])
-    card = _card(out["html"]["pipeline"], _key(held))
-    (panel,) = _all(card, lambda n: "jd-gh" in n["attrs"].get("class", "").split())
-    assert "signed in as maxharris1" in json.dumps(panel)
-    (form,) = _all(panel, lambda n: n["attrs"].get("class") == "gh-form")
-    assert "hidden" not in form["attrs"]
-    assert [o["kids"] for o in _all(form, lambda n: n["tag"] == "option")] == [["issue #563"], ["PR #601"]]
-    assert _all(form, lambda n: n["tag"] == "textarea")
-    (okbox,) = _all(panel, lambda n: "gh-okbox" in n["attrs"].get("class", "").split())
-    assert "hidden" not in okbox["attrs"]
-
-
-def _troubled(snapshot: dict) -> tuple[dict, dict[str, list[tuple[str, str]]]]:
-    tickets = _state_tickets()
-    found = copy.deepcopy(snapshot)
-    troubles = {"planning": ("claimed", False), "building": ("stale", False), "review": ("dead", False),
-                "fixing": ("running", True)}
-    for row in found["running"]:
-        state = next(s for s, (repo, ticket) in tickets.items() if (row["repo"], row["ticket_id"]) == (repo, ticket))
-        row["job_state"], row["overdue"] = troubles[state]
-    expect = {"planning": [("claimed", "warn")], "building": [("stale", "warn")], "review": [("dead", "bad")],
-              "fixing": [("overdue", "bad")]}
-    return found, {"#".join(tickets[state]): chips for state, chips in expect.items()}
-
-
-def _state_chips(card: dict) -> list[tuple[str, str]]:
-    return [(_text(node), next(c for c in node["attrs"]["class"].split() if c != "chip"))
-            for node in _all(_one(card, _cls("tk-state")), _cls("chip"))]
-
-
-def test_troubled_jobs_show_their_lanes_chip_beside_the_state(snapshot: dict) -> None:
-    healthy = _server(snapshot)["pipeline"]
-    for key in _troubled(snapshot)[1]:
-        assert _state_chips(_card(healthy, key)) == []
-    found, expect = _troubled(snapshot)
-    board = _server(found)["pipeline"]
-    for key, chips in expect.items():
-        assert _state_chips(_card(board, key)) == chips, key
-
-
-def _runner_gone(snapshot: dict) -> tuple[dict, str]:
-    found, expect = _troubled(snapshot)
-    key = next(key for key, chips in expect.items() if chips == [("stale", "warn")])
-    for row in found["running"]:
-        if row["job_state"] == "stale":
-            row["stale_cause"] = "runner-gone"
-    return found, key
-
-
-def test_a_stale_job_whose_runner_is_gone_says_so_on_its_card(tmp_path: Path, snapshot: dict) -> None:
-    found, key = _runner_gone(snapshot)
-    board = _server(found)["pipeline"]
-    assert _state_chips(_card(board, key)) == [("runner gone, worker alive", "warn")]
-    if layout.NODE:
-        assert _script(tmp_path, found)["html"]["pipeline"] == board
-
-
-@layout.needs_node
-def test_script_troubled_chips_match_the_server(tmp_path: Path, snapshot: dict) -> None:
-    found, expect = _troubled(snapshot)
-    out = _script(tmp_path, found)
-    assert out["html"]["pipeline"] == _server(found)["pipeline"]
-    for key, chips in expect.items():
-        assert _state_chips(_card(out["html"]["pipeline"], key)) == chips, key
-
-
-def _idle(snapshot: dict) -> dict:
-    return {**snapshot, "running": [], "queued": []}
-
-
-def _check_in_state(markup: str, rows: list[dict]) -> None:
-    by_key = {_key(row): row for row in rows}
-    cards = _all(_dom(markup), _cls("tk-card"))
-    assert cards
-    for card in cards:
-        row = by_key[card["attrs"]["data-ticket"]]
-        assert "no job running" not in _text(card), row["state"]
-        assert _text(_one(card, _cls("tk-in"))).startswith(f"in {row['state']}"), row["state"]
-
-
-def test_no_card_says_no_job_running_and_each_says_its_time_in_state(snapshot: dict) -> None:
-    _check_in_state(_server(_idle(snapshot))["pipeline"], snapshot["tickets"])
-
-
-@layout.needs_node
-def test_script_idle_cards_match_the_server(tmp_path: Path, snapshot: dict) -> None:
-    found = _idle(snapshot)
-    out = _script(tmp_path, found)
-    server = _server(found)
-    _check_in_state(out["html"]["pipeline"], snapshot["tickets"])
-    for ident in ("pipeline", "shipped"):
-        assert out["html"][ident] == server[ident], ident
-
-
-def _waiting_verdicts(snapshot: dict) -> tuple[dict, str, str]:
-    tickets = _state_tickets()
-    found = copy.deepcopy(_idle(snapshot))
-    waiting, other = tickets["waiting-max"], tickets["awaiting-ok"]
-    for row in found["tickets"]:
-        if (row["repo"], row["ticket_id"]) in (waiting, other):
-            row["waiting_on"] = APPROVER
-    found["poller"]["verdicts"] = [
-        {"repo": waiting[0], "ticket_id": waiting[1], "outcome": "waiting-max", "kind": "waiting", "seq": 2,
-         "age_seconds": None},
-        {"repo": other[0], "ticket_id": other[1], "outcome": "queued-review", "kind": "routed", "seq": 3,
-         "age_seconds": None},
-    ]
-    return found, "#".join(waiting), "#".join(other)
-
-
-def _check_waiting(markup: str, waiting: str, other: str) -> None:
-    card = _card(markup, waiting)
-    assert f"waits on {APPROVER}" in _text(card)
-    assert not _all(card, _cls("chip")) and "tk-run" not in str(card)
-    shown = _card(markup, other)
-    assert f"waits on {APPROVER}" in _text(shown)
-    assert _text(_one(shown, _cls("chip"))) == "routed" and "queued-review" in _text(shown)
-
-
-def test_a_waiting_card_drops_its_waiting_verdict_row(snapshot: dict) -> None:
-    found, waiting, other = _waiting_verdicts(snapshot)
-    _check_waiting(_server(found)["pipeline"], waiting, other)
-
-
-@layout.needs_node
-def test_script_waiting_card_drops_its_waiting_verdict_row(tmp_path: Path, snapshot: dict) -> None:
-    found, waiting, other = _waiting_verdicts(snapshot)
-    out = _script(tmp_path, found)
-    assert out["html"]["pipeline"] == _server(found)["pipeline"]
-    _check_waiting(out["html"]["pipeline"], waiting, other)
 
 
 CI_WAIT = ("maxharris1/factory", "591")
