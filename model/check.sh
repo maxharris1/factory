@@ -1,7 +1,7 @@
 #!/bin/sh
 # /statechart check for the section 4 ticket loop.
 # Phase 1 and the T9-enabled model must pass TLC. The drawing configs must
-# match the section 4.1 state names. Under weak fairness no run stalls.
+# match the section 4.1 state names.
 # "safety" runs steps 1-19, "liveness" runs 20-21, and neither runs all.
 set -eu
 
