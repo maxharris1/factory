@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -545,3 +546,157 @@ def test_unmodeled_dispatch_transitions_meta_invariants() -> None:
         )
 
     assert isinstance(UNMODELED_DISPATCH_TRANSITIONS, MappingProxyType)
+
+
+@pytest.mark.parametrize("target", ["building", "planning"])
+def test_go_after_failed_merge_transitions_out_of_ship(
+    tmp_path: Path, target: str
+) -> None:
+    board = Board(tmp_path, ship="merge", finish_line="ready-for-review")
+    board.actions.merge_error = RuntimeError("merge unavailable")
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr)
+    assert board.state("42")["workflow_state"] == "ship"
+
+    board.go(pr, "go-after-ship-fail", state=target)
+    board.poll()
+
+    assert board.state("42")["workflow_state"] == target
+    expected_outcome = "queued-build" if target == "building" else "queued-plan"
+    assert board.outcome("go-after-ship-fail") == expected_outcome
+    rows = _assert_ledger_matches(board)
+    assert (rows[-1]["from_state"], rows[-1]["to_state"], rows[-1]["source"]) == (
+        "ship",
+        target,
+        "set-state",
+    )
+
+
+def test_ready_starts_review_transitions_from_intake_to_review(tmp_path: Path) -> None:
+    board = Board(tmp_path, finish_line=None)
+    pr = board.open("42", sha(1))
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)",
+            ("owner/repo", "42", "intake"),
+        )
+    board.ready(pr, pr.head, comment_id="ready-intake")
+    board.dispatcher.process(replace(board.snapshot(pr), ready_starts_review=True))
+
+    assert board.state("42")["workflow_state"] == "review"
+    assert board.outcome("ready-intake") == "queued-review"
+    rows = _rows(board)
+    assert (rows[-1]["from_state"], rows[-1]["to_state"], rows[-1]["source"]) == (
+        "intake",
+        "review",
+        "set-state",
+    )
+
+
+def test_enter_merged_allows_done_ticket_whose_pr_later_merges(board: Board) -> None:
+    _seed(board, "done")
+    board.dispatcher.record_terminal("owner/repo", "7", "merged")
+
+    assert _state(board) == "merged"
+    assert _ledger(board)[-1][2:4] == ("done", "merged")
+    assert _ledger(board)[-1][5] == "enter-merged"
+
+
+def test_t5_questions_allows_refused_ticket_to_enter_waiting_max(tmp_path: Path) -> None:
+    board = Board(tmp_path, finish_line=None)
+    pr = board.open("42", sha(1))
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)",
+            ("owner/repo", "42", "refused"),
+        )
+    board.post(
+        pr,
+        "q-refused",
+        "<!-- orch:v1 kind=questions from=grok-bot role=orchestrator state=waiting-max -->\nQuestion?\n",
+        "grok-login",
+    )
+    board.dispatcher.process(board.snapshot(pr))
+
+    assert board.state("42")["workflow_state"] == "waiting-max"
+    assert board.outcome("q-refused") == "waiting-max"
+
+
+def test_retry_from_stuck_handed_off_replays_failed_build(tmp_path: Path) -> None:
+    board = Board(tmp_path, ship="handoff", finish_line=None)
+    pr = board.open("42", sha(1))
+    board.go(pr, "go-42")
+    board.poll()
+    for _ in range(2):
+        board.fail("claude")
+        board.dispatcher.reconcile_jobs()
+    with board.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ticket_state SET workflow_state = 'handed-off', stuck = 1, "
+            "stuck_reason = 'job-failed-2' WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        )
+    board.post(
+        pr,
+        "retry-handed-off",
+        "<!-- orch:v1 kind=retry from=grok-bot role=orchestrator -->\nRetry build.\n",
+        "grok-login",
+    )
+    board.dispatcher.process(board.snapshot(pr))
+
+    assert board.state("42")["workflow_state"] == "building"
+    assert board.outcome("retry-handed-off") == "queued-retry-build"
+
+
+@pytest.mark.parametrize(
+    ("from_state", "ship", "expected"),
+    [
+        ("merge-queue", "after:maxharris1", "waiting-external"),
+        ("waiting-external", "merge", "merge-queue"),
+    ],
+)
+def test_carry_approval_switches_queue_state_when_ship_policy_changes(
+    tmp_path: Path, from_state: str, ship: str, expected: str
+) -> None:
+    board = Board(tmp_path, ship=ship, finish_line="merge")
+    pr = board.open("42", sha(2))
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state "
+            "(repo, ticket_id, workflow_state, approved_head, approve_comment_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("owner/repo", "42", from_state, sha(1), "approve-1"),
+        )
+    board.dispatcher._carry_approval(
+        board.snapshot(pr), sha(1), sha(2), "trivial", from_state=from_state
+    )
+
+    assert board.state("42")["workflow_state"] == expected
+    rows = _rows(board)
+    assert (rows[-1]["from_state"], rows[-1]["to_state"], rows[-1]["source"]) == (
+        from_state,
+        expected,
+        "update-settled",
+    )
+
+
+def test_live_caller_priors_are_permitted_and_unscoped_sources_remain_blocked() -> None:
+    model_states = load_model_states()
+    for target in ("planning", "building"):
+        for state in model_states - {"abandoned", "done", "merged", "handed-off", target}:
+            assert is_allowed_transition(state, target, source="set-state"), (
+                f"set-state must allow {state!r} -> {target!r}"
+            )
+    for state in model_states - {
+        "abandoned", "done", "merged", "planning", "plan-check", "capped", "blocked", "stuck", "review"
+    }:
+        assert is_allowed_transition(state, "review", source="set-state"), (
+            f"set-state must allow {state!r} -> 'review'"
+        )
+    for state in model_states - {"merged"}:
+        assert is_allowed_transition(state, "merged", source="enter-merged"), (
+            f"enter-merged must allow {state!r} -> 'merged'"
+        )
+    assert not is_allowed_transition("ship", "building")
+    assert not is_allowed_transition("ship", "building", source="t3")
+    assert not is_allowed_transition("done", "building", source="set-state")
+    assert not is_allowed_transition("handed-off", "building", source="set-state")
