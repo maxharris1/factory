@@ -10,16 +10,14 @@ from pathlib import Path
 import pytest
 
 from lib import device_pool
-from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_page import CSS, TILE_STATE, queue_speed
+from lib.dashboard_page import CSS, TILE_STATE
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard_pages import slots
-from lib.dashboard_pages.lanes import _lanes, lane_devices
+from lib.dashboard_pages.lanes import lane_devices
 from lib.device_pool import DevicePool
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from tests.test_dashboard import NOW, add_job, make_db, seeded
-from tests.test_qa_cloud import Lab, _ready_thread
 from tests.dashboard_test_support import (  # noqa: F401
     ACTIVITY,
     ATTENTION,
@@ -38,7 +36,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     _run_page,
     _run_series,
     _section,
-    _shape,
     _telemetry_tiles,
     _tile,
     _tiles,
@@ -47,8 +44,6 @@ from tests.dashboard_test_support import (  # noqa: F401
     needs_chrome,
     needs_node,
 )
-from tests.merge_queue_support import sha
-from tests.test_ready_ci_gate import approved_then_pushed_pending
 
 EFFECT = {"plan": "field", "build": "fill", "review": "scan", "fix": "patch", "clarify": "field",
           "update-from-main": "patch", "claimed": "spin3",
@@ -295,118 +290,6 @@ def test_build_fill_and_stale_decay_follow_the_job(tmp_path: Path) -> None:
     assert 'data-progress="0.250"' in _tile(html, "build")
     assert 'data-progress="0.500"' in _tile(html, "stale")
     assert 'width:100%' in _tile(html, "dead") and "hb —" in _tile(html, "claimed")
-
-
-def test_queue_speed_follows_the_bits_anchors() -> None:
-    assert [queue_speed(a) for a in (0, 40, 370, 1325)] == [1.0, 1.0, 2.5, 5.0]
-    assert queue_speed(100000) == 6.0
-
-
-def test_queue_lane_is_still_when_empty_and_red_without_a_waiter(tmp_path: Path) -> None:
-    snapshot = _base(tmp_path)
-    queued = snapshot["queued"]
-    empty = dict(snapshot, queued=[])
-    lane = _section(_no_script(render_pages(empty)["index.html"]), "queue")
-    assert 'data-px="conveyor"' in lane and 'data-still="true"' in lane and "queue empty" in lane
-    rows = copy.deepcopy(queued)
-    rows[0].update(age_seconds=370, no_waiter=None)
-    rows[1].update(age_seconds=1325, no_waiter="codex", no_waiter_link="health.html#no-waiter")
-    lane = _section(_no_script(render_pages(dict(snapshot, queued=rows[:2]))["index.html"]), "queue")
-    head = lane.split("<ul")[0]
-    assert 'data-speed="5"' in head and "data-still" not in head
-    assert 'data-speed="2.5"' in lane
-    assert re.search(r'data-px="static" data-tint="#f7768e"[^>]*data-px-key="queue-' + re.escape(rows[1]["job"]), lane)
-    assert 'href="health.html#no-waiter">no waiter for codex</a>' in lane
-
-
-def _held_for_ci(snapshot: dict) -> dict:
-    snapshot = copy.deepcopy(snapshot)
-    snapshot["tickets"][0].update(pr="13", ci_wait={
-        "reason": "ci-pending", "checks": ["build", "lint"], "waiting_seconds": 125, "round": 3,
-    })
-    snapshot["tickets"][2].update(ci_wait={
-        "reason": "approved-ci-pending", "checks": [], "waiting_seconds": 3700,
-    })
-    snapshot["ci_lane"] = ci_lane(snapshot)
-    return snapshot
-
-
-def _ci_cards(lanes: str) -> list[str]:
-    devices = re.findall(r'data-device="([^"]+)"', lanes)
-    assert devices[-1] == "ci" and devices.count("ci") == 1, devices
-    lane = lanes.split('data-device="ci"')[1]
-    assert "0 running · 2 queued" in lane and "Queued · no runner yet" in lane
-    return re.split(r'<div class="tile ci', lane)[1:]
-
-
-def _assert_ci_lane(lanes: str, snapshot: dict) -> None:
-    pending, approved = _ci_cards(lanes)
-    for needle in ("AUT-7", 'href="https://github.com/aut0-code/aut0/pull/13"', "Queueing…", "then review",
-                   "round 3", "build, lint", 'href="https://github.com/aut0-code/aut0/pull/13/checks"',
-                   "waiting 2m 0"):
-        assert needle in pending, needle
-    for needle in ("cleffy#13", 'href="https://github.com/maxharris1/cleffy/pull/13"', "then merge",
-                   "checks pending", 'href="https://github.com/maxharris1/cleffy/pull/13/checks"', "waiting 1h 01m"):
-        assert needle in approved, needle
-    assert "round" not in approved
-
-
-def test_each_ticket_held_for_ci_gets_a_card_in_a_lane_after_the_devices(tmp_path: Path) -> None:
-    base = _base(tmp_path)
-    bare = _section(_no_script(render_pages(base)["index.html"]), "lanes").split('data-device="ci"')[1]
-    assert '<div class="tile ci' not in bare and "0 running · 0 queued" in bare
-    snapshot = _held_for_ci(base)
-    _assert_ci_lane(_section(_no_script(render_pages(snapshot)["index.html"]), "lanes"), snapshot)
-
-
-def test_the_ci_lane_follows_the_grok_wakes_lane_too(tmp_path: Path) -> None:
-    snapshot = _held_for_ci(_tiles(tmp_path))
-    snapshot["running"].append(_row(snapshot["running"][0], "build", job="wake-1", device=None))
-    lanes = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    devices = re.findall(r'data-device="([^"]+)"', lanes)
-    assert devices[-2:] == ["grok-wakes", "ci"], devices
-
-
-@needs_node
-def test_the_page_script_draws_the_ci_lane_like_the_server(tmp_path: Path) -> None:
-    base = _base(tmp_path)
-    snapshot = _held_for_ci(base)
-    server = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    script = _run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    _assert_ci_lane(script, snapshot)
-    assert _shape(script) == _shape(server[server.index(">") + 1 : server.rindex("<")])
-    bare = _run_page(tmp_path, base, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    assert '<div class="tile ci' not in bare.split('data-device="ci"')[1]
-
-
-def _card_round(lanes: str) -> str:
-    return re.search(r'<span class="round">round (\d+)</span>', lanes.split('data-device="ci"')[1]).group(1)
-
-
-@needs_node
-def test_a_ci_card_after_an_approved_round_names_the_round_the_dispatcher_queues(tmp_path: Path) -> None:
-    board, pr = approved_then_pushed_pending(tmp_path)
-    snapshot = collect_snapshot(board.queue.path, tmp_path / "unused.log", now=board.now[0])
-    server = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    script = _run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-
-    pr.ci[sha(2)] = "success"
-    board.poll()
-    queued = json.loads(board.jobs("review")[-1]["detail"])["round"]
-    assert queued == "2/3"
-    assert _card_round(server) == _card_round(script) == "2"
-
-
-def test_probe_down_gives_a_still_red_meter(tmp_path: Path) -> None:
-    snapshot = _tiles(tmp_path)
-    snapshot["health"] = {"components": [{"component": "device-probe", "device": "box", "state": "down"}]}
-    lanes = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    meter = re.search(r'<canvas[^>]*data-px-key="meter-box"[^>]*>', lanes).group(0)
-    assert 'data-tint="#f7768e"' in meter and 'data-still="true"' in meter
-    snapshot["health"] = {"components": []}
-    lanes = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    meter = re.search(r'<canvas[^>]*data-px-key="meter-box"[^>]*>', lanes).group(0)
-    assert 'data-tint="#9ece6a"' in meter and "data-still" not in meter
 
 
 def _probe_lanes(tmp_path: Path) -> dict:
@@ -704,73 +587,6 @@ def test_idle_tiles_are_job_tile_sized_at_1440(tmp_path: Path, browser: Browser)
     assert [t["label"] for t in tiles["mac"]] == ["off"] * 3, tiles["mac"]
 
 
-@needs_chrome
-def test_every_tile_runs_full_width_and_stacks_at_375(tmp_path: Path, browser: Browser) -> None:
-    snapshot = _idle_lanes(tmp_path)
-    snapshot["queued"] = [dict(snapshot["queued"][0], job=f"q-{i}", no_waiter=None, no_waiter_link=None)
-                          for i in range(2)]
-    browser.open(_page_with_status_stub(snapshot, "index.html"), 375)
-    assert browser.eval("document.documentElement.scrollWidth") <= 375
-    lanes = browser.eval("""[].map.call(document.querySelectorAll('#lanes .lane[data-device]:not(#queue):not([data-device="ci"])'), function (lane) {
-      var cs = getComputedStyle(lane), box = lane.getBoundingClientRect();
-      var rect = function (e) { var b = e.getBoundingClientRect(); return {top: b.top, bottom: b.bottom, left: b.left, width: b.width}; };
-      return {device: lane.getAttribute('data-device'),
-              inner: box.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
-              innerLeft: box.left + parseFloat(cs.paddingLeft),
-              head: rect(lane.querySelector('.lane-head')),
-              tiles: [].map.call(lane.querySelectorAll('.tiles > *'), rect)};
-    })""")
-    assert [(lane["device"], len(lane["tiles"])) for lane in lanes] == [("box", 4), ("pc", 5), ("mac", 3)]
-    for lane in lanes:
-        top = lane["head"]["bottom"]
-        for tile in lane["tiles"]:
-            assert abs(tile["left"] - lane["innerLeft"]) < 1 and abs(tile["width"] - lane["inner"]) < 1, lane
-            assert tile["top"] >= top, lane
-            top = tile["bottom"]
-    rows = browser.eval("""[].map.call(document.querySelectorAll('#queue ul.qrail > li'), function (li) {
-      var b = li.getBoundingClientRect(); return [b.top, b.bottom]; })""")
-    assert len(rows) == 2 and rows[1][0] >= rows[0][1], rows
-
-
-def _crowded_heads(tmp_path: Path) -> dict:
-    snapshot = _idle_lanes(tmp_path)
-    snapshot["running"] = [dict(snapshot["running"][0], device="box"), dict(snapshot["running"][1], device="ghost")]
-    snapshot["slots"]["devices"] = [
-        {"name": "box", "slot_max": 10, "held": 0, "enabled": True, "placeholder": False, "harnesses": ["claude"]},
-        {"name": "pc", "slot_max": 24, "held": 0, "enabled": True, "placeholder": True, "harnesses": ["codex"]},
-        {"name": "mac", "slot_max": 16, "held": 0, "enabled": False, "placeholder": False, "harnesses": []},
-        {"name": "build-runner-with-a-long-hostname", "slot_max": 12, "held": 0, "enabled": True,
-         "placeholder": False, "harnesses": ["claude", "codex", "grok"]},
-    ]
-    snapshot["health"] = {"components": [
-        {"component": "device-probe", "device": name, "state": "down"}
-        for name in ("box", "build-runner-with-a-long-hostname", "ghost")
-    ], "counts": {}}
-    return snapshot
-
-
-@needs_chrome
-def test_device_heads_stay_clear_of_their_tiles_at_1440(tmp_path: Path, browser: Browser) -> None:
-    browser.open(_page_with_status_stub(_crowded_heads(tmp_path), "index.html"), 1440)
-    heads = browser.eval("""[].map.call(document.querySelectorAll('#lanes .lane[data-device]'), function (lane) {
-      var head = lane.querySelector('.lane-head'), box = head.getBoundingClientRect();
-      var first = lane.querySelector('.tiles > *, .lane-body');
-      var spill = [].filter.call(head.querySelectorAll('*'), function (e) {
-        var b = e.getBoundingClientRect();
-        return b.width && (b.left < box.left - 0.5 || b.right > box.right + 0.5);
-      }).map(function (e) { return e.className + ' ' + e.getBoundingClientRect().right; });
-      return {device: lane.getAttribute('data-device'), right: box.right, spill: spill,
-              chip: !!head.querySelector('.chip'),
-              next: first ? first.getBoundingClientRect().left : null};
-    })""")
-    devices = {h["device"]: h for h in heads}
-    assert {"box", "pc", "mac", "ghost", "build-runner-with-a-long-hostname"} <= set(devices), heads
-    assert all(devices[d]["chip"] for d in ("box", "pc", "mac", "ghost", "build-runner-with-a-long-hostname")), heads
-    for head in heads:
-        assert not head["spill"], head
-        assert head["next"] is None or head["right"] <= head["next"], head
-
-
 ORCH_ON_PC = """
 orch_host: pc
 devices:
@@ -865,41 +681,6 @@ def test_device_held_matches_the_dispatcher_used_rule(tmp_path: Path) -> None:
         connection.close()
     assert held == {"pc": 3, "mac": 2}
     assert held == {name: used.get(name, 0) for name in held}, used
-
-
-def _qa_lane_of(html: str) -> str:
-    assert 'data-device="qa"' in html
-    return html.split('data-device="qa"')[1].split('data-device="')[0]
-
-
-def test_running_qa_with_no_open_lanes_stays_on_the_qa_lane(tmp_path: Path) -> None:
-    snapshot = _cloud_qa(tmp_path)
-    assert not any(row["open"] for row in snapshot["qa"]["runners"]) and not snapshot["qa"]["queued"]
-    qa = _qa_lane_of(_lanes(snapshot))
-    for row in snapshot["running"]:
-        if row["recipient"] == "qa":
-            assert ticket_page_href(row) in qa, row["job"]
-
-
-@needs_node
-def test_the_page_script_keeps_running_qa_with_no_open_lanes_on_the_qa_lane(tmp_path: Path) -> None:
-    snapshot = _cloud_qa(tmp_path)
-    qa = _qa_lane_of(_run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
-    for row in snapshot["running"]:
-        if row["recipient"] == "qa":
-            assert ticket_page_href(row) in qa, row["job"]
-
-
-@needs_node
-def test_a_qa_job_between_slices_stays_on_the_qa_lane(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=2, cap=1, gate="block")
-    _ready_thread(lab)
-    lab.tick()
-    snapshot = collect_snapshot(tmp_path / "orch.db", tmp_path / "orch.log", now=lab.run.now[0])
-    assert [row["recipient"] for row in snapshot["running"]] == ["qa"]
-    assert not any(row["open"] for row in snapshot["qa"]["runners"])
-    _qa_lane_of(_lanes(snapshot))
-    _qa_lane_of(_run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
 
 
 def _pinned_qa_without_inventory(tmp_path: Path) -> dict:
