@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import sqlite3
 import sys
@@ -45,24 +46,30 @@ _PATH_TOKEN = re.compile(r"[\w.@*?/+~-]+")
 _LOW_RISK_ROOTS = ("tests", "docs")
 
 
+def _is_path(token: str) -> bool:
+    bare = token.rstrip(".?")
+    return bool(
+        "/" in token
+        or re.search(r"[*?]", bare)
+        or FILE_PATH.fullmatch(bare)
+        or re.match(r"\.[A-Za-z]", token)
+    )
+
+
 def _named_paths(text: str) -> list[str]:
-    return [
-        token
-        for token in _PATH_TOKEN.findall(_URL.sub(" ", text))
-        if "/" in token or FILE_PATH.fullmatch(token) or re.match(r"\.[A-Za-z]", token)
-    ]
+    return [token for token in _PATH_TOKEN.findall(_URL.sub(" ", text)) if _is_path(token)]
 
 
 def _low_risk_path(path: str, hold_paths: Collection[str]) -> bool:
     if ".." in path:
         return False
-    path = path.rstrip(".").removeprefix("./")
+    path = posixpath.normpath(path.rstrip("."))
     if path.split("/", 1)[0] not in _LOW_RISK_ROOTS:
         return False
     wildcard = re.search(r"[*?]", path)
     if wildcard:
-        path = path[: path.rindex("/", 0, wildcard.start()) + 1]
-    return not matches_at_or_under(hold_paths, path)
+        path = path[: path.rindex("/", 0, wildcard.start())]
+    return not matches_at_or_under(hold_paths, f"{path}/")
 
 
 def _split_child_risk(parent_risk: str, part: SplitPart, hold_paths: Collection[str]) -> str:

@@ -675,10 +675,15 @@ def test_a_high_parent_files_a_pure_test_or_doc_part_low(criterion: str) -> None
         "ac-1: Edit tests/../lib/dispatch/plan.py.",
         "ac-1: Edit tests_extra/foo.py.",
         "ac-1: Edit /tests/test_a.py.",
+        "ac-1: Update tests/test_a.py and factory.md.",
+        "ac-1: Update tests/test_a.py and pyproject.toml...",
+        "ac-1: Does tests/test_a.py need orch.yml?",
+        "ac-1: Update tests/test_a.py and every orch.*",
     ],
     ids=[
         "mixed-lib", "deploy", "github", "lib-dir", "extensionless", "root-md", "dotfile",
-        "no-paths", "traversal", "prefix-spoof", "absolute",
+        "no-paths", "traversal", "prefix-spoof", "absolute", "root-file-period",
+        "root-file-ellipsis", "root-file-question", "root-glob",
     ],
 )
 def test_a_high_parent_part_naming_any_other_path_or_none_stays_high(criterion: str) -> None:
@@ -696,8 +701,14 @@ def test_a_path_in_the_part_title_counts() -> None:
         ("ac-1: Edit tests/security/test_auth.py.", ("tests/security/**",)),
         ("ac-1: Rework tests/** fixtures.", ("tests/security/test_auth.py",)),
         ("ac-1: Rework tests/ fixtures.", ("tests/security/test_auth.py",)),
+        ("ac-1: Rework tests/security fixtures.", ("tests/security/**",)),
+        ("ac-1: Rework ./tests fixtures.", ("tests/security/test_auth.py",)),
+        ("ac-1: Rework docs/internal.", ("docs/internal/",)),
+        ("ac-1: Edit tests/./security/test_auth.py.", ("tests/security/**",)),
+        ("ac-1: Edit tests//security/test_auth.py.", ("tests/security/test_auth.py",)),
     ],
-    ids=["file", "glob-hold", "glob-part", "dir-part"],
+    ids=["file", "glob-hold", "glob-part", "dir-part", "bare-dir", "dot-dir", "bare-dir-period",
+         "dot-segment", "double-slash"],
 )
 def test_a_hold_path_keeps_a_test_part_high(criterion: str, hold: tuple[str, ...]) -> None:
     assert _split_child_risk("high", _part(criterion), hold) == "high"
