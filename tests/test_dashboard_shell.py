@@ -21,18 +21,15 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import lib.dashboard_page as page
-from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_pages import common, floor, machine, mc_shell
+from lib.dashboard import collect_snapshot, render_pages, tickets_json
+from lib.dashboard_pages import common, floor, inbox, machine, mc_shell
 from lib.dashboard_pages.common import ticket_page_href
 from lib.health import CODE_COMPONENTS
 from tests.test_dashboard import NOW, seeded
-from tests import test_dashboard_activity as activity
 from tests import dashboard_test_support as layout
-from tests import test_dashboard_system as system
 from tests.dashboard_test_support import (
     AT_SNAPSHOT, BAR, POLL_HARNESS, _no_script, _place_harness, _run_page, _section, _snapshot, needs_node,
 )
-from tests.test_dashboard_layout import JOB
 from tests.test_dashboard_pixelstrip import _node
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard_lanes import FOLD
@@ -41,8 +38,7 @@ MC = {p.key: p.name for p in mc_shell.MC_PAGES}
 SCRIPT_PAGE = {name: key for key, name in MC.items()}
 SHELL_PAGE = MC["inbox"]
 SHELL_IDS = [i for i in BAR if i != "attention-strip"]
-REVIEW_PAGE = ticket_page_href({"repo": "maxharris1/cleffy", "ticket_id": "40"})
-REVIEW_HASH = REVIEW_PAGE.removeprefix("ticket.html")
+REVIEW_HASH = "#" + urllib.parse.urlsplit(ticket_page_href({"repo": "maxharris1/cleffy", "ticket_id": "40"})).fragment
 
 
 @pytest.fixture
@@ -588,7 +584,7 @@ def test_shell_links_only_name_dashboard_pages(base: dict, name: str) -> None:
 
 
 def test_main_keeps_the_ticket_box_model() -> None:
-    rule = re.search(r"\nmain\{([^}]*)\}", page.CSS).group(1)
+    rule = re.search(r"\nmain\{([^}]*)\}", mc_shell.CSS).group(1)
     # align-content:start: main grows to push the status line down, rows do not stretch.
     for part in ("max-width:clamp(1600px,90vw,2400px)", "padding:20px 24px 32px", "gap:16px", "flex:1 0 auto",
                  "align-content:start"):
@@ -596,14 +592,10 @@ def test_main_keeps_the_ticket_box_model() -> None:
 
 
 def test_shell_px_is_dropped_and_panel_count_tones_live_in_common_panel() -> None:
-    assert not hasattr(page.shell, "CSS_PX")
-    assert ".topbar{" not in page.shell.CSS
-    assert ".statusline{" not in page.shell.CSS
-    assert page.mc_shell.CSS.startswith(".topbar{")
-    assert ".px{" in page.mc_shell.CSS and page.mc_shell.CSS.index(".px{") < page.mc_shell.CSS.index("#backlog{")
+    assert mc_shell.CSS.startswith(".topbar{")
+    assert ".px{" in mc_shell.CSS and mc_shell.CSS.index(".px{") < mc_shell.CSS.index("#backlog{")
     for rule in (".panel h2 .count.warn{color:var(--warn)}", ".panel h2 .count.bad{color:var(--bad)}"):
-        assert rule in page.common.CSS_PANEL
-        assert rule not in page.system.CSS
+        assert rule in common.CSS_PANEL
 
 
 @needs_chrome
@@ -642,9 +634,9 @@ def test_opening_a_page_that_settles_stale_fails_at_once_naming_the_link_state(b
 def test_topbar_markup_follows_the_artboard(base: dict) -> None:
     html = render_pages(base)[SHELL_PAGE]
     top = html[html.index('<header class="topbar"') : html.index("</header>")]
-    assert '<a class="brand mc-brand" href="floor.html"><span>Factory <b>Mission Control</b></span><span class="caret"' in top
+    assert f'<a class="brand mc-brand" href="{MC['floor']}"><span>Factory <b>Mission Control</b></span><span class="caret"' in top
     assert '<div class="link boot" id="link" role="status" aria-live="polite">' in top
-    assert top.index('id="mc-nav"') < top.index('id="link"') < top.index('class="meta"') < top.index('id="band"')
+    assert top.index('id="mc-nav"') < top.index('id="link"') < top.index('class="meta"') < top.index('id="band"') < top.index('id="fresh-bar"')
     css = mc_shell.CSS
     assert ".top-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;min-height:56px;padding:8px 24px}" in css
     assert "min-height:36px;padding:6px 24px;" in css  # 56 + 24 + 36 = the artboard's 116 px
@@ -713,7 +705,8 @@ def _place(tmp_path: Path, snapshot: dict, page_name: str, ids: list[str], actio
     html = render_pages(snapshot)[page_name]
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
-    out = layout.run_harness(tmp_path, _place_harness(), script, snapshot, page_name.removesuffix(".html"), ids, actions, hash_)
+    out = layout.run_harness(tmp_path, _place_harness(), script, snapshot, SCRIPT_PAGE[page_name], ids, actions, hash_,
+                             tickets_json(snapshot))
     return [step for step in out["steps"] if "where" in step]
 
 
@@ -725,40 +718,37 @@ def _next(snapshot: dict, change=None) -> dict:
     return later
 
 
-def _activity(tmp_path: Path) -> dict:
-    return activity._rich(activity.activity_snapshot(tmp_path / "db"))
-
-
 def _job(tmp_path: Path) -> dict:
     return _snapshot(tmp_path / "db")
 
 
 def _ids(page_name: str) -> list[str]:
-    if page_name in SCRIPT_PAGE:
-        return SHELL_IDS
-    return {"activity.html": activity.IDS, "job.html": JOB, "ticket.html": BAR + ["hud", "ticketview"]}.get(page_name, BAR)
+    return SHELL_IDS + {
+        MC["tickets"]: ["mc-tk-body", "mc-tk-projects", "mc-tk-log-filters", "mc-tk-log-body"],
+        MC["story"]: ["hud", "storyview"],
+        MC["machine"]: ["mc-log"],
+        MC["inbox"]: ["in-list"],
+    }.get(page_name, [])
 
 
 @needs_node
-def test_a_relay_filter_button_keeps_focus_across_two_snapshots(tmp_path: Path) -> None:
-    snapshot = _activity(tmp_path)
-    at = {"in": "relay", "attr": {"data-relay": "shipped"}, "focus": True}
-    steps = _place(tmp_path, snapshot, "activity.html", _ids("activity.html"),
+def test_a_log_filter_button_keeps_focus_across_two_snapshots(tmp_path: Path) -> None:
+    snapshot = _job(tmp_path)
+    at = {"in": "mc-tk-log-filters", "attr": {"data-tk-log": "shipped"}, "focus": True}
+    steps = _place(tmp_path, snapshot, MC["tickets"], _ids(MC["tickets"]),
                    [["put", at], ["poll", _next(snapshot)], ["where", None], ["poll", _next(_next(snapshot))], ["where", None]])
     for step in steps:
         where = step["where"]
-        assert (where["tag"], where["attrs"].get("data-relay"), where["path"][0]) == ("button", "shipped", "relay"), where
-        assert not where["connected"], "the focused button was rebuilt, not kept"
+        assert (where["tag"], where["attrs"].get("data-tk-log"), where["path"][0]) == (
+            "button", "shipped", "mc-tk-log-filters"), where
+        assert where["same"] and where["connected"], "the filter buttons are built once and kept"
 
 
 SAME_CONTROL = [
-    ("activity.html", "", {"in": "relay", "tag": "button", "attr": {"data-relay": "needs"}}, "data-relay"),
-    ("job.html", "", {"in": "ticket-filter", "attr": {"data-view": "table"}}, "data-view"),
-    ("job.html", "", {"in": "ticket-filter", "attr": {"data-project": ""}}, "data-project"),
-    ("ticket.html", REVIEW_HASH, {"in": "runlog", "attr": {"data-visit": "2"}}, "data-visit"),
-    ("ticket.html", REVIEW_HASH, {"in": "journey", "attr": {"data-visit": "3"}}, "data-visit"),
-    ("ticket.html", REVIEW_HASH, {"in": "ticketview", "attr": {"data-scale": "even"}}, "data-scale"),
-    ("ticket.html", REVIEW_HASH, {"in": "ticketview", "attr": {"data-replay": "1"}}, "data-replay"),
+    (MC["tickets"], "", {"in": "mc-tk-projects", "attr": {"data-tk-project": ""}}, "data-tk-project"),
+    (MC["story"], REVIEW_HASH, {"in": "journey", "attr": {"data-visit": "3"}}, "data-visit"),
+    (MC["story"], REVIEW_HASH, {"in": "storyview", "attr": {"data-scale": "even"}}, "data-scale"),
+    (MC["story"], REVIEW_HASH, {"in": "storyview", "attr": {"data-replay": "1"}}, "data-replay"),
     (SHELL_PAGE, "", {"in": "statusline", "cls": "sl-vital", "tag": "a"}, "href"),
 ]
 
@@ -769,7 +759,7 @@ SAME_CONTROL = [
 def test_focus_lands_on_the_rebuilt_twin_of_the_same_control(
     tmp_path: Path, page_name: str, hash_: str, at: dict, key: str
 ) -> None:
-    snapshot = _activity(tmp_path) if page_name == "activity.html" else _job(tmp_path)
+    snapshot = _job(tmp_path)
     steps = _place(tmp_path, snapshot, page_name, _ids(page_name),
                    [["put", {**at, "focus": True}], ["where", None], ["poll", _next(snapshot)], ["where", None]],
                    hash_=hash_)
@@ -784,16 +774,38 @@ def test_focus_falls_back_to_the_panel_root_when_the_control_is_gone(tmp_path: P
     snapshot = _job(tmp_path)
     repo = snapshot["tickets"][0]["repo"]
     gone = _next(snapshot, lambda s: s.update(tickets=[t for t in s["tickets"] if t["repo"] != repo]))
-    at = {"in": "ticket-filter", "attr": {"data-project": repo}, "focus": True}
-    (step,) = _place(tmp_path, snapshot, "job.html", _ids("job.html"), [["put", at], ["poll", gone], ["where", None]])
-    assert step["where"]["path"] == ["ticket-filter"], step
+    at = {"in": "mc-tk-projects", "attr": {"data-tk-project": repo}, "focus": True}
+    (step,) = _place(tmp_path, snapshot, MC["tickets"], _ids(MC["tickets"]), [["put", at], ["poll", gone], ["where", None]])
+    assert step["where"]["path"] == ["mc-tk-projects"], step
+    assert step["where"]["attrs"]["tabindex"] == "-1", step
+
+
+def _wait(row: dict, state: str, why: str) -> None:
+    row.update(state=state, wait={"why": why, "comment_id": None, "detail": None})
+
+
+@needs_node
+def test_focus_falls_back_to_the_inbox_list_when_its_row_is_resolved(tmp_path: Path) -> None:
+    snapshot = _job(tmp_path)
+    first, second = snapshot["tickets"][:2]
+    _wait(first, "waiting-max", "question")
+    _wait(second, "awaiting-ok", "awaiting-ok")
+    key = inbox.row_key(first)
+
+    def resolve(later: dict) -> None:
+        next(t for t in later["tickets"] if inbox.row_key(t) == key).update(state="building", wait=None)
+
+    at = {"in": "in-list", "cls": "in-row", "attr": {"data-key": key}, "focus": True}
+    (step,) = _place(tmp_path, snapshot, MC["inbox"], _ids(MC["inbox"]),
+                     [["put", at], ["poll", _next(snapshot, resolve)], ["where", None]])
+    assert step["where"]["path"] == ["in-list"], step
     assert step["where"]["attrs"]["tabindex"] == "-1", step
 
 
 @needs_node
 def test_a_redraw_never_takes_focus(tmp_path: Path) -> None:
     snapshot = _job(tmp_path)
-    steps = _place(tmp_path, snapshot, "job.html", _ids("job.html"),
+    steps = _place(tmp_path, snapshot, MC["tickets"], _ids(MC["tickets"]),
                    [["where", None], ["poll", _next(snapshot)], ["where", None],
                     ["put", {"in": "link", "tag": "div", "focus": True}], ["poll", _next(_next(snapshot))], ["where", None]])
     nothing, still_nothing, outside = (step["where"] for step in steps)
@@ -803,63 +815,20 @@ def test_a_redraw_never_takes_focus(tmp_path: Path) -> None:
 
 @needs_node
 @pytest.mark.parametrize(("page_name", "hash_", "box", "axis"), [
-    ("ticket.html", REVIEW_HASH, {"cls": "jd-box", "has": "jd-journey"}, "left"),
-    ("ticket.html", REVIEW_HASH, {"cls": "jd-box", "has": "jd-flowmap"}, "left"),
-    ("health.html", "", {"in": "log", "cls": "sys-log"}, "top"),
-    ("health.html", "", {"in": "components", "cls": "sys-scroll"}, "left"),
-    ("efficiency.html", "", {"in": "headroom", "cls": "ef-scroll"}, "left"),
-], ids=["journey", "state-chart", "poller-log", "components", "headroom"])
+    (MC["story"], REVIEW_HASH, {"cls": "jd-box", "has": "jd-journey"}, "left"),
+    (MC["machine"], "", {"in": "mc-log", "cls": "mc-m-log"}, "top"),
+], ids=["journey", "poller-log"])
 def test_a_scroll_box_keeps_its_offset_across_two_snapshots(
     tmp_path: Path, page_name: str, hash_: str, box: dict, axis: str
 ) -> None:
-    snapshot = _job(tmp_path) if page_name == "ticket.html" else system._snapshot(tmp_path / "db")
-    ids = _ids(page_name) + {"health.html": ["components", "log"], "efficiency.html": ["headroom"]}.get(page_name, [])
-    steps = _place(tmp_path, snapshot, page_name, ids,
+    snapshot = _job(tmp_path)
+    steps = _place(tmp_path, snapshot, page_name, _ids(page_name),
                    [["put", {**box, axis: 137}], ["poll", _next(snapshot)], ["where", None],
                     ["poll", _next(_next(snapshot))], ["where", None]], hash_=hash_)
     for step in steps:
         assert [s for s in step["scroll"] if s[0] == box["cls"]] == [
             [box["cls"], 137 if axis == "left" else 0, 137 if axis == "top" else 0, True]
         ], step["scroll"]
-
-
-def _ship(snapshot: dict) -> None:
-    flow = next(job for job in snapshot["running"] if job["job"] == "h-review")["flow"]
-    flow["visits"][-1]["current"] = False
-    flow["visits"].append({"state": "ship", "who": "script", "started_at": 1800000000.0, "duration_seconds": None,
-                           "time_known": False, "off_chart": False, "reason": "APPROVE", "current": True})
-    flow["state"] = "ship"
-    flow["path"].append("ship")
-
-
-@needs_node
-def test_a_run_log_row_keeps_focus_when_it_stops_being_current(tmp_path: Path) -> None:
-    snapshot = _job(tmp_path)
-    at = {"in": "runlog", "attr": {"data-visit": "4"}, "focus": True}
-    steps = _place(tmp_path, snapshot, "ticket.html", _ids("ticket.html"),
-                   [["put", at], ["where", None], ["poll", _next(snapshot, _ship)], ["where", None]], hash_=REVIEW_HASH)
-    before, after = (step["where"] for step in steps)
-    assert "now" in before["cls"].split() and "now" not in after["cls"].split(), (before, after)
-    assert (after["tag"], after["attrs"].get("data-visit")) == ("button", "4"), after
-    assert after["path"][:-1] == before["path"][:-1], (before, after)
-    assert not after["connected"], "the focused row was rebuilt, not kept"
-
-
-@needs_node
-def test_a_ticket_link_keeps_focus_when_its_card_moves_to_another_column(tmp_path: Path) -> None:
-    snapshot = _job(tmp_path)
-    href = REVIEW_PAGE
-
-    def advance(later: dict) -> None:
-        next(t for t in later["tickets"] if t["ticket_id"] == "40")["state"] = "ship"
-        _ship(later)
-
-    at = {"in": "pipeline", "attr": {"href": href}, "focus": True}
-    (step,) = _place(tmp_path, snapshot, "job.html", _ids("job.html"),
-                     [["put", at], ["poll", _next(snapshot, advance)], ["where", None]])
-    after = step["where"]
-    assert (after["tag"], after["attrs"].get("href")) == ("a", href), after
-    assert not after["connected"], "the focused link was rebuilt, not kept"
 
 
 # --- #480: link state, strip ticket links, skip link and landmarks ---------------------
