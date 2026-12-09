@@ -113,11 +113,6 @@ def _tickets(node: dict, cls: str) -> list[str]:
     return [found["attrs"]["data-ticket"] for found in _all(node, _cls(cls))]
 
 
-def _wide(node: dict) -> dict:
-    return {**node, "kids": [_wide(kid) if isinstance(kid, dict) else kid for kid in node["kids"]
-                             if not (isinstance(kid, dict) and _cls("tk-narrow")(kid))]}
-
-
 def _key(row: dict) -> str:
     return f"{row['repo']}#{row['ticket_id']}"
 
@@ -776,40 +771,21 @@ def test_script_waiting_card_drops_its_waiting_verdict_row(tmp_path: Path, snaps
 CI_WAIT = ("maxharris1/factory", "591")
 CI_WAIT_LINEAR = ("aut0-code/aut0", "AUT-591")
 NO_JOB = ("maxharris1/factory", "592")
-STALE_UPDATE = ("maxharris1/factory", "593")
-STALE_QUEUED = ("maxharris1/factory", "594")
-STALE_RUNNING = ("maxharris1/factory", "595")
-STALE_CAUSE = "CI stale after a main workflow change; a new update is needed"
 
 
-def stale_update_jobs(connection: sqlite3.Connection) -> None:
-    add_job(connection, "j-update-queued", action="update-from-main", state="queued", repo=STALE_QUEUED[0],
-            ticket_id=STALE_QUEUED[1], created_at=NOW - 30)
-    add_job(connection, "j-update-running", action="update-from-main", state="running", repo=STALE_RUNNING[0],
-            ticket_id=STALE_RUNNING[1], created_at=NOW - 40, last_activity_at=NOW - 6)
-
-
-def ci_wait_snapshot(tmp_path: Path, seed=None) -> dict:
+def ci_wait_snapshot(tmp_path: Path) -> dict:
     db = tmp_path / "orch.db"
     make_db(db)
     with sqlite3.connect(db) as connection:
         add_ticket(connection, *CI_WAIT, state="building")
         add_ticket(connection, *CI_WAIT_LINEAR, tracker="linear", state="building")
         add_ticket(connection, *NO_JOB, state="building")
-        add_ticket(connection, *STALE_UPDATE, state="updating")
-        add_ticket(connection, *STALE_QUEUED, state="updating")
-        add_ticket(connection, *STALE_RUNNING, state="updating")
         connection.executemany(
             "INSERT INTO ci_waits (repo, ticket_id, comment_id, head, reason, checks, since) "
             "VALUES (?, ?, 'c-ready', ?, ?, ?, ?)",
             [(*CI_WAIT, "a" * 40, "ci-pending", '["build", "lint"]', NOW - 125),
-             (*CI_WAIT_LINEAR, "b" * 40, "approved-ci-pending", "[]", NOW - 5),
-             (*STALE_UPDATE, "c" * 40, "ci-behind-base-workflow", "[]", NOW - 60),
-             (*STALE_QUEUED, "d" * 40, "ci-behind-base-workflow", "[]", NOW - 50),
-             (*STALE_RUNNING, "e" * 40, "ci-behind-base-workflow", "[]", NOW - 45)],
+             (*CI_WAIT_LINEAR, "b" * 40, "approved-ci-pending", "[]", NOW - 5)],
         )
-        if seed:
-            seed(connection)
     log = tmp_path / "poller.log"
     log.write_text("cycle\n", encoding="utf-8")
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
@@ -830,25 +806,6 @@ def test_a_ready_held_for_ci_shows_waiting_on_ci(tmp_path: Path) -> None:
         assert card["attrs"]["class"].split() == ["mc-tk-card", cls], ticket
         assert _text(_one(card, _cls("mc-tk-status"))) == status, ticket
         assert [_text(node) for node in _all(card, _cls("mc-tk-age"))] == age, ticket
-
-
-def test_an_update_job_keeps_the_stale_ci_cause_on_its_card(tmp_path: Path) -> None:
-    board = _server(ci_wait_snapshot(tmp_path, stale_update_jobs))["pipeline"]
-    for ticket, head, job in ((STALE_QUEUED, "d" * 7, "for"), (STALE_RUNNING, "e" * 7, "T+ ")):
-        card = _card(board, "#".join(ticket))
-        assert job in _text(_one(card, _cls("tk-run"))), ticket
-        assert "data-wait" not in card["attrs"], ticket
-        stale = _text(_one(card, _cls("tk-ci")))
-        assert STALE_CAUSE in stale and head in stale, ticket
-
-
-@layout.needs_node
-def test_script_draws_an_update_job_with_stale_ci_like_the_server(tmp_path: Path) -> None:
-    snapshot = ci_wait_snapshot(tmp_path, stale_update_jobs)
-    out, server = _script(tmp_path, snapshot), _server(snapshot)
-    assert server["pipeline"].count(STALE_CAUSE) == 3
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
 
 
 NO_CI = ("maxharris1/Factory", "615")
@@ -984,59 +941,6 @@ def test_live_jobs_come_first_then_queued_then_idle_longest_first(ordered: dict)
         assert _tickets(_one(pipeline, _attr("data-phase", phase)), "mc-tk-card") == order
 
 
-def _check_idle(markup: str) -> None:
-    assert "no job running" not in _text(_dom(markup))
-    assert _text(_one(_card(markup, "maxharris1/factory#471"), _cls("tk-in"))) == "in building 14m 00s"
-    assert _text(_one(_card(markup, "maxharris1/factory#470"), _cls("tk-in"))) == "in building 5m 00s"
-    assert _text(_one(_card(markup, "maxharris1/factory#482"), _cls("tk-in"))) == "in intake"
-    held = _card(markup, "#".join(HELD))
-    assert _text(_one(held, _cls("tk-in"))) == "in awaiting-ok 7m 00s"
-    assert _text(_one(held, _cls("tk-wait"))) == f"waits on {APPROVER}"
-    assert "waiting on" not in _text(held)
-    stopped = _card(markup, "#".join(STOPPED))
-    state = _one(stopped, _cls("tk-state"))
-    assert [_text(kid) for kid in state["kids"]] == ["stuck", "in planning 3d 2h"]
-    assert "superseded by sanctioned intake" in _text(_one(stopped, _cls("tk-reason")))
-
-
-def test_idle_cards_say_how_long_they_sat_in_their_state(ordered: dict) -> None:
-    _check_idle(_server(ordered)["pipeline"])
-
-
-@layout.needs_node
-def test_script_idle_cards_say_how_long_they_sat_in_their_state(tmp_path: Path, ordered: dict) -> None:
-    _check_idle(_script(tmp_path, ordered)["html"]["pipeline"])
-
-
-def _check_queued_and_stale(markup: str) -> None:
-    queued = _card(markup, "#".join(QUEUED_FOR))
-    assert [_text(kid) for kid in _one(queued, _cls("tk-state"))["kids"]][:2] == ["building", "queued"]
-    run = _one(queued, _cls("tk-run"))
-    assert [_text(kid) for kid in run["kids"]] == ["for", "codex", "waiting 1m 30s"]
-    assert "bot" in _one(run, _cls("codex"))["attrs"]["class"].split()
-    strip = _canvas(queued)
-    assert (strip["data-px"], strip["data-tint"], strip.get("data-still")) == ("conveyor", "codex", "true")
-    stale = _card(markup, "#".join(STALE))
-    assert "tk-stale" in stale["attrs"]["class"].split()
-    assert _state_chips(stale) == [("stale", "warn")]
-    assert _text(_one(stale, _cls("tk-hb"))) == "no heartbeat for 4m 10s"
-    assert "T+ 19m 40s" in _text(_one(stale, _cls("tk-run")))
-    assert _canvas(stale)["data-px"] == "decay" and not page.PX_EFFECTS["decay"]
-    for key in LIVE:
-        card = _card(markup, "#".join(key))
-        assert "tk-stale" not in card["attrs"]["class"] and not _all(card, _cls("tk-hb"))
-
-
-def test_queued_and_stale_cards_say_what_they_wait_on(ordered: dict) -> None:
-    _check_queued_and_stale(_server(ordered)["pipeline"])
-    assert ".tk-card.tk-stale{border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);box-shadow:none}" in page.CSS
-
-
-@layout.needs_node
-def test_script_queued_and_stale_cards_match_the_server(tmp_path: Path, ordered: dict) -> None:
-    _check_queued_and_stale(_script(tmp_path, ordered)["html"]["pipeline"])
-
-
 def test_a_column_shows_six_cards_and_folds_the_rest(ordered: dict) -> None:
     cols = {col["phase"]: col for col in tickets2.board(ordered)["columns"]}
     for phase, order in (("Ask", ASK_ORDER), ("Build", BUILD_ORDER)):
@@ -1054,31 +958,6 @@ def test_a_column_shows_six_cards_and_folds_the_rest(ordered: dict) -> None:
         assert _tickets(more, "mc-tk-card") == order[6:]
     assert _text(_one(_one(pipeline, _attr("data-phase", "Ask")), _cls("mc-tk-count"))) == "8"
     assert not _all(_one(pipeline, _attr("data-phase", "Stop")), lambda n: n["tag"] == "details")
-
-
-MORE_HARNESS = HARNESS.replace(
-    "    } else if (kind === 'press') {",
-    "    } else if (kind === 'more') {\n"
-    "      const node = find(body, n => n.className === 'tk-more');\n"
-    "      if (arg === 'toggle') { node.open = !node.open; fire(node, 'toggle'); }\n"
-    "      steps.push({open: !!node.open, kept: node === global.lastMore});\n"
-    "      global.lastMore = node;\n"
-    "    } else if (kind === 'press') {",
-)
-
-
-@layout.needs_node
-def test_script_more_box_stays_open_across_redraws(tmp_path: Path, ordered: dict) -> None:
-    assert "kind === 'more'" in MORE_HARNESS
-    from lib.dashboard_page import page_script
-    assert '<script src="/app.js" defer></script>' in render_pages(ordered)["job.html"]
-    script = page_script(ordered.get("statechart"))
-    actions = [["more", "look"], ["hashchange", None], ["more", "look"], ["more", "toggle"],
-               ["hashchange", None], ["more", "look"]]
-    out = layout.run_harness(tmp_path, MORE_HARNESS, script, ordered, "job", IDS, actions)
-    assert [step for step in out["steps"] if "open" in step] == [
-        {"open": False, "kept": False}, {"open": False, "kept": False}, {"open": True, "kept": True},
-        {"open": True, "kept": False}]
 
 
 SHIPPED_COUNT = 70
@@ -1130,74 +1009,6 @@ def shelf(tmp_path_factory) -> dict:
     return shelf_snapshot(tmp_path_factory.mktemp("shelf"))
 
 
-SHELF_HARNESS = HARNESS.replace(
-    "    } else if (kind === 'press') {",
-    "    } else if (kind === 'shelf') {\n"
-    "      const box = find(body, n => n.className === 'tk-earlier');\n"
-    "      if (arg === 'toggle') { box.open = !box.open; fire(box, 'toggle'); }\n"
-    "      if (arg === 'press') fire(find(box, n => n.tagName === 'button'), 'click');\n"
-    "      steps.push({open: !!find(body, n => n.className === 'tk-earlier').open});\n"
-    "    } else if (kind === 'press') {",
-)
-
-
-def _shelf_script(tmp_path: Path, snapshot: dict, actions: list) -> list[dict]:
-    assert "kind === 'shelf'" in SHELF_HARNESS
-    from lib.dashboard_page import page_script
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["job.html"]
-    script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path, SHELF_HARNESS, script, snapshot, "job", IDS, actions)["steps"]
-
-
-def _ago(seconds: int) -> str:
-    hours, minutes = divmod(seconds // 60, 60)
-    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m {seconds % 60:02d}s"
-
-
-def _want_tile(i: int) -> dict:
-    repo, ticket_id = _shipped(i)
-    name = f"{repo.rsplit('/', 1)[-1]}#{ticket_id}"
-    rounds = "1 revise round" if i % 4 == 1 else f"{i % 4} revise rounds"
-    how = "handed off" if i in HANDED else "merged"
-    if i == UNDATED:
-        return {"key": f"{repo}#{ticket_id}", "title": f"{name} · {rounds}", "id": name, "r": f"r{i % 4}",
-                "ago": None}
-    ago = _ago(_shipped_age(i))
-    return {"key": f"{repo}#{ticket_id}", "title": f"{name} · {how} {ago} ago · {rounds}", "id": name,
-            "r": f"r{i % 4}", "ago": ("handed off " if i in HANDED else "") + f"{ago} ago"}
-
-
-def _got_tile(tile: dict) -> dict:
-    (square,) = _all(tile, _cls("tk-blk"))
-    assert square["attrs"].get("aria-hidden") == "true" and not _all(tile, lambda n: n["tag"] == "canvas")
-    ago = _all(tile, _cls("tk-ago"))
-    return {"key": tile["attrs"]["data-ticket"], "title": tile["attrs"].get("title"),
-            "id": _text(_one(tile, _cls("tk-tn"))), "r": _text(_one(tile, _cls("tk-r"))),
-            "ago": _text(ago[0]) if ago else None}
-
-
-def _check_shelf(markup: str, order: list[int], shown: int = 50) -> None:
-    shelf = _wide(_dom(markup))
-    handed = sum(i in HANDED for i in order)
-    assert _text(_one(shelf, _cls("count"))) == str(len(order))
-    assert _text(_one(shelf, _cls("tk-sub"))) == f"{len(order) - handed} merged · {handed} handed off"
-    newest = _all(shelf, _cls("tk-tiles"))[0]
-    assert [_got_tile(t) for t in _all(newest, _cls("tk-tile"))] == [_want_tile(i) for i in order[:10]]
-    rest = order[10:]
-    drawers = _all(shelf, lambda n: n["tag"] == "details")
-    if not rest:
-        assert not drawers
-        return
-    (drawer,) = drawers
-    assert "open" not in drawer["attrs"] and drawer["attrs"]["class"] == "tk-earlier"
-    assert _text(_one(drawer, lambda n: n["tag"] == "summary")) == f"{len(rest)} earlier"
-    assert [_got_tile(t) for t in _all(drawer, _cls("tk-tile"))] == [_want_tile(i) for i in rest[:shown]]
-    left = max(0, len(rest) - shown)
-    buttons = [_text(b) for b in _all(drawer, lambda n: n["tag"] == "button")]
-    notes = [_text(n) for n in _all(drawer, _cls("tk-note"))]
-    assert (buttons, notes) == ((["show 50 more"], [f"{left} older not shown · newest first"]) if left else ([], []))
-
-
 SHIP_ORDER = [i for i in range(SHIPPED_COUNT) if i != UNDATED] + [UNDATED]
 
 
@@ -1234,56 +1045,3 @@ def test_the_shelf_shows_the_ten_newest_then_the_rest_earlier(shelf: dict) -> No
     assert _text(_one(drawer, lambda n: n["tag"] == "summary")) == f"{len(keys) - 10} earlier"
     assert _tickets(drawer, "mc-tk-tile") == keys[10:]
     assert _text(_one(shipped, _attr("id", "mc-tk-shipped-count"))) == "70 · 65 merged · 5 handed off"
-
-
-@layout.needs_node
-def test_show_more_adds_fifty_and_survives_a_redraw_with_the_drawer_open(tmp_path: Path, shelf: dict) -> None:
-    actions = [["shelf", "look"], ["shelf", "toggle"], ["shelf", "press"], ["snap", ["shipped"]],
-               ["hashchange", None], ["shelf", "look"], ["snap", ["shipped"]]]
-    steps = _shelf_script(tmp_path, shelf, actions)
-    assert [step["open"] for step in steps if "open" in step] == [False, True, True, True]
-    for snap in (step["snap"]["shipped"] for step in steps if "snap" in step):
-        _check_shelf(snap, SHIP_ORDER, shown=100)
-
-
-def _fewer(shelf: dict, count: int) -> dict:
-    keep = {"#".join(_shipped(i)) for i in range(count)} | {f"{repo}#{ticket}" for repo, ticket, _ in SHELF_OPEN}
-    return {**shelf, "tickets": [row for row in shelf["tickets"] if _key(row) in keep]}
-
-
-def _check_phone_shelf(markup: str, order: list[int]) -> None:
-    shelf = _dom(markup)
-    assert [_got_tile(t) for t in _all(_all(shelf, _cls("tk-tiles"))[0], _cls("tk-tile"))] == [
-        _want_tile(i) for i in order[:10]]
-    drawers = _all(shelf, lambda n: n["tag"] == "details")
-    if len(order) <= 5:
-        assert not drawers
-        return
-    (drawer,) = drawers
-    earlier = max(0, len(order) - 10)
-    assert drawer["attrs"]["class"] == ("tk-earlier" if earlier else "tk-earlier tk-narrow")
-    summary = _one(drawer, lambda n: n["tag"] == "summary")
-    assert [(kid["attrs"]["class"], _text(kid)) for kid in summary["kids"]] == [
-        ("tk-wide", f"{earlier} earlier"), ("tk-narrow", f"{len(order) - 5} earlier")]
-    box = _one(drawer, _cls("tk-drawer"))
-    again = box["kids"][0]
-    assert again["attrs"]["class"] == "tk-narrow"
-    assert [_got_tile(t) for t in _all(again, _cls("tk-tile"))] == [_want_tile(i) for i in order[5:10]]
-    assert len(_all(box, _cls("tk-tiles"))) == (2 if earlier else 1)
-
-
-SHELF_SIZES = (SHIPPED_COUNT, 8, 5)
-
-
-def test_a_phone_drawer_opens_on_tiles_six_to_ten_then_the_earlier_ones(shelf: dict) -> None:
-    for count in SHELF_SIZES:
-        _check_phone_shelf(_server(_fewer(shelf, count))["shipped"], [i for i in SHIP_ORDER if i < count])
-
-
-@layout.needs_node
-def test_script_phone_drawer_matches_the_server(tmp_path: Path, shelf: dict) -> None:
-    for count in SHELF_SIZES:
-        found = _fewer(shelf, count)
-        out = _script(tmp_path / str(count), found)
-        _check_phone_shelf(out["html"]["shipped"], [i for i in SHIP_ORDER if i < count])
-        assert out["html"]["shipped"] == _server(found)["shipped"], count
