@@ -6,13 +6,21 @@ from typing import Literal
 
 from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
-from lib.dispatch.decisions import explicit_choice, record_decisions
-from lib.dispatch.helpers import _comment_link, _scope, grant_open, red_checks
+from lib.dispatch.decisions import Decision, chosen_words, explicit_choice, record_decisions
+from lib.dispatch.helpers import _comment_link, _matching_head, _scope, grant_open, red_checks
 from lib.dispatch.qa import QaEvidence
 from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.shared_rules import OVERRULE, _approved_round, _held_kind, _held_row
+from lib.dispatch.shared_rules import (
+    OVERRULE,
+    _approved_round,
+    _format_choice,
+    _held_kind,
+    _held_row,
+    _starts_with_option,
+)
 from lib.dispatch.types import Comment, RouteError, RoundGrant, TrackedTicket
+from lib.handoff import HandoffError, parse_comment
 from lib.queue import JobRequest
 
 
@@ -51,9 +59,13 @@ class ResumeMixin:
         else:
             held = self._held_stop(ticket)
             if held is None or held[0] == "unsat":
-                if is_explicit_overrule and self.holds.may_lift_cap(comment.author):
-                    return True, "rejected-overrule-state"
-                return None
+                if not self.holds.may_lift_cap(comment.author):
+                    return None
+                choice = _overrule_choice(comment.body)
+                blocked = self._blocked_qa_evidence(ticket) if choice is not None else None
+                if blocked is None:
+                    return (True, "rejected-overrule-state") if is_explicit_overrule else None
+                return self._overrule_blocked(ticket, comment, *blocked, choice)
             if not self.holds.may_lift_cap(comment.author):
                 return None
             stop, verdict = held
@@ -141,6 +153,60 @@ class ResumeMixin:
         self._write_state_label(ticket, "review")
         self.qa.enqueue(ticket, comment, head=ticket.current_head, review_round=stopped)
         return True, "overruled-finding"
+
+    def _blocked_qa_evidence(self, ticket: TrackedTicket) -> tuple[Comment, str] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT review_events.comment_id FROM ticket_state
+                JOIN review_events
+                  ON review_events.repo = ticket_state.repo
+                 AND review_events.ticket_id = ticket_state.ticket_id
+                WHERE ticket_state.repo = ? AND ticket_state.ticket_id = ?
+                  AND ticket_state.workflow_state = 'blocked'
+                  AND review_events.outcome = 'blocked-review'
+                ORDER BY review_events.rowid DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if row is None:
+            return None
+        verdict = next((item for item in ticket.comments if item.id == row["comment_id"]), None)
+        if verdict is None:
+            return None
+        fields = parse_comment(verdict.body).as_dict()
+        return (verdict, fields.get("head") or "") if fields.get("check") == "qa-evidence" else None
+
+    def _overrule_blocked(
+        self, ticket: TrackedTicket, comment: Comment, verdict: Comment, blocked_head: str, choice: str
+    ) -> tuple[bool, str]:
+        go_head = _go_head(comment.body)
+        if _matching_head(blocked_head, ticket.current_head) is None or (
+            go_head is not None and _matching_head(go_head, ticket.current_head) is None
+        ):
+            return True, "rejected-overrule-state"
+        decision = Decision(
+            f"The QA evidence check at {blocked_head} came back BLOCKED ({_comment_link(verdict)}).",
+            (OVERRULE.name,),
+            choice,
+            comment.author,
+            comment.created_at,
+            comment.url,
+            comment.id,
+            0,
+        )
+        try:
+            outcome = self._queue_blocked_review(ticket, comment, overrule=(verdict.id, decision))
+        except RouteError as error:
+            self._reject_route(ticket, error)
+            return False, "overrule-route-rejected"
+        if outcome != "overruled-finding":
+            return True, "rejected-overrule-state"
+        self._write_state_label(ticket, "review")
+        self.qa.enqueue(
+            ticket, comment, head=ticket.current_head, review_round=self._review_context(ticket)[1] + 1
+        )
+        return True, outcome
 
     def _resume_after_cap(
         self,
@@ -447,6 +513,8 @@ class ResumeMixin:
         self,
         ticket: TrackedTicket,
         comment: Comment,
+        *,
+        overrule: tuple[str, Decision] | None = None,
     ) -> str | None:
         scope = _scope(ticket.repo, ticket.ticket_id)
         ticket = self._fresh_issue(ticket)
@@ -456,7 +524,7 @@ class ResumeMixin:
                 """
                 SELECT outcome FROM review_events
                 WHERE repo = ? AND ticket_id = ? AND comment_id = ?
-                  AND outcome = 'queued-blocked-review'
+                  AND outcome IN ('queued-blocked-review', 'overruled-finding')
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, comment.id),
             ).fetchone()
@@ -486,6 +554,11 @@ class ResumeMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
+            if overrule is not None:
+                if blocking is None or blocking["comment_id"] != overrule[0]:
+                    connection.commit()
+                    return "rejected-overrule-state"
+                record_decisions(connection, ticket, overrule[0], [overrule[1]])
             links = [
                 _comment_link(item)
                 for item in ticket.comments
@@ -532,18 +605,16 @@ class ResumeMixin:
                 ticket.repo,
                 ticket.ticket_id,
                 "review",
-                source="blocked-resume",
+                source="blocked-resume" if overrule is None else "overrule-review",
                 at=self.queue.now(),
             )
+            outcome = "queued-blocked-review" if overrule is None else "overruled-finding"
             connection.execute(
-                """
-                INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
-                VALUES (?, ?, ?, 'queued-blocked-review')
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, comment.id),
+                "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+                (ticket.repo.lower(), ticket.ticket_id, comment.id, outcome),
             )
             connection.commit()
-        return "queued-blocked-review"
+        return outcome
 
     def _fix_unsat_revise(
         self,
@@ -724,6 +795,21 @@ def _overrule_state(
         key,
     ).fetchone()
     return replayed is not None, state
+
+
+def _overrule_choice(body: str) -> str | None:
+    explicit = explicit_choice(body)
+    if explicit is not None:
+        return _format_choice(OVERRULE.name, explicit[1]) if explicit[0].lower() == OVERRULE.name.lower() else None
+    words = chosen_words(body)
+    return _format_choice(OVERRULE.name, words) if _starts_with_option(words, OVERRULE.name) else None
+
+
+def _go_head(body: str) -> str | None:
+    try:
+        return parse_comment(body).as_dict().get("head")
+    except HandoffError:
+        return None
 
 
 def _reopen_hold(connection: sqlite3.Connection, ticket: TrackedTicket) -> str:
