@@ -115,6 +115,20 @@ class StopOption:
     consequence: str
 
 
+def _starts_with_option(words: str, name: str) -> bool:
+    return words.lower().startswith(name.lower()) and (
+        len(words) == len(name) or not words[len(name)].isalnum()
+    )
+
+
+def _format_choice(name: str, words: str) -> str:
+    if not words:
+        return name
+    if _starts_with_option(words, name):
+        return f"{name}{words[len(name):]}"
+    return f"{name}: {words}"
+
+
 _SPLIT = StopOption("Split", "Close this PR and file smaller tickets. No more rounds run here.")
 OVERRULE = StopOption(
     "Overrule the finding",

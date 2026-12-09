@@ -69,6 +69,7 @@ QUEUE_JOB_BEFORE_ROW = frozenset(
         "handoff-reopen",
         "blocked-resume",
         "overrule-review",
+        "blocked-overrule",
         "unsat-fix",
         "update-queued",
         "held-base-update",
