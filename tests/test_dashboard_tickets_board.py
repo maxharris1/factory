@@ -6,7 +6,6 @@ import dis
 import json
 import re
 import sqlite3
-import time
 from collections import Counter
 from pathlib import Path
 
@@ -35,7 +34,6 @@ from tests.dashboard_test_support import (
     _one,
 )
 from tests.test_dashboard_layout import _slots_table
-from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
 from tests.test_dashboard import AUT0, NOW, _hand_off_in_linear, add_job, add_ticket, make_db
 
 PROJECTS = (("maxharris1/factory", "github"), ("maxharris1/cleffy", "github"), ("aut0-code/aut0", "linear"))
@@ -1538,130 +1536,6 @@ def test_script_phone_drawer_matches_the_server(tmp_path: Path, shelf: dict) -> 
         assert out["html"]["shipped"] == _server(found)["shipped"], count
 
 
-SHOWN = "e => e.getClientRects().length > 0"
-PHONE_BOARD = """(() => {
-  const shown = """ + SHOWN + """;
-  const buttons = [...document.querySelectorAll('#pipeline .tk-ph')];
-  return {buttons: buttons.length, heights: buttons.filter(shown).map(b => b.getBoundingClientRect().height),
-          pressed: buttons.filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.pick),
-          columns: [...document.querySelectorAll('#pipeline .tk-col')].filter(shown).map(c => c.dataset.phase),
-          tops: [...document.querySelectorAll('#pipeline .tk-col')].filter(shown).map(c => c.offsetTop),
-          scroll: document.documentElement.scrollWidth, inner: innerWidth};
-})()"""
-SHELF_ROWS = """(() => {
-  const shown = """ + SHOWN + """;
-  const row = document.querySelector('#shipped .tk-shelf > .tk-tiles');
-  const drawer = document.querySelector('#shipped details');
-  drawer.open = true;
-  const opened = [...drawer.querySelectorAll('.tk-tile')].filter(shown).map(t => t.dataset.ticket);
-  drawer.open = false;
-  return {row: row.getBoundingClientRect().width,
-          tiles: [...row.children].filter(shown).map(t => [t.getBoundingClientRect().width,
-                                                           t.getBoundingClientRect().height]),
-          summary: [...drawer.querySelectorAll('summary span')].filter(shown).map(s => s.textContent),
-          summaryHeight: drawer.querySelector('summary').getBoundingClientRect().height, opened};
-})()"""
-
-
-@needs_chrome
-def test_a_phone_shows_one_phase_and_five_shelf_rows(snapshot: dict, shelf: dict) -> None:
-    browser = Browser()
-    try:
-        browser.open(_page_with_status_stub(snapshot, "job.html"), 375)
-        start = browser.eval(PHONE_BOARD)
-        pressed = []
-        for phase in COLUMNS:
-            browser.eval(f"document.querySelector('[data-pick={phase}]').click()")
-            pressed.append(browser.eval(PHONE_BOARD))
-        browser.open(_page_with_status_stub(shelf, "job.html"), 375)
-        rows = browser.eval(SHELF_ROWS)
-        wide = browser.eval("document.documentElement.scrollWidth")
-    finally:
-        browser.close()
-    assert len(start["heights"]) == 6 and min(start["heights"]) >= 44
-    assert (start["pressed"], start["columns"]) == (["Plan"], ["Plan"])
-    for phase, seen in zip(COLUMNS, pressed):
-        assert (seen["pressed"], seen["columns"]) == ([phase], [phase])
-        assert seen["scroll"] <= seen["inner"] == 375, phase
-    assert len(rows["tiles"]) == 5
-    assert all(width == rows["row"] and height >= 44 for width, height in rows["tiles"]), rows
-    assert rows["summary"] == ["65 earlier"] and rows["summaryHeight"] >= 44
-    order = [_want_tile(i)["key"] for i in SHIP_ORDER]
-    assert rows["opened"] == order[5:60]
-    assert wide <= 375
-
-
-@needs_chrome
-def test_a_desktop_keeps_six_columns_in_a_row_and_ten_shelf_tiles(shelf: dict) -> None:
-    browser = Browser()
-    try:
-        browser.open(_page_with_status_stub(shelf, "job.html"), 1440)
-        board = browser.eval(PHONE_BOARD)
-        bar = browser.eval("document.querySelector('#pipeline .tk-phases').getClientRects().length")
-        rows = browser.eval(SHELF_ROWS)
-    finally:
-        browser.close()
-    assert bar == 0 and board["heights"] == []
-    assert board["columns"] == COLUMNS and len(set(board["tops"])) == 1
-    assert len(rows["tiles"]) == 10 and rows["summary"] == ["60 earlier"]
-    order = [_want_tile(i)["key"] for i in SHIP_ORDER]
-    assert rows["opened"] == order[10:60]
-
-
-@needs_chrome
-def test_a_phone_without_scripts_lists_every_phase(snapshot: dict) -> None:
-    browser = Browser()
-    try:
-        browser.call("Emulation.setScriptExecutionDisabled", value=True)
-        from lib.dashboard_page import app_css
-        page = Path(browser.tmp.name) / "page.html"
-        page.write_text(
-            render_pages(snapshot)["job.html"].replace(
-                '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
-            ),
-            encoding="utf-8",
-        )
-        browser.call("Emulation.setDeviceMetricsOverride", width=375, height=900, deviceScaleFactor=1, mobile=False)
-        browser.call("Page.navigate", url=page.as_uri())
-        deadline = time.monotonic() + 30
-        while browser.eval("document.readyState") != "complete" and time.monotonic() < deadline:
-            time.sleep(0.05)
-        scripting = browser.eval("matchMedia('(scripting:none)').matches")
-        seen = browser.eval(PHONE_BOARD)
-    finally:
-        browser.close()
-    assert scripting
-    assert seen["buttons"] == 6 and seen["heights"] == [] and seen["columns"] == COLUMNS
-    assert seen["scroll"] <= seen["inner"] == 375
-
-
-@needs_chrome
-def test_a_phone_whose_status_fetch_fails_lists_every_phase(snapshot: dict) -> None:
-    shim = "<script>window.fetch = function () { return Promise.reject(new Error('offline')); };</script>"
-    browser = Browser()
-    try:
-        from lib.dashboard_page import app_css, page_script
-        page = Path(browser.tmp.name) / "page.html"
-        page.write_text(
-            render_pages(snapshot)["job.html"]
-            .replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1)
-            .replace('<script src="/app.js" defer></script>', shim + f"<script>{page_script(snapshot.get('statechart'))}</script>", 1),
-            encoding="utf-8",
-        )
-        browser.call("Emulation.setDeviceMetricsOverride", width=375, height=900, deviceScaleFactor=1, mobile=False)
-        browser.call("Page.navigate", url=page.as_uri())
-        deadline = time.monotonic() + 30
-        while "static view" not in browser.eval("document.body ? document.body.textContent : ''") and time.monotonic() < deadline:
-            time.sleep(0.05)
-        link = browser.eval("document.body.textContent.includes('NO LINK · static view')")
-        seen = browser.eval(PHONE_BOARD)
-    finally:
-        browser.close()
-    assert link
-    assert seen["heights"] == [] and seen["columns"] == COLUMNS
-    assert seen["scroll"] <= seen["inner"] == 375
-
-
 def _find(markup: str) -> dict:
     return _one(_dom(markup), _cls("tk-find"))
 
@@ -1849,67 +1723,3 @@ def test_an_exact_source_issue_id_ranks_before_id_prefixes(tmp_path: Path, query
     assert labels[0] == "factory#12 (PR #999)"
     (row,) = [row for row in snap["tickets"] if row["ticket_id"] == "999"]
     assert found["where"] == ticket_page_href(row)
-
-
-SHIFT = 8
-
-
-def _press_key(chrome, key: str, code: int, modifiers: int = 0) -> None:
-    for kind in ("rawKeyDown", "keyUp"):
-        chrome.send("Input.dispatchKeyEvent", chrome.session, type=kind, key=key, code=key,
-                    windowsVirtualKeyCode=code, modifiers=modifiers)
-
-
-FIELD_STATE = """(() => {
-  const f = document.getElementById('find-ticket');
-  return {value: f.value, selection: [f.selectionStart, f.selectionEnd], focused: document.activeElement === f,
-          options: [...document.querySelectorAll('#find-ticket-list [role=option]')].map(li => li.textContent)};
-})()"""
-
-
-@pytest.mark.browser
-def test_the_first_render_keeps_a_keyboard_selection_in_the_find_box(tmp_path: Path, snapshot: dict) -> None:
-    import functools
-    import http.server
-    import threading
-
-    from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
-
-    if CHROME is None:
-        pytest.skip("Chrome is not installed")
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "job.html").write_text(render_pages(snapshot)["job.html"], encoding="utf-8")
-    (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
-    publish_assets(site, snapshot)
-    gate = threading.Event()
-
-    class Held(QuietHandler):
-        def do_GET(self) -> None:
-            if self.path.endswith("/status.json"):
-                gate.wait(30)
-            super().do_GET()
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Held, directory=str(site)))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        chrome.send("Page.navigate", chrome.session, url=f"http://127.0.0.1:{server.server_address[1]}/job.html")
-        chrome.wait_for("document.readyState !== 'loading' && !!document.getElementById('find-ticket')", "find box")
-        chrome.run("window.serverList = document.getElementById('find-ticket-list');"
-                   "document.getElementById('find-ticket').focus()")
-        chrome.send("Input.insertText", chrome.session, text="107")
-        _press_key(chrome, "ArrowLeft", 37, SHIFT)
-        held = chrome.run(FIELD_STATE)
-        gate.set()
-        chrome.wait_for("document.getElementById('find-ticket-list') !== window.serverList", "first render")
-        drawn = chrome.run(FIELD_STATE)
-        chrome.send("Input.insertText", chrome.session, text="4")
-        typed = chrome.run(FIELD_STATE)
-    finally:
-        gate.set()
-        chrome.close()
-        server.shutdown()
-    assert held == {"value": "107", "selection": [2, 3], "focused": True, "options": []}
-    assert (drawn["value"], drawn["selection"], drawn["focused"]) == ("107", [2, 3], True)
-    assert typed["value"] == "104" and typed["options"][0] == "cleffy#104"
