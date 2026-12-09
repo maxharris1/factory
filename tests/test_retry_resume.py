@@ -19,6 +19,7 @@ from lib.hook_t7 import T7Hook
 from lib.orch_yml import Approvals
 from lib.poll_source import _linear_comment
 from lib.queue import PRE_READY_FAILED, STOPPED_BY_APPROVER, Job
+from tests.handoff_store import fitting_verdict
 from tests.merge_queue_support import APPROVE, PR, REPO, Board, sha
 from tests.test_dispatcher import PLAN, RETRY, TRUSTED_LOGINS, VERDICT
 from tests.test_rebase_kind import REBASE
@@ -1033,9 +1034,9 @@ def test_retry_replays_stopped_older_review_instead_of_newer_completed_fix(
     assert [r["state"] for r in b.jobs("fix")] == ["done"]
     expected = expected_for(replayed, "codex-bot")
     assert (expected.head, expected.round) == (sha(2), "1/3")
-    verdict_body = VERDICT.format(
+    verdict_body = fitting_verdict(VERDICT.format(
         round=expected.round, head=expected.head, verdict="REVISE", risk="high"
-    )
+    ))
     assert body_problems(expected, verdict_body) == []
     b.post(p, "revise-replayed-older", verdict_body, "codex-login")
     b.queue.finish(replayed.id, owner="codex", handoff_comment_id="revise-replayed-older")
@@ -1575,9 +1576,9 @@ def test_retry_stopped_older_review_after_round_advances_aligns_round_and_advanc
     assert json.loads(replayed.request.detail or "{}")["retry_of"] == review_1.id
     assert json.loads(replayed.request.detail or "{}")["round"] == "2/3"
 
-    verdict_body = VERDICT.format(
+    verdict_body = fitting_verdict(VERDICT.format(
         round=expected.round, head=expected.head, verdict="REVISE", risk="high"
-    )
+    ))
     assert body_problems(expected, verdict_body) == []
     b.post(p, "revise-replayed-2", verdict_body, "codex-login")
     b.queue.finish(replayed.id, owner="codex", handoff_comment_id="revise-replayed-2")
@@ -1804,7 +1805,7 @@ def test_retry_replayed_review_on_moved_head_strips_stale_context_and_advances(
 
     expected = expected_for(replayed, "codex-bot")
     assert (expected.head, expected.round) == (sha(2), "1/3")
-    approve_body = APPROVE.format(round=expected.round, head=expected.head)
+    approve_body = fitting_verdict(APPROVE.format(round=expected.round, head=expected.head))
     assert body_problems(expected, approve_body) == []
     b.post(p, "approve-moved", approve_body, "codex-login")
     b.queue.finish(replayed.id, owner="codex", handoff_comment_id="approve-moved")
@@ -1874,9 +1875,9 @@ def test_retry_replayed_review_on_same_head_aligns_round_and_advances(
 
     expected = expected_for(replayed, "codex-bot")
     assert (expected.head, expected.round) == (sha(1), "2/3")
-    verdict_body = VERDICT.format(
+    verdict_body = fitting_verdict(VERDICT.format(
         round=expected.round, head=expected.head, verdict="REVISE", risk="high"
-    )
+    ))
     assert body_problems(expected, verdict_body) == []
     b.post(p, "revise-same-head", verdict_body, "codex-login")
     b.queue.finish(replayed.id, owner="codex", handoff_comment_id="revise-same-head")
@@ -2022,7 +2023,7 @@ def test_retry_stopped_rebase_review_same_head_past_cap_replays_and_advances(
 
     expected = expected_for(replayed, "codex-bot")
     assert (expected.head, expected.round) == (sha(2), "2/1")
-    approve_body = APPROVE.format(round=expected.round, head=expected.head)
+    approve_body = fitting_verdict(APPROVE.format(round=expected.round, head=expected.head))
     assert body_problems(expected, approve_body) == []
     b.post(p, "approve-rebase-review", approve_body, "codex-login")
     b.queue.finish(replayed.id, owner="codex", handoff_comment_id="approve-rebase-review")

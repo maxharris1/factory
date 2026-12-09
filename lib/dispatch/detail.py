@@ -32,7 +32,7 @@ from lib.dispatch.helpers import (
     plan_mode_of,
 )
 from lib.dispatch.retry import _harness_job_active
-from lib.dispatch.types import CIResult, Comment, TrackedTicket
+from lib.dispatch.types import Comment, TrackedTicket
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of

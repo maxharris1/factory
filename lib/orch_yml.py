@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import Literal
 from urllib.parse import urlsplit
 
 import yaml
@@ -454,6 +455,7 @@ def _harness_bot_logins(config: OrchConfig) -> dict[str, tuple[str, ...]]:
 
 
 _HARNESS_APP_BOTS = frozenset({"claude-bot", "codex-bot", "cursor-bot", "gemini-bot"})
+Severity = Literal["error", "warning"]
 
 
 def _overlap_severity(config: OrchConfig, bots: Sequence[str]) -> Severity:

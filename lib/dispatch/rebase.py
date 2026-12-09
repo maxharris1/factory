@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import replace
 
 from lib.dispatch.constants import STACK_PARENT_CLOSED
 from lib.dispatch.decisions import Decision, record_decisions
@@ -13,12 +13,9 @@ from lib.dispatch.helpers import (
     _base_mismatch,
     _comment_link,
     _comment_order,
-    _detail_field,
-    _detail_round_number,
-    _matching_head,
     _scope,
 )
-from lib.dispatch.retry import _harness_job_active, _newest_harness_job
+from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     Comment,
@@ -35,12 +32,10 @@ from lib.dispatch.shared_rules import (  # noqa: F401
     answers_rebase_review,
     newest_rebase,
 )
-from lib.feeder_gates import path_matches
 from lib.handoff import parse_comment
-from lib.job_detail import as_object
 from lib.markdown_fences import FENCE_OPEN
 from lib.queue import JobRequest
-from lib.update_check import RetargetDelta, StackUnbounded
+from lib.update_check import StackUnbounded
 
 STACK_RETARGET_FAILED = "stack-retarget-failed"
 REBASE_FROM = (
