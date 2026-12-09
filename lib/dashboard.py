@@ -305,7 +305,6 @@ rerun waits.
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import ipaddress
 import json

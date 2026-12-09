@@ -100,7 +100,6 @@ from lib.dispatcher import (
     CIResult,
     Comment,
     FailedCheck,
-    ReviewActions,
     RetryableShipError,
     RetryableStateError,
     ShipError,

@@ -16,6 +16,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -26,9 +27,11 @@ from lib.dispatcher import Dispatcher
 from lib.job_state import (
     CLAIMED,
     DEAD,
+    JOB_STATES,
     RUNNER_GONE,
     RUNNING,
     STALE,
+    JobState,
     JobStateConfig,
     Liveness,
     derive,
@@ -65,6 +68,10 @@ def placement(**overrides) -> Placement:
 
 
 # --- derive: one function, four states ---------------------------------------
+
+
+def test_job_state_literal_matches_job_states() -> None:
+    assert get_args(JobState) == JOB_STATES
 
 
 def test_a_slot_with_no_runner_and_no_heartbeat_since_the_claim_is_claimed() -> None:

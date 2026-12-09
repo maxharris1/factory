@@ -29,7 +29,6 @@ from lib.dashboard_pages.common import duration, ticket_page_href
 from lib.dashboard_static import read_asset
 from lib.dashboard_pages.shell import PX_ACTIONS, PX_STATE
 from lib.dashboard_pages.journey_canvas import TINT
-from tests import test_dashboard_attention_actions as attention
 from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
 from tests.dashboard_test_support import (
@@ -57,7 +56,7 @@ from tests.dashboard_test_support import (
     needs_node,
     run_harness,
 )
-from tests.dashboard_test_support import CHROME, _Chrome
+from tests.dashboard_test_support import CHROME, _Chrome, needs_chrome
 
 QA_FAIL_CHIP = ">QA FAIL<"
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
@@ -812,9 +811,31 @@ def test_the_page_carries_the_actions_api_and_no_credential(tmp_path: Path) -> N
 
 HELD = "maxharris1/tracy-harris-coaching#5"
 HOLD_OK = f'document.querySelector(\'article.ticketpage[data-ticket="{HELD}"] .jd-gh\')'
+_HOLD_OK_STUB = r"""
+(() => {
+  const SESSION = __SESSION__, REPLIES = __REPLIES__;
+  const real = window.fetch.bind(window);
+  window.posts = [];
+  window.sessionAsked = false;
+  window.fetch = (url, opts) => {
+    opts = opts || {};
+    if (url === '/api/session') {
+      window.sessionAsked = true;
+      return SESSION ? Promise.resolve(new Response(JSON.stringify(SESSION), {status: 200})) : real(url, opts);
+    }
+    if (url in REPLIES) {
+      window.posts.push({url, body: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});
+      const reply = REPLIES[url];
+      return Promise.resolve(new Response(JSON.stringify(reply.body), {status: reply.status}));
+    }
+    return real(url, opts);
+  };
+})();
+"""
+_HOLD_OK_SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "x"}
 
 
-@attention.needs_chrome
+@needs_chrome
 def test_the_hold_ok_shows_the_whole_head_it_pins_and_the_whole_new_head(tmp_path: Path) -> None:
     old, new = "a" * 40, "b" * 40
     snapshot = _snapshot(tmp_path)
@@ -822,7 +843,7 @@ def test_the_hold_ok_shows_the_whole_head_it_pins_and_the_whole_new_head(tmp_pat
     held.update(state="awaiting-ok", waiting_on="maxharris1")
     replies = {"/api/head": {"status": 200, "body": {"head": old}},
                "/api/ok": {"status": 409, "body": {"error": "head-changed", "head": new}}}
-    stub = attention.STUB.replace("__SESSION__", json.dumps(attention.SIGNED_IN)).replace("__REPLIES__", json.dumps(replies))
+    stub = _HOLD_OK_STUB.replace("__SESSION__", json.dumps(_HOLD_OK_SIGNED_IN)).replace("__REPLIES__", json.dumps(replies))
     server = _serve(tmp_path, {"site": snapshot})
     chrome = _Chrome(tmp_path / "profile")
     try:
@@ -4547,7 +4568,7 @@ QA_LANE_DONE = "ffeeddccbbaa00998877665544332211"
 QA_LANE_NO_STREAM = "00112233445566778899aabbccddeeff"
 QA_LANE_ORPHAN = "abcdef0123456789abcdef0123456789"
 QA_RUN_ID = "0123456789abcdef0123456789abcdef"
-QA_LANE_PAGES = {"main": ("lanes", ""), "job": ("pipeline", "")}
+QA_LANE_PAGES = {"floor": ("fl-work", ""), "job": ("pipeline", "")}
 
 
 def _qa_lane_snapshot(tmp_path: Path) -> dict:
@@ -4821,10 +4842,10 @@ def test_claude_cloud_lane_without_stream_shows_cloud_notice_and_opens_no_stream
 def test_claude_cloud_lane_without_url_keeps_no_stream_notice(tmp_path: Path) -> None:
     from tests.test_dashboard_floor import STEERER, _run_drawer
     snapshot = _cloud_lane(_qa_lane_snapshot(tmp_path), "claude-cloud", None)
-    root, hash_ = QA_LANE_PAGES["main"]
+    root, hash_ = QA_LANE_PAGES["floor"]
     snap = _run_drawer(tmp_path, snapshot,
                        [["click", {"attr": {"data-drawer-job": QA_LANE_NO_STREAM}}], ["snap", "open"]],
-                       session=STEERER, page="main", root=root, hash_=hash_)
+                       session=STEERER, page="floor", root=root, hash_=hash_)
     assert "No live transcript recorded for this run" in snap["open"]["body"]
     assert snap["open"]["cloud"] is None
     assert snap["streams"] == []
@@ -4855,7 +4876,7 @@ QA_EVIDENCE_PAGES = {**QA_LANE_PAGES, "story": ("storyview", "?ticket=maxharris1
 
 
 @needs_node
-@pytest.mark.parametrize(("page", "where"), [("main", "runs"), ("job", "runs"), ("story", "records")])
+@pytest.mark.parametrize(("page", "where"), [("floor", "runs"), ("job", "runs"), ("story", "records")])
 def test_qa_lane_drawer_renders_inline_qa_evidence_gallery_once_across_polls(
     tmp_path: Path, page: str, where: str,
 ) -> None:

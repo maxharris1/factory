@@ -108,7 +108,7 @@ def _slot(row: dict, seed: int = 1) -> str:
     )
     line2 = ""
     if spec.get("verbs"):
-        cells = "".join(f'<i class="on"></i>' if q == GLYPH_ORDER[0] else "<i></i>" for q in range(4))
+        cells = "".join('<i class="on"></i>' if q == GLYPH_ORDER[0] else "<i></i>" for q in range(4))
         line2 = f'<span class="glyph" aria-hidden="true">{cells}</span>'
     if isinstance(activity, str) and activity:
         line2 += f'<span class="verb live activity" title="{_e(activity)}">{_e(activity)}</span>'
