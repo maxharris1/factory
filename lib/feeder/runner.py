@@ -1,175 +1,4 @@
-"""Backlog feeder: tagged tickets become queued jobs by themselves (issue #85).
-
-Each poll, before discovery, the feeder reads every project whose orch.yml
-entry has an `intake` section and finds its eligible tickets:
-
-* a GitHub project (factory.md `tickets: github`): an open issue carrying
-  the project's intake label, applied by a trusted login;
-* a Linear project: an issue in the project's intake workflow state, moved
-  there by a trusted Linear user and, when `linear_assignees` lists its
-  Linear project, assigned to one of the users listed for it.
-
-The signal (label or state) and the trusted appliers are per-project
-config (lib/orch_yml.py Intake). Nothing here names a project, a label or a
-state. Trusted appliers default to the keys of `trusted_logins` (GitHub) or
-`trusted_linear_users` (Linear).
-
-For each eligible ticket, in priority order and only while its builder
-harness has room, the feeder:
-
-1. opens a branch from the base branch with an empty start commit (a GitHub
-   issue gets `factory/issue-<n>`; a Linear issue uses its own
-   gitBranchName);
-2. opens a draft PR whose body says "Fixes <ticket>";
-3. on a GitHub-ticket repo only, labels the PR `factory` and
-   `orch:state/<building|planning>` (a Linear repo gets no GitHub labels);
-4. posts a `brief` handoff rendered from the ticket body plus the repo's
-   factory.md prose, then a `go` handoff (state=planning when the ticket
-   says `Plan first: yes` or names more than 3 files, else building; risk
-   from the ticket's `Risk:` line, raised to high by a `risk:high` label),
-   both as the orchestrator. On a Linear project both go on the Linear
-   issue, in the visible header form.
-
-Intake template (#204, parse_intake): a ticket not started yet is fed only
-when its body has an `Acceptance criteria` section with at least one
-builder criterion, a `Risk: low|high` line, a `Plan first: yes|no` line and
-a `Depends on:` line. Risk is never defaulted to low. A criterion about
-other PRs' state (SF-5, the N-02 case) is refused: PR order belongs in
-`Blocked by` / `Conflicts with`. A criterion that needs an operator action
-is not refused; it goes into the brief's separate ops step. Optional
-`Assumed environment` and `Out of scope` sections (#1033) go into the brief
-beside the criteria; a builder criterion with an unbounded quantifier
-("every", "all", "never") on a ticket with no `Out of scope` section adds an
-intake warning to the brief and is never refused. An optional `Target branch:`
-line names the draft PR's base (SPEC section 4.4); a second line, a bad
-value or the ticket's own head branch is a defect. A target that does not
-exist yet holds the ticket `waiting-blocked` with needs-attention
-(`target-branch-missing`) and one Grok `blocked` wake until it does. A ticket that
-fails is `refused-intake` with its reasons, takes no room and no holds,
-posts nothing, raises needs-attention (`intake-refused`) and queues one
-Grok `refused` wake per distinct defect set. It is re-checked every poll,
-so a fixed ticket feeds. A ticket fed, or feeding with its branch recorded, is not re-checked.
-An optional `Features:` line names QA journeys (lib/journeys.py, #1029); each
-poll reads the qa.verify skill's feature map at the base once, refuses ids the
-map contradicts or a project with no qa.verify, and leaves a ticket eligible while that read fails.
-
-It is idempotent, keyed on (repo, ticket): `feeder_items` records each step
-(branch, PR, comment ids) before the next, a PR already open on the branch
-is reused, and a brief or go already on the ticket is not posted again. A
-ticket that was fed is never fed again, so a re-poll never opens a second PR.
-Nor is a ticket that `ticket_state` (read-only) shows past `questions` with
-no feed in flight, so one started by a go comment and moved back to the
-intake state by hand is not fed as new (#749).
-A feed that resumes on a recorded PR first checks that PR is still open; one
-closed or merged meanwhile ends the feed (`closed`) with nothing posted.
-
-Room for a harness h is the free slots on every schedulable device that
-lists h (machines.yml, minus held slots), minus the jobs queued for any
-harness listed on a device that takes new work for h, minus the tickets this
-feeder fed for those harnesses in the last FED_PENDING_SECONDS whose job is
-not queued yet. Every ticket fed this poll takes one unit of room, a resumed
-one (some steps already done) as much as a new one; resumed tickets only go
-first. So the queue never holds more work for a harness than it has free
-slots.
-
-Gates (#156, lib/feeder_gates.py): a ticket not started yet is fed only
-once every ticket or PR its `Blocked by` or `Depends on` lines (and, on
-Linear, its blocks relations) name is done, fewer than the project's
-factory.md `feeder.max_holders_per_path` tickets in flight (default 2, #269)
-hold each of its `Touches:` paths, and nothing in flight shares a
-`Conflicts with` edge with it. A `Touches:` path in the project's
-`shared_paths` never collides; one in its `feeder.exclusive_paths` keeps one
-holder. A ticket fed onto a path another ticket holds logs
-`feeder: owner/app#3 shares lib/x.py with #1`, and the serial merge plus the
-base update resolve the overlap. In flight is a fed ticket whose PR is still
-open, or one selected earlier in this poll. A ticket that waits is
-`waiting-blocked` with its reason and takes no room; it is re-checked every
-poll. Blocker and holder statuses come from one batched, cached read per
-poll, and none when no ticket has a gate line. A blocker cycle, a blocker
-closed without finishing and one that does not exist raise needs-attention.
-So does an open blocker in a tracked repo that is neither a candidate nor
-fed (`critical-path-blocker`, `gates N candidates, best tier T`), until it
-closes; a failed status read keeps the flag.
-A holder whose ticket is `capped` in `ticket_state` (read-only) holds only
-its `Conflicts with` edges while it waits for a go, and takes its paths back
-on the poll after the round resumes (#270).
-
-Idle and blocked (#1262): a GitHub-ticket project with ready tickets waiting
-on open blockers, and no ticket fed or waiting on capacity this poll, no
-queued or running non-Grok job, no ticket fed in the last
-FED_PENDING_SECONDS without a job and no open factory PR, raises
-needs-attention (`idle-blocked-ready`, `waiting on #18`) on each such ticket.
-An open PR is factory work when the feeder recorded it, its branch starts
-with `factory/`, or `ticket_state` tracks it in a non-terminal state.
-A `feeder_idle_stalls` row names each project's stall by when it began, and
-the project's one Grok `blocked` wake is keyed on it. The row also records the
-latest non-Grok job activity (created or finished) the stall has seen, read in
-the same statement as the in-flight check. The stall ends when the project
-stops stalling, and a new one begins (flags re-raised, a new wake) when a
-non-Grok job was created or finished after that mark, so a job that ran
-between polls counts and one that finished before the first alert does not. A failed open-PR read keeps that project's
-row and flags as they were and wakes nothing.
-
-Stop the line (#1025): for a project whose factory.md sets
-`feeder.required_checks`, each poll reads its base branch's checks once
-(GitHubIntake.base_checks). While a required check is red there, or the read
-fails, a ticket whose feed has not begun (no branch recorded yet, whatever
-its state, a failed first attempt included) is `waiting-blocked` with the red
-checks and head, unless it is labelled `factory:main-fix`. A begun feed, and
-its jobs, go on.
-
-Pause intake (#2624, lib/intake_pause.py): while a `feeder_pause` row names
-who paused intake and since when, read once per poll, a ticket whose feed has
-not begun is `waiting-blocked` (`intake is paused by <actor> since <time>`) and
-natural-label intake is skipped. A begun feed, queued and running jobs and fix
-rounds go on. A paused project counts as busy, so it raises no idle-and-blocked
-flag and wakes no Grok bot. Deleting the row resumes intake on the next poll.
-
-Main-fix filing (#1061, lib/main_fix.py): the first red read of a streak files
-one issue labelled with the intake label and `factory:main-fix`, carrying the
-red checks and their log tails, and the same poll feeds it as `building`. A
-`feeder_main_fix` row per streak and a marker in the issue body keep it to one
-issue across crashes and feeders; a green read ends the streak, and an issue
-closed while main stays red starts a new one. The row stores the title and body
-rendered from the streak's first red read, and a feeder posts or retires it
-only while it holds the row's claim, which lapses after CLAIM_SECONDS. Each
-later red head of the streak adds one comment with its log to the open issue,
-once per head by a marker, under the row's claim. A head whose log read fails
-posts nothing until a later poll reads it.
-
-Stacked branches (#205, lib/branch_stack.py): a ticket whose branch already
-exists and carries commits of another open PR is `waiting-blocked` until
-that PR merges, with one Grok `blocked` wake per set of such PRs. The branch
-is read at intake when it already exists, and again before a builder's
-ready queues review, so a branch stacked during its build waits there too.
-The branch is compared against its open PR's base, or against the recorded
-base when it has no PR.
-
-Priority order (#258, #1050, lib/queue.py rank): a ticket's tier first, then
-urgent, then bug, then how many of this poll's candidates it unblocks
-(critical_path_counts; 0 with `critical_path_order: false`), then the oldest.
-A ticket's own tier is the first of the project's `priority_labels` it
-carries, or its Linear priority when the project sets `priority_from_linear`,
-or 0 when it has neither and is urgent. It ranks on its effective tier: the
-best own tier of itself and every candidate, fed or not, it transitively
-unblocks through Blocked by / Depends on (effective_tiers). No tier sorts
-after every tier.
-
-Project share (#1050): while a project with `intake.capacity_share` holds
-fewer tickets in flight than its share of its builder's schedulable slots,
-its best eligible ticket is fed before any other project's, after the
-tickets whose feed is already under way. In flight is a ticket with a queued
-or running non-Grok job, one fed in the last FED_PENDING_SECONDS with no job
-yet, or one fed earlier in this poll. With no share set, the order is the
-priority order above.
-
-Each poll also refreshes the claim order (`ticket_priority`) of every ticket
-the feeder has a ticket id for, so a label or blocker change after the feed
-still moves its queued job.
-
-The feeder starts no harness and runs no job. It writes only through the
-GitHub and Linear clients it is given; tests pass fakes.
-"""
+"""The intake protocols, the run-loop types and the Feeder that runs one poll."""
 
 from __future__ import annotations
 
@@ -181,34 +10,74 @@ import sys
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Literal, NamedTuple, Protocol, TypeVar
+from typing import NamedTuple, Protocol, TypeVar
 
-from markdown_it import MarkdownIt
-from markdown_it.token import Token
-
-from lib import attention, epoch, intake_pause, lane_limit, live_settings
+from lib import attention, intake_pause, lane_limit, live_settings
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
-from lib.brief_comment import FACTORY_MD_HEADING
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
-from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS, TERMINAL_STATES
-from lib.dispatch.types import (
-    BaseCheck,
-    FailedCheck,
-    ParentFacts,
-    ParentMerged,
-    RetargetProof,
-    StackParent,
-)
+from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
+from lib.dispatch.types import BaseCheck, FailedCheck, ParentFacts, ParentMerged, RetargetProof, StackParent
 from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
 from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_red, run_logs_by_job
 from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryContext
+from lib.feeder.gates import (
+    PlanMode,
+    _dependents_by_blocker,
+    _factory_pull,
+    _holding,
+    _open_blockers,
+    _progress,
+    _with_dependents,
+    assignee_allowed,
+    critical_path_counts,
+    effective_tiers,
+    gate_lines,
+    github_intake_label,
+    intake_trusted,
+    plan_mode_for,
+)
+from lib.feeder.store import (
+    FED,
+    FEEDER_TABLE,
+    FEED_NOT_BEGUN,
+    FINAL,
+    HOLDING,
+    IDLE_TABLE,
+    IN_FLIGHT,
+    POLL_TABLE,
+    SPLIT_CURSOR_TABLE,
+    SPLIT_UNSETTLED_TABLE,
+    UNSTARTED,
+    _FINAL_SQL,
+    _key_order,
+    _merged_issues,
+    ensure_tables,
+    last_feeder_poll,
+)
+from lib.feeder.template import (
+    ORCHESTRATOR,
+    Defect,
+    IntakeIssue,
+    IntakeTemplate,
+    IssueRecord,
+    _bare_author,
+    _brief,
+    _existing_comment,
+    _existing_decision,
+    _go,
+    _pull_body,
+    _pull_title,
+    _stack_line,
+    _start_commit_message,
+    _ticket_name,
+    parse_intake,
+)
 from lib.feeder_gates import (
     ATTENTION_CRITICAL_PATH,
     ATTENTION_IDLE_BLOCKED,
-    FILE_PATH,
     MAIN_FIX_LABEL,
     WAIT_REASONS,
     GateLines,
@@ -224,28 +93,11 @@ from lib.feeder_gates import (
     labels,
     line_stop,
     linear_status,
-    parse_gate_lines,
-    path_matches,
-    paths_collide,
     stacked_lines,
-    unfenced_lines,
 )
 from lib.followups import has_marker, split_parent
 from lib.github_actions import TIMEOUT_SECONDS
-from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
-from lib.journeys import (
-    Journey,
-    NO_VERIFY,
-    JourneyCode,
-    QaCriterion,
-    QaPlan,
-    map_ids,
-    map_problems,
-    parse_features,
-    problems,
-    qa_plan,
-    qa_tag,
-)
+from lib.journeys import NO_VERIFY, map_ids, map_problems, qa_plan
 from lib.main_fix import (
     MAIN_FIX_TABLE,
     Close,
@@ -267,18 +119,10 @@ from lib.main_fix import (
 from lib.machines_yml import MachinesConfig
 from lib.natural_intake import INTAKE_STATE_LABEL
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
-from lib.pr_title import prefixed, read_sources
+from lib.pr_title import read_sources
 from lib.schema import AUT0_REPO
 from lib import routing_settings
-from lib.queue import (
-    RECIPIENTS,
-    JobRequest,
-    SQLiteJobQueue,
-    _has_table,
-    ensure_priority_table,
-    rank,
-    set_ticket_priority,
-)
+from lib.queue import RECIPIENTS, JobRequest, SQLiteJobQueue, _has_table, rank, set_ticket_priority
 from lib.role_router import (
     RoutingConfig,
     RoutingError,
@@ -288,78 +132,21 @@ from lib.role_router import (
     slot_pool,
 )
 from lib.split_parent import close_split_parent, split_evidence
-from lib.ticket_type import TICKET_TYPES
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
 
-FEEDER_TABLE = "feeder_items"
-POLL_TABLE = "feeder_poll"  # one row: when the feeder last read intake
-IDLE_TABLE = "feeder_idle_stalls"  # one row per project in an idle-blocked-ready stall
-SPLIT_CURSOR_TABLE = "feeder_split_cursor"
-SPLIT_UNSETTLED_TABLE = "feeder_split_unsettled"
 SPLIT_CURSOR_OVERLAP_SECONDS = 120  # clock skew between orch and GitHub
 SPLIT_RECHECK_SECONDS = 120  # GitHub search allows 30 reads a minute
 SPLIT_RECHECK_MAX_PER_CYCLE = 5  # cap due rechecks per repo per poll to stay well under 30 req/min
-# eligible: seen this poll, not fed yet; waiting-capacity: no room for its
-# harness this poll; feeding: some steps done; error: a step failed (retried
-# next poll); fed: brief and go posted; done: fed and its job is queued;
-# closed: its recorded PR was closed or merged before the feed finished;
-# abandoned: its ticket was abandoned or its PR labelled orch:state/abandoned;
-# it holds nothing and is never fed again;
-# waiting-blocked: a blocker is not done or an in-flight ticket holds one of
-# its paths or a conflicts-with edge (waiting_reason says which);
-# refused-intake: its body fails the intake template (waiting_reason says how).
-STATES = (
-    "eligible",
-    "waiting-capacity",
-    "waiting-blocked",
-    "refused-intake",
-    "split-parent",
-    "feeding",
-    "error",
-    "fed",
-    "done",
-    "closed",
-    "abandoned",
-)
-FEED_NOT_BEGUN = "branch IS NULL"
-UNSTARTED = ("eligible", "waiting-capacity", "waiting-blocked", "refused-intake", "split-parent")
-IN_FLIGHT = ("feeding", "error")
-FED = ("fed", "done")
-FINAL = (*FED, "closed", "abandoned")
-_FINAL_SQL = ",".join(f"'{state}'" for state in FINAL)
-HOLDING = (*IN_FLIGHT, *FED)
-_COLUMNS = (
-    ("waiting_reason", "TEXT"),
-    ("touches", "TEXT"),
-    ("conflicts", "TEXT"),
-    ("released", "INTEGER NOT NULL DEFAULT 0"),
-    ("capped_release", "INTEGER NOT NULL DEFAULT 0"),
-    ("tier", "INTEGER"),
-    ("unblocks", "INTEGER NOT NULL DEFAULT 0"),
-    ("base_branch", "TEXT"),
-    ("own_tier", "INTEGER"),
-    ("split_noted", "INTEGER NOT NULL DEFAULT 0"),
-    ("target_source", "TEXT"),
-    ("stack_parent_pr", "INTEGER"),
-    ("stack_parent_branch", "TEXT"),
-    ("stack_parent_head_at_feed", "TEXT"),
-    ("pending_retarget", "TEXT"),
-    ("retarget_at", "REAL"),
-)
-ORCHESTRATOR = "grok-bot"
+
 FACTORY_LABEL = "factory"
-URGENT_LABELS = frozenset({"urgent", "priority:urgent"})
-BUG_LABELS = frozenset({"bug"})
-RISK_HIGH_LABEL = "risk:high"
+
 INTAKE_REFUSED = "intake-refused"  # needs_attention reason
 TARGET_BRANCH_MISSING = "target-branch-missing"
-LINEAR_URGENT_PRIORITY = 1
+
 LINEAR_PRIORITIES = (1, 2, 3, 4)  # Urgent, High, Medium, Low; 0 is no priority
-LIGHT_PROD_FILES = 3
-FULL_PROD_FILES = 5
-LIGHT_TOTAL_PATHS = 4
+
 # A fed ticket holds room until its job is queued, at most this long: a go
 # the poller never acts on (say, an untrusted author) must not stall the
 # feeder for its harness forever.
@@ -374,7 +161,7 @@ _FED_WITHOUT_JOB = f"""
           AND jobs.recipient != 'grok'
       )
 """
-BODY_LIMIT = 20_000
+
 SKILL_WALK_READS = 64
 CLAIM_SECONDS = 15 * TIMEOUT_SECONDS
 
@@ -390,333 +177,6 @@ _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 
 Log = Callable[[str], None]
-
-# -- intake template (#204) ----------------------------------------------------
-
-_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
-_SECTION_HEADING = r"^(?:\*\*|__)?{name}(?:\*\*|__)?:?$"
-_SECTIONS = {
-    key: (re.compile(_SECTION_HEADING.format(name=name), re.IGNORECASE), paragraphs)
-    for key, name, paragraphs in (
-        ("criteria", r"acceptance\s+criteria", False),
-        ("assumed_environment", r"assumed\s+environment", True),
-        ("out_of_scope", r"out\s+of\s+scope", True),
-    )
-}
-_UNBOUNDED = re.compile(
-    r"\b(?:every|everything|everywhere|all|any|anything|each|always|never|whatever|whenever)\b",
-    re.IGNORECASE,
-)
-_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*)$")
-_FIELD = r"^\s*(?:[-*+]\s+)?(?:\*\*|__)?\s*{name}\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?P<value>.*?)\s*$"
-_RISK_LINE = re.compile(_FIELD.format(name=r"risk"), re.IGNORECASE)
-_TARGET_LINE = re.compile(
-    r"^\s*(?:[-*+]\s+)?(?P<open>\*\*|__)?\s*target\s+branch\s*(?P<close>\*\*|__)?\s*:\s*(?P<value>.*?)\s*$",
-    re.IGNORECASE,
-)
-_TARGET_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,199}")
-_TARGET_REFUSED = re.compile(r"\.\.|//|/\.|\.lock(?:/|$)|[./]$")
-_EMPHASIZED = re.compile(r"^(\*\*|__|\*|_)(?P<inner>.+)\1$")
-_CODE_SPAN = re.compile(r"^(?P<ticks>`{1,2}) ?(?P<inner>[^` ]+) ?(?P=ticks)$")
-_LINEAR_MENTION = re.compile(
-    r"\[(?P<link>[A-Z][A-Z0-9]*-\d+)\]\(https://linear\.app/[^/\s()]+/issue/(?P=link)(?:/[^\s()]*)?\)"
-    r"|<issue\b[^>]*?\blabel=\"(?P<tag>[A-Z][A-Z0-9]*-\d+)\"[^>]*/>",
-    re.IGNORECASE,
-)
-_PLAN_LINE = re.compile(_FIELD.format(name=r"plan\s+first(?:\s*\(yes\s*/\s*no\))?"), re.IGNORECASE)
-_DEPENDS_LINE = re.compile(_FIELD.format(name=r"depends\s+on"), re.IGNORECASE)
-_TYPE_LINE = re.compile(_FIELD.format(name=r"type"), re.IGNORECASE)
-_FEATURES_LINE = re.compile(_FIELD.format(name=r"features"), re.IGNORECASE)
-_OTHER_PRS = (
-    re.compile(
-        r"\b(?:other|every|all|any)\s+(?:other\s+)?(?:open\s+)?(?:PRs?|pull\s+requests?)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bmerges?\s+(?:cleanly|without\s+(?:a\s+)?conflicts?)\s+(?:against|with)\b", re.IGNORECASE),
-    re.compile(r"\b(?:PRs?|pull\s+requests?)\s*(?:#|number\s+|no\.\s*)?\d+\b", re.IGNORECASE),
-    re.compile(r"/pull/\d+\b"),
-)
-_COMMENT_PERMALINK = re.compile(r"https?://[^\s\"'<>()]+?#issuecomment-\d+", re.IGNORECASE)
-_MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
-_OPS_TAG = re.compile(r"^(?:ops\s*:|\(ops\)|\[ops\])\s*", re.IGNORECASE)
-_OPS_ACTION = re.compile(
-    r"^(?:manually|by\s+hand)\b|^(?:restart|install|reboot|rotate)\s+the\b|\bon\s+the\s+box\b|"
-    r"\b(?:Max|the\s+operator|an\s+operator)\s+(?:runs|installs|restarts|sets|rotates|deploys)\b",
-    re.IGNORECASE,
-)
-
-
-@dataclass(frozen=True)
-class Defect:
-    code: (
-        Literal["no-criteria", "other-prs-criterion", "no-risk", "no-plan-first", "no-depends-on", "bad-type",
-                "bad-target-branch", "stack-without-depends"]
-        | JourneyCode
-    )
-    reason: str
-
-
-@dataclass(frozen=True)
-class IntakeTemplate:
-    """What a ticket body says in the intake template's fields."""
-
-    criteria: tuple[str, ...] = ()
-    ops_criteria: tuple[str, ...] = ()
-    risk: str | None = None  # "low" or "high"; None when the template does not say
-    risk_source: str | None = None  # "Risk line" or "risk:high label"
-    plan_first: bool | None = None
-    depends_on: str | None = None
-    ticket_type: str | None = None
-    journeys: tuple[Journey, ...] = ()
-    qa_criteria: tuple[QaCriterion, ...] = ()
-    defects: tuple[Defect, ...] = ()
-    assumed_environment: tuple[str, ...] = ()
-    out_of_scope: tuple[str, ...] = ()
-    warnings: tuple[str, ...] = ()
-    target_branch: str | None = None
-
-
-def _unfenced(body: str) -> list[str]:
-    code = {
-        index
-        for token in _MARKDOWN.parse(body or "")
-        if token.type in ("code_block", "fence") and token.map
-        for index in range(*token.map)
-    }
-    return [line for index, line in enumerate((body or "").splitlines()) if index not in code]
-
-
-def _field(lines: Sequence[str], pattern: re.Pattern[str]) -> str | None:
-    for line in lines:
-        match = pattern.match(line)
-        if match:
-            return match.group("value").strip("*_ ").strip()
-    return None
-
-
-def _is_target_branch(value: str) -> bool:
-    return _TARGET_BRANCH.fullmatch(value) is not None and not _TARGET_REFUSED.search(value)
-
-
-def _target_value(match: re.Match[str]) -> str:
-    value, mark = match["value"], match["open"]
-    if mark and not match["close"]:
-        if value.startswith(mark):
-            value = value[len(mark):].strip()
-        elif value.endswith(mark):
-            value = value[: -len(mark)].strip()
-    restored = _LINEAR_MENTION.sub(lambda m: (m["link"] or m["tag"]).lower(), value)
-    for candidate in (value, restored):
-        if _is_target_branch(candidate):
-            return candidate
-        wrapped = _EMPHASIZED.match(candidate) or _CODE_SPAN.match(candidate)
-        if wrapped and _is_target_branch(wrapped["inner"]):
-            return wrapped["inner"]
-    return value
-
-
-def _target_branch(lines: Sequence[str], head: str | None) -> tuple[str | None, Defect | None]:
-    values = [_target_value(match) for match in map(_TARGET_LINE.match, lines) if match]
-    if not values:
-        return None, None
-    if len(values) > 1:
-        return None, Defect("bad-target-branch", f"{len(values)} `Target branch:` lines: keep one")
-    (value,) = values
-    if value.lower() == "default":
-        return None, None
-    if not _is_target_branch(value):
-        return None, Defect("bad-target-branch", f"`Target branch: {value}` is not a plain branch name")
-    if value == head:
-        return None, Defect("bad-target-branch", f"`Target branch: {value}` is the ticket's own head branch")
-    return value, None
-
-
-def _prose_and_link_targets(item: str, document: dict[str, object]) -> tuple[str, ...]:
-    words: list[str] = []
-    targets: list[str] = []
-
-    def walk(tokens: Sequence[Token]) -> None:
-        for token in tokens:
-            if token.type in ("text", "code_inline"):
-                words.append(token.content)
-            elif token.type in ("softbreak", "hardbreak"):
-                words.append(" ")
-            elif token.type == "link_open":
-                targets.append(str(token.attrs["href"]))
-            elif token.type == "image":
-                targets.append(str(token.attrs["src"]))
-            elif token.type == "html_inline":
-                targets.append(token.content)
-            walk(token.children or ())
-
-    walk(_MARKDOWN.parseInline(item, document))
-    return ("".join(words), *targets)
-
-
-def _section_items(lines: Sequence[str]) -> dict[str, list[str]]:
-    sections: dict[str, list[str]] = {key: [] for key in _SECTIONS}
-    section: str | None = None
-    level = 0
-    open_item = blank = False
-    for line in lines:
-        heading = _HEADING.match(line)
-        if heading:
-            open_item = blank = False
-            depth = len(heading.group(1))
-            if section is not None and depth <= level:
-                section = None
-            named = next((key for key, (pattern, _) in _SECTIONS.items() if pattern.match(heading.group(2))), None)
-            if named is not None and named != section and 2 <= depth <= 4:
-                section, level = named, depth
-            continue
-        if section is None:
-            continue
-        if not line.strip():
-            blank = True
-            continue
-        items = sections[section]
-        item = _LIST_ITEM.match(line)
-        if item:
-            current = item.group(1).strip()
-            if current:
-                items.append(current)
-            open_item, blank = bool(current), False
-            continue
-        if open_item and (not blank or line[:1].isspace()):
-            items[-1] = f"{items[-1]} {line.strip()}"
-        elif _SECTIONS[section][1]:
-            items.append(line.strip())
-            open_item = True
-        else:
-            open_item = False
-        blank = False
-    return sections
-
-
-def parse_intake(body: str, labels: Collection[str], *, head: str | None = None) -> IntakeTemplate:
-    """The ticket's intake template fields and what is wrong with them."""
-    lines = _unfenced(body)
-    defects: list[Defect] = []
-    criteria: list[str] = []
-    ops: list[str] = []
-    qa: list[QaCriterion] = []
-    sections = _section_items(lines)
-    for item in sections["criteria"]:
-        tagged = _OPS_TAG.match(item)
-        tag = None if tagged else qa_tag(item)
-        if tagged:
-            ops.append(item[tagged.end():].strip())
-        elif tag is None and _OPS_ACTION.search(item):
-            ops.append(item)
-        else:
-            criteria.append(item)
-            if tag is not None:
-                qa.append(tag)
-    if not criteria:
-        defects.append(Defect(
-            "no-criteria",
-            "no builder acceptance criteria: add an `## Acceptance criteria` section "
-            "with at least one item the builder can meet",
-        ))
-    document: dict[str, object] = {}
-    _MARKDOWN.parse(body or "", document)
-    warnings: list[str] = []
-    for item in criteria:
-        texts = _prose_and_link_targets(item, document)
-        if any(pattern.search(_COMMENT_PERMALINK.sub(" ", text)) for text in texts for pattern in _OTHER_PRS):
-            defects.append(Defect(
-                "other-prs-criterion",
-                f"criterion about other PRs' state ({item!r}): move PR order into "
-                "`Blocked by` / `Conflicts with` lines",
-            ))
-        unbounded = _UNBOUNDED.search(texts[0])
-        if unbounded and not sections["out_of_scope"]:
-            warnings.append(
-                f"criterion {item!r} says {unbounded.group(0)!r} with no `Out of scope` section: "
-                "add one to bound it, or narrow the criterion"
-            )
-    risk_text = _field(lines, _RISK_LINE)
-    risk = risk_text.lower() if risk_text and risk_text.lower() in ("low", "high") else None
-    source = "Risk line" if risk else None
-    if any(label.lower() == RISK_HIGH_LABEL for label in labels) and risk != "high":
-        risk, source = "high", "risk:high label"
-    if risk_text is None or risk_text.lower() not in ("low", "high"):
-        defects.append(Defect("no-risk", "no `Risk: low` or `Risk: high` line"))
-    plan_text = (_field(lines, _PLAN_LINE) or "").lower()
-    plan_first = {"yes": True, "no": False}.get(plan_text)
-    if plan_first is None:
-        defects.append(Defect("no-plan-first", "no `Plan first: yes` or `Plan first: no` line"))
-    depends = _field(lines, _DEPENDS_LINE) or None
-    if depends is None:
-        defects.append(Defect("no-depends-on", "no `Depends on:` line (`Depends on: none` is fine)"))
-    ticket_type = _field(lines, _TYPE_LINE)
-    if ticket_type is not None and ticket_type not in TICKET_TYPES:
-        valid = ", ".join(f"`{name}`" for name in TICKET_TYPES)
-        defects.append(Defect("bad-type", f"`Type: {ticket_type}` is not one of {valid} (no line means feature)"))
-        ticket_type = None
-    target_branch, target_defect = _target_branch(lines, head)
-    if target_defect is not None:
-        defects.append(target_defect)
-    journeys, bad = parse_features(_field(lines, _FEATURES_LINE))
-    qa_criteria = tuple(qa)
-    defects.extend(Defect(code, reason) for code, reason in problems(journeys, bad, qa_criteria))
-    return IntakeTemplate(
-        criteria=tuple(criteria),
-        ops_criteria=tuple(ops),
-        risk=risk,
-        risk_source=source,
-        plan_first=plan_first,
-        depends_on=depends,
-        ticket_type=ticket_type,
-        journeys=journeys,
-        qa_criteria=qa_criteria,
-        defects=tuple(defects),
-        assumed_environment=tuple(sections["assumed_environment"]),
-        out_of_scope=tuple(sections["out_of_scope"]),
-        warnings=tuple(warnings),
-        target_branch=target_branch,
-    )
-
-
-@dataclass(frozen=True)
-class IssueRecord:
-    number: int
-    state: str
-    reason: str | None
-    body: str
-
-
-@dataclass(frozen=True)
-class IntakeIssue:
-    """One ticket an intake source reports as carrying the project's signal."""
-
-    repo: str
-    tracker: str  # "github" or "linear"
-    key: str  # the GitHub issue number or the Linear identifier
-    title: str
-    body: str
-    labels: tuple[str, ...]
-    created_at: float
-    applied_by: str | None  # who applied the label, or moved the issue to the state
-    url: str | None = None
-    linear_id: str | None = None
-    branch: str | None = None  # Linear's gitBranchName
-    priority: int | None = None  # Linear priority (1 is Urgent)
-    # Linear blocks relations naming this issue: (blocker identifier, state type).
-    blocked_by: tuple[tuple[str, str | None], ...] = ()
-    linear_project: str | None = None
-    assignee: str | None = None
-
-    @property
-    def urgent(self) -> bool:
-        return (
-            any(label.lower() in URGENT_LABELS for label in self.labels)
-            or self.priority == LINEAR_URGENT_PRIORITY
-        )
-
-    @property
-    def bug(self) -> bool:
-        return any(label.lower() in BUG_LABELS for label in self.labels)
 
 
 class GitHubIntake(Protocol):
@@ -911,11 +371,6 @@ class _Candidate:
         )
 
 
-def _holding(lines: GateLines, capped: bool) -> GateLines:
-    """What a holder holds: a capped one keeps only its Conflicts with edges."""
-    return GateLines(conflicts_with=lines.conflicts_with) if capped else lines
-
-
 @dataclass(frozen=True)
 class _Holder:
     """A fed ticket's feeder row: its gate lines, PR, whether its PR ended
@@ -961,305 +416,6 @@ class _SplitParent(Exception):
     def __init__(self, evidence: str):
         super().__init__(evidence)
         self.evidence = evidence
-
-
-def _key_order(key: str) -> tuple[int, int, str]:
-    """A ticket number sorts as a number (9 before 10), an identifier as text."""
-    return (0, int(key), "") if key.isdigit() else (1, 0, key)
-
-
-def gate_lines(issue: IntakeIssue) -> GateLines:
-    """The ticket's gate lines, plus its Linear blocks relations."""
-    lines = parse_gate_lines(issue.body, issue.repo)
-    if not issue.blocked_by:
-        return lines
-    linear = {Ref("linear", issue.repo.lower(), key) for key, _ in issue.blocked_by}
-    return GateLines(lines.blocked_by | linear, lines.touches, lines.conflicts_with)
-
-
-PlanMode = Literal["none", "light", "full"]
-
-_TEST_SEGMENTS = frozenset({"test", "tests", "__tests__"})
-_TEST_BASENAME_WORDS = frozenset({"test", "tests", "conftest"})
-_BASENAME_WORD_SPLIT = re.compile(r"[_.*-]+")
-
-
-def _normalize_path(path: str) -> str:
-    while path.startswith("./"):
-        path = path[2:]
-    return path
-
-
-def _is_test_or_doc_path(path: str) -> bool:
-    normalized = _normalize_path(path.strip()).lower().rstrip("/")
-    parts = [part for part in normalized.split("/") if part]
-    if not parts:
-        return False
-    if parts[0] == "docs" or normalized.endswith(".md"):
-        return True
-    if any(part in _TEST_SEGMENTS for part in parts):
-        return True
-    basename = parts[-1]
-    if ".spec." in basename:
-        return True
-    return any(word in _TEST_BASENAME_WORDS for word in _BASENAME_WORD_SPLIT.split(basename))
-
-
-def plan_mode_for(body: str, plan_first: bool | None = None, *, risk: str = "low") -> PlanMode:
-    """full when Plan first: yes, high risk, or >4 production files;
-    light when 3-4 production files or 4+ total paths; none otherwise."""
-    if plan_first or risk == "high":
-        return "full"
-    text = body or ""
-    touches = parse_gate_lines(text, "").touches
-    files = {
-        _normalize_path(match.group(1))
-        for line in unfenced_lines(text)
-        for match in FILE_PATH.finditer(line)
-    }
-    paths = touches | files
-    prod_count = sum(1 for path in paths if not _is_test_or_doc_path(path))
-    if prod_count >= FULL_PROD_FILES:
-        return "full"
-    if prod_count >= LIGHT_PROD_FILES or len(paths) >= LIGHT_TOTAL_PATHS:
-        return "light"
-    return "none"
-
-
-def go_state_for(body: str, plan_first: bool | None = None, *, risk: str = "low") -> str:
-    """building when plan_mode_for is none, else planning."""
-    return "building" if plan_mode_for(body, plan_first, risk=risk) == "none" else "planning"
-
-
-def intake_trusted(config: OrchConfig, project: Project) -> frozenset[str]:
-    """Who may apply a project's intake signal."""
-    intake = project.intake
-    if intake is not None and intake.trusted is not None:
-        return intake.trusted
-    if project.linear_project_ids:
-        # orch.yml keys Linear users as "linear:<user id>".
-        return frozenset(key.removeprefix("linear:") for key in config.trusted_linear_users)
-    return frozenset(config.trusted_logins)
-
-
-def github_intake_label(project: Project, tickets: str | None) -> str | None:
-    """The label the feeder reads a project's GitHub intake by, or None when it
-    reads none. `tickets` is factory.md's tracker, None while it is unread."""
-    intake = project.intake
-    if intake is None or project.linear_project_ids or tickets not in (None, "github"):
-        return None
-    return intake.label
-
-
-def assignee_allowed(project: Project, issue: IntakeIssue) -> bool:
-    allowlists = project.intake.linear_assignees if project.intake is not None else {}
-    if not allowlists:
-        return True
-    if issue.linear_project not in project.linear_project_ids:
-        return False
-    allowed = allowlists.get(issue.linear_project)
-    return allowed is None or issue.assignee in allowed
-
-
-def ensure_tables(connection: sqlite3.Connection) -> None:
-    connection.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {FEEDER_TABLE} (
-            repo TEXT NOT NULL,
-            issue TEXT NOT NULL,
-            tracker TEXT NOT NULL,
-            title TEXT NOT NULL,
-            harness TEXT NOT NULL,
-            state TEXT NOT NULL,
-            urgent INTEGER NOT NULL DEFAULT 0,
-            bug INTEGER NOT NULL DEFAULT 0,
-            risk TEXT NOT NULL,
-            issue_created_at REAL NOT NULL,
-            branch TEXT,
-            pr_number TEXT,
-            ticket_id TEXT,
-            brief_comment_id TEXT,
-            go_comment_id TEXT,
-            first_seen_at REAL NOT NULL,
-            seen_at REAL NOT NULL,
-            fed_at REAL,
-            error TEXT,
-            waiting_reason TEXT,
-            touches TEXT,
-            conflicts TEXT,
-            released INTEGER NOT NULL DEFAULT 0,
-            capped_release INTEGER NOT NULL DEFAULT 0,
-            tier INTEGER,
-            unblocks INTEGER NOT NULL DEFAULT 0,
-            own_tier INTEGER,
-            PRIMARY KEY (repo, issue)
-        )
-        """
-    )
-    present = {row[1] for row in connection.execute(f"PRAGMA table_info({FEEDER_TABLE})")}
-    for name, kind in _COLUMNS:
-        if name not in present:
-            connection.execute(f"ALTER TABLE {FEEDER_TABLE} ADD COLUMN {name} {kind}")
-    if "split_noted" not in present and _has_merge_states(connection):
-        connection.execute(
-            f"""
-            UPDATE {FEEDER_TABLE} SET split_noted = 1
-            WHERE tracker = 'github' AND EXISTS (
-                SELECT 1 FROM ticket_state AS ticket
-                WHERE lower(ticket.repo) = {FEEDER_TABLE}.repo
-                  AND ticket.ticket_id = {FEEDER_TABLE}.ticket_id
-                  AND ticket.workflow_state = 'merged'
-            )
-            """
-        )
-    attention.ensure_table(connection)
-    connection.execute(
-        f"CREATE TABLE IF NOT EXISTS {POLL_TABLE} "
-        "(id INTEGER PRIMARY KEY CHECK (id = 1), at REAL NOT NULL)"
-    )
-    connection.execute(
-        f"CREATE TABLE IF NOT EXISTS {SPLIT_CURSOR_TABLE} (repo TEXT PRIMARY KEY, at REAL NOT NULL)"
-    )
-    connection.execute(
-        f"CREATE TABLE IF NOT EXISTS {SPLIT_UNSETTLED_TABLE} "
-        "(repo TEXT NOT NULL, parent INTEGER NOT NULL, checked_at REAL NOT NULL, "
-        "PRIMARY KEY (repo, parent))"
-    )
-    ensure_priority_table(connection)
-    connection.execute(
-        f"CREATE TABLE IF NOT EXISTS {IDLE_TABLE} (repo TEXT PRIMARY KEY, since REAL NOT NULL, seen REAL NOT NULL)"
-    )
-    connection.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {MAIN_FIX_TABLE} (
-            marker TEXT PRIMARY KEY,
-            repo TEXT NOT NULL,
-            base TEXT NOT NULL,
-            state TEXT NOT NULL,
-            issue INTEGER,
-            last_head TEXT NOT NULL,
-            filed_at REAL NOT NULL,
-            title TEXT NOT NULL,
-            body TEXT NOT NULL,
-            claimed_by TEXT,
-            claimed_at REAL
-        )
-        """
-    )
-    connection.execute(
-        f"CREATE UNIQUE INDEX IF NOT EXISTS {MAIN_FIX_TABLE}_active ON {MAIN_FIX_TABLE} "
-        "(repo, base) WHERE state IN ('filing', 'open')"
-    )
-
-
-def feeder_counts(connection: sqlite3.Connection) -> dict[str, int]:
-    """eligible, fed, waiting_capacity and waiting_blocked among tickets
-    eligible at the last poll."""
-    counts = {"eligible": 0, "fed": 0, "waiting_capacity": 0, "waiting_blocked": 0}
-    for row in feeder_items(connection):
-        counts["eligible"] += 1
-        if row["state"] in FED:
-            counts["fed"] += 1
-        elif row["state"] == "waiting-capacity":
-            counts["waiting_capacity"] += 1
-        elif row["state"] == "waiting-blocked":
-            counts["waiting_blocked"] += 1
-    return counts
-
-
-def last_feeder_poll(connection: sqlite3.Connection) -> float | None:
-    """When the feeder last read intake, or None when no feeder has run here."""
-    if not _has_table(connection, POLL_TABLE):
-        return None
-    row = connection.execute(f"SELECT at FROM {POLL_TABLE}").fetchone()
-    return None if row is None else epoch.read(row[0])
-
-
-def _has_merge_states(connection: sqlite3.Connection) -> bool:
-    if not _has_table(connection, "ticket_state"):
-        return False
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(ticket_state)")}
-    return {"repo", "ticket_id", "workflow_state"} <= columns
-
-
-def _merged_issues(
-    connection: sqlite3.Connection, repo: str, *, unnoted: bool = False
-) -> frozenset[int]:
-    if not _has_merge_states(connection):
-        return frozenset()
-    rows = connection.execute(
-        f"""
-        SELECT feed.issue FROM {FEEDER_TABLE} AS feed
-        JOIN ticket_state AS ticket
-          ON lower(ticket.repo) = feed.repo AND ticket.ticket_id = feed.ticket_id
-        WHERE feed.repo = ? AND feed.tracker = 'github'
-          AND ticket.workflow_state = 'merged'
-        """ + (" AND feed.split_noted = 0" if unnoted else ""),
-        (repo.lower(),),
-    ).fetchall()
-    return frozenset(int(issue) for (issue,) in rows if str(issue).isdigit())
-
-
-def fed_untracked(
-    connection: sqlite3.Connection, *, fed_before: float | None = None
-) -> list[tuple[str, str, str, float]]:
-    """(repo, ticket_id, tracker, fed_at) of each fed row the poll has not tracked yet."""
-    if not (_has_table(connection, FEEDER_TABLE) and _has_table(connection, "tracked_tickets")):
-        return []
-    rows = connection.execute(
-        f"""
-        SELECT feed.repo, feed.ticket_id, feed.tracker, COALESCE(feed.fed_at, feed.seen_at) AS at
-        FROM {FEEDER_TABLE} AS feed
-        WHERE feed.state = 'fed' AND feed.ticket_id IS NOT NULL
-          AND (? IS NULL OR COALESCE(feed.fed_at, feed.seen_at) < ?)
-          AND NOT EXISTS (
-            SELECT 1 FROM tracked_tickets AS tracked
-            WHERE tracked.repo = feed.repo AND tracked.ticket_id = feed.ticket_id
-          )
-        ORDER BY at, feed.repo, feed.ticket_id
-        """,
-        (fed_before, fed_before),
-    ).fetchall()
-    return [(str(repo), str(ticket), str(tracker), float(at)) for repo, ticket, tracker, at in rows]
-
-
-def close_fed(connection: sqlite3.Connection, repo: str, ticket_id: str, error: str) -> None:
-    connection.execute(
-        f"UPDATE {FEEDER_TABLE} SET state = 'closed', error = ? "
-        "WHERE repo = ? AND ticket_id = ? AND state = 'fed'",
-        (error, repo.lower(), ticket_id),
-    )
-
-
-def feeder_items(connection: sqlite3.Connection) -> list[dict[str, object]]:
-    """Tickets eligible at the last poll, priority order, as plain rows."""
-    last = last_feeder_poll(connection)
-    if last is None or not _has_table(connection, FEEDER_TABLE):
-        return []
-    present = {row[1] for row in connection.execute(f"PRAGMA table_info({FEEDER_TABLE})")}
-    defaults = {"waiting_reason": "NULL", "tier": "NULL", "own_tier": "NULL", "unblocks": "0", "fed_at": "NULL"}
-    optional = ", ".join(name if name in present else f"{value} AS {name}" for name, value in defaults.items())
-    epoch.register(connection)
-    cursor = connection.execute(
-        f"""
-        SELECT repo, issue, tracker, title, harness, state, urgent, bug,
-               pr_number, issue_created_at, error, {optional}
-        FROM {FEEDER_TABLE} WHERE {epoch.sql('seen_at')} = ?
-        """,
-        (last,),
-    )
-    names = [column[0] for column in cursor.description]
-    items = [dict(zip(names, tuple(row))) for row in cursor.fetchall()]
-    items.sort(
-        key=lambda row: (
-            *rank(tier=row["tier"], urgent=bool(row["urgent"]), resume=False,
-                  bug=bool(row["bug"]), unblocks=int(row["unblocks"])),
-            epoch.read(row["issue_created_at"]),
-            str(row["repo"]),
-            _key_order(str(row["issue"])),
-        )
-    )
-    return items
 
 
 def resolve_verify_dir(github: GitHubIntake, repo: str, verify: str, sha: str) -> str:
@@ -3666,308 +2822,3 @@ class Feeder:
                 return issue.branch
             return f"factory/{issue.key.lower()}"
         return f"factory/issue-{issue.key}"
-
-
-def _dependents_by_blocker(
-    candidates: Sequence[_Candidate], eligible_gates: Mapping[Ref, GateLines], pull_of: Mapping[Ref, Ref]
-) -> dict[Ref, set[Ref]]:
-    owner = {c.ref: c.ref for c in candidates}
-    owner.update({pull_of[c.ref]: c.ref for c in candidates if c.ref in pull_of})
-    blocks: dict[Ref, set[Ref]] = {c.ref: set() for c in candidates}
-    for dependent, lines in eligible_gates.items():
-        for blocker in lines.blocked_by:
-            if owner.get(blocker, dependent) != dependent:
-                blocks[owner[blocker]].add(dependent)
-    return blocks
-
-
-def _with_dependents(blocks: Mapping[Ref, set[Ref]], seed: set[Ref]) -> set[Ref]:
-    found = set(seed)
-    pending = list(found)
-    while pending:
-        for dependent in blocks[pending.pop()] - found:
-            found.add(dependent)
-            pending.append(dependent)
-    return found
-
-
-def critical_path_counts(
-    candidates: Sequence[_Candidate],
-    blocks: Mapping[Ref, set[Ref]],
-    unstarted: Collection[Ref],
-    shared: Mapping[str, Collection[str]],
-) -> dict[Ref, int]:
-    counts: dict[Ref, int] = {}
-    for c in candidates:
-        assert c.project.intake is not None
-        if not c.project.intake.critical_path_order:
-            counts[c.ref] = 0
-            continue
-        own = shared.get(c.ref.repo, ())
-        found = _with_dependents(blocks, blocks[c.ref] | {
-            other.ref
-            for other in candidates
-            if other.ref in unstarted
-            and other.ref.repo == c.ref.repo
-            and _paths_meet(c.lines.touches, other.lines.touches, own)
-        })
-        found.discard(c.ref)
-        counts[c.ref] = len(found)
-    return counts
-
-
-def effective_tiers(
-    candidates: Sequence[_Candidate], blocks: Mapping[Ref, set[Ref]]
-) -> dict[Ref, int | None]:
-    own = {c.ref: c.own_tier for c in candidates}
-    tiers: dict[Ref, int | None] = {}
-    for c in candidates:
-        found = [own[ref] for ref in _with_dependents(blocks, {c.ref})]
-        tiers[c.ref] = min((tier for tier in found if tier is not None), default=None)
-    return tiers
-
-
-def _paths_meet(first: Collection[str], second: Collection[str], shared: Collection[str]) -> bool:
-    return any(
-        paths_collide(path, other)
-        for path in first
-        if not path_matches(shared, path)
-        for other in second
-        if not path_matches(shared, other)
-    )
-
-
-def _progress(statuses: Mapping[Ref, RefStatus], ref: Ref) -> Progress | None:
-    status = statuses.get(ref)
-    return None if status is None else status.progress
-
-
-def _open_blockers(wait: Wait, home: str) -> str:
-    return ", ".join(blocker.label(home) for blocker in wait.open_blockers)
-
-
-def _factory_pull(connection: sqlite3.Connection, repo: str, pulls: Mapping[int, OpenPull]) -> bool:
-    if any(pull.branch.startswith("factory/") for pull in pulls.values()):
-        return True
-    tracked = {
-        str(number)
-        for (number,) in connection.execute(
-            f"SELECT pr_number FROM {FEEDER_TABLE} WHERE repo = ? AND pr_number IS NOT NULL", (repo,)
-        )
-    }
-    if _has_table(connection, "ticket_state"):
-        tracked |= {
-            str(ticket)
-            for (ticket,) in connection.execute(
-                "SELECT ticket_id FROM ticket_state WHERE lower(repo) = ?"
-                f" AND COALESCE(workflow_state, '') NOT IN ({','.join('?' * len(TERMINAL_STATES))})",
-                (repo, *TERMINAL_STATES),
-            )
-        }
-    return not tracked.isdisjoint(str(number) for number in pulls)
-
-
-def _ticket_name(issue: IntakeIssue) -> str:
-    return issue.key if issue.tracker == "linear" else f"#{issue.key}"
-
-
-def _start_commit_message(issue: IntakeIssue) -> str:
-    subject = f"Start {_ticket_name(issue)}: {issue.title}"[:200]
-    return f"{subject}\n\n[skip ci]"
-
-
-def _pull_title(issue: IntakeIssue) -> str:
-    return prefixed(_ticket_name(issue), " ".join(issue.title.split())[:180])
-
-
-def _stack_line(parent: StackParent) -> str:
-    return f"Stacked on #{parent.pr}. Merge #{parent.pr} first."
-
-
-def _pull_body(issue: IntakeIssue, parent: StackParent | None = None) -> str:
-    lines = [f"Fixes {_ticket_name(issue)}", ""]
-    if issue.url:
-        lines.append(f"Ticket: {issue.url}")
-    if parent is not None:
-        lines.append(_stack_line(parent))
-    lines.append(
-        "Opened by the factory feeder from the ticket's intake signal. The builder "
-        "pushes the work here; the brief and go handoffs are on the ticket."
-    )
-    return "\n".join(lines) + "\n"
-
-
-def _bare_author(author: str) -> str:
-    """A comment author or trust key without the poller's `linear:` prefix."""
-    return author.removeprefix("linear:")
-
-
-_BRIEF_START_LINE = re.compile(r"^- Start: (?P<state>building|planning)(?: \((?P<why>.*)\))?$")
-
-
-def _existing_comment(
-    comments: Sequence[Comment],
-    kind: str,
-    authors: frozenset[str],
-    *,
-    preferred_id: str | None = None,
-) -> Comment | None:
-    first: Comment | None = None
-    for item in comments:
-        if _bare_author(item.author) not in authors:
-            continue
-        try:
-            fields = parse_comment(item.body).as_dict()
-        except HandoffError:
-            continue
-        if (
-            fields.get("kind") == kind
-            and fields.get("from") == ORCHESTRATOR
-            and fields.get("role") == "orchestrator"
-        ):
-            if preferred_id is not None and item.id == preferred_id:
-                return item
-            if first is None:
-                first = item
-    return first
-
-
-def _existing_decision(
-    brief_comment: Comment | None,
-    go_comment: Comment | None,
-    *,
-    state: str,
-    risk: str,
-    main_fix: bool,
-) -> tuple[str, str, bool]:
-    resolved_state: str | None = None
-    resolved_risk: str | None = None
-    resolved_main_fix: bool | None = None
-    if brief_comment is not None:
-        handoff = parse_comment(brief_comment.body)
-        brief_risk = handoff.as_dict().get("risk")
-        if brief_risk in ("low", "high"):
-            resolved_risk = brief_risk
-        for line in handoff.body.splitlines():
-            if line.startswith("#"):
-                break
-            match = _BRIEF_START_LINE.fullmatch(line)
-            if match:
-                resolved_state = match.group("state")
-                resolved_main_fix = (
-                    match.group("why") == "it is a main-fix ticket, so it starts building"
-                )
-                break
-    if go_comment is not None:
-        go_fields = parse_comment(go_comment.body).as_dict()
-        if resolved_state is None and go_fields.get("state") in ("building", "planning"):
-            resolved_state = go_fields["state"]
-        if resolved_risk is None and go_fields.get("risk") in ("low", "high"):
-            resolved_risk = go_fields["risk"]
-    return (
-        resolved_state or state,
-        resolved_risk or risk,
-        resolved_main_fix if resolved_main_fix is not None else main_fix,
-    )
-
-
-def _fence(text: str) -> str:
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    return "`" * max(3, longest + 1)
-
-
-def _brief(
-    issue: IntakeIssue,
-    context: FactoryContext,
-    *,
-    number: int,
-    branch: str,
-    base: str,
-    risk: str,
-    state: str,
-    visible: bool,
-    template: IntakeTemplate = IntakeTemplate(),
-    qa: QaPlan | None = None,
-    parent: StackParent | None = None,
-    plan_mode: PlanMode | None = None,
-) -> str:
-    config = context.config
-    stacked = f" (stacked on #{parent.pr} at `{parent.sha}`)" if parent is not None else ""
-    body = issue.body.strip() or "(the ticket has no body)"
-    if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT] + f"\n[cut at {BODY_LIMIT} characters]"
-    fence = _fence(body)
-    if is_main_fix(issue.labels):
-        why = "it is a main-fix ticket, so it starts building"
-    elif state == "planning" and plan_mode == "light":
-        why = "the ticket touches 2-3 files, so it starts with a light plan"
-    elif state == "planning" and template.plan_first:
-        why = "the ticket says Plan first: yes"
-    elif state == "planning" and risk == "high":
-        why = "the ticket is high risk, so it starts with a full plan"
-    elif state == "planning":
-        why = "the ticket names more than 3 files, so it starts with a plan"
-    else:
-        why = "the ticket names 3 files or fewer, so it starts building"
-    source = template.risk_source if template.risk == risk else None
-    sections: list[str] = []
-    for title, items in (
-        ("Acceptance criteria", template.criteria),
-        ("Assumed environment", template.assumed_environment),
-        ("Out of scope", template.out_of_scope),
-        ("Intake warnings", template.warnings),
-        ("Ops step (operator action, not the builder's)", template.ops_criteria),
-    ):
-        if items:
-            sections += ["", f"### {title}", *(f"- {item}" for item in items)]
-    if qa is not None:
-        sections += ["", *qa.render()]
-    prose = re.sub(r"^(#{1,5}) ", r"#\1 ", context.body.strip(), flags=re.MULTILINE)
-    text = "\n".join(
-        [
-            f"**Brief for {_ticket_name(issue)}: {' '.join(issue.title.split())[:180]}** (factory feeder)",
-            "",
-            f"- Goal: {' '.join(issue.title.split())[:180]}",
-            f"- Ticket: {issue.url or _ticket_name(issue)}",
-            f"- PR: #{number} on branch `{branch}` off `{base}`{stacked}",
-            f"- Risk: {risk} (from the ticket's {source or 'intake record'})",
-            *([f"- Type: {template.ticket_type}"] if template.ticket_type else []),
-            f"- Start: {state} ({why})",
-            *([f"- Plan mode: {plan_mode}"] if plan_mode in ("light", "full") else []),
-            f"- Builder: {config.builder_harness}; reviewer: {config.reviewer_harness}",
-            "- Questions: the chat that filed this ticket was its questions step. "
-            "Post a questions handoff if a product call is still open.",
-            *sections,
-            "",
-            "### Ticket",
-            fence,
-            body,
-            fence,
-            "",
-            f"{FACTORY_MD_HEADING}`{config.base_branch}`)",
-            prose or "(no prose sections)",
-        ]
-    )
-    return format_comment(
-        Handoff(
-            fields=(("kind", "brief"), ("from", ORCHESTRATOR), ("role", "orchestrator"), ("risk", risk)),
-            body=text,
-        ),
-        visible=visible,
-    )
-
-
-def _go(issue: IntakeIssue, *, state: str, risk: str, number: int, visible: bool) -> str:
-    return format_comment(
-        Handoff(
-            fields=(
-                ("kind", "go"),
-                ("from", ORCHESTRATOR),
-                ("role", "orchestrator"),
-                ("risk", risk),
-                ("state", state),
-            ),
-            body=f"Go: {state} {_ticket_name(issue)} on PR #{number}. Opened by the factory feeder.",
-        ),
-        visible=visible,
-    )
