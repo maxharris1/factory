@@ -5,6 +5,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -556,3 +557,204 @@ def test_the_default_boot_seeds_factory_6_with_a_brief_history_drill_down_and_se
     assert f'data-drawer-job="{full}"' in html and "Inspect last run" in card
     assert [call for call in out["api"] if call.startswith("/api/ask")] == []
     assert out["tickets"] == 1
+
+
+class _Browser:
+    def __init__(self, origin: str):
+        self.origin, self.cookies, self.csrf = origin, {}, ""
+
+    def call(self, path: str, payload: dict | None = None) -> tuple[int, bytes]:
+        headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()), "X-Factory-CSRF": self.csrf}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode()
+            headers.update({"Content-Type": "application/json", "Origin": self.origin})
+        request = urllib.request.Request(self.origin + path, data=data, headers=headers)
+        try:
+            response = urllib.request.urlopen(request, timeout=5)
+        except urllib.error.HTTPError as refused:
+            response = refused
+        with response:
+            for value in response.headers.get_all("Set-Cookie") or []:
+                name, _, rest = value.partition("=")
+                cookie = rest.split(";", 1)[0]
+                if cookie:
+                    self.cookies[name] = cookie
+                else:
+                    self.cookies.pop(name, None)
+            return response.status, response.read()
+
+    def json(self, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        status, body = self.call(path, payload)
+        return status, json.loads(body)
+
+
+def test_the_inbox_acts_lane_signs_in_as_qa_approver_and_sinks_a_queued_act_locally(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        origin = url.rstrip("/")
+        assert f"inbox acts: {origin}{lane.INBOX_ACTS_PREFIX}/" in before
+        browser = _Browser(origin)
+        status, page = browser.call(f"{lane.INBOX_ACTS_PREFIX}/")
+        assert status == 200 and b'href="/inbox.html"' in page
+        assert browser.cookies == {lane.LANE_COOKIE: "inbox-acts"}
+        assert browser.json("/api/session")[1]["signed_in"] is False
+        assert browser.json("/api/signin", {})[1]["user_code"] == lane.AUTH_USER_CODE
+        deadline = time.monotonic() + 15
+        while (signed := browser.json("/api/signin/poll", {})[1])["state"] == "pending":
+            assert time.monotonic() < deadline
+            time.sleep(0.5)
+        assert signed["login"] == lane.AUTH_LOGIN
+        browser.csrf = signed["csrf"]
+        session = browser.json("/api/session")[1]
+        assert (session["signed_in"], session["login"], session["steer"]) == (True, lane.AUTH_LOGIN, True)
+        for ticket, comment_id in (("202", "9202"), ("204", "9204")):
+            status, ask = browser.json(f"/api/ask?repo=maxharris1%2Ffactory&id={comment_id}")
+            assert status == 200, ask
+            assert ask["text"] == lane.INBOX_ACTS_ASKS[comment_id][1]
+            assert ask["url"].endswith(f"/maxharris1/factory/issues/{ticket}#issuecomment-{comment_id}")
+        assert browser.json("/api/session")[1]["signed_in"] is True
+
+        status, html = browser.call("/inbox.html")
+        assert status == 200
+        rows = {row["ticket_id"]: row for row in browser.json("/status.json")[1]["tickets"]}
+        assert rows.keys() == set(lane.INBOX_BRIEFS_READY) | {"204"}
+        listed = set(re.findall(r'data-key="maxharris1/factory#(\d+)"', html.decode()))
+        assert listed == rows.keys() - {lane.INBOX_ACTS_PASSED}
+        assert rows["201"]["actions"] == ["retry", "close", "hand-off"]
+        assert rows["202"]["actions"] == ["answer", "close", "hand-off"]
+        assert rows[lane.INBOX_ACTS_PASSED]["owner"]["who"] == "driver"
+        packets = browser.json("/inbox.json")[1]["tickets"]
+        assert packets["maxharris1/factory#202"]["brief"]["choices"] == lane.INBOX_BRIEFS_READY["202"]["choices"]
+
+        act = {"repo": lane.REPO, "ticket_id": "202", "action": "answer", "expect_state": "waiting-max",
+               "expect_why": "question", "expect_comment_id": "9202"}
+        assert browser.json("/api/act", act) == (400, {"error": "bad-words"})
+        status, posted = browser.json("/api/act", {**act, "words": "Use SQLite in orch.db for wait briefs."})
+        assert status == 201
+        assert posted["url"].startswith("http://127.0.0.1:")
+        assert posted["url"].endswith("/maxharris1/factory/issues/202#issuecomment-9300000001")
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    run = tmp_path / "lane" / "run" / "inbox-acts"
+    (comment,) = [json.loads(line) for line in (run / "comments.jsonl").read_text().splitlines()]
+    assert (comment["repo"], comment["number"]) == (lane.REPO, 202)
+    assert "Use SQLite in orch.db for wait briefs." in comment["body"]
+    audit = [json.loads(line) for line in (run / "audit.jsonl").read_text().splitlines()]
+    assert [(line["login"], line["ticket_id"], line["result"]) for line in audit] == [
+        (lane.AUTH_LOGIN, "202", "bad-words"), (lane.AUTH_LOGIN, "202", "posted")]
+    assert list((run / "steer").iterdir()) == []
+    assert list((tmp_path / "lane" / "run").glob("**/comments.jsonl")) == [run / "comments.jsonl"]
+
+
+@needs_node
+def test_the_inbox_acts_lane_holds_a_clicked_option_behind_undo_and_advances_the_pick(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        browser = _Browser(ready_url(process).rstrip("/"))
+        browser.call(f"{lane.INBOX_ACTS_PREFIX}/")
+        snapshot = browser.json("/status.json")[1]
+        packets = browser.json("/inbox.json")[1]
+        script = browser.call("/app.js")[1].decode()
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    session = {"signed_in": True, "login": lane.AUTH_LOGIN, "csrf": "c", "steer": True}
+    snap = ["snap", ["in-list", "in-toast"]]
+    out = run_harness(
+        tmp_path / "page", inbox_test.INBOX_HARNESS, script, snapshot, "inbox", ["in-list", "in-card", "in-toast"],
+        [["settle", None], ["click", {"attr": {"data-key": "maxharris1/factory#201"}}], ["settle", None],
+         ["press", ["data-act", "retry"]], ["settle", None], snap, ["button", "Undo"], ["settle", None], snap,
+         ["timers", None]],
+        evals={"/api/session": {"status": 200, "body": session}, "inbox.json": {"status": 200, "body": packets}},
+    )
+    held, undone = (step["snap"] for step in out["steps"] if "snap" in step)
+
+    def dim(html: str) -> list[str]:
+        return re.findall(r'class="in-row in-dim" data-key="maxharris1/factory#([^"]*)"', html)
+
+    def current(html: str) -> list[str]:
+        return re.findall(r'data-key="maxharris1/factory#([^"]*)" tabindex="0" aria-current="true"', html)
+
+    assert dim(held["in-list"]) == ["201"]
+    assert current(held["in-list"]) in (["202"], ["204"])
+    label = (inbox.OPTION_FOR_WHY.get(("retry", "stuck")) or inbox.OPTIONS["retry"]).label
+    assert f"{label} on " in held["in-toast"] and ">Undo</button>" in held["in-toast"]
+    assert (dim(undone["in-list"]), current(undone["in-list"])) == ([], ["201"])
+    assert ">Undo</button>" not in undone["in-toast"]
+    assert out["posts"] == []
+
+
+def test_the_inbox_acts_fake_github_refuses_unknown_reads_without_ending_the_session() -> None:
+    lane = _load_lane()
+    github = lane.FakeGitHub(asks=lane.INBOX_ACTS_ASKS)
+    threading.Thread(target=github.serve_forever, daemon=True).start()
+
+    def get(path: str, token: str | None) -> tuple[int, dict]:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(github.base + path, headers=headers), timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as refused:
+            with refused:
+                return refused.code, json.loads(refused.read())
+
+    try:
+        status, comment = get(f"/repos/{lane.REPO}/issues/comments/9202", lane.AUTH_TOKEN)
+        assert status == 200 and comment["body"] == lane.INBOX_ACTS_ASKS["9202"][1]
+        assert get(f"/repos/{lane.REPO}/issues/comments/9999", lane.AUTH_TOKEN)[0] == 404
+        assert get(f"/repos/{lane.REPO}/pulls/201", lane.AUTH_TOKEN)[0] == 404
+        assert get(f"/repos/{lane.REPO}/issues/comments/9202", None)[0] == 401
+        assert get(f"/repos/{lane.REPO}/issues/comments/9202", "wrong")[0] == 401
+    finally:
+        github.shutdown()
+        github.server_close()
+
+
+@needs_node
+def test_the_inbox_acts_lane_offers_sign_in_on_every_row_card_while_signed_out(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        browser = _Browser(ready_url(process).rstrip("/"))
+        browser.call(f"{lane.INBOX_ACTS_PREFIX}/")
+        snapshot = browser.json("/status.json")[1]
+        packets = browser.json("/inbox.json")[1]
+        script = browser.call("/app.js")[1].decode()
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    shown = [ticket for ticket in ("201", "202", "204") if f"maxharris1/factory#{ticket}" in packets["tickets"]]
+    assert shown == ["201", "202", "204"]
+    steps: list[list] = [["settle", None]]
+    for ticket in shown:
+        steps += [["click", {"attr": {"data-key": f"maxharris1/factory#{ticket}"}}], ["settle", None],
+                  ["snap", ["in-card"]]]
+    steps += [["click", {"attr": {"data-key": "maxharris1/factory#201"}}], ["settle", None],
+              ["button", "Sign in with GitHub"], ["settle", None], ["snap", ["in-card"]],
+              ["timers", None], ["settle", None], ["snap", ["in-card"]]]
+    out = run_harness(
+        tmp_path / "page", inbox_test.INBOX_HARNESS, script, snapshot, "inbox", ["in-list", "in-card", "in-toast"],
+        steps,
+        evals={"/api/session": {"status": 200, "body": {"signed_in": False}},
+               "inbox.json": {"status": 200, "body": packets},
+               "/api/signin": {"status": 200, "body": {"user_code": lane.AUTH_USER_CODE, "interval": 1,
+                                                       "verification_uri": "https://github.com/login/device"}},
+               "/api/signin/poll": {"status": 200, "body": {"state": "signed-in", "login": lane.AUTH_LOGIN,
+                                                            "csrf": "c"}}},
+    )
+    *cards, code, signed = [step["snap"]["in-card"] for step in out["steps"] if "snap" in step]
+    assert len(cards) == len(shown)
+    for ticket, card in zip(shown, cards):
+        assert f"factory#{ticket}" in card
+        assert "Sign in with GitHub to act on this row." in card, ticket
+        assert ">Sign in with GitHub</button>" in card, ticket
+        assert "data-act=" not in card, ticket
+    assert f"<code>{lane.AUTH_USER_CODE}</code>" in code
+    assert all(f'data-act="{name}"' in signed for name in ("retry", "close", "hand-off"))
+    assert "Sign in with GitHub" not in signed
