@@ -26,7 +26,6 @@ from lib.dashboard_pages import slots, story, ticket_detail
 from lib.exposure import Exposure
 from lib.dashboard_pages.common import duration, ticket_page_href
 from lib.dashboard_static import read_asset
-from lib.dashboard_pages.shell import PX_STATE
 from lib.dashboard_pages.journey_canvas import TINT
 from tests import test_dashboard_tickets_board as board
 from tests.test_dashboard import NOW
@@ -47,9 +46,7 @@ from tests.dashboard_test_support import (
     _visit,
     _wait,
     _with_shipped,
-    _no_script,
     _run_page,
-    _section,
     _snapshot,
     needs_node,
     run_harness,
@@ -261,10 +258,6 @@ def _ticket_tiles(markup: str) -> list[tuple[str, str]]:
             re.findall(r'<div class="jd-tile"><b[^>]*>(.*?)</b><span>([^<]*)</span></div>', markup)]
 
 
-def _tracker(markup: str) -> str:
-    return re.search(r'<span class="tracker">([^<]*)</span>', markup).group(1)
-
-
 @needs_node
 def test_the_ticket_page_href_is_the_script_s_and_names_any_ticket(tmp_path: Path) -> None:
     import subprocess
@@ -377,109 +370,6 @@ def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'id="liverun-job-q-caps"' in exact
 
 
-def _emptied(snapshot: dict) -> dict:
-    return {**copy.deepcopy(snapshot), "running": [], "queued": [], "tickets": []}
-
-
-def test_the_served_ticket_page_is_the_no_ticket_panel_for_any_snapshot(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    pages = {name: render_pages(s)["ticket.html"] for name, s in (("fixture", snapshot), ("empty", _emptied(snapshot)))}
-    views = {name: _section(_no_script(page), "ticketview") for name, page in pages.items()}
-    assert views["fixture"] == views["empty"]
-    assert "No ticket chosen" in views["fixture"] and 'class="jobpage' not in views["fixture"]
-    page = pages["fixture"]
-    assert 'data-page="ticket"' in page
-    assert _h1s(_no_script(page)) == ["No ticket chosen"]
-    nav = _section(page, "nav")
-    assert "ticket.html" not in nav
-    assert re.findall(r'<a href="([^"]+)" aria-current="page">', nav) == ["job.html"]
-
-
-@needs_node
-def test_picking_a_log_row_on_the_ticket_page_selects_its_bar_and_the_reverse(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    hash_ = "#t=" + _quote(LIVE["running"][0])
-    row = _ticket_script(tmp_path, snapshot, hash_, [["click", {"attr": {"data-visit": "1"}}]])
-    for cls in ("runlog", "journey"):
-        assert [i for i, _, p in _rows(row, cls) if p == "true"] == ["1"], cls
-    bar = _ticket_script(tmp_path, snapshot, hash_,
-                         [["click", {"attr": {"data-visit": "2", "aria-label": "Step 3 of 5: review, codex, 16m 40s"}}]])
-    for cls in ("runlog", "journey"):
-        assert [i for i, _, p in _rows(bar, cls) if p == "true"] == ["2"], cls
-
-
-KEEP_PLACE = r"""
-(async () => {
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  document.querySelector('article.ticketpage details.jd-runlog > summary').click();
-  document.querySelector('article.ticketpage .runlog button[data-visit="2"]').focus();
-  window.scrollTo(0, 240);
-  await sleep(50);
-  window.oldTicket = document.querySelector('article.ticketpage');
-  return {focused: document.activeElement === document.querySelector('article.ticketpage .runlog button[data-visit="2"]'),
-          y: window.scrollY};
-})()"""
-
-AFTER_REDRAW = r"""
-(() => {
-  const now = document.activeElement;
-  const out = {redrawn: !window.oldTicket.isConnected, visit: now && now.getAttribute('data-visit'),
-               inLog: !!(now && now.closest('.runlog')), y: window.scrollY};
-  window.oldTicket = document.querySelector('article.ticketpage');
-  return out;
-})()"""
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-def test_a_redraw_keeps_focus_and_scroll_on_the_ticket_page(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    records = threading.Event()
-    server = _serve(tmp_path, {"fixture": snapshot}, records_gate=records)
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        _open(chrome, f"http://127.0.0.1:{server.server_address[1]}/fixture/ticket.html#t={_quote(LIVE['running'][0])}",
-              "document.querySelector('article.ticketpage .runlog button')")
-        before = chrome.run(KEEP_PLACE)
-        records.set()
-        chrome.wait_for("!window.oldTicket.isConnected", "the records redraw")
-        on_records = chrome.run(AFTER_REDRAW)
-        later = {**snapshot, "generated_at_epoch": snapshot["generated_at_epoch"] + 5}
-        (tmp_path / "site" / "fixture" / "status.json").write_text(json.dumps(later), encoding="utf-8")
-        chrome.wait_for("!window.oldTicket.isConnected", "the status redraw")
-        on_status = chrome.run(AFTER_REDRAW)
-    finally:
-        records.set()
-        chrome.close()
-        server.shutdown()
-    assert before == {"focused": True, "y": 240}
-    assert on_records == on_status == {"redrawn": True, "visit": "2", "inLog": True, "y": 240}
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-@pytest.mark.parametrize("kind", ["running", "queued", "idle", "shipped", "stopped"])
-def test_the_ticket_page_never_scrolls_sideways_on_a_phone(tmp_path: Path, kind: str) -> None:
-    snapshot = _with_shipped(_snapshot(tmp_path))
-    _row(snapshot, "g-grok-c").update(source="#5310", pr="5770", round="2/3")
-    if kind == "stopped":
-        _stopped(snapshot, reason="superseded-by-sanctioned-intake/" * 30)
-    address = {**{k: a for k, (a, _) in LIVE.items()}, **RECORD}[kind]
-    server = _serve(tmp_path, {"fixture": snapshot})
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=375, height=800, deviceScaleFactor=1,
-                    mobile=True)
-        _open(chrome, f"http://127.0.0.1:{server.server_address[1]}/fixture/ticket.html#t={_quote(address)}",
-              f"document.querySelector('article.ticketpage[data-ticket=\"{address}\"] canvas.jd-journey')")
-        width = chrome.run("document.documentElement.scrollWidth")
-    finally:
-        chrome.close()
-        server.shutdown()
-    assert width == 375
-
-
-NO_JOB_SECTIONS = {"idle": ["Journey", "Can come next", "Run log", "Full state chart"],
-                   "shipped": ["Run summary", "Journey", "Run log", "Ended", "Full state chart"],
-                   "stopped": ["Why it stopped", "Journey", "Run log", "Full state chart"]}
 STORY_LIVE = ["journey", "story", "liverun", "checks", "next"]
 STORY_NO_JOB = ["journey", "story", "checks", "next"]
 STORY_ARTICLE = '<article class="jobpage ticketpage st-page" data-ticket="{}">'
@@ -654,72 +544,6 @@ def test_records_older_than_the_status_load_again_on_each_poll_until_the_ticket_
     out = run("owner/nowhere#1", [["poll", status], ["poll", status], ["count"]])
     assert out["steps"] == [{"tickets": 1}]
     assert _h1s(out["html"]["storyview"]) == ["Ticket not found"]
-
-
-NO_JOB = {
-    "idle": (lambda record: None, ("static", "#ff9e64"),
-             [("no reading", "in waiting-max"), ("0", "revise round"), ("1 hops", "1 off-chart")]),
-    "idle elsewhere": (lambda record: (record.update(state="building", state_age_seconds=4000),
-                                       record["visits"][-1].update(state="building")),
-                       (PX_STATE["held"]["effect"], PX_STATE["held"]["tint"]),
-                       [("1h 06m", "in building"), ("0", "revise round"), ("1 hops", "1 off-chart")]),
-}
-
-
-@needs_node
-@pytest.mark.parametrize("case", NO_JOB)
-def test_a_ticket_with_no_job_holds_still_and_leads_with_its_time_in_state(tmp_path: Path, case: str) -> None:
-    change, strip, tiles = NO_JOB[case]
-    snapshot = _snapshot(tmp_path)
-    change(snapshot[RECORDS][RECORD["idle"]])
-    for render, markup in _both(tmp_path, snapshot, RECORD["idle"]).items():
-        assert _sections(markup) == NO_JOB_SECTIONS["idle"], render
-        assert 'id="liverun-' not in markup, render
-        px = _hero_px(markup)
-        assert (px["data-px"], px["data-tint"], px["data-still"]) == (*strip, "true"), render
-        assert _ticket_tiles(markup) == tiles, render
-        assert _h1s(markup) == ["tracy-harris-coaching#5"], render
-        assert _tracker(markup) == "GitHub PR #5", render
-        assert 'class="bot ' not in markup, render
-
-
-def _notes(markup: str) -> list[str]:
-    log = re.search(r'<ol class="runlog">(.*?)</ol>', markup, re.S).group(1)
-    return re.findall(r'<span class="note">([^<]*)</span>', log)
-
-
-ENDED = {
-    "shipped": (lambda record: None, {"data-px": "off", "data-done": "true", "data-tint": "#9ece6a"},
-                [("1h 30m", "total, intake to merge"), ("2", "revise rounds"), ("2 hops", "0 off-chart")],
-                ["ticket arrives", "plan approved", "PR merged"]),
-    "stopped": (lambda record: None, {"data-px": "static", "data-tint": "#f7768e"},
-                [("no reading", "time stopped"), ("0 hops", "before it stopped"), ("none", "revise round")],
-                ["ticket arrives", "no direct transition on the chart"]),
-    "stopped at a known time": (lambda record: record["stopped"].update(at=NOW - 5400), {},
-                                [("1h 30m", "time stopped"), ("0 hops", "before it stopped"), ("none", "revise round")],
-                                ["ticket arrives", "no direct transition on the chart"]),
-    "stopped with no round": (lambda record: record.update(round=None), {},
-                              [("no reading", "time stopped"), ("0 hops", "before it stopped"), ("no round", "revise round")],
-                              ["ticket arrives", "no direct transition on the chart"]),
-}
-
-
-@needs_node
-@pytest.mark.parametrize("case", ENDED)
-def test_a_shipped_or_stopped_ticket_draws_its_record_without_live_run_or_next(tmp_path: Path, case: str) -> None:
-    change, strip, tiles, notes = ENDED[case]
-    address = RECORD[case.split()[0]]
-    snapshot = _with_shipped(_snapshot(tmp_path))
-    record = snapshot[RECORDS][address]
-    change(record)
-    for render, markup in _both(tmp_path, snapshot, address).items():
-        assert _sections(markup) == NO_JOB_SECTIONS[case.split()[0]], render
-        assert [state for _, state, _ in _rows(markup, "runlog")] == [v["state"] for v in record["visits"]], render
-        assert _notes(markup) == notes, render
-        assert _ticket_tiles(markup) == tiles, render
-        px = _hero_px(markup)
-        assert {k: px.get(k) for k in strip} == strip and px["data-still"] == "true", render
-
 
 
 def _text(fragment: str) -> str:
