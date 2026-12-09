@@ -211,6 +211,30 @@ def test_an_invalid_plan_section_is_returned_not_skipped() -> None:
     )
 
 
+def test_a_merge_only_ready_keeps_the_earlier_ready_section() -> None:
+    ready = comment("11", READY_HEADER + "\n" + ONE_SCENARIO.format(n=3), 2.0)
+    merge_only = comment("12", READY_HEADER + "\nMerged main.\n", 3.0)
+    assert qa_scenarios(None, None, [merge_only, ready]) == LiveScenarios(scenarios=(opens(3),), source_url=ready.url)
+
+
+def test_a_newer_invalid_ready_section_is_returned_not_skipped() -> None:
+    ready = comment("11", READY_HEADER + "\n" + ONE_SCENARIO.format(n=3), 2.0)
+    invalid = comment("12", READY_HEADER + "\n## Verify, live\n- qa-1 (ac-1): Open the case.\n", 3.0)
+    merge_only = comment("13", READY_HEADER + "\nMerged main.\n", 4.0)
+    assert qa_scenarios(None, None, [ready, invalid, merge_only]) == InvalidSection(
+        line=3, text="- qa-1 (ac-1): Open the case.", reason="qa-1 has no Pass: line", source_url=invalid.url
+    )
+
+
+def test_an_earlier_plan_section_wins_over_ready_sections_after_a_bare_plan() -> None:
+    plan = comment("10", PLAN_HEADER + "\n" + ONE_SCENARIO.format(n=1), 1.0)
+    ready = comment("11", READY_HEADER + "\n" + ONE_SCENARIO.format(n=2), 2.0)
+    bare_plan = comment("12", PLAN_HEADER + "\n## Plan\nMap ac-1.\n", 3.0)
+    assert qa_scenarios(None, None, [bare_plan, ready, plan]) == LiveScenarios(
+        scenarios=(opens(1),), source_url=plan.url
+    )
+
+
 def test_comments_without_a_header_or_section_give_nothing() -> None:
     assert qa_scenarios(None, None, [comment("1", EXAMPLE, 1.0)]) == LiveScenarios()
     assert qa_scenarios(None, None, [comment("2", PLAN_HEADER + "\n## Plan\n", 1.0)]) == LiveScenarios()

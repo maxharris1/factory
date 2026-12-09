@@ -10,11 +10,12 @@ criteria are given and a `qa` tag no longer matches the brief's check, or a
 check's ac id is gone, the result is an `EditedTag` naming the first such
 ac id.
 
-Without a plan in the brief, the scenarios come from the latest `kind=plan`
-comment's `## Verify, live` section. When there is no plan, or its section is
-missing or empty, they come from the latest `kind=ready` comment's. A plan
-whose section is invalid is returned as invalid; a later ready does not
-replace it.
+Without a plan in the brief, the scenarios come from the newest `kind=plan`
+comment with a non-empty `## Verify, live` section. When no plan has one,
+they come from the newest `kind=ready` comment with one, so a merge-only
+ready that drops the section keeps the earlier ready's. The newest section
+that is invalid is returned as invalid; neither an older section nor a ready
+replaces it.
 
 From 2026-12-15T00:00Z (LIVE_SECTION_CUTOFF) QA journeys come from the
 ticket's `Features:` line and `qa:` criteria. A plan or ready posted at or
@@ -266,22 +267,22 @@ def _steps(plan: QaPlan, check: QaCheck, new: set[str]) -> str:
 
 
 def _live_scenarios(comments: Sequence[Comment]) -> LiveScenarios | InvalidSection:
-    """The latest plan's section, else the latest ready's. See the module doc."""
-    latest: dict[str, Comment] = {}
-    for comment in sorted(comments, key=_comment_order):
+    """The newest plan section, else the newest ready section. See the module doc."""
+    by_kind: dict[str, list[Comment]] = {kind: [] for kind in SOURCE_KINDS}
+    for comment in sorted(comments, key=_comment_order, reverse=True):
         try:
             kind = parse_comment(comment.body).as_dict()["kind"]
         except HandoffError:
             continue
-        if kind in SOURCE_KINDS:
-            latest[kind] = comment
+        if kind in by_kind:
+            by_kind[kind].append(comment)
     for kind in SOURCE_KINDS:
-        comment = latest.get(kind)
-        if comment is None or live_section_refusal(comment.body, comment.created_at) is not None:
-            continue
-        found = _parse_live(comment.body)
-        if found != LiveScenarios():
-            return replace(found, source_url=comment.url)
+        for comment in by_kind[kind]:
+            if live_section_refusal(comment.body, comment.created_at) is not None:
+                continue
+            found = _parse_live(comment.body)
+            if found != LiveScenarios():
+                return replace(found, source_url=comment.url)
     return LiveScenarios()
 
 
