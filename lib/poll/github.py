@@ -1,4 +1,4 @@
-"""gh argv, route and pull request helpers for the poll source."""
+"""gh argv, route and pull request helpers."""
 
 from __future__ import annotations
 

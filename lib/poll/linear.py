@@ -1,4 +1,4 @@
-"""Linear queries, budgets and pure helpers for the poll source."""
+"""Linear queries, budgets and pure helpers."""
 
 from __future__ import annotations
 

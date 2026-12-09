@@ -1,4 +1,4 @@
-"""Risk headers and SQL migration lexing for the poll source."""
+"""Risk headers and SQL migration lexing."""
 
 from __future__ import annotations
 

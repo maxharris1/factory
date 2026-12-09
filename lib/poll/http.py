@@ -1,4 +1,4 @@
-"""The urllib transport with a hard cutoff; it knows nothing about Linear."""
+"""urllib HTTP transport with a hard cutoff."""
 
 from __future__ import annotations
 
