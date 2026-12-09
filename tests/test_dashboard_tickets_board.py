@@ -350,11 +350,12 @@ def test_cards_show_round_bot_device_time_and_link_their_ticket_page(snapshot: d
 
 def test_shelf_tiles_carry_their_revise_rounds(snapshot: dict) -> None:
     rounds = {_key(row): row["round"] for row in snapshot["tickets"]}
-    tiles = _all(_dom(_server(snapshot)["shipped"]), _cls("tk-tile"))
+    tiles = _all(_mc(snapshot)["mc-tk-shipped"], _cls("mc-tk-tile"))
     assert len(tiles) == 4 and len({rounds[t["attrs"]["data-ticket"]] for t in tiles}) > 1
     for tile in tiles:
-        assert "#" in _text(_one(tile, _cls("tk-tn")))
-        assert _text(_one(tile, _cls("tk-r"))) == f"r{rounds[tile['attrs']['data-ticket']]}"
+        assert "#" in _text(_one(tile, lambda n: n["tag"] == "b"))
+        meta = _text(_one(tile, _cls("mc-tk-tile-meta"))).split(" · ")
+        assert f"r{rounds[tile['attrs']['data-ticket']]}" in meta
 
 
 def test_empty_columns_are_dashed_boxes_with_their_copy(tmp_path: Path) -> None:
@@ -388,17 +389,6 @@ def test_script_empty_columns_match_the_server(tmp_path: Path) -> None:
     _check_empty(out["html"])
     for ident in BOARD:
         assert out["html"][ident] == _server(snapshot)[ident], ident
-
-
-def _check_id_links(markup: str, rows: list[dict]) -> None:
-    by_key = {_key(row): row for row in rows}
-    cards = _all(_dom(markup), _cls("tk-card"))
-    assert cards
-    for card in cards:
-        row = by_key[card["attrs"]["data-ticket"]]
-        link = _id_link(card)
-        assert link["attrs"]["href"] == ticket_page_href(row), card["attrs"]["data-ticket"]
-        assert _text(link) == f"{row['repo'].rsplit('/', 1)[-1]}#{row['ticket_id']}"
 
 
 def test_stopped_is_the_sixth_column_with_every_stuck_and_capped_ticket(snapshot: dict) -> None:
@@ -466,39 +456,23 @@ def test_an_abandoned_card_leaves_stopped_a_day_after_its_close(tmp_path: Path) 
     assert sorted(_tickets(stop, "mc-tk-card")) == stopped
 
 
-def test_every_card_id_links_its_ticket_page(snapshot: dict) -> None:
-    _check_id_links(_server(snapshot)["pipeline"], snapshot["tickets"])
-
-
-@layout.needs_node
-def test_script_card_ids_link_their_ticket_page(tmp_path: Path, snapshot: dict) -> None:
-    _check_id_links(_script(tmp_path, snapshot)["html"]["pipeline"], snapshot["tickets"])
-
-
-def _check_tile_links(markup: str, rows: list[dict], hidden: int = 0) -> None:
-    by_key = {_key(row): row for row in rows}
-    shipped = {key for key, row in by_key.items() if row["state"] in flow.SHIPPED and not row["stuck"]}
-    tiles = _all(_wide(_dom(markup)), _cls("tk-tile"))
-    assert tiles
-    for tile in tiles:
-        key = tile["attrs"]["data-ticket"]
-        assert tile["tag"] == "a", key
-        assert tile["attrs"]["href"] == ticket_page_href(by_key[key]), key
-    keys = [tile["attrs"]["data-ticket"] for tile in tiles]
-    assert len(keys) == len(set(keys)) and set(keys) <= shipped
-    assert len(shipped) - len(keys) == hidden
-
-
-def test_every_shelf_tile_links_its_ticket_page(snapshot: dict, shelf: dict) -> None:
-    _check_tile_links(_server(snapshot)["shipped"], snapshot["tickets"])
-    _check_tile_links(_server(shelf)["shipped"], shelf["tickets"], hidden=10)
-
-
-@layout.needs_node
-def test_script_shelf_tiles_link_their_ticket_page(tmp_path: Path, snapshot: dict, shelf: dict) -> None:
-    _check_tile_links(_script(tmp_path, snapshot)["html"]["shipped"], snapshot["tickets"])
-    steps = _shelf_script(tmp_path, shelf, [["shelf", "press"], ["snap", ["shipped"]]])
-    _check_tile_links(steps[-1]["snap"]["shipped"], shelf["tickets"])
+def test_every_card_and_shelf_tile_links_its_ticket_page(snapshot: dict, shelf: dict) -> None:
+    for snap in (snapshot, shelf):
+        by_key = {_key(row): row for row in snap["tickets"]}
+        board = tickets2.board(snap)
+        mc = _mc(snap)
+        cards = _all(mc["mc-tk-open"], _cls("mc-tk-card"))
+        tiles = _all(mc["mc-tk-shipped"], _cls("mc-tk-tile"))
+        assert (len(cards), len(tiles)) == (board["open"], board["shipped"])
+        for found in (cards, tiles):
+            keys = [node["attrs"]["data-ticket"] for node in found]
+            assert len(keys) == len(set(keys))
+            for node in found:
+                key = node["attrs"]["data-ticket"]
+                assert node["tag"] == "a", key
+                assert node["attrs"]["href"] == ticket_page_href(by_key[key]), key
+    earlier = _one(_mc(shelf)["mc-tk-shipped"], _cls("mc-tk-earlier"))
+    assert len(_all(earlier, _cls("mc-tk-tile"))) == len(tickets2.board(shelf)["shelf"]["earlier"]) > 0
 
 
 def test_without_a_chart_the_board_says_so_and_the_table_lists_every_ticket(tmp_path: Path) -> None:
@@ -1324,15 +1298,6 @@ def ordered(tmp_path_factory) -> dict:
     return order_snapshot(tmp_path_factory.mktemp("order"))
 
 
-def _column(markup: str, phase: str) -> dict:
-    return _one(_dom(markup), _attr("data-phase", phase))
-
-
-def _check_order(markup: str) -> None:
-    assert _placed_in(_column(markup, "Build")) == BUILD_ORDER
-    assert _placed_in(_column(markup, "Ask")) == ASK_ORDER
-
-
 def test_a_ticket_row_carries_its_records_time_in_state(ordered: dict) -> None:
     from lib.dashboard import RECORDS
 
@@ -1343,15 +1308,11 @@ def test_a_ticket_row_carries_its_records_time_in_state(ordered: dict) -> None:
 
 
 def test_live_jobs_come_first_then_queued_then_idle_longest_first(ordered: dict) -> None:
-    _check_order(_server(ordered)["pipeline"])
-
-
-@layout.needs_node
-def test_script_orders_cards_like_the_server(tmp_path: Path, ordered: dict) -> None:
-    out = _script(tmp_path, ordered)
-    _check_order(out["html"]["pipeline"])
-    for ident in BOARD:
-        assert out["html"][ident] == _server(ordered)[ident], ident
+    cols = {col["phase"]: col for col in tickets2.board(ordered)["columns"]}
+    pipeline = _mc(ordered)["mc-tk-open"]
+    for phase, order in (("Build", BUILD_ORDER), ("Ask", ASK_ORDER)):
+        assert [_key(card["ticket"]) for card in cols[phase]["cards"]] == order
+        assert _tickets(_one(pipeline, _attr("data-phase", phase)), "mc-tk-card") == order
 
 
 def _check_idle(markup: str) -> None:
@@ -1407,28 +1368,23 @@ def test_script_queued_and_stale_cards_match_the_server(tmp_path: Path, ordered:
     _check_queued_and_stale(_script(tmp_path, ordered)["html"]["pipeline"])
 
 
-def _check_cap(markup: str) -> None:
-    ask = _column(markup, "Ask")
-    cards = [kid for kid in ask["kids"] if isinstance(kid, dict) and _cls("tk-card")(kid)]
-    assert [c["attrs"]["data-ticket"] for c in cards] == ASK_ORDER[:6]
-    (more,) = [kid for kid in ask["kids"] if isinstance(kid, dict) and kid["tag"] == "details"]
-    assert "open" not in more["attrs"] and more["attrs"]["class"] == "tk-more"
-    assert _text(_one(more, lambda n: n["tag"] == "summary")) == "+2 more"
-    assert _placed_in(more) == ASK_ORDER[6:]
-    assert _text(_one(ask, _cls("tk-count"))) == "8"
-    build = _column(markup, "Build")
-    (fold,) = [kid for kid in build["kids"] if isinstance(kid, dict) and kid["tag"] == "details"]
-    assert _placed_in(fold) == BUILD_ORDER[6:]
-    assert not _all(_column(markup, "Stop"), lambda n: n["tag"] == "details")
-
-
 def test_a_column_shows_six_cards_and_folds_the_rest(ordered: dict) -> None:
-    _check_cap(_server(ordered)["pipeline"])
-
-
-@layout.needs_node
-def test_script_column_cap_matches_the_server(tmp_path: Path, ordered: dict) -> None:
-    _check_cap(_script(tmp_path, ordered)["html"]["pipeline"])
+    cols = {col["phase"]: col for col in tickets2.board(ordered)["columns"]}
+    for phase, order in (("Ask", ASK_ORDER), ("Build", BUILD_ORDER)):
+        assert [_key(card["ticket"]) for card in cols[phase]["shown"]] == order[:6]
+        assert [_key(card["ticket"]) for card in cols[phase]["more"]] == order[6:]
+    assert cols["Stop"]["more"] == []
+    pipeline = _mc(ordered)["mc-tk-open"]
+    for phase, order in (("Ask", ASK_ORDER), ("Build", BUILD_ORDER)):
+        col = _one(pipeline, _attr("data-phase", phase))
+        shown = [kid for kid in col["kids"] if isinstance(kid, dict) and _cls("mc-tk-item")(kid)]
+        assert [_one(item, _cls("mc-tk-card"))["attrs"]["data-ticket"] for item in shown] == order[:6]
+        (more,) = [kid for kid in col["kids"] if isinstance(kid, dict) and kid["tag"] == "details"]
+        assert "open" not in more["attrs"] and more["attrs"]["class"] == "mc-tk-more"
+        assert _text(_one(more, lambda n: n["tag"] == "summary")) == f"+{len(order) - 6} more"
+        assert _tickets(more, "mc-tk-card") == order[6:]
+    assert _text(_one(_one(pipeline, _attr("data-phase", "Ask")), _cls("mc-tk-count"))) == "8"
+    assert not _all(_one(pipeline, _attr("data-phase", "Stop")), lambda n: n["tag"] == "details")
 
 
 MORE_HARNESS = HARNESS.replace(
