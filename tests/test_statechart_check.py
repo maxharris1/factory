@@ -153,6 +153,8 @@ case $cfg in
   omit-visual-guard.cfg) {omit_visual_guard} ;;
   Convergence.cfg) {convergence} ;;
   CiResume.cfg) {ci_resume} ;;
+  OrchestratorLiveness.cfg) {liveness} ;;
+  no-fairness.cfg) {no_fairness} ;;
 esac
 exit 0
 """
@@ -164,6 +166,8 @@ PROBE_RULES = ("EarlierRevises", "RebaseReviewGetsNoRound")
 PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(PROBE_RULES)}\\n' > \"$out/report.md\""
 CI_PROBE_RULES = ("ShipOnlyOnGreenHead", "GateCountsRedHeads", "ThirdRedStops")
 CI_PROBE_HOLDS = f"printf '## Rules that hold\\n{', '.join(CI_PROBE_RULES)}\\n' > \"$out/report.md\""
+LIVENESS_HOLDS = "printf '## Rules that hold\\nNoSilentStall, WaitingHasEscape\\n' > \"$out/report.md\""
+NO_FAIRNESS_BREAKS = "breaks NoSilentStall '1. intake'"
 BREAK_FIXTURES = {
     "omit-stack-guard": ("NoShipIntoParent", "ship = merge, QA covers the head", "merged"),
     "omit-hold-guard": (
@@ -194,6 +198,8 @@ def fixture_breaks(**override: str) -> dict[str, str]:
     }
     cases["convergence"] = PROBE_HOLDS
     cases["ci_resume"] = CI_PROBE_HOLDS
+    cases["liveness"] = LIVENESS_HOLDS
+    cases["no_fairness"] = NO_FAIRNESS_BREAKS
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -234,7 +240,7 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
 
     if passes:
         assert result.returncode == 0, result.stderr
-        assert "19/19 model transitions export" in result.stdout
+        assert "19/21 model transitions export" in result.stdout
         assert "statechart ok" in result.stdout
         assert json.loads((tmp_path / "transitions.json").read_text())["transitions"] == [["intake", "planning"]]
     else:
@@ -718,7 +724,7 @@ def test_committed_transitions_json_matches_the_model() -> None:
     assert sorted(edges - pairs) == []
 
 
-def passing_env(tmp_path: Path) -> dict[str, str]:
+def passing_env(tmp_path: Path, **override: str) -> dict[str, str]:
     _bin_dir, env = sandbox(tmp_path)
     fake = tmp_path / "statechart"
     write_tool(
@@ -728,7 +734,7 @@ def passing_env(tmp_path: Path) -> dict[str, str]:
             t1_steps="1. brief and acceptance criteria posted: questions",
             qa_guard=QA_GUARD_BREAKS,
             trb=TRB_BREAKS,
-            **fixture_breaks(),
+            **fixture_breaks(**override),
         ),
     )
     env["STATECHART"] = str(fake)
@@ -745,7 +751,7 @@ def test_check_sh_check_passes_when_fresh(tmp_path: Path) -> None:
     result = run_check(env, "--check")
 
     assert result.returncode == 0, result.stderr
-    assert "19/19 model transitions export" in result.stdout
+    assert "19/21 model transitions export" in result.stdout
     assert "statechart ok" in result.stdout
     assert target.read_bytes() == written
 
@@ -797,8 +803,15 @@ def test_check_sh_write_mode_normalizes_the_file(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "args",
-    [["--bogus"], ["check"], ["--check", "--check"], ["--check", "extra"]],
-    ids=["bogus", "no-dashes", "twice", "extra"],
+    [
+        ["--bogus"],
+        ["check"],
+        ["--check", "--check"],
+        ["--check", "extra"],
+        ["safety", "liveness"],
+        ["liveness", "liveness"],
+    ],
+    ids=["bogus", "no-dashes", "twice", "extra", "two-parts", "part-twice"],
 )
 def test_check_sh_rejects_unknown_arguments(tmp_path: Path, args: list[str]) -> None:
     env = passing_env(tmp_path)
@@ -807,6 +820,88 @@ def test_check_sh_rejects_unknown_arguments(tmp_path: Path, args: list[str]) -> 
 
     assert result.returncode == 2
     assert "usage:" in result.stderr
-    assert "[--check]" in result.stderr
+    assert "[--check] [safety|liveness]" in result.stderr
     assert result.stdout == ""
     assert not (tmp_path / "transitions.json").exists()
+
+
+def test_check_sh_runs_the_liveness_steps(tmp_path: Path) -> None:
+    result = run_check(passing_env(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    assert "liveness under weak fairness" in result.stdout
+    assert "fixture with no fairness" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("liveness", "message"),
+    [
+        (
+            "printf '## Rules that hold\\nWaitingHasEscape\\n' > \"$out/report.md\"",
+            "liveness report did not check NoSilentStall",
+        ),
+        (
+            "printf '## Rules that hold\\nNoSilentStall, WaitingHasEscape\\n"
+            "## Rules not checked\\nNoSilentStall\\n' > \"$out/report.md\"",
+            "liveness report has rules not checked",
+        ),
+        ("breaks NoSilentStall '1. intake'", "liveness exited 1, expected 0"),
+    ],
+    ids=["left-out", "not-checked", "breaks"],
+)
+def test_check_sh_fails_when_the_liveness_check_does_not_hold(
+    tmp_path: Path,
+    liveness: str,
+    message: str,
+) -> None:
+    result = run_check(passing_env(tmp_path, liveness=liveness))
+
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+def test_check_sh_fails_when_the_no_fairness_fixture_does_not_break(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, no_fairness="printf '## Rules that hold\\nNoSilentStall\\n' > \"$out/report.md\"")
+
+    result = run_check(env)
+
+    assert result.returncode != 0
+    assert "no-fairness exited 0, expected 1" in result.stderr
+
+
+def steps_run(stdout: str) -> list[int]:
+    return [int(n) for n in re.findall(r"^(\d+)/21 ", stdout, re.M)]
+
+
+@pytest.mark.parametrize("args", [["safety"], ["--check", "safety"], ["safety", "--check"]])
+def test_check_sh_safety_runs_steps_1_to_19(tmp_path: Path, args: list[str]) -> None:
+    env = passing_env(tmp_path, liveness="exit 1", no_fairness="exit 1")
+    if "--check" in args:
+        assert run_check(env, "safety").returncode == 0
+
+    result = run_check(env, *args)
+
+    assert result.returncode == 0, result.stderr
+    assert steps_run(result.stdout) == list(range(1, 20))
+    assert result.stdout.endswith("statechart ok\n")
+
+
+def test_check_sh_liveness_runs_steps_20_and_21(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, convergence="exit 1", ci_resume="exit 1")
+
+    result = run_check(env, "liveness")
+
+    assert result.returncode == 0, result.stderr
+    assert steps_run(result.stdout) == [20, 21]
+    assert result.stdout.endswith("statechart ok\n")
+    assert not (tmp_path / "transitions.json").exists()
+
+
+def test_check_sh_liveness_fails_when_the_liveness_check_breaks(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, liveness="breaks NoSilentStall '1. intake'")
+
+    result = run_check(env, "liveness")
+
+    assert result.returncode != 0
+    assert "liveness exited 1, expected 0" in result.stderr
+    assert "statechart ok" not in result.stdout

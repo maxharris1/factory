@@ -2,15 +2,29 @@
 # /statechart check for the section 4 ticket loop.
 # Phase 1 and the T9-enabled model must pass TLC. The drawing configs must
 # match the section 4.1 state names.
+# "safety" runs steps 1-19, "liveness" runs 20-21, and neither runs all.
 set -eu
 
-check_mode=0
-if [ "$#" -eq 1 ] && [ "$1" = "--check" ]; then
-  check_mode=1
-elif [ "$#" -ne 0 ]; then
-  echo "usage: $0 [--check]" >&2
+usage() {
+  echo "usage: $0 [--check] [safety|liveness]" >&2
   exit 2
-fi
+}
+
+check_mode=0
+part=all
+for arg do
+  case $arg in
+    --check)
+      [ "$check_mode" -eq 0 ] || usage
+      check_mode=1
+      ;;
+    safety | liveness)
+      [ "$part" = all ] || usage
+      part=$arg
+      ;;
+    *) usage ;;
+  esac
+done
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 spec=$root/model/Orchestrator.tla
@@ -182,195 +196,224 @@ expect_clean() {
   fi
 }
 
-echo "1/19 phase 1 model (T9 off)"
-run_statechart "$root/model/Orchestrator.cfg"
-expect_clean "phase 1" 0
-grep -q '^## Rules that hold$' "$RUN_OUT/report.md" || fail "phase 1 report has no holding rules"
-grep -q 'T1KindGo' "$RUN_OUT/report.md" || fail "phase 1 report did not check T1KindGo"
-grep -q 'T1PDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check T1PDecided"
-grep -q 'Phase1T9Off' "$RUN_OUT/report.md" || fail "phase 1 report did not check Phase1T9Off"
-grep -q 'HandoffCountsApprovedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check HandoffCountsApprovedRound"
-grep -q 'ReopenHoldOnlyAtWork' "$RUN_OUT/report.md" || fail "phase 1 report did not check ReopenHoldOnlyAtWork"
-grep -q 'ShipNeedsCoveredQa' "$RUN_OUT/report.md" || fail "phase 1 report did not check ShipNeedsCoveredQa"
-grep -q 'QaResultFromRun' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaResultFromRun"
-grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaRunsInReview"
-grep -q 'VisualHoldNeedsOk' "$RUN_OUT/report.md" || fail "phase 1 report did not check VisualHoldNeedsOk"
-grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseDecided"
-grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatDecided"
-grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
-grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseKeepsExtra"
-grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReviewsAtR"
-grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatCountsStoppedRound"
-for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
-done
-for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
-done
-for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided ResumeKeepsCi GrantKeepsGate RedCountedOnce; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
-done
-for rule in EngineDecided EngineEscalatesConvergence EngineScopedToStops; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
-done
-if grep -q ' breaks$' "$RUN_OUT/report.md"; then
-  fail "phase 1 report contains a broken rule"
+check_safety() {
+  echo "1/21 phase 1 model (T9 off)"
+  run_statechart "$root/model/Orchestrator.cfg"
+  expect_clean "phase 1" 0
+  grep -q '^## Rules that hold$' "$RUN_OUT/report.md" || fail "phase 1 report has no holding rules"
+  grep -q 'T1KindGo' "$RUN_OUT/report.md" || fail "phase 1 report did not check T1KindGo"
+  grep -q 'T1PDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check T1PDecided"
+  grep -q 'Phase1T9Off' "$RUN_OUT/report.md" || fail "phase 1 report did not check Phase1T9Off"
+  grep -q 'HandoffCountsApprovedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check HandoffCountsApprovedRound"
+  grep -q 'ReopenHoldOnlyAtWork' "$RUN_OUT/report.md" || fail "phase 1 report did not check ReopenHoldOnlyAtWork"
+  grep -q 'ShipNeedsCoveredQa' "$RUN_OUT/report.md" || fail "phase 1 report did not check ShipNeedsCoveredQa"
+  grep -q 'QaResultFromRun' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaResultFromRun"
+  grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaRunsInReview"
+  grep -q 'VisualHoldNeedsOk' "$RUN_OUT/report.md" || fail "phase 1 report did not check VisualHoldNeedsOk"
+  grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseDecided"
+  grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatDecided"
+  grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
+  grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseKeepsExtra"
+  grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReviewsAtR"
+  grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatCountsStoppedRound"
+  for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
+  done
+  for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
+  done
+  for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided ResumeKeepsCi GrantKeepsGate RedCountedOnce; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
+  done
+  for rule in EngineDecided EngineEscalatesConvergence EngineScopedToStops; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "phase 1 report did not check $rule"
+  done
+  if grep -q ' breaks$' "$RUN_OUT/report.md"; then
+    fail "phase 1 report contains a broken rule"
+  fi
+
+  echo "2/21 model with T9 enabled"
+  run_statechart "$root/model/OrchestratorAll.cfg"
+  expect_clean "T9-enabled" 0
+  grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
+  grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseDecided"
+  grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatDecided"
+  grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseSpendsNoRound"
+  grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseKeepsExtra"
+  grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReviewsAtR"
+  grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatCountsStoppedRound"
+  grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "T9-enabled report did not check QaRunsInReview"
+  grep -q 'VisualHoldNeedsOk' "$RUN_OUT/report.md" || fail "T9-enabled report did not check VisualHoldNeedsOk"
+  for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
+  done
+  for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
+  done
+  for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided ResumeKeepsCi GrantKeepsGate RedCountedOnce; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
+  done
+  for rule in EngineDecided EngineEscalatesConvergence EngineScopedToStops; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
+  done
+  if grep -q ' breaks$' "$RUN_OUT/report.md"; then
+    fail "T9-enabled report contains a broken rule"
+  fi
+
+  echo "3/21 phase 1 chart"
+  run_statechart "$root/model/chart.cfg"
+  expect_clean "phase 1 chart" 0
+  got=$(state_labels "$RUN_OUT/chart.mmd")
+  want=$(printf '%s\n' "$phase1_states" | sort)
+  [ "$got" = "$want" ] || fail "phase 1 chart states are not section 4.1 without post-merge"
+  if state_labels "$RUN_OUT/chart.mmd" | grep -qx 'post-merge'; then
+    fail "phase 1 chart reached post-merge"
+  fi
+  grep -q 'kind=go' "$RUN_OUT/chart.mmd" || fail "phase 1 chart has no kind=go handoff"
+
+  echo "4/21 section 4.1 chart"
+  run_statechart "$root/model/chart-all.cfg"
+  expect_clean "section 4.1 chart" 0
+  got=$(state_labels "$RUN_OUT/chart.mmd")
+  want=$(printf '%s\n' "$section41" | sort)
+  [ "$got" = "$want" ] || fail "section 4.1 chart states do not match"
+  grep -q 'kind=go, queue build' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=go build"
+  grep -q 'kind=go, queue plan' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=go plan"
+  grep -q 'trusted builder posts kind=plan' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=plan"
+  grep -q 'project has a post-merge check' "$RUN_OUT/chart.mmd" || fail "chart is missing T9"
+  grep -q 'Max hands it off' "$RUN_OUT/chart.mmd" || fail "chart is missing Max's hand-off"
+  grep -q 'plan over the size line with a split, file the parts' "$RUN_OUT/chart.mmd" || fail "chart is missing the plan auto-split"
+  grep -q 'trusted kind=rebase, rebase-only fix' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=rebase"
+  grep -q 'parent merged, retarget rebase, one scoped review' "$RUN_OUT/chart.mmd" || fail "chart is missing the stacked retarget review"
+  grep -q 'REVISE repeats a blocking finding, the fix waits for Max' "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop"
+  grep -q "approver's go at a repeat stop, the paused fix resumes" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's release"
+  grep -q "approver's go names Overrule the finding at a repeat stop" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's Overrule"
+  grep -q 'REVISE at the cap, still converging, one more round' "$RUN_OUT/chart.mmd" || fail "chart is missing Continue"
+  grep -q 'REVISE with a second flat round, stalled' "$RUN_OUT/chart.mmd" || fail "chart is missing Stalled"
+  grep -q 'ready, CI pending, start_before_ci' "$RUN_OUT/chart.mmd" || fail "chart is missing the pending-CI ready"
+  grep -q 'REVISE on red CI, CI fix' "$RUN_OUT/chart.mmd" || fail "chart is missing the red-CI REVISE"
+  grep -q '3rd red CI at a verdict' "$RUN_OUT/chart.mmd" || fail "chart is missing the 3rd red CI at a verdict"
+  grep -q 'APPROVE with QA FAIL, fix round' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL fix round"
+  grep -q 'APPROVE with QA FAIL at the cap' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL cap"
+  grep -q 'QA drift FAIL' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA drift park"
+  grep -q "QA PASS with visual evidence, held for an approver's OK" "$RUN_OUT/chart.mmd" || fail "chart is missing the visual QA hold"
+  drawn=$(mktemp)
+  add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
+  diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"
+
+  echo "5/21 fixture omitting T1"
+  run_statechart "$root/model/fixtures/omit-t1.cfg"
+  expect_clean "omit-t1" 1
+  expect_break "omit-t1" T1KindGo questions
+
+  echo "6/21 fixture omitting T1P"
+  run_statechart "$root/model/fixtures/omit-t1p.cfg"
+  expect_clean "omit-t1p" 1
+  expect_break "omit-t1p" T1PDecided planning
+
+  echo "7/21 fixture dropping the covered guard on ship = merge"
+  run_statechart "$root/model/fixtures/omit-ship-guard.cfg"
+  expect_clean "omit-ship-guard" 1
+  expect_break "omit-ship-guard" ShipPinnedToCoveredHead merged
+
+  echo "8/21 fixture dropping the QA guard on APPROVE"
+  run_statechart "$root/model/fixtures/omit-qa-guard.cfg"
+  expect_clean "omit-qa-guard" 1
+  expect_break "omit-qa-guard" ShipNeedsCoveredQa merged
+
+  echo "9/21 fixture dropping the visual guard on ship = merge"
+  run_statechart "$root/model/fixtures/omit-visual-guard.cfg"
+  expect_clean "omit-visual-guard" 1
+  expect_break "omit-visual-guard" VisualHoldNeedsOk merged
+
+  echo "10/21 fixture omitting TRB"
+  run_statechart "$root/model/fixtures/omit-trb.cfg"
+  expect_clean "omit-trb" 1
+  expect_break "omit-trb" RebaseDecided review
+
+  echo "11/21 fixture dropping the stacked guard on ship = merge"
+  run_statechart "$root/model/fixtures/omit-stack-guard.cfg"
+  expect_clean "omit-stack-guard" 1
+  expect_break "omit-stack-guard" NoShipIntoParent merged
+
+  echo "12/21 fixture letting a held stacked child start a job"
+  run_statechart "$root/model/fixtures/omit-hold-guard.cfg"
+  expect_clean "omit-hold-guard" 1
+  expect_break "omit-hold-guard" StackHeldStartsNoJob ship
+
+  echo "13/21 fixture omitting TST"
+  run_statechart "$root/model/fixtures/omit-tst.cfg"
+  expect_clean "omit-tst" 1
+  expect_break "omit-tst" StackDecided ship
+
+  echo "14/21 fixture letting the scoped review spend a round"
+  run_statechart "$root/model/fixtures/omit-stack-round.cfg"
+  expect_clean "omit-stack-round" 1
+  expect_break "omit-stack-round" StackSpendsNoRound review
+
+  echo "15/21 fixture dropping the stall on a second flat round"
+  run_statechart "$root/model/fixtures/omit-stall.cfg"
+  expect_clean "omit-stall" 1
+  expect_break "omit-stall" StalledStops fixing
+
+  echo "16/21 convergence against the REVISEs of earlier rounds"
+  run_statechart "$root/model/Convergence.cfg" "$root/model/Convergence.tla"
+  expect_clean "convergence probe" 0
+  for rule in EarlierRevises RebaseReviewGetsNoRound; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "convergence probe did not check $rule"
+  done
+  if grep -q ' breaks$' "$RUN_OUT/report.md"; then
+    fail "convergence probe report contains a broken rule"
+  fi
+
+  echo "17/21 fixture dropping the CI guard on APPROVE"
+  run_statechart "$root/model/fixtures/omit-ci-guard.cfg"
+  expect_clean "omit-ci-guard" 1
+  expect_break "omit-ci-guard" ShipNeedsGreenCi ship
+
+  echo "18/21 CI and the red gate across same-head resumes and round grants"
+  run_statechart "$root/model/CiResume.cfg" "$root/model/CiResume.tla"
+  expect_clean "CI resume probe" 0
+  for rule in ShipOnlyOnGreenHead GateCountsRedHeads ThirdRedStops; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "CI resume probe did not check $rule"
+  done
+  if grep -q ' breaks$' "$RUN_OUT/report.md"; then
+    fail "CI resume probe report contains a broken rule"
+  fi
+
+  echo "19/21 model transitions export"
+  if [ "$check_mode" -eq 1 ]; then
+    python3 -I "$root/model/export_transitions.py" --check --tla2tools "$TLA2TOOLS"
+  else
+    python3 -I "$root/model/export_transitions.py" --tla2tools "$TLA2TOOLS"
+  fi
+}
+
+check_liveness() {
+  echo "20/21 liveness under weak fairness"
+  run_statechart "$root/model/OrchestratorLiveness.cfg"
+  expect_clean liveness 0
+  for rule in NoSilentStall WaitingHasEscape; do
+    grep -q "$rule" "$RUN_OUT/report.md" || fail "liveness report did not check $rule"
+  done
+  if grep -q '^## Rules not checked$' "$RUN_OUT/report.md"; then
+    fail "liveness report has rules not checked"
+  fi
+  if grep -q ' breaks$' "$RUN_OUT/report.md"; then
+    fail "liveness report contains a broken rule"
+  fi
+
+  # A lasso has no single end state, so only the break itself is checked.
+  echo "21/21 fixture with no fairness"
+  run_statechart "$root/model/fixtures/no-fairness.cfg"
+  expect_clean no-fairness 1
+  grep -q '^## NoSilentStall breaks$' "$RUN_OUT/report.md" || fail "no-fairness did not break NoSilentStall"
+}
+
+if [ "$part" != liveness ]; then
+  check_safety
 fi
-
-echo "2/19 model with T9 enabled"
-run_statechart "$root/model/OrchestratorAll.cfg"
-expect_clean "T9-enabled" 0
-grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
-grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseDecided"
-grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatDecided"
-grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseSpendsNoRound"
-grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseKeepsExtra"
-grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReviewsAtR"
-grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatCountsStoppedRound"
-grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "T9-enabled report did not check QaRunsInReview"
-grep -q 'VisualHoldNeedsOk' "$RUN_OUT/report.md" || fail "T9-enabled report did not check VisualHoldNeedsOk"
-for rule in NoShipIntoParent StackHeldStartsNoJob StackDecided StackSpendsNoRound; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
-done
-for rule in ConvergenceDecided StalledStops ContinueNeverCaps; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
-done
-for rule in CiAtReviewedHead ReadyRecordsGreen ParkKeepsCi ShipNeedsGreenCi PendingReviewNeedsKey StartBeforeCiDecided ResumeKeepsCi GrantKeepsGate RedCountedOnce; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
-done
-for rule in EngineDecided EngineEscalatesConvergence EngineScopedToStops; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "T9-enabled report did not check $rule"
-done
-if grep -q ' breaks$' "$RUN_OUT/report.md"; then
-  fail "T9-enabled report contains a broken rule"
+if [ "$part" != safety ]; then
+  check_liveness
 fi
-
-echo "3/19 phase 1 chart"
-run_statechart "$root/model/chart.cfg"
-expect_clean "phase 1 chart" 0
-got=$(state_labels "$RUN_OUT/chart.mmd")
-want=$(printf '%s\n' "$phase1_states" | sort)
-[ "$got" = "$want" ] || fail "phase 1 chart states are not section 4.1 without post-merge"
-if state_labels "$RUN_OUT/chart.mmd" | grep -qx 'post-merge'; then
-  fail "phase 1 chart reached post-merge"
-fi
-grep -q 'kind=go' "$RUN_OUT/chart.mmd" || fail "phase 1 chart has no kind=go handoff"
-
-echo "4/19 section 4.1 chart"
-run_statechart "$root/model/chart-all.cfg"
-expect_clean "section 4.1 chart" 0
-got=$(state_labels "$RUN_OUT/chart.mmd")
-want=$(printf '%s\n' "$section41" | sort)
-[ "$got" = "$want" ] || fail "section 4.1 chart states do not match"
-grep -q 'kind=go, queue build' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=go build"
-grep -q 'kind=go, queue plan' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=go plan"
-grep -q 'trusted builder posts kind=plan' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=plan"
-grep -q 'project has a post-merge check' "$RUN_OUT/chart.mmd" || fail "chart is missing T9"
-grep -q 'Max hands it off' "$RUN_OUT/chart.mmd" || fail "chart is missing Max's hand-off"
-grep -q 'plan over the size line with a split, file the parts' "$RUN_OUT/chart.mmd" || fail "chart is missing the plan auto-split"
-grep -q 'trusted kind=rebase, rebase-only fix' "$RUN_OUT/chart.mmd" || fail "chart is missing kind=rebase"
-grep -q 'parent merged, retarget rebase, one scoped review' "$RUN_OUT/chart.mmd" || fail "chart is missing the stacked retarget review"
-grep -q 'REVISE repeats a blocking finding, the fix waits for Max' "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop"
-grep -q "approver's go at a repeat stop, the paused fix resumes" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's release"
-grep -q "approver's go names Overrule the finding at a repeat stop" "$RUN_OUT/chart.mmd" || fail "chart is missing the repeat stop's Overrule"
-grep -q 'REVISE at the cap, still converging, one more round' "$RUN_OUT/chart.mmd" || fail "chart is missing Continue"
-grep -q 'REVISE with a second flat round, stalled' "$RUN_OUT/chart.mmd" || fail "chart is missing Stalled"
-grep -q 'ready, CI pending, start_before_ci' "$RUN_OUT/chart.mmd" || fail "chart is missing the pending-CI ready"
-grep -q 'REVISE on red CI, CI fix' "$RUN_OUT/chart.mmd" || fail "chart is missing the red-CI REVISE"
-grep -q '3rd red CI at a verdict' "$RUN_OUT/chart.mmd" || fail "chart is missing the 3rd red CI at a verdict"
-grep -q 'APPROVE with QA FAIL, fix round' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL fix round"
-grep -q 'APPROVE with QA FAIL at the cap' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL cap"
-grep -q 'QA drift FAIL' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA drift park"
-grep -q "QA PASS with visual evidence, held for an approver's OK" "$RUN_OUT/chart.mmd" || fail "chart is missing the visual QA hold"
-drawn=$(mktemp)
-add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
-diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"
-
-echo "5/19 fixture omitting T1"
-run_statechart "$root/model/fixtures/omit-t1.cfg"
-expect_clean "omit-t1" 1
-expect_break "omit-t1" T1KindGo questions
-
-echo "6/19 fixture omitting T1P"
-run_statechart "$root/model/fixtures/omit-t1p.cfg"
-expect_clean "omit-t1p" 1
-expect_break "omit-t1p" T1PDecided planning
-
-echo "7/19 fixture dropping the covered guard on ship = merge"
-run_statechart "$root/model/fixtures/omit-ship-guard.cfg"
-expect_clean "omit-ship-guard" 1
-expect_break "omit-ship-guard" ShipPinnedToCoveredHead merged
-
-echo "8/19 fixture dropping the QA guard on APPROVE"
-run_statechart "$root/model/fixtures/omit-qa-guard.cfg"
-expect_clean "omit-qa-guard" 1
-expect_break "omit-qa-guard" ShipNeedsCoveredQa merged
-
-echo "9/19 fixture dropping the visual guard on ship = merge"
-run_statechart "$root/model/fixtures/omit-visual-guard.cfg"
-expect_clean "omit-visual-guard" 1
-expect_break "omit-visual-guard" VisualHoldNeedsOk merged
-
-echo "10/19 fixture omitting TRB"
-run_statechart "$root/model/fixtures/omit-trb.cfg"
-expect_clean "omit-trb" 1
-expect_break "omit-trb" RebaseDecided review
-
-echo "11/19 fixture dropping the stacked guard on ship = merge"
-run_statechart "$root/model/fixtures/omit-stack-guard.cfg"
-expect_clean "omit-stack-guard" 1
-expect_break "omit-stack-guard" NoShipIntoParent merged
-
-echo "12/19 fixture letting a held stacked child start a job"
-run_statechart "$root/model/fixtures/omit-hold-guard.cfg"
-expect_clean "omit-hold-guard" 1
-expect_break "omit-hold-guard" StackHeldStartsNoJob ship
-
-echo "13/19 fixture omitting TST"
-run_statechart "$root/model/fixtures/omit-tst.cfg"
-expect_clean "omit-tst" 1
-expect_break "omit-tst" StackDecided ship
-
-echo "14/19 fixture letting the scoped review spend a round"
-run_statechart "$root/model/fixtures/omit-stack-round.cfg"
-expect_clean "omit-stack-round" 1
-expect_break "omit-stack-round" StackSpendsNoRound review
-
-echo "15/19 fixture dropping the stall on a second flat round"
-run_statechart "$root/model/fixtures/omit-stall.cfg"
-expect_clean "omit-stall" 1
-expect_break "omit-stall" StalledStops fixing
-
-echo "16/19 convergence against the REVISEs of earlier rounds"
-run_statechart "$root/model/Convergence.cfg" "$root/model/Convergence.tla"
-expect_clean "convergence probe" 0
-for rule in EarlierRevises RebaseReviewGetsNoRound; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "convergence probe did not check $rule"
-done
-if grep -q ' breaks$' "$RUN_OUT/report.md"; then
-  fail "convergence probe report contains a broken rule"
-fi
-
-echo "17/19 fixture dropping the CI guard on APPROVE"
-run_statechart "$root/model/fixtures/omit-ci-guard.cfg"
-expect_clean "omit-ci-guard" 1
-expect_break "omit-ci-guard" ShipNeedsGreenCi ship
-
-echo "18/19 CI and the red gate across same-head resumes and round grants"
-run_statechart "$root/model/CiResume.cfg" "$root/model/CiResume.tla"
-expect_clean "CI resume probe" 0
-for rule in ShipOnlyOnGreenHead GateCountsRedHeads ThirdRedStops; do
-  grep -q "$rule" "$RUN_OUT/report.md" || fail "CI resume probe did not check $rule"
-done
-if grep -q ' breaks$' "$RUN_OUT/report.md"; then
-  fail "CI resume probe report contains a broken rule"
-fi
-
-echo "19/19 model transitions export"
-if [ "$check_mode" -eq 1 ]; then
-  python3 -I "$root/model/export_transitions.py" --check --tla2tools "$TLA2TOOLS"
-else
-  python3 -I "$root/model/export_transitions.py" --tla2tools "$TLA2TOOLS"
-fi
-
 echo "statechart ok"
