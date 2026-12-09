@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-import lib.feeder as feeder_module
+import lib.feeder.runner as feeder_module
 from lib.dispatch.bookkeeping import bookkeeping_write
 
 from lib.feeder_gates import Progress, RefStatus
