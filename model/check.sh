@@ -4,6 +4,14 @@
 # match the section 4.1 state names.
 set -eu
 
+check_mode=0
+if [ "$#" -eq 1 ] && [ "$1" = "--check" ]; then
+  check_mode=1
+elif [ "$#" -ne 0 ]; then
+  echo "usage: $0 [--check]" >&2
+  exit 2
+fi
+
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 spec=$root/model/Orchestrator.tla
 view=$root/model/view.mjs
@@ -174,7 +182,7 @@ expect_clean() {
   fi
 }
 
-echo "1/18 phase 1 model (T9 off)"
+echo "1/19 phase 1 model (T9 off)"
 run_statechart "$root/model/Orchestrator.cfg"
 expect_clean "phase 1" 0
 grep -q '^## Rules that hold$' "$RUN_OUT/report.md" || fail "phase 1 report has no holding rules"
@@ -209,7 +217,7 @@ if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "phase 1 report contains a broken rule"
 fi
 
-echo "2/18 model with T9 enabled"
+echo "2/19 model with T9 enabled"
 run_statechart "$root/model/OrchestratorAll.cfg"
 expect_clean "T9-enabled" 0
 grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
@@ -237,7 +245,7 @@ if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "T9-enabled report contains a broken rule"
 fi
 
-echo "3/18 phase 1 chart"
+echo "3/19 phase 1 chart"
 run_statechart "$root/model/chart.cfg"
 expect_clean "phase 1 chart" 0
 got=$(state_labels "$RUN_OUT/chart.mmd")
@@ -248,7 +256,7 @@ if state_labels "$RUN_OUT/chart.mmd" | grep -qx 'post-merge'; then
 fi
 grep -q 'kind=go' "$RUN_OUT/chart.mmd" || fail "phase 1 chart has no kind=go handoff"
 
-echo "4/18 section 4.1 chart"
+echo "4/19 section 4.1 chart"
 run_statechart "$root/model/chart-all.cfg"
 expect_clean "section 4.1 chart" 0
 got=$(state_labels "$RUN_OUT/chart.mmd")
@@ -278,62 +286,62 @@ drawn=$(mktemp)
 add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
 diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"
 
-echo "5/18 fixture omitting T1"
+echo "5/19 fixture omitting T1"
 run_statechart "$root/model/fixtures/omit-t1.cfg"
 expect_clean "omit-t1" 1
 expect_break "omit-t1" T1KindGo questions
 
-echo "6/18 fixture omitting T1P"
+echo "6/19 fixture omitting T1P"
 run_statechart "$root/model/fixtures/omit-t1p.cfg"
 expect_clean "omit-t1p" 1
 expect_break "omit-t1p" T1PDecided planning
 
-echo "7/18 fixture dropping the covered guard on ship = merge"
+echo "7/19 fixture dropping the covered guard on ship = merge"
 run_statechart "$root/model/fixtures/omit-ship-guard.cfg"
 expect_clean "omit-ship-guard" 1
 expect_break "omit-ship-guard" ShipPinnedToCoveredHead merged
 
-echo "8/18 fixture dropping the QA guard on APPROVE"
+echo "8/19 fixture dropping the QA guard on APPROVE"
 run_statechart "$root/model/fixtures/omit-qa-guard.cfg"
 expect_clean "omit-qa-guard" 1
 expect_break "omit-qa-guard" ShipNeedsCoveredQa merged
 
-echo "9/18 fixture dropping the visual guard on ship = merge"
+echo "9/19 fixture dropping the visual guard on ship = merge"
 run_statechart "$root/model/fixtures/omit-visual-guard.cfg"
 expect_clean "omit-visual-guard" 1
 expect_break "omit-visual-guard" VisualHoldNeedsOk merged
 
-echo "10/18 fixture omitting TRB"
+echo "10/19 fixture omitting TRB"
 run_statechart "$root/model/fixtures/omit-trb.cfg"
 expect_clean "omit-trb" 1
 expect_break "omit-trb" RebaseDecided review
 
-echo "11/18 fixture dropping the stacked guard on ship = merge"
+echo "11/19 fixture dropping the stacked guard on ship = merge"
 run_statechart "$root/model/fixtures/omit-stack-guard.cfg"
 expect_clean "omit-stack-guard" 1
 expect_break "omit-stack-guard" NoShipIntoParent merged
 
-echo "12/18 fixture letting a held stacked child start a job"
+echo "12/19 fixture letting a held stacked child start a job"
 run_statechart "$root/model/fixtures/omit-hold-guard.cfg"
 expect_clean "omit-hold-guard" 1
 expect_break "omit-hold-guard" StackHeldStartsNoJob ship
 
-echo "13/18 fixture omitting TST"
+echo "13/19 fixture omitting TST"
 run_statechart "$root/model/fixtures/omit-tst.cfg"
 expect_clean "omit-tst" 1
 expect_break "omit-tst" StackDecided ship
 
-echo "14/18 fixture letting the scoped review spend a round"
+echo "14/19 fixture letting the scoped review spend a round"
 run_statechart "$root/model/fixtures/omit-stack-round.cfg"
 expect_clean "omit-stack-round" 1
 expect_break "omit-stack-round" StackSpendsNoRound review
 
-echo "15/18 fixture dropping the stall on a second flat round"
+echo "15/19 fixture dropping the stall on a second flat round"
 run_statechart "$root/model/fixtures/omit-stall.cfg"
 expect_clean "omit-stall" 1
 expect_break "omit-stall" StalledStops fixing
 
-echo "16/18 convergence against the REVISEs of earlier rounds"
+echo "16/19 convergence against the REVISEs of earlier rounds"
 run_statechart "$root/model/Convergence.cfg" "$root/model/Convergence.tla"
 expect_clean "convergence probe" 0
 for rule in EarlierRevises RebaseReviewGetsNoRound; do
@@ -343,12 +351,12 @@ if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "convergence probe report contains a broken rule"
 fi
 
-echo "17/18 fixture dropping the CI guard on APPROVE"
+echo "17/19 fixture dropping the CI guard on APPROVE"
 run_statechart "$root/model/fixtures/omit-ci-guard.cfg"
 expect_clean "omit-ci-guard" 1
 expect_break "omit-ci-guard" ShipNeedsGreenCi ship
 
-echo "18/18 CI and the red gate across same-head resumes and round grants"
+echo "18/19 CI and the red gate across same-head resumes and round grants"
 run_statechart "$root/model/CiResume.cfg" "$root/model/CiResume.tla"
 expect_clean "CI resume probe" 0
 for rule in ShipOnlyOnGreenHead GateCountsRedHeads ThirdRedStops; do
@@ -356,6 +364,13 @@ for rule in ShipOnlyOnGreenHead GateCountsRedHeads ThirdRedStops; do
 done
 if grep -q ' breaks$' "$RUN_OUT/report.md"; then
   fail "CI resume probe report contains a broken rule"
+fi
+
+echo "19/19 model transitions export"
+if [ "$check_mode" -eq 1 ]; then
+  python3 -I "$root/model/export_transitions.py" --check --tla2tools "$TLA2TOOLS"
+else
+  python3 -I "$root/model/export_transitions.py" --tla2tools "$TLA2TOOLS"
 fi
 
 echo "statechart ok"
