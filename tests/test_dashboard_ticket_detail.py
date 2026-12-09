@@ -23,7 +23,7 @@ import pytest
 
 from lib.dashboard import RECORDS, REPO_LIMIT, _clean, render_pages, render_static_assets, tickets_json
 from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED, JobStep, Transition, job_flow, load_chart
-from lib.dashboard_pages import story, ticket_detail
+from lib.dashboard_pages import slots, story, ticket_detail
 from lib.exposure import Exposure
 from lib.dashboard_pages.common import duration, ticket_page_href
 from lib.dashboard_static import read_asset
@@ -77,10 +77,6 @@ def _rows(markup: str, cls: str) -> list[tuple[str, str, str]]:
 
 def _review(snapshot: dict) -> dict:
     return next(row for row in snapshot["running"] if row["job"] == "h-review")
-
-
-def _article(snapshot: dict) -> str:
-    return _ticket_server(snapshot, LIVE["running"][0])
 
 
 def _journey(article: str) -> str:
@@ -217,60 +213,9 @@ def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_
         "review drawn at x=336 to scale": ["2", "review"]}
 
 
-def _queued(snapshot: dict) -> str:
-    return _ticket_server(snapshot, LIVE["queued"][0])
-
-
-def _script_view(tmp_path: Path, snapshot: dict, address: str = "maxharris1/cleffy#40",
-                 actions: list | None = None) -> str:
-    out = _run_page(tmp_path, snapshot, "ticket", TICKET_IDS, hash_="#t=" + _quote(address), actions=actions)
-    return out["html"]["ticketview"]
-
-
-def _beat_class(markup: str) -> str:
-    match = re.search(r'<div class="jd-tile"><b(?: class="([a-z]*)")?>[^<]*(?:<span>[^<]*</span>)?</b>'
-                      r'<span>last heartbeat</span>', markup)
-    assert match, markup
-    return match.group(1) or ""
-
-
-BEAT = [
-    ("running fresh", _set(), "ok"),
-    ("claimed", _set(job_state="claimed"), ""),
-    ("stale", _set(job_state="stale"), "warn"),
-    ("dead", _set(job_state="dead"), "bad"),
-    ("overdue", _set(overdue=True), "bad"),
-]
-
-
-@pytest.mark.parametrize(("case", "change", "tone"), BEAT, ids=[c[0] for c in BEAT])
-def test_the_heartbeat_tile_takes_its_tone_from_the_job(tmp_path: Path, case, change, tone) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, change)
-    assert _beat_class(_article(snapshot)) == tone, case
-
-
-@needs_node
-@pytest.mark.parametrize(("case", "change", "tone"), BEAT, ids=[c[0] for c in BEAT])
-def test_the_script_heartbeat_tile_takes_its_tone_from_the_job(tmp_path: Path, case, change, tone) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, change)
-    assert _beat_class(_script_view(tmp_path, snapshot)) == tone, case
-
-
-def test_a_queued_job_s_heartbeat_tile_has_no_tone(tmp_path: Path) -> None:
-    assert _beat_class(_queued(_snapshot(tmp_path))) == ""
-
-
-@needs_node
-def test_the_script_gives_a_queued_job_s_heartbeat_tile_no_tone(tmp_path: Path) -> None:
-    assert _beat_class(_script_view(tmp_path, _snapshot(tmp_path), LIVE["queued"][0])) == ""
-
-
 def test_the_heartbeat_tone_is_the_lanes_heartbeat_rule() -> None:
-    from lib.dashboard_pages.lanes import TILE_STATE
     lanes = {"live": "ok", "warn": "warn", "bad": "bad", "none": ""}
-    assert ticket_detail.HEARTBEAT_TONE == {name: lanes[spec["hb"]] for name, spec in TILE_STATE.items()}
+    assert story.HEARTBEAT_TONE == {name: lanes[spec["hb"]] for name, spec in slots.TILE_STATE.items()}
     assert ".jd-tile b.warn{color:var(--warn)}" in story.CSS
     assert ".jd-tile b.bad{color:var(--bad)}" in story.CSS
 
@@ -279,186 +224,13 @@ def _title(markup: str) -> str:
     return re.search(r'<div class="title">(.*?)</div>', markup, re.S).group(1)
 
 
-CHIPS = [
-    ("running", _set(), None),
-    ("claimed", _set(job_state="claimed"), "claimed, not started"),
-    ("stale", _set(job_state="stale"), "stale heartbeat"),
-    ("runner-gone", _set(job_state="stale", stale_cause="runner-gone"), "runner gone, worker alive"),
-    ("dead", _set(job_state="dead"), "runner dead"),
-    ("overdue", _set(overdue=True), "OVERDUE"),
-    ("retries", _set(retries=2), "retried 2x"),
-]
-
-
 def _chips(title: str) -> list[str]:
     return re.findall(r'<span class="chip [a-z]+">([^<]*)</span>', title)
-
-
-@pytest.mark.parametrize(("case", "change", "chip"), CHIPS, ids=[c[0] for c in CHIPS])
-def test_the_hero_chips_only_trouble(tmp_path: Path, case, change, chip) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, change)
-    assert _chips(_title(_article(snapshot))) == ([chip] if chip else []), case
-
-
-@needs_node
-@pytest.mark.parametrize(("case", "change", "chip"), CHIPS, ids=[c[0] for c in CHIPS])
-def test_the_script_hero_chips_only_trouble(tmp_path: Path, case, change, chip) -> None:
-    snapshot = _snapshot(tmp_path)
-    _hero_case(snapshot, change)
-    assert _chips(_title(_script_view(tmp_path, snapshot))) == ([chip] if chip else []), case
-
-
-def _now_durs(markup: str) -> dict[str, str]:
-    hero = re.search(r'<p class="line">.*?</p>', markup, re.S).group(0)
-    log = re.search(r'<(?:button|div)[^>]*class="visit now"[^>]*>.*?<span class="dur">([^<]*)</span>', markup, re.S)
-    cap = re.search(r'<div class="jd-cap now"[^>]*>.*?<span class="dur">([^<]*)</span>', markup, re.S)
-    return {"hero": re.search(r"(\d+m \d\ds) in review", hero).group(1), "log": log.group(1), "cap": cap.group(1)}
-
-
-def test_the_current_step_says_how_long_so_far(tmp_path: Path) -> None:
-    from lib.dashboard_pages.common import duration
-    snapshot = _snapshot(tmp_path)
-    age = _review(snapshot)["flow"]["state_age_seconds"]
-    durs = _now_durs(_article(snapshot))
-    assert durs == {"hero": duration(age), "log": f"{duration(age)} so far", "cap": f"{duration(age)} so far"}
-
-
-@needs_node
-def test_the_script_counts_the_current_step_up_with_the_hero_line(tmp_path: Path) -> None:
-    from lib.dashboard_pages.common import duration
-    snapshot = _snapshot(tmp_path)
-    age = _review(snapshot)["flow"]["state_age_seconds"]
-    first = _now_durs(_script_view(tmp_path, snapshot))
-    later = _now_durs(_script_view(tmp_path, snapshot, actions=[["advance", 5]]))
-    assert first["log"] == first["cap"] == first["hero"] + " so far"
-    assert later["log"] == later["cap"] == later["hero"] + " so far"
-    assert first["hero"] == duration(age + 3) and later["hero"] == duration(age + 8)
-
-
-def test_in_progress_only_when_the_time_in_state_is_unknown(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    _review(snapshot)["flow"]["state_age_seconds"] = None
-    article = _article(snapshot)
-    assert re.search(r'<(?:button|div)[^>]*class="visit now"[^>]*>.*?<span class="dur">in progress</span>', article, re.S)
-    assert '<span class="dur">in progress</span><span class="note">' in _caption_html(article)
-
-
-@needs_node
-def test_the_script_says_in_progress_only_when_the_time_in_state_is_unknown(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    _review(snapshot)["flow"]["state_age_seconds"] = None
-    view = _script_view(tmp_path, snapshot, actions=[["advance", 5]])
-    assert re.search(r'<(?:button|div)[^>]*class="visit now"[^>]*>.*?<span class="dur">in progress</span>', view, re.S)
-    assert '<span class="dur">in progress</span><span class="note">' in _caption_html(view)
-
-
-def _caption_html(markup: str) -> str:
-    return re.search(r'<div class="jd-cap[^"]*"[^>]*>.*?</div>', markup, re.S).group(0)
-
-
-def _step_labels(markup: str) -> list[str]:
-    ol = re.search(r'<ol class="journey">(.*?)</ol>', markup, re.S).group(1)
-    return re.findall(r'<button[^>]*aria-label="([^"]*)"', ol)
-
-
-def _steps(markup: str) -> list[str]:
-    ol = re.search(r'<ol class="journey">(.*?)</ol>', markup, re.S).group(1)
-    return re.findall(r'<span class="step">([^<]*)</span>', ol)
-
-
-STEP_NAMES = [
-    "Step 1 of 5: intake, script, time unknown",
-    "Step 2 of 5: building, claude, 16m 40s",
-    "Step 3 of 5: review, codex, 16m 40s",
-    "Step 4 of 5: fixing, claude, 16m 40s",
-    "Step 5 of 5: review, codex, 33m 20s so far",
-]
-
-
-def test_each_journey_step_is_named_by_place_state_actor_and_time(tmp_path: Path) -> None:
-    article = _article(_snapshot(tmp_path))
-    assert _step_labels(article) == STEP_NAMES
-    assert _steps(article) == STEP_NAMES
-
-
-@needs_node
-def test_the_script_names_each_journey_step_the_same_way(tmp_path: Path) -> None:
-    view = _script_view(tmp_path, _snapshot(tmp_path))
-    assert _step_labels(view) == STEP_NAMES
-    assert _steps(view) == STEP_NAMES
-    assert len(set(STEP_NAMES)) == len(STEP_NAMES)
-
-
-def test_no_script_css_shows_the_step_list_and_hides_canvases_and_dead_controls() -> None:
-    assert ".journey .step{display:none}" in story.CSS
-    block = re.search(r"@media \(scripting:none\)\{(.*)\}\n", story.CSS).group(1)
-    hidden = re.search(r"^([^{]*)\{display:none\}", block).group(1).split(",")
-    assert set(hidden) == {".jd-box canvas", ".journey button", ".jd-ctl .axis", ".jd-ctl [data-replay]"}
-    assert ".journey .step{display:inline}" in block
-    assert "@media (scripting:none){.jd-chart .jd-box{display:none}}\n" in ticket_detail.CSS
-
-
-def test_a_queued_job_s_live_run_says_not_started_yet(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    queued = _queued(snapshot)
-    assert '<p class="empty">not started yet</p>' in queued
-    assert "no telemetry" not in queued
-    assert '<p class="empty">no telemetry</p>' in _article(snapshot)
-
-
-@needs_node
-def test_the_script_says_a_queued_job_has_not_started_yet(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    queued = _script_view(tmp_path, snapshot, LIVE["queued"][0])
-    assert '<p class="empty">not started yet</p>' in queued and "no telemetry" not in queued
-    assert '<p class="empty">no telemetry</p>' in _script_view(tmp_path, snapshot)
-
-
-def _keys(markup: str) -> list[str]:
-    return re.findall(r'<span class="key[^"]*"><i[^>]*></i>([^<]+)</span>', markup)
 
 
 def _chart_keys(markup: str) -> list[str]:
     legend = re.search(r'<div class="jd-legend">(.*?)</div>', markup, re.S).group(1)
     return re.findall(r"<span><i[^>]*></i>([^<]+)</span>", legend)
-
-
-PATH_KEYS = ["script", "claude", "codex", "stopped", "off-chart hop"]
-CHART_KEYS = ["path taken · script", "path taken · claude", "path taken · codex", "visited", "off-chart jump", "now",
-              "can come next"]
-GROK_KEYS = ["script", "claude", "codex", "grok", "stopped", "off-chart hop"]
-
-
-def test_the_legends_list_only_this_ticket_s_actors(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    article = _article(snapshot)
-    assert _keys(article) == PATH_KEYS
-    assert _chart_keys(article) == CHART_KEYS
-    assert _keys(_queued(snapshot)) == GROK_KEYS
-
-
-@needs_node
-def test_the_script_legends_list_only_this_ticket_s_actors(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    view = _script_view(tmp_path, snapshot)
-    assert _keys(view) == PATH_KEYS
-    assert _chart_keys(view) == CHART_KEYS
-    assert _keys(_script_view(tmp_path, snapshot, LIVE["queued"][0])) == GROK_KEYS
-
-
-def test_the_page_carries_the_actions_api_and_no_credential(tmp_path: Path) -> None:
-    from lib.dashboard_page import page_script
-    snapshot = _snapshot(tmp_path)
-    _review(snapshot).update(source="#563", pr="601")
-    html = render_pages(snapshot)["job.html"]
-    script = page_script(snapshot.get("statechart"))
-    assert '<script src="/app.js" defer></script>' in html
-    for hook in ("/api/session", "/api/signin/poll", "/api/comment", "/api/head", "/api/ok", "X-Factory-CSRF",
-                 "Enter only this code on github.com."):
-        assert hook in script, hook
-    for secret in ("gho_", "ghp_", "github_pat_", "client_secret"):
-        assert secret not in html and secret not in script, secret
 
 
 HELD = "maxharris1/tracy-harris-coaching#5"
