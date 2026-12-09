@@ -933,6 +933,8 @@ def _live_owner(data: dict) -> int | None:
     except OSError:
         return None
     stat = _proc_stat(pid)
+    if stat is None and pid_gone(pid, None):
+        return None
     if stat is not None and stat.zombie:
         return None
     recorded = data.get("pid_start")
