@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -7,6 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "model" / "check.sh"
+EXPORT = ROOT / "model" / "export_transitions.py"
 FIRST_STEP = re.search(r'echo "(1/\d+ phase 1 model)', CHECK.read_text()).group(1)
 
 FLAKY = """#!/bin/sh
@@ -544,3 +546,138 @@ def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(
 
     assert result.returncode != 0
     assert f"chart is missing {name}" in result.stderr
+
+
+FAKE_JAVA = """#!/bin/sh
+while [ $# -gt 0 ]; do
+  case $1 in
+    -config) cp "$2" "{cfg}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat "{out}"
+exit {code}
+"""
+
+TLC_LINES = """TLC2 Version 2.16 of 31 December 2020
+Computing initial states...
+<<"TRANSITION", "review", "fixing">>
+<<"TRANSITION", "intake", "planning">>
+<<"TRANSITION", "review", "fixing">>
+<<"TRANSITION", "review", "review">>
+<<"TRANSITION", "building", "review">>
+Model checking completed. No error has been found.
+"""
+
+
+def run_export(
+    tmp_path: Path,
+    tlc_out: str,
+    *args: str,
+    code: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    out = tmp_path / "tlc.out"
+    out.write_text(tlc_out, encoding="utf-8")
+    write_tool(bin_dir / "java", FAKE_JAVA.format(cfg=tmp_path / "seen.cfg", out=out, code=code))
+    target = tmp_path / "transitions.json"
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TLA2TOOLS": str(tmp_path / "tla2tools.jar"),
+        "TRANSITIONS_JSON": str(target),
+        "TMPDIR": str(tmp_path),
+    }
+    result = subprocess.run(
+        ["python3", "-I", str(EXPORT), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result, target
+
+
+def test_export_transitions_sorts_dedupes_and_drops_self_loops(tmp_path: Path) -> None:
+    result, target = run_export(tmp_path, TLC_LINES)
+
+    assert result.returncode == 0, result.stderr
+    cfg = (tmp_path / "seen.cfg").read_text(encoding="utf-8")
+    assert "AllowPostMerge = TRUE" in cfg
+    assert "Omit = {}" in cfg
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data["states"] == sorted(data["states"])
+    assert len(data["states"]) == 23
+    assert data["transitions"] == [
+        ["building", "review"],
+        ["intake", "planning"],
+        ["review", "fixing"],
+    ]
+    first = target.read_bytes()
+    assert run_export(tmp_path, TLC_LINES)[0].returncode == 0
+    assert target.read_bytes() == first
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '<<"TRANSITION", "nowhere", "review">>',
+        '<<"TRANSITION", "review", "nowhere">>',
+        '<<"TRANSITION", "nowhere", "nowhere">>',
+    ],
+    ids=["from", "to", "self-loop"],
+)
+def test_export_transitions_rejects_unknown_state(tmp_path: Path, line: str) -> None:
+    target = tmp_path / "transitions.json"
+    target.write_text("keep\n", encoding="utf-8")
+
+    result, _ = run_export(tmp_path, TLC_LINES + line + "\n")
+
+    assert result.returncode != 0
+    assert "nowhere" in result.stderr
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize(
+    ("tlc_out", "code", "message"),
+    [
+        (TLC_LINES + "Error: parse failed\n", 12, "exited 12"),
+        ("Model checking completed. No error has been found.\n", 0, "no transitions"),
+    ],
+    ids=["tlc-exit", "empty"],
+)
+def test_export_transitions_handles_tlc_failure(
+    tmp_path: Path,
+    tlc_out: str,
+    code: int,
+    message: str,
+) -> None:
+    target = tmp_path / "transitions.json"
+    target.write_text("keep\n", encoding="utf-8")
+
+    result, _ = run_export(tmp_path, tlc_out, code=code)
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_export_transitions_check_mode(tmp_path: Path) -> None:
+    assert run_export(tmp_path, TLC_LINES)[0].returncode == 0
+
+    fresh, target = run_export(tmp_path, TLC_LINES, "--check")
+    assert fresh.returncode == 0, fresh.stderr
+    assert fresh.stderr == ""
+
+    stale_text = target.read_text(encoding="utf-8").replace('"intake"', '"questions"', 1)
+    target.write_text(stale_text, encoding="utf-8")
+    stale, _ = run_export(tmp_path, TLC_LINES, "--check")
+    assert stale.returncode == 1
+    assert "model/transitions.json is stale; run bash model/check.sh" in stale.stderr
+    assert target.read_text(encoding="utf-8") == stale_text
+
+    target.unlink()
+    missing, _ = run_export(tmp_path, TLC_LINES, "--check")
+    assert missing.returncode == 1
+    assert "model/transitions.json is missing" in missing.stderr
+    assert not target.exists()
