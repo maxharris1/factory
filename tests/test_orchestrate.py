@@ -2,6 +2,7 @@ import ast
 import re
 from dataclasses import fields, replace
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import yaml
@@ -9,16 +10,21 @@ import yaml
 from lib.factory_md import EXAMPLE_PATHS, FactoryConfig, FactoryRouting
 from lib.handoff import labels_for, parse_comment
 from lib.orchestrate import (
+    QUESTION_CLASSES,
     RECOMMENDED_NEXT,
     STOPS,
     ClassifiedQuestion,
     FitChoice,
     GoBlocked,
+    OrchestrateError,
+    QuestionClass,
     QuestionError,
+    ReadResult,
     RouteDecision,
     RouteError,
     RouteRequest,
     StopError,
+    StopKind,
     StopLedger,
     StopReport,
     TicketFlow,
@@ -102,6 +108,25 @@ def test_invalid_factory_md_is_refused_once(tmp_path: Path) -> None:
         ledger.report("owner/repo#1", result.stop)
     blocked = StopReport("blocked", "unparsed header", RECOMMENDED_NEXT["blocked"])
     assert ledger.report("owner/repo#1", blocked)
+
+
+def test_literals_match_runtime_tuples() -> None:
+    assert get_args(QuestionClass) == QUESTION_CLASSES
+    assert get_args(StopKind) == STOPS
+
+
+def test_read_result_needs_exactly_one_of_project_or_stop(tmp_path: Path) -> None:
+    project = read_factory(ROOT / PROJECTS[0]).project
+    assert project is not None
+    stop = read_factory(write_factory(tmp_path, {"base_branch": "main"})).stop
+    assert stop is not None
+    for project_or_none, stop_or_none in ((None, None), (project, stop)):
+        with pytest.raises(OrchestrateError, match="exactly one of project or stop"):
+            ReadResult(project=project_or_none, stop=stop_or_none)
+    accepted = ReadResult.of_project(project)
+    assert (accepted.project, accepted.stop, accepted.is_stop) == (project, None, False)
+    refused = ReadResult.of_stop(stop)
+    assert (refused.project, refused.stop, refused.is_stop) == (None, stop, True)
 
 
 def test_unknown_model_warns_and_does_not_refuse(tmp_path: Path) -> None:
@@ -522,6 +547,7 @@ def test_skill_matches_the_interface() -> None:
         "collections.abc",
         "dataclasses",
         "pathlib",
+        "typing",
         "lib.factory_md",
         "lib.handoff",
         "lib.load",

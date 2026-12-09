@@ -18,6 +18,7 @@ from lib.dashboard import collect_snapshot, render_pages, render_static_assets, 
 from lib import health
 from lib.dashboard_pages import efficiency, floor, lanes, machine, mc_shell, tickets
 from lib.dashboard_pages.common import _e, ticket_page_href
+from lib.dashboard_pages.slots import intake_groups
 from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
@@ -29,6 +30,7 @@ from tests.dashboard_test_support import (
     POLL_HARNESS,
     _assert_slot_telemetry,
     _base,
+    _intake_item,
     _no_script,
     _row,
     _run_page,
@@ -167,6 +169,31 @@ def test_a_snapshot_without_a_feeder_reads_unknown(seeded: dict) -> None:
         assert (backlog.stage.key, backlog.count, backlog.note, backlog.tone) == ("backlog", None, "", "quiet")
         assert re.search(r'data-stage="backlog"><span class="fl-head"><span class="fl-lab">Backlog</span>'
                          r"<b>unknown</b></span>", floor.line_bar(blind))
+
+
+GROUP_ITEMS = [
+    _intake_item(1, "done", fed_age_seconds=900),
+    _intake_item(2, "done", fed_age_seconds=300),
+    _intake_item(3, "fed", fed_age_seconds=900),
+    _intake_item(4, "done", fed_age_seconds=86400),
+    _intake_item(5, "done"),
+    _intake_item(6, "error", fed_age_seconds=60),
+    _intake_item(7, "waiting-capacity"),
+    _intake_item(8, "waiting-blocked", reason="waiting on #7"),
+    _intake_item(9, "waiting-capacity"),
+    _intake_item(10, "refused-intake", reason="no acceptance criteria"),
+    _intake_item(11, "fed", fed_age_seconds=86399),
+    _intake_item(12, "eligible"),
+]
+GROUPS = [["6", "10"], ["7", "9"], ["8"], ["2", "1", "3", "11"]]
+
+
+def test_intake_groups_returns_four_lists() -> None:
+    groups = intake_groups(GROUP_ITEMS)
+    assert [[x["issue"] for x in group] for group in groups] == GROUPS
+    trouble, next_, blocked, fed = groups
+    assert [len(trouble), len(next_), len(blocked), len(fed)] == [2, 2, 1, 4]
+    assert groups.fed is fed and groups.next is next_
 
 
 def _line_html(html: str) -> str:
