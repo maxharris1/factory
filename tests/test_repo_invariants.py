@@ -516,3 +516,68 @@ def test_prose_hygiene_catches_dead_factory_sections_and_bot_drift(tmp_path: Pat
     assert "dead section `## Review`" in joined
     assert "README.md" in joined
     assert "drifted apart" in joined
+
+
+def test_import_cycles_hold_for_repo() -> None:
+    assert inv.check_import_cycles(ROOT) == []
+
+
+def test_import_cycle_lint_catches_a_two_module_cycle(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "a.py").write_text("import lib.b\n", encoding="utf-8")
+    (lib / "b.py").write_text("from lib import a\n", encoding="utf-8")
+    errors = inv.check_import_cycles(tmp_path)
+    assert len(errors) == 1
+    assert "lib.a" in errors[0] and "lib.b" in errors[0]
+
+
+def test_import_cycle_lint_ignores_type_checking_function_and_ancestor_edges(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    pkg = lib / "pkg"
+    pkg.mkdir(parents=True)
+    (lib / "a.py").write_text("import lib.b\nimport lib.c\n", encoding="utf-8")
+    (lib / "b.py").write_text(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import lib.a\n",
+        encoding="utf-8",
+    )
+    (lib / "c.py").write_text("def use():\n    from lib import a\n    return a\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("from lib.pkg import sub\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("import lib.pkg\n", encoding="utf-8")
+    assert inv.check_import_cycles(tmp_path) == []
+
+
+def test_layer_boundaries_hold_for_repo() -> None:
+    assert inv.check_layer_boundaries(ROOT) == []
+
+
+def test_layer_boundary_lint_catches_forbidden_leaf_imports(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "redact.py").write_text("from lib import queue\n", encoding="utf-8")
+    (lib / "pr_title.py").write_text("import lib.dashboard_page\n", encoding="utf-8")
+    (lib / "ticket_type.py").write_text(
+        "def helper():\n    from lib.dispatch.poll import x\n    return x\n",
+        encoding="utf-8",
+    )
+    (lib / "markdown_fences.py").write_text("from lib.commands import ops\n", encoding="utf-8")
+    (lib / "types.py").write_text("import lib.dispatcher\n", encoding="utf-8")
+    errors = inv.check_layer_boundaries(tmp_path)
+    assert len(errors) == 5
+    by_file = {err.split(":", 1)[0]: err for err in errors}
+    assert "lib.queue" in by_file["lib/redact.py"]
+    assert "lib.dashboard_page" in by_file["lib/pr_title.py"]
+    assert "lib.dispatch.poll" in by_file["lib/ticket_type.py"]
+    assert "lib.commands" in by_file["lib/markdown_fences.py"]
+    assert "lib.dispatcher" in by_file["lib/types.py"]
+
+
+def test_layer_boundary_lint_allows_type_checking_and_non_forbidden_imports(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "redact.py").write_text(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from lib import queue\n",
+        encoding="utf-8",
+    )
+    (lib / "pr_title.py").write_text("from lib import handoff\n", encoding="utf-8")
+    assert inv.check_layer_boundaries(tmp_path) == []
