@@ -123,15 +123,23 @@ def test_statechart_is_path_gated_in_its_own_workflow() -> None:
     assert triggers["pull_request"]["paths"] == expected_pr_paths
     assert triggers["push"] == {"branches": ["main"], "paths": expected_push_paths}
     assert "workflow_dispatch" in triggers
-    job = workflow["jobs"]["statechart"]
-    assert job["runs-on"] == "ubuntu-latest"
-    assert FORK_GUARD in job.get("if", "")
-    assert any(step.get("run") == "bash model/check.sh" for step in job["steps"])
+    for name, part in (("statechart", "safety"), ("liveness", "liveness")):
+        job = workflow["jobs"][name]
+        assert job["runs-on"] == "ubuntu-latest"
+        assert FORK_GUARD in job.get("if", "")
+        assert [step["run"] for step in job["steps"] if "run" in step] == [f"bash model/check.sh {part}"]
 
 
 def test_statechart_job_has_room_for_the_full_model_checks() -> None:
     job = _workflow("statechart.yml")["jobs"]["statechart"]
     assert job["timeout-minutes"] >= 45
+
+
+def test_liveness_runs_in_parallel_with_its_own_timeout() -> None:
+    jobs = _workflow("statechart.yml")["jobs"]
+    assert "needs" not in jobs["liveness"]
+    assert jobs["statechart"]["timeout-minutes"] == 60
+    assert jobs["liveness"]["timeout-minutes"] >= 90
 
 
 def test_macos_runs_only_on_nightly_schedule_and_manual_dispatch() -> None:

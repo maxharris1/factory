@@ -803,8 +803,15 @@ def test_check_sh_write_mode_normalizes_the_file(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "args",
-    [["--bogus"], ["check"], ["--check", "--check"], ["--check", "extra"]],
-    ids=["bogus", "no-dashes", "twice", "extra"],
+    [
+        ["--bogus"],
+        ["check"],
+        ["--check", "--check"],
+        ["--check", "extra"],
+        ["safety", "liveness"],
+        ["liveness", "liveness"],
+    ],
+    ids=["bogus", "no-dashes", "twice", "extra", "two-parts", "part-twice"],
 )
 def test_check_sh_rejects_unknown_arguments(tmp_path: Path, args: list[str]) -> None:
     env = passing_env(tmp_path)
@@ -813,7 +820,7 @@ def test_check_sh_rejects_unknown_arguments(tmp_path: Path, args: list[str]) -> 
 
     assert result.returncode == 2
     assert "usage:" in result.stderr
-    assert "[--check]" in result.stderr
+    assert "[--check] [safety|liveness]" in result.stderr
     assert result.stdout == ""
     assert not (tmp_path / "transitions.json").exists()
 
@@ -860,3 +867,41 @@ def test_check_sh_fails_when_the_no_fairness_fixture_does_not_break(tmp_path: Pa
 
     assert result.returncode != 0
     assert "no-fairness exited 0, expected 1" in result.stderr
+
+
+def steps_run(stdout: str) -> list[int]:
+    return [int(n) for n in re.findall(r"^(\d+)/21 ", stdout, re.M)]
+
+
+@pytest.mark.parametrize("args", [["safety"], ["--check", "safety"], ["safety", "--check"]])
+def test_check_sh_safety_runs_steps_1_to_19(tmp_path: Path, args: list[str]) -> None:
+    env = passing_env(tmp_path, liveness="exit 1", no_fairness="exit 1")
+    if "--check" in args:
+        assert run_check(env, "safety").returncode == 0
+
+    result = run_check(env, *args)
+
+    assert result.returncode == 0, result.stderr
+    assert steps_run(result.stdout) == list(range(1, 20))
+    assert result.stdout.endswith("statechart ok\n")
+
+
+def test_check_sh_liveness_runs_steps_20_and_21(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, convergence="exit 1", ci_resume="exit 1")
+
+    result = run_check(env, "liveness")
+
+    assert result.returncode == 0, result.stderr
+    assert steps_run(result.stdout) == [20, 21]
+    assert result.stdout.endswith("statechart ok\n")
+    assert not (tmp_path / "transitions.json").exists()
+
+
+def test_check_sh_liveness_fails_when_the_liveness_check_breaks(tmp_path: Path) -> None:
+    env = passing_env(tmp_path, liveness="breaks NoSilentStall '1. intake'")
+
+    result = run_check(env, "liveness")
+
+    assert result.returncode != 0
+    assert "liveness exited 1, expected 0" in result.stderr
+    assert "statechart ok" not in result.stdout
