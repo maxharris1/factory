@@ -1,5 +1,5 @@
-"""#140: the Lanes page (index.html): the queue lane, slot tiles per state,
-Just happened and Intake, server render against the page script."""
+"""#140: slot tiles per state on the Floor (floor.html), server render against
+the page script."""
 
 import copy
 import json
@@ -11,17 +11,14 @@ import pytest
 
 from lib import device_pool
 from lib.dashboard import collect_snapshot, render_pages
-from lib.dashboard_page import CSS, TILE_STATE
 from lib.dashboard_pages.common import ticket_page_href
-from lib.dashboard_pages import slots
-from lib.dashboard_pages.lanes import lane_devices
+from lib.dashboard_pages import mc_shell, slots
 from lib.device_pool import DevicePool
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from tests.test_dashboard import NOW, add_job, make_db, seeded
 from tests.dashboard_test_support import (  # noqa: F401
     ACTIVITY,
     ATTENTION,
-    BAR,
     CHIPS,
     INTAKE_ITEMS,
     NODE,
@@ -54,12 +51,12 @@ BROKEN = ("dead", "overdue", "stuck")
 @pytest.mark.parametrize("name", list(STATES))
 def test_each_slot_state_has_its_strip_chip_and_link(tmp_path: Path, name: str) -> None:
     snapshot = _tiles(tmp_path)
-    html = _no_script(render_pages(snapshot)["index.html"])
+    html = _no_script(render_pages(snapshot)["floor.html"])
     tile = _tile(html, name)
     row = next(r for r in snapshot["running"] if r["job"] == f"t-{name}")
     assert f'href="{ticket_page_href(row)}"' in tile
     assert f'data-px="{EFFECT[name]}"' in tile
-    spec = TILE_STATE[name]
+    spec = slots.TILE_STATE[name]
     if spec.get("chip"):
         assert f'<span class="chip {spec["chip"][1]}">{spec["chip"][0]}</span>' in tile
     if name == "overdue":
@@ -80,9 +77,9 @@ def test_a_tile_whose_runner_is_gone_says_so_in_both_renders(tmp_path: Path, nam
     snapshot = _tiles(tmp_path)
     row = next(r for r in snapshot["running"] if r["job"] == f"t-{name}")
     row.update(job_state="stale", stale_cause="runner-gone")
-    renders = [_no_script(render_pages(snapshot)["index.html"])]
+    renders = [_no_script(render_pages(snapshot)["floor.html"])]
     if NODE:
-        renders.append(_run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+        renders.append(_run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"])
     for html in renders:
         tile = _tile(html, name)
         assert re.findall(r'<span class="chip (\w+)">([^<]*)</span>', tile) == [("warn", "runner gone, worker alive")]
@@ -141,13 +138,13 @@ def _assert_label_tiles(html: str) -> None:
 
 
 def test_tile_line_one_is_bot_short_ticket_and_state_chip(tmp_path: Path) -> None:
-    _assert_label_tiles(_no_script(render_pages(_label_tiles(tmp_path))["index.html"]))
+    _assert_label_tiles(_no_script(render_pages(_label_tiles(tmp_path))["floor.html"]))
 
 
 @needs_node
 def test_the_page_script_draws_the_same_line_one(tmp_path: Path) -> None:
     snapshot = _label_tiles(tmp_path)
-    _assert_label_tiles(_run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+    _assert_label_tiles(_run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"])
 
 
 def _model_tiles(tmp_path: Path) -> dict:
@@ -179,13 +176,13 @@ def _assert_model_tiles(html: str) -> None:
 
 
 def test_a_running_tile_shows_its_model_and_effort(tmp_path: Path) -> None:
-    _assert_model_tiles(_no_script(render_pages(_model_tiles(tmp_path))["index.html"]))
+    _assert_model_tiles(_no_script(render_pages(_model_tiles(tmp_path))["floor.html"]))
 
 
 @needs_node
 def test_the_page_script_draws_the_same_model_and_effort(tmp_path: Path) -> None:
     snapshot = _model_tiles(tmp_path)
-    _assert_model_tiles(_run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+    _assert_model_tiles(_run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"])
 
 
 @pytest.mark.parametrize("omitted", [False, True], ids=["unknown", "no-key"])
@@ -195,9 +192,9 @@ def test_a_tile_with_no_exposure_row_still_renders_its_lines(tmp_path: Path, omi
     assert row["exposure"]["model"] == "unknown" and row["exposure"]["effort"] == "unknown"
     if omitted:
         del row["exposure"]
-    renders = [_no_script(render_pages(snapshot)["index.html"])]
+    renders = [_no_script(render_pages(snapshot)["floor.html"])]
     if NODE:
-        renders.append(_run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+        renders.append(_run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"])
     for html in renders:
         tile = _job_tile(html, row["job"])
         assert 'class="model"' not in tile
@@ -208,8 +205,8 @@ def test_a_tile_with_no_exposure_row_still_renders_its_lines(tmp_path: Path, omi
 def test_clarify_and_update_from_main_draw_like_plan_and_fix(tmp_path: Path, name: str) -> None:
     verbs = {"clarify": ["Clarifying", "Untangling", "Answering"],
              "update-from-main": ["Merging", "Syncing", "Reconciling"]}[name]
-    assert TILE_STATE[name]["verbs"] == verbs
-    tile = _tile(_no_script(render_pages(_tiles(tmp_path))["index.html"]), name)
+    assert slots.TILE_STATE[name]["verbs"] == verbs
+    tile = _tile(_no_script(render_pages(_tiles(tmp_path))["floor.html"]), name)
     assert f'data-px="{EFFECT[name]}" data-tint="claude"' in tile and 'class="glyph"' in tile
     assert any(f'aria-label="{verb}…"' in tile for verb in verbs)
 
@@ -217,10 +214,10 @@ def test_clarify_and_update_from_main_draw_like_plan_and_fix(tmp_path: Path, nam
 @needs_node
 @pytest.mark.parametrize("name", ["clarify", "update-from-main"])
 def test_the_page_script_draws_clarify_and_update_from_main(tmp_path: Path, name: str) -> None:
-    lanes = _run_page(tmp_path, _tiles(tmp_path), "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    tile = _tile(lanes, name)
+    work = _run_page(tmp_path, _tiles(tmp_path), "floor", ["fl-work"])["html"]["fl-work"]
+    tile = _tile(work, name)
     assert f'data-px="{EFFECT[name]}"' in tile and 'data-tint="claude"' in tile and 'class="glyph"' in tile
-    assert any(f'aria-label="{verb}…"' in tile for verb in TILE_STATE[name]["verbs"])
+    assert any(f'aria-label="{verb}…"' in tile for verb in slots.TILE_STATE[name]["verbs"])
 
 
 def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Path) -> None:
@@ -229,14 +226,13 @@ def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Pa
     snapshot = collect_snapshot(db, log, now=NOW)
     row = next(row for row in snapshot["running"] if row["ticket_id"] == "13")
     assert row["telemetry"]["attention"] == ATTENTION
-    for page in ("index.html", "floor.html"):
-        tile = _job_tile(_no_script(render_pages(snapshot)[page]), row["job"])
-        assert 'title="Reading test results">Reading test results</span>' in _line(tile, 2)
-        assert re.findall(r'<span class="chip (\w+)">([^<]*)</span>', _line(tile, 1)) == CHIPS
+    tile = _job_tile(_no_script(render_pages(snapshot)["floor.html"]), row["job"])
+    assert 'title="Reading test results">Reading test results</span>' in _line(tile, 2)
+    assert re.findall(r'<span class="chip (\w+)">([^<]*)</span>', _line(tile, 1)) == CHIPS
 
 
 def _rule(selector: str) -> str:
-    match = re.search(r"(?:^|[}\n])" + re.escape(selector) + r"\{([^}]*)\}", CSS)
+    match = re.search(r"(?:^|[}\n])" + re.escape(selector) + r"\{([^}]*)\}", slots.CSS)
     assert match, selector
     return match.group(1)
 
@@ -249,7 +245,7 @@ def test_tile_lines_wrap_instead_of_cutting() -> None:
     assert "flex-wrap:wrap" in _rule(".tile-l3")
     action = _rule(".tile-l3 .action")
     assert "ellipsis" not in action and "nowrap" not in action and "overflow-wrap:anywhere" in action
-    assert ".kind{" not in CSS.split(".wake{")[0].split(".tile-l1{")[1]
+    assert ".kind{" not in slots.CSS.split(".wake{")[0].split(".tile-l1{")[1]
 
 
 def _stuck_review(tmp_path: Path) -> tuple[dict, dict]:
@@ -272,21 +268,21 @@ def test_a_stuck_tickets_running_job_is_static_red(tmp_path: Path) -> None:
     snapshot, row = _stuck_review(tmp_path)
     assert row["stuck"] is True
     assert {r["ticket_id"]: r["stuck"] for r in snapshot["running"]}["14"] is False
-    html = _no_script(render_pages(snapshot)["index.html"])
+    html = _no_script(render_pages(snapshot)["floor.html"])
     _assert_static_red(_job_tile(html, row["job"]))
 
 
 @needs_node
 def test_the_page_script_draws_a_stuck_tickets_job_static_red(tmp_path: Path) -> None:
     snapshot, row = _stuck_review(tmp_path)
-    lanes = _run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    _assert_static_red(_job_tile(lanes, row["job"]))
+    work = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    _assert_static_red(_job_tile(work, row["job"]))
 
 
 def test_build_fill_and_stale_decay_follow_the_job(tmp_path: Path) -> None:
     snapshot = _tiles(tmp_path)
     next(r for r in snapshot["running"] if r["job"] == "t-stale")["heartbeat_age_seconds"] = 600
-    html = _no_script(render_pages(snapshot)["index.html"])
+    html = _no_script(render_pages(snapshot)["floor.html"])
     assert 'data-progress="0.250"' in _tile(html, "build")
     assert 'data-progress="0.500"' in _tile(html, "stale")
     assert 'width:100%' in _tile(html, "dead") and "hb —" in _tile(html, "claimed")
@@ -306,23 +302,23 @@ def _probe_lanes(tmp_path: Path) -> dict:
     return snapshot
 
 
-def _assert_probe_chips(lanes: str) -> None:
-    found = re.findall(r'data-device="([^"]+)"><div class="lane-head"><div class="lh1"><span class="name">[^<]*</span>'
-                       r'<span class="chip ([^"]+)">([^<]*)</span>', lanes)
+def _assert_probe_chips(work: str) -> None:
+    found = re.findall(r'data-device="([^"]+)"><div class="fl-dhead"><span class="fl-dname"><b>[^<]*</b>'
+                       r'<span class="chip ([^"]+)">([^<]*)</span>', work)
     assert {name: word for name, _, word in found} == {"box": "PROBE DOWN", "off": "DISABLED",
                                                        "later": "PLACEHOLDER", "ghost": "UNLISTED"}
     assert {name: tone for name, tone, _ in found}["box"] == "bad"
-    assert re.search(r'data-device="pc"><div class="lane-head"><div class="lh1"><span class="name">pc</span>'
-                     r'<div class="lane-meter"', lanes)
+    assert re.search(r'data-device="pc"><div class="fl-dhead"><span class="fl-dname"><b>pc</b>'
+                     r'<span class="fl-meter"', work)
 
 
 def test_probe_down_chips_but_a_healthy_device_has_none(tmp_path: Path) -> None:
-    _assert_probe_chips(_section(_no_script(render_pages(_probe_lanes(tmp_path))["index.html"]), "lanes"))
+    _assert_probe_chips(_server_work(_probe_lanes(tmp_path)))
 
 
 @needs_node
 def test_the_page_script_shows_probe_down_the_same_way(tmp_path: Path) -> None:
-    _assert_probe_chips(_run_page(tmp_path, _probe_lanes(tmp_path), "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+    _assert_probe_chips(_run_page(tmp_path, _probe_lanes(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
 
 
 def test_intake_groups_split_next_blocked_fed_and_done() -> None:
@@ -331,13 +327,12 @@ def test_intake_groups_split_next_blocked_fed_and_done() -> None:
 
 
 @needs_chrome
-@pytest.mark.parametrize("page", ["index.html", "floor.html"])
 @pytest.mark.parametrize("width", [375, 1440])
-def test_live_activity_ellipsizes_in_both_pages(tmp_path: Path, browser: Browser, page: str, width: int) -> None:
+def test_live_activity_ellipsizes_on_the_floor(tmp_path: Path, browser: Browser, width: int) -> None:
     snapshot = _telemetry_tiles(tmp_path)
     snapshot["running"] = [r for r in snapshot["running"] if r["job"] in ("t-build", "t-loop", "t-missing")]
     snapshot["slots"]["devices"][0]["slot_max"] = 3
-    browser.open(_page_with_status_stub(snapshot, page), width)
+    browser.open(_page_with_status_stub(snapshot, "floor.html"), width)
     metrics = browser.eval("""(function () {
       var tile = document.querySelector('a.tile[title$="(job t-build)"]');
       var warn = document.querySelector('a.tile[title$="(job t-loop)"]');
@@ -361,8 +356,7 @@ def test_live_activity_ellipsizes_in_both_pages(tmp_path: Path, browser: Browser
 
 
 @needs_node
-@pytest.mark.parametrize(("page", "panel"), [("main", "lanes"), ("floor", "fl-work")])
-def test_activity_updates_and_clears_on_a_snapshot_poll(tmp_path: Path, page: str, panel: str) -> None:
+def test_activity_updates_and_clears_on_a_snapshot_poll(tmp_path: Path) -> None:
     first = _telemetry_tiles(tmp_path)
     first["running"] = [r for r in first["running"] if r["job"] == "t-build"]
     second = copy.deepcopy(first)
@@ -371,7 +365,7 @@ def test_activity_updates_and_clears_on_a_snapshot_poll(tmp_path: Path, page: st
     third = copy.deepcopy(second)
     third["running"][0]["telemetry"]["live_activity"] = None
     third["generated_at_epoch"] += 1
-    seen = _run_series(tmp_path, [first, second, third], page, BAR + ["hud", panel], capture_panel=panel)
+    seen = _run_series(tmp_path, [first, second, third], "floor", ["fl-work"], capture_panel="fl-work")
     tiles = [_tile(s["html"], "build") for s in seen if "(job t-build)" in s["html"]]
     assert 'class="verb live activity"' in tiles[0] and 'attention-bad' in tiles[0]
     assert any('title="Reading changed test output">Reading changed test output</span>' in tile
@@ -394,71 +388,27 @@ def _counted(tmp_path: Path, held: int = 3) -> dict:
     return snapshot
 
 
-def _header_counts(lanes: str) -> list[tuple[str, str, str]]:
-    head = re.search(r"<h2>(.*?)</h2>", lanes, re.S).group(1)
-    count = re.search(r'<span class="count">(.*?)</span>', head, re.S).group(1)
-    return re.findall(r'<b(?: class="([a-z]+)")?>(\d+)</b> (running|held|idle|queued)', count)
+def _server_work(snapshot: dict) -> str:
+    return _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
 
 
-def _server_lanes(snapshot: dict) -> str:
-    return _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-
-
-HELD = [("ok", "2", "running"), ("warn", "1", "held"), ("", "4", "idle"), ("", "3", "queued")]
-NONE_HELD = [("ok", "2", "running"), ("", "0", "held"), ("", "5", "idle"), ("", "3", "queued")]
-
-
-def test_header_counts_server(tmp_path: Path) -> None:
-    lanes = _server_lanes(_counted(tmp_path))
-    assert _header_counts(lanes) == HELD
-    assert ">2</b> running · <b" in lanes and "</b> queued</span></h2>" in lanes
-    assert _header_counts(_server_lanes(_counted(tmp_path / "none", held=0))) == NONE_HELD
-
-
-@needs_node
-def test_header_counts_script(tmp_path: Path) -> None:
-    out = _run_page(tmp_path / "held", _counted(tmp_path / "held"), "main", BAR + ["hud", "lanes"])
-    assert _header_counts(out["html"]["lanes"]) == HELD
-    assert out["text"]["lanes"].startswith("Lanes and slots2 running · 1 held · 4 idle · 3 queued")
-    none = _counted(tmp_path / "none", held=0)
-    out = _run_page(tmp_path / "none", none, "main", BAR + ["hud", "lanes"])
-    assert _header_counts(out["html"]["lanes"]) == NONE_HELD
-
-
-def test_kpi_row_is_gone(tmp_path: Path) -> None:
-    html = render_pages(_counted(tmp_path))["index.html"]
-    assert 'id="kpis"' not in html and "data-kpi" not in html and "Factory status" not in html
-    assert "renderKpis" not in html and ".kpi{" not in html and "#kpis" not in html
-
-
-def test_header_counts_colours_and_wrap_come_from_the_artboard() -> None:
-    assert "#lanes h2{flex-wrap:wrap;gap:4px 8px}" in CSS
-    assert "#lanes h2 .count{font-variant-numeric:tabular-nums}" in CSS
-    assert "#lanes h2 .count b{font-weight:600;color:var(--text)}" in CSS
-    assert "#lanes h2 .count b.ok{color:var(--ok)}#lanes h2 .count b.warn{color:var(--warn)}" in CSS
-    phone = CSS[CSS.index("@media (max-width:640px){#lanes h2 .count") :]
-    assert phone.startswith("@media (max-width:640px){#lanes h2 .count{flex:1 1 100%}}")
-
-
-def _still_held(lanes: str, page: str) -> None:
-    from lib.dashboard_page import app_css
-    assert lanes.count('class="tile empty px-held"') == 1
+def _still_held(work: str, page: str) -> None:
+    assert work.count('class="tile empty px-held"') == 1
     assert '<link rel="stylesheet" href="/app.css">' in page
-    style = app_css()
-    assert ".px-held::after{" in style
-    assert "px-march" not in style and not re.search(r"px-held[^{}]*\{[^}]*animation", style)
+    assert ".px-held::after{" in mc_shell.CSS
+    assert "px-march" not in mc_shell.CSS and not re.search(r"px-held[^{}]*\{[^}]*animation", mc_shell.CSS)
 
 
 def test_held_tile_is_still_server(tmp_path: Path) -> None:
     snapshot = _counted(tmp_path)
-    _still_held(_server_lanes(snapshot), render_pages(snapshot)["index.html"])
+    _still_held(_server_work(snapshot), render_pages(snapshot)["floor.html"])
 
 
 @needs_node
 def test_held_tile_is_still_script(tmp_path: Path) -> None:
     snapshot = _counted(tmp_path)
-    out = _run_page(tmp_path, snapshot, "main", BAR + ["hud", "lanes"])
-    _still_held(out["html"]["lanes"], render_pages(snapshot)["index.html"])
+    work = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    _still_held(work, render_pages(snapshot)["floor.html"])
 
 
 def _idle_lanes(tmp_path: Path) -> dict:
@@ -476,14 +426,14 @@ def _idle_lanes(tmp_path: Path) -> dict:
     return snapshot
 
 
-def _lane(lanes: str, name: str) -> str:
-    match = re.search(rf'<div class="lane[^"]*" data-device="{name}">.*?(?=<div class="lane[ "]|$)', lanes, re.S)
+def _lane(work: str, name: str) -> str:
+    match = re.search(rf'<div class="fl-dev[^"]*" data-device="{name}">.*?(?=<div class="fl-dev[ "]|$)', work, re.S)
     assert match, name
     return match.group(0)
 
 
 def _cells(lane: str) -> list[str]:
-    tiles = lane[lane.index('<div class="tiles">') :]
+    tiles = lane[lane.index('<div class="fl-tgrid">') :]
     return re.findall(r'class="(tile [^"]*)"', tiles)
 
 
@@ -492,98 +442,66 @@ def _idle_labels(lane: str) -> list[str]:
                       lane)
 
 
-def _assert_no_work_lane(lanes: str) -> None:
-    box = _lane(lanes, "box")
+def _assert_no_work_lane(work: str) -> None:
+    box = _lane(work, "box")
     assert _cells(box) == ["tile empty free"] * 4
     assert _idle_labels(box) == ["idle"] * 4
 
 
-def _assert_mixed_lane(lanes: str) -> None:
-    pc = _lane(lanes, "pc")
+def _assert_mixed_lane(work: str) -> None:
+    pc = _lane(work, "pc")
     assert _cells(pc) == ["tile claude", "tile claude", "tile empty px-held", "tile empty free", "tile empty free"]
     assert pc.index("job-pc-build") < pc.index("job-pc-stale")
     assert _idle_labels(pc) == ["idle", "idle"]
 
 
-def _assert_disabled_lane(lanes: str) -> None:
-    mac = _lane(lanes, "mac")
+def _assert_disabled_lane(work: str) -> None:
+    mac = _lane(work, "mac")
     assert _cells(mac) == ["tile empty free"] * 3
     assert _idle_labels(mac) == ["off"] * 3
     assert "idle" not in mac and ">DISABLED</span>" in mac
-    assert ("", "6", "idle") in _header_counts(lanes)
+    assert "<b>6</b> idle" in work
 
 
-def _assert_no_rail(lanes: str) -> None:
-    assert not re.search(r'class="[^"]*\brail\b', lanes)
-    assert not re.search(r"\d+ (idle|off)<", lanes)
-
-
-def _assert_two_line_heads(lanes: str) -> None:
-    heads = {m[0]: m[1:] for m in re.findall(
-        r'data-device="([^"]+)"><div class="lane-head"><div class="lh1"><span class="name">\1</span>(.*?)'
-        r'<div class="lane-meter" aria-hidden="true" style="width:(\d+)px">.*?</div></div>'
-        r'<div class="lh2">(.*?)</div></div>', lanes, re.S)}
-    assert heads == {
-        "box": ("", "48", '<span class="sub">0 / 4 slots</span><span class="harness">claude</span>'),
-        "pc": ("", "60", '<span class="sub">3 / 5 slots</span><span class="harness">claude · codex</span>'),
-        "mac": ('<span class="chip muted">DISABLED</span>', "36", '<span class="sub">0 / 3 slots</span>'),
-    }, heads
-
-
-IDLE_CHECKS = (_assert_no_work_lane, _assert_mixed_lane, _assert_disabled_lane, _assert_no_rail,
-               _assert_two_line_heads)
+IDLE_CHECKS = (_assert_no_work_lane, _assert_mixed_lane, _assert_disabled_lane)
 
 
 @pytest.mark.parametrize("check", IDLE_CHECKS, ids=lambda c: c.__name__)
 def test_each_idle_slot_is_its_own_tile_server(tmp_path: Path, check) -> None:
-    check(_server_lanes(_idle_lanes(tmp_path)))
+    check(_server_work(_idle_lanes(tmp_path)))
 
 
 @needs_node
 @pytest.mark.parametrize("check", IDLE_CHECKS, ids=lambda c: c.__name__)
 def test_each_idle_slot_is_its_own_tile_script(tmp_path: Path, check) -> None:
-    check(_run_page(tmp_path, _idle_lanes(tmp_path), "main", BAR + ["hud", "lanes"])["html"]["lanes"])
+    check(_run_page(tmp_path, _idle_lanes(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
 
 
 def test_a_healthy_device_has_no_online_chip(tmp_path: Path) -> None:
-    html = render_pages(_idle_lanes(tmp_path))["index.html"]
+    html = render_pages(_idle_lanes(tmp_path))["floor.html"]
     assert "ONLINE" not in html
-    pc = _lane(_section(_no_script(html), "lanes"), "pc")
-    assert 'class="chip' not in pc[: pc.index('<div class="tiles">')]
-
-
-def test_head_rules_come_from_the_artboard_and_no_rail_rules_remain() -> None:
-    for rule in (
-        ".lane-head{flex:0 0 224px;min-width:0;display:flex;flex-direction:column;gap:6px}",
-        ".lh1{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}",
-        ".lh2{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px}",
-    ):
-        assert rule in CSS, rule
-    assert not re.search(r"(?<![\w-])\.rail\b", CSS)
-    phone = CSS[CSS.index("@media (max-width:640px){.lane{") :]
-    phone = phone[: phone.index("}}") + 2]
-    assert ".lane{flex-direction:column;align-items:stretch;padding:10px;gap:10px}" in phone, phone
-    assert "@media (max-width:640px){.tiles{grid-template-columns:1fr}}" in slots.CSS
+    pc = _lane(_section(_no_script(html), "fl-work"), "pc")
+    assert 'class="chip' not in pc[: pc.index('<div class="fl-tgrid">')]
 
 
 @needs_chrome
 def test_idle_tiles_are_job_tile_sized_at_1440(tmp_path: Path, browser: Browser) -> None:
-    browser.open(_page_with_status_stub(_idle_lanes(tmp_path), "index.html"), 1440)
-    lanes = browser.eval("""[].map.call(document.querySelectorAll('#lanes .lane[data-device]:not(#queue):not([data-device="ci"])'), function (lane) {
-      return {device: lane.getAttribute('data-device'), tiles: [].map.call(lane.querySelectorAll('.tiles > *'),
+    browser.open(_page_with_status_stub(_idle_lanes(tmp_path), "floor.html"), 1440)
+    devices = browser.eval("""[].map.call(document.querySelectorAll('#fl-work .fl-dev[data-device]:not([data-device="ci"])'), function (dev) {
+      return {device: dev.getAttribute('data-device'), tiles: [].map.call(dev.querySelectorAll('.fl-tgrid > *'),
         function (t) { var b = t.getBoundingClientRect(), cs = getComputedStyle(t);
           return {cls: t.className, width: b.width, height: b.height, border: cs.borderTopStyle,
                   label: t.querySelector('.lbl') ? t.querySelector('.lbl').textContent : null}; })};
     })""")
-    tiles = {lane["device"]: lane["tiles"] for lane in lanes}
+    tiles = {dev["device"]: dev["tiles"] for dev in devices}
     print("tiles at 1440:", tiles)
     jobs = [t for t in tiles["pc"] if t["cls"] == "tile claude"]
     idle = [t for t in tiles["pc"] if t["cls"] == "tile empty free"]
     assert len(jobs) == 2 and len(idle) == 2, tiles["pc"]
     for tile in idle:
-        assert abs(tile["width"] - jobs[0]["width"]) < 1 and abs(tile["height"] - jobs[0]["height"]) < 1, tiles["pc"]
+        assert abs(tile["width"] - jobs[0]["width"]) < 1, tiles["pc"]
     free = [t for lane in tiles.values() for t in lane if t["cls"] == "tile empty free"]
-    assert len(free) == 9 and all(t["border"] == "dashed" and t["height"] >= 124 for t in free), free
+    assert len(free) == 9 and all(t["border"] == "dashed" and t["height"] >= 60 for t in free), free
     assert [t["label"] for t in tiles["mac"]] == ["off"] * 3, tiles["mac"]
 
 
@@ -639,7 +557,7 @@ def test_cloud_qa_jobs_stay_off_the_orch_host_row(tmp_path: Path) -> None:
     held = {row["name"]: row["held"] for row in snapshot["slots"]["devices"]}
     assert held == {"pc": 3, "mac": 0}
     assert snapshot["slots"]["box"]["running"] == 3
-    devices, wakes = lane_devices(snapshot)
+    devices, wakes = slots.lane_devices(snapshot)
     pc = next(device for device in devices if device["name"] == "pc")
     assert pc["used"] == 3
     assert [row["job"] for row in pc["jobs"]] == ["pc-0", "pc-1", "pc-2"]
@@ -649,10 +567,10 @@ def test_cloud_qa_jobs_stay_off_the_orch_host_row(tmp_path: Path) -> None:
 @needs_node
 def test_the_page_script_keeps_cloud_qa_jobs_off_the_orch_host_row(tmp_path: Path) -> None:
     snapshot = _cloud_qa(tmp_path)
-    lanes = _run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    pc = lanes.split('data-device="pc"')[1].split('data-device="')[0]
-    assert '<span class="sub">3 / 6 slots</span>' in pc, pc
-    assert "(job qa-" not in lanes
+    work = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    pc = work.split('data-device="pc"')[1].split('data-device="')[0]
+    assert "<span>3 / 6 slots</span>" in pc, pc
+    assert "(job qa-" not in work
 
 
 def test_device_held_matches_the_dispatcher_used_rule(tmp_path: Path) -> None:
@@ -703,7 +621,7 @@ def _pinned_qa_without_inventory(tmp_path: Path) -> dict:
 def test_pinned_qa_counts_on_its_device_without_machines_yml(tmp_path: Path) -> None:
     snapshot = _pinned_qa_without_inventory(tmp_path)
     assert snapshot["slots"]["machines_yml"] == "absent"
-    devices, wakes = lane_devices(snapshot)
+    devices, wakes = slots.lane_devices(snapshot)
     assert {device["name"]: device["used"] for device in devices} == {"box": 1}
     assert devices[0]["jobs"] == [] and wakes == []
 
@@ -711,6 +629,6 @@ def test_pinned_qa_counts_on_its_device_without_machines_yml(tmp_path: Path) -> 
 @needs_node
 def test_the_page_script_counts_pinned_qa_without_machines_yml(tmp_path: Path) -> None:
     snapshot = _pinned_qa_without_inventory(tmp_path)
-    lanes = _run_page(tmp_path / "page", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    box = lanes.split('data-device="box"')[1].split('data-device="')[0]
-    assert '<span class="sub">1 / ? slots</span>' in box, box
+    work = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    box = work.split('data-device="box"')[1].split('data-device="')[0]
+    assert "<span>1 / ? slots</span>" in box, box
