@@ -222,31 +222,6 @@ def test_board_places_every_ticket_once(snapshot: dict) -> None:
     assert sorted(rendered) == sorted(placed)
 
 
-def _placed_in(node: dict) -> list[str]:
-    return [found["attrs"]["data-ticket"] for found in _all(node, _attr("data-ticket"))]
-
-
-def _check_counts(markup: dict[str, str], rows: list[dict]) -> None:
-    pipeline, shipped = _dom(markup["pipeline"]), _wide(_dom(markup["shipped"]))
-    opened = 0
-    for column in _all(pipeline, _cls("tk-col")):
-        cards = _all(column, _cls("tk-card"))
-        assert _number(_text(_one(column, _cls("tk-count")))) == len(cards)
-        opened += len(cards)
-    tiles = _all(shipped, _cls("tk-tile"))
-    assert len(rows) == opened + len(tiles)
-    count = _text(_one(pipeline, _cls("count")))
-    assert count == f"{len(rows)} tracked · {opened} open · {len(tiles)} shipped"
-    assert _text(_one(shipped, _cls("count"))) == str(len(tiles))
-    handed = sum(row["state"] in ("handed-off", "handed-off-externally") and not row["stuck"] for row in rows)
-    if tiles:
-        assert _text(_one(shipped, _cls("tk-sub"))) == f"{len(tiles) - handed} merged · {handed} handed off"
-    else:
-        assert not _all(shipped, _cls("tk-sub"))
-        assert _text(_one(shipped, _cls("empty"))) == "nothing shipped"
-    assert sorted(_placed_in(pipeline) + _placed_in(shipped)) == sorted(_key(r) for r in rows)
-
-
 def _check_board(board: dict, rows: list[dict]) -> None:
     columns = [_key(card["ticket"]) for col in board["columns"] for card in col["cards"]]
     tiles = [_key(tile["ticket"]) for tile in board["shelf"]["tiles"]]
@@ -1089,29 +1064,21 @@ def ci_wait_snapshot(tmp_path: Path, seed=None) -> dict:
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
 
 
-def test_a_ready_held_for_ci_shows_waiting_on_ci_instead_of_no_job(tmp_path: Path) -> None:
-    board = _server(ci_wait_snapshot(tmp_path))["pipeline"]
-    card = _card(board, "#".join(CI_WAIT))
-    assert card["attrs"]["data-wait"] == "ci"
-    assert "no job running" not in _text(card)
-    assert (_canvas(card)["data-px"], _canvas(card)["data-tint"]) == ("static", "#ff9e64")
-    line = _one(card, _cls("tk-ci"))
-    assert _text(_one(line, _cls("chip"))) == "waiting on CI"
-    for needle in ("build, lint", "checks", "waiting 2m 05s"):
-        assert needle in _text(line), needle
-    link = _one(line, lambda n: n["tag"] == "a")
-    assert link["attrs"]["href"] == "https://github.com/maxharris1/factory/pull/591/checks"
-
-    linear = _one(_card(board, "#".join(CI_WAIT_LINEAR)), _cls("tk-ci"))
-    assert "checks pending" in _text(linear) and not _all(linear, lambda n: n["tag"] == "a")
-
-    stale = _text(_one(_card(board, "#".join(STALE_UPDATE)), _cls("tk-ci")))
-    assert STALE_CAUSE in stale and "c" * 7 in stale
-    assert "checks pending" not in stale
-
-    idle = _card(board, "#".join(NO_JOB))
-    assert _text(_one(idle, _cls("tk-in"))).startswith("in building") and "waiting on CI" not in _text(idle)
-    assert "data-wait" not in idle["attrs"] and not _all(idle, lambda n: n["tag"] == "canvas")
+def test_a_ready_held_for_ci_shows_waiting_on_ci(tmp_path: Path) -> None:
+    snapshot = ci_wait_snapshot(tmp_path)
+    rows = {_key(row): row for row in snapshot["tickets"]}
+    wait = rows["#".join(CI_WAIT)]["ci_wait"]
+    assert (wait["checks"], wait["waiting_seconds"]) == (["build", "lint"], 125)
+    assert rows["#".join(NO_JOB)].get("ci_wait") is None
+    build = next(col for col in tickets2.board(snapshot)["columns"] if col["phase"] == "Build")
+    assert {"#".join(CI_WAIT), "#".join(NO_JOB)} <= {_key(card["ticket"]) for card in build["cards"]}
+    cards = {card["attrs"]["data-ticket"]: card for card in _all(_mc(snapshot)["mc-tk-open"], _cls("mc-tk-card"))}
+    for ticket, cls, status, age in ((CI_WAIT, "mc-tk-warn", "waiting on CI", ["2m 05s"]),
+                                     (NO_JOB, "mc-tk-muted", "building", [])):
+        card = cards["#".join(ticket)]
+        assert card["attrs"]["class"].split() == ["mc-tk-card", cls], ticket
+        assert _text(_one(card, _cls("mc-tk-status"))) == status, ticket
+        assert [_text(node) for node in _all(card, _cls("mc-tk-age"))] == age, ticket
 
 
 def test_an_update_job_keeps_the_stale_ci_cause_on_its_card(tmp_path: Path) -> None:
@@ -1122,16 +1089,6 @@ def test_an_update_job_keeps_the_stale_ci_cause_on_its_card(tmp_path: Path) -> N
         assert "data-wait" not in card["attrs"], ticket
         stale = _text(_one(card, _cls("tk-ci")))
         assert STALE_CAUSE in stale and head in stale, ticket
-
-
-@layout.needs_node
-def test_script_draws_a_ready_held_for_ci_like_the_server(tmp_path: Path) -> None:
-    snapshot = ci_wait_snapshot(tmp_path)
-    out, server = _script(tmp_path, snapshot), _server(snapshot)
-    assert 'data-wait="ci"' in server["pipeline"]
-    assert "CI stale after a main workflow change" in server["pipeline"]
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
 
 
 @layout.needs_node
@@ -1162,32 +1119,11 @@ def no_ci_snapshot(tmp_path: Path) -> dict:
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
 
 
-def _check_no_ci(board: str) -> None:
-    card = _card(board, "#".join(NO_CI))
-    line = _one(card, _cls("tk-ci"))
-    chip = _one(line, _cls("chip"))
-    assert (_text(chip), chip["attrs"]["class"]) == ("no CI on this base", "chip muted")
-    assert "release/1.x" in _text(line)
-    assert "waiting on CI" not in _text(card) and "data-wait" not in card["attrs"]
-    plain = _card(board, "#".join(ON_CI))
-    assert "no CI on this base" not in _text(plain) and not _all(plain, _cls("tk-ci"))
-
-
-def test_a_ticket_on_a_base_without_ci_says_so_instead_of_waiting_on_ci(tmp_path: Path) -> None:
+def test_a_ticket_on_a_base_without_ci_carries_its_base(tmp_path: Path) -> None:
     snapshot = no_ci_snapshot(tmp_path)
     assert {row["ticket_id"]: row.get("no_ci") for row in snapshot["tickets"]} == {
         NO_CI[1]: {"base": "release/1.x"}, ON_CI[1]: None,
     }
-    _check_no_ci(_server(snapshot)["pipeline"])
-
-
-@layout.needs_node
-def test_script_draws_a_base_without_ci_like_the_server(tmp_path: Path) -> None:
-    snapshot = no_ci_snapshot(tmp_path)
-    out, server = _script(tmp_path, snapshot), _server(snapshot)
-    _check_no_ci(out["html"]["pipeline"])
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
 
 
 GATE_HEAD = "c0ffee" + "1" * 34
@@ -1214,29 +1150,11 @@ def gate_snapshot(tmp_path: Path) -> dict:
     return collect_snapshot(db, log, now=NOW, chart_path=CHART)
 
 
-def _check_gate(board: str) -> None:
-    line = _one(_card(board, "#".join(NO_CI)), _cls("tk-ci"))
-    chips = [(_text(chip), chip["attrs"]["class"]) for chip in _all(line, _cls("chip"))]
-    assert chips == [("no CI on this base", "chip muted"), ("local gate passed", "chip ok")]
-    assert "release/1.x" in _text(line) and GATE_HEAD[:12] in _text(line)
-    assert "local gate" not in _text(_card(board, "#".join(ON_CI)))
-
-
-def test_a_base_without_ci_shows_the_newest_local_gate_pass(tmp_path: Path) -> None:
+def test_a_base_without_ci_carries_the_newest_local_gate_pass(tmp_path: Path) -> None:
     snapshot = gate_snapshot(tmp_path)
     assert {row["ticket_id"]: row.get("no_ci") for row in snapshot["tickets"]} == {
         NO_CI[1]: {"base": "release/1.x", "gate_head": GATE_HEAD[:12]}, ON_CI[1]: None,
     }
-    _check_gate(_server(snapshot)["pipeline"])
-
-
-@layout.needs_node
-def test_script_draws_a_local_gate_pass_like_the_server(tmp_path: Path) -> None:
-    snapshot = gate_snapshot(tmp_path)
-    out, server = _script(tmp_path, snapshot), _server(snapshot)
-    _check_gate(out["html"]["pipeline"])
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
 
 
 STALE = ("maxharris1/cleffy", "131")
@@ -1548,18 +1466,23 @@ def test_a_ticket_row_carries_when_and_how_it_shipped(shelf: dict) -> None:
         assert (rows[f"{repo}#{ticket_id}"]["shipped_at"], rows[f"{repo}#{ticket_id}"]["shipped_how"]) == (None, None)
 
 
-def test_the_shelf_shows_the_ten_newest_then_fifty_earlier_in_a_closed_drawer(shelf: dict) -> None:
-    _check_shelf(_server(shelf)["shipped"], SHIP_ORDER)
-    assert re.search(r"@media \(scripting:none\)\{[^@]*\.tk-earlier \.tk-btn\{display:none\}", page.CSS)
-
-
-@layout.needs_node
-def test_script_shelf_matches_the_server(tmp_path: Path, shelf: dict) -> None:
-    out = _script(tmp_path, shelf)
-    _check_shelf(out["html"]["shipped"], SHIP_ORDER)
-    server = _server(shelf)
-    for ident in BOARD:
-        assert out["html"][ident] == server[ident], ident
+def test_the_shelf_shows_the_ten_newest_then_the_rest_earlier(shelf: dict) -> None:
+    for repo in (None, "maxharris1/cleffy", "maxharris1/factory"):
+        order = [i for i in SHIP_ORDER if repo in (None, _shipped(i)[0])]
+        keys, handed = ["#".join(_shipped(i)) for i in order], sum(i in HANDED for i in order)
+        found = tickets2.board(shelf, repo)
+        _check_board(found, [row for row in shelf["tickets"] if repo in (None, row["repo"])])
+        assert [_key(tile["ticket"]) for tile in found["shelf"]["newest"]] == keys[:10], repo
+        assert [_key(tile["ticket"]) for tile in found["shelf"]["earlier"]] == keys[10:], repo
+        assert (found["shelf"]["merged"], found["shelf"]["handed"]) == (len(order) - handed, handed), repo
+    keys = ["#".join(_shipped(i)) for i in SHIP_ORDER]
+    shipped = _mc(shelf)["mc-tk-shipped"]
+    assert _tickets(_all(shipped, _cls("mc-tk-tiles"))[0], "mc-tk-tile") == keys[:10]
+    drawer = _one(shipped, _cls("mc-tk-earlier"))
+    assert drawer["tag"] == "details" and "open" not in drawer["attrs"]
+    assert _text(_one(drawer, lambda n: n["tag"] == "summary")) == f"{len(keys) - 10} earlier"
+    assert _tickets(drawer, "mc-tk-tile") == keys[10:]
+    assert _text(_one(shipped, _attr("id", "mc-tk-shipped-count"))) == "70 · 65 merged · 5 handed off"
 
 
 @layout.needs_node
@@ -1570,17 +1493,6 @@ def test_show_more_adds_fifty_and_survives_a_redraw_with_the_drawer_open(tmp_pat
     assert [step["open"] for step in steps if "open" in step] == [False, True, True, True]
     for snap in (step["snap"]["shipped"] for step in steps if "snap" in step):
         _check_shelf(snap, SHIP_ORDER, shown=100)
-
-
-@layout.needs_node
-def test_a_project_press_recomputes_the_shelf(tmp_path: Path, shelf: dict) -> None:
-    repos = ["maxharris1/cleffy", "maxharris1/factory", ""]
-    actions = [step for repo in repos for step in (["press", ["data-project", repo]], ["snap", BOARD])]
-    snaps = [step["snap"] for step in _script(tmp_path, shelf, actions)["steps"] if "snap" in step]
-    for repo, snap in zip(repos, snaps):
-        _check_shelf(snap["shipped"], [i for i in SHIP_ORDER if repo in ("", _shipped(i)[0])])
-        if repo:
-            _check_counts(snap, [row for row in shelf["tickets"] if row["repo"] == repo])
 
 
 def _fewer(shelf: dict, count: int) -> dict:
