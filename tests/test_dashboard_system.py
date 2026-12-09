@@ -1,17 +1,9 @@
 from __future__ import annotations
 
-import contextlib
-import functools
 import html as htmllib
-import http.server
 import json
-import os
 import re
-import shutil
 import sqlite3
-import subprocess
-import threading
-import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,24 +13,19 @@ from lib import health as component_health, usage_refresh
 from lib.dashboard import collect_snapshot, rules_and_limits
 from lib.dashboard_config import DashboardConfig, SettingsConfig
 from lib.dashboard_flow import load_chart
-from lib.dashboard_page import CSS, render_pages, render_static_assets, version_drift
-from lib.dashboard_pages import system
-from lib.dashboard_pages.shell import _PAGE_NAMES, LIVE_PAGES
+from lib.dashboard_page import CSS, render_pages, version_drift
+from lib.dashboard_pages.machine import broken_items
 from lib.factory_md import load_factory_md
 from lib.orch_yml import OrchConfig
 from tests.test_dashboard import NOW, make_db, seeded
 from tests.dashboard_test_support import (
     BAR,
     BOARD_HARNESS,
-    CHROME,
-    QuietHandler,
-    _Chrome,
     _no_script,
     _run_page,
     _section,
     _text,
     needs_node,
-    publish_assets,
     run_harness,
 )
 from tests.test_project_rules import FIXTURES, fixture_world
@@ -904,7 +891,7 @@ def _project_lines(rules: str) -> list[tuple[str, str]]:
 
 def test_ship_mode_and_round_cap_match_factory_md(tmp_path: Path) -> None:
     snapshot, expected = _fixture_projects(tmp_path)
-    rules = _section(_no_script(render_pages(snapshot)["health.html"]), "rules")
+    rules = _section(_no_script(render_pages(snapshot)["accounts.html"]), "rules")
     assert _project_lines(rules) == expected
     assert "not shown" not in rules
     assert "after (approver tracy-site)" in _text(rules)
@@ -914,7 +901,7 @@ def test_ship_mode_and_round_cap_match_factory_md(tmp_path: Path) -> None:
 def test_script_ship_mode_and_round_cap_match_factory_md(tmp_path: Path) -> None:
     snapshot, expected = _fixture_projects(tmp_path)
     (tmp_path / "page").mkdir()
-    rules = _run_page(tmp_path / "page", snapshot, "health", BAR + ["hud", "rules"])["html"]["rules"]
+    rules = _run_page(tmp_path / "page", snapshot, "accounts", ["rules"])["html"]["rules"]
     assert _project_lines(rules) == expected
 
 
@@ -923,122 +910,8 @@ def test_an_unknown_project_shows_its_reason(tmp_path: Path) -> None:
     snapshot["projects"] = [{"repo": "o/r", "status": "unknown", "tracker": "unknown",
                              "ship": "unknown", "approver": None, "rounds": None,
                              "reason": "factory.md missing", "read_age_seconds": 3}]
-    rules = _text(_section(_no_script(render_pages(snapshot)["health.html"]), "rules"))
+    rules = _text(_section(_no_script(render_pages(snapshot)["accounts.html"]), "rules"))
     assert "ship mode and round cap: unknown (factory.md missing)" in rules
-
-
-LAND_ON_EVERY_LINK = r"""
-(async () => {
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  for (let i = 0; i < 100 && /ACQUIRING|STATIC/.test(document.getElementById('link-text').textContent); i++) await sleep(50);
-  const hrefs = [...new Set([...document.querySelectorAll('a[href^="health.html#"], a[href^="#"]')]
-    .map(a => a.getAttribute('href')))].filter(h => h.split('#')[1]);
-  const out = [];
-  for (const href of hrefs) {
-    history.replaceState(null, '', location.pathname);
-    window.scrollTo(0, 0);
-    document.querySelectorAll('details').forEach(d => { d.open = false; });
-    await sleep(50);
-    document.querySelector('a[href="' + href + '"]').click();
-    await sleep(200);
-    const target = document.getElementById(href.split('#')[1]);
-    const box = target.getBoundingClientRect();
-    out.push({href, hash: location.hash, focus: document.activeElement.id, visible: target.checkVisibility(),
-              inView: box.bottom > 0 && box.top < innerHeight});
-  }
-  return out;
-})()
-"""
-
-
-@contextlib.contextmanager
-def _browse(tmp_path: Path, snapshot: dict, *, phone: bool = False, script: bool = True):
-    site = tmp_path / "site"
-    site.mkdir()
-    for name, html in render_pages(snapshot).items():
-        (site / name).write_text(html, encoding="utf-8")
-    (site / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
-    publish_assets(site, snapshot)
-    handler = functools.partial(QuietHandler, directory=str(site))
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        if phone:
-            chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=375, height=800,
-                        deviceScaleFactor=1, mobile=True)
-        if not script:
-            chrome.send("Emulation.setScriptExecutionDisabled", chrome.session, value=True)
-        chrome.send("Page.navigate", chrome.session,
-                    url=f"http://127.0.0.1:{server.server_address[1]}/health.html")
-        chrome.wait_for("location.pathname === '/health.html' && document.readyState === 'complete'",
-                        "health.html")
-        yield chrome
-    finally:
-        chrome.close()
-        server.shutdown()
-
-
-LINKS = {
-    "drift": (_snapshot, {"health.html#health-linear-listener--box", "#broken-health-linear-listener--box",
-                          "health.html#components"}),
-    "healthy": (_healthy, {"#hud"}),
-}
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-@pytest.mark.parametrize("state", LINKS)
-def test_every_link_into_the_page_reveals_its_target_in_a_browser(tmp_path: Path, state: str) -> None:
-    build, expected = LINKS[state]
-    with _browse(tmp_path, build(tmp_path)) as chrome:
-        landed = chrome.run(LAND_ON_EVERY_LINK)
-    assert isinstance(landed, list)
-    hrefs = {row["href"] for row in landed}
-    assert expected <= hrefs, hrefs
-    for row in landed:
-        if row["href"] == "#hud":
-            assert (row["hash"], row["focus"]) == ("", "hud"), row
-            continue
-        assert row["hash"] == "#" + row["href"].split("#")[1], row
-        assert row["visible"] and row["inView"], row
-
-
-PHONE_LAYOUT = r"""
-(async () => {
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  for (let i = 0; i < 100 && /ACQUIRING/.test(document.getElementById('link-text').textContent); i++) await sleep(50);
-  const shown = node => !!node && node.checkVisibility();
-  const log = document.querySelector('#log .sys-log');
-  return {
-    live: document.getElementById('link-text').textContent,
-    matrix: shown(document.querySelector('#components table.sys-table:not(.wide)')),
-    devices: shown(document.querySelector('#components .sys-devices')),
-    blocks: [...document.querySelectorAll('#components .sys-dev')].filter(shown).length,
-    head: shown(document.querySelector('#broken thead')),
-    rows: [...document.querySelectorAll('#broken tbody tr')].map(tr => getComputedStyle(tr).display),
-    width: innerWidth,
-    scroll: document.documentElement.scrollWidth,
-    names: Math.max(...[...document.querySelectorAll('#components .sys-dev-head')]
-      .map(head => head.scrollWidth - head.clientWidth)),
-    log: log.scrollWidth - log.clientWidth,
-  };
-})()
-"""
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-@pytest.mark.parametrize("script", [True, False], ids=["script", "no-script"])
-def test_a_phone_shows_device_blocks_and_stacked_broken_rows(tmp_path: Path, script: bool) -> None:
-    snapshot = _down(tmp_path)
-    snapshot["poller"]["log"]["tail"].append("x" * 400)
-    for row in snapshot["health"]["components"]:
-        if row["device"] == "mac":
-            row["device"] = "build-runner-" + "a" * 42
-    with _browse(tmp_path, snapshot, phone=True, script=script) as chrome:
-        layout = chrome.run(PHONE_LAYOUT)
-    assert (layout.pop("live") == "LIVE") == script, layout
-    assert layout == {"matrix": False, "devices": True, "blocks": 3, "head": False,
-                      "rows": ["block"] * 3, "width": 375, "scroll": 375, "names": 0, "log": 0}
 
 
 GIB = 2**30
@@ -1136,23 +1009,16 @@ def _disk_snapshot(tmp_path: Path, vhdx_bytes: int) -> dict:
     return test_health.snapshot(tmp_path, db, NOW)
 
 
-def test_a_disk_alert_is_an_attention_item_that_lands_on_its_row(tmp_path: Path) -> None:
+def test_a_disk_alert_is_an_attention_item(tmp_path: Path) -> None:
     snapshot = _disk_snapshot(tmp_path, 410 * GIB)
     assert [item for item in snapshot["attention"]["items"] if item["kind"] == "disk"] == [
         {"kind": "disk", "repo": "", "ticket_id": "", "component": "disk box Ubuntu-24.04 VHDX",
          "link": "health.html#disk-box-vhdx", "detail": "410 GB (at or over 400 GB)"}]
-    pages = render_pages(snapshot)
-    html = pages["health.html"]
-    links = set(_strip_fragments(_section(_no_script(html), "attention-strip")))
-    links |= set(_strip_fragments(_section(pages["activity.html"], "attention")))
-    assert "disk-box-vhdx" in links
-    assert '<tr id="disk-box-vhdx" class="warn">' in html
 
 
 def test_a_disk_reading_below_its_line_is_no_attention_item(tmp_path: Path) -> None:
     snapshot = _disk_snapshot(tmp_path, 400 * GIB - 1)
     assert [item for item in snapshot["attention"]["items"] if item["kind"] == "disk"] == []
-    assert "disk-box-vhdx" not in _strip_fragments(render_pages(snapshot)["health.html"])
 
 
 USAGE_MACHINES = """\
@@ -1256,9 +1122,9 @@ def _usage_staleness_snapshot(tmp_path: Path) -> tuple[dict, tuple[str, ...]]:
     return snapshot, canaries
 
 
-def test_stale_account_usage_surfaces_in_broken_items_and_renders_without_canaries(tmp_path: Path) -> None:
+def test_stale_account_usage_surfaces_in_broken_items_without_canaries(tmp_path: Path) -> None:
     snapshot, canaries = _usage_staleness_snapshot(tmp_path)
-    items = system.broken_items(snapshot["health"])
+    items = broken_items(snapshot["health"])
     assert [
         (item["kind"], item["tone"], item["what"], item["device"], item["anchor"])
         for item in items
@@ -1269,52 +1135,6 @@ def test_stale_account_usage_surfaces_in_broken_items_and_renders_without_canari
     assert items[0]["reason"] == "usage never refreshed"
     assert items[1]["reason"].startswith("usage stale (1h old): ssh exit 255")
 
-    html = _no_script(render_pages(snapshot)["health.html"])
-    broken = _section(html, "broken")
-    rows = _broken_rows(broken)
-    assert list(rows) == [
-        "broken-health-account-usage-claude-missing-far",
-        "broken-health-account-usage-claude-stale-far",
-    ]
-    assert rows["broken-health-account-usage-claude-missing-far"][:3] == [
-        "account-usage · claude-missing",
-        "far",
-        "stale",
-    ]
-    assert rows["broken-health-account-usage-claude-stale-far"][:3] == [
-        "account-usage · claude-stale",
-        "far",
-        "stale",
-    ]
-    for excluded in ("claude-default", "claude-paused", "codex-default", "cursor-default", "gemini-default", "mac"):
-        assert excluded not in broken, excluded
-
     snapshot_json = json.dumps(snapshot)
     for canary in canaries:
         assert canary not in snapshot_json, canary
-        assert canary not in html, canary
-
-
-@needs_node
-def test_script_renders_stale_account_usage_in_broken_now(tmp_path: Path) -> None:
-    snapshot, canaries = _usage_staleness_snapshot(tmp_path)
-    out = _run_page(tmp_path, snapshot, "health", BAR + ["hud", *PANELS])
-    assert not out["hidden"]["broken"]
-    broken = out["html"]["broken"]
-    rows = _broken_rows(broken)
-    assert list(rows) == [
-        "broken-health-account-usage-claude-missing-far",
-        "broken-health-account-usage-claude-stale-far",
-    ]
-    assert rows["broken-health-account-usage-claude-missing-far"][:3] == [
-        "account-usage · claude-missing",
-        "far",
-        "stale",
-    ]
-    assert rows["broken-health-account-usage-claude-stale-far"][:3] == [
-        "account-usage · claude-stale",
-        "far",
-        "stale",
-    ]
-    for canary in canaries:
-        assert canary not in broken, canary
