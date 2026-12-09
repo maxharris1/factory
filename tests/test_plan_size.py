@@ -8,10 +8,11 @@ import pytest
 
 from lib.brief import render_brief
 from lib.evidence import TEXT_LIMIT
-from lib.factory_md import effective_estimate, padded_estimate, parse_factory_context
+from lib.dispatch.plan import _split_child_risk
+from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
 from lib.dispatch.types import TrackedTicket
-from lib.followups import has_marker, proposed_split, split_link_marker
+from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
 from tests.test_brief import FACTORY_MD, FACTORY_ROOT
@@ -641,3 +642,109 @@ def test_zero_or_out_of_range_deletions_keep_the_plain_estimate(tmp_path: Path, 
 
     [wake] = size_wakes(flow)
     assert wake["detail"].startswith("plan-over-size: estimate=251 x1.6=402 (line 400), criteria=2 (line 5), ")
+
+
+def _part(*criteria: str, title: str = "Cleanup", risk: str | None = None) -> SplitPart:
+    return SplitPart(title, criteria, None, None, risk)
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "ac-1: Delete the dead cases in `tests/test_board.py` and tests/test_cards.py.",
+        "ac-1: Rewrite docs/guide.md and tests/** fixtures.",
+        "ac-1: Cite the plan at https://github.com/o/r/pull/1#issuecomment-2 and edit ./tests/test_a.py.",
+    ],
+    ids=["tests-only", "docs-and-glob", "url-ignored"],
+)
+def test_a_high_parent_files_a_pure_test_or_doc_part_low(criterion: str) -> None:
+    assert _split_child_risk("high", _part(criterion), ()) == "low"
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "ac-1: Edit tests/test_a.py and lib/dispatch/plan.py.",
+        "ac-1: Restart deploy/orch-waiter@.service.",
+        "ac-1: Update .github/workflows/ci.yml.",
+        "ac-1: Clean lib/ and tests/.",
+        "ac-1: Run bin/orch from tests/test_a.py.",
+        "ac-1: Edit factory.md for tests/test_a.py.",
+        "ac-1: Ignore tests/out in .gitignore.",
+        "ac-1: Delete the dead board tests.",
+        "ac-1: Edit tests/../lib/dispatch/plan.py.",
+        "ac-1: Edit tests_extra/foo.py.",
+        "ac-1: Edit /tests/test_a.py.",
+        "ac-1: Update tests/test_a.py and factory.md.",
+        "ac-1: Update tests/test_a.py and pyproject.toml...",
+        "ac-1: Does tests/test_a.py need orch.yml?",
+        "ac-1: Update tests/test_a.py and every orch.*",
+    ],
+    ids=[
+        "mixed-lib", "deploy", "github", "lib-dir", "extensionless", "root-md", "dotfile",
+        "no-paths", "traversal", "prefix-spoof", "absolute", "root-file-period",
+        "root-file-ellipsis", "root-file-question", "root-glob",
+    ],
+)
+def test_a_high_parent_part_naming_any_other_path_or_none_stays_high(criterion: str) -> None:
+    assert _split_child_risk("high", _part(criterion), ()) == "high"
+
+
+def test_a_path_in_the_part_title_counts() -> None:
+    assert _split_child_risk("high", _part("ac-1: Tidy tests/test_a.py.", title="Touch lib/x.py"), ()) == "high"
+
+
+@pytest.mark.parametrize(
+    ("criterion", "hold"),
+    [
+        ("ac-1: Edit tests/security/test_auth.py.", ("tests/security/test_auth.py",)),
+        ("ac-1: Edit tests/security/test_auth.py.", ("tests/security/**",)),
+        ("ac-1: Rework tests/** fixtures.", ("tests/security/test_auth.py",)),
+        ("ac-1: Rework tests/ fixtures.", ("tests/security/test_auth.py",)),
+        ("ac-1: Rework tests/security fixtures.", ("tests/security/**",)),
+        ("ac-1: Rework ./tests fixtures.", ("tests/security/test_auth.py",)),
+        ("ac-1: Rework docs/internal.", ("docs/internal/",)),
+        ("ac-1: Edit tests/./security/test_auth.py.", ("tests/security/**",)),
+        ("ac-1: Edit tests//security/test_auth.py.", ("tests/security/test_auth.py",)),
+    ],
+    ids=["file", "glob-hold", "glob-part", "dir-part", "bare-dir", "dot-dir", "bare-dir-period",
+         "dot-segment", "double-slash"],
+)
+def test_a_hold_path_keeps_a_test_part_high(criterion: str, hold: tuple[str, ...]) -> None:
+    assert _split_child_risk("high", _part(criterion), hold) == "high"
+    assert _split_child_risk("high", _part(criterion), ("lib/",)) == "low"
+
+
+@pytest.mark.parametrize(("risk", "expected"), [("high", "high"), ("low", "low"), (None, "low")])
+def test_a_low_parent_part_is_high_only_when_marked_high(risk: str | None, expected: str) -> None:
+    assert _split_child_risk("low", _part("ac-1: Edit lib/x.py.", risk=risk), ()) == expected
+
+
+def test_a_test_part_marked_high_under_a_high_parent_stays_high() -> None:
+    assert _split_child_risk("high", _part("ac-1: Edit tests/test_a.py.", risk="high"), ()) == "high"
+
+
+CALIBRATED_PARTS = (
+    "## Proposed split\n### Tests\n- ac-1: Delete dead cases in tests/test_board.py.\nEstimate: 100\n"
+    "### Code\n- ac-2: Edit lib/board.py.\nEstimate: 100\n"
+)
+
+
+def test_an_auto_split_files_a_pure_test_part_low_and_holds_the_rest_high(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", estimated(600, CALIBRATED_PARTS)) == "auto-split"
+
+    (_, tests_body, labels), (_, code_body, _) = flow.actions.issues.values()
+    assert "Risk: low\nPlan first: no\n" in tests_body
+    assert "Risk: high\nPlan first: no\n" in code_body
+    assert parse_intake(tests_body, labels).defects == ()
+
+
+def test_an_auto_split_keeps_a_held_test_part_high(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.factory = replace(flow.factory, hold=HoldConfig(paths=("tests/test_board.py",)))
+
+    assert flow.plan("500", "ac=met", estimated(600, CALIBRATED_PARTS)) == "auto-split"
+
+    assert all("Risk: high\n" in body for _, body, _ in flow.actions.issues.values())
