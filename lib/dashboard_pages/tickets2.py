@@ -11,6 +11,7 @@ from lib.dashboard_pages.common import (
     _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
     px_strip, ticket_page_href,
 )
+from lib.dashboard_pages.session_drawer import qa_drawer_button, qa_lane_id
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
@@ -125,6 +126,14 @@ def _first(rows: list | None) -> dict[str, dict]:
     return found
 
 
+def _qa_lanes_by_ticket(snapshot: dict) -> dict[str, list[dict]]:
+    lanes: dict[str, list[dict]] = {}
+    for lane in (snapshot.get("qa") or {}).get("lanes") or ():
+        if lane and qa_lane_id(lane) and lane.get("repo") and lane.get("ticket_id"):
+            lanes.setdefault(_join(lane), []).append(lane)
+    return lanes
+
+
 def _kind(live: dict | None, queued: dict | None) -> str:
     if live:
         return "stale" if live.get("job_state") == "stale" else "live"
@@ -214,6 +223,7 @@ class TicketsCard(NamedTuple):
     age_seconds: int | None
     tone: str
     strip: str
+    qa_lanes: tuple[dict, ...] = ()
 
 
 class TicketsRow(NamedTuple):
@@ -339,7 +349,7 @@ def _strip(card: dict) -> str:
     return px_strip(key, state="unknown", height=STRIP_HEIGHT)
 
 
-def _card_model(card: dict) -> TicketsCard:
+def _card_model(card: dict, qa_lanes: tuple[dict, ...] = ()) -> TicketsCard:
 
     ticket, live, queued, kind = card["ticket"], card["live"], card["queued"], card["kind"]
     if card["phase"] == "Stop":
@@ -373,6 +383,7 @@ def _card_model(card: dict) -> TicketsCard:
         age_seconds=age_seconds,
         tone=tone,
         strip=_strip(card),
+        qa_lanes=qa_lanes,
     )
 
 
@@ -627,11 +638,12 @@ def fold_threads(threads: list[dict]) -> tuple[LogLine | LogFold, ...]:
 def view_model(snapshot: dict, project: str | None = None) -> TicketsView:
 
     found = board(snapshot, project)
+    qa_lanes = _qa_lanes_by_ticket(snapshot)
     columns = []
     rows = []
     for col in found["columns"]:
-        shown = tuple(_card_model(card) for card in col["shown"])
-        more = tuple(_card_model(card) for card in col["more"])
+        shown = tuple(_card_model(card, tuple(qa_lanes.get(_join(card["ticket"]), ()))) for card in col["shown"])
+        more = tuple(_card_model(card, tuple(qa_lanes.get(_join(card["ticket"]), ()))) for card in col["more"])
         for card, model in zip((*col["shown"], *col["more"]), (*shown, *more)):
             rows.append(_row_model(card, model))
         columns.append(
@@ -683,13 +695,19 @@ def _age_html(card: TicketsCard) -> str:
     return _span("mc-tk-age", f"{card.age_prefix}{duration(card.age_seconds)}")
 
 
+def _qa_html(lanes: tuple[dict, ...]) -> str:
+    buttons = "".join(qa_drawer_button(lane, f"Lane {lane['lane_no']} · {lane['state']}") for lane in lanes)
+    return f'<div class="mc-tk-qa">{buttons}</div>' if buttons else ""
+
+
 def _card_html(card: TicketsCard) -> str:
     return (
         f'<div class="mc-tk-item" data-card="{_e(card.key)}">'
         f'<a class="mc-tk-card mc-tk-{_e(card.tone)}" href="{_e(card.href)}" data-ticket="{_e(card.key)}">'
         f'<span class="mc-tk-strip" aria-hidden="true">{card.strip}</span>'
         f'<span class="mc-tk-id">{_id_html(card.label, card.pr)}</span>'
-        f'<span class="mc-tk-status">{_e(card.status)}</span>{_age_html(card)}</a></div>'
+        f'<span class="mc-tk-status">{_e(card.status)}</span>{_age_html(card)}</a>'
+        f'{_qa_html(card.qa_lanes)}</div>'
     )
 
 

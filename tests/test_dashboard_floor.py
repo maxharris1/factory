@@ -1274,6 +1274,9 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "          connected: focusedNode.isConnected}});\n")
     query = ("global.document.querySelector = (sel) => { const m = /^\\[([\\w-]+)=\"([^\"]*)\"\\]$/.exec(sel);\n"
              "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];\n"
+             "if (ids['mc-tk-open'] && !ids['mc-tk-body']) {\n"
+             "  const n = new Node('div'); n.attrs.id = 'mc-tk-body'; ids['mc-tk-body'] = n; ids['mc-tk-open'].appendChild(n);\n"
+             "}\n"
              "const heldStatus = [];\nconst imgs = [], createNode = global.document.createElement;\n"
              "global.document.createElement = tag => { const n = createNode(tag);\n"
              "  if (tag === 'img') imgs.push(n); return n; };\n"
