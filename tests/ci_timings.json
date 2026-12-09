@@ -1,9 +1,5 @@
 {
-  "tests/golden/test_settings_golden.py": 0.5,
   "tests/golden/test_shell_golden.py": 0.5,
-  "tests/golden/test_system_golden.py": 0.5,
-  "tests/golden/test_ticket_golden.py": 0.5,
-  "tests/golden/test_tickets_golden.py": 0.5,
   "tests/test_694_trail.py": 0.87,
   "tests/test_account_balancing.py": 0.5,
   "tests/test_account_diagnostics.py": 0.5,
