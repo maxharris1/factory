@@ -221,7 +221,7 @@ def decide(
     if not check_configured_hold:
         if not visual_qa_hold:
             return HoldDecision()
-        reasons = (VISUAL_QA_REASON,)
+        reasons: tuple[str, ...] = (VISUAL_QA_REASON,)
         ok_at = _approver_ok(comments, allowed_approvers, covers) if approver_allowed else None
         if ok_at is not None:
             return HoldDecision(reasons=reasons, cleared="ok")
