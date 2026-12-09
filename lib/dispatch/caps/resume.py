@@ -600,15 +600,18 @@ class ResumeMixin:
                 dedupe_key=f"t1:{scope}:review:{comment.id}",
                 qa=_carried_qa_evidence(prior_detail, source),
             )
-            write_workflow_state(
-                connection,
-                ticket.repo,
-                ticket.ticket_id,
-                "review",
-                source="blocked-resume" if overrule is None else "overrule-review",
-                at=self.queue.now(),
-            )
-            outcome = "queued-blocked-review" if overrule is None else "overruled-finding"
+            if overrule is None:
+                write_workflow_state(
+                    connection, ticket.repo, ticket.ticket_id, "review",
+                    source="blocked-resume", at=self.queue.now(),
+                )
+                outcome = "queued-blocked-review"
+            else:
+                write_workflow_state(
+                    connection, ticket.repo, ticket.ticket_id, "review",
+                    source="blocked-overrule", at=self.queue.now(),
+                )
+                outcome = "overruled-finding"
             connection.execute(
                 "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
                 (ticket.repo.lower(), ticket.ticket_id, comment.id, outcome),
