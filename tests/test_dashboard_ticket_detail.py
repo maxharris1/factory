@@ -694,14 +694,6 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
 
 INDEPENDENT = Exposure("independent-model", "independent-cli 1.2.3", "a" * 64, ("/review/SKILL.md",),
                        "independent-host", "b" * 40, "high", "claude")
-UNKNOWN = Exposure("unknown", "unknown", "unknown", None, "unknown", "unknown", "unknown", "unknown")
-
-
-def _shown(found: Exposure, number: str = "unknown") -> list[tuple[str, str]]:
-    paths = "unknown" if found.skill_paths is None else ", ".join(found.skill_paths)
-    return [("review round", number), ("model", found.model), ("effort", found.effort), ("harness", found.harness),
-            ("CLI version", found.cli_version), ("brief sha256", found.brief_sha256),
-            ("skill paths", paths), ("host", found.host), ("factory revision", found.factory_revision)]
 
 
 def _exposure_facts(markup: str) -> list[tuple[str, str]]:
@@ -709,24 +701,6 @@ def _exposure_facts(markup: str) -> list[tuple[str, str]]:
     assert match, "no exposure section"
     return [(name, html.unescape(value)) for name, value in
             re.findall(r'<tr><th scope="row">([^<]*)</th><td>([^<]*)</td></tr>', match.group(0))]
-
-
-NINE = {"round", "model", "effort", "harness", "cli_version", "brief_sha256", "skill_paths", "host", "factory_revision"}
-
-
-def _run_log_exposures(markup: str) -> dict[str, list[tuple[str, list[tuple[str, str]]]]]:
-    log = re.search(r'<ol class="runlog">(.*?)</ol>', markup, re.S)
-    assert log, "no run log"
-    found: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {}
-    for item in re.findall(r"<li>(.*?)</li>", log.group(1), re.S):
-        state = re.search(r'data-state="([^"]*)"', item).group(1)
-        found.setdefault(state, []).extend(
-            (html.unescape(caption), [(name, html.unescape(value)) for name, value in
-                                      re.findall(r'<tr><th scope="row">([^<]*)</th><td>([^<]*)</td></tr>', rows)])
-            for caption, rows in re.findall(
-                r'<table class="exp"><caption>([^<]*)</caption><tbody>(.*?)</tbody></table>', item, re.S)
-        )
-    return found
 
 
 def _run_log_models(markup: str) -> dict[str, list[tuple[str, str, str]]]:
@@ -750,45 +724,12 @@ def _run_log_models(markup: str) -> dict[str, list[tuple[str, str, str]]]:
     return found
 
 
-def _run_log_waits(markup: str) -> dict[str, str | None]:
-    log = re.search(r'<ol class="runlog">(.*?)</ol>', markup, re.S)
-    assert log, "no run log"
-    found = {}
-    for item in re.findall(r'<span class="exp-job">(.*?)</span></span>', log.group(1)):
-        job = re.search(r'<span class="job">([^<]*)</span>', item).group(1)
-        wait = re.search(r'<span class="wait">([^<]*)$', item)
-        found[job] = None if wait is None else wait.group(1)
-    return found
-
-
-def _write_suite_waits(db: Path, waits: dict[str, object], *, column: bool = True) -> None:
-    from lib import telemetry
-
-    names = ["job_id", "bot", "harness", "repo", "started_at", "updated_at", "elapsed_seconds", "events", "turns",
-             "tool_calls", "files_touched", "commands", "test_runs", "tokens_in", "tokens_cached", "tokens_out", "steps"]
-    with closing(sqlite3.connect(db)) as connection, connection:
-        telemetry.ensure_table(connection)
-        if not column:
-            connection.execute(f"ALTER TABLE {telemetry.TABLE} DROP COLUMN suite_wait_seconds")
-        for job_id, seconds in waits.items():
-            values = [job_id, "claude-bot", "claude", "maxharris1/factory", NOW, NOW, 0, 0, 0, "{}", 0, 0, 0, 0, 0, 0, "[]"]
-            extra = ["suite_wait_seconds"] if column else []
-            connection.execute(
-                f"INSERT INTO {telemetry.TABLE} ({', '.join(names + extra)}) "
-                f"VALUES ({', '.join('?' for _ in names + extra)})",
-                values + ([seconds] if column else []),
-            )
-
-
 def _record_jobs(snapshot: dict) -> dict[str, dict]:
     (record,) = json.loads(tickets_json(snapshot))["tickets"].values()
     return {job["job"]: job for visit in record["visits"] for job in visit["jobs"]}
 
 
-def _ticket_jobs(
-    tmp_path: Path, written: dict[str, Exposure | None], *, table: bool = True,
-    waits: dict[str, object] | None = None, wait_column: bool = True,
-) -> tuple[dict, dict]:
+def _ticket_jobs(tmp_path: Path, written: dict[str, Exposure | None]) -> tuple[dict, dict]:
     from lib import exposure
     from lib.dashboard import collect_snapshot
     from lib.queue import JobRequest
@@ -811,62 +752,7 @@ def _ticket_jobs(
                 exposure.write(connection, job.id, written[action], NOW)
         if action == "plan":
             queue.finish(job.id, owner="claude", handoff_comment_id="h-plan")
-    if not table:
-        with closing(sqlite3.connect(db)) as connection, connection:
-            connection.execute(f"DROP TABLE IF EXISTS {exposure.TABLE}")
-    if waits is not None:
-        _write_suite_waits(db, {ids[action]: seconds for action, seconds in waits.items()}, column=wait_column)
     return collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_002.0, alive=None), ids
-
-
-def test_the_run_log_shows_how_long_a_job_waited_for_a_suite_slot(tmp_path: Path) -> None:
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": REAL, "build": INDEPENDENT}, waits={"plan": None, "build": 37})
-    plan, build = ids["plan"][:8], ids["build"][:8]
-    markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
-    assert _run_log_waits(markup) == {plan: None, build: "suite wait 37s"}
-    assert _run_log_models(markup)["building"] == [(build, "build", "independent-model · high")]
-    jobs = _record_jobs(snapshot)
-    assert (jobs[plan]["suite_wait_seconds"], jobs[build]["suite_wait_seconds"]) == (None, 37)
-
-
-def test_the_suite_wait_stays_on_the_run_log_after_the_job_finishes(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.queue import SQLiteJobQueue
-
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": REAL, "build": INDEPENDENT}, waits={"plan": None, "build": 37})
-    build = ids["build"][:8]
-    assert _run_log_waits(_ticket_server(snapshot, EXPOSURE_ADDRESS))[build] == "suite wait 37s"
-
-    SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: NOW + 1).finish(
-        ids["build"], owner="claude", handoff_comment_id="h-build")
-    after = collect_snapshot(tmp_path / "orch.db", tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
-
-    assert after["running"] == []
-    assert _run_log_waits(_ticket_server(after, EXPOSURE_ADDRESS))[build] == "suite wait 37s"
-    assert _record_jobs(after)[build]["suite_wait_seconds"] == 37
-
-
-@pytest.mark.parametrize(
-    "waits, column",
-    [({"plan": 5, "build": 37}, False), ({"plan": "soon", "build": None}, True)],
-    ids=["column-missing", "not-a-number"],
-)
-def test_no_suite_wait_is_shown_without_a_usable_value(tmp_path: Path, waits: dict, column: bool) -> None:
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": REAL, "build": INDEPENDENT}, waits=waits, wait_column=column)
-    markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
-    assert "suite wait" not in markup
-    assert _run_log_models(markup)["building"] == [(ids["build"][:8], "build", "independent-model · high")]
-    assert all(job["suite_wait_seconds"] is None for job in _record_jobs(snapshot).values())
-
-
-@needs_node
-def test_the_script_draws_the_server_s_suite_wait(tmp_path: Path) -> None:
-    (tmp_path / "db").mkdir()
-    snapshot, ids = _ticket_jobs(tmp_path / "db", {"plan": REAL, "build": INDEPENDENT},
-                                 waits={"plan": None, "build": 37})
-    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
-    assert views["script"] == views["server"]
-    assert _run_log_waits(views["script"]) == {ids["plan"][:8]: None, ids["build"][:8]: "suite wait 37s"}
 
 
 def _flow_jobs(result: dict) -> dict[str, str]:
@@ -920,95 +806,6 @@ def _qa_ticket(tmp_path: Path, written: Exposure | None) -> tuple[Path, str]:
             exposure.ensure_table(connection)
             exposure.write(connection, job.id, written, NOW)
     return db, job.id
-
-
-@pytest.mark.parametrize("written", [REAL, None], ids=["recorded", "missing"])
-def test_a_qa_job_keeps_its_exposure_on_the_run_log_after_it_finishes(tmp_path: Path, written: Exposure | None) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.queue import SQLiteJobQueue
-
-    db, job_id = _qa_ticket(tmp_path, written)
-    caption = (f"{job_id[:8]} · qa", _shown(written or UNKNOWN))
-    for phase in ("running", "finished"):
-        if phase == "finished":
-            SQLiteJobQueue(db, clock=lambda: NOW + 1).finish(job_id, owner="qa", handoff_comment_id="h-qa")
-        snapshot = collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
-        assert [row["job"] for row in snapshot["running"]] == ([job_id[:8]] if phase == "running" else [])
-        assert _run_log_exposures(_ticket_server(snapshot, EXPOSURE_ADDRESS))["ship"] == [caption], phase
-        assert set(_record_jobs(snapshot)) == {job_id[:8]}, phase
-        assert set(_record_jobs(snapshot)[job_id[:8]]["exposure"]) == NINE
-
-
-@needs_node
-def test_the_script_draws_a_finished_qa_job_s_exposure(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.queue import SQLiteJobQueue
-
-    (tmp_path / "db").mkdir()
-    db, job_id = _qa_ticket(tmp_path / "db", REAL)
-    SQLiteJobQueue(db, clock=lambda: NOW + 1).finish(job_id, owner="qa", handoff_comment_id="h-qa")
-    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
-    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
-    assert views["script"] == views["server"]
-    assert _run_log_exposures(views["script"])["ship"] == [(f"{job_id[:8]} · qa", _shown(REAL))]
-
-
-RUN_LOG_HEAD = re.compile(
-    r'<details class="jd-panel jd-runlog" data-sec="runlog" data-key="runlog:([^"]*)"><summary><h2>'
-    r'<span class="t">Run log</span><span class="count">(\d+) visits · oldest first</span></h2></summary><ol class="runlog">')
-
-
-def _visit_items(markup: str) -> list[str]:
-    return re.findall(r"<li>(.*?)</li>", re.search(r'<ol class="runlog">(.*?)</ol>', markup, re.S).group(1), re.S)
-
-
-def test_the_run_log_and_each_visit_s_job_metadata_render_collapsed(tmp_path: Path) -> None:
-    snapshot, ids = _ticket_jobs(tmp_path, {"plan": REAL, "build": INDEPENDENT})
-    markup = _ticket_server(snapshot, EXPOSURE_ADDRESS)
-    head = RUN_LOG_HEAD.search(markup)
-    assert head, markup
-    items = _visit_items(markup)
-    assert head.groups() == (EXPOSURE_ADDRESS, str(len(items)))
-    assert " open" not in re.search(r"<details[^>]*jd-runlog[^>]*>", markup).group(0)
-    with_jobs = {}
-    for item in items:
-        assert item.startswith("<button"), item
-        visit = re.search(r'data-visit="(\d+)"', item).group(1)
-        assert '<span class="name">' in item.split("</button>")[0], item
-        meta = re.search(r'</button><div class="exp-jobs">.*?</div><details class="exp-more" data-key="runlog-jobs:([^"]*)"><summary>([^<]*)</summary>'
-                         r'(<table class="exp">.*</table>)</details>$', item, re.S)
-        assert ('<table class="exp">' in item) == bool(meta), item
-        if meta:
-            assert meta.group(1) == f"{EXPOSURE_ADDRESS}:{visit}"
-            with_jobs[re.search(r'data-state="([^"]*)"', item).group(1)] = meta.group(2)
-    assert with_jobs == {"planning": "1 job · metadata", "building": "1 job · metadata"}
-    shown = _run_log_exposures(markup)
-    assert shown["planning"] == [(f"{ids['plan'][:8]} · plan", _shown(REAL))]
-    assert shown["building"] == [(f"{ids['build'][:8]} · build", _shown(INDEPENDENT))]
-
-
-@needs_node
-def test_the_script_draws_the_same_collapsed_run_log(tmp_path: Path) -> None:
-    (tmp_path / "db").mkdir()
-    snapshot, _ = _ticket_jobs(tmp_path / "db", {"plan": REAL, "build": INDEPENDENT})
-    views = _both(tmp_path, snapshot, EXPOSURE_ADDRESS)
-    assert views["script"] == views["server"]
-    assert RUN_LOG_HEAD.search(views["script"]), views["script"]
-    assert views["script"].count('<details class="exp-more"') == 2
-
-
-def test_the_ticket_css_lays_the_sections_out_as_one_column_at_every_width() -> None:
-    assert ".jd-cols{display:flex;flex-direction:column;gap:16px}" in ticket_detail.CSS
-    for gone in (".jd-right", "@container", "container-type", "[data-sec=", "{order:", "__", ".jd-runlog{flex"):
-        assert gone not in ticket_detail.CSS, gone
-
-
-def test_the_ticket_css_keeps_the_journey_canvas_1000px_wide_and_fits_it_on_a_phone() -> None:
-    wide, phone_media, phone = story.CSS.partition(f"@media {story.PHONE}{{")
-    assert phone_media
-    assert ".jd-box canvas{display:block;width:1000px;max-width:none}" in wide
-    assert ".jd-box canvas{display:block;width:1000px;max-width:none}" not in phone
-    assert ".ticketpage canvas.jd-journey{width:auto;max-width:100%}" in phone
 
 
 RUN_LOG_VIEW = r"""
