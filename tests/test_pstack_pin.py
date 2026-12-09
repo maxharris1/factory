@@ -12,6 +12,7 @@ from lib import cli
 from lib.commands import config as config_command
 from lib.pstack_models import rules_text
 from lib.pstack_pin import (
+    HEADLESS_PSTACK_SKILLS,
     ROOT,
     bump_pin,
     doctor,
@@ -44,8 +45,7 @@ KIT_SKILLS = ("deslop",)
 
 
 def skill_names() -> list[str]:
-    base = ROOT / "skills" / "pstack" / "skills"
-    return sorted([path.name for path in base.iterdir() if path.is_dir()] + list(FACTORY_SKILLS) + list(KIT_SKILLS))
+    return sorted(list(HEADLESS_PSTACK_SKILLS) + list(FACTORY_SKILLS) + list(KIT_SKILLS))
 
 
 def skill_source(name: str) -> Path:
@@ -91,6 +91,10 @@ def tiny_tree(tmp_path: Path) -> Path:
         "### Orchestrate\n\n**token-one** the rest.\n",
         encoding="utf-8",
     )
+    for name in sorted(HEADLESS_PSTACK_SKILLS - {"poteto-mode"}):
+        extra_skill = root / "skills" / "pstack" / "skills" / name
+        extra_skill.mkdir(parents=True)
+        (extra_skill / "SKILL.md").write_text(f"---\nname: {name}\ndescription: tiny\n---\n", encoding="utf-8")
     router = root / "skills" / "factory" / "factory-builder"
     router.mkdir(parents=True)
     (router / "SKILL.md").write_text(ROUTER_SKILL, encoding="utf-8")
@@ -156,7 +160,8 @@ def test_install_symlinks_each_skill_into_the_local_harness_paths(tmp_path: Path
     assert result.stdout.strip() == "ok"
     names = skill_names()
     assert "poteto-mode" in names
-    assert "statechart" in names
+    assert "tdd" in names
+    assert "statechart" not in names
     for rel in (".claude/skills", ".agents/skills", ".cursor/skills"):
         installed = sorted(path.name for path in (home / rel).iterdir())
         assert installed == names
@@ -174,7 +179,11 @@ def test_install_vendors_each_skill_into_the_cloud_project_paths(tmp_path: Path)
     assert result.returncode == 0, result.stderr
     names = skill_names()
     pin = load_pin(ROOT)
-    pinned = {rel: digest for rel, digest in pin.hashes().items() if rel.startswith("skills/")}
+    pinned = {
+        rel: digest
+        for rel, digest in pin.hashes().items()
+        if rel.startswith("skills/") and rel.count("/") >= 2 and rel.split("/", 2)[1] in HEADLESS_PSTACK_SKILLS
+    }
     pinned |= {f"skills/{rel}": digest for rel, digest in pin.factory_hashes().items() if rel.split("/")[0] in FACTORY_SKILLS}
     pinned |= {f"skills/{rel}": digest for rel, digest in pin.kit_hashes().items() if rel.split("/")[0] in KIT_SKILLS}
     pstack_license = pin.hashes()["LICENSE"]
@@ -450,18 +459,18 @@ def test_install_refuses_unowned_paths(tmp_path: Path) -> None:
     notes = home / ".claude" / "skills" / "poteto-mode" / "notes.md"
     notes.parent.mkdir(parents=True)
     notes.write_text("keep-notes", encoding="utf-8")
-    state = home / ".agents" / "skills" / "statechart"
-    state.parent.mkdir(parents=True)
-    state.write_bytes(b"keep-state")
+    tdd = home / ".agents" / "skills" / "tdd"
+    tdd.parent.mkdir(parents=True)
+    tdd.write_bytes(b"keep-tdd")
     result = run(LOCAL_INSTALL + [str(home)])
     assert result.returncode == 1
     assert "refusing to replace unowned path" in result.stderr
     assert "poteto-mode" in result.stderr
-    assert "statechart" in result.stderr
+    assert "tdd" in result.stderr
     assert notes.read_text(encoding="utf-8") == "keep-notes"
-    assert state.read_bytes() == b"keep-state"
+    assert tdd.read_bytes() == b"keep-tdd"
     assert list(notes.parent.iterdir()) == [notes]
-    assert list(state.parent.iterdir()) == [state]
+    assert list(tdd.parent.iterdir()) == [tdd]
     assert not (home / ".cursor").exists()
 
 
@@ -640,7 +649,7 @@ def test_install_refuses_an_edited_cloud_copy(tmp_path: Path) -> None:
     assert install_skills(ROOT, project, "cloud") == []
     skill = project / ".claude" / "skills" / "poteto-mode" / "SKILL.md"
     skill.write_text("my edits\n", encoding="utf-8")
-    notes = project / ".agents" / "skills" / "statechart" / "notes.md"
+    notes = project / ".agents" / "skills" / "tdd" / "notes.md"
     notes.write_text("keep", encoding="utf-8")
     errors = install_skills(ROOT, project, "cloud")
     assert errors == [
@@ -682,19 +691,31 @@ def test_legacy_marker_on_a_pinned_copy_is_owned(tmp_path: Path) -> None:
 def test_legacy_marker_on_a_pre_notice_copy_upgrades(tmp_path: Path) -> None:
     project = tmp_path / "project"
     noticed = [name for name in skill_names() if name not in FACTORY_SKILLS]
+    excluded = ("arena", "statechart")
     copies = []
+    removed = []
+    commit = load_pin(ROOT).commit
     for rel in (".claude/skills", ".agents/skills", ".cursor/skills"):
         for name in noticed:
             copy = project / rel / name
             shutil.copytree(skill_source(name), copy)
             (copy / ".orch-owned").write_text(
-                f"installer: orch-install-skills\ncommit: {load_pin(ROOT).commit}\n", encoding="utf-8"
+                f"installer: orch-install-skills\ncommit: {commit}\n", encoding="utf-8"
             )
             copies.append(copy)
+        for name in excluded:
+            copy = project / rel / name
+            shutil.copytree(skill_source(name), copy)
+            (copy / ".orch-owned").write_text(
+                f"installer: orch-install-skills\ncommit: {commit}\n", encoding="utf-8"
+            )
+            removed.append(copy)
     assert install_skills(ROOT, project, "cloud") == []
     for copy in copies:
         assert (copy / "LICENSE").is_file()
         assert "file: " in (copy / ".orch-owned").read_text(encoding="utf-8")
+    for copy in removed:
+        assert not copy.exists(), copy
 
 
 def test_legacy_marker_on_an_edited_pre_notice_copy_is_refused(tmp_path: Path) -> None:
@@ -728,9 +749,9 @@ def test_install_replaces_a_dangling_owned_link(tmp_path: Path) -> None:
     link = home / ".claude" / "skills" / "poteto-mode"
     link.parent.mkdir(parents=True)
     link.symlink_to(gone / "poteto-mode", target_is_directory=True)
-    stranger = home / ".agents" / "skills" / "statechart"
+    stranger = home / ".agents" / "skills" / "tdd"
     stranger.parent.mkdir(parents=True)
-    stranger.symlink_to(tmp_path / "elsewhere" / "statechart", target_is_directory=True)
+    stranger.symlink_to(tmp_path / "elsewhere" / "tdd", target_is_directory=True)
     errors = install_skills(ROOT, home, "local")
     assert errors == [f"refusing to replace unowned path {stranger}"]
     stranger.unlink()

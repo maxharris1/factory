@@ -19,7 +19,6 @@ import yaml
 from lib.machines_yml import BOT_TOKEN, workdir_problem
 from lib.pstack_models import brief_lines
 from lib.pstack_pin import FACTORY_DIR, KIT_DIR, PSTACK_DIR, ROOT, load_pin
-from lib.ticket_type import TICKET_TYPES
 
 _SKILL_PATH = re.compile(r"^\.claude/skills/[a-z0-9-]+/SKILL\.md$")
 _UNREADABLE = (OSError, ValueError, yaml.YAMLError)
@@ -58,7 +57,6 @@ HEADLESS_ENGINEERING = _factory("headless-engineering/SKILL.md")
 HEADLESS_PLAN = _factory("headless-plan/SKILL.md")
 HEADLESS_REVIEW = _factory("headless-review/SKILL.md")
 AGENT_FILES = (_pstack("agents/comment-sicko.md"),)
-PLAYBOOKS = {name: _pstack(f"skills/poteto-mode/playbooks/{name}.md") for name in TICKET_TYPES}
 ACTION_FILES = {
     "plan": (HEADLESS_PLAN,),
     "build": (_pstack("skills/tdd/SKILL.md"),),
@@ -96,45 +94,33 @@ REVIEW_HELPER_ROLES = ("interrogate reviewers",)
 
 @dataclass(frozen=True)
 class SkillScope:
-    before_playbook: tuple[Pinned, ...]
-    with_playbook: bool
-    after_playbook: tuple[Pinned, ...]
+    files: tuple[Pinned, ...]
     helper_roles: tuple[str, ...] = ()
 
     @property
     def with_helpers(self) -> bool:
         return bool(self.helper_roles)
 
-    def files(self, ticket_type: str | None) -> tuple[Pinned, ...]:
-        playbook = (PLAYBOOKS[ticket_type or "feature"],) if self.with_playbook else ()
-        return (*self.before_playbook, *playbook, *self.after_playbook)
-
 
 SKILL_SCOPES: dict[tuple[str, str | None], SkillScope] = {
     ("plan", None): SkillScope(
-        BUILDER_CORE_FILES,
-        with_playbook=False,
-        after_playbook=ACTION_FILES["plan"],
+        (*BUILDER_CORE_FILES, *ACTION_FILES["plan"]),
         helper_roles=PLAN_HELPER_ROLES,
     ),
-    ("plan", "light"): SkillScope((BUILDER_ROUTER,), with_playbook=False, after_playbook=()),
+    ("plan", "light"): SkillScope((BUILDER_ROUTER,)),
     ("build", None): SkillScope(
-        BUILDER_CORE_FILES,
-        with_playbook=False,
-        after_playbook=(*ACTION_FILES["build"], *BUILD_ONLY_FILES),
+        (*BUILDER_CORE_FILES, *ACTION_FILES["build"], *BUILD_ONLY_FILES),
         helper_roles=BUILD_HELPER_ROLES,
     ),
-    ("fix", None): SkillScope(FIX_FILES, with_playbook=False, after_playbook=()),
+    ("fix", None): SkillScope(FIX_FILES),
     ("review", "full"): SkillScope(
         REVIEWER_FULL_FILES,
-        with_playbook=False,
-        after_playbook=(),
         helper_roles=REVIEW_HELPER_ROLES,
     ),
-    ("review", "light"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
-    ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
-    ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES, with_playbook=False, after_playbook=()),
-    ("review", "evidence-check"): SkillScope((REVIEWER_ROUTER,), with_playbook=False, after_playbook=()),
+    ("review", "light"): SkillScope(REVIEWER_SCOPED_FILES),
+    ("review", "fix-check"): SkillScope(REVIEWER_SCOPED_FILES),
+    ("review", "update-check"): SkillScope(REVIEWER_SCOPED_FILES),
+    ("review", "evidence-check"): SkillScope((REVIEWER_ROUTER,)),
 }
 ADAPTERS = {
     "claude-bot": _pstack("docs/harness/claude-code.md"),
@@ -172,12 +158,12 @@ class Router:
     models: str | None
 
 
-def files_for(action: str, mode: str | None = None, ticket_type: str | None = None) -> tuple[Pinned, ...]:
-    return SKILL_SCOPES[(action, mode)].files(ticket_type)
+def files_for(action: str, mode: str | None = None) -> tuple[Pinned, ...]:
+    return SKILL_SCOPES[(action, mode)].files
 
 
-def builder_files(action: str, ticket_type: str | None) -> tuple[Pinned, ...]:
-    return files_for(action, None, ticket_type)
+def builder_files(action: str) -> tuple[Pinned, ...]:
+    return files_for(action)
 
 
 def skill_paths(value: object) -> list[str]:
@@ -193,7 +179,6 @@ def resolve(
     pin_root: Path = ROOT,
     *,
     action: str = "build",
-    ticket_type: str | None = None,
     mode: str | None = None,
 ) -> Router | str:
     """The router for role as bot runs it under factory_root, or why there is none."""
@@ -219,7 +204,7 @@ def resolve(
     except _UNREADABLE as exc:
         return f"skills/skills.lock cannot be read ({exc})"
     pinned = {"files": pin.hashes(), "factory": pin.factory_hashes(), "kit": pin.kit_hashes()}
-    files = (*scope.files(ticket_type), adapter)
+    files = (*scope.files, adapter)
     missing = [item.under(factory_root) for item in files if item.rel not in pinned[item.section]]
     if missing:
         return "not in skills/skills.lock: " + ", ".join(f"`{path}`" for path in missing)

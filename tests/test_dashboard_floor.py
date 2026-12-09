@@ -654,6 +654,42 @@ def test_the_ci_meter_draws_every_runner_and_its_occupancy(tmp_path: Path) -> No
         assert _meter_blocks(tmp_path / "px", row) == (6, 2)
 
 
+QA_ROW = '<div class="fl-dev fl-qa" id="fl-qa" data-device="qa">'
+
+
+def _qa_lane(lane_no: int, lane: list[str], repo: str | None = REPO, ticket_id: str | None = "12") -> dict:
+    return {"repo": repo, "ticket_id": ticket_id, "lane": lane, "lane_no": lane_no, "runner": "local-docker",
+            "state": "running", "agent_url": None, "has_stream": True}
+
+
+QA_TICKET, QA_ORPHAN = _qa_lane(1, [JOB_A[:16], JOB_A[16:]]), _qa_lane(6, [JOB_B[:16], JOB_B[16:]], None, None)
+QA_BAD = _qa_lane(5, ["BADHEX0000000000", JOB_W[16:]])
+
+
+@needs_node
+@pytest.mark.parametrize(("lanes", "row"), [
+    ([QA_TICKET, QA_ORPHAN, QA_BAD], True),
+    ([], False),
+    ([QA_BAD], False),
+], ids=["lanes", "none", "bad-only"])
+def test_the_script_qa_lane_row_is_the_server_qa_lane_row(tmp_path: Path, seeded: dict, lanes: list[dict],
+                                                           row: bool) -> None:
+    snapshot = copy.deepcopy(seeded)
+    snapshot["qa"] = {"lanes": lanes}
+    server = _work(render_pages(snapshot)["floor.html"])
+    script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
+    for work in (server, script):
+        assert ('data-device="qa"' in work) is row
+        assert "BADHEX0000000000" not in work
+    if not row:
+        return
+    assert server.index(QA_ROW) > server.index(CI_ROW) and script.index(QA_ROW) > script.index(CI_ROW)
+    qa = _block(server, QA_ROW)
+    assert _block(script, QA_ROW) == qa
+    assert '<span class="ticket">lane 6</span>' in qa
+    assert re.findall(r'<button class="qa-drawer"[^>]*data-drawer-job="([0-9a-f]{32})"', qa) == [JOB_A, JOB_B]
+
+
 @pytest.fixture
 def pending(tmp_path: Path) -> dict:
     def seed(connection) -> None:
@@ -1238,6 +1274,9 @@ def _drawer_harness(session: dict | list | None, replies: list[dict], root: str 
               "          connected: focusedNode.isConnected}});\n")
     query = ("global.document.querySelector = (sel) => { const m = /^\\[([\\w-]+)=\"([^\"]*)\"\\]$/.exec(sel);\n"
              "  return m ? find(body, n => n.attrs[m[1]] === m[2]) : null; };\nconst steps = [];\n"
+             "if (ids['mc-tk-open'] && !ids['mc-tk-body']) {\n"
+             "  const n = new Node('div'); n.attrs.id = 'mc-tk-body'; ids['mc-tk-body'] = n; ids['mc-tk-open'].appendChild(n);\n"
+             "}\n"
              "const heldStatus = [];\nconst imgs = [], createNode = global.document.createElement;\n"
              "global.document.createElement = tag => { const n = createNode(tag);\n"
              "  if (tag === 'img') imgs.push(n); return n; };\n"

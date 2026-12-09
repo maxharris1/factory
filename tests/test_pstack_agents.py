@@ -3,7 +3,16 @@ import re
 from pathlib import Path
 
 from lib.pstack_models import rules_text
-from lib.pstack_pin import ROOT, bump_pin, doctor, install_skills, load_pin, remove_claude_extras, verify_pin
+from lib.pstack_pin import (
+    HEADLESS_PSTACK_SKILLS,
+    ROOT,
+    bump_pin,
+    doctor,
+    install_skills,
+    load_pin,
+    remove_claude_extras,
+    verify_pin,
+)
 from tests.test_cli import run
 from tests.test_pstack_install import snapshot, write_replies
 from tests.test_pstack_pin import tiny_tree
@@ -226,7 +235,11 @@ def test_every_cloud_copy_of_a_vendored_skill_carries_its_upstream_license(tmp_p
     project = tmp_path / "project"
     assert install_skills(ROOT, project, "cloud") == []
     sources = {
-        **{path.name: PSTACK / "LICENSE" for path in (PSTACK / "skills").iterdir() if path.is_dir()},
+        **{
+            path.name: PSTACK / "LICENSE"
+            for path in (PSTACK / "skills").iterdir()
+            if path.is_dir() and path.name in HEADLESS_PSTACK_SKILLS
+        },
         **{path.name: KIT / "LICENSE" for path in KIT.iterdir() if path.is_dir()},
     }
     for rel in SKILL_DIRS:

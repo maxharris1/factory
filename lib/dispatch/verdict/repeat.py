@@ -26,8 +26,10 @@ from lib.dispatch.shared_rules import (
     STOP_OPTIONS,
     Stop,
     StopRecord,
+    _format_choice,
     _held_kind,
     _held_row,
+    _starts_with_option,
 )
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, RoundGrant, TrackedTicket
@@ -127,20 +129,6 @@ def stop_question(
     options = "\n".join(f"- {option.name}: {option.consequence}" for option in STOP_OPTIONS[stop])
     parts.append(f"Options:\n{options}")
     return "\n\n".join(parts)
-
-
-def _starts_with_option(words: str, name: str) -> bool:
-    return words.lower().startswith(name.lower()) and (
-        len(words) == len(name) or not words[len(name)].isalnum()
-    )
-
-
-def _format_choice(name: str, words: str) -> str:
-    if not words:
-        return name
-    if _starts_with_option(words, name):
-        return f"{name}{words[len(name):]}"
-    return f"{name}: {words}"
 
 
 def _stop_choice(stop: Stop, words: str, default: str) -> str:

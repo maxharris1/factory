@@ -424,6 +424,7 @@ def _function_imports(path: Path, names: set[str] | None = None) -> list[str]:
 def test_orch_job_run_loads_its_factory_code_before_the_checkout_can_move() -> None:
     assert _function_imports(ROOT / "lib/job_run.py") == []
     assert _function_imports(ROOT / "lib/cli.py", {"_job_run", "_job_run_command"}) == []
+    assert _function_imports(ROOT / "lib/commands/job_run.py", {"_job_run", "_job_run_command"}) == []
 
 
 def test_no_job_is_placed_on_the_box_while_its_checkout_moves(repo: Repo, tmp_path: Path) -> None:

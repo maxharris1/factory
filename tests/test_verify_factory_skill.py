@@ -60,6 +60,7 @@ FEATURES_DIR = SKILL_ROOT / "features"
 EXPECTED_JOURNEYS = frozenset({
     "dashboard-mission-control",
     "dashboard-backlog-gates",
+    "dashboard-inbox-acts",
     "dashboard-inbox-order",
     "dashboard-inbox-repos",
     "dashboard-session-drawer",
@@ -70,6 +71,7 @@ EXPECTED_PINNED = frozenset({
     "verify-factory/features/README.md",
     "verify-factory/features/cli-scratch-db.md",
     "verify-factory/features/dashboard-backlog-gates.md",
+    "verify-factory/features/dashboard-inbox-acts.md",
     "verify-factory/features/dashboard-inbox-order.md",
     "verify-factory/features/dashboard-inbox-repos.md",
     "verify-factory/features/dashboard-mission-control.md",

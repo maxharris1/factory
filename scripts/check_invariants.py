@@ -13,6 +13,8 @@ import ast
 import re
 import sys
 import tokenize
+from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,16 +60,17 @@ MAX_BOT_SKILL_BYTES = 600
 _BAD_FENCE_REGEX = re.compile(r"""['"]\^(?:\\s\*|\(\?:?\\s\*\)|\[ \\t\]\*| \*)\(?[^'"]*(?:`\{3|```|~~~)""")
 
 
+def _is_type_checking(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
 def _runtime_imports_from_tree(tree: ast.AST) -> set[str]:
     """Return dotted module names imported outside `if TYPE_CHECKING:` blocks."""
     imports: set[str] = set()
-
-    def _is_type_checking(test: ast.expr) -> bool:
-        if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-            return True
-        if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
-            return True
-        return False
 
     def _walk(node: ast.AST) -> None:
         if isinstance(node, ast.If) and _is_type_checking(node.test):
@@ -931,6 +934,211 @@ def check_commonmark_fence_regexes(root: Path = ROOT, *, cache: _RepoCache | Non
     return errors
 
 
+LEAF_MODULES = (
+    "lib/redact.py",
+    "lib/pr_title.py",
+    "lib/types.py",
+    "lib/markdown_fences.py",
+    "lib/ticket_type.py",
+)
+LEAF_FORBIDDEN = (
+    "lib.dispatch",
+    "lib.dispatcher",
+    "lib.dashboard",
+    "lib.queue",
+    "lib.commands",
+)
+
+
+def _top_level_import_names(tree: ast.AST, rel: str, mod: str) -> set[str]:
+    if not isinstance(tree, ast.Module):
+        return set()
+    names: set[str] = set()
+    stack: list[list[ast.stmt]] = [tree.body]
+    while stack:
+        for stmt in stack.pop():
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    names.add(alias.name)
+            elif isinstance(stmt, ast.ImportFrom):
+                base = _from_module(rel, mod, stmt)
+                if base:
+                    for alias in stmt.names:
+                        names.add(base if alias.name == "*" else f"{base}.{alias.name}")
+            elif isinstance(stmt, ast.If):
+                if not _is_type_checking(stmt.test):
+                    stack.append(stmt.body)
+                if stmt.orelse:
+                    stack.append(stmt.orelse)
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                stack.append(stmt.body)
+                for handler in stmt.handlers:
+                    stack.append(handler.body)
+                if stmt.orelse:
+                    stack.append(stmt.orelse)
+                if stmt.finalbody:
+                    stack.append(stmt.finalbody)
+            elif isinstance(stmt, (ast.With, ast.ClassDef)):
+                stack.append(stmt.body)
+            elif isinstance(stmt, (ast.For, ast.While)):
+                stack.append(stmt.body)
+                if stmt.orelse:
+                    stack.append(stmt.orelse)
+            elif isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    stack.append(case.body)
+    return names
+
+
+def _resolve_lib_module(name: str, known: set[str]) -> str | None:
+    while name:
+        if name in known:
+            return name
+        parent, sep, _ = name.rpartition(".")
+        if not sep:
+            return None
+        name = parent
+    return None
+
+
+def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
+    index_counter = 0
+    index: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    for start in sorted(graph):
+        if start in index:
+            continue
+        index[start] = lowlink[start] = index_counter
+        index_counter += 1
+        stack.append(start)
+        on_stack.add(start)
+        call_stack: list[tuple[str, Iterator[str]]] = [(start, iter(sorted(graph[start])))]
+        while call_stack:
+            v, neighbors = call_stack[-1]
+            try:
+                w = next(neighbors)
+            except StopIteration:
+                call_stack.pop()
+                if lowlink[v] == index[v]:
+                    comp: list[str] = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.remove(member)
+                        comp.append(member)
+                        if member == v:
+                            break
+                    if len(comp) > 1:
+                        sccs.append(sorted(comp))
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                continue
+            if w not in index:
+                index[w] = lowlink[w] = index_counter
+                index_counter += 1
+                stack.append(w)
+                on_stack.add(w)
+                call_stack.append((w, iter(sorted(graph[w]))))
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], index[w])
+
+    return sorted(sccs)
+
+
+def _cycle_trace(graph: dict[str, set[str]], comp: list[str]) -> list[str]:
+    comp_set = set(comp)
+    start = comp[0]
+    queue: deque[tuple[str, list[str]]] = deque()
+    seen: set[str] = set()
+    for nxt in sorted(graph[start] & comp_set):
+        seen.add(nxt)
+        queue.append((nxt, [start, nxt]))
+    while queue:
+        node, path = queue.popleft()
+        for nxt in sorted(graph[node] & comp_set):
+            if nxt == start:
+                return [*path, start]
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append((nxt, [*path, nxt]))
+    return [*comp, start]
+
+
+def check_import_cycles(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
+    repo_cache = cache if cache is not None else _RepoCache(root)
+    lib_files = repo_cache.files("lib")
+    known = {_module_name(rel) for rel, _ in lib_files}
+    graph: dict[str, set[str]] = {mod: set() for mod in known}
+    for rel, path in lib_files:
+        tree = repo_cache.tree(path, rel)
+        if tree is None:
+            continue
+        mod = _module_name(rel)
+        targets = graph[mod]
+        for raw in _top_level_import_names(tree, rel, mod):
+            target = _resolve_lib_module(raw, known)
+            if target is None or target == mod or mod.startswith(target + "."):
+                continue
+            targets.add(target)
+    errors: list[str] = []
+    for comp in _tarjan_sccs(graph):
+        trace = " -> ".join(_cycle_trace(graph, comp))
+        errors.append(f"lib import cycle: {', '.join(comp)} ({trace})")
+    return errors
+
+
+def _is_forbidden_leaf_import(name: str) -> bool:
+    if name.startswith("lib.dashboard_"):
+        return True
+    return any(name == target or name.startswith(target + ".") for target in LEAF_FORBIDDEN)
+
+
+def _runtime_forbidden_leaf_imports(tree: ast.AST, rel: str, mod: str) -> set[str]:
+    flagged: set[str] = set()
+
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            for stmt in node.orelse:
+                _walk(stmt)
+            return
+        if isinstance(node, ast.Import):
+            flagged.update(alias.name for alias in node.names if _is_forbidden_leaf_import(alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            base = _from_module(rel, mod, node)
+            if base and _is_forbidden_leaf_import(base):
+                flagged.add(base)
+            elif base:
+                for alias in node.names:
+                    candidate = f"{base}.{alias.name}"
+                    if alias.name != "*" and _is_forbidden_leaf_import(candidate):
+                        flagged.add(candidate)
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
+
+    _walk(tree)
+    return flagged
+
+
+def check_layer_boundaries(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
+    repo_cache = cache if cache is not None else _RepoCache(root)
+    errors: list[str] = []
+    for rel in LEAF_MODULES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        tree = repo_cache.tree(path, rel)
+        if tree is None:
+            continue
+        mod = _module_name(rel)
+        for bad in sorted(_runtime_forbidden_leaf_imports(tree, rel, mod)):
+            errors.append(f"{rel}: leaf module imports `{bad}` at runtime")
+    return errors
+
+
 def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     cache = _RepoCache(root)
     errors: list[str] = []
@@ -943,6 +1151,8 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_dashboard_node_harness(root, cache=cache))
     errors.extend(check_moved_helper_imports(root, cache=cache))
     errors.extend(check_commonmark_fence_regexes(root, cache=cache))
+    errors.extend(check_import_cycles(root, cache=cache))
+    errors.extend(check_layer_boundaries(root, cache=cache))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors

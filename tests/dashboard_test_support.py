@@ -1005,6 +1005,7 @@ CHROME = next(
     None,
 )
 needs_chrome = pytest.mark.skipif(CHROME is None, reason="no Chrome or Chromium found")
+FOLD = 900
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):

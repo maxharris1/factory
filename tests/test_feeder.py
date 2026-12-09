@@ -570,7 +570,8 @@ def test_shipped_orch_yml_configures_intake_per_project() -> None:
 
 
 def test_feeder_code_hardcodes_no_project_or_signal() -> None:
-    source = (Path(__file__).resolve().parents[1] / "lib" / "feeder.py").read_text(encoding="utf-8")
+    package = Path(__file__).resolve().parents[1] / "lib" / "feeder"
+    source = "".join(path.read_text(encoding="utf-8") for path in sorted(package.glob("*.py")))
     for literal in ("maxharris1", "aut0", "Cleffy", "In Progress", "factory:ready"):
         assert literal not in source, literal
 

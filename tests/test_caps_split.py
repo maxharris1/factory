@@ -30,6 +30,8 @@ RULE_MODULE = {
     "_queue_blocked_review": "resume",
     "_fix_unsat_revise": "resume",
     "_overrule_stop": "resume",
+    "_blocked_qa_evidence": "resume",
+    "_overrule_blocked": "resume",
     "_over_cap": "effective",
     "_config_cap": "effective",
     "_effective_cap": "effective",

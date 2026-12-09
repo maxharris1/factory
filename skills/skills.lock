@@ -577,9 +577,9 @@ files:
   skills/why/references/sources/slack.md: 3bc6309f5c7b26ace3b919dbd7f7b048861dd2020f910fe24f656cc74b3b661c
   skills/why/references/synthesizer-prompt.md: 11c62671aa7b7a6e3d36929ffe2b59bf95e6ca664eee4d93e6ee527dd3390ddb
 factory:
-  factory-builder/SKILL.md: 4355145ea61c2799d526ed11111f4a23b4d0be4eb834d79f0e3dd8d932a272fe
+  factory-builder/SKILL.md: b1255b146dad49b4d04e36c3807b1ea31dfdf33f21983d5003425c89eb8ea377
   factory-qa/SKILL.md: bc70be0c88525f7bc55585c13479b7322f07aca1a860341d3f41d3a9fcb3572c
-  factory-reviewer/SKILL.md: 7e18da06fd278b974866297d6696a1a8cef05db715945665f5c138fe371d6040
+  factory-reviewer/SKILL.md: f0d64d3c8a46a0e41d6d4ba563c58d2dda904188e3ae31ca22b2bcd90de05e4b
   feed-ticket/SKILL.md: 87c8d7fdc517be192d20740006302034ae28dd427c23ce00f488e6d15ed0dfb4
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
@@ -588,11 +588,12 @@ factory:
   headless-plan/SKILL.md: 513b4208ce252e3dfe89bbd22334e5435857a2f0d7387218fc7d8fa974bf1d7e
   headless-review/SKILL.md: d2b5780faea43a069b215be648b7bda2e97423aa612affcae07d4a4ef4c336c3
   orchestrator/SKILL.md: d90c1b44cb0f63a090b9d315d10e949aee376b61dafad6dc368dc10ace8f4a38
-  verify-factory/SKILL.md: adc466894be71a5abfb37c93bd23e238c43d5e5fce9343a8316b26639c3f67c5
+  verify-factory/SKILL.md: 58a31239f633e8edf3097d43750f827d1b23936365bc71093bfd05a53eba71c7
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
-  verify-factory/features/README.md: 9b4908d842750d6b88403cfd14913451ba1b27e7dd579d58dd54fd74e6949a67
+  verify-factory/features/README.md: a96526269ff8ca89431717fe0492250e12fb9f00fb9ed6ca4d587d67ef3ec1b6
   verify-factory/features/cli-scratch-db.md: 6ff59839efe373b4fdaaf6406af00d8918af04680689b75c4d9f1ad17fa1b649
   verify-factory/features/dashboard-backlog-gates.md: f8a5d632ffb9e688fc43ca84b1ad768d08e722bb315d36cdd527e6e6882dca4c
+  verify-factory/features/dashboard-inbox-acts.md: e0fd692dbbe0ea3b395eec3e34ac709409888657bf7864ef5ef2be6a23627c86
   verify-factory/features/dashboard-inbox-order.md: 0d75de1fb6b70595ac8f424563fd198a30d94f6da5b085e300e2db171b2ffe5d
   verify-factory/features/dashboard-inbox-repos.md: 2f01b4eedd1de5715ecb68626b35afffba55d9acf2463637c323cf64957fd6d2
   verify-factory/features/dashboard-mission-control.md: e7698629678e724d6d082ed37398e1d650f5b75444e58dde7291afe6e1b1f2bd

@@ -148,7 +148,7 @@ def test_a_handoff_completes_with_or_without_a_skills_read_line(
 ) -> None:
     db, _, job = running_job(tmp_path, action=action, recipient=recipient)
     fields = fitting_fields(job, bot)
-    body = format_header(fields) + "\n" + fitting_body(fields["kind"]) + skills_line
+    body = format_header(fields) + "\n" + fitting_body(fields) + skills_line
     serve_handoff(store, job, "1003", body=body)
 
     assert done(db, job, "1003", bot) == 0
