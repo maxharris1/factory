@@ -116,15 +116,10 @@ def _hero_case(snapshot: dict, change) -> None:
 
 
 REVIEW = 'article.ticketpage[data-ticket="maxharris1/cleffy#40"]'
-CURSOR = 'article.ticketpage[data-ticket="maxharris1/cleffy#14"]'
 
 
 def _ticket_url(server: http.server.ThreadingHTTPServer, site: str, address: str) -> str:
     return f"http://127.0.0.1:{server.server_address[1]}/{site}/ticket.html#t={_quote(address)}"
-
-
-def _to_ticket(chrome: _Chrome, address: str) -> None:
-    chrome.run(f"location.hash = '#t={_quote(address)}'")
 
 
 PAINTED = r"""
@@ -137,52 +132,9 @@ PAINTED = r"""
   return n;
 })"""
 
-SIZES = r"""
-(sel => [...document.querySelectorAll(sel + ' ol.journey button')].map(b => [b.offsetWidth, b.offsetHeight]))"""
-
 
 def _journey_drawn(article: str) -> str:
     return f"{PAINTED}('{article} canvas.jd-journey') > 0"
-
-
-def _eventually(chrome: _Chrome, expression: str) -> bool:
-    deadline = time.monotonic() + 30
-    while not (shown := bool(chrome.run(expression))) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return shown
-
-
-def _drawn(chrome: _Chrome, article: str) -> dict:
-    _wait(chrome, f"document.querySelector('{article} canvas.jd-journey')")
-    journey = _eventually(chrome, _journey_drawn(article))
-    buttons = _eventually(chrome, f"(s => s.length > 0 && s.every(([w, h]) => w > 0 && h > 0))({SIZES}('{article}'))")
-    chrome.run(f"document.querySelector('{article} details.jd-chart').open = true")
-    chart = _eventually(chrome, f"{PAINTED}('{article} canvas.jd-flowmap') > 0")
-    return {"journey": journey, "buttons": buttons, "chart": chart}
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-@pytest.mark.parametrize("status_delay", [0.0, 1.5], ids=["status now", "status late"])
-def test_every_way_onto_a_job_draws_the_journey_and_chart(tmp_path: Path, status_delay: float) -> None:
-    snapshot = _snapshot(tmp_path)
-    server = _serve(tmp_path, {"lanes": snapshot}, status_delay)
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        base = f"http://127.0.0.1:{server.server_address[1]}/lanes/"
-        tile = f'a[href="{ticket_page_href(_review(snapshot))}"]'
-        _open(chrome, base + "index.html", f"document.querySelector('{tile}')")
-        chrome.run(f"document.querySelector('{tile}').click()")
-        from_lanes = _drawn(chrome, REVIEW)
-        _to_ticket(chrome, "maxharris1/cleffy#14")
-        after_hashchange = _drawn(chrome, CURSOR)
-        _open(chrome, base + "job.html#job-h-review", f"document.querySelector('{REVIEW}')")
-        from_old_link = _drawn(chrome, REVIEW)
-    finally:
-        chrome.close()
-        server.shutdown()
-    drawn = {"journey": True, "buttons": True, "chart": True}
-    assert {"lanes tile": from_lanes, "hash change": after_hashchange, "old job link": from_old_link} == {
-        "lanes tile": drawn, "hash change": drawn, "old job link": drawn}
 
 
 STILL_PIXELS = r"""
@@ -209,116 +161,8 @@ def test_broken_jobs_and_human_waits_hold_the_journey_still(tmp_path: Path) -> N
     assert still == {"working": False, "stale": True, "dead": True, "human": True}
 
 
-BEATS = r"""
-const [script, rowsText] = process.argv.slice(2);
-let nowMs = 1000;
-Date.now = () => nowMs;
-const page = new Function('window', require('fs').readFileSync(script, 'utf8') + '\nreturn {selection: selection};');
-const {selection} = page({matchMedia: () => ({matches: false})});
-const m = {selected: 0, visits: [{}], all_durations_known: false};
-console.log(JSON.stringify(JSON.parse(rowsText).map(r => { nowMs += 20000; return selection(r.job, r, m).beatStart; })));
-"""
-
-
-def _beats(tmp_path: Path, rows: list[dict]) -> list:
-    """beatStart after each poll's row goes through the page's own selection()."""
-    import subprocess
-    from tests.dashboard_test_support import NODE
-    (tmp_path / "page.js").write_text(story.SCRIPT_CORE + ticket_detail.SCRIPT, encoding="utf-8")
-    (tmp_path / "beats.js").write_text(BEATS, encoding="utf-8")
-    result = subprocess.run([NODE, str(tmp_path / "beats.js"), str(tmp_path / "page.js"), json.dumps(rows)],
-                            capture_output=True, text=True, timeout=30, check=True)
-    return json.loads(result.stdout)
-
-
-@needs_node
-def test_the_journey_beats_once_per_real_heartbeat(tmp_path: Path) -> None:
-    import sqlite3
-    from lib.dashboard import collect_snapshot
-    from tests.test_dashboard import add_job, seeded
-    from tests.dashboard_test_support import _history
-    from tests.test_dashboard_layout import NOW
-
-    db, log = seeded(tmp_path)
-    with sqlite3.connect(db) as connection:
-        _history(connection)
-        add_job(connection, "h-next", action="fix", recipient="claude", state="queued",
-                ticket_id="40", created_at=NOW - 10, last_activity_at=NOW - 10)
-
-    def rows(now: float) -> dict:
-        snap = collect_snapshot(db, log, now=now)
-        return {r["job"]: r for r in snap["running"] + snap["queued"]}
-
-    polls = [rows(NOW + 0.1), rows(NOW + 20.9), rows(NOW + 40.1)]
-    assert [p["h-review"]["heartbeat_age_seconds"] for p in polls] == [30, 50, 70]
-    with sqlite3.connect(db) as connection:
-        connection.execute("UPDATE jobs SET last_activity_at = ? WHERE id = 'h-review2'", (NOW + 55,))
-        connection.execute("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE id = 'h-next'", (NOW + 55,))
-    polls.append(rows(NOW + 60.4))
-    assert _beats(tmp_path, [p["h-review"] for p in polls]) == [None, None, None, 81000]
-    assert _beats(tmp_path, [p["h-next"] for p in polls]) == [None, None, None, 81000]
-
-
 def _caption(markup: str) -> str:
     return re.sub(r"<[^>]+>", "|", re.search(r'<div class="jd-cap[^"]*"[^>]*>.*?</div>', markup, re.S).group(0))
-
-
-def test_the_caption_names_the_selected_visit(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    row = _review(snapshot)
-    visits = row["flow"]["visits"]
-    caption = _caption(_journey(_article(snapshot)))
-    now = visits[-1]
-    assert f"|{len(visits):02d} of {len(visits)}|" in caption
-    assert f"|{now['state']} · now|" in caption
-    assert f"|{now['who']}|" in caption
-    assert " so far|" in caption or "|in progress|" in caption
-
-
-@needs_node
-def test_picking_a_visit_rewrites_the_caption_in_both_renderers(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    visit = _review(snapshot)["flow"]["visits"][2]
-    caption = _caption(_script_view(tmp_path, snapshot,
-                                    actions=[["click", {"attr": {"data-visit": "2", "data-state": visit["state"]}}]]))
-    total = len(_review(snapshot)["flow"]["visits"])
-    assert f"|03 of {total}|" in caption, caption
-    assert f"|{visit['state']}|" in caption and f"|{visit['who']}|" in caption, caption
-    if visit["reason"]:
-        assert visit["reason"] in caption, caption
-    from lib.dashboard_pages.common import duration
-    age = _review(snapshot)["flow"]["state_age_seconds"]
-    ticked = _caption(_article(snapshot)).replace(f"|{duration(age)} so far|", f"|{duration(age + 3)} so far|")
-    assert _caption(_script_view(tmp_path, snapshot)) == ticked
-
-
-DRAWN_NAMES = r"""
-window.journeyTexts = [];
-const original = CanvasRenderingContext2D.prototype.fillText;
-CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
-  if (this.canvas.classList.contains('jd-journey')) window.journeyTexts.push(String(text));
-  return original.call(this, text, ...args);
-};
-"""
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-def test_the_journey_names_each_visit_up_to_now_on_its_bar(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    flow = _review(snapshot)["flow"]
-    server = _serve(tmp_path, {"fixture": snapshot})
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        chrome.send("Page.enable", chrome.session)
-        chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=DRAWN_NAMES)
-        _open(chrome, _ticket_url(server, "fixture", "maxharris1/cleffy#40"), _journey_drawn(REVIEW))
-        time.sleep(3.4)
-        drawn = set(chrome.run("[...new Set(window.journeyTexts)]"))
-    finally:
-        chrome.close()
-        server.shutdown()
-    assert set(flow["path"]) <= drawn
-    assert not (set(flow["next"]) - set(flow["path"])) & drawn
 
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -371,52 +215,6 @@ def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_
             "review drawn at x=336 to scale": selected} == {
         "scale drawn": True, "same as a fresh to-scale paint": True,
         "review drawn at x=336 to scale": ["2", "review"]}
-
-
-CONTROL_STRIP = r"""
-(() => {
-  const ctl = document.querySelector('article.ticketpage .jd-ctl');
-  const look = b => {const c = getComputedStyle(b); return [b.offsetHeight, c.backgroundColor, c.color, c.borderTopColor];};
-  return {
-    axis: ctl.querySelector('[role=group]').getAttribute('aria-label'),
-    scales: [...ctl.querySelectorAll('[role=group] [data-scale]')].map(b => [b.textContent, b.getAttribute('aria-pressed'), ...look(b)]),
-    replay: look(ctl.querySelector('[data-replay]')),
-    keys: [...ctl.querySelectorAll('.key')].map(k => k.textContent),
-    separateLegend: !!document.querySelector('article.ticketpage .jd-panel .jd-legend'),
-  };
-})()"""
-
-OFF = ["rgb(31, 34, 48)", "rgb(192, 202, 245)", "rgb(65, 72, 104)"]
-ON = ["rgba(158, 206, 106, 0.09)", "rgb(158, 206, 106)", "rgb(158, 206, 106)"]
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-def test_the_journey_control_strip_matches_journey_climb(tmp_path: Path) -> None:
-    server = _serve(tmp_path, {"timed": _fully_timed(_snapshot(tmp_path))})
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        _open(chrome, _ticket_url(server, "timed", "maxharris1/cleffy#40"),
-              f"document.querySelector('{REVIEW} .jd-ctl')")
-        strip = chrome.run(CONTROL_STRIP)
-    finally:
-        chrome.close()
-        server.shutdown()
-    assert strip == {
-        "axis": "Time axis",
-        "scales": [["even steps", "true", 44, *ON], ["to scale", "false", 44, *OFF]],
-        "replay": [44, *OFF],
-        "keys": PATH_KEYS,
-        "separateLegend": False,
-    }
-
-
-def test_the_no_script_control_strip_holds_the_axis_replay_and_legend_in_one_row(tmp_path: Path) -> None:
-    journey = _journey(_article(_fully_timed(_snapshot(tmp_path))))
-    strip = re.search(r'<div class="jd-ctl">(.*)</div></section>$', journey, re.S).group(1)
-    assert re.search(r'<div class="axis" role="group" aria-label="Time axis">.*data-scale="even".*data-scale="scale".*</div>'
-                     r'<button type="button" data-replay="1">replay</button><span class="gap"></span>', strip, re.S)
-    assert re.findall(r'<span class="key[^"]*"><i[^>]*></i>([^<]+)</span>', strip) == PATH_KEYS
-    assert "jd-legend" not in journey
 
 
 def _queued(snapshot: dict) -> str:

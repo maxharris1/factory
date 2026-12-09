@@ -25,7 +25,7 @@ from tests.dashboard_test_support import (
     needs_node,
     run_harness,
 )
-from tests.test_dashboard import NOW, seeded
+from tests.test_dashboard import NOW, add_job, seeded
 
 
 def _patched(text: str, edits: list[tuple[str, str]]) -> str:
@@ -1467,6 +1467,48 @@ def test_story_core_draws_an_open_flow_map_journey_without_the_flowmap_script(tm
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"drawn": True, "asked": 0}
+
+
+BEATS = r"""
+const [script, rowsText] = process.argv.slice(2);
+let nowMs = 1000;
+Date.now = () => nowMs;
+const page = new Function('window', require('fs').readFileSync(script, 'utf8') + '\nreturn {selection: selection};');
+const {selection} = page({matchMedia: () => ({matches: false})});
+const m = {selected: 0, visits: [{}], all_durations_known: false};
+console.log(JSON.stringify(JSON.parse(rowsText).map(r => { nowMs += 20000; return selection(r.job, r, m).beatStart; })));
+"""
+
+
+def _beats(tmp_path: Path, rows: list[dict]) -> list:
+    """beatStart after each poll's row goes through the page's own selection()."""
+    (tmp_path / "core.js").write_text(story.SCRIPT_CORE, encoding="utf-8")
+    (tmp_path / "beats.js").write_text(BEATS, encoding="utf-8")
+    result = subprocess.run([NODE, str(tmp_path / "beats.js"), str(tmp_path / "core.js"), json.dumps(rows)],
+                            capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(result.stdout)
+
+
+@needs_node
+def test_the_journey_beats_once_per_real_heartbeat(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _history(connection)
+        add_job(connection, "h-next", action="fix", recipient="claude", state="queued",
+                ticket_id="40", created_at=NOW - 10, last_activity_at=NOW - 10)
+
+    def rows(now: float) -> dict:
+        snap = collect_snapshot(db, log, now=now)
+        return {r["job"]: r for r in snap["running"] + snap["queued"]}
+
+    polls = [rows(NOW + 0.1), rows(NOW + 20.9), rows(NOW + 40.1)]
+    assert [p["h-review"]["heartbeat_age_seconds"] for p in polls] == [30, 50, 70]
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE jobs SET last_activity_at = ? WHERE id = 'h-review2'", (NOW + 55,))
+        connection.execute("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE id = 'h-next'", (NOW + 55,))
+    polls.append(rows(NOW + 60.4))
+    assert _beats(tmp_path, [p["h-review"] for p in polls]) == [None, None, None, 81000]
+    assert _beats(tmp_path, [p["h-next"] for p in polls]) == [None, None, None, 81000]
 
 
 CORE_QA = r"""
