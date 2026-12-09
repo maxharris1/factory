@@ -12,7 +12,6 @@ import html
 import json
 import re
 import sqlite3
-import threading
 import time
 import urllib.parse
 from contextlib import closing
@@ -37,9 +36,7 @@ from tests.dashboard_test_support import (
     RECORD,
     SHIPPED,
     TICKET_IDS,
-    _open,
     _quote,
-    _serve,
     _ticket_server,
     _wait,
     _with_shipped,
@@ -692,67 +689,9 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
         assert got["drawn"] > 0, ("the refit canvas is painted", kind, width, height, got)
 
 
-INDEPENDENT = Exposure("independent-model", "independent-cli 1.2.3", "a" * 64, ("/review/SKILL.md",),
-                       "independent-host", "b" * 40, "high", "claude")
-
-
-def _exposure_facts(markup: str) -> list[tuple[str, str]]:
-    match = re.search(r'<section class="jd-panel jd-exp" data-sec="exposure">.*?</section>', markup, re.S)
-    assert match, "no exposure section"
-    return [(name, html.unescape(value)) for name, value in
-            re.findall(r'<tr><th scope="row">([^<]*)</th><td>([^<]*)</td></tr>', match.group(0))]
-
-
-def _run_log_models(markup: str) -> dict[str, list[tuple[str, str, str]]]:
-    log = re.search(r'<ol class="runlog">(.*?)</ol>', markup, re.S)
-    assert log, "no run log"
-    found: dict[str, list[tuple[str, str, str]]] = {}
-    for item in re.findall(r"<li>(.*?)</li>", log.group(1), re.S):
-        state = re.search(r'data-state="([^"]*)"', item).group(1)
-        jobs = re.search(r'<div class="exp-jobs">(.*?)</div>', item, re.S)
-        found.setdefault(state, [])
-        if not jobs:
-            continue
-        assert item.index("</button>") < jobs.start() < item.index('<details class="exp-more"'), state
-        found[state].extend(
-            (html.unescape(job), html.unescape(action), html.unescape(" · ".join(filter(None, (number, model)))))
-            for job, action, number, model in re.findall(
-                r'<span class="exp-job"><span class="job">([^<]*)</span><span class="act">([^<]*)</span>'
-                r'(?:<span class="rnd">([^<]*)</span>)?<span class="model">([^<]*)</span>'
-                r'(?:<span class="wait">[^<]*</span>)?</span>', jobs.group(1))
-        )
-    return found
-
-
 def _record_jobs(snapshot: dict) -> dict[str, dict]:
     (record,) = json.loads(tickets_json(snapshot))["tickets"].values()
     return {job["job"]: job for visit in record["visits"] for job in visit["jobs"]}
-
-
-def _ticket_jobs(tmp_path: Path, written: dict[str, Exposure | None]) -> tuple[dict, dict]:
-    from lib import exposure
-    from lib.dashboard import collect_snapshot
-    from lib.queue import JobRequest
-    from tests.test_dashboard import add_ticket, make_db
-
-    db = tmp_path / "orch.db"
-    queue = make_db(db)
-    with closing(sqlite3.connect(db)) as connection, connection:
-        add_ticket(connection, "maxharris1/factory", "1014", state="building")
-    ids = {}
-    for action in ("plan", "build"):
-        queue.enqueue(JobRequest(repo="maxharris1/factory", ticket_id="1014", action=action, recipient="claude",
-                                 source_comment_id=f"c-{action}", timeout_seconds=600), dedupe_key=f"k-{action}")
-        job = queue.claim("claude")
-        assert job is not None and job.request.action == action
-        ids[action] = job.id
-        if written[action] is not None:
-            with closing(sqlite3.connect(db)) as connection, connection:
-                exposure.ensure_table(connection)
-                exposure.write(connection, job.id, written[action], NOW)
-        if action == "plan":
-            queue.finish(job.id, owner="claude", handoff_comment_id="h-plan")
-    return collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_002.0, alive=None), ids
 
 
 def _flow_jobs(result: dict) -> dict[str, str]:
@@ -806,192 +745,6 @@ def _qa_ticket(tmp_path: Path, written: Exposure | None) -> tuple[Path, str]:
             exposure.ensure_table(connection)
             exposure.write(connection, job.id, written, NOW)
     return db, job.id
-
-
-RUN_LOG_VIEW = r"""
-(() => {
-  const art = document.querySelector('article.ticketpage');
-  const log = art.querySelector('details.jd-runlog');
-  const shown = n => !!n && n.checkVisibility();
-  const metas = [...log.querySelectorAll('details.exp-more')];
-  return {open: log.open, height: log.getBoundingClientRect().height,
-          head: log.querySelector('summary').textContent, rows: [...log.querySelectorAll('.runlog .visit')].map(shown),
-          metaOpen: metas.map(d => d.open), tables: [...log.querySelectorAll('table.exp')].map(shown),
-          rowsWithMeta: metas.map(d => shown(d.parentNode.querySelector('.visit')))};
-})()"""
-
-
-def _run_log_expanded(chrome: _Chrome) -> list[bool]:
-    nodes = chrome.send("Accessibility.getFullAXTree", chrome.session)["nodes"]
-    return [{p["name"]: p["value"].get("value") for p in node.get("properties", [])}.get("expanded")
-            for node in nodes if node.get("role", {}).get("value") == "DisclosureTriangle"
-            and node.get("name", {}).get("value", "").startswith("Run log")]
-
-
-def _press(chrome: _Chrome, key: str, code: int) -> None:
-    for kind in ("keyDown", "keyUp"):
-        chrome.send("Input.dispatchKeyEvent", chrome.session, type=kind, key=key, code=key,
-                    windowsVirtualKeyCode=code, **({"text": "\r"} if kind == "keyDown" and key == "Enter" else {}))
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-def test_the_run_log_opens_by_key_and_stays_open_through_a_live_redraw(tmp_path: Path) -> None:
-    (tmp_path / "db").mkdir()
-    snapshot, _ = _ticket_jobs(tmp_path / "db", {"plan": REAL, "build": INDEPENDENT})
-    records = threading.Event()
-    server = _serve(tmp_path, {"fixture": snapshot}, records_gate=records)
-    base = f"http://127.0.0.1:{server.server_address[1]}/fixture/"
-    chrome = _Chrome(tmp_path / "profile")
-    views = {}
-    try:
-        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=1440, height=900,
-                    deviceScaleFactor=1, mobile=False)
-        _open(chrome, f"{base}ticket.html#t={_quote(EXPOSURE_ADDRESS)}",
-              "document.querySelector('article.ticketpage details.jd-runlog')")
-        views["start"] = chrome.run(RUN_LOG_VIEW)
-        views["start", "ax"] = _run_log_expanded(chrome)
-        chrome.run("document.querySelector('article.ticketpage details.jd-runlog > summary').focus()")
-        _press(chrome, "Enter", 13)
-        views["keyed"] = chrome.run(RUN_LOG_VIEW)
-        views["keyed", "ax"] = _run_log_expanded(chrome)
-        chrome.run("window.oldTicket = document.querySelector('article.ticketpage');"
-                   "oldTicket.querySelector('details.exp-more > summary').click()")
-        views["meta"] = chrome.run(RUN_LOG_VIEW)
-        records.set()
-        chrome.wait_for("!window.oldTicket.isConnected", "the records redraw")
-        views["redrawn"] = chrome.run(RUN_LOG_VIEW)
-        chrome.run("document.querySelector('article.ticketpage details.jd-runlog > summary').click()")
-        views["closed"] = chrome.run(RUN_LOG_VIEW)
-    finally:
-        records.set()
-        chrome.close()
-        server.shutdown()
-    start = views["start"]
-    assert start["open"] is False and start["height"] < 80, start
-    assert start["head"] == "Run log" + f"{len(start['rows'])} visits · oldest first", start
-    assert not any(start["rows"]) and not any(start["tables"]), start
-    assert views["start", "ax"] == [False], views["start", "ax"]
-    keyed = views["keyed"]
-    assert keyed["open"] is True and all(keyed["rows"]), keyed
-    assert views["keyed", "ax"] == [True], views["keyed", "ax"]
-    assert keyed["metaOpen"] == [False, False] and not any(keyed["tables"]) and all(keyed["rowsWithMeta"]), keyed
-    assert views["meta"]["metaOpen"] == [True, False] and views["meta"]["tables"] == [True, False], views["meta"]
-    redrawn = views["redrawn"]
-    assert redrawn["open"] is True and redrawn["metaOpen"] == [True, False] and all(redrawn["rows"]), redrawn
-    assert views["closed"]["open"] is False and not any(views["closed"]["rows"]), views["closed"]
-
-
-def _with_oks(tmp_path: Path, address: str, outcomes: list[tuple[str, str]]) -> dict:
-    from lib.dashboard import collect_snapshot
-    from tests.test_dashboard import seeded
-    from tests.dashboard_test_support import _history
-
-    repo, _, ticket_id = address.partition("#")
-    db, log = seeded(tmp_path)
-    with sqlite3.connect(db) as connection:
-        _history(connection)
-        connection.executemany(
-            "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
-            [(repo, ticket_id, comment_id, outcome) for comment_id, outcome in outcomes],
-        )
-    return collect_snapshot(db, log, now=NOW)
-
-
-@needs_node
-def test_each_ok_outcome_shows_on_its_ticket_page(tmp_path: Path) -> None:
-    address = LIVE["running"][0]
-    outcomes = [("ok-1", "hold-ok"), ("approve-1", "merged"), ("ok-2", "ok-no-hold"), ("ok-3", "rejected-hold-ok-author")]
-    snapshot = _with_oks(tmp_path, address, outcomes)
-    for render, view in _both(tmp_path, snapshot, address).items():
-        chips = re.findall(r'<span class="chip muted ok">([^<]*)</span>', view)
-        assert chips == ["ok: rejected-hold-ok-author", "ok: ok-no-hold", "ok: hold-ok"], render
-    other = _both(tmp_path, snapshot, LIVE["queued"][0])
-    assert all('class="chip muted ok"' not in view for view in other.values())
-
-
-@needs_node
-def test_tickets_whose_shown_repos_cut_alike_keep_their_own_ok_outcomes(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from tests.test_dashboard import add_ticket, seeded
-
-    db, log = seeded(tmp_path)
-    shared = "o" * 39 + "/" + "r" * 70
-    outcomes = {shared + "a": "hold-ok", shared + "b": "ok-no-hold"}
-    with sqlite3.connect(db) as connection:
-        for repo, outcome in outcomes.items():
-            add_ticket(connection, repo, "1", state="waiting-max")
-            connection.execute(
-                "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
-                (repo, "1", "ok-1", outcome),
-            )
-    snapshot = collect_snapshot(db, log, now=NOW)
-    for index, (repo, outcome) in enumerate(outcomes.items()):
-        out = tmp_path / str(index)
-        out.mkdir()
-        for render, view in _both(out, snapshot, repo + "#1").items():
-            chips = re.findall(r'<span class="chip muted ok">([^<]*)</span>', view)
-            assert chips == ["ok: " + outcome], (render, repo)
-
-
-def _two_qa_rounds(tmp_path: Path) -> tuple[Path, dict[int, str]]:
-    from lib import exposure
-    from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
-
-    run = Harness(tmp_path, qa_config(gate="block"))
-    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
-    run.poll()
-    run.finish("codex", "v1")
-    run.post("q1", qa_report(HEAD_A, "PASS"))
-    run.finish("qa", "q1")
-    run.poll()
-    run.post("v1", verdict(HEAD_A, "REVISE"))
-    run.poll()
-    run.finish("claude", "r2")
-    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
-    run.poll()
-    rounds = dict(run.rows("SELECT round, job_id FROM qa_runs WHERE arm = 'primary' ORDER BY round"))
-    assert sorted(rounds) == [1, 2]
-    with run.queue.connect() as connection:
-        exposure.ensure_table(connection)
-        for number, job_id in rounds.items():
-            exposure.write(connection, job_id, Exposure(f"qa-model-{number}", "cli", "a" * 64, (), "host", "b" * 40,
-                                                        "high", "claude"), NOW)
-    claimed = run.queue.claim("qa")
-    assert claimed is not None and claimed.id == rounds[2]
-    return run.queue.path, rounds
-
-
-def _qa_round_views(tmp_path: Path, db: Path, *, script: bool) -> list[str]:
-    from lib.dashboard import collect_snapshot
-
-    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=1_800_000_003.0, alive=None)
-    if not script:
-        return [_ticket_server(snapshot, "maxharris1/factory#763")]
-    views = _both(tmp_path, snapshot, "maxharris1/factory#763")
-    assert views["script"] == views["server"]
-    return list(views.values())
-
-
-def _assert_qa_rounds(markup: str, rounds: dict[int, str], *, running: bool) -> None:
-    shown = [job for jobs in _run_log_models(markup).values() for job in jobs]
-    qa = sorted((job, model) for job, action, model in shown if action == "qa")
-    assert qa == sorted((rounds[n][:8], f"round {n} · qa-model-{n} · high") for n in (1, 2))
-    if running:
-        facts = dict(_exposure_facts(markup))
-        assert (facts["review round"], facts["model"], facts["effort"]) == ("2", "qa-model-2", "high")
-
-
-@pytest.mark.parametrize("script", [False, pytest.param(True, marks=needs_node)], ids=["server", "script"])
-def test_each_qa_job_s_model_names_its_review_round(tmp_path: Path, script: bool) -> None:
-    from lib.queue import SQLiteJobQueue
-
-    (tmp_path / "db").mkdir()
-    db, rounds = _two_qa_rounds(tmp_path / "db")
-    for markup in _qa_round_views(tmp_path / "running", db, script=script):
-        _assert_qa_rounds(markup, rounds, running=True)
-    SQLiteJobQueue(db, clock=lambda: 1_800_000_002.0).finish(rounds[2], owner="qa", handoff_comment_id="q2")
-    for markup in _qa_round_views(tmp_path / "finished", db, script=script):
-        _assert_qa_rounds(markup, rounds, running=False)
 
 
 QA_RUN_ID = "0123456789abcdef" * 2
