@@ -4,11 +4,20 @@ import ast
 import re
 import sqlite3
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
 from lib.dashboard_flow import QUEUE_JOB_BEFORE_ROW, JobStep, Transition, job_flow, load_chart
-from lib.dispatch.transitions import write_workflow_state
+from lib.dispatch.ci_recovery import INACTIVE_CI_STATES
+from lib.dispatch.transitions import (
+    UNMODELED_DISPATCH_TRANSITIONS,
+    is_allowed_transition,
+    load_model_states,
+    load_model_transitions,
+    write_workflow_state,
+)
+from lib.handoff import STATES as HANDOFF_STATES
 from lib.queue import JobRequest
 from tests.merge_queue_support import Board, sha
 from tests.test_merge_queue_closed import closed_only_on_fresh_reads
@@ -422,3 +431,117 @@ def test_a_failed_insert_rolls_back_a_dispatcher_state_write(board: Board) -> No
     with pytest.raises(sqlite3.IntegrityError, match="refused"):
         board.dispatcher.record_terminal("owner/repo", "7", "merged")
     assert _state(board) == "merge-queue"
+
+
+def test_illegal_transition_raises_and_rolls_back_caller_transaction(board: Board) -> None:
+    _seed(board, "done")
+    request = JobRequest(
+        repo="owner/repo",
+        ticket_id="7",
+        action="build",
+        recipient="claude",
+        source_comment_id="c2",
+        timeout_seconds=60,
+    )
+    with pytest.raises(ValueError, match="disallowed workflow transition"):
+        with board.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            board.queue.enqueue_in_transaction(connection, request, dedupe_key="illegal-k")
+            write_workflow_state(
+                connection, "owner/repo", "7", "building", source="test", at=5.0
+            )
+    assert _state(board) == "done"
+    assert _ledger(board) == []
+    assert board.jobs() == []
+
+
+def test_illegal_transition_on_bare_connection_rolls_back_self_started_tx(
+    board: Board,
+) -> None:
+    _seed(board, "merged")
+    connection = board.queue.connect()
+    try:
+        assert not connection.in_transaction
+        with pytest.raises(ValueError, match="disallowed workflow transition"):
+            write_workflow_state(
+                connection, "owner/repo", "7", "building", source="test", at=5.0
+            )
+        assert not connection.in_transaction
+    finally:
+        connection.close()
+    assert _state(board) == "merged"
+    assert _ledger(board) == []
+
+
+def test_source_scoped_supplement_allows_authorized_source_and_rejects_others(
+    board: Board,
+) -> None:
+    assert is_allowed_transition("review", "fixing")
+    assert is_allowed_transition("review", "fixing", source="unrelated")
+
+    assert is_allowed_transition("awaiting-ok", "building", source="hold-changes")
+    assert not is_allowed_transition("awaiting-ok", "building")
+    assert not is_allowed_transition("awaiting-ok", "building", source="t3")
+
+    _seed(board, "awaiting-ok")
+    with pytest.raises(ValueError, match="disallowed workflow transition"):
+        with board.queue.connect() as connection:
+            write_workflow_state(
+                connection, "owner/repo", "7", "building", source="t3", at=5.0
+            )
+    assert _state(board) == "awaiting-ok"
+    assert _ledger(board) == []
+
+    with board.queue.connect() as connection:
+        assert write_workflow_state(
+            connection, "owner/repo", "7", "building", source="hold-changes", at=6.0
+        )
+    assert _state(board) == "building"
+    assert _ledger(board) == [
+        ("owner/repo", "7", "awaiting-ok", "building", 6.0, "hold-changes")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("prior", "target", "inactive"),
+    [
+        ("done", "review", False),
+        ("done", "abandoned", True),
+        ("merged", "waiting-max", True),
+    ],
+)
+def test_guard_rejected_illegal_transition_returns_false_without_raising(
+    board: Board, prior: str, target: str, inactive: bool
+) -> None:
+    assert not is_allowed_transition(prior, target, source="test")
+    assert (target in INACTIVE_CI_STATES) is inactive
+    _seed(board, prior)
+    assert not _write(board, target, guard="workflow_state != ?", guard_args=(prior,))
+    assert _state(board) == prior
+    assert _ledger(board) == []
+
+
+def test_unmodeled_dispatch_transitions_meta_invariants() -> None:
+    model_states = load_model_states()
+    model_transitions = load_model_transitions()
+
+    assert model_states == frozenset(HANDOFF_STATES)
+    assert len(model_transitions) > 0
+    assert len(UNMODELED_DISPATCH_TRANSITIONS) > 0
+
+    overlap = set(UNMODELED_DISPATCH_TRANSITIONS) & set(model_transitions)
+    assert overlap == set(), f"supplement duplicates model/transitions.json: {sorted(overlap)}"
+
+    for (from_state, to_state), sources in UNMODELED_DISPATCH_TRANSITIONS.items():
+        assert from_state in model_states, f"unknown from_state: {from_state!r}"
+        assert to_state in model_states, f"unknown to_state: {to_state!r}"
+        assert from_state != to_state, f"self-loop in supplement: {from_state!r}"
+        assert isinstance(sources, frozenset) and sources, (
+            f"sources for {(from_state, to_state)!r} must be a non-empty frozenset"
+        )
+        unknown_sources = sources - set(WRITERS)
+        assert not unknown_sources, (
+            f"supplement sources for {(from_state, to_state)!r} missing from WRITERS: {unknown_sources}"
+        )
+
+    assert isinstance(UNMODELED_DISPATCH_TRANSITIONS, MappingProxyType)
