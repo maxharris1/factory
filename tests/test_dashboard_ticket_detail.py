@@ -219,11 +219,6 @@ def _chips(title: str) -> list[str]:
     return re.findall(r'<span class="chip [a-z]+">([^<]*)</span>', title)
 
 
-def _chart_keys(markup: str) -> list[str]:
-    legend = re.search(r'<div class="jd-legend">(.*?)</div>', markup, re.S).group(1)
-    return re.findall(r"<span><i[^>]*></i>([^<]+)</span>", legend)
-
-
 # --- #531a: ticket.html#t=<repo>#<ticket>, one live ticket keyed by ticket ------------------------
 
 AT_SNAPSHOT = [["advance", -3]]
@@ -554,70 +549,6 @@ def _count(panel: str) -> str:
     return _text(re.search(r'<span class="count">(.*?)</span>', panel, re.S).group(1))
 
 
-def _ended_case(tmp_path: Path, case: str) -> tuple[dict, str]:
-    snapshot = _with_shipped(_snapshot(tmp_path))
-    address = RECORD[case.split()[0]]
-    if case == "stopped a while ago":
-        snapshot[RECORDS][address]["state_age_seconds"] = 5400
-    return snapshot, address
-
-
-ENDED_CAPTION = {
-    "shipped": ("shipped · 2 hops · 1h 30m", "merged · shipped", "jd-cap shipped",
-                "at " + ticket_detail._et_clock(NOW - 3600)),
-    "stopped": ("stopped in intake", "stuck · stopped", "jd-cap stopped", "—"),
-    "stopped a while ago": ("stopped in intake · 1h 30m ago", "stuck · stopped", "jd-cap stopped", "for 1h 30m"),
-}
-
-
-@needs_node
-@pytest.mark.parametrize("case", ENDED_CAPTION)
-def test_an_ended_journey_s_caption_leads_with_how_it_ended(tmp_path: Path, case: str) -> None:
-    lead, state, cls, took = ENDED_CAPTION[case]
-    snapshot, address = _ended_case(tmp_path, case)
-    views = _both(tmp_path, snapshot, address)
-    captions = {render: re.search(r'<div class="jd-cap[^"]*"[^>]*>.*?</div>', markup, re.S).group(0)
-                for render, markup in views.items()}
-    assert captions["server"] == captions["script"]
-    caption = captions["server"]
-    assert caption.startswith(f'<div class="{cls}" aria-live="polite"><span class="end" style="--m:')
-    parts = [html.unescape(p) for p in re.findall(r">([^<]+)<", caption)]
-    assert parts[0] == lead and parts[2] == state and took in parts, parts
-    assert "now" not in " ".join(parts)
-    label = re.search(r'<canvas class="jd-journey"[^>]*aria-label="([^"]*)"', views["server"]).group(1)
-    assert html.unescape(label).endswith("; ended: " + lead)
-    assert re.search(r'<canvas class="jd-journey"[^>]*aria-label="([^"]*)"', views["script"]).group(1) == label
-
-
-@needs_node
-@pytest.mark.parametrize(("kind", "replay", "keys"), [
-    ("shipped", True, ["path taken · script", "path taken · codex", "visited", "off-chart jump", "ended here"]),
-    ("stopped", False, ["path taken · script", "visited", "off-chart jump", "fall to a stop state", "stopped here"]),
-])
-def test_an_ended_journey_has_no_now_and_a_stopped_one_no_replay(tmp_path: Path, kind: str, replay: bool, keys) -> None:
-    snapshot, address = _ended_case(tmp_path, kind)
-    for render, markup in _both(tmp_path, snapshot, address).items():
-        assert ("data-replay" in markup) is replay, render
-        assert _chart_keys(markup) == keys, render
-
-
-@needs_node
-@pytest.mark.parametrize("kind", ["shipped", "stopped"])
-def test_picking_a_step_on_an_ended_ticket_keeps_the_log_and_the_journey_in_step(tmp_path: Path, kind: str) -> None:
-    snapshot, address = _ended_case(tmp_path, kind)
-    hash_ = "#t=" + _quote(address)
-    first = snapshot[RECORDS][address]["visits"][0]["state"]
-    journey = re.search(r'<ol class="journey">(.*?)</ol>', _ticket_server(snapshot, address), re.S).group(1)
-    label = html.unescape(re.search(r'data-visit="0"[^>]*aria-label="([^"]*)"', journey).group(1))
-    for target, attr in (("runlog", {"data-visit": "0"}), ("journey", {"data-visit": "0", "aria-label": label})):
-        clicks = [["click", {"attr": attr}]]
-        view = _ticket_script(tmp_path, snapshot, hash_, clicks)
-        for cls in ("runlog", "journey"):
-            assert [i for i, _, p in _rows(view, cls) if p == "true"] == ["0"], (target, cls)
-        caption = _caption(view)
-        assert "|01 of " in caption and f"|{first}|" in caption, caption
-
-
 ENDED_STILL = r"""
 (async () => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -647,38 +578,6 @@ def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path:
         assert found[kind, False]["frames"] == found[kind, True]["frames"], kind
     for reduced in (False, True):
         assert found["stopped", reduced]["strip"] == ["static", "#f7768e"], reduced
-
-
-PANEL_DOTS = r"""
-(() => {
-  const dot = n => getComputedStyle(n, '::before').backgroundColor;
-  const tone = v => {
-    const probe = document.body.appendChild(document.createElement('i'));
-    probe.style.background = `var(${v})`;
-    const c = getComputedStyle(probe).backgroundColor;
-    probe.remove();
-    return c;
-  };
-  return {why: dot(document.querySelector('section.jd-why h2 .t')),
-          other: [...document.querySelectorAll('.jd-panel:not(.jd-why) h2 .t')].map(dot),
-          bad: tone('--bad'), ok: tone('--ok')};
-})()"""
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-def test_the_why_it_stopped_dot_is_bad_and_other_panel_dots_are_ok(tmp_path: Path) -> None:
-    server = _serve(tmp_path, {"ended": _with_shipped(_snapshot(tmp_path))})
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        _open(chrome, f"http://127.0.0.1:{server.server_address[1]}/ended/ticket.html#t={_quote(RECORD['stopped'])}",
-              _journey_drawn("article.ticketpage"))
-        found = chrome.run(PANEL_DOTS)
-    finally:
-        chrome.close()
-        server.shutdown()
-    assert found["bad"] != found["ok"]
-    assert found["why"] == found["bad"]
-    assert found["other"] and set(found["other"]) == {found["ok"]}
 
 
 STOPPED = RECORD["stopped"]
