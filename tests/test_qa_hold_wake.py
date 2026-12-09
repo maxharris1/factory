@@ -382,7 +382,7 @@ def test_rerun_qa_with_historical_empty_smoke_row_is_rejected(tmp_path: Path) ->
     assert run.rows("SELECT id FROM jobs WHERE action = 'qa'") == [("hist-smoke-job",)]
 
 
-def test_rerun_qa_at_head_that_dropped_scenarios_does_not_replay_prior_head(tmp_path: Path) -> None:
+def test_a_ready_without_a_section_keeps_the_prior_ready_scenarios(tmp_path: Path) -> None:
     diffs = {
         (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
         (HEAD_A, HEAD_B): HeadDiff("p2", (("src/app.tsx", 8),)),
@@ -404,26 +404,11 @@ def test_rerun_qa_at_head_that_dropped_scenarios_does_not_replay_prior_head(tmp_
 
     run.post("r2", ready(HEAD_B, "2/3", body=""), head=HEAD_B)
     run.poll()
-    run.finish("codex", "v2")
-    run.post("v2", verdict(HEAD_B, "APPROVE", "2/3"))
-    run.poll(3)
 
-    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
-    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
-        ("none", "reported", None, "qa-no-scenarios")
+    assert run.rows("SELECT scope, state, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
+        ("targeted", "queued", None)
     ]
-    qa_jobs_before = run.qa_jobs()
-
-    run.post("rr-1", _rerun_qa("Re-run after scenarios were dropped."))
-    run.poll()
-
-    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-1'") == [
-        ("rejected-qa-no-scenarios",)
-    ]
-    assert run.rows("SELECT scope, state, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
-        ("none", "reported", None, "qa-no-scenarios")
-    ]
-    assert run.qa_jobs() == qa_jobs_before
+    assert [job["scenarios"] for job in run.qa_jobs() if job["head"] == HEAD_B] == [["qa-1"]]
 
 
 def test_rerun_qa_recovers_after_live_scenarios_are_added(tmp_path: Path) -> None:
