@@ -1387,6 +1387,60 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* The ticket waits on a person or an outside event. A held stacked child
+\* waits for its parent PR.
+Waiting ==
+  \/ state \in {"questions", "blocked", "awaiting-ok", "waiting-external",
+       "handed-off", "handed-off-externally"}
+  \/ state \in {"capped", "waiting-max"} /\ ~flags.enginePending
+  \/ state = "ship" /\ flags.stack = "held"
+
+\* The whole space is too large for a liveness pass in CI's time, so the
+\* liveness checks fix CI start mode and stacking at their defaults. A valid
+\* config also keeps intake's one way out, which statechart needs to draw a
+\* loop in intake.
+LiveInit ==
+  /\ Init
+  /\ configOk
+  /\ ~flags.startBeforeCi
+  /\ flags.stack = "none"
+
+UnfairSpec == LiveInit /\ [][Next]_vars
+
+\* Weak fairness on each of the factory's own steps: the dispatcher, bot
+\* jobs, CI, QA lanes, the merge queue and the rule engine. Steps by people,
+\* Linear and outside events are never forced.
+LiveSpec ==
+  /\ UnfairSpec
+  /\ WF_vars(IntakeBrief) /\ WF_vars(IntakeRefused) /\ WF_vars(T5Ask)
+  /\ WF_vars(T1PPlanPosted) /\ WF_vars(T1PPlanGapOnce) /\ WF_vars(T1PPlanGapStuck)
+  /\ WF_vars(T1PPlanMapped) /\ WF_vars(T1PPlanOverSize) /\ WF_vars(T1PPlanAutoSplit)
+  /\ WF_vars(T2ReadyGreen) /\ WF_vars(T2ReadyPending) /\ WF_vars(CiSettles)
+  /\ WF_vars(T2CiRed) /\ WF_vars(T2CiRedStuck) /\ WF_vars(T2ReadyCovered)
+  /\ WF_vars(T6JobRetry) /\ WF_vars(T6JobStuck) /\ WF_vars(T3Revise)
+  /\ WF_vars(T3Continue) /\ WF_vars(T3Stalled) /\ WF_vars(T3Repeat)
+  /\ WF_vars(T3Unsat) /\ WF_vars(T3ReviseCiRedStuck) /\ WF_vars(T7Blocked)
+  /\ WF_vars(T4Approve) /\ WF_vars(T4ApproveQaFail) /\ WF_vars(T4ApproveCiRed)
+  /\ WF_vars(T4ApproveCiRedStuck) /\ WF_vars(T4ShipMerge) /\ WF_vars(T4ShipHandoff)
+  /\ WF_vars(T4PatchDiffers) /\ WF_vars(T4ShipAfter) /\ WF_vars(T4Hold)
+  /\ WF_vars(T9PostMerge)
+  /\ WF_vars(MergedDone) /\ WF_vars(T9Pass) /\ WF_vars(T9Fail)
+  /\ WF_vars(EngineCapGrant) /\ WF_vars(EngineCapEscalate) /\ WF_vars(EngineRepeatGrant)
+  /\ WF_vars(EngineRepeatEscalate) /\ WF_vars(T4ShipQueue) /\ WF_vars(QueueMerge)
+  /\ WF_vars(QueueConflict) /\ WF_vars(UpdateTrivial) /\ WF_vars(UpdateNonTrivial)
+  /\ WF_vars(UpdateRetry) /\ WF_vars(UpdateStuck) /\ WF_vars(RebaseReady)
+  /\ WF_vars(StackHold) /\ WF_vars(QaStart) /\ WF_vars(QaPass)
+  /\ WF_vars(QaPartial) /\ WF_vars(QaFail) /\ WF_vars(QaNotRequired)
+  /\ WF_vars(QaEnvFail) /\ WF_vars(QaEnvFailPark) /\ WF_vars(QaBlocked)
+  /\ WF_vars(QaBlockedPark) /\ WF_vars(QaDriftPark)
+
+\* A ticket the factory owns leaves its state or hands it to a person.
+NoSilentStall ==
+  \A s \in States \ Terminal : (state = s /\ ~Waiting) ~> (state # s \/ Waiting)
+
+\* Every wait has a step out of it: an answer, a merge, Linear, an abandon.
+WaitingHasEscape == Waiting => ENABLED (Next /\ ~Waiting')
+
 \* The state a parked ticket keeps for its resume; any other ticket's own.
 Prior == IF state = "handed-off-externally" THEN external ELSE state
 

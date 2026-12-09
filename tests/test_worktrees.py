@@ -539,6 +539,24 @@ def test_an_exited_unreaped_process_is_not_alive() -> None:
         child.wait()
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")
+def test_a_process_reaped_between_the_probe_and_its_stat_read_is_not_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child = subprocess.Popen(["true"])
+    start = worktrees.process_start(child.pid)
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    read_stat = worktrees._proc_stat
+
+    def reaped_first(pid: int):
+        child.wait()
+        return read_stat(pid)
+
+    monkeypatch.setattr(worktrees, "_proc_stat", reaped_first)
+
+    assert worktrees.pid_alive(child.pid, start) is False
+
+
 def _broken(root: Path) -> list[Path]:
     return sorted((root / "clones" / "acme").glob("widgets.git.broken-*"))
 
