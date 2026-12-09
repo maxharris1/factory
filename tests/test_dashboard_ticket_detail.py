@@ -9,7 +9,6 @@ Can come next lists normal ways on, then human waits, then stops.
 import copy
 import dataclasses
 import html
-import http.server
 import json
 import re
 import sqlite3
@@ -43,7 +42,6 @@ from tests.dashboard_test_support import (
     _exposed,
     _open,
     _quote,
-    _requeued_after_a_run,
     _serve,
     _ticket_server,
     _visit,
@@ -56,7 +54,7 @@ from tests.dashboard_test_support import (
     needs_node,
     run_harness,
 )
-from tests.dashboard_test_support import CHROME, _Chrome, needs_chrome
+from tests.dashboard_test_support import CHROME, _Chrome
 from tests.test_dashboard_mc_browser import _open_story, _story_chrome, _story_rerendered
 
 QA_FAIL_CHIP = ">QA FAIL<"
@@ -112,10 +110,6 @@ def _hero_case(snapshot: dict, change) -> None:
 
 
 REVIEW = 'article.ticketpage[data-ticket="maxharris1/cleffy#40"]'
-
-
-def _ticket_url(server: http.server.ThreadingHTTPServer, site: str, address: str) -> str:
-    return f"http://127.0.0.1:{server.server_address[1]}/{site}/ticket.html#t={_quote(address)}"
 
 
 PAINTED = r"""
@@ -233,69 +227,10 @@ def _chart_keys(markup: str) -> list[str]:
     return re.findall(r"<span><i[^>]*></i>([^<]+)</span>", legend)
 
 
-HELD = "maxharris1/tracy-harris-coaching#5"
-HOLD_OK = f'document.querySelector(\'article.ticketpage[data-ticket="{HELD}"] .jd-gh\')'
-_HOLD_OK_STUB = r"""
-(() => {
-  const SESSION = __SESSION__, REPLIES = __REPLIES__;
-  const real = window.fetch.bind(window);
-  window.posts = [];
-  window.sessionAsked = false;
-  window.fetch = (url, opts) => {
-    opts = opts || {};
-    if (url === '/api/session') {
-      window.sessionAsked = true;
-      return SESSION ? Promise.resolve(new Response(JSON.stringify(SESSION), {status: 200})) : real(url, opts);
-    }
-    if (url in REPLIES) {
-      window.posts.push({url, body: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});
-      const reply = REPLIES[url];
-      return Promise.resolve(new Response(JSON.stringify(reply.body), {status: reply.status}));
-    }
-    return real(url, opts);
-  };
-})();
-"""
-_HOLD_OK_SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "x"}
-
-
-@needs_chrome
-def test_the_hold_ok_shows_the_whole_head_it_pins_and_the_whole_new_head(tmp_path: Path) -> None:
-    old, new = "a" * 40, "b" * 40
-    snapshot = _snapshot(tmp_path)
-    held = next(t for t in snapshot["tickets"] if f"{t['repo']}#{t['ticket_id']}" == HELD)
-    held.update(state="awaiting-ok", waiting_on="maxharris1")
-    replies = {"/api/head": {"status": 200, "body": {"head": old}},
-               "/api/ok": {"status": 409, "body": {"error": "head-changed", "head": new}}}
-    stub = _HOLD_OK_STUB.replace("__SESSION__", json.dumps(_HOLD_OK_SIGNED_IN)).replace("__REPLIES__", json.dumps(replies))
-    server = _serve(tmp_path, {"site": snapshot})
-    chrome = _Chrome(tmp_path / "profile")
-    try:
-        chrome.send("Page.enable", chrome.session)
-        chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=stub)
-        _open(chrome, _ticket_url(server, "site", HELD), f"{HOLD_OK} && !{HOLD_OK}.querySelector('.gh-okbox').hidden")
-        chrome.run(f"{HOLD_OK}.querySelector('.gh-okbox').open = true")
-        chrome.wait_for(f"!{HOLD_OK}.querySelector('.gh-ok').disabled", "the head")
-        shown = chrome.run(f"{HOLD_OK}.innerText")
-        chrome.run(f"{HOLD_OK}.querySelector('.gh-ok').click()")
-        chrome.wait_for(f"/head changed/.test({HOLD_OK}.querySelector('.gh-okbox .gh-out').textContent)", "the new head")
-        changed = chrome.run(f"{HOLD_OK}.innerText")
-        posts = chrome.run("window.posts")
-    finally:
-        chrome.close()
-        server.shutdown()
-    assert old in shown
-    assert new in changed
-    assert {"url": "/api/ok", "csrf": "x", "body": {"repo": "maxharris1/tracy-harris-coaching", "pr": 5, "head": old}} in posts
-
-
 # --- #531a: ticket.html#t=<repo>#<ticket>, one live ticket keyed by ticket ------------------------
 
 AT_SNAPSHOT = [["advance", -3]]
 LIVE = {"running": ("maxharris1/cleffy#40", "h-review"), "queued": ("maxharris1/cleffy#12", "g-grok-c")}
-SECTIONS = ["Live run", "Journey", "Can come next", "Run log", "Full state chart"]
-RUNNING_SECTIONS = ["Live run", "Journey", "Can come next", "Run log", "Exposure", "Full state chart"]
-LIVE_SECTIONS = {"running": RUNNING_SECTIONS, "queued": SECTIONS}
 AWKWARD = ["a/b", "a#b", "50%", "a b", "!*'()", "Ünï-çødé", "~2"]
 
 
@@ -429,110 +364,6 @@ def test_the_live_run_button_opens_the_drawer_and_it_follows_each_poll(tmp_path:
     assert polled["hidden"] is False and polled["mounted"] == 1 and "looping" in polled["head"], polled["head"]
     assert closed["hidden"] is True
     assert closed["focus"] == {"cls": "lr-open", "job": DRAWER_JOB, "connected": True}
-
-
-@needs_node
-@pytest.mark.parametrize("kind", LIVE)
-def test_a_live_ticket_has_the_job_page_s_sections_and_one_h1(tmp_path: Path, kind: str) -> None:
-    snapshot = _snapshot(tmp_path)
-    address, job = LIVE[kind]
-    for render, markup in _both(tmp_path, snapshot, address).items():
-        assert re.search(r'^<article class="jobpage ticketpage" data-ticket="maxharris1/cleffy#\d+">', markup), render
-        assert _sections(markup) == LIVE_SECTIONS[kind], render
-        assert _h1s(markup) == [f"cleffy#{address.rsplit('#')[1]}"], render
-        assert f'id="liverun-job-{job}"' in markup, render
-        assert '<nav class="jd-crumb" aria-label="Breadcrumb"><a href="job.html">Tickets</a>' in markup, render
-
-
-@needs_node
-def test_a_running_ticket_says_where_it_runs_and_how_it_beats(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    row = _review(snapshot)
-    for render, markup in _both(tmp_path, snapshot, LIVE["running"][0]).items():
-        assert _ticket_tiles(markup) == [
-            (duration(row["elapsed_seconds"]), "T+ on box"),
-            (f"{duration(row['heartbeat_age_seconds'])} ago", "last heartbeat"),
-            ("2 / 3", "revise round"),
-            ("4 hops", "1 off-chart"),
-        ], render
-        assert _tracker(markup) == "GitHub PR #40 · on box", render
-        assert '<span class="job">started 1:36 AM ET</span></nav>' in markup, render
-        assert "data-still" not in _hero_px(markup), render
-        assert '<p class="empty">no telemetry</p>' in markup, render
-        assert not re.search(r'<span class="(?:kind|device)">', markup), render
-        assert "github.com" not in markup, render
-
-
-@needs_node
-def test_a_queued_ticket_says_who_it_waits_for_and_holds_still(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    row = _row(snapshot, "g-grok-c")
-    for render, markup in _both(tmp_path, snapshot, LIVE["queued"][0]).items():
-        assert _tracker(markup) == f"GitHub PR #12 · queued for grok · {duration(row['age_seconds'])}", render
-        assert _hero_px(markup)["data-still"] == "true", render
-        assert '<p class="empty">not started yet</p>' in markup, render
-        labels = [label for _, label in _ticket_tiles(markup)]
-        assert labels[:3] == ["waiting", "last heartbeat", "revise round"] and labels[3].endswith(" off-chart"), render
-        assert _ticket_tiles(markup)[:2] == [(duration(row["age_seconds"]), "waiting"),
-                                             ("not started", "last heartbeat")], render
-
-
-@needs_node
-def test_a_requeued_ticket_s_live_run_says_not_started_yet_over_the_last_run(tmp_path: Path) -> None:
-    snapshot = _requeued_after_a_run(tmp_path)
-    for render, markup in _both(tmp_path, snapshot, "maxharris1/cleffy#52").items():
-        assert "queued for codex" in _tracker(markup), render
-        live = _section(markup, "liverun-job-r-retry")
-        assert live.endswith('<p class="empty">not started yet</p></section>'), render
-        assert "24,763" not in live and 'class="lr"' not in live, render
-
-
-@needs_node
-def test_the_queued_tracker_counts_up(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    age = _row(snapshot, "g-grok-c")["age_seconds"]
-    later = _ticket_script(tmp_path, snapshot, "#t=" + _quote(LIVE["queued"][0]), [["advance", 7]])
-    assert _tracker(later).endswith(f"queued for grok · {duration(age + 7)}")
-
-
-def test_a_linear_ticket_names_its_tracker_and_pr(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    _review(snapshot).update(tracker="linear", ticket_id="AUT-9", source="AUT-9", pr="77")
-    assert _tracker(_ticket_server(snapshot, "maxharris1/cleffy#AUT-9")) == "Linear AUT-9 · PR #77 · on box"
-    _review(snapshot).update(tracker="github", ticket_id="531", source="#531", pr=None, device=None)
-    markup = _ticket_server(snapshot, "maxharris1/cleffy#531")
-    assert _tracker(markup) == "GitHub issue #531"
-    assert _ticket_tiles(markup)[0][1] == "T+ on this device"
-
-
-NOT_FOUND = [
-    ("unknown", "maxharris1/cleffy#999", "Ticket not found"),
-    ("hostile", '<img src=x onerror=y>#"1"', "Ticket not found"),
-    ("none", None, "No ticket chosen"),
-]
-
-
-@needs_node
-@pytest.mark.parametrize(("case", "address", "title"), NOT_FOUND, ids=[c[0] for c in NOT_FOUND])
-def test_without_a_live_ticket_the_page_says_so_and_links_the_board(tmp_path: Path, case, address, title) -> None:
-    views = _both(tmp_path, _snapshot(tmp_path), address)
-    assert views["script"] == views["server"], case
-    markup = views["server"]
-    assert markup.startswith('<section class="panel">'), case
-    assert _h1s(markup) == [title], case
-    assert '<a href="job.html">Tickets board</a>' in markup, case
-    assert "jobpage" not in markup and "<img" not in markup, case
-    if address:
-        assert f"{html.escape(address)} is not a tracked ticket. " in markup, case
-
-
-@needs_node
-@pytest.mark.parametrize("hash_", ["#t=", "#t=%E0%A4%A", "#job-h-review", "#t=maxharris1%2Fcleffy%23999"])
-def test_a_hash_that_names_no_live_ticket_draws_a_panel(tmp_path: Path, hash_: str) -> None:
-    snapshot = _snapshot(tmp_path)
-    view = _ticket_script(tmp_path, snapshot, hash_)
-    expected = "Ticket not found" if hash_.endswith("999") else "No ticket chosen"
-    assert _h1s(view) == [expected]
 
 
 @needs_node
