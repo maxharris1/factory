@@ -487,10 +487,10 @@ def test_the_default_boot_serves_the_inbox_briefs_site_with_ready_neutral_and_po
             polled_inbox = loaded_inbox
             while polled_inbox["tickets"]["maxharris1/factory#204"]["brief"] is None and time.monotonic() < deadline:
                 time.sleep(0.2)
-                with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
-                    polled_status = json.load(response)
                 with urllib.request.urlopen(f"{base}/inbox.json", timeout=5) as response:
                     polled_inbox = json.load(response)
+                with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
+                    polled_status = json.load(response)
 
             assert polled_status["generated_at_epoch"] > loaded_status["generated_at_epoch"]
             swapped = polled_inbox["tickets"]["maxharris1/factory#204"]["brief"]
