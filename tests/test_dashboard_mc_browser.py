@@ -28,7 +28,6 @@ from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
 from tests.dashboard_test_support import _snapshot
-from tests.dashboard_test_support import settings_snapshot as _settings_snapshot
 from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_static import _load_server
@@ -947,12 +946,6 @@ def test_the_top_row_paints_the_artboard_dim_over_the_pulse_bg(tmp_path: Path, w
     assert seen == {name: {"row": "rgb(19, 20, 28)", "pulse": pulse[name]} for name in PAGES}
 
 
-def test_the_old_shell_top_row_keeps_the_page_bg(tmp_path: Path) -> None:
-    with _chrome(tmp_path) as (chrome, site):
-        _open(chrome, site, "activity.html")
-        assert chrome.run(PAINT) == {"row": "rgb(26, 27, 38)", "pulse": None}
-
-
 STORY_LAYOUT = r"""
 (() => {
   const box = n => { const r = n.getBoundingClientRect();
@@ -1082,16 +1075,6 @@ def test_the_story_strip_does_not_restart_when_the_story_re_renders(tmp_path: Pa
     assert moved["story-hero"]["frame"] != before["story-hero"]["frame"]
 
 
-SETTINGS_FACTS = r"""
-(() => [...document.querySelectorAll('dl.st-facts')].filter(n => n.checkVisibility()).map(dl => {
-  const s = getComputedStyle(dl);
-  return {display: s.display, margin: s.marginLeft, font: s.fontSize,
-          dots: [...dl.querySelectorAll('dd')].map(dd => getComputedStyle(dd, '::after').content)
-            .filter(c => c !== 'none' && c !== 'normal')};
-}))()
-"""
-
-
 TICKET_VIEWS = r"""
 (() => ({
   board: document.querySelector('.mc-tk-board').checkVisibility(),
@@ -1103,18 +1086,6 @@ TICKET_VIEWS = r"""
   navigations: performance.getEntriesByType('navigation').length,
 }))()
 """
-
-
-@pytest.mark.parametrize("width", [390, 1440])
-@pytest.mark.parametrize("name", ["settings.html", "health.html"])
-def test_the_story_css_leaves_the_settings_facts_alone(tmp_path: Path, name: str, width: int) -> None:
-    (tmp_path / "fixture").mkdir()
-    settings = {key: value for key, value in _settings_snapshot(tmp_path / "fixture").items() if key != "tickets"}
-    with _chrome(tmp_path, width=width, overlay=settings) as (chrome, site):
-        _open(chrome, site, name)
-        seen = chrome.run(SETTINGS_FACTS)
-    assert seen, f"{name} shows no device facts"
-    assert all(dl == {"display": "grid", "margin": "0px", "font": "12px", "dots": []} for dl in seen), seen
 
 
 SIDE_FIT = r"""

@@ -28,7 +28,7 @@ import pytest
 
 import lib.dashboard as dashboard
 import lib.dashboard_flow as flow
-from lib.dashboard import collect_snapshot, render_pages, write_snapshot, write_snapshot_pages
+from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot, write_snapshot_pages
 from lib.dashboard_pages import cockpit, common, lanes, report, shell
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
@@ -123,9 +123,9 @@ def test_snapshot_writes_status_json_and_every_page(tmp_path: Path) -> None:
 
 
 def test_every_page_links_every_other_page(tmp_path: Path) -> None:
-    pages = _pages(tmp_path)
+    snapshot = _snapshot(tmp_path)
     for name in PAGES:
-        nav = _section(pages[name], "nav")
+        nav = _section(render_page(snapshot, name), "nav")
         for target in NAV:
             assert f'href="{target}"' in nav, (name, target)
 
@@ -297,9 +297,8 @@ def test_attention_strip_is_absent_when_all_clear(tmp_path: Path) -> None:
         connection.execute("UPDATE jobs SET last_activity_at = ?", (NOW - 5,))
     snapshot = collect_snapshot(db, log, now=NOW)
     assert snapshot["attention"] == {"count": 0, "items": [], "driver": {"count": 0, "more": 0}}
-    pages = render_pages(snapshot)
     for name in PAGES:
-        html = pages[name]
+        html = render_page(snapshot, name)
         assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention" hidden></div>' in html, name
         assert "attention-count" not in _no_script(html), name
 
@@ -390,12 +389,12 @@ def test_job_page_has_the_board_and_the_tickets_table(tmp_path: Path) -> None:
 
 def test_efficiency_page_has_savings_and_a_one_line_definition(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path, last_cycle_at=NOW - 4)
-    pages = render_pages(snapshot)
-    html = _no_script(pages["efficiency.html"])
-    plumbing = _section(_no_script(pages["machine.html"]), "mc-plumb")
+    html = _no_script(render_page(snapshot, "efficiency.html"))
+    plumbing = _section(_no_script(render_page(snapshot, "machine.html")), "mc-plumb")
     assert '<span class="chip ok">' in plumbing and "1,250 req/h" in _text(plumbing)
     assert report.handoffs_view(snapshot).lit == 50
-    ship = _text(_section(_no_script(pages["report.html"]), "mc-rp-ship"))
+    report_page = _no_script(render_page(snapshot, "report.html"))
+    ship = _text(_section(report_page, "mc-rp-ship"))
     assert "50%" in ship and report.TEXT["share_def"] in ship
     savings = _section(html, "savings")
     line = re.search(r'<p class="definition" id="share-definition">(.*?)</p>', savings, re.S)
@@ -406,7 +405,7 @@ def test_efficiency_page_has_savings_and_a_one_line_definition(tmp_path: Path) -
     assert definition.lower().startswith("scripted share")
     assert len(definition) <= 200
     for panel in ("fl-work", "mc-tk-body", "mc-tk-log", "mc-log", "mc-plumb"):
-        assert f'id="{panel}"' not in _no_script(pages["report.html"]), panel
+        assert f'id="{panel}"' not in report_page, panel
 
 
 def _main_children(html: str) -> list:
@@ -427,7 +426,7 @@ def _main_children(html: str) -> list:
 
 
 def test_system_page_draws_devices_accounts_and_routing_after_the_log(tmp_path: Path) -> None:
-    html = _pages(tmp_path)["health.html"]
+    html = render_page(_snapshot(tmp_path), "health.html")
     assert _main_children(html) == [
         "broken", "components", "versions", "disk", ("sys-row", ["health", "log"]), "settings",
         "accounts", "routing", "routing-editor", "rules", "waiters",
@@ -437,11 +436,11 @@ def test_system_page_draws_devices_accounts_and_routing_after_the_log(tmp_path: 
 
 
 def test_efficiency_page_puts_headroom_first_then_balance_then_evals_beside_cost(tmp_path: Path) -> None:
-    pages = _pages(tmp_path)
-    page = _no_script(pages["efficiency.html"])
+    snapshot = _snapshot(tmp_path)
+    page = _no_script(render_page(snapshot, "efficiency.html"))
     hud = _section(page, "hud")
     evals = _section(page, "evals")
-    assert evals == _section(pages["evals.html"], "evals")
+    assert evals == _section(render_page(snapshot, "evals.html"), "evals")
     wrapper = '<div style="display:grid;flex:3 1 560px;min-width:0">'
     top = f'<div class="ef-row">{wrapper}{evals}</div>{_section(page, "tokens")}</div>'
     assert top in hud

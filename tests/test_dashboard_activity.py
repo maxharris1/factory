@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_page as page
-from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_pages, render_static_assets
+from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_page, render_pages, render_static_assets
 from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import duration, ticket_page_href
 from tests import dashboard_test_support as layout
@@ -487,13 +487,13 @@ def test_threads_keep_the_snapshot_order() -> None:
 
 
 def _server(snapshot: dict) -> dict[str, str]:
-    html = render_pages(snapshot)["activity.html"]
+    html = render_page(snapshot, "activity.html")
     return {ident: _inner(html, ident) for ident in PANELS}
 
 
 def _script(tmp_path: Path, snapshot: dict, actions: list | None = None, harness: str = HARNESS) -> dict:
     from lib.dashboard_page import page_script
-    html = render_pages(snapshot)["activity.html"]
+    html = render_page(snapshot, "activity.html")
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshot.get("statechart"))
     return layout.run_harness(tmp_path, harness, script, snapshot, "activity", IDS, actions or [])
@@ -956,7 +956,7 @@ def _load(browser: Browser, snapshot: dict, width: int, script: bool) -> None:
     from lib.dashboard_page import app_css
     bare = Path(browser.tmp.name) / f"bare-{width}.html"
     bare.write_text(
-        render_pages(snapshot)["activity.html"].replace(
+        render_page(snapshot, "activity.html").replace(
             '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
         ),
         encoding="utf-8",
@@ -1109,7 +1109,7 @@ def test_needs_attention_lists_bad_items_first_in_both_renders(tmp_path: Path, s
     assert _script(tmp_path, snap)["html"]["attention"] == server
     assert re.findall(r'data-attn="(\w+):', server) == ["stuck", "down", "paused", "stale"]
     assert '<span class="count">4 items · worst first</span>' in server
-    assert '<section class="panel" id="attention"' in render_pages(snap)["activity.html"]
+    assert '<section class="panel" id="attention"' in render_page(snap, "activity.html")
 
 
 @needs_chrome

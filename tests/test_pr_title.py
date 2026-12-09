@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import REPO_LIMIT, _clean, _ticket_ref, collect_snapshot, render_pages
+from lib.dashboard import REPO_LIMIT, _clean, _ticket_ref, collect_snapshot, render_page, render_pages
 from lib.dashboard_pages.common import _ticket
 from lib.github_actions import GhResult, GitHubAdapterError, LinearReviewActions
 from lib.pr_title import SOURCES_TABLE, github_source, label, prefixed
@@ -363,4 +363,4 @@ def test_a_github_pr_with_no_source_issue_still_links_its_pr(tmp_path: Path) -> 
     assert sources(tmp_path / "d.db") == []
     (tracked,) = snapshot["tickets"]
     assert (tracked["tracker"], tracked["ticket_id"], tracked["source"], tracked["pr"]) == ("github", "12", None, "12")
-    assert 'href="https://github.com/maxharris1/cleffy/pull/12"' in render_pages(snapshot)["job.html"]
+    assert 'href="https://github.com/maxharris1/cleffy/pull/12"' in render_page(snapshot, "job.html")
