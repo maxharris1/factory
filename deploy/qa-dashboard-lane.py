@@ -197,9 +197,14 @@ DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "
 DRAWER_PREFIX = "/session-drawer"
 LANE_COOKIE = "qa_lane"
 COMMENT_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments")
+ASK_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/comments/(\d+)")
 INBOX_ACTS_PREFIX = "/inbox-acts"
 INBOX_ACTS_PASSED = "203"
 INBOX_ACTS_PASS_NOTE = "Driver: check the schema migration before retrying."
+INBOX_ACTS_ASKS = {
+    "9202": ("202", "## Questions\n1. Which storage engine should cache wait briefs?\n"),
+    "9204": ("204", "## Questions\n1. Should retry backoff cap at 60s or 300s?\n"),
+}
 DRAWER_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 DRAWER_IGNORED = "qa-lane-ignored"
 DRAWER_REPLAY_BROWSER = (
@@ -554,14 +559,22 @@ def end(run: Path) -> None:
 class FakeGitHub(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, comments: Path | None = None) -> None:
+    def __init__(self, comments: Path | None = None, asks: dict[str, tuple[str, str]] | None = None) -> None:
         super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
         self.comments = comments
+        self.asks = asks or {}
         self.lock = threading.Lock()
 
     @property
     def base(self) -> str:
         return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def ask(self, repo: str, comment_id: str) -> dict | None:
+        if repo != REPO or comment_id not in self.asks:
+            return None
+        number, body = self.asks[comment_id]
+        return {"id": int(comment_id), "html_url": f"{self.base}/{repo}/issues/{number}#issuecomment-{comment_id}",
+                "user": {"login": "claude-bot", "type": "User"}, "created_at": "2026-12-01T12:00:00Z", "body": body}
 
     def record(self, repo: str, number: int, body: str) -> dict:
         with self.lock:
@@ -600,14 +613,19 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             self._reply({"message": "Not Found"}, 404)
 
     def do_GET(self) -> None:
-        if self.path == "/user" and self.headers.get("Authorization") == f"Bearer {AUTH_TOKEN}":
-            self._reply({"login": AUTH_LOGIN, "type": "User"})
-        else:
+        ask = ASK_PATH.fullmatch(self.path)
+        if self.headers.get("Authorization") != f"Bearer {AUTH_TOKEN}":
             self._reply({"message": "Bad credentials"}, 401)
+        elif self.path == "/user":
+            self._reply({"login": AUTH_LOGIN, "type": "User"})
+        elif ask and (comment := self.server.ask(ask[1], ask[2])) is not None:
+            self._reply(comment)
+        else:
+            self._reply({"message": "Not Found"}, 404)
 
 
-def auth_server(http, run: Path, comments: Path | None = None):
-    github = FakeGitHub(comments)
+def auth_server(http, run: Path, comments: Path | None = None, asks: dict[str, tuple[str, str]] | None = None):
+    github = FakeGitHub(comments, asks)
     threading.Thread(target=github.serve_forever, daemon=True).start()
     actions = http.ActionsConfig(
         client_id="Ov23liQALANE", approver=AUTH_LOGIN,
@@ -751,7 +769,7 @@ class InboxActs(SignInLane):
         self.run = run = run.resolve()
         run.mkdir(parents=True)
         seed_inbox_acts(run / "orch.db", evals, now)
-        super().__init__(auth_server(http, run, self.comments))
+        super().__init__(auth_server(http, run, self.comments, INBOX_ACTS_ASKS))
 
     @property
     def comments(self) -> Path:
@@ -969,12 +987,10 @@ def seed_inbox_briefs(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
     StateSchema(state_path=db, connect=queue.connect).initialize()
     tickets = (
         ("201", "stuck", 1, "CI migration check failed twice", None, None, None, ("intake", "building", "stuck")),
-        ("202", "waiting-max", 0, None, "build", "9202",
-         "## Questions\n1. Which storage engine should cache wait briefs?\n",
+        ("202", "waiting-max", 0, None, "build", "9202", INBOX_ACTS_ASKS["9202"][1],
          ("intake", "building", "waiting-max")),
         ("203", "stuck", 1, "Schema migration needs manual check", None, None, None, ("intake", "building", "stuck")),
-        ("204", "waiting-max", 0, None, "build", "9204",
-         "## Questions\n1. Should retry backoff cap at 60s or 300s?\n",
+        ("204", "waiting-max", 0, None, "build", "9204", INBOX_ACTS_ASKS["9204"][1],
          ("intake", "building", "waiting-max")),
     )
     with queue.connect() as connection:

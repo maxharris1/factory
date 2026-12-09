@@ -20,7 +20,7 @@ An approver signed in with GitHub acts on a waiting row from `/inbox.html`. Clic
 
 Preconditions:
 
-- `deploy/qa-dashboard-lane.py` is running on the default boot that `factory.md`'s `qa.lane.boot` starts (no `QA_LANE_PACK`). Before `ready:` it prints `inbox acts: http://127.0.0.1:${QA_LANE_PORT:-8787}/inbox-acts/`. Opening `/inbox-acts/` sets the `qa_lane` cookie, which sends this browser's later requests to a third scratch database with GitHub actions on and an audit file, against its own fake GitHub on loopback. That fake GitHub approves every device code and records each comment in the lane's `comments.jsonl` instead of a repo. Opening `/session-drawer/` moves the browser to the drawer lane instead, and `/inbox-acts/leave` moves it back to the default lane.
+- `deploy/qa-dashboard-lane.py` is running on the default boot that `factory.md`'s `qa.lane.boot` starts (no `QA_LANE_PACK`). Before `ready:` it prints `inbox acts: http://127.0.0.1:${QA_LANE_PORT:-8787}/inbox-acts/`. Opening `/inbox-acts/` sets the `qa_lane` cookie, which sends this browser's later requests to a third scratch database with GitHub actions on and an audit file, against its own fake GitHub on loopback. That fake GitHub approves every device code, serves the question comments on `#202` and `#204` (`Raw comment, quotes and QA evidence`), and records each comment in the lane's `comments.jsonl` instead of a repo. Opening `/session-drawer/` moves the browser to the drawer lane instead, and `/inbox-acts/leave` moves it back to the default lane.
 - `Doctor` in `../SKILL.md` passes.
 
 Collect browser events on the context, as `Browser-error check` in `../SKILL.md` shows, before the first navigation.
