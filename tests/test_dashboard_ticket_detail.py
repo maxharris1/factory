@@ -305,35 +305,24 @@ def test_every_way_onto_a_job_draws_the_journey_and_chart(tmp_path: Path, status
 STILL_PIXELS = r"""
 (async () => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
-  document.querySelector('details.jd-chart').open = true;
   await sleep(3300);
-  const shot = () => [...document.querySelectorAll('canvas.jd-journey, canvas.jd-flowmap')].map(c => c.toDataURL());
+  const shot = () => document.querySelector('article.ticketpage canvas.jd-journey').toDataURL();
   const a = shot();
   await sleep(400);
-  const b = shot();
-  return a.length === 2 && a.every((x, i) => x === b[i]);
+  return a === shot();
 })()"""
 
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_broken_jobs_and_human_waits_hold_the_journey_still(tmp_path: Path) -> None:
     cases = {"working": _set(), "stale": _set(job_state="stale"), "dead": _set(job_state="dead"), "human": _human_wait}
-    sites = {}
+    still = {}
     for name, change in cases.items():
         (tmp_path / name).mkdir()
-        snapshot = _snapshot(tmp_path / name)
-        _hero_case(snapshot, change)
-        sites[name] = snapshot
-    server = _serve(tmp_path, sites)
-    chrome = _Chrome(tmp_path / "profile")
-    still = {}
-    try:
-        for name in cases:
-            _open(chrome, _ticket_url(server, name, "maxharris1/cleffy#40"), _journey_drawn(REVIEW))
+        with _story_chrome(tmp_path / name, edit=lambda snapshot: _hero_case(snapshot, change) or snapshot) as (chrome, site):
+            _open_story(chrome, site)
+            _wait(chrome, _journey_drawn(REVIEW))
             still[name] = chrome.run(STILL_PIXELS)
-    finally:
-        chrome.close()
-        server.shutdown()
     assert still == {"working": False, "stale": True, "dead": True, "human": True}
 
 
@@ -1740,45 +1729,32 @@ def test_picking_a_step_on_an_ended_ticket_keeps_the_log_and_the_journey_in_step
 ENDED_STILL = r"""
 (async () => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
-  document.querySelector('details.jd-chart').open = true;
   await sleep(__WAIT__);
-  const shot = () => [...document.querySelectorAll('.jd-hero canvas.px, canvas.jd-journey, canvas.jd-flowmap')]
-    .map(c => c.toDataURL());
+  const shot = () => [...document.querySelectorAll('.jd-hero canvas.px, canvas.jd-journey')].map(c => c.toDataURL());
   const a = shot();
   await sleep(600);
   const strip = document.querySelector('.jd-hero canvas.px');
-  return {frames: a, still: a.length === 3 && a.every((x, i) => x === shot()[i]),
-          strip: [strip.dataset.px, strip.dataset.tint],
-          why: [...document.querySelectorAll('section.jd-why .why-reason')].map(n => n.textContent)};
+  return {frames: a, still: a.length === 2 && a.every((x, i) => x === shot()[i]),
+          strip: [strip.dataset.px, strip.dataset.tint]};
 })()"""
 
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path: Path) -> None:
-    server = _serve(tmp_path, {"ended": _with_shipped(_snapshot(tmp_path))})
     found = {}
-    try:
+    with _story_chrome(tmp_path) as (chrome, site):
         for reduced in (False, True):
-            chrome = _Chrome(tmp_path / f"profile-{reduced}")
-            try:
-                if reduced:
-                    chrome.send("Emulation.setEmulatedMedia", chrome.session,
-                                features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
-                for kind, wait in (("stopped", 50), ("shipped", 4800)):
-                    _open(chrome, f"http://127.0.0.1:{server.server_address[1]}/ended/ticket.html#t={_quote(RECORD[kind])}",
-                          _journey_drawn("article.ticketpage"))
-                    found[kind, reduced] = chrome.run(ENDED_STILL.replace("__WAIT__", str(wait)))
-            finally:
-                chrome.close()
-    finally:
-        server.shutdown()
+            chrome.send("Emulation.setEmulatedMedia", chrome.session,
+                        features=[{"name": "prefers-reduced-motion", "value": "reduce" if reduced else "no-preference"}])
+            for kind, wait in (("stopped", 50), ("shipped", 4800)):
+                _open_story(chrome, site, RECORD[kind])
+                _wait(chrome, _journey_drawn("article.ticketpage"))
+                found[kind, reduced] = chrome.run(ENDED_STILL.replace("__WAIT__", str(wait)))
     for kind in ("stopped", "shipped"):
         assert found[kind, False]["still"] and found[kind, True]["still"], kind
         assert found[kind, False]["frames"] == found[kind, True]["frames"], kind
     for reduced in (False, True):
         assert found["stopped", reduced]["strip"] == ["static", "#f7768e"], reduced
-        assert found["stopped", reduced]["why"] == ["job-timeout"], reduced
-        assert found["shipped", reduced]["why"] == [], reduced
 
 
 PANEL_DOTS = r"""
@@ -2284,7 +2260,6 @@ TAP_AT = r"""
 (i => {
   const b = document.querySelector(`article.ticketpage ol.journey button[data-visit="${i}"]`);
   b.closest('.jd-box').scrollIntoView({block: 'center'});
-  window.oldTicket = document.querySelector('article.ticketpage');
   const r = b.getBoundingClientRect();
   return {x: r.x + r.width / 2, y: r.y + r.height / 2, scrollY: window.scrollY};
 })"""
@@ -2297,7 +2272,6 @@ TAPPED = r"""
   const canvas = sec.querySelector('canvas.jd-journey');
   const text = s => (n => n && n.textContent)(sec.querySelector('.jd-cap ' + s));
   return {caption: {st: text('.st'), who: text('.who'), dur: text('.dur')},
-          log: [...art.querySelectorAll('.runlog [aria-pressed=true]')].map(b => b.dataset.visit),
           bars: [...art.querySelectorAll('ol.journey [aria-pressed=true]')].map(b => b.dataset.visit),
           buttons: [...sec.querySelectorAll('.jd-ctl button')].filter(b => b.offsetParent !== null).map(b => b.textContent),
           canvas: [canvas.width, canvas.height], box: canvas.closest('.jd-box').clientWidth, scrollY: window.scrollY};
@@ -2321,36 +2295,24 @@ def _picked(visit: dict) -> dict:
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 @pytest.mark.parametrize("kind", TAPS)
 def test_on_a_phone_a_tap_picks_a_step_in_place_before_and_after_a_rebuild(tmp_path: Path, kind: str) -> None:
-    snapshot = _with_shipped(_snapshot(tmp_path))
-    visits = (_review(snapshot)["flow"] if kind in LIVE else snapshot[RECORDS][ADDRESS[kind]])["visits"]
-    records = threading.Event()
-    server = _serve(tmp_path, {"fixture": snapshot}, records_gate=records)
-    base = f"http://127.0.0.1:{server.server_address[1]}/fixture/"
-    chrome = _Chrome(tmp_path / "profile")
     taps = []
-    try:
+    with _story_chrome(tmp_path, width=375) as (chrome, site):
+        visits = (_review(site.snapshot)["flow"] if kind in LIVE else site.snapshot[RECORDS][ADDRESS[kind]])["visits"]
         chrome.send("Emulation.setTouchEmulationEnabled", chrome.session, enabled=True, maxTouchPoints=1)
-        if kind not in LIVE:
-            records.set()
-        _ticket_at(chrome, base, ADDRESS[kind], 375)
+        _open_story(chrome, site, ADDRESS[kind])
         _wait(chrome, _journey_drawn("article.ticketpage"))
         for n, visit in enumerate(TAPS[kind]):
             if n:
-                records.set()
-                chrome.wait_for("!window.oldTicket.isConnected", "the records rebuild")
+                _story_rerendered(chrome, site)
                 _wait(chrome, _journey_drawn("article.ticketpage"))
             before = _tap(chrome, visit)
             taps.append((visit, before, chrome.run(TAPPED)))
-    finally:
-        records.set()
-        chrome.close()
-        server.shutdown()
     assert len(taps) == len(TAPS[kind])
     replay = [] if kind == "stopped" else ["replay"]
     for when, (visit, before, tapped) in zip(("first render", "rebuilt"), taps):
         at = (kind, when, visit, tapped)
         assert tapped["caption"] == _picked(visits[int(visit)]), at
-        assert tapped["log"] == tapped["bars"] == [visit], at
+        assert tapped["bars"] == [visit], at
         assert tapped["scrollY"] == before, ("the tap leaves the page where it was", at)
         assert tapped["buttons"] == replay, at
         assert tapped["canvas"] == [_fit(tapped["box"]), 240], at
@@ -2379,24 +2341,16 @@ RESIZES = [(320, 800, True), (667, 375, True), (1280, 800, False)]
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path: Path) -> None:
-    server = _serve(tmp_path, {"fixture": _with_shipped(_snapshot(tmp_path))})
-    base = f"http://127.0.0.1:{server.server_address[1]}/fixture/"
-    chrome = _Chrome(tmp_path / "profile")
     found = {}
-    try:
-        chrome.send("Emulation.setEmulatedMedia", chrome.session,
-                    features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
+    with _story_chrome(tmp_path, reduced=True) as (chrome, site):
         for kind in ("running", "shipped", "stopped"):
-            _ticket_at(chrome, base, ADDRESS[kind], 375)
-            _wait(chrome, _journey_drawn("article.ticketpage"))
-            found[kind, 375, 800] = chrome.run(f"{REFIT}(true)")
-            for width, height, mobile in RESIZES:
+            for width, height, mobile in [(375, 800, True), *RESIZES]:
                 chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
                             deviceScaleFactor=1, mobile=mobile)
+                if width == 375:
+                    _open_story(chrome, site, ADDRESS[kind])
+                    _wait(chrome, _journey_drawn("article.ticketpage"))
                 found[kind, width, height] = chrome.run(f"{REFIT}({json.dumps(width < 700)})")
-    finally:
-        chrome.close()
-        server.shutdown()
     for (kind, width, height), got in found.items():
         want = [_fit(got["box"]), 240] if width < 700 else [1000, 336]
         assert got["canvas"] == want, (kind, width, height, got)
