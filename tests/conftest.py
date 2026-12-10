@@ -549,7 +549,7 @@ def pytest_fixture_post_finalizer(fixturedef: pytest.FixtureDef, request: pytest
         return
     before, _ = _broad_fixtures.pop(fixturedef)
     _fail_on_survivors(f"{fixturedef.scope}-scoped fixture {fixturedef.argname!r}", before,
-                       lambda: _started_since(before, request))
+                       lambda: _started_since(before, request) - _shared_chrome_pids())
 
 
 _SSH_CONTROL_ROOT = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK) else "/tmp"

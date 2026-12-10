@@ -173,7 +173,7 @@ def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch
 
 
 _JS_TOKEN = re.compile(
-    r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`|\bfunction\s+\w+|\w+|\S", re.S
+    r"//[^\n]*|/\*.*?\*/|(?<== )/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n])+/[a-z]*|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`|\bfunction\s+\w+|\w+|\S", re.S
 )
 
 
@@ -256,6 +256,7 @@ SYSTEM_LOG_TO_MACHINE = frozenset({"LOG_KINDS", "logKinds"})
 SETTINGS_TO_MACHINE = frozenset({"stValue"})
 SYSTEM_LOG_TO_ACCOUNTS = frozenset({"projectLine"})
 SETTINGS_TO_COMMON_HEAD = frozenset({"stCount"})
+COCKPIT_TO_SESSION_DRAWER = frozenset({"CK_QA_PATH", "ckSafeQaUrl", "ckRunUrl", "ckMediaUrl", "ckMediaGallery"})
 
 
 @pytest.mark.parametrize(("legacy", "owner", "moved"), [
@@ -264,6 +265,7 @@ SETTINGS_TO_COMMON_HEAD = frozenset({"stCount"})
     pytest.param("settings.js", "machine.js", SETTINGS_TO_MACHINE, id="settings-machine"),
     pytest.param("system_log.js", "accounts.js", SYSTEM_LOG_TO_ACCOUNTS, id="system_log-accounts"),
     pytest.param("settings.js", "common_head.js", SETTINGS_TO_COMMON_HEAD, id="settings-common_head"),
+    pytest.param("cockpit.js", "session_drawer.js", COCKPIT_TO_SESSION_DRAWER, id="cockpit-session_drawer"),
 ])
 def test_legacy_and_mc_helper_js_bindings_are_disjoint(
     legacy: str, owner: str, moved: frozenset[str],
