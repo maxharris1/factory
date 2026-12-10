@@ -25,6 +25,7 @@ from tests.test_dashboard import NOW, make_db
 from tests.dashboard_test_support import (
     CI_HEAD_A as HEAD_A,
     CI_REPO as REPO,
+    FLOOR_PAGE,
     HARNESS,
     POLL_HARNESS,
     _assert_slot_telemetry,
@@ -208,7 +209,7 @@ def _text(html: str) -> str:
 @pytest.mark.parametrize("case", CASES)
 def test_line_numbers_are_the_model(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    line = _line_html(render_pages(snapshot)["floor.html"])
+    line = _line_html(render_pages(snapshot)[FLOOR_PAGE])
     drawn = re.findall(r'<a class="fl-cell (\w+)" href="([^"]+)" data-stage="(\w+)"><span class="fl-head">'
                        r'<span class="fl-lab">([^<]*)</span><b>([^<]*)</b>(?:<span class="fl-note">([^<]*)</span>)?',
                        line)
@@ -230,11 +231,11 @@ def test_the_script_line_is_the_server_line(tmp_path: Path, request, case: str) 
     snapshot = request.getfixturevalue(case)
     out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "floor",
                       ["fl-line"], [])
-    assert out["html"]["fl-line"] == _line_html(render_pages(snapshot)["floor.html"])
+    assert out["html"]["fl-line"] == _line_html(render_pages(snapshot)[FLOOR_PAGE])
 
 
 def test_floor_loads_only_its_own_assets(seeded: dict) -> None:
-    html = render_pages(seeded)["floor.html"]
+    html = render_pages(seeded)[FLOOR_PAGE]
     loads = re.findall(r'\bsrc="([^"]*)"|<link\b[^>]*\bhref="([^"]*)"|url\(([^)]*)\)', html)
     for url in ("".join(found) for found in loads):
         assert not url.strip("'\"").startswith(("//", "http:", "https:", "data:")), url
@@ -313,7 +314,7 @@ def _assert_fourteen(work: str) -> None:
 
 
 def test_a_14_slot_device_with_2_running_draws_14_tiles(tmp_path: Path) -> None:
-    _assert_fourteen(_work(render_pages(_fourteen(tmp_path))["floor.html"]))
+    _assert_fourteen(_work(render_pages(_fourteen(tmp_path))[FLOOR_PAGE]))
 
 
 @needs_node
@@ -330,7 +331,7 @@ def _hrefs(tiles: dict[str, list[str]]) -> dict[str, list[str | None]]:
 @pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles", "live"])
 def test_the_script_draws_the_same_slots(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    server = _work(render_pages(snapshot)["floor.html"])
+    server = _work(render_pages(snapshot)[FLOOR_PAGE])
     script = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
     assert _shape(script) == _shape(server)
     assert _hrefs(_floor_tiles(script)) == _hrefs(_floor_tiles(server))
@@ -359,7 +360,7 @@ def _assert_out_of_reach(work: str) -> None:
 
 
 def test_an_unreachable_device_shows_out_of_reach_slots_and_a_machine_link(tmp_path: Path) -> None:
-    _assert_out_of_reach(_work(render_pages(_down(tmp_path))["floor.html"]))
+    _assert_out_of_reach(_work(render_pages(_down(tmp_path))[FLOOR_PAGE]))
 
 
 @needs_node
@@ -372,7 +373,7 @@ LIVE = re.compile(r'<button class="tile-live" type="button" data-drawer-job="([0
 
 
 def test_each_running_device_tile_has_one_live_button_beside_its_ticket_link(live: dict) -> None:
-    work = _work(render_pages(live)["floor.html"])
+    work = _work(render_pages(live)[FLOOR_PAGE])
     rows = _rows(work.split('<div class="fl-dev fl-ci"', 1)[0], "fl-dev", "fl-tgrid")
     wraps = re.findall(r'<span class="tile-wrap">(<a class="tile .*?</a>)(.*?)</span>', rows["pc"])
     assert [LIVE.fullmatch(button)[1] for _, button in wraps] == [JOB_A, JOB_B]
@@ -386,7 +387,7 @@ def test_each_running_device_tile_has_one_live_button_beside_its_ticket_link(liv
 def test_grok_wakes_get_a_row(tmp_path: Path) -> None:
     snapshot = _fourteen(tmp_path)
     snapshot["running"].append(dict(snapshot["running"][0], device=None, job="wake-1"))
-    tiles = _floor_tiles(_work(render_pages(snapshot)["floor.html"]))
+    tiles = _floor_tiles(_work(render_pages(snapshot)[FLOOR_PAGE]))
     assert len(tiles["grok-wakes"]) == 1 and len(tiles["pc"]) == 14
 
 
@@ -437,7 +438,7 @@ def _held(tmp_path: Path, held: int) -> dict:
 @pytest.mark.parametrize(("held", "used"), [(0, 2), (11, 11), (14, 14)])
 def test_the_meter_draws_every_slot_and_agrees_with_the_count(tmp_path: Path, held: int, used: int) -> None:
     snapshot = _held(tmp_path, held)
-    server = _work(render_pages(snapshot)["floor.html"])
+    server = _work(render_pages(snapshot)[FLOOR_PAGE])
     script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
     for work in (server, script):
         assert f"<span>{used} / 14 slots</span>" in work
@@ -471,7 +472,7 @@ def _assert_mac_out_of_reach(snapshot: dict, work: str) -> None:
 def test_a_device_whose_last_probe_failed_is_out_of_reach(tmp_path: Path) -> None:
     snapshot = _unreached(tmp_path)
     assert [device["name"] for device in machine._out_of_reach(snapshot)] == ["mac"]
-    _assert_mac_out_of_reach(snapshot, _work(render_pages(snapshot)["floor.html"]))
+    _assert_mac_out_of_reach(snapshot, _work(render_pages(snapshot)[FLOOR_PAGE]))
 
 
 @needs_node
@@ -482,7 +483,7 @@ def test_the_script_shows_a_failed_probe_out_of_reach_too(tmp_path: Path) -> Non
 
 def test_working_now_spans_the_page_on_desktop(tmp_path: Path) -> None:
     snapshot = _fourteen(tmp_path)
-    page = render_pages(snapshot)["floor.html"]
+    page = render_pages(snapshot)[FLOOR_PAGE]
     assert page.index('<div class="fl-cols"><section class="panel fl-work" id="fl-work"') < \
         page.index('<div class="fl-side"><section class="panel" id="fl-headroom"')
     css = render_static_assets(snapshot)["app.css"]
@@ -535,7 +536,7 @@ def _ci_keys(row: str) -> tuple[set[str], set[str]]:
 @pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "pending"])
 def test_the_ci_row_lists_the_live_lane_runs(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    work = _work(render_pages(snapshot)["floor.html"])
+    work = _work(render_pages(snapshot)[FLOOR_PAGE])
     row = _block(work, CI_ROW)
     lane = ci_lane(snapshot)
     assert _ci_keys(row) == (set(lane["cards"]), {slot["runner"] for slot in lane["slots"]})
@@ -547,7 +548,7 @@ def test_the_ci_row_lists_the_live_lane_runs(request, case: str) -> None:
 
 
 def test_the_crowded_ci_row_draws_every_kind_of_run(crowded: dict) -> None:
-    row = _block(_work(render_pages(crowded)["floor.html"]), CI_ROW)
+    row = _block(_work(render_pages(crowded)[FLOOR_PAGE]), CI_ROW)
     assert re.findall(r'data-group="(\w+)"', row) == ["hosted", "failed"]
     assert re.findall(r'data-runner="([^"]+)"', row) == ["pc-wsl-bots-1", "pc-wsl-bots-2", "pc-wsl-bots-3"]
     assert "<b>CI</b>" in row and "2 running · 3 queued" in row and "pool live" in row
@@ -559,7 +560,7 @@ def _chips(row: str) -> list[str]:
 
 
 def test_stalled_chips_are_oldest_first_with_their_span(crowded: dict) -> None:
-    row = _block(_work(render_pages(crowded)["floor.html"]), CI_ROW)
+    row = _block(_work(render_pages(crowded)[FLOOR_PAGE]), CI_ROW)
     assert _chips(row) == ["maxharris1/tracy-harris-coaching#5", "aut0-code/aut0#AUT-7", "maxharris1/cleffy#12"]
     assert '<span class="igroup">3 waiting · no runner yet · 1m 00s to 4d 0h</span>' in row
     found = floor.stalled(crowded["ci_lane"], crowded)
@@ -583,13 +584,13 @@ def _notes(row: str) -> list[str]:
 
 def test_a_driver_note_names_how_many_stalled_tickets_it_covers(crowded: dict, noted: dict) -> None:
     assert floor.stalled(crowded["ci_lane"], {**crowded, "driver_inbox": []}).notes == []
-    row = _block(_work(render_pages(noted)["floor.html"]), CI_ROW)
+    row = _block(_work(render_pages(noted)[FLOOR_PAGE]), CI_ROW)
     assert _notes(row) == ["The driver's note on 2 of them: rerun pytest <now>"]
     assert floor.stalled(noted["ci_lane"], noted).notes == [("rerun pytest <now>", 2)]
 
 
 def test_no_stalled_row_without_queued_runs(seeded: dict) -> None:
-    row = _block(_work(render_pages(seeded)["floor.html"]), CI_ROW)
+    row = _block(_work(render_pages(seeded)[FLOOR_PAGE]), CI_ROW)
     assert 'class="fl-stalled"' not in row and 'class="chip warn"' not in row
     assert floor.stalled(seeded["ci_lane"], seeded) == floor.Stalled([], "", [])
 
@@ -598,7 +599,7 @@ def test_no_stalled_row_without_queued_runs(seeded: dict) -> None:
 @pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "noted", "pending"])
 def test_the_script_ci_row_is_the_server_ci_row(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    server = _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
+    server = _block(_work(render_pages(snapshot)[FLOOR_PAGE]), CI_ROW)
     script = _block(_run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
     assert _shape(script) == _shape(server)
     assert _ci_keys(script) == _ci_keys(server)
@@ -619,7 +620,7 @@ def _eight_runners(tmp_path: Path) -> dict:
 @needs_node
 def test_the_ci_meter_draws_every_runner_and_its_occupancy(tmp_path: Path) -> None:
     snapshot = _eight_runners(tmp_path)
-    server = _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
+    server = _block(_work(render_pages(snapshot)[FLOOR_PAGE]), CI_ROW)
     script = _block(_run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"], CI_ROW)
     for row in (server, script):
         assert _meter_blocks(tmp_path / "px", row) == (6, 2)
@@ -647,7 +648,7 @@ def test_the_script_qa_lane_row_is_the_server_qa_lane_row(tmp_path: Path, seeded
                                                            row: bool) -> None:
     snapshot = copy.deepcopy(seeded)
     snapshot["qa"] = {"lanes": lanes}
-    server = _work(render_pages(snapshot)["floor.html"])
+    server = _work(render_pages(snapshot)[FLOOR_PAGE])
     script = _run_page(tmp_path / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
     for work in (server, script):
         assert ('data-device="qa"' in work) is row
@@ -679,7 +680,7 @@ def _assert_running_not_stalled(row: str) -> None:
 
 
 def test_a_running_job_awaiting_its_runner_is_running_not_stalled(pending: dict) -> None:
-    _assert_running_not_stalled(_block(_work(render_pages(pending)["floor.html"]), CI_ROW))
+    _assert_running_not_stalled(_block(_work(render_pages(pending)[FLOOR_PAGE]), CI_ROW))
     assert floor.stalled(pending["ci_lane"], pending) == floor.Stalled([], "", [])
 
 
@@ -754,7 +755,7 @@ def test_headroom_rows_are_the_usage_accounts(rooms: dict) -> None:
         assert (room.left, room.tone) == (
             (view["limit"], "bad") if view["limit"]
             else ("unknown", "muted") if view["pct"] is None else (f"{view['pct']}%", view["tone"]))
-    panel = _section(_no_script(render_pages(rooms)["floor.html"]), "fl-headroom")
+    panel = _section(_no_script(render_pages(rooms)[FLOOR_PAGE]), "fl-headroom")
     drawn = re.findall(r'<div class="fl-room"><span class="bot (\w+)">\1</span><span class="fl-hname">([^<]*)</span>'
                        r'<span class="fl-hmeter" aria-hidden="true"><canvas class="px"[^>]*data-px-key="([^"]*)"'
                        r'[^>]*></canvas></span><span class="fl-left (\w+)">([^<]*)</span>'
@@ -765,7 +766,7 @@ def test_headroom_rows_are_the_usage_accounts(rooms: dict) -> None:
 
 def test_headroom_without_accounts_says_so(empty: dict) -> None:
     assert floor.headroom_model(empty) == []
-    assert '<p class="empty">no accounts</p>' in _section(render_pages(empty)["floor.html"], "fl-headroom")
+    assert '<p class="empty">no accounts</p>' in _section(render_pages(empty)[FLOOR_PAGE], "fl-headroom")
 
 
 GH = re.compile(r'<span class="gh">.*?</span>')
@@ -781,7 +782,7 @@ def _feed(markup: str) -> list[tuple[str, ...]]:
 @pytest.mark.parametrize("case", [*CASES, "rooms"])
 def test_the_tape_is_the_just_happened_list(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    tape = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-tape")
+    tape = _section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-tape")
     rows = (snapshot.get("handoff_savings") or {}).get("recent", [])
     assert _feed(tape) == _feed(lanes._just_happened(snapshot))
     assert len(_feed(tape)) == min(len(rows), floor.TAPE_ROWS) == tape.count("<li>")
@@ -792,7 +793,7 @@ def test_the_tape_is_the_just_happened_list(request, case: str) -> None:
 
 
 def test_the_busy_tape_marks_wakes_and_failures(rooms: dict) -> None:
-    feed = _feed(_section(render_pages(rooms)["floor.html"], "fl-tape"))
+    feed = _feed(_section(render_pages(rooms)[FLOOR_PAGE], "fl-tape"))
     assert len(feed) == 6
     assert feed[0] == ("grok", "factory#100", "done", '<span class="chip wake">grok wake</span>', "30s ago")
     assert feed[2] == ("claude", "factory#7 (PR #9)", "review", '<span class="chip bad">failed</span>', "2m 50s ago")
@@ -801,7 +802,7 @@ def test_the_busy_tape_marks_wakes_and_failures(rooms: dict) -> None:
 @pytest.mark.parametrize("case", ["rooms", "seeded", "empty"])
 def test_headroom_and_tape_name_only_snapshot_values(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    page = _no_script(render_pages(snapshot)["floor.html"])
+    page = _no_script(render_pages(snapshot)[FLOOR_PAGE])
     accounts = snapshot["usage"]["accounts"]
     rows = (snapshot.get("handoff_savings") or {}).get("recent", [])[: floor.TAPE_ROWS]
     head, tape = _section(page, "fl-headroom"), _section(page, "fl-tape")
@@ -815,7 +816,7 @@ def test_headroom_and_tape_name_only_snapshot_values(request, case: str) -> None
 @pytest.mark.parametrize("case", ["rooms", "seeded", "empty"])
 def test_the_script_headroom_and_tape_are_the_server_s(tmp_path: Path, request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    page = _no_script(render_pages(snapshot)["floor.html"])
+    page = _no_script(render_pages(snapshot)[FLOOR_PAGE])
     still = HARNESS.replace("let nowMs = 1800000003000;", f"let nowMs = {int(snapshot['generated_at_epoch'] * 1000)};")
     out = run_harness(tmp_path, still, render_static_assets(snapshot)["app.js"], snapshot, "floor",
                       ["fl-headroom", "fl-tape"], [])["html"]
@@ -825,7 +826,7 @@ def test_the_script_headroom_and_tape_are_the_server_s(tmp_path: Path, request, 
 
 
 def test_headroom_and_tape_stack_in_the_side_column(seeded: dict) -> None:
-    main = render_pages(seeded)["floor.html"]
+    main = render_pages(seeded)[FLOOR_PAGE]
     side = main.index('<div class="fl-side"><section class="panel" id="fl-headroom"')
     assert main.index('id="fl-work"') < side < main.index('id="fl-tape"')
 
@@ -839,7 +840,7 @@ FLOOR_SAMPLES = ("factory#2125", "factory#2045", "PR #2131", "PR #2124", "PR #21
 
 @pytest.mark.parametrize("case", ["seeded", "empty", "busy", "crowded", "noted", "rooms", "fourteen", "pending"])
 def test_no_floor_sample_or_placeholder_is_rendered(request, case: str) -> None:
-    page = render_pages(request.getfixturevalue(case))["floor.html"]
+    page = render_pages(request.getfixturevalue(case))[FLOOR_PAGE]
     text = " ".join(unescape(_text(_no_script(page).split("</head>", 1)[1])).split())
     assert not re.search(r"\[[^\]]*\]", text), re.search(r"\[[^\]]*\]", text)
     assert not re.search(r"\bNEW\b", text)
@@ -877,7 +878,7 @@ def _assert_disabled_rail(work: str) -> None:
 
 
 def test_a_disabled_device_s_rail_counts_its_slots_off(tmp_path: Path) -> None:
-    _assert_disabled_rail(_work(render_pages(_disabled(tmp_path))["floor.html"]))
+    _assert_disabled_rail(_work(render_pages(_disabled(tmp_path))[FLOOR_PAGE]))
 
 
 @needs_node
@@ -885,7 +886,7 @@ def test_the_phone_rail_counts_each_idle_slot(tmp_path: Path) -> None:
     seen = {}
     for name, build in (("fourteen", _fourteen), ("down", _down), ("full", _full), ("disabled", _disabled)):
         snapshot = build(tmp_path / name)
-        server = _work(render_pages(snapshot)["floor.html"])
+        server = _work(render_pages(snapshot)[FLOOR_PAGE])
         script = _run_page(tmp_path / name / "page", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
         assert _rails(script) == _rails(server), name
         seen[name] = _rails(server)["pc"]
@@ -924,23 +925,23 @@ def _heading(work: str) -> str:
 
 
 def test_a_paused_snapshot_draws_who_paused_intake_and_since_when_across_working_now(paused: dict) -> None:
-    work = _work(render_pages(paused)["floor.html"])
+    work = _work(render_pages(paused)[FLOOR_PAGE])
     assert _heading(work).endswith("</h2>" + PAUSED_LINE)
 
 
 def test_an_open_snapshot_draws_no_paused_line(open_: dict) -> None:
-    assert "fl-paused" not in render_pages(open_)["floor.html"]
+    assert "fl-paused" not in render_pages(open_)[FLOOR_PAGE]
 
 
 @pytest.mark.parametrize("case", ["paused", "open_"])
 def test_the_server_floor_never_draws_the_intake_button(request, case: str) -> None:
-    page = _no_script(render_pages(request.getfixturevalue(case))["floor.html"])
+    page = _no_script(render_pages(request.getfixturevalue(case))[FLOOR_PAGE])
     assert "Pause intake" not in page and "Resume intake" not in page and "<button" not in _work(page)
 
 
 def test_the_pause_changes_only_the_floor_page(open_: dict, paused: dict) -> None:
     before, after = render_pages(open_), render_pages(paused)
-    assert [name for name in before if before[name] != after[name]] == ["floor.html"]
+    assert [name for name in before if before[name] != after[name]] == [FLOOR_PAGE]
     assert render_static_assets(open_) == render_static_assets(paused)
 
 
@@ -950,7 +951,7 @@ def test_the_script_heading_and_paused_line_are_the_server_s_when_signed_out(tmp
                                                                               case: str) -> None:
     snapshot = request.getfixturevalue(case)
     script = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
-    assert _heading(script) == _heading(_work(render_pages(snapshot)["floor.html"]))
+    assert _heading(script) == _heading(_work(render_pages(snapshot)[FLOOR_PAGE]))
 
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
@@ -1387,7 +1388,7 @@ def test_the_drawer_survives_a_poll_and_focus_returns_to_the_new_live_button(tmp
 @needs_node
 def test_the_server_rendered_live_button_opens_the_drawer_before_the_first_status_reply(tmp_path: Path,
                                                                                         live: dict) -> None:
-    button = LIVE.search(_work(render_pages(live)["floor.html"]))
+    button = LIVE.search(_work(render_pages(live)[FLOOR_PAGE]))
     assert button[1] == JOB_A
     snap = _run_drawer(tmp_path, live, [["seed", dict(re.findall(r'([\w-]+)="([^"]*)"', button[0]))], OPEN_A,
                                         ["snap", "held"], ["release"], ["snap", "replied"]])

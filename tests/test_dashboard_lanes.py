@@ -1,4 +1,4 @@
-"""#140: slot tiles per state on the Floor (floor.html), server render against
+"""#140: slot tiles per state on the Floor, server render against
 the page script."""
 
 import copy
@@ -20,6 +20,7 @@ from tests.dashboard_test_support import (  # noqa: F401
     ACTIVITY,
     ATTENTION,
     CHIPS,
+    FLOOR_PAGE,
     INTAKE_ITEMS,
     NODE,
     STATES,
@@ -51,7 +52,7 @@ BROKEN = ("dead", "overdue", "stuck")
 @pytest.mark.parametrize("name", list(STATES))
 def test_each_slot_state_has_its_strip_chip_and_link(tmp_path: Path, name: str) -> None:
     snapshot = _tiles(tmp_path)
-    html = _no_script(render_pages(snapshot)["floor.html"])
+    html = _no_script(render_pages(snapshot)[FLOOR_PAGE])
     tile = _tile(html, name)
     row = next(r for r in snapshot["running"] if r["job"] == f"t-{name}")
     assert f'href="{ticket_page_href(row)}"' in tile
@@ -77,7 +78,7 @@ def test_a_tile_whose_runner_is_gone_says_so_in_both_renders(tmp_path: Path, nam
     snapshot = _tiles(tmp_path)
     row = next(r for r in snapshot["running"] if r["job"] == f"t-{name}")
     row.update(job_state="stale", stale_cause="runner-gone")
-    renders = [_no_script(render_pages(snapshot)["floor.html"])]
+    renders = [_no_script(render_pages(snapshot)[FLOOR_PAGE])]
     if NODE:
         renders.append(_run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"])
     for html in renders:
@@ -138,7 +139,7 @@ def _assert_label_tiles(html: str) -> None:
 
 
 def test_tile_line_one_is_bot_short_ticket_and_state_chip(tmp_path: Path) -> None:
-    _assert_label_tiles(_no_script(render_pages(_label_tiles(tmp_path))["floor.html"]))
+    _assert_label_tiles(_no_script(render_pages(_label_tiles(tmp_path))[FLOOR_PAGE]))
 
 
 @needs_node
@@ -176,7 +177,7 @@ def _assert_model_tiles(html: str) -> None:
 
 
 def test_a_running_tile_shows_its_model_and_effort(tmp_path: Path) -> None:
-    _assert_model_tiles(_no_script(render_pages(_model_tiles(tmp_path))["floor.html"]))
+    _assert_model_tiles(_no_script(render_pages(_model_tiles(tmp_path))[FLOOR_PAGE]))
 
 
 @needs_node
@@ -192,7 +193,7 @@ def test_a_tile_with_no_exposure_row_still_renders_its_lines(tmp_path: Path, omi
     assert row["exposure"]["model"] == "unknown" and row["exposure"]["effort"] == "unknown"
     if omitted:
         del row["exposure"]
-    renders = [_no_script(render_pages(snapshot)["floor.html"])]
+    renders = [_no_script(render_pages(snapshot)[FLOOR_PAGE])]
     if NODE:
         renders.append(_run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"])
     for html in renders:
@@ -206,7 +207,7 @@ def test_clarify_and_update_from_main_draw_like_plan_and_fix(tmp_path: Path, nam
     verbs = {"clarify": ["Clarifying", "Untangling", "Answering"],
              "update-from-main": ["Merging", "Syncing", "Reconciling"]}[name]
     assert slots.TILE_STATE[name]["verbs"] == verbs
-    tile = _tile(_no_script(render_pages(_tiles(tmp_path))["floor.html"]), name)
+    tile = _tile(_no_script(render_pages(_tiles(tmp_path))[FLOOR_PAGE]), name)
     assert f'data-px="{EFFECT[name]}" data-tint="claude"' in tile and 'class="glyph"' in tile
     assert any(f'aria-label="{verb}…"' in tile for verb in verbs)
 
@@ -226,7 +227,7 @@ def test_slot_reads_activity_and_attention_from_collected_telemetry(tmp_path: Pa
     snapshot = collect_snapshot(db, log, now=NOW)
     row = next(row for row in snapshot["running"] if row["ticket_id"] == "13")
     assert row["telemetry"]["attention"] == ATTENTION
-    tile = _job_tile(_no_script(render_pages(snapshot)["floor.html"]), row["job"])
+    tile = _job_tile(_no_script(render_pages(snapshot)[FLOOR_PAGE]), row["job"])
     assert 'title="Reading test results">Reading test results</span>' in _line(tile, 2)
     assert re.findall(r'<span class="chip (\w+)">([^<]*)</span>', _line(tile, 1)) == CHIPS
 
@@ -268,7 +269,7 @@ def test_a_stuck_tickets_running_job_is_static_red(tmp_path: Path) -> None:
     snapshot, row = _stuck_review(tmp_path)
     assert row["stuck"] is True
     assert {r["ticket_id"]: r["stuck"] for r in snapshot["running"]}["14"] is False
-    html = _no_script(render_pages(snapshot)["floor.html"])
+    html = _no_script(render_pages(snapshot)[FLOOR_PAGE])
     _assert_static_red(_job_tile(html, row["job"]))
 
 
@@ -282,7 +283,7 @@ def test_the_page_script_draws_a_stuck_tickets_job_static_red(tmp_path: Path) ->
 def test_build_fill_and_stale_decay_follow_the_job(tmp_path: Path) -> None:
     snapshot = _tiles(tmp_path)
     next(r for r in snapshot["running"] if r["job"] == "t-stale")["heartbeat_age_seconds"] = 600
-    html = _no_script(render_pages(snapshot)["floor.html"])
+    html = _no_script(render_pages(snapshot)[FLOOR_PAGE])
     assert 'data-progress="0.250"' in _tile(html, "build")
     assert 'data-progress="0.500"' in _tile(html, "stale")
     assert 'width:100%' in _tile(html, "dead") and "hb —" in _tile(html, "claimed")
@@ -332,7 +333,7 @@ def test_live_activity_ellipsizes_on_the_floor(tmp_path: Path, browser: Browser,
     snapshot = _telemetry_tiles(tmp_path)
     snapshot["running"] = [r for r in snapshot["running"] if r["job"] in ("t-build", "t-loop", "t-missing")]
     snapshot["slots"]["devices"][0]["slot_max"] = 3
-    browser.open(_page_with_status_stub(snapshot, "floor.html"), width)
+    browser.open(_page_with_status_stub(snapshot, FLOOR_PAGE), width)
     metrics = browser.eval("""(function () {
       var tile = document.querySelector('a.tile[title$="(job t-build)"]');
       var warn = document.querySelector('a.tile[title$="(job t-loop)"]');
@@ -389,7 +390,7 @@ def _counted(tmp_path: Path, held: int = 3) -> dict:
 
 
 def _server_work(snapshot: dict) -> str:
-    return _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    return _section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-work")
 
 
 def _still_held(work: str, page: str) -> None:
@@ -401,14 +402,14 @@ def _still_held(work: str, page: str) -> None:
 
 def test_held_tile_is_still_server(tmp_path: Path) -> None:
     snapshot = _counted(tmp_path)
-    _still_held(_server_work(snapshot), render_pages(snapshot)["floor.html"])
+    _still_held(_server_work(snapshot), render_pages(snapshot)[FLOOR_PAGE])
 
 
 @needs_node
 def test_held_tile_is_still_script(tmp_path: Path) -> None:
     snapshot = _counted(tmp_path)
     work = _run_page(tmp_path, snapshot, "floor", ["fl-work"])["html"]["fl-work"]
-    _still_held(work, render_pages(snapshot)["floor.html"])
+    _still_held(work, render_pages(snapshot)[FLOOR_PAGE])
 
 
 def _idle_lanes(tmp_path: Path) -> dict:
@@ -478,7 +479,7 @@ def test_each_idle_slot_is_its_own_tile_script(tmp_path: Path, check) -> None:
 
 
 def test_a_healthy_device_has_no_online_chip(tmp_path: Path) -> None:
-    html = render_pages(_idle_lanes(tmp_path))["floor.html"]
+    html = render_pages(_idle_lanes(tmp_path))[FLOOR_PAGE]
     assert "ONLINE" not in html
     pc = _lane(_section(_no_script(html), "fl-work"), "pc")
     assert 'class="chip' not in pc[: pc.index('<div class="fl-tgrid">')]
@@ -486,7 +487,7 @@ def test_a_healthy_device_has_no_online_chip(tmp_path: Path) -> None:
 
 @needs_chrome
 def test_idle_tiles_are_job_tile_sized_at_1440(tmp_path: Path, browser: Browser) -> None:
-    browser.open(_page_with_status_stub(_idle_lanes(tmp_path), "floor.html"), 1440)
+    browser.open(_page_with_status_stub(_idle_lanes(tmp_path), FLOOR_PAGE), 1440)
     devices = browser.eval("""[].map.call(document.querySelectorAll('#fl-work .fl-dev[data-device]:not([data-device="ci"])'), function (dev) {
       return {device: dev.getAttribute('data-device'), tiles: [].map.call(dev.querySelectorAll('.fl-tgrid > *'),
         function (t) { var b = t.getBoundingClientRect(), cs = getComputedStyle(t);
