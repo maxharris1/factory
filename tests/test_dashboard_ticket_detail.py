@@ -192,7 +192,7 @@ def test_the_ticket_page_href_is_the_script_s_and_names_any_ticket(tmp_path: Pat
     rows = [{"repo": "maxharris1/cleffy", "ticket_id": tid} for tid in AWKWARD]
     from lib.dashboard_page import page_script
     snap = _snapshot(tmp_path)
-    assert '<script src="/app.js" defer></script>' in render_pages(snap)["story.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(snap)["ticket.html"]
     script = page_script(snap.get("statechart"))
     defs = re.findall(r"^  (function (?:ticketAddress|ticketPageHref)\(.*\}$)", script, re.M)
     assert len(defs) == 2
@@ -336,7 +336,7 @@ def _story_sections(markup: str) -> list[str]:
 
 def _polled(tmp_path: Path, snapshot: dict, address: str, actions: list, harness: str = POLLED,
             tickets: str | None = None) -> dict:
-    assert 'data-page="story"' in render_pages(snapshot)["story.html"]
+    assert 'data-page="story"' in render_pages(snapshot)["ticket.html"]
     return run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                        actions, "#t=" + _quote(address), tickets or tickets_json(snapshot))
 

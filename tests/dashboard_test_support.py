@@ -30,11 +30,14 @@ from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import page_script, render_page, render_static_assets
 from lib.dashboard_pages.common import ticket_page_href
+from lib.dashboard_pages.mc_shell import MC_PAGES
 from lib.exposure import Exposure
 from lib.role_router import load_routing_yml
 from lib.schema import EFFORTS
 from lib.usage_readings import Reading
 from tests.test_dashboard import FLOOR_PAGE, GH_OAUTH, NOW, add_job, add_ticket, make_db, seeded  # noqa: F401
+
+MC_NAMES = {mc.key: mc.name for mc in MC_PAGES}
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "model" / "chart.mmd"
@@ -231,7 +234,7 @@ def _run_page(
     tmp_path: Path, snapshot: dict, page: str, ids: list[str], hash_: str = "",
     actions: list | None = None, evals: dict | None = None,
 ) -> dict:
-    name = {"floor": FLOOR_PAGE}.get(page, f"{page}.html")
+    name = MC_NAMES.get(page, f"{page}.html")
     html = render_page(snapshot, name)
     assert '<script src="/app.js" defer></script>' in html
     script = dashboard.render_static_assets(snapshot)["app.js"]
@@ -453,7 +456,7 @@ def _assert_slot_telemetry(tmp_path: Path, page: str, panel: str) -> None:
     baseline = copy.deepcopy(snapshot)
     for row in baseline["running"]:
         row.pop("telemetry", None)
-    filename = {"floor": FLOOR_PAGE}.get(page, f"{page}.html")
+    filename = MC_NAMES.get(page, f"{page}.html")
     server = _no_script(render_page(snapshot, filename))
     _assert_telemetry_tiles(server, snapshot, _no_script(render_page(baseline, filename)))
     ids = BAR + ["hud", panel]
@@ -813,7 +816,7 @@ def _readings(connection: sqlite3.Connection) -> None:
 
 def _run_series(tmp_path: Path, snapshots: list[dict], page: str, ids: list[str] | None = None,
                 capture_panel: str | None = None) -> list[dict]:
-    html = render_page(snapshots[0], {"floor": FLOOR_PAGE}.get(page, f"{page}.html"))
+    html = render_page(snapshots[0], MC_NAMES.get(page, f"{page}.html"))
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshots[0].get("statechart"))
     harness = HARNESS.replace(

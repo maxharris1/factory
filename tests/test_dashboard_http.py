@@ -112,6 +112,7 @@ RETIRED = {
     "health.html": "machine.html",
     "settings.html": "accounts.html",
     "floor.html": "index.html",
+    "story.html": "ticket.html",
 }
 REDIRECT_QUERY = "ticket=a%2Fb%231&x=1"
 

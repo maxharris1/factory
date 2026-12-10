@@ -44,6 +44,9 @@ STORY_HARNESS = _patched(HARNESS, [
      "  set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }\n"
      "  focus() { global.document.activeElement = this; }"),
     ("const status = JSON.parse(statusText);", "let status = JSON.parse(statusText);"),
+    ("global.addEventListener = () => {};",
+     "const windowListeners = {hashchange: []};\n"
+     "global.addEventListener = (type, fn) => { if (windowListeners[type]) windowListeners[type].push(fn); };"),
     ("return find(body, n => (spec.href",
      "return find(body, n => (spec.button === undefined || n.tagName === 'button' && n.textContent === spec.button) && (spec.href"),
     ("function act(actions) {", "async function act(actions) {"),
@@ -53,6 +56,9 @@ STORY_HARNESS = _patched(HARNESS, [
      "      if (!node) throw new Error('nothing to open: ' + JSON.stringify(arg));\n"
      "      node.open = true;\n"
      "      fire(node, 'toggle');\n"
+     "    } else if (kind === 'hashchange') {\n"
+     "      location.hash = arg;\n"
+     "      windowListeners.hashchange.forEach(fn => fn());\n"
      "    } else if (kind === 'settle') {\n"
      "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
      "    } else if (kind === 'poll') {\n"
@@ -100,7 +106,7 @@ def _query(address: str) -> str:
 
 
 def _run(tmp_path: Path, snapshot: dict, query: str, actions: list | None = None, api: dict | None = None) -> dict:
-    assert 'data-page="story"' in render_pages(snapshot)["story.html"]
+    assert 'data-page="story"' in render_pages(snapshot)["ticket.html"]
     script = render_static_assets(snapshot)["app.js"]
     out = run_harness(tmp_path, STORY_HARNESS, script, snapshot, "story", STORY_IDS, actions or [], query,
                       tickets_json(snapshot), api)
@@ -212,11 +218,11 @@ def test_no_ticket_parameter_says_no_ticket_chosen(tmp_path: Path, query: str) -
         '<section class="panel"><h1><span>No ticket chosen</span></h1><p class="empty">'
         'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>'
     )
-    assert f'<div id="storyview">{markup}</div>' in render_pages(snapshot)["story.html"]
+    assert f'<div id="storyview">{markup}</div>' in render_pages(snapshot)["ticket.html"]
 
 
 def test_the_served_story_page_is_built(tmp_path: Path) -> None:
-    page = render_pages(_snapshot(tmp_path))["story.html"]
+    page = render_pages(_snapshot(tmp_path))["ticket.html"]
     assert "This screen is not built yet." not in page
     assert story.story_main({}) in page
 
@@ -237,6 +243,14 @@ def test_the_address_may_encode_the_slash_too(tmp_path: Path) -> None:
 def test_story_accepts_hash_ticket_address_with_query_precedence(tmp_path: Path, address: str) -> None:
     markup = _story(tmp_path, _fixture(tmp_path), address)
     assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{RUNNING}">')
+
+
+@needs_node
+def test_story_redraws_on_hashchange(tmp_path: Path) -> None:
+    opened = "#t=" + urllib.parse.quote(RUNNING, safe="")
+    out = _run(tmp_path, _fixture(tmp_path), opened, [["hashchange", "#t=" + urllib.parse.quote(QUEUED, safe="")]])
+    assert out["html"]["storyview"].startswith(
+        f'<article class="jobpage ticketpage st-page" data-ticket="{QUEUED}">')
 
 
 def test_every_ticket_kind_has_four_story_tiles() -> None:

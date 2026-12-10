@@ -17,8 +17,8 @@ empty. This server:
   resolved through symlinks before those checks);
 - answers GET and HEAD for the snapshot, and only for /, /status.json, the
   Mission Control pages (/index.html, the Floor, /inbox.html, /backlog.html,
-  /tickets.html, /story.html, /report.html, /machine.html, /accounts.html),
-  the live /ticket.html, /tickets.json (the ticket records), /inbox.json
+  /tickets.html, /ticket.html, /report.html, /machine.html, /accounts.html),
+  /tickets.json (the ticket records), /inbox.json
   (the Inbox packets) and /evals.json (the weekly eval
   bundle), the files `orch dashboard push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
@@ -303,7 +303,7 @@ DEFAULT_PORT = 8787
 DEFAULT_DB_TTL = 3
 MAX_BYTES = 8 * 1024 * 1024
 PAGES = (
-    "index.html", "ticket.html", "inbox.html", "backlog.html", "tickets.html", "story.html",
+    "index.html", "inbox.html", "backlog.html", "tickets.html", "ticket.html",
     "report.html", "machine.html", "accounts.html",
 )
 REDIRECTS = {
@@ -314,6 +314,7 @@ REDIRECTS = {
     "/health.html": "machine.html",
     "/settings.html": "accounts.html",
     "/floor.html": "index.html",
+    "/story.html": "ticket.html",
 }
 STATIC_ASSETS = ("app.css", "app.js", "auth.js")
 STATIC_ROUTES = {

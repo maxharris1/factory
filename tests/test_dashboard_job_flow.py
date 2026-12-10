@@ -41,7 +41,7 @@ NAV = [
     ("efficiency.html", "Efficiency"),
     ("health.html", "System"),  # #92, #139
 ]
-NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html", "ticket.html": "job.html"}
+NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html"}
 # Ticket 40 (tests/test_dashboard_layout.py _history): built, reviewed,
 # revised once, now in its second review.
 TICKET_40_PATH = ["intake", "building", "review", "fixing", "review"]
@@ -164,7 +164,7 @@ def test_a_finished_ticket_has_no_way_out(tmp_path: Path) -> None:
 @needs_node
 def test_the_ticket_page_draws_no_ring_or_breathing(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    assert "breathe" not in render_pages(snapshot)["story.html"]
+    assert "breathe" not in render_pages(snapshot)["ticket.html"]
     assert not re.search(r"\bring\b", _story(tmp_path, snapshot, _query(TICKET_40)))
 
 

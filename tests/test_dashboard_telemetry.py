@@ -140,7 +140,7 @@ def test_secrets_and_bad_values_in_the_table_never_reach_the_snapshot(tmp_path: 
     assert item["exit_reason"] == "finished"
     assert "walr" not in text
     pages = render_pages(snapshot)
-    for name in ("tickets.html", "story.html"):
+    for name in ("tickets.html", "ticket.html"):
         assert GH_CLASSIC not in pages[name] and "<script>" not in _no_script(pages[name]).split("<body", 1)[1]
 
 
@@ -831,7 +831,7 @@ def test_no_command_or_argument_text_reaches_the_row_status_json_or_the_job_moda
 
     own = [json.dumps(row), json.dumps(item), reason]
     pages = render_pages(snapshot)
-    published = [status.read_text(), pages["tickets.html"], pages["story.html"]]
+    published = [status.read_text(), pages["tickets.html"], pages["ticket.html"]]
     for text in own:
         assert not any(piece in text for piece in _fragments(secret)), text
     for text in own + published:

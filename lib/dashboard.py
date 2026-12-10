@@ -3,7 +3,7 @@
 `orch dashboard snapshot` opens the dispatcher database with a SQLite
 `mode=ro` URI and reads the tail of poller.log. It never writes either.
 It writes status.json, the self-contained pages (PAGES: the eight Mission
-Control pages, the Floor at index.html, and ticket.html; see
+Control pages, the Floor at index.html and the Ticket at ticket.html; see
 lib/dashboard_page.py), tickets.json and inbox.json to an output directory, each
 atomically (temp file in the same directory, fsync, then rename), as one
 set: a failed rename puts back every file already renamed. Each page's inline script fetches status.json every 1 to 2

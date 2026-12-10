@@ -637,11 +637,10 @@ def test_script_strip_is_the_server_strip(tmp_path: Path) -> None:
 
 def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
     snapshot = collect_snapshot(*seeded(tmp_path), now=NOW)
-    for name in (*(mc.name for mc in mc_shell.MC_PAGES), "ticket.html"):
+    for name in page.PAGES:
         html = page.render_page(snapshot, name)
         keys = re.findall(r'<canvas class="px"[^>]*data-px-key="([^"]+)"', html)
-        strip = ["attention"] + ([] if name == "activity.html" else ["attention-phone"])
-        shell = ["caret", "band"] + (strip if name == "ticket.html" else [])
+        shell = ["caret", "band"]
         assert keys[: len(shell)] == shell, name
         own = keys[len(shell):]
         board = [key for key in own if key.startswith(("phase-", "job-", "ticket-"))]

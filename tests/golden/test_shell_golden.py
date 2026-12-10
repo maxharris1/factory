@@ -27,7 +27,7 @@ MC_PAGE_ORDER = (
     "inbox.html",
     "backlog.html",
     "tickets.html",
-    "story.html",
+    "ticket.html",
     "report.html",
     "machine.html",
     "accounts.html",

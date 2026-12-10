@@ -320,7 +320,7 @@ def test_pages_have_every_mission_control_panel(tmp_path: Path) -> None:
         "inbox.html": ("in-owners", "in-yours", "in-list", "in-card", "in-driver"),
         "backlog.html": ("backlog", "bl-counters", "bl-gates", "bl-filters", "bl-start", "bl-fed"),
         "tickets.html": ("mc-tk-projects", "mc-tk-states", "mc-tk-open", "mc-tk-shipped", "mc-tk-log"),
-        "story.html": ("storyview",),
+        "ticket.html": ("storyview",),
         "report.html": (
             "mc-rp-windows", "mc-rp-tiles", "mc-rp-ship", "mc-rp-weekly", "mc-rp-wakes",
             "mc-rp-usage", "mc-rp-models", "mc-rp-digest", "mc-rp-scorecard", "mc-rp-measures",

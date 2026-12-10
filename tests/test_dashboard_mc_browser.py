@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from lib import lane_limit
-from lib.dashboard import _blocked_by, render_pages, tickets_json
+from lib.dashboard import _blocked_by, render_pages, tickets_json, write_snapshot_pages
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
@@ -34,6 +34,7 @@ from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import (
     LIVE_AGENTS,
     LIVE_ROW,
+    QUEUED,
     RUNNING,
     _fixture,
     _live_snapshot,
@@ -710,7 +711,7 @@ def test_the_pack_opens_the_ticket_page_for_every_ticket(tmp_path: Path) -> None
             chrome.wait_for("location.pathname === '/ticket.html' && document.readyState === 'complete' && "
                             "document.getElementById('link-text').textContent === 'LIVE'", f"{address} live")
             seen[address] = chrome.run(
-                "({chosen: !document.getElementById('ticketview').textContent.includes('No ticket chosen'),"
+                "({chosen: !document.getElementById('storyview').textContent.includes('No ticket chosen'),"
                 " errors: window.__errors})"
             )
     assert seen == {address: {"chosen": True, "errors": []} for address in addresses}, seen
@@ -966,8 +967,8 @@ STORY_LAYOUT = r"""
 
 
 def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING) -> None:
-    chrome.send("Page.navigate", chrome.session, url=site.url("story.html" + _query(address)))
-    chrome.wait_for("location.pathname === '/story.html' && document.readyState === 'complete' && "
+    chrome.send("Page.navigate", chrome.session, url=site.url("ticket.html" + _query(address)))
+    chrome.wait_for("location.pathname === '/ticket.html' && document.readyState === 'complete' && "
                     "document.getElementById('link-text').textContent === 'LIVE' && "
                     "!!document.querySelector('#storyview article.st-page')", f"the story of {address}")
     chrome.run("document.fonts.ready.then(() => true)")
@@ -979,6 +980,54 @@ def _story_chrome(tmp_path: Path, edit=lambda snapshot: snapshot, **opts):
     with _chrome(tmp_path, snapshot=edit(_fixture(tmp_path / "fixture")), **opts) as (chrome, site):
         (site.root / "tickets.json").write_text(tickets_json(site.snapshot), encoding="utf-8")
         yield chrome, site
+
+
+def _shows(address: str) -> str:
+    return f"!!document.querySelector('#storyview article.st-page[data-ticket=\"{address}\"]')"
+
+
+def test_ticket_opens_by_query_hash_and_hashchange(tmp_path: Path) -> None:
+    hashed = "ticket.html#t=" + urllib.parse.quote(QUEUED, safe="")
+    with _story_chrome(tmp_path) as (chrome, site):
+        _open_story(chrome, site, RUNNING)
+        assert chrome.run(_shows(RUNNING)) is True
+        chrome.send("Page.navigate", chrome.session, url=site.url(hashed))
+        chrome.wait_for(f"location.search === '' && {_shows(QUEUED)}", "the ticket from its #t= hash")
+        chrome.run("location.hash = '#t=' + encodeURIComponent(" + json.dumps(RUNNING) + "); true")
+        chrome.wait_for(f"location.pathname === '/ticket.html' && {_shows(RUNNING)}", "the ticket after hashchange")
+
+
+def test_old_urls_redirect_in_chrome_keeping_anchors_and_query(tmp_path: Path) -> None:
+    root = tmp_path / "site"
+    (tmp_path / "fixture").mkdir()
+    write_snapshot_pages(root, _with_inbox(_fixture(tmp_path / "fixture")))
+    server = _load_server().make_server("127.0.0.1", 0, root)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    story = "?ticket=" + urllib.parse.quote(RUNNING, safe="")
+    cases = [
+        ("/health.html#mc-devices", "/machine.html", "", "#mc-devices"),
+        ("/job.html?x=1", "/tickets.html", "?x=1", ""),
+        ("/settings.html#routing", "/accounts.html", "", "#routing"),
+        ("/floor.html#fl-ci", "/index.html", "", "#fl-ci"),
+        ("/story.html" + story, "/ticket.html", story, ""),
+    ]
+    chrome = _Chrome(tmp_path / "profile")
+    try:
+        seen = {}
+        for old, path, *_ in cases:
+            chrome.send("Page.navigate", chrome.session, url="about:blank")
+            chrome.wait_for("location.href === 'about:blank'", "a blank page")
+            chrome.send("Page.navigate", chrome.session, url=base + old)
+            chrome.wait_for(f"location.pathname === '{path}' && document.readyState === 'complete' && "
+                            "document.getElementById('link-text').textContent === 'LIVE'", f"{old} redirected")
+            seen[old] = chrome.run("[location.pathname, location.search, location.hash]")
+        chrome.wait_for(_shows(RUNNING), "the story the old URL named")
+    finally:
+        chrome.close()
+        server.shutdown()
+        server.server_close()
+    assert seen == {old: [path, search, anchor] for old, path, search, anchor in cases}, seen
 
 
 def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:

@@ -72,7 +72,7 @@ MC_PAGES = (
            script=backlog.SCRIPT),
     McPage("tickets.html", "tickets", "Tickets", "tickets",
            main=tickets2.render_main, css=tickets2.CSS, script=tickets2.SCRIPT),
-    McPage("story.html", "story", "Story", "tickets"),
+    McPage("ticket.html", "story", "Story", "tickets"),
     McPage("report.html", "report", "Report", "report",
            main=report.render_main, css=report.CSS, script=report.SCRIPT),
     McPage("machine.html", "machine", "Machine", "machine"),

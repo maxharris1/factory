@@ -12,9 +12,8 @@ when configured, pushes it out. Paths:
   --evals-dir else $ORCH_STATE_DIR/evals, else ~/.local/state/factory/evals
 
 `snapshot` writes status.json, the Mission Control pages (index.html,
-the Floor, inbox.html, backlog.html, tickets.html, story.html,
-report.html, machine.html, accounts.html), the live ticket.html,
-tickets.json (a record per
+the Floor, inbox.html, backlog.html, tickets.html, ticket.html,
+report.html, machine.html, accounts.html), tickets.json (a record per
 tracked ticket), inbox.json (a packet per ticket waiting on Max) and evals.json (the newest weekly eval reports in the evals
 dir, lib/dashboard_evals.py); `push` sends them all and, over ssh, each
 settled QA run's evidence folder (lib/qa_evidence_push.py).
