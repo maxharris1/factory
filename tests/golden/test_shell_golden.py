@@ -11,7 +11,7 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    backlog, ci, common, floor, inbox, machine, mc_shell, session_drawer, slots, story, system,
+    backlog, ci, common, floor, inbox, machine, mc_shell, session_drawer, slots, story,
 )
 from tests.golden.pages import (
     render, sha, snapshots, split, substitutions,
@@ -33,17 +33,14 @@ MC_PAGE_ORDER = (
 
 CSS_ORDER = (
     (common, "CSS_BASE"), (common, "CSS_PANEL"), (slots, "CSS"),
-    (common, "CSS_PARTS"), (system, "CSS"),
-    (common, "CSS_MISC"), (ci, "CSS"),
+    (common, "CSS_PARTS"), (common, "CSS_MISC"), (ci, "CSS"),
     (inbox, "CSS"), (mc_shell, "CSS"), (machine, "CSS"), (story, "CSS"), (floor, "CSS"),
     (session_drawer, "CSS"),
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
     (common, "SCRIPT_HEAD"), (common, "SCRIPT_GITHUB"), (mc_shell, "SCRIPT"), (slots, "SCRIPT"),
-    (ci, "SCRIPT"),
-    (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
-    (story, "SCRIPT_CORE"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
+    (ci, "SCRIPT"), (story, "SCRIPT_CORE"), (inbox, "SCRIPT"),
     (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
     (floor, "SCRIPT"),
     (common, "SCRIPT_TAIL"),

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from lib import cli, dashboard, dashboard_evals
+from lib import cli, dashboard, dashboard_evals, dashboard_page
 from lib.brief import render_qa_brief
 from lib.commands import common as commands_common
 from lib.dashboard_pages import inbox
@@ -149,8 +149,21 @@ def test_verify_factory_feature_map_and_journeys() -> None:
         ]
         source_paths = parse_source_paths(text)
         assert source_paths, f"missing source paths in {path.name}"
+        bullets = [line for line in _section(text, "Source paths").splitlines() if line.startswith("- ")]
+        assert len(bullets) == len(set(bullets)), f"duplicate source paths in {path.name}"
         for seeded in source_paths:
             assert (ROOT / seeded).is_file(), f"seeded source path does not exist: {seeded}"
+
+
+def test_verify_factory_docs_name_only_final_addresses_and_existing_paths() -> None:
+    docs = [SKILL_MD, *sorted(FEATURES_DIR.glob("*.md"))]
+    for doc in docs:
+        for line in doc.read_text(encoding="utf-8").splitlines():
+            for page in re.findall(r"[\w-]+\.html", line):
+                redirect = page == "story.html" and "ticket.html" in line
+                assert page in dashboard_page.PAGES or redirect, f"{doc.name} names {page}: {line}"
+            for path in re.findall(r"(?<![\w/.-])(?:bin|deploy|lib|scripts|skills|tests)/[\w/.-]*\w\.\w+", line):
+                assert (ROOT / path).exists(), f"{doc.name} names a missing path {path}"
 
 
 def test_verify_factory_journeys_and_brief_discovery() -> None:
@@ -557,11 +570,14 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         "lib/dashboard_evals.py",
         "lib/dashboard_page.py",
         "lib/dashboard_pages/mc_shell.py",
+        "lib/dashboard_pages/story.py",
         "lib/dashboard_pages/tickets.py",
         "lib/dashboard_static/js/mc_shell.js",
+        "lib/dashboard_static/js/story_core.js",
         "lib/dashboard_static/js/tickets.js",
         "lib/dashboard_static/js/common_tail.js",
         "lib/dashboard_static/css/mc_shell.css",
+        "lib/dashboard_static/css/story.css",
         "lib/dashboard_static/css/tickets.css",
     }
     mc_source_paths = set(parse_source_paths(files["dashboard-mission-control.md"]))

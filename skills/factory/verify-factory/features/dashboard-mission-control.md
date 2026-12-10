@@ -54,7 +54,7 @@ Preconditions:
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_pages/tickets.py`
 - `lib/dashboard_pages/report.py`
-- `lib/dashboard_pages/session_drawer.py`
+- `lib/dashboard_pages/story.py`
 - `lib/dashboard_pages/machine.py`
 - `lib/dashboard_pages/mc_shell.py`
 - `lib/dashboard_static/js/floor.js`
@@ -62,7 +62,7 @@ Preconditions:
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/tickets.js`
 - `lib/dashboard_static/js/report.js`
-- `lib/dashboard_static/js/session_drawer.js`
+- `lib/dashboard_static/js/story_core.js`
 - `lib/dashboard_static/js/story.js`
 - `lib/dashboard_static/js/machine.js`
 - `lib/dashboard_static/js/mc_shell.js`
@@ -72,5 +72,6 @@ Preconditions:
 - `lib/dashboard_static/css/inbox.css`
 - `lib/dashboard_static/css/tickets.css`
 - `lib/dashboard_static/css/report.css`
+- `lib/dashboard_static/css/story.css`
 - `lib/dashboard_static/css/machine.css`
 - `lib/dashboard_static/css/mc_shell.css`

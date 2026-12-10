@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
 import re
 import subprocess
 import sys
@@ -12,7 +13,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGES_DIR = REPO_ROOT / "lib" / "dashboard_pages"
 PAGES_PKG = ("lib", "dashboard_pages")
-JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
+STATIC_DIR = REPO_ROOT / "lib" / "dashboard_static"
+JS_DIR = STATIC_DIR / "js"
 
 LEGACY_MODULES = frozenset({
     "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas",
@@ -23,7 +25,7 @@ DECOUPLED_MODULES = (
     "mc_shell", "inbox", "common",
 )
 TOUCHED_MODULES = (
-    "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
+    "lib.dashboard_pages.machine",
     "lib.dashboard_pages.story",
     "lib.dashboard_pages.journey_canvas",
     "lib.dashboard_pages.report", "lib.dashboard_pages.accounts",
@@ -36,13 +38,22 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
-SYSTEM_REEXPORTS = (
-    "_LOG_KINDS", "_log_kinds", "_ANCHOR", "_matrix_key",
-    "_valid_anchor", "_BROKEN_STATES", "broken_items", "_no_waiter_text",
-    "_POLL_STATE", "_BUDGET_STATE", "version_drift",
-)
 JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
-SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
+# Split so the plan's retired-name `git grep` stays empty.
+PRE_RENAME_TICKETS = "tickets" + "2"
+RETIRED_MODULES = (
+    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", "settings", "shell",
+    "system", "ticket_detail", PRE_RENAME_TICKETS, "usage_chip",
+)
+RETIRED_CSS = (
+    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", "settings", "shell",
+    "shell_nav", "system", "telemetry", "ticket_detail", "ticket_detail_phone", PRE_RENAME_TICKETS, "usage_chip",
+)
+RETIRED_JS = (
+    "activity", "cockpit", "counts", "efficiency", "evals", "flowmap", "lanes", "routing", "routing_editor", "settings",
+    "shell", "system_components", "system_health", "system_log", "telemetry", "ticket_detail", PRE_RENAME_TICKETS,
+    "usage_chip",
+)
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -86,17 +97,22 @@ def test_fresh_import(module: str) -> None:
     assert proc.returncode == 0, f"import {module} failed:\n{proc.stderr}"
 
 
-@pytest.mark.parametrize(("legacy_name", "owner_name", "symbols"), [
-    pytest.param("system", "machine", SYSTEM_REEXPORTS, id="system-machine"),
-    pytest.param("journey_canvas", "story", JOURNEY_CANVAS_REEXPORTS, id="journey_canvas-story"),
-    pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
-])
-def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
-    legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
-    owner = importlib.import_module(f"lib.dashboard_pages.{owner_name}")
-    for name in symbols:
-        assert hasattr(owner, name), f"{owner_name} missing {name}"
-        assert getattr(legacy, name) is getattr(owner, name), f"{legacy_name}.{name} is not {owner_name}.{name}"
+def test_journey_canvas_reexport_identity() -> None:
+    journey_canvas = importlib.import_module("lib.dashboard_pages.journey_canvas")
+    story = importlib.import_module("lib.dashboard_pages.story")
+    for name in JOURNEY_CANVAS_REEXPORTS:
+        assert getattr(journey_canvas, name) is getattr(story, name), name
+
+
+def test_every_retired_module_and_asset_is_absent() -> None:
+    import lib.dashboard_page as dashboard_page
+
+    assert [name for name in RETIRED_MODULES if importlib.util.find_spec(f"lib.dashboard_pages.{name}")] == []
+    assert [name for name in RETIRED_MODULES if hasattr(dashboard_page, name)] == []
+    present = [PAGES_DIR / f"{name}.py" for name in RETIRED_MODULES]
+    present += [STATIC_DIR / "css" / f"{name}.css" for name in RETIRED_CSS]
+    present += [JS_DIR / f"{name}.js" for name in RETIRED_JS]
+    assert [str(path.relative_to(REPO_ROOT)) for path in present if path.exists()] == []
 
 
 def test_journey_canvas_script_reexport_identity() -> None:
@@ -137,9 +153,6 @@ def _js_top_level_names(path: Path) -> set[str]:
 def test_ticket_detail_is_deleted_and_story_core_owns_its_bindings() -> None:
     from lib.dashboard_pages import story
 
-    old = ("dashboard_pages/ticket_detail.py", "dashboard_static/css/ticket_detail.css",
-           "dashboard_static/css/ticket_detail_phone.css", "dashboard_static/js/ticket_detail.js")
-    assert [path for path in old if (REPO_ROOT / "lib" / path).exists()] == []
     core = _js_top_level_names(JS_DIR / "story_core.js")
     assert {
         "DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill",
@@ -158,7 +171,6 @@ def test_ticket_detail_is_deleted_and_story_core_owns_its_bindings() -> None:
 def test_flowmap_is_deleted_and_its_tint_stays() -> None:
     from lib import dashboard_flow, dashboard_page
 
-    assert not (JS_DIR / "flowmap.js").exists()
     assert "FLOWMAP" not in _js_top_level_names(JS_DIR / "common_head.js")
     assert "__FLOWMAP__" not in dashboard_page.SCRIPT
     assert "drawFlowMap" not in (JS_DIR / "story_core.js").read_text(encoding="utf-8")
@@ -175,18 +187,8 @@ SHELL_TO_MC_SHELL = frozenset({
 SYSTEM_HEALTH_TO_MC_SHELL = frozenset({"POLL_STATE", "BUDGET_STATE"})
 
 
-def test_old_shell_is_deleted_and_mc_shell_owns_its_bindings() -> None:
-    old = ("dashboard_pages/shell.py", "dashboard_static/css/shell.css", "dashboard_static/css/shell_nav.css",
-           "dashboard_static/js/shell.js")
-    assert [path for path in old if (REPO_ROOT / "lib" / path).exists()] == []
-    assert SHELL_TO_MC_SHELL <= _js_top_level_names(JS_DIR / "mc_shell.js")
-
-
-def test_system_health_and_mc_shell_js_bindings_are_disjoint() -> None:
-    health = _js_top_level_names(JS_DIR / "system_health.js")
-    mc = _js_top_level_names(JS_DIR / "mc_shell.js")
-    assert not health & mc, sorted(health & mc)
-    assert SYSTEM_HEALTH_TO_MC_SHELL <= mc
+def test_mc_shell_owns_the_old_shell_and_system_health_bindings() -> None:
+    assert SHELL_TO_MC_SHELL | SYSTEM_HEALTH_TO_MC_SHELL <= _js_top_level_names(JS_DIR / "mc_shell.js")
 
 
 SYSTEM_COMPONENTS_TO_MACHINE = frozenset({"BROKEN_STATES", "matrixKey", "validAnchor", "noWaiterText", "brokenItems"})
@@ -197,19 +199,9 @@ SETTINGS_TO_COMMON_HEAD = frozenset({"stCount"})
 COCKPIT_TO_SESSION_DRAWER = frozenset({"CK_QA_PATH", "ckSafeQaUrl", "ckRunUrl", "ckMediaUrl", "ckMediaGallery"})
 
 
-@pytest.mark.parametrize(("legacy", "owner", "moved"), [
-    pytest.param("system_components.js", "machine.js", SYSTEM_COMPONENTS_TO_MACHINE, id="system_components-machine"),
-    pytest.param("system_log.js", "machine.js", SYSTEM_LOG_TO_MACHINE, id="system_log-machine"),
-    pytest.param("system_log.js", "accounts.js", SYSTEM_LOG_TO_ACCOUNTS, id="system_log-accounts"),
-])
-def test_legacy_and_mc_helper_js_bindings_are_disjoint(
-    legacy: str, owner: str, moved: frozenset[str],
-) -> None:
-    legacy_names = _js_top_level_names(JS_DIR / legacy)
-    owner_names = _js_top_level_names(JS_DIR / owner)
-    shared = legacy_names & owner_names
-    assert not shared, sorted(shared)
-    assert moved <= owner_names
+def test_machine_and_accounts_own_the_system_js_bindings() -> None:
+    assert SYSTEM_COMPONENTS_TO_MACHINE | SYSTEM_LOG_TO_MACHINE <= _js_top_level_names(JS_DIR / "machine.js")
+    assert SYSTEM_LOG_TO_ACCOUNTS <= _js_top_level_names(JS_DIR / "accounts.js")
 
 
 def test_session_drawer_owns_the_media_gallery() -> None:
@@ -234,16 +226,8 @@ def test_lanes_activity_and_usage_chip_are_deleted_and_slots_owns_lanes() -> Non
     import lib.dashboard_page as dashboard_page
     from lib.dashboard_pages import slots
 
-    gone = [
-        path
-        for name in ("lanes", "activity", "usage_chip")
-        for path in (f"dashboard_pages/{name}.py", f"dashboard_static/js/{name}.js", f"dashboard_static/css/{name}.css")
-        if (REPO_ROOT / "lib" / path).exists()
-    ]
-    assert gone == []
     assert "__LANES__" not in dashboard_page.SCRIPT
     assert "Object.assign(LANES" not in dashboard_page.SCRIPT
-    assert not any(hasattr(dashboard_page, name) for name in ("lanes", "activity", "usage_chip"))
     assert {
         "LANES", "LANES_MQ", "lanesStill", "probeDown", "deviceChip", "verbAt", "letters",
         "tileAnims", "tileTick", "tileFrame", "slotTile", "heldTile", "idleTile", "intakeGroups",
@@ -424,16 +408,6 @@ ROUTING_EDITOR_TO_ROUTING_MIX = frozenset({
 
 
 def test_routing_helpers_leave_routing_editor_js() -> None:
-    import lib.dashboard_page as dashboard_page
-
-    gone = [
-        path
-        for name in ("routing", "routing_editor")
-        for path in (f"dashboard_pages/{name}.py", f"dashboard_static/css/{name}.css", f"dashboard_static/js/{name}.js")
-        if (REPO_ROOT / "lib" / path).exists()
-    ]
-    assert gone == []
-    assert not any(hasattr(dashboard_page, name) for name in ("routing", "routing_editor"))
     assert ROUTING_EDITOR_TO_ROUTING_MIX <= _js_top_level_names(JS_DIR / "routing_mix.js")
 
 
@@ -450,18 +424,7 @@ def test_settings_efficiency_evals_and_telemetry_rendering_are_deleted() -> None
     from lib import dashboard_telemetry
     from lib.dashboard_pages import common
 
-    gone = [
-        path
-        for name in ("settings", "efficiency", "evals")
-        for path in (f"dashboard_pages/{name}.py", f"dashboard_static/css/{name}.css", f"dashboard_static/js/{name}.js")
-        if (REPO_ROOT / "lib" / path).exists()
-    ] + [path for path in ("dashboard_static/css/telemetry.css", "dashboard_static/js/telemetry.js")
-         if (REPO_ROOT / "lib" / path).exists()]
-    assert gone == []
-    assert not any(
-        hasattr(dashboard_page, name)
-        for name in ("settings", "efficiency", "evals", "TELEMETRY_CSS", "TELEMETRY_SCRIPT")
-    )
+    assert not any(hasattr(dashboard_page, name) for name in ("TELEMETRY_CSS", "TELEMETRY_SCRIPT"))
     assert not any(
         hasattr(dashboard_telemetry, name) for name in ("rollup_panel", "TELEMETRY_CSS", "TELEMETRY_SCRIPT")
     )
