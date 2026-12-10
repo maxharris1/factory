@@ -172,3 +172,34 @@ def test_script_shows_no_way_out_for_a_finished_ticket(tmp_path: Path) -> None:
     view = _story(tmp_path, _with_finished_tickets(tmp_path), _query("maxharris1/cleffy#50"))
     assert _next_cards(view) == [] and "no way out: this ticket is finished" in view
     assert "breathe" not in view
+
+
+HUMAN_WAITS = {"waiting-max", "questions", "awaiting-ok", "waiting-external"}
+
+
+def test_bridges_before_the_first_row_add_no_human_wait_visit() -> None:
+    jobs = [
+        flow.JobStep("plan", "claude", 1000.0, None, None),
+        flow.JobStep("build", "claude", 2000.0, None, None),
+        flow.JobStep("fix", "claude", 3000.0, None, None),
+        flow.JobStep("review", "codex", 4000.0, None, None),
+    ]
+    rows = [flow.Transition("building", "review", 4000.0, "set-state")]
+    result = flow.job_flow(flow.load_chart(CHART), jobs, "review", 5000.0, rows, None)
+    assert HUMAN_WAITS.isdisjoint(result["path"]), result["path"]
+
+
+def test_a_lone_build_job_draws_the_start_hop_off_chart() -> None:
+    jobs = [flow.JobStep("build", "claude", 1000.0, None, None)]
+    result = flow.job_flow(flow.load_chart(CHART), jobs, None, 2000.0)
+    assert result["path"] == ["intake", "building"]
+    assert result["visits"][1]["off_chart"] is True
+
+
+def test_a_bridge_never_passes_through_a_human_wait_state() -> None:
+    chart = flow.load_chart(CHART)
+    names = [state["name"] for state in chart["states"]]
+    for a in names:
+        for b in names:
+            path = flow.chart_path(chart, [a, b])
+            assert HUMAN_WAITS.isdisjoint(path[1:-1]), (a, b, path)

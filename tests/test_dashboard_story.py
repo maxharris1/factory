@@ -1456,8 +1456,8 @@ def test_a_hidden_hold_stays_hidden_until_the_recheck_answers_ok(tmp_path: Path)
 
 CORE_DRAW = r"""
 const script = process.argv[2];
-const core = new Function('window', 'FLOWMAP', require('fs').readFileSync(script, 'utf8') + '\nreturn {SEL: SEL, drawOne: drawOne};');
-const {SEL, drawOne} = core({matchMedia: () => ({matches: false})}, {});
+const core = new Function('window', require('fs').readFileSync(script, 'utf8') + '\nreturn {SEL: SEL, drawOne: drawOne};');
+const {SEL, drawOne} = core({matchMedia: () => ({matches: false})});
 SEL.k = {selected: 0, picked: false, tPlay: 0, beatAt: null, beatStart: null, flashAt: null, scale: 'even'};
 let asked = 0;
 const j = {key: 'k', canvas: {}, flowCanvas: {getContext: () => { asked += 1; return {}; }}, flow: {open: true},
@@ -1521,8 +1521,8 @@ def test_the_journey_beats_once_per_real_heartbeat(tmp_path: Path) -> None:
 
 CORE_QA = r"""
 const [script, runs, rev] = process.argv.slice(2);
-const core = new Function('window', 'FLOWMAP', require('fs').readFileSync(script, 'utf8') + '\nreturn {qaHistoryRev: qaHistoryRev, qaStale: qaStale};');
-const {qaHistoryRev, qaStale} = core({matchMedia: () => ({matches: false})}, {});
+const core = new Function('window', require('fs').readFileSync(script, 'utf8') + '\nreturn {qaHistoryRev: qaHistoryRev, qaStale: qaStale};');
+const {qaHistoryRev, qaStale} = core({matchMedia: () => ({matches: false})});
 const rec = {qa: JSON.parse(runs)};
 console.log(JSON.stringify({rev: qaHistoryRev(rec.qa), fresh: qaStale({qa_rev: rev}, rec), moved: qaStale({qa_rev: rev + 'x'}, rec)}));
 """
@@ -1577,8 +1577,8 @@ def test_story_core_qa_history_rev_matches_python_and_marks_stale_qa(tmp_path: P
 
 CORE_COMPACT = r"""
 const [script, numbers] = process.argv.slice(2);
-const core = new Function('window', 'FLOWMAP', require('fs').readFileSync(script, 'utf8') + '\nreturn {compact: compact};');
-const {compact} = core({matchMedia: () => ({matches: false})}, {});
+const core = new Function('window', require('fs').readFileSync(script, 'utf8') + '\nreturn {compact: compact};');
+const {compact} = core({matchMedia: () => ({matches: false})});
 console.log(JSON.stringify(JSON.parse(numbers).map(compact)));
 """
 

@@ -204,6 +204,19 @@ def test_ticket_detail_is_deleted_and_story_core_owns_its_bindings() -> None:
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
 
 
+def test_flowmap_is_deleted_and_its_tint_stays() -> None:
+    from lib import dashboard_flow, dashboard_page
+
+    assert not (JS_DIR / "flowmap.js").exists()
+    assert "FLOWMAP" not in _js_top_level_names(JS_DIR / "common_head.js")
+    assert "__FLOWMAP__" not in dashboard_page.SCRIPT
+    assert "drawFlowMap" not in (JS_DIR / "story_core.js").read_text(encoding="utf-8")
+    assert not hasattr(dashboard_flow, "flowmap_layout") and not hasattr(dashboard_flow, "FLOWMAP_SCRIPT")
+    assert not hasattr(dashboard_page, "_flowmap_json")
+    assert set(dashboard_flow.FLOWMAP_TINT) == {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
+    assert dashboard_flow.STOP_RED == "#f7768e"
+
+
 SHELL_TO_MC_SHELL = frozenset({
     "laneDevices", "headerLoad", "renderBand", "versionDrift", "agedHealth",
     "segment", "present", "statusSegments", "renderStatusLine",

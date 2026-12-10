@@ -322,10 +322,3 @@ def test_dashboard_test_support_serve_serves_every_referenced_asset(tmp_path: Pa
     urls = sorted({url for page in root.rglob("*.html") for url in asset.findall(page.read_text(encoding="utf-8"))})
     assert urls, "the served pages load no stylesheet or script"
     assert {url: _handler_status(handler, url) for url in urls} == dict.fromkeys(urls, 200)
-
-
-def test_sites_with_different_statecharts_cannot_share_one_root_script(tmp_path: Path) -> None:
-    other = snapshot_for(tmp_path / "b")
-    other["statechart"] = None
-    with pytest.raises(AssertionError, match="statechart"):
-        dashboard_test_support._serve(tmp_path, {"first": snapshot_for(tmp_path / "a"), "second": other})

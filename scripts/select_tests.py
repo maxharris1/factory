@@ -243,7 +243,7 @@ def select_tests(
 
         if rel.startswith("model/"):
             selected.update(_glob_tests(root, "test_statechart*.py"))
-            selected.update(_glob_tests(root, "test_dashboard_flow*.py"))
+            selected.update(_glob_tests(root, "test_dashboard_job_flow.py"))
             continue
 
         if rel.startswith("bin/"):

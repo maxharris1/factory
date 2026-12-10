@@ -100,7 +100,6 @@ def substitutions(chart: dict | None) -> dict[str, str]:
         "__PIXELSTRIP__": page.px_script(),
         "__SHELL__": json.dumps(page.shell_table(), separators=(",", ":")),
         "__POLL_MS__": str(page.POLL_MS),
-        "__FLOWMAP__": page._flowmap_json(chart),
         "__BOARD__": json.dumps(tickets2.board_constants(), separators=(",", ":")).replace("<", "\\u003c"),
         "__FONTS__": page.font_faces(),
     }

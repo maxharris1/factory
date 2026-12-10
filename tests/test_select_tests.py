@@ -78,7 +78,7 @@ def test_deploy_and_model_static_readers_are_selected() -> None:
     assert "tests/test_694_trail.py" in deploy_sel
     model_sel = select_tests(["model/chart.mmd"], root=ROOT)
     assert model_sel is not None
-    assert "tests/test_dashboard_flowmap.py" in model_sel
+    assert "tests/test_dashboard_job_flow.py" in model_sel
 
 
 def test_submodule_change_traverses_enclosing_package_barrel() -> None:
