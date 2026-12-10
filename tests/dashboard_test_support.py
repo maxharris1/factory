@@ -554,46 +554,47 @@ def _inner(html: str, ident: str) -> str:
     return outer[outer.index(">") + 1 : outer.rindex("</")]
 
 
-BOARD_HARNESS = HARNESS.replace("let nowMs = 1800000003000;", f"let nowMs = {int(NOW * 1000)};").replace(
-    "    } else if (kind === 'record') {",
-    "    } else if (kind === 'press') {\n"
-    "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
-    "      if (!node) throw new Error('nothing to press: ' + JSON.stringify(arg));\n"
-    "      fire(node, 'click');\n"
-    "    } else if (kind === 'snap') {\n"
-    "      steps.push({snap: Object.fromEntries(arg.map(id => [id, ids[id].children.map(c => c.html()).join('')])),\n"
-    "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});\n"
-    "    } else if (kind === 'focus') {\n"
-    "      find(body, n => n.attrs[arg[0]] === arg[1]).focus();\n"
-    "    } else if (kind === 'hashchange') {\n"
-    "      windowListeners.hashchange.forEach(fn => fn());\n"
-    "    } else if (kind === 'type') {\n"
-    "      document.activeElement.value = arg;\n"
-    "      fire(document.activeElement, 'input');\n"
-    "    } else if (kind === 'keyon') {\n"
-    "      steps.push({keyon: arg, prevented: fire(document.activeElement, 'keydown', {key: arg}).defaultPrevented});\n"
-    "    } else if (kind === 'leave') {\n"
-    "      const to = find(body, n => (arg[0] === 'class' ? n.className : n.attrs[arg[0]]) === arg[1]);\n"
-    "      fire(document.activeElement, 'focusout', {relatedTarget: to});\n"
-    "      to.focus();\n"
-    "    } else if (kind === 'where') {\n"
-    "      steps.push({where: location.href || null, value: ids['find-ticket'].value || ''});\n"
-    "    } else if (kind === 'focused') {\n"
-    "      const node = document.activeElement;\n"
-    "      steps.push({focused: node && node.isConnected ? [node.tagName, node.attrs[arg]] : 'BODY'});\n"
-    "    } else if (kind === 'record') {",
-).replace(
-    "'</' + this.tagName + '>'; }",
-    "(this.tagName === 'input' ? '' : '</' + this.tagName + '>'); }",
-).replace(
-    "global.addEventListener = () => {};",
-    "const windowListeners = {hashchange: []};\n"
-    "global.addEventListener = (type, fn) => { if (windowListeners[type]) windowListeners[type].push(fn); };",
-)
-
-
 POLL_HARNESS = (
-    BOARD_HARNESS.replace("const status = JSON.parse(statusText);", "let status = JSON.parse(statusText);")
+    HARNESS.replace("let nowMs = 1800000003000;", f"let nowMs = {int(NOW * 1000)};")
+    .replace(
+        "    } else if (kind === 'record') {",
+        "    } else if (kind === 'press') {\n"
+        "      const node = find(body, n => n.attrs[arg[0]] === arg[1]);\n"
+        "      if (!node) throw new Error('nothing to press: ' + JSON.stringify(arg));\n"
+        "      fire(node, 'click');\n"
+        "    } else if (kind === 'snap') {\n"
+        "      steps.push({snap: Object.fromEntries(arg.map(id => [id, ids[id].children.map(c => c.html()).join('')])),\n"
+        "        hidden: Object.fromEntries(arg.map(id => [id, !!ids[id].hidden]))});\n"
+        "    } else if (kind === 'focus') {\n"
+        "      find(body, n => n.attrs[arg[0]] === arg[1]).focus();\n"
+        "    } else if (kind === 'hashchange') {\n"
+        "      windowListeners.hashchange.forEach(fn => fn());\n"
+        "    } else if (kind === 'type') {\n"
+        "      document.activeElement.value = arg;\n"
+        "      fire(document.activeElement, 'input');\n"
+        "    } else if (kind === 'keyon') {\n"
+        "      steps.push({keyon: arg, prevented: fire(document.activeElement, 'keydown', {key: arg}).defaultPrevented});\n"
+        "    } else if (kind === 'leave') {\n"
+        "      const to = find(body, n => (arg[0] === 'class' ? n.className : n.attrs[arg[0]]) === arg[1]);\n"
+        "      fire(document.activeElement, 'focusout', {relatedTarget: to});\n"
+        "      to.focus();\n"
+        "    } else if (kind === 'where') {\n"
+        "      steps.push({where: location.href || null, value: ids['find-ticket'].value || ''});\n"
+        "    } else if (kind === 'focused') {\n"
+        "      const node = document.activeElement;\n"
+        "      steps.push({focused: node && node.isConnected ? [node.tagName, node.attrs[arg]] : 'BODY'});\n"
+        "    } else if (kind === 'record') {",
+    )
+    .replace(
+        "'</' + this.tagName + '>'; }",
+        "(this.tagName === 'input' ? '' : '</' + this.tagName + '>'); }",
+    )
+    .replace(
+        "global.addEventListener = () => {};",
+        "const windowListeners = {hashchange: []};\n"
+        "global.addEventListener = (type, fn) => { if (windowListeners[type]) windowListeners[type].push(fn); };",
+    )
+    .replace("const status = JSON.parse(statusText);", "let status = JSON.parse(statusText);")
     .replace(
         "const intervals = [];",
         "const intervals = [];\nconst realSetTimeout = setTimeout;\nconst polls = [];\n"
@@ -1260,14 +1261,6 @@ def _quote(address: str) -> str:
     return urllib.parse.quote(address, safe="-_.!~*'()")
 
 
-def _ticket_server(snapshot: dict, address: str | None) -> str:
-    from lib.dashboard_pages import ticket_detail
-
-    view = ticket_detail.ticket_view(snapshot, address)
-    assert view.startswith('<div id="ticketview">') and view.endswith("</div>")
-    return view[len('<div id="ticketview">'):-len("</div>")]
-
-
 def _requeued_after_a_run(tmp_path: Path) -> dict:
     from lib.device_pool import DevicePool
     from lib.job_state import requeue_link_drop
@@ -1369,10 +1362,6 @@ def _open(chrome: _Chrome, url: str, ready: str) -> None:
     _wait(chrome, ready)
 
 
-BOARD = ["ticket-filter", "pipeline", "shipped", "tickets"]
-BOARD_IDS = BAR + ["hud", *BOARD, "flow-template"]
-
-
 def _all(node: dict, pred) -> list[dict]:
     found = []
     for kid in node["kids"]:
@@ -1390,22 +1379,6 @@ def _one(node: dict, pred) -> dict:
 
 def _dom_text(node: dict) -> str:
     return "".join(kid if isinstance(kid, str) else _dom_text(kid) for kid in node["kids"])
-
-
-def _board_server(snapshot: dict) -> dict[str, str]:
-    html = render_page(snapshot, "job.html")
-    return {ident: _inner(html, ident) for ident in BOARD}
-
-
-def _board_script(tmp_path: Path, snapshot: dict, actions: list | None = None, page_from: dict | None = None) -> dict:
-    assert "kind === 'press'" in BOARD_HARNESS and f"nowMs = {int(NOW * 1000)};" in BOARD_HARNESS
-    assert "windowListeners[type].push" in BOARD_HARNESS
-    assert "kind === 'keyon'" in BOARD_HARNESS and "this.tagName === 'input'" in BOARD_HARNESS
-    src_snap = page_from or snapshot
-    html = render_page(src_snap, "job.html")
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(src_snap.get("statechart"))
-    return run_harness(tmp_path, BOARD_HARNESS, script, snapshot, "job", BOARD_IDS, actions or [])
 
 
 def _card(markup: str, key: str) -> dict:
