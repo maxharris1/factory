@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatcher import Comment
 from lib.queue import SQLiteJobQueue, job_from_row
 from tests.qa_support import HEAD_A, Harness, approve_evidence_check, qa_config, ready, scenarios, verdict
-from tests.test_qa_cloud import Lab
+from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab
 from tests.test_qa_ruling import OLD_QA_RUNS
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
@@ -76,3 +77,51 @@ def test_an_old_qa_runs_table_is_widened_to_accept_partial_and_keeps_its_rows(tm
             connection.execute("UPDATE qa_runs SET result = 'MAYBE'")
     assert [tuple(row) for row in rows] == [("run-1", "PARTIAL", "q1", 0)]
     assert "qa_runs_live" in {row[0] for row in indexes}
+
+
+DESIGN_REFS = ["https://design.example.com/p/1", "docs/design/pricing.png"]
+
+
+def _brief_with_refs(*refs: str) -> Comment:
+    section = "\n### Design reference\n" + "".join(f"- {ref}\n" for ref in refs)
+    return replace(NEW_JOURNEY_BRIEF, body=NEW_JOURNEY_BRIEF.body + section)
+
+
+def _qa_job(tmp_path: Path, brief: Comment) -> dict:
+    run = Harness(tmp_path, qa_config(gate="block"), brief=brief, issue_body=NEW_JOURNEY_ISSUE)
+    run.post("r1", ready(HEAD_A), head=HEAD_A)
+    run.poll()
+    [job] = run.qa_jobs()
+    return job
+
+
+def test_qa_job_detail_carries_design_refs_from_the_brief(tmp_path: Path) -> None:
+    assert _qa_job(tmp_path, _brief_with_refs(*DESIGN_REFS))["design_refs"] == DESIGN_REFS
+
+
+def test_qa_job_detail_omits_design_refs_without_a_design_reference(tmp_path: Path) -> None:
+    assert "design_refs" not in _qa_job(tmp_path, NEW_JOURNEY_BRIEF)
+
+
+def test_qa_job_detail_drops_design_refs_the_brief_renderer_refuses(tmp_path: Path) -> None:
+    brief = _brief_with_refs("http://x.test/a", "../secret.png", "docs/design/pricing.png")
+    assert _qa_job(tmp_path, brief)["design_refs"] == ["docs/design/pricing.png"]
+
+
+def test_design_refs_reach_the_lane_brief(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.run.thread.base = replace(
+        lab.run.thread.base, brief_comment=_brief_with_refs(*DESIGN_REFS), issue_body=NEW_JOURNEY_ISSUE,
+    )
+    lab.run.post("r1", ready(HEAD_A), head=HEAD_A)
+    lab.run.poll()
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
+    lab.tick(2)
+
+    briefs = [lane.brief for lane in lab.launched()]
+    assert briefs
+    for brief in briefs:
+        visual = brief.split("## Visual reference\n", 1)[1].split("\n## ", 1)[0]
+        assert all(ref in visual for ref in DESIGN_REFS)
