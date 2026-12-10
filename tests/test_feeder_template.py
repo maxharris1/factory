@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from lib.factory_md import parse_factory_context
 from lib.feeder import parse_intake, plan_mode_for
+from lib.feeder.template import _brief, ui_surface_warnings
 from lib.handoff import parse_comment
 from lib.journeys import Journey, QaCheck, QaCriterion, QaPlan, skill_dir
 from tests.test_feeder import (
@@ -1608,3 +1610,115 @@ def test_feeder_linear_retry_after_go_failure_reconciles_state_to_posted_brief(
     brief = parse_comment(posted[0].body).body.split("###", 1)[0]
     assert "- Start: building" in brief
     assert go["state"] == "building"
+
+
+UI_QA_FACTORY_MD = QA_FACTORY_MD.replace(
+    "  verify: verify-app\n",
+    "  verify: verify-app\n  paths:\n    - apps/web/\n",
+)
+
+
+def _ui_context(factory_text: str):
+    context, findings = parse_factory_context(factory_text)
+    assert context is not None and not [f for f in findings if f.level == "error"]
+    return context
+
+
+def _render_ui_brief(
+    text: str,
+    *,
+    factory_text: str = UI_QA_FACTORY_MD,
+    touches: tuple[str, ...] = ("apps/web/src/App.tsx", "lib/x.py"),
+) -> str:
+    template = parse_intake(text, ())
+    return parse_comment(
+        _brief(
+            issue(7, body=text, template=False),
+            _ui_context(factory_text),
+            number=501,
+            branch="factory/issue-7",
+            base="main",
+            risk="low",
+            state="building",
+            visible=False,
+            template=template,
+            touches=touches,
+        )
+    ).body
+
+
+def test_ui_surface_warnings_names_matched_paths() -> None:
+    warnings = ui_surface_warnings(
+        body(),
+        {"apps/web/src/App.tsx", "apps/web/src/Nav.tsx", "lib/x.py"},
+        ("apps/web/",),
+        (),
+    )
+    assert len(warnings) == 1
+    assert "`apps/web/src/App.tsx`" in warnings[0]
+    assert "`apps/web/src/Nav.tsx`" in warnings[0]
+    assert "lib/x.py" not in warnings[0]
+
+
+def test_ui_ticket_without_design_or_qa_is_warned_in_the_brief() -> None:
+    text = body()
+    assert parse_intake(text, ()).defects == ()
+    brief = _render_ui_brief(text)
+    warnings = brief.split("### Ticket")[0].split("### Intake warnings")[1]
+    assert "`apps/web/src/App.tsx`" in warnings
+    assert "lib/x.py" not in warnings
+
+
+def test_feeder_brief_warns_when_ui_ticket_omits_design_and_qa(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=UI_QA_FACTORY_MD)
+    text = body(extra="Touches: apps/web/src/App.tsx, lib/x.py")
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    report = feeder.feed_once()
+    assert len(report.fed) == 1 and report.refused == 0
+    _, brief = go_and_brief(github)
+    warnings = brief.split("### Ticket")[0].split("### Intake warnings")[1]
+    assert "`apps/web/src/App.tsx`" in warnings
+    assert "lib/x.py" not in warnings
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        body() + "\n## Design\n\nKeep the header compact.\n",
+        body() + "\n## Design & UX Specification\n\nKeep the header compact.\n",
+        body() + "\n### design spec\n\nKeep the header compact.\n",
+        body() + "\n#### Design & UX\n\nKeep the header compact.\n",
+        journey_ticket("search", "- [ ] qa: The page renders."),
+    ],
+    ids=["h2-design", "h2-design-ux-spec", "h3-design-spec", "h4-design-ux", "qa-criterion"],
+)
+def test_ui_surface_warnings_quiet_with_design_or_qa(text: str) -> None:
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert ui_surface_warnings(text, {"apps/web/src/App.tsx"}, ("apps/web/",), parsed.qa_criteria) == ()
+    brief = _render_ui_brief(text, touches=("apps/web/src/App.tsx",))
+    assert "### Intake warnings" not in brief.split("### Ticket")[0]
+
+
+def test_ui_surface_warnings_quiet_without_qa_paths_or_match() -> None:
+    text = body()
+    assert ui_surface_warnings(text, {"apps/web/src/App.tsx"}, (), ()) == ()
+    assert ui_surface_warnings(text, {"lib/x.py"}, ("apps/web/",), ()) == ()
+    brief = _render_ui_brief(text, factory_text=FACTORY_MD, touches=("src/App.tsx",))
+    assert "### Intake warnings" not in brief.split("### Ticket")[0]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "\n```markdown\n## Design & UX Specification\n\nExample.\n```\n",
+        "\n## Designer notes\n\nNot a design spec heading.\n",
+        "\n# Design\n\nLevel 1 heading does not count.\n",
+        "\n##### Design\n\nLevel 5 heading does not count.\n",
+    ],
+    ids=["fenced-design", "designer-notes", "level-1-design", "level-5-design"],
+)
+def test_ui_surface_warnings_ignores_fenced_and_non_design_headings(snippet: str) -> None:
+    warnings = ui_surface_warnings(body() + snippet, {"apps/web/src/App.tsx"}, ("apps/web/",), ())
+    assert len(warnings) == 1
+    assert "`apps/web/src/App.tsx`" in warnings[0]

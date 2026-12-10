@@ -2571,7 +2571,7 @@ class Feeder:
             brief_id = post(
                 _brief(issue, candidate.context, number=number, branch=branch, base=base,
                        risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
-                       plan_mode=plan_mode)
+                       plan_mode=plan_mode, touches=candidate.lines.touches)
             )
         else:
             state, risk, main_fix = _existing_decision(

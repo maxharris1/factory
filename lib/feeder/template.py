@@ -14,7 +14,7 @@ from lib.brief_comment import FACTORY_MD_HEADING
 from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
 from lib.factory_md import FactoryContext
-from lib.feeder_gates import is_main_fix
+from lib.feeder_gates import is_main_fix, path_matches
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
 from lib.pr_title import prefixed
@@ -37,6 +37,10 @@ BODY_LIMIT = 20_000
 
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 _SECTION_HEADING = r"^(?:\*\*|__)?{name}(?:\*\*|__)?:?$"
+_DESIGN_HEADING = re.compile(
+    _SECTION_HEADING.format(name=r"design(?:\s*&\s*ux)?(?:\s+spec(?:ification)?)?"),
+    re.IGNORECASE,
+)
 _SECTIONS = {
     key: (re.compile(_SECTION_HEADING.format(name=name), re.IGNORECASE), paragraphs)
     for key, name, paragraphs in (
@@ -126,6 +130,32 @@ def _unfenced(body: str) -> list[str]:
         for index in range(*token.map)
     }
     return [line for index, line in enumerate((body or "").splitlines()) if index not in code]
+
+
+def _has_design_heading(body: str) -> bool:
+    for line in _unfenced(body):
+        heading = _HEADING.match(line)
+        if heading and 2 <= len(heading.group(1)) <= 4 and _DESIGN_HEADING.match(heading.group(2)):
+            return True
+    return False
+
+
+def ui_surface_warnings(
+    body: str,
+    touches: Collection[str],
+    qa_paths: Sequence[str],
+    qa_criteria: Sequence[QaCriterion],
+) -> tuple[str, ...]:
+    if not qa_paths or qa_criteria:
+        return ()
+    matched = sorted({path for path in touches if path_matches(qa_paths, path)})
+    if not matched or _has_design_heading(body):
+        return ()
+    paths = ", ".join(f"`{path}`" for path in matched)
+    return (
+        f"ticket touches UI paths under `qa.paths` ({paths}) but has no `## Design` section "
+        "and no `qa:` criteria: add a design spec or a `qa:` criterion so the UI has a target",
+    )
 
 
 def _field(lines: Sequence[str], pattern: re.Pattern[str]) -> str | None:
@@ -484,6 +514,7 @@ def _brief(
     qa: QaPlan | None = None,
     parent: StackParent | None = None,
     plan_mode: PlanMode | None = None,
+    touches: Collection[str] = (),
 ) -> str:
     config = context.config
     stacked = f" (stacked on #{parent.pr} at `{parent.sha}`)" if parent is not None else ""
@@ -504,12 +535,21 @@ def _brief(
     else:
         why = "the ticket names 3 files or fewer, so it starts building"
     source = template.risk_source if template.risk == risk else None
+    warnings = (
+        *template.warnings,
+        *ui_surface_warnings(
+            issue.body,
+            touches,
+            config.qa.paths if config.qa else (),
+            template.qa_criteria,
+        ),
+    )
     sections: list[str] = []
     for title, items in (
         ("Acceptance criteria", template.criteria),
         ("Assumed environment", template.assumed_environment),
         ("Out of scope", template.out_of_scope),
-        ("Intake warnings", template.warnings),
+        ("Intake warnings", warnings),
         ("Ops step (operator action, not the builder's)", template.ops_criteria),
     ):
         if items:
