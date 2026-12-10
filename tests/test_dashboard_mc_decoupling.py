@@ -33,7 +33,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.slots",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog",
-    "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
+    "lib.dashboard_pages.tickets2",
     "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
@@ -48,12 +48,6 @@ EFFICIENCY_REEXPORTS = (
 )
 SETTINGS_REEXPORTS = ("SIGNIN_HARNESSES", "SIGNIN_REMIND")
 SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
-TICKETS_REEXPORTS = (
-    "GLYPH_TINT", "PHASE_GLYPH", "WAITING", "CARD_KINDS", "CAP", "SHELF_NEWEST", "SHELF_PHONE", "SHELF_PAGE",
-    "STOPPED_WINDOW_SECONDS", "FIND_MAX", "JOB_CHIPS", "_WAIT_TINT", "_EMPTY", "COLUMNS", "COLUMN_NAMES",
-    "_phase_glyph", "board_constants", "phase_table",
-    "_key", "_join", "_first", "_kind", "_rank", "_closed_long_ago", "_ship_rank", "board",
-)
 
 
 def _legacy_imports(path: Path) -> list[str]:
@@ -103,7 +97,6 @@ def test_fresh_import(module: str) -> None:
     pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
     pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
-    pytest.param("tickets", "tickets2", TICKETS_REEXPORTS, id="tickets-tickets2"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
     legacy = importlib.import_module(f"lib.dashboard_pages.{legacy_name}")
@@ -430,17 +423,20 @@ def test_mc_scripts_load_before_legacy_scripts() -> None:
 
 
 def test_board_config_and_helpers_leave_tickets_js() -> None:
+    import lib.dashboard_page as dashboard_page
     from lib.dashboard_pages import tickets2
 
+    gone = [
+        path
+        for path in ("dashboard_pages/tickets.py", "dashboard_static/css/tickets.css", "dashboard_static/js/tickets.js")
+        if (REPO_ROOT / "lib" / path).exists()
+    ]
+    assert gone == []
+    assert not hasattr(dashboard_page, "tickets")
     head = _js_top_level_names(JS_DIR / "common_head.js")
-    legacy = _js_top_level_names(JS_DIR / "tickets.js")
     board = _js_top_level_names(JS_DIR / "tickets2.js")
-    moved = BOARD_HELPERS | {"BOARD", "known"}
     assert {"BOARD", "known"} <= head
     assert BOARD_HELPERS <= board
-    assert not legacy & moved, sorted(legacy & moved)
-    assert not legacy & board, sorted(legacy & board)
-    assert not legacy & head, sorted(legacy & head)
     assert not board & head, sorted(board & head)
     assert "var BOARD = __BOARD__;" in (JS_DIR / "common_head.js").read_text(encoding="utf-8")
     assert not re.search(r"__[A-Z]+__", tickets2.SCRIPT)
@@ -453,17 +449,6 @@ def test_tickets2_js_owns_the_relay_model() -> None:
     tickets2_text = (JS_DIR / "tickets2.js").read_text(encoding="utf-8")
     assert RELAY_MODEL <= _js_top_level_names(JS_DIR / "tickets2.js")
     assert not re.search(r"\bending\s*:|\.\s*ending\b", tickets2_text)
-
-
-def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js() -> None:
-    legacy_file = "tickets.js"
-    legacy = _js_top_level_names(JS_DIR / legacy_file)
-    for name in MC_SCRIPTS:
-        mc_names = _js_top_level_names(JS_DIR / name)
-        assert not legacy & mc_names, f"{name} shares top-level bindings with {legacy_file}: {sorted(legacy & mc_names)}"
-        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
-        refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
-        assert not refs, f"{name} references {legacy_file} bindings: {sorted(refs)}"
 
 
 EVALS_TO_REPORT = frozenset({
@@ -501,29 +486,23 @@ ROUTING_EDITOR_TO_ROUTING_MIX = frozenset({
 
 
 def test_routing_helpers_leave_routing_editor_js() -> None:
-    legacy = _js_top_level_names(JS_DIR / "routing_editor.js")
-    mix = _js_top_level_names(JS_DIR / "routing_mix.js")
-    assert not legacy & mix, sorted(legacy & mix)
-    assert ROUTING_EDITOR_TO_ROUTING_MIX <= mix
-    legacy_js = (JS_DIR / "routing_editor.js").read_text(encoding="utf-8")
-    assert "Object.assign(RE, __ROUTING_EDITOR__);" in legacy_js
-    assert "var RE" not in legacy_js
+    import lib.dashboard_page as dashboard_page
 
-
-def test_mc_scripts_reference_no_routing_editor_js_bindings() -> None:
-    legacy = _js_top_level_names(JS_DIR / "routing_editor.js")
-    for name in MC_SCRIPTS:
-        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
-        refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
-        assert not refs, f"{name} references routing_editor.js bindings: {sorted(refs)}"
+    gone = [
+        path
+        for name in ("routing", "routing_editor")
+        for path in (f"dashboard_pages/{name}.py", f"dashboard_static/css/{name}.css", f"dashboard_static/js/{name}.js")
+        if (REPO_ROOT / "lib" / path).exists()
+    ]
+    assert gone == []
+    assert not any(hasattr(dashboard_page, name) for name in ("routing", "routing_editor"))
+    assert ROUTING_EDITOR_TO_ROUTING_MIX <= _js_top_level_names(JS_DIR / "routing_mix.js")
 
 
 def test_accounts_routing_words_match_routing_editor() -> None:
-    from lib.dashboard_pages import accounts, routing_editor, settings
+    from lib.dashboard_pages import accounts, settings
 
     assert accounts.ROUTING_CONFIG["reasons"] is accounts.ROUTING_REASONS
     assert accounts.ROUTING_CONFIG["errors"] is accounts.ROUTING_ERRORS
     assert accounts.ROUTING_CONFIG["queued"] is accounts.ROUTING_QUEUED
-    assert accounts.ROUTING_REASONS == routing_editor.REASONS
-    assert accounts.ROUTING_ERRORS == routing_editor.ERRORS
     assert accounts.ROUTING_QUEUED == settings.QUEUED
