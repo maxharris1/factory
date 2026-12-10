@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import array
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 from pathlib import Path
@@ -1026,17 +1029,21 @@ def test_steer_run_rejects_queued_claude_requests_when_claude_cannot_start(tmp_p
     }]
 
 
-def _blocked_in_pipe_write(pid: int) -> bool:
-    for wchan in Path(f"/proc/{pid}/task").glob("*/wchan"):
-        try:
-            if wchan.read_text().strip() == "pipe_write":
-                return True
-        except OSError:
-            pass
-    return False
+def _stdin_pipe_full(pid: int) -> bool:
+    try:
+        fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        queued = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, queued)
+        unmerged_tails = 2 * os.sysconf("SC_PAGE_SIZE")
+        return queued[0] >= max(fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) - unmerged_tails, 1)
+    finally:
+        os.close(fd)
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="needs /proc to see the feeder block")
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc to see Claude's stdin fill")
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
 def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_stdin(
     tmp_path: Path, signum: signal.Signals
@@ -1046,8 +1053,9 @@ def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_std
         _wait(lambda: (state / "stdin.log").exists() and (state / "helpers").exists(), "the brief and the holder")
         for _ in range(2):
             enqueue_request(spool, new_request(JOB, "nudge", "max", text="\U0001f600" * 4000))
-        _wait(lambda: _blocked_in_pipe_write(proc.pid), "the feeder to block on Claude's full stdin", timeout=20)
+        [claude] = [int(pid) for pid in _lines(state / "pids")]
         [holder] = [int(pid) for pid in _lines(state / "helpers")]
+        _wait(lambda: _stdin_pipe_full(claude), "the feeder to fill Claude's stdin", timeout=20)
         proc.send_signal(signum)
         assert proc.wait(30) == 128 + signum
         assert not _gone(holder)
