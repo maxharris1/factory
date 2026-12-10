@@ -150,9 +150,10 @@ def test_shipped_orch_yml_documents_the_push_but_leaves_it_off() -> None:
         "#     ssh_config: /home/box/.ssh/config",
         "#     remote_dir: factory-dashboard",
         "#     method: scp",
-        "http://pc-wsl-bots.tail68624b.ts.net:8090/",
+        "https://pc-wsl-bots.tail68624b.ts.net:8443/",
     ):
         assert needle in text, needle
+    assert "tail68624b.ts.net:8090" not in text
     config, findings = load_orch_yml(path, allow_placeholders=True)
     assert errors(findings) == []
     assert config is not None
@@ -172,7 +173,9 @@ def test_example_orch_yml_pushes_to_pc_wsl_bots() -> None:
         method="scp",
         every_minutes=None,
     )
-    assert "http://pc-wsl-bots.tail68624b.ts.net:8090/" in path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    assert "https://pc-wsl-bots.tail68624b.ts.net:8443/" in text
+    assert "tail68624b.ts.net:8090" not in text
 
 
 @pytest.mark.parametrize(

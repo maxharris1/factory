@@ -87,7 +87,7 @@ dashboard writer when it pushes) that has no row as down. A row that the
 registry does not expect (a retired device or bot) is listed but is not
 down for attention. It flags each queued harness job that has no live (up
 or stale) waiter for its bot on any device eligible for its harness as "no
-waiter for <harness>". The dashboard's Health tab, its needs-attention
+waiter for <harness>". The dashboard's Machine screen, its needs-attention
 line, `orch status` and `orch health` all read the same report.
 
 Needs attention (#581): a configured tunnel down longer than

@@ -14,10 +14,12 @@ bash model/check.sh
 
 ## Dashboard
 
-**`http.env`.** Optional `DASHBOARD_QA_EVIDENCE_DIR` needs both direct-mode keys and an absolute directory. Lanes must be group-readable by `cursor-bot` or `factory-dash`. Install exits 78 for missing keys, symlinks, missing paths, non-directories, missing group read or execute, world write or wrong group; no chmod. Binds grant no permissions.
+Served tailnet-only at `https://pc-wsl-bots.tail68624b.ts.net:8443/`: Floor at `/`, plus Inbox, Backlog, Tickets, Ticket, Report, Machine, Accounts.
 
-**Replay root.** Match waiters' `ORCH_REPLAY_ROOT` to `DASHBOARD_REPLAY_ROOT`. Provision `<root>` root-owned 0755 and `<root>/<bot>` as `<bot>:factory-dash` 2750. Publish only `stream.jsonl` (0640). Wrong owner, mode or levels unreadable/unsearchable by factory-dash disable replay. Bots cannot read each other's streams. `install` binds it read-only in direct mode, does no chmod, and exits 78 on each unsafe root the unit lists.
+**`http.env`.** Optional `DASHBOARD_QA_EVIDENCE_DIR` needs direct-mode keys and an absolute dir; lanes must be group-readable by `cursor-bot` or `factory-dash`. Install exits 78 on missing keys or unsafe/wrong-group dirs (no chmod); binds grant no permissions.
 
-**Steer spool.** Optional `DASHBOARD_STEER_SPOOL` matches the waiter's `ORCH_STEER_SPOOL`. It needs GitHub actions, `DASHBOARD_ACTIONS_AUDIT` and `lib.steer_control` (direct mode in the installed service). Provision an absolute existing non-symlink directory with no world access; group access allowed. Install exits 78 for unsafe paths or directories; no creation or chmod.
+**Replay root.** Match `ORCH_REPLAY_ROOT` to `DASHBOARD_REPLAY_ROOT`: `<root>` root 0755, `<root>/<bot>` `<bot>:factory-dash` 2750, `stream.jsonl` 0640 (wrong owner/mode/traversal disables replay; bots stay isolated). `install` binds it read-only in direct mode, does no chmod, and exits 78 on each unsafe root the unit lists.
+
+**Steer spool.** Optional `DASHBOARD_STEER_SPOOL` matches `ORCH_STEER_SPOOL`; needs GitHub actions, `DASHBOARD_ACTIONS_AUDIT` and `lib.steer_control` (direct mode). Provision an existing non-symlink absolute dir (no world access; group ok). Install exits 78 if unsafe; no mkdir/chmod.
 
 The unit is sandboxed: it binds read-only (`BindReadOnlyPaths=`) the pushed directory and, in direct mode, directories of `DASHBOARD_DB_PATH` and `ORCH_POLL_LOG`, `DASHBOARD_FACTORY_DIR`, `ORCH_STATE_DIR`, `DASHBOARD_QA_EVIDENCE_DIR` and `DASHBOARD_REPLAY_ROOT` when each is set. It binds read-write (`BindPaths=`) `DASHBOARD_SETTINGS_SPOOL`, `DASHBOARD_SIGNIN_RELAY`, `DASHBOARD_STEER_SPOOL`, the directory of `DASHBOARD_ACTIONS_AUDIT` and `DASHBOARD_SESSION_STORE` when set. It sets `PrivateUsers`.

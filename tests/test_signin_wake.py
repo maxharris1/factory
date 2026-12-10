@@ -160,8 +160,8 @@ def test_the_wake_names_account_device_and_harness_and_asks_for_a_settings_sign_
                       "takes_jobs": False, "link": LINK}
     assert text == (
         f"The claude sign-in of account claude-b on device pc dropped. The doctor reads: {reading}. "
-        "No job is placed there. Ask Max once to sign in from the dashboard Settings page. "
-        "When Settings has no Sign in for this account and device, give Max the step in the reading. "
+        "No job is placed there. Ask Max once to sign in from the dashboard Accounts screen. "
+        "When Accounts has no Sign in for this account and device, give Max the step in the reading. "
         "Do not run a login, and do not copy a login from another device."
     )
 
@@ -474,6 +474,6 @@ def test_a_gh_drop_wake_directs_max_to_gh_repair_not_dashboard_signin(world: Wor
     text = detail["detail"]
     assert "The gh sign-in" in text
     assert "gh auth login" in detail["reading"]
-    assert "Ask Max once to sign in from the dashboard Settings page." not in text
+    assert "Ask Max once to sign in from the dashboard Accounts screen." not in text
     assert "does not repair gh" in text
     assert "No job is placed there." in text

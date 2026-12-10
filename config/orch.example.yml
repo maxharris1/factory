@@ -21,11 +21,10 @@ projects:
 # to push less often). The same upload by hand, from the box:
 #   scp -F /home/box/.ssh/config status.json index.html pc-wsl-cursor-bot:factory-dashboard/
 # i.e. /home/cursor-bot/factory-dashboard, served tailnet-only at
-# http://pc-wsl-bots.tail68624b.ts.net:8090/. No secrets: SSH uses the login
+# https://pc-wsl-bots.tail68624b.ts.net:8443/. No secrets: SSH uses the login
 # Max provisioned behind that alias. Uncomment `live: true` to also push
 # status.json on every orch.db change (at most every 5 seconds, and 5 idle
-# seconds after each push ends), which the mission-control page polls for
-# real-time updates.
+# seconds after each push ends), which each page polls for real-time updates.
 dashboard:
   refresh_seconds: 20
   push:
