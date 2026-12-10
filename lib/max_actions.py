@@ -5,7 +5,7 @@ Each ticket that waits on Max or is paused gets a `wait`: why it waits
 comment id or a Linear comment UUID. `ACTIONS` names, for every action,
 the reasons it applies to. `applicable` reads that table, and the
 snapshot writes its answer onto the ticket row as `actions`, so the
-Inbox and Tickets screens and deploy/factory-dashboard-http.py read one list.
+Inbox screen and deploy/factory-dashboard-http.py read one list.
 
 The server builds each action's comment body itself; it is one standard
 library file and cannot import this module, so tests/test_max_actions.py

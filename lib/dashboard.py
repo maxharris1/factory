@@ -49,8 +49,8 @@ Machine screen, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; each reading past its line is a needs-attention item
-linked to its row on the Machine screen. `health.components[].heal` is the
+with null numbers; each reading past its line emits a needs-attention item
+(its `health.html#<anchor>` link redirects to the Machine screen). `health.components[].heal` is the
 self-heal decision for each component (#2331, heal.published).
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode

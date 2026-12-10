@@ -671,7 +671,7 @@ settings apply [--state DIR] [--orch PATH] [--machines PATH] [--deploy DIR]
                [--config DIR]
   Apply each new request in orch.yml dashboard.settings.spool (enabled,
   slot_max or drain of one device, asked for by the approver on the
-  Accounts screen): back up machines.yml, edit that one line, restart the
+  Machine screen): back up machines.yml, edit that one line, restart the
   poller and this account's waiters, and append to settings-audit.jsonl in
   the state dir. Without dashboard.settings it does nothing. Exits 1 when a
   restart failed (the backup is restored) or the spool cannot be read.
