@@ -149,12 +149,12 @@ projects:
 # dashboard.push.transport is ssh; then `orch poll` (deploy/poller-service.sh)
 # pushes after every poll cycle, or every `every_minutes`, and with
 # `live: true` also pushes status.json on every orch.db change (at most every
-# 5 seconds, and 5 idle seconds after each push ends) for the real-time
-# mission-control page. It holds no
-# secrets; SSH uses the login Max provisioned for the box's
-# pc-wsl-cursor-bot alias. The pushed pair lands in
+# 5 seconds, and 5 idle seconds after each push ends) for the live dashboard
+# screens (Floor, Inbox, Backlog, Tickets, Ticket, Report, Machine, Accounts).
+# It holds no secrets; SSH uses the login Max provisioned for the box's
+# pc-wsl-cursor-bot alias. The pushed files land in
 # /home/cursor-bot/factory-dashboard on pc-wsl-bots, served tailnet-only at
-# http://pc-wsl-bots.tail68624b.ts.net:8090/ (deploy/factory-dashboard-http.service).
+# https://pc-wsl-bots.tail68624b.ts.net:8443/ (deploy/factory-dashboard-http.service).
 # dashboard:
 #   refresh_seconds: 20
 #   push:

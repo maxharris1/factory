@@ -1,6 +1,6 @@
 """`orch settings apply` (#777): apply device settings asked for in Mission Control.
 
-The :8090 dashboard server writes each request Max makes on the Settings page
+The dashboard server writes each device settings request Max makes on the Machine screen
 as one JSON file, `<id>.json`, into its spool directory
 (deploy/factory-dashboard-http.py). It never touches machines.yml. This
 command, driven by `orch poll` for fast passes (`<=15s`) with

@@ -7,16 +7,16 @@ Control pages, the Floor at index.html and the Ticket at ticket.html; see
 lib/dashboard_page.py), tickets.json and inbox.json to an output directory, each
 atomically (temp file in the same directory, fsync, then rename), as one
 set: a failed rename puts back every file already renamed. Each page's inline script fetches status.json every 1 to 2
-seconds and updates in place. The Evals table is not in status.json; the
-page fetches evals.json for each new status.json, again on later polls
-until its generated_at_epoch catches up, and redraws it from any bundle
-newer than the table on the page. A malformed bundle (a missing or unknown
+seconds and updates in place. The weekly evals on the Report screen are not in status.json; the
+Report screen fetches evals.json for each new status.json, again on later polls
+until its generated_at_epoch catches up, and redraws the table from any bundle
+newer than the one on the page. A malformed bundle (a missing or unknown
 field, a value of a type or form collect_weekly never writes, more than KEEP
 weeks or weeks out of order, or a state that disagrees with its weeks or
 skipped count) leaves the table as it is.
 Without script (or when status.json cannot
 be fetched) the server-rendered page reloads every refresh_seconds (15 to
-30). The job page's diagram is model/chart.mmd (lib/dashboard_flow.py).
+30). The Ticket screen's diagram is model/chart.mmd (lib/dashboard_flow.py).
 
 Secrets: only allowlisted columns are selected (never comment bodies or
 environment values, and of a head only the 7-character short sha in `ci_runs`; the environment is not read except for the
@@ -45,12 +45,12 @@ database (lib/health.py, also opened read-only) become `health`; each
 down component (including one machines.yml or orch.yml expects that has
 never beaten), each harness with queued jobs but no live waiter, and an
 orch.health.db that cannot be read is a needs-attention item linked to the
-Health tab, and such a queued job carries `no_waiter`. With no
+Machine screen, and such a queued job carries `no_waiter`. With no
 orch.health.db nothing is flagged. `health.disk` is the poller's last disk
 readings from the same file (#2275): the WSL image, the Windows volume
 holding it and each device's own disk, a missing one `reading: false`
-with null numbers; each reading past its line is a needs-attention item
-linked to its row on the Health tab. `health.components[].heal` is the
+with null numbers; each reading past its line emits a needs-attention item
+(its `health.html#<anchor>` link redirects to the Machine screen). `health.components[].heal` is the
 self-heal decision for each component (#2331, heal.published).
 
 Projects (#152): `projects` is each orch.yml project's tracker, ship mode
@@ -67,7 +67,7 @@ hex of `label.casefold()`'s sha256 and `approver_hash` is the first 16 hex of
 `approver.casefold()`'s sha256 (matching `lib.hold.decide`), so a label or
 approver login shown redacted still resolves.
 
-Relay (#535): `relay` is {tracked, threads} for the Activity page. Threads
+Relay (#535): `relay` is {tracked, threads} for the Tickets screen. Threads
 are the RELAY_TICKETS tickets that moved most recently, newest first, with
 stopped tickets kept until they move again. Each is the ticket's reference
 with its newest RELAY_STEPS `handoffs` (rows as in handoff_savings.recent)
@@ -248,7 +248,7 @@ when it first reached a Shipped state, and `how` is "handed-off" when that
 state was handed-off. Its totals cover every job the ticket ever had; tokens
 and cost are null when no job reported them. `stopped` is set when the board
 puts the ticket in its Stopped column; a stuck flag on a state that is not a
-stop reads as stopped in "stuck". A record is shaped so the Story page's
+stop reads as stopped in "stuck". A record is shaped so the Ticket screen's
 `detailModel({flow: record}, chart)` (story_core.js) reads it as it reads a
 job row. A job whose ticket is not tracked has no record.
 
@@ -751,7 +751,7 @@ def collect_snapshot(
     ended (the live push passes it); without it poll health is "unknown".
     `poll_seconds` is the poller's orch.yml poll_seconds (30 or 60): poll
     health's `cycle_seconds` and its ok and late thresholds follow it.
-    `chart_path` is the statechart chart the job page draws (default
+    `chart_path` is the statechart chart the Ticket screen draws (default
     model/chart.mmd); only its file name is copied out. `job_states` is
     orch.yml's job_states (the stale threshold); `alive` checks a recorded
     runner pid on this host (lib/job_state.py), never over SSH. `orch` is
@@ -2366,7 +2366,7 @@ def _attention(
     will not be retried, a job dedupe dropped: #83, #84), paused tickets
     that are not already listed, then (#92) down components, an unreadable
     orch.health.db, harnesses whose queued jobs have no live waiter and
-    disk readings past their line, each linked to the Health tab.
+    disk readings past their line, each linked to the Machine screen.
     `count` heads the attention strip on every page."""
     acting = {(row["repo"], row["ticket_id"]): _acting(row) for row in tickets}
 
@@ -3509,7 +3509,7 @@ def _ticket_record(
     qa: list[dict],
 ) -> dict:
     """A tracked ticket's tickets.json record, less its live jobs. Shaped so
-    the Story page's `detailModel({flow: record}, chart)` (story_core.js) reads
+    the Ticket screen's `detailModel({flow: record}, chart)` (story_core.js) reads
     it as it reads a job row."""
     visits = flow["visits"]
     shipped = shipped_facts(chart, flow)

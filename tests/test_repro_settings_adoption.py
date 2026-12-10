@@ -1,4 +1,4 @@
-"""Repros from the #852 review (ac-3): the Settings page shows a device change
+"""Repros from the #852 review (ac-3): the Machine screen shows a device change
 `pending` until every service uses it, and `applied` after that."""
 
 from __future__ import annotations

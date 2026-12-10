@@ -1,4 +1,4 @@
-"""Every account on every device, for the dashboard's Settings page (issue #1361).
+"""Every account on every device, for the dashboard's Accounts screen (issue #1361).
 
 Every value `read_accounts` publishes comes from an allowlist. It never
 reads a sign-in fingerprint, and the doctor's detail text only yields the

@@ -255,7 +255,7 @@ def test_lane_uses_running_when_more_than_held(tmp_path: Path) -> None:
     assert card.group(0).count('<div class="tile empty free">') == 1
 
 
-# --- activity page -------------------------------------------------------------------------
+# --- inbox and tickets screens -------------------------------------------------------------
 
 
 def test_activity_page_has_attention_and_relay_only(tmp_path: Path) -> None:

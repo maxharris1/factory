@@ -1,4 +1,4 @@
-"""Component heartbeats and the Health tab (issue #92).
+"""Component heartbeats and the Machine screen (issue #92).
 
 Fakes only: heartbeats go to a temp health database beside a temp orch.db,
 device probes use a fake transport, the tunnel probe a fake fetch, and no

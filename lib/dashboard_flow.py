@@ -1,9 +1,9 @@
-"""The job page's flow diagram, read from the real statechart.
+"""The Ticket screen's flow diagram, read from the real statechart.
 
 model/chart.mmd is the ticket loop's chart as the statechart tool draws it
 from model/Orchestrator.tla; model/check.sh fails CI when the two differ.
 The dashboard parses that file at snapshot time (states, transitions,
-colour groups and legend), so the diagram on the job page is the chart, not
+colour groups and legend), so the diagram on the Ticket screen is the chart, not
 a copy of it: change the chart and the diagram changes.
 
 A job's path is its ticket's history: the start state, then the state each
