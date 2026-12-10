@@ -653,7 +653,7 @@ class SignInLane:
         handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
         if handler.command == "GET" and path == f"{self.prefix}/leave":
             handler.send_response(303)
-            handler.send_header("Location", "/floor.html")
+            handler.send_header("Location", "/")
             handler.send_header("Set-Cookie", f"{LANE_COOKIE}=; Path=/; Max-Age=0")
             handler.send_header("Content-Length", "0")
             handler.end_headers()
@@ -736,7 +736,7 @@ class SessionDrawer(SignInLane):
             "<!doctype html><meta charset=utf-8><title>Session Drawer fixture</title>"
             "<h1>Session Drawer fixture</h1>"
             "<p>This browser now sees the sign-in lane. "
-            f'<a href="/floor.html">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
+            f'<a href="/">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/browser"><button>Emit browser frame</button></form>'

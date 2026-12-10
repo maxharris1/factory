@@ -119,7 +119,7 @@ CAUSES = (
     Cause("gate", "A ticket that others wait on is not in the factory", ("critical-path-blocker",),
           ("backlog.html", "See them in the backlog →"),
           "Tickets behind it can never start until it is fed or closed.", MAY_NEED_YOU),
-    Cause("ci", "CI never started on a pushed head", ("ci-silent",), ("floor.html#fl-ci", "See the CI lane →"),
+    Cause("ci", "CI never started on a pushed head", ("ci-silent",), ("index.html#fl-ci", "See the CI lane →"),
           "The PR sits in Build with checks pending.", NO_CALL),
     Cause("cap", "A review went past its round cap",
           ("ready-after-cap", "changes-requested-after-cap", "unannounced-head-after-cap"), None,

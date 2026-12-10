@@ -37,7 +37,7 @@ Collect browser events on the context, as `Browser-error check` in `../SKILL.md`
 
 - The lane's rows never change: nothing consumes an act, so a posted row stays waiting and loses its dim on the next poll. Restart the lane for a fresh audit file and comment log.
 - Sign-in lasts for the browser context. A new context needs `/inbox-acts/` and `Sign in with GitHub` again.
-- The cookie also sends `/floor.html` and every other page to this lane's database, which holds only the four inbox rows.
+- The cookie also sends `/` and every other page to this lane's database, which holds only the four inbox rows.
 
 ## Source paths
 

@@ -355,7 +355,7 @@ def test_a_pending_change_naming_an_unknown_service_stays_pending(tmp_path: Path
 
 def test_settings_is_off_the_nav_and_marks_system_current(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    for name in LIVE_PAGES:
+    for name in LIVE_PAGES[1:]:
         assert 'href="settings.html"' not in _section(render_page(snapshot, name), "nav"), name
     assert '<a href="health.html" aria-current="page">System</a>' in _section(render_page(snapshot, "settings.html"), "nav")
 

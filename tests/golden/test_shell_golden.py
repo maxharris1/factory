@@ -23,7 +23,7 @@ FACADE = Path(__file__).resolve().parents[2] / "lib" / "dashboard_page.py"
 SHELL_DIR = Path(__file__).parent / "shell"
 
 MC_PAGE_ORDER = (
-    "floor.html",
+    "index.html",
     "inbox.html",
     "backlog.html",
     "tickets.html",
@@ -307,7 +307,7 @@ def test_mc_page_script_colliding_with_direct_slot_is_rejected(monkeypatch: pyte
 
 def test_mc_page_css_colliding_with_direct_slot_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     pages = tuple(
-        p._replace(css=floor.CSS) if p.name == "floor.html" else p
+        p._replace(css=floor.CSS) if p.name == "index.html" else p
         for p in mc_shell.MC_PAGES
     )
     _patch_mc_pages(monkeypatch, pages)

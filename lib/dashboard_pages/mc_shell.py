@@ -56,7 +56,7 @@ class Pulse(NamedTuple):
 
 
 MC_NAV = (
-    ("floor", "Floor", "floor.html"),
+    ("floor", "Floor", "index.html"),
     ("inbox", "Inbox", "inbox.html"),
     ("tickets", "Tickets", "tickets.html"),
     ("report", "Report", "report.html"),
@@ -66,7 +66,7 @@ MC_NAV = (
 MC_TABS = tuple(entry for entry in MC_NAV if entry[0] != "report")
 
 MC_PAGES = (
-    McPage("floor.html", "floor", "Floor", "floor", pulse=False),
+    McPage("index.html", "floor", "Floor", "floor", pulse=False),
     McPage("inbox.html", "inbox", "Inbox", "inbox"),
     McPage("backlog.html", "backlog", "Backlog", "tickets", main=backlog.backlog_main, css=backlog.CSS,
            script=backlog.SCRIPT),
@@ -199,14 +199,14 @@ def _pulse_link(metric: str, href: str, text: str, cls: str = "") -> str:
 
 def _pulse(pulse: Pulse, account_count: int) -> str:
     lead = [
-        _pulse_link("working", "floor.html", f"<b>{pulse.working}</b> working"),
-        _pulse_link("waiting", "floor.html", f"<b>{pulse.waiting}</b> waiting"),
+        _pulse_link("working", "index.html", f"<b>{pulse.working}</b> working"),
+        _pulse_link("waiting", "index.html", f"<b>{pulse.waiting}</b> waiting"),
         _pulse_link("shipped", "tickets.html", f"<b>{pulse.shipped}</b> shipped in 24h"),
     ]
     if pulse.slowest:
         stage = pulse.slowest
         runner = " for a runner" if stage.runner else ""
-        lead.append(_pulse_link("slowest", "floor.html", f"{BLOCK}slowest point: {_e(stage.stage)} · {stage.waiting} "
+        lead.append(_pulse_link("slowest", "index.html", f"{BLOCK}slowest point: {_e(stage.stage)} · {stage.waiting} "
                                                          f"waiting {_e(duration(stage.seconds))}{runner}"))
     return ('<nav class="mc-pulse" id="mc-pulse" aria-label="Pulse">'
             + "".join(lead) + _waits(pulse, account_count) + "</nav>")
@@ -267,7 +267,7 @@ def _mc_topbar(snapshot: dict, page: McPage, pulse: Pulse, line: str) -> str:
     )
     return (
         '<header class="topbar" id="topbar"><div class="top-row mc-row">'
-        '<a class="brand mc-brand" href="floor.html"><span>Factory <b>Mission Control</b></span>'
+        '<a class="brand mc-brand" href="index.html"><span>Factory <b>Mission Control</b></span>'
         f'<span class="caret" id="caret" aria-hidden="true">{px_strip("caret", state="link-boot", height=12)}'
         "</span></a>"
         f'<nav class="mc-nav" id="mc-nav" aria-label="Pages">{links}</nav>'

@@ -1,4 +1,4 @@
-"""floor.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
+"""index.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
 and Working now, every slot of every device as its Lanes tile, then the CI lane's runners and runs with the
 PRs that wait for a runner folded into chips, then the QA lanes with their session buttons; Headroom, what is
 left in each account's fullest window, and the Tape, the newest finished handoffs."""
@@ -71,7 +71,7 @@ CI_COUNTED = ("running", "queued")
 RUNNER_PENDING = "Running · runner not known yet"
 TAPE_ROWS = 6
 TONE_TINT = {"ok": "#9ece6a", "warn": "#ff9e64", "bad": "#f7768e", "neutral": "#8b93b8", "muted": "#8b93b8"}
-FLOOR = next(page for page in mc_shell.MC_PAGES if page.name == "floor.html")
+FLOOR = next(page for page in mc_shell.MC_PAGES if page.name == "index.html")
 
 CSS = read_asset("css/floor.css")
 SCRIPT = read_asset("js/floor.js").replace("__FLOOR__", json.dumps(

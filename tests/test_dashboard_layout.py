@@ -58,7 +58,7 @@ NAV = (  # nav order (#78, #92, #777)
     "job.html", "activity.html", "efficiency.html", "health.html",
 )
 PAGES = (*NAV, "evals.html", "settings.html", "ticket.html")
-SITE = ("ticket.html", *MC_PAGES)
+SITE = (*MC_PAGES, "ticket.html")
 
 
 def _slots_table(connection: sqlite3.Connection) -> None:
@@ -103,7 +103,7 @@ def _tile(html: str, snapshot: dict, job: str) -> re.Match | None:
 def test_snapshot_writes_status_json_and_every_page(tmp_path: Path) -> None:
     out = tmp_path / "out"
     paths = write_snapshot_pages(out, _snapshot(tmp_path))
-    assert dashboard.PAGES == ("index.html", *SITE)
+    assert dashboard.PAGES == SITE
     assert paths == (
         out / "status.json",
         *(out / name for name in dashboard.STATIC_ASSETS),
