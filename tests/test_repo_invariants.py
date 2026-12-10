@@ -314,15 +314,15 @@ def test_moved_helper_import_lint_catches_an_unread_harness_symbol(tmp_path: Pat
 def test_moved_helper_import_lint_allows_a_name_read_as_an_attribute(tmp_path: Path) -> None:
     pages = tmp_path / "lib" / "dashboard_pages"
     pages.mkdir(parents=True)
-    (pages / "shell.py").write_text(
+    (pages / "mc_shell.py").write_text(
         "from lib.dashboard_pages.common import px_job_strip, PX_BOT_TINTS  # noqa: F401\n",
         encoding="utf-8",
     )
     (pages / "tickets.py").write_text(
         "from lib.dashboard_pages.common import px_strip\n"
         "def _px():\n"
-        "    from lib.dashboard_pages import shell\n"
-        "    return shell\n"
+        "    from lib.dashboard_pages import mc_shell\n"
+        "    return mc_shell\n"
         "def row(live):\n"
         "    return px_strip(live) + _px().px_job_strip(live)\n",
         encoding="utf-8",
@@ -343,12 +343,12 @@ def test_moved_helper_import_lint_names_the_owner_symbol_of_an_aliased_import(tm
         "from tests.dashboard_test_support import BOARD_HARNESS as HARNESS  # noqa: F401\n",
         encoding="utf-8",
     )
-    (tests / "test_dashboard_tickets2.py").write_text(
+    (tests / "test_dashboard_tickets.py").write_text(
         "from tests.dashboard_test_support import seeded as seed_db  # noqa: F401\n",
         encoding="utf-8",
     )
     assert inv.check_moved_helper_imports(tmp_path) == [
-        "tests/test_dashboard_tickets2.py:1: unused import `seed_db` from `tests.dashboard_test_support`; "
+        "tests/test_dashboard_tickets.py:1: unused import `seed_db` from `tests.dashboard_test_support`; "
         "delete it and import `seeded` from `tests.dashboard_test_support` where it is read",
         "tests/test_dashboard_tickets_board.py:1: unused import `HARNESS` from `tests.dashboard_test_support`; "
         "delete it and import `BOARD_HARNESS` from `tests.dashboard_test_support` where it is read",
@@ -358,7 +358,7 @@ def test_moved_helper_import_lint_names_the_owner_symbol_of_an_aliased_import(tm
 def test_moved_helper_import_lint_sees_a_module_helper_defined_after_its_reader(tmp_path: Path) -> None:
     pages = tmp_path / "lib" / "dashboard_pages"
     pages.mkdir(parents=True)
-    (pages / "shell.py").write_text(
+    (pages / "mc_shell.py").write_text(
         "from lib.dashboard_pages.common import px_state  # noqa: F401\n",
         encoding="utf-8",
     )
@@ -367,12 +367,12 @@ def test_moved_helper_import_lint_sees_a_module_helper_defined_after_its_reader(
         "    def tone():\n"
         "        return _inner().px_state(live)\n"
         "    def _inner():\n"
-        "        from lib.dashboard_pages import shell\n"
-        "        return shell\n"
+        "        from lib.dashboard_pages import mc_shell\n"
+        "        return mc_shell\n"
         "    return _px().px_state(live), tone()\n"
         "def _px():\n"
-        "    from lib.dashboard_pages import shell\n"
-        "    return shell\n",
+        "    from lib.dashboard_pages import mc_shell\n"
+        "    return mc_shell\n",
         encoding="utf-8",
     )
     assert inv.check_moved_helper_imports(tmp_path) == []
@@ -405,14 +405,14 @@ def test_moved_helper_import_lint_follows_an_imported_module_helper(
 ) -> None:
     pages = tmp_path / "lib" / "dashboard_pages"
     pages.mkdir(parents=True)
-    (pages / "shell.py").write_text(
+    (pages / "mc_shell.py").write_text(
         "from lib.dashboard_pages.common import PX_BOT_TINTS  # noqa: F401\n",
         encoding="utf-8",
     )
     (pages / "tickets.py").write_text(
         "def _px():\n"
-        "    from lib.dashboard_pages import shell\n"
-        "    return shell\n",
+        "    from lib.dashboard_pages import mc_shell\n"
+        "    return mc_shell\n",
         encoding="utf-8",
     )
     for name, text in reader.items():
@@ -423,31 +423,31 @@ def test_moved_helper_import_lint_follows_an_imported_module_helper(
 def test_moved_helper_import_lint_allows_a_name_read_with_getattr(tmp_path: Path) -> None:
     pages = tmp_path / "lib" / "dashboard_pages"
     pages.mkdir(parents=True)
-    (pages / "shell.py").write_text(
+    (pages / "mc_shell.py").write_text(
         "from lib.dashboard_pages.common import PX_SCRIPT, PX_UNUSED  # noqa: F401\n",
         encoding="utf-8",
     )
     tests = tmp_path / "tests"
     tests.mkdir()
     (tests / "test_dashboard_pixelstrip.py").write_text(
-        "from lib.dashboard_pages import shell\n"
+        "from lib.dashboard_pages import mc_shell\n"
         "NAMES = ('PX_SCRIPT',)\n"
         "def test_reexport():\n"
         "    for name in NAMES:\n"
-        "        getattr(shell, name)\n",
+        "        getattr(mc_shell, name)\n",
         encoding="utf-8",
     )
     errors = inv.check_moved_helper_imports(tmp_path)
     assert errors == [
-        "lib/dashboard_pages/shell.py:1: unused import `PX_UNUSED` from `lib.dashboard_pages.common`; "
+        "lib/dashboard_pages/mc_shell.py:1: unused import `PX_UNUSED` from `lib.dashboard_pages.common`; "
         "delete it and import `PX_UNUSED` from `lib.dashboard_pages.common` where it is read"
     ]
 
 
-def test_moved_helper_import_lint_catches_an_unread_shell_pixel_name(tmp_path: Path) -> None:
+def test_moved_helper_import_lint_catches_an_unread_mc_shell_pixel_name(tmp_path: Path) -> None:
     pages = tmp_path / "lib" / "dashboard_pages"
     pages.mkdir(parents=True)
-    (pages / "shell.py").write_text(
+    (pages / "mc_shell.py").write_text(
         "from lib.dashboard_pages.common import PX_SCRIPT  # noqa: F401\n",
         encoding="utf-8",
     )

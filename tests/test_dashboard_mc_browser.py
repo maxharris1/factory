@@ -23,7 +23,7 @@ from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
-from tests import test_dashboard_tickets2 as tickets2_test
+from tests import test_dashboard_tickets as tickets_test
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
@@ -1288,7 +1288,7 @@ TICKETS_LAYOUT = r"""
 
 
 def _tickets_long_folded(tmp_path: Path) -> dict:
-    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    snap = tickets_test._folded_snapshot(_snapshot(tmp_path))
     repo = "north/interdepartmentalnotificationdeliveryconfiguration"
     template = dict(snap["tickets"][0])
     snap["tickets"].append(dict(
@@ -1307,7 +1307,7 @@ def _tickets_long_folded(tmp_path: Path) -> dict:
 
 
 def test_tickets_log_fold_opens_lists_tickets_and_stays_open_across_a_poll(tmp_path: Path) -> None:
-    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    snap = tickets_test._folded_snapshot(_snapshot(tmp_path))
     fold_js = r"""
     (() => {
       const det = document.querySelector('#mc-tk-log-body details.mc-tk-fold');
@@ -1338,7 +1338,7 @@ def test_tickets_log_fold_opens_lists_tickets_and_stays_open_across_a_poll(tmp_p
 
 
 def test_tickets_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
-    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    snap = tickets_test._folded_snapshot(_snapshot(tmp_path))
     with _chrome(tmp_path, snapshot=snap) as (chrome, site):
         chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
         _open(chrome, site, "tickets.html")
@@ -1391,7 +1391,7 @@ def test_tickets_wraps_cleanly_at_390_without_horizontal_scroll(tmp_path: Path) 
 
 
 def test_tickets_panel_titles_sit_on_one_line_with_their_square_at_390(tmp_path: Path) -> None:
-    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    snap = tickets_test._folded_snapshot(_snapshot(tmp_path))
     js = r"""
     (() => Object.fromEntries(['mc-tk-open', 'mc-tk-shipped', 'mc-tk-log'].map(id => {
       const span = document.querySelector('#' + id + ' h2 > span:first-child');
@@ -1409,7 +1409,7 @@ def test_tickets_panel_titles_sit_on_one_line_with_their_square_at_390(tmp_path:
 
 
 def test_tickets_renders_real_snapshot_data_only_in_chrome(tmp_path: Path) -> None:
-    snap = tickets2_test._folded_snapshot(_snapshot(tmp_path))
+    snap = tickets_test._folded_snapshot(_snapshot(tmp_path))
     with _chrome(tmp_path, snapshot=snap) as (chrome, site):
         _open(chrome, site, "tickets.html")
         chrome.run("document.querySelector('#mc-tk-shipped-body details summary').click(); true")
@@ -1421,7 +1421,7 @@ def test_tickets_renders_real_snapshot_data_only_in_chrome(tmp_path: Path) -> No
     for label, text in (("board", board_text), ("table", table_text)):
         assert not re.search(r"\[[^\]]*\]", text), (label, re.search(r"\[[^\]]*\]", text))
         assert not re.search(r"\bNEW\b", text), label
-        for sample in tickets2_test.ARTBOARD_SAMPLES:
+        for sample in tickets_test.ARTBOARD_SAMPLES:
             assert sample not in text, (label, sample)
 
 

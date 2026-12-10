@@ -1084,7 +1084,7 @@ def _qa_lane_snapshot(tmp_path: Path) -> dict:
 @needs_node
 def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(tmp_path: Path) -> None:
     from tests.test_dashboard_floor import QA_ROW, _block, _work
-    from tests.test_dashboard_tickets2 import _panel_body
+    from tests.test_dashboard_tickets import _panel_body
     snapshot = _qa_lane_snapshot(tmp_path)
     server_floor = _block(_work(render_pages(snapshot)[FLOOR_PAGE]), QA_ROW)
     script_floor = _block(_run_page(tmp_path / "floor", snapshot, "floor", ["fl-work"])["html"]["fl-work"], QA_ROW)

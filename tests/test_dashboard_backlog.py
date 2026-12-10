@@ -28,7 +28,7 @@ from tests.dashboard_test_support import POLL_HARNESS, _snapshot, run_harness
 from tests.test_dashboard_pixelstrip import _node, needs_node
 from tests.test_dashboard_static import _serve
 from tests.test_dashboard_story import _query, _story
-from tests.test_dashboard_tickets2 import _css_selectors
+from tests.test_dashboard_tickets import _css_selectors
 
 PACK = Path(__file__).parent / "fixtures" / "dashboard_backlog" / "status.json"
 C = "maxharris1/cleffy"
