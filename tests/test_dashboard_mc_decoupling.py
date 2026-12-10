@@ -15,8 +15,8 @@ PAGES_PKG = ("lib", "dashboard_pages")
 JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
-    "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes", "cockpit",
-    "activity", "tickets", "shell", "counts", "routing", "routing_editor", "usage_chip",
+    "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes",
+    "activity", "tickets", "shell", "routing", "routing_editor", "usage_chip",
 })
 DECOUPLED_MODULES = (
     "machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2",
@@ -32,7 +32,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.mc_shell", "lib.dashboard_pages.usage_chip",
     "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
     "lib.dashboard_pages.ci",
-    "lib.dashboard_pages.backlog", "lib.dashboard_pages.cockpit",
+    "lib.dashboard_pages.backlog",
     "lib.dashboard_pages.activity", "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
     "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
@@ -239,7 +239,6 @@ COCKPIT_TO_SESSION_DRAWER = frozenset({"CK_QA_PATH", "ckSafeQaUrl", "ckRunUrl", 
     pytest.param("settings.js", "machine.js", SETTINGS_TO_MACHINE, id="settings-machine"),
     pytest.param("system_log.js", "accounts.js", SYSTEM_LOG_TO_ACCOUNTS, id="system_log-accounts"),
     pytest.param("settings.js", "common_head.js", SETTINGS_TO_COMMON_HEAD, id="settings-common_head"),
-    pytest.param("cockpit.js", "session_drawer.js", COCKPIT_TO_SESSION_DRAWER, id="cockpit-session_drawer"),
 ])
 def test_legacy_and_mc_helper_js_bindings_are_disjoint(
     legacy: str, owner: str, moved: frozenset[str],
@@ -249,6 +248,15 @@ def test_legacy_and_mc_helper_js_bindings_are_disjoint(
     shared = legacy_names & owner_names
     assert not shared, sorted(shared)
     assert moved <= owner_names
+
+
+def test_session_drawer_owns_the_media_gallery() -> None:
+    assert COCKPIT_TO_SESSION_DRAWER <= _js_top_level_names(JS_DIR / "session_drawer.js")
+    css = (REPO_ROOT / "lib" / "dashboard_static" / "css" / "session_drawer.css").read_text(encoding="utf-8")
+    rules = {line.split("{", 1)[0] for line in css.splitlines() if "{" in line}
+    assert {
+        ".ck-gallery", ".ck-media", ".ck-media img,.ck-media video", ".ck-media figcaption", ".ck-media figcaption a",
+    } <= rules
 
 
 @pytest.mark.parametrize("legacy", ["efficiency.js", "telemetry.js"])
@@ -293,9 +301,8 @@ def test_slots_and_lanes_js_bindings_are_disjoint() -> None:
     assert "var LANES" not in lanes_js
 
 
-def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
+def test_backlog_waits_on_you_rows() -> None:
     backlog = importlib.import_module("lib.dashboard_pages.backlog")
-    cockpit = importlib.import_module("lib.dashboard_pages.cockpit")
 
     matching = [
         {"repo": "org/app", "ticket_id": "1", "state": "waiting-max"},
@@ -312,18 +319,16 @@ def test_backlog_waits_on_you_matches_cockpit_inbox_tickets() -> None:
     ]
 
     valid_snap = {"tickets": [*matching, *non_matching]}
-    assert {id(r) for r in backlog._waits_on_you_rows(valid_snap)} == {id(r) for r in cockpit.inbox_tickets(valid_snap)}
     assert {r["ticket_id"] for r in backlog._waits_on_you_rows(valid_snap)} == {"1", "2", "3", "4"}
     assert backlog._context(valid_snap, []).you == {
-        k for r in cockpit.inbox_tickets(valid_snap) for k in backlog._row_keys(r)
+        k for r in backlog._waits_on_you_rows(valid_snap) for k in backlog._row_keys(r)
     }
 
     mixed_snap = {"tickets": [None, "bad", *matching, *non_matching]}
-    assert {id(r) for r in backlog._waits_on_you_rows(mixed_snap)} == {id(r) for r in cockpit.inbox_tickets(mixed_snap)}
+    assert {r["ticket_id"] for r in backlog._waits_on_you_rows(mixed_snap)} == {"1", "2", "3", "4"}
 
     for empty_snap in ({}, {"tickets": []}, {"tickets": None}):
         assert backlog._waits_on_you_rows(empty_snap) == []
-        assert cockpit.inbox_tickets(empty_snap) == []
 
 
 def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> None:
@@ -426,11 +431,10 @@ MC_SCRIPTS = (
 
 def test_mc_scripts_load_before_legacy_scripts() -> None:
     import lib.dashboard_page as dashboard_page
-    from lib.dashboard_pages import common, counts, lanes, mc_shell, slots, tickets
+    from lib.dashboard_pages import common, lanes, mc_shell, slots
 
     assert dashboard_page.SCRIPT.startswith(common.SCRIPT_HEAD + common.SCRIPT_GITHUB + mc_shell.SCRIPT)
     assert dashboard_page.SCRIPT.endswith(common.SCRIPT_TAIL)
-    assert tickets.SCRIPT_TICKETS + counts.SCRIPT in dashboard_page.SCRIPT
     assert slots.SCRIPT + lanes.SCRIPT in dashboard_page.SCRIPT
 
 
