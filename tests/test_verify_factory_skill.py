@@ -567,6 +567,16 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         hit = match_pr_surface([path], feature_map=feature_map)
         assert "dashboard-mission-control" in hit.source_path_journeys, path
 
+    retired_tickets_paths = (
+        "lib/dashboard_pages/tickets.py",
+        "lib/dashboard_static/js/tickets.js",
+        "lib/dashboard_static/css/tickets.css",
+    )
+    for retired in retired_tickets_paths:
+        assert retired not in mc_source_paths, retired
+        hit = match_pr_surface([retired], feature_map=feature_map)
+        assert "dashboard-mission-control" not in hit.source_path_journeys, retired
+
     all_seeded = cli_source_paths | backlog_source_paths | mc_source_paths
     for qa_only in (
         "lib/dashboard_static/js/accounts.js",
