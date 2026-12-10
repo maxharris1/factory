@@ -1744,11 +1744,6 @@ def _editor_harness(session: dict | None, replies: list[dict] | None = None) -> 
             .replace(ACT_KEY, SET_ACTION + READ_ACTION + ACT_KEY).replace(*SCOPED_PICK))
 
 
-def _drive(tmp_path, snapshot, actions=(), *, session=SIGNED_IN, ids=("routing-editor",), replies=()) -> dict:
-    return run_harness(tmp_path / "run", _editor_harness(session, replies), page_script(snapshot.get("statechart")),
-                       snapshot, "health", list(ids), list(actions))
-
-
 def _posts(out) -> list[dict]:
     return [step["post"] for step in out["steps"] if "post" in step]
 
@@ -1772,14 +1767,6 @@ def _with_results(snapshot, *rows, at=None):
     copied["generated_at_epoch"] = snapshot["generated_at_epoch"] + 5 if at is None else at
     copied["settings"] = {"results": list(rows)}
     return copied
-
-
-def _ctl(harness, role, what="percent"):
-    return {"attr": {"aria-label": f"{harness} {role} {what}"}}
-
-
-def _diff(harness):
-    return {"attr": {"aria-label": f"{harness} difficulty"}}
 
 
 def _set(spec, **props):

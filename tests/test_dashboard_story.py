@@ -850,17 +850,11 @@ def test_the_comment_button_posts_through_api_comment(tmp_path: Path) -> None:
 
 
 @needs_node
-@pytest.mark.parametrize(("page", "harness", "query"), [
-    ("story", STORY_HARNESS, _query(RUNNING)),
-    ("ticket", HARNESS, "#t=" + urllib.parse.quote(RUNNING, safe="")),
-])
-def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(
-    tmp_path: Path, page: str, harness: str, query: str,
-) -> None:
+def test_a_posted_comment_keeps_a_draft_typed_while_it_was_sending(tmp_path: Path) -> None:
     snapshot = _with_ci(_fixture(tmp_path), "601")
     script = render_static_assets(snapshot)["app.js"]
-    out = run_harness(tmp_path, _draft_harness(harness), script, snapshot, page, STORY_IDS + ["ticketview"], [],
-                      query, tickets_json(snapshot))
+    out = run_harness(tmp_path, _draft_harness(STORY_HARNESS), script, snapshot, "story", STORY_IDS, [],
+                      _query(RUNNING), tickets_json(snapshot))
     sent = out["steps"][-1]
     assert [post["body"]["body"] for post in sent["posts"]] == ["looks good"]
     assert sent["draft"] == "unsent follow-up"

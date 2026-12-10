@@ -56,7 +56,6 @@ Locate repo chips with `[role="group"][aria-label="Filter the list"] button[data
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_pages/backlog.py`
 - `lib/dashboard_pages/mc_shell.py`
-- `lib/dashboard_pages/shell.py`
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/backlog.js`
 - `lib/dashboard_static/js/mc_shell.js`

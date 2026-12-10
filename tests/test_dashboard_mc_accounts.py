@@ -4432,20 +4432,6 @@ def test_plan_add_changed_refusal_keeps_addition_then_discard_and_reset(tmp_path
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "defaults"])
 def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
     snapshot = (live_editor._saved if saved else live_editor._defaults)(tmp_path / "db")
-    expected = {
-        "claude": {"difficulty": "easy", "build": 45 if saved else 70, "review": 55 if saved else 5},
-        "codex": {"difficulty": "any", "build": 30 if saved else 5, "review": 45 if saved else 95},
-        "cursor": {"difficulty": "any"} if saved else {"difficulty": "any", "build": 0, "review": 0},
-        "gemini": {"difficulty": "easy" if saved else "hard", "build": 25, "review": 0},
-    }
-    edits = [
-        live_editor._set(live_editor._ctl(harness, role), value=str(row[role]))
-        for harness, row in expected.items() for role in ("build", "review") if role in row
-    ]
-    health = live_editor._drive(
-        tmp_path / "health", snapshot, edits + [live_editor._set(live_editor._diff("claude"), value="easy"),
-                                                SAVE_MIX, SETTLE], replies=[QUEUED_REPLY],
-    )
     accounts_out = _drive_mix(tmp_path / "accounts", snapshot, [
         ["read", live_editor.SAVE], ["click", MORE_CODEX], live_editor._set(CLAUDE_LEAN, value="easy"),
         ["click", {"attr": {"data-role": "review"}}],
@@ -4461,10 +4447,6 @@ def test_mix_save_matches_the_live_editor_request(tmp_path, saved):
         "gemini": {"difficulty": "easy" if saved else "hard", "build": 25, "review": 0,
                    "plan": 0, "orchestrate": 0, "qa": 0},
     }
-    assert live_editor._posts(health) == [{
-        "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
-        "body": {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": expected},
-    }]
     assert live_editor._posts(accounts_out) == [{
         "url": "/api/settings", "method": "POST", "csrf": SIGNED_IN["csrf"],
         "body": {"target": "routing", "op": "save", "expect": 1 if saved else None, "value": accounts_expected},

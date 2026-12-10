@@ -12,7 +12,7 @@ import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
     activity, backlog, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
-    routing_editor, session_drawer, settings, shell, slots, story, system, ticket_detail, tickets,
+    routing_editor, session_drawer, settings, slots, story, system, ticket_detail, tickets,
     usage_chip,
 )
 from tests.golden.pages import (
@@ -34,8 +34,8 @@ MC_PAGE_ORDER = (
 )
 
 CSS_ORDER = (
-    (common, "CSS_BASE"), (shell, "CSS"), (common, "CSS_PANEL"), (slots, "CSS"), (lanes, "CSS"),
-    (common, "CSS_PARTS"), (shell, "CSS_NAV"), (system, "CSS"), (ticket_detail, "CSS"),
+    (common, "CSS_BASE"), (common, "CSS_PANEL"), (slots, "CSS"), (lanes, "CSS"),
+    (common, "CSS_PARTS"), (system, "CSS"), (ticket_detail, "CSS"),
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
@@ -44,7 +44,7 @@ CSS_ORDER = (
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
-    (common, "SCRIPT_HEAD"), (common, "SCRIPT_GITHUB"), (mc_shell, "SCRIPT"), (shell, "SCRIPT"), (slots, "SCRIPT"),
+    (common, "SCRIPT_HEAD"), (common, "SCRIPT_GITHUB"), (mc_shell, "SCRIPT"), (slots, "SCRIPT"),
     (lanes, "SCRIPT"), (ci, "SCRIPT"), (activity, "SCRIPT"),
     (tickets, "SCRIPT_TICKETS"), (counts, "SCRIPT"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
@@ -57,20 +57,12 @@ SCRIPT_ORDER = (
 )
 
 NAMES = (
-    "POLL_MS", "FONT_DIR", "FONTS", "CSS", "SCRIPT", "PX_SCRIPT", "font_faces", "px_script",
-    "page_script", "PAGES", "LIVE_PAGES", "_PAGE_NAMES", "LIST_MAX", "_BOTS", "_e", "PX_EFFECTS", "PX_ONESHOTS",
-    "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN", "_PX_LINK", "PX_STATE", "PX_ACTIONS",
-    "_PX_HEX", "px_table", "px_state", "_px_progress", "px_frame", "_fixed3", "px_strip",
-    "px_job_strip", "duration", "_num", "_short", "_ticket", "_job_label", "anchor",
-    "_b", "_span", "_bot", "_chip", "_panel", "_feed", "_when", "_topbar", "header_load", "_band",
-    "_attention_strip", "STATUS_LINKS", "STATUS_ABSENT_LINK", "shell_table", "version_drift",
-    "_segment", "_count", "status_segments", "_statusline", "_FEEDER_STATE", "_feeder",
-    "_linear_webhook", "_JOB_STATE", "_state_chip", "_slot", "lane_devices", "_lanes", "_queue_lane", "_just_happened", "_intake",
-    "_ATTENTION", "_HEALTH_LINK", "_health_link", "_attention", "_relay", "relay_threads",
-    "_VERDICT", "_td", "_tickets", "_log", "_POLL_STATE", "_BUDGET_STATE",
-    "_health", "_HEALTH_STATE", "_ANCHOR", "_anchor_attr", "_components", "_no_waiter",
-    "_savings", "_board", "_detail_model", "_PANELS", "_page", "render_pages", "TELEMETRY_CSS", "TELEMETRY_SCRIPT",
-    "rollup_panel", "CODE_COMPONENTS", "label",
+    "POLL_MS", "FONT_DIR", "FONTS", "CSS", "SCRIPT", "PX_SCRIPT", "font_faces", "px_script", "page_script", "PAGES",
+    "LIST_MAX", "_BOTS", "_e", "PX_EFFECTS", "PX_ONESHOTS", "PX_BOT_TINTS", "PX_FALLBACK", "_PX_BAD", "PX_BROKEN",
+    "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table", "px_state", "_px_progress", "px_frame", "_fixed3",
+    "px_strip", "px_job_strip", "duration", "_num", "_short", "_ticket", "_job_label", "anchor", "_b", "_span", "_bot",
+    "_chip", "_panel", "_feed", "_when", "shell_table", "_JOB_STATE", "_state_chip", "_td", "render_pages",
+    "TELEMETRY_CSS", "TELEMETRY_SCRIPT",
 )
 
 

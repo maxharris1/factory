@@ -67,7 +67,7 @@ def test_this_repos_factory_md_sets_two_holders_and_its_exclusive_paths() -> Non
             "model/",
             "lib/dispatch/qa.py",
             "lib/brief/review.py",
-            "lib/dashboard_pages/shell.py",
+            "lib/dashboard_pages/mc_shell.py",
             "lib/dashboard_page.py",
         ),
     )

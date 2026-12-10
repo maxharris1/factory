@@ -15,11 +15,7 @@ from pathlib import Path
 from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (  # noqa: F401
     activity, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, qa_evidence,
-    routing, routing_editor, session_drawer, settings, shell, slots, story, system, ticket_detail, tickets,
-    usage_chip,
-)
-from lib.dashboard_pages.activity import (  # noqa: F401
-    _ATTENTION, _HEALTH_LINK, _VERDICT, _attention, _health_link, _relay, relay_threads,
+    routing, routing_editor, session_drawer, settings, slots, story, system, ticket_detail, tickets, usage_chip,
 )
 from lib.dashboard_pages.common import (  # noqa: F401
     _BOTS, _JOB_STATE, _PX_BAD, _PX_HEX, _PX_LINK, LIST_MAX, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS,
@@ -27,28 +23,9 @@ from lib.dashboard_pages.common import (  # noqa: F401
     _px_progress, _short, _span, _state_chip, _td, _ticket, _when, anchor, duration, px_frame, px_job_strip,
     px_script, px_state, px_strip, px_table,
 )
-from lib.dashboard_pages.efficiency import _savings  # noqa: F401
-from lib.dashboard_pages.lanes import (  # noqa: F401
-    _FEEDER_STATE, TILE_STATE, _feeder, _intake, _just_happened, _lanes, _linear_webhook,
-    _queue_lane, _slot, intake_groups, lane_devices, lanes_script, probe_down, queue_speed,
-)
-from lib.dashboard_pages.mc_shell import MC_NAV, MC_PAGES, McPage, mc_page  # noqa: F401
-from lib.dashboard_pages.shell import (  # noqa: F401
-    _PAGE_NAMES, _PANELS, LIVE_PAGES, NAV_PAGES, STATUS_ABSENT_LINK, STATUS_LINKS, _attention_strip, _band, _count,
-    _page, _segment, _statusline, _topbar, header_load, shell_table, status_segments, strip_model,
-)
-from lib.dashboard_pages.system import (  # noqa: F401
-    _ANCHOR, _BUDGET_STATE, _HEALTH_STATE, _LOG_KINDS, _POLL_STATE, _anchor_attr, _components,
-    _drift, _health, _log, _log_row, _no_waiter, _rules, _versions, version_drift, version_groups,
-)
-from lib.dashboard_pages.ticket_detail import _detail_model  # noqa: F401
-from lib.dashboard_pages.tickets import _board, _tickets  # noqa: F401
-from lib.dashboard_telemetry import (  # noqa: F401
-    TELEMETRY_CSS, TELEMETRY_SCRIPT, rollup_panel,
-)
+from lib.dashboard_pages.mc_shell import MC_NAV, MC_PAGES, McPage, mc_page, shell_table  # noqa: F401
+from lib.dashboard_telemetry import TELEMETRY_CSS, TELEMETRY_SCRIPT
 from lib.dashboard_static import STATIC_ASSETS, auth_script
-from lib.health import CODE_COMPONENTS  # noqa: F401
-from lib.pr_title import label  # noqa: F401
 
 POLL_MS = 1500
 
@@ -64,14 +41,14 @@ FONTS = (
 )
 
 CSS = "".join((
-    common.CSS_BASE, shell.CSS, common.CSS_PANEL, slots.CSS, lanes.CSS, common.CSS_PARTS, shell.CSS_NAV,
+    common.CSS_BASE, common.CSS_PANEL, slots.CSS, lanes.CSS, common.CSS_PARTS,
     system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
     routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
     inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
-    common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, shell.SCRIPT, slots.SCRIPT, lanes.SCRIPT, ci.SCRIPT,
+    common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, slots.SCRIPT, lanes.SCRIPT, ci.SCRIPT,
     activity.SCRIPT, tickets.SCRIPT_TICKETS, counts.SCRIPT, system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT,
     usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT, routing_editor.SCRIPT, cockpit.SCRIPT, story.SCRIPT_CORE,
     ticket_detail.SCRIPT,
@@ -106,7 +83,7 @@ def _flowmap_json(chart: dict | None) -> str:
 
 def page_script(chart: dict | None) -> str:
     return (
-        lanes_script(SCRIPT).replace("__TELEMETRY__", TELEMETRY_SCRIPT)
+        lanes.lanes_script(SCRIPT).replace("__TELEMETRY__", TELEMETRY_SCRIPT)
         .replace("__PIXELSTRIP__", px_script())
         .replace("__SHELL__", json.dumps(shell_table(), separators=(",", ":")))
         .replace("__POLL_MS__", str(POLL_MS))
@@ -139,5 +116,5 @@ def render_page(snapshot: dict, name: str) -> str:
     """One page of PAGES."""
     mc = next((mc for mc in MC_PAGES if mc.name == name), None)
     if mc is None:
-        return _page(snapshot, name)
+        raise KeyError(name)
     return floor.floor_page(snapshot) if mc is floor.FLOOR else mc_page(snapshot, mc)

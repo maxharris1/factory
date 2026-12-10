@@ -51,7 +51,6 @@ The site's rows are in `acme/app`. Read each group's order from the `data-key` a
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_pages/backlog.py`
 - `lib/dashboard_pages/mc_shell.py`
-- `lib/dashboard_pages/shell.py`
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/mc_shell.js`
 - `lib/dashboard_static/js/common_tail.js`
