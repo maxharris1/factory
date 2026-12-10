@@ -11,9 +11,8 @@ when configured, pushes it out. Paths:
   --machines else the checkout's machines.yml, when present
   --evals-dir else $ORCH_STATE_DIR/evals, else ~/.local/state/factory/evals
 
-`snapshot` writes status.json, the live pages (index.html, job.html,
-activity.html, efficiency.html, evals.html, health.html, settings.html,
-ticket.html), the new shell's pages (floor.html, inbox.html, backlog.html,
+`snapshot` writes status.json, the live pages (index.html, ticket.html),
+the new shell's pages (floor.html, inbox.html, backlog.html,
 tickets.html, story.html, report.html, machine.html, accounts.html),
 tickets.json (a record per
 tracked ticket), inbox.json (a packet per ticket waiting on Max) and evals.json (the newest weekly eval reports in the evals

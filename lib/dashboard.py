@@ -3,8 +3,7 @@
 `orch dashboard snapshot` opens the dispatcher database with a SQLite
 `mode=ro` URI and reads the tail of poller.log. It never writes either.
 It writes status.json, the self-contained pages (PAGES: index.html,
-job.html, activity.html, efficiency.html, evals.html, health.html, settings.html, ticket.html and the
-new shell's eight; see lib/dashboard_page.py), tickets.json and inbox.json to an output directory, each
+ticket.html and the new shell's eight; see lib/dashboard_page.py), tickets.json and inbox.json to an output directory, each
 atomically (temp file in the same directory, fsync, then rename), as one
 set: a failed rename puts back every file already renamed. Each page's inline script fetches status.json every 1 to 2
 seconds and updates in place. The Evals table is not in status.json; the
@@ -3869,7 +3868,7 @@ def write_snapshot_pages(out_dir: Path, snapshot: dict) -> tuple[Path, ...]:
     bundle when the snapshot has none, with the snapshot's generated_at_epoch
     so the page can tell an evals.json older than status.json; status.json and
     the static assets are written from the rest of the snapshot, and the pages from the rest plus the
-    eval bundle, so evals.html draws the weekly table. Each
+    eval bundle, so report.html draws the weekly table. Each
     file is written to a temp file in the same directory and fsynced, then
     renamed into place, status.json first. If a later rename fails, every file
     already renamed is put back as it was (or removed if there was none), so the

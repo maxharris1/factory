@@ -2026,10 +2026,11 @@ def test_html_escapes_markup_from_the_database(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
         add_poll_error(connection, "<script>alert(1)</script>")
-    pages = dashboard.render_pages(collect_snapshot(db, log, now=NOW))
+    snapshot = collect_snapshot(db, log, now=NOW)
+    pages = dashboard.render_pages(snapshot)
     for html in pages.values():
         assert "<script>alert(1)</script>" not in html
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in pages["health.html"]
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in dashboard.render_page(snapshot, "health.html")
 
 
 def test_unknown_enum_values_are_not_echoed(tmp_path: Path) -> None:
@@ -2075,8 +2076,8 @@ def test_write_snapshot_is_atomic_and_leaves_no_temp_files(
 
     monkeypatch.setattr(dashboard.os, "replace", spy)
     paths = dashboard.write_snapshot_pages(out, snapshot)
-    names = ["status.json", *dashboard.STATIC_ASSETS, "index.html", "job.html", "activity.html", "efficiency.html",
-             "health.html", "evals.html", "settings.html", "ticket.html", *MC_PAGES, "tickets.json", "inbox.json", "evals.json"]
+    names = ["status.json", *dashboard.STATIC_ASSETS, "index.html", "ticket.html", *MC_PAGES, "tickets.json", "inbox.json",
+             "evals.json"]
     assert [target for _, target in replaced] == names
     assert all(source.startswith(".") for source, _ in replaced)
     assert paths == tuple(out / name for name in names)
@@ -2130,10 +2131,10 @@ def test_failed_last_page_write_keeps_every_previous_file(tmp_path: Path, monkey
     snapshot = snapshot_for(tmp_path)
     out = tmp_path / "out"
     out.mkdir()
-    old = {"status.json": "old status", "index.html": "old index", "job.html": "old job"}
+    old = {"status.json": "old status", "index.html": "old index", "tickets.html": "old tickets"}
     for name, text in old.items():
         (out / name).write_text(text, encoding="utf-8")
-    _fail_replacing(monkeypatch, "job.html")
+    _fail_replacing(monkeypatch, "tickets.html")
     with pytest.raises(OSError, match="disk full"):
         write_snapshot(out, snapshot)
     # Pages published before the failure are put back, or removed when they
@@ -2194,8 +2195,8 @@ def test_cli_snapshot_writes_both_files(tmp_path: Path) -> None:
         "dashboard", "snapshot", "--db", str(db), "--log", str(log), "--out", str(out)
     )
     assert result.returncode == 0, result.stderr
-    names = ["status.json", *dashboard.STATIC_ASSETS, "index.html", "job.html", "activity.html", "efficiency.html",
-             "health.html", "evals.html", "settings.html", "ticket.html", *MC_PAGES, "tickets.json", "inbox.json", "evals.json"]
+    names = ["status.json", *dashboard.STATIC_ASSETS, "index.html", "ticket.html", *MC_PAGES, "tickets.json", "inbox.json",
+             "evals.json"]
     assert sorted(path.name for path in out.iterdir()) == sorted(names)
     status = json.loads((out / "status.json").read_text(encoding="utf-8"))
     assert status["queue"]["totals"]["queued"] == 2
@@ -2310,7 +2311,7 @@ def test_card_says_handed_off_in_linear_with_time(tmp_path: Path) -> None:
     assert [tile["ticket"]["ticket_id"] for tile in found["shelf"]["tiles"]] == ["AUT-2282"]
     assert (found["shelf"]["merged"], found["shelf"]["handed"]) == (0, 1)
     assert all(not col["cards"] for col in found["columns"])
-    page = dashboard.render_pages(snapshot)["job.html"]
+    page = dashboard.render_page(snapshot, "job.html")
     tile = re.search(r'<a class="tk-tile"[^>]*data-ticket="[^"]*AUT-2282"[^>]*>.*?</a>', page).group(0)
     assert '<span class="tk-ago">handed off in Linear 2h 00m ago</span>' in tile
     assert "handed off in Linear 2h 00m ago · In Review · 6 revise rounds" in tile

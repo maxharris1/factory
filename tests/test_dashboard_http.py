@@ -57,6 +57,19 @@ def site(tmp_path: Path) -> Path:
     return root
 
 
+def _request(port: int, path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        connection.putrequest(method, path, skip_accept_encoding=True)
+        connection.endheaders()
+        response = connection.getresponse()
+        body = response.read()
+        headers = {key.lower(): value for key, value in response.getheaders()}
+        return response.status, headers, body
+    finally:
+        connection.close()
+
+
 @pytest.fixture
 def get(site: Path):
     server = server_module.make_server("127.0.0.1", 0, site)
@@ -65,16 +78,7 @@ def get(site: Path):
     port = server.server_address[1]
 
     def request(path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            connection.putrequest(method, path, skip_accept_encoding=True)
-            connection.endheaders()
-            response = connection.getresponse()
-            body = response.read()
-            headers = {key.lower(): value for key, value in response.getheaders()}
-            return response.status, headers, body
-        finally:
-            connection.close()
+        return _request(port, path, method)
 
     yield request
     server.shutdown()
@@ -90,17 +94,58 @@ def test_serves_index_at_root_and_by_name(get) -> None:
         assert headers["content-type"] == "text/html; charset=utf-8"
 
 
-@pytest.mark.parametrize("name", ["activity.html", "efficiency.html", "evals.html", "job.html", "health.html",
-                                  "ticket.html", "settings.html"])
-def test_serves_the_other_pages(site: Path, get, name: str) -> None:
-    status, _, _ = get(f"/{name}")
-    assert status == 404  # not written yet
-    (site / name).write_text(f"<!doctype html><title>{name}</title>", encoding="utf-8")
-    status, headers, body = get(f"/{name}")
+def test_serves_the_ticket_page(site: Path, get) -> None:
+    assert get("/ticket.html")[0] == 404
+    (site / "ticket.html").write_text("<!doctype html><title>ticket</title>", encoding="utf-8")
+    status, headers, body = get("/ticket.html")
     assert status == 200
-    assert body.decode() == f"<!doctype html><title>{name}</title>"
+    assert body.decode() == "<!doctype html><title>ticket</title>"
     assert headers["content-type"] == "text/html; charset=utf-8"
-    assert get(f"/{name}/x")[0] == 404
+    assert get("/ticket.html/x")[0] == 404
+
+
+RETIRED = {
+    "job.html": "tickets.html",
+    "activity.html": "tickets.html",
+    "efficiency.html": "report.html",
+    "evals.html": "report.html",
+    "health.html": "machine.html",
+    "settings.html": "accounts.html",
+}
+REDIRECT_QUERY = "ticket=a%2Fb%231&x=1"
+
+
+def _assert_redirect(answer: tuple[int, dict[str, str], bytes], location: str) -> None:
+    status, headers, body = answer
+    assert (status, headers["location"], body, headers["content-length"]) == (301, location, b"", "0")
+    for name, value in server_module.SECURITY_HEADERS.items():
+        assert headers[name.lower()] == value, name
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("query", ["", REDIRECT_QUERY])
+@pytest.mark.parametrize(("name", "target"), RETIRED.items())
+def test_old_page_redirects_even_over_a_stale_file(
+    site: Path, get, name: str, target: str, query: str, method: str
+) -> None:
+    (site / name).write_text("<!doctype html><title>stale</title>", encoding="utf-8")
+    path, location = (f"/{name}?{query}", f"{target}?{query}") if query else (f"/{name}", target)
+    _assert_redirect(get(path, method), location)
+
+
+def test_the_redirect_table_names_only_retired_pages() -> None:
+    assert {path.lstrip("/"): target for path, target in server_module.REDIRECTS.items()} == RETIRED
+    assert not set(RETIRED) & set(server_module.PAGES)
+    assert set(RETIRED.values()) <= set(server_module.PAGES)
+
+
+def test_old_page_redirects_before_read_auth(serve_actions) -> None:
+    port = serve_actions(require_auth_reads=True).port
+    assert _request(port, "/tickets.html")[0] == 401
+    for name, target in RETIRED.items():
+        for method in ("GET", "HEAD"):
+            _assert_redirect(_request(port, f"/{name}", method), target)
+            _assert_redirect(_request(port, f"/{name}?{REDIRECT_QUERY}", method), f"{target}?{REDIRECT_QUERY}")
 
 
 def test_serves_status_json(get) -> None:
@@ -5905,6 +5950,43 @@ def _direct_fetch(port: int, path: str, method: str = "GET") -> tuple[int, str, 
         connection.close()
 
 
+def test_old_page_redirects_in_direct_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    with _serving(site, _direct_env(site, where.db)) as port:
+        for name, target in RETIRED.items():
+            for method in ("GET", "HEAD"):
+                _assert_redirect(_request(port, f"/{name}", method), target)
+                _assert_redirect(_request(port, f"/{name}?{REDIRECT_QUERY}", method), f"{target}?{REDIRECT_QUERY}")
+        assert _request(port, "/machine.html")[0] == 200
+
+
+def test_old_page_redirects_under_a_qa_lane_mount(tmp_path: Path) -> None:
+    from tests.dashboard_test_support import _snapshot
+    from tests.test_qa_dashboard_lane import _load_lane
+
+    lane = _load_lane()
+    root = tmp_path / "root"
+    root.mkdir()
+    server = server_module.make_server("127.0.0.1", 0, root)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    lane.MountedSite(tmp_path / "mnt", _snapshot(seed), "/ticket-qa").mount(server_module, server)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        for method in ("GET", "HEAD"):
+            answer = _request(port, "/ticket-qa/health.html?x=1", method)
+            _assert_redirect(answer, "machine.html?x=1")
+            assert urljoin("/ticket-qa/health.html?x=1", answer[1]["location"]) == "/ticket-qa/machine.html?x=1"
+            _assert_redirect(_request(port, "/ticket-qa/job.html", method), "tickets.html")
+        assert _request(port, "/ticket-qa/machine.html")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def _queued(port: int) -> int:
     code, _, body = _direct_fetch(port, "/status.json")
     assert code == 200, body
@@ -6801,7 +6883,7 @@ def test_replay_does_not_add_http_routes(tmp_path, monkeypatch, replay_root):
     job = "r-codex-review"
     add_telemetry(where.db, job, replay_dir=str(directory))
     with _serving(site, _direct_env(site, where.db, DASHBOARD_REPLAY_ROOT=str(replay_root))) as port:
-        for path in ("/status.json", "/tickets.json", "/job.html"):
+        for path in ("/status.json", "/tickets.json", "/tickets.html"):
             status, _, body = _direct_fetch(port, path)
             assert status == 200
             assert str(directory).encode() not in body and b"private-replay" not in body

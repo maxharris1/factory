@@ -84,6 +84,9 @@ def test_direct_bodies_equal_orch_dashboard_snapshot(
         assert source.read(name) == (out / name).read_bytes(), name
     assert json.loads(source.read("evals.json"))["weeks"]
     assert source.read("poller.log") is None
+    for retired in ("job.html", "activity.html", "efficiency.html", "evals.html", "health.html", "settings.html"):
+        assert retired not in SNAPSHOT_FILES
+        assert source.read(retired) is None
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
