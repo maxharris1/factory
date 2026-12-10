@@ -27,6 +27,7 @@ from tests.test_dashboard import NOW
 from tests.test_dashboard_story import STORY_IDS, _says
 from tests.dashboard_test_support import (
     CHROME,
+    FLOOR_PAGE,
     POLL_HARNESS as POLLING,
     RECORD,
     SHIPPED,
@@ -1085,7 +1086,7 @@ def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(t
     from tests.test_dashboard_floor import QA_ROW, _block, _work
     from tests.test_dashboard_tickets2 import _panel_body
     snapshot = _qa_lane_snapshot(tmp_path)
-    server_floor = _block(_work(render_pages(snapshot)["floor.html"]), QA_ROW)
+    server_floor = _block(_work(render_pages(snapshot)[FLOOR_PAGE]), QA_ROW)
     script_floor = _block(_run_page(tmp_path / "floor", snapshot, "floor", ["fl-work"])["html"]["fl-work"], QA_ROW)
     server_tickets = _panel_body(render_pages(snapshot)["tickets.html"])
     script_tickets = run_harness(

@@ -33,7 +33,7 @@ from tests.dashboard_test_support import (
     efficiency_snapshot as _snapshot,
     needs_node,
 )
-from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import FLOOR_PAGE, Browser, _page_with_status_stub, needs_chrome
 
 ORDER = ["headroom", "balance", "evals", "tokens", "rounds", "savings", "jobs-lifetime"]
 
@@ -190,7 +190,7 @@ FL_ROOM = re.compile(
 
 def _fl_headroom(tmp_path: Path, snapshot: dict, render: str) -> str:
     if render == "server":
-        return _inner(render_pages(snapshot)["floor.html"], "fl-headroom")
+        return _inner(render_pages(snapshot)[FLOOR_PAGE], "fl-headroom")
     return _run_page(tmp_path, snapshot, "floor", ["fl-headroom"])["html"]["fl-headroom"]
 
 
@@ -768,10 +768,12 @@ def test_who_is_working_is_gone(tmp_path: Path, render: str) -> None:
 def test_script_twins_match_the_server_render(tmp_path: Path, readings: bool, telemetry: object) -> None:
     snapshot = _snapshot(tmp_path, readings=readings, telemetry=WIDE if telemetry else ())
     pages = render_pages(snapshot)
-    for page, idents in (("report", ["mc-rp-tiles", "mc-rp-ship", "mc-rp-usage"]), ("floor", ["fl-headroom"])):
+    twins = (("report", "report.html", ["mc-rp-tiles", "mc-rp-ship", "mc-rp-usage"]),
+             ("floor", FLOOR_PAGE, ["fl-headroom"]))
+    for page, name, idents in twins:
         out = _run_page(tmp_path, snapshot, page, idents)
         for ident in idents:
-            assert out["html"][ident] == _inner(pages[f"{page}.html"], ident), ident
+            assert out["html"][ident] == _inner(pages[name], ident), ident
 
 
 LONG_REPO = "maxharris1/the-factory-dashboard-efficiency-page-on-a-phone"
@@ -1085,7 +1087,7 @@ def test_an_empty_factory_renders_every_panel(tmp_path: Path) -> None:
     for ident in ("week", "tiles", "ship", "usage", "models", "digest", "scorecard", "measures"):
         assert f'id="mc-rp-{ident}"' in page, ident
     assert "no shipped tickets yet" in page and "no finished jobs yet" in page
-    assert 'id="fl-headroom"' in pages["floor.html"]
+    assert 'id="fl-headroom"' in pages[FLOOR_PAGE]
 
 
 SHARED = (

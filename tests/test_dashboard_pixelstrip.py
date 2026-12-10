@@ -24,6 +24,7 @@ from lib.dashboard_pages import (
     tickets2,
 )
 from lib.dashboard import collect_snapshot
+from tests.dashboard_test_support import FLOOR_PAGE
 from tests.test_dashboard import NOW, seeded
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -650,11 +651,11 @@ def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
         gates = [key for key in own if key.startswith(("legend-", "gate-"))]
         work = [key for key in own if key.startswith(("meter-", "job-", "slot-", "ci-"))]
         cards = [key for key in own if key.startswith(("mc-tk-", "job-"))]
-        assert own == {"job.html": board, "activity.html": rows + relay, "floor.html": line + work,
+        assert own == {"job.html": board, "activity.html": rows + relay, FLOOR_PAGE: line + work,
                        "backlog.html": gates, "tickets.html": cards}.get(name, []), name
         if name == "tickets.html":
             assert len(cards) == html.count('class="mc-tk-item"') > 0, cards
-        if name == "floor.html":
+        if name == FLOOR_PAGE:
             assert work[0] == "meter-box" and any(key.startswith("job-") for key in work), work
         assert len(relay) == (html.count('class="rl-now ') - html.count('class="rl-now queued ') if name == "activity.html" else 0), name
         assert len(rows) == (html.count('class="at-row"') if name == "activity.html" else 0), name

@@ -31,6 +31,7 @@ from lib.queue import JobRequest, SQLiteJobQueue
 from lib.status import JobRow, SQLiteStatusReader, Status, render
 from lib.telemetry import EventLog, Scrubber, Session, stream_flags
 from lib.usage_readings import Reading, migrate, parse_get_usage, store
+from tests.dashboard_test_support import FLOOR_PAGE
 from tests.pool_helpers import ROOT
 from tests.test_hooks import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions, say, setup, ticket
 from tests.test_job_state import Poller
@@ -546,7 +547,7 @@ def test_the_dashboard_shows_a_limit_before_any_reading(tmp_path: Path) -> None:
     snapshot = collect_snapshot(db, log, now=now[0], machines_path=ROOT / "machines.yml")
     entry = next(e for e in snapshot["usage"]["accounts"] if e["harness"] == "claude")
     assert entry["state"] == "no telemetry"
-    page = render_pages(snapshot)["floor.html"].split("<script>")[0]
+    page = render_pages(snapshot)[FLOOR_PAGE].split("<script>")[0]
     headroom = re.search(r'<section\b[^>]*\bid="fl-headroom"[^>]*>.*?</section>', page, re.S)
     assert headroom
     assert f'<span class="fl-left bad">{entry["limit_label"]}</span>' in headroom.group(0)

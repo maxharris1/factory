@@ -30,6 +30,7 @@ from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.dashboard_test_support import (
     BAR,
     CHART,
+    FLOOR_PAGE,
     MINI,
     ROOT,
     _chart_source,
@@ -180,7 +181,7 @@ def test_every_hud_child_spans_the_whole_grid(tmp_path: Path) -> None:
 
 def test_main_page_slot_shows_ticket_bot_step_round_and_elapsed(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    work = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    work = _section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-work")
     card = _tile(work, snapshot, "h-review")
     assert card, work
     text = _text(card.group(0))
@@ -197,7 +198,7 @@ def test_a_linear_slot_shows_its_ticket_not_a_pr(tmp_path: Path) -> None:
         add_job(connection, "lin-build", state="running", repo="aut0-code/aut0",
                 ticket_id="AUT-7", created_at=NOW - 30)
     snapshot = collect_snapshot(db, log, now=NOW)
-    card = _tile(_section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work"), snapshot, "lin-buil")
+    card = _tile(_section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-work"), snapshot, "lin-buil")
     assert card
     text = _text(card.group(0))
     assert "AUT-7" in text and "ticket" not in text.split() and "PR" not in text.split()
@@ -269,7 +270,7 @@ def test_lane_uses_held_slots_when_more_than_running(tmp_path: Path) -> None:
     snapshot = _held_more_than_running(tmp_path)
     pc = next(row for row in snapshot["slots"]["devices"] if row["name"] == "pc")
     assert pc["held"] == 2
-    work = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    work = _section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-work")
     card = re.search(r'<div class="fl-dev[^"]*" data-device="pc">.*?(?=<div class="fl-dev[ "]|$)', work, re.S)
     assert card, work
     text = _text(card.group(0))
@@ -281,7 +282,7 @@ def test_lane_uses_held_slots_when_more_than_running(tmp_path: Path) -> None:
 def test_lane_uses_running_when_more_than_held(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     snapshot = collect_snapshot(db, log, now=NOW, machines_path=_machines(tmp_path))
-    work = _section(_no_script(render_pages(snapshot)["floor.html"]), "fl-work")
+    work = _section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-work")
     card = re.search(r'<div class="fl-dev[^"]*" data-device="box">.*?(?=<div class="fl-dev[ "]|$)', work, re.S)
     text = _text(card.group(0))
     # Two running box jobs, no device_slots rows: 2 used, 1 idle.
@@ -665,7 +666,7 @@ def test_every_page_reads_without_script(tmp_path: Path) -> None:
             if re.fullmatch(r"<section [^>]*\bhidden></section>", section):
                 continue
             assert re.search(r"<h2[ >]", section), (name, panel)
-    work = _text(_section(_no_script(pages["floor.html"]), "fl-work"))
+    work = _text(_section(_no_script(pages[FLOOR_PAGE]), "fl-work"))
     assert "cleffy#13" in work and "cleffy#14" in work
 
 
@@ -861,4 +862,4 @@ def test_jobs_on_a_database_without_ticket_tables_still_render(tmp_path: Path) -
     assert 'id="liverun-job-r-codex-"' in _story(
         tmp_path / "story", snapshot, _query(ticket_address(_job_row(snapshot, "r-codex-")))
     )
-    assert "3/3" in _text(_section(_no_script(pages["floor.html"]), "fl-work"))
+    assert "3/3" in _text(_section(_no_script(pages[FLOOR_PAGE]), "fl-work"))

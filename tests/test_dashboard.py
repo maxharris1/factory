@@ -24,7 +24,7 @@ from lib.dashboard import (
     render_html,
     write_snapshot,
 )
-from lib.dashboard_pages import backlog
+from lib.dashboard_pages import backlog, floor
 from lib.dashboard_pages import tickets as tickets_page
 from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatcher import Dispatcher
@@ -33,7 +33,8 @@ from lib.queue import SQLiteJobQueue, set_ticket_priority
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1_800_000_000.0
-MC_PAGES = ("floor.html", "inbox.html", "backlog.html", "tickets.html", "story.html", "report.html", "machine.html",
+FLOOR_PAGE = floor.FLOOR.name
+MC_PAGES = (FLOOR_PAGE, "inbox.html", "backlog.html", "tickets.html", "story.html", "report.html", "machine.html",
             "accounts.html")
 TRACKED_AT = NOW - 3600
 

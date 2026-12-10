@@ -41,14 +41,14 @@ from tests.test_dashboard_story import (
     _stop_fixture,
     _with_ci,
 )
-from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.dashboard_test_support import CHROME, FLOOR_PAGE, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 
 PAGES = [page.name for page in mc_shell.MC_PAGES]
 LINE = {f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")}
 STRIPS = {
-    "floor.html": {"caret", "band"} | LINE,
+    FLOOR_PAGE: {"caret", "band"} | LINE,
     "inbox.html": {"caret", "band"},
     "machine.html": {"caret", "band"},
     "report.html": {"caret", "band"},
@@ -153,7 +153,7 @@ PANELS = {"backlog.html": ["#bl-gates-body canvas"], "tickets.html": [".mc-tk-bo
           "machine.html": ["#mc-plumb .mc-m-kv"],
           "accounts.html": ["#mc-accounts h2", "#routing .mc-a-rt-wrap", "#rules .mc-a-rules"],
           "report.html": ["#mc-rp-usage .mc-rp-shipped"],
-          "floor.html": ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
+          FLOOR_PAGE: ["#fl-line canvas", "#fl-work canvas", "#fl-headroom canvas"]}
 
 
 def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
@@ -167,7 +167,7 @@ def _rerendered(chrome: _Chrome, site: _Site, name: str = "") -> None:
                         f"{panel} re-rendered by a poll")
 
 
-MOTION = ["floor.html", "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html", "report.html"]
+MOTION = [FLOOR_PAGE, "inbox.html", "backlog.html", "tickets.html", "machine.html", "accounts.html", "report.html"]
 
 
 BOT_GATE = "gate-maxharris1/cleffy#52"
@@ -196,7 +196,7 @@ def _full_floor(tmp_path: Path) -> dict:
 
 
 def _motion(tmp_path: Path, name: str, **opts):
-    if name == "floor.html":
+    if name == FLOOR_PAGE:
         return _chrome(tmp_path, height=3000, snapshot=_full_floor(tmp_path), **opts)
     if name == "accounts.html":
         return _chrome(tmp_path, overlay=json.loads(ACCOUNTS_PACK.read_text(encoding="utf-8")), **opts)
@@ -217,7 +217,7 @@ def _strip_keys(site: _Site, name: str) -> set[str]:
 
 def _strips(site: _Site, name: str) -> set[str]:
     keys = _strip_keys(site, name)
-    if name == "floor.html":
+    if name == FLOOR_PAGE:
         groups = [{key for key in keys if key.startswith(prefix) and test(key)} for prefix, test in FLOOR_GROUPS]
         assert STRIPS[name] <= keys and all(groups), groups
         assert keys == STRIPS[name].union(*groups), keys
@@ -335,7 +335,7 @@ def _press_slash(chrome: _Chrome) -> None:
     chrome.send("Input.dispatchKeyEvent", chrome.session, type="keyUp", key="/", code="Slash")
 
 
-@pytest.mark.parametrize("origin", ["floor.html", "inbox.html"])
+@pytest.mark.parametrize("origin", [FLOOR_PAGE, "inbox.html"])
 @pytest.mark.parametrize("trigger", ["slash", "click"])
 @pytest.mark.parametrize("view", ["board", "table"])
 def test_find_ticket_focus(tmp_path: Path, origin: str, trigger: str, view: str) -> None:
@@ -549,7 +549,7 @@ def test_backlog_wraps_long_unbroken_repo_names_at_390(tmp_path: Path) -> None:
         assert chrome.run(SCROLL) == {"page": 0, "wider": []}
 
 
-@pytest.mark.parametrize("name", ["backlog.html", "floor.html", "accounts.html"])
+@pytest.mark.parametrize("name", ["backlog.html", FLOOR_PAGE, "accounts.html"])
 def test_backlog_loads_only_same_origin_resources(tmp_path: Path, name: str) -> None:
     with _chrome(tmp_path, pack=True) as (chrome, site):
         _open(chrome, site, name)
@@ -585,7 +585,7 @@ SLOTS = r"""
 def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
     (tmp_path / "fourteen").mkdir()
     with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
-        _open(chrome, site, "floor.html")
+        _open(chrome, site, FLOOR_PAGE)
         slots = chrome.run(SLOTS)
     assert (slots["tiles"], slots["idle"], slots["squares"]) == (14, 12, []), slots
     assert "2 / 14 slots" in slots["head"] and "idle" not in slots["head"], slots
@@ -595,7 +595,7 @@ def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
 def test_floor_phone_shows_running_tiles_and_an_idle_rail(tmp_path: Path) -> None:
     (tmp_path / "fourteen").mkdir()
     with _chrome(tmp_path, width=390, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):
-        _open(chrome, site, "floor.html")
+        _open(chrome, site, FLOOR_PAGE)
         slots = chrome.run(SLOTS)
     assert (slots["tiles"], slots["idle"]) == (2, 0), slots
     assert slots["squares"] == [[8, 8]] * 12, slots
@@ -609,7 +609,7 @@ def test_floor_phone_rail_shows_a_disabled_device_s_slots_off(tmp_path: Path) ->
     for name, build in (("idle", _fourteen), ("off", _disabled)):
         (tmp_path / name).mkdir()
         with _chrome(tmp_path / name, width=390, snapshot=build(tmp_path / name)) as (chrome, site):
-            _open(chrome, site, "floor.html")
+            _open(chrome, site, FLOOR_PAGE)
             looks[name] = chrome.run(SLOTS)
     off = looks["off"]
     assert (off["tiles"], off["idle"]) == (2, 0), off
@@ -644,7 +644,7 @@ def test_floor_lays_out_as_the_artboard_at_1440_and_wraps_at_390(tmp_path: Path,
     overlay = {"usage": rooms["usage"], "handoff_savings": rooms["handoff_savings"]}
     with _chrome(tmp_path, width=width, snapshot=_fourteen(tmp_path / "fourteen"), overlay=overlay) as (chrome, site):
         chrome.send("Emulation.setScrollbarsHidden", chrome.session, hidden=True)
-        _open(chrome, site, "floor.html")
+        _open(chrome, site, FLOOR_PAGE)
         found = chrome.run(FLOOR_LAYOUT)
         scroll = chrome.run(SCROLL)
     work, side, head, tape = found["work"], found["side"], found["headroom"], found["tape"]
@@ -685,7 +685,7 @@ def test_headroom_labels_read_on_one_line_and_meters_line_up(tmp_path: Path, wid
     (tmp_path / "rooms").mkdir()
     rooms = _rooms(tmp_path / "rooms")
     with _chrome(tmp_path, width=width, overlay={"usage": rooms["usage"]}) as (chrome, site):
-        _open(chrome, site, "floor.html")
+        _open(chrome, site, FLOOR_PAGE)
         found = chrome.run(HEADROOM)
     assert found["stacked"], found
     assert any(row["limit"] for row in found["rows"]) and {"unknown", "59%"} <= {row["text"] for row in found["rows"]}
@@ -805,12 +805,12 @@ def test_a_strip_does_not_restart_when_its_panel_re_renders(tmp_path: Path, name
 
 
 def test_floor_phone_strips_hold_still_under_reduced_motion(tmp_path: Path) -> None:
-    with _motion(tmp_path, "floor.html", width=390, reduced=True) as (chrome, site):
-        _open(chrome, site, "floor.html")
+    with _motion(tmp_path, FLOOR_PAGE, width=390, reduced=True) as (chrome, site):
+        _open(chrome, site, FLOOR_PAGE)
         first = chrome.run(SHOWN_FRAMES)
         time.sleep(1)
         later = chrome.run(SHOWN_FRAMES)
-        _rerendered(chrome, site, "floor.html")
+        _rerendered(chrome, site, FLOOR_PAGE)
         time.sleep(0.3)
         after_poll = chrome.run(SHOWN_FRAMES)
     assert first and all(strip["lit"] for strip in first.values()), first
@@ -832,11 +832,11 @@ def test_floor_runs_under_the_dashboard_csp(tmp_path: Path) -> None:
             self.send_header("Content-Security-Policy", policy)
             super().end_headers()
 
-    with _motion(tmp_path, "floor.html", handler=Strict) as (chrome, site):
+    with _motion(tmp_path, FLOOR_PAGE, handler=Strict) as (chrome, site):
         chrome.send("Page.enable", chrome.session)
         chrome.send("Page.addScriptToEvaluateOnNewDocument", chrome.session, source=CSP_LOG)
-        _open(chrome, site, "floor.html")
-        _rerendered(chrome, site, "floor.html")
+        _open(chrome, site, FLOOR_PAGE)
+        _rerendered(chrome, site, FLOOR_PAGE)
         seen = chrome.run("fetch(location.href).then(r => ({policy: r.headers.get('content-security-policy'),"
                           " csp: window.__csp, origin: location.origin,"
                           " urls: performance.getEntriesByType('resource').map(e => e.name)}))")
