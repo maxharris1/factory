@@ -8,7 +8,7 @@ import pytest
 
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot
-from lib.dashboard_pages import floor, tickets2
+from lib.dashboard_pages import floor, tickets
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_INFRA_BLOCKED_REASON,
@@ -268,8 +268,8 @@ def ci_html(snapshot: dict) -> str:
 
 def _cards_html(snapshot: dict) -> str:
     return "".join(
-        tickets2._card_html(tickets2._card_model(card))
-        for column in tickets2.board(snapshot)["columns"]
+        tickets._card_html(tickets._card_model(card))
+        for column in tickets.board(snapshot)["columns"]
         for card in column["cards"]
     )
 

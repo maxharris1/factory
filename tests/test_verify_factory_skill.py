@@ -557,25 +557,18 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         "lib/dashboard_evals.py",
         "lib/dashboard_page.py",
         "lib/dashboard_pages/mc_shell.py",
+        "lib/dashboard_pages/tickets.py",
         "lib/dashboard_static/js/mc_shell.js",
+        "lib/dashboard_static/js/tickets.js",
         "lib/dashboard_static/js/common_tail.js",
         "lib/dashboard_static/css/mc_shell.css",
+        "lib/dashboard_static/css/tickets.css",
     }
     mc_source_paths = set(parse_source_paths(files["dashboard-mission-control.md"]))
     assert expected_mc_shared_paths <= mc_source_paths
     for path in sorted(expected_mc_shared_paths):
         hit = match_pr_surface([path], feature_map=feature_map)
         assert "dashboard-mission-control" in hit.source_path_journeys, path
-
-    retired_tickets_paths = (
-        "lib/dashboard_pages/tickets.py",
-        "lib/dashboard_static/js/tickets.js",
-        "lib/dashboard_static/css/tickets.css",
-    )
-    for retired in retired_tickets_paths:
-        assert retired not in mc_source_paths, retired
-        hit = match_pr_surface([retired], feature_map=feature_map)
-        assert "dashboard-mission-control" not in hit.source_path_journeys, retired
 
     all_seeded = cli_source_paths | backlog_source_paths | mc_source_paths
     for qa_only in (

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_flow as flow
-from lib.dashboard_pages import tickets2
+from lib.dashboard_pages import tickets
 from lib.dashboard_pages.common import ticket_page_href
 from lib.dashboard import collect_snapshot, render_pages
 from tests.dashboard_test_support import (
@@ -171,7 +171,7 @@ def test_the_fixture_covers_every_chart_state(snapshot: dict) -> None:
 
 
 def test_board_places_every_ticket_once(snapshot: dict) -> None:
-    board = tickets2.board(snapshot)
+    board = tickets.board(snapshot)
     placed = [_key(card["ticket"]) for card in _cards(board)]
     assert sorted(placed) == sorted(_key(row) for row in snapshot["tickets"])
     assert len(placed) == len(set(placed))
@@ -194,7 +194,7 @@ def _check_board(board: dict, rows: list[dict]) -> None:
 
 def test_board_counts_equal_its_cards_in_every_project(snapshot: dict) -> None:
     rows = snapshot["tickets"]
-    board = tickets2.board(snapshot)
+    board = tickets.board(snapshot)
     _check_board(board, rows)
     assert board["total"] == len(rows)
     assert dict(board["projects"]) == Counter(row["repo"] for row in rows)
@@ -202,7 +202,7 @@ def test_board_counts_equal_its_cards_in_every_project(snapshot: dict) -> None:
     assert counts == sorted(counts, reverse=True)
     assert len(counts) == len(PROJECTS)
     for repo, count in board["projects"]:
-        scoped = tickets2.board(snapshot, repo)
+        scoped = tickets.board(snapshot, repo)
         mine = [row for row in rows if row["repo"] == repo]
         assert len(mine) == count, repo
         _check_board(scoped, mine)
@@ -227,7 +227,7 @@ def test_shelf_tiles_carry_their_revise_rounds(snapshot: dict) -> None:
 def test_stopped_is_the_sixth_column_with_every_stuck_and_capped_ticket(snapshot: dict) -> None:
     rows = snapshot["tickets"]
     assert any(row["state"] == "capped" for row in rows)
-    columns = tickets2.board(snapshot)["columns"]
+    columns = tickets.board(snapshot)["columns"]
     assert [col["phase"] for col in columns] == COLUMNS
     assert [col["name"] for col in columns] == [*COLUMNS[:-1], "Stopped"]
     states = {col["phase"]: col["states"] for col in columns}
@@ -280,7 +280,7 @@ def test_an_abandoned_card_leaves_stopped_a_day_after_its_close(tmp_path: Path) 
     ages = {_key(row): row["state_age_seconds"] for row in snapshot["tickets"]}
     assert ages["#".join(CLOSED_RECENTLY)] == 23 * HOUR
     assert ages["#".join(CLOSED_LONG_AGO)] == 25 * HOUR
-    board = tickets2.board(snapshot)
+    board = tickets.board(snapshot)
     stopped = sorted("#".join(key) for key in (CLOSED_RECENTLY, RECORDED_RECENTLY, OLD_CAPPED, OLD_STUCK))
     assert sorted(_key(card["ticket"]) for card in board["columns"][-1]["cards"]) == stopped
     assert [_key(tile["ticket"]) for tile in board["shelf"]["tiles"]] == ["#".join(OLD_MERGED)]
@@ -292,7 +292,7 @@ def test_an_abandoned_card_leaves_stopped_a_day_after_its_close(tmp_path: Path) 
 def test_every_card_and_shelf_tile_links_its_ticket_page(snapshot: dict, shelf: dict) -> None:
     for snap in (snapshot, shelf):
         by_key = {_key(row): row for row in snap["tickets"]}
-        board = tickets2.board(snap)
+        board = tickets.board(snap)
         mc = _mc(snap)
         cards = _all(mc["mc-tk-open"], _cls("mc-tk-card"))
         tiles = _all(mc["mc-tk-shipped"], _cls("mc-tk-tile"))
@@ -305,7 +305,7 @@ def test_every_card_and_shelf_tile_links_its_ticket_page(snapshot: dict, shelf: 
                 assert node["tag"] == "a", key
                 assert node["attrs"]["href"] == ticket_page_href(by_key[key]), key
     earlier = _one(_mc(shelf)["mc-tk-shipped"], _cls("mc-tk-earlier"))
-    assert len(_all(earlier, _cls("mc-tk-tile"))) == len(tickets2.board(shelf)["shelf"]["earlier"]) > 0
+    assert len(_all(earlier, _cls("mc-tk-tile"))) == len(tickets.board(shelf)["shelf"]["earlier"]) > 0
 
 
 def _recased(snapshot: dict) -> dict:
@@ -326,12 +326,12 @@ def _joins(snapshot: dict) -> dict[str, tuple]:
         return None if row is None else {k: v for k, v in row.items() if k != "repo"}
 
     return {_key(card["ticket"]): (*(unrepo(card[kind]) for kind in ("live", "queued", "verdict")), card["reason"])
-            for card in _cards(tickets2.board(snapshot))}
+            for card in _cards(tickets.board(snapshot))}
 
 
 def test_cards_join_jobs_whatever_the_repo_case(snapshot: dict) -> None:
     running = snapshot["running"][0]
-    live = {_key(card["ticket"]): card["live"] for card in _cards(tickets2.board(snapshot))}
+    live = {_key(card["ticket"]): card["live"] for card in _cards(tickets.board(snapshot))}
     assert live[_key(running)] == running
     joins = _joins(snapshot)
     assert all(any(join[kind] is not None for join in joins.values()) for kind in range(4))
@@ -368,7 +368,7 @@ def test_a_ready_held_for_ci_shows_waiting_on_ci(tmp_path: Path) -> None:
     wait = rows["#".join(CI_WAIT)]["ci_wait"]
     assert (wait["checks"], wait["waiting_seconds"]) == (["build", "lint"], 125)
     assert rows["#".join(NO_JOB)].get("ci_wait") is None
-    build = next(col for col in tickets2.board(snapshot)["columns"] if col["phase"] == "Build")
+    build = next(col for col in tickets.board(snapshot)["columns"] if col["phase"] == "Build")
     assert {"#".join(CI_WAIT), "#".join(NO_JOB)} <= {_key(card["ticket"]) for card in build["cards"]}
     cards = {card["attrs"]["data-ticket"]: card for card in _all(_mc(snapshot)["mc-tk-open"], _cls("mc-tk-card"))}
     for ticket, cls, status, age in ((CI_WAIT, "mc-tk-warn", "waiting on CI", ["2m 05s"]),
@@ -505,7 +505,7 @@ def test_a_ticket_row_carries_its_records_time_in_state(ordered: dict) -> None:
 
 
 def test_live_jobs_come_first_then_queued_then_idle_longest_first(ordered: dict) -> None:
-    cols = {col["phase"]: col for col in tickets2.board(ordered)["columns"]}
+    cols = {col["phase"]: col for col in tickets.board(ordered)["columns"]}
     pipeline = _mc(ordered)["mc-tk-open"]
     for phase, order in (("Build", BUILD_ORDER), ("Ask", ASK_ORDER)):
         assert [_key(card["ticket"]) for card in cols[phase]["cards"]] == order
@@ -513,7 +513,7 @@ def test_live_jobs_come_first_then_queued_then_idle_longest_first(ordered: dict)
 
 
 def test_a_column_shows_six_cards_and_folds_the_rest(ordered: dict) -> None:
-    cols = {col["phase"]: col for col in tickets2.board(ordered)["columns"]}
+    cols = {col["phase"]: col for col in tickets.board(ordered)["columns"]}
     for phase, order in (("Ask", ASK_ORDER), ("Build", BUILD_ORDER)):
         assert [_key(card["ticket"]) for card in cols[phase]["shown"]] == order[:6]
         assert [_key(card["ticket"]) for card in cols[phase]["more"]] == order[6:]
@@ -603,7 +603,7 @@ def test_the_shelf_shows_the_ten_newest_then_the_rest_earlier(shelf: dict) -> No
     for repo in (None, "maxharris1/cleffy", "maxharris1/factory"):
         order = [i for i in SHIP_ORDER if repo in (None, _shipped(i)[0])]
         keys, handed = ["#".join(_shipped(i)) for i in order], sum(i in HANDED for i in order)
-        found = tickets2.board(shelf, repo)
+        found = tickets.board(shelf, repo)
         _check_board(found, [row for row in shelf["tickets"] if repo in (None, row["repo"])])
         assert [_key(tile["ticket"]) for tile in found["shelf"]["newest"]] == keys[:10], repo
         assert [_key(tile["ticket"]) for tile in found["shelf"]["earlier"]] == keys[10:], repo

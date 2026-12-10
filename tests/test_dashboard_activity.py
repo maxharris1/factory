@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_pages, render_static_assets
-from lib.dashboard_pages import tickets2
+from lib.dashboard_pages import tickets
 from lib.dashboard_pages.common import duration, ticket_page_href
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner
@@ -76,7 +76,7 @@ def test_verdicts_on_a_database_without_jobs_have_no_time(tmp_path: Path) -> Non
     snapshot = collect_snapshot(db, log, now=NOW)
     assert [(row["outcome"], row["age_seconds"]) for row in snapshot["poller"]["verdicts"]] == [
         ("merged", None), ("queued-review", None)]
-    (thread,) = [t for t in tickets2.relay_threads(snapshot) if t["key"] == "maxharris1/cleffy#12"]
+    (thread,) = [t for t in tickets.relay_threads(snapshot) if t["key"] == "maxharris1/cleffy#12"]
     assert [step["row"]["outcome"] for step in thread["steps"]] == ["queued-review", "merged"]
     assert [t["handoffs"] for t in snapshot["relay"]["threads"]] == [[]] * 4
     log = _log(snapshot)
@@ -123,7 +123,7 @@ def test_a_retry_with_no_job_carries_the_time_the_dispatcher_recorded(tmp_path: 
     snapshot = collect_snapshot(tmp_path / "d.db", tmp_path / "poller.log", now=NOW)
     (verdict,) = [v for v in snapshot["poller"]["verdicts"] if v["outcome"] == "retried-no-job"]
     assert verdict["age_seconds"] == 5
-    (thread,) = [t for t in tickets2.relay_threads(snapshot) if t["ref"]["ticket_id"] == "42"]
+    (thread,) = [t for t in tickets.relay_threads(snapshot) if t["ref"]["ticket_id"] == "42"]
     assert [(step["type"], step["at"]) for step in thread["steps"]] == [
         ("handoff", 100), ("verdict", 5)]
 
@@ -322,7 +322,7 @@ def test_a_thread_carries_every_step_up_to_the_cap(tmp_path: Path) -> None:
     threads = {t["ticket_id"]: t for t in collect_snapshot(db, log, now=NOW)["relay"]["threads"]}
     assert [row["job"] for row in threads["12"]["handoffs"]] == [f"h-12-{n:02}" for n in range(RELAY_STEPS + 1, 1, -1)]
     assert len(threads["13"]["handoffs"]) == 15 and len(threads["13"]["verdicts"]) == 15
-    (thread,) = tickets2.relay_threads({"relay": {"threads": [threads["13"]]}, "running": [], "queued": []})
+    (thread,) = tickets.relay_threads({"relay": {"threads": [threads["13"]]}, "running": [], "queued": []})
     assert len(thread["steps"]) == 30
 
 
@@ -388,7 +388,7 @@ def test_a_new_approval_leads_the_relay_ahead_of_an_older_handoff(tmp_path: Path
             "approved_at, approve_comment_id) VALUES ('maxharris1/cleffy', '42', 0, 0, 'h', ?, 'a-42')",
             (NOW - 5,))
         _handled(connection, ("maxharris1/cleffy", "42", "a-42", "waiting-external"))
-    order = [t["ref"]["ticket_id"] for t in tickets2.relay_threads(collect_snapshot(db, log, now=NOW))]
+    order = [t["ref"]["ticket_id"] for t in tickets.relay_threads(collect_snapshot(db, log, now=NOW))]
     assert order.index("42") < order.index("43")
 
 
@@ -400,7 +400,7 @@ def _keys(threads: list[dict]) -> Counter:
 
 
 def test_every_handoff_and_verdict_is_in_exactly_one_thread(snapshot: dict) -> None:
-    threads = tickets2.relay_threads(snapshot)
+    threads = tickets.relay_threads(snapshot)
     rows = Counter([("handoff", row["job"]) for row in snapshot["handoff_savings"]["recent"]]
                    + [("verdict", row["seq"]) for row in snapshot["poller"]["verdicts"]])
     assert _keys(threads) == rows and len(rows) == 8
@@ -410,7 +410,7 @@ def test_every_handoff_and_verdict_is_in_exactly_one_thread(snapshot: dict) -> N
 
 
 def test_mixed_case_repos_share_one_thread(snapshot: dict) -> None:
-    threads = {thread["key"]: thread for thread in tickets2.relay_threads(snapshot)}
+    threads = {thread["key"]: thread for thread in tickets.relay_threads(snapshot)}
     steps = threads["maxharris1/cleffy#20"]["steps"]
     assert [(s["type"], s["at"]) for s in steps] == [("verdict", 700), ("handoff", 300)]
 
@@ -447,7 +447,7 @@ def _order(thread: dict) -> list[str]:
 
 
 def test_timed_steps_go_oldest_first_and_a_handoff_wins_a_tie() -> None:
-    (thread,) = tickets2.relay_threads(_snap(
+    (thread,) = tickets.relay_threads(_snap(
         [_handoff("review", "1", 30, recipient="codex", action="review"), _handoff("build", "1", 90)],
         [_verdict(2, "1", "handed-off", 30, "shipped"), _verdict(1, "1", "queued-review", 90)],
     ))
@@ -455,12 +455,12 @@ def test_timed_steps_go_oldest_first_and_a_handoff_wins_a_tie() -> None:
 
 
 def test_two_verdicts_on_one_time_keep_handled_order() -> None:
-    (thread,) = tickets2.relay_threads(_snap([], [_verdict(7, "1", "second", 40), _verdict(3, "1", "first", 40)]))
+    (thread,) = tickets.relay_threads(_snap([], [_verdict(7, "1", "second", 40), _verdict(3, "1", "first", 40)]))
     assert _order(thread) == ["first", "second"]
 
 
 def test_an_untimed_verdict_follows_the_verdict_handled_before_it() -> None:
-    (thread,) = tickets2.relay_threads(_snap(
+    (thread,) = tickets.relay_threads(_snap(
         [_handoff("build", "1", 200), _handoff("fix", "1", 20, action="fix")],
         [_verdict(1, "1", "authorized-unstick-build", None, "other"), _verdict(2, "1", "queued-review", 100),
          _verdict(3, "1", "approve-untimed", None, "other"), _verdict(4, "1", "also-untimed", None, "other")],
@@ -474,7 +474,7 @@ def test_threads_keep_the_snapshot_order() -> None:
         [_handoff("old", "1", 900), _handoff("new", "2", 5)],
         [_verdict(1, "4", "first-untimed", None, "other"), _verdict(3, "1", "queued-review", 30)],
     )
-    assert [t["key"] for t in tickets2.relay_threads(snap)] == [
+    assert [t["key"] for t in tickets.relay_threads(snap)] == [
         "maxharris1/factory#1", "maxharris1/factory#2", "maxharris1/factory#4"]
 
 
@@ -535,8 +535,8 @@ def test_relay_rows_follow_the_rule_and_dash_bot_to_bot_steps(snapshot: dict) ->
     assert ('<span class="mc-tk-verdict" title="handed-off"><span class="chip ok">shipped</span>'
             '<span class="mc-tk-log-out">handed off</span>') in row124
     assert '<span class="chip bad">failed</span>' in dict(rows)["maxharris1/factory#100"]
-    assert re.search(r"\.mc-tk-hop\.mc-tk-b2b\{[^}]*border:1px dashed", tickets2.CSS)
-    assert re.search(r"\.mc-tk-hop\{[^}]*box-shadow:0 0 0 1px", tickets2.CSS)
+    assert re.search(r"\.mc-tk-hop\.mc-tk-b2b\{[^}]*border:1px dashed", tickets.CSS)
+    assert re.search(r"\.mc-tk-hop\{[^}]*box-shadow:0 0 0 1px", tickets.CSS)
     filters = _inner(render_pages(rich)["tickets.html"], "mc-tk-log-filters")
     buttons = re.findall(r'<button class="mc-tk-btn" type="button" aria-pressed="(true|false)" data-tk-log="(\w+)">'
                          r"([^<]+)</button>", filters)
@@ -583,7 +583,7 @@ def test_filter_buttons_show_only_the_matching_threads(tmp_path: Path, snapshot:
     assert _tickets(snaps[3]["mc-tk-log-body"]) == [str(n) for n in range(201, 212)]
     assert 'aria-pressed="true" data-tk-log="needs"' in snaps[0]["mc-tk-log-filters"]
     assert snaps[3]["mc-tk-log-body"] == _log(snap)
-    flags = {t["key"].split("#")[1]: (t["needs"], t["shipped"], t["wakes"]) for t in tickets2.relay_threads(snap)}
+    flags = {t["key"].split("#")[1]: (t["needs"], t["shipped"], t["wakes"]) for t in tickets.relay_threads(snap)}
     assert [ticket for ticket, flag in flags.items() if flag[0]] == ["203", "204", "206", "210"]
     assert [ticket for ticket, flag in flags.items() if flag[1]] == ["207", "208"]
     assert [ticket for ticket, flag in flags.items() if flag[2]] == ["209"]

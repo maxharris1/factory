@@ -16,10 +16,10 @@ JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
     "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas",
-    "tickets", "shell", "routing", "routing_editor",
+    "shell", "routing", "routing_editor",
 })
 DECOUPLED_MODULES = (
-    "machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2",
+    "machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets",
     "mc_shell", "inbox", "common",
 )
 TOUCHED_MODULES = (
@@ -32,7 +32,7 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.slots",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog",
-    "lib.dashboard_pages.tickets2",
+    "lib.dashboard_pages.tickets",
     "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
@@ -282,8 +282,8 @@ def test_backlog_waits_on_you_rows() -> None:
         assert backlog._waits_on_you_rows(empty_snap) == []
 
 
-def test_tickets2_relay_threads() -> None:
-    tickets2 = importlib.import_module("lib.dashboard_pages.tickets2")
+def test_tickets_relay_threads() -> None:
+    tickets = importlib.import_module("lib.dashboard_pages.tickets")
 
     snapshot = {
         "running": [
@@ -348,10 +348,10 @@ def test_tickets2_relay_threads() -> None:
         },
     }
 
-    pure = tickets2.relay_threads(snapshot)
+    pure = tickets.relay_threads(snapshot)
     assert len(pure) == 8
 
-    kinds = [tickets2._ending_kind(t["at"]) for t in pure]
+    kinds = [tickets._ending_kind(t["at"]) for t in pure]
     assert set(kinds) == {"running", "stale", "queued", "stopped", "shipped", "waiting", "idle", None}
     assert {t["key"] for t in pure if t["needs"]} == {"org/app#2", "org/app#4", "org/app#6"}
     assert {t["key"] for t in pure if t["wakes"]} == {"org/app#1"}
@@ -365,7 +365,7 @@ BOARD_HELPERS = frozenset({
     "WAITING", "WAIT_TINT", "BOARD_EMPTY", "ticketKey", "joinKey", "cmp", "phaseTable", "boardOf",
 })
 MC_SCRIPTS = (
-    "common_github.js", "mc_shell.js", "backlog.js", "tickets2.js", "report.js", "accounts.js", "routing_mix.js",
+    "common_github.js", "mc_shell.js", "backlog.js", "tickets.js", "report.js", "accounts.js", "routing_mix.js",
     "slots.js", "ci.js", "inbox.js", "machine.js", "story_core.js", "story.js", "journey_canvas.js",
     "session_drawer.js", "floor.js",
 )
@@ -382,31 +382,25 @@ def test_mc_scripts_load_before_legacy_scripts() -> None:
 
 def test_board_config_and_helpers_leave_tickets_js() -> None:
     import lib.dashboard_page as dashboard_page
-    from lib.dashboard_pages import tickets2
+    from lib.dashboard_pages import tickets
 
-    gone = [
-        path
-        for path in ("dashboard_pages/tickets.py", "dashboard_static/css/tickets.css", "dashboard_static/js/tickets.js")
-        if (REPO_ROOT / "lib" / path).exists()
-    ]
-    assert gone == []
-    assert not hasattr(dashboard_page, "tickets")
+    assert hasattr(dashboard_page, "tickets")
     head = _js_top_level_names(JS_DIR / "common_head.js")
-    board = _js_top_level_names(JS_DIR / "tickets2.js")
+    board = _js_top_level_names(JS_DIR / "tickets.js")
     assert {"BOARD", "known"} <= head
     assert BOARD_HELPERS <= board
     assert not board & head, sorted(board & head)
     assert "var BOARD = __BOARD__;" in (JS_DIR / "common_head.js").read_text(encoding="utf-8")
-    assert not re.search(r"__[A-Z]+__", tickets2.SCRIPT)
+    assert not re.search(r"__[A-Z]+__", tickets.SCRIPT)
 
 
 RELAY_MODEL = frozenset({"VERDICT", "RELAY_WINDOW", "NEEDS_ME", "cmpStep", "liveRows", "relayThreads"})
 
 
-def test_tickets2_js_owns_the_relay_model() -> None:
-    tickets2_text = (JS_DIR / "tickets2.js").read_text(encoding="utf-8")
-    assert RELAY_MODEL <= _js_top_level_names(JS_DIR / "tickets2.js")
-    assert not re.search(r"\bending\s*:|\.\s*ending\b", tickets2_text)
+def test_tickets_js_owns_the_relay_model() -> None:
+    tickets_text = (JS_DIR / "tickets.js").read_text(encoding="utf-8")
+    assert RELAY_MODEL <= _js_top_level_names(JS_DIR / "tickets.js")
+    assert not re.search(r"\bending\s*:|\.\s*ending\b", tickets_text)
 
 
 EVALS_TO_REPORT = frozenset({

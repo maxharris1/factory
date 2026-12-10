@@ -9,7 +9,7 @@ import json
 from typing import NamedTuple
 
 from lib.ci_lane import ci_lane
-from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets2
+from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _short, _span, _ticket, _tile_label, _when, duration, px_strip,
     ticket_page_href,
@@ -52,8 +52,8 @@ class Cell(NamedTuple):
 
 
 def _column(key: str, label: str, phase: str) -> Stage:
-    return Stage(key, label, phase, f"tickets.html#phase={key}", tickets2.PHASE_GLYPH[phase]["effect"],
-                 tickets2.GLYPH_TINT)
+    return Stage(key, label, phase, f"tickets.html#phase={key}", tickets.PHASE_GLYPH[phase]["effect"],
+                 tickets.GLYPH_TINT)
 
 
 STAGES = (
@@ -93,7 +93,7 @@ def line_model(snapshot: dict) -> tuple[Cell, ...]:
     lane = {key.casefold(): card for key, card in snapshot["ci_lane"]["cards"].items()}
     left: dict[str, list[dict]] = {}
     ci: list[dict] = []
-    for col in tickets2.board(snapshot)["columns"]:
+    for col in tickets.board(snapshot)["columns"]:
         if col["phase"] == "Stop":
             continue
         left[col["phase"]] = []

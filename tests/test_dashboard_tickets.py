@@ -16,7 +16,7 @@ import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import PAGES, render_page
-from lib.dashboard_pages import backlog, mc_shell, tickets2
+from lib.dashboard_pages import backlog, mc_shell, tickets
 from lib.dashboard_pages.common import px_job_strip, px_strip, ticket_page_href
 from tests.test_dashboard import NOW, add_feeder_item, add_ticket, make_db
 from tests.dashboard_test_support import POLL_HARNESS, _history, needs_node, run_harness, seeded as seed_db
@@ -180,7 +180,7 @@ def _css_selectors(css: str) -> list[str]:
 
 def test_view_model_maps_six_columns_and_card_statuses(seeded: dict) -> None:
     snap = _overflow_snapshot(seeded)
-    view = tickets2.view_model(snap)
+    view = tickets.view_model(snap)
     assert view.available is True
     assert view.open == 10
     assert tuple(col.name for col in view.columns) == EXPECTED_COLUMNS
@@ -498,14 +498,14 @@ def test_ac9_tickets_page_and_assets_comply_with_strict_csp(tmp_path: Path, seed
     assert set(re.findall(r"https://[^/'\"]*/", html)) <= {"https://github.com/"}
     for forbidden in ("http://", "url(", "data:", "@import", "//cdn"):
         assert forbidden not in html, forbidden
-        assert forbidden not in tickets2.CSS, forbidden
+        assert forbidden not in tickets.CSS, forbidden
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch(", "requestAnimationFrame("):
-        assert sink not in tickets2.SCRIPT, sink
+        assert sink not in tickets.SCRIPT, sink
 
 
-def test_ac10_tickets2_css_is_strictly_scoped_and_live_pages_have_no_tickets2_markup(seeded: dict) -> None:
-    selectors = _css_selectors(tickets2.CSS)
-    assert selectors, "tickets2.css defines rules"
+def test_ac10_tickets_css_is_strictly_scoped_and_live_pages_have_no_tickets_markup(seeded: dict) -> None:
+    selectors = _css_selectors(tickets.CSS)
+    assert selectors, "tickets.css defines rules"
     assert all(sel.startswith(".mc-tk") for sel in selectors), selectors
 
     for name in set(PAGES) - {"tickets.html", "backlog.html"}:
@@ -514,7 +514,7 @@ def test_ac10_tickets2_css_is_strictly_scoped_and_live_pages_have_no_tickets2_ma
 
 
 @needs_node
-def test_ac10_tickets2_renderer_does_not_run_on_live_pages(tmp_path: Path, seeded: dict) -> None:
+def test_ac10_tickets_renderer_does_not_run_on_live_pages(tmp_path: Path, seeded: dict) -> None:
     script = render_static_assets(seeded)["app.js"]
     out = run_harness(tmp_path, POLL_HARNESS, script, seeded, "report", ["mc-tk-count", "mc-tk-body"], [])
     assert out["text"]["mc-tk-count"] == ""
@@ -573,7 +573,7 @@ def test_poll_preserves_focus_when_ticket_moves_across_columns_and_overflow(tmp_
                  stuck=False, wait=None, state_age_seconds=50 * (i - 200), ci_wait=None)
         )
 
-    before_cols = {col.phase: col for col in tickets2.view_model(snap1).columns}
+    before_cols = {col.phase: col for col in tickets.view_model(snap1).columns}
     assert "maxharris1/cleffy#7" in {card.key for card in before_cols["Build"].more}
     assert len(before_cols["Build"].more) == 2
     assert len(before_cols["Review"].more) == 1
@@ -591,7 +591,7 @@ def test_poll_preserves_focus_when_ticket_moves_across_columns_and_overflow(tmp_
     for row in snap_promote["tickets"]:
         if row["ticket_id"] == "8":
             row["state"] = "merged"
-    promoted_cols = {col.phase: col for col in tickets2.view_model(snap_promote).columns}
+    promoted_cols = {col.phase: col for col in tickets.view_model(snap_promote).columns}
     assert "maxharris1/cleffy#7" in {card.key for card in promoted_cols["Build"].shown}
 
     snap_removed = copy.deepcopy(snap_promote)
@@ -684,23 +684,23 @@ def test_status_distinguishes_running_from_dead_claimed_stale_overdue_and_unknow
     ]
     snap["queued"] = []
 
-    view = tickets2.view_model(snap)
+    view = tickets.view_model(snap)
     build = next(col for col in view.columns if col.phase == "Build")
     cards = {card.key: card for card in (*build.shown, *build.more)}
     for tid, _recipient, _js, _sc, _ov, expected_status, expected_tone in cases:
         card = cards[f"maxharris1/cleffy#{tid}"]
         assert (card.status, card.tone) == (expected_status, expected_tone), tid
 
-    rendered = tickets2.render_main(snap)
+    rendered = tickets.render_main(snap)
     assert "data-tone=" not in rendered
     for tid, _recipient, _js, _sc, _ov, expected_status, expected_tone in cases:
         key = f"maxharris1/cleffy#{tid}"
         assert f'data-card="{key}"><a class="mc-tk-card mc-tk-{expected_tone}"' in rendered, tid
         assert f'<span class="mc-tk-status">{expected_status}</span>' in rendered, tid
 
-    assert "[data-tone" not in tickets2.CSS
+    assert "[data-tone" not in tickets.CSS
     for tone in ("live", "warn", "bad"):
-        assert f".mc-tk-card.mc-tk-{tone}" in tickets2.CSS
+        assert f".mc-tk-card.mc-tk-{tone}" in tickets.CSS
 
     server_body = _panel_body(render_page(snap, "tickets.html"))
     script = render_static_assets(snap)["app.js"]
@@ -719,7 +719,7 @@ def test_ac1_each_open_ticket_appears_once_on_the_board_and_once_in_the_table(
 ) -> None:
     snapshot = _overflow_snapshot(seeded) if case == "overflow" else request.getfixturevalue(case)
     expected = sorted(
-        tickets2._key(card["ticket"]) for col in tickets2.board(snapshot)["columns"] for card in col["cards"]
+        tickets._key(card["ticket"]) for col in tickets.board(snapshot)["columns"] for card in col["cards"]
     )
     assert len(expected) == len(set(expected))
     body = _panel_body(render_page(snapshot, "tickets.html"))
@@ -846,7 +846,7 @@ def _file_counts(site: Path, project: str | None = None) -> dict[str, int]:
     mine = [r for r in records if project in (None, r["repo"])]
     gone = [
         r for r in mine
-        if r["state"] == "abandoned" and (r["state_age_seconds"] or 0) >= tickets2.STOPPED_WINDOW_SECONDS
+        if r["state"] == "abandoned" and (r["state_age_seconds"] or 0) >= tickets.STOPPED_WINDOW_SECONDS
     ]
     shipped = sum(r["shipped"] is not None for r in mine)
     waiting = [
@@ -999,7 +999,7 @@ def test_ac4_a_pr_qualified_query_matches_only_that_pr(
 @needs_node
 def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_path: Path, counted: dict) -> None:
     everyone = sorted(
-        tickets2._key(card["ticket"]) for col in tickets2.board(counted)["columns"] for card in col["cards"]
+        tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
     )
     assert _searched(tmp_path / "id", counted, "AUT-7")[:2] == (["aut0-code/aut0#AUT-7"],) * 2
     renamed = copy.deepcopy(counted)
@@ -1026,7 +1026,7 @@ def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_p
 @pytest.mark.parametrize("view", ["board", "table"])
 def test_escape_clears_ticket_search_without_changing_view_or_focus(tmp_path: Path, counted: dict, view: str) -> None:
     everyone = sorted(
-        tickets2._key(card["ticket"]) for col in tickets2.board(counted)["columns"] for card in col["cards"]
+        tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
     )
     out = run_harness(
         tmp_path, VIEW_HARNESS, render_static_assets(counted)["app.js"], counted, "tickets",
@@ -1568,7 +1568,7 @@ def test_f2_waiting_threads_keep_state_and_approver_distinct_and_render_actual_o
     assert "on alice" in _visible_text(rows["owner/widget#4"])
     assert "on you" not in _visible_text(server_log)
 
-    view = tickets2.view_model(snap)
+    view = tickets.view_model(snap)
     by_row = {r.key: r for r in view.rows}
     assert by_row["owner/widget#1"].wait_text == "alice · merge OK"
     assert by_row["owner/widget#2"].wait_text == "bob · merge OK"
@@ -1696,7 +1696,7 @@ def test_qa_lanes_render_after_card_link_on_shown_and_overflow_cards_and_match_s
         ],
     }
 
-    build = {col.phase: col for col in tickets2.view_model(snap).columns}["Build"]
+    build = {col.phase: col for col in tickets.view_model(snap).columns}["Build"]
     shown_by_key = {card.key: card for card in build.shown}
     more_by_key = {card.key: card for card in build.more}
     assert [lane["lane_no"] for lane in shown_by_key["maxharris1/cleffy#1"].qa_lanes] == [1, 2]

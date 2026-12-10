@@ -24,7 +24,7 @@ from lib.dashboard import (
     render_html,
     write_snapshot,
 )
-from lib.dashboard_pages import backlog, floor, tickets2
+from lib.dashboard_pages import backlog, floor, tickets
 from lib.dispatcher import Dispatcher
 from lib.feeder_gates import GateLines, Holds, PathPolicy, Progress, Ref, RefStatus, blocker_waits
 from lib.queue import SQLiteJobQueue, set_ticket_priority
@@ -2309,7 +2309,7 @@ def test_card_says_handed_off_in_linear_with_time(tmp_path: Path) -> None:
 
     [row] = snapshot["tickets"]
     assert (row["external_at"], row["linear_state"]) == (NOW - 7200, "In Review")
-    found = tickets2.board(snapshot)
+    found = tickets.board(snapshot)
     assert [tile["ticket"]["ticket_id"] for tile in found["shelf"]["tiles"]] == ["AUT-2282"]
     assert (found["shelf"]["merged"], found["shelf"]["handed"]) == (0, 1)
     assert all(not col["cards"] for col in found["columns"])
@@ -2342,7 +2342,7 @@ def test_linear_settled_ticket_shows_merged_done_abandoned(tmp_path: Path) -> No
         "AUT-1": "merged", "AUT-2": "done", "AUT-3": "abandoned",
     }
     assert _attention_tickets(snapshot) == []
-    found = tickets2.board(snapshot)
+    found = tickets.board(snapshot)
     assert {tile["ticket"]["ticket_id"] for tile in found["shelf"]["tiles"]} == {"AUT-1", "AUT-2"}
     [stopped] = [col for col in found["columns"] if col["phase"] == "Stop"]
     assert [card["ticket"]["ticket_id"] for card in stopped["cards"]] == ["AUT-3"]

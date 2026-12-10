@@ -16,7 +16,7 @@ import pytest
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json
 from lib import health
-from lib.dashboard_pages import accounts, floor, machine, mc_shell, slots, tickets2
+from lib.dashboard_pages import accounts, floor, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import _e, _ticket, duration, ticket_page_href
 from lib.dashboard_pages.slots import intake_groups
 from lib.dashboard_static import read_asset
@@ -122,7 +122,7 @@ def test_the_eight_cells_sum_to_open_backlog_and_shipped(request, case: str) -> 
     snapshot = request.getfixturevalue(case)
     cells = floor.line_model(snapshot)
     assert [cell.stage.label for cell in cells] == LABELS
-    board = tickets2.board(snapshot)
+    board = tickets.board(snapshot)
     columns = {col["phase"]: col["cards"] for col in board["columns"]}
     lane = {key.casefold(): card for key, card in snapshot["ci_lane"]["cards"].items()}
 

@@ -15,8 +15,8 @@ from lib.dashboard_pages.session_drawer import qa_drawer_button, qa_lane_id
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
-CSS = read_asset("css/tickets2.css")
-SCRIPT = read_asset("js/tickets2.js")
+CSS = read_asset("css/tickets.css")
+SCRIPT = read_asset("js/tickets.js")
 
 STRIP_HEIGHT = 6
 TABLE_CAP = 14

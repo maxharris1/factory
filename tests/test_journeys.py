@@ -444,13 +444,13 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     )
 
     tickets_match = match_pr_surface(
-        ["lib/dashboard_pages/tickets2.py"], qa_paths=qa_paths, feature_map=feature_map
+        ["lib/dashboard_pages/tickets.py"], qa_paths=qa_paths, feature_map=feature_map
     )
     assert tickets_match.matched is True
-    assert tickets_match.qa_paths == ("lib/dashboard_pages/tickets2.py",)
+    assert tickets_match.qa_paths == ("lib/dashboard_pages/tickets.py",)
     assert tickets_match.source_path_journeys == ("dashboard-mission-control",)
     assert tickets_match.journeys == ("dashboard-mission-control",)
-    assert tickets_match.matched_paths == ("lib/dashboard_pages/tickets2.py",)
+    assert tickets_match.matched_paths == ("lib/dashboard_pages/tickets.py",)
 
     shared_match = match_pr_surface(
         ["deploy/qa-dashboard-lane.py"], qa_paths=qa_paths, feature_map=feature_map
