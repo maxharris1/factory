@@ -1,6 +1,7 @@
 """Issue #78: nav order, job links and a ticket's path and next steps.
 
-- Every page's nav reads Lanes, Tickets, Activity, Efficiency, System.
+- After its home link, every legacy page's nav reads Tickets, Activity,
+  Efficiency, System.
 - Without script, the floor's Working now panel and the tickets board link
   each job to ticket.html#t=<repo#ticket>.
 - The Story's journey lists the path the ticket took, oldest first (a
@@ -34,7 +35,6 @@ from tests.dashboard_test_support import (
 from tests.test_dashboard_story import _query, _story
 
 NAV = [
-    ("index.html", "Lanes"),
     ("job.html", "Tickets"),  # #139
     ("activity.html", "Activity"),
     ("efficiency.html", "Efficiency"),
@@ -83,13 +83,11 @@ def _with_finished_tickets(tmp_path: Path) -> dict:
 
 def test_nav_order_is_lanes_jobs_activity_efficiency_on_every_page(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
-    pages = {name: render_page(snapshot, name) for name in dashboard_page.LIVE_PAGES}
-    assert set(pages) == {name for name, _ in NAV} | set(NAV_PARENT)
-    assert list(dashboard_page.NAV_PAGES) == [name for name, _ in NAV]
-    for name, html in pages.items():
-        nav = _section(html, "nav")
+    assert dashboard_page.NAV_PAGES[1:] == tuple(name for name, _ in NAV)
+    for name in (*(name for name, _ in NAV), *NAV_PARENT):
+        nav = _section(render_page(snapshot, name), "nav")
         links = re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav)
-        assert [(href, label) for href, _, label in links] == NAV, name
+        assert [(href, label) for href, _, label in links[1:]] == NAV, name
         assert [href for href, current, _ in links if current] == [NAV_PARENT.get(name, name)], name
 
 
