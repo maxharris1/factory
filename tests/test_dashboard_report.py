@@ -19,7 +19,7 @@ from tests.dashboard_test_support import POLL_HARNESS, POLLING, needs_node, run_
 from tests.test_dashboard_mc_shell import empty as mc_empty
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
 from tests.test_dashboard_static import _serve
-from tests.test_dashboard_tickets2 import _css_selectors
+from tests.test_dashboard_tickets import _css_selectors
 
 _LOCATION_NEEDLE = "global.location = {hash, reload:"
 

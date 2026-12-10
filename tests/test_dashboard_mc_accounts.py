@@ -37,7 +37,7 @@ from tests.test_dashboard_machine import EXTERNAL, _text, _top_level_rules
 from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_dashboard_report import SCORECARD_SAMPLE, _bundle, _served
 from tests.test_dashboard_static import _serve
-from tests.test_dashboard_tickets2 import _css_selectors
+from tests.test_dashboard_tickets import _css_selectors
 from tests.test_dispatcher import ticket
 from tests.test_remote_start import config_of
 from tests.test_routing_review_off import ROUTED

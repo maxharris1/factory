@@ -140,7 +140,7 @@
   "tests/test_dashboard_ticket_detail.py": 16.47,
   "tests/test_dashboard_ticket_links.py": 4.07,
   "tests/test_dashboard_ticket_records.py": 1.41,
-  "tests/test_dashboard_tickets2.py": 6.78,
+  "tests/test_dashboard_tickets.py": 6.78,
   "tests/test_dashboard_tickets_board.py": 6.44,
   "tests/test_dashboard_usage_chip.py": 2.38,
   "tests/test_dashboard_webhook_panel.py": 0.5,
