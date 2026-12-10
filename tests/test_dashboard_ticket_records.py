@@ -36,7 +36,7 @@ from tests.test_dashboard import (
 from tests.dashboard_test_support import EVIDENCE_ROOT, QA_REPO as REPO, _lane, _legacy_run, _run, add_telemetry
 from tests.test_dispatcher import setup
 
-PAGES = (*MC_PAGES, "ticket.html")
+PAGES = MC_PAGES
 CLEFFY = "maxharris1/cleffy"
 
 RECORD_KEYS = {

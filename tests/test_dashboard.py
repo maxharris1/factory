@@ -34,7 +34,7 @@ from lib.queue import SQLiteJobQueue, set_ticket_priority
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1_800_000_000.0
 FLOOR_PAGE = floor.FLOOR.name
-MC_PAGES = (FLOOR_PAGE, "inbox.html", "backlog.html", "tickets.html", "story.html", "report.html", "machine.html",
+MC_PAGES = (FLOOR_PAGE, "inbox.html", "backlog.html", "tickets.html", "ticket.html", "report.html", "machine.html",
             "accounts.html")
 TRACKED_AT = NOW - 3600
 
@@ -2077,7 +2077,7 @@ def test_write_snapshot_is_atomic_and_leaves_no_temp_files(
 
     monkeypatch.setattr(dashboard.os, "replace", spy)
     paths = dashboard.write_snapshot_pages(out, snapshot)
-    names = ["status.json", *dashboard.STATIC_ASSETS, *MC_PAGES, "ticket.html", "tickets.json", "inbox.json",
+    names = ["status.json", *dashboard.STATIC_ASSETS, *MC_PAGES, "tickets.json", "inbox.json",
              "evals.json"]
     assert [target for _, target in replaced] == names
     assert all(source.startswith(".") for source, _ in replaced)
@@ -2196,7 +2196,7 @@ def test_cli_snapshot_writes_both_files(tmp_path: Path) -> None:
         "dashboard", "snapshot", "--db", str(db), "--log", str(log), "--out", str(out)
     )
     assert result.returncode == 0, result.stderr
-    names = ["status.json", *dashboard.STATIC_ASSETS, *MC_PAGES, "ticket.html", "tickets.json", "inbox.json",
+    names = ["status.json", *dashboard.STATIC_ASSETS, *MC_PAGES, "tickets.json", "inbox.json",
              "evals.json"]
     assert sorted(path.name for path in out.iterdir()) == sorted(names)
     status = json.loads((out / "status.json").read_text(encoding="utf-8"))

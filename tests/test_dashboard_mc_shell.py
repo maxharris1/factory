@@ -20,7 +20,7 @@ from tests.test_dashboard_story import RUNNING, _query, _story
 
 CURRENT = {
     "index.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
-    "story.html": "Tickets", "report.html": "Report", "machine.html": "Machine", "accounts.html": "Machine",
+    "ticket.html": "Tickets", "report.html": "Report", "machine.html": "Machine", "accounts.html": "Machine",
 }
 NAV_TEXTS = ["Floor", "Inbox", "Tickets", "Report", "Machine"]
 
@@ -104,8 +104,8 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert [text for _, text in links] == NAV_TEXTS
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    if name in mc_shell.BUILT_SCREENS or name in ("index.html", "inbox.html", "machine.html", "accounts.html",
-                                                  "story.html"):
+    if name in mc_shell.BUILT_SCREENS or name in ("index.html", "inbox.html", "ticket.html", "machine.html",
+                                                  "accounts.html"):
         assert "mc-todo" not in html
     else:
         assert '<p class="empty mc-todo">This screen is not built yet.</p>' in html
@@ -123,7 +123,7 @@ def test_each_new_page_is_served_under_the_csp(served, name: str) -> None:
 
 
 def test_index_html_is_the_floor(seeded: dict) -> None:
-    assert set(PAGES) == {mc.name for mc in mc_shell.MC_PAGES} | {"ticket.html"}
+    assert PAGES == tuple(mc.name for mc in mc_shell.MC_PAGES) and len(PAGES) == 8
     pages = render_pages(seeded)
     floor = pages["index.html"]
     for marker in ('data-page="floor"', 'id="fl-line"', 'id="fl-work"'):
@@ -430,7 +430,7 @@ def test_the_script_pulse_matches_server_for_settings_only_unknown_health(
 ARTBOARDS = Path(__file__).resolve().parents[1] / "tests/fixtures/dashboard/artboards"
 TAB_CURRENT = {
     "index.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
-    "story.html": "Tickets", "report.html": None, "machine.html": "Machine", "accounts.html": "Machine",
+    "ticket.html": "Tickets", "report.html": None, "machine.html": "Machine", "accounts.html": "Machine",
 }
 
 

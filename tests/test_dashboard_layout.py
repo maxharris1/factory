@@ -57,8 +57,8 @@ from tests.test_dashboard_story import _query, _story
 NAV = (  # nav order (#78, #92, #777)
     "job.html", "activity.html", "efficiency.html", "health.html",
 )
-PAGES = (*NAV, "evals.html", "settings.html", "ticket.html")
-SITE = (*MC_PAGES, "ticket.html")
+PAGES = (*NAV, "evals.html", "settings.html")
+SITE = MC_PAGES
 
 
 def _slots_table(connection: sqlite3.Connection) -> None:
