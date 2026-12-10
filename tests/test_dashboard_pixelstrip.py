@@ -641,7 +641,7 @@ def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
         html = page.render_page(snapshot, name)
         keys = re.findall(r'<canvas class="px"[^>]*data-px-key="([^"]+)"', html)
         strip = ["attention"] + ([] if name == "activity.html" else ["attention-phone"])
-        shell = ["caret", "band"] + (strip if name in page.LIVE_PAGES else [])
+        shell = ["caret", "band"] + (strip if name == "ticket.html" else [])
         assert keys[: len(shell)] == shell, name
         own = keys[len(shell):]
         board = [key for key in own if key.startswith(("phase-", "job-", "ticket-"))]

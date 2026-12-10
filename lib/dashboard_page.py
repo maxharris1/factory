@@ -52,7 +52,7 @@ from lib.pr_title import label  # noqa: F401
 
 POLL_MS = 1500
 
-PAGES = ("index.html", "ticket.html", *(mc.name for mc in MC_PAGES))
+PAGES = (*(mc.name for mc in MC_PAGES), "ticket.html")
 
 # The Omarchy pair (Geist for text, JetBrains Mono for numbers and labels),
 # vendored under lib/fonts with their OFL licenses; see lib/fonts/README.md.

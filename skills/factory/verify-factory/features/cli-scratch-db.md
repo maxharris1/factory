@@ -8,7 +8,7 @@ An operator runs read-only `bin/orch` commands with all live-DB environment vari
 - `cli-status` reports queue and tracked-ticket summary from `${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/orch.db`.
 - `cli-trace` returns structured JSON trace history for seeded ticket `maxharris1/factory#4`.
 - `cli-harness-report` returns structured JSON harness metrics from `${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/orch.db`.
-- `cli-dashboard-snapshot` generates `status.json`, `tickets.json`, `evals.json`, `floor.html`, and `backlog.html` under `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot`.
+- `cli-dashboard-snapshot` generates `status.json`, `tickets.json`, `evals.json`, `index.html`, and `backlog.html` under `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot`.
 
 ## How to get to it (user POV)
 
@@ -27,7 +27,7 @@ Preconditions:
 - **Trace seeded ticket.** Run `env -u ORCH_DB -u ORCH_STATE_DIR -u ORCH_DASHBOARD_DIR -u ORCH_POLL_LOG -u ORCH_DB_BACKUP python3 bin/orch trace maxharris1/factory#4 --db "${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/orch.db" --json`. Confirm exit code `0` and valid JSON stdout listing the 3 seeded jobs (`build`, `review`, `fix`).
 - **Run harness report.** Run `env -u ORCH_DB -u ORCH_STATE_DIR -u ORCH_DASHBOARD_DIR -u ORCH_POLL_LOG -u ORCH_DB_BACKUP python3 bin/orch harness-report --db "${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/orch.db" --json`. Confirm exit code `0` and valid JSON stdout.
 - **Generate dashboard snapshot.** Run `env -u ORCH_DB -u ORCH_STATE_DIR -u ORCH_DASHBOARD_DIR -u ORCH_POLL_LOG -u ORCH_DB_BACKUP python3 bin/orch dashboard snapshot --db "${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/orch.db" --out "${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot" --evals-dir "${QA_LANE_DIR:-/tmp/factory-qa-lane}/run/evals"`. Confirm exit code `0`.
-- **Proof.** Verify `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/status.json`, `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/tickets.json`, `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/evals.json`, `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/floor.html`, and `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/backlog.html` all exist and are non-empty. Save all commands, stdout, stderr, and exit codes to `<evidence-dir>/cli-scratch-db.txt`.
+- **Proof.** Verify `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/status.json`, `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/tickets.json`, `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/evals.json`, `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/index.html`, and `${QA_LANE_DIR:-/tmp/factory-qa-lane}/snapshot/backlog.html` all exist and are non-empty. Save all commands, stdout, stderr, and exit codes to `<evidence-dir>/cli-scratch-db.txt`.
 
 ## Gotchas
 

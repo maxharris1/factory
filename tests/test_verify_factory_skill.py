@@ -1098,7 +1098,7 @@ def test_the_sign_in_lane_keeps_its_running_jobs_running_however_long_the_lane_h
         browser = _Browser(server.server_address[1])
         running = browser.json("GET", "/status.json")[1]["running"]
         assert {row["job_state"] for row in running} == {"running"}
-        for path in ("/floor.html", "/"):
+        for path in ("/", "/index.html"):
             connection, response = browser.request("GET", path)
             assert response.read().decode().count('<span class="chip warn">paused</span>') == 1, path
             connection.close()
@@ -1185,7 +1185,7 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         paused = {"".join(row["job_parts"]) for row in snapshot["running"]
                   if ((row.get("telemetry") or {}).get("attention") or {}).get("paused")}
         assert paused == {jobs[fixture.DRAWER_PAUSED]}
-        for path in ("/floor.html", "/"):
+        for path in ("/", "/index.html"):
             connection, response = browser.request("GET", path)
             assert response.status == 200
             assert response.read().decode().count('<span class="chip warn">paused</span>') == 1, path

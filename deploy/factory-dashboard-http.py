@@ -16,14 +16,14 @@ empty. This server:
   and neither / nor $HOME nor any directory that contains $HOME (it is
   resolved through symlinks before those checks);
 - answers GET and HEAD for the snapshot, and only for /, /status.json, the
-  live pages (/index.html, /ticket.html), the new shell's
-  pages (/floor.html, /inbox.html, /backlog.html, /tickets.html, /story.html,
-  /report.html, /machine.html, /accounts.html), /tickets.json (the ticket
-  records), /inbox.json (the Inbox packets) and /evals.json (the weekly eval
+  Mission Control pages (/index.html, the Floor, /inbox.html, /backlog.html,
+  /tickets.html, /story.html, /report.html, /machine.html, /accounts.html),
+  the live /ticket.html, /tickets.json (the ticket records), /inbox.json
+  (the Inbox packets) and /evals.json (the weekly eval
   bundle), the files `orch dashboard push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
   404, and no directory is ever listed;
-- answers GET and HEAD for the six retired classic pages (REDIRECTS) with a
+- answers GET and HEAD for the retired pages (REDIRECTS) with a
   301 to their Mission Control page, before any auth check, with a relative
   Location that keeps the query, so it resolves under a mount prefix too;
 - also answers GET and HEAD for a QA run's evidence (qa/<run_id>/ under the
@@ -303,7 +303,7 @@ DEFAULT_PORT = 8787
 DEFAULT_DB_TTL = 3
 MAX_BYTES = 8 * 1024 * 1024
 PAGES = (
-    "index.html", "ticket.html", "floor.html", "inbox.html", "backlog.html", "tickets.html", "story.html",
+    "index.html", "ticket.html", "inbox.html", "backlog.html", "tickets.html", "story.html",
     "report.html", "machine.html", "accounts.html",
 )
 REDIRECTS = {
@@ -313,6 +313,7 @@ REDIRECTS = {
     "/evals.html": "report.html",
     "/health.html": "machine.html",
     "/settings.html": "accounts.html",
+    "/floor.html": "index.html",
 }
 STATIC_ASSETS = ("app.css", "app.js", "auth.js")
 STATIC_ROUTES = {

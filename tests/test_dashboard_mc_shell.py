@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
-from lib.dashboard_page import render_page
+from lib.dashboard_page import PAGES, render_page
 from lib.dashboard_pages import inbox, mc_shell
 from tests.test_dashboard import NOW, make_db
 from tests.dashboard_test_support import POLL_HARNESS, _run_page, _snapshot, needs_node, run_harness
@@ -19,7 +19,7 @@ from tests.test_dashboard_static import _serve
 from tests.test_dashboard_story import RUNNING, _query, _story
 
 CURRENT = {
-    "floor.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
+    "index.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
     "story.html": "Tickets", "report.html": "Report", "machine.html": "Machine", "accounts.html": "Machine",
 }
 NAV_TEXTS = ["Floor", "Inbox", "Tickets", "Report", "Machine"]
@@ -104,7 +104,7 @@ def test_each_address_is_served_with_its_entry_current(served, name: str) -> Non
     assert [text for _, text in links] == NAV_TEXTS
     assert _nav(html).count('aria-current="page"') == 1
     assert [text for attrs, text in links if 'aria-current="page"' in attrs] == [CURRENT[name]]
-    if name in mc_shell.BUILT_SCREENS or name in ("floor.html", "inbox.html", "machine.html", "accounts.html",
+    if name in mc_shell.BUILT_SCREENS or name in ("index.html", "inbox.html", "machine.html", "accounts.html",
                                                   "story.html"):
         assert "mc-todo" not in html
     else:
@@ -120,6 +120,20 @@ def test_each_new_page_is_served_under_the_csp(served, name: str) -> None:
     status, headers, _ = responses[name]
     assert status == 200
     assert headers["content-security-policy"] == mod.SECURITY_HEADERS["Content-Security-Policy"]
+
+
+def test_index_html_is_the_floor(seeded: dict) -> None:
+    assert set(PAGES) == {mc.name for mc in mc_shell.MC_PAGES} | {"ticket.html"}
+    pages = render_pages(seeded)
+    floor = pages["index.html"]
+    for marker in ('data-page="floor"', 'id="fl-line"', 'id="fl-work"'):
+        assert marker in floor, marker
+    for classic in ('id="lanes"', 'id="needs-max"'):
+        assert classic not in floor, classic
+    hrefs = re.findall(r'<a href="([^"]+)"', _nav(floor))
+    assert hrefs[:5] == ["index.html", "inbox.html", "tickets.html", "report.html", "machine.html"]
+    for name, html in pages.items():
+        assert not re.search(r"floor\.html", html), name
 
 
 def test_inbox_count_is_the_rows_waiting_on_max(three: dict) -> None:
@@ -207,7 +221,7 @@ def test_accounts_nav_and_pulse_follow_pair_recovery(tmp_path: Path, seeded: dic
             assert out["text"][badge + "-say"] == say
         assert out["text"]["mc-tab-down-say"] == ", 1 down"
         assert not out["hidden"]["mc-tab-down-n"]
-        html = _mc_html(snapshot, page + ".html")
+        html = _mc_html(snapshot, next(mc.name for mc in mc_shell.MC_PAGES if mc.key == page))
         link = re.search(r'<a href="machine.html"[^>]*>(.*?)</a>', _nav(html)).group(1)
         assert link.startswith("Machine")
         hidden = "" if count else " hidden"
@@ -276,7 +290,7 @@ def test_pulse_values_come_from_the_snapshot(busy: dict) -> None:
         " · you 2 · driver 5 · machine 1 down"
     )
     hrefs = re.findall(r'href="([^"]+)"', _pulse_html(_mc_html(busy)))
-    assert hrefs == ["floor.html", "floor.html", "tickets.html", "floor.html", "inbox.html", "inbox.html",
+    assert hrefs == ["index.html", "index.html", "tickets.html", "index.html", "inbox.html", "inbox.html",
                      "machine.html"]
 
 
@@ -324,9 +338,9 @@ def test_driver_shows_only_with_driver_inbox(busy: dict) -> None:
 
 def test_pulse_is_off_on_floor(seeded: dict) -> None:
     pages = render_pages(seeded)
-    assert "mc-pulse" not in pages["floor.html"]
+    assert "mc-pulse" not in pages["index.html"]
     for name in CURRENT:
-        if name != "floor.html":
+        if name != "index.html":
             assert _pulse_html(pages[name]), name
 
 
@@ -366,7 +380,7 @@ def test_a_poll_keeps_focus_on_the_working_link(tmp_path: Path, seeded: dict) ->
     later = copy.deepcopy(seeded)
     later["running"] = seeded["running"][1:]
     later["generated_at_epoch"] += 5
-    actions = [["focus", ["href", "floor.html"]], ["focused", "data-metric"], ["poll", later],
+    actions = [["focus", ["href", "index.html"]], ["focused", "data-metric"], ["poll", later],
                ["focused", "data-metric"]]
     out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(seeded)["app.js"], seeded, "inbox", ["mc-pulse"],
                       actions)
@@ -415,7 +429,7 @@ def test_the_script_pulse_matches_server_for_settings_only_unknown_health(
 
 ARTBOARDS = Path(__file__).resolve().parents[1] / "tests/fixtures/dashboard/artboards"
 TAB_CURRENT = {
-    "floor.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
+    "index.html": "Floor", "inbox.html": "Inbox", "backlog.html": "Tickets", "tickets.html": "Tickets",
     "story.html": "Tickets", "report.html": None, "machine.html": "Machine", "accounts.html": "Machine",
 }
 
@@ -491,7 +505,7 @@ def test_the_tab_bar_marks_its_page(seeded: dict) -> None:
         html = mc_shell.mc_page(seeded, page)
         labels = _tab_labels(html)
         assert [label for label, _ in labels] == ["Floor", "Inbox", "Tickets", "Machine"], page.name
-        assert [href for _, href in _tabs(html)] == ["floor.html", "inbox.html", "tickets.html", "machine.html"]
+        assert [href for _, href in _tabs(html)] == ["index.html", "inbox.html", "tickets.html", "machine.html"]
         current = [label for label, on in labels if on]
         assert current == ([TAB_CURRENT[page.name]] if TAB_CURRENT[page.name] else []), page.name
 
@@ -573,8 +587,7 @@ def test_no_mc_page_links_to_an_old_job_address(tmp_path: Path) -> None:
         pages = render_pages(snapshot)
         for mc in mc_shell.MC_PAGES:
             markup = pages[mc.name]
-            page = mc.name.removesuffix(".html")
-            out = _run_page(tmp_path / name / page, snapshot, page, re.findall(r'\bid="([^"]+)"', markup))
+            out = _run_page(tmp_path / name / mc.key, snapshot, mc.key, re.findall(r'\bid="([^"]+)"', markup))
             for render, text in (("server", markup), ("script", "".join(out["html"].values()))):
                 assert "job.html#job-" not in text, (name, mc.name, render)
     story = _story(tmp_path / "story-ticket", _snapshot(tmp_path / "c"), _query(RUNNING))
