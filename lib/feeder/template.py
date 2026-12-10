@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock, html_block
 from markdown_it.token import Token
 
 from lib.brief_comment import FACTORY_MD_HEADING
@@ -142,8 +143,37 @@ def _heading_text(inline: Token) -> str:
     return "".join(parts).strip()
 
 
+def _html_block_with_comments(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    if not html_block(state, start_line, end_line, silent):
+        return False
+    if silent:
+        return True
+    token = state.tokens[-1]
+    _, in_comment = _strip_raw_html_comments(token.content, in_comment=False)
+    next_line = state.line
+    while in_comment and next_line < end_line:
+        if not state.isEmpty(next_line) and state.sCount[next_line] < state.blkIndent:
+            break
+        line_text = state.getLines(next_line, next_line + 1, state.blkIndent, True)
+        _, in_comment = _strip_raw_html_comments(line_text, in_comment=True)
+        next_line += 1
+    if next_line != state.line:
+        state.line = next_line
+        token.map = [start_line, next_line]
+        token.content = state.getLines(start_line, next_line, state.blkIndent, True)
+    return True
+
+
+_HEADING_MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
+_HEADING_MARKDOWN.block.ruler.at(
+    "html_block",
+    _html_block_with_comments,
+    {"alt": ["paragraph", "reference", "blockquote"]},
+)
+
+
 def _has_design_heading(body: str) -> bool:
-    tokens = _MARKDOWN.parse(re.sub(r"\r\n?", "\n", body or ""))
+    tokens = _HEADING_MARKDOWN.parse(re.sub(r"\r\n?", "\n", body or ""))
     in_comment = False
     check_heading = False
     for token in tokens:
@@ -157,9 +187,10 @@ def _has_design_heading(body: str) -> bool:
                 return True
             check_heading = False
             if in_comment:
-                for child in token.children or ():
-                    if child.type == "html_inline":
-                        _, in_comment = _strip_raw_html_comments(child.content, in_comment=in_comment)
+                _, in_comment = _strip_raw_html_comments(token.content, in_comment=True)
+        elif in_comment and token.type in ("fence", "code_block"):
+            _, in_comment = _strip_raw_html_comments(token.content, in_comment=True)
+            check_heading = False
         else:
             check_heading = False
     return False

@@ -1743,6 +1743,12 @@ def test_ui_surface_warnings_ignores_fenced_and_non_design_headings(snippet: str
         "\n## Design <!-- unclosed\n",
         "\n## Design \\<!-- guidance -->\n",
         "\n## ![Design](mockup.png)\n",
+        "\n<!-- a --> <!-- b\n## Design\n--> <!-- c\n## Design\n-->\n",
+        "\n<!-- a --> <!-- b\n## Design\n--> ## Design\n",
+        "\n<!-- a --> <!-- b\n## Design\n--&gt;\n\n## Design\n",
+        "\n<div><!-- open\n\n## Design\n-->\n",
+        "\n> <!-- unclosed\n> ## Design\n\n## Design\n",
+        "\n- <!-- unclosed\n\n## Design\n",
     ],
     ids=[
         "html-comment-block",
@@ -1761,6 +1767,12 @@ def test_ui_surface_warnings_ignores_fenced_and_non_design_headings(snippet: str
         "unclosed-inline-comment",
         "escaped-inline-comment",
         "image-only-heading",
+        "split-comment-reopened-same-line",
+        "split-comment-close-then-inline-heading",
+        "split-comment-entity-not-closing",
+        "html-block-unclosed-comment-across-blank",
+        "blockquote-unclosed-comment-hides-following",
+        "list-unclosed-comment-hides-following",
     ],
 )
 def test_ui_surface_warnings_ignores_hidden_comment_and_nested_design_headings(snippet: str) -> None:
@@ -1785,6 +1797,20 @@ def test_ui_surface_warnings_ignores_hidden_comment_and_nested_design_headings(s
         '\nSee [syntax](https://example.org "<!--").\n\n## Design\n\nReal spec.\n',
         '\n<script>const s = "<!--";</script>\n\n## Design\n\nReal spec.\n',
         '\n<div title="<!--">\n\n## Design\n\n</div>\n',
+        "\n<!-- a --> <!-- b\n## Design\n-->\n\n## Design & UX Specification\nReal spec.\n",
+        "\n<!-- a --> <!-- b\n## Design\n-->\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n## Design -->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n## Design\n--->\n\n## Design & UX Specification\n",
+        "\n<!--> <!-- b\n## Design\n-->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n```markdown\n## Design\n-->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n    -->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n## Design\n--> <!-- c\n## Design\n-->\n\n## Design & UX\n",
+        "\n<div><!-- open\n\n## Design\n-->\n\n## Design & UX Specification\n",
+        "\n- <!-- open\n\n  ## Design\n  -->\n\n## Design & UX Specification\n",
+        "\n> <!-- a --> <!-- b\n> ## Design\n> -->\n\n## Design & UX Specification\n",
+        "\n> <!-- a --> <!-- b\n> ## Design\n-->\n\n## Design & UX Specification\n",
+        "\n- <!-- a --> <!-- b\n  ## Design\n-->\n\n## Design & UX Specification\n",
+        "\nSome text\n<!-- a --> <!-- b\n## Design\n-->\n\n## Design & UX Specification\n",
     ],
     ids=[
         "trailing-inline-comment",
@@ -1800,6 +1826,20 @@ def test_ui_surface_warnings_ignores_hidden_comment_and_nested_design_headings(s
         "after-link-title-comment-delimiter",
         "after-script-comment-delimiter",
         "after-html-attr-comment-delimiter",
+        "after-split-comment-plain-close",
+        "after-split-comment-immediate-heading",
+        "after-split-comment-closed-on-heading-line",
+        "after-split-comment-triple-dash-close",
+        "after-short-comment-then-split-close",
+        "after-split-comment-with-unclosed-fence",
+        "after-split-comment-indented-close",
+        "after-split-comment-reopened-then-closed",
+        "after-div-comment-across-blank-line",
+        "after-list-comment-across-blank-line",
+        "after-blockquote-split-comment-closed-inside",
+        "after-blockquote-split-comment-closed-outside",
+        "after-list-split-comment-closed-outside",
+        "after-paragraph-interrupted-split-comment",
     ],
 )
 def test_ui_surface_warnings_accepts_actual_design_headings_with_comments_and_formatting(
@@ -1835,3 +1875,27 @@ def test_feeder_brief_ui_warning_distinguishes_hidden_comment_from_real_design_h
     head_real = brief_real.split("### Ticket")[0]
     assert "### Intake warnings" not in head_real
     assert "ticket touches UI paths" not in head_real
+
+
+def test_feeder_brief_suppresses_ui_warning_after_split_html_comment_closed_by_plain_delimiter(
+    tmp_path: Path,
+) -> None:
+    factory_text = QA_FACTORY_MD.replace("qa:\n", "qa:\n  paths: [ui/]\n", 1)
+    ticket = body(
+        extra=(
+            "Touches: ui/main.ts\n\n"
+            "<!-- a --> <!-- b\n"
+            "## Design\n"
+            "-->\n\n"
+            "## Design & UX Specification\n"
+            "Real spec.\n"
+        )
+    )
+    assert parse_intake(ticket, ()).defects == ()
+    feeder, github = map_feeder(tmp_path, factory_text=factory_text)
+    github.issues[HOME] = [issue(9, body=ticket, template=False)]
+    assert len(feeder.feed_once().fed) == 1
+    _, brief = go_and_brief(github)
+    head = brief.split("### Ticket")[0]
+    assert "### Intake warnings" not in head
+    assert "ticket touches UI paths" not in head
