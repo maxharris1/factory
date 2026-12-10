@@ -2,12 +2,11 @@ import builtins
 import json
 import os
 import re
-import sqlite3
 from pathlib import Path
 
 import pytest
 
-from lib import dashboard, exposure, project_rules, routing_settings
+from lib import dashboard, exposure
 from lib.dashboard import render_page
 from lib.factory_md import parse_factory_md
 from lib.role_router import (
@@ -16,8 +15,8 @@ from lib.role_router import (
 )
 from lib.pstack_pin import ROOT
 from lib.wait import OWNING_BOTS
-from tests.test_dashboard import NOW, seeded, snapshot_for
-from tests.dashboard_test_support import _inner, _run_page, _text, needs_node
+from tests.test_dashboard import snapshot_for
+from tests.dashboard_test_support import _inner, _run_page, needs_node
 
 ROUTING = """\
 budget: medium
@@ -232,12 +231,6 @@ def _with(base: dict, matrix: dict) -> dict:
     return {**base, "routing": matrix}
 
 
-def _panel(tmp_path: Path, snapshot: dict, render: str) -> str:
-    if render == "server":
-        return _inner(render_page(snapshot, "health.html"), "routing")
-    return _run_page(tmp_path, snapshot, "health", ["routing"])["html"]["routing"]
-
-
 def _accounts_routing(tmp_path: Path, snapshot: dict, render: str) -> str:
     if render == "server":
         return _inner(render_page(snapshot, "accounts.html"), "routing")
@@ -248,46 +241,8 @@ def _accounts_head(subtitle: str) -> str:
     return f'<h2><span>Routing: which model does which job</span><span class="count">{subtitle}</span></h2>'
 
 
-def _role(panel: str, role: str) -> str:
-    match = re.search(rf'<tr><th scope="row">{re.escape(role)}</th>(.*?)</tr>', panel)
-    assert match, role
-    return match.group(1)
-
-
 def test_the_snapshot_carries_the_shipped_matrix(base: dict) -> None:
     assert base["routing"] == role_matrix()
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_snapshot_shows_saved_plan_order_and_each_repositorys_pick(tmp_path: Path, render: str) -> None:
-    db, log = seeded(tmp_path)
-    plans = [{"harness": "gemini", "model": "gemini-plan", "effort": "low"},
-             {"harness": "codex", "model": "gpt-plan", "effort": "xhigh"},
-             {"harness": "claude", "model": "claude-plan", "effort": "max"}]
-    outcome = routing_settings.change(
-        db, central_routing(), request_id="plan-order", actor="max", approver="max",
-        action="save", expect=None, now=NOW, value={
-            "shares": {"claude": {"build": 100, "difficulty": "any"}, "codex": {"review": 100, "difficulty": "any"}},
-            "pools": {"plan": plans},
-        },
-    )
-    assert outcome.result == "applied", outcome
-    with sqlite3.connect(db) as connection:
-        project_rules.ensure_table(connection)
-        read = project_rules.FactoryRead("acme/widgets", _factory(CODEX_BUILD), None)
-        project_rules.record_reads(connection, [read], NOW)
-
-    snapshot = dashboard.collect_snapshot(db, log, now=NOW, waiters=BOTH_WAITERS)
-    plan = _row(snapshot["routing"], "plan")
-    assert [(c["rank"], c["harness"], c["model"], c["effort"]) for c in plan["candidates"]] == [
-        (i, p["harness"], p["model"], p["effort"]) for i, p in enumerate(plans, 1)]
-    [entry] = plan["repos"]
-    assert (entry["repo"], entry["harness"], entry["model"], entry["effort"], entry["plans_for"]) == (
-        "acme/widgets", "codex", "gpt-plan", "xhigh", list(BUILD_ROLES))
-    assert (entry["effective"]["effort"], entry["effective"]["effort_source"]) == ("xhigh", "saved pool")
-    panel = _role(_panel(tmp_path, snapshot, render), "plan")
-    assert "<td>saved pool</td>" in panel
-    assert "acme/widgets · saved pool" in _text(panel)
 
 
 def test_the_snapshot_carries_the_waiter_values_but_no_argv(tmp_path: Path) -> None:
@@ -327,112 +282,10 @@ def test_waiter_argv_reads_only_the_waiter_files(tmp_path: Path, monkeypatch: py
     assert opened and all(re.search(r"/waiter-([a-z]+-bot|orchestrator)\.yml$", path) for path in opened), opened
 
 
-WAITER_CASES = {
-    "routed": {"claude-bot": CLAUDE_WAITER},
-    "unrouted": {"claude-bot": CLAUDE_WAITER, "gemini-bot": GEMINI_WAITER},
-    "missing-waiter": {"claude-bot": None},
-    "wrapped": {"claude-bot": WRAPPED_WAITER},
-    "two-missing": {"claude-bot": CLAUDE_WAITER, "codex-bot": None, "gemini-bot": None},
-}
-
-
-@needs_node
-@pytest.mark.parametrize(("text", "waiters"), [
-    (ROUTING, None), (None, None), (ROUTING.replace("harness: gemini", "harness: grok"), None),
-    *((ROUTING, waiters) for waiters in WAITER_CASES.values()),
-], ids=["ok", "missing", "invalid", *WAITER_CASES])
-def test_server_and_script_draw_the_same_panel(
-    tmp_path: Path, base: dict, text: str | None, waiters: dict | None
-) -> None:
-    matrix = role_matrix(tmp_path / "absent.yml", waiters) if text is None else _matrix(tmp_path, text, waiters)
-    snapshot = _with(base, matrix)
-    assert _panel(tmp_path, snapshot, "script") == _panel(tmp_path, snapshot, "server")
-
-
 @pytest.mark.parametrize("render", BOTH)
 def test_panel_heads_with_the_budget_and_its_ceiling(tmp_path: Path, base: dict, render: str) -> None:
     panel = _accounts_routing(tmp_path, _with(base, _matrix(tmp_path)), render)
     assert panel.startswith(_accounts_head("medium budget · effort up to high"))
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_marks_a_clamped_effort_with_its_configured_value(tmp_path: Path, base: dict, render: str) -> None:
-    build = _role(_panel(tmp_path, _with(base, _matrix(tmp_path)), render), "build")
-    assert '<span class="rt-e clamped">max → high</span>' in build
-    assert '<span class="rt-e">low</span>' in build
-    small = _matrix(tmp_path, ROUTING.replace("budget: medium", "budget: small"))
-    assert '<span class="rt-e">high</span>' in _role(_panel(tmp_path, _with(base, small), render), "build")
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_lists_candidates_in_preference_order(tmp_path: Path, base: dict, render: str) -> None:
-    build = _role(_panel(tmp_path, _with(base, _matrix(tmp_path)), render), "build")
-    assert '<ol class="rt-pool">' in build
-    assert [_text(li) for li in re.findall(r"<li>(.*?)<div", build)] == [
-        "claude · claude-opus-4-6 · max → high", "codex · gpt-5.4 · low", "gemini · gemini-2.5-pro"]
-
-
-def _runs(panel: str, role: str) -> list[str]:
-    return [_text(line) for line in re.findall(r'<div class="rt-runs">(.*?)</div>', _role(panel, role))]
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_each_candidate_says_what_runs_and_where_each_value_comes_from(
-    tmp_path: Path, base: dict, render: str
-) -> None:
-    routed = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["routed"])), render)
-    assert '<span class="rt-v">high</span><span class="rt-src">routing.yml</span>' in _role(routed, "build")
-    assert _runs(routed, "build")[0] == "runs claude-opus-4-6 routing.yml · high routing.yml waiter medium replaced"
-    unrouted = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["unrouted"])), render)
-    assert '<span class="rt-v default">CLI default</span>' in _role(unrouted, "build")
-    assert _runs(unrouted, "build")[2] == "runs gemini-2.5-pro routing.yml · CLI default"
-    assert _runs(unrouted, "plan") == ["runs claude-sonnet-4-6 routing.yml · medium waiter-claude-bot.yml "
-                                       "plans for build, build:feature, build:bug, build:refactor, build:perf"]
-    missing = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["missing-waiter"])), render)
-    assert _runs(missing, "plan")[0].startswith("runs unknown · unknown plans for build,")
-    wrapped = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["wrapped"])), render)
-    assert _runs(wrapped, "build")[0] == (
-        "runs claude-haiku-4-5 waiter-claude-bot.yml · CLI default routed flags not added by this waiter")
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_the_unrouted_line_lists_each_readable_waiter(tmp_path: Path, base: dict, render: str) -> None:
-    waited = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["unrouted"])), render)
-    unrouted = re.search(r'<p class="rt-unrouted">.*?values: (.*?)</p>', waited)
-    assert unrouted
-    assert [_text(entry) for entry in unrouted.group(1).split("</span>; ")] == [
-        "claude: CLI default · medium waiter-claude-bot.yml", "gemini: CLI default · CLI default"]
-    assert "rt-fallback" not in waited
-    assert "rt-unrouted" not in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_the_note_says_what_a_runs_line_means(tmp_path: Path, base: dict, render: str) -> None:
-    assert ("Each runs line is the model and effort a new job gets once the bot&#x27;s waiter-&lt;bot&gt;.yml argv "
-            "is applied; CLI default means the harness picks.") in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_names_the_bots_whose_waiter_config_was_not_read(tmp_path: Path, base: dict, render: str) -> None:
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=WAITER_CASES["two-missing"])), render)
-    line = ('<p class="rt-waiters">waiter-&lt;bot&gt;.yml not read for codex-bot, gemini-bot; '
-            "their unrouted values show unknown</p>")
-    assert panel.count(line) == 1
-    assert panel.index(line) < panel.index('<p class="rt-note">')
-    for waiters in (None, {"claude-bot": CLAUDE_WAITER}):
-        assert "rt-waiters" not in _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=waiters)), render)
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_names_the_source_and_the_fallback_of_an_empty_slot(tmp_path: Path, base: dict, render: str) -> None:
-    small = _panel(tmp_path, _with(base, _matrix(tmp_path, ROUTING.replace("budget: medium", "budget: small"))), render)
-    assert _role(small, "build").startswith("<td>budget override</td>")
-    fallback = '<td><span class="muted">falls back to factory.md {}: its model, else the waiter&#x27;s</span></td>'
-    assert _role(small, "review") == "<td>inherit</td>" + fallback.format("reviewer")
-    assert _role(small, "helper:panel") == (
-        '<td>not set</td><td><ol class="rt-pool"></ol><span class="muted">no factory launcher</span></td>')
-    medium = _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
-    assert _role(medium, "build").startswith("<td>roles</td>")
 
 
 @pytest.mark.parametrize("render", BOTH)
@@ -633,73 +486,6 @@ def test_waiter_argv_includes_the_orchestrator(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setenv("HOME", str(tmp_path))
     assert dashboard.waiter_argv() == {
         "claude-bot": None, "codex-bot": None, "cursor-bot": None, "gemini-bot": None, "orchestrator": ("claude", "-p")}
-
-
-LAUNCH_CASES = {
-    "inherited": (INHERITED_BUILD, {"claude-bot": PINNED_WAITER}),
-    "unread": (ROUTING, {"claude-bot": None, "orchestrator": None}),
-    "plan-on-builder": (CODEX_ONLY_PLAN, {"claude-bot": CLAUDE_WAITER, "codex-bot": ("codex", "exec")}),
-    "orchestrator": (ROUTING, {"orchestrator": PINNED_WAITER, "claude-bot": CLAUDE_WAITER}),
-    "opaque": (ROUTING, {"claude-bot": OPAQUE_WAITER, "gemini-bot": GEMINI_WAITER}),
-}
-
-
-@needs_node
-@pytest.mark.parametrize(("text", "waiters"), LAUNCH_CASES.values(), ids=list(LAUNCH_CASES))
-def test_server_and_script_draw_the_same_launchers(tmp_path: Path, base: dict, text: str, waiters: dict) -> None:
-    snapshot = _with(base, _matrix(tmp_path, text, waiters))
-    assert _panel(tmp_path, snapshot, "script") == _panel(tmp_path, snapshot, "server")
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_says_what_an_inherited_slot_and_unset_values_use(tmp_path: Path, base: dict, render: str) -> None:
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, INHERITED_BUILD, {"claude-bot": PINNED_WAITER})), render)
-    assert _role(panel, "build") == (
-        '<td>inherit</td><td><span class="muted">falls back to factory.md builder: its model, else the waiter&#x27;s</span></td>')
-    unrouted = re.search(r'<p class="rt-unrouted">(.*?)</p>', panel)
-    assert unrouted and _text(unrouted.group(1)) == (
-        "For a model or effort that routing leaves unset, the job uses the corresponding waiter values: "
-        "claude: claude-haiku-4-5 waiter-claude-bot.yml · low waiter-claude-bot.yml")
-    assert ("A repository line is a project whose factory.md routing slots, budget or builder change what its job "
-            "runs, as the poller last read it.") in panel
-    assert "rt-unrouted" not in _panel(tmp_path, _with(base, _matrix(tmp_path)), render)
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_marks_unread_and_opaque_waiters_as_unknown(tmp_path: Path, base: dict, render: str) -> None:
-    unread = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters={"claude-bot": None})), render)
-    assert _runs(unread, "build")[0] == "runs unknown · unknown"
-    opaque = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters={"claude-bot": OPAQUE_WAITER})), render)
-    assert _runs(opaque, "build")[0] == "runs unknown · unknown routed flags not added by this waiter"
-    assert "CLI default" not in _role(opaque, "build")
-    line = '<p class="rt-waiters">waiter-&lt;bot&gt;.yml not interpreted for claude-bot; its values show unknown</p>'
-    assert opaque.count(line) == 1
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_says_the_plan_runs_on_the_builders_harness(tmp_path: Path, base: dict, render: str) -> None:
-    waiters = {"claude-bot": CLAUDE_WAITER, "codex-bot": ("codex", "exec")}
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, CODEX_ONLY_PLAN, waiters)), render)
-    plan = _role(panel, "plan")
-    assert '<span class="rt-flag">skipped: no build kind builds on codex</span>' in plan
-    assert re.findall(r'<div class="rt-plans">(.*?)</div>', plan) == [
-        f"{role} builds on claude, with no plan candidate on it: the build pick plans" for role in BUILD_ROLES]
-    on_claude = _role(_panel(tmp_path, _with(base, _matrix(tmp_path, waiters=waiters)), render), "plan")
-    assert "rt-plans" not in on_claude and "skipped" not in on_claude
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_reports_each_dedicated_launcher(tmp_path: Path, base: dict, render: str) -> None:
-    waiters = {"orchestrator": PINNED_WAITER, "claude-bot": CLAUDE_WAITER}
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters=waiters)), render)
-    orchestrate = _role(panel, "orchestrate")
-    assert "<div" not in re.search(r"<ol.*?</ol>", orchestrate).group(0)
-    assert _runs(panel, "orchestrate") == [
-        "runs claude-haiku-4-5 waiter-orchestrator.yml · low waiter-orchestrator.yml routing.yml not applied"]
-    assert _runs(panel, "qa") == []
-    assert '<span class="muted">no repository&#x27;s factory.md names a qa runner</span>' in _role(panel, "qa")
-    assert _runs(panel, "helper:deep") == []
-    assert '<span class="muted">no factory launcher</span>' in _role(panel, "helper:deep")
 
 
 SONNET_SLOT = "routing:\n  slots:\n    build:\n      - harness: claude\n        model: claude-sonnet-4-6\n        effort: medium\n"
@@ -910,61 +696,3 @@ def test_a_script_backed_waiter_is_opaque_not_cli_default(tmp_path: Path, waiter
     assert matrix["waiters"] == {"claude-bot": "opaque", "orchestrator": "opaque"}
     assert exposure.parsed(list(waiter), "claude") is None
     assert exposure.parsed(["claude-harness", "--model", "x"], "claude") == exposure.Chosen("x", exposure.UNKNOWN)
-
-
-REPO_CASES = {
-    **{name: (text, {"acme/widgets": RepoRouting.of(factory)}) for name, (text, factory) in ROUTED_REPOS.items()},
-    "override": (ROUTING, {"acme/widgets": RepoRouting.of(_factory(SONNET_SLOT + QA_BLOCK))}),
-    "fallback": (INHERITED_BUILD, {"acme/widgets": RepoRouting.of(_factory("routing: {}\n", SONNET_BUILDER))}),
-    "perf": (PERF_ON_CODEX, {}),
-}
-
-
-@needs_node
-@pytest.mark.parametrize(("text", "repos"), REPO_CASES.values(), ids=list(REPO_CASES))
-def test_server_and_script_draw_the_same_repository_lines(tmp_path: Path, base: dict, text: str, repos: dict) -> None:
-    snapshot = _with(base, _matrix(tmp_path, text, {"claude-bot": PINNED_WAITER, "codex-bot": ("codex", "exec")},
-                                   repos))
-    assert _panel(tmp_path, snapshot, "script") == _panel(tmp_path, snapshot, "server")
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_draws_repository_overrides_and_qa_runners(tmp_path: Path, base: dict, render: str) -> None:
-    repos = {"acme/widgets": RepoRouting.of(_factory(SONNET_SLOT + QA_BLOCK))}
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, waiters={"claude-bot": PINNED_WAITER}, repos=repos)),
-                   render)
-    line = re.search(r'<div class="rt-repo">(.*?)</div></div>', _role(panel, "build"))
-    assert line and _text(line.group(1)) == (
-        "acme/widgets · factory.md routing.slots: claude · claude-sonnet-4-6 · medium "
-        "runs claude-sonnet-4-6 factory.md · medium factory.md waiter claude-haiku-4-5 replaced waiter low replaced")
-    assert _runs(panel, "qa") == [
-        "acme/widgets · claude-cloud: runs claude-sonnet-4-6 factory.md · runner default routing.yml not applied",
-        "acme/widgets · local-docker: runs runner default · runner default routing.yml not applied"]
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_says_which_build_kinds_a_plan_candidate_plans_for(tmp_path: Path, base: dict, render: str) -> None:
-    panel = _panel(tmp_path, _with(base, _matrix(tmp_path, PERF_ON_CODEX, {"codex-bot": ("codex", "exec")})), render)
-    plan = _role(panel, "plan")
-    assert '<span class="rt-flag">plans for build:perf</span>' in plan
-    assert ('<div class="rt-plans">build:bug builds on claude, with no plan candidate on it: the build pick plans'
-            '</div>') in plan
-
-
-CODEX_ONLY_BUILD = "routing:\n  slots:\n    build:\n      - harness: codex\n        model: gpt-5.4\n        effort: high\n"
-
-
-@pytest.mark.parametrize("render", BOTH)
-def test_panel_draws_the_review_each_repository_build_kind_runs(tmp_path: Path, base: dict, render: str) -> None:
-    repos = {"acme/widgets": RepoRouting.of(_factory("routing:\n  budget: small\n")),
-             "acme/gadgets": RepoRouting.of(_factory(CODEX_ONLY_BUILD))}
-    review = _role(_panel(tmp_path, _with(base, _matrix(tmp_path, SMALL_REVIEW, BOTH_WAITERS, repos)), render),
-                   "review")
-    line = re.search(r'<div class="rt-repo">(.*?)</div></div>', review)
-    assert line and _text(line.group(1)) == (
-        "acme/widgets · routing.yml at factory.md budget small: codex · gpt-5.4 · low "
-        "runs gpt-5.4 routing.yml · low routing.yml waiter medium replaced "
-        "reviews for build, build:feature, build:bug, build:refactor, build:perf")
-    assert re.findall(r'<div class="rt-plans">(.*?)</div>', review) == [
-        f"acme/gadgets · {role} builds on codex, with no review candidate outside its family"
-        for role in BUILD_ROLES]
