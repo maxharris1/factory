@@ -7,12 +7,19 @@ from pathlib import Path
 import pytest
 
 from lib import status
-from lib.dashboard import collect_snapshot, render_html
+from lib.dashboard import collect_snapshot, render_pages
 from lib.linear_webhook import LinearDirtyQueue, ensure_tables, missed_delivery, read_health
 from tests.test_dashboard import NOW, seeded
 
 ROOT = Path(__file__).resolve().parents[1]
 QUIET = "quiet: no Linear webhook for 1h (nothing missed by the last reconcile)"
+
+
+def _machine_row(snapshot: dict) -> str:
+    """The Linear webhook row of the Machine page, where the dashboard shows webhook health."""
+    page = render_pages(snapshot)["machine.html"]
+    start = page.index('<span class="mc-m-k">Linear webhook</span>')
+    return page[start : page.index("</div>", start)]
 
 
 def _with_webhook(
@@ -135,7 +142,10 @@ def test_dashboard_shows_webhook_health_only_when_a_listener_ran(
     db, log = seeded(tmp_path / "plain")
     plain = collect_snapshot(db, log, now=NOW)
     assert "linear_webhook" not in plain["poller"]
-    assert "Linear webhook" not in render_html(plain)
+    assert _machine_row(plain) == (
+        '<span class="mc-m-k">Linear webhook</span><span class="chip muted">off</span>'
+        '<span class="mc-m-v">no listener has run here</span>'
+    )
 
     db, log = seeded(tmp_path / "hooked")
     _with_webhook(db, last_received=NOW - 4000, started=NOW - 9000, dirty=3, active_linear=1)
@@ -149,10 +159,10 @@ def test_dashboard_shows_webhook_health_only_when_a_listener_ran(
         "warning": None,
         "note": QUIET,
     }
-    page = render_html(snapshot)
-    assert '<span class="count" id="linear-webhook">Linear webhook · last received' in page
-    assert f'<p class="muted">{QUIET}</p>' in page
-    assert page.count(QUIET) == 1
+    assert _machine_row(snapshot) == (
+        '<span class="mc-m-k">Linear webhook</span><span class="chip muted">quiet</span>'
+        '<span class="mc-m-v">last received 1h 06m ago (Issue.update) · nothing missed by the last reconcile</span>'
+    )
 
 
 def _poll_once(db: Path, *, at: float, webhook: bool) -> None:
@@ -188,7 +198,7 @@ def test_status_and_dashboard_note_when_webhook_polling_has_no_listener(
 
     text = _status(db, NOW)
     snapshot = collect_snapshot(db, log, now=NOW)
-    page = render_html(snapshot)
+    row = _machine_row(snapshot)
 
     assert "Linear webhook\n" + NEVER_STARTED in text
     assert f"  note: {QUIET}\n" in text
@@ -200,9 +210,10 @@ def test_status_and_dashboard_note_when_webhook_polling_has_no_listener(
         "warning": None,
         "note": QUIET,
     }
-    assert "last received never (listener has not started)" in page
-    assert f'<p class="muted">{QUIET}</p>' in page
-    assert f"note: {QUIET}" not in page
+    assert row == (
+        '<span class="mc-m-k">Linear webhook</span><span class="chip muted">quiet</span>'
+        '<span class="mc-m-v">never received · nothing missed by the last reconcile</span>'
+    )
 
 
 def test_webhook_polling_without_a_listener_is_shown_but_not_warned_within_the_hour(
@@ -267,7 +278,10 @@ def test_a_missed_delivery_is_a_warning_and_replaces_the_quiet_note(tmp_path: Pa
     assert "note:" not in text
     assert snapshot["poller"]["linear_webhook"]["warning"] == warning
     assert snapshot["poller"]["linear_webhook"]["note"] is None
-    assert f'<p class="bad">warning: {warning}</p>' in render_html(snapshot)
+    assert _machine_row(snapshot) == (
+        '<span class="mc-m-k">Linear webhook</span><span class="chip bad">missed</span>'
+        f'<span class="mc-m-v">last received 1h 06m ago (Issue.update) · {warning}</span>'
+    )
 
 
 def test_a_miss_older_than_a_day_no_longer_warns(tmp_path: Path) -> None:
