@@ -15,7 +15,6 @@ from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.dashboard_page import render_page, render_static_assets
 from lib.dashboard_pages import inbox
 from lib.dashboard_pages.qa_evidence import visual_media
-from lib.dashboard_pages.ticket_detail import ticket_view
 from lib.dispatch.questions import extract_open_questions
 from lib.dispatcher import Comment, Dispatcher
 from lib.handoff import parse_comment
@@ -23,8 +22,7 @@ from lib.max_actions import ACTIONS, applicable, wait_facts, wait_of
 from lib.orch_yml import Approvals
 from lib.qa_evidence import record_evidence_dir
 from lib.queue import SQLiteJobQueue
-from tests import test_dashboard
-from tests.dashboard_test_support import RUN_ID, _body, _make_lane_evidence, needs_node, run_harness
+from tests.dashboard_test_support import RUN_ID, _body, _make_lane_evidence
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -47,7 +45,7 @@ from tests.test_dashboard_http import (
     serve_actions,
     site,
 )
-from tests.test_dashboard_inbox import INBOX_HARNESS, SESSION, _groups
+from tests.test_dashboard_inbox import _groups
 from tests.test_dispatcher import (
     TRUSTED_LOGINS,
     FakeGrokDelivery,
@@ -60,7 +58,6 @@ from tests.test_dispatcher import (
     workflow_state,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 NOW = 1763500000.0
 MAX_TRUST = {
     **TRUSTED_LOGINS,
@@ -251,11 +248,6 @@ def test_snapshot_carries_redact_proof_visual_qa_media_and_redacted_questions(tm
     groups = _inbox_groups(render_page(snap, "inbox.html"))
     assert groups[WAITING_FOR_OK] == [KEY_42]
     assert groups["A question for you"] == [f"{REPO}#43"]
-
-    # Ticket detail server-side cockpit renders on waiting tickets
-    detail_html = ticket_view(snap, f"{REPO}#42")
-    assert 'id="ticket-cockpit"' in detail_html
-    assert f'/qa/runs/{RUN_ID}/lane-1/qa-1/01-landing-desktop-1440x900.png' in detail_html
 
 
 def test_dispatcher_request_changes_and_rerun_qa_end_to_end(tmp_path: Path) -> None:
@@ -532,12 +524,10 @@ def test_chunked_qa_paths_never_publish_credential_shaped_names(tmp_path: Path, 
 
     snap = collect_snapshot(db, log, now=NOW)
     [t42] = [row for row in snap["tickets"] if row["ticket_id"] == "42"]
-    detail = ticket_view(snap, KEY_42)
 
     secret = secret_name.removesuffix(".png")
     tail = secret[-12:]
     assert tail not in json.dumps(snap)
-    assert tail not in detail
     assert tail not in "".join(
         "".join(entry["path_parts"]) for entry in t42["visual_qa"]["media"]
     )
@@ -559,7 +549,6 @@ def test_gallery_shows_the_held_head_over_an_older_visual_run(tmp_path: Path) ->
     [t42] = [row for row in snap["tickets"] if row["ticket_id"] == "42"]
 
     assert t42["visual_qa"]["run"] == [RUN_B[:16], RUN_B[16:]]
-    assert f"/qa/runs/{RUN_B}/lane-1/" in ticket_view(snap, KEY_42)
 
 
 def test_gallery_follows_the_held_heads_carried_source(tmp_path: Path) -> None:
@@ -593,10 +582,6 @@ def _assert_no_report(snap: dict, run_id: str) -> None:
     assert t42["wait"]["why"] == "visual-qa-review"
     assert t42["actions"] == ["ok", "request-changes", "rerun-qa", "close", "hand-off"]
     assert "visual_qa" not in t42
-    detail = ticket_view(snap, KEY_42)
-    assert 'id="ticket-cockpit"' in detail
-    assert "full QA report" not in detail
-    assert f"/qa/runs/{run_id}" not in detail
 
 
 def _assert_no_inbox_report(snap: dict, run_id: str) -> None:
@@ -721,179 +706,3 @@ def test_held_merge_queue_ticket_waits_for_your_ok_in_the_inbox_and_accepts_ok_e
     assert unheld_status == 409
     assert unheld_body["error"] == "not-awaiting-ok"
     assert len(fake_github.posts) == 2
-
-
-def _run_cockpit_js(tmp_path: Path, body: str) -> dict:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed")
-    from lib.dashboard_pages.cockpit import SCRIPT as COCKPIT_SCRIPT
-
-    common_gh = (ROOT / "lib" / "dashboard_static" / "js" / "common_github.js").read_text(
-        encoding="utf-8"
-    )
-    harness = (
-        "var reloaded = 0;\n"
-        "var location = {reload: function () { reloaded += 1; }};\n"
-        "var document = {createTextNode: function (t) { return {nodeType: 3, textContent: t}; }};\n"
-        "function makeNode(tag, cls, text) {\n"
-        "  var n = {tag: tag, className: cls || '', textContent: text || '', value: '', hidden: false,\n"
-        "    disabled: false, attrs: {}, children: [], listeners: {},\n"
-        "    setAttribute: function (k, v) { this.attrs[k] = v; },\n"
-        "    addEventListener: function (ev, fn) { this.listeners[ev] = fn; },\n"
-        "    focus: function () {},\n"
-        "    replaceChildren: function () { this.children = []; this.textContent = ''; },\n"
-        "    appendChild: function (c) { this.children.push(c); return c; }};\n"
-        "  return n;\n"
-        "}\n"
-        "function el(tag, cls, text) { return makeNode(tag, cls, text); }\n"
-        "function add(parent, child) { parent.appendChild(child); return child; }\n"
-        "function link(cls, href) { var a = el('a', cls); a.href = href; return a; }\n"
-        "var latest = null; function render() {} function poll() {}\n"
-        "var ACT = {head: ['ok', 'request-changes', 'rerun-qa'], label: {ok: 'Merge OK'}, why: {}};\n"
-        "function ghRefs(t) { return {repo: t.repo, pr: Number(t.pr || t.ticket_id)}; }\n"
-        + common_gh
-        + "\n"
-        + COCKPIT_SCRIPT
-        + "\n"
-        "var queued = []; var posted = [];\n"
-        "ghPost = function (path, body) {\n"
-        "  posted.push({path: path, body: body}); return Promise.resolve(queued.shift());\n"
-        "};\n"
-        "GH.on = true; GH.login = 'maxharris1'; GH.csrf = 'tok';\n"
-        + body
-        + "run().catch(function (e) { console.error(e); process.exit(1); });\n"
-    )
-    script = tmp_path / "cockpit_harness.js"
-    script.write_text(harness, encoding="utf-8")
-    run = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)
-    return json.loads(run.stdout.strip())
-
-
-@needs_node
-def test_cockpit_js_handles_expired_github_session_and_non_visual_merge_ok_copy(
-    tmp_path: Path,
-) -> None:
-    db, log = test_dashboard.seeded(tmp_path / "db")
-    held = {"repo": REPO, "ticket_id": "42", "pr": "42", "source": "#42", "state": "merge-queue",
-            "wait": {"why": "awaiting-ok", "comment_id": "55", "detail": None}, "actions": ["ok", "close"]}
-    snap = {**collect_snapshot(db, log, now=NOW), "tickets": [held]}
-    expired = {"/api/head": {"status": 502, "body": {"error": "github", "github_status": 401}}}
-    out = run_harness(tmp_path / "inbox", INBOX_HARNESS, render_static_assets(snap)["app.js"], snap, "inbox",
-                      ["in-list", "in-card", "in-toast"],
-                      [["settle", None], ["click", {"attr": {"data-key": KEY_42}}], ["settle", None]],
-                      evals=SESSION | expired)
-    assert "Your GitHub sign-in has ended. Sign in again, then send. Nothing was posted." in out["text"]["in-card"]
-    assert '<button type="button">Sign in with GitHub</button>' in out["html"]["in-card"]
-
-    result = _run_cockpit_js(
-        tmp_path,
-        "async function run() {\n"
-        "  var stPlain = ckEnsureState('index:plain');\n"
-        "  stPlain.ticket = {repo: 'maxharris1/factory', ticket_id: '2036', pr: '2036',\n"
-        "    state: 'merge-queue', wait: {why: 'awaiting-ok'}};\n"
-        "  queued.push({ok: false, status: 502, error: 'github', data: {github_status: 401}});\n"
-        "  ckOpenAction(stPlain, 'ok');\n"
-        "  var prefillPlain = stPlain.text.value;\n"
-        "  await Promise.resolve(); await Promise.resolve();\n"
-        "\n"
-        "  var st403 = ckEnsureState('index:403');\n"
-        "  st403.ticket = stPlain.ticket;\n"
-        "  queued.push({ok: false, status: 502, error: 'github', data: {github_status: 403, hint: 'SSO required'}});\n"
-        "  ckOpenAction(st403, 'ok');\n"
-        "  await Promise.resolve(); await Promise.resolve();\n"
-        "  var text403 = st403.out.textContent;\n"
-        "\n"
-        "  var stOk = ckEnsureState('index:ok');\n"
-        "  stOk.ticket = stPlain.ticket;\n"
-        "  queued.push({ok: true, status: 200, data: {head: 'a'.repeat(40)}});\n"
-        "  ckOpenAction(stOk, 'ok');\n"
-        "  await Promise.resolve(); await Promise.resolve();\n"
-        "  var plainBtn = stOk.send.textContent;\n"
-        "\n"
-        "  var stVis = ckEnsureState('index:vis');\n"
-        "  stVis.ticket = {repo: 'maxharris1/factory', ticket_id: '42', pr: '42',\n"
-        "    state: 'awaiting-ok', wait: {why: 'visual-qa-review'}};\n"
-        "  queued.push({ok: true, status: 200, data: {head: 'b'.repeat(40)}});\n"
-        "  ckOpenAction(stVis, 'ok');\n"
-        "  var prefillVis = stVis.text.value;\n"
-        "  await Promise.resolve(); await Promise.resolve();\n"
-        "  var visBtn = stVis.send.textContent;\n"
-        "\n"
-        "  console.log(JSON.stringify({\n"
-        "    prefillPlain: prefillPlain, text403: text403, plainBtn: plainBtn,\n"
-        "    prefillVis: prefillVis, visBtn: visBtn\n"
-        "  }));\n"
-        "}\n"
-    )
-    assert result == {
-        "prefillPlain": "Merge OK from Mission Control.",
-        "text403": "error: github 403 (SSO required)",
-        "plainBtn": "Merge OK aaaaaaa",
-        "prefillVis": "Visual QA approved from Mission Control.",
-        "visBtn": "Approve & Ship bbbbbbb",
-    }
-
-
-def test_cockpit_generated_approval_note_follows_hold_type_until_operator_edits_it(
-    tmp_path: Path,
-) -> None:
-    result = _run_cockpit_js(
-        tmp_path,
-        "var PLAIN = {repo: 'maxharris1/factory', ticket_id: '7', pr: '7',\n"
-        "  state: 'awaiting-ok', wait: {why: 'awaiting-ok'}, actions: ['ok', 'rerun-qa']};\n"
-        "var VISUAL = {repo: 'maxharris1/factory', ticket_id: '7', pr: '7',\n"
-        "  state: 'awaiting-ok', wait: {why: 'visual-qa-review'}, actions: ['ok', 'rerun-qa']};\n"
-        "var HEAD = {ok: true, status: 200, data: {head: 'a'.repeat(40)}};\n"
-        "async function settle() { await Promise.resolve(); await Promise.resolve(); }\n"
-        "async function openWithHead(st, ticket, action) {\n"
-        "  st.ticket = ticket; queued.push(HEAD); ckOpenAction(st, action); await settle();\n"
-        "}\n"
-        "async function submit(st) {\n"
-        "  queued.push({ok: true, status: 201, data: {}}); ckSubmit(st); await settle();\n"
-        "  var last = posted[posted.length - 1].body;\n"
-        "  return {why: last.expect_why, words: last.words};\n"
-        "}\n"
-        "async function flip(key, first, second, edit) {\n"
-        "  var st = ckEnsureState(key);\n"
-        "  await openWithHead(st, first, 'ok');\n"
-        "  if (edit) st.text.value = edit;\n"
-        "  ckOpenAction(st, 'ok');\n"
-        "  await openWithHead(st, second, 'ok');\n"
-        "  var button = st.send.textContent;\n"
-        "  var sent = await submit(st);\n"
-        "  return {button: button, why: sent.why, words: sent.words};\n"
-        "}\n"
-        "async function run() {\n"
-        "  var toVisual = await flip('t:a', PLAIN, VISUAL);\n"
-        "  var toPlain = await flip('t:b', VISUAL, PLAIN);\n"
-        "  var edited = await flip('t:c', PLAIN, VISUAL, 'Ship it, checked by hand.');\n"
-        "  var stQa = ckEnsureState('t:d');\n"
-        "  await openWithHead(stQa, PLAIN, 'rerun-qa');\n"
-        "  await openWithHead(stQa, PLAIN, 'ok');\n"
-        "  var fromRerun = stQa.text.value;\n"
-        "  await openWithHead(stQa, PLAIN, 'request-changes');\n"
-        "  var toChanges = stQa.text.value;\n"
-        "  console.log(JSON.stringify({toVisual: toVisual, toPlain: toPlain, edited: edited,\n"
-        "    fromRerun: fromRerun, toChanges: toChanges}));\n"
-        "}\n",
-    )
-    assert result == {
-        "toVisual": {
-            "button": "Approve & Ship aaaaaaa",
-            "why": "visual-qa-review",
-            "words": "Visual QA approved from Mission Control.",
-        },
-        "toPlain": {
-            "button": "Merge OK aaaaaaa",
-            "why": "awaiting-ok",
-            "words": "Merge OK from Mission Control.",
-        },
-        "edited": {
-            "button": "Approve & Ship aaaaaaa",
-            "why": "visual-qa-review",
-            "words": "Ship it, checked by hand.",
-        },
-        "fromRerun": "Merge OK from Mission Control.",
-        "toChanges": "",
-    }

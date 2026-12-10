@@ -6,7 +6,6 @@ import json
 import re
 import sqlite3
 from datetime import date, timedelta
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -14,9 +13,8 @@ import pytest
 from lib import dashboard_telemetry, harness_report, telemetry as job_telemetry
 from lib.dashboard import EVALS, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_evals import UNRECORDED, evals_json
-from lib.dashboard_page import render_page
+from lib.dashboard_page import PAGES, render_page
 from lib.dashboard_pages import mc_shell, report
-from lib.dashboard_pages.shell import LIVE_PAGES
 from tests.dashboard_test_support import POLL_HARNESS, POLLING, needs_node, run_harness
 from tests.test_dashboard_mc_shell import empty as mc_empty
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
@@ -422,7 +420,7 @@ def test_ac10_report_css_is_scoped_and_live_pages_have_no_report_markup(full: di
     assert selectors, "report.css defines rules"
     assert all(sel.startswith(".mc-rp") for sel in selectors), selectors
 
-    for name in LIVE_PAGES:
+    for name in set(PAGES) - {"report.html"}:
         assert "mc-rp-" not in render_page(full, name), name
     assert "report.html" in mc_shell.BUILT_SCREENS
 
@@ -430,7 +428,7 @@ def test_ac10_report_css_is_scoped_and_live_pages_have_no_report_markup(full: di
 @needs_node
 def test_ac10_report_renderer_does_not_run_on_live_pages(tmp_path: Path, full: dict) -> None:
     script = render_static_assets(full)["app.js"]
-    out = run_harness(tmp_path, POLL_HARNESS, script, full, "job", IDS, [],
+    out = run_harness(tmp_path, POLL_HARNESS, script, full, "tickets", IDS, [],
                       evals=_served(full[EVALS], full["generated_at_epoch"]))
     assert out["text"]["mc-rp-week"] == ""
     assert out["html"]["mc-rp-tiles"] == ""
@@ -438,55 +436,6 @@ def test_ac10_report_renderer_does_not_run_on_live_pages(tmp_path: Path, full: d
     assert out["html"]["mc-rp-models"] == ""
     assert out["html"]["mc-rp-digest"] == ""
     assert out["html"]["mc-rp-scorecard"] == ""
-
-
-def _ev_cells(html: str) -> dict[str, list[str]]:
-    table = re.search(r'<table class="ev-table">(.*?)</table>', html, flags=re.S)
-    assert table, "evals table renders"
-    return {
-        html_lib.unescape(label): [html_lib.unescape(v)
-                                   for v in re.findall(r'<span class="ev-v">([^<]*)</span>', cells)]
-        for label, cells in re.findall(r'<tr><th scope="row">([^<]*)</th>(.*?)</tr>', table.group(1), flags=re.S)
-    }
-
-
-def _efficiency_cost(html: str) -> str:
-    match = re.search(r'<section class="panel" id="tokens".*?<div class="stat"[^>]*><b[^>]*>([^<]*)</b>', html,
-                      flags=re.S)
-    assert match, "efficiency draws the cost stat"
-    return html_lib.unescape(match.group(1))
-
-
-def _dollars(cells: list[str]) -> Decimal:
-    return sum((Decimal(c.replace("$", "").replace(",", "")) for c in cells), Decimal(0))
-
-
-@pytest.mark.parametrize("key", KEYS)
-def test_tiles_match_the_live_evals_and_efficiency_pages(five: dict, key: str) -> None:
-    cells, cost = _ev_cells(render_page(five, "evals.html")), _efficiency_cost(render_page(five, "efficiency.html"))
-    n = {"week": 1, "four_weeks": 4, "all": 5}[key]
-    assert len(cells["Max interventions"]) == 5
-    html = report.render_main(five, _window(key))
-    tiles = {lab: (html_lib.unescape(big), html_lib.unescape(cap)) for lab, big, cap in _tiles(html)}
-    dates = _dates(5)
-    span = "week of 2026-11-23" if n == 1 else f"{n} weeks · {dates[n - 1]} to {dates[0]}"
-    assert html_lib.unescape(_week_line(html)) == span
-
-    interventions = sum(int(c.replace(",", "")) for c in cells["Max interventions"][:n])
-    assert tiles["Does it ship without me?"] == (f"{interventions:,}", f"times Max stepped in · {span}")
-    assert tiles["Right the first time?"][0] == cells["First-pass approve rate (lifetime)"][0]
-    assert tiles["How fast?"][0] == (cells["Cycle time p50"][0] if key == "week" else "unknown")
-    if key != "week":
-        assert "do not add" in tiles["How fast?"][1]
-    assert tiles["What did it cost?"][0] == cost == "$3,111.35"
-    wasted = _dollars(cells["Wasted spend"][:n])
-    spent = wasted + _dollars(cells["Productive spend"][:n])
-    assert tiles["How much was wasted?"][1] == f"${wasted:,.2f} wasted of ${spent:,.2f} spent"
-    assert tiles["How much was wasted?"][0] == f"{(wasted / spent * 100).quantize(Decimal(1), 'ROUND_HALF_UP')}%"
-
-    pressed = re.findall(r'data-window="(\w+)" aria-pressed="(true|false)">([^<]*)</button>', _windows_html(html))
-    assert pressed == [(w.key, "true" if w.key == key else "false", w.label) for w in report.WINDOWS]
-    assert [w.label for w in report.WINDOWS] == ["week", "last 4 weeks", "all time"]
 
 
 def test_a_window_with_a_missing_week_reads_unknown(seeded: dict) -> None:

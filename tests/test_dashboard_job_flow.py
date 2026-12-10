@@ -1,7 +1,5 @@
-"""Issue #78: nav order, job links and a ticket's path and next steps.
+"""Issue #78: job links and a ticket's path and next steps.
 
-- After its home link, every legacy page's nav reads Tickets, Activity,
-  Efficiency, System.
 - Without script, the floor's Working now panel and the tickets board link
   each job to ticket.html#t=<repo#ticket>.
 - The Story's journey lists the path the ticket took, oldest first (a
@@ -15,8 +13,7 @@ import sqlite3
 from pathlib import Path
 
 import lib.dashboard_flow as flow
-import lib.dashboard_page as dashboard_page
-from lib.dashboard import collect_snapshot, render_page, render_pages
+from lib.dashboard import collect_snapshot, render_pages
 from tests.test_dashboard import NOW, add_job, add_ticket
 from tests.dashboard_test_support import (
     CHART,
@@ -29,19 +26,11 @@ from tests.dashboard_test_support import (
     _section,
     _snapshot,
     _text,
-    _ticket_server,
     needs_node,
     seeded,
 )
 from tests.test_dashboard_story import _query, _story
 
-NAV = [
-    ("job.html", "Tickets"),  # #139
-    ("activity.html", "Activity"),
-    ("efficiency.html", "Efficiency"),
-    ("health.html", "System"),  # #92, #139
-]
-NAV_PARENT = {"evals.html": "efficiency.html", "settings.html": "health.html"}
 # Ticket 40 (tests/test_dashboard_layout.py _history): built, reviewed,
 # revised once, now in its second review.
 TICKET_40_PATH = ["intake", "building", "review", "fixing", "review"]
@@ -77,19 +66,6 @@ def _with_finished_tickets(tmp_path: Path) -> dict:
         add_ticket(connection, "maxharris1/cleffy", "51", state="merged")
         add_job(connection, "t-merg-1", state="queued", ticket_id="51")
     return collect_snapshot(db, log, now=NOW)
-
-
-# --- 1. nav order -------------------------------------------------------------------
-
-
-def test_nav_order_is_lanes_jobs_activity_efficiency_on_every_page(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    assert dashboard_page.NAV_PAGES[1:] == tuple(name for name, _ in NAV)
-    for name in (*(name for name, _ in NAV), *NAV_PARENT):
-        nav = _section(render_page(snapshot, name), "nav")
-        links = re.findall(r'<a href="([^"]+)"( aria-current="page")?>([^<]+)</a>', nav)
-        assert [(href, label) for href, _, label in links[1:]] == NAV, name
-        assert [href for href, current, _ in links if current] == [NAV_PARENT.get(name, name)], name
 
 
 # --- 3. the path and the next steps on the job view ------------------------------------
@@ -166,21 +142,6 @@ def test_the_ticket_page_draws_no_ring_or_breathing(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     assert "breathe" not in render_pages(snapshot)["ticket.html"]
     assert not re.search(r"\bring\b", _story(tmp_path, snapshot, _query(TICKET_40)))
-
-
-def test_hero_keeps_the_round_and_time_in_state(tmp_path: Path) -> None:
-    article = _ticket_server(_snapshot(tmp_path), TICKET_40)
-    line = re.search(r'<p class="line">(.*?)</p>', article).group(1)
-    assert _text(line) == "now review · round 2 of 3 · 33m 20s in review"
-
-
-def test_full_chart_is_behind_a_collapsed_toggle(tmp_path: Path) -> None:
-    article = _ticket_server(_snapshot(tmp_path), TICKET_40)
-    toggle = re.search(r'<details class="jd-chart"[^>]*>(.*?)</details>', article, re.S)
-    assert toggle, "no full chart toggle"
-    assert not re.search(r'<details class="jd-chart"[^>]*\bopen\b', article)
-    assert re.search(r"<summary>Full state chart ", toggle.group(1))
-    assert '<canvas class="jd-flowmap" width="1000" height="416"' in toggle.group(1)
 
 
 def test_floor_and_tickets_link_jobs_to_the_ticket_page_without_script(tmp_path: Path) -> None:

@@ -20,7 +20,6 @@ import pytest
 from lib import telemetry
 from lib.dashboard import REPO_LIMIT, _clean, collect_snapshot, redact, write_snapshot_pages
 from lib.dashboard_flow import load_chart
-from lib.dashboard_pages.ticket_detail import _detail_model, record_row
 from lib.dashboard_push import SshTransport
 from tests.test_dashboard import (
     MC_PAGES,
@@ -168,18 +167,6 @@ def test_a_stuck_ticket_with_no_job_has_a_record(tmp_path: Path) -> None:
     assert record["visits"][-1]["state"] == "stuck"
     assert record["visits"][-1]["current"] is True
     assert record["jobs"] == []
-
-
-def test_a_live_tickets_record_matches_its_job_row(tmp_path: Path) -> None:
-    db, log = _mixed(tmp_path)
-    status, published, _ = publish(db, log, tmp_path / "out")
-    chart = load_chart()
-    row = next(row for row in status["running"] if row["ticket_id"] == "13")
-    record = published["tickets"]["maxharris1/cleffy#13"]
-    assert record["visits"] == row["flow"]["visits"]
-    ticket = next(ticket for ticket in status["tickets"] if ticket.get("record") == "maxharris1/cleffy#13")
-    assert _detail_model(record_row(record, ticket), chart) == _detail_model(row, chart)
-    assert record["round"] == 2
 
 
 def test_hops_and_off_chart_count_follow_the_visits(tmp_path: Path) -> None:

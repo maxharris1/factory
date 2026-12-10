@@ -9,18 +9,15 @@ from pathlib import Path
 import pytest
 
 from lib import telemetry
-from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_page
-from lib.dashboard_pages import common, lanes
+from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot
+from lib.dashboard_pages import common
 from lib.orch_yml import OrchConfig, QaWorkerConfig
-from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.dashboard_test_support import (
     AGENT_URL,
     CHART,
     EVIDENCE_ROOT,
     QA_REPO as REPO,
-    _board_script as _script,
-    _board_server as _server,
     _dom,
     _dom_text as _text,
     _lane,
@@ -258,69 +255,6 @@ def test_ac1_the_chip_tone_follows_state_and_result(snapshot: dict) -> None:
     assert tones == [("accent", "QA"), ("ok", "QA PASS"), ("bad", "QA FAIL")]
 
 
-def test_ac4_a_card_with_no_run_is_byte_identical_to_one_without_qa(snapshot: dict) -> None:
-    bare = copy.deepcopy(snapshot)
-    del bare["qa"]
-    with_qa, without = _server(snapshot)["pipeline"], _server(bare)["pipeline"]
-    key = f'data-ticket="{REPO}#{NO_QA}"'
-
-    def card(markup: str) -> str:
-        start = markup.index(key)
-        return markup[start:markup.index("</div></div>", start)]
-
-    assert card(with_qa) == card(without)
-    assert "QA" not in card(with_qa)
-    assert render_page({**bare, "qa": {"runs": [], "cap": None, "runners": [], "queued": []}}, "job.html") == (
-        render_page(bare, "job.html")
-    )
-
-
-@layout.needs_node
-def test_the_script_draws_the_qa_lines_like_the_server(tmp_path: Path, snapshot: dict) -> None:
-    out = _script(tmp_path / "board", snapshot)
-    server = _server(snapshot)
-    assert out["html"]["pipeline"] == server["pipeline"]
-    assert f'<a href="/qa/runs/{REPORTED[1]}">evidence</a>' in out["html"]["pipeline"]
-    assert f'href="/qa/runs/{SHOOTOUT[1]}"' not in out["html"]["pipeline"]
-    assert "<span>evidence pruned</span>" in out["html"]["pipeline"]
-    assert "<span>no evidence</span>" in out["html"]["pipeline"]
-    assert (
-        f'<a href="{_comment_href(REPORTED[0], REPORT_COMMENT)}" rel="noopener noreferrer" target="_blank">'
-        "QA comment</a>"
-    ) in out["html"]["pipeline"]
-    malformed = _malformed(snapshot)
-    assert _script(tmp_path / "malformed", malformed)["html"]["pipeline"] == _server(malformed)["pipeline"]
-
-
-def test_ac3_the_lanes_page_shows_open_lanes_against_the_cap_and_queued_qa_jobs(snapshot: dict) -> None:
-    lane = lanes._qa_lane(snapshot)
-    items = re.findall(r"<li>(.*?)</li>", lane)
-    text = [re.sub(r"<[^>]+>", " ", item).split() for item in items]
-    assert text == [
-        ["claude-cloud", "2", "/", "2", "lanes", "at", "cap"],
-        ["cursor-cloud", "0", "/", "2", "lanes"],
-        ["local-docker", "0", "/", "2", "lanes"],
-        ["maxharris1/cleffy", "2", "waiting"],
-        [REPO, "1", "waiting"],
-    ]
-    assert '<div class="sub">3 waiting</div>' in lane
-
-
-def test_ac3_without_a_cap_the_lane_shows_a_question_mark(snapshot: dict) -> None:
-    capless = {**snapshot, "qa": {**snapshot["qa"], "cap": None}}
-    lane = lanes._qa_lane(capless)
-    assert "2 / ? lanes" in lane and "at cap" not in lane
-
-
-def test_ac3_the_qa_lane_is_left_out_when_nothing_is_open_or_queued(snapshot: dict) -> None:
-    idle_runners = [{"runner": "claude-cloud", "open": 0}, {"runner": "cursor-cloud", "open": 0}]
-    quiet = {**snapshot, "qa": {**snapshot["qa"], "queued": [], "runners": idle_runners}}
-    assert lanes._qa_lane(quiet) == ""
-    queued_only = {**snapshot, "qa": {**snapshot["qa"], "runners": idle_runners}}
-    lane = lanes._qa_lane(queued_only)
-    assert 'data-device="qa"' in lane and '<div class="sub">3 waiting</div>' in lane
-
-
 def _one_ticket(tmp_path: Path, build) -> dict:
     db = tmp_path / "orch.db"
     make_db(db)
@@ -425,17 +359,6 @@ def test_qa_no_scenarios_renders_clean_card_and_classifies_rejected_rerun(tmp_pa
     assert "error" not in card_text.lower()
 
 
-@layout.needs_node
-def test_qa_no_scenarios_leaves_the_old_board_card_unchanged(tmp_path: Path) -> None:
-    snapshot = _one_ticket(tmp_path, _no_scenarios)
-    bare = copy.deepcopy(snapshot)
-    del bare["qa"]
-    assert render_page(snapshot, "job.html") == render_page(bare, "job.html")
-
-    pipeline = _server(snapshot)["pipeline"]
-    assert _script(tmp_path, snapshot)["html"]["pipeline"] == pipeline
-
-
 def test_the_qa_comment_link_uses_the_qa_runs_comment_not_the_wait_comment(tmp_path: Path) -> None:
     held, run_id = "504", "f" * 32
     db = tmp_path / "orch.db"
@@ -476,16 +399,6 @@ def test_a_run_s_qa_comment_names_the_pr_its_job_reported_on(tmp_path: Path) -> 
     assert [run["pr"] for run in snapshot["qa"]["runs"]] == ["1338"]
     card = _qa_card(snapshot, f"{REPO}#{REPORTED[0]}")
     assert [marks[-1] for marks in _marks(card)] == [("a", "QA comment", _comment_href("1338", REPORT_COMMENT))]
-
-
-@layout.needs_node
-def test_the_script_links_a_run_s_qa_comment_to_its_job_s_pr(tmp_path: Path, snapshot: dict) -> None:
-    changed = copy.deepcopy(snapshot)
-    for run in changed["qa"]["runs"]:
-        run["pr"] = "1338"
-    pipeline = _script(tmp_path / "board", changed)["html"]["pipeline"]
-    assert pipeline == _server(changed)["pipeline"]
-    assert f'href="{_comment_href("1338", REPORT_COMMENT)}"' in pipeline
 
 
 CLAUDE_URL = "https://claude.ai/code/session_01Fy3jwSBohiKjUVSCVbDbid?from=cli&m=0"

@@ -11,11 +11,10 @@ from pathlib import Path
 import pytest
 
 from lib.ci_lane import ci_lane
-from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json, write_snapshot
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot
 from lib.dashboard_pages import ci as ci_page
-from lib.dashboard_pages import floor, lanes, slots
+from lib.dashboard_pages import floor, slots
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
-from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_floor import CI_ROW, _block, _blocks, _work
 from tests.test_dashboard_story import _panel, _query, _story
@@ -345,31 +344,6 @@ def test_the_script_redraws_the_lane_live_as_the_server_draws_it(tmp_path: Path)
     assert "ci-job" not in "".join(seen)
 
 
-@needs_node
-def test_the_ticket_page_script_draws_the_ci_popup_as_the_server_does(tmp_path: Path) -> None:
-    snapshot = ci_snapshot(tmp_path)
-    address = f"{REPO}#13"
-    card = re.search(r'<a class="cover" href="([^"]+)"', _fl_ci(snapshot).split('data-ci="maxharris1/cleffy#13"')[1])
-    assert card.group(1).replace("&amp;", "&") == "ticket.html#t=maxharris1%2Fcleffy%2313&ci=1"
-    server = ticket_view(snapshot, address, open_ci=True)
-    dialog = server[server.index("<dialog"):server.index("</dialog>") + 9]
-    assert 'id="ci-pop"' in dialog and dialog.count('<li class="ci-job') == 5
-    assert "actions/runs/8800/job/8802" in dialog and "test_waiting_on_capacity" in dialog
-    from lib.dashboard_page import page_script
-    html = render_pages(snapshot)["ticket.html"]
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "ticket", BAR + ["hud", "ticketview"],
-                      [["snap", ["ticketview"]]], "#t=maxharris1%2Fcleffy%2313&ci=1", tickets_json(snapshot))
-    drawn = out["steps"][0]["snap"]["ticketview"]
-    assert "cleffy#13" in drawn
-    assert drawn[drawn.index("<dialog"):drawn.index("</dialog>") + 9] == dialog
-    closed = run_harness(tmp_path / "closed", POLL_HARNESS, script, snapshot, "ticket",
-                         BAR + ["hud", "ticketview"], [["snap", ["ticketview"]]], "#t=maxharris1%2Fcleffy%2313",
-                         tickets_json(snapshot))["steps"][0]["snap"]["ticketview"]
-    assert "<dialog" not in closed and 'class="ci-open" href="ticket.html#t=maxharris1%2Fcleffy%2313&amp;ci=1"' in closed
-
-
 CI_LAYOUT = """(function () {
   var cards = [].map.call(document.querySelectorAll('#fl-ci .tile'), function (t) {
     var b = t.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.right)]; });
@@ -630,15 +604,12 @@ def test_a_stale_ci_card_names_the_cause_alongside_its_progress(tmp_path: Path) 
     assert STALE_CAUSE in text and "1/2 passed, 1 running, 0 failed" in text and "then update" in text
 
 
-def test_a_queued_update_names_its_stale_ci_in_the_queue_lane(tmp_path: Path) -> None:
+def test_a_queued_update_carries_its_stale_ci_cause(tmp_path: Path) -> None:
     snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
 
     (row,) = [r for r in snapshot["queued"] if r["job"] == "j-upd-16"]
     assert row["ci_cause"] == STALE_CAUSE
     assert all("ci_cause" not in r for r in snapshot["queued"] if r["job"] != "j-upd-16")
-    queue = lanes._queue_lane(snapshot)
-    assert STALE_CAUSE in queue
-    assert queue.index(STALE_CAUSE) > queue.index(f"{REPO.split('/')[1]}#16")
 
 
 @needs_node

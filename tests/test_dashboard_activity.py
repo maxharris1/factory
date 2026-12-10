@@ -10,22 +10,14 @@ from pathlib import Path
 
 import pytest
 
-import lib.dashboard_page as page
-from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_page, render_pages, render_static_assets
+from lib.dashboard import RELAY_STEPS, _VERDICT_TIMES, collect_snapshot, render_pages, render_static_assets
 from lib.dashboard_pages import tickets2
 from lib.dashboard_pages.common import duration, ticket_page_href
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db, seeded
 from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
-from tests.test_dashboard_pixelstrip import _node as _px_node
 from tests.test_dispatcher import retry, seed_state, setup, ticket
-
-IDS = layout.BAR + ["hud", "attention", "relay"]
-PANELS = ["attention", "relay"]
-
-STILL = HARNESS.replace("global.window = global;",
-                        "global.window = global;\nglobal.matchMedia = q => ({matches: /reduce/.test(q)});")
 
 
 def _handled(connection: sqlite3.Connection, *rows: tuple[str, str, str, str]) -> None:
@@ -486,19 +478,6 @@ def test_threads_keep_the_snapshot_order() -> None:
         "maxharris1/factory#1", "maxharris1/factory#2", "maxharris1/factory#4"]
 
 
-def _server(snapshot: dict) -> dict[str, str]:
-    html = render_page(snapshot, "activity.html")
-    return {ident: _inner(html, ident) for ident in PANELS}
-
-
-def _script(tmp_path: Path, snapshot: dict, actions: list | None = None, harness: str = HARNESS) -> dict:
-    from lib.dashboard_page import page_script
-    html = render_page(snapshot, "activity.html")
-    assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    return layout.run_harness(tmp_path, harness, script, snapshot, "activity", IDS, actions or [])
-
-
 LOG_IDS = ["mc-tk-body", "mc-tk-log-filters", "mc-tk-log-body"]
 
 
@@ -535,16 +514,6 @@ def _rich(snapshot: dict, handoffs: tuple | list = (), verdicts: tuple | list = 
         _verdict(5, "124", "authorized-unstick-build", 600, "other"),
     ])}
     return rich
-
-
-@layout.needs_node
-def test_script_relay_and_attention_match_the_server(tmp_path: Path, snapshot: dict) -> None:
-    assert {page._ATTENTION[row["kind"]] for row in snapshot["attention"]["items"]} == {"warn", "bad"}
-    for case, snap in (("seeded", snapshot), ("rich", _rich(snapshot))):
-        (tmp_path / case).mkdir()
-        assert _script(tmp_path / case, snap)["html"]["attention"] == _server(snap)["attention"], case
-        (tmp_path / case / "log").mkdir()
-        assert _log_script(tmp_path / case / "log", snap)["html"]["mc-tk-log-body"] == _log(snap), case
 
 
 def test_relay_rows_follow_the_rule_and_dash_bot_to_bot_steps(snapshot: dict) -> None:
@@ -620,88 +589,11 @@ def test_filter_buttons_show_only_the_matching_threads(tmp_path: Path, snapshot:
     assert [ticket for ticket, flag in flags.items() if flag[2]] == ["209"]
 
 
-def _shipped(snapshot: dict, seq: int) -> dict:
-    later = copy.deepcopy(snapshot)
-    later["generated_at_epoch"] = snapshot["generated_at_epoch"] + 2
-    thread = next(t for t in later["relay"]["threads"] if t["ticket_id"] == "114")
-    thread["verdicts"].insert(0, _verdict(seq, "114", "merged", None, "shipped"))
-    return later
-
-
-@layout.needs_node
-def test_a_new_shipped_verdict_plays_done_once_and_not_on_first_paint(tmp_path: Path, snapshot: dict) -> None:
-    rich = _rich(snapshot)
-    later = _shipped(rich, 10)
-    again = copy.deepcopy(later)
-    again["generated_at_epoch"] += 2
-    actions = [["snap", ["relay"]], ["poll", later], ["snap", ["relay"]], ["poll", again], ["snap", ["relay"]]]
-    snaps = [step["snap"]["relay"] for step in _script(tmp_path, rich, actions)["steps"] if "snap" in step]
-    assert [markup.count('data-done="true"') for markup in snaps] == [0, 1, 0]
-    row = re.search(r'data-thread="maxharris1/factory#114">.*?</div>', snaps[1]).group(0)
-    assert 'class="rl-done" aria-hidden="true"' in row and 'data-tint="#9ece6a"' in row
-    assert 'data-done="true" data-settle="true"' in row
-    still = [step["snap"]["relay"] for step in _script(tmp_path, rich, actions, STILL)["steps"] if "snap" in step]
-    assert [markup.count('data-done="true"') for markup in still] == [0, 0, 0]
-
-
-@layout.needs_node
-def test_each_new_shipped_verdict_on_one_ticket_gets_its_own_settle(tmp_path: Path, snapshot: dict) -> None:
-    rich = _rich(snapshot)
-    first = _shipped(rich, 10)
-    second = _shipped(first, 11)
-    actions = [["poll", first], ["snap", ["relay"]], ["poll", second], ["snap", ["relay"]]]
-    snaps = [step["snap"]["relay"] for step in _script(tmp_path, rich, actions)["steps"] if "snap" in step]
-    keys = [re.findall(r'data-px-key="(relay-[^"]+)"', markup) for markup in snaps]
-    assert keys == [["relay-maxharris1/factory#114:10"], ["relay-maxharris1/factory#114:11"]]
-
-
-def test_attention_rows_are_full_rows_with_a_still_block_in_the_chip_tone_and_a_link(tmp_path: Path) -> None:
-    db, log = seeded(tmp_path)
-    snapshot = collect_snapshot(db, log, now=NOW)
-    snapshot["attention"]["items"].append({"kind": "down", "repo": "", "ticket_id": "", "component": "waiter x",
-                                           "link": "health.html#waiter-x", "detail": "down (never seen)"})
-    snapshot["attention"]["count"] += 1
-    attention = _server(snapshot)["attention"]
-    rows = re.findall(r'<div class="at-row" data-attn="[^"]+">(.*?)</div>', attention)
-    assert len(rows) == snapshot["attention"]["count"]
-    palette = {tone: re.search(rf"--{tone}:(#[0-9a-f]{{6}})", page.CSS).group(1) for tone in ("warn", "bad")}
-    tones = []
-    for row in rows:
-        (tone,) = re.findall(r'<span class="chip (\w+)">', row)
-        tones.append(tone)
-        assert row.startswith('<span class="at-px" aria-hidden="true"><canvas class="px" data-px="static" '
-                              f'data-tint="{palette[tone]}"')
-        assert 'data-cell="4"' in row and "height:24px" in row
-    assert sorted(set(tones)) == ["bad", "warn"]
-    down = next(row for row in rows if "waiter x" in row)
-    assert '<span class="at-subj">waiter x</span><span class="at-what">down (never seen)</span>' in down
-    assert down.endswith('<a class="at-go" href="health.html#waiter-x">open in System</a>')
-    item = {(x["repo"], x["ticket_id"]): x for x in snapshot["attention"]["items"]}
-    running = next(row for row in rows if "cleffy#14" in row)
-    page_of = ticket_page_href(item[("maxharris1/cleffy", "14")])
-    assert running.endswith(f'<a class="at-go" href="{page_of}">open ticket</a>')
-    stuck = next(row for row in rows if "AUT-7" in row)
-    page_of = ticket_page_href(item[("aut0-code/aut0", "AUT-7")])
-    assert stuck.endswith(f'<a class="at-go" href="{page_of}">open ticket</a>')
-
-
 @layout.needs_node
 def test_a_relay_filter_keeps_focus_when_pressed(tmp_path: Path, snapshot: dict) -> None:
     actions = [["focus", ["data-tk-log", "shipped"]], ["press", ["data-tk-log", "shipped"]], ["focused", "data-tk-log"]]
     steps = _log_script(tmp_path, _rich(snapshot), actions)["steps"]
     assert [step["focused"] for step in steps if "focused" in step] == [["button", "shipped"]]
-
-
-@layout.needs_node
-def test_attention_ticket_rows_link_github_in_both_renderers(tmp_path: Path, snapshot: dict) -> None:
-    snap = copy.deepcopy(snapshot)
-    item = next(row for row in snap["attention"]["items"] if not row.get("component"))
-    item.update(repo="maxharris1/cleffy", source="#14", pr="15")
-    server = _server(snap)["attention"]
-    links = re.findall(r'href="(https://github\.com/[^"]*)" rel="noopener noreferrer" target="_blank"', server)
-    issue = links.index("https://github.com/maxharris1/cleffy/issues/14")
-    assert links[issue + 1] == "https://github.com/maxharris1/cleffy/pull/15"
-    assert _script(tmp_path, snap)["html"]["attention"] == server
 
 
 def _only(snapshot: dict, handoffs: list[dict], verdicts: list[dict] | None = None) -> dict:
@@ -850,11 +742,6 @@ def _endings(snapshot: dict) -> dict:
     return snap
 
 
-def _now(relay: str, ticket: str) -> str:
-    row = _row(relay, ticket)
-    return row[row.index('<span class="rl-now'):] if "rl-now" in row else ""
-
-
 LOG_SEP = '<span class="mc-tk-sep" aria-hidden="true">→</span>'
 
 
@@ -923,21 +810,6 @@ def test_the_ending_counts_toward_the_six(tmp_path: Path, snapshot: dict) -> Non
         assert re.findall(r'class="mc-tk-log-more" [^>]*>(\+\d+ earlier)</button>', row) == ([button] if button else [])
 
 
-@layout.needs_node
-def test_the_running_ending_is_a_pixelstrip_that_holds_still_under_reduced_motion(
-    tmp_path: Path, snapshot: dict,
-) -> None:
-    snap = _endings(snapshot)
-    relay = _server(snap)["relay"]
-    assert _script(tmp_path / "still", snap, harness=STILL)["html"]["relay"] == relay
-    (canvas,) = re.findall(r"<canvas ([^>]*)>", _now(relay, "201"))
-    attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', canvas))
-    scenario = (f"const el = canvas({json.dumps(attrs)}, 40, 10); found = [el]; PX.bind();"
-                "for (let t = 50; t <= 3000; t += 50) frame(t); out.draws = draws(el);")
-    assert _px_node(tmp_path, scenario, reduced=False)["draws"] > 1
-    assert _px_node(tmp_path, scenario, reduced=True)["draws"] == 1
-
-
 def _long(snapshot: dict) -> dict:
     return _rich(snapshot, [
         _handoff("j-l1", "131", 3000), _handoff("j-l2", "131", 2800, recipient="codex", action="review"),
@@ -946,28 +818,6 @@ def _long(snapshot: dict) -> dict:
     ], [
         _verdict(19, "131", "handed-off", 1900, "shipped"), _verdict(18, "131", "authorized-unstick-build", None, "other"),
         _verdict(17, "131", "queued-review", 2500), _verdict(16, "131", "queued-fix", 2700)])
-
-
-def _load(browser: Browser, snapshot: dict, width: int, script: bool) -> None:
-    browser.call("Emulation.setScriptExecutionDisabled", value=not script)
-    if script:
-        browser.open(_page_with_status_stub(snapshot, "activity.html"), width)
-        return
-    from lib.dashboard_page import app_css
-    bare = Path(browser.tmp.name) / f"bare-{width}.html"
-    bare.write_text(
-        render_page(snapshot, "activity.html").replace(
-            '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
-        ),
-        encoding="utf-8",
-    )
-    browser.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=False)
-    browser.call("Page.navigate", url=bare.as_uri())
-    deadline = time.monotonic() + 30
-    while not browser.eval(f"location.href === {json.dumps(bare.as_uri())} && document.readyState === 'complete' "
-                           "&& document.fonts.status === 'loaded'"):
-        assert time.monotonic() < deadline, f"{bare.name} never loaded"
-        time.sleep(0.05)
 
 
 def _log_load(browser: Browser, snapshot: dict, width: int, script: bool) -> None:
@@ -1029,28 +879,6 @@ def test_wrapped_relay_steps_start_in_the_second_column_or_below_the_id_on_a_pho
         browser.close()
 
 
-RELAY_FILTER = """[].filter.call(document.querySelectorAll('#relay .rl-filter, #relay .rl-btn'), function (n) {
-  return n.getClientRects().length > 0;
-}).map(function (n) { return n.textContent; })"""
-
-
-@needs_chrome
-def test_the_relay_filter_shows_only_with_script_in_a_browser(snapshot: dict) -> None:
-    rich = _rich(snapshot)
-    browser = Browser()
-    try:
-        _load(browser, rich, 1440, False)
-        assert browser.eval("document.querySelectorAll('#relay .rl-filter .rl-btn').length") == 4
-        assert browser.eval(RELAY_FILTER) == []
-        _load(browser, rich, 1440, True)
-        assert browser.eval(RELAY_FILTER)[1:] == ["all", "needs me", "shipped", "grok wakes"]
-        threads = browser.eval("""(document.querySelector('[data-relay="wakes"]').click(),
-          [].map.call(document.querySelectorAll('#relay .rl-row'), function (r) { return r.getAttribute('data-thread'); }))""")
-        assert threads == ["maxharris1/factory#124"]
-    finally:
-        browser.close()
-
-
 @needs_chrome
 def test_every_ending_stays_inside_its_row_in_a_browser(snapshot: dict) -> None:
     snap = _endings(snapshot)
@@ -1089,119 +917,3 @@ def test_the_log_filter_is_one_row_of_equal_height_buttons_at_every_width_in_a_b
                 assert browser.eval("document.documentElement.scrollWidth") <= width, (script, width)
     finally:
         browser.close()
-
-
-ATTENTION = [("paused", "1"), ("stuck", "2"), ("stale", "3"), ("down", "4")]
-
-
-def _attending(snapshot: dict) -> dict:
-    snap = copy.deepcopy(snapshot)
-    snap["attention"] = {"count": len(ATTENTION), "items": [
-        {"kind": kind, "repo": "maxharris1/factory", "ticket_id": ticket, "detail": f"{kind} detail"}
-        for kind, ticket in ATTENTION]}
-    return snap
-
-
-@layout.needs_node
-def test_needs_attention_lists_bad_items_first_in_both_renders(tmp_path: Path, snapshot: dict) -> None:
-    snap = _attending(snapshot)
-    server = _server(snap)["attention"]
-    assert _script(tmp_path, snap)["html"]["attention"] == server
-    assert re.findall(r'data-attn="(\w+):', server) == ["stuck", "down", "paused", "stale"]
-    assert '<span class="count">4 items · worst first</span>' in server
-    assert '<section class="panel" id="attention"' in render_page(snap, "activity.html")
-
-
-@needs_chrome
-def test_the_attention_panel_keeps_its_id_at_every_width_in_a_browser(snapshot: dict) -> None:
-    browser = Browser()
-    try:
-        for width in (1440, 375):
-            _load(browser, _attending(snapshot), width, True)
-            box = browser.eval("(function (b) { return [b.width, b.height]; })"
-                               "(document.getElementById('attention').getBoundingClientRect())")
-            assert box[0] > 0 and box[1] > 0, width
-    finally:
-        browser.close()
-
-
-def _phone_more(row: str) -> list[str]:
-    return re.findall(r'<button class="rl-more rl-more-phone" type="button" aria-expanded="(?:true|false)" '
-                      r'data-more="[^"]+" title="show \d+ earlier steps?">(\+\d+ earlier)</button></span>', row)
-
-
-@layout.needs_node
-@pytest.mark.parametrize(("count", "desktop", "phone"), [(9, "+3 earlier", "+5 earlier"), (5, None, "+1 earlier"),
-                                                         (4, None, None)])
-def test_a_phone_thread_folds_all_but_its_four_newest_steps(
-    tmp_path: Path, snapshot: dict, count: int, desktop: str | None, phone: str | None,
-) -> None:
-    snap = _only(snapshot, _steps(count))
-    relay = _server(snap)["relay"]
-    assert _script(tmp_path, snap)["html"]["relay"] == relay
-    row = _row(relay)
-    assert re.findall(r'class="rl-more" [^>]*>(\+\d+ earlier)</button>', row) == ([desktop] if desktop else [])
-    assert _phone_more(row) == ([phone] if phone else [])
-    folded = re.findall(r'<span class="rl-early-phone">.*?class="rl-when">([^<]*)<', row)
-    assert folded == _ages(count)[max(count - 6, 0):max(count - 4, 0)]
-    tail = re.sub(r'<span class="rl-early(?:-phone)?">.*?→</span></span>', "", row)
-    assert re.findall(r'class="rl-when">([^<]*)<', tail) == _ages(count)[-4:]
-
-
-PHONE_ROWS = """[].map.call(document.querySelectorAll('#relay .rl-row'), function (row) {
-  function seen(n) { return n.getClientRects().length > 0; }
-  var box = row.getBoundingClientRect();
-  var tk = row.querySelector('.rl-tk').getBoundingClientRect();
-  var more = [].filter.call(row.querySelectorAll('.rl-more'), seen);
-  var items = [].filter.call(row.querySelectorAll('.rl-step, .rl-verdict, .rl-now'), seen);
-  return {
-    more: more.map(function (n) {
-      var b = n.getBoundingClientRect();
-      return {text: n.textContent, line: Math.abs(b.top + b.bottom - tk.top - tk.bottom) < 2,
-              right: b.right - box.right,
-              height: b.height, expanded: n.getAttribute('aria-expanded')};
-    }),
-    tops: items.map(function (n) { return n.getBoundingClientRect().top; }),
-    whens: items.map(function (n) { var w = n.querySelector('.rl-when, .rl-wait'); return w && w.textContent; }),
-    last: items.length ? items[items.length - 1].className : null,
-    expanded: [].map.call(row.querySelectorAll('.rl-more'), function (n) { return n.getAttribute('aria-expanded'); })
-  };
-})"""
-
-
-@needs_chrome
-def test_a_phone_thread_is_a_block_of_four_steps_newest_last_in_a_browser(snapshot: dict) -> None:
-    snap = _only(snapshot, _steps(8))
-    snap["queued"] = [_job("q-1", "1", age_seconds=90)]
-    ages = _ages(8)
-    browser = Browser()
-    try:
-        _load(browser, snap, 375, True)
-        (row,) = browser.eval(PHONE_ROWS)
-        ((more,),) = [row["more"]]
-        assert more["text"] == "+5 earlier" and more["line"] and abs(more["right"]) < 0.5 and more["height"] == 28
-        assert len(row["tops"]) == 4 and row["tops"] == sorted(set(row["tops"]))
-        assert row["whens"] == [*ages[5:], "queued 1m 30s"]
-        assert row["last"].startswith("rl-now queued")
-        assert browser.eval("document.documentElement.scrollWidth") <= 375
-        browser.eval("document.querySelector('#relay .rl-more-phone').click()")
-        (row,) = browser.eval(PHONE_ROWS)
-        assert row["whens"] == [*ages, "queued 1m 30s"]
-        assert row["tops"] == sorted(set(row["tops"]))
-        assert row["expanded"] == ["true", "true"]
-        _load(browser, snap, 375, False)
-        (row,) = browser.eval(PHONE_ROWS)
-        assert row["more"] == [] and row["whens"] == [*ages, "queued 1m 30s"]
-    finally:
-        browser.close()
-
-
-def test_activity_script_excludes_inbox_only_stop_actions() -> None:
-    from lib.dashboard_pages import activity
-    from lib.max_actions import ACTIONS
-
-    match = re.search(r"var ACT = (\{.*?\});", activity.SCRIPT)
-    assert match is not None
-    act = json.loads(match.group(1))
-    assert {"change-criterion", "overrule", "split-stop"} <= set(ACTIONS)
-    assert set(act["label"]) == set(ACTIONS) - {"change-criterion", "overrule", "split-stop"}

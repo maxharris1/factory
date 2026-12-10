@@ -15,10 +15,9 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
-from lib.dashboard_page import render_page
-from lib.dashboard_pages import backlog, mc_shell, tickets, tickets2
+from lib.dashboard_page import PAGES, render_page
+from lib.dashboard_pages import backlog, mc_shell, tickets2
 from lib.dashboard_pages.common import px_job_strip, px_strip, ticket_page_href
-from lib.dashboard_pages.shell import LIVE_PAGES
 from tests.test_dashboard import NOW, add_feeder_item, add_ticket, make_db
 from tests.dashboard_test_support import POLL_HARNESS, _history, needs_node, run_harness, seeded as seed_db
 from tests.test_dashboard_mc_shell import busy as mc_busy
@@ -509,7 +508,7 @@ def test_ac10_tickets2_css_is_strictly_scoped_and_live_pages_have_no_tickets2_ma
     assert selectors, "tickets2.css defines rules"
     assert all(sel.startswith(".mc-tk") for sel in selectors), selectors
 
-    for name in LIVE_PAGES:
+    for name in set(PAGES) - {"tickets.html", "backlog.html"}:
         assert "mc-tk-" not in render_page(seeded, name), name
     assert "tickets.html" in mc_shell.BUILT_SCREENS
 
@@ -517,7 +516,7 @@ def test_ac10_tickets2_css_is_strictly_scoped_and_live_pages_have_no_tickets2_ma
 @needs_node
 def test_ac10_tickets2_renderer_does_not_run_on_live_pages(tmp_path: Path, seeded: dict) -> None:
     script = render_static_assets(seeded)["app.js"]
-    out = run_harness(tmp_path, POLL_HARNESS, script, seeded, "job", ["mc-tk-count", "mc-tk-body"], [])
+    out = run_harness(tmp_path, POLL_HARNESS, script, seeded, "report", ["mc-tk-count", "mc-tk-body"], [])
     assert out["text"]["mc-tk-count"] == ""
     assert out["html"]["mc-tk-body"] == ""
 
@@ -720,7 +719,7 @@ def test_ac1_each_open_ticket_appears_once_on_the_board_and_once_in_the_table(
 ) -> None:
     snapshot = _overflow_snapshot(seeded) if case == "overflow" else request.getfixturevalue(case)
     expected = sorted(
-        tickets._key(card["ticket"]) for col in tickets.board(snapshot)["columns"] for card in col["cards"]
+        tickets2._key(card["ticket"]) for col in tickets2.board(snapshot)["columns"] for card in col["cards"]
     )
     assert len(expected) == len(set(expected))
     body = _panel_body(render_page(snapshot, "tickets.html"))
@@ -847,7 +846,7 @@ def _file_counts(site: Path, project: str | None = None) -> dict[str, int]:
     mine = [r for r in records if project in (None, r["repo"])]
     gone = [
         r for r in mine
-        if r["state"] == "abandoned" and (r["state_age_seconds"] or 0) >= tickets.STOPPED_WINDOW_SECONDS
+        if r["state"] == "abandoned" and (r["state_age_seconds"] or 0) >= tickets2.STOPPED_WINDOW_SECONDS
     ]
     shipped = sum(r["shipped"] is not None for r in mine)
     waiting = [
@@ -1000,7 +999,7 @@ def test_ac4_a_pr_qualified_query_matches_only_that_pr(
 @needs_node
 def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_path: Path, counted: dict) -> None:
     everyone = sorted(
-        tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
+        tickets2._key(card["ticket"]) for col in tickets2.board(counted)["columns"] for card in col["cards"]
     )
     assert _searched(tmp_path / "id", counted, "AUT-7")[:2] == (["aut0-code/aut0#AUT-7"],) * 2
     renamed = copy.deepcopy(counted)
@@ -1027,7 +1026,7 @@ def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_p
 @pytest.mark.parametrize("view", ["board", "table"])
 def test_escape_clears_ticket_search_without_changing_view_or_focus(tmp_path: Path, counted: dict, view: str) -> None:
     everyone = sorted(
-        tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
+        tickets2._key(card["ticket"]) for col in tickets2.board(counted)["columns"] for card in col["cards"]
     )
     out = run_harness(
         tmp_path, VIEW_HARNESS, render_static_assets(counted)["app.js"], counted, "tickets",
