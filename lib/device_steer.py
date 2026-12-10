@@ -352,7 +352,7 @@ def _run_claude(spool: Path, job_id: str, argv: Sequence[str], out: _Output, sig
     while steer.stopped and signals.received is None and child.poll() is None and time.monotonic() < deadline:
         time.sleep(REAP_SECONDS)
     _end_group(child, signals.received or signal.SIGTERM)
-    steer._close()
+    steer._close(wait=False)
     copier.join(OUTPUT_GRACE_SECONDS)
     if copier.is_alive():
         out.release(copier, abandon=True)

@@ -291,6 +291,7 @@ class PlacedRun:
         output: Callable[[IO[bytes]], None] | None = None,
         budget: Budget | None = None,
         secret_env: tuple[str, str] | None = None,
+        steer: bool = True,
     ) -> int:
         """Launch the command detached on the device and follow it (#128).
 
@@ -307,6 +308,10 @@ class PlacedRun:
 
         With a `budget` (#199 r1), the launch carries what is left of it, so
         the device stops the run past it even when this runner is gone.
+
+        Without `steer`, it never starts the command under `orch steer-run`
+        and the follower rejects the job's steer requests: pass it only when
+        `output` applies the run's `orch_steer` budget lines (#4358).
         """
         assert self.target is not None
         # Factory, Nov 13: the waiter config is shared by every device, so a
@@ -314,6 +319,8 @@ class PlacedRun:
         # it) and keeps each --add-dir only where the device has it.
         device = for_device(command)
         steer_spool, runner = self._steering(device.argv, os.environ, self.log)
+        if not steer:
+            runner = ()
         start = start_script(
             self.target,
             device.argv,

@@ -2768,3 +2768,72 @@ def test_remote_claude_steer_lines_drive_the_session_and_budget_only_when_steere
     assert [(r["actor"], r["op"], r["text"], r["status"], r["pinned_to_pr"])
             for r in stream if r["kind"] == "steer"] == rows
     assert messages == []
+
+
+TELEMETRY_OFF_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    enabled: false
+    slot_max: 3
+    harnesses: {{{harness}: {harness}-bot}}
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 3
+    harnesses: {{{harness}: {harness}-bot}}
+    workdir_root: {root}/remote/{{bot}}/work
+    ssh_alias: fakepc-{{bot}}
+    factory_root: {root}/factory
+"""
+ACKED_WORKER = (
+    "import glob, json, os, sys, time\n"
+    "deadline = time.monotonic() + 30\n"
+    "def acked():\n"
+    "    return all('ack' in json.load(open(p)) for p in glob.glob(os.path.join(os.environ['BOX_SPOOL'], '*.json')))\n"
+    "while not acked() and time.monotonic() < deadline:\n"
+    "    time.sleep(0.05)\n"
+    "open(os.environ['FAKE_LOG'], 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+)
+
+
+@pytest.mark.parametrize(("harness", "argv"), [
+    ("claude", ["claude", "-p", "--output-format", "stream-json", "--verbose"]),
+    ("gemini", ["agy", *HARNESSES["gemini"][1:]]),
+])
+def test_cli_job_run_does_not_steer_a_remote_run_with_telemetry_off(
+    harness: str, argv: list[str], tmp_path: Path
+) -> None:
+    from lib.remote_follow import STEER_UNAVAILABLE
+    from tests.test_remote_start import Ssh
+
+    _, job, machines = _claimed(tmp_path, harness, TELEMETRY_OFF_MACHINES.format(harness=harness, root=tmp_path))
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    request = new_request(job.id, "pause", "alice")
+    enqueue_request(spool, request)
+    relay = tmp_path / "relay.jsonl"
+    _fake(tmp_path / "factory" / "bin", "orch", (
+        "import json, os, sys\n"
+        f"open({str(relay)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "argv = sys.argv[sys.argv.index('--') + 1:]\n"
+        "os.execvp(argv[0], argv)\n"
+    ))
+    worker_bin = _fake(tmp_path / "worker-bin", argv[0], ACKED_WORKER).parent
+    home = tmp_path / "worker-home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        f"export PATH={worker_bin}:$PATH FAKE_LOG={tmp_path / 'launches.jsonl'} BOX_SPOOL={spool}\n")
+    ssh = Ssh(tmp_path)
+    (ssh.hosts / f"fakepc-{harness}-bot").write_text(f"{harness}-bot")
+    command, environ = _cli_command(
+        tmp_path, f"{harness}-bot", job, machines, argv,
+        HOME=str(tmp_path), **ssh.env(), FAKE_SSH_HOME=str(home), ORCH_TELEMETRY="off", **{SPOOL_ENV: str(spool)},
+    )
+
+    done = subprocess.run(command, env=environ, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert _lines(relay) == [], "no budget consumer, so the device must not steer the run"
+    assert _lines(tmp_path / "launches.jsonl") == [argv[1:]]
+    assert (_ack(spool, request)["status"], _ack(spool, request)["detail"]) == ("rejected", STEER_UNAVAILABLE)

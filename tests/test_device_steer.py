@@ -793,6 +793,13 @@ if os.environ.get("FAKE_RECORD_SIGNALS"):
         signal.signal(_sig, _record)
 emit({{"type": "system", "subtype": "init", "session_id": "S-1"}})
 emit(b"not json \\xff\\n")
+if os.environ.get("FAKE_HOLD_STDIN"):
+    with (state / "stdin.log").open("ab") as log:
+        log.write(sys.stdin.buffer.readline())
+    holder = subprocess.Popen(["sleep", "90"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    (state / "helpers").write_text(f"{{holder.pid}}\\n")
+    signal.pause()
 for frame in sys.stdin.buffer:
     with (state / "stdin.log").open("ab") as log:
         log.write(frame)
@@ -1017,3 +1024,33 @@ def test_steer_run_rejects_queued_claude_requests_when_claude_cannot_start(tmp_p
         "actor": "max", "status": "rejected", "detail": "session ended", "text": "early", "pinned_to_pr": True,
         "budget": None, "paused": None, "cancel": False,
     }]
+
+
+def _blocked_in_pipe_write(pid: int) -> bool:
+    for wchan in Path(f"/proc/{pid}/task").glob("*/wchan"):
+        try:
+            if wchan.read_text().strip() == "pipe_write":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="needs /proc to see the feeder block")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_stdin(
+    tmp_path: Path, signum: signal.Signals
+) -> None:
+    proc, reader, state, spool = _claude_steer_run(tmp_path, FAKE_HOLD_STDIN="1")
+    try:
+        _wait(lambda: (state / "stdin.log").exists() and (state / "helpers").exists(), "the brief and the holder")
+        for _ in range(2):
+            enqueue_request(spool, new_request(JOB, "nudge", "max", text="\U0001f600" * 4000))
+        _wait(lambda: _blocked_in_pipe_write(proc.pid), "the feeder to block on Claude's full stdin", timeout=20)
+        [holder] = [int(pid) for pid in _lines(state / "helpers")]
+        proc.send_signal(signum)
+        assert proc.wait(30) == 128 + signum
+        assert not _gone(holder)
+    finally:
+        _reap(proc, state)
+    reader.join()
