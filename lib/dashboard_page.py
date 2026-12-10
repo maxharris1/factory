@@ -13,8 +13,8 @@ import json
 from pathlib import Path
 
 from lib.dashboard_pages import (  # noqa: F401
-    activity, ci, common, efficiency, evals, floor, inbox, lanes, machine, mc_shell, qa_evidence,
-    routing, routing_editor, session_drawer, settings, slots, story, system, tickets, usage_chip,
+    ci, common, efficiency, evals, floor, inbox, machine, mc_shell, qa_evidence,
+    routing, routing_editor, session_drawer, settings, slots, story, system, tickets,
 )
 from lib.dashboard_pages.common import (  # noqa: F401
     _BOTS, _JOB_STATE, _PX_BAD, _PX_HEX, _PX_LINK, LIST_MAX, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS,
@@ -40,16 +40,16 @@ FONTS = (
 )
 
 CSS = "".join((
-    common.CSS_BASE, common.CSS_PANEL, slots.CSS, lanes.CSS, common.CSS_PARTS,
+    common.CSS_BASE, common.CSS_PANEL, slots.CSS, common.CSS_PARTS,
     system.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
-    routing_editor.CSS, activity.CSS, ci.CSS, settings.CSS, usage_chip.CSS,
+    routing_editor.CSS, ci.CSS, settings.CSS,
     inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
-    common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, slots.SCRIPT, lanes.SCRIPT, ci.SCRIPT,
-    activity.SCRIPT, tickets.SCRIPT_TICKETS, system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT,
-    usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT, routing_editor.SCRIPT, story.SCRIPT_CORE,
+    common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, slots.SCRIPT, ci.SCRIPT,
+    tickets.SCRIPT_TICKETS, system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT,
+    evals.SCRIPT, routing.SCRIPT, routing_editor.SCRIPT, story.SCRIPT_CORE,
     settings.SCRIPT, common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, inbox.SCRIPT, machine.SCRIPT,
     story.SCRIPT, session_drawer.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
@@ -77,7 +77,7 @@ def font_faces() -> str:
 
 def page_script(chart: dict | None) -> str:
     return (
-        lanes.lanes_script(SCRIPT).replace("__TELEMETRY__", TELEMETRY_SCRIPT)
+        SCRIPT.replace("__TELEMETRY__", TELEMETRY_SCRIPT)
         .replace("__PIXELSTRIP__", px_script())
         .replace("__SHELL__", json.dumps(shell_table(), separators=(",", ":")))
         .replace("__POLL_MS__", str(POLL_MS))

@@ -15,8 +15,8 @@ PAGES_PKG = ("lib", "dashboard_pages")
 JS_DIR = REPO_ROOT / "lib" / "dashboard_static" / "js"
 
 LEGACY_MODULES = frozenset({
-    "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas", "lanes",
-    "activity", "tickets", "shell", "routing", "routing_editor", "usage_chip",
+    "system", "efficiency", "settings", "evals", "ticket_detail", "journey_canvas",
+    "tickets", "shell", "routing", "routing_editor",
 })
 DECOUPLED_MODULES = (
     "machine", "story", "report", "accounts", "floor", "slots", "ci", "backlog", "tickets2",
@@ -29,11 +29,11 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
     "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
-    "lib.dashboard_pages.mc_shell", "lib.dashboard_pages.usage_chip",
-    "lib.dashboard_pages.slots", "lib.dashboard_pages.lanes",
+    "lib.dashboard_pages.mc_shell",
+    "lib.dashboard_pages.slots",
     "lib.dashboard_pages.ci",
     "lib.dashboard_pages.backlog",
-    "lib.dashboard_pages.activity", "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
+    "lib.dashboard_pages.tickets", "lib.dashboard_pages.tickets2",
     "lib.dashboard_pages.mc_shell",
     "lib.dashboard_page",
 )
@@ -48,13 +48,6 @@ EFFICIENCY_REEXPORTS = (
 )
 SETTINGS_REEXPORTS = ("SIGNIN_HARNESSES", "SIGNIN_REMIND")
 SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
-LANES_REEXPORTS = (
-    "TILE_STATE", "GLYPH_ORDER", "verb_at", "_letters", "_tone",
-    "ATTENTION_CHIPS", "_device_chip", "_slot", "_held_tile", "_idle_tile",
-    "QUEUE_TINT", "INTAKE_GROUP", "FED_TODAY_SECONDS",
-    "lane_devices", "probe_down", "IntakeGroups", "intake_groups",
-)
-ACTIVITY_REEXPORTS = ("_VERDICT", "RELAY_WINDOW", "_NEEDS_ME")
 TICKETS_REEXPORTS = (
     "GLYPH_TINT", "PHASE_GLYPH", "WAITING", "CARD_KINDS", "CAP", "SHELF_NEWEST", "SHELF_PHONE", "SHELF_PAGE",
     "STOPPED_WINDOW_SECONDS", "FIND_MAX", "JOB_CHIPS", "_WAIT_TINT", "_EMPTY", "COLUMNS", "COLUMN_NAMES",
@@ -110,8 +103,6 @@ def test_fresh_import(module: str) -> None:
     pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
     pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
-    pytest.param("lanes", "slots", LANES_REEXPORTS, id="lanes-slots"),
-    pytest.param("activity", "tickets2", ACTIVITY_REEXPORTS, id="activity-tickets2"),
     pytest.param("tickets", "tickets2", TICKETS_REEXPORTS, id="tickets-tickets2"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
@@ -288,30 +279,26 @@ def test_shared_headroom_and_format_helpers_live_in_mc_scripts() -> None:
     )
 
 
-def test_slots_and_lanes_js_bindings_are_disjoint() -> None:
+def test_lanes_activity_and_usage_chip_are_deleted_and_slots_owns_lanes() -> None:
     import lib.dashboard_page as dashboard_page
-    from lib.dashboard_pages import lanes, slots
+    from lib.dashboard_pages import slots
 
-    slots_names = _js_top_level_names(JS_DIR / "slots.js")
-    lanes_names = _js_top_level_names(JS_DIR / "lanes.js")
-    assert not slots_names & lanes_names, sorted(slots_names & lanes_names)
+    gone = [
+        path
+        for name in ("lanes", "activity", "usage_chip")
+        for path in (f"dashboard_pages/{name}.py", f"dashboard_static/js/{name}.js", f"dashboard_static/css/{name}.css")
+        if (REPO_ROOT / "lib" / path).exists()
+    ]
+    assert gone == []
+    assert "__LANES__" not in dashboard_page.SCRIPT
+    assert "Object.assign(LANES" not in dashboard_page.SCRIPT
+    assert not any(hasattr(dashboard_page, name) for name in ("lanes", "activity", "usage_chip"))
     assert {
         "LANES", "LANES_MQ", "lanesStill", "probeDown", "deviceChip", "verbAt", "letters",
         "tileAnims", "tileTick", "tileFrame", "slotTile", "heldTile", "idleTile", "intakeGroups",
-    } <= slots_names
-    assert {"queueSpeed", "queueLane", "renderLanes", "renderIntake"} <= lanes_names
-    for name in ("floor.js", "ci.js"):
-        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
-        refs = {tok for i, tok in enumerate(toks) if tok in lanes_names and (i == 0 or toks[i - 1] != ".")}
-        assert not refs, f"{name} references lanes.js bindings: {sorted(refs)}"
+    } <= _js_top_level_names(JS_DIR / "slots.js")
     assert not re.search(r"__[A-Z]+__", slots.SCRIPT)
-    table = slots.slots_table()
-    assert set(table) == {"tiles", "attention", "glyph", "intake_group", "fed_today"}
-    assert all(table[k] == lanes.lanes_table()[k] for k in table)
-    assert slots.SCRIPT + lanes.SCRIPT in dashboard_page.SCRIPT
-    lanes_js = (JS_DIR / "lanes.js").read_text(encoding="utf-8")
-    assert "Object.assign(LANES, __LANES__);" in lanes_js
-    assert "var LANES" not in lanes_js
+    assert set(slots.slots_table()) == {"tiles", "attention", "glyph", "intake_group", "fed_today"}
 
 
 def test_backlog_waits_on_you_rows() -> None:
@@ -344,8 +331,7 @@ def test_backlog_waits_on_you_rows() -> None:
         assert backlog._waits_on_you_rows(empty_snap) == []
 
 
-def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> None:
-    activity = importlib.import_module("lib.dashboard_pages.activity")
+def test_tickets2_relay_threads() -> None:
     tickets2 = importlib.import_module("lib.dashboard_pages.tickets2")
 
     snapshot = {
@@ -412,8 +398,7 @@ def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> N
     }
 
     pure = tickets2.relay_threads(snapshot)
-    wrapped = activity.relay_threads(snapshot)
-    assert len(wrapped) == len(pure) == 8
+    assert len(pure) == 8
 
     kinds = [tickets2._ending_kind(t["at"]) for t in pure]
     assert set(kinds) == {"running", "stale", "queued", "stopped", "shipped", "waiting", "idle", None}
@@ -422,14 +407,7 @@ def test_activity_relay_threads_wraps_tickets2_and_deletes_legacy_helpers() -> N
     assert {t["key"] for t in pure if t["shipped"]} == {"org/app#5", "org/app#8"}
     assert [s["row"]["seq"] for s in pure[6]["steps"]] == [4, 5]
 
-    for p, w, kind in zip(pure, wrapped, kinds):
-        assert "ending" not in p
-        assert {k: v for k, v in w.items() if k != "ending"} == p
-        assert w["ending"] is (activity._DRAW[kind] if kind is not None else None)
-
-    assert not hasattr(activity, "_ENDINGS")
-    assert not hasattr(activity, "_live_state")
-    assert not hasattr(activity, "_rests")
+    assert all("ending" not in p for p in pure)
 
 
 BOARD_HELPERS = frozenset({
@@ -444,11 +422,11 @@ MC_SCRIPTS = (
 
 def test_mc_scripts_load_before_legacy_scripts() -> None:
     import lib.dashboard_page as dashboard_page
-    from lib.dashboard_pages import common, lanes, mc_shell, slots
+    from lib.dashboard_pages import common, mc_shell, slots
 
     assert dashboard_page.SCRIPT.startswith(common.SCRIPT_HEAD + common.SCRIPT_GITHUB + mc_shell.SCRIPT)
     assert dashboard_page.SCRIPT.endswith(common.SCRIPT_TAIL)
-    assert slots.SCRIPT + lanes.SCRIPT in dashboard_page.SCRIPT
+    assert slots.SCRIPT in dashboard_page.SCRIPT
 
 
 def test_board_config_and_helpers_leave_tickets_js() -> None:
@@ -471,22 +449,14 @@ def test_board_config_and_helpers_leave_tickets_js() -> None:
 RELAY_MODEL = frozenset({"VERDICT", "RELAY_WINDOW", "NEEDS_ME", "cmpStep", "liveRows", "relayThreads"})
 
 
-def test_relay_model_leaves_activity_js() -> None:
-    activity_names = _js_top_level_names(JS_DIR / "activity.js")
-    tickets2_names = _js_top_level_names(JS_DIR / "tickets2.js")
+def test_tickets2_js_owns_the_relay_model() -> None:
     tickets2_text = (JS_DIR / "tickets2.js").read_text(encoding="utf-8")
-    assert RELAY_MODEL <= tickets2_names
-    assert not (activity_names & RELAY_MODEL), sorted(activity_names & RELAY_MODEL)
-    assert not (activity_names & {"ENDINGS", "liveState", "rests"}), sorted(
-        activity_names & {"ENDINGS", "liveState", "rests"}
-    )
-    assert "RELAY_DRAW" in activity_names
-    assert not (activity_names & tickets2_names), sorted(activity_names & tickets2_names)
+    assert RELAY_MODEL <= _js_top_level_names(JS_DIR / "tickets2.js")
     assert not re.search(r"\bending\s*:|\.\s*ending\b", tickets2_text)
 
 
-@pytest.mark.parametrize("legacy_file", ("tickets.js", "activity.js"))
-def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js(legacy_file: str) -> None:
+def test_mc_scripts_are_disjoint_from_and_do_not_reference_tickets_js() -> None:
+    legacy_file = "tickets.js"
     legacy = _js_top_level_names(JS_DIR / legacy_file)
     for name in MC_SCRIPTS:
         mc_names = _js_top_level_names(JS_DIR / name)
