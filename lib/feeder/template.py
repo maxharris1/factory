@@ -74,7 +74,11 @@ _PLAN_LINE = re.compile(_FIELD.format(name=r"plan\s+first(?:\s*\(yes\s*/\s*no\))
 _DEPENDS_LINE = re.compile(_FIELD.format(name=r"depends\s+on"), re.IGNORECASE)
 _TYPE_LINE = re.compile(_FIELD.format(name=r"type"), re.IGNORECASE)
 _FEATURES_LINE = re.compile(_FIELD.format(name=r"features"), re.IGNORECASE)
-_DESIGN_REF_LINE = re.compile(_FIELD.format(name=r"design\s+ref"), re.IGNORECASE)
+_DESIGN_REF_LINE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?P<open>\*\*|__)?\s*design\s+ref\s*(?P<close>\*\*|__)?\s*:"
+    r"(?(open)(?(close)|(?P<late>(?P=open))?))\s*(?P<inner>\*\*|__)?(?P<value>.*?)\s*$",
+    re.IGNORECASE,
+)
 _HTTPS_REF = re.compile(r"https://[^\s<>`]+")
 _URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _OTHER_PRS = (
@@ -224,6 +228,18 @@ def _field(lines: Sequence[str], pattern: re.Pattern[str]) -> str | None:
         if match:
             return match.group("value").strip("*_ ").strip()
     return None
+
+
+def _design_ref_value(lines: Sequence[str]) -> str | None:
+    match = next(filter(None, map(_DESIGN_REF_LINE.match, lines)), None)
+    if match is None:
+        return None
+    value, inner, mark = match["value"], match["inner"], match["open"]
+    if inner:
+        value = value[: -len(inner)] if value.endswith(inner) else inner + value
+    if mark and not (match["close"] or match["late"]) and value.endswith(mark):
+        value = value[: -len(mark)]
+    return value.strip()
 
 
 def _design_refs(value: str | None) -> tuple[tuple[str, ...], tuple[Defect, ...]]:
@@ -422,7 +438,7 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
     target_branch, target_defect = _target_branch(lines, head)
     if target_defect is not None:
         defects.append(target_defect)
-    design_refs, design_defects = _design_refs(_field(lines, _DESIGN_REF_LINE))
+    design_refs, design_defects = _design_refs(_design_ref_value(lines))
     defects.extend(design_defects)
     journeys, bad = parse_features(_field(lines, _FEATURES_LINE))
     qa_criteria = tuple(qa)

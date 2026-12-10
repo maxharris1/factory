@@ -2001,3 +2001,26 @@ def test_parse_brief_design_refs_round_trips_the_brief() -> None:
 def test_parse_brief_design_refs_ignores_a_forged_fenced_section(extra: str, refs: tuple[str, ...]) -> None:
     forged = "\n\n### Design reference\n- https://evil.test/x\n"
     assert parse_brief_design_refs(_render_ui_brief(body(extra=extra) + forged)) == refs
+
+
+@pytest.mark.parametrize(
+    ("line", "refs"),
+    [
+        ("Design ref: _design/mock.png", ("_design/mock.png",)),
+        ("Design ref: https://example.org/mock_", ("https://example.org/mock_",)),
+        ("Design ref: __init__/mock.png", ("__init__/mock.png",)),
+        ("Design ref: docs/mock.png*", ("docs/mock.png*",)),
+        ("**Design ref:** _design/mock.png", ("_design/mock.png",)),
+        ("__Design ref:__ https://example.org/mock_", ("https://example.org/mock_",)),
+        ("**Design ref: _design/mock_**", ("_design/mock_",)),
+        ("__Design ref: _design/mock_png__", ("_design/mock_png",)),
+        ("Design ref: **_design/mock_**", ("_design/mock_",)),
+        ("- **Design ref:** __https://example.org/mock___", ("https://example.org/mock_",)),
+    ],
+)
+def test_a_design_ref_keeps_its_literal_characters(line: str, refs: tuple[str, ...]) -> None:
+    text = body(extra=line)
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert parsed.design_refs == refs
+    assert parse_brief_design_refs(_render_ui_brief(text)) == refs
