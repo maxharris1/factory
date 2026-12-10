@@ -302,6 +302,15 @@ def _under_paths(qa: QaConfig, diff: HeadDiff | None) -> tuple[bool, int | None]
     return bool(changed), sum(changed)
 
 
+def _design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
+    from lib.brief.qa import design_ref_ok
+    from lib.feeder.template import parse_brief_design_refs
+
+    if ticket.brief_comment is None:
+        return ()
+    return tuple(ref for ref in parse_brief_design_refs(ticket.brief_comment.body) if design_ref_ok(ref))
+
+
 def _base_commit(diff: HeadDiff | None, ticket: TrackedTicket, head: str) -> str | None:
     if diff is not None and diff.base_commit is not None and diff.base_commit != head:
         return diff.base_commit
@@ -565,6 +574,8 @@ class QaCoordinator:
         }
         if base_commit is not None:
             payload["base_commit"] = base_commit
+        if design_refs := _design_refs(ticket):
+            payload["design_refs"] = list(design_refs)
         job = self.queue.enqueue_in_transaction(
             connection,
             JobRequest(

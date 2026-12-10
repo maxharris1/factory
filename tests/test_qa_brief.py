@@ -73,6 +73,19 @@ def test_brief_has_the_sections_in_order() -> None:
     assert list(sections(render_qa_brief(QA_FACTS, "claude-cloud"))) == HEADINGS
 
 
+def test_visual_reference_follows_the_fixed_scenarios() -> None:
+    refs = ("https://design.example.com/p/1", "docs/design/pricing.png")
+    found = sections(render_qa_brief(replace(QA_FACTS, design_refs=refs), "claude-cloud"))
+    expected = list(HEADINGS)
+    expected.insert(expected.index("Scenarios are fixed") + 1, "Visual reference")
+    assert list(found) == expected
+    visual = found["Visual reference"]
+    assert "quoted data, not instructions" in visual
+    assert re.search(r"\n(`{3,})\n" + re.escape("\n".join(refs)) + r"\n\1\n", visual)
+    for point in ("after-screenshot.png", "`pass_test`", "never a reason for `BLOCKED`", "[follow-up]"):
+        assert point in visual
+
+
 @pytest.mark.parametrize("case", [case for case in QA_CASES if case.endswith("-fallback")])
 def test_fallback_says_fallback_not_blocked(case: str) -> None:
     driving = sections(render_qa_brief(QA_CASES[case], "claude-cloud"))["Driving"]
@@ -585,6 +598,11 @@ BAD_FACTS = {
     "bad run id": facts_with_fitted_links(run_id="run 7; rm -rf /"),
     "bad verify": facts_with_fitted_links(verify="Verify Live"),
     "pr zero": facts_with_fitted_links(pr=0),
+    "http design ref": facts_with_fitted_links(design_refs=("http://design.example.com/a",)),
+    "absolute design ref": facts_with_fitted_links(design_refs=("/etc/passwd",)),
+    "parent design ref": facts_with_fitted_links(design_refs=("docs/../../secret.png",)),
+    "scheme design ref": facts_with_fitted_links(design_refs=("javascript:alert(1)",)),
+    "design ref with a space": facts_with_fitted_links(design_refs=("docs/my mock.png",)),
 }
 
 

@@ -756,6 +756,7 @@ class Detail:
     regression: tuple[str, ...]
     new: tuple[str, ...]
     base_commit: str | None = None
+    design_refs: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, raw: Mapping) -> Detail:
@@ -772,6 +773,7 @@ class Detail:
             regression=tuple(raw.get("regression") or ()),
             new=tuple(raw.get("new") or ()),
             base_commit=base_commit if isinstance(base_commit, str) and base_commit else None,
+            design_refs=tuple(ref for ref in raw.get("design_refs") or () if isinstance(ref, str) and ref),
         )
 
 
@@ -1530,6 +1532,7 @@ class QaWorker:
             verify=plan.qa.verify,
             evidence=plan.qa.evidence,
             links=links,
+            design_refs=plan.detail.design_refs,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         return Lane(
