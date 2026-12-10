@@ -1299,13 +1299,16 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         assert 'href="ticket.html#t=maxharris1%2Ffactory%234"' in lanes_html
 
         connection, response = browser.request("GET", "/job.html")
+        response.read()
+        connection.close()
+        assert (response.status, response.getheader("Location")) == (301, "tickets.html")
+
+        connection, response = browser.request("GET", "/tickets.html")
         tickets_html = response.read().decode()
         connection.close()
         assert response.status == 200
         for lane_id in (live_lane, done_lane, cloud_lane):
             assert f'data-drawer-job="{lane_id}"' in tickets_html
-        assert f'href="/qa/runs/{fixture.DRAWER_QA_RUN}"' in tickets_html
-        assert f'href="https://github.com/maxharris1/factory/issues/4#issuecomment-{fixture.DRAWER_QA_COMMENT}"' in tickets_html
         assert browser.status(f"/qa/runs/{fixture.DRAWER_QA_RUN}") == 200
 
         assert browser.sign_in() == "signed-in"

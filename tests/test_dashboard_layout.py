@@ -63,7 +63,7 @@ NAV = (  # nav order (#78, #92, #777)
     "index.html", "job.html", "activity.html", "efficiency.html", "health.html",
 )
 PAGES = (*NAV, "evals.html", "settings.html", "ticket.html")
-SITE = (*PAGES, *MC_PAGES)
+SITE = ("index.html", "ticket.html", *MC_PAGES)
 
 
 def _slots_table(connection: sqlite3.Connection) -> None:

@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import json
 import os
@@ -11,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import MappingProxyType
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -321,7 +323,7 @@ def test_mounted_site_load_refreshes_past_stale_window_and_ignores_superseded_po
             polling.timer.cancel()
 
 
-def test_the_lane_seeds_stale_cursor_weekly_usage_for_efficiency_and_chip(
+def test_the_lane_seeds_stale_cursor_weekly_usage_for_the_chip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     process = boot(tmp_path, free_port())
@@ -339,14 +341,18 @@ def test_the_lane_seeds_stale_cursor_weekly_usage_for_efficiency_and_chip(
         assert cursor["seven_day"]["resets_at"] > status["generated_at_epoch"]
         assert cursor["age_seconds"] > usage_readings.STALE_SECONDS
 
-        with urllib.request.urlopen(url + "efficiency.html", timeout=5) as response:
+        connection = http.client.HTTPConnection(urlsplit(url).netloc, timeout=5)
+        try:
+            connection.request("GET", "/efficiency.html")
+            response = connection.getresponse()
+            response.read()
+            assert (response.status, response.getheader("Location")) == (301, "report.html")
+        finally:
+            connection.close()
+
+        with urllib.request.urlopen(url + "index.html", timeout=5) as response:
             assert response.status == 200
             page = response.read().decode()
-        desktop = page.split('<table class="ef-usage">', 1)[1].split("</table>", 1)[0]
-        phone = page.split('<div class="ef-accts">', 1)[1].split('<p class="ef-hnote-ph">', 1)[0]
-        assert "64% used · stale, read 1d 1h ago" in desktop
-        assert "64% used · stale, read 1d 1h ago" in phone
-
         chip = re.search(r'<a class="uchip" id="usage-chip"[^>]*>.*?</a>', page, flags=re.DOTALL)
         assert chip is not None
         assert " hidden>" not in chip.group(0)

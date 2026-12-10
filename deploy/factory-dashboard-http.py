@@ -16,14 +16,16 @@ empty. This server:
   and neither / nor $HOME nor any directory that contains $HOME (it is
   resolved through symlinks before those checks);
 - answers GET and HEAD for the snapshot, and only for /, /status.json, the
-  live pages (/index.html, /activity.html, /efficiency.html, /evals.html,
-  /job.html, /health.html, /ticket.html, /settings.html), the new shell's
+  live pages (/index.html, /ticket.html), the new shell's
   pages (/floor.html, /inbox.html, /backlog.html, /tickets.html, /story.html,
   /report.html, /machine.html, /accounts.html), /tickets.json (the ticket
   records), /inbox.json (the Inbox packets) and /evals.json (the weekly eval
   bundle), the files `orch dashboard push` writes. Every other path, including the weekly-*.json reports, dot-files
   such as the push's temp files and anything with `..` or an encoded slash, is
   404, and no directory is ever listed;
+- answers GET and HEAD for the six retired classic pages (REDIRECTS) with a
+  301 to their Mission Control page, before any auth check, with a relative
+  Location that keeps the query, so it resolves under a mount prefix too;
 - also answers GET and HEAD for a QA run's evidence (qa/<run_id>/ under the
   directory, as qa_evidence.collect() lays out lanes): /qa/runs/<run_id>
   serves that run's index.html, and /qa/runs/<run_id>/lane-<n>/<path>
@@ -301,10 +303,17 @@ DEFAULT_PORT = 8787
 DEFAULT_DB_TTL = 3
 MAX_BYTES = 8 * 1024 * 1024
 PAGES = (
-    "index.html", "activity.html", "efficiency.html", "evals.html", "job.html", "health.html", "ticket.html",
-    "settings.html", "floor.html", "inbox.html", "backlog.html", "tickets.html", "story.html", "report.html",
-    "machine.html", "accounts.html",
+    "index.html", "ticket.html", "floor.html", "inbox.html", "backlog.html", "tickets.html", "story.html",
+    "report.html", "machine.html", "accounts.html",
 )
+REDIRECTS = {
+    "/job.html": "tickets.html",
+    "/activity.html": "tickets.html",
+    "/efficiency.html": "report.html",
+    "/evals.html": "report.html",
+    "/health.html": "machine.html",
+    "/settings.html": "accounts.html",
+}
 STATIC_ASSETS = ("app.css", "app.js", "auth.js")
 STATIC_ROUTES = {
     **{f"/{name}": name for name in STATIC_ASSETS},
@@ -4710,6 +4719,12 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         # so auth.js is served even before a session exists (both /auth.js and /static/auth.js).
         if path in ("/auth.js", "/static/auth.js"):
             self._serve_static("auth.js", body=body)
+            return
+        target = REDIRECTS.get(path)
+        if target is not None:
+            query = urlsplit(self.path).query
+            location = f"{target}?{query}" if query else target
+            self._send_head(301, "text/plain; charset=utf-8", 0, {**SECURITY_HEADERS, "Location": location})
             return
         actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
         if (

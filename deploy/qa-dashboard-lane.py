@@ -1128,7 +1128,7 @@ def main() -> int:
     InboxActs(http, run / "inbox-acts", evals, now).mount(server)
     ticket_qa = seed_ticket_qa(run / "ticket-qa.db", evals, now)
     MountedSite(
-        run / "ticket-qa", ticket_qa, TICKET_QA_PREFIX, refresh_paths=("ticket.html", "job.html")
+        run / "ticket-qa", ticket_qa, TICKET_QA_PREFIX, refresh_paths=("ticket.html",)
     ).mount(http, server)
     actual_port = server.server_address[1]
     print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
