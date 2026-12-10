@@ -1,4 +1,4 @@
-"""The System, Efficiency, Evals and Settings page tests read one page with render_page.
+"""The named-page tests and helpers read one page with render_page.
 
 render_pages(snapshot)[name] breaks once a page leaves lib.dashboard_page.PAGES, so these
 tests and the shared helpers that render a named page must not index the full page set.

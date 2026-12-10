@@ -16,7 +16,7 @@ from lib.dashboard_pages import machine, mc_shell
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.dashboard_test_support import (
-    PENDING, POLL_HARNESS, _no_script, _snapshot, needs_node, run_harness, settings_harness, settings_run,
+    PENDING, POLL_HARNESS, _no_script, _snapshot, needs_node, run_harness, settings_run,
     settings_snapshot,
 )
 from tests.test_device_requests import Restarts
@@ -671,9 +671,7 @@ def _run_machine(
     tmp_path: Path, snapshot: dict, *, session: dict | None = None, reply: dict | list[dict] | None = None,
     actions: list | None = None, ids: list[str] | None = None,
 ) -> dict:
-    script = render_static_assets(snapshot)["app.js"]
-    return run_harness(tmp_path, _machine_harness(session, reply), script, snapshot, "machine",
-                       ids or ["mc-fix", "mc-devices"], actions or [])
+    return settings_run(tmp_path, snapshot, _machine_harness(session, reply), actions, ids)
 
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}
@@ -811,12 +809,6 @@ def test_apply_posts_the_settings_body_and_shows_queued(tmp_path: Path, base: di
     snapshot = settings_snapshot(tmp_path / "settings")
     reply = {"status": 202, "body": {"id": "q" * 22}}
 
-    settings_out = settings_run(
-        tmp_path / "live", snapshot, settings_harness(SIGNED_IN, reply),
-        [["click", {"attr": {"data-field": "apply"}}]],
-    )
-    live_post = next(step for step in settings_out["steps"] if "post" in step)
-
     same_poll = copy.deepcopy(snapshot)
     same_poll["generated_at_epoch"] += 2
     machine_out = _run_machine(
@@ -833,7 +825,7 @@ def test_apply_posts_the_settings_body_and_shows_queued(tmp_path: Path, base: di
     assert after_poll["slots"]["box"]["value"] == "5", "typed slot_max survives a background poll redraw"
 
     mc_post = next(step for step in machine_out["steps"] if "post" in step)
-    assert mc_post == live_post == {
+    assert mc_post == {
         "post": "/api/settings", "method": "POST", "csrf": "csrf-value",
         "body": {"device": "box", "field": "slot_max", "expect": 3, "value": 3},
     }

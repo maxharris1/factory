@@ -29,7 +29,7 @@ import pytest
 from lib import health, live_settings, usage_readings, usage_refresh
 from lib.cli import main as cli_main
 from lib.dashboard import collect_snapshot
-from lib.dashboard_page import NAV_PAGES, render_page, render_pages
+from lib.dashboard_page import render_pages
 from lib.dashboard_pages import machine
 from lib.linear_webhook import WebhookApp, make_server
 from lib.machines_yml import load_machines_yml
@@ -576,16 +576,6 @@ def snapshot(tmp_path: Path, db: Path, now: float = NOW, *, machines: str = MACH
     return collect_snapshot(db, tmp_path / "poller.log", now=now,
                             machines_path=machines_file(tmp_path, machines), alive=None,
                             orch=config)
-
-
-def test_health_follows_efficiency(tmp_path: Path) -> None:
-    assert NAV_PAGES[-2:] == ("efficiency.html", "health.html")
-    db, _ = make_db(tmp_path)
-    html = render_page(snapshot(tmp_path, db), "health.html")
-    nav = html[html.index('id="nav"'):html.index("</nav>")]
-    assert "evals.html" not in nav
-    assert nav.index("efficiency.html") < nav.index('href="health.html"')
-    assert ">System</a>" in nav  # #139
 
 
 def test_the_machine_page_lists_components_with_their_state_per_device(tmp_path: Path) -> None:
@@ -1496,19 +1486,6 @@ def test_retired_push_rows_add_no_attention_to_a_one_off_snapshot(tmp_path: Path
     assert "Nothing needs fixing." in page["text"]["mc-fix"]
 
 
-def test_the_activity_page_lists_an_old_snapshot_once(tmp_path: Path) -> None:
-    from tests.dashboard_test_support import BAR, NODE, _run_page
-
-    if NODE is None:
-        pytest.skip("node is not installed")
-    data = _page_with_fresh_rows(tmp_path)
-    page = _run_page(tmp_path, data, "activity", BAR + ["hud", "attention"], actions=[["advance", 121]])
-    assert "health snapshot" in page["text"]["attention"]
-    assert "unknown: no snapshot for 2m" in page["text"]["attention"]
-    assert 'a.at-go[href=health.html#components] "open in System"' in page["dump"]["attention"]
-    assert "poller @ box" not in page["text"]["attention"]
-
-
 @pytest.mark.parametrize(
     "device",
     [SECRETS["GH_TOKEN"], SECRETS["LINEAR_API_KEY"], "whk_0123456789abcdefSECRET", "retired"],
@@ -1838,10 +1815,6 @@ def _published(tmp_path: Path, monkeypatch, *, every: int | None = None, live: b
     return data
 
 
-def _states(text: str) -> list[str]:
-    return re.findall(r"UNKNOWN|STALE|DOWN|UP", text.partition("process details")[2])
-
-
 MC_IDS = ["statusline", "mc-fix", "mc-devices"]
 _TONE_STATE = {"ok": "UP", "warn": "STALE", "bad": "DOWN", "muted": "UNKNOWN"}
 
@@ -1913,35 +1886,6 @@ def test_healthy_components_stay_up_between_scheduled_pushes(tmp_path: Path, mon
     assert _chips(out) == ["UP", "UP", "UP"]
     assert _components(out) == "3 / 3 up, ok"
     assert "Nothing needs fixing." in out["text"]["mc-fix"]
-
-
-def test_an_overdue_snapshot_shows_unknown_and_only_its_writer_alerts(tmp_path: Path, monkeypatch) -> None:
-    """R2-1/R2-2: once the next push is overdue the page cannot see the other
-    components, so they are unknown, not down; the writer itself ages to
-    stale and then down, which is the one needs-attention item, and no
-    panel vouches for the waiters the snapshot can no longer see."""
-    from tests.dashboard_test_support import BAR, NODE, _run_page, attention_count
-
-    if NODE is None:
-        pytest.skip("node is not installed")
-    data = _published(tmp_path / "push", monkeypatch, every=5)
-    ids = BAR + ["hud", "broken", "components", "waiters"]
-    (tmp_path / "stale").mkdir()
-    stale_out = _run_page(tmp_path / "stale", data, "health", ids, actions=[["advance", 901]])
-    stale = stale_out["text"]
-    assert _states(stale["components"]) == ["STALE", "UNKNOWN", "UNKNOWN"]
-    assert "DOWN" not in stale["components"]
-    assert attention_count(stale_out) == "0"
-    assert stale_out["hidden"]["waiters"]
-    assert "no snapshot for " in stale["components"]
-    assert "dashboard" in stale["broken"] and "waiter" not in stale["broken"]
-
-    (tmp_path / "down").mkdir()
-    down = _run_page(tmp_path / "down", data, "activity", BAR + ["hud", "attention"],
-                     actions=[["advance", 8 * 300 + 1]])
-    assert attention_count(down) == "1"
-    assert "dashboard @ box" in down["text"]["attention"]
-    assert "poller" not in down["text"]["attention"] and "waiter" not in down["text"]["attention"]
 
 
 def test_an_overdue_snapshot_shows_its_writer_stale_and_the_rest_unknown_on_the_machine_page(

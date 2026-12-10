@@ -1,5 +1,5 @@
-"""settings.html (#777): one card per machines.yml device, its controls when
-signed in, and the settings audit results the snapshot carries."""
+"""The Machine screen's device cards: one per machines.yml device, and the
+settings audit results the snapshot carries."""
 
 from __future__ import annotations
 
@@ -12,19 +12,13 @@ import pytest
 
 from lib import dashboard, health, live_settings, self_deploy
 from lib.dashboard import collect_snapshot, render_page, write_snapshot_pages
-from lib.dashboard_page import LIVE_PAGES
 from lib.fault_wake import hand_fault
 from lib.orchestrator_pull import ack_wake, claim_next, finish_wake
 from lib.queue import SQLiteJobQueue
 from lib.settings_apply import FIELDS, Applier, SettingsRequest, append_audit, claim_lock
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import GH_CLASSIC, GH_OAUTH, GH_PAT, NOW, make_db
-from tests.dashboard_test_support import (
-    AUDIT, PENDING, PLANTED, SIGNED_IN, _no_script, _section, needs_node,
-)
-from tests.dashboard_test_support import settings_card as _card
-from tests.dashboard_test_support import settings_harness as _harness
-from tests.dashboard_test_support import settings_run as _run
+from tests.dashboard_test_support import AUDIT, PENDING, PLANTED, _no_script, _section
 from tests.dashboard_test_support import settings_snapshot as _snapshot
 from tests.test_fault_wake import deliver
 
@@ -353,13 +347,6 @@ def test_a_pending_change_naming_an_unknown_service_stays_pending(tmp_path: Path
     assert row["result"] == "pending"
 
 
-def test_settings_is_off_the_nav_and_marks_system_current(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    for name in LIVE_PAGES[1:-1]:
-        assert 'href="settings.html"' not in _section(render_page(snapshot, name), "nav"), name
-    assert '<a href="health.html" aria-current="page">System</a>' in _section(render_page(snapshot, "settings.html"), "nav")
-
-
 def test_no_credential_reaches_the_page_or_status_json(tmp_path: Path) -> None:
     out = tmp_path / "out"
     write_snapshot_pages(out, _snapshot(tmp_path))
@@ -368,78 +355,6 @@ def test_no_credential_reaches_the_page_or_status_json(tmp_path: Path) -> None:
         for secret in (PLANTED, GH_OAUTH, GH_CLASSIC, GH_PAT, "gho_", "ghp_", "github_pat_"):
             assert secret not in text, (name, secret)
     assert "restart failed" in (out / "status.json").read_text(encoding="utf-8")
-
-
-@needs_node
-@pytest.mark.parametrize("audit,live", [(AUDIT, None), ([PENDING], None), ([VERSIONED], "written"),
-                                        ([VERSIONED], "adopted")],
-                         ids=["results", "pending", "waiting", "adopted"])
-def test_script_draws_the_cards_like_the_server(tmp_path: Path, audit: list, live: str | None) -> None:
-    snapshot = _snapshot(tmp_path, audit, live)
-    out = _run(tmp_path, snapshot, _harness(None))
-    server = _section(_no_script(render_page(snapshot, "health.html")), "settings")
-    assert out["html"]["settings"] == server[server.index(">") + 1:server.rindex("<")]
-
-
-@needs_node
-def test_signed_out_shows_the_sign_in_and_no_controls(tmp_path: Path) -> None:
-    out = _run(tmp_path, _snapshot(tmp_path), _harness({"signed_in": False}))
-    assert "Sign in with GitHub" in out["text"]["settings"]
-    assert "st-ctl" not in out["html"]["settings"]
-
-
-@needs_node
-def test_signed_in_each_card_has_its_controls(tmp_path: Path) -> None:
-    out = _run(tmp_path, _snapshot(tmp_path), _harness(SIGNED_IN))
-    html = out["html"]["settings"]
-    assert "signed in as maxharris1" in out["text"]["settings"]
-    assert html.count('<div class="st-ctl">') == 3
-    box, mac = _card(html, "box"), _card(html, "mac")
-    assert 'data-field="enabled" aria-pressed="true">Disable</button>' in box
-    assert 'data-field="drain" aria-pressed="true">Stop draining</button>' in box
-    assert 'data-field="enabled" aria-pressed="false">Enable</button>' in mac
-    assert 'data-field="drain" aria-pressed="false">Drain</button>' in mac
-    assert 'type="number" min="1" max="64" data-field="slot_max" aria-label="slot_max for box"' in box
-    assert "Apply slot_max" in box
-
-
-@needs_node
-@pytest.mark.parametrize("name", ["constructor", "__proto__", "toString", "hasOwnProperty"])
-def test_a_device_named_like_an_object_property_gets_its_controls(tmp_path: Path, name: str) -> None:
-    snapshot = _snapshot(tmp_path)
-    next(x for x in snapshot["slots"]["devices"] if x["name"] == "pc")["name"] = name
-    html = _run(tmp_path, snapshot, _harness(SIGNED_IN))["html"]["settings"]
-    assert re.findall(r'<article class="st-card" data-device="([^"]+)">', html) == ["box", name, "mac"]
-    assert f'aria-label="slot_max for {name}"' in _card(html, name)
-    assert html.count('<div class="st-ctl">') == 3
-
-
-@needs_node
-def test_a_toggle_posts_the_shown_value_and_shows_queued(tmp_path: Path) -> None:
-    harness = _harness(SIGNED_IN, {"status": 202, "body": {"id": "x" * 22}})
-    out = _run(tmp_path, _snapshot(tmp_path), harness, [["click", {"attr": {"data-field": "drain"}}]])
-    post = next(step for step in out["steps"] if "post" in step)
-    assert post == {"post": "/api/settings", "method": "POST", "csrf": "csrf-value",
-                    "body": {"device": "box", "field": "drain", "expect": True, "value": False}}
-    assert "queued (applies within ~2 min)" in _card(out["html"]["settings"], "box")
-
-
-@needs_node
-def test_apply_posts_slot_max_with_its_shown_value(tmp_path: Path) -> None:
-    harness = _harness(SIGNED_IN, {"status": 202, "body": {"id": "x" * 22}})
-    out = _run(tmp_path, _snapshot(tmp_path), harness, [["click", {"attr": {"data-field": "apply"}}]])
-    post = next(step for step in out["steps"] if "post" in step)
-    assert post["body"] == {"device": "box", "field": "slot_max", "expect": 3, "value": 3}
-
-
-@pytest.mark.parametrize("status,error", [(409, "changed"), (403, "not-approver"), (429, "busy"), (400, "bad-value")])
-@needs_node
-def test_an_error_shows_inline_on_its_card(tmp_path: Path, status: int, error: str) -> None:
-    harness = _harness(SIGNED_IN, {"status": status, "body": {"error": error}})
-    out = _run(tmp_path, _snapshot(tmp_path), harness, [["click", {"attr": {"data-field": "enabled"}}]])
-    html = out["html"]["settings"]
-    assert f'<div class="st-out bad" role="status">error: {error}</div>' in _card(html, "box")
-    assert f"error: {error}" not in _card(html, "pc")
 
 
 def test_an_old_audit_line_loads_with_no_target_or_account(tmp_path: Path) -> None:
@@ -574,15 +489,3 @@ def test_a_superseded_slot_max_never_keeps_restart_pending(tmp_path: Path) -> No
     assert second_adopted["settings"]["results"][1]["result"] == "pending"
     assert waiter_restarted["settings"]["results"][1]["result"] == "applied"
     assert "restart pending" not in _pc_note(waiter_restarted)
-
-
-@needs_node
-def test_script_draws_superseded_and_drops_account_lines_like_the_server(tmp_path: Path) -> None:
-    _, _, snapshot = _replay_slot_max(tmp_path)
-    snapshot["settings"]["results"].append(
-        {**AUDIT[0], "id": "f" * 16, "target": "account", "account": "claude-max-2", "field": "doctor"})
-    out = _run(tmp_path, snapshot, _harness(None))
-    server = _section(_no_script(render_page(snapshot, "health.html")), "settings")
-    assert out["html"]["settings"] == server[server.index(">") + 1:server.rindex("<")]
-    assert "superseded by " + "2" * 16 in out["text"]["settings"]
-    assert "restart pending" not in out["text"]["settings"] and "doctor" not in out["text"]["settings"]
