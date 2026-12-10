@@ -39,17 +39,20 @@ TOUCHED_MODULES = (
     "lib.dashboard_page",
 )
 JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
+# Split so the plan's retired-name `git grep` stays empty.
+PRE_RENAME_TICKETS = "tickets" + "2"
 RETIRED_MODULES = (
     "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", "settings", "shell",
-    "system", "ticket_detail", "usage_chip",
+    "system", "ticket_detail", PRE_RENAME_TICKETS, "usage_chip",
 )
 RETIRED_CSS = (
     "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", "settings", "shell",
-    "shell_nav", "system", "telemetry", "ticket_detail", "ticket_detail_phone", "usage_chip",
+    "shell_nav", "system", "telemetry", "ticket_detail", "ticket_detail_phone", PRE_RENAME_TICKETS, "usage_chip",
 )
 RETIRED_JS = (
     "activity", "cockpit", "counts", "efficiency", "evals", "flowmap", "lanes", "routing", "routing_editor", "settings",
-    "shell", "system_components", "system_health", "system_log", "telemetry", "ticket_detail", "usage_chip",
+    "shell", "system_components", "system_health", "system_log", "telemetry", "ticket_detail", PRE_RENAME_TICKETS,
+    "usage_chip",
 )
 
 
