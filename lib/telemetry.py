@@ -3354,6 +3354,72 @@ def _remote_activity_path(root: str, value: object) -> str | None:
     return "/".join(parts)
 
 
+_ENV_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "#": "#", "$": "$", "\\": "\\", '"': '"', "'": "'"}
+
+
+def _env_split(value: str) -> list[str] | None:
+    """The words `env -S value` makes, or None where env would fail or expand a ${VARIABLE}."""
+    words: list[str] = []
+    word: list[str] = []
+    started = False
+    quote = ""
+
+    def close() -> None:
+        nonlocal started
+        if started:
+            words.append("".join(word))
+            word.clear()
+            started = False
+
+    chars = iter(value)
+    for char in chars:
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            elif char == "\\":
+                escaped = next(chars, None)
+                if escaped is None:
+                    return None
+                word.extend(escaped if escaped in "\\'" else char + escaped)
+            else:
+                word.append(char)
+            continue
+        if char == "\\":
+            escaped = next(chars, None)
+            if escaped == "c" and not quote:
+                break
+            if escaped == "_" and not quote:
+                close()
+            elif escaped == "_":
+                word.append(" ")
+            elif escaped in _ENV_ESCAPES:
+                word.append(_ENV_ESCAPES[escaped])
+                started = True
+            else:
+                return None
+        elif char == "$":
+            return None
+        elif quote:
+            if char == '"':
+                quote = ""
+            else:
+                word.append(char)
+        elif char in "'\"":
+            quote = char
+            started = True
+        elif char in " \t\n\r\v\f":
+            close()
+        elif char == "#" and not started:
+            break
+        else:
+            word.append(char)
+            started = True
+    if quote:
+        return None
+    close()
+    return words
+
+
 def _env_command(args: list[str]) -> list[str] | None:
     """The command `env <args>` runs, with -S/--split-string values split back in."""
     args = list(args)
@@ -3370,10 +3436,10 @@ def _env_command(args: list[str]) -> list[str] | None:
                     return None
                 value = args.pop(0)
             if option in _ENV_SPLIT:
-                try:
-                    args[:0] = shlex.split(value)
-                except ValueError:
+                split = _env_split(value)
+                if split is None:
                     return None
+                args[:0] = split
             continue
         if not word.startswith("-"):
             args.insert(0, word)
@@ -3386,10 +3452,10 @@ def _env_command(args: list[str]) -> list[str] | None:
                         return None
                     value = args.pop(0)
                 if flag == "S":
-                    try:
-                        args[:0] = shlex.split(value)
-                    except ValueError:
+                    split = _env_split(value)
+                    if split is None:
                         return None
+                    args[:0] = split
                 break
     return list(itertools.dropwhile(lambda word: _ASSIGNMENT.match(word), args))
 
@@ -3428,6 +3494,7 @@ class _OpenCall(NamedTuple):
     replay_call_seq: int = 0
     replay_call_id_pinned: bool = False
     detail: str | None = None
+    detailed: bool = True
 
 
 def _normalize_raw_call_id(raw_call_id: object) -> str:
@@ -4014,11 +4081,11 @@ class Summary:
         entry = self._open.pop(call_id, None)
         if entry is None:
             return
-        step, command, identity, replay_call_id, raw_call_id, call_seq, _, detail = entry
+        step, command, identity, replay_call_id, raw_call_id, call_seq, _, detail, detailed = entry
         step["status"] = "error" if error else "ok"
         counts = None if command is None else self._tests(command, output, ran=ran)
         if self.replay is not None:
-            if counts is not None:
+            if counts is not None and detailed:
                 passed, failed = map(_int, counts)
                 detail = self._unscrubbed_detail(f"{passed} passed" + (f", {failed} failed" if failed else ""))
             elif getattr(self.scrub, "blind", False):
@@ -4283,13 +4350,14 @@ class Summary:
                 command = _command_text(args.get("command"))
                 self._tool("shell")
                 self.commands += 1
-                detail = self._command_detail(command)
+                detailed = not lower.startswith("mcp")
+                detail = self._command_detail(command) if detailed else None
                 step = self._step(
                     now, "command", "command", "running",
                     call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq, detail=detail,
                 )
                 self._open[call_id] = _OpenCall(
-                    step, command, identity, replay_call_id, raw_id, call_seq, pinned, detail
+                    step, command, identity, replay_call_id, raw_id, call_seq, pinned, detail, detailed
                 )
                 self._command_activity(step, command)
                 if self.skills is not None:
@@ -4429,6 +4497,8 @@ class Summary:
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
         replay_call_id, raw_id, call_seq, pinned = self._allocate_replay_call_id(raw_call_id)
         lower = name.lower()
+        bare = lower.removeprefix("default_api:")
+        native = _AGY_NATIVE_TOOL.fullmatch(bare) is not None and not bare.startswith("mcp")
         command: str | None = None
         if any(word in lower for word in ("shell", "bash", "terminal", "run_command")):
             command = _command_text(params.get("CommandLine") or params.get("command"))
@@ -4436,7 +4506,7 @@ class Summary:
             self.commands += 1
             if self.skills is not None:
                 self.skills.command(call_id, command)
-            detail = self._command_detail(command)
+            detail = self._command_detail(command) if native else None
             step = self._step(
                 now, "command", "command", "running",
                 call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq, detail=detail,
@@ -4445,14 +4515,12 @@ class Summary:
         else:
             label = self._tool(name)
             edit = any(word in lower for word in ("write", "edit", "replace", "patch"))
-            bare = lower.removeprefix("default_api:")
             read = bare in _AGY_READ_TOOLS
             if edit:
                 path = _first_str(params, _AGY_EDIT_PATH_KEYS)
                 self._touch(path)
             elif read:
                 path = _first_str(params, _AGY_READ_PATH_KEYS)
-            native = _AGY_NATIVE_TOOL.fullmatch(bare) is not None and not bare.startswith("mcp")
             detail = self._path_detail(path) if (edit or read) and native else None
             step = self._step(
                 now, "tool", label, "running",
@@ -4465,7 +4533,7 @@ class Summary:
                 if self.skills is not None:
                     self.skills.file_read(call_id, path)
         self._open[call_id] = _OpenCall(
-            step, command, _call_identity(name, params), replay_call_id, raw_id, call_seq, pinned, detail
+            step, command, _call_identity(name, params), replay_call_id, raw_id, call_seq, pinned, detail, native
         )
 
     # -- Codex: codex exec --json --

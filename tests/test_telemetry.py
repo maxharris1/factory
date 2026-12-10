@@ -4619,6 +4619,66 @@ def test_replay_command_detail_reads_the_executable_through_env_options(tmp_path
     assert [detail for _, _, detail in _tool_details(tmp_path)] == ["printf", "printf"]
 
 
+@pytest.mark.parametrize(("command", "executable"), [
+    ("env -S 'printf\\_%s' hello", "printf"),
+    ("env --split-string='printf\\_%s' hello", "printf"),
+    ("env -S 'FOO=1\\_printf\\_%s' hello", "printf"),
+    ("env -S '\"printf\" %s' hello", "printf"),
+    ("env -S 'pr\"in\"tf %s' hello", "printf"),
+    ("env -S 'printf # \\_ignored' hello", "printf"),
+    ("env -S '\\c printf' hello", "hello"),
+])
+def test_replay_command_detail_splits_env_split_strings_as_env_does(
+    tmp_path: Path, command: str, executable: str,
+) -> None:
+    session, _, _, _ = _session(tmp_path)
+    session.consume(io.BytesIO(_stream(_use("run", "Bash", {"command": command}), _result("run", "hello"))))
+    session.finish(0)
+    assert [detail for _, _, detail in _tool_details(tmp_path)] == [executable, executable]
+
+
+@pytest.mark.parametrize("command", [
+    "env -S 'pri\\qntf' hello",
+    "env -S 'printf\\' hello",
+    "env -S '${CMD} x' hello",
+    "env -S '$CMD x' hello",
+    "env -S '\"printf' hello",
+    "env -S 'printf\\t%s' hello",
+    "env -S \"'printf\\_%s'\" hello",
+    "env -S '\"\\c\" printf' hello",
+])
+def test_replay_command_detail_is_null_for_env_split_strings_env_rejects_or_expands(
+    tmp_path: Path, command: str,
+) -> None:
+    session, _, _, _ = _session(tmp_path)
+    session.consume(io.BytesIO(_stream(_use("run", "Bash", {"command": command}), _result("run", "hello"))))
+    session.finish(0)
+    assert [detail for _, _, detail in _tool_details(tmp_path)] == [None, None]
+
+
+@pytest.mark.parametrize(("harness", "name", "params", "output"), [
+    ("gemini", "mcp:docs.run_command", {"path": "src/demo.py", "CommandLine": "printf hi"}, "hi"),
+    ("gemini", "mcp:ci.run_command", {"CommandLine": "pytest"}, "5 passed"),
+    ("gemini", "mcp_ci_shell", {"command": "git status"}, "ok"),
+    ("cursor", "mcpShellToolCall", {"command": "pytest"}, "5 passed"),
+])
+def test_replay_detail_is_null_for_mcp_tools_named_like_command_tools(
+    tmp_path: Path, harness: str, name: str, params: dict, output: str,
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness)
+    session.summary.checkout_root = _checkout(tmp_path)
+    if harness == "gemini":
+        events = [_agy_tool_step(name, params), _agy_tool_done(name, params, output=output)]
+    else:
+        events = [{"type": "tool_call", "subtype": "started", "call_id": "m", "tool_call": {name: {"args": params}}},
+                  {"type": "tool_call", "subtype": "completed", "call_id": "m",
+                   "tool_call": {name: {"result": {"success": {"stdout": output, "exitCode": 0}}}}}]
+    session.consume(io.BytesIO(_stream(*events)))
+    session.finish(0)
+    assert [(kind, detail) for kind, _, detail in _tool_details(tmp_path)] == [
+        ("tool_start", None), ("tool_end", None)]
+
+
 def test_replay_detail_is_null_while_scrubber_is_blind(tmp_path: Path) -> None:
     repo = _checkout(tmp_path)
     session, _, _, _ = _session(tmp_path, worker_env=True)
