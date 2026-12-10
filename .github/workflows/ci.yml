@@ -32,20 +32,20 @@ jobs:
           set -euo pipefail
           mapfile -t selected < <(python3 scripts/select_tests.py --base "$BASE_SHA" --head "$HEAD_SHA")
           if [[ "${selected[0]:-}" == "ALL" ]]; then
-            shard_count=6
+            shard_count=8
             echo "Diff-aware selector promoted to sharded full non-browser suite (${shard_count} shards)"
             echo "mode=all" >> "$GITHUB_OUTPUT"
             echo "shard_count=${shard_count}" >> "$GITHUB_OUTPUT"
-            echo "shards=[1,2,3,4,5,6]" >> "$GITHUB_OUTPUT"
+            echo "shards=[1,2,3,4,5,6,7,8]" >> "$GITHUB_OUTPUT"
             echo "run_serial=true" >> "$GITHUB_OUTPUT"
           else
             run_serial=false
-            overhead=35
+            overhead=45
             if printf '%s\n' "${selected[@]}" | grep -qx 'tests/test_wait.py'; then
               run_serial=true
-              overhead=65
+              overhead=75
             fi
-            shard_count=$(printf '%s\n' "${selected[@]}" | python3 scripts/shard_files.py --plan-shards --files-from - --allow-split --shard1-overhead "$overhead" --target-seconds 150 --max-shards 6)
+            shard_count=$(printf '%s\n' "${selected[@]}" | python3 scripts/shard_files.py --plan-shards --files-from - --allow-split --shard1-overhead "$overhead" --target-seconds 150 --max-shards 8)
             shards=$(python3 -c 'import json, sys; print(json.dumps(list(range(1, int(sys.argv[1]) + 1))))' "$shard_count")
             echo "Diff-aware selector picked ${#selected[@]} test files (${shard_count} shard(s), serial=${run_serial})"
             echo "mode=diff" >> "$GITHUB_OUTPUT"
@@ -167,9 +167,9 @@ jobs:
           RUN_SERIAL: ${{ needs.plan.outputs.run_serial }}
         run: |
           set -euo pipefail
-          overhead=35
+          overhead=45
           if [[ "$RUN_SERIAL" == "true" ]]; then
-            overhead=65
+            overhead=75
           fi
           if [[ "$CI_MODE" == "all" ]]; then
             mapfile -t shard_args < <(python scripts/shard_files.py --shard "${SHARD}/${SHARD_COUNT}" --pytest-args --shard1-overhead "$overhead")
