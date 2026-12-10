@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 from pathlib import Path
 
@@ -78,8 +79,10 @@ def three(seeded: dict) -> dict:
 def empty(tmp_path_factory: pytest.TempPathFactory) -> dict:
     root = tmp_path_factory.mktemp("empty")
     make_db(root / "orch.db")
-    (root / "orch.log").write_text("")
-    return collect_snapshot(root / "orch.db", root / "orch.log", now=NOW)
+    log = root / "orch.log"
+    log.write_text("")
+    os.utime(log, (NOW - 10, NOW - 10))
+    return collect_snapshot(root / "orch.db", log, now=NOW)
 
 
 @pytest.fixture(scope="module")
