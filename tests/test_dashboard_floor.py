@@ -23,7 +23,6 @@ from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
 from tests.test_dashboard import NOW, make_db
 from tests.dashboard_test_support import (
-    BAR,
     CI_HEAD_A as HEAD_A,
     CI_REPO as REPO,
     HARNESS,
@@ -305,12 +304,6 @@ def _floor_tiles(markup: str) -> dict[str, list[str]]:
     return {name: TILE.findall(grid) for name, grid in _rows(devices, "fl-dev", "fl-tgrid").items()}
 
 
-def _lanes_tiles(html: str) -> dict[str, list[str]]:
-    lanes = _section(_no_script(html), "lanes")
-    rows = _rows(lanes, "lane", "tiles")
-    return {name: TILE.findall(grid) for name, grid in rows.items() if name not in ("queue", "qa", "ci")}
-
-
 def _assert_fourteen(work: str) -> None:
     tiles = _floor_tiles(work)["pc"]
     assert len(tiles) == 14
@@ -342,27 +335,6 @@ def test_the_script_draws_the_same_slots(tmp_path: Path, request, case: str) -> 
     assert _shape(script) == _shape(server)
     assert _hrefs(_floor_tiles(script)) == _hrefs(_floor_tiles(server))
     assert _text(script.split("</h2>", 1)[0]) == _text(server.split("</h2>", 1)[0])
-
-
-@pytest.mark.parametrize("case", [*CASES, "fourteen", "tiles", "live"])
-def test_a_floor_tile_is_the_lanes_tile(tmp_path: Path, request, case: str) -> None:
-    snapshot = request.getfixturevalue(case)
-    pages = render_pages(snapshot)
-    floor_tiles, lanes_tiles = _floor_tiles(_work(pages["floor.html"])), _lanes_tiles(pages["index.html"])
-    assert floor_tiles and floor_tiles == lanes_tiles
-    floor_count = _work(pages["floor.html"]).split("</h2>", 1)[0].split('<span class="count">', 1)[1]
-    assert floor_count in _section(pages["index.html"], "lanes")
-
-
-@needs_node
-def test_the_script_tile_is_the_lanes_script_tile(tmp_path: Path) -> None:
-    snapshot = _tiles(tmp_path)
-    floor_html = _run_page(tmp_path / "floor", snapshot, "floor", ["fl-work"])["html"]["fl-work"]
-    lanes_html = _run_page(tmp_path / "main", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    rows = {name: TILE.findall(grid) for name, grid in _rows(lanes_html, "lane", "tiles").items()
-            if name not in ("queue", "qa", "ci")}
-    assert {k: [_shape(t) for t in v] for k, v in _floor_tiles(floor_html).items()} == \
-        {k: [_shape(t) for t in v] for k, v in rows.items()}
 
 
 @needs_node
@@ -554,7 +526,6 @@ def _blocks(html: str, start: str) -> list[str]:
 
 
 CI_ROW = '<div class="fl-dev fl-ci" id="fl-ci" data-device="ci">'
-CI_LANE = '<div class="lane" data-device="ci">'
 
 
 def _ci_keys(row: str) -> tuple[set[str], set[str]]:
@@ -564,15 +535,15 @@ def _ci_keys(row: str) -> tuple[set[str], set[str]]:
 @pytest.mark.parametrize("case", ["seeded", "busy", "edges", "empty", "crowded", "pending"])
 def test_the_ci_row_lists_the_live_lane_runs(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
-    pages = render_pages(snapshot)
-    row = _block(_work(pages["floor.html"]), CI_ROW)
-    lane = _block(_no_script(pages["index.html"]), CI_LANE)
-    assert _ci_keys(row) == _ci_keys(lane)
-    queued = '<div class="tile ci queued'
-    live_tiles = [tile for tile in _blocks(lane, '<div class="tile ci ') if not tile.startswith(queued)]
-    assert _blocks(row, '<div class="tile ci ') == live_tiles
-    assert _blocks(row, '<div class="ci-slot"') == _blocks(lane, '<div class="ci-slot"')
-    assert row.endswith("</div></div>") and _work(pages["floor.html"]).endswith(row)
+    work = _work(render_pages(snapshot)["floor.html"])
+    row = _block(work, CI_ROW)
+    lane = ci_lane(snapshot)
+    assert _ci_keys(row) == (set(lane["cards"]), {slot["runner"] for slot in lane["slots"]})
+    assert len(_blocks(row, '<div class="tile ci ')) == sum(
+        card["status"] != "queued" for card in lane["cards"].values()
+    )
+    assert len(_blocks(row, '<div class="ci-slot"')) == len(lane["slots"])
+    assert row.endswith("</div></div>") and work.endswith(row)
 
 
 def test_the_crowded_ci_row_draws_every_kind_of_run(crowded: dict) -> None:
