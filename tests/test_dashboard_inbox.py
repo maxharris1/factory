@@ -32,7 +32,7 @@ from tests.test_dashboard_http import (  # noqa: F401  (fixtures for the #3906 a
     site,
     spool,
 )
-from tests.dashboard_test_support import POLL_HARNESS, _section, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import FLOOR_PAGE, POLL_HARNESS, _section, _snapshot, needs_node, run_harness
 
 HEADING = {
     "repeat-stop": "Review stopped on a repeat",
@@ -2603,7 +2603,8 @@ def test_the_driver_tab_counts_every_open_flag_once(tmp_path: Path, driver: dict
     assert sorted(placed) == sorted((flag["source"], flag["reason"]) for flag in driver["driver_inbox"])
     assert groups[-1]["title"] == "slow-cycle" and groups[-1]["links"] == []
     assert {g["key"]: [href for href, _ in g["links"]] for g in groups} == {
-        "gate": ["backlog.html"], "ci": ["floor.html#fl-ci"], "cap": [], "intake": ["backlog.html"], "slow-cycle": []}
+        "gate": ["backlog.html"], "ci": [f"{FLOOR_PAGE}#fl-ci"], "cap": [], "intake": ["backlog.html"],
+        "slow-cycle": []}
 
 
 @needs_node
@@ -2675,7 +2676,7 @@ def test_the_yours_tab_shows_the_list_again(tmp_path: Path, driver: dict) -> Non
 @needs_node
 def test_the_driver_panel_links_only_to_dashboard_pages(tmp_path: Path, driver: dict) -> None:
     hrefs = set(re.findall(r'href="([^"]*)"', _drawn(tmp_path, driver)["html"]["in-driver"]))
-    assert hrefs == {"backlog.html", "floor.html#fl-ci"}
+    assert hrefs == {"backlog.html", f"{FLOOR_PAGE}#fl-ci"}
 
 
 def test_each_cause_has_non_empty_why_and_expected_need() -> None:

@@ -14,6 +14,7 @@ import lib.dashboard as dashboard
 import lib.dashboard_page as page
 import lib.poll_source as poll_source
 from lib.dashboard import collect_snapshot, render_page, write_snapshot
+from tests.dashboard_test_support import FLOOR_PAGE
 from tests.test_dashboard import (
     FREE_TEXT_SECRETS,
     GH_CLASSIC,
@@ -266,7 +267,7 @@ def test_new_fields_never_carry_secrets(tmp_path: Path) -> None:
     out = tmp_path / "out"
     write_snapshot(out, collect_snapshot(db, log, now=NOW))
     text = (out / "status.json").read_text(encoding="utf-8") + (
-        out / "floor.html"
+        out / FLOOR_PAGE
     ).read_text(encoding="utf-8")
     for name, secret in FREE_TEXT_SECRETS.items():
         assert secret not in text, name
@@ -276,7 +277,7 @@ def test_new_fields_never_carry_secrets(tmp_path: Path) -> None:
 
 
 def _html(tmp_path: Path) -> str:
-    return render_page(collect_snapshot(*seeded(tmp_path), now=NOW), "floor.html")
+    return render_page(collect_snapshot(*seeded(tmp_path), now=NOW), FLOOR_PAGE)
 
 
 def _script(html: str) -> str:
@@ -315,7 +316,7 @@ def test_page_keeps_a_no_script_fallback(tmp_path: Path) -> None:
 def test_pages_have_every_mission_control_panel(tmp_path: Path) -> None:
     pages = dashboard.render_pages(collect_snapshot(*seeded(tmp_path), now=NOW))
     where = {
-        "floor.html": ("fl-work", "fl-ci", "fl-headroom", "fl-tape"),
+        FLOOR_PAGE: ("fl-work", "fl-ci", "fl-headroom", "fl-tape"),
         "inbox.html": ("in-owners", "in-yours", "in-list", "in-card", "in-driver"),
         "backlog.html": ("backlog", "bl-counters", "bl-gates", "bl-filters", "bl-start", "bl-fed"),
         "tickets.html": ("mc-tk-projects", "mc-tk-states", "mc-tk-open", "mc-tk-shipped", "mc-tk-log"),
@@ -330,7 +331,7 @@ def test_pages_have_every_mission_control_panel(tmp_path: Path) -> None:
     for name, panels in where.items():
         for panel in panels:
             assert f'id="{panel}"' in pages[name], (name, panel)
-    assert 'id="fl-ci"' in pages["floor.html"] and 'id="ci-runs"' not in pages["floor.html"]
+    assert 'id="fl-ci"' in pages[FLOOR_PAGE] and 'id="ci-runs"' not in pages[FLOOR_PAGE]
 
 
 def test_page_has_no_external_assets_or_markup_sinks(tmp_path: Path) -> None:

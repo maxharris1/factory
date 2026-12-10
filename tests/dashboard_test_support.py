@@ -29,18 +29,16 @@ from lib import live_settings, telemetry, usage_readings
 from lib.ci_lane import ci_lane
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, tickets_json
 from lib.dashboard_page import page_script, render_page, render_static_assets
-from lib.dashboard_pages import floor
 from lib.dashboard_pages.common import ticket_page_href
 from lib.exposure import Exposure
 from lib.role_router import load_routing_yml
 from lib.schema import EFFORTS
 from lib.usage_readings import Reading
-from tests.test_dashboard import GH_OAUTH, NOW, add_job, add_ticket, make_db, seeded  # noqa: F401
+from tests.test_dashboard import FLOOR_PAGE, GH_OAUTH, NOW, add_job, add_ticket, make_db, seeded  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "model" / "chart.mmd"
 MINI = ROOT / "tests" / "fixtures" / "statechart" / "mini.mmd"
-FLOOR_PAGE = floor.FLOOR.name
 
 # The shell on every page (#139): the TopBar's link state and caret, the band,
 # the attention strip and the status line.

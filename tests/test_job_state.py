@@ -41,7 +41,7 @@ from lib.job_state import (
 )
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, QueueError, SQLiteJobQueue
-from tests.dashboard_test_support import _run_page, needs_node
+from tests.dashboard_test_support import FLOOR_PAGE, _run_page, needs_node
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, TRUSTED_LOGINS
 from tests.test_remote_start import FakeTransport, config_of, machines_file
 
@@ -718,7 +718,7 @@ def test_the_dashboard_shows_each_state_and_the_real_round(tmp_path: Path) -> No
     assert snapshot["attention"]["count"] == 3
 
     pages = render_pages(snapshot)
-    floor_html = re.sub(r"<script>.*?</script>", "", pages["floor.html"], flags=re.S)
+    floor_html = re.sub(r"<script>.*?</script>", "", pages[FLOOR_PAGE], flags=re.S)
     work_match = re.search(r'<section\b[^>]*\bid="fl-work"[^>]*>.*?</section>', floor_html, re.S)
     assert work_match, floor_html
     work = work_match.group(0)

@@ -20,6 +20,7 @@ from lib.dashboard import collect_snapshot, render_page, render_pages
 from tests.test_dashboard import NOW, add_job, add_ticket
 from tests.dashboard_test_support import (
     CHART,
+    FLOOR_PAGE,
     MINI,
     _chart_source,
     _history,
@@ -184,7 +185,7 @@ def test_full_chart_is_behind_a_collapsed_toggle(tmp_path: Path) -> None:
 
 def test_floor_and_tickets_link_jobs_to_the_ticket_page_without_script(tmp_path: Path) -> None:
     pages = render_pages(_snapshot(tmp_path))
-    floor = _no_script(pages["floor.html"])
+    floor = _no_script(pages[FLOOR_PAGE])
     tickets = _section(_no_script(pages["tickets.html"]), "mc-tk-body")
     assert f'href="ticket.html#t={_quote(TICKET_40)}"' in _section(floor, "fl-work")
     for address in (TICKET_40, "maxharris1/cleffy#12"):

@@ -15,6 +15,7 @@ import pytest
 
 import lib.dashboard_page as page
 from lib.dashboard import collect_snapshot, render_pages
+from tests.dashboard_test_support import FLOOR_PAGE
 from tests.test_dashboard import NOW, seeded
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +79,7 @@ def test_every_page_carries_both_fonts_as_bytes(tmp_path: Path) -> None:
 
 
 def test_css_uses_the_omarchy_fonts_with_system_fallbacks(tmp_path: Path) -> None:
-    css = _css(_pages(tmp_path)["floor.html"])
+    css = _css(_pages(tmp_path)[FLOOR_PAGE])
     sans = re.search(r"--sans:([^;}]+)", css).group(1)
     mono = re.search(r"--mono:([^;}]+)", css).group(1)
     assert sans.startswith('"Geist Variable",') and "sans-serif" in sans
@@ -103,8 +104,8 @@ def test_a_missing_font_is_left_out_and_the_pages_still_render(
         (fonts / name).unlink()
         page.font_faces.cache_clear()
         pages = render_pages(snapshot)
-        assert _faces(_script(pages["floor.html"])) == []
-        assert 'id="fl-work"' in pages["floor.html"]
+        assert _faces(_script(pages[FLOOR_PAGE])) == []
+        assert 'id="fl-work"' in pages[FLOOR_PAGE]
     finally:
         page.font_faces.cache_clear()
 
@@ -113,7 +114,7 @@ def test_a_missing_font_is_left_out_and_the_pages_still_render(
 
 
 def test_palette_is_tokyo_night(tmp_path: Path) -> None:
-    css = _css(_pages(tmp_path)["floor.html"])
+    css = _css(_pages(tmp_path)[FLOOR_PAGE])
     palette = dict(re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{6,8})", css))
     expected = {
         "bg": "#1a1b26", "dim": "#13141c", "panel": "#1f2230", "panel-hi": "#24283b",
@@ -128,7 +129,7 @@ def test_palette_is_tokyo_night(tmp_path: Path) -> None:
 
 
 def test_corners_are_square_and_elevation_is_a_ring(tmp_path: Path) -> None:
-    html = _pages(tmp_path)["floor.html"]
+    html = _pages(tmp_path)[FLOOR_PAGE]
     css = _css(html)
     assert "--elev:0 0 0 1px rgba(255,255,255,.07)" in css
     assert "--elev-hi:0 0 0 1px rgba(255,255,255,.13)" in css
@@ -200,14 +201,14 @@ def _font_mismatches(registered: list[dict]) -> list[tuple[str, str]]:
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_script_registers_each_font_from_its_bytes(tmp_path: Path) -> None:
-    registered = _registered_fonts(tmp_path, _script(_pages(tmp_path)["floor.html"]))
+    registered = _registered_fonts(tmp_path, _script(_pages(tmp_path)[FLOOR_PAGE]))
     assert [face["family"] for face in registered] == [family for family, _, _ in page.FONTS]
     assert _font_mismatches(registered) == []
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_same_length_garbage_bytes_fail_the_hash_and_magic_checks(tmp_path: Path) -> None:
-    script = _script(_pages(tmp_path)["floor.html"])
+    script = _script(_pages(tmp_path)[FLOOR_PAGE])
     family, name, _ = page.FONTS[0]
     data = (FONT_DIR / name).read_bytes()
     real = base64.b64encode(data).decode("ascii")

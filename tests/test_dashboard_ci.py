@@ -20,7 +20,7 @@ from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_floor import CI_ROW, _block, _blocks, _work
 from tests.test_dashboard_story import _panel, _query, _story
 from tests.dashboard_test_support import CHROME, Browser, _page_with_status_stub, needs_chrome
-from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, needs_node, run_harness
+from tests.dashboard_test_support import BAR, FLOOR_PAGE, POLL_HARNESS, _no_script, needs_node, run_harness
 from tests.dashboard_test_support import (
     CI_HEAD_A as HEAD_A,
     CI_HEAD_B as HEAD_B,
@@ -55,7 +55,7 @@ FLOOR_IDS = BAR + ["fl-line", "fl-work", "fl-headroom", "fl-tape"]
 
 
 def _fl_ci(snapshot: dict) -> str:
-    return _block(_work(render_pages(snapshot)["floor.html"]), CI_ROW)
+    return _block(_work(render_pages(snapshot)[FLOOR_PAGE]), CI_ROW)
 
 
 def _fl_ci_script(tmp_path: Path, snapshot: dict, actions: list) -> dict:
@@ -235,7 +235,7 @@ def test_ci_strings_are_redacted(tmp_path: Path) -> None:
 
     out = tmp_path / "out"
     write_snapshot(out, snapshot_with(tmp_path, seed))
-    text = (out / "status.json").read_text(encoding="utf-8") + (out / "floor.html").read_text(encoding="utf-8")
+    text = (out / "status.json").read_text(encoding="utf-8") + (out / FLOOR_PAGE).read_text(encoding="utf-8")
     assert token not in text
     assert HEAD_A not in text and HEAD_A[:7] in text
 
@@ -278,7 +278,7 @@ def test_a_database_without_ci_jobs_shows_an_empty_lane_and_popup(tmp_path: Path
 
 def test_the_ci_lane_replaces_the_ci_section_and_the_waiting_lane(tmp_path: Path) -> None:
     snapshot = ci_snapshot(tmp_path)
-    html = render_pages(snapshot)["floor.html"]
+    html = render_pages(snapshot)[FLOOR_PAGE]
     assert 'id="ci-runs"' not in html and 'data-device="ci-wait"' not in html
     assert re.findall(r'<div class="fl-dev[^"]*"[^>]* data-device="([^"]+)"', _work(html))[-1] == "ci"
     assert "1 running · 1 queued" in _text(_fl_ci(snapshot))
@@ -301,7 +301,7 @@ def test_the_script_draws_a_rerun_as_the_server_does(tmp_path: Path) -> None:
         add_ci(connection, "12", HEAD_A, "pytest", "queued", created_at=None)
 
     snapshot = snapshot_with(tmp_path, seed)
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["floor.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)[FLOOR_PAGE]
     assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
@@ -328,7 +328,7 @@ def test_the_script_redraws_the_lane_live_as_the_server_draws_it(tmp_path: Path)
     first = ci_snapshot(tmp_path)
     running = _moved(first, 3, "in_progress")
     passed = _moved(first, 5, "completed", "success")
-    assert '<script src="/app.js" defer></script>' in render_pages(first)["floor.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(first)[FLOOR_PAGE]
     snap = ["snap", ["fl-work"]]
     actions = [snap, ["advance", 3], snap, ["poll", running], snap, ["advance", 2], ["poll", passed], snap]
     out = _fl_ci_script(tmp_path, first, actions)
@@ -381,7 +381,7 @@ CI_LAYOUT = """(function () {
 def test_the_phone_page_has_no_sideways_scroll(tmp_path: Path) -> None:
     browser = Browser()
     try:
-        browser.open(_page_with_status_stub(ci_snapshot(tmp_path), "floor.html"), 375)
+        browser.open(_page_with_status_stub(ci_snapshot(tmp_path), FLOOR_PAGE), 375)
         found = browser.eval(CI_LAYOUT)
     finally:
         browser.close()
@@ -492,9 +492,9 @@ def test_ci_cards_draw_smaller_than_build_cards(tmp_path: Path, width: int) -> N
             snapshot = make(tmp_path / name)
             for renderer in ("live", "server"):
                 if renderer == "live":
-                    browser.open(_page_with_status_stub(snapshot, "floor.html"), width)
+                    browser.open(_page_with_status_stub(snapshot, FLOOR_PAGE), width)
                 else:
-                    _open_server_page(browser, _no_script(render_pages(snapshot)["floor.html"]), width)
+                    _open_server_page(browser, _no_script(render_pages(snapshot)[FLOOR_PAGE]), width)
                 found = browser.eval(CI_SIZES)
                 assert found["build"] and found["ci"] and found["idle"] and found["cont"], (name, renderer, found)
                 assert max(found["ci"] + found["idle"] + found["cont"]) < min(found["build"]), (name, renderer, found)
@@ -507,12 +507,12 @@ def test_ci_cards_draw_smaller_than_build_cards(tmp_path: Path, width: int) -> N
 @pytest.mark.parametrize("name", list(SIZED))
 def test_the_script_draws_a_compact_card_as_the_server_does(tmp_path: Path, name: str) -> None:
     snapshot = SIZED[name](tmp_path)
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["floor.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)[FLOOR_PAGE]
     assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
 def write_screenshots(out: Path) -> list[Path]:
-    html = _page_with_status_stub(compact_snapshot(Path(tempfile.mkdtemp())), "floor.html")
+    html = _page_with_status_stub(compact_snapshot(Path(tempfile.mkdtemp())), FLOOR_PAGE)
     chrome = Browser()
     try:
         paths = []
@@ -570,7 +570,7 @@ def test_a_quiet_lane_shows_no_ci_attention_counts(tmp_path: Path) -> None:
 @needs_node
 def test_the_script_draws_the_ci_attention_counts_as_the_server_does(tmp_path: Path) -> None:
     snapshot = snapshot_with(tmp_path, ci_attention_fixture)
-    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)["floor.html"]
+    assert '<script src="/app.js" defer></script>' in render_pages(snapshot)[FLOOR_PAGE]
     assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
