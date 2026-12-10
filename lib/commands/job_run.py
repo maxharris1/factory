@@ -674,6 +674,8 @@ def _job_run_command(argv: list[str]) -> int:
                 brief=brief[0] if box_brief is not None else None,
             )
         made = None
+        if session is not None and placed.target is not None:
+            session.summary.remote_checkout_root = placed.target.job_dir
         if args.worktree and not placed.remote:
             never_index(worktrees.work_root(args.work_root))
             made = worktrees.prepare(

@@ -3935,8 +3935,10 @@ def test_replay_call_id_pairs_concurrent_same_title_calls_across_harnesses(
     assert starts[0]["call_id"] != starts[1]["call_id"]
     assert ends[0]["call_id"] == starts[1]["call_id"] and ends[0]["output_preview"] == "second-out"
     assert ends[1]["call_id"] == starts[0]["call_id"] and ends[1]["output_preview"] == "first-out"
-    assert set(starts[0]) == {"seq", "ts", "kind", "title", "status", "call_id"}
-    assert set(ends[0]) == {"seq", "ts", "kind", "title", "status", "output_preview", "call_id"}
+    assert set(starts[0]) == {"seq", "ts", "kind", "title", "status", "call_id", "detail"}
+    assert set(ends[0]) == {"seq", "ts", "kind", "title", "status", "output_preview", "call_id", "detail"}
+    expected_detail = "echo" if expected_title == "command" else None
+    assert all(event["detail"] == expected_detail for event in starts + ends)
     steps = json.loads(_row(db)["steps"])
     assert len(steps) == 2
     assert all(set(step) == {"at", "kind", "status", "label"} and step["label"] == expected_title for step in steps)
@@ -4396,7 +4398,8 @@ def test_replay_cursor_tool_output_is_scrubbed_before_byte_clipping(tmp_path: Pa
     prefix = "é" * 2045
     stream = _stream(
         {"type": "tool_call", "subtype": "started", "call_id": "shell",
-         "tool_call": {"shellToolCall": {"args": {"command": "RAW_COMMAND"}}}},
+         "tool_call": {"shellToolCall": {"args": {
+             "command": "/usr/bin/RAW_COMMAND --token=RAW_ARG https://example.com"}}}},
         {"type": "tool_call", "subtype": "completed", "call_id": "shell",
          "tool_call": {"shellToolCall": {"result": {"success": {"stdout": prefix + ENV_SECRET, "exitCode": 0}}}}},
     )
@@ -4409,7 +4412,208 @@ def test_replay_cursor_tool_output_is_scrubbed_before_byte_clipping(tmp_path: Pa
     assert preview.startswith(prefix + "[redac")
     assert len(preview.encode("utf-8")) <= 4096
     assert ENV_SECRET[:6] not in preview
-    assert "RAW_COMMAND" not in json.dumps([start, end])
+    assert start["detail"] == end["detail"] == "RAW_COMMAND"
+    serialized = json.dumps([start, end])
+    assert "RAW_ARG" not in serialized and "example.com" not in serialized and "/usr/bin" not in serialized
+    assert serialized.count("RAW_COMMAND") == 2
+
+
+def _tool_details(tmp_path: Path) -> list[tuple[str, str, str | None]]:
+    return [(event["kind"], event["title"], event["detail"]) for event in _replay(tmp_path)
+            if event["kind"] in ("tool_start", "tool_end")]
+
+
+def _checkout(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "main.py").touch()
+    return repo
+
+
+@pytest.mark.parametrize(("harness", "events"), [
+    ("claude", [_use("read", "Read", {"file_path": "{repo}/src/main.py"}), _result("read")]),
+    ("claude", [_use("edit", "Edit", {"file_path": "src/main.py"}), _result("edit")]),
+    ("cursor", [{"type": "tool_call", "subtype": "started", "call_id": "w",
+                 "tool_call": {"writeToolCall": {"args": {"path": "src/main.py"}}}},
+                {"type": "tool_call", "subtype": "completed", "call_id": "w",
+                 "tool_call": {"writeToolCall": {"result": {"success": {}}}}}]),
+    ("gemini", [_agy_tool_step("view_file", {"AbsolutePath": "{repo}/src/main.py"}),
+                _agy_tool_done("view_file", {"AbsolutePath": "{repo}/src/main.py"}, output="x")]),
+    ("codex", [{"type": "item.started", "item": {"id": "e", "type": "file_change",
+                                                  "changes": [{"path": "src/main.py", "kind": "update"}]}},
+               {"type": "item.completed", "item": {"id": "e", "type": "file_change", "status": "completed",
+                                                    "changes": [{"path": "src/main.py", "kind": "update"}]}}]),
+])
+def test_replay_detail_names_verified_checkout_paths(tmp_path: Path, harness: str, events: list[dict]) -> None:
+    repo = _checkout(tmp_path)
+    session, _, _, _ = _session(tmp_path, harness=harness)
+    session.summary.checkout_root = repo
+    stream = _stream(*events).replace(b"{repo}", str(repo).encode())
+    session.consume(io.BytesIO(stream))
+    session.finish(0)
+    details = [detail for _, _, detail in _tool_details(tmp_path)]
+    assert details == ["src/main.py", "src/main.py"]
+    assert str(repo) not in json.dumps(_replay(tmp_path))
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_replay_detail_verifies_local_and_remote_relative_paths(tmp_path: Path, remote: bool) -> None:
+    repo = _checkout(tmp_path)
+    root = "/srv/work/jobs/job-abc" if remote else str(repo)
+    session, _, _, _ = _session(tmp_path, environ={"API_TOKEN": ENV_SECRET})
+    if remote:
+        session.summary.remote_checkout_root = root
+    else:
+        session.summary.checkout_root = repo
+    cases = [
+        (f"{root}/src/main.py", "src/main.py"),
+        ("src/main.py", "src/main.py"),
+        ("./src//main.py", "src/main.py"),
+        ("src/" + "a" * 120 + ".py", "src/" + "a" * 96),
+        (f"{root}2/src/main.py", None),
+        ("/etc/passwd", None),
+        ("src/../main.py", None),
+        ("../outside.py", None),
+        ("src/a b.py", None),
+        ("src/main.py\nextra", None),
+        (f"src/{ENV_SECRET}.py", None),
+        (root, None),
+    ]
+    session.consume(io.BytesIO(_stream(*(
+        _use(f"read-{index}", "Read", {"file_path": path}) for index, (path, _) in enumerate(cases)
+    ))))
+    session.finish(0)
+    assert [detail for _, _, detail in _tool_details(tmp_path)] == [expected for _, expected in cases]
+    assert ENV_SECRET not in json.dumps(_replay(tmp_path))
+
+
+def test_replay_detail_formats_codex_multi_file_changes(tmp_path: Path) -> None:
+    repo = _checkout(tmp_path)
+    session, _, _, _ = _session(tmp_path, harness="codex")
+    session.summary.checkout_root = repo
+    many = [{"path": f"src/{name}.py", "kind": "update"} for name in ("main", "b", "c")]
+    unverified = [{"path": "/etc/passwd", "kind": "update"}, {"path": "src/main.py", "kind": "update"}]
+    session.consume(io.BytesIO(_stream(
+        {"type": "item.started", "item": {"id": "many", "type": "file_change", "changes": many}},
+        {"type": "item.started", "item": {"id": "bad", "type": "file_change", "changes": unverified}},
+    )))
+    session.finish(0)
+    assert _tool_details(tmp_path) == [
+        ("tool_start", "edit 3 files", "src/main.py (+2 more)"),
+        ("tool_start", "edit 2 files", None),
+    ]
+
+
+@pytest.mark.parametrize(("command", "start", "end"), [
+    ("pytest -q tests/test_x.py", "Running tests", "3 passed, 1 failed"),
+    ("cd repo && npm test -- --token=abc", "Running tests", "3 passed, 1 failed"),
+    ("FOO=bar env -u GH_TOKEN -i X=1 /usr/local/bin/gh api --token=s3cr3t https://h/x", "gh", "gh"),
+    ("if git status --porcelain; then echo dirty; fi", "git", "git"),
+    ("bash -lc 'curl -H \"Authorization: x\" https://example.com'", "curl", "curl"),
+    (f"/opt/{ENV_SECRET} --flag", None, None),
+    ("'un closed", None, None),
+])
+def test_replay_command_detail_is_scrubbed_basename_or_test_counts(
+    tmp_path: Path, command: str, start: str | None, end: str | None,
+) -> None:
+    session, _, _, _ = _session(tmp_path, environ={"API_TOKEN": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(
+        _use("run", "Bash", {"command": command}),
+        _result("run", "===== 3 passed, 1 failed in 0.2s ====="),
+    )))
+    session.finish(0)
+    assert _tool_details(tmp_path) == [("tool_start", "command", start), ("tool_end", "command", end)]
+    serialized = json.dumps(_replay(tmp_path))
+    for raw in ("s3cr3t", "example.com", "GH_TOKEN", "--porcelain", "/usr/local", ENV_SECRET):
+        assert raw not in serialized
+
+
+@pytest.mark.parametrize("harness", ["codex", "cursor", "gemini"])
+def test_replay_command_detail_counts_tests_across_harnesses(tmp_path: Path, harness: str) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness)
+    if harness == "codex":
+        events = [_exec("pytest"), _exec_done(0, "42 passed"), _exec("make build"), _exec_done(0, "ok")]
+        events[2]["item"]["id"] = events[3]["item"]["id"] = "item_2"
+    elif harness == "gemini":
+        events = [_agy_tool_step("run_command", {"CommandLine": "pytest"}),
+                  _agy_tool_done("run_command", {"CommandLine": "pytest"}, output="42 passed"),
+                  _agy_tool_step("run_command", {"CommandLine": "make build"}, step_index=2),
+                  _agy_tool_done("run_command", {"CommandLine": "make build"}, step_index=2, output="ok")]
+    else:
+        def shell(call_id: str, command: str, out: str) -> list[dict]:
+            return [{"type": "tool_call", "subtype": "started", "call_id": call_id,
+                     "tool_call": {"shellToolCall": {"args": {"command": command}}}},
+                    {"type": "tool_call", "subtype": "completed", "call_id": call_id,
+                     "tool_call": {"shellToolCall": {"result": {"success": {"stdout": out, "exitCode": 0}}}}}]
+        events = shell("one", "pytest", "42 passed") + shell("two", "make build", "ok")
+    session.consume(io.BytesIO(_stream(*events)))
+    session.finish(0)
+    assert [detail for _, _, detail in _tool_details(tmp_path)] == ["Running tests", "42 passed", "make", "make"]
+
+
+def test_replay_detail_is_null_while_scrubber_is_blind(tmp_path: Path) -> None:
+    repo = _checkout(tmp_path)
+    session, _, _, _ = _session(tmp_path, worker_env=True)
+    session.summary.checkout_root = repo
+    session.consume(io.BytesIO(_stream(
+        _use("read", "Read", {"file_path": "src/main.py"}), _result("read"),
+        _use("test", "Bash", {"command": "pytest"}), _result("test", "5 passed"),
+        _use("git", "Bash", {"command": "git status"}), _result("git"),
+    )))
+    session.finish(0)
+    details = _tool_details(tmp_path)
+    assert len(details) == 6 and all(detail is None for _, _, detail in details)
+
+
+@pytest.mark.parametrize(("harness", "events"), [
+    ("claude", [_use("g", "Grep", {"pattern": "secret", "path": "src/main.py"}), _result("g"),
+                _use("l", "Glob", {"pattern": "src/*.py", "path": "src"}), _result("l"),
+                _use("w", "WebSearch", {"query": "how to"}), _result("w"),
+                _use("a", "Agent", {"prompt": "read src/main.py"}), _result("a"),
+                _use("t", "TodoWrite", {"todos": []}), _result("t")]),
+    ("codex", [{"type": "item.started", "item": {"id": "m", "type": "mcp_tool_call", "server": "gh",
+                                                  "tool": "read", "arguments": {"path": "src/main.py"}}},
+               {"type": "item.completed", "item": {"id": "m", "type": "mcp_tool_call", "server": "gh",
+                                                    "tool": "read", "status": "completed"}}]),
+    ("cursor", [{"type": "tool_call", "subtype": "started", "call_id": "p",
+                 "tool_call": {"updateTodosToolCall": {"args": {"todos": []}}}},
+                {"type": "tool_call", "subtype": "completed", "call_id": "p",
+                 "tool_call": {"updateTodosToolCall": {"result": {"success": {}}}}}]),
+])
+def test_replay_detail_is_null_for_non_file_non_command_tools(
+    tmp_path: Path, harness: str, events: list[dict],
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness)
+    session.summary.checkout_root = _checkout(tmp_path)
+    session.consume(io.BytesIO(_stream(*events)))
+    session.finish(0)
+    details = _tool_details(tmp_path)
+    assert details and all(kind in ("tool_start", "tool_end") and detail is None for kind, _, detail in details)
+    assert {kind for kind, _, _ in details} == {"tool_start", "tool_end"}
+
+
+def test_replay_detail_leaves_sqlite_steps_with_fixed_labels(tmp_path: Path) -> None:
+    session, db, _, _ = _session(tmp_path)
+    session.summary.checkout_root = _checkout(tmp_path)
+    session.consume(io.BytesIO(_stream(
+        _use("read", "Read", {"file_path": "src/main.py"}), _result("read", "body"),
+        _use("run", "Bash", {"command": "git status"}), _result("run", "clean"),
+    )))
+    session.finish(0)
+    steps = json.loads(_row(db)["steps"])
+    assert [(step["kind"], step["label"], step["status"]) for step in steps] == [
+        ("tool", "Read", "ok"), ("command", "command", "ok"),
+    ]
+    assert all(set(step) == {"at", "kind", "status", "label"} for step in steps)
+    starts = [event for event in _replay(tmp_path) if event["kind"] == "tool_start"]
+    ends = [event for event in _replay(tmp_path) if event["kind"] == "tool_end"]
+    assert [(e["title"], e["status"], e["detail"]) for e in starts] == [
+        ("Read", "running", "src/main.py"), ("command", "running", "git"),
+    ]
+    assert [(e["title"], e["status"], e["output_preview"], e["detail"]) for e in ends] == [
+        ("Read", "ok", "body", "src/main.py"), ("command", "ok", "clean", "git"),
+    ]
+    assert [e["call_id"] for e in starts] == [e["call_id"] for e in ends] == ["read", "run"]
 
 
 def test_replay_write_failure_keeps_raw_log_and_handoff(tmp_path: Path, monkeypatch) -> None:
