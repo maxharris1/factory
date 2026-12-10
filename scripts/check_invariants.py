@@ -61,7 +61,7 @@ FACTORY_SKILL_MAX_BYTES: dict[str, int] = {
     "factory-builder": 7500,
     "factory-qa": 1000,
     "factory-reviewer": 7000,
-    "feed-ticket": 3500,
+    "feed-ticket": 16500,
     "headless-engineering": 4000,
     "headless-plan": 2000,
     "headless-review": 2500,
